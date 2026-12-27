@@ -102,11 +102,23 @@ pub fn isScalarSeedKey(key: []const u8) bool {
     return hasSeedPrefix(seedName(key) orelse return false, record_name_prefix);
 }
 
-fn seedName(key: []const u8) ?[]const u8 {
+fn assetStateName(key: []const u8) ?[]const u8 {
     if (key.len == 0 or key[0] != internal_keys.user_namespace) return null;
     const kind = (internal_keys.findComponentTerminator(key, 1) orelse return null) + 2;
     if (kind >= key.len or key[kind] != internal_keys.asset_state_kind) return null;
-    const name = key[kind + 1 ..];
+    return key[kind + 1 ..];
+}
+
+pub fn isModelState(key: []const u8, value: []const u8) bool {
+    if (!@import("enrichment/asset_producer.zig").ModelReceipt.recognized(value)) return false;
+    const name = assetStateName(key) orelse return false;
+    if (std.mem.startsWith(u8, name, "\x00\xff")) return false;
+    const end = internal_keys.findComponentTerminator(name, 0) orelse return false;
+    return end > 0 and end + 2 == name.len;
+}
+
+fn seedName(key: []const u8) ?[]const u8 {
+    const name = assetStateName(key) orelse return null;
     if (!std.mem.startsWith(u8, name, "\x00\xff")) return null;
     return name;
 }

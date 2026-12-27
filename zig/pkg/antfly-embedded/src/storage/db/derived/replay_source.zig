@@ -2441,12 +2441,12 @@ test "replay source enrichment bounds producer selections by unique document byt
     }
 }
 
-test "content aware OCR model replay survives a later document backfill without a source change" {
+test "content aware OCR local model replay survives a later document backfill without a source change" {
     const a = std.testing.allocator;
     var journal = try change_journal_mod.Journal.open("model-before-backfill", .{ .backend = .lsm_memory });
     defer journal.close();
     const source = Source.fromJournal(&journal);
-    const target: change_journal_mod.ModelTarget = .{ .generation = 5, .epoch = 2, .digest = @splat(3) };
+    const target: change_journal_mod.ModelTarget = .{ .generation = 5, .epoch = 0, .digest = @splat(3) };
     const selected = try change_journal_mod.prepareModelReplay(a, "brief", target.epoch, .{ .generation = target.generation, .rows = &.{.{ .document = "one", .target = target.digest }} });
     defer a.free(selected);
     try change_journal_mod.finalizePreparedRecordSequence(selected, 1);

@@ -246,20 +246,63 @@ pub fn invocationDigest(kind: ProducerType, cfg: std.json.Value) ?[32]u8 {
 // records a dispatch, never a seed or a cache hit. Bind attribution to the
 // output as well, so a manual correction cannot inherit an old receipt.
 pub const ModelReceipt = struct {
-    buf: [100]u8 = undefined,
+    buf: [132]u8 = undefined,
 
     pub fn encode(self: *ModelReceipt, state: []const u8, invocation: ?[32]u8, output: []const u8) []const u8 {
+        return self.encodeReplay(state, invocation, output, null);
+    }
+
+    /// Only an explicit local replay stores a completion token. Its
+    /// output can be durable before the consumer window is checkpointed.
+    pub fn encodeReplay(self: *ModelReceipt, state: []const u8, invocation: ?[32]u8, output: []const u8, completion: ?[32]u8) []const u8 {
         if (state.len != 32) return state;
         const digest = invocation orelse return state;
         @memcpy(self.buf[0..32], state);
-        @memcpy(self.buf[32..36], "AMD1");
         @memcpy(self.buf[36..68], &digest);
         std.crypto.hash.sha2.Sha256.hash(output, self.buf[68..100], .{});
-        return &self.buf;
+        if (completion) |token| {
+            @memcpy(self.buf[32..36], "AMD2");
+            @memcpy(self.buf[100..], &token);
+            return &self.buf;
+        }
+        @memcpy(self.buf[32..36], "AMD1");
+        return self.buf[0..100];
+    }
+
+    pub fn recognized(stored: []const u8) bool {
+        return (stored.len == 100 and std.mem.eql(u8, stored[32..36], "AMD1")) or
+            (stored.len == 132 and std.mem.eql(u8, stored[32..36], "AMD2"));
+    }
+
+    pub const Matched = struct {
+        output: []const u8,
+        receipt: []const u8,
+        invocation: ?[32]u8 = null,
+    };
+
+    /// Reject misses using only the small receipt. The probe can advance
+    /// before the batch, so recheck it alongside the output in one commit.
+    /// Both slices are borrowed until the caller releases the batch reader.
+    pub fn match(read: anytype, key: []const u8, state_key: []const u8, expected: []const u8) !?Matched {
+        const prior = read.get(state_key) catch |err| if (err == error.NotFound) return null else return err;
+        if (!sameInput(prior, expected)) return null;
+        std.debug.assert(std.mem.lessThan(u8, key, state_key));
+        var values: [2]?[]const u8 = undefined;
+        try read.getManySorted(&.{ key, state_key }, &values);
+        const stored = values[1] orelse return null;
+        if (!sameInput(stored, expected)) return null;
+        const output = values[0] orelse return null;
+        const invocation = if (recognized(stored)) invocationForOutput(stored, output) orelse return null else null;
+        return .{ .output = output, .receipt = stored, .invocation = invocation };
+    }
+
+    pub fn completedOutput(stored: []const u8, token: *const [32]u8) ?[32]u8 {
+        if (stored.len != 132 or !recognized(stored) or !std.mem.eql(u8, stored[100..], token)) return null;
+        return stored[68..100].*;
     }
 
     pub fn inputDigest(stored: []const u8) []const u8 {
-        if (stored.len == 100 and std.mem.eql(u8, stored[32..36], "AMD1")) return stored[0..32];
+        if (recognized(stored)) return stored[0..32];
         return stored;
     }
 
@@ -268,16 +311,18 @@ pub const ModelReceipt = struct {
     }
 
     pub fn invocationForOutput(stored: []const u8, output: []const u8) ?[32]u8 {
-        if (stored.len != 100 or !std.mem.eql(u8, stored[32..36], "AMD1")) return null;
+        if (!recognized(stored)) return null;
         var hash: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(output, &hash, .{});
-        if (!std.mem.eql(u8, stored[68..], &hash)) return null;
+        if (!std.mem.eql(u8, stored[68..100], &hash)) return null;
         return stored[36..68].*;
     }
 
-    pub fn matches(stored: []const u8, outgoing: *const [32]u8, output: []const u8) bool {
-        if (stored.len != 100 or !std.mem.eql(u8, stored[36..68], outgoing)) return false;
-        return invocationForOutput(stored, output) != null;
+    /// Check the small receipt before fetching a possibly large output.
+    /// The caller must still verify these bytes against the selected value.
+    pub fn attributedOutput(stored: []const u8, outgoing: *const [32]u8) ?[32]u8 {
+        if (!recognized(stored) or !std.mem.eql(u8, stored[36..68], outgoing)) return null;
+        return stored[68..100].*;
     }
 };
 
@@ -1730,9 +1775,41 @@ test "content aware OCR model receipts bind the invoked adapter and output" {
     try std.testing.expect(ModelReceipt.sameInput(&input, &input));
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash("new", &digest, .{});
-    try std.testing.expect(ModelReceipt.matches(state, &digest, "result"));
-    try std.testing.expect(!ModelReceipt.matches(&input, &digest, "result"));
-    try std.testing.expect(!ModelReceipt.matches(state, &digest, "replacement"));
-    try std.testing.expect(!ModelReceipt.matches(state, &input, "result"));
+    try std.testing.expectEqual(digest, ModelReceipt.invocationForOutput(state, "result").?);
+    try std.testing.expect(ModelReceipt.invocationForOutput(state, "replacement") == null);
+    try std.testing.expectEqualSlices(u8, state[68..], &ModelReceipt.attributedOutput(state, &digest).?);
+    try std.testing.expect(ModelReceipt.attributedOutput(&input, &digest) == null);
+    try std.testing.expect(ModelReceipt.attributedOutput(state, &input) == null);
+    receipt.buf[32] = 'X';
+    try std.testing.expect(ModelReceipt.attributedOutput(state, &digest) == null);
+    const token: [32]u8 = @splat(8);
+    const completed = receipt.encodeReplay(&input, digest, "result", token);
+    try std.testing.expect(ModelReceipt.sameInput(completed, &input));
+    try std.testing.expectEqual(digest, ModelReceipt.invocationForOutput(completed, "result").?);
+    const Probe = struct {
+        state: []const u8,
+        output: []const u8 = "result",
+
+        pub fn get(self: *@This(), _: []const u8) ![]const u8 {
+            return self.state;
+        }
+
+        pub fn getManySorted(self: *@This(), _: []const []const u8, out: []?[]const u8) !void {
+            out[0] = self.output;
+            out[1] = self.state;
+        }
+    };
+    var probe = Probe{ .state = completed };
+    const kept = (try ModelReceipt.match(&probe, "asset", "state", &input)).?;
+    try std.testing.expectEqual(digest, kept.invocation.?);
+    probe.output = "newer output";
+    try std.testing.expect(try ModelReceipt.match(&probe, "asset", "state", &input) == null);
+    probe.state = &input;
+    const legacy = (try ModelReceipt.match(&probe, "asset", "state", &input)).?;
+    try std.testing.expect(legacy.invocation == null);
+    const output = ModelReceipt.attributedOutput(completed, &digest).?;
+    try std.testing.expectEqual(output, ModelReceipt.completedOutput(completed, &token).?);
+    try std.testing.expect(ModelReceipt.completedOutput(completed, &input) == null);
+    try std.testing.expect(ModelReceipt.attributedOutput(completed[0..100], &digest) == null);
     try std.testing.expectError(error.InvalidEnrichmentExecutionConfig, applyBinding(a, &producer, "{\"invocation_model\":\"new@fake\"}"));
 }

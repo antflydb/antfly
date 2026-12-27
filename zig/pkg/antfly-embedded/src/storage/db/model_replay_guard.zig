@@ -33,6 +33,7 @@ pub const KeyPage = struct {
     more: bool = false,
 
     pub fn append(self: *KeyPage, key: []const u8) !bool {
+        if (self.more) return false;
         const bytes = publication.InvocationPage.retainedBytes(self.name, key);
         if (self.keys.items.len >= self.limit or (self.keys.items.len != 0 and bytes > self.remaining)) {
             self.more = true;
@@ -45,7 +46,7 @@ pub const KeyPage = struct {
 
     pub fn visit(ptr: ?*anyopaque, row: @import("types.zig").ScanVisitEntry) !void {
         const self: *KeyPage = @ptrCast(@alignCast(ptr.?));
-        if (!self.more) _ = try self.append(row.id);
+        if (!try self.append(row.id)) return error.Canceled;
     }
 };
 
@@ -59,7 +60,10 @@ test "content aware OCR model replay bounds long keys before copying the next ID
     @memset(key, 'a');
     var initial: KeyPage = .{ .arena = arena.allocator(), .name = "brief", .limit = 100 };
     try std.testing.expect(try initial.append(""));
-    try std.testing.expect(!try initial.append(key));
+    // A columnar visitor must stop at the first unadmitted ID. Even
+    // a primary fallback cannot advance the cursor beyond it.
+    try std.testing.expectError(error.Canceled, KeyPage.visit(&initial, .{ .id = key, .hash = 0 }));
+    try std.testing.expect(!try initial.append("short"));
     try std.testing.expect(initial.more and initial.keys.items.len == 1 and initial.keys.items[0].len == 0);
     try std.testing.expect(arena.queryCapacity() < 4096);
     var next: KeyPage = .{ .arena = arena.allocator(), .name = "brief", .limit = 100 };
@@ -142,6 +146,96 @@ pub const Guard = struct {
         return result;
     }
 
+    // Local revisions and the exact prior provenance let a worker
+    // distinguish even a same-bytes seed, edit, or intervening replay.
+    pub fn localTarget(self: *const Guard, binding: *const Rotation.Binding) Digest {
+        const witness = self.expected;
+        return localDigest(.selected, binding, witness.primary, witness.value, witness.evidence, witness.seed);
+    }
+
+    fn localDigest(phase: enum { selected, published }, binding: *const Rotation.Binding, primary: ?u64, output: ?Digest, evidence: ?Digest, marker: ?Digest) Digest {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update("antfly-local-direct-replay-v1\x00");
+        h.update(&.{@backingInt(phase)});
+        h.update(binding[33..]);
+        h.update(&.{@intFromBool(primary != null)});
+        if (primary) |revision| {
+            var bytes: [8]u8 = undefined;
+            std.mem.writeInt(u64, &bytes, revision, .little);
+            h.update(&bytes);
+        }
+        for ([_]?Digest{ output, evidence, marker }) |part| {
+            h.update(&.{@intFromBool(part != null)});
+            if (part) |bytes| h.update(&bytes);
+        }
+        var result: Digest = undefined;
+        h.final(&result);
+        return result;
+    }
+
+    /// Borrow the batch keys and prepare the deployment outside the
+    /// writer. Validate against one snapshot before dispatch and again
+    /// in the same storage transaction as output (or absence).
+    pub const Local = struct {
+        target: *const Rotation.InvocationTarget,
+        binding: Rotation.Binding,
+        execution: []const u8,
+        output: []const u8,
+        state: []const u8,
+        marker: []u8,
+
+        pub fn init(a: std.mem.Allocator, request: @import("enrichment/enrichment_types.zig").GeneratedEnrichmentRequest, output: []const u8, state: []const u8) !?Local {
+            const selected = request.model_replay_target orelse return null;
+            if (selected.epoch != 0) return error.ArtifactPublicationPending;
+            const policy = try @import("enrichment/execution_policy.zig").parseExecutionPolicyJson(a, request.execution_json);
+            if (policy.invocation_model == null or policy.model_generation != selected.generation or selected.generation == 0)
+                return error.ModelReplaySuperseded;
+            return .{
+                .target = selected,
+                .binding = Rotation.activeBinding(Rotation.invocation, request.producer_json, policy),
+                .execution = request.execution_json,
+                .output = output,
+                .state = state,
+                .marker = try @import("artifact_seed_chunks.zig").assetKeyAlloc(a, request.doc_key, @import("enrichment/enrichment_types.zig").requestArtifactName(request)),
+            };
+        }
+
+        pub fn deinit(self: *const Local, a: std.mem.Allocator) void {
+            a.free(self.marker);
+        }
+
+        pub const Status = union(enum) {
+            selected: Digest,
+            published: []const u8,
+            superseded,
+        };
+
+        pub fn status(self: *const Local, a: std.mem.Allocator, txn: anytype, doc: []const u8) !Status {
+            const primary = try readiness.localPrimaryRevision(a, txn, doc);
+            const marker = digest(try optional(txn, self.marker));
+            // Bind the receipt to the exact request and revision, including
+            // a primary rewrite that happens to produce identical text.
+            const token = localDigest(.published, &self.binding, primary, null, self.target.digest, marker);
+            const receipt = @import("enrichment/asset_producer.zig").ModelReceipt;
+            const state_bytes = try optional(txn, self.state);
+            const completed = if (state_bytes) |bytes| receipt.completedOutput(bytes, &token) else null;
+            const evidence = digest(state_bytes);
+            const output_bytes = try optional(txn, self.output);
+            const output = digest(output_bytes);
+            if (completed) |expected| {
+                if (std.mem.eql(u8, &expected, &(output orelse return .superseded))) return .{ .published = output_bytes.? };
+                return .superseded;
+            }
+            const selected = localDigest(.selected, &self.binding, primary, output, evidence, marker);
+            if (std.mem.eql(u8, &self.target.digest, &selected)) return .{ .selected = token };
+            return .superseded;
+        }
+
+        pub fn matches(self: *const Local, a: std.mem.Allocator, txn: anytype, doc: []const u8) !bool {
+            return try self.status(a, txn, doc) == .selected;
+        }
+    };
+
     pub fn selectInvocation(self: *Guard, binding: *const Rotation.Binding) !void {
         self.model_generation = Rotation.generation(binding);
         self.model_target = try target(binding[33..65], self.expected.input, self.expected.artifact, self.expected.value);
@@ -207,6 +301,80 @@ test "model replay rejects a seed-only change between selection and admission" {
     store.marker = null;
     store.receipt = "new model";
     try std.testing.expectError(error.ModelReplaySuperseded, guard.check(a, &store, 1));
+}
+
+test "model replay local journal target checks the exact source, receipt and deployment" {
+    const Store = struct {
+        revision_key: []const u8,
+        revision: [8]u8 = @splat(0),
+        output: ?[]const u8 = "unchanged",
+        evidence: []const u8 = "prior receipt",
+        marker: ?[]const u8 = null,
+        pub fn get(self: *@This(), key: []const u8) error{NotFound}![]const u8 {
+            if (std.mem.eql(u8, key, "out")) return self.output orelse error.NotFound;
+            if (std.mem.eql(u8, key, "state")) return self.evidence;
+            if (std.mem.eql(u8, key, self.revision_key)) return &self.revision;
+            return self.marker orelse error.NotFound;
+        }
+    };
+    const a = std.testing.allocator;
+    var store: Store = .{ .revision_key = try readiness.localPrimaryRevisionKeyAlloc(a, "doc") };
+    defer a.free(store.revision_key);
+    store.revision[0] = 4;
+    const selected: Guard = .{
+        .generation = 8,
+        .document = "doc",
+        .output = "out",
+        .evidence = "state",
+        .expected = .{
+            .value = Guard.digest(store.output),
+            .evidence = Guard.digest(store.evidence),
+            .primary = 4,
+            .seed = null,
+            .authority = null,
+        },
+    };
+    const binding = Rotation.withGeneration(Rotation.bindRole(Rotation.invocation, "old", "recipe", "", "", "", "next"), 9);
+    var target: Rotation.InvocationTarget = .{ .digest = selected.localTarget(&binding), .generation = 9, .epoch = 0 };
+    const request: @import("enrichment/enrichment_types.zig").GeneratedEnrichmentRequest = .{
+        .kind = .asset,
+        .index_name = "",
+        .artifact_name = "brief",
+        .doc_key = "doc",
+        .source_field = "body",
+        .producer_json = "recipe",
+        .execution_json = "{\"invocation_model\":\"next\",\"model_generation\":9}",
+        .model_replay_target = &target,
+    };
+    const replay = (try Guard.Local.init(a, request, "out", "state")).?;
+    defer replay.deinit(a);
+    try std.testing.expect(try replay.matches(a, &store, "doc"));
+    store.revision[0] = 5;
+    try std.testing.expect(!try replay.matches(a, &store, "doc"));
+    store.revision[0] = 4;
+    store.output = null;
+    try std.testing.expect(!try replay.matches(a, &store, "doc"));
+    store.output = "unchanged";
+    store.marker = "manual";
+    try std.testing.expect(!try replay.matches(a, &store, "doc"));
+    store.marker = null;
+    store.evidence = "new receipt";
+    try std.testing.expect(!try replay.matches(a, &store, "doc"));
+    store.evidence = "prior receipt";
+    const command = try replay.status(a, &store, "doc");
+    var receipt = @import("enrichment/asset_producer.zig").ModelReceipt{};
+    store.evidence = receipt.encodeReplay(&@as(Digest, @splat(4)), @splat(8), "unchanged", command.selected);
+    try std.testing.expectEqualStrings("unchanged", (try replay.status(a, &store, "doc")).published);
+    try std.testing.expect(!try replay.matches(a, &store, "doc"));
+    store.output = "replacement";
+    try std.testing.expect(try replay.status(a, &store, "doc") == .superseded);
+    store.output = "unchanged";
+    store.revision[0] = 6;
+    try std.testing.expect(try replay.status(a, &store, "doc") == .superseded);
+    target.generation = 10;
+    try std.testing.expectError(error.ModelReplaySuperseded, Guard.Local.init(a, request, "out", "state"));
+    target.epoch = 1;
+    try std.testing.expectError(error.ArtifactPublicationPending, Guard.Local.init(a, request, "out", "state"));
 }
 
 test "content aware OCR direct replay refuses superseded source, output and invocation before provider dispatch" {

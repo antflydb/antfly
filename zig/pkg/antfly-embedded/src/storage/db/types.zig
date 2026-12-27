@@ -2072,6 +2072,10 @@ pub const ScanOptions = struct {
     /// Only trusted internal transports preserve this marker.
     resume_from_key: bool = false,
 
+    pub fn excludesFromKey(self: *const ScanOptions, from: []const u8, key: []const u8) bool {
+        return (self.resume_from_key or (from.len != 0 and !self.inclusive_from)) and std.mem.eql(u8, from, key);
+    }
+
     pub fn isRelational(self: ScanOptions) bool {
         return self.relational_query != null or self.relational_query_json.len != 0;
     }
@@ -2165,6 +2169,21 @@ pub const DocumentArtifactReprocessShardResume = struct {
     group_id: ?u64 = null,
     next_key: []const u8,
     limit: u32 = 0,
+
+    /// Accept the documented response cursor verbatim as well as the
+    /// original short form. Counts describe the last page only and cannot
+    /// influence scheduling or cumulative job accounting.
+    pub fn fromCursor(cursor: DocumentArtifactReprocessShardCursor) @This() {
+        return .{ .initial_bound = cursor.initial_bound, .group_id = cursor.group_id, .next_key = cursor.next_key, .limit = cursor.limit };
+    }
+
+    pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return fromCursor(try std.json.innerParse(DocumentArtifactReprocessShardCursor, alloc, source, options));
+    }
+
+    pub fn jsonParseFromValue(alloc: Allocator, value: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return fromCursor(try std.json.innerParseFromValue(DocumentArtifactReprocessShardCursor, alloc, value, options));
+    }
 };
 
 pub const ReviewReason = enum(u3) {

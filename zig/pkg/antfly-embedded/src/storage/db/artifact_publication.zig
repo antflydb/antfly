@@ -335,6 +335,24 @@ test "ordered artifact inventory model replay observes overlapping advances with
     try std.testing.expectError(error.ArtifactCatalogCorrupt, other.acceptedIndex(&bucket));
 }
 
+/// The protocol-29 invocation envelope shares its optional fields
+/// between the transport and stored proof. Older envelopes used bit 0
+/// alone. Reject unknown bits so neither decoder loses alignment.
+pub const InvocationFlags = packed struct(u8) {
+    execution: bool = false,
+    input: bool = false,
+    reserved: u6 = 0,
+
+    pub fn encode(value: anytype) u8 {
+        return @bitCast(InvocationFlags{ .execution = value.execution_identity != null, .input = value.invocation_input != null });
+    }
+
+    pub fn decode(byte: u8) ?InvocationFlags {
+        const flags: InvocationFlags = @bitCast(byte);
+        return if (flags.reserved == 0) flags else null;
+    }
+};
+
 pub const Command = struct {
     /// Null for ordinary work. Zero selects all review reasons.
     extraction_review_mask: ?u8 = null,
@@ -352,6 +370,9 @@ pub const Command = struct {
     /// Identity of an actual direct provider invocation. Independent of
     /// vector revisions and rendered context, which can change separately.
     invocation_digest: ?Digest = null,
+    /// The rendered producer input and immutable recipe at dispatch.
+    /// Distinct from the complete causal read set used for acceptance.
+    invocation_input: ?Digest = null,
     invocation_replay: ?InvocationPage = null,
     producer_artifact_name: []const u8 = "",
     /// Empty for document-wide work; otherwise the exact logical chunk/unit
@@ -465,6 +486,10 @@ pub const Command = struct {
             hash.update("direct-invocation-v1\x00");
             hash.update(&value);
         }
+        if (self.invocation_input) |value| {
+            hash.update("direct-invocation-input-v1\x00");
+            hash.update(&value);
+        }
         number(&hash, self.sources.len);
         for (self.sources) |source| {
             bytes(&hash, source.document_key);
@@ -558,6 +583,10 @@ pub const Command = struct {
             hash.update("direct-invocation-v1\x00");
             hash.update(&value);
         }
+        if (self.invocation_input) |value| {
+            hash.update("direct-invocation-input-v1\x00");
+            hash.update(&value);
+        }
         number(&hash, self.sources.len);
         for (self.sources) |source| {
             bytes(&hash, source.document_key);
@@ -587,6 +616,7 @@ pub const Command = struct {
     /// Only its local proof builder may omit the asynchronous output guard.
     pub fn validatePublication(self: Command, alloc: std.mem.Allocator, mode: enum { proposal, prepared }) !void {
         if ((self.mode == .request_invocation) != (self.invocation_replay != null)) return error.InvalidBatchRequest;
+        if (self.invocation_input != null and self.invocation_digest == null) return error.InvalidBatchRequest;
         if (self.extraction_model_binding) |binding| {
             if (@import("artifact_reprocess_intent.zig").ModelSelection.decode(&binding) == null or self.extraction_digest_only or self.extraction_review_mask != null or self.mode != .request_extraction or self.mutation_preconditions.len != 2) return error.InvalidBatchRequest;
         }

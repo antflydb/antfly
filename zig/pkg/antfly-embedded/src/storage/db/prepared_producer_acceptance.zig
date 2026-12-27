@@ -201,13 +201,47 @@ fn internSource(a: std.mem.Allocator, images: *std.StringHashMapUnmanaged(Source
     return entry.value_ptr;
 }
 
+const ModelReceipt = @import("enrichment/asset_producer.zig").ModelReceipt;
+
+/// A seed that keeps a generated value moves its artifact revision. Refresh
+/// the proof in that same commit so neither a scan nor a worker can see a
+/// gap in attribution. Seed-only packets contain no producer requests. Use
+/// only their already-decided output, never an invocation from the catalog.
+pub fn retainedAssets(alloc: std.mem.Allocator, plan: *const Manager.WritePlanSnapshot, packet: anytype) ![]const requests.PreparedProducer {
+    if (packet.authority == null) return &.{};
+    var receipts: std.StringHashMapUnmanaged(void) = .empty;
+    defer receipts.deinit(alloc);
+    for (packet.artifact_writes) |write| {
+        if (@import("artifact_seed_chunks.zig").isModelState(write.key, write.value)) try receipts.put(alloc, write.key, {});
+    }
+    if (receipts.count() == 0) return &.{};
+    var definitions: std.StringHashMapUnmanaged([32]u8) = .empty;
+    defer definitions.deinit(alloc);
+    const completion = if (plan.completion_plan) |*value| value else return error.ArtifactCatalogDrift;
+    for (plan.generated_templates, 0..) |request, i| {
+        if (request.kind != .asset or @import("commit_requirements.zig").directEligibility(request) != .eligible) continue;
+        try definitions.put(alloc, requests.requestArtifactName(request), (try completion.provider(i)).definition);
+    }
+    var result = std.ArrayList(requests.PreparedProducer).empty;
+    errdefer result.deinit(alloc);
+    for (packet.seeds) |item| {
+        if (item.existing_origin != .generated or (item.outcome != .unchanged and item.outcome != .conflict)) continue;
+        const definition = definitions.get(item.name) orelse continue;
+        const state = try keys.assetStateKeyAlloc(alloc, item.key, item.name);
+        defer alloc.free(state);
+        if (!receipts.remove(state)) continue;
+        try result.append(alloc, .{ .definition = definition, .doc_key = item.key });
+    }
+    return result.toOwnedSlice(alloc);
+}
+
 pub const Prepared = struct {
     arena: std.heap.ArenaAllocator,
     root: u128,
     sequence: u64,
     records: []Record,
     documents: []Document,
-    budget: @import("commit_requirements.zig").OutputBudget = .{},
+    budget: ?@import("commit_requirements.zig").OutputBudget = .{},
     other: ?commit_hooks.Participant,
     const Record = struct { requirement: [32]u8, command: publication.Command, document_index: usize };
     const Document = struct { primary: []const u8, bytes: []const u8, ttl_key: []const u8, ttl: []const u8 };
@@ -216,15 +250,19 @@ pub const Prepared = struct {
         self.* = undefined;
     }
 
-    pub fn init(a: std.mem.Allocator, store: anytype, plan: *const Manager.WritePlanSnapshot, root: u128, sequence: u64, producers: []const requests.PreparedProducer, writes: anytype, generated: anytype, removed: []const []const u8, other: ?commit_hooks.Participant) !Prepared {
+    pub fn init(a: std.mem.Allocator, store: anytype, plan: *const Manager.WritePlanSnapshot, root: u128, sequence: u64, producers: []const requests.PreparedProducer, retained: bool, writes: anytype, generated: anytype, removed: []const []const u8, other: ?commit_hooks.Participant) !Prepared {
         var arena = std.heap.ArenaAllocator.init(a);
         errdefer arena.deinit();
         const owned = arena.allocator();
         var records = std.ArrayList(Record).empty;
         var documents = std.ArrayList(Document).empty;
-        var txn = try store.beginReadTxn();
-        defer txn.abort();
-        if (try publication.authority(&txn)) |authority| {
+        if (producers.len != 0) ordered: {
+            var txn = try store.beginReadTxn();
+            defer txn.abort();
+            const authority = try publication.authority(&txn) orelse break :ordered;
+            const completion = if (plan.completion_plan) |*value| value else return error.ArtifactCatalogDrift;
+            const protocol = try @import("artifact_producer_input.zig").authorizeTemplateCatalog(a, &txn, plan, authority);
+            if (retained and protocol < @import("artifact_inventory.zig").model_rotation_protocol) break :ordered;
             var final: std.StringHashMapUnmanaged([]const u8) = .empty;
             for (writes) |write| try final.put(owned, write.key, write.value);
             var by_scope: std.AutoHashMapUnmanaged([32]u8, std.ArrayList(publication.Mutation)) = .empty;
@@ -247,21 +285,27 @@ pub const Prepared = struct {
                 if (!entry.found_existing) entry.value_ptr.* = .empty;
                 try entry.value_ptr.append(owned, .{ .family = family, .key = key, .value = null, .source_index = 0 });
             }
-            var definitions: std.AutoHashMapUnmanaged([32]u8, requests.GeneratedEnrichmentRequest) = .empty;
-            for (plan.generated_templates) |request| try definitions.put(owned, @import("artifact_producer_input.zig").definitionDigest(request), request);
             var images: std.StringHashMapUnmanaged(SourceImage) = .empty;
             for (producers) |produced| {
-                var request = definitions.get(produced.definition) orelse return error.ArtifactCatalogDrift;
+                const requirement = try completion.providerForDefinition(produced.definition);
+                const ordinal = requirement.template orelse return error.ArtifactCatalogDrift;
+                if (ordinal >= plan.generated_templates.len) return error.ArtifactCatalogDrift;
+                var request = plan.generated_templates[ordinal];
                 request.doc_key = produced.doc_key;
                 const revision = produced.revision;
                 if (@import("commit_requirements.zig").directEligibility(request) != .eligible) return error.InvalidBatchRequest;
-                const binding = (try @import("artifact_producer_input.zig").authorizeTemplate(owned, &txn, request, plan)) orelse return error.ArtifactCatalogDrift;
                 const doc_key = try keys.documentKeyAlloc(owned, request.doc_key);
                 const row_key = try keys.relationalRowKeyAlloc(owned, request.doc_key);
-                const primary = if (final.contains(row_key)) row_key else doc_key;
-                const source = if (final.get(primary)) |bytes| bytes else txn.get(primary) catch return error.EnrichmentSourceChanged;
+                var primary = if (final.contains(row_key)) row_key else doc_key;
+                const source = if (final.get(primary)) |bytes| bytes else txn.get(primary) catch |err| blk: {
+                    if (err != error.NotFound) return err;
+                    // A seed-only transform preserves the existing primary,
+                    // including a relational row absent from the write set.
+                    primary = row_key;
+                    break :blk txn.get(primary) catch |row_err| if (row_err == error.NotFound) return error.EnrichmentSourceChanged else return row_err;
+                };
                 const ttl_key = try keys.ttlKeyAlloc(owned, request.doc_key);
-                const ttl_bytes = if (final.get(ttl_key)) |bytes| bytes else txn.get(ttl_key) catch return error.EnrichmentSourceChanged;
+                const ttl_bytes = if (final.get(ttl_key)) |bytes| bytes else txn.get(ttl_key) catch |err| if (err == error.NotFound) return error.EnrichmentSourceChanged else return err;
                 const timestamp = @import("../ttl.zig").writeVersion(ttl_bytes) orelse return error.InvalidBatchRequest;
                 const image = try internSource(owned, &images, request.doc_key, source, ttl_bytes);
                 if (image.index == null) {
@@ -279,12 +323,15 @@ pub const Prepared = struct {
                     }
                 }.less);
                 const is_index = request.kind == .dense_embedding or request.kind == .sparse_embedding;
-                try records.append(owned, .{ .requirement = binding.requirement.id, .document_index = image.index.?, .command = .{
+                const invocation: Invocation = if (request.kind == .asset and protocol >= @import("artifact_inventory.zig").model_rotation_protocol)
+                    try preparedInvocation(a, &txn, &final, request.doc_key, name, mutations.items)
+                else
+                    .{};
+                if (retained and invocation.model == null) return error.InvalidBatchRequest;
+                try records.append(owned, .{ .requirement = requirement.id, .document_index = image.index.?, .command = .{
                     .execution_identity = revision,
-                    .invocation_digest = if (request.kind == .asset and binding.effect_protocol >= @import("artifact_inventory.zig").model_rotation_protocol)
-                        try preparedInvocation(a, &txn, &final, request.doc_key, name, mutations.items)
-                    else
-                        null,
+                    .invocation_digest = invocation.model,
+                    .invocation_input = invocation.input,
                     .namespace = authority.namespace,
                     .authority_epoch = authority.epoch,
                     .catalog_digest = authority.catalog_digest,
@@ -300,7 +347,9 @@ pub const Prepared = struct {
         }
         const record_slice = try records.toOwnedSlice(owned);
         const document_slice = try documents.toOwnedSlice(owned);
-        return .{ .arena = arena, .root = root, .sequence = sequence, .records = record_slice, .documents = document_slice, .other = other };
+        // Retaining an asset did not request direct producer execution.
+        // Preserve the seed packet's own write limits.
+        return .{ .arena = arena, .root = root, .sequence = sequence, .records = record_slice, .documents = document_slice, .other = other, .budget = if (retained) null else .{} };
     }
 
     pub fn participant(self: *@This()) commit_hooks.Participant {
@@ -308,13 +357,15 @@ pub const Prepared = struct {
     }
     fn reset(ptr: *anyopaque) void {
         const self: *Prepared = @ptrCast(@alignCast(ptr));
-        self.budget = .{};
+        if (self.budget != null) self.budget = .{};
         if (self.other) |other| other.reset(other.ptr);
     }
     fn charge(ptr: *anyopaque, key: []const u8, value: ?[]const u8) !void {
         const self: *Prepared = @ptrCast(@alignCast(ptr));
-        try self.budget.reserve(key.len, 1);
-        if (value) |bytes| try self.budget.reserve(bytes.len, 0);
+        if (self.budget) |*budget| {
+            try budget.reserve(key.len, 1);
+            if (value) |bytes| try budget.reserve(bytes.len, 0);
+        }
         if (self.other) |other| if (other.charge) |account| try account(other.ptr, key, value);
     }
     fn observe(ptr: *anyopaque, key: []const u8, value: ?[]const u8) void {
@@ -331,21 +382,8 @@ pub const Prepared = struct {
     fn stage(ptr: *anyopaque, view: commit_hooks.View, encoded: []const u8) !void {
         const self: *Prepared = @ptrCast(@alignCast(ptr));
         if (self.other) |other| try other.stage(other.ptr, view, encoded);
-        // `init` above only ever appends to `self.records`/`self.documents`
-        // inside its own `if (try publication.authority(&txn)) |authority|`
-        // block: with no online-source replication authority configured
-        // (the ordinary case for every standalone-Lite write, direct
-        // enrichments included), both stay empty and this participant has
-        // nothing to stage. Decoding `encoded` unconditionally below, before
-        // this check existed, meant that whenever the host transaction had
-        // no document/artifact revision of its OWN to stamp (and so handed
-        // every attached participant's `stage` empty position bytes --
-        // see `artifact_input_capture.zig`'s `Capture.stage`), this
-        // function crashed on `publication.Position.decode(&.{})` with
-        // `error.InvalidControlReceiptPosition` even though it was about to
-        // do nothing with the decoded position anyway (every use below is
-        // inside the `for (self.records)` loop, which such a decode would
-        // only ever precede empty).
+        // Standalone and empty batches have no ordered records. Their
+        // commit may supply an empty position, which cannot be decoded.
         if (self.records.len == 0) return;
         const position = try publication.Position.decode(encoded);
         const a = self.arena.allocator();
@@ -404,22 +442,29 @@ fn scopeIdentity(document: []const u8, stream: []const u8) [32]u8 {
     return result;
 }
 
+const Invocation = struct {
+    model: ?publication.Digest = null,
+    input: ?publication.Digest = null,
+};
+
 /// A dispatch carries its own receipt. A cache hit carries only the
 /// output, guarded by the packet's materialization revision. Use the same
 /// immutable preimage as acceptance, never the current execution policy.
-fn preparedInvocation(a: std.mem.Allocator, txn: anytype, writes: *const std.StringHashMapUnmanaged([]const u8), document: []const u8, name: []const u8, mutations: []const publication.Mutation) !?publication.Digest {
-    if (mutations.len != 1 or mutations[0].family != .document_artifact or !keys.isAssetArtifactKey(mutations[0].key)) return null;
-    const output = mutations[0].value orelse return null;
+fn preparedInvocation(a: std.mem.Allocator, txn: anytype, writes: *const std.StringHashMapUnmanaged([]const u8), document: []const u8, name: []const u8, mutations: []const publication.Mutation) !Invocation {
+    if (mutations.len != 1 or mutations[0].family != .document_artifact or !keys.isAssetArtifactKey(mutations[0].key)) return .{};
+    const output = mutations[0].value orelse return .{};
     const state_key = try keys.assetStateKeyAlloc(a, document, name);
     defer a.free(state_key);
-    if (writes.get(state_key)) |state|
-        return @import("enrichment/asset_producer.zig").ModelReceipt.invocationForOutput(state, output);
+    if (writes.get(state_key)) |state| {
+        const model = ModelReceipt.invocationForOutput(state, output) orelse return .{};
+        return .{ .model = model, .input = ModelReceipt.inputDigest(state)[0..32].* };
+    }
     var prior = (provenance.readCurrentForArtifact(a, txn, mutations[0].key, output) catch |err| switch (err) {
-        error.EnrichmentSourceChanged => return null,
+        error.EnrichmentSourceChanged => return .{},
         else => return err,
-    }) orelse return null;
+    }) orelse return .{};
     defer prior.deinit();
-    return prior.proof.invocation_digest;
+    return .{ .model = prior.proof.invocation_digest, .input = prior.proof.invocation_input };
 }
 
 fn familyFor(key: []const u8) ?publication.Family {

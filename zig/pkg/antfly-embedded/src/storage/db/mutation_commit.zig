@@ -4548,15 +4548,29 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     inline_dense_handled_name = handled_name;
                 } else |_| {}
             }
-            var generated_acceptance: ?@import("prepared_producer_acceptance.zig").Prepared = if (effective_req.commit_requires == .direct_enrichments) blk: {
+            const producer_acceptance = @import("prepared_producer_acceptance.zig");
+            const ordered_seeds = seed_packet and decoded_prepared.?.value.authority != null and
+                decoded_prepared.?.value.version == @import("artifact_seeds.zig").seed_effects_packet_version;
+            // Prepared commands borrow producer and artifact names until
+            // the commit participant finishes staging, including retries.
+            var acceptance_plan = if (effective_req.commit_requires == .direct_enrichments or ordered_seeds)
+                try S.ownerField(self, "core").*.index_manager.acquireWritePlanSnapshot()
+            else
+                null;
+            defer if (acceptance_plan) |*view| view.release();
+            var generated_acceptance: ?producer_acceptance.Prepared = if (acceptance_plan) |plan| blk: {
                 var authority_read = try S.ownerField(self, "core").*.store.beginProbeTxn();
                 defer authority_read.abort();
                 const current_authority = try @import("artifact_publication.zig").authority(&authority_read);
                 var current = if (decoded_prepared) |packet| std.meta.eql(current_authority, packet.value.authority) else true;
-                var plan = try S.ownerField(self, "core").*.index_manager.acquireWritePlanSnapshot();
-                defer plan.release();
                 if (decoded_prepared) |packet| current = current and plan.plan().artifact_catalogs != null and std.mem.eql(u8, &packet.value.catalog_digest, &plan.plan().artifact_catalogs.?.digest());
-                break :blk try @import("prepared_producer_acceptance.zig").Prepared.init(S.ownerField(self, "alloc").*, S.ownerField(self, "core").*.store, plan.plan(), S.ownerField(self, "root_incarnation").*, sequence, if (current) precomputed_generated.prepared_producers else &.{}, write_buffers.store_writes.items, precomputed_generated.artifact_writes, precomputed_generated.artifact_delete_keys, if (authored_acceptance.vectors.len != 0) authored_acceptance.participant() else null);
+                if (seed_packet and !current) break :blk null;
+                const producers: []const execution_resources.PreparedProducer = if (seed_packet)
+                    try producer_acceptance.retainedAssets(preparation_alloc, plan.plan(), &decoded_prepared.?.value)
+                else if (current) precomputed_generated.prepared_producers else &.{};
+                defer if (seed_packet) preparation_alloc.free(producers);
+                if (seed_packet and producers.len == 0) break :blk null;
+                break :blk try producer_acceptance.Prepared.init(S.ownerField(self, "alloc").*, S.ownerField(self, "core").*.store, plan.plan(), S.ownerField(self, "root_incarnation").*, sequence, producers, seed_packet, write_buffers.store_writes.items, precomputed_generated.artifact_writes, precomputed_generated.artifact_delete_keys, if (authored_acceptance.vectors.len != 0) authored_acceptance.participant() else null);
             } else null;
             defer if (generated_acceptance) |*acceptance| acceptance.deinit();
             var commit_participants: @import("../commit_participant.zig").List = .{};

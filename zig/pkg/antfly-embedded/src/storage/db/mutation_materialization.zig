@@ -200,29 +200,20 @@ test "db artifact seed comparison borrows unaligned vectors and propagates read 
     try std.testing.expectEqual(.replaced, seedDecision(try compareStoredVector(&probe, "v", 42, sparse), .replace).outcome);
 }
 
-/// The caller owns one atomic batch reader. Reject misses using only
-/// the small receipt, then borrow the output and its exact receipt from
-/// the same commit. A probe can advance between these two reads.
-fn matchingAsset(read: anytype, key: []const u8, state: docstore_mod.KVPair) !?struct { output: []const u8, receipt: []const u8 } {
-    const prior = read.get(state.key) catch |err| if (err == error.NotFound) return null else return err;
-    if (!asset_producer_mod.ModelReceipt.sameInput(prior, state.value)) return null;
-    comptime std.debug.assert(internal_keys.artifact_kind < internal_keys.asset_state_kind);
-    var values: [2]?[]const u8 = undefined;
-    try read.getManySorted(&.{ key, state.key }, &values);
-    const receipt = values[1] orelse return null;
-    if (!asset_producer_mod.ModelReceipt.sameInput(receipt, state.value)) return null;
-    return .{ .output = values[0] orelse return null, .receipt = receipt };
+const MatchedAsset = asset_producer_mod.ModelReceipt.Matched;
+
+fn matchingAsset(read: anytype, key: []const u8, state: docstore_mod.KVPair) !?MatchedAsset {
+    return asset_producer_mod.ModelReceipt.match(read, key, state.key, state.value);
 }
 
 fn stageAssetSeed(
     alloc: std.mem.Allocator,
-    read: anytype,
+    current: ?MatchedAsset,
     writes: *execution_resources.PreparedArtifactWrites,
     state: docstore_mod.KVPair,
     seed: docstore_mod.KVPair,
     policy: artifact_seeds.ConflictPolicy,
 ) !struct { decision: artifact_seeds.Result, value: []const u8 } {
-    const current = try matchingAsset(read, seed.key, state);
     const stored = if (current) |*pair| pair.output else null;
     // Asset rows have no origin. A matching state means the producer
     // or an earlier seed accepted this output for the same input.
@@ -246,12 +237,12 @@ test "db artifact seed preparation keeps the compared output when the next probe
         prior: []const u8 = "current",
         paired: []const u8 = "current",
 
-        fn get(self: *@This(), key: []const u8) ![]const u8 {
+        pub fn get(self: *@This(), key: []const u8) ![]const u8 {
             try std.testing.expectEqualStrings("state", key);
             return self.prior;
         }
 
-        fn getManySorted(self: *@This(), keys: []const []const u8, values: []?[]const u8) !void {
+        pub fn getManySorted(self: *@This(), keys: []const []const u8, values: []?[]const u8) !void {
             try std.testing.expectEqualStrings("asset", keys[0]);
             try std.testing.expectEqualStrings("state", keys[1]);
             self.reads += 1;
@@ -274,7 +265,8 @@ test "db artifact seed preparation keeps the compared output when the next probe
             a.free(write.key);
             a.free(write.value);
         };
-        const result = try stageAssetSeed(a, &probe, &writes, .{ .key = "state", .value = "current" }, .{ .key = "asset", .value = case.value }, case.policy);
+        const state_row = docstore_mod.KVPair{ .key = "state", .value = "current" };
+        const result = try stageAssetSeed(a, try matchingAsset(&probe, "asset", state_row), &writes, state_row, .{ .key = "asset", .value = case.value }, case.policy);
         @memset(&probe.value, 0);
         try std.testing.expectEqual(case.outcome, result.decision.outcome);
         try std.testing.expectEqual(1, probe.reads);
@@ -8167,6 +8159,74 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             return .{ .outcome = .accepted };
         }
 
+        /// An asynchronous ordered publication records a proof instead of
+        /// a local skip row. Resolve it only during seed planning and leader
+        /// preparation. Replicas consume the already-decided packet.
+        fn matchOrderedAssetForSeed(
+            alloc: Allocator,
+            db: anytype,
+            read: *docstore_mod.DocStore.Txn,
+            request: enrichment_types.GeneratedEnrichmentRequest,
+            key: []const u8,
+            state: docstore_mod.KVPair,
+            incoming: []const u8,
+            receipt: *asset_producer_mod.ModelReceipt,
+        ) !?MatchedAsset {
+            const output = read.get(key) catch |err| if (err == error.NotFound) return null else return err;
+            const provenance = @import("artifact_producer_provenance.zig");
+            var accepted = (provenance.readCurrentForArtifact(alloc, read, key, output) catch |err| switch (err) {
+                error.EnrichmentSourceChanged => null,
+                else => return err,
+            }) orelse return matchingAsset(read, key, state);
+            defer accepted.deinit();
+            const proof = accepted.proof;
+            if (proof.producer_kind != .enrichment or proof.producer_scope_key.len != 0 or
+                !std.mem.eql(u8, proof.producer_artifact_name, requestArtifactName(request))) return null;
+
+            // This is the same cache key the provider consumed. Never
+            // render a retired remote dependency again during conflict
+            // resolution. A new input must not inherit model attribution.
+            if (proof.invocation_input) |input| {
+                if (!std.mem.eql(u8, &input, state.value)) return null;
+                return .{ .output = output, .receipt = receipt.encode(state.value, proof.invocation_digest, output) };
+            }
+
+            // Legacy proofs only authenticate the prior document and its
+            // upstream dependencies. Reconstruct local projections when
+            // other fields changed. Old remote inputs cannot be proven.
+            const prior_doc = try internal_keys.documentKeyAlloc(alloc, request.doc_key);
+            defer alloc.free(prior_doc);
+            var decoded: ?[]u8 = null;
+            defer if (decoded) |value| alloc.free(value);
+            const document = read.get(prior_doc) catch |err| switch (err) {
+                error.NotFound => row: {
+                    const key_row = try internal_keys.relationalRowKeyAlloc(alloc, request.doc_key);
+                    defer alloc.free(key_row);
+                    const raw = read.get(key_row) catch |row_err| if (row_err == error.NotFound) return null else return row_err;
+                    decoded = try S.ownerField(db, "core").*.index_manager.materializeStoredValueAlloc(alloc, key_row, raw);
+                    break :row decoded.?;
+                },
+                else => return err,
+            };
+            if (request.upstream_artifact_name.len != 0 or !std.mem.eql(u8, document, incoming)) {
+                if (@import("artifact_seed_chunks.zig").needsRenderReceipt(request)) return null;
+                const source = if (request.upstream_artifact_name.len != 0) upstream: {
+                    const k = try internal_keys.artifactNamedPrefixAlloc(alloc, request.doc_key, "asset", request.upstream_artifact_name);
+                    defer alloc.free(k);
+                    break :upstream read.get(k) catch |err| if (err == error.NotFound) return null else return err;
+                } else document;
+                const direct = request.upstream_artifact_name.len != 0 and request.source_field.len == 0 and request.source_template.len == 0;
+                const text = if (direct) source else (try extractAssetSourceValue(alloc, db, source, request)) orelse return null;
+                defer if (!direct) alloc.free(text);
+                const parts = if (request.source_template.len != 0) try renderSourcePartsJson(alloc, db, document, request) else null;
+                defer if (parts) |value| alloc.free(value);
+                const prior = try assetStateValueAlloc(alloc, text, parts, request.producer_json);
+                defer alloc.free(prior);
+                if (!std.mem.eql(u8, prior, state.value)) return null;
+            }
+            return .{ .output = output, .receipt = receipt.encode(state.value, proof.invocation_digest, output) };
+        }
+
         /// Seeded generic asset. Its state row binds the seed to the same
         /// producer input fingerprint the producer would record.
         pub fn computeSeededAssetRequestDerived(
@@ -8239,17 +8299,25 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try artifact_seeds.assetBytesAlloc(alloc, seed_value, json_content);
             defer alloc.free(bytes);
             const decision, const value, const is_local = blk: {
-                var read = try S.ownerField(db, "core").*.store.beginAtomicBatchRead();
-                defer read.abort();
-                const staged = try stageAssetSeed(
-                    alloc,
-                    &read,
-                    artifact_writes,
-                    .{ .key = state_key, .value = state_value },
-                    .{ .key = key, .value = bytes },
-                    policy,
-                );
-                break :blk .{ staged.decision, staged.value, try @import("../source_authority.zig").maintenanceMode(&read) == .local };
+                const store = S.ownerField(db, "core").*.store;
+                const ordered = capture_packet and S.ownerField(db, "local_execution").*.artifact_publication_dispatcher != null;
+                var probe = try store.beginAtomicBatchRead();
+                defer probe.abort();
+                const local = try @import("../source_authority.zig").maintenanceMode(&probe) == .local;
+                var receipt = asset_producer_mod.ModelReceipt{};
+                const state = docstore_mod.KVPair{ .key = state_key, .value = state_value };
+                // A fresh seed needs no prior proof. Only pin an immutable
+                // view for causal verification when an output exists. Close
+                // it before rendering another seed or calling a provider.
+                var snapshot: ?docstore_mod.DocStore.Txn = null;
+                defer if (snapshot) |*view| view.abort();
+                const current = if (ordered and !local) match: {
+                    if (!try probe.contains(key)) break :match null;
+                    snapshot = try store.beginReadTxnWithBlockCacheAdmission(.transient);
+                    break :match try matchOrderedAssetForSeed(alloc, db, &snapshot.?, request, key, state, doc_value, &receipt);
+                } else try matchingAsset(&probe, key, state);
+                const staged = try stageAssetSeed(alloc, current, artifact_writes, state, .{ .key = key, .value = bytes }, policy);
+                break :blk .{ staged.decision, staged.value, local };
             };
             try appendInlineFullTextDocument(alloc, documents, key, value, request.consumer_indexes);
             try appendPrecomputedArtifactCoverageOutcomes(db, alloc, coverage_outcomes, request, .produced);

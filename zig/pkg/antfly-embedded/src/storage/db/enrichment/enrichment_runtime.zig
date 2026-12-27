@@ -7403,6 +7403,7 @@ const AssetProducerBatchItem = struct {
     state_key: []u8,
     state_value: []u8,
     invocation_digest: ?[32]u8 = null,
+    replay_completion: ?[32]u8 = null,
     producer_context: ?@import("../artifact_producer_context.zig").Token = null,
     /// Captured context dependencies published atomically with the output.
     context_publish: ?*ContextPublish = null,
@@ -20463,6 +20464,44 @@ const ProducerWork = union(enum) {
     }
 };
 
+const LocalModelReplay = @import("../model_replay_guard.zig").Guard.Local;
+
+// If storage committed but a consumer checkpoint did not, rebuild
+// the consumer window from the accepted bytes without invoking the
+// provider. No borrowed store value survives the read transaction.
+fn prepareLocalModelReplay(
+    runtime: *EnrichmentRuntime,
+    request: enrichment_types.GeneratedEnrichmentRequest,
+    raw: []const u8,
+    window: *GeneratedReplayWindow,
+    scope: *FailureScope,
+) !?[32]u8 {
+    const name = requestArtifactName(request);
+    const key = try internal_keys.artifactNamedPrefixAlloc(runtime.alloc, request.doc_key, "asset", name);
+    defer runtime.alloc.free(key);
+    const state_key = try assetStateKeyAlloc(runtime.alloc, request.doc_key, name);
+    defer runtime.alloc.free(state_key);
+    const replay = (LocalModelReplay.init(runtime.alloc, request, key, state_key) catch |err| switch (err) {
+        error.ModelReplaySuperseded => return null,
+        else => return err,
+    }) orelse return null;
+    defer replay.deinit(runtime.alloc);
+    const output = blk: {
+        var read = try runtime.store.beginRead();
+        defer read.abort();
+        switch (try replay.status(runtime.alloc, &read, request.doc_key)) {
+            .selected => |token| return token,
+            .superseded => return null,
+            .published => |bytes| break :blk try runtime.alloc.dupe(u8, bytes),
+        }
+    };
+    defer runtime.alloc.free(output);
+    var publication = try LocalPublication.capture(runtime, request);
+    defer publication.deinit();
+    try finishLocalAsset(runtime, &publication, request, key, output, raw, window, scope, request.context_sources_json.len != 0 and runtime.publish_context_asset != null);
+    return null;
+}
+
 fn bindModelReplay(alloc: Allocator, token: *@import("../artifact_producer_context.zig").Token, request: enrichment_types.GeneratedEnrichmentRequest, target: *const types.ModelRotation.InvocationTarget) !bool {
     const policy = try enrichment_types.parseExecutionPolicyJson(alloc, request.execution_json);
     if (!try target.current(policy.model_generation orelse 0, token.epoch)) return false;
@@ -20497,9 +20536,12 @@ fn processAsset(
     // Only an explicit, still-current direct replay can supersede an
     // accepted asset. Index repair and ordinary replay remain model agnostic.
     // Test the original precondition before resolving any provider inputs.
+    var replay_completion: ?[32]u8 = null;
     const superseded = if (request.model_replay_target) |target| blk: {
-        const token = if (context) |*value| value else return error.ArtifactPublicationPending;
-        break :blk !try bindModelReplay(runtime.alloc, token, request, target);
+        if (context) |*token| break :blk !try bindModelReplay(runtime.alloc, token, request, target);
+        if (target.epoch != 0) return error.ArtifactPublicationPending;
+        replay_completion = try prepareLocalModelReplay(runtime, request, observed orelse return, window, scope) orelse return;
+        break :blk false;
     } else false;
     var prior_input: ?@import("group_prior_input.zig").Input = null;
     defer if (prior_input) |*value| value.deinit();
@@ -20908,18 +20950,18 @@ fn processAsset(
     const state_value = try assetStateValueAlloc(runtime.alloc, source_text, source_parts_json, request.producer_json);
     var state_value_owned = true;
     defer if (state_value_owned) runtime.alloc.free(state_value);
+    var retained = RetainedAssetReader{ .runtime = runtime, .state = .{ .key = state_key, .value = state_value } };
     var retained_output: ?[]u8 = null;
     defer if (retained_output) |value| runtime.alloc.free(value);
     if (context != null and !context.?.execution_bound and context.?.invocation_digest == null and !@import("../../../privacy/document.zig").isArtifactName(artifact_name) and
-        @import("../../../privacy/document.zig").consumerPolicyVersion(artifact_name) == null and
-        try shouldSkipAssetProducer(runtime, state_key, state_value))
+        @import("../../../privacy/document.zig").consumerPolicyVersion(artifact_name) == null)
     {
         // The stored output was produced for this exact input before ordered
         // authority existed; publish it rather than produce it again.
-        retained_output = try storeGetOptionalAllocWithRetry(runtime, key);
+        retained_output = try retained.get(key);
     }
-    if (context == null and try shouldSkipAssetProducer(runtime, state_key, state_value)) {
-        const existing = try storeGetOptionalAllocWithRetry(runtime, key);
+    if (context == null and request.model_replay_target == null) {
+        const existing = try retained.get(key);
         if (existing) |value| {
             defer runtime.alloc.free(value);
             const base = if (publication.projection.feeds_graph) raw else source_text;
@@ -20989,8 +21031,9 @@ fn processAsset(
     // The captured authority already checked the catalog protocol. A
     // cache hit or a legacy publication cannot invent dispatch provenance.
     if (context) |*token| {
-        if (token.effect_protocol >= @import("../artifact_inventory.zig").model_rotation_protocol and retained_output == null)
-            token.invocation_digest = producer_cfg.invocation_digest;
+        if (token.effect_protocol >= @import("../artifact_inventory.zig").model_rotation_protocol)
+            token.invocation_digest = if (retained_output != null) retained.invocation else producer_cfg.invocation_digest;
+        if (token.invocation_digest != null) token.invocation_input = state_value[0..32].*;
     }
     const config_json = producer_cfg.config_json;
     producer_cfg.config_json = "";
@@ -21001,13 +21044,14 @@ fn processAsset(
         .request = request,
         .producer_type = producer_cfg.type,
         .invocation_digest = producer_cfg.invocation_digest,
+        .replay_completion = replay_completion,
         .config_json = @constCast(config_json),
         // Ordered publication derives graph/text consumers from its catalog;
         // only the legacy local graph path needs the full primary document.
         .raw_doc = if (context == null) raw else @constCast(""),
         .source_text = source_text,
         .source_parts_json = source_parts_json,
-        .catalog_generation = if (context == null and (consumes_upstream or context_publish != null)) publication.generation() else null,
+        .catalog_generation = if (context == null and (consumes_upstream or context_publish != null or request.model_replay_target != null)) publication.generation() else null,
         .upstream_digest = upstream_digest,
         .upstream_proof = upstream_proof,
         .artifact_key = key,
@@ -21018,7 +21062,7 @@ fn processAsset(
         .prior_receipt = prior_receipt,
         .retained_output = retained_output,
         // The local path publishes directly; ordered publication fences itself.
-        .artifact_fence = if (context == null) try artifactOutputFence(runtime, key) else null,
+        .artifact_fence = if (context == null and request.model_replay_target == null) try artifactOutputFence(runtime, key) else null,
     }, scope);
     retained_output = null;
     context_publish = null;
@@ -21897,8 +21941,11 @@ fn submittedOutputKey(item: *AssetProducerBatchItem) !?[32]u8 {
     hash.update("antfly-submitted-output-v4\x00");
     // A pending result belongs to this input and selected output cut.
     // Identical configuration and source text alone cannot identify it.
-    if (item.producer_context) |*token| if (token.invocation_digest != null)
-        hash.update(&token.inputCommand().inputDigest());
+    if (item.producer_context) |*token| {
+        if (token.invocation_digest != null) hash.update(&token.inputCommand().inputDigest());
+    } else if (item.request.model_replay_target) |target| {
+        hash.update(&target.digest);
+    }
     const work = if (item.producer_context) |context| context.work_token else null;
     hash.update(&.{@intFromBool(work != null)});
     if (work) |token| hash.update(&token);
@@ -23332,7 +23379,7 @@ fn applyAssetProducerBatchOutput(
     var model_receipt = asset_producer_mod.ModelReceipt{};
     try writes.appendSlice(runtime.alloc, &.{
         .{ .key = item.artifact_key, .value = validated },
-        .{ .key = item.state_key, .value = model_receipt.encode(item.state_value, item.invocation_digest, validated) },
+        .{ .key = item.state_key, .value = model_receipt.encodeReplay(item.state_value, item.invocation_digest, validated, item.replay_completion) },
     });
     var witness_key: ?[]u8 = null;
     defer if (witness_key) |value| runtime.alloc.free(value);
@@ -23361,6 +23408,8 @@ fn applyAssetProducerBatchOutput(
     const receipt_key = try local.key(runtime.alloc, item.artifact_key);
     defer runtime.alloc.free(receipt_key);
     const producer_recipe = local.requestRecipe(item.request);
+    const replay = try LocalModelReplay.init(runtime.alloc, item.request, item.artifact_key, item.state_key);
+    defer if (replay) |*guard| guard.deinit(runtime.alloc);
     // Graph outputs bind the primary revision. A media consumer can
     // also verify the primary, while the producer owns its chunk pass.
     // Contextual outputs additionally bind the committed dependencies.
@@ -23379,6 +23428,7 @@ fn applyAssetProducerBatchOutput(
         .digest = sourceRecordDigest(item.raw_doc),
         .artifact_key = item.artifact_key,
         .artifact_fence = item.artifact_fence,
+        .model_replay = if (replay) |*guard| guard else null,
         .upstream_name = item.request.upstream_artifact_name,
         .upstream_digest = item.upstream_digest,
         .upstream_proof = item.upstream_proof,
@@ -23396,14 +23446,28 @@ fn applyAssetProducerBatchOutput(
     }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
     if (comptime builtin.os.tag != .freestanding) if (recorded) |key| runtime.submitted_outputs.remove(runtime.alloc, key);
 
-    if (!published) {
-        try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, item.artifact_key);
-        try appendInlineFullTextDocumentToWindow(runtime, window, item.artifact_key, validated, publication.projection.text_indexes);
-    }
-    try materializeGraphAssetForRuntime(runtime, item.request, validated, item.raw_doc, window, scope);
     recordArtifactBytes(runtime, .asset, validated.len);
-    try publication.queue(runtime, window, item.request, .produced);
-    retireIndexDocumentCheckpoint(runtime, item.request, null) catch |err| return FailureScope.assetPublicationFailure(scope, err);
+    try finishLocalAsset(runtime, &publication, item.request, item.artifact_key, validated, item.raw_doc, window, scope, published);
+}
+
+fn finishLocalAsset(
+    runtime: *EnrichmentRuntime,
+    publication: *const LocalPublication,
+    request: enrichment_types.GeneratedEnrichmentRequest,
+    key: []const u8,
+    output: []const u8,
+    raw: []const u8,
+    window: *GeneratedReplayWindow,
+    scope: ?*FailureScope,
+    text_published: bool,
+) !void {
+    if (!text_published) {
+        try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, key);
+        try appendInlineFullTextDocumentToWindow(runtime, window, key, output, publication.projection.text_indexes);
+    }
+    try materializeGraphAssetForRuntime(runtime, request, output, raw, window, scope);
+    try publication.queue(runtime, window, request, .produced);
+    retireIndexDocumentCheckpoint(runtime, request, null) catch |err| return FailureScope.assetPublicationFailure(scope, err);
 }
 
 const ChunkReceipt = extraction_completion.ChunkReceipt;
@@ -41487,7 +41551,10 @@ fn finishAcceptedAssetGraph(runtime: *EnrichmentRuntime, request: enrichment_typ
 }
 
 fn enqueueAssetProducerOutput(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, token: *@import("../artifact_producer_context.zig").Token, key: []const u8, payload: ?[]const u8, failure_scope: ?*FailureScope) !void {
-    if (payload == null) token.invocation_digest = null;
+    if (payload == null) {
+        token.invocation_digest = null;
+        token.invocation_input = null;
+    }
     try enqueueProducerEffects(runtime, token, &.{.{ .family = .document_artifact, .key = key, .value = payload, .source_index = 0 }}, failure_scope);
     // Acceptance can race enqueue, including a deferred provider callback.
     // Consume the accepted bytes, never this callback's uncommitted response.
@@ -46076,15 +46143,43 @@ fn reusablePrivateAsset(runtime: *EnrichmentRuntime, name: []const u8, artifact:
     return true;
 }
 
-fn shouldSkipAssetProducer(runtime: *EnrichmentRuntime, state_key: []const u8, expected_state: []const u8) !bool {
-    const raw = (try storeGetOptionalAllocWithRetry(runtime, state_key)) orelse return false;
-    defer runtime.alloc.free(raw);
-    if (asset_producer_mod.ModelReceipt.sameInput(raw, expected_state)) {
-        runtime.skip_by_hash_count += 1;
-        return true;
+/// A cache hit can transfer an old model receipt to a new ordered proof.
+/// Read it and the bytes it certifies atomically, then release the view
+/// before doing any further graph, provider or publication work.
+const RetainedAssetReader = struct {
+    runtime: *EnrichmentRuntime,
+    state: KVPair,
+    invocation: ?[32]u8 = null,
+
+    fn copy(self: *@This(), read: anytype, key: []const u8) ![]u8 {
+        const pair = try asset_producer_mod.ModelReceipt.match(read, key, self.state.key, self.state.value) orelse return error.NotFound;
+        const owned = try self.runtime.alloc.dupe(u8, pair.output);
+        self.invocation = pair.invocation;
+        self.runtime.skip_by_hash_count += 1;
+        return owned;
     }
-    return false;
-}
+
+    fn readOutput(self: *@This(), key: []const u8) ![]u8 {
+        if (self.runtime.artifact_store) |store| {
+            var read = try store.beginAtomicBatchRead();
+            defer read.abort();
+            return self.copy(&read, key);
+        }
+        // A runtime supplied with a bare backend has no DocStore facade.
+        {
+            var probe = try self.runtime.store.beginProbe();
+            defer probe.abort();
+            if (probe.vtable.get_many_sorted_is_atomic) return self.copy(&probe, key);
+        }
+        var read = try self.runtime.store.beginRead();
+        defer read.abort();
+        return self.copy(&read, key);
+    }
+
+    fn get(self: *@This(), key: []const u8) !?[]u8 {
+        return readAllocWithRetry(self, key, readOutput) catch |err| if (err == error.NotFound) null else return err;
+    }
+};
 
 const assetStateKeyAlloc = internal_keys.assetStateKeyAlloc;
 
@@ -51851,6 +51946,7 @@ fn restoredAssetSeed(runtime: *EnrichmentRuntime, request: enrichment_types.Gene
 
 const RetainedAsset = struct { state: KVPair, parent: [32]u8, restored: ?*const RestoredAssetSeed = null };
 const LocalSourceFence = struct {
+    model_replay: ?*const LocalModelReplay = null,
     retained: ?*const RetainedAsset = null,
     prior_receipt: ?*const PriorReceipt = null,
     catalog_generation: ?u64 = null,
@@ -52103,6 +52199,7 @@ test "model replay validates the input of a retained local model receipt" {
 
 fn validateLocalSourceFence(runtime: *EnrichmentRuntime, txn: anytype, guard: LocalSourceFence) !void {
     if (try @import("../../source_authority.zig").maintenanceMode(txn) != .local) return error.ArtifactPublicationPending;
+    if (guard.model_replay) |replay| if (!try replay.matches(runtime.alloc, txn, guard.doc_key)) return error.EnrichmentSourceChanged;
     if (guard.artifact_fence) |fence| {
         const current = txn.get(guard.artifact_key) catch |err| if (err == error.NotFound) null else return err;
         const digest: ?[32]u8 = if (current) |bytes| sourceRecordDigest(bytes) else null;
@@ -52136,6 +52233,7 @@ fn validateLocalSourceFence(runtime: *EnrichmentRuntime, txn: anytype, guard: Lo
         if (guard.catalog_generation) |generation| if (generation != runtime.index_manager.writePlanGeneration()) return error.EnrichmentSourceChanged;
         if (guard.producer_recipe) |expected| {
             const entry = runtime.index_manager.getEnrichment(.asset, guard.producer_name) orelse return error.EnrichmentSourceChanged;
+            if (guard.model_replay) |replay| if (!std.mem.eql(u8, entry.execution_json, replay.execution)) return error.EnrichmentSourceChanged;
             if (!std.mem.eql(u8, &expected, &@import("../artifact_local_publication.zig").recipe(entry))) return error.EnrichmentSourceChanged;
         }
     }
@@ -52203,6 +52301,9 @@ fn retireLocalAssetOutput(runtime: *EnrichmentRuntime, request: enrichment_types
     var guard = source;
     guard.producer_name = requestArtifactName(request);
     guard.producer_recipe = local.requestRecipe(request);
+    const replay = try LocalModelReplay.init(runtime.alloc, request, key, state_key);
+    defer if (replay) |*selected| selected.deinit(runtime.alloc);
+    guard.model_replay = if (replay) |*selected| selected else null;
     try storePutBatchGuardedWithRetry(runtime, &.{}, &.{ key, state_key, receipt_key }, guard);
 }
 
@@ -52299,6 +52400,21 @@ pub const LocalContextAsset = struct {
 };
 
 fn publishLocalAsset(runtime: *EnrichmentRuntime, writes: []const KVPair, validated: []const u8, text_indexes: []const []const u8, source: LocalSourceFence) !bool {
+    // Keep the current provider batch alive through brief writer contention.
+    // Retry only publication. Each attempt drops its lease and rechecks
+    // source, deployment, dependencies and output in a new transaction.
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        return publishLocalAssetOnce(runtime, writes, validated, text_indexes, source) catch |err| {
+            if (source.model_replay == null or err != error.WriterLocked or attempt >= writer_locked_retry_count) return err;
+            try heartbeatEnrichmentLease(runtime);
+            backoffWriterLockRetry();
+            continue;
+        };
+    }
+}
+
+fn publishLocalAssetOnce(runtime: *EnrichmentRuntime, writes: []const KVPair, validated: []const u8, text_indexes: []const []const u8, source: LocalSourceFence) !bool {
     if (source.dependency) |dependency| if (runtime.publish_context_asset) |commit| {
         const reader = runtime.config.context_source_reader orelse return error.ContextSourceTableUnavailable;
         const ready = reader.row_evidence_ready_fn orelse return error.TableTopologyProtocolUpgradeRequired;
@@ -57775,6 +57891,104 @@ fn testOrderedMixedOutcomes(source_count: usize, document_mask: u8, action: Orde
     try std.testing.expectEqual(source_count, harness.commands.items.len);
 }
 
+test "content aware OCR local model replay restores unfinished indexing without repeating the provider" {
+    const a = std.testing.allocator;
+    const DB = @import("antfly_source_root").antfly_sources.physical_db.DB;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/local-replay", .{tmp.sub_path});
+    defer a.free(path);
+    var db = try DB.open(a, path, .{ .start_index_workers = false, .start_optional_runtime_workers = false, .ttl_cleanup = .{ .enabled = false }, .enrichment = .{ .enable_without_producers = true } });
+    defer db.close();
+    try db.batch(.{ .writes = &.{.{ .key = "doc", .value = "{\"body\":\"source\"}" }}, .sync_level = .write });
+    const manager = db.core.index_manager;
+    const definition: types.EnrichmentConfig = .{
+        .name = "summary",
+        .kind = .asset,
+        .field = "body",
+        .content_type = "text/plain",
+        .producer_json = "{\"type\":\"generator\",\"config\":{\"provider\":\"ollama\",\"model\":\"fixture\"}}",
+        .execution = .{ .invocation_model = types.ExecutionModelName.init("replacement"), .model_generation = 1 },
+    };
+    try manager.addEnrichment(db.core.store, definition);
+    try manager.addAllNoBackfill(db.core.store, &.{.{ .name = "direct", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"summary\"}]}" }});
+    const runtime = db.enrichment_runtime.?;
+    try std.testing.expect(try runtime.ownership.ensureLease(runtime.clock.nowRealtimeMs()));
+    var pin = try manager.acquireWritePlanSnapshot();
+    defer pin.release();
+    var asset_template = for (pin.plan().generated_templates) |candidate| {
+        if (std.mem.eql(u8, candidate.artifact_name, "summary")) break candidate;
+    } else return error.TestUnexpectedResult;
+    asset_template.doc_key = "doc";
+    const binding = types.ModelRotation.activeBinding(types.ModelRotation.invocation, definition.producer_json, definition.execution.?);
+    const replay = db.core.replaySource();
+    for (0..2) |_| {
+        // A fresh explicit job can replace the same output, even if
+        // both the source and returned bytes are identical.
+        const before = try replay.latestMatchingSequence(a, 0, .enrichment);
+        var result = try db.reprocessDocumentArtifactRange(a, "summary", .{ .selection = .all, .model_binding = binding });
+        defer result.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), result.reprocessed);
+        const wave = try replay.collectEnrichmentDocumentGroupsWindow(a, before, .{ .resumable = true });
+        defer @import("../derived/replay_source.zig").freePendingDocumentGroups(a, wave.groups);
+        try std.testing.expectEqual(@as(usize, 1), wave.groups.len);
+        const requests = try prepareDocumentRequests(runtime, wave.groups[0], &.{asset_template});
+        defer runtime.alloc.free(requests);
+        try std.testing.expectEqual(@as(u64, 0), requests[0].model_replay_target.?.epoch);
+        for (0..2) |attempt| {
+            var window: GeneratedReplayWindow = .{ .alloc = runtime.alloc };
+            defer window.deinit();
+            var batch: PreparedAssetBatch = .{};
+            defer batch.deinit(runtime.alloc);
+            var prepared = PreparedDocumentSourceCache.init(runtime);
+            defer prepared.deinit();
+            var scope: FailureScope = .{};
+            try processAsset(runtime, requests[0], &batch, &prepared, &window, &scope);
+            if (attempt == 0) {
+                try std.testing.expectEqual(@as(usize, 1), batch.items.items.len);
+                // Losing the writer after the provider returned must not
+                // discard completed outputs or retry the entire batch.
+                const Contention = struct {
+                    store: backend_erased.Store,
+                    acquired: usize = 0,
+                    released: usize = 0,
+
+                    fn acquire(ptr: *anyopaque, _: ?GeneratedWriteFence, _: u64) !GeneratedStoreLease {
+                        const self: *@This() = @ptrCast(@alignCast(ptr));
+                        try std.testing.expectEqual(self.acquired, self.released);
+                        self.acquired += 1;
+                        return .{ .ptr = ptr, .store = self.store, .guard_key = guardKey, .release = release };
+                    }
+                    fn guardKey(ptr: *anyopaque, _: []const u8) !void {
+                        const self: *@This() = @ptrCast(@alignCast(ptr));
+                        if (self.acquired == 1) return error.WriterLocked;
+                    }
+                    fn release(ptr: *anyopaque) void {
+                        const self: *@This() = @ptrCast(@alignCast(ptr));
+                        self.released += 1;
+                    }
+                    fn heartbeat(_: *anyopaque, _: GeneratedWriteFence, _: u64, _: u64) !bool {
+                        return true;
+                    }
+                };
+                var writer = Contention{ .store = runtime.store };
+                const existing = runtime.generated_publication;
+                defer runtime.generated_publication = existing;
+                runtime.generated_publication = .{ .ptr = &writer, .acquire_store = Contention.acquire, .commit = undefined, .heartbeat = Contention.heartbeat };
+                try applyAssetProducerBatchOutput(runtime, &batch.items.items[0], "same output", &window, &scope);
+                try std.testing.expect(writer.acquired >= 2);
+                try std.testing.expectEqual(writer.acquired, writer.released);
+                // Drop the window after storage commit, before any
+                // text or coverage changes reach the replay journal.
+            } else {
+                try std.testing.expectEqual(@as(usize, 0), batch.items.items.len);
+            }
+            try std.testing.expectEqual(@as(usize, 1), window.documents.items.len);
+            try std.testing.expect(window.coverage_transitions.items.len != 0);
+        }
+    }
+}
+
 test "content aware OCR ordered artifact inventory model replay distinguishes explicit jobs from index repair" {
     try testOrderedAssetLifecycle(true, false, .rotate);
 }
@@ -57889,7 +58103,7 @@ fn testOrderedAssetLifecycle(generated: bool, graph: bool, scenario: enum { reti
         {
             var first = try codec.decodeBorrowed(alloc, harness.encoded.?);
             defer first.deinit();
-            try std.testing.expect(first.command.invocation_digest != null and first.command.execution_identity == null);
+            try std.testing.expect(first.command.invocation_digest != null and first.command.invocation_input != null and first.command.execution_identity == null);
             try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = first.command }, .{ .term = 1, .index = 5 });
         }
 

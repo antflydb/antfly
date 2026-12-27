@@ -999,7 +999,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 if (outcome.via == .mapping) return artifact_seeds.seed_effects_packet_version;
             };
             for (generated.artifact_writes) |write| {
-                if (seed_records.isBoundAssetMarker(write.key, write.value) or
+                if (seed_records.isModelState(write.key, write.value) or
+                    seed_records.isBoundAssetMarker(write.key, write.value) or
                     (has_unit_children and seed_records.unitSeedName(write.key) != null))
                     return artifact_seeds.seed_effects_packet_version;
             }
@@ -1387,7 +1388,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         ) !PrecomputedGeneratedBatch {
             const force_generated_artifact_names = opts.force_generated_artifact_names;
             const selection = opts.extraction_selection.coverage();
-            const capture_packet = opts.seed_preparation != null or opts.preparation_capture != null;
+            const capture_packet = opts.seed_plan != null or opts.seed_preparation != null or opts.preparation_capture != null;
             // A synchronous wait does not authorize a voter to run providers
             // inline. Local output would lack the ordered acceptance proof and
             // selected generation head needed by replay after a cold restart.
