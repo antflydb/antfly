@@ -1267,7 +1267,9 @@ for all four calls, including after a cold restart. A voter that cannot
 establish a quorum must report unavailability even when no grant exists.
 
 Native primary point routing, backup plans, backup routes and drop target
-lookups also read the shared projection. Restore destinations and publication
+lookups also read the shared projection. Preparation, writer and resume
+cuts, retirement routes and canceled restore range and mount lookups use
+the same quorum check. Restore destinations and publication
 observations require administrative authority and the stored topology
 activation. [Paired document recovery](../../e2e/antfly/test_replication_recovery.py)
 checks that ordinary documents never acquire native destinations, backup

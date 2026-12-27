@@ -356,11 +356,23 @@ def _assert_no_managed_route(cluster, table, table_id):
         voter = leader - 1
     else:
         voter = 1  # This voter survives both cold quorum restarts.
+    catalog = cluster.metadata_snapshot(voter, request_timeout_s=5)
+    (group_id,) = (
+        int(shard["group_id"])
+        for shard in catalog["ranges"]
+        if int(shard["table_id"]) == table_id
+    )
     target = {"table": table}
     policy = [1] * 16
     queries = {
         "native_primary_point_route": {"table": table, "key_hex": b"doc:first".hex()},
         "native_primary_drop_target": table,
+        "native_primary_retirement_route": group_id,
+        "native_primary_canceled_restore_range": group_id,
+        "native_primary_canceled_restore_mount": group_id,
+        "native_primary_preparation_cut": group_id,
+        "native_primary_writer_cut": group_id,
+        "native_primary_writer_resume_cut": group_id,
         "native_primary_backup_plan": table,
         "managed_table_point_route": {
             "target": target,

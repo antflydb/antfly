@@ -4027,24 +4027,6 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             const store = svc.projectedStore() orelse return error.MissingMetadataStore;
             break :blk store.nativePrimaryDrainScopeJson(alloc, svc.metadata_group_id, request);
         },
-        .native_primary_retirement_route => |data_group| blk: {
-            try context.ensureActive();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.nativePrimaryRetirementRouteJson(alloc, svc.metadata_group_id, data_group);
-        },
-        .native_primary_canceled_restore_range => |data_group| blk: {
-            try context.ensureActive();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.nativeCanceledRestoreRangeJson(alloc, svc.metadata_group_id, data_group);
-        },
-        .native_primary_canceled_restore_mount => |data_group| blk: {
-            try context.ensureActive();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.nativeCanceledRestoreMountCutJson(alloc, svc.metadata_group_id, data_group);
-        },
         .prepare_native_primary_mounts => |table_id| blk: {
             const services = @import("../metadata/service.zig");
             const Service = @TypeOf(svc.*);
@@ -4059,18 +4041,6 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
                 break :blk services.prepareNativePrimaryCreate(svc, alloc, context, request);
             return error.UnsupportedOperation;
         },
-        .native_primary_writer_resume_cut => |data_group| blk: {
-            try context.ensureActive();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.nativePrimaryWriterResumeCutJson(alloc, svc.metadata_group_id, data_group);
-        },
-        .native_primary_writer_cut => |data_group| blk: {
-            try context.ensureActive();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.nativePrimaryWriterCutJson(alloc, svc.metadata_group_id, data_group);
-        },
         .native_primary_canceled_restore_reclaim_cut => |request| blk: {
             try context.ensureActive();
             try svc.ensureLinearizableReadWithContext(context);
@@ -4082,12 +4052,6 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             try svc.ensureLinearizableReadWithContext(context);
             const store = svc.projectedStore() orelse return error.MissingMetadataStore;
             break :blk std.json.Stringify.valueAlloc(alloc, try store.nativePrimaryReclaimCut(alloc, svc.metadata_group_id, request), .{});
-        },
-        .native_primary_preparation_cut => |data_group| blk: {
-            try context.ensureActive();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.nativePrimaryPreparationCutJson(alloc, svc.metadata_group_id, data_group);
         },
         .managed_cohort_attestation_scope => |request| blk: {
             try context.ensureActive();
@@ -4135,6 +4099,12 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         .native_primary_backup_plan,
         .native_primary_restore_route,
         .native_primary_drop_target,
+        .native_primary_retirement_route,
+        .native_primary_canceled_restore_range,
+        .native_primary_canceled_restore_mount,
+        .native_primary_preparation_cut,
+        .native_primary_writer_cut,
+        .native_primary_writer_resume_cut,
         .observe_native_restore_publication,
         .managed_table_point_route,
         .managed_table_range_plan,

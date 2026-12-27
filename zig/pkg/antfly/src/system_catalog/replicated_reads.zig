@@ -28,7 +28,15 @@ pub fn authorize(context: operation.RequestContext, input: Call) !void {
             if (!context.setting_admin) return error.Forbidden;
             if (id == 0) return error.InvalidStoreReporterFence;
         },
-        .native_primary_point_route, .native_primary_drop_target => try context.ensureActive(),
+        .native_primary_point_route,
+        .native_primary_drop_target,
+        .native_primary_retirement_route,
+        .native_primary_canceled_restore_range,
+        .native_primary_canceled_restore_mount,
+        .native_primary_preparation_cut,
+        .native_primary_writer_cut,
+        .native_primary_writer_resume_cut,
+        => try context.ensureActive(),
         .native_primary_backup_route => |request| {
             try context.ensureActive();
             try request.validate();
@@ -102,6 +110,12 @@ pub fn project(
 ) ![]u8 {
     try context.ensureActive();
     const bytes = try switch (input) {
+        .native_primary_retirement_route => |data_group| store.nativePrimaryRetirementRouteJson(a, group, data_group),
+        .native_primary_canceled_restore_range => |data_group| store.nativeCanceledRestoreRangeJson(a, group, data_group),
+        .native_primary_canceled_restore_mount => |data_group| store.nativeCanceledRestoreMountCutJson(a, group, data_group),
+        .native_primary_preparation_cut => |data_group| store.nativePrimaryPreparationCutJson(a, group, data_group),
+        .native_primary_writer_cut => |data_group| store.nativePrimaryWriterCutJson(a, group, data_group),
+        .native_primary_writer_resume_cut => |data_group| store.nativePrimaryWriterResumeCutJson(a, group, data_group),
         .native_primary_point_route => |request| store.nativePrimaryPointRouteJson(a, group, request),
         .native_primary_backup_route => |request| store.nativePrimaryBackupRouteJson(a, group, request),
         .native_primary_backup_plan => |name| store.nativePrimaryBackupPlanJson(a, group, name),

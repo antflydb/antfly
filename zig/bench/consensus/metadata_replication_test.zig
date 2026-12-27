@@ -131,6 +131,12 @@ const native_route_requests = [_]antfly.metadata.quepaxa_catalog_http.TestDriver
         .range_id = 3,
         .plan = @splat(4),
     } } },
+    .{ .native_primary_retirement_route = 2 },
+    .{ .native_primary_canceled_restore_range = 2 },
+    .{ .native_primary_canceled_restore_mount = 2 },
+    .{ .native_primary_preparation_cut = 2 },
+    .{ .native_primary_writer_cut = 2 },
+    .{ .native_primary_writer_resume_cut = 2 },
 };
 
 const native_restore_requests = [_]antfly.metadata.quepaxa_catalog_http.TestDriver.catalogCall{
