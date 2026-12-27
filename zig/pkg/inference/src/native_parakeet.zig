@@ -1127,7 +1127,10 @@ pub const Model = struct {
         const own = jobs.items.len;
         var ahead_windows: [parakeet_arch.max_tdt_batch][]const f32 = undefined;
         var ahead_count: usize = 0;
-        if (self.encodeAhead(options.encode_ahead)) for (options.next_windows) |window| {
+        // Batching needs no lane: without one the batch decodes after the
+        // forwards, still reading the weights once for every window.
+        const batch_ahead = self.session.active() != null and (options.encode_ahead orelse platform.env.getenvBoolDefault("ANTFLY_PARAKEET_ENCODE_AHEAD", true));
+        if (batch_ahead) for (options.next_windows) |window| {
             if (window.len < min_piece or window.len > max_piece or !self.aheadFree(options.ahead_owner) or own + ahead_count >= capacity) break;
             const encoded = self.encodePcmGated(self.allocator, window, options.control) catch break;
             const job = self.queueWindow(allocator, encoded, options, &encodings, &jobs, transcript) catch break;
