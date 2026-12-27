@@ -2121,8 +2121,7 @@ def check_read(
     # for a working materialization. Only replay and transient readiness
     # can move an ordinary indexed request onto the exact path here.
     if (
-        active
-        and not exact
+        not exact
         and proof is None
         and route
         not in (
@@ -3586,6 +3585,14 @@ def test_control_rejects_torn_bins_and_wrong_mode():
     assert capture == [result]
     assert check_read(response, expected, True, False) == "wrong_activation"
     assert check_read(response, expected, False, True) == "unexpected_exact_route"
+    for label in ("scan_stale_temporal_index", "scan_temporal_index_not_ready"):
+        result["profile"]["aggregation_execution"] = label
+        assert check_read(response, expected, False, False) == "ok"
+    for label in ("scan", "scan_missing_temporal_index", "scan_temporal_budget"):
+        result["profile"]["aggregation_execution"] = label
+        assert check_read(response, expected, False, False) == "unexpected_normal_route"
+        assert check_read(response, expected, False, True) == "ok"
+    result["profile"]["aggregation_execution"] = "materialized_temporal"
     result["profile"]["statement_read_time"] = "5"
     result["revision_token"] = "rev3_test"
     a = dict(
@@ -3599,7 +3606,7 @@ def test_control_rejects_torn_bins_and_wrong_mode():
     for label in ("scan_stale_temporal_index", "scan_temporal_index_not_ready"):
         result["profile"]["aggregation_execution"] = label
         assert check_read(response, expected, True, False, shards=2) == "ok"
-    for label in ("scan", "scan_missing_temporal_index", None):
+    for label in ("scan", "scan_missing_temporal_index", "scan_temporal_budget", None):
         result["profile"]["aggregation_execution"] = label
         assert (
             check_read(response, expected, True, False, shards=2)
