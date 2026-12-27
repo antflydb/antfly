@@ -302,6 +302,24 @@ def test_native_rewrap_cancellation_across_rename(tmp_path, monkeypatch, renamed
         assert keys["file_wrapping_key_id"] == "new"
 
 
+def cancel_installed_rewrap(policy, files):
+    del policy["file_rewrap"]
+    files[1]["role"] = "cancelled"
+    policy["retired_generations"] = dict(
+        files=[
+            dict(
+                version=[238] * 16,
+                cancelled_rewrap=True,
+                keys=dict(
+                    file_id=[171] * 16,
+                    file_wrapping_key_id="new",
+                    field_wrapping_key_id="old",
+                ),
+            )
+        ]
+    )
+
+
 def test_file_rewrap_cancellation_after_interruption(tmp_path, rewrap_table):
     db = Mock()
     db.protected_table.return_value = table = rewrap_table
@@ -334,21 +352,7 @@ def test_file_rewrap_cancellation_after_interruption(tmp_path, rewrap_table):
     def cancel(scope, key, **kwargs):
         assert scope == "file" and key == "new" and kwargs["cancel"]
         assert json.loads(path.read_bytes())["phase"] == "cancelling"
-        del policy["file_rewrap"]
-        files[1]["role"] = "cancelled"
-        policy["retired_generations"] = dict(
-            files=[
-                dict(
-                    version=[238] * 16,
-                    cancelled_rewrap=True,
-                    keys=dict(
-                        file_id=[171] * 16,
-                        file_wrapping_key_id="new",
-                        field_wrapping_key_id="old",
-                    ),
-                )
-            ]
-        )
+        cancel_installed_rewrap(policy, files)
         raise OSError("lost cancellation reply")
 
     table.rewrap_key.side_effect = cancel
@@ -366,6 +370,28 @@ def test_file_rewrap_cancellation_after_interruption(tmp_path, rewrap_table):
     with pytest.raises(ValueError, match="rewrap cancellation record"):
         step()
     assert table.rewrap_key.call_count == 2
+
+
+def publish_rewrap(table):
+    active = table.key_dependencies.return_value
+    active["file_wrapping_key_id"] = "new"
+    pair = active["key_dependencies"]
+    pair["file"]["key_reference"] = "new"
+    pair["file_envelope_sha256"] = "aa" * 32
+    policy = table.policy.return_value
+    source = dict(file_id=[171] * 16, file_envelope_sha256=[52] * 32)
+    files = table.file_inventory.return_value["file_generations"]
+    version = files[0]["version"]
+    policy["retired_generations"] = dict(
+        files=[
+            dict(
+                version=None if version is None else bytes.fromhex(version), keys=source
+            )
+        ]
+    )
+    files[0]["role"] = "retired"
+    files.append(dict(role="active", version="ee" * 16, presence="file"))
+    return source
 
 
 @pytest.mark.parametrize(
@@ -386,12 +412,9 @@ def test_rewrap_resume_checks_signed_predecessor_before_finishing_fence(
     table.rewrap_key.side_effect = OSError("lost publication")
     with pytest.raises(OSError, match="lost publication"):
         step()
-    active = table.key_dependencies.return_value
-    active["file_wrapping_key_id"] = "new"
-    pair = active["key_dependencies"]
-    pair["file"]["key_reference"] = "new"
-    pair["file_envelope_sha256"] = "aa" * 32
     policy = table.policy.return_value
+    files = table.file_inventory.return_value["file_generations"]
+    source = publish_rewrap(table)
     policy["file_rewrap"] = dict(
         source_version=None,
         file_id=[171] * 16,
@@ -399,11 +422,6 @@ def test_rewrap_resume_checks_signed_predecessor_before_finishing_fence(
         source_fenced=True,
         successor=dict(version=[238] * 16, wrapping_key_id="new"),
     )
-    source = dict(file_id=[171] * 16, file_envelope_sha256=[52] * 32)
-    policy["retired_generations"] = dict(files=[dict(version=None, keys=source)])
-    files = table.file_inventory.return_value["file_generations"]
-    files[0]["role"] = "retired"
-    files.append(dict(role="active", version="ee" * 16, presence="file"))
     if change == "digest":
         source["file_envelope_sha256"] = [1] * 32
     elif change == "missing":
@@ -5572,6 +5590,178 @@ def test_advance_requires_approved_cursor_before_reopening_store(tmp_path, monke
         managed_lifecycle.run(guarded)
     assert page.call_count == 2
     assert managed_lifecycle.run([*command, "--dry-run"]) == preview
+
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_fleet_rewrap_lost_cancel_reply_pins_candidate(
+    tmp_path, monkeypatch, rewrap_table, installed
+):
+    from contextlib import contextmanager
+
+    from recovery import lifecycle
+
+    call, _, state = mock_fleet(tmp_path)
+    secret = (tmp_path / "secret").read_bytes()
+    table = rewrap_table
+    plan = rewrap_plan(table, secret, "file", "new")
+    (tmp_path / "rotate").write_text(json.dumps(plan))
+    tables = tmp_path / "left/embedded/tables"
+    tables.mkdir()
+    (tables / "1.aflite").write_bytes(b"active")
+    version = "ee" * 16
+    candidate = tables / f"1-{version}.aflite"
+    files = table.file_inventory.return_value["file_generations"]
+    policy = table.policy.return_value
+    db = Mock()
+    db.protected_table.return_value = table
+    af = Mock()
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+    af.open.return_value = nullcontext(db)
+
+    def interrupt(scope, key, *, cancel, operator_secret):
+        assert (scope, key, operator_secret) == ("file", "new", secret)
+        if not cancel:
+            if installed:
+                candidate.write_bytes(b"candidate")
+            files.append(
+                dict(
+                    role="pending",
+                    version=version,
+                    presence="file" if installed else "missing",
+                )
+            )
+            policy["file_rewrap"] = dict(
+                source_version=None,
+                file_id=[171] * 16,
+                published=False,
+                successor=dict(version=[238] * 16, wrapping_key_id="new"),
+            )
+            raise OSError("lost copy reply")
+        if installed:
+            cancel_installed_rewrap(policy, files)
+        else:
+            del policy["file_rewrap"]
+            files.pop()
+        raise OSError("lost cancel reply")
+
+    table.rewrap_key.side_effect = interrupt
+    with pytest.raises(OSError, match="lost copy reply"):
+        call()
+    with pytest.raises(OSError, match="lost cancel reply"):
+        call("--cancel")
+    af.open.reset_mock()
+    table.rewrap_key.reset_mock()
+    approval = tmp_path / "approval"
+    guarded = ("--expect-progress", str(approval), "--cancel")
+    member = state / "members/0.json"
+    intent = member.read_bytes()
+    prior = (state / "fleet.json").read_bytes()
+    preview = call("--dry-run", "--cancel")
+    approval.write_text(json.dumps(preview))
+
+    # The member can be ahead of its coordinator. A different valid intent
+    # for the same plan and mount cannot reuse an approved cancellation.
+    receipt = json.loads(intent)
+    del receipt["tag"]
+    for changed in (
+        dict(receipt, rewrap_version="ef" * 16),
+        dict(receipt, rewrap_presence="missing" if installed else "file"),
+    ):
+        member.write_bytes(lifecycle._checkpoint_bytes(changed, secret))
+        with pytest.raises(ValueError, match="differs from approved preview"):
+            call(*guarded)
+        af.open.assert_not_called()
+    member.write_bytes(intent)
+
+    @contextmanager
+    def change_on_close(*args, **kwargs):
+        yield db
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(b"candidate")
+        replacement.replace(candidate)
+
+    # A retained copy can change inode without changing its catalog entry.
+    # A reservation with no physical copy must stay absent through close.
+    af.open.side_effect = change_on_close
+    with pytest.raises(ValueError, match="managed predecessor changed"):
+        call(*guarded)
+    assert (state / "fleet.json").read_bytes() == prior
+    assert json.loads(member.read_bytes())["phase"] == "cancelled"
+    af.open.side_effect = None
+    if not installed:
+        with pytest.raises(ValueError, match="managed predecessor changed"):
+            call("--cancel")
+        candidate.unlink()
+    approval.write_text(json.dumps(call("--dry-run", "--cancel")))
+    assert call(*guarded)["phase"] == "cancelled"
+    result = call("--verify-phase", "cancelled")
+    assert result["verified_members"] == 1
+    progress = result["targets"][0]["progress"]
+    assert progress["rewrap_version"] == version
+    assert progress["rewrap_presence"] == ("file" if installed else "missing")
+    if installed:
+        # A subsequent native reclaim legitimately changes the observed
+        # presence without changing the signed cancellation history.
+        candidate.unlink()
+        files[-1]["presence"] = "missing"
+        assert call("--verify-phase", "cancelled") == result
+    table.rewrap_key.assert_not_called()
+
+
+@pytest.mark.parametrize("version", [None, "cc" * 16])
+def test_fleet_rewrap_pins_predecessor_through_cold_reopen(
+    tmp_path, monkeypatch, rewrap_table, version
+):
+    from copy import deepcopy
+
+    call, members, state = mock_fleet(tmp_path)
+    secret = (tmp_path / "secret").read_bytes()
+    rewrap_table.file_inventory.return_value["file_generations"][0]["version"] = version
+    plan = rewrap_plan(rewrap_table, secret, "file", "new")
+    (tmp_path / "rotate").write_text(json.dumps(plan))
+    af = Mock()
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+    stores = {}
+    af.open.side_effect = lambda directory, **_: nullcontext(stores[directory])
+
+    def prepare(directory):
+        db = stores[directory] = Mock()
+        table = db.protected_table.return_value = deepcopy(rewrap_table)
+        tables = directory / "embedded/tables"
+        tables.mkdir()
+        source = tables / ("1.aflite" if version is None else f"1-{version}.aflite")
+        source.write_bytes(b"source")
+
+        def publish(*args, **kwargs):
+            publish_rewrap(table)
+            (tables / f"1-{'ee' * 16}.aflite").write_bytes(b"successor")
+            return True
+
+        table.rewrap_key.side_effect = publish
+        return table, source
+
+    (left, source), (right, _) = (
+        prepare(tmp_path / row["directory"]) for row in members
+    )
+    assert call()["cursor"] == 1
+    assert call()["phase"] == "verifying"
+    previous = (state / "fleet.json").read_bytes()
+
+    def change_peer(**kwargs):
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(source.read_bytes())
+        replacement.replace(source)
+        return right.key_dependencies.return_value
+
+    right.key_dependencies.side_effect = change_peer
+    with pytest.raises(ValueError, match="managed predecessor changed"):
+        call()
+    assert (state / "fleet.json").read_bytes() == previous
+    right.key_dependencies.side_effect = None
+    assert call()["phase"] == "complete"
+    assert call("--verify-phase", "complete")["verified_members"] == 2
+    left.rewrap_key.assert_called_once()
+    right.rewrap_key.assert_called_once()
 
 
 def test_fleet_approval_checks_member_ahead_of_coordinator(tmp_path, monkeypatch):

@@ -196,6 +196,16 @@ def _check_pending(progress, member, receipt=None):
     return receipt
 
 
+def _member_progress(receipt):
+    # An active member can be ahead of the coordinator. Include every
+    # validated progress field in the approval, including the reserved
+    # rewrap version and presence. The enclosing preview binds identity.
+    if receipt is None:
+        return None
+    identity = {"version", "operation", "store", "plan_sha256"}
+    return {key: value for key, value in receipt.items() if key not in identity}
+
+
 def _confirmed_digest(receipts, count):
     # The signed coordinator stays constant size. Retirement advances only
     # the phase of a verified receipt, preserving the approved dependencies.
@@ -412,21 +422,7 @@ def run(argv=None):
                             if m is deferred_source
                             else {}
                         ),
-                        progress=None
-                        if receipt is None
-                        else {
-                            key: receipt[key]
-                            for key in (
-                                "phase",
-                                "rows",
-                                "file_id",
-                                "table_id",
-                                "staged_file_sha256",
-                                "active_dependencies_sha256",
-                                "cancelled_version",
-                            )
-                            if key in receipt
-                        },
+                        progress=_member_progress(receipt),
                     )
                     for m, receipt in zip(members, receipts, strict=True)
                 ],

@@ -916,6 +916,7 @@ def _cancel_copy(
 
 
 def _verify_rewrap_cancellation(plan, state, candidate, files, policy, active):
+    """Return the settled physical copy or absence to hold through publication."""
     version = state.get("rewrap_version")
     presence = state.get("rewrap_presence")
     if candidate:
@@ -938,7 +939,7 @@ def _verify_rewrap_cancellation(plan, state, candidate, files, policy, active):
     ]
     if presence == "missing":
         _require(not retained and not records, "unexpected rewrap cancellation record")
-        return
+        return version, "missing"
     _require(
         len(retained) == 1
         and retained[0]["role"] == "cancelled"
@@ -952,9 +953,14 @@ def _verify_rewrap_cancellation(plan, state, candidate, files, policy, active):
         and records[0]["keys"].get("file_envelope_sha256") is None,
         "missing or changed rewrap cancellation record",
     )
+    # A renamed copy is retained until a separate reclaim. A later cold
+    # check can legitimately observe its absence under the same receipt.
+    return version, retained[0]["presence"]
 
 
-def _rewrap_observation(table, plan, secret, pin_active=None, *, cancellation=None):
+def _rewrap_observation(
+    table, plan, secret, pin_active=None, pin_predecessor=None, *, cancellation=None
+):
     """Identify the original pair or the authorized successor, including native fences."""
     scope = plan["scope"]
     active, files, policy = _active(
@@ -986,6 +992,7 @@ def _rewrap_observation(table, plan, secret, pin_active=None, *, cancellation=No
     )
     version = next(item["version"] for item in files if item["role"] == "active")
     previous = plan["version"]
+    retained = None
     if scope == "file" and published:
         prior = [
             row
@@ -1008,6 +1015,7 @@ def _rewrap_observation(table, plan, secret, pin_active=None, *, cancellation=No
             ),
             "rewrap predecessor changed",
         )
+        retained = previous, "file"
     else:
         _require(version == previous, "rewrap source version changed")
     if job is not None:
@@ -1028,13 +1036,15 @@ def _rewrap_observation(table, plan, secret, pin_active=None, *, cancellation=No
             rewrap_version=pending[0]["version"], rewrap_presence=pending[0]["presence"]
         )
     if cancellation is not None:
-        _verify_rewrap_cancellation(
+        retained = _verify_rewrap_cancellation(
             plan, cancellation, candidate, files, policy, active
         )
+    if retained is not None and pin_predecessor is not None:
+        pin_predecessor(policy["policy"]["table_id"], *retained)
     return active, published, job is not None, candidate
 
 
-def _rewrap(table, plan, state, secret, cancel, check, pin_active):
+def _rewrap(table, plan, state, secret, cancel, check, pin_active, pin_predecessor):
     cancellation = state if cancel else None
     active, published, pending, _ = _rewrap_observation(
         table, plan, secret, cancellation=cancellation
@@ -1048,12 +1058,12 @@ def _rewrap(table, plan, state, secret, cancel, check, pin_active):
             plan["scope"], plan["key_id"], operator_secret=secret, cancel=cancel
         )
         _require(changed is True, "unexpected rewrap result")
-    # Pin only the final generation. A lost reply can leave the successor
-    # already published, or a cancellation finished, without a native call.
-    if mutate or pin_active is not None:
+    # Pin the final active and retained generations, including absence,
+    # through SDK close and peer checks even after a lost native reply.
+    if mutate or pin_active is not None or pin_predecessor is not None:
         check()
         active, published, pending, _ = _rewrap_observation(
-            table, plan, secret, pin_active, cancellation=cancellation
+            table, plan, secret, pin_active, pin_predecessor, cancellation=cancellation
         )
     _require(not pending and published != cancel, "rewrap not confirmed")
     return dict(
@@ -1830,6 +1840,7 @@ def advance(
                     plan,
                     operator_secret,
                     pin_active,
+                    pin_predecessor,
                     cancellation=state if state["phase"] == "cancelled" else None,
                 )
                 _require(
@@ -1855,7 +1866,16 @@ def advance(
                 )
             confirm_checkpoint(state, "rewrap intent changed")
             return save(
-                _rewrap(table, plan, state, operator_secret, cancel, check, pin_active)
+                _rewrap(
+                    table,
+                    plan,
+                    state,
+                    operator_secret,
+                    cancel,
+                    check,
+                    pin_active,
+                    pin_predecessor,
+                )
             )
         if state["phase"] == "cancelled":
             check()
