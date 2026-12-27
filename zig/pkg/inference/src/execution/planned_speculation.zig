@@ -52,6 +52,10 @@ const CT = ops.CT;
 /// Most rows a verify takes: the newest token and up to 16 drafts.
 pub const max_rows = 17;
 
+/// Roles of a round's inputs, which are new tensors every round.
+const newest_role: u64 = 1;
+const activation_role: u64 = 2;
+
 /// The name prefix the drafter's weights are served under.
 pub const companion_prefix = "mtp.";
 
@@ -168,7 +172,7 @@ fn roundForward(
         if (token) |t| backend.free(t);
         if (embedding) |e| backend.free(e);
     };
-    tokens[0] = try plan.adoptAs(newest_upload, 1);
+    tokens[0] = try plan.adoptAs(newest_upload, newest_role);
     embeddings[0] = (gpt_arch.lookupScaledTokenEmbeddingsTensor(backend, allocator, config, embed_w, tokens[0].?, 1, hidden_size) catch |err| return stage("newest embedding", err)) orelse return error.UnsupportedBackend;
 
     const lm_w = try gpt_arch.getLmHeadWeight(backend, config);
@@ -193,7 +197,11 @@ fn roundForward(
     var draft_view = cache.*;
     draft_view.positions = start;
     const draft_ctx = gpt_arch.DecodeContext{ .total_sequence_len = start + 1, .query_sequence_len = 1, .kv_sequence_len = start + 1, .plain_kv = &draft_view };
-    var chain = try plan.adopt(activation_in);
+    // A different tensor every round: named by its role, as the newest
+    // token is, so one recorded round guides the next. Named by the tensor
+    // (`adopt`), every round diverged from the record at the assistant's
+    // input concat and ran unguided, one segment per call.
+    var chain = try plan.adoptAs(activation_in, activation_role);
     var owns_chain = false;
     defer if (owns_chain) backend.free(chain);
     for (0..k) |i| {
