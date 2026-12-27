@@ -232,6 +232,62 @@ def test_lost_reply_requires_gateway_submission_and_recovery():
             roles["data"] = [case]
 
 
+def _catalog_contract():
+    return {
+        "catalog_features": 0xFFFF,
+        "catalog_routing_protocol_min": 2,
+        "catalog_routing_protocol_max": 2,
+    }
+
+
+def test_catalog_dispatch_requires_exact_features_and_protocol_after_teardown(tmp_path):
+    import replication_matrix as matrix
+
+    recorder = Recorder(tmp_path / "report.json", Coverage({DOCUMENT: {"get": {}}}))
+    case = matrix.CATALOG_DISPATCH
+
+    def record(engine, passed, *, capabilities=None):
+        node = case.format(engine=engine)
+        recorder.pending[node] = (
+            case,
+            f"{engine}/{engine}",
+            set(),
+            ("sha",) * 3,
+            set(),
+        )
+        properties = dict(_catalog_contract() if capabilities is None else capabilities)
+        properties["other"] = "private"
+        recorder.pytest_runtest_logreport(
+            SimpleNamespace(
+                nodeid=node,
+                when="teardown",
+                passed=passed,
+                user_properties=list(properties.items()),
+            )
+        )
+
+    def build():
+        return recorder.report()["builds"][0]
+
+    record("raft", True)
+    record("quepaxa", False)
+    assert build()["catalog_capabilities"] == {"raft": _catalog_contract()}
+    assert list(matrix.catalog_capability_failures(build()))
+    record("quepaxa", True)
+    assert not list(matrix.catalog_capability_failures(build()))
+    for field, value in (
+        ("catalog_features", 0x7FFF),
+        ("catalog_features", 0x1FFFF),
+        ("catalog_features", -1),
+        ("catalog_features", 1 << 32),
+        ("catalog_routing_protocol_min", True),
+        ("catalog_routing_protocol_max", 3),
+        ("catalog_routing_protocol_max", 1),
+    ):
+        record("quepaxa", True, capabilities={**_catalog_contract(), field: value})
+        assert list(matrix.catalog_capability_failures(build())), (field, value)
+
+
 def test_release_matrix_requires_one_candidate_and_all_matched_cases():
     import replication_matrix as matrix
 
@@ -244,6 +300,9 @@ def test_release_matrix_requires_one_candidate_and_all_matched_cases():
         "data_sha256": "candidate",
         "cli_sha256": "candidate",
         "tests": list(nodes),
+        "catalog_capabilities": {
+            engine: _catalog_contract() for engine in ("raft", "quepaxa")
+        },
     }
     routes = {
         operation: {
@@ -269,6 +328,10 @@ def test_release_matrix_requires_one_candidate_and_all_matched_cases():
     def errors():
         return list(matrix.failures(report, cases, "candidate"))
 
+    assert errors() == []
+    build["catalog_capabilities"]["quepaxa"]["catalog_features"] |= 1 << 18
+    assert errors()
+    build["catalog_capabilities"]["quepaxa"] = _catalog_contract()
     assert errors() == []
     report["excluded_binary_changes"].append(nodes[0])
     assert errors()

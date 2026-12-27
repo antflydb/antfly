@@ -26,6 +26,7 @@ import pytest
 import requests
 import test_backup_restore as backups
 from helpers import execute_distributed_sql, wait_until
+from replication_matrix import CATALOG_CAPABILITY_FIELDS, supports_hosted_catalog
 from replication_recovery_workload import (
     DELETED_KEYS,
     INITIAL_ROWS,
@@ -38,9 +39,9 @@ from replication_recovery_workload import (
     assert_strong_document_reads_unavailable,
     assert_workload_state,
     create_recovery_index,
+    establish_recovery_prefix,
     read_recovery_sql,
     withhold_batch_reply,
-    establish_recovery_prefix,
     withhold_recovery_batch_reply,
 )
 from test_catalog_resilience import read_pages
@@ -75,25 +76,30 @@ def _assert_restore_report_routes(cluster, table_id, group_id):
 
 
 @backups.both_replication_backends
-def test_public_metadata_catalog_dispatch(three_by_three_backup_cluster):
+def test_public_metadata_catalog_dispatch(
+    three_by_three_backup_cluster, record_property
+):
     """Drive DDL through metadata's public listener and read it on a data server."""
     cluster = three_by_three_backup_cluster
     cluster._enroll_store_roots()
     # Every voter must expose the same application contract, even when
     # only one of them currently owns background maintenance.
-    advertised = set()
+    contracts = []
     for base in cluster.metadata_admin_urls:
         response = requests.get(
             base + "/metadata/v1/capabilities",
             headers=backups.internal_service_headers(),
             timeout=10,
+            allow_redirects=False,
         )
-        response.raise_for_status()
-        advertised.add(response.json()["catalog_features"])
-    assert len(advertised) == 1, advertised
-    # Bits 0 through 14 are the initial hosted catalog contract. Allow
-    # additions without making the new features mandatory for older peers.
-    assert advertised.pop() & 0x7FFF == 0x7FFF
+        assert response.status_code == 200, response.status_code
+        payload = response.json()
+        contract = {name: payload[name] for name in CATALOG_CAPABILITY_FIELDS}
+        assert supports_hosted_catalog(contract), contract
+        contracts.append(contract)
+    assert len(contracts) == 3 and contracts == [contracts[0]] * 3, contracts
+    for name, value in contracts[0].items():
+        record_property(name, value)
     table = "catalog_dispatch"
     path = f"/tables/{table}"
     data_url = cluster.data_api_urls[0] + path

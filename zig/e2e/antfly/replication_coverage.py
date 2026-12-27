@@ -31,7 +31,11 @@ from urllib.parse import urlsplit
 
 import pytest
 import requests
-from replication_matrix import publish_report
+from replication_matrix import (
+    CATALOG_CAPABILITY_FIELDS,
+    CATALOG_DISPATCH,
+    publish_report,
+)
 
 _METHODS = {"get", "put", "post", "delete", "options", "head", "patch", "trace"}
 _PARAMETER = re.compile(r"\{[^{}]+\}")
@@ -164,6 +168,7 @@ class Recorder:
         self.pending = {}
         self.digests = {}
         self.builds = defaultdict(set)
+        self.capabilities = defaultdict(dict)
         self.changed = set()
 
     def fingerprint(self, path):
@@ -299,7 +304,20 @@ class Recorder:
             result = self.pending.pop(report.nodeid, None)
             if result:
                 self.coverage.record(*result)
-                self.builds[result[3]].add(report.nodeid)
+                scenario, backend, _, binaries, _ = result
+                self.builds[binaries].add(report.nodeid)
+                if scenario == CATALOG_DISPATCH:
+                    # Only record allowlisted numbers after successful teardown.
+                    # Never copy arbitrary user properties or request metadata.
+                    engine, data = backend.split("/")
+                    if engine == data and report.nodeid == scenario.format(
+                        engine=engine
+                    ):
+                        self.capabilities[binaries][engine] = {
+                            name: value
+                            for name, value in report.user_properties
+                            if name in CATALOG_CAPABILITY_FIELDS and type(value) is int
+                        }
 
         if report.when == "teardown" and self.progress is not None:
             publish_report(self.progress, self.report(), incomplete=True)
@@ -312,6 +330,9 @@ class Recorder:
                 "data_sha256": data,
                 "cli_sha256": cli,
                 "tests": sorted(tests),
+                "catalog_capabilities": self.capabilities.get(
+                    (metadata, data, cli), {}
+                ),
             }
             for (metadata, data, cli), tests in sorted(self.builds.items())
         ]

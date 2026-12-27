@@ -44,6 +44,11 @@ REJECTIONS = {
 CATALOG_DISPATCH = (
     "test_replication_recovery.py::test_public_metadata_catalog_dispatch[{engine}]"
 )
+CATALOG_CAPABILITY_FIELDS = (
+    "catalog_features",
+    "catalog_routing_protocol_min",
+    "catalog_routing_protocol_max",
+)
 _TABLE = "/db/v1/tables/{tableName}"
 _INDEX = _TABLE + "/indexes/{indexName}"
 _ENRICHMENT = _TABLE + "/artifacts/{artifactName}/enrichment"
@@ -94,6 +99,32 @@ def catalog_dispatch_failures(routes):
     yield from listener_failures(routes, CATALOG_DISPATCH, CATALOG_ROLES)
 
 
+def supports_hosted_catalog(advertised):
+    if not isinstance(advertised, dict) or any(
+        type(advertised.get(name)) is not int for name in CATALOG_CAPABILITY_FIELDS
+    ):
+        return False
+    # The authenticated three-voter fixture has command ownership and
+    # peer maintenance credentials. Keep unknown higher bits for comparison.
+    features, minimum, maximum = (
+        advertised[name] for name in CATALOG_CAPABILITY_FIELDS
+    )
+    return (
+        0 <= features < 1 << 32
+        and features & 0xFFFF == 0xFFFF
+        and 0 < minimum <= 2 <= maximum < 1 << 16
+    )
+
+
+def catalog_capability_failures(build):
+    observations = build.get("catalog_capabilities", {})
+    for engine in ("raft", "quepaxa"):
+        if not supports_hosted_catalog(observations.get(engine)):
+            yield f"Missing or invalid {engine} hosted catalog capabilities"
+    if observations.get("raft") != observations.get("quepaxa"):
+        yield f"Different hosted catalog capabilities: {observations}"
+
+
 def scenarios(include_recovery=False):
     cases = (ROOT / "replication_matrix.txt").read_text(encoding="utf-8").splitlines()
     if include_recovery:
@@ -126,6 +157,8 @@ def failures(report, cases, digest):
         for role in ("metadata", "data", "cli"):
             if build[f"{role}_sha256"] != digest:
                 yield f"Unexpected {role} executable"
+        if CATALOG_DISPATCH in cases:
+            yield from catalog_capability_failures(build)
         expected = set(node_ids(cases))
         observed = set(build["tests"])
         for node in sorted(expected - observed):
