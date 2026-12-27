@@ -5823,8 +5823,12 @@ const LocalStandaloneMetadata = struct {
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
-        const table = if (request.demand != .extension) self.findTableByNameLocked(request.name) else null;
+        const table = switch (request.demand) {
+            .extension, .retired_table => null,
+            else => self.findTableByNameLocked(request.name),
+        };
         const ready = switch (request.demand) {
+            .retired_table => |id| if (id == 0) return error.InvalidTableId else !self.manager.tables.contains(id),
             .lifecycle => |expected| (table != null) == (expected == .present),
             .projection => |expected| expected.matches((table orelse return error.TableVisibilityTimeout).*),
             .committed_schema => |expected| try expected.matches(self.alloc, (table orelse return error.TableVisibilityTimeout).*),
@@ -20231,8 +20235,11 @@ test "standalone table storage defaults persist for object tables across reopen 
         defer metadata.deinit();
         try std.testing.expectEqual(.object, metadata.manager.findTableByName("objects").?.storage.engine);
         try std.testing.expectEqual(previous_generation, metadata.manager.findTableByName("objects").?.object_storage_generation);
-        var dropped = try LocalStandaloneMetadata.dropTableExact(&metadata, a, .{ .name = "objects" });
+        try std.testing.expectError(error.TableVisibilityTimeout, LocalStandaloneMetadata.waitCatalog(&metadata, .{ .name = "former-name", .demand = .{ .retired_table = previous_table_id } }));
+        try std.testing.expectError(error.InvalidTableId, LocalStandaloneMetadata.waitCatalog(&metadata, .{ .name = "objects", .demand = .{ .retired_table = 0 } }));
+        var dropped = try LocalStandaloneMetadata.dropTableExact(&metadata, a, .{ .name = "objects", .expected_table_id = previous_table_id });
         defer dropped.deinit(a);
+        try LocalStandaloneMetadata.waitCatalog(&metadata, .{ .name = "objects", .demand = .{ .retired_table = previous_table_id } });
         try LocalStandaloneMetadata.createTable(&metadata, a, "objects", .{ .storage = .{ .engine = .object } });
         const recreated = metadata.manager.findTableByName("objects").?;
         try std.testing.expect(recreated.table_id != previous_table_id or recreated.object_storage_generation != previous_generation);
