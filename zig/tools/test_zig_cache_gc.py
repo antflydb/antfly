@@ -76,8 +76,8 @@ class CacheTest(unittest.TestCase):
         self.assertTrue(self.manifest.exists())
 
     def test_previous_profiles_do_not_pin_new_outputs(self):
-        old_index = self.cache / "antfly-outputs-v7.json"
-        old_journal = self.cache / f"antfly-observed-v7-{OTHER}.json"
+        old_index = self.cache / "antfly-outputs-v8.json"
+        old_journal = self.cache / f"antfly-observed-v8-{OTHER}.json"
         old_index.write_text("legacy index")
         old_journal.write_text("legacy journal")
         with mock.patch.object(gc, "idle", return_value=True):
@@ -637,6 +637,9 @@ pub fn build(b: *std.Build) void {
     defer @import("build_support/antfly/cache_records.zig").add(b);
     const options = b.addOptions();
     options.addOption(bool, "profile", b.option(bool, "profile", "enable profiling") orelse false);
+    options.addOptionPath("file", b.path(if (b.option(bool, "file", "alternate file") orelse false) "b.txt" else "a.txt"));
+    options.addOptionPathDirectory("dir", b.path(if (b.option(bool, "dir", "alternate directory") orelse false) "two" else "one"));
+    options.addOptionPathUntracked("label", b.path(if (b.option(bool, "label", "alternate label") orelse false) "y" else "x"));
     const exe = b.addExecutable(.{.name = "probe", .root_module = b.createModule(.{
         .root_source_file = b.path("main.zig"), .target = b.graph.host,
     })});
@@ -657,9 +660,22 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(exe);
 }
 """)
-            (root / "main.zig").write_text(
-                'pub fn main() void { @import("std").debug.print("{any}/{any}", .{@import("settings").profile, @import("mode").extra}); }'
-            )
+            for name in ("a.txt", "b.txt"):
+                (root / name).write_text("same contents")
+            for name in ("one", "two"):
+                (root / name).mkdir()
+            (root / "main.zig").write_text("""
+const std = @import("std");
+const settings = @import("settings");
+pub fn main() void {
+    std.debug.print("{any}/{any}/{s}/{s}/{s}", .{
+        settings.profile, @import("mode").extra,
+        std.fs.path.basename(settings.file),
+        std.fs.path.basename(settings.dir),
+        std.fs.path.basename(settings.label),
+    });
+}
+""")
 
             def build():
                 return subprocess.call(
@@ -669,10 +685,13 @@ pub fn build(b: *std.Build) void {
 
             cached = {}
             for flags, expected, count in [
-                ([], b"false/false", 1),
-                (["-Dprofile"], b"true/false", 2),
-                (["-Dextra"], b"false/true", 3),
-                (["-j2"], b"false/false", 3),
+                ([], b"false/false/a.txt/one/x", 1),
+                (["-Dprofile"], b"true/false/a.txt/one/x", 2),
+                (["-Dextra"], b"false/true/a.txt/one/x", 3),
+                (["-Dfile"], b"false/false/b.txt/one/x", 4),
+                (["-Ddir"], b"false/false/a.txt/two/x", 5),
+                (["-Dlabel"], b"false/false/a.txt/one/y", 6),
+                (["-j2"], b"false/false/a.txt/one/x", 6),
             ]:
                 self.assertEqual(gc.run(zig, build, cache=cache), 0)
                 self.assertEqual(

@@ -28,6 +28,18 @@ const Hash = std.Build.Cache.HashHelper;
 /// declarations and hash the remaining options, including adjacent flags.
 /// Zig 0.17 emits each array on separate lines, ending with a bare "};".
 fn addOptions(hash: *Hash, options: *std.Build.Step.Options) bool {
+    // Zig stores path options separately from the serialized declarations.
+    // Keep their tracking mode and name, using the same stable paths as modules.
+    const owner = options.step.owner;
+    const config = &owner.graph.wip_configuration;
+    inline for (.{ "files", "directories", "untracked_paths" }) |kind| {
+        const paths_for_kind = @field(options, kind).items;
+        hash.add(paths_for_kind.len);
+        for (paths_for_kind) |entry| {
+            hash.addBytes(config.stringSlice(entry.name));
+            addPath(owner, hash, entry.path) catch return false;
+        }
+    }
     var lines = std.mem.splitScalar(u8, options.contents.items, '\n');
     while (lines.next()) |line| {
         hash.addBytes(line);
