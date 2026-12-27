@@ -860,8 +860,7 @@ const RunMember = struct {
 fn validateSnapshotPath(a: A, path: []const u8, cut: CutIdentity) !void {
     if (std.mem.startsWith(u8, path, snap_prefix ++ "retained/")) {
         const name = path[(snap_prefix ++ "retained/").len..];
-        if (name.len != 69 or !std.mem.endsWith(u8, name, ".snap")) return error.UnsupportedSnapshotFormat;
-        _ = try decodeHex(32, name[0..64]);
+        if (!@import("snapshot_payload_store.zig").isRetainedPayloadName(name)) return error.UnsupportedSnapshotFormat;
         return;
     }
     const expected = try std.fmt.allocPrint(a, snap_prefix ++ "state-{d}-{d}.snap", .{ cut.index, cut.term });

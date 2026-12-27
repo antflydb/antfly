@@ -939,16 +939,16 @@ pub fn requireManagedDirectory(io: std.Io, directory: []const u8, enrolled: bool
             defer retained.close(io);
             var refs = retained.iterate();
             while (try refs.next(io)) |ref| {
-                if (ref.kind != .file or ref.name.len != 69 or !std.mem.endsWith(u8, ref.name, ".snap")) return error.UnsupportedSnapshotFormat;
-                for (ref.name[0..64]) |byte| if (!std.ascii.isHex(byte)) return error.UnsupportedSnapshotFormat;
+                if (ref.kind != .file or !isRetainedPayloadName(ref.name)) return error.UnsupportedSnapshotFormat;
                 try requireManagedFile(io, retained, ref.name);
             }
             continue;
         }
-        if (entry.kind != .file or !isManagedPayloadName(entry.name)) return error.UnsupportedSnapshotFormat;
+        if (entry.kind != .file) return error.UnsupportedSnapshotFormat;
+        const kind = payloadKind(entry.name) orelse return error.UnsupportedSnapshotFormat;
         // An interrupted encrypted publication may have an incomplete header.
         // The ordinary orphan collector discards these unpublished temporaries.
-        if (std.mem.indexOf(u8, entry.name, ".snap.tmp-") == null) try requireManagedFile(io, dir, entry.name);
+        if (kind == .published) try requireManagedFile(io, dir, entry.name);
     }
 }
 
@@ -981,7 +981,7 @@ pub fn cleanupOrphans(
 
     var iter = dir.iterateAssumeFirstIteration();
     while (try iter.next(io)) |entry| {
-        if (entry.kind != .file or !isManagedPayloadName(entry.name)) continue;
+        if (entry.kind != .file or payloadKind(entry.name) == null) continue;
         if (keep_name) |name| if (std.mem.eql(u8, entry.name, name)) continue;
         dir.deleteFile(io, entry.name) catch |err| switch (err) {
             error.FileNotFound => {},
@@ -994,20 +994,32 @@ pub fn cleanupOrphans(
     }
 }
 
-fn isManagedPayloadName(name: []const u8) bool {
-    if (!std.mem.startsWith(u8, name, "state-")) return false;
-    const snapshot_suffix = std.mem.indexOf(u8, name, ".snap") orelse return false;
+/// RetentionTarget publishes the lowercase encoding of a nonzero reference.
+pub fn isRetainedPayloadName(name: []const u8) bool {
+    if (name.len != 69 or !std.mem.endsWith(u8, name, ".snap")) return false;
+    const reference = name[0..64];
+    for (reference) |byte| if (!std.ascii.isDigit(byte) and (byte < 'a' or byte > 'f')) return false;
+    return !std.mem.allEqual(u8, reference, '0');
+}
+
+const PayloadKind = enum { published, staging };
+
+/// Only names our writers emit can be discarded or admitted without a
+/// complete header. Use the same decimal grammar as generation cleanup.
+fn payloadKind(name: []const u8) ?PayloadKind {
+    const fileNumber = @import("antfly_local_sources").storage_generation_publication.fileNumber;
+    if (!std.mem.startsWith(u8, name, "state-")) return null;
+    const snapshot_suffix = std.mem.indexOf(u8, name, ".snap") orelse return null;
     const identity = name["state-".len..snapshot_suffix];
-    const separator = std.mem.indexOfScalar(u8, identity, '-') orelse return false;
-    if (separator == 0 or separator + 1 == identity.len) return false;
-    _ = std.fmt.parseInt(u64, identity[0..separator], 10) catch return false;
-    _ = std.fmt.parseInt(u64, identity[separator + 1 ..], 10) catch return false;
+    const separator = std.mem.indexOfScalar(u8, identity, '-') orelse return null;
+    _ = fileNumber(u64, identity[0..separator], 0) orelse return null;
+    _ = fileNumber(u64, identity[separator + 1 ..], 0) orelse return null;
 
     const remainder = name[snapshot_suffix + ".snap".len ..];
-    if (remainder.len == 0) return true;
-    if (!std.mem.startsWith(u8, remainder, ".tmp-") or remainder.len == ".tmp-".len) return false;
-    _ = std.fmt.parseInt(u64, remainder[".tmp-".len..], 10) catch return false;
-    return true;
+    if (remainder.len == 0) return .published;
+    if (!std.mem.startsWith(u8, remainder, ".tmp-")) return null;
+    _ = fileNumber(u64, remainder[".tmp-".len..], 0) orelse return null;
+    return .staging;
 }
 
 pub fn pathAlloc(alloc: std.mem.Allocator, snapshot_dir: []const u8, index: u64, term: u64) ![]u8 {
@@ -1449,6 +1461,41 @@ test "raft snapshot payload cleanup retains only the durable identity" {
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().openFile(io, stale_tmp, .{}));
 }
 
+test "raft snapshot admission and cleanup claim only canonical staging and publication names" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+
+    const partial = "state-10-4.snap.tmp-0";
+    try tmp.dir.writeFile(io, .{ .sub_path = partial, .data = "partial" });
+    try std.testing.expectError(error.UnsupportedSnapshotFormat, requireManagedDirectory(io, root, false));
+    try requireManagedDirectory(io, root, true);
+    try cleanupOrphans(a, io, root, 0, 0);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, partial, .{}));
+
+    for ([_][]const u8{
+        "state-010-4.snap.tmp-1",
+        "state-10-04.snap.tmp-1",
+        "state-10-4.snap.tmp-01",
+        "state-10-4.snap.tmp-1_2",
+        "state-10-4.snap.tmp-+1",
+        "state-10-4.snap.tmp-18446744073709551616",
+        "state-10-4.snap.tmp-",
+        "state-10-4.snap.tmp-1.copy",
+        "state-010-4.snap",
+        "state-1_0-4.snap",
+    }) |alias| {
+        try tmp.dir.writeFile(io, .{ .sub_path = alias, .data = "unknown" });
+        try std.testing.expectError(error.UnsupportedSnapshotFormat, requireManagedDirectory(io, root, true));
+        try cleanupOrphans(a, io, root, 0, 0);
+        try tmp.dir.access(io, alias, .{});
+        try tmp.dir.deleteFile(io, alias);
+    }
+}
+
 test "managed consensus snapshot preserves logical receipts and authenticates retained ciphertext copies" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -1527,7 +1574,7 @@ test "managed consensus snapshot preserves logical receipts and authenticates re
     const empty = try writeBytes(a, io, managed, 22, 4, "", keys);
     try std.testing.expectEqualDeep(empty, try validateReceipt(a, io, managed, 22, 4, keys));
 
-    const ref: [32]u8 = @splat(17);
+    const ref: [32]u8 = @splat(0xab);
     var target = try RetentionTarget.init(a, io, retained, ref);
     defer target.deinit();
     if (@import("builtin").os.tag != .windows) {
@@ -1558,6 +1605,16 @@ test "managed consensus snapshot preserves logical receipts and authenticates re
     const retained_raw = try std.Io.Dir.cwd().readFileAlloc(io, target.path, a, .limited(1 << 20));
     defer a.free(retained_raw);
     try std.testing.expectEqualSlices(u8, raw, retained_raw);
+    try requireManagedDirectory(io, retained, true);
+    // Valid encrypted bytes cannot turn an unowned name into a retained reference.
+    for ([_]u8{ 'A', '0' }) |digit| {
+        const digits: [64]u8 = @splat(digit);
+        const alias = try std.fmt.allocPrint(a, "{s}/{s}.snap", .{ target.directory, &digits });
+        defer a.free(alias);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = alias, .data = raw });
+        try std.testing.expectError(error.UnsupportedSnapshotFormat, requireManagedDirectory(io, retained, true));
+        try std.Io.Dir.cwd().deleteFile(io, alias);
+    }
     const expected: CapturedPayload = .{ .payload_len = receipt.payload_len, .digest = receipt.digest };
     var reader = try openRetainedWithKeyring(a, io, retained, ref, receipt.identity, keys);
     defer reader.deinit();

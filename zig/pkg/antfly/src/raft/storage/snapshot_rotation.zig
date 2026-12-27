@@ -124,8 +124,7 @@ pub fn run(a: A, io: std.Io, input: Input) ![]u8 {
     const base = if (retained) std.fs.path.dirname(parent) orelse return error.InvalidSnapshot else parent;
     if (!std.mem.eql(u8, std.fs.path.basename(base), "snapshots")) return error.InvalidSnapshot;
     if (retained) {
-        if (name.len != 69 or !std.mem.endsWith(u8, name, ".snap")) return error.InvalidSnapshotRetention;
-        for (name[0..64]) |byte| if (!std.ascii.isHex(byte)) return error.InvalidSnapshotRetention;
+        if (!@import("snapshot_payload_store.zig").isRetainedPayloadName(name)) return error.InvalidSnapshotRetention;
     } else {
         var buf: [64]u8 = undefined;
         const expected = try std.fmt.bufPrint(&buf, "state-{d}-{d}.snap", .{ input.index, input.term });
