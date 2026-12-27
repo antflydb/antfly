@@ -28,6 +28,21 @@ pub fn authorize(context: operation.RequestContext, input: Call) !void {
             if (!context.setting_admin) return error.Forbidden;
             if (id == 0) return error.InvalidStoreReporterFence;
         },
+        .native_primary_point_route, .native_primary_drop_target => try context.ensureActive(),
+        .native_primary_backup_route => |request| {
+            try context.ensureActive();
+            try request.validate();
+        },
+        .native_primary_backup_plan => |name| {
+            try context.ensureActive();
+            try @import("../api/tables.zig").validateInternalTableMutationName(name);
+        },
+        .native_primary_restore_route => |request| {
+            if (!context.setting_admin) return error.Forbidden;
+            try context.ensureActive();
+            try request.validate();
+        },
+        .observe_native_restore_publication,
         .managed_table_point_route,
         .managed_table_range_plan,
         .managed_table_enrollment_status,
@@ -87,6 +102,12 @@ pub fn project(
 ) ![]u8 {
     try context.ensureActive();
     const bytes = try switch (input) {
+        .native_primary_point_route => |request| store.nativePrimaryPointRouteJson(a, group, request),
+        .native_primary_backup_route => |request| store.nativePrimaryBackupRouteJson(a, group, request),
+        .native_primary_backup_plan => |name| store.nativePrimaryBackupPlanJson(a, group, name),
+        .native_primary_restore_route => |request| store.nativePrimaryRestoreRouteJson(a, group, request),
+        .native_primary_drop_target => |name| std.json.Stringify.valueAlloc(a, try store.nativePrimaryDropTarget(a, group, name), .{}),
+        .observe_native_restore_publication => |request| std.json.Stringify.valueAlloc(a, try store.observeNativeRestorePublication(group, request), .{}),
         .managed_table_point_route => |request| (try store.managedTablePointRouteJson(a, group, request)) orelse a.dupe(u8, "null"),
         .managed_table_range_plan => |request| (try store.managedTableRangePlanJson(a, group, request)) orelse a.dupe(u8, "null"),
         .managed_table_enrollment_status => |request| std.json.Stringify.valueAlloc(a, try store.managedTableEnrollmentStatus(group, request), .{}),

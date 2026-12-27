@@ -1265,8 +1265,14 @@ plans, enrollment status and readiness. Each engine obtains a quorum read
 before consulting the local catalog. An ordinary table returns JSON `null`
 for all four calls, including after a cold restart. A voter that cannot
 establish a quorum must report unavailability even when no grant exists.
-Managed cohort creation, publication and native primary lifecycle still
-depend on Raft authority. These read checks do not qualify those writes.
+
+Native primary point routing, backup plans, backup routes and drop target
+lookups also read the shared projection. Restore destinations and publication
+observations require administrative authority and the stored topology
+activation. [Paired document recovery](../../e2e/antfly/test_replication_recovery.py)
+checks that ordinary documents never acquire native destinations, backup
+plans or drop targets. Managed cohort creation, publication and native
+primary lifecycle mutations still depend on Raft authority.
 
 The [paired catalog tests](../../e2e/antfly/test_system_catalog.py) cover
 cold recovery for these SQL payloads. Connected subscriptions require

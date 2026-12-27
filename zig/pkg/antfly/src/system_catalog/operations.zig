@@ -3972,12 +3972,6 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
                 break :blk services.publishNativeRestoreTable(svc, alloc, context, request);
             return error.UnsupportedOperation;
         },
-        .observe_native_restore_publication => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk std.json.Stringify.valueAlloc(alloc, try store.observeNativeRestorePublication(svc.metadata_group_id, request), .{});
-        },
         .begin_native_primary_retirement => |publication| blk: {
             const services = @import("../metadata/service.zig");
             const Service = @TypeOf(svc.*);
@@ -4050,40 +4044,6 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             try svc.ensureLinearizableReadWithContext(context);
             const store = svc.projectedStore() orelse return error.MissingMetadataStore;
             break :blk store.nativeCanceledRestoreMountCutJson(alloc, svc.metadata_group_id, data_group);
-        },
-        .native_primary_point_route => |request| blk: {
-            try context.ensureActive();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.nativePrimaryPointRouteJson(alloc, svc.metadata_group_id, request);
-        },
-        .native_primary_backup_route => |request| blk: {
-            try context.ensureActive();
-            try request.validate();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.nativePrimaryBackupRouteJson(alloc, svc.metadata_group_id, request);
-        },
-        .native_primary_backup_plan => |name| blk: {
-            try context.ensureActive();
-            try @import("../api/tables.zig").validateInternalTableMutationName(name);
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.nativePrimaryBackupPlanJson(alloc, svc.metadata_group_id, name);
-        },
-        .native_primary_restore_route => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try context.ensureActive();
-            try request.validate();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.nativePrimaryRestoreRouteJson(alloc, svc.metadata_group_id, request);
-        },
-        .native_primary_drop_target => |name| blk: {
-            try context.ensureActive();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk std.json.Stringify.valueAlloc(alloc, try store.nativePrimaryDropTarget(alloc, svc.metadata_group_id, name), .{});
         },
         .prepare_native_primary_mounts => |table_id| blk: {
             const services = @import("../metadata/service.zig");
@@ -4170,7 +4130,40 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         .reserve_quepaxa_successor, .quepaxa_replacement_candidate, .quepaxa_successor_plan, .record_quepaxa_successor_readiness, .quepaxa_successor_ready_cut, .activate_quepaxa_successor => error.UnsupportedOperation,
         .fk_initial_retirement_signed_page => |request| storeRootPage(svc, alloc, context, request),
         .setting_mutate => |request| mutateSetting(svc, alloc, context, request),
-        .managed_table_point_route, .managed_table_range_plan, .managed_table_enrollment_status, .managed_table_readiness, .store_report_basis, .write_validation_revision, .write_validation, .query_definition, .table_record_read, .resolve, .resolve_many, .sql_cast_snapshot, .sql_routine_snapshot, .sql_trigger_snapshot, .sql_index_annotations, .policy_publication_status, .quepaxa_replica_admission, .table_status, .list_tables, .fk_initial_child_decision, .fk_initial_create_status, .fk_generation_table_locked, .fk_initial_create_work, .fk_initial_parent_decision, .export_snapshot, .graph_authority, .read => blk: {
+        .native_primary_point_route,
+        .native_primary_backup_route,
+        .native_primary_backup_plan,
+        .native_primary_restore_route,
+        .native_primary_drop_target,
+        .observe_native_restore_publication,
+        .managed_table_point_route,
+        .managed_table_range_plan,
+        .managed_table_enrollment_status,
+        .managed_table_readiness,
+        .store_report_basis,
+        .write_validation_revision,
+        .write_validation,
+        .query_definition,
+        .table_record_read,
+        .resolve,
+        .resolve_many,
+        .sql_cast_snapshot,
+        .sql_routine_snapshot,
+        .sql_trigger_snapshot,
+        .sql_index_annotations,
+        .policy_publication_status,
+        .quepaxa_replica_admission,
+        .table_status,
+        .list_tables,
+        .fk_initial_child_decision,
+        .fk_initial_create_status,
+        .fk_generation_table_locked,
+        .fk_initial_create_work,
+        .fk_initial_parent_decision,
+        .export_snapshot,
+        .graph_authority,
+        .read,
+        => blk: {
             const reads = @import("replicated_reads.zig");
             try reads.authorize(context, input);
             try svc.ensureLinearizableReadWithContext(context);

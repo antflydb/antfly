@@ -359,6 +359,9 @@ def _assert_no_managed_route(cluster, table, table_id):
     target = {"table": table}
     policy = [1] * 16
     queries = {
+        "native_primary_point_route": {"table": table, "key_hex": b"doc:first".hex()},
+        "native_primary_drop_target": table,
+        "native_primary_backup_plan": table,
         "managed_table_point_route": {
             "target": target,
             "key_hex": b"doc:first".hex(),

@@ -120,6 +120,24 @@ test "QuePaxa HTTP catalog retries only proven non-application with the original
     try std.testing.expect(submitted);
 }
 
+const native_route_requests = [_]antfly.metadata.quepaxa_catalog_http.TestDriver.catalogCall{
+    .{ .native_primary_point_route = .{ .table = "unpublished", .key_hex = "61" } },
+    .{ .native_primary_drop_target = "unpublished" },
+    .{ .native_primary_backup_plan = "unpublished" },
+    .{ .native_primary_backup_route = .{ .table = "unpublished", .expected = .{
+        .authority = .{ .metadata_group_id = 41, .metadata_incarnation = @splat('4') },
+        .publication = .{ .table_id = 42, .transition_generation = 1, .reservation = @splat(1), .mount_plan = @splat(2) },
+        .group_id = 2,
+        .range_id = 3,
+        .plan = @splat(4),
+    } } },
+};
+
+const native_restore_requests = [_]antfly.metadata.quepaxa_catalog_http.TestDriver.catalogCall{
+    .{ .native_primary_restore_route = .{ .table_id = 42, .ordinal = 0, .source = .{ .table_id = 7, .manifest_sha256 = @splat(3) } } },
+    .{ .observe_native_restore_publication = .{ .name = "unpublished", .source = .{ .table_id = 7, .manifest_sha256 = @splat(3) }, .destination_policy_id = @splat(1) } },
+};
+
 const managed_read_requests = [_]antfly.metadata.quepaxa_catalog_http.TestDriver.catalogCall{
     .{ .managed_table_point_route = .{ .target = .{ .table = "unpublished" }, .key_hex = "61", .include_grant_authority = true } },
     .{ .managed_table_range_plan = .{ .target = .{ .table = "unpublished" }, .sql_principal = .{ .kind = .user, .instance = @splat(4) } } },
@@ -150,10 +168,27 @@ test "QuePaxa HTTP managed routing and enrollment reads require admin and a live
         try std.testing.expectError(error.Forbidden, call(source.ptr, tmp, .{}, query.*));
         try std.testing.expectEqualStrings("null", try call(source.ptr, tmp, admin, query.*));
     }
+    for (&native_route_requests) |*query| {
+        try std.testing.expectEqualStrings("null", try call(source.ptr, tmp, .{}, query.*));
+    }
+    for (&native_restore_requests) |*query| {
+        try std.testing.expectError(error.Forbidden, call(source.ptr, tmp, .{}, query.*));
+        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, call(source.ptr, tmp, admin, query.*));
+    }
     try std.testing.expectEqual(@as(u64, 0), first.system_catalog_proposals.snapshot().committed);
     cluster.stop(1);
     cluster.stop(2);
     first.max_rounds = 2;
+    var invalid = native_route_requests[3];
+    invalid.native_primary_backup_route.expected.range_id = 0;
+    try std.testing.expectError(error.InvalidNativePrimaryReadiness, call(source.ptr, tmp, .{}, invalid));
+    for (&native_route_requests) |*query| {
+        try std.testing.expectError(error.MetadataSnapshotUnavailable, call(source.ptr, tmp, .{}, query.*));
+    }
+    for (&native_restore_requests) |*query| {
+        try std.testing.expectError(error.Forbidden, call(source.ptr, tmp, .{}, query.*));
+        try std.testing.expectError(error.MetadataSnapshotUnavailable, call(source.ptr, tmp, admin, query.*));
+    }
     for (&managed_read_requests) |*query| {
         try std.testing.expectError(error.Forbidden, call(source.ptr, tmp, .{}, query.*));
         try std.testing.expectError(error.MetadataSnapshotUnavailable, call(source.ptr, tmp, admin, query.*));
@@ -4142,8 +4177,8 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     try std.testing.expectError(error.Forbidden, client.readSystemCatalog(follower_uri, managed_read_requests[0], 5000, null));
     _ = client.withSettingAuthority(credentials.setting_authority_secret, credentials.setting_authority_issuer);
     try std.testing.expectError(error.GenerationPublicationNotFound, client.readSystemCatalog(follower_uri, parent_decision, 5000, null));
-    for (&managed_read_requests) |*query| {
-        var observation = try client.readSystemCatalog(follower_uri, query.*, 5000, null);
+    for (managed_read_requests ++ native_route_requests) |query| {
+        var observation = try client.readSystemCatalog(follower_uri, query, 5000, null);
         defer observation.deinit(a);
         try std.testing.expectEqualStrings("null", observation.body);
     }
