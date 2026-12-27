@@ -15436,10 +15436,7 @@ pub fn getModelWeight(cb: *const ComputeBackend, config: Config, name: []const u
     if (config.weight_prefix.len != 0 and std.mem.startsWith(u8, name, "model.")) {
         var buf: [256]u8 = undefined;
         const prefixed = try maybePrefixedModelName(config, name, &buf);
-        return cb.getWeight(prefixed) catch |err| switch (err) {
-            error.MissingWeight, error.WeightNotFound => if (config.weight_prefix_exclusive) err else getModelWeightUnprefixedFallback(cb, name),
-            else => err,
-        };
+        return cb.getWeight(prefixed);
     }
     return getModelWeightUnprefixedFallback(cb, name);
 }
@@ -15450,10 +15447,7 @@ pub fn getModelEmbeddingWeight(cb: *const ComputeBackend, config: Config, name: 
     if (config.weight_prefix.len != 0 and std.mem.startsWith(u8, name, "model.")) {
         var buf: [256]u8 = undefined;
         const prefixed = try maybePrefixedModelName(config, name, &buf);
-        return cb.getEmbeddingWeight(prefixed) catch |err| switch (err) {
-            error.MissingWeight, error.WeightNotFound => if (config.weight_prefix_exclusive) err else getModelEmbeddingWeightUnprefixed(cb, name),
-            else => err,
-        };
+        return cb.getEmbeddingWeight(prefixed);
     }
     return getModelEmbeddingWeightUnprefixed(cb, name);
 }
@@ -18420,11 +18414,12 @@ test "GPT weight lookup missing aliases tying and optional bias preserve exact l
         probe = .{ .paths = &.{ "model.layers.0.block_sparse_moe.packed.w1.weight", "layers.0.block_sparse_moe.packed.w1.weight", "model.layers.0.block_sparse_moe.experts.0.w1.weight" }, .failures = &.{ missing, missing, null } };
         cb.free((try optionalMoeExpertWeight(&cb, cfg, 0, 0, "w1", &name)).?);
         try probe.check(3, 0);
-        probe = .{ .paths = &.{ "language.norm.weight", "model.norm.weight", "norm.weight" }, .failures = &.{ missing, missing, null } };
+        // A prefixed name that is missing stays missing.
+        probe = .{ .paths = &.{"language.norm.weight"}, .failures = &.{missing} };
         var prefixed = cfg;
         prefixed.weight_prefix = "language";
-        cb.free(try getModelWeight(&cb, prefixed, "model.norm.weight"));
-        try probe.check(3, 0);
+        try std.testing.expectError(missing, getModelWeight(&cb, prefixed, "model.norm.weight"));
+        try probe.check(1, 0);
         probe = .{ .paths = &.{ "model.layers.0.block_sparse_moe.gate.input_scale", "layers.0.block_sparse_moe.gate.input_scale" }, .failures = &.{ missing, missing } };
         try std.testing.expectEqual(input, try scaleMoeRouterInput(&cb, cfg, input, 4, 0, &name, true));
         try probe.check(2, 0);
