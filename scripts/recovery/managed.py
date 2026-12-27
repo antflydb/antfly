@@ -40,6 +40,7 @@ from recovery.key_dependency import (
     managed_envelope_bindings,
     MANAGED_CIPHERS,
 )
+from recovery.managed_generations import JOURNAL_LOCKS, LITE_STAGE, require_idle
 from recovery.tenant_backups import identifier
 
 FORMAT = "managed_directory"
@@ -84,9 +85,32 @@ def validate_pins(pins, base, seen):
                 raise ValueError("invalid managed policy pin")
 
 
+def _check_member(path, info):
+    # A private table generation can outlive the creating process before
+    # publication. The catalog and the flat *.aflite census both omit it.
+    name = os.fsdecode(os.path.basename(path))
+    if LITE_STAGE.fullmatch(name):
+        raise ValueError("managed_generation_staging_incomplete")
+    # Readers can hold the data inode itself before a sidecar is created.
+    # A writer can also take an existing sidecar between fleet checks.
+    if (
+        name in JOURNAL_LOCKS
+        or name == ".aflite-lease-publication.lock"
+        or name.endswith((".aflite", ".aflite.lock", ".aflite.aflite-lock"))
+        or (name.startswith(".aflite-maintenance-") and name.endswith(".lock"))
+    ):
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("invalid managed owner member")
+        require_idle(Path(os.fsdecode(path)), file_generation(info), allow_payload=True)
+
+
 def _generation(directory, visit_file=None):
     return root_generation(
-        directory, (1 << 63) - 1, independent=True, visit_file=visit_file
+        directory,
+        (1 << 63) - 1,
+        independent=True,
+        visit_file=visit_file,
+        check_member=_check_member,
     )
 
 

@@ -908,6 +908,47 @@ def test_managed_ordinary_transfer_scope_is_not_the_apply_scope(tmp_path):
 @pytest.mark.parametrize(
     "member",
     [
+        ".antfly-lite-restore-" + "12" * 16 + "/restore.aflite",
+        ".aflite-compact-" + "13" * 16,
+        ".lite-" + "14" * 16 + ".portable-restore-" + "15" * 16 + ".aflite",
+        ".lite-" + "14" * 16 + ".portable-restore-" + "15" * 16 + ".aflite.resize",
+    ],
+)
+def test_lite_staging_blocks_replica_retirement(tmp_path, mounted, member):
+    retained = Retained(tmp_path)
+    retained.generation("ordinary", 5)
+    parent = retained.root / "managed-tables/group-73"
+    parent.mkdir(parents=True, exist_ok=True)
+    # Ordinary logs and documentation aren't staged database generations.
+    (parent / ".aflite-compact-report").write_bytes(b"summary")
+    retained.verify(mounted)
+    staged = parent / member
+    staged.parent.mkdir(exist_ok=True)
+    staged.write_bytes(b"orphaned ciphertext")
+    with pytest.raises(ValueError, match="managed_generation_staging_incomplete"):
+        retained.verify(mounted)
+
+
+@pytest.mark.parametrize("mounted", [False, True])
+@pytest.mark.parametrize("filename", [None, "table.aflite", "table.aflite.lock"])
+def test_private_table_stage_blocks_replica_retirement(tmp_path, mounted, filename):
+    retained = Retained(tmp_path)
+    retained.generation("ordinary", 5)
+    parent = retained.root / "managed-tables/group-73"
+    parent.mkdir(parents=True, exist_ok=True)
+    retained.verify(mounted)
+    stage = parent / (".antfly-protected-" + "ab" * 16)
+    stage.mkdir()
+    if filename:
+        (stage / filename).write_bytes(b"private staging")
+    with pytest.raises(ValueError, match="managed_generation_staging_incomplete"):
+        retained.verify(mounted)
+
+
+@pytest.mark.parametrize("mounted", [False, True])
+@pytest.mark.parametrize(
+    "member",
+    [
         "source-" + "ab" * 32 + "/manifest",
         "converted-73-" + "cd" * 32 + "/receipt",
         "source-" + "ef" * 32 + ".partial/projection",

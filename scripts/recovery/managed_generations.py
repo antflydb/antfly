@@ -35,6 +35,12 @@ from recovery.replica_directories import MANAGED_GENERATION_DIRS as GENERATION_D
 
 
 CHECKPOINT_STAGING = "managed-checkpoint-staging"
+# Reserved private names from StagedFile, PrivateRestoreFile,
+# NativeFile.prepareCompactImage and the portable generation writer.
+LITE_STAGE = re.compile(
+    r"\.(?:antfly-protected|antfly-lite-restore|aflite-compact)-[0-9a-f]{32}"
+    r"|\.lite-[0-9a-f]{32}\.portable-restore-[0-9a-f]{32}\.aflite(?:\.resize)?"
+)
 
 
 class ManagedCoverageError(ValueError):
@@ -247,6 +253,7 @@ def track_managed_member(path):
     """Pin controls even when the generic envelope walk skips regular files."""
     return (
         path.name in GENERATION_DIRS
+        or LITE_STAGE.fullmatch(path.name) is not None
         or path.name == CHECKPOINT_STAGING
         or path.parent.name == CHECKPOINT_STAGING
         or path.parent.name in GENERATION_DIRS
@@ -273,7 +280,7 @@ def owner_lock(path):
     )
 
 
-def require_idle(path, generation):
+def require_idle(path, generation, *, allow_payload=False):
     """Probe an existing lock without creating a file or waiting for an owner."""
     try:
         import fcntl
@@ -284,7 +291,9 @@ def require_idle(path, generation):
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or file_generation(info) != generation:
             raise ManagedCoverageError("managed_generation_lock_changed")
-        if path.name not in OWNER_LOCKS and (info.st_size or info.st_nlink != 1):
+        if path.name not in OWNER_LOCKS and (
+            (info.st_size and not allow_payload) or info.st_nlink != 1
+        ):
             raise ManagedCoverageError("invalid_managed_generation_lock")
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -464,6 +473,10 @@ def check_managed_generations(generations, receipts):
     for path, version in generations.items():
         parent = path.parent
         name = path.name
+        # A private Lite copy can survive a crash before it is installed.
+        # Its wrapping keys are absent from the serving generation's receipt.
+        if LITE_STAGE.fullmatch(name):
+            raise ManagedCoverageError("managed_generation_staging_incomplete")
         # Donor receipts and incoming partials wrap transfer keys independently
         # of the selected generation. No existing ordinary-state or envelope
         # receipt can discharge those dependencies. Pin the empty directory,

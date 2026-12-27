@@ -19,6 +19,7 @@ import hashlib
 import os
 import re
 import stat
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from .evidence import file_generation
@@ -50,6 +51,8 @@ class RootGeneration:
     digest: bytes
     independent: bool
     single_filesystem: bool
+    # Repeat owner checks that file metadata alone cannot represent.
+    check_member: Callable[[bytes, os.stat_result], None] | None = None
 
     def matches(self, path):
         try:
@@ -59,6 +62,7 @@ class RootGeneration:
                 self.files,
                 independent=self.independent,
                 single_filesystem=self.single_filesystem,
+                check_member=self.check_member,
             )
             return current == self
         except (OSError, ValueError):
@@ -73,6 +77,7 @@ def root_generation(
     independent=False,
     single_filesystem=False,
     visit_file=None,
+    check_member=None,
 ):
     """Local change detector only. The native reader authenticates the bytes."""
     path = os.fsencode(root)
@@ -107,7 +112,12 @@ def root_generation(
                 stack.pop()
                 if not stack:
                     return RootGeneration(
-                        files, size, digest.digest(), independent, single_filesystem
+                        files,
+                        size,
+                        digest.digest(),
+                        independent,
+                        single_filesystem,
+                        check_member,
                     )
                 stack[-1][3].append(digest.digest())
                 continue
@@ -115,6 +125,8 @@ def root_generation(
             token = file_generation(info)
             if single_filesystem and token[0] != device:
                 raise ValueError("restored artifact crosses filesystem boundary")
+            if check_member is not None:
+                check_member(entry.path, info)
             if stat.S_ISDIR(info.st_mode):
                 stack.append((entry.path, info, os.scandir(entry.path), []))
             elif stat.S_ISREG(info.st_mode):

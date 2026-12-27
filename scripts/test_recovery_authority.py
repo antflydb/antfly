@@ -67,6 +67,55 @@ def test_managed_directory_requires_separate_root_audit(tmp_path):
         _verified_generation(tmp_path, approved)
 
 
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "writer.lock",
+        "embedded/tables/5/wal.lock",
+        "embedded/tables/3.aflite",
+        "embedded/tables/3.aflite.lock",
+        "embedded/tables/3.aflite.aflite-lock",
+        "embedded/tables/.aflite-lease-publication.lock",
+        "embedded/tables/.aflite-maintenance-" + "1e" * 32 + ".lock",
+    ],
+)
+def test_managed_directory_rechecks_busy_owner_even_without_file_changes(
+    tmp_path, relative
+):
+    from recovery.generations import current_generations, root_generation
+    from recovery.managed import _verified_generation
+
+    fcntl = pytest.importorskip("fcntl")
+    path = tmp_path / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"nonempty lock region or Lite data")
+    pin = _verified_generation(tmp_path, {})
+    ordinary = root_generation(tmp_path, 4096)
+    with path.open("rb") as held:
+        fcntl.flock(held, fcntl.LOCK_SH)
+        with pytest.raises(ValueError, match="managed_generation_in_use"):
+            _verified_generation(tmp_path, {})
+        assert not current_generations([(tmp_path, pin)])
+        assert current_generations([(tmp_path, ordinary)])
+    assert current_generations([(tmp_path, pin)])
+
+
+@pytest.mark.parametrize("member", [None, "table.aflite", "nested/spool"])
+def test_managed_directory_refuses_unpublished_private_generation(tmp_path, member):
+    from recovery import managed
+
+    stage = tmp_path / "embedded/tables" / (".antfly-protected-" + "ab" * 16)
+    stage.mkdir(parents=True)
+    if member:
+        path = stage / member
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"sealed generation")
+    with pytest.raises(ValueError, match="managed_generation_staging_incomplete"):
+        managed._verified_generation(tmp_path, {})
+    with pytest.raises(ValueError, match="managed_generation_staging_incomplete"):
+        managed.inspect(tmp_path, {}, bytes(32))
+
+
 @pytest.mark.parametrize("fault", ["short", "link", "symlink"])
 def test_provider_download_requires_exact_private_file(tmp_path, fault):
     archive = tmp_path / "retained.afe"
