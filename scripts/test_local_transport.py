@@ -1312,7 +1312,9 @@ def test_upgrade_binds_plaintext_release(tools, monkeypatch, change, focus):
         assert env["ANTFLY_BIN"] == str(binary)
         assert env["ANTFLY_RELEASED_RAFT_BIN"] == str(old)
         assert env["ANTFLY_RELEASED_RAFT_SHA256"] == pin
-        if focus == local.AUTH_UPGRADE_FOCUS:
+        if focus == local.INDEX_UPGRADE_FOCUS:
+            assert env["ANTFLY_E2E_QUEPAXA"] == "1"
+        if focus in (local.AUTH_UPGRADE_FOCUS, local.DIRECTORY_UPGRADE_FOCUS):
             assert "ANTFLY_QUALIFY_ENCRYPTED_VOLUMES" not in env
         else:
             assert env["ANTFLY_QUALIFY_ENCRYPTED_VOLUMES"] == "1"
@@ -1334,8 +1336,11 @@ def test_upgrade_binds_plaintext_release(tools, monkeypatch, change, focus):
         return
     report = local.qualify_focused(binary, focus, released=old, released_sha256=pin)
     assert report["sha256"]["released"] == pin
-    if focus == local.AUTH_UPGRADE_FOCUS:
+    if focus in (local.AUTH_UPGRADE_FOCUS, local.DIRECTORY_UPGRADE_FOCUS):
         assert "volume_recovery" not in report
+        assert len(report["passed"]) == (
+            4 if focus == local.DIRECTORY_UPGRADE_FOCUS else 1
+        )
         return
     assert report["volume_recovery"]["verified_cases"] == (
         1 if focus == local.STANDBY_UPGRADE_FOCUS else 4

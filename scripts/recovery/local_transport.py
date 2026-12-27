@@ -90,8 +90,14 @@ STANDBY_FOCUS = "encrypted-standby-recovery"
 STANDBY_UPGRADE_FOCUS = "released-standby-upgrade"
 RAFT_UPGRADE_FOCUS = "released-raft-verifiers"
 AUTH_UPGRADE_FOCUS = "released-auth-upgrade"
-RELEASE_VOLUME_FOCUSES = (STANDBY_UPGRADE_FOCUS, RAFT_UPGRADE_FOCUS)
-RELEASE_FOCUSES = (*RELEASE_VOLUME_FOCUSES, AUTH_UPGRADE_FOCUS)
+DIRECTORY_UPGRADE_FOCUS = "released-directory-upgrade"
+INDEX_UPGRADE_FOCUS = "released-indexed-upgrade"
+RELEASE_VOLUME_FOCUSES = (
+    STANDBY_UPGRADE_FOCUS,
+    RAFT_UPGRADE_FOCUS,
+    INDEX_UPGRADE_FOCUS,
+)
+RELEASE_FOCUSES = (*RELEASE_VOLUME_FOCUSES, AUTH_UPGRADE_FOCUS, DIRECTORY_UPGRADE_FOCUS)
 PEER_FOCUS = "consensus-peer-tls"
 PEER_DISK_FOCUS = "encrypted-peer-recovery"
 TENANT_FOCUS = "encrypted-tenant-sdk"
@@ -326,8 +332,25 @@ FOCUSED = {
             )
         },
     },
+    INDEX_UPGRADE_FOCUS: {
+        "test_backup_restore": {
+            "test_released_plaintext_raft_indexed_recovery": tuple(
+                f"{backend}-{kind}"
+                for backend in ("raft", "quepaxa")
+                for kind in ("document", "relational")
+            )
+        },
+    },
     AUTH_UPGRADE_FOCUS: {
         "test_standby": {"test_released_auth_store_upgrade": (None,)},
+    },
+    DIRECTORY_UPGRADE_FOCUS: {
+        "test_auth": {
+            "test_released_auth_directory_enrollment": ("offline", "serve"),
+        },
+        "test_lake_sql": {
+            "test_released_workflow_directory_enrollment": ("offline", "serve"),
+        },
     },
     STANDBY_UPGRADE_FOCUS: {
         "test_standby": {"test_released_plaintext_standby_verifier_upgrade": (None,)},
@@ -1022,6 +1045,7 @@ def verify_results(path, matrix, *, require_volume=False):
         marker = standby_marker
     elif require_volume or matrix in (
         FOCUSED[RAFT_UPGRADE_FOCUS],
+        FOCUSED[INDEX_UPGRADE_FOCUS],
         FOCUSED[DERIVED_FOCUS],
         FOCUSED[ROTATION_FOCUS],
         FOCUSED[REPLICA_FOCUS],
@@ -1338,6 +1362,7 @@ def qualify_focused(
         PEER_DISK_FOCUS,
         OWNER_FOCUS,
         QUEPAXA_DERIVED_FOCUS,
+        INDEX_UPGRADE_FOCUS,
         TENANT_STORAGE_FOCUS,
         TENANT_CHAIN_FOCUS,
         TENANT_FLEET_FOCUS,

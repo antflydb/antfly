@@ -908,6 +908,8 @@ def test_request_cannot_predate_any_tls_leg(recovery_routes, leg, side):
         del middle["server_request"]
         target["client"] = "gateway"
         document["hops"].append(middle)
+    origin, target = evidence["hops"][:2]
+    middle = evidence["hops"][-1]
     middle["connection_id"] = "session-middle"
     late = {"origin": origin, "proxy": middle, "terminal": target}[leg]
     late["observed_at"] = "2026-12-17T11:59:35Z"
