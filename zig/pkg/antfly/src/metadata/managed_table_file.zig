@@ -279,7 +279,11 @@ pub const ReservationWork = struct {
     cohort_digest: [32]u8,
     missing: []const Destination,
 
-    pub const max_bytes = 512 * 1024;
+    // Recovery may need every voter in one response. Keep the identity and
+    // scope budget, plus each endpoint and ML-DSA verifier. JSON may encode
+    // bytes as decimal arrays or strings with six-byte escapes.
+    pub const max_bytes = 512 * 1024 + replica_cohort.max_replicas * 6 *
+        (birth.PointRoute.max_data_url_bytes + @sizeOf(signing.PqPublicKey));
 
     pub const Destination = struct {
         slot: FileSlot,
@@ -1368,6 +1372,46 @@ pub fn apply(a: std.mem.Allocator, txn: anytype, command: Command, current: Plac
     if (bytes.len > max_record_bytes) return error.CatalogCommandTooLarge;
     var buf: [192]u8 = undefined;
     try txn.put(try plan.key(&buf), bytes);
+}
+
+test "managed table file initial cohort checks enrolled voter keys against the reservation byte budget" {
+    const a = std.testing.allocator;
+    const missing = try a.alloc(ReservationWork.Destination, replica_cohort.max_replicas);
+    defer a.free(missing);
+    const cluster = "0123456789abcdef0123456789abcdef".*;
+    const work: ReservationWork = .{
+        .scope = .{
+            .range = .{ .metadata_incarnation = cluster, .metadata_group_id = 1, .group_id = 11, .namespace = .{ .table_id = 7, .shard_id = 9, .range_id = 11 } },
+            .primary_policy = @splat(11),
+            .field_policy = @splat(12),
+            .definition_digest = @splat(13),
+            .transition_generation = 1,
+        },
+        .cohort_digest = @splat(14),
+        .missing = missing,
+    };
+    // Exercise both the binary and escaped-string encodings without
+    // allocating a second copy of a maximum-size response.
+    const url_prefix = "https://store/";
+    var url: [birth.PointRoute.max_data_url_bytes]u8 = @splat('a');
+    @memcpy(url[0..url_prefix.len], url_prefix);
+    for ([_]u8{ 0xff, 0 }) |byte| {
+        for (missing, 1..) |*destination, id| {
+            destination.* = .{
+                .slot = .{
+                    .identity = .{ .metadata_incarnation = cluster, .node_id = id, .store_id = id, .root_incarnation = id, .public_key = @splat(byte), .pq_key_id = @as([32]u8, @splat(byte)) },
+                    .replica_id = id,
+                },
+                .api_url = &url,
+                .verifier = @as(signing.PqPublicKey, @splat(byte)),
+            };
+        }
+        var buffer: [4096]u8 = undefined;
+        var count = std.Io.Writer.Discarding.init(&buffer);
+        try std.json.Stringify.value(work, .{}, &count.writer);
+        try std.testing.expect(count.fullCount() > 512 * 1024);
+        try std.testing.expect(count.fullCount() <= ReservationWork.max_bytes);
+    }
 }
 
 test "managed table file acknowledgment authenticates the physical owner and current registered replica" {

@@ -30,7 +30,7 @@ pub const max_attestation_bytes = 10 * 1024;
 pub const AttestationPort = local.runtime_callback_abi.RequestPort(Scope, local.api_operation.RequestContext, Replica);
 
 pub const max_bytes = 2 * 1024 * 1024;
-const max_replicas = 255;
+pub const max_replicas = 255;
 comptime {
     // Preserve the historical envelope and accommodate every voter.
     if (max_bytes < 256 * 1024 + max_replicas * (@sizeOf(proofs.EncodedSignature) + 256) or

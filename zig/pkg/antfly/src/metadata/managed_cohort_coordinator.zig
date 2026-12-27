@@ -48,7 +48,7 @@ pub const Coordinator = struct {
             switch (page.value) {
                 .admitted => |found| return serializeAdmitted(a, request, expected, replicas, found),
                 .candidates => |plan| {
-                    if (plan.replicas == 0 or plan.replicas > 255 or plan.stores.len > cohort.AssemblyPage.store_page_size)
+                    if (plan.replicas == 0 or plan.replicas > cohort.max_replicas or plan.stores.len > cohort.AssemblyPage.store_page_size)
                         return error.InvalidCatalogRecord;
                     try requireScope(request, plan.scope);
                     if (expected) |pin| {
@@ -238,6 +238,7 @@ pub const ReservationWriter = struct {
 };
 
 pub fn reserveFiles(a: A, context: Context, transport: ReplicaTransport, work: files.ReservationWork, writer: ReservationWriter) !files.ReservationProgress {
+    if (work.missing.len > cohort.max_replicas) return error.InvalidCatalogRecord;
     var progress: files.ReservationProgress = .{ .reserved = 0, .pending = work.missing.len };
     for (work.missing) |destination| {
         try context.ensureActive();
