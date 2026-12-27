@@ -4121,6 +4121,15 @@ const Job = struct {
             return;
         }
         const managed_write = try @import("../../../pgwire/session_commands.zig").managedWrite(self.alloc, self.request.statement);
+        self.runStatement(managed_write) catch |err| {
+            if (managed_write) |request| if (request.returnsReceipt())
+                return @import("../execution/managed_relation.zig").receiptReadError(err);
+            return err;
+        };
+    }
+
+    fn runStatement(self: *Job, managed_write: ?@import("../../../pgwire/session_commands.zig").ManagedWrite) !void {
+        const profile = self.adapter.server.tenantProfile();
         if (profile != null and managed_write != null) return error.Forbidden;
         const statement = if (managed_write) |request| request.statement else self.request.statement;
         if (managed_write != null and (self.request.session_id != null or self.request.copy_input or

@@ -249,7 +249,13 @@ pub const Client = struct {
                     return error.ManagedWriteOutcomeUnknown;
                 }
                 switch (err) {
-                    error.OutOfMemory, error.Canceled, error.Cancelled, error.DeadlineExceeded => return err,
+                    error.OutOfMemory, error.Canceled, error.Cancelled => return err,
+                    error.DeadlineExceeded => {
+                        if (is_write) return err;
+                        // The per-voter read probe has a shorter deadline.
+                        try caller.ensureActive();
+                        continue;
+                    },
                     else => continue,
                 }
             };
@@ -257,9 +263,7 @@ pub const Client = struct {
                 std.mem.eql(u8, value, outcome.raft_mutation_outcome_not_proposed)
             else
                 false;
-            if ((response.status == 503 and (!is_write or not_proposed)) or
-                (is_write and response.status == 504 and not_proposed))
-            {
+            if ((response.status == 503 or response.status == 504) and (!is_write or not_proposed)) {
                 std.crypto.secureZero(u8, response.body);
                 response.deinit(a);
                 continue;
@@ -269,7 +273,7 @@ pub const Client = struct {
             }
             return response;
         }
-        if (is_write) try input.ensureActive();
+        try caller.ensureActive();
         return error.ReadUnavailable;
     }
 };
@@ -314,11 +318,12 @@ test "managed coordinator retries only definitely unsubmitted writes" {
                 try std.testing.expect(request.header(ops.write_remaining_ms_header) == null);
                 try std.testing.expect(std.mem.endsWith(u8, request.uri, ops.read_path));
                 if (self.mode == .read_forbidden) return .{ .status = 403 };
-                if (self.mode == .read_unavailable or self.calls == 1) return .{ .status = 503 };
                 if (self.mode == .read_handoff) {
-                    if (self.calls == 2) return .{ .status = 503 };
+                    if (self.calls == 1) return error.DeadlineExceeded;
+                    if (self.calls == 2) return .{ .status = 504 };
                     return .{ .status = 404, .body = try alloc.dupe(u8, "row not found") };
                 }
+                if (self.mode == .read_unavailable or self.calls == 1) return .{ .status = 503 };
                 const row: ops.Row = .{ .json = "{}", .private_value = "\x00\xff" };
                 return .{ .status = 200, .body = try row.encode(alloc) };
             }
@@ -493,6 +498,8 @@ test "managed coordinator retries only definitely unsubmitted writes" {
 
     const lookup_request: ops.Request = .{ .lookup = lookup, .expected = binding, .grant = @constCast("grant"), .decrypt = true };
     fixture = .{ .mode = .read_handoff };
+    try std.testing.expectError(error.DeadlineExceeded, client.read(a, route, lookup_request, .{ .deadline_ns = 0 }));
+    try std.testing.expectEqual(0, fixture.calls);
     try std.testing.expectEqual(null, try client.read(a, route, lookup_request, .{}));
     try std.testing.expectEqual(@as(usize, 3), fixture.calls);
     fixture = .{ .mode = .read_unavailable };

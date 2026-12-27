@@ -6984,7 +6984,14 @@ def _verified_managed_write(writer, statement, params, *, tag="UPDATE 1"):
         )
 
     def receipt(prefix):
-        cursor = command(prefix)
+        nonlocal retryable
+        try:
+            cursor = command(prefix)
+        except psycopg.errors.QueryCanceled:
+            # PREPARE and OBSERVE only read authority and receipts. The
+            # fixture sends no CancelRequest, so retry this read on expiry.
+            retryable += 1
+            return None
         assert cursor.description[0].name == "managed_write"
         (row,) = cursor.fetchall()
         return json.loads(row[0])
@@ -7015,7 +7022,10 @@ def _verified_managed_write(writer, statement, params, *, tag="UPDATE 1"):
         if not observe_first:
             try:
                 assert command(f"EXECUTE '{ticket}'").statusmessage == tag
-            except psycopg.errors.StatementCompletionUnknown:
+            except (
+                psycopg.errors.StatementCompletionUnknown,
+                psycopg.errors.QueryCanceled,
+            ):
                 # Observe before resubmitting. Never mint a fresh ticket or
                 # replay the bare statement after an ambiguous completion.
                 ambiguous += 1
@@ -7023,6 +7033,8 @@ def _verified_managed_write(writer, statement, params, *, tag="UPDATE 1"):
                 acknowledged = True
             observe_first = True
         result = receipt(f"OBSERVE '{ticket}'")
+        if result is None:
+            return None
         if result["state"] == "unknown":
             unknown += 1
             observe_first = acknowledged
@@ -7084,6 +7096,14 @@ def test_managed_update_ticket_recovery(statement, params, tag):
     observe = "OBSERVE 'original'"
     unknown = (observe, receipt("unknown"))
     applied = (observe, receipt("committed", outcome="applied", term="3", index="7"))
+    read_deadline = psycopg.errors.QueryCanceled()
+    run([("PREPARE", read_deadline), prepare, lost, (observe, read_deadline), applied])
+    run([prepare, acknowledged, (observe, read_deadline), applied])
+    run([prepare, ("EXECUTE 'original'", psycopg.errors.QueryCanceled()), applied])
+    run(
+        [prepare, lost, (observe, psycopg.errors.InternalError_())],
+        psycopg.errors.InternalError_,
+    )
     run([prepare, lost, applied])
     run([prepare, lost, unknown, acknowledged, applied])
     run([prepare, acknowledged, unknown, applied])

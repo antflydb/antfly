@@ -307,7 +307,7 @@ fn AdapterFor(comptime Group: type) type {
         };
 
         fn readPrivacy(self: *Group, capture: *PrivacyCapture) !void {
-            _ = try self.captureReadCut(capture);
+            _ = self.captureReadCut(capture) catch |err| return readAvailabilityError(err);
         }
 
         fn privacyPolicyBinding(raw: *anyopaque, name: []const u8, request: operation.RequestContext) !api.PrivacyPolicyBinding {
