@@ -69,6 +69,148 @@ from test_post_quantum_ingress import (
 )
 
 
+def _managed_write_headers():
+    # Match WriteBudget.init(3000, null). Only observation of an already
+    # admitted command can use the second half of the exchange budget.
+    return {
+        **internal_service_headers(),
+        "X-Antfly-Managed-Write-Remaining-Ms": "2900",
+        "X-Antfly-Managed-Write-Observe-Ms": "5900",
+    }
+
+
+def _observe_managed_point(post, peers, request):
+    for peer in peers:
+        try:
+            reply = post(
+                peer + "/internal/v1/managed/point-read-v1",
+                headers=internal_service_headers(),
+                json=request,
+                timeout=5,
+            )
+        except (requests.ConnectionError, requests.Timeout):
+            continue
+        if reply.status_code in (503, 504):
+            continue
+        reply.raise_for_status()
+        magic, state, term, index, outcome, cut = struct.unpack(
+            ">8sBQQBQ", reply.content
+        )
+        assert magic == b"AFMOPR01"
+        assert cut > 0 and cut >= request["operation"]["observed_index"]
+        if state == 4:
+            assert term > 0 and index > 0 and 1 <= outcome <= 7
+        else:
+            assert state in (1, 2, 3) and (term, index, outcome) == (0, 0, 0)
+        return (state, term, index, outcome), cut
+    return None
+
+
+def _try_identified_managed_write(post, peers, request):
+    """Use the same operation identity across owner changes and lost replies."""
+    assert request["operation"] is not None
+    for peer in peers:
+        try:
+            reply = post(
+                peer + "/internal/v1/managed/point-write-v1",
+                headers=_managed_write_headers(),
+                json=request,
+                timeout=8,
+            )
+        except (requests.ConnectionError, requests.Timeout):
+            pass
+        else:
+            evidence = reply.headers.get("X-Antfly-Raft-Mutation-Outcome")
+            if reply.status_code in (503, 504) and evidence == "not-proposed-v1":
+                continue
+            if reply.status_code == 200:
+                assert evidence == "committed-v1"
+                receipt = reply.json()
+                assert receipt["term"] > 0 and receipt["index"] > 0
+                assert receipt["rows_affected"] in (0, 1)
+                return peer, receipt
+            assert reply.status_code == 504 and evidence == "unknown-v1", (
+                reply.status_code,
+                evidence,
+                reply.text,
+            )
+
+        # An observation failure cannot authorize a new submission. Only a
+        # successful quorum read can return unknown for this exact identity.
+        lookup = {k: request[k] for k in ("lookup", "expected", "grant", "operation")}
+        observed = wait_until(
+            lambda lookup=lookup: _observe_managed_point(post, peers, lookup),
+            timeout_s=15,
+            interval_s=0.25,
+        )
+        assert observed is not None, (
+            "managed write receipt unavailable after submission"
+        )
+        (state, term, index, outcome), _ = observed
+        if state == 1:
+            return None
+        assert state == 4 and outcome in (1, 6), observed
+        return peer, {"term": term, "index": index, "rows_affected": int(outcome == 1)}
+    return None
+
+
+def test_managed_point_receipt_reconciles_only_the_original_operation(monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "internal_service_headers", dict)
+    peers = ["http://a", "http://b"]
+    request = {
+        "expected": {"group_id": 4},
+        "lookup": {"key_hex": "ff"},
+        "grant": "test",
+        "operation": {"id": [8] * 16, "observed_index": 12},
+        "condition": {"absent": {}},
+        "row": {"json": "{}"},
+    }
+    header = "X-Antfly-Raft-Mutation-Outcome"
+    pending = Mock(status_code=504, headers={header: "unknown-v1"})
+
+    def observation(state, term=0, index=0, outcome=0, cut=19):
+        return Mock(
+            status_code=200,
+            content=struct.pack(
+                ">8sBQQBQ", b"AFMOPR01", state, term, index, outcome, cut
+            ),
+        )
+
+    for loss, outcome, rows in ((pending, 1, 1), (requests.Timeout(), 6, 0)):
+        post = Mock(
+            side_effect=[loss, Mock(status_code=503), observation(4, 3, 17, outcome)]
+        )
+        _, receipt = _try_identified_managed_write(post, peers, request)
+        assert receipt == {"term": 3, "index": 17, "rows_affected": rows}
+        write, first, second = post.call_args_list
+        assert write.args[0].endswith("/point-write-v1")
+        assert write.kwargs["headers"]["X-Antfly-Managed-Write-Observe-Ms"] == "5900"
+        for read in (first, second):
+            assert read.args[0].endswith("/point-read-v1")
+            assert read.kwargs["json"] == {
+                k: request[k] for k in ("lookup", "expected", "grant", "operation")
+            }
+    post = Mock(side_effect=[pending, observation(1)])
+    assert _try_identified_managed_write(post, peers, request) is None
+    assert post.call_count == 2
+    for invalid in (
+        observation(2),
+        observation(3),
+        observation(4, 3, 17, 2),
+        observation(4, 3, 17, 1, cut=11),
+        observation(4, 0, 17, 1),
+    ):
+        post = Mock(side_effect=[pending, invalid])
+        with pytest.raises(AssertionError):
+            _try_identified_managed_write(post, peers, request)
+        assert post.call_count == 2
+    post = Mock(return_value=pending)
+    monkeypatch.setattr(sys.modules[__name__], "wait_until", lambda *a, **kw: None)
+    with pytest.raises(AssertionError, match="receipt unavailable"):
+        _try_identified_managed_write(post, peers, request)
+    assert post.call_count == 1
+
+
 def _submit_document_batch(send, *, timeout_s):
     # This fixture talks directly to the gateway. Only its explicit
     # pre-admission 503 can be retried. requests.Response is falsey for
@@ -1331,6 +1473,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             operation=None,
             operation_lookup=tracked_lookup,
             zero_rows=False,
+            require_new_position=False,
         ):
             request = {
                 "lookup": lookup,
@@ -1350,12 +1493,21 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             if zero_rows:
                 request["condition"] = {"no_match_delete": {}}
                 request["row"] = None
+            if (
+                operation is not None
+                and not invalid_cut
+                and not expected_conflict
+                and not require_new_position
+            ):
+                return _try_identified_managed_write(
+                    requests.post, fixture_urls, request
+                )
             for url in fixture_urls:
                 response = requests.post(
                     url + "/internal/v1/managed/point-write-v1",
-                    headers=internal_service_headers(),
+                    headers=_managed_write_headers(),
                     json=request,
-                    timeout=5,
+                    timeout=8,
                 )
                 outcome = response.headers.get("X-Antfly-Raft-Mutation-Outcome")
                 if response.status_code in (503, 504) and outcome == "not-proposed-v1":
@@ -1376,33 +1528,16 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             return None
 
         def observe(operation, operation_lookup=tracked_lookup):
-            for url in fixture_urls:
-                try:
-                    response = requests.post(
-                        url + "/internal/v1/managed/point-read-v1",
-                        headers=internal_service_headers(),
-                        json={
-                            "lookup": operation_lookup,
-                            "expected": route["range"],
-                            "grant": self.managed_relational_grant(
-                                route, "write", operation
-                            ),
-                            "operation": operation,
-                        },
-                        timeout=5,
-                    )
-                except (requests.ConnectionError, requests.Timeout):
-                    continue
-                if response.status_code in (503, 504):
-                    continue
-                response.raise_for_status()
-                magic, state, term, index, outcome, cut = struct.unpack(
-                    ">8sBQQBQ", response.content
-                )
-                assert magic == b"AFMOPR01"
-                assert cut > 0 and cut >= operation["observed_index"]
-                return (state, term, index, outcome), cut
-            return None
+            return _observe_managed_point(
+                requests.post,
+                fixture_urls,
+                {
+                    "lookup": operation_lookup,
+                    "expected": route["range"],
+                    "grant": self.managed_relational_grant(route, "write", operation),
+                    "operation": operation,
+                },
+            )
 
         committed = wait_until(write, timeout_s=20, interval_s=0.25)
         assert committed is not None, self.debug_logs()
@@ -1439,7 +1574,11 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         tracked = wait_until(lambda: write(operation=operation), timeout_s=20)
         assert tracked is not None, self.debug_logs()
         # The retry uses the original absence predicate after that row exists.
-        repeated = wait_until(lambda: write(operation=operation), timeout_s=20)
+        # This assertion requires the duplicate proposal's new position.
+        # Looking up the original receipt would prove only its first commit.
+        repeated = wait_until(
+            lambda: write(operation=operation, require_new_position=True), timeout_s=20
+        )
         assert repeated is not None, self.debug_logs()
         assert repeated[1]["index"] > tracked[1]["index"] > receipt["index"]
         different = {
@@ -5113,68 +5252,30 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                                     ).digest()
                                 ),
                             }
-                            rejected = {}
 
                             def write():
-                                for peer in peers:
-                                    response = session.post(
-                                        peer + "/internal/v1/managed/point-write-v1",
-                                        headers=internal_service_headers(),
-                                        json={
-                                            "lookup": {
-                                                **lookup,
-                                                "key_hex": key.encode().hex(),
-                                            },
-                                            "expected": route["range"],
-                                            "grant": cluster.managed_relational_grant(
-                                                route, "write", operation
-                                            ),
-                                            "condition": {"absent": {}},
-                                            "operation": operation,
-                                            "row": row,
+                                return _try_identified_managed_write(
+                                    session.post,
+                                    peers,
+                                    {
+                                        "lookup": {
+                                            **lookup,
+                                            "key_hex": key.encode().hex(),
                                         },
-                                        timeout=15,
-                                    )
-                                    disposition = response.headers.get(
-                                        "X-Antfly-Raft-Mutation-Outcome"
-                                    )
-                                    # A timeout may have committed. Retry the
-                                    # same logical operation and let the
-                                    # durable receipt resolve any ambiguity.
-                                    if (
-                                        response.status_code in (503, 504)
-                                        and disposition == "not-proposed-v1"
-                                    ) or (
-                                        response.status_code == 504
-                                        and disposition == "unknown-v1"
-                                        and response.text
-                                        == "ManagedWriteOutcomeUnknown"
-                                    ):
-                                        rejected[peer] = (
-                                            response.status_code,
-                                            response.text,
-                                        )
-                                        continue
-                                    return response
-                                return None
+                                        "expected": route["range"],
+                                        "grant": cluster.managed_relational_grant(
+                                            route, "write", operation
+                                        ),
+                                        "condition": {"absent": {}},
+                                        "operation": operation,
+                                        "row": row,
+                                    },
+                                )
 
-                            response = wait_until(
-                                write,
-                                timeout_s=30,
-                                interval_s=0.25,
-                                ready_when=lambda result: result is not None,
-                            )
-                            assert response is not None, (
-                                key,
-                                rejected,
-                                cluster.debug_logs(),
-                            )
-                            assert response.status_code == 200, (key, response.text)
-                            receipt = response.json()
+                            result = wait_until(write, timeout_s=30, interval_s=0.25)
+                            assert result is not None, (key, cluster.debug_logs())
+                            _, receipt = result
                             assert receipt["rows_affected"] == 1, key
-                            assert (
-                                int(receipt["term"]) > 0 and int(receipt["index"]) > 0
-                            ), key
 
                         yield write_row
 
