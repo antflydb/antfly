@@ -2898,3 +2898,34 @@ without issuing another cancellation, checks and reclaims an installed
 copy and finishes a new rewrap. The local lifecycle, simulated cloud,
 transport, kind fixture and recovery suites passed 3,746 tests and 310
 subtests. These checks used local binaries and simulated provider evidence.
+
+### Stripped Debug cluster evidence for encrypted replacement
+
+Using the packaged server `68e7471ed32e` built at `43c22da045`, four
+frozen table cases passed on loopback in 384 seconds. They covered a
+Raft replacement, a Raft voter catching up from a checkpoint, and
+QuePaxa replacement with either a checkpoint or full retained history.
+These cases exercise the existing table replica protocols. The separate
+managed checkpoint successor protocol still needs live publication.
+
+On the same binary, Raft rollback retention and QuePaxa session reconnect
+passed together in 429 seconds. A normal rollback must return an idle
+wire state. If the reply is uncertain the probe follows only the original
+transaction ID to a durable abort and closes without sending another SQL
+command. Eight offline cases at `ea9e5da80d` cover clean and stale replies,
+reconciled aborts and unresolved receipts.
+
+With server `afa57497c2ff`, the 512-row clustered managed range workload
+passed in 1,272 seconds. Direct dense and full-text merge tests passed
+on both backends in 91 seconds with a cold reopen of all six remaining
+replicas. The mixed generated and external LEANN tests passed together
+in 97 seconds after a stale voter rejoined. Raft finalized the guarded
+merge and released the donor. QuePaxa preserved all three groups by
+rolling back the ineligible request. That case verifies rollback only.
+Separate QuePaxa online relational and full-text merge tests passed with
+three or five voters in 99 seconds.
+
+At `657b52d790` the retained backup suite passed 860 tests. It now injects
+an error at the final directory sync after a restore publishes its refs.
+Verification cannot issue a receipt until the locked root sync succeeds,
+including when the original blob store has gone offline.
