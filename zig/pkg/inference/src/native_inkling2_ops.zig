@@ -326,6 +326,12 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         const logits = try prompt_ops.prefill(cb, plan, allocator, &model, if (tower) |*t| t else null, &seq, prompt, rows_cap, &timing);
         var next = try S.choose(cb, allocator, &model, logits);
         const first_token = now();
+        // The stage profile covers the prompt only.
+        inkling2.Profile.print();
+        inkling2.Profile.reset();
+        const profiling = inkling2.Profile.enabled;
+        inkling2.Profile.enabled = false;
+        defer inkling2.Profile.enabled = profiling;
         S.sample_ns = 0;
         out.clearRetainingCapacity();
         while (out.items.len < max_tokens) {

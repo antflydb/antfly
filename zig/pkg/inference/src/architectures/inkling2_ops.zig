@@ -516,6 +516,47 @@ fn attentionRowByRow() bool {
     return !std.mem.eql(u8, chosen, "rows");
 }
 
+/// Synchronized stage times of eager forwards under
+/// `ANTFLY_INKLING2_OPS_PROFILE=1`: each mark waits for the device and
+/// charges the time since the previous mark to a stage, so stages add up
+/// to the forward (diagnostics only; a plan's forwards are not marked).
+pub const Profile = struct {
+    pub const Stage = enum { inputs, projections, attention, output, convolution, router, experts, stack, head };
+    pub var ns: [@typeInfo(Stage).@"enum".field_names.len]u64 = @splat(0);
+    pub var enabled: ?bool = null;
+    var last: u64 = 0;
+
+    pub fn on() bool {
+        if (enabled == null) enabled = @import("antfly_platform").env.getenvBool("ANTFLY_INKLING2_OPS_PROFILE");
+        return enabled.?;
+    }
+
+    fn start(cb: *const ComputeBackend) void {
+        if (!on() or plan_mod.PlanCompute.fromBackend(cb) != null) return;
+        cb.synchronize() catch {};
+        last = @import("antfly_platform").time.monotonicNs();
+    }
+
+    fn mark(cb: *const ComputeBackend, stage: Stage) void {
+        if (!on() or plan_mod.PlanCompute.fromBackend(cb) != null) return;
+        cb.synchronize() catch {};
+        const now = @import("antfly_platform").time.monotonicNs();
+        ns[@backingInt(stage)] += now -| last;
+        last = now;
+    }
+
+    pub fn reset() void {
+        ns = @splat(0);
+    }
+
+    pub fn print() void {
+        if (!on()) return;
+        std.debug.print("inkling2-ops profile ms:", .{});
+        for (std.enums.values(Stage), ns) |stage, value| std.debug.print(" {s}={d:.1}", .{ @tagName(stage), @as(f64, @floatFromInt(value)) / 1e6 });
+        std.debug.print("\n", .{});
+    }
+};
+
 /// Temporaries of one step, freed together.
 const Step = struct {
     cb: *const ComputeBackend,
@@ -899,6 +940,7 @@ const Step = struct {
             }
         }
 
+        Profile.mark(self.cb, .inputs);
         const heads: u32 = text.num_attention_heads;
         const q_width = heads * @as(u32, text.head_dim);
         const kv_width = @as(u32, text.num_key_value_heads) * text.head_dim;
@@ -915,6 +957,7 @@ const Step = struct {
             try self.project(inputs[1], layer.key, hidden_width, widths[4..6], parts[4..6]);
             try self.project(inputs[2], layer.value, hidden_width, widths[6..8], parts[6..8]);
         }
+        Profile.mark(self.cb, .projections);
         const q = parts[0].?;
         const r = parts[1].?;
         const gate = parts[2].?;
@@ -965,11 +1008,15 @@ const Step = struct {
             .epsilon = text.rms_norm_eps,
         };
         if (self.rows == 1 or self.wide or !attentionRowByRow()) {
+            Profile.mark(self.cb, .projections);
             const result = (try self.cb.pagedRelativeAttention(&request)) orelse return error.UnsupportedOperation;
             const heads_out = try self.keep(result.output);
             self.adopt(ordinal, 0, result.next_key_history);
             self.adopt(ordinal, 1, result.next_value_history);
-            return self.linear(heads_out, layer.out, q_width, hidden_width, false);
+            Profile.mark(self.cb, .attention);
+            const out = try self.linear(heads_out, layer.out, q_width, hidden_width, false);
+            Profile.mark(self.cb, .output);
+            return out;
         }
         // One attention call per row, each the call a one-row decode step at
         // that position would make: the K/V stencil carries its history from
@@ -1018,6 +1065,8 @@ const Step = struct {
         })) orelse return error.UnsupportedOperation;
         _ = try self.keep(routes.ids);
         _ = try self.keep(routes.weights);
+        Profile.mark(self.cb, .router);
+        defer Profile.mark(self.cb, .experts);
         return self.need(try self.cb.moeRoutedExperts(&.{
             .layer_index = index,
             .input = input,
@@ -1052,6 +1101,7 @@ const Step = struct {
         const mark = self.temps.items.len;
         const projected = try self.attention(visit, ordinal);
         const attn = try self.tapConv(ordinal, 2, projected, layer.attn_taps);
+        Profile.mark(self.cb, .convolution);
         const boundary = index % text.n_layers_per_attn_res_block == 0;
         const completed = self.depth + @intFromBool(boundary);
         const previous = if (boundary) null else try self.block(self.depth);
@@ -1059,8 +1109,10 @@ const Step = struct {
             try self.controller(index, .mlp, try self.mix(attn, previous, completed + 1, layer.mlp_query, null), layer.mlp_norm)
         else
             try self.mix(attn, previous, completed + 1, layer.mlp_query, layer.mlp_norm);
+        Profile.mark(self.cb, .inputs);
         const expert_output = try self.experts(index, expert_input);
         const mlp = try self.tapConv(ordinal, 3, expert_output, layer.mlp_taps);
+        Profile.mark(self.cb, .convolution);
         const sum = try self.need(try self.cb.residualSum3(&.{
             .previous = if (boundary) null else try self.block(completed),
             .a = attn,
@@ -1068,6 +1120,7 @@ const Step = struct {
             .values = self.hidden() * self.rows,
         }));
         try self.copyRows(self.seq.stack, completed * self.rows, sum, 0, self.rows);
+        Profile.mark(self.cb, .stack);
         self.depth = completed;
         // The visit's results are in the stack and the next histories, so
         // its temporaries go back now: a backend that reuses released
@@ -1408,6 +1461,7 @@ fn stageInput(state: *Step, forward: *const ComputeBackend, input: Input) !void 
 fn appendRows(state: *Step, forward: *const ComputeBackend, input: Input, framed: bool) !CT {
     const model = state.model;
     const text = model.text;
+    Profile.start(forward);
     try stageInput(state, forward, input);
     for (model.schedule, 0..) |visit, ordinal| {
         // One compute encoder per visit rather than one per kernel.
@@ -1423,6 +1477,7 @@ fn appendRows(state: *Step, forward: *const ComputeBackend, input: Input, framed
     const normalized = try state.mix(try state.block(state.depth), null, state.depth + 1, model.output_query, model.final_norm);
     // Only the last row's logits are read: the token after the append.
     const last = if (state.rows == 1) normalized else try state.rowsView(normalized, state.rows - 1, 1, text.hidden_size);
+    defer Profile.mark(forward, .head);
     return (try forward.bf16Linear(&.{
         .input = last,
         .weight = model.unembed,

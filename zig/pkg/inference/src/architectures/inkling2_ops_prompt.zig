@@ -70,6 +70,8 @@ fn promptRows(cb: *const ComputeBackend, plan: ?*plan_mod.PlanCompute, allocator
         if (rgb.width != item.image.width or rgb.height != item.image.height) return error.InvalidInkling2Image;
         const encoder = tower orelse return error.InvalidInkling2Image;
         const rows = if (plan) |p| try vision_ops.encodePlanned(cb, p, encoder, rgb.data, rgb.width, rgb.height) else try vision_ops.encode(cb, encoder, rgb.data, rgb.width, rgb.height);
+        // Under the stage profile, the tower's time is its device time.
+        if (inkling2.Profile.on()) try cb.synchronize();
         timing.encode_ns += clock.monotonicNs() - encode_started;
         try parts.ensureUnusedCapacity(allocator, 1);
         parts.appendAssumeCapacity(rows);
