@@ -29,46 +29,11 @@ alone cannot establish a hosted identity or attest a production rollout.
 """
 
 import hashlib
-import re
 from urllib.parse import quote
 
-from . import transport
-from .authority import read_verified_document
+from . import object_transport
 from .evidence import timestamp
-
-
-def require_scope(deployment, run_id):
-    if not all(
-        isinstance(value, str)
-        and value
-        and value.isprintable()
-        and value.strip() == value
-        for value in (deployment, run_id)
-    ):
-        raise ValueError("expected deployment and run ID for GCS transport")
-
-
-def validate_pins(config, base):
-    if not isinstance(config, dict) or config.keys() != {
-        "deployment",
-        "run_id",
-        "plan",
-        "plan_sha256",
-        "evidence",
-        "evidence_sha256",
-    }:
-        raise ValueError("invalid GCS transport pins")
-    require_scope(config["deployment"], config["run_id"])
-    for field in ("plan", "evidence"):
-        path, digest = config[field], config[field + "_sha256"]
-        if (
-            not isinstance(path, str)
-            or not path.strip()
-            or not isinstance(digest, str)
-            or not re.fullmatch("[0-9a-f]{64}", digest)
-        ):
-            raise ValueError("invalid GCS transport path or digest")
-        config[field] = (base / path).absolute()
+from .object_transport import require_scope as require_scope
 
 
 def request_digest(request_id):
@@ -91,44 +56,15 @@ def generation_digest(bucket, name, generation):
     return hashlib.sha256(resource.encode()).hexdigest()
 
 
-def check_freshness(receipt, now):
-    elapsed = (now - timestamp(receipt["oldest_observation"])).total_seconds()
-    if not 0 <= elapsed <= receipt["max_age_seconds"]:
-        raise ValueError("GCS recovery transport evidence expired")
-
-
 def verify(config, restores, observations, now):
     """Consume only successful restores already replayed against the audited inventory."""
-
-    def document(field):
-        return read_verified_document(
-            observations(config[field]),
-            config[field + "_sha256"],
-            f"GCS transport {field} digest differs from plan",
-        )
-
-    plan, evidence = document("plan"), document("evidence")
-    verified = transport.verify(plan, evidence, now)
-    if (
-        any(verified[field] != config[field] for field in ("deployment", "run_id"))
-        or "required_service_probes" not in plan
-    ):
-        raise ValueError("GCS transport deployment, run or required probes differ")
-    requests = {}
-    for row in verified["verified_requests"]:
-        if row["operation"] != "storage.objects.get":
-            continue
-        resource = row["resource_sha256"]
-        if row["authority"] != "storage.googleapis.com:443" or resource in requests:
-            raise ValueError("unexpected or duplicate GCS recovery route")
-        requests[resource] = row
-    oldest = min(hop["observed_at"] for hop in verified["verified_hops"])
-    if not restores:
-        raise ValueError("missing GCS restores for transport qualification")
+    plan, verified = object_transport.verify(config, observations, now)
+    requests = object_transport.requests(plan, verified, "storage.objects.get")
     for resource, start, end, media in restores:
         row = requests.pop(resource, None)
         if (
             row is None
+            or row["authority"] != "storage.googleapis.com:443"
             or not isinstance(media, dict)
             or media.keys()
             != {
@@ -148,17 +84,8 @@ def verify(config, restores, observations, now):
             for side in ("client", "server")
         ):
             raise ValueError("GCS request outside media download interval")
-        oldest = min(oldest, start)
     if requests:
         raise ValueError("GCS transport inventory includes unmatched generations")
-    receipt = {
-        **{
-            field: config[field]
-            for field in ("deployment", "run_id", "plan_sha256", "evidence_sha256")
-        },
-        "matched_generations": len(restores),
-        "oldest_observation": oldest,
-        "max_age_seconds": plan["max_age_seconds"],
-    }
-    check_freshness(receipt, now)
-    return receipt
+    return object_transport.receipt(
+        config, plan, verified, [row[1] for row in restores], now
+    )

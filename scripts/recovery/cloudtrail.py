@@ -22,7 +22,8 @@ import re
 import zlib
 from contextlib import closing, contextmanager
 
-from .authority import inventory_call, open_pinned, pin_file
+from . import object_transport, s3_transport
+from .authority import digest_pinned, inventory_call, open_pinned, pin_file
 from .aws import complete_listing
 from .aws_inventory import kms_key_in_region, s3_version_ref
 from .evidence import VerificationError, canonical_json_sha256, unique_fields
@@ -162,11 +163,11 @@ def _events(logs):
 
 
 @contextmanager
-def cloudtrail_records(paths):
+def cloudtrail_records(paths, *, observations=pin_file):
     # Pin all logs before the first event. A write and its recovery read
     # often arrive in separate files on the same mounted inventory.
     try:
-        logs = [(pin_file(path), str(path).endswith(".gz")) for path in paths]
+        logs = [(observations(path), str(path).endswith(".gz")) for path in paths]
         with inventory_call(pin for pins, _ in logs for pin in pins):
             with closing(_events(logs)) as events:
                 yield events
@@ -211,7 +212,7 @@ def _event_digest(event):
         raise VerificationError("invalid CloudTrail event") from None
 
 
-def _transfer_evidence(event):
+def _transfer_evidence(event, *, scoped=False):
     # Multipart uploads can have thousands of events. Retain the fields
     # needed for admission and a commitment to the entire original event
     # so even a difference in discarded metadata invalidates a duplicate.
@@ -225,7 +226,7 @@ def _transfer_evidence(event):
     ):
         evidence[field] = event.get(field)
     for section, fields in (
-        ("userIdentity", ("arn", "invokedBy")),
+        ("userIdentity", ("arn", "invokedBy", "principalId")),
         (
             "requestParameters",
             ("bucketName", "key", "versionId", "uploadId", "partNumber"),
@@ -234,6 +235,23 @@ def _transfer_evidence(event):
     ):
         values = event.get(section) or {}
         evidence[section] = {key: values[key] for key in fields if key in values}
+    response = event.get("responseElements")
+    if response is not None:
+        if not isinstance(response, dict):
+            raise VerificationError("invalid S3 response elements")
+        for name, value in response.items():
+            if name.lower() == "x-amz-version-id":
+                if "version_id" in evidence:
+                    raise VerificationError("ambiguous S3 response version")
+                evidence["version_id"] = value
+    if scoped:
+        for field in ("eventTime", "requestID", "recipientAccountId"):
+            evidence[field] = event.get(field)
+        tls = event.get("tlsDetails") or {}
+        evidence["host"] = tls.get("clientProvidedHostHeader")
+        data = event.get("additionalEventData")
+        if isinstance(data, dict):
+            evidence["bytes"] = data.get("bytesTransferredOut")
     for field in ("errorCode", "errorMessage"):
         if field in event:
             evidence[field] = True
@@ -251,7 +269,10 @@ def verify_s3_tls(
     *,
     multipart=None,
     recovery_version=None,
+    recovery_transport=None,
 ):
+    if recovery_transport is not None and recovery_version is None:
+        raise VerificationError("S3 recovery transport requires an explicit version")
     if recovery_version is not None:
         s3_version_ref("", key, recovery_version)
     elif not valid_object_text(key):
@@ -329,7 +350,9 @@ def verify_s3_tls(
             or event_id in additional_attempts
             or event_id in selected
         ):
-            evidence = _transfer_evidence(event)
+            evidence = _transfer_evidence(
+                event, scoped=recovery_transport is not None and event_id in event_ids
+            )
             if event_id in unscoped_ids or (
                 event_id in selected and selected[event_id] != evidence
             ):
@@ -368,6 +391,19 @@ def verify_s3_tls(
             "principal": principal,
             **verify_cloudtrail_tls(event, label, tls_policy),
         }
+        # A version pinned in the GET must also agree with any version
+        # observed in the PUT or completion response, including retries.
+        if (
+            recovery_version is not None
+            and "version_id" in event
+            and (
+                operation in ("PutObject", "CompleteMultipartUpload")
+                or principal == recovery[1]
+            )
+        ):
+            if event["version_id"] != recovery_version:
+                raise VerificationError("S3 response differs from the expected version")
+            result["version"] = recovery_version
         if (
             operation in ("GetObject", "HeadObject")
             and principal == recovery[1]
@@ -405,6 +441,24 @@ def verify_s3_tls(
                 }
             )
     report["object_key"] = key
+    if recovery_transport is not None:
+        # The restore CLI performs one full GET. A second successful read
+        # on this drill key and session makes that correlation ambiguous.
+        if any(
+            row["operation"] == "GetObject" and row["succeeded"]
+            for row in report.get("additional_attempts", ())
+        ):
+            raise VerificationError("ambiguous S3 recovery GET")
+        report["recovery_transport"] = s3_transport.verify(
+            recovery_transport,
+            region,
+            bucket,
+            key,
+            recovery_version,
+            selected[writer[0]],
+            selected[recovery[0]],
+            tls_policy,
+        )
     if multipart is None:
         return report
 
@@ -435,6 +489,85 @@ def verify_s3_tls(
         )
     report["parts"] = part_reports
     return report
+
+
+def verify_s3_recovery(config, restores, observations, now):
+    """Join an entire retirement scope to one streamed replay of its approved logs."""
+    plan, checked = object_transport.verify(config, observations, now)
+    downloads = s3_transport.bind(plan, checked, restores, now)
+    logs = {}
+    for log in config["cloudtrail"]:
+        pins = observations(log["path"])
+        if digest_pinned(pins) != log["sha256"]:
+            raise VerificationError("CloudTrail digest differs from plan")
+        logs[log["path"]] = pins
+    with cloudtrail_records(logs, observations=logs.__getitem__) as records:
+        _verify_s3_recovery_reads(records, downloads)
+    proof = object_transport.receipt(
+        config, plan, checked, [row["started_at"] for row in restores], now
+    )
+    proof["cloudtrail_log_sha256"] = sorted(
+        log["sha256"] for log in config["cloudtrail"]
+    )
+    return proof
+
+
+def _verify_s3_recovery_reads(records, downloads):
+    sessions = {(bucket, key, principal) for bucket, key, _, principal in downloads}
+    requests = {d.request["request_id"] for d in downloads.values()}
+    complete, other, seen = set(), set(), {}
+    for event in records:
+        event_id = event.get("eventID")
+        request_id = event.get("requestID")
+        operation = event.get("eventName")
+        params = event.get("requestParameters") or {}
+        principal = (event.get("userIdentity") or {}).get("arn")
+        is_expected = isinstance(request_id, str) and request_id in requests
+        related = (
+            event.get("eventSource") == "s3.amazonaws.com"
+            and operation in ("GetObject", "HeadObject")
+            and (params.get("bucketName"), params.get("key"), principal) in sessions
+        )
+        if not related and not is_expected:
+            if event_id in seen:
+                raise VerificationError("conflicting CloudTrail recovery event")
+            if event_id:
+                other.add(event_id)
+            continue
+        if not event_id or event_id in other:
+            raise VerificationError("missing or conflicting CloudTrail recovery event")
+        row = _transfer_evidence(event, scoped=True)
+        if event_id in seen:
+            if seen[event_id] != row["sha256"]:
+                raise VerificationError("conflicting CloudTrail recovery event")
+            continue
+        seen[event_id] = row["sha256"]
+        download = downloads.get(s3_transport.selector(row))
+        if (
+            not related
+            or download is None
+            or row["eventType"] != "AwsApiCall"
+            or row["eventCategory"] != "Data"
+            or ("version_id" in row and row["version_id"] != params.get("versionId"))
+        ):
+            raise VerificationError("S3 request differs from the recovery inventory")
+        # Keep retries and metadata probes in scope, but never credit them
+        # as the independently observed full-object transfer.
+        policy = download.terminal["policy"]
+        if policy == "require_mlkem1024_mldsa87":
+            policy = "require_mlkem1024"
+        verify_cloudtrail_tls(row, "S3 recovery", policy)
+        if operation != "GetObject" or "errorCode" in row or "errorMessage" in row:
+            download.confirm_session(row)
+            if is_expected:
+                raise VerificationError("expected a successful S3 GET")
+            continue
+        download.confirm_get(row)
+        if request_id in complete:
+            raise VerificationError("ambiguous S3 recovery GET")
+        complete.add(request_id)
+    if complete != requests:
+        raise VerificationError("missing CloudTrail recovery GET")
 
 
 def verify_kms_tls(audit, region, key_arn, writer, recovery, tls_policy):

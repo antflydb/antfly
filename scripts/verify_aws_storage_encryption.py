@@ -28,6 +28,7 @@ from contextlib import contextmanager
 from copy import copy as copy_args
 from pathlib import Path
 
+from recovery import s3_transport
 from recovery.aws_inventory import (
     BACKUP_VAULT_ARN,
     RECOVERY_POINT_ARN,
@@ -671,11 +672,18 @@ def verify_object(
     object_key,
     *,
     download=None,
+    media_scope=None,
 ):
     scope = ["--bucket", bucket, "--expected-bucket-owner", owner]
     algorithm, enabled = verify_bucket_key(audit, scope, bucket_key)
     return read_s3_version(
-        recover, scope, key, version, object_key, download=download
+        recover,
+        scope,
+        key,
+        version,
+        object_key,
+        download=download,
+        media_scope=media_scope,
     ) | {
         "bucket": bucket,
         "bucket_owner": owner,
@@ -697,7 +705,15 @@ def valid_s3_object(row):
 
 
 def read_s3_version(
-    recover, scope, key, version, object_key, *, download=None, listing_etag=None
+    recover,
+    scope,
+    key,
+    version,
+    object_key,
+    *,
+    download=None,
+    listing_etag=None,
+    media_scope=None,
 ):
     obj = [*scope, "--key", key]
     if version:
@@ -724,6 +740,10 @@ def read_s3_version(
         content_range = None
         if head["ContentLength"] != size:
             raise VerificationError("retained archive size differs from the inventory")
+    if media_scope is not None:
+        if download is None or version is None:
+            raise VerificationError("S3 transport requires a complete pinned download")
+        started_at = audit_timestamp()
     result = recover(
         "s3api",
         "get-object",
@@ -733,6 +753,17 @@ def read_s3_version(
         head["ETag"],
         str(output_path),
     )
+    media = {}
+    if media_scope is not None:
+        completed_at = audit_timestamp()
+        if completed_at < started_at:
+            raise VerificationError("clock moved backwards during S3 download")
+        media = {
+            "environment": "s3",
+            "media_request": dict(
+                media_scope, started_at=started_at, completed_at=completed_at
+            ),
+        }
     if (
         not valid_s3_object(result)
         or result["ContentLength"] != size
@@ -743,6 +774,7 @@ def read_s3_version(
     ):
         raise VerificationError("object changed or recovery read failed verification")
     return {
+        **media,
         "object_key": key,
         "version": pinned,
         "etag": head["ETag"],
@@ -865,6 +897,9 @@ def verify_s3_managed_restore(audit, recover, args):
 
 def verify_s3_restore(audit, recover, args, *, managed):
     s3_version_ref("", args.object_key, args.version_id)
+    media_scope = s3_transport.scope(
+        getattr(args, "deployment", None), getattr(args, "run_id", None)
+    )
     recovery = ArchiveRecovery(args, managed=managed)
     args = recovery.args
     audit = recovery.provider_request(audit)
@@ -882,6 +917,7 @@ def verify_s3_restore(audit, recover, args, *, managed):
             args.bucket_key_arn,
             args.object_key_arn,
             download=(archive, args.archive_size),
+            media_scope=media_scope,
         )
 
         return {
@@ -1385,6 +1421,13 @@ def main(argv=None):
         default=900,
         help="Total time budget for provider checks, download and local recovery",
     )
+    for mode in (s3_restore, managed_restore):
+        mode.add_argument(
+            "--deployment", help="deployment in the independent transport plan"
+        )
+        mode.add_argument(
+            "--run-id", help="transport run ID, required with --deployment"
+        )
     retirement = modes.add_parser(
         "s3-retirement",
         help="audit every retained AFE version in a dedicated S3 prefix for retirement dependencies",
@@ -1437,7 +1480,16 @@ def main(argv=None):
     s3_tls.add_argument("--object-key", required=True)
     s3_tls.add_argument(
         "--recovery-version-id",
-        help="require all matching GetObject calls to select this retained version",
+        help="check all matching recovery reads and observed write versions against this retained version",
+    )
+    s3_tls.add_argument(
+        "--recovery-transport",
+        type=Path,
+        help="manifest pinning a scoped restore report, transport plan and independent endpoint observations for the full GetObject",
+    )
+    s3_tls.add_argument(
+        "--recovery-transport-sha256",
+        help="approved SHA-256 of --recovery-transport, required together",
     )
     s3_tls.add_argument("--upload-id", help="S3 multipart upload ID")
     s3_tls.add_argument(
@@ -1530,7 +1582,12 @@ def main(argv=None):
             multipart = (
                 None if args.upload_id is None else (args.upload_id, args.part_count)
             )
-            with cloudtrail_records(args.cloudtrail_log) as records:
+            with (
+                s3_transport.inputs(
+                    args.recovery_transport, args.recovery_transport_sha256
+                ) as inputs,
+                cloudtrail_records(args.cloudtrail_log) as records,
+            ):
                 report = verify_s3_tls(
                     records,
                     args.region,
@@ -1541,6 +1598,7 @@ def main(argv=None):
                     args.tls_policy,
                     multipart=multipart,
                     recovery_version=args.recovery_version_id,
+                    recovery_transport=inputs,
                 )
         else:
 

@@ -75,10 +75,13 @@ from pathlib import Path
 
 from recovery import (
     azure_inventory,
+    cloudtrail,
     gcs_native,
     gcs_transport,
     managed,
+    object_transport,
     raft_rotation,
+    s3_transport,
     tenant_backups,
     tenant_restore,
     voter_rotation,
@@ -412,9 +415,11 @@ def read_plan(raw, base):
                 if not string_set(entry["retiring_archive_keys"]):
                     raise ValueError("expected GCS archive wrapping keys")
             read_archive_pins(entry, base)
-            if entry["audit"] == GCS and "recovery_transport" in entry:
+            if "recovery_transport" in entry:
                 expected.add("recovery_transport")
-                gcs_transport.validate_pins(entry["recovery_transport"], base)
+                object_transport.validate_pins(
+                    entry["recovery_transport"], base, cloudtrail=entry["audit"] == S3
+                )
         if "native_copy_checks" in entry:
             if (
                 plan["version"] < 3
@@ -2521,6 +2526,8 @@ class EvidenceRoster:
             if "recovery_transport" in entry:
                 for field in ("plan", "evidence"):
                     self.pin(entry["recovery_transport"][field])
+                for log in entry["recovery_transport"].get("cloudtrail", ()):
+                    self.pin(log["path"])
             self.pin_supplements(entry)
         for recovery in recoveries.values():
             self.pin(recovery["path"])
@@ -2722,6 +2729,7 @@ def match_s3_restore(pin, audit, copy, sources, now, roster=None):
     if (
         copy.get("format", "afe") != fmt
         or report["audit"] != ("s3-managed-restore" if managed else "s3-restore")
+        or report.get("environment", "s3") != "s3"
         or any(
             report[k] != audit[k]
             for k in (
@@ -2771,11 +2779,17 @@ def match_s3_restore(pin, audit, copy, sources, now, roster=None):
 
 
 def match_s3_archives(entry, audit, scan, sources, result, now, *, roster=None):
+    if roster is None and "recovery_transport" in entry:
+        roster = EvidenceRoster([entry], {}, None)
+    restores = []
+
     def verify(pin, copy):
         receipt = match_s3_restore(pin, audit, copy, sources, now, roster)
         if scan.receipts is not None:
             scan.receipts.verified_archive(pin, receipt)
         scan.envelope_bindings.extend(recovery_bindings(receipt))
+        if "recovery_transport" in entry:
+            restores.append(s3_transport.observation(receipt))
 
     count, errors = reconcile_archive_restores(
         audit["copies"],
@@ -2787,6 +2801,16 @@ def match_s3_archives(entry, audit, scan, sources, result, now, *, roster=None):
     result["archive_recovery_count"] = count
     if errors:
         result.update(status=UNVERIFIED, reason=errors[0])
+    elif "recovery_transport" in entry:
+        try:
+            result["recovery_transport"] = cloudtrail.verify_s3_recovery(
+                entry["recovery_transport"],
+                restores,
+                partial(roster.observe_file, sources=sources),
+                now,
+            )
+        except (OSError, ValueError, TypeError, KeyError, VerificationError) as error:
+            result.update(status=UNVERIFIED, reason=str(error))
 
 
 def match_gcs_archives(entry, audit, scan, sources, result, now, *, roster=None):
@@ -3942,7 +3966,9 @@ def reconcile(
         verified_at = verification_time()
         for result in results.values():
             if "recovery_transport" in result and result["status"] != UNVERIFIED:
-                gcs_transport.check_freshness(result["recovery_transport"], verified_at)
+                object_transport.check_freshness(
+                    result["recovery_transport"], verified_at
+                )
         if not cursors_current:
             reason = (
                 "QuePaxa application checkpoint changed during fleet reconciliation"

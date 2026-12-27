@@ -21,6 +21,8 @@ import secrets
 import subprocess
 import tempfile
 import unittest
+from copy import deepcopy
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -48,7 +50,287 @@ from verify_aws_storage_encryption import (
 )
 
 
+def s3_transport_fixture(report, resource, suffix=""):
+    """Independent endpoint and bucket-owner observations for one full read."""
+    when = report["media_request"]["started_at"]
+    host = f"{report['bucket']}.s3.{report['region']}.amazonaws.com"
+    session = report["recovery_principal"]
+    request = dict(
+        authority=host + ":443",
+        operation="s3:GetObject",
+        principal_sha256=hashlib.sha256(session.encode()).hexdigest(),
+        resource_sha256=hashlib.sha256(resource.encode()).hexdigest(),
+    )
+    scope = dict(version=1, deployment="offline", run_id="restore-1")
+    hop = dict(
+        id="s3" + suffix,
+        probe_id="retained" + suffix,
+        client="cli",
+        server="s3",
+        endpoint=request["authority"],
+        channel="recovery",
+    )
+    plan = dict(
+        **scope,
+        max_age_seconds=300,
+        required_service_probes=[hop["probe_id"]],
+        hops=[
+            dict(
+                hop,
+                policy="require_hybrid",
+                client_request=request,
+                server_request=request,
+            )
+        ],
+    )
+    observed = dict(
+        request, succeeded=True, request_id="s3-request" + suffix, observed_at=when
+    )
+    tls = dict(
+        tlsVersion="TLSv1.3",
+        keyExchange="SecP384r1MLKEM1024",
+        clientProvidedHostHeader=host,
+    )
+    evidence = dict(
+        **scope,
+        hops=[
+            dict(
+                hop,
+                connection_id="download" + suffix,
+                observed_at=when,
+                tls_version=tls["tlsVersion"],
+                key_exchange=tls["keyExchange"],
+                peer_verified=True,
+                classical_kex_rejected=True,
+                client_request=dict(observed),
+                server_request=dict(observed),
+            )
+        ],
+    )
+    obj = dict(bucketName=report["bucket"], key=report["object_key"])
+    event = dict(
+        eventTime=when,
+        eventSource="s3.amazonaws.com",
+        eventType="AwsApiCall",
+        eventCategory="Data",
+        awsRegion=report["region"],
+        recipientAccountId=report["bucket_owner"],
+        tlsDetails=tls,
+    )
+    write = dict(
+        event,
+        eventID="writer" + suffix,
+        eventName="PutObject",
+        requestParameters=obj,
+        userIdentity=dict(arn="writer-arn", principalId="AROAWRITER:writer"),
+        responseElements={"x-amz-version-id": report["version"]},
+    )
+    read = dict(
+        event,
+        eventID="reader" + suffix,
+        eventName="GetObject",
+        requestID=observed["request_id"],
+        requestParameters=dict(obj, versionId=report["version"]),
+        userIdentity=dict(
+            arn=session,
+            principalId=report["recovery_role_id"] + ":" + session.rsplit("/", 1)[1],
+        ),
+        additionalEventData=dict(bytesTransferredOut=report["archive"]["size_bytes"]),
+    )
+    return dict(report=report, plan=plan, evidence=evidence, records=[write, read])
+
+
+def replay_s3_transport(root, fixture, *, stale=None, extra=()):
+    manifest = {"version": 1}
+    for name in ("report", "plan", "evidence"):
+        path = root / f"{name}.json"
+        path.write_text(json.dumps(fixture[name]))
+        manifest[name] = path.name
+        manifest[name + "_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    path = root / "manifest.json"
+    path.write_text(json.dumps(manifest))
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    if stale:
+        with (root / f"{stale}.json").open("a") as changed:
+            changed.write(" ")
+    log = root / "events.json"
+    log.write_text(json.dumps({"Records": fixture["records"]}))
+    write, read = fixture["records"][:2]
+    argv = [
+        "--region",
+        "us-west-2",
+        "s3-tls",
+        "--bucket",
+        read["requestParameters"]["bucketName"],
+        "--object-key",
+        read["requestParameters"]["key"],
+        "--recovery-version-id",
+        read["requestParameters"]["versionId"],
+        "--writer-event-id",
+        write["eventID"],
+        "--writer-principal",
+        write["userIdentity"]["arn"],
+        "--recovery-event-id",
+        read["eventID"],
+        "--recovery-principal",
+        read["userIdentity"]["arn"],
+        "--cloudtrail-log",
+        str(log),
+        "--recovery-transport",
+        str(path),
+        "--recovery-transport-sha256",
+        digest,
+        *extra,
+    ]
+    with (
+        patch("builtins.print") as output,
+        patch("verify_aws_storage_encryption.aws") as api,
+    ):
+        status = main(argv)
+    api.assert_not_called()
+    output.assert_called_once()
+    return status, output.call_args.args[0]
+
+
 class AwsEncryptionTest(unittest.TestCase):
+    def test_s3_transport_links_the_only_full_get_to_the_pinned_restore(self):
+        now = datetime.now(UTC)
+        when = (now - timedelta(seconds=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        late = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        protection = dict(cipher="aes256-gcm", envelope_cipher="aes256-gcm")
+        dependency = dict(version=1, revision=1, key_version=None, cipher="aes256-gcm")
+        report = dict(
+            audit="s3-restore",
+            status="verified",
+            environment="s3",
+            started_at=when,
+            completed_at=late,
+            region="us-west-2",
+            bucket="backups",
+            bucket_owner="123456789012",
+            object_key="old/é #.afe",
+            version="v2/+",
+            recovery_principal="arn:aws:sts::123456789012:assumed-role/recovery/restore-job",
+            recovery_role_id="AROAEXAMPLERECOVERY",
+            verified_recovery_bytes=200,
+            archive=dict(
+                **protection,
+                size_bytes=200,
+                sha256="4" * 64,
+                stream_id="2" * 32,
+                payload_format="embedded",
+                wrapping_key_id="archive",
+                key_dependency=dict(
+                    **dependency,
+                    member="2" * 32,
+                    role="backup_stream",
+                    scope="antfly/backup-stream-key/v1",
+                    key_reference="archive",
+                    recovery="restore_and_read",
+                ),
+            ),
+            lite_restore=dict(
+                file_key_required=True,
+                lite_probe_sha256="5" * 64,
+                file_protection=dict(
+                    **protection,
+                    documents=1,
+                    file_id="7" * 32,
+                    sha256="6" * 64,
+                    wrapping_key_id="target",
+                    key_dependency=dict(
+                        **dependency,
+                        member="7" * 32,
+                        role="file",
+                        scope="antfly/lite-file-key/aes256-gcm/v1",
+                        key_reference="target",
+                        recovery="cold_reopen_and_read",
+                    ),
+                ),
+            ),
+            media_request=dict(
+                deployment="offline",
+                run_id="restore-1",
+                started_at=when,
+                completed_at=when,
+            ),
+        )
+        resource = "s3://backups/old/%C3%A9%20%23.afe?versionId=v2%2F%2B"
+        fixture = s3_transport_fixture(report, resource)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            status, message = replay_s3_transport(root, fixture)
+            self.assertEqual(status, 0, message)
+            proof = json.loads(message)["recovery_transport"]
+            self.assertEqual(proof["archive_sha256"], "4" * 64)
+            self.assertEqual(proof["probe_id"], "retained")
+            self.assertNotIn("s3-request", message)
+
+            for name in ("report", "plan", "evidence", "manifest"):
+                with self.subTest(stale=name):
+                    self.assertEqual(
+                        replay_s3_transport(root, fixture, stale=name)[0], 1
+                    )
+            for path, value in (
+                (("report", "status"), "unverified"),
+                (("report", "environment"), "kind"),
+                (("report", "version"), "other"),
+                (("report", "media_request", "run_id"), "other-run"),
+                (("report", "recovery_role_id"), "AROANEW"),
+                (("report", "archive", "size_bytes"), 199),
+                (("report", "archive", "key_dependency"), None),
+                (("report", "lite_restore", "file_key_required"), False),
+                (("records", 0, "responseElements"), None),
+                (("records", 0, "responseElements"), {"x-amz-version-id": "other"}),
+                (
+                    ("records", 0, "userIdentity", "principalId"),
+                    "AROAEXAMPLERECOVERY:writer",
+                ),
+                (
+                    ("records", 1, "userIdentity", "principalId"),
+                    "AROAEXAMPLERECOVERY:other",
+                ),
+                (("records", 1, "recipientAccountId"), "987654321098"),
+                (("records", 1, "eventTime"), late),
+                (("records", 1, "requestID"), "other-request"),
+                (("records", 1, "additionalEventData", "bytesTransferredOut"), 1),
+                (
+                    ("records", 1, "tlsDetails", "clientProvidedHostHeader"),
+                    "other-host",
+                ),
+                (("records", 1, "responseElements"), {"x-amz-version-id": "other"}),
+                (("plan", "required_service_probes"), []),
+                (("evidence", "hops", 0, "classical_kex_rejected"), False),
+                (("evidence", "hops", 0, "key_exchange"), "X25519MLKEM768"),
+                (("evidence", "hops", 0, "client_request", "observed_at"), late),
+            ):
+                with self.subTest(path=path, value=value):
+                    changed = deepcopy(fixture)
+                    row = changed
+                    for part in path[:-1]:
+                        row = row[part]
+                    row[path[-1]] = value
+                    self.assertEqual(replay_s3_transport(root, changed)[0], 1)
+
+            # Both endpoints and the plan can agree about a different principal or version.
+            for field in ("principal_sha256", "resource_sha256"):
+                other = deepcopy(fixture)
+                for doc in ("plan", "evidence"):
+                    for side in ("client_request", "server_request"):
+                        other[doc]["hops"][0][side][field] = "f" * 64
+                self.assertEqual(replay_s3_transport(root, other)[0], 1)
+            self.assertEqual(
+                replay_s3_transport(
+                    root, fixture, extra=("--tls-policy", "require_mlkem1024")
+                )[0],
+                1,
+            )
+            retry = dict(fixture["records"][1], eventID="retry", requestID="retry")
+            fixture["records"].append(retry)
+            self.assertEqual(replay_s3_transport(root, fixture)[0], 1)
+            retry["errorCode"] = "SlowDown"
+            self.assertEqual(replay_s3_transport(root, fixture)[0], 0)
+
     def test_historical_s3_versions_are_validated_even_below_delete_markers(self):
         key = "tenant/a/../é"
         report = dict(
@@ -359,7 +641,8 @@ class AwsEncryptionTest(unittest.TestCase):
                 args.version_id = "v3"
                 return {"Arn": "reader"}
 
-            def fetch(*request, download):
+            def fetch(*request, download, media_scope):
+                self.assertIsNone(media_scope)
                 self.assertEqual(request[5], "v2")
                 path, size = download
                 path.write_bytes(b"x" * size)
@@ -2581,6 +2864,10 @@ class AwsEncryptionTest(unittest.TestCase):
                     "--profile",
                     "audit",
                     "s3-restore",
+                    "--deployment",
+                    "offline",
+                    "--run-id",
+                    "restore-1",
                     "--bucket",
                     "backups",
                     "--bucket-owner",
@@ -2729,6 +3016,14 @@ class AwsEncryptionTest(unittest.TestCase):
             report = json.loads(message)
             self.assertEqual(report["version"], "v2")
             self.assertEqual(report["verified_recovery_bytes"], len(retained))
+            observed = s3_transport_fixture(
+                report, "s3://backups/retained.afe?versionId=v2"
+            )
+            status, proof = replay_s3_transport(root, observed)
+            self.assertEqual(status, 0, proof)
+            self.assertEqual(
+                json.loads(proof)["recovery_transport"]["archive_sha256"], digest
+            )
             import verify_key_retirement_evidence as fleet
 
             receipt = root / "restore.json"

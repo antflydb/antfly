@@ -8880,6 +8880,32 @@ def pinned_managed_s3_receipt(audit, tmp_path):
     return pin, report, path
 
 
+def test_s3_tls_checks_the_scoped_managed_restore(inventories, tmp_path):
+    from test_verify_aws_storage_encryption import (
+        replay_s3_transport,
+        s3_transport_fixture,
+    )
+
+    _, reports, _, _ = inventories
+    _, receipt, _ = pinned_managed_s3_receipt(reports["s3"], tmp_path)
+    when = receipt["started_at"]
+    receipt.update(
+        environment="s3",
+        media_request=dict(
+            deployment="offline", run_id="restore-1", started_at=when, completed_at=when
+        ),
+    )
+    fixture = s3_transport_fixture(receipt, "s3://backup/vault/backup?versionId=pinned")
+    status, proof = replay_s3_transport(tmp_path, fixture)
+    assert status == 0, proof
+    assert (
+        json.loads(proof)["recovery_transport"]["archive_sha256"]
+        == receipt["archive"]["sha256"]
+    )
+    receipt["managed_restore"]["wrong_directory_owner_rejected"] = False
+    assert replay_s3_transport(tmp_path, fixture)[0] == 1
+
+
 @pytest.mark.parametrize("change", ["count", "managed", "ordinary"])
 def test_managed_checks_bind_same_probes_across_clouds(inventories, tmp_path, change):
     plan, reports, write, now = inventories
@@ -10922,6 +10948,172 @@ def pinned_s3_versions(inventories, tmp_path):
         return evidence.reconcile(write(), lambda: now, dependency_manifest=True)
 
     return plan, reports, receipts, verify
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "kind",
+        "unscoped",
+        "different_run",
+        "lost_data_event",
+        "missing_route",
+        "duplicate_version",
+        "other_session",
+        "other_role",
+        "other_owner",
+        "read_failed",
+        "head_only",
+        "range",
+        "different_request",
+        "reused_request",
+        "different_group",
+        "bad_retry",
+        "unpinned_retry",
+        "different_version",
+        "conflicting_export",
+        "late",
+        "stale",
+        "log_digest",
+        "evidence_digest",
+        "replacement",
+        "expiry",
+    ],
+)
+def test_s3_fleet_requires_exact_tls_receipts_for_identical_versions(
+    pinned_s3_versions, inventories, tmp_path, monkeypatch, fault
+):
+    from test_verify_aws_storage_encryption import s3_transport_fixture
+
+    plan, _, receipts, verify = pinned_s3_versions
+    _, _, write, now = inventories
+    entry = next(s for s in plan["scopes"] if s["audit"] == evidence.S3)
+    plan.update(scopes=[entry], fleet_retiring_keys=entry["retiring_keys"])
+    scope = dict(deployment="offline", run_id="restore-1")
+    config = entry["recovery_transport"] = dict(scope, cloudtrail=[])
+    fixtures = []
+    for report in receipts:
+        when = report["started_at"]
+        report.update(
+            environment="s3",
+            media_request=dict(**scope, started_at=when, completed_at=when),
+        )
+        resource = f"s3://backup/vault/backup?versionId={report['version']}"
+        fixtures.append(s3_transport_fixture(report, resource, report["version"]))
+    first, second = fixtures
+    routes = first["plan"]
+    events = first["evidence"]
+    routes["max_age_seconds"] = 60
+    routes["required_service_probes"].extend(second["plan"]["required_service_probes"])
+    routes["hops"].extend(second["plan"]["hops"])
+    events["hops"].extend(second["evidence"]["hops"])
+    a, b = first["records"][1], second["records"][1]
+    retry = deepcopy(a)
+    retry.update(eventID="retry", requestID="attempt", errorCode="SlowDown")
+    # A duplicate export is harmless. A second successful read is not.
+    records = [[retry, a], [b, deepcopy(a)]]
+    if fault == "kind":
+        receipts[0]["environment"] = "kind"
+    elif fault == "unscoped":
+        del receipts[0]["media_request"]
+    elif fault == "different_run":
+        config["run_id"] = "other"
+    elif fault == "lost_data_event":
+        records[1].remove(b)
+    elif fault == "missing_route":
+        routes["required_service_probes"].pop()
+        routes["hops"].pop()
+        events["hops"].pop()
+    elif fault == "duplicate_version":
+        for doc in (routes, events):
+            for side in ("client_request", "server_request"):
+                doc["hops"][1][side]["resource_sha256"] = doc["hops"][0][side][
+                    "resource_sha256"
+                ]
+    elif fault == "other_session":
+        b["userIdentity"]["arn"] += "-earlier"
+    elif fault == "other_role":
+        b["userIdentity"]["principalId"] = "writer:restore"
+    elif fault == "other_owner":
+        b["recipientAccountId"] = "222222222222"
+    elif fault == "read_failed":
+        b["errorCode"] = "AccessDenied"
+    elif fault == "head_only":
+        b["eventName"] = "HeadObject"
+    elif fault == "range":
+        b["additionalEventData"]["bytesTransferredOut"] = 1
+    elif fault == "different_request":
+        b["requestID"] = "unrelated"
+    elif fault == "reused_request":
+        records[1].append(dict(b, eventID="same-request"))
+    elif fault == "different_group":
+        b["tlsDetails"]["keyExchange"] = "X25519MLKEM768"
+    elif fault == "bad_retry":
+        retry["tlsDetails"]["keyExchange"] = "x25519"
+    elif fault == "unpinned_retry":
+        del retry["requestParameters"]["versionId"]
+    elif fault == "different_version":
+        b["requestParameters"]["versionId"] = a["requestParameters"]["versionId"]
+    elif fault == "conflicting_export":
+        records[1][-1]["extra"] = "changed"
+    elif fault == "late":
+        b["eventTime"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    elif fault == "stale":
+        routes["max_age_seconds"] = 59
+
+    def pin(name, doc):
+        path = tmp_path / (name + ".json")
+        path.write_text(json.dumps(doc))
+        return path.name, hashlib.sha256(path.read_bytes()).hexdigest()
+
+    for field, doc in (("plan", routes), ("evidence", events)):
+        config[field], config[field + "_sha256"] = pin("s3-" + field, doc)
+    for index, rows in enumerate(records):
+        path, sha = pin("log-" + str(index), {"Records": rows})
+        config["cloudtrail"].append(dict(path=path, sha256=sha))
+    if fault == "log_digest":
+        config["cloudtrail"][1]["sha256"] = "ab" * 32
+    elif fault == "evidence_digest":
+        config["evidence_sha256"] = "ab" * 32
+    elif fault == "replacement":
+
+        def replace():
+            path = tmp_path / config["cloudtrail"][0]["path"]
+            other = tmp_path / "other-log"
+            other.write_bytes(path.read_bytes())
+            other.replace(path)
+
+        change_during_first_scope(monkeypatch, replace)
+    result = verify()
+    if fault == "expiry":
+        check = evidence.cloudtrail.verify_s3_recovery
+
+        def expire(*args):
+            nonlocal now
+            result = check(*args)
+            now += timedelta(seconds=1)
+            return result
+
+        monkeypatch.setattr(evidence.cloudtrail, "verify_s3_recovery", expire)
+        with pytest.raises(ValueError, match="transport evidence expired"):
+            evidence.reconcile(write(), lambda: now)
+        return
+    (status,) = result["scopes"]
+    if fault:
+        assert result["status"] == evidence.UNVERIFIED, result
+        assert "recovery_transport" not in status
+        assert "dependency_manifest" not in result
+    else:
+        assert result["status"] == evidence.CLEAR, result
+        assert status["recovery_transport"]["matched_generations"] == 2
+        assert status["recovery_transport"]["cloudtrail_log_sha256"] == sorted(
+            row["sha256"] for row in config["cloudtrail"]
+        )
+        assert (
+            status["recovery_transport"]["evidence_sha256"] == config["evidence_sha256"]
+        )
+        assert "s3-request" not in json.dumps(result)
 
 
 @pytest.mark.parametrize("section", ["archive", "file_protection"])
