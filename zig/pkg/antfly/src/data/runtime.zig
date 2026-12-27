@@ -12288,11 +12288,15 @@ pub const DataServer = struct {
             // cannot monopolize the worker or reset the operation deadline.
             const until = budget.nowNs() +| operation_ns;
             const close_deadline = self.dataRaftMonotonicNs() +| operation_ns;
+            // Keep the same proposed decision across this visit's attempts.
+            // Retry accounting stays on the detached goal so it cannot
+            // suppress the following pass for already visited ranges.
+            const pending_visit = self.statement_closes.pendingVisit(table.name, self.dataRaftRealtimeNs());
             for (0..Schedule.visit_attempts) |attempt| {
                 if (self.background_jobs_shutdown.load(.acquire)) return;
                 const route = self.statementCloseRoute(visit.range.group_id);
                 const goal = self.statement_closes.target(table.name, route != .raft);
-                self.tryCloseStatementRange(&batch, table.table_id, table.name, visit.range.group_id, until, close_deadline, route, goal) catch |err| switch (err) {
+                self.tryCloseStatementRange(&batch, table.table_id, table.name, visit.range.group_id, until, close_deadline, route, pending_visit orelse goal) catch |err| switch (err) {
                     error.NotLeader, error.TopologyChanged => break,
                     // A different prefix won or we lost a quorum reply.
                     // Resample on a later sweep and never resend this close.

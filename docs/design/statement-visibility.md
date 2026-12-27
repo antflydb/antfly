@@ -852,7 +852,12 @@ or for an unknown row assignment, use the later of the exact hint and
 the applicable clock. Round a mounted range's idle clock to the maintenance
 quantum. A Raft range on the same server still uses the original clock.
 A lagging clock postpones the exact target. A retry preserves the requested
-floor and reacquires authority. A later decision can raise the next floor.
+floor and reacquires authority. When an exact decision arrives mid-sweep,
+an unvisited range can use the higher target if the local clock permits.
+Choose it once per visit. Keep the detached minimum for retry accounting
+and leave the newer hint pending so earlier ranges receive a second pass.
+On that pass the applied prefix can suppress another close. The hint alone
+never establishes coverage.
 Bound pre-dispatch owner contention to three attempts within the original
 deadline. Keep the floor pending even if the busy range was the last visit.
 After an uncertain submission, read the prefix again on a later pass.

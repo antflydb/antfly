@@ -414,6 +414,20 @@ pub const CloseSchedule = struct {
         return .{ .physical_ns = clock };
     }
 
+    /// An unvisited range may already need the next decision. Borrow that
+    /// goal for this visit only. Never detach the hint or credit its tick
+    /// to the whole sweep. Earlier ranges still need the next dispatch.
+    /// Ordinary sampling retains its common clock, including on QuePaxa.
+    pub fn pendingVisit(self: *const CloseSchedule, table: []const u8, physical_ns: u64) ?Target {
+        const i = slot(table);
+        const bit = @as(u64, 1) << i;
+        if (self.detached[i] == 0 or self.sample_slots & bit != 0 or
+            self.pending.load(.acquire) & bit == 0) return null;
+        const floor = self.floors[i].load(.acquire);
+        if (floor <= self.detached[i] or floor >> 64 > physical_ns) return null;
+        return .{ .physical_ns = physical_ns, .decision = @as(Time, @fromBackingInt(floor)) };
+    }
+
     fn deferFloor(self: *CloseSchedule, i: u6, floor: u128) void {
         self.request(i, floor);
         _ = self.deferred.fetchOr(@as(u64, 1) << i, .release);
@@ -499,7 +513,7 @@ pub const CloseSchedule = struct {
         self.sample_slots = if (now >= self.periodic_ns) all else changes;
         self.active = self.sample_slots;
         @memset(&self.detached, 0);
-        // Keep one immutable target for the entire sweep, including retries
+        // Keep an immutable minimum for the entire sweep, including retries
         // and later slices. Only this worker consumes detached hints.
         var remaining = dirty;
         while (remaining != 0) : (remaining &= remaining - 1) {
@@ -528,9 +542,8 @@ pub const CloseSchedule = struct {
         return self.active == all or self.active & (@as(u64, 1) << slot(table)) != 0;
     }
 
-    // Sample after detaching dirty notifications. A resumed slice and
-    // every retry ask for the same floor, even across clock adjustments.
-    // A concurrent commit can already cover it. Later notifications stay
+    // Sample after detaching dirty notifications. A resumed slice keeps
+    // the same minimum across clock adjustments. Later notifications stay
     // pending for the next sweep. Never use the scheduling clock as a vote.
     pub fn sweepTime(self: *CloseSchedule, physical_ns: u64) u64 {
         if (self.sweep_physical_ns) |prior| return prior;
@@ -807,7 +820,76 @@ fn checkBusyClose(progress: visibility.Progress) !void {
     try std.testing.expectEqual(1, schedule.pendingSlots());
 }
 
+fn checkPendingVisits(progress: visibility.Progress, mounted: bool) !void {
+    const q = CloseSchedule.quantum;
+    var schedule: CloseSchedule = .{};
+    schedule.dispatch(0);
+    _ = schedule.sweepTime(1);
+    const first = try Time.tick(9).next();
+    const second = try Time.tick(12).next();
+    var hint: [16]u8 = undefined;
+    std.mem.writeInt(u128, &hint, @backingInt(first), .big);
+    schedule.committed("docs", hint);
+    // A periodic pass must keep its common wall-clock sample.
+    try std.testing.expect(schedule.pendingVisit("docs", 20) == null);
+    schedule.finish(0);
+    schedule.dispatch(1);
+    _ = schedule.sweepTime(10);
+    const base = schedule.target("docs", mounted);
+    try std.testing.expectEqual(first, base.decision.?);
+
+    var ranges: [16]visibility.Progress = @splat(progress);
+    ranges[0].closed = first;
+    ranges[1].closed = first;
+    var closes: usize = 0;
+    for (&ranges, 0..) |*item, index| {
+        if (index == 6) {
+            // Both participants committed again after four idle ranges.
+            ranges[0].closed = second;
+            ranges[1].closed = second;
+            std.mem.writeInt(u128, &hint, @backingInt(second), .big);
+            schedule.committed("docs", hint);
+            schedule.committed("docs", hint);
+            try std.testing.expect(schedule.pendingVisit("docs", 11) == null);
+        }
+        const goal = schedule.pendingVisit("docs", 12) orelse base;
+        if (index == 6) {
+            // The visit can retry without suppressing the pending decision.
+            try std.testing.expect(try schedule.retryBusy("docs", base, error.StorageBusy, 0, q));
+            try std.testing.expectEqual(second, goal.decision.?);
+            schedule.retry("docs", base);
+        }
+        if (try goal.through(item.*)) |at| {
+            item.closed = at;
+            closes += 1;
+        }
+        try std.testing.expectEqual(if (index < 6) first else second, item.closed);
+    }
+    try std.testing.expectEqual(14, closes);
+    try std.testing.expectEqual(first, schedule.target("docs", mounted).decision.?);
+    schedule.finish(2);
+    const next = 1 + CloseSchedule.minimum_spacing;
+    try std.testing.expect(schedule.due(next));
+    schedule.dispatch(next);
+    _ = schedule.sweepTime(13);
+    const follow = schedule.target("docs", mounted);
+    try std.testing.expectEqual(second, follow.decision.?);
+    try std.testing.expect(schedule.pendingVisit("docs", 13) == null);
+    for (&ranges) |*item| {
+        if (try follow.through(item.*)) |at| {
+            item.closed = at;
+            closes += 1;
+        }
+        try std.testing.expectEqual(second, item.closed);
+    }
+    try std.testing.expectEqual(18, closes);
+    schedule.finish(next);
+    try std.testing.expectEqual(0, schedule.pendingSlots());
+}
+
 fn checkDecisionSchedule(progress: visibility.Progress) !void {
+    try checkPendingVisits(progress, false);
+    try checkPendingVisits(progress, true);
     try checkBusyClose(progress);
     const quantum = CloseSchedule.quantum;
     var schedule: CloseSchedule = .{};
