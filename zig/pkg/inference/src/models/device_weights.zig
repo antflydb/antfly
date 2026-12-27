@@ -1327,6 +1327,7 @@ pub fn prepare(
         const all_names = try source.listNames(allocator);
         defer allocator.free(all_names);
         try maybeInferGptAttentionLayoutFromStore(allocator, tensor_store.?, all_names, &arch_config);
+        unwrapBareLanguageModelPrefix(&arch_config, all_names);
         const is_gliner_span_modern = mf.gliner_architecture == .span and mf.gliner_span_encoder_family == .modern_bert;
         const is_gliner = arch_config == .gliner or arch_config == .gliner_boundary or is_gliner_span_modern;
         const actual_prefix = detected: {
@@ -1564,6 +1565,28 @@ const boundary_resident = @import("../ops/gliner_boundary_resident.zig");
 
 fn disablePrefetchWorkerDebug() bool {
     return platform.env.getenvBool("ANTFLY_DISABLE_PREFETCH_WORKER");
+}
+
+/// A `Qwen3_5Model` checkpoint (the Decider) saves its text model as
+/// `language_model.*`, without the `model.` root of the conditional
+/// generation wrapper its config's model type implies.
+fn unwrapBareLanguageModelPrefix(arch_config: *ArchConfig, names: []const []const u8) void {
+    if (arch_config.* != .gpt or !std.mem.eql(u8, arch_config.gpt.weight_prefix, "model.language_model")) return;
+    var wrapped = false;
+    var bare = false;
+    for (names) |name| {
+        if (std.mem.startsWith(u8, name, "model.language_model.")) wrapped = true else if (std.mem.startsWith(u8, name, "language_model.")) bare = true;
+    }
+    if (bare and !wrapped) arch_config.gpt.weight_prefix = "language_model";
+}
+
+test "Metal weights take the bare language model prefix of a Qwen3_5Model checkpoint" {
+    var config: ArchConfig = .{ .gpt = .{ .weight_prefix = "model.language_model" } };
+    unwrapBareLanguageModelPrefix(&config, &.{ "language_model.embed_tokens.weight", "visual.patch_embed.proj.weight" });
+    try std.testing.expectEqualStrings("language_model", config.gpt.weight_prefix);
+    config.gpt.weight_prefix = "model.language_model";
+    unwrapBareLanguageModelPrefix(&config, &.{ "model.language_model.embed_tokens.weight", "language_model.x" });
+    try std.testing.expectEqualStrings("model.language_model", config.gpt.weight_prefix);
 }
 
 pub const glide_decoder_prepared_bytes: usize = 256 * 1024 * 1024;
