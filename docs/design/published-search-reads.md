@@ -16,6 +16,27 @@ must permit writer progress and recovery must converge. Latency targets
 are engineering objectives. Investigate material regressions on comparable
 workloads and report outliers separately from correctness failures.
 
+- [x] Main merge 37b839c570 includes 18c8f10f4b (#2277). Run 1969
+  passed 200/200 build steps and 670 tests without leaks. Native
+  Sources HTTP and restart checks passed, with the opt-in knowledge
+  cardinality test skipped. The upstream benchmark helpers passed
+  69 Python tests and 25 subtests.
+- [ ] Qualify idle maintenance separately from replay. Runs 1970 and
+  1971 checked 1,074 and 1,081 reads but failed the 30-second drain
+  check. The five-second HTTP cache reused a 60-second LSM snapshot.
+  Run 1971 observed two clean samples only after 73.8 seconds.
+  Main 8f0afa18d6 samples the linked storage summary on each publication
+  and requires independent LSM observations. Direct storage retains its
+  separate snapshot budget. Run 1972 built 86/86 steps. Runs 1973 and
+  1974 passed 1,157 and 1,097 reads with 100 replacements and 103
+  decisions retired per run. Both failed the strict drain check.
+  The immutable flush counter advanced as the last table cleared at
+  28.14 and 29.999 seconds. Confirmation took 33.76 and 35.63 seconds.
+  The primary idle timer is itself 30 seconds. Keep the distinction
+  between first observed zero debt and confirmation. The extra minute
+  of diagnostic sampling never changes the original outcome. Recheck
+  on an idle host before attributing latency to scheduler contention.
+  Run 1974 overlapped six to seven other compilers.
 - [x] Main merge bd58b1c357 includes 889e1c57e7. Run 1928 passed 432
   transaction, cohort, snapshot and mounted QuePaxa tests. Run 1933 passed
   154 cold-split tests with the linked owner page sample skipped. Sources,
