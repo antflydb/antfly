@@ -192,6 +192,25 @@ def test_catalog_dispatch_matrix_requires_each_listener_on_both_engines():
     assert len(list(matrix.catalog_dispatch_failures(routes))) == 2
 
 
+def test_backup_dispatch_requires_the_actual_listener_to_recover_the_reply():
+    import replication_matrix as matrix
+
+    operation = "POST /db/v1/backup"
+    roles = {role: [case] for role, case in matrix.BACKUP_DISPATCH.items()}
+    routes = {operation: {"matched_by_role": roles}}
+    for role, case in matrix.BACKUP_DISPATCH.items():
+        assert case in matrix.scenarios(include_recovery=True)
+        required = {role: (operation,)}
+        assert not list(matrix.listener_failures(routes, case, required))
+        # Table setup and polling can both pass on a different listener.
+        # Neither should qualify the checkpoint request under test.
+        roles[role] = ["another backup"]
+        assert list(matrix.listener_failures(routes, case, required)) == [
+            f"Missing paired {role} dispatch for {operation}"
+        ]
+        roles[role] = [case]
+
+
 def test_release_matrix_requires_one_candidate_and_all_matched_cases():
     import replication_matrix as matrix
 

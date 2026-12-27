@@ -1966,7 +1966,26 @@ def faulted_merge_cluster(owner_link_fault, three_by_three_backup_cluster):
 def test_backup_recovers_lost_owner_reply(
     faulted_merge_cluster, owner_link_fault, backup_format
 ):
-    cluster = faulted_merge_cluster
+    _exercise_backup_owner_reply(
+        faulted_merge_cluster, owner_link_fault, backup_format, coordinator_role=None
+    )
+
+
+@backups.both_replication_backends
+@pytest.mark.parametrize("owner_link_fault", ["backup_pin_reply"], indirect=True)
+@pytest.mark.parametrize("coordinator_role", ["metadata", "data"])
+def test_backup_checkpoint_dispatch(
+    faulted_merge_cluster, owner_link_fault, coordinator_role
+):
+    """Resolve a lost seal acknowledgement through each public listener."""
+    _exercise_backup_owner_reply(
+        faulted_merge_cluster, owner_link_fault, "native", coordinator_role
+    )
+
+
+def _exercise_backup_owner_reply(
+    cluster, owner_link_fault, backup_format, coordinator_role
+):
     table = "lost_backup_reply"
     repository = cluster.root / "lost-reply-repository"
     repository.mkdir()
@@ -2006,14 +2025,20 @@ def test_backup_recovers_lost_owner_reply(
         # A non-voting ingress guarantees that the selected pin owner
         # is remote even when all three data voters host every shard.
         ingress = None
-        if pin and cluster.backend == "quepaxa":
+        if coordinator_role == "data" or (
+            coordinator_role is None and pin and cluster.backend == "quepaxa"
+        ):
             ingress, log, owner_link_fault.coordinator = stack.enter_context(
                 cluster.additional_data_frontend()
             )
 
         def submit(body):
             for _ in range(3):
-                url = ingress or cluster.backup_url(timeout_s=30)
+                if coordinator_role == "metadata":
+                    owner = cluster.wait_for_metadata_work_owner(timeout_s=30)
+                    url = cluster.metadata_public_urls[owner]
+                else:
+                    url = ingress or cluster.backup_url(timeout_s=30)
                 if crash and not ingress:
                     owner_link_fault.coordinator = cluster.metadata_procs[
                         cluster.metadata_public_urls.index(url)

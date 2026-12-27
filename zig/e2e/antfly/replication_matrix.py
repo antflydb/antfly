@@ -61,12 +61,23 @@ CATALOG_ROLES = {
 }
 
 
-def catalog_dispatch_failures(routes):
-    for role, operations in CATALOG_ROLES.items():
+BACKUP_DISPATCH = {
+    role: "test_online_merge_recovery.py::test_backup_checkpoint_dispatch"
+    f"[{role}-backup_pin_reply-{{engine}}]"
+    for role in ("metadata", "data")
+}
+
+
+def listener_failures(routes, case, requirements):
+    for role, operations in requirements.items():
         for operation in operations:
             matches = routes.get(operation, {}).get("matched_by_role", {})
-            if CATALOG_DISPATCH not in matches.get(role, ()):
+            if case not in matches.get(role, ()):
                 yield f"Missing paired {role} dispatch for {operation}"
+
+
+def catalog_dispatch_failures(routes):
+    yield from listener_failures(routes, CATALOG_DISPATCH, CATALOG_ROLES)
 
 
 def scenarios(include_recovery=False):
@@ -110,6 +121,11 @@ def failures(report, cases, digest):
 
     if CATALOG_DISPATCH in cases:
         yield from catalog_dispatch_failures(report["routes"])
+    for role, case in BACKUP_DISPATCH.items():
+        if case in cases:
+            yield from listener_failures(
+                report["routes"], case, {role: ("POST /db/v1/backup",)}
+            )
 
     paired = set()
     for operation, row in report["routes"].items():

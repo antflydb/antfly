@@ -84,6 +84,8 @@ test_system_catalog.py::test_distributed_sql_type_cascade_preserves_rows_and_ide
 test_system_catalog.py::test_distributed_sql_type_cascade_preserves_rows_and_identity_sequence[foreign-key-{engine}]
 test_system_catalog.py::test_distributed_sql_schema_rewrite_survives_cold_majority[{engine}]
 test_system_catalog.py::test_distributed_unlogged_relation_reinitializes_after_owner_crash[{engine}]
+test_online_merge_recovery.py::test_backup_checkpoint_dispatch[metadata-backup_pin_reply-{engine}]
+test_online_merge_recovery.py::test_backup_checkpoint_dispatch[data-backup_pin_reply-{engine}]
 test_online_merge_recovery.py::test_online_merge_moves_active_graph_index[graph-snapshot-{engine}]
 test_online_merge_recovery.py::test_online_merge_moves_active_graph_index[dag-snapshot-{engine}]
 test_online_merge_recovery.py::test_online_merge_moves_active_graph_index[dag-third-shard-snapshot-{engine}]
