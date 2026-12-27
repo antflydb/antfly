@@ -2148,27 +2148,35 @@ pub const StoreEvidenceIndex = struct {
     }
 
     pub fn hasFreshQuePaxaPlacement(self: *const StoreEvidenceIndex, group_id: u64, config: Reconciler.Config, now_ms: u64) bool {
+        return self.freshQuePaxaVoters(group_id, config, now_ms, false);
+    }
+
+    pub fn hasFreshQuePaxaQuorum(self: *const StoreEvidenceIndex, group_id: u64, config: Reconciler.Config, now_ms: u64) bool {
+        return self.freshQuePaxaVoters(group_id, config, now_ms, true);
+    }
+
+    fn freshQuePaxaVoters(self: *const StoreEvidenceIndex, group_id: u64, config: Reconciler.Config, now_ms: u64, quorum_only: bool) bool {
         const topology = self.placement_topology_by_group.get(group_id) orelse return false;
-        if (topology.ambiguous or !initial_placement.supportsHostedVoterCount(topology.member_count) or
+        if (!topology.quepaxa or topology.ambiguous or !initial_placement.supportsHostedVoterCount(topology.member_count) or
             topology.voter_count != topology.member_count) return false;
         const nodes = topology.quepaxa_nodes[0..topology.member_count];
         const fingerprint = table_manager.voterSetFingerprint(nodes, null);
         if (!std.mem.eql(u8, &fingerprint, &topology.voter_set_fingerprint)) return false;
+        var healthy: usize = 0;
         for (nodes) |node_id| {
             if (node_id == 0) return false;
             const intent = self.placementForMember(group_id, node_id) orelse return false;
-            const store = self.storeForIntent(intent) orelse return false;
-            if (!healthyStore(store.*) or store.drain_requested) return false;
-            const report = self.statusForStore(group_id, store.store_id) orelse return false;
+            const store = self.storeForIntent(intent) orelse continue;
+            if (!healthyStore(store.*) or store.drain_requested) continue;
+            const report = self.statusForStore(group_id, store.store_id) orelse continue;
             if (report.relocation_generation != intent.relocation_generation or report.local_leader or
                 report.raft_term != 0 or !report.local_voter or !report.voter_set_known or
                 report.voter_count != nodes.len or !std.mem.eql(u8, &report.voter_set_fingerprint, &fingerprint) or
                 !observationFresh(config, report.updated_at_millis, now_ms))
-            {
-                return false;
-            }
+                continue;
+            healthy += 1;
         }
-        return true;
+        return healthy >= if (quorum_only) nodes.len / 2 + 1 else nodes.len;
     }
 
     /// A forced scan may only consume its level-trigger after every placed

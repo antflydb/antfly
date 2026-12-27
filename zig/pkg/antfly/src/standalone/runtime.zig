@@ -1314,8 +1314,7 @@ const LocalStandaloneMetadata = struct {
                 .drop_index = dropIndex,
                 .put_artifact_enrichment = putArtifactEnrichment,
                 .delete_artifact_enrichment = deleteArtifactEnrichment,
-                .wait_table_lifecycle = waitTableLifecycle,
-                .wait_table_projection = waitTableProjection,
+                .wait_catalog = waitCatalog,
                 .run_round = runRound,
                 .install_extension = installExtension,
                 .update_extension = updateExtension,
@@ -5816,19 +5815,20 @@ const LocalStandaloneMetadata = struct {
         try mutation.commit(self);
     }
 
-    fn waitTableLifecycle(_: *anyopaque, _: []const u8, _: antfly.public_api.http_server.TableVisibility) !void {}
-
-    fn waitTableProjection(ptr: *anyopaque, table_name: []const u8, schema_json: ?[]const u8, indexes_json: ?[]const u8) !void {
+    fn waitCatalog(ptr: *anyopaque, request: antfly.public_api.http_server.CatalogWait) !void {
+        try request.context.ensureActive();
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
-        const table = self.findTableByNameLocked(table_name) orelse return error.TableVisibilityTimeout;
-        if (schema_json) |expected| {
-            if (!std.mem.eql(u8, table.schema_json, expected)) return error.TableVisibilityTimeout;
-        }
-        if (indexes_json) |expected| {
-            if (!std.mem.eql(u8, table.indexes_json, expected)) return error.TableVisibilityTimeout;
-        }
+        const table = if (request.demand != .extension) self.findTableByNameLocked(request.name) else null;
+        const ready = switch (request.demand) {
+            .lifecycle => |expected| (table != null) == (expected == .present),
+            .projection => |expected| expected.matches((table orelse return error.TableVisibilityTimeout).*),
+            .committed_schema => |expected| try expected.matches(self.alloc, (table orelse return error.TableVisibilityTimeout).*),
+            .write_quorum => table != null,
+            .extension => |expected| expected.matches(self.extension_catalog.installed.items, self.extension_catalog.packages.items, self.extension_catalog.members.items),
+        };
+        if (!ready) return error.TableVisibilityTimeout;
     }
 
     fn runRound(ptr: *anyopaque) !void {

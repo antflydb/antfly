@@ -128,8 +128,21 @@ capture proof. [Decoder admission](service.zig) checks the proof in the
 encoded command and applies the higher of the operation and proof floors
 before submission. Each backend certifies the activated decoder set.
 
-[Convergence](catalog_convergence.zig) preserves the first read barrier and
-uses one deadline. A committed mutation can still be waiting for visibility.
+[Post-commit observation](../api/catalog_observation.zig) sends one
+[convergence request](catalog_convergence.zig) through the mounted source.
+That request carries the caller's deadline and cancellation. A timeout never
+starts a second observation through a weaker source. HTTP and MCP share the
+create result, including visibility and repair outcomes. Schema confirmation
+checks both table ID and committed version, so a same-name replacement cannot
+trigger a repair against the wrong table. An extension that committed before
+observation failed returns a pending result. Dry runs skip observation.
+
+[Placement readiness](catalog_readiness.zig) is shared by lifecycle waits,
+write quorum checks and replication backfill. A routed Raft table requires
+leader evidence. QuePaxa checks fresh data-voter reports against the roster
+and relocation generation. Transition, restore and replay state can block
+both paths. Every range needs a placed quorum for write readiness.
+
 After an ambiguous submission, recover the exact outcome from the durable
 journal or report it as unknown. [Restore control](../api/restore_job_control.zig)
 checks the authorized record and owner again at cancellation. A failed

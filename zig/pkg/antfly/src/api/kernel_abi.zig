@@ -62,7 +62,8 @@ pub const StatusDetail = error_abi.Detail;
 // Version 56 carries incarnation-scoped privacy authority through status callbacks.
 // Version 57 carries an assigned catalog recovery step and the data router.
 // Version 58 binds publication and restore callbacks to stable error codes.
-pub const abi_version: u32 = 58;
+// Version 59 carries one deadline-aware catalog observation through StatusSource.
+pub const abi_version: u32 = 59;
 pub const statusFromError = error_abi.statusFromError;
 pub const errorFromStatus = error_abi.errorFromStatus;
 

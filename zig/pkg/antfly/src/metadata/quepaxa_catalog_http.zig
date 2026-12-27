@@ -443,12 +443,8 @@ fn AdapterFor(comptime Group: type) type {
                 return self.ensureLinearizableReadWithContext(self.request);
             }
 
-            pub fn waitForTableLifecycle(self: *@This(), name: []const u8, expected: service.TableLifecycleExpectation) !void {
-                return service.waitForTableLifecycleConvergence(self, name, expected);
-            }
-
-            pub fn waitForTableProjection(self: *@This(), name: []const u8, expected: service.TableProjectionExpectation) !void {
-                return service.waitForTableProjectionConvergence(self, name, expected);
+            pub fn waitForCatalog(self: *@This(), input: @import("catalog_convergence.zig").Request) !void {
+                return @import("catalog_convergence.zig").waitLocal(self, input);
             }
 
             pub fn retryContendedCatalogMutation(self: *@This(), context: operation.RequestContext, comptime handler: anytype, args: anytype) anyerror![]u8 {

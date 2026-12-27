@@ -9584,14 +9584,9 @@ pub const MetadataService = struct {
         try self.raft.runRaftProgressOnly();
     }
 
-    pub fn waitForTableLifecycle(self: *MetadataService, table_name: []const u8, expected: TableLifecycleExpectation) !void {
+    pub fn waitForCatalog(self: *MetadataService, request: convergence.Request) !void {
         try self.ensureLifecycleListenerRegistered();
-        return try waitForTableLifecycleConvergence(self, table_name, expected);
-    }
-
-    pub fn waitForTableProjection(self: *MetadataService, table_name: []const u8, expected: TableProjectionExpectation) !void {
-        try self.ensureLifecycleListenerRegistered();
-        return try waitForTableProjectionConvergence(self, table_name, expected);
+        return convergence.waitLocal(self, request);
     }
 
     pub fn reconcileOnceIfLeaseHeld(self: *MetadataService, loop: *metadata_control_loop.MetadataControlLoop) !?metadata_control_loop.ReconcileSummary {
@@ -14075,14 +14070,9 @@ pub const MetadataHttpService = struct {
         _ = try runReplicationBackfillIfLeaseHeld(self);
     }
 
-    pub fn waitForTableLifecycle(self: *MetadataHttpService, table_name: []const u8, expected: TableLifecycleExpectation) !void {
+    pub fn waitForCatalog(self: *MetadataHttpService, request: convergence.Request) !void {
         try self.ensureLifecycleListenerRegistered();
-        return try waitForTableLifecycleConvergence(self, table_name, expected);
-    }
-
-    pub fn waitForTableProjection(self: *MetadataHttpService, table_name: []const u8, expected: TableProjectionExpectation) !void {
-        try self.ensureLifecycleListenerRegistered();
-        return try waitForTableProjectionConvergence(self, table_name, expected);
+        return convergence.waitLocal(self, request);
     }
 
     pub fn reconcileOnceIfLeaseHeld(self: *MetadataHttpService, loop: *metadata_control_loop.MetadataControlLoop) !?metadata_control_loop.ReconcileSummary {
@@ -20669,9 +20659,6 @@ test "metadata lifecycle reconciles hidden generation phase commits without publ
     const progress_key = try restore.progressKey(&key_buf, group_id, @splat(1));
     try std.testing.expect(!lifecycleKeyMatchesMetadataNamespace(group_id, .{ .metadata_group_id = group_id, .key = progress_key }));
 }
-
-pub const waitForTableLifecycleConvergence = convergence.waitForTableLifecycleConvergence;
-pub const waitForTableProjectionConvergence = convergence.waitForTableProjectionConvergence;
 
 fn findProjectedTableById(
     tables: []const metadata_table_manager.TableRecord,

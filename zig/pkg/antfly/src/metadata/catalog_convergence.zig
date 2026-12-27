@@ -21,7 +21,11 @@ const metadata_api = @import("api.zig");
 const metadata_table_manager = @import("table_manager.zig");
 const platform_clock = @import("antfly_platform").clock;
 const platform_time = @import("antfly_platform").time;
+const operation = @import("antfly_local_sources").api_operation;
+const extensions = @import("../extensions/mod.zig");
 const indexes_api = @import("../api/indexes.zig");
+const table_api = @import("../api/tables.zig");
+const readiness = @import("catalog_readiness.zig");
 const json_helpers = @import("antfly_local_sources").api_json_helpers;
 
 pub const LifecycleReconcileHook = struct {
@@ -45,6 +49,28 @@ pub const TableLifecycleExpectation = enum {
 pub const TableProjectionExpectation = struct {
     schema_json: ?[]const u8 = null,
     indexes_json: ?[]const u8 = null,
+
+    pub fn matches(self: @This(), table: metadata_table_manager.TableRecord) bool {
+        if (self.schema_json) |schema| if (!schemaEqual(table.schema_json, schema)) return false;
+        if (self.indexes_json) |indexes| if (!indexesEqual(table.indexes_json, indexes)) return false;
+        return true;
+    }
+};
+
+/// A replacement can recreate a name with the same schema version. Do not
+/// install local state for the old table on that new physical identity.
+pub const CommittedSchema = struct {
+    table_id: u64,
+    version: u32,
+    schema_json: []const u8,
+
+    pub fn matches(self: @This(), a: std.mem.Allocator, table: metadata_table_manager.TableRecord) !bool {
+        if (self.table_id != table.table_id) return error.TableGenerationChanged;
+        const observed = try table_api.schemaVersion(table.schema_json);
+        if (observed > self.version) return error.TableGenerationChanged;
+        if (observed < self.version) return false;
+        return table_api.schemasSemanticallyEqual(a, table.schema_json, self.schema_json);
+    }
 };
 
 /// Producers only set the pending bit. The serialized control loop owns
@@ -95,36 +121,77 @@ pub fn afterCommit(svc: anytype, name: []const u8) void {
     };
 }
 
+/// A previously installed version can retain its name and package across
+/// configuration or capability changes. Check the committed record, then
+/// wait for the extension's member projection.
+pub const ExtensionProjection = struct {
+    expected: *const extensions.InstalledExtension,
+
+    pub fn matches(self: @This(), installed: []const extensions.InstalledExtension, packages: []const extensions.PackageManifest, members: []const extensions.ExtensionMember) bool {
+        const expected = self.expected.*;
+        for (installed) |actual| {
+            if (!std.mem.eql(u8, actual.name, expected.name)) continue;
+            if (!extensions.installedExtensionsEqual(expected, actual)) return false;
+            for (packages) |manifest| {
+                if (!std.mem.eql(u8, manifest.name, expected.package_name) or
+                    !std.mem.eql(u8, manifest.version, expected.package_version)) continue;
+                if (!std.mem.eql(u8, manifest.digest, expected.package_digest)) return false;
+                const count = manifest.install.shapes.len + manifest.install.objects.len;
+                var ready: usize = 0;
+                for (members) |member| {
+                    if (std.mem.eql(u8, member.extension_name, expected.name)) ready += 1;
+                }
+                return ready >= count;
+            }
+            // A catalog imported without local packages still exposes its
+            // durable installation record.
+            return true;
+        }
+        return false;
+    }
+};
+
 pub const Demand = union(enum) {
     lifecycle: TableLifecycleExpectation,
     projection: TableProjectionExpectation,
+    committed_schema: CommittedSchema,
+    extension: ExtensionProjection,
+    write_quorum,
 
-    pub fn matches(self: Demand, snapshot: *const metadata_api.AdminSnapshot, name: []const u8, scope: enum { local, routed }) bool {
-        const record = findProjectedTableByName(snapshot.tables, name);
+    pub fn matches(self: Demand, a: std.mem.Allocator, snapshot: *const metadata_api.AdminSnapshot, name: []const u8, scope: enum { local, routed }) !bool {
+        const record = if (self != .extension) findProjectedTableByName(snapshot.tables, name) else null;
         switch (self) {
             .lifecycle => |expected| {
                 if (expected == .absent) return record == null;
                 const table = record orelse return false;
-                // Object tables do not have native ranges.
-                return table.storage.engine == .object or tableRangesReady(snapshot, table.table_id, scope == .routed);
+                if (table.storage.engine == .object) return true;
+                return readiness.projected(a, snapshot, table.table_id, if (scope == .routed) .routed else .local);
             },
-            .projection => |expected| {
+            .extension => |expected| return expected.matches(snapshot.installed_extensions, snapshot.extension_packages, snapshot.extension_members),
+            .projection => |expected| return expected.matches(record orelse return false),
+            .committed_schema => |expected| return expected.matches(a, record orelse return false),
+            .write_quorum => {
                 const table = record orelse return false;
-                if (expected.schema_json) |schema| {
-                    if (!schemaEqual(table.schema_json, schema)) return false;
-                }
-                if (expected.indexes_json) |indexes| {
-                    if (!indexesEqual(table.indexes_json, indexes)) return false;
-                }
-                return true;
+                if (table.storage.engine == .object) return true;
+                return readiness.projected(a, snapshot, table.table_id, .write_quorum);
             },
         }
     }
 };
 
+/// Borrowed for one synchronous post-commit observation. The deadline
+/// travels with its clock until the provider translates it once.
+pub const Request = struct {
+    name: []const u8,
+    demand: Demand,
+    context: operation.RequestContext = .{},
+};
+
 pub const Budget = struct {
     timeout_ns: u64 = 30 * std.time.ns_per_s,
     interval_ns: u64 = 10 * std.time.ns_per_ms,
+    /// Absolute deadline on the driver's clock, if supplied by its caller.
+    deadline_ns: ?u64 = null,
 };
 
 /// Only a failed observation is retried here. An explicit loss of authority,
@@ -141,7 +208,9 @@ fn retryableObservation(err: anyerror) bool {
 }
 
 pub fn wait(driver: anytype, name: []const u8, demand: Demand, budget: Budget) !void {
-    const deadline = driver.nowNs() +| budget.timeout_ns;
+    const now = driver.nowNs();
+    const deadline = @min(now +| budget.timeout_ns, budget.deadline_ns orelse std.math.maxInt(u64));
+    if (now >= deadline) return error.TableVisibilityTimeout;
     var first = true;
     var failed: u8 = 0;
     while (true) {
@@ -160,38 +229,52 @@ pub fn wait(driver: anytype, name: []const u8, demand: Demand, budget: Budget) !
         const remaining = deadline -| driver.nowNs();
         if (remaining == 0) return error.TableVisibilityTimeout;
         try driver.advance(name, @min(remaining, budget.interval_ns), true);
+        if (driver.nowNs() >= deadline) return error.TableVisibilityTimeout;
     }
 }
 
 fn Local(comptime Ptr: type) type {
     return struct {
         service: Ptr,
+        context: operation.RequestContext,
 
         pub fn nowNs(_: @This()) u64 {
             return platform_time.monotonicNs();
         }
 
         pub fn observe(self: @This(), name: []const u8, demand: Demand, _: bool, deadline: u64) !bool {
+            try self.context.ensureActive();
+            if (demand == .committed_schema) {
+                // Prove identity on a fresh cut before calling a different
+                // table ID a superseding commit. Reuse the narrow table read.
+                var context = self.context;
+                context.deadline_ns = deadline;
+                try self.service.ensureLinearizableReadWithContext(context);
+                const a = self.service.alloc;
+                const table = (try self.service.tableRecord(a, name)) orelse return false;
+                defer metadata_table_manager.freeTable(a, table);
+                return demand.committed_schema.matches(a, table);
+            }
             var snapshot = if (@hasDecl(@TypeOf(self.service.*), "adminSnapshotWithBudget"))
                 try self.service.adminSnapshotWithBudget(.{ .deadline_ns = deadline })
             else
                 try self.service.adminSnapshot();
             defer self.service.freeAdminSnapshot(&snapshot);
-            return demand.matches(&snapshot, name, .local);
+            return demand.matches(self.service.alloc, &snapshot, name, .local);
         }
 
         pub fn advance(self: @This(), name: []const u8, delay: u64, assist: bool) !void {
+            try self.context.ensureActive();
             try awaitLifecycleProgress(self.service, name, delay, assist);
         }
     };
 }
 
-pub fn waitForTableLifecycleConvergence(service: anytype, table_name: []const u8, expected: TableLifecycleExpectation) !void {
-    return wait(Local(@TypeOf(service)){ .service = service }, table_name, .{ .lifecycle = expected }, .{});
-}
-
-pub fn waitForTableProjectionConvergence(service: anytype, table_name: []const u8, expected: TableProjectionExpectation) !void {
-    return wait(Local(@TypeOf(service)){ .service = service }, table_name, .{ .projection = expected }, .{});
+pub fn waitLocal(service: anytype, request: Request) !void {
+    const context = try request.context.platformDeadline();
+    try context.ensureActive();
+    const driver = Local(@TypeOf(service)){ .service = service, .context = context };
+    return wait(driver, request.name, request.demand, .{ .deadline_ns = context.deadline_ns });
 }
 
 fn awaitLifecycleProgress(service: anytype, table_name: ?[]const u8, wait_ns: u64, assist: bool) !void {
@@ -242,64 +325,6 @@ fn findProjectedTableByName(
     return null;
 }
 
-fn tableRangesReady(
-    snapshot: *const metadata_api.AdminSnapshot,
-    table_id: u64,
-    require_route: bool,
-) bool {
-    var range_count: usize = 0;
-    for (snapshot.ranges) |range| {
-        if (range.table_id != table_id) continue;
-        range_count += 1;
-        if (!groupReadyForTableLifecycle(snapshot, range.group_id, require_route)) return false;
-    }
-    return range_count > 0;
-}
-
-fn groupReadyForTableLifecycle(
-    snapshot: *const metadata_api.AdminSnapshot,
-    group_id: u64,
-    require_route: bool,
-) bool {
-    const status = blk: {
-        for (snapshot.merged_group_statuses) |candidate| {
-            if (candidate.group_id == group_id) break :blk candidate;
-        }
-        return false;
-    };
-
-    if (status.updated_at_millis == 0) return false;
-    if (require_route and !status.leader_known) return false;
-    if (status.joint_consensus) return false;
-    if (status.restore_pending) return false;
-    if (status.transition_pending) return false;
-    if (status.replay_required and !status.replay_caught_up) return false;
-
-    var expected: u16 = 0;
-    for (snapshot.placement_intents) |intent| {
-        if (intent.record.group_id == group_id) expected +|= 1;
-    }
-
-    if (status.voter_count_known) {
-        if (expected > 0 and status.voter_count != expected) return false;
-        return status.healthy_voter_reports >= status.voter_count;
-    }
-
-    if (expected == 0) return true;
-
-    var healthy_reporting: usize = 0;
-    for (snapshot.stores) |store| {
-        if (!store.live) continue;
-        if (!std.mem.eql(u8, store.health_class, "healthy")) continue;
-        for (store.group_statuses) |group_status| {
-            if (group_status.group_id != group_id) continue;
-            healthy_reporting += 1;
-            break;
-        }
-    }
-    return healthy_reporting >= expected;
-}
-
 test "catalog convergence respects the first fence and one deadline" {
     const Driver = struct {
         now: u64 = 10,
@@ -324,7 +349,12 @@ test "catalog convergence respects the first fence and one deadline" {
     var driver: Driver = .{};
     try std.testing.expectError(error.TableVisibilityTimeout, wait(&driver, "docs", .{ .lifecycle = .present }, .{ .timeout_ns = 15, .interval_ns = 10 }));
     try std.testing.expectEqual(@as(u64, 25), driver.now);
-    try std.testing.expectEqual(@as(u32, 3), driver.reads);
+    try std.testing.expectEqual(@as(u32, 2), driver.reads);
+    driver = .{};
+    try std.testing.expectError(error.TableVisibilityTimeout, wait(&driver, "docs", .{ .lifecycle = .present }, .{ .deadline_ns = 10 }));
+    try std.testing.expectEqual(@as(u32, 0), driver.reads);
+    try std.testing.expectError(error.TableVisibilityTimeout, wait(&driver, "docs", .{ .lifecycle = .present }, .{ .deadline_ns = 18 }));
+    try std.testing.expectEqual(@as(u64, 18), driver.now);
     driver = .{ .fail_first = true };
     try std.testing.expectError(error.NotLeader, wait(&driver, "docs", .{ .lifecycle = .absent }, .{}));
     try std.testing.expectEqual(@as(u32, 1), driver.reads);
@@ -345,16 +375,16 @@ test "catalog convergence blocks restoring ranges locally and at the gateway" {
         .merged_group_statuses = &statuses,
     };
     const demand = Demand{ .lifecycle = .present };
-    try std.testing.expect(!demand.matches(&snapshot, "docs", .local));
-    try std.testing.expect(!demand.matches(&snapshot, "docs", .routed));
+    try std.testing.expect(!try demand.matches(std.testing.allocator, &snapshot, "docs", .local));
+    try std.testing.expect(!try demand.matches(std.testing.allocator, &snapshot, "docs", .routed));
     statuses[0].restore_pending = false;
-    try std.testing.expect(demand.matches(&snapshot, "docs", .routed));
+    try std.testing.expect(try demand.matches(std.testing.allocator, &snapshot, "docs", .routed));
     statuses[0].leader_known = false;
-    try std.testing.expect(!demand.matches(&snapshot, "docs", .routed));
-    try std.testing.expect(demand.matches(&snapshot, "docs", .local));
+    try std.testing.expect(!try demand.matches(std.testing.allocator, &snapshot, "docs", .routed));
+    try std.testing.expect(try demand.matches(std.testing.allocator, &snapshot, "docs", .local));
     statuses[0].replay_required = true;
     statuses[0].replay_caught_up = false;
-    try std.testing.expect(!demand.matches(&snapshot, "docs", .local));
+    try std.testing.expect(!try demand.matches(std.testing.allocator, &snapshot, "docs", .local));
 }
 
 test "catalog convergence recovers transient reads without weakening the initial barrier" {

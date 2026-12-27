@@ -53,8 +53,7 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
             result.drop_index_stamped = remoteDropIndexStamped;
             result.put_artifact_enrichment = remotePutArtifactEnrichment;
             result.delete_artifact_enrichment = remoteDeleteArtifactEnrichment;
-            result.wait_table_lifecycle = remoteWaitTableLifecycle;
-            result.wait_table_projection = remoteWaitTableProjection;
+            result.wait_catalog = remoteWaitCatalog;
             result.install_extension = remoteInstallExtension;
             result.update_extension = remoteUpdateExtension;
             result.drop_extension = remoteDropExtension;
@@ -316,7 +315,11 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
         }
 
         fn remoteTableRecord(ptr: *anyopaque, a: std.mem.Allocator, name: []const u8) !?antfly.metadata.TableRecord {
-            const bytes = try remoteSystemCatalog(ptr, a, .{}, .{ .table_record_read = name });
+            return readCatalogTable(ptr, a, name, .{});
+        }
+
+        fn readCatalogTable(ptr: *anyopaque, a: std.mem.Allocator, name: []const u8, context: antfly.public_api.operation.RequestContext) !?antfly.metadata.TableRecord {
+            const bytes = try remoteSystemCatalog(ptr, a, context, .{ .table_record_read = name });
             defer a.free(bytes);
             var parsed = try std.json.parseFromSlice(?antfly.metadata.TableRecord, a, bytes, .{ .allocate = .alloc_always });
             defer parsed.deinit();
@@ -818,28 +821,39 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
 
         const CatalogObservation = struct {
             source: *RemoteMetadataSource,
+            context: antfly.public_api.operation.RequestContext,
 
             pub fn nowNs(self: @This()) u64 {
                 return self.source.awakeNs();
             }
 
             pub fn observe(self: @This(), name: []const u8, demand: convergence.Demand, first: bool, deadline: u64) !bool {
-                var snapshot = try fetchLifecycleSnapshot(self.source, first, deadline);
+                try self.context.ensureActive();
+                var context = self.context;
+                context.deadline_ns = deadline;
+                context.deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&self.source.io);
+                if (demand == .committed_schema) {
+                    const a = self.source.alloc;
+                    const table = (try readCatalogTable(self.source, a, name, context)) orelse return false;
+                    defer antfly.metadata.table_manager.freeTable(a, table);
+                    return demand.committed_schema.matches(a, table);
+                }
+                var snapshot = try fetchLifecycleSnapshot(self.source, first, deadline, context);
                 defer freeAdminSnapshotOwned(self.source.alloc, &snapshot);
-                return demand.matches(&snapshot, name, .routed);
+                return demand.matches(self.source.alloc, &snapshot, name, .routed);
             }
 
             pub fn advance(self: @This(), _: []const u8, delay: u64, _: bool) !void {
+                try self.context.ensureActive();
                 try self.source.io.sleep(.fromNanoseconds(delay), .awake);
             }
         };
 
-        fn remoteWaitTableLifecycle(ptr: *anyopaque, name: []const u8, expected: antfly.public_api.http_server.TableVisibility) !void {
-            return convergence.wait(CatalogObservation{ .source = @ptrCast(@alignCast(ptr)) }, name, .{ .lifecycle = expected }, .{});
-        }
-
-        fn remoteWaitTableProjection(ptr: *anyopaque, name: []const u8, schema: ?[]const u8, indexes: ?[]const u8) !void {
-            return convergence.wait(CatalogObservation{ .source = @ptrCast(@alignCast(ptr)) }, name, .{ .projection = .{ .schema_json = schema, .indexes_json = indexes } }, .{});
+        fn remoteWaitCatalog(ptr: *anyopaque, request: convergence.Request) !void {
+            const driver = CatalogObservation{ .source = @ptrCast(@alignCast(ptr)), .context = request.context };
+            const budget: convergence.Budget = .{};
+            const deadline = try requestDeadlineOnClock(request.context, driver.nowNs(), budget.timeout_ns);
+            return convergence.wait(driver, request.name, request.demand, .{ .deadline_ns = deadline });
         }
 
         /// Lifecycle barriers guard name reuse and generation publication. An
@@ -848,14 +862,11 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
         /// incarnation. Prefer the metadata service's linearizable snapshot,
         /// which also installs the fenced result in the process cache. The
         /// fallback is only for servers that do not expose that capability.
-        fn fetchLifecycleSnapshot(self: *RemoteMetadataSource, first: bool, deadline: u64) !antfly.metadata_api.AdminSnapshot {
+        fn fetchLifecycleSnapshot(self: *RemoteMetadataSource, first: bool, deadline: u64, input: antfly.public_api.operation.RequestContext) !antfly.metadata_api.AdminSnapshot {
             if (first) {
                 if (@import("builtin").is_test)
                     _ = self.test_faults.lifecycle_linearizable_snapshot_calls.fetchAdd(1, .release);
-                if (try remoteLinearizableSnapshot(self, .{
-                    .deadline_ns = deadline,
-                    .deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&self.io),
-                })) |snapshot| return snapshot;
+                if (try remoteLinearizableSnapshot(self, input)) |snapshot| return snapshot;
             }
             return self.fetchSnapshotWithBudget(.{
                 .deadline_ns = @min(deadline, self.awakeNs() +| remote_metadata_snapshot_timeout_ns),
