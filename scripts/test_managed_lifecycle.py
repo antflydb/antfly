@@ -1869,22 +1869,29 @@ def test_scope_binds_checkpoint_to_store(tmp_path):
     db = Mock()
     secret = secrets.token_bytes(32)
     checkpoint = tmp_path / "rotation"
-    preview = managed_lifecycle.run(
-        [
-            "--directory",
-            str(tmp_path),
-            "--options",
-            "unused",
-            "--operator-secret-file",
-            "unused",
-            "advance",
-            "--plan",
-            str(plan),
-            "--checkpoint",
-            str(checkpoint),
-            "--dry-run",
-        ]
-    )
+    directory = tmp_path / "db"
+    directory.mkdir()
+    args = [
+        "--directory",
+        str(directory),
+        "--options",
+        "unused",
+        "--operator-secret-file",
+        "unused",
+        "advance",
+        "--plan",
+        str(plan),
+        "--dry-run",
+        "--checkpoint",
+    ]
+    # A plan-only preview must reject a checkpoint under the store, even
+    # when the first receipt and operator key files do not exist yet.
+    alias = tmp_path / "alias"
+    alias.symlink_to(directory, target_is_directory=True)
+    for location in (directory, alias):
+        with pytest.raises(ValueError, match="checkpoints outside the store"):
+            managed_lifecycle.run([*args, str(location / "rotation")])
+    preview = managed_lifecycle.run([*args, str(checkpoint)])
     assert preview["phase"] == "planned" and not checkpoint.exists()
     pending_rotation(db.protected_table.return_value)
     db.protected_table.return_value.rekey_field.return_value = dict(
@@ -2246,18 +2253,19 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
             ).encode(),
         )
 
-        def step(*flags):
-            return managed_fleet.run(
-                [
-                    "--plan",
-                    str(manifest),
-                    "--state-dir",
-                    str(state),
-                    "--operator-secret-file",
-                    str(control),
-                    *flags,
-                ]
-            )
+        def step(*flags, interrupt=None):
+            args = [
+                "--plan",
+                str(manifest),
+                "--state-dir",
+                str(state),
+                "--operator-secret-file",
+                str(control),
+                *flags,
+            ]
+            if interrupt:
+                return _run_managed_cli(args, stop=interrupt, fleet=True)
+            return managed_fleet.run(args)
 
         return step, state
 
@@ -2431,7 +2439,24 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
     with pytest.raises(ValueError, match="unexpected cancelled fleet member"):
         cancel("--cancel")
     later_receipt.unlink()
-    assert cancel("--cancel")["phase"] == "cancelled"
+    # Lose the fleet acknowledgement after the native reservation was
+    # removed and the active member durably published its cancellation.
+    approval = private(
+        "cancel-preview", json.dumps(cancel("--dry-run", "--cancel")).encode()
+    )
+    guarded = ("--cancel", "--expect-progress", str(approval))
+    coordinator = cancelled_state / "fleet.json"
+    previous = coordinator.read_bytes()
+    cancel(*guarded, interrupt="cancelled")
+    assert coordinator.read_bytes() == previous
+    preview = cancel("--dry-run", "--cancel")
+    assert preview["targets"][0]["progress"]["phase"] == "cancelled"
+    assert preview["targets"][1]["progress"] is None
+    with pytest.raises(ValueError, match="differs from approved preview"):
+        cancel(*guarded)
+    approval.write_text(json.dumps(preview))
+    assert cancel(*guarded)["phase"] == "cancelled"
+    assert cancel("--verify-phase", "cancelled")["verified_members"] == 1
     assert cancel()["phase"] == "cancelled"
     receipt = cancelled_state / "members" / "0.json"
     saved = receipt.read_bytes()
@@ -6070,6 +6095,34 @@ def test_advance_requires_approved_cursor_before_reopening_store(tmp_path, monke
     af.open.assert_not_called()
     assert not checkpoint.exists()
 
+    # Reading a saved approval can block while a configured state mount
+    # changes. Never let that redirect the first intent into the data store.
+    mount = tmp_path / "state"
+    mount.symlink_to(tmp_path, target_is_directory=True)
+    approval.write_text(json.dumps(preview))
+    read = managed_lifecycle.read_document
+
+    def redirect(pins):
+        data = read(pins)
+        if pins[0][0] == approval:
+            mount.unlink()
+            mount.symlink_to(directory / "embedded/tables", target_is_directory=True)
+        return data
+
+    with monkeypatch.context() as patch:
+        patch.setattr(managed_lifecycle, "read_document", redirect)
+        with pytest.raises(ValueError, match="checkpoints outside the store"):
+            managed_lifecycle.run(
+                [
+                    *command[:-1],
+                    str(mount / "checkpoint"),
+                    "--expect-progress",
+                    str(approval),
+                ]
+            )
+    af.open.assert_not_called()
+    assert not (mount / "checkpoint").exists()
+
     for rows in (2, 4):
         cancel = managed_lifecycle.run([*command, "--dry-run", "--cancel"])
         assert cancel == dict(preview, requested_action="cancel")
@@ -6634,7 +6687,7 @@ def test_native_lifecycle_resumes_after_lost_publication(
     tmp_path, monkeypatch, relational
 ):
     """Crash after the engine commits but before the coordinator records it."""
-    import subprocess
+    import managed_lifecycle
     import antfly_embedded as af
 
     monkeypatch.syspath_prepend(
@@ -6694,40 +6747,58 @@ def test_native_lifecycle_resumes_after_lost_publication(
         schema=schema,
     )
     root = tmp_path / "live"
-    worker = "from test_managed_lifecycle import _crash_worker; _crash_worker()"
+    with af.open(root, storage=af.Storage.DIRECTORY, **mount) as db:
+        db.create_table("ordinary", {})
+    operator = tmp_path / "operator"
+    operator.touch(mode=0o600)
+    operator.write_bytes(secret)
+    config = tmp_path / "options.json"
+    config.write_text(json.dumps(options))
+    common = [
+        "--directory",
+        str(root),
+        "--directory-owner",
+        mount["directory_owner"],
+        "--directory-keyring",
+        mount["directory_keyring"],
+        "--options",
+        str(config),
+        "--operator-secret-file",
+        str(operator),
+    ]
 
-    def run(plan, stop=None, **action):
+    def run(plan, stop=None, *, cancel=False, reclaim=False):
         name = plan.get("operation_id", plan["operation"]) + plan.get("scope", "")
         path = tmp_path / (name + ".checkpoint")
-        result = subprocess.run(
-            [sys.executable, "-c", worker],
-            input=json.dumps(
-                [
-                    str(root),
-                    mount,
-                    options,
-                    secret.hex(),
-                    plan,
-                    str(path),
-                    stop,
-                    action,
-                ]
-            ),
-            cwd=Path(__file__).resolve().parent,
-            env={
-                **os.environ,
-                "PYTHONPATH": str(Path(af.__file__).resolve().parents[1]),
-            },
-            timeout=90,
-            capture_output=True,
-            text=True,
-        )
-        assert result.returncode == (76 if stop else 0), result.stderr
+        spec = tmp_path / (name + ".plan")
+        if not spec.exists():
+            spec.write_text(json.dumps(plan))
+        target = ["--plan", str(spec), "--checkpoint", str(path)]
+        base = [*common, "advance", *target]
+        command = base + (["--cancel"] if cancel else ["--reclaim"] if reclaim else [])
+        preview = managed_lifecycle.run([*command, "--dry-run"])
+        approval = tmp_path / "preview.json"
+        approval.write_text(json.dumps(preview))
+        guarded = [*command, "--expect-progress", str(approval)]
+        receipt = _run_managed_cli(guarded, stop=stop)
         if stop:
-            return advance(
-                None, plan, path, operator_secret=secret, dry_run=True, **action
+            resumed = managed_lifecycle.run([*command, "--dry-run"])
+            if cancel or reclaim:
+                # An irreversible action needs its original explicit flag and
+                # approval for the new durable intent after losing the reply.
+                with pytest.raises(ValueError, match="explicit .* required to resume"):
+                    managed_lifecycle.run([*base, "--dry-run"])
+                with pytest.raises(ValueError, match="differs from approved preview"):
+                    managed_lifecycle.run(guarded)
+            return resumed
+        if cancel or reclaim:
+            before = path.stat()
+            verified = managed_lifecycle.run(
+                [*common, "verify", *target, "--phase", receipt["phase"]]
             )
-        return json.loads(result.stdout)
+            assert verified == receipt
+            assert os.path.samestat(before, path.stat())
+        return receipt
 
     assert run(migrate, "staged")["phase"] == "planned"
     staged = run(migrate)
@@ -6834,26 +6905,52 @@ def test_native_lifecycle_resumes_after_lost_publication(
         assert run(wrap) == confirmed
 
 
-def _crash_worker():
+def _run_managed_cli(args, *, stop, fleet=False):
+    """Run one action in a fresh process using only on-disk operator inputs."""
+    import subprocess
     import antfly_embedded as af
+
+    program = "managed_fleet" if fleet else "managed_lifecycle"
+    if stop:
+        worker = "from test_managed_lifecycle import _crash_worker; _crash_worker()"
+        entry = ["-c", worker, program, stop]
+    else:
+        entry = [program + ".py"]
+    result = subprocess.run(
+        [sys.executable, *entry, *args],
+        cwd=Path(__file__).resolve().parent,
+        env={
+            **os.environ,
+            "PYTHONPATH": str(Path(af.__file__).resolve().parents[1]),
+        },
+        timeout=90,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == (76 if stop else 0), result.stderr
+    if not stop:
+        return json.loads(result.stdout)
+
+
+def _crash_worker():
+    import managed_fleet
+    import managed_lifecycle
     from recovery import lifecycle
 
-    root, mount, options, secret, plan, path, phase, action = json.load(sys.stdin)
-    secret = bytes.fromhex(secret)
+    program, phase = sys.argv[1:3]
+    fleet = program == "managed_fleet"
     save = lifecycle.LockedCheckpoint.save
 
     def publish(self, progress, **kwargs):
         # Skip Python cleanup, database close and lock release. No progress
         # from this process may be used to resume except durable files.
-        if progress["phase"] == phase:
+        if progress["phase"] == phase and (progress["operation"] == "fleet") == fleet:
             os._exit(76)
         return save(self, progress, **kwargs)
 
     lifecycle.LockedCheckpoint.save = publish
-    with af.open(root, storage=af.Storage.DIRECTORY, **mount) as db:
-        db.configure_protected_tables(options, signing_secret=secret)
-        result = lifecycle.advance(db, plan, path, operator_secret=secret, **action)
-    print(json.dumps(result))
+    cli = managed_fleet if fleet else managed_lifecycle
+    cli.run(sys.argv[3:])
 
 
 @pytest.mark.parametrize("kind", ["migrate", "rotate", "rewrap", "recover"])

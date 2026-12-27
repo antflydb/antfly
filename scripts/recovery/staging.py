@@ -103,21 +103,32 @@ class NativeStage:
                     os.fstat(fd), self.check(self.marker, stat.S_ISDIR)
                 ):
                     raise ValueError("staging marker changed")
-                with os.scandir(fd) as members:
-                    if any(entry.name != "cancelled" for entry in members):
-                        raise ValueError("unexpected staging marker contents")
+                terminal = self.marker / "cancelled"
+
+                def check_members():
+                    with os.scandir(fd) as members:
+                        if any(entry.name != "cancelled" for entry in members):
+                            raise ValueError("unexpected staging marker contents")
+                    if terminal in self.directories:
+                        with os.scandir(terminal) as entries:
+                            if next(entries, None) is not None:
+                                raise ValueError(
+                                    "unexpected cancellation marker contents"
+                                )
+
+                check_members()
                 check()
                 try:
                     os.mkdir("cancelled", mode=0o700, dir_fd=fd)
                 except FileExistsError:
                     pass
-                terminal = self.marker / "cancelled"
                 self.directories[terminal] = self.check(terminal, stat.S_ISDIR).st_ino
-                with os.scandir(terminal) as entries:
-                    if next(entries, None) is not None:
-                        raise ValueError("unexpected cancellation marker contents")
+                check_members()
                 os.fsync(fd)
                 check()
+                # The parent and terminal inodes can survive a namespace
+                # change during sync or final inventory validation.
+                check_members()
             finally:
                 os.close(fd)
 

@@ -5882,6 +5882,8 @@ def test_lake_cache_retirement_pins_and_profile(tmp_path, monkeypatch):
         "cancel_pending",
         "cancel_planned",
         "cancel_published",
+        "cancel_marker_changed",
+        "cancel_terminal_changed",
         "interrupted_transfer",
         "interrupted_sync",
         "interrupted_corrupt",
@@ -6128,6 +6130,26 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
             assert staging.main(cancel) == 2
             assert not capsys.readouterr().out
             cancel.extend(approved)
+        if case in ("cancel_marker_changed", "cancel_terminal_changed"):
+            (marker,) = dest.glob(".antfly-stage-v1-*")
+            terminal = marker / "cancelled"
+            extra = (marker if case == "cancel_marker_changed" else terminal) / "extra"
+            fsync = os.fsync
+
+            def change_marker(fd):
+                fsync(fd)
+                if os.path.samestat(os.fstat(fd), marker.stat()):
+                    extra.write_bytes(b"preserve")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(os, "fsync", change_marker)
+                assert staging.main(cancel) == 2
+                assert not capsys.readouterr().out
+            assert terminal.is_dir() and not (dest / "refs").exists()
+            assert staging.main(cancel) == 2
+            assert not capsys.readouterr().out
+            assert extra.read_bytes() == b"preserve"
+            extra.unlink()
         assert staging.main(cancel) == 0
         receipt = capsys.readouterr().out
         report = json.loads(receipt)

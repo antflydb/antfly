@@ -136,6 +136,11 @@ def run(argv=None):
         preview=args.command == "advance" and args.dry_run,
     )
     directory = store_pin.directory
+
+    def check_checkpoint_location():
+        if args.checkpoint.resolve().is_relative_to(directory):
+            raise ValueError("keep lifecycle checkpoints outside the store")
+
     if args.command in ("advance", "verify"):
         flags = dict(store=store_pin.identity)
         if args.command == "verify":
@@ -158,6 +163,7 @@ def run(argv=None):
                     if not current_generations(plan_sources):
                         raise ValueError("managed plan changed during preview")
                     store_pin.check(preview=True)
+                    check_checkpoint_location()
                     pin.check()
                     return preview
     options, operator, observed = managed_inputs(
@@ -173,6 +179,10 @@ def run(argv=None):
         if not current_generations(observed):
             raise ValueError("managed authority changed during operation")
         store_pin.check()
+        if args.command in ("advance", "verify"):
+            # A previous location check may predate a blocking approval read
+            # or the pinning of the checkpoint's actual lock directory.
+            check_checkpoint_location()
 
     def checked(result):
         check()
@@ -195,8 +205,6 @@ def run(argv=None):
                 check_current=check,
             )
         )
-    if args.checkpoint.resolve().is_relative_to(directory):
-        raise ValueError("keep lifecycle checkpoints outside the store")
     if args.command == "advance" and args.dry_run:
         return lifecycle.advance(
             None,
