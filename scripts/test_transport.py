@@ -89,6 +89,11 @@ def test_pinned_proxy_links(inputs):
     result = verify(plan, data, NOW)
     assert "verified_requests" not in result
     assert [hop["id"] for hop in result["verified_hops"]] == ["ingress", "backend"]
+    for hop, expected in zip(
+        result["verified_hops"], reversed(data["hops"]), strict=True
+    ):
+        for field in ("client", "server", "endpoint", "channel", "connection_id"):
+            assert hop[field] == expected[field]
     plan["hops"][1]["policy"] = "require_mlkem1024"
     del data["hops"][0]["server_signature"]
     assert verify(plan, data, NOW)["verified_hops"][1]["policy"] == "require_mlkem1024"
@@ -972,6 +977,8 @@ def test_offline_recovery_requests_bind_terminating_proxy_legs(recovery_routes):
             "probe_id": hop["probe_id"],
             "client_hop": hop["id"],
             "server_hop": hop["probe_id"] + "-out",
+            "client_observed_at": "2026-12-17T11:59:20Z",
+            "server_observed_at": "2026-12-17T11:59:20Z",
             "request_id": f"service-request-{i}",
         }
         for i, hop in enumerate(plan["hops"][::2])

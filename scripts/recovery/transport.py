@@ -422,6 +422,8 @@ def _service_requests(plan, pinned, actual, proxies, route_starts, now):
                 "probe_id": probe,
                 "client_hop": client,
                 "server_hop": server,
+                "client_observed_at": actual[client]["client_request"]["observed_at"],
+                "server_observed_at": actual[server]["server_request"]["observed_at"],
                 "request_id": request_id,
             }
         )
@@ -513,7 +515,8 @@ def verify(plan, evidence, now=None):
             cipher["cipher_suite"] = hop["cipher_suite"]
         verified.append(
             {
-                "id": name,
+                **{field: hop[field] for field in _IDENTITY},
+                "connection_id": connection,
                 "policy": policy,
                 "observed_at": row["observed_at"],
                 "key_exchange": group,

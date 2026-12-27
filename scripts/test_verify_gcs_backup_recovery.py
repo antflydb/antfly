@@ -50,6 +50,7 @@ def provider(monkeypatch):
         error = None
         changes = None
         downloads = 0
+        request_id = "synthetic-request"
 
         def metadata(self, path, params, *, timeout=30):
             if path == BUCKET:
@@ -106,7 +107,9 @@ def provider(monkeypatch):
                 self.project_number = "56789"
                 yield io.BytesIO(self.payload)
             else:
-                yield io.BytesIO(self.payload)
+                body = io.BytesIO(self.payload)
+                body.getheader = {"X-GUploader-UploadID": self.request_id}.get
+                yield body
 
     storage = Storage()
     monkeypatch.setattr(gcp, "access_token", lambda *, timeout: "workload-token")
@@ -154,6 +157,54 @@ def arguments(root, payload, archive_keyring, file_keyring, **overrides):
         **overrides,
     }
     return [arg for name, value in fields.items() for arg in ("--" + name, str(value))]
+
+
+@pytest.mark.parametrize(
+    "fault", ["deployment", "run", "missing", "ambiguous", "blank", None]
+)
+def test_gcs_media_observation_is_scoped_and_private(
+    tmp_path, provider, monkeypatch, capsys, fault
+):
+    args = arguments(
+        tmp_path,
+        provider.payload,
+        keyring(tmp_path, "archive"),
+        keyring(tmp_path, "file"),
+    )
+    if fault != "deployment":
+        args.extend(("--deployment", "gke-fixture"))
+    if fault != "run":
+        args.extend(("--run-id", "restore-1"))
+    if fault in ("missing", "ambiguous", "blank"):
+        provider.request_id = {
+            "missing": None,
+            "ambiguous": "first, second",
+            "blank": " ",
+        }[fault]
+    # Exercise the reader and report boundaries without invoking a provider.
+    monkeypatch.setattr(
+        drills.ArchiveRecovery, "_restore_files", lambda *_: {"lite_restore": {}}
+    )
+    status = gcs.main(args)
+    report = json.loads(capsys.readouterr().out)
+    if fault:
+        assert status == 2 and "media_request" not in report
+        assert provider.downloads == int(fault not in ("deployment", "run"))
+    else:
+        assert status == 0 and report["environment"] == "gcs"
+        media = report["media_request"]
+        assert media["deployment"] == "gke-fixture" and media["run_id"] == "restore-1"
+        assert (
+            media["request_id_sha256"]
+            == hashlib.sha256(provider.request_id.encode()).hexdigest()
+        )
+        assert (
+            report["started_at"]
+            <= media["started_at"]
+            <= media["completed_at"]
+            <= report["completed_at"]
+        )
+        assert provider.request_id not in str(report)
 
 
 @pytest.mark.parametrize(
@@ -417,7 +468,8 @@ def test_gcs_staged_download_must_survive_provider_recheck(
     substitute.write_bytes(provider.payload)
     metadata = provider.metadata
 
-    def download(_token, _path, _selector, archive, *_):
+    def download(_token, _path, _selector, archive, *_, scope=None):
+        assert scope is None
         if fault == "symlink":
             archive.symlink_to(substitute)
         elif fault == "hardlink":
@@ -433,6 +485,7 @@ def test_gcs_staged_download_must_survive_provider_recheck(
                 return metadata(*args, **kwargs)
 
             provider.metadata = replace
+        return {}
 
     monkeypatch.setattr(
         gcp,
@@ -754,6 +807,59 @@ def test_invalid_lite_inventory_cannot_prove_recovery(tmp_path, section, field, 
         drills.inspect_destination(inspect, tmp_path / "db", tmp_path / "keys")
 
 
+def gcs_transport_documents(scope, when, authority, resource, request_id):
+    """Synthetic, independently scoped collector pair for offline reconciliation."""
+    request = dict(
+        authority=authority,
+        operation="storage.objects.get",
+        principal_sha256="ff" * 32,
+        resource_sha256=hashlib.sha256(resource.encode()).hexdigest(),
+    )
+    hop = dict(
+        id="gcs",
+        probe_id="copy-1",
+        server="storage",
+        client="reader",
+        endpoint=authority,
+        channel="recovery",
+    )
+    inventory = dict(
+        **scope,
+        version=1,
+        max_age_seconds=60,
+        required_service_probes=["copy-1"],
+        hops=[
+            dict(
+                hop,
+                policy="require_hybrid",
+                client_request=request,
+                server_request=request,
+            )
+        ],
+    )
+    observation = dict(request, request_id=request_id, succeeded=True, observed_at=when)
+    row = dict(
+        hop,
+        connection_id="connection-1",
+        observed_at=when,
+        tls_version="TLSv1.3",
+        key_exchange="X25519MLKEM768",
+        peer_verified=True,
+        classical_kex_rejected=True,
+        client_request=dict(observation),
+        server_request=dict(observation),
+    )
+    return inventory, dict(**scope, version=1, hops=[row])
+
+
+def pin_gcs_transport(tmp_path, pins, inventory, events):
+    for name, document in (("plan", inventory), ("evidence", events)):
+        path = tmp_path / ("transport-" + name + ".json")
+        path.write_text(json.dumps(document))
+        pins[name] = path.name
+        pins[name + "_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 @pytest.mark.skipif(
     not os.environ.get("ANTFLY_BIN"), reason="requires the packaged Antfly CLI"
 )
@@ -816,7 +922,13 @@ def test_recover_pinned_generation_with_packaged_antfly(
     assert generations.main([str(inventory), "--retiring-key", retiring]) == 0
     audit = tmp_path / "audit.json"
     audit.write_text(capsys.readouterr().out)
-    overrides = {"antfly": cli, "document-sha256": digest, "kms-key": KEY_VERSION}
+    overrides = {
+        "antfly": cli,
+        "document-sha256": digest,
+        "kms-key": KEY_VERSION,
+        "deployment": "gke-fixture",
+        "run-id": "restore-1",
+    }
     assert (
         gcs.main(
             arguments(tmp_path, provider.payload, archive_key, file_key, **overrides)
@@ -826,6 +938,20 @@ def test_recover_pinned_generation_with_packaged_antfly(
     receipt = tmp_path / "restore.json"
     receipt.write_text(capsys.readouterr().out)
     report = json.loads(receipt.read_bytes())
+    assert (
+        report["media_request"]["request_id_sha256"]
+        == hashlib.sha256(provider.request_id.encode()).hexdigest()
+    )
+    pins = dict(deployment="gke-fixture", run_id="restore-1")
+    route, events = gcs_transport_documents(
+        pins,
+        report["media_request"]["started_at"],
+        "storage.googleapis.com:443",
+        f"gs://tenant-backups/tenant/canary%20%23.afe#{GENERATION}",
+        provider.request_id,
+    )
+    route["max_age_seconds"] = 300
+    pin_gcs_transport(tmp_path, pins, route, events)
     assert report["archive"]["cipher"] == "aes256-gcm"
     assert report["archive"]["envelope_cipher"] == "aes256-gcm"
     assert report["archive"]["wrapping_key_id"] == "archive"
@@ -898,6 +1024,7 @@ def test_recover_pinned_generation_with_packaged_antfly(
                         "retiring_keys": [retiring],
                         "retiring_archive_keys": ["archive"],
                         "retiring_archive_ciphers": [],
+                        "recovery_transport": pins,
                         "archive_recoveries": [
                             {
                                 "name": OBJECT,
@@ -920,6 +1047,7 @@ def test_recover_pinned_generation_with_packaged_antfly(
     )
     result = fleet.reconcile(plan, lambda: datetime.now(UTC))
     assert result["status"] == fleet.DEPENDENCY, result
+    assert result["scopes"][0]["recovery_transport"]["matched_generations"] == 1
     keys = {row["key"]: row for row in result["fleet"]["keys"]}
     assert keys[retiring]["status"] == fleet.CLEAR
     assert keys["archive"]["status"] == fleet.DEPENDENCY

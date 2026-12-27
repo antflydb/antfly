@@ -23,6 +23,7 @@ import shlex
 import subprocess
 import tempfile
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 from recovery.archives import (
@@ -430,14 +431,8 @@ _DRILL_FIELDS = {
         "post_restore_placement",
     },
 }
-_REPORT_FIELDS = {
-    "audit",
-    "status",
-    "binary_sha256",
-    "environment",
-    "started_at",
-    "completed_at",
-}
+_RUN_FIELDS = {"environment", "cluster", "started_at", "completed_at"}
+_REPORT_FIELDS = {"audit", "status", "binary_sha256"} | _RUN_FIELDS
 
 
 def _verify_lite(report):
@@ -564,10 +559,41 @@ def _verify_fleet(report, audit):
         _verify_volumes(report, claims)
 
 
+def _check_run(report, *, cluster=None, max_age=None):
+    """A saved local receipt never qualifies a hosted environment."""
+    name = report.get("cluster")
+    if (
+        report.get("environment") != "kind"
+        or (cluster is not None and name != cluster)
+        or (
+            "cluster" in report
+            and (
+                not isinstance(name, str)
+                or not name
+                or not name.isprintable()
+                or name.strip() != name
+            )
+        )
+    ):
+        raise ValueError("unexpected kind cluster or environment")
+    start, end = (
+        timestamp(report.get("started_at")),
+        timestamp(report.get("completed_at")),
+    )
+    now = datetime.now(UTC)
+    if not start <= end <= now or (
+        max_age is not None
+        and (max_age <= 0 or (now - start).total_seconds() > max_age)
+    ):
+        raise ValueError("unexpected kind drill time interval")
+
+
 def qualify_report(report, expected, *, shards=None):
     """Validate the observed build and reconcile each stage of the local drill."""
     if not isinstance(report, dict) or report.get("status") != "verified":
         raise ValueError("incomplete kind recovery drill")
+    if report.keys() & _RUN_FIELDS:
+        _check_run(report)
     observed = binary_digest(report.get("binary_sha256"))
     if expected is not None and observed != binary_digest(expected):
         raise ValueError("kind recovery ran against a different Antfly binary")
@@ -615,9 +641,15 @@ def main(drill, *, data=False):
         options = {"shards": args.shards} if data else {}
         report = drill(config, args.cluster, args.image, **options)
         qualify_report(report, args.binary_sha256, **options)
+        if report.keys() & _RUN_FIELDS:
+            raise ValueError("cannot relabel a previous kind drill")
         report.update(
-            started_at=started, completed_at=audit_timestamp(), environment="kind"
+            started_at=started,
+            completed_at=audit_timestamp(),
+            environment="kind",
+            cluster=args.cluster,
         )
+        _check_run(report, cluster=args.cluster)
         print(json.dumps(report, sort_keys=True))
 
 
@@ -628,6 +660,12 @@ def replay(argv=None):
     parser.add_argument("report", type=Path)
     parser.add_argument("--binary-sha256", required=True, type=binary_digest)
     parser.add_argument("--audit", required=True)
+    parser.add_argument(
+        "--cluster", help="require evidence from this named kind cluster"
+    )
+    parser.add_argument(
+        "--max-age-seconds", type=int, help="maximum age of the earliest drill step"
+    )
     parser.add_argument(
         "--report-sha256",
         type=binary_digest,
@@ -641,21 +679,21 @@ def replay(argv=None):
             raise ValueError("kind report differs from approved digest")
         report = source.document
         qualify_report(report, args.binary_sha256, shards=args.shards)
-        if (
-            report["audit"] != args.audit
-            or report.get("environment") != "kind"
-            or timestamp(report.get("started_at"))
-            > timestamp(report.get("completed_at"))
-        ):
-            raise ValueError("unexpected kind drill or time interval")
+        if report["audit"] != args.audit:
+            raise ValueError("unexpected kind drill")
         if not current_generations(source.pins):
             raise ValueError("kind report changed during verification")
+        _check_run(report, cluster=args.cluster, max_age=args.max_age_seconds)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
     print(
         json.dumps(
             {
                 "audit": args.audit,
+                "environment": "kind",
+                "started_at": report["started_at"],
+                "completed_at": report["completed_at"],
+                **({"cluster": report["cluster"]} if "cluster" in report else {}),
                 "binary_sha256": args.binary_sha256,
                 "report_sha256": source.sha256,
                 "status": "consistent",

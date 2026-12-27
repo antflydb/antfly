@@ -7888,26 +7888,8 @@ def pin_gcs_recovery(
     return receipt, restore
 
 
-@pytest.mark.parametrize("managed", [False, True])
-def test_gcs_only_rolling_rotation_requires_complete_generation_recovery(
-    voter_plan, tmp_path, managed
-):
-    plan, reports, document, reconcile = make_rolling_plan(voter_plan, "gcs")
-    entry, audit, source = live_gcs_generation(plan, reports, tmp_path, size=512)
-    local = tmp_path / "local-recovery.json"
-    local.write_text(
-        json.dumps(dict(version=1, recovery_identity="operator", copies=[]))
-    )
-    plan.update(
-        version=5,
-        backup_recovery=dict(
-            path=local.name,
-            sha256=hashlib.sha256(local.read_bytes()).hexdigest(),
-            recovery_identity="operator",
-        ),
-    )
-    assert reconcile()["status"] == evidence.UNVERIFIED
-    receipt, restore = pin_gcs_recovery(
+def pin_gcs_lite_recovery(tmp_path, entry, audit, source):
+    return pin_gcs_recovery(
         tmp_path,
         entry,
         audit,
@@ -7934,6 +7916,172 @@ def test_gcs_only_rolling_rotation_requires_complete_generation_recovery(
             ),
         ),
     )
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "offline",
+        "kind",
+        "deployment",
+        "run",
+        "request",
+        "resource",
+        "endpoint",
+        "unrequested",
+        "duplicate_generation",
+        "extra_generation",
+        "outside",
+        "late",
+        "stale",
+        "plan_digest",
+        "evidence_digest",
+        "replacement",
+        "expiry",
+    ],
+)
+def test_gcs_fleet_matches_actual_download_to_deployed_route(
+    inventories, tmp_path, monkeypatch, fault
+):
+    from test_verify_gcs_backup_recovery import (
+        gcs_transport_documents,
+        pin_gcs_transport,
+    )
+
+    plan, reports, write, now = inventories
+    entry, audit, source = live_gcs_generation(plan, reports, tmp_path, size=512)
+    plan.update(scopes=[entry], fleet_retiring_keys=entry["retiring_keys"])
+    receipt, restore = pin_gcs_lite_recovery(tmp_path, entry, audit, source)
+    when = restore["started_at"]
+    scope = dict(deployment="gke-fixture", run_id="run-42")
+    media = dict(
+        **scope,
+        started_at=when,
+        completed_at=when,
+        request_id_sha256=hashlib.sha256(b"media-42").hexdigest(),
+    )
+    restore.update(environment="gcs", media_request=media)
+    authority = "storage.googleapis.com:443"
+    resource = "gs://test/cold/one#12"
+    if fault == "resource":
+        resource = "gs://test/cold/one#13"
+    if fault == "endpoint":
+        authority = "localhost:8443"
+    inventory, events = gcs_transport_documents(
+        scope, when, authority, resource, "media-42"
+    )
+    (row,) = events["hops"]
+    pins = entry["recovery_transport"] = dict(scope)
+    if fault == "offline":
+        del restore["media_request"]
+    elif fault == "kind":
+        restore["environment"] = "kind"
+    elif fault == "deployment":
+        pins["deployment"] = "another-deployment"
+    elif fault == "run":
+        media["run_id"] = "old-run"
+    elif fault == "request":
+        media["request_id_sha256"] = hashlib.sha256(b"other-request").hexdigest()
+    elif fault == "unrequested":
+        del inventory["required_service_probes"]
+    elif fault in ("duplicate_generation", "extra_generation"):
+        other = dict(inventory["hops"][0]["client_request"])
+        if fault == "extra_generation":
+            other["resource_sha256"] = hashlib.sha256(
+                b"gs://test/cold/one#13"
+            ).hexdigest()
+        second = dict(id="gcs-2", probe_id="copy-2")
+        inventory["required_service_probes"].append("copy-2")
+        inventory["hops"].append(
+            dict(
+                inventory["hops"][0],
+                **second,
+                client_request=other,
+                server_request=other,
+            )
+        )
+        paired = dict(row["client_request"], **other, request_id="media-43")
+        events["hops"].append(
+            dict(
+                row,
+                **second,
+                connection_id="connection-2",
+                client_request=paired,
+                server_request=paired,
+            )
+        )
+    elif fault == "outside":
+        media["started_at"] = audit["bucket_created_at"]
+    elif fault == "late":
+        row["server_request"]["observed_at"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    elif fault == "stale":
+        inventory["max_age_seconds"] = 59
+    receipt.write_text(json.dumps(restore))
+    entry["archive_recoveries"][0]["report_sha256"] = hashlib.sha256(
+        receipt.read_bytes()
+    ).hexdigest()
+    pin_gcs_transport(tmp_path, pins, inventory, events)
+    if fault in ("plan_digest", "evidence_digest"):
+        path = tmp_path / pins[fault.removesuffix("_digest")]
+        path.write_bytes(path.read_bytes() + b" ")
+    if fault == "replacement":
+
+        def replace():
+            path = tmp_path / pins["evidence"]
+            other = tmp_path / "other"
+            other.write_bytes(path.read_bytes())
+            other.replace(path)
+
+        change_during_first_scope(monkeypatch, replace)
+    if fault == "expiry":
+        check = evidence.gcs_transport.verify
+
+        def expire(*args):
+            nonlocal now
+            result = check(*args)
+            now += timedelta(seconds=1)
+            return result
+
+        monkeypatch.setattr(evidence.gcs_transport, "verify", expire)
+        with pytest.raises(ValueError, match="transport evidence expired"):
+            evidence.reconcile(write(), lambda: now)
+        return
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    (status,) = result["scopes"]
+    if fault:
+        assert result["status"] == evidence.UNVERIFIED, result
+        assert "recovery_transport" not in status
+        assert "dependency_manifest" not in result
+    else:
+        assert result["status"] == evidence.CLEAR, result
+        verified = status["recovery_transport"]
+        assert verified["deployment"] == scope["deployment"]
+        assert verified["run_id"] == scope["run_id"]
+        assert verified["matched_generations"] == 1
+        assert verified["evidence_sha256"] == pins["evidence_sha256"]
+
+
+@pytest.mark.parametrize("managed", [False, True])
+def test_gcs_only_rolling_rotation_requires_complete_generation_recovery(
+    voter_plan, tmp_path, managed
+):
+    plan, reports, document, reconcile = make_rolling_plan(voter_plan, "gcs")
+    entry, audit, source = live_gcs_generation(plan, reports, tmp_path, size=512)
+    local = tmp_path / "local-recovery.json"
+    local.write_text(
+        json.dumps(dict(version=1, recovery_identity="operator", copies=[]))
+    )
+    plan.update(
+        version=5,
+        backup_recovery=dict(
+            path=local.name,
+            sha256=hashlib.sha256(local.read_bytes()).hexdigest(),
+            recovery_identity="operator",
+        ),
+    )
+    assert reconcile()["status"] == evidence.UNVERIFIED
+    receipt, restore = pin_gcs_lite_recovery(tmp_path, entry, audit, source)
     result = reconcile()
     assert result["status"] == evidence.CLEAR, result
     assert result["fleet"]["backup_recovery"] == dict(

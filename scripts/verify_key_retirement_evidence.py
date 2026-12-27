@@ -76,6 +76,7 @@ from pathlib import Path
 from recovery import (
     azure_inventory,
     gcs_native,
+    gcs_transport,
     managed,
     raft_rotation,
     tenant_backups,
@@ -410,6 +411,9 @@ def read_plan(raw, base):
                 if not string_set(entry["retiring_archive_keys"]):
                     raise ValueError("expected GCS archive wrapping keys")
             read_archive_pins(entry, base)
+            if entry["audit"] == GCS and "recovery_transport" in entry:
+                expected.add("recovery_transport")
+                gcs_transport.validate_pins(entry["recovery_transport"], base)
         if "native_copy_checks" in entry:
             if (
                 plan["version"] < 3
@@ -2476,6 +2480,9 @@ class EvidenceRoster:
                 self.pin(entry["inventory"])
             for receipt in entry.get("archive_recoveries", ()):
                 self.pin(receipt["report"])
+            if "recovery_transport" in entry:
+                for field in ("plan", "evidence"):
+                    self.pin(entry["recovery_transport"][field])
             self.pin_supplements(entry)
         for recovery in recoveries.values():
             self.pin(recovery["path"])
@@ -2627,6 +2634,7 @@ def match_gcs_restore(pin, audit, copy, sources, now, roster=None):
     report = read_restore_receipt(pin, audit, sources, now, roster)
     if (
         report["audit"] != "gcs-restore"
+        or report.get("environment", "gcs") != "gcs"
         or report["credential_source"] != "google_application_default"
         or any(
             report[k] != audit[k]
@@ -2746,9 +2754,12 @@ def match_s3_archives(entry, audit, scan, sources, result, now, *, roster=None):
 def match_gcs_archives(entry, audit, scan, sources, result, now, *, roster=None):
     # Never let a failed recovery erase known provider or archive dependencies.
     # Restoring a soft-deleted generation requires a distinct provider operation.
+    if roster is None and "recovery_transport" in entry:
+        roster = EvidenceRoster([entry], {}, None)
     required = [copy for copy in audit["copies"] if copy["state"] != "soft_deleted"]
     ciphers = set(entry["retiring_archive_ciphers"])
     dependencies = []
+    restores = []
 
     def verify(pin, copy):
         archive, retained, lite, receipt = match_gcs_restore(
@@ -2796,6 +2807,19 @@ def match_gcs_archives(entry, audit, scan, sources, result, now, *, roster=None)
             )
         )
         scan.envelope_bindings.extend(recovery_bindings(receipt))
+        if "recovery_transport" in entry:
+            restores.append(
+                (
+                    gcs_transport.generation_digest(
+                        audit["bucket"], copy["name"], copy["generation"]
+                    ),
+                    receipt["started_at"],
+                    receipt["completed_at"],
+                    receipt.get("media_request")
+                    if receipt.get("environment") == "gcs"
+                    else None,
+                )
+            )
         if scan.fleet_ciphers:
             del scan.pending_generations[gcs_identity(copy)]
 
@@ -2815,6 +2839,18 @@ def match_gcs_archives(entry, audit, scan, sources, result, now, *, roster=None)
             result["status"] = DEPENDENCY
     if errors:
         result.update(status=UNVERIFIED, reason=errors[0])
+    elif "recovery_transport" in entry:
+        # The transport gate can block clearance, but a missing service
+        # receipt must not erase the provider or archive keys observed above.
+        try:
+            result["recovery_transport"] = gcs_transport.verify(
+                entry["recovery_transport"],
+                restores,
+                partial(roster.observe_file, sources=sources),
+                now,
+            )
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            result.update(status=UNVERIFIED, reason=str(error))
 
 
 def recovery_document(recovery, raw, *, versions=(1,)):
@@ -3589,6 +3625,7 @@ def reconcile(
         else:
             reason = "evidence report changed"
         results[identity].update(status=UNVERIFIED, reason=reason)
+        results[identity].pop("recovery_transport", None)
         reports.pop(identity)
 
     # Restore-access views contain no independent copy. Require an audit of
@@ -3864,7 +3901,10 @@ def reconcile(
         cursors_current = not checkpoint_sources or current_generations(
             checkpoint_sources
         )
-        verification_time()
+        verified_at = verification_time()
+        for result in results.values():
+            if "recovery_transport" in result and result["status"] != UNVERIFIED:
+                gcs_transport.check_freshness(result["recovery_transport"], verified_at)
         if not cursors_current:
             reason = (
                 "QuePaxa application checkpoint changed during fleet reconciliation"

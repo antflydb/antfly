@@ -24,6 +24,7 @@ import subprocess
 from pathlib import Path
 from urllib.parse import quote
 
+from recovery import gcs_transport
 from recovery.drills import (
     ArchiveRecovery,
     VerificationError,
@@ -41,17 +42,42 @@ from recovery.retirement_targets import KMS_KEY, NUMBER
 from recovery.evidence import audit_timestamp, bounded_recovery_chunks
 
 
-def download(reader, path, selector, archive, size, deadline, check_inputs):
+def download(
+    reader, path, selector, archive, size, deadline, check_inputs, *, scope=None
+):
+    if scope is not None:
+        start = audit_timestamp()
     with reader.media(path, selector) as response:
         # The private scratch directory is created after the reader acquired
         # its inventory pins. Recheck it after waiting for the media headers.
         check_inputs()
+        if scope is not None:
+            request = gcs_transport.request_digest(
+                response.getheader("X-GUploader-UploadID")
+            )
         with archive.open("xb") as sink:
             for chunk in bounded_recovery_chunks(response, size, deadline):
                 sink.write(chunk)
+    if scope is None:
+        return {}
+    end = audit_timestamp()
+    if end < start:
+        raise VerificationError("clock moved backwards during GCS media request")
+    return {
+        "environment": "gcs",
+        "media_request": dict(
+            scope, request_id_sha256=request, started_at=start, completed_at=end
+        ),
+    }
 
 
 def verify(args):
+    scope = None
+    deployment = getattr(args, "deployment", None)
+    run_id = getattr(args, "run_id", None)
+    if deployment is not None or run_id is not None:
+        gcs_transport.require_scope(deployment, run_id)
+        scope = dict(deployment=deployment, run_id=run_id)
     for identifier in (args.project_number, args.generation):
         if not NUMBER.fullmatch(identifier):
             raise VerificationError("expected positive decimal GCS identities")
@@ -112,7 +138,7 @@ def verify(args):
             )
 
     def fetch(archive):
-        download(
+        observed = download(
             reader,
             path,
             {
@@ -124,8 +150,10 @@ def verify(args):
             args.archive_size,
             args.deadline,
             recovery.check_inputs,
+            scope=scope,
         )
         return {
+            **observed,
             "project_number": args.project_number,
             "bucket": args.bucket,
             "bucket_created_at": bucket["timeCreated"],
@@ -143,6 +171,10 @@ def verify(args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--deployment", help="deployment in the independent transport plan"
+    )
+    parser.add_argument("--run-id", help="transport run ID, required with --deployment")
     for field in (
         "project-number",
         "bucket",

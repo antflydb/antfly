@@ -1528,6 +1528,9 @@ def test_replay_requires_expected_build_drill_and_kind_context(tmp_path, capsys)
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     result = json.loads(capsys.readouterr().out)
     assert result["status"] == "consistent" and result["report_sha256"] == digest
+    assert result["environment"] == "kind" and "cluster" not in result
+    with pytest.raises(SystemExit, match="2"):
+        replay([*args, "--cluster", "test"])
     replay([*args, "--report-sha256", digest])
     assert json.loads(capsys.readouterr().out) == result
     path.write_text(json.dumps(report) + "\n")
@@ -1535,6 +1538,7 @@ def test_replay_requires_expected_build_drill_and_kind_context(tmp_path, capsys)
         replay([*args, "--report-sha256", digest])
     for changes in [
         dict(environment="hosted"),
+        dict(completed_at="9999-12-18T10:25:00Z"),
         dict(started_at="2026-12-18T10:26:00Z"),
         dict(completed_at=None),
         dict(binary_sha256="1" * 64),
@@ -1548,6 +1552,83 @@ def test_replay_requires_expected_build_drill_and_kind_context(tmp_path, capsys)
     path.write_text('{"status":"failed",' + json.dumps(report)[1:])
     with pytest.raises(SystemExit, match="2"):
         replay(args)
+
+
+def test_kind_drill_cannot_relabel_a_previous_run(monkeypatch, capsys):
+    from recovery import kind
+
+    monkeypatch.setattr(kind.subprocess, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        "sys.argv", ["drill", "--cluster", "restore-fixture", "--image", "fixture"]
+    )
+    kind.main(lambda *args: lite_report())
+    result = json.loads(capsys.readouterr().out)
+    assert result["cluster"] == "restore-fixture" and result["environment"] == "kind"
+    with pytest.raises(ValueError, match="relabel"):
+        kind.main(lambda *args: dict(result, cluster="old"))
+    assert not capsys.readouterr().out
+
+
+def test_kind_replay_checks_cluster_and_oldest_observation(
+    tmp_path, monkeypatch, capsys
+):
+    from datetime import UTC, datetime, timedelta
+    from recovery import kind
+
+    now = datetime(2026, 12, 18, 10, 25, tzinfo=UTC)
+
+    class Clock:
+        @staticmethod
+        def now(zone):
+            assert zone is UTC
+            return now
+
+    monkeypatch.setattr(kind, "datetime", Clock)
+    report = dict(
+        lite_report(),
+        environment="kind",
+        cluster="restore-fixture",
+        started_at="2026-12-18T10:20:00Z",
+        completed_at="2026-12-18T10:25:00Z",
+    )
+    path = tmp_path / "report.json"
+    path.write_text(json.dumps(report))
+    args = [
+        str(path),
+        "--audit",
+        report["audit"],
+        "--binary-sha256",
+        report["binary_sha256"],
+        "--cluster",
+        "restore-fixture",
+        "--max-age-seconds",
+        "300",
+    ]
+    replay(args)
+    result = json.loads(capsys.readouterr().out)
+    assert result["cluster"] == "restore-fixture" and result["environment"] == "kind"
+    for flags in (
+        ["--cluster", "other"],
+        ["--max-age-seconds", "299"],
+        ["--max-age-seconds", "0"],
+    ):
+        with pytest.raises(SystemExit):
+            replay([*args, *flags])
+    with pytest.raises(ValueError, match="environment"):
+        qualify_report(dict(report, environment="hosted"), None)
+    for invalid in ("", " kind ", "fixture\ncluster", None):
+        with pytest.raises(ValueError, match="cluster"):
+            qualify_report(dict(report, cluster=invalid), None)
+
+    def expire(_):
+        nonlocal now
+        now += timedelta(seconds=1)
+        return True
+
+    monkeypatch.setattr(kind, "current_generations", expire)
+    with pytest.raises(SystemExit):
+        replay(args)
+    assert not capsys.readouterr().out
 
 
 def test_replay_rechecks_mounted_report_after_qualification(tmp_path, monkeypatch):
