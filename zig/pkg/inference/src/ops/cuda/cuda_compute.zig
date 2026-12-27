@@ -32419,7 +32419,7 @@ fn routedExpertsBf16(self: *CudaCompute, request: *const ops.MoeRoutedExpertsReq
     const k = request.top_k;
     const routes = try checkedMul(request.total, k);
     if (request.total == 0 or k == 0 or k > 8 or !grouped_bf16_mod.supportsDevice(&self.ctx.info) or
-        request.hidden_size % 32 != 0 or request.inter_size % 32 != 0) return null;
+        request.hidden_size % 64 != 0 or request.inter_size % 64 != 0) return null;
     const ids = tensorFromCt(request.route_ids);
     const weights = tensorFromCt(request.route_weights);
     if (ids.elem_count != routes or weights.elem_count != routes) return error.InvalidShape;
@@ -67396,7 +67396,7 @@ test "CUDA routed experts over BF16 banks agree with a host reference" {
     const round = @import("antfly_tile").fexpr.roundBf16Value;
     const experts: usize = 8;
     const top_k: usize = 3;
-    const hidden: usize = 96;
+    const hidden: usize = 128;
     const inner: usize = 64;
     for ([_]usize{ 5, 130 }) |rows| {
         var prng = std.Random.DefaultPrng.init(rows);

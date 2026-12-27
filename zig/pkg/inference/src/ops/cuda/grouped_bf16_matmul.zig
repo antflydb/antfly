@@ -60,7 +60,7 @@ pub const Module = struct {
     /// Tile y of the grouping multiplies its gathered input rows (route /
     /// routes_per_input) by its expert's rows into output row `route`.
     pub fn run(self: *Module, ctx: *context.CudaContext, r: Request) !void {
-        if (r.max_tiles == 0 or r.max_tiles > 65535 or r.in_dim == 0 or r.in_dim % 32 != 0 or r.out_dim == 0 or
+        if (r.max_tiles == 0 or r.max_tiles > 65535 or r.in_dim == 0 or r.in_dim % 64 != 0 or r.out_dim == 0 or
             r.row_offset > r.source_out_dim or r.out_dim > r.source_out_dim - r.row_offset or
             r.in_dim > std.math.maxInt(u32) or r.source_out_dim > std.math.maxInt(u32)) return error.InvalidTensorShape;
         if (r.weight.ptr % 16 != 0 or r.input.ptr % 16 != 0) return error.InvalidTensorShape;
@@ -77,6 +77,6 @@ pub const Module = struct {
         var offset_u32: u32 = @intCast(r.row_offset);
         var per_input_u32: u32 = @intCast(r.routes_per_input);
         var args = [_]?*anyopaque{ &input_ptr, &weight_ptr, &output_ptr, &sorted_ptr, &tiles_ptr, &count_ptr, &in_u32, &out_u32, &source_u32, &offset_u32, &per_input_u32 };
-        try self.program.launch(ctx, .bf16, @intCast((r.out_dim + 63) / 64), @intCast(r.max_tiles), 128, &args);
+        try self.program.launch(ctx, .bf16, @intCast((r.out_dim + 127) / 128), @intCast(r.max_tiles), 128, &args);
     }
 };
