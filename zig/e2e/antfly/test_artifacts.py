@@ -1488,6 +1488,7 @@ def test_generator_rotation_admits_without_waiting_for_inference(
             assert current() == "First suggestion"
             if during in {"rotate", "put", "recreate"}:
                 server.generator_model = model("c")
+                server.generator_text = "new recipe"
                 if during == "recreate":
                     api._request("DELETE", path + "/enrichment").raise_for_status()
                 if during != "rotate":
@@ -1535,6 +1536,23 @@ def test_generator_rotation_admits_without_waiting_for_inference(
         # Drain the same shard past the blocked invocation.
         revision = "b" if during == "seed" else "c"
         insert("later", revision)
+        if api.uses_stateful_raft and during in {"put", "recreate"}:
+            # A different recipe creates a new ordered catalog epoch. Its
+            # baseline and the later source write can run in either order.
+            # Neither may publish the response from the blocked replay.
+            def rebuilt():
+                value = current()
+                assert value != "replacement"
+                return value == "new recipe"
+
+            assert wait_until(rebuilt, timeout_s=30), calls()
+            assert calls() == [model("a"), model("b"), model("c"), model("c")]
+            inputs = [
+                call["messages"][-1]["content"] for call in server.generator_calls[2:]
+            ]
+            assert sorted(inputs) == ["sample later", "sample one"]
+            assert api._request("GET", doc).headers["X-Antfly-Version"] == version
+            return
         assert calls() == [model("a"), model("b"), model(revision)]
         assert current() == ("manual" if during == "seed" else "First suggestion")
 
