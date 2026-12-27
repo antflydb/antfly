@@ -32,6 +32,10 @@ To reconcile individual disk images on a version 3 or later local scope, pin
 replica_envelopes and replica_envelopes_sha256. Include every surviving
 directory.key in the independent register, including historical copies.
 Each registered mount path must be unique across all local inventories.
+For a managed replacement, register private learner, pending successor and
+operator journal envelopes as retained. A plan with voter recovery can
+instead account for those copies through its retained_directories and
+fresh recovery evidence. They cannot represent a recovered voter.
 For stopped-voter rotation, use a dedicated local scope with voter_rotations,
 key_dependency_version 1 and fleet-wide require_audit_pins. Pin both the
 approved plan and final completion document for every rotated voter.
@@ -152,7 +156,11 @@ from recovery.manifest_trust import match_trust, policy_binding
 from recovery.native import match_signed_publications, native_probes, replay_native
 from recovery.native_primary import native_primary_probes, verify_primary_restore
 from recovery.replica_roster import LiveReplicaOwners, PLACEMENT_FORMAT
-from recovery.replica_envelopes import EnvelopeRegister, conflicting_mounts
+from recovery.replica_envelopes import (
+    EnvelopeRegister,
+    conflicting_mounts,
+    retained_only,
+)
 from recovery.replica_directories import live_table_root
 from recovery.envelope_rotation import (
     VOTER_CONTROL_FAMILIES,
@@ -829,6 +837,7 @@ class FleetEvidence:
         self.directory_paths = {}
         self.raft_packages = RaftSnapshotIndex()
         self.directory_owners = {}
+        self.retained_only_refs = set()
         self.rotated_voters = {}
         self.snapshot_rotations = []
         self.rotation_bindings = voter_rotation.RotationBindings()
@@ -1533,6 +1542,11 @@ def match_report(entry, report, start, end, now, fleet):
                 "secondary index coverage requires pinned inventory and audit"
             )
         if "inventory" not in entry and any(
+            row.get("operator_wal_refs") or row.get("managed_generation_refs")
+            for row in report.get("directory_envelope_coverage", [])
+        ):
+            raise ValueError("managed directory coverage requires a pinned inventory")
+        if "inventory" not in entry and any(
             copy.get("format")
             in (LAKE_CACHE_FORMAT, "directory_source_artifact", "auth_seed")
             or (
@@ -1732,6 +1746,7 @@ def match_local_inventory(
     directory_owners=None,
     raft_packages=None,
     rotation_members=None,
+    retained_only_refs=None,
     require_voter_controls=False,
 ):
     copies = {row["ref"]: row for row in report["copies"]}
@@ -1784,6 +1799,8 @@ def match_local_inventory(
             )
             if inventory_dir is not None and path.name == "directory.key":
                 bindings.append((("directory_mount", path), item["sha256"]))
+            if retained_only_refs is not None and retained_only(item, path):
+                retained_only_refs.add(item["ref"])
         if raft_packages is not None:
             raft_packages.register(inventory_dir, item)
         if item["format"] == "native_repository":
@@ -1965,6 +1982,7 @@ def match_inventory(
     directory_owners=None,
     raft_packages=None,
     rotation_members=None,
+    retained_only_refs=None,
 ):
     """Replay each auditor's inventory parser after validating report uniqueness."""
     if hashlib.sha256(raw).hexdigest() != entry["inventory_sha256"]:
@@ -1991,6 +2009,7 @@ def match_inventory(
             directory_owners=directory_owners,
             raft_packages=raft_packages,
             rotation_members=rotation_members,
+            retained_only_refs=retained_only_refs,
             require_voter_controls=entry.get("key_dependency_version") == 1,
         )
     if mode in (EBS, S3):
@@ -2261,6 +2280,10 @@ def match_voter_recovery(
             scan.directory_owners,
         )
         remaining[scope] = set(scan.directory_paths)
+        if scan.retained_only_refs and not scan.retained_only_refs <= string_set(
+            retained.get(scope, [])
+        ):
+            raise ValueError("managed handoff directories must be listed as retained")
         indexes[scope] = audited_directory_stores(entry, report, scan)
         for directory, refs in scan.raft_packages.locations.items():
             snapshot_locations.setdefault(directory, set()).update(
@@ -3555,6 +3578,9 @@ def reconcile(
                     directory_owners=fleet.directory_owners
                     if "voter_recovery" in recoveries
                     else None,
+                    retained_only_refs=fleet.retained_only_refs
+                    if fleet is not None and entry["audit"] == LOCAL
+                    else None,
                 )
                 if bindings:
                     fleet.envelope_bindings = bindings
@@ -3568,6 +3594,13 @@ def reconcile(
                     observed[identity] = sources
                     roster.observe_supplements(entry, sources)
                     match_destruction_records(entry, report, sources, result, roster)
+                    if (
+                        fleet.retained_only_refs
+                        and entry.get("key_dependency_version") != 1
+                    ):
+                        raise ValueError(
+                            "managed handoff requires native key descriptors"
+                        )
                     if "replica_envelopes" in entry:
                         register = EnvelopeRegister(
                             roster.observations(entry["replica_envelopes"]),
@@ -3579,6 +3612,13 @@ def reconcile(
                         result["replica_envelopes_sha256"] = entry[
                             "replica_envelopes_sha256"
                         ]
+                    elif (
+                        fleet.retained_only_refs and "voter_recovery" not in recoveries
+                    ):
+                        raise ValueError(
+                            "managed handoff retirement requires a pinned replica "
+                            "envelope register or verified voter recovery"
+                        )
                     if "voter_rotations" in entry:
                         result["voter_rotations"], fleet.rotated_voters = (
                             voter_rotation.reconcile(

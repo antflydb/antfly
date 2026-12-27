@@ -24,7 +24,7 @@ import re
 from .authority import pin_file, read_bytes
 from .evidence import string_set, unique_fields
 from .generations import current_generations
-from .replica_directories import replica_table_path
+from .replica_directories import PRIVATE_HANDOFF_DIRS, replica_table_path
 
 
 MAX_REGISTER_BYTES = 32 * 1024 * 1024
@@ -36,6 +36,13 @@ def add_arguments(parser):
         nargs=2,
         metavar=("REGISTER", "SHA256"),
         help="require the exact independently approved live and retained envelope set",
+    )
+
+
+def retained_only(copy, path):
+    """Neither an operator journal nor a private generation can attest a live voter."""
+    return "managed_checkpoint_journal" in copy or not PRIVATE_HANDOFF_DIRS.isdisjoint(
+        path.parts
     )
 
 
@@ -111,6 +118,8 @@ class EnvelopeRegister:
         if copy["format"] != "directory_key" or "disposition" in copy:
             return
         path = base / copy["path"]
+        if not retained and retained_only(copy, path):
+            raise ValueError("managed handoff directory cannot represent a live voter")
         row = self.remaining.pop(str(path), None)
         if row != {
             "use": "retained" if retained else "live",

@@ -2841,6 +2841,92 @@ def add_voter_recovery(inventories, tmp_path, count):
     return plan, reports, receipts, path, publish, now
 
 
+def test_operator_journal_retirement_requires_actual_recovered_voters(
+    voter_plan, tmp_path, monkeypatch, capsys
+):
+    from test_checkpoint_journal_retention import operator_store
+
+    plan, reports, receipts, _, publish, _ = voter_plan
+    control = operator_store(tmp_path / "control", monkeypatch, capsys)
+    code, audit = control.collect("old")
+    assert code == 0
+    reports["operator"] = audit
+    plan["scopes"].append(
+        dict(
+            id="operator",
+            audit=evidence.LOCAL,
+            scope=dict(
+                repository_roots=[], directory_envelope_roots=[str(control.store)]
+            ),
+            inventory="control/retention.json",
+            inventory_sha256=audit["inventory_sha256"],
+            report="operator.json",
+            retiring_keys=["old"],
+            retiring_archive_ciphers=[],
+            key_dependency_version=1,
+        )
+    )
+    recovery = plan["voter_recovery"]
+    retained = recovery["retained_directories"]
+    retained["operator"] = ["control"]
+
+    def run():
+        return evidence.reconcile(
+            publish(), lambda: datetime.now(UTC), dependency_manifest=True
+        )
+
+    valid = run()
+    assert valid["status"] == evidence.CLEAR, valid
+    resources = manifest_scopes(valid)["operator"]["resources"]
+    journal = next(row for row in resources if row["resource"]["ref"] == "control")
+    assert journal["directory_use"] == "retained"
+    assert "voter_recovery" not in journal
+    for name, invalid_value in (
+        ("cold_reopen", False),
+        ("recovered_at", plan["not_before"]),
+    ):
+        original = receipts[0][name]
+        receipts[0][name] = invalid_value
+        incomplete = run()
+        assert incomplete["status"] == evidence.UNVERIFIED
+        assert "dependency_manifest" not in incomplete
+        receipts[0][name] = original
+
+    # A timely observation of the right journal bytes is still not a
+    # fourth recovered voter. Check this without the optional register.
+    del retained["operator"]
+    identity = dict(
+        cluster="cluster-1", voter="4", rollout="rotation-7", scope_id="operator"
+    )
+    journal_key = control.journal["wrapping_key_id"]
+    recovery["roster"].append(dict(**identity, stores={"control": journal_key}))
+    receipts.append(
+        dict(
+            **identity,
+            cold_reopen=True,
+            local_read=True,
+            quorum_healthy=True,
+            recovered_at=audit["completed_at"],
+            inventory_sha256=audit["inventory_sha256"],
+            stores=dict(
+                control=dict(
+                    store_id=control.journal["store_id"],
+                    envelope_sha256=control.journal["sha256"],
+                    wrapping_key_id=journal_key,
+                )
+            ),
+        )
+    )
+    invalid = run()
+    assert invalid["status"] == evidence.UNVERIFIED
+    assert "must be listed as retained" in invalid["fleet"]["voter_recovery"]["reason"]
+    assert "dependency_manifest" not in invalid
+    recovery["roster"].pop()
+    receipts.pop()
+    retained["operator"] = ["control"]
+    assert run()["status"] == evidence.CLEAR
+
+
 def test_voter_manifest_distinguishes_live_and_retained_directories(voter_plan):
     plan, reports, receipts, _, publish, now = voter_plan
     receipts.reverse()

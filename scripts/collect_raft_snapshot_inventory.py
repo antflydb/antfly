@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Collect a candidate inventory for verify_retained_backup_keys.py from stopped Raft voters."""
+"""Collect a candidate retained-key inventory from stopped Raft voters or operator journals."""
 
 import argparse
 import json
@@ -24,9 +24,14 @@ import subprocess
 
 from collect_vector_inventory import ReplicaIndexes
 from recovery import replica_envelopes
-from recovery.envelope_rotation import standalone_control_inventory
+from recovery.authority import pin_file, read_bytes
+from recovery.envelope_rotation import (
+    checkpoint_journal_inventory,
+    standalone_control_inventory,
+)
 from recovery.evidence import (
     pin_inventory_file as _pin,
+    unique_fields,
     validate_data_root,
     enrollment_envelopes,
 )
@@ -138,6 +143,43 @@ def _profiles(entries, roots, label):
     return profiles
 
 
+def _journal(entry, position, inputs, layouts):
+    """Only import the envelope from a successful local recovery preview.
+
+    This is candidate inventory. The separate retained verifier still opens
+    the envelope and all WAL controls with the independently approved owner.
+    """
+    directory, owner, filename = entry
+    root = Path(directory).absolute()
+    if root in layouts:
+        raise ValueError("duplicate operator journal")
+    pins = pin_file(filename)
+    inputs.extend(pins)
+    report = json.loads(read_bytes(pins, limit=65536), object_pairs_hook=unique_fields)
+    if (
+        not isinstance(report, dict)
+        or report.get("failure", True) is not None
+        or report.get("confirmed", True) is not None
+        or not isinstance(report.get("binding"), dict)
+        or not isinstance(report["binding"].get("ref"), dict)
+        or not isinstance(report.get("next"), dict)
+        or report["next"].get("ref") != report["binding"]["ref"]
+        or type(report.get("generation")) is not int
+        or not 0 < report["generation"] < 2**64
+        or type(report["next"].get("generation")) is not int
+        or report["next"]["generation"] != report["generation"]
+    ):
+        raise ValueError("expected a recovered managed-checkpoint preview")
+    snapshot = directory_envelope_members(root, track_payloads=True)
+    envelopes, _, _, snapshots = snapshot
+    if envelopes != {root / "directory.key"} or snapshots:
+        raise ValueError("expected a dedicated operator journal")
+    layouts[root] = snapshot
+    return checkpoint_journal_inventory(
+        root, owner, report.get("journal"), ref=f"operator-{position}"
+    )
+
+
 def collect(
     voters,
     *,
@@ -145,6 +187,7 @@ def collect(
     retired_members=(),
     retained=(),
     tables=(),
+    checkpoint_journals=(),
     voter_profiles=(),
     apply_profiles=(),
     antfly=None,
@@ -154,9 +197,9 @@ def collect(
     replica_envelopes_pin=None,
     digest_cache=None,
 ):
-    """Collect envelopes and all live and retained snapshots under the supplied node roots."""
+    """Collect voter snapshots and independently retained operator directories."""
     register = replica_envelopes.EnvelopeRegister.load(replica_envelopes_pin)
-    if members is None and (retired_members or retained or register):
+    if members is None and (retired_members or retained or (register and voters)):
         raise ValueError("retained disks require an independent --members roster")
     roster = ReplicaRoster(members, retired_members) if members is not None else None
     group = None
@@ -285,6 +328,12 @@ def collect(
         if register is not None:
             register.disk(copies[start:], retained=archived)
 
+    for position, entry in enumerate(checkpoint_journals):
+        journal = _journal(entry, position, inputs, layouts)
+        if register is not None:
+            register.disk(journal, retained=True)
+        copies.extend(journal)
+
     manifest = {"version": 1, "copies": copies}
     inventory(json.dumps(manifest))
     for root, (_, _, snapshot, _) in roots.items():
@@ -309,14 +358,26 @@ def collect(
     return manifest
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--voter",
         action="append",
         nargs=3,
-        required=True,
+        default=[],
         metavar=("NODE_ROOT", "WAL_OWNER", "TRANSFER_SCOPE"),
+    )
+    parser.add_argument(
+        "--checkpoint-journal",
+        action="append",
+        nargs=3,
+        default=[],
+        metavar=("DIRECTORY", "OWNER", "PREVIEW_JSON"),
+        help=(
+            "stopped operator directory and successful antfly storage managed-checkpoint "
+            "preview output. Audit each directory with --directory-envelope-root, "
+            "--directory-keyring and --require-key-descriptors"
+        ),
     )
     parser.add_argument(
         "--members",
@@ -359,10 +420,13 @@ def main():
     )
     ReplicaIndexes.add_arguments(parser)
     replica_envelopes.add_arguments(parser)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if not args.voter and not args.checkpoint_journal:
+        parser.error("expected --voter or --checkpoint-journal")
     try:
         result = collect(
             args.voter,
+            checkpoint_journals=args.checkpoint_journal,
             members=args.members,
             retired_members=args.retired_members,
             replica_envelopes_pin=args.replica_envelopes,

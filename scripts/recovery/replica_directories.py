@@ -33,9 +33,11 @@ def replica_wal_path(directory):
     return _WAL_PATH.search(str(directory))
 
 
+# The incoming learner and pre-publication successor are never serving roots.
+# Promotion moves the successor into the selected cohort directory.
+PRIVATE_HANDOFF_DIRS = {"managed-incoming", "managed-successors"}
 MANAGED_GENERATION_DIRS = {
-    "managed-incoming",
-    "managed-successors",
+    *PRIVATE_HANDOFF_DIRS,
     "cohort-rotation",
     "cohort-rotation-input",
     "cohort-recovery",

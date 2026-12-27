@@ -30,6 +30,7 @@ from types import SimpleNamespace
 if __name__ != "__main__":
     import pytest
 
+import verify_key_retirement_evidence as fleet
 import verify_retained_backup_keys as collector
 from recovery import managed_generations as managed
 from recovery.envelope_rotation import (
@@ -42,8 +43,31 @@ from recovery.key_dependency import (
     PHYSICAL_FORMAT,
     RAFT_DIRECTORY_ROLES,
 )
+from recovery.replica_envelopes import EnvelopeRegister
 from recovery.retained_inventory import directory_envelope_members
 from recovery.snapshots import SnapshotPaths, verify_mounted_files
+
+
+def _register_handoff(root, reports, path):
+    """Pin the independently enrolled owners and the six physical envelopes before collection."""
+    enrolled = {}
+    for key in root.rglob("directory.key"):
+        family, _, *name = key.relative_to(root).parts
+        ref = {"managed-incoming": "incoming", "managed-successors": "pending"}[family]
+        (member,) = (
+            row["key_dependency"]["member"]
+            for row in reports[ref]["wrappers"]
+            if row["role"] in RAFT_DIRECTORY_ROLES and row["path"] == "/".join(name)
+        )
+        enrolled[str(key)] = dict(
+            owner=member,
+            sha256=hashlib.sha256(key.read_bytes()).hexdigest(),
+            use="retained",
+        )
+    assert len(enrolled) == 6
+    raw = json.dumps(dict(version=1, envelopes=enrolled)).encode()
+    path.write_bytes(raw)
+    return path, hashlib.sha256(raw).hexdigest()
 
 
 def _handoff_inventory(root, reports):
@@ -99,8 +123,9 @@ def _qualify_stopped_handoff(cli, root, directory, field, transfer, incoming, pe
     """Run before selector publication while both stopped generations exist."""
     root = Path(root)
     reports = {"incoming": json.loads(incoming), "pending": json.loads(pending)}
-    items = list(_handoff_inventory(root, reports))
     with tempfile.TemporaryDirectory(dir=root.parent) as tmp:
+        register = _register_handoff(root, reports, Path(tmp) / "envelopes.json")
+        items = list(_handoff_inventory(root, reports))
         inventory = Path(tmp) / "inventory.json"
         inventory.write_text(json.dumps({"version": 1, "copies": items}))
         output = io.StringIO()
@@ -123,12 +148,35 @@ def _qualify_stopped_handoff(cli, root, directory, field, transfer, incoming, pe
                     "field",
                 ]
             )
-    result = json.loads(output.getvalue())
-    rows = {row["ref"]: row for row in result["copies"]}
-    coverage = result["directory_envelope_coverage"]
-    if code != 1 or result["status"] != "retirement_dependency":
-        failures = {ref: row.get("reason", row["status"]) for ref, row in rows.items()}
-        raise AssertionError((code, result.get("reason"), coverage, failures))
+        result = json.loads(output.getvalue())
+        rows = {row["ref"]: row for row in result["copies"]}
+        coverage = result["directory_envelope_coverage"]
+        if code != 1 or result["status"] != "retirement_dependency":
+            failures = {
+                ref: row.get("reason", row["status"]) for ref, row in rows.items()
+            }
+            raise AssertionError((code, result.get("reason"), coverage, failures))
+        pins = SnapshotPaths()
+        retained = set()
+        fleet.match_local_inventory(
+            inventory.read_bytes(),
+            result,
+            inventory_dir=inventory.parent,
+            snapshot_paths=pins,
+            retained_only_refs=retained,
+            require_voter_controls=True,
+        )
+        envelopes = {
+            Path(item["path"]): item["sha256"]
+            for item in items
+            if item["format"] == "directory_key"
+        }
+        assert retained == {
+            item["ref"] for item in items if item["format"] == "directory_key"
+        }
+        EnvelopeRegister.load(register).audit(
+            items, dict(id="handoff", inventory=inventory), None
+        )
     assert len(coverage) == 1 and coverage[0]["status"] == "verified"
     assert coverage[0]["envelope_count"] == 6
     assert coverage[0]["replica_wal_refs"] == sorted(
@@ -157,13 +205,6 @@ def _qualify_stopped_handoff(cli, root, directory, field, transfer, incoming, pe
         )
         assert partial["reason"] == "unverified_managed_generation"
 
-    pins = SnapshotPaths()
-    envelopes = {}
-    for item in items:
-        pins.register(root, item, rows[item["ref"]])
-        if item["format"] == "directory_key":
-            envelopes[Path(item["path"])] = item["sha256"]
-    pins.register_voter_wals(root, items, coverage[0]["replica_wal_refs"])
     mounted = verify_mounted_files(
         {root: "handoff"}, {"handoff"}, envelopes, inventory=pins
     )
@@ -436,7 +477,22 @@ def test_stopped_handoff_binds_the_replica_root_and_all_six_logged_owners(tmp_pa
             )
         reports[role] = dict(item, wrappers=wrappers)
 
+    pin = _register_handoff(retained.root, reports, tmp_path / "envelopes.json")
     items = list(_handoff_inventory(retained.root, reports))
+    scope = dict(id="replacement", inventory=tmp_path / "retained.json")
+    refs = {item["ref"] for item in items if item["format"] == "directory_key"}
+    EnvelopeRegister.load(pin).audit(items, scope, None)
+    for phase in ("incoming", "pending"):
+        wal = f"{phase}/consensus_wal"
+        with pytest.raises(ValueError, match="missing from inventory"):
+            EnvelopeRegister.load(pin).audit(
+                [i for i in items if i["ref"] != wal], scope, None
+            )
+        recovery = dict(retained_directories={"replacement": sorted(refs - {wal})})
+        with pytest.raises(ValueError, match="cannot represent a live voter"):
+            EnvelopeRegister.load(pin).audit(items, scope, recovery)
+    recovery = dict(retained_directories={"replacement": sorted(refs)})
+    EnvelopeRegister.load(pin).audit(items, scope, recovery)
     envelopes = {Path(i["path"]) for i in items if i["format"] == "directory_key"}
     assert len(envelopes) == 6 and envelopes == retained.envelopes.keys()
     assert {Path(i["path"]) for i in items if "kind" in i} == {
