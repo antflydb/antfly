@@ -315,7 +315,7 @@ fn markBroken(log: *Log, cause: []const u8) void {
     if (!log.broken and broken_diag_logged < 32) {
         if (platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS")) |value| if (std.mem.eql(u8, value, "1")) {
             broken_diag_logged += 1;
-            std.log.info("cuda plan frame {x}: not replayable: {s} (after {d} events)", .{ log.key, cause, log.events.items.len });
+            std.log.info("cuda plan frame {x}: not replayable: {s} (after {d} events, in {s})", .{ log.key, cause, log.events.items.len, @import("../../plan/compute.zig").runningOpName() });
         };
     }
     log.broken = true;
@@ -392,7 +392,7 @@ fn markBrokenBytes(log: *Log, cause: []const u8, len: usize) void {
     if (!log.broken and broken_diag_logged < 32) {
         if (platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS")) |value| if (std.mem.eql(u8, value, "1")) {
             broken_diag_logged += 1;
-            std.log.info("cuda plan frame {x}: not replayable: {s} of {d} bytes (after {d} events)", .{ log.key, cause, len, log.events.items.len });
+            std.log.info("cuda plan frame {x}: not replayable: {s} of {d} bytes (after {d} events, in {s})", .{ log.key, cause, len, log.events.items.len, @import("../../plan/compute.zig").runningOpName() });
         };
     }
     log.broken = true;

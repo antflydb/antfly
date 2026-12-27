@@ -60,6 +60,15 @@ const VTable = ComputeBackend.VTable;
 /// One entry of the backend interface.
 pub const Op = traits.Op;
 
+/// The entry a plan is running on this thread, for a backend's diagnostics
+/// (`runningOpName`).
+threadlocal var running_op: ?Op = null;
+
+/// The name of the plan entry being run now, or "none" outside one.
+pub fn runningOpName() []const u8 {
+    return if (running_op) |op| @tagName(op) else "none";
+}
+
 const op_count = @typeInfo(Op).@"enum".field_names.len;
 
 const handle_magic: u64 = 0x504c414e_48444c45; // "PLANHDLE"
@@ -2098,6 +2107,8 @@ pub const PlanCompute = struct {
     }
 
     fn runNode(self: *PlanCompute, node: *Node) anyerror!void {
+        running_op = node.op;
+        defer running_op = null;
         if (!self.options.profile) return node.exec(self, node);
         const start = monotonicNs();
         defer self.noteProfile(node.op, start);

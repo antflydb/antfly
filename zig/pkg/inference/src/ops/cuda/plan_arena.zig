@@ -75,7 +75,19 @@ pub fn beginForward(ctx: *anyopaque, key: u64) bool {
     if (state.planner == null) state.planner = .init(self.allocator, buffer_mod.DeviceBuffer.allocation_alignment);
     const planner = &state.planner.?;
     planner.begin(key, Owner{ .self = self });
+    if (planner.idle() and planner.hasLayout(key)) noteIdle(planner, key);
     return !planner.recording();
+}
+
+/// Under `ANTFLY_INFERENCE_PLAN_STATS=1`, the first forwards whose layout
+/// could not be replayed (the buffer too small while places are live).
+var idle_logged: u8 = 0;
+fn noteIdle(planner: *const layout.Planner, key: u64) void {
+    if (idle_logged >= 8) return;
+    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS") orelse return;
+    if (!std.mem.eql(u8, value, "1")) return;
+    idle_logged += 1;
+    std.log.info("cuda plan arena: forward {x} not replayed: buffer {d} bytes, {d} places live", .{ key, planner.stats.buffer_bytes, planner.live.items.len });
 }
 
 pub fn endForward(ctx: *anyopaque, keep: bool) void {

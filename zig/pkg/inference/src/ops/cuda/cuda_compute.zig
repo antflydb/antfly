@@ -36142,7 +36142,12 @@ fn denseSplitCrossAttention(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct: CT, ma
     // Attention over a planned decode step's whole self cache reads the
     // live key count from the step's words over a grid that stays fixed.
     const key_words: buffer_mod.DeviceBuffer = if (batch == 1 and queries == 1 and live_mask == null) plan_frame_mod.stepLengthScalars(self, keys) orelse .{} else .{};
-    const fixed_splits: usize = if (key_words.ptr != 0) step_cross_splits else 0;
+    // A one-row prefix of an F32 self cache takes the fixed grid whether or
+    // not a step frame records it: its workspace is then the same size at
+    // every step, framed or not, so a planned forward's arena layout holds
+    // (and the result is the per-tile split's up to 1,024 keys).
+    const self_cache_row = batch == 1 and queries == 1 and k.dtype == .f32 and keys <= step_cross_splits * 128;
+    const fixed_splits: usize = if (key_words.ptr != 0 or self_cache_row) step_cross_splits else 0;
     const partial_count = try kernels_mod.KernelModule.crossSplitHd64WorkspaceElementsSplits(batch, queries, keys, heads, fixed_splits);
     const bytes = try checkedMul(partial_count, 4);
     var command = try AttentionWorkspace.acquire(self, bytes);
