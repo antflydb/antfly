@@ -6795,7 +6795,7 @@ pub const ApiHttpServer = struct {
         identity: ?AuthenticatedIdentity,
 
         fn context(self: *@This()) distributed_join.JoinContext.QueryExecution {
-            return .{ .ptr = self, .plain = plain, .dispatch = dispatch, .build = build };
+            return .{ .ptr = self, .plain = plain, .dispatch = dispatch, .build = build, .authorize_workers = self.identity != null };
         }
         fn plain(ptr: *anyopaque, alloc: std.mem.Allocator, source: table_reads.TableReadSource, table: []const u8, body: []const u8, filter: ?[]const u8, deadline: ?u64, cancellation: ?CancellationToken) anyerror!query_api.QueryResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -61324,6 +61324,21 @@ test "artifact graph expansion rechecks historical target producers and rejects 
     };
     const right = try std.json.parseFromSliceLeaky(std.json.Value, a_ctx, "{\"fields\":[\"_artifacts.declared\"]}", .{});
     try std.testing.expectError(error.Forbidden, ApiHttpServer.CatalogJoinExecution.build(&join, a_ctx, "entities", right, null, null));
+    // Admission precedes job lookup, even for a shuffle with no left hits.
+    var worker_ctx = server.joinContext();
+    worker_ctx.query_execution = join.context();
+    var worker_fields = [_][]const u8{"_artifacts.declared"};
+    try std.testing.expectError(error.Forbidden, distributed_join.executeSupportedDistributedJoinFinalized(
+        worker_ctx,
+        &server.join_job_store,
+        a_ctx,
+        binding.reads.?,
+        .{ .right_table = @constCast("entities"), .left_field = @constCast("key"), .right_field = @constCast("_id"), .right_fields = &worker_fields },
+        &.{},
+        &.{},
+        false,
+        .{ .strategy = .shuffle, .shuffle_partitions = 2 },
+    ));
     const projected = metadata_openapi.QueryRequest{ .table = "entities", .fields = &.{"_artifacts.declared"} };
     try std.testing.expectError(error.Forbidden, builder.runtimePreflightQueryRequest(a_ctx, projected, 17));
     try std.testing.expectError(error.Forbidden, QueryBuilderRuntimeQueryRequestValidatorContext.validateQueryRequest(&builder, a_ctx, projected));
@@ -68274,6 +68289,7 @@ test "api http server join partition worker joins left rows locally" {
 
 test "api http server join partition worker tracks matched right ids for right joins" {
     const FakeReads = struct {
+        scoped_reads: usize = 0,
         fn source(self: *@This()) table_reads.TableReadSource {
             return .{
                 .ptr = self,
@@ -68300,6 +68316,12 @@ test "api http server join partition worker tracks matched right ids for right j
         }
 
         fn queryGroupLocal(ptr: *anyopaque, inner_alloc: std.mem.Allocator, _: u64, table_name: []const u8, req: db_mod.types.SearchRequest, consistency: raft_mod.ReadConsistency) !?query_api.QueryResponse {
+            if (req.recorded_context_audience) |audience| {
+                const self: *@This() = @ptrCast(@alignCast(ptr));
+                try std.testing.expectEqualDeep(db_mod.types.RecordedContextAudience{ .artifacts = &.{"summary"}, .allowed_source_ids = &.{"srv:9"} }, audience);
+                try std.testing.expectEqualDeep(@as([]const db_mod.types.IndexAliasFence, &.{.{ .name = "text", .incarnation = 47 }}), req.index_alias_fences);
+                self.scoped_reads += 1;
+            }
             return query(ptr, inner_alloc, table_name, req, consistency);
         }
     };
@@ -68338,6 +68360,15 @@ test "api http server join partition worker tracks matched right ids for right j
     try std.testing.expectEqualStrings("cust:a", result.matched_right_ids[0]);
     const right_name = testOwnedHitSourcePathValue(result.hits[0], "customers.name").?;
     try std.testing.expectEqualStrings("Alice", right_name.string);
+    try std.testing.expectEqual(@as(usize, 0), reads.scoped_reads);
+    var scoped = join;
+    scoped.worker_read = .{ .table = "customers", .audience = .{ .artifacts = &.{"summary"}, .allowed_source_ids = &.{"srv:9"} }, .fences = &.{.{ .name = "text", .incarnation = 47 }} };
+    const scoped_body = try server.encodeJoinPartitionRequest(std.testing.allocator, null, scoped, parsed_hits.values, false, 0, 1, &.{201});
+    defer std.testing.allocator.free(scoped_body);
+    var admitted = try server.executeJoinPartitionWorkerLocal(std.testing.allocator, reads.source(), 201, "customers", scoped_body);
+    defer admitted.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), reads.scoped_reads);
+    try std.testing.expectEqualStrings("cust:a", admitted.matched_right_ids[0]);
 }
 
 test "api http server distributed shuffle join dispatches worker partitions" {

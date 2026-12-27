@@ -4741,6 +4741,34 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertIn("constnative_delivery=if(guarded_delivery)", flow)
         self.assertEqual(flow.count("returnrelease.finish(alloc,result);"), 2)
 
+    def test_shuffle_workers_inherit_the_admitted_read_before_job_reuse(self):
+        source = (ROOT / "antfly/src/api/distributed_join.zig").read_text()
+        for path in (
+            "executeSupportedDistributedJoinFinalized",
+            "executeSupportedDistributedJoinPartitions",
+        ):
+            flow = function_flow(source, path)
+            self.assertLess(
+                flow.index("prepareWorkerRead("), flow.index(".join=authorized")
+            )
+        self.assertIn(
+            "encodeSupportedJoinClauseValue(",
+            function_flow(source, "stableDistributedJoinJobId"),
+        )
+        self.assertIn(
+            "join.worker_read", function_flow(source, "buildSupportedJoinClauseValue")
+        )
+        for kind in ("Finalize", "Partition", "Rows", "Unmatched"):
+            flow = function_flow(source, f"parseJoin{kind}Request")
+            self.assertIn("workerJoinFromWire(", flow)
+        for path in (
+            "executeJoinRowsLocalTyped",
+            "executeJoinUnmatchedLocalTyped",
+            "executeRightJoinDistributedBroadcastQuery",
+            "executeRightJoinQueryParsedAlloc",
+        ):
+            self.assertIn("read.attach(", function_flow(source, path), path)
+
     def test_owned_join_and_foreign_results_recheck_the_bound_inputs(self):
         source = (ROOT / "antfly/src/api/http_server.zig").read_text()
         start = source.index("fn executePublicTableQueryDispatchWithIdentity(")

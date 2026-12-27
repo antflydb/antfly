@@ -3724,6 +3724,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     b.step("antfly-inference-gateway-test", "Run named inference gateway contract tests").dependOn(&addFilteredTestRunArtifactWithRuntimeFilters(b, gateway_tests, gateway_filters).step);
     const artifact_http_filters = &.{
+        "api http server join partition worker tracks matched right ids",
         "query builder runtime preflight injects mandatory row filter",
         "artifact graph expansion",
         "reranker templates render media into image documents",
