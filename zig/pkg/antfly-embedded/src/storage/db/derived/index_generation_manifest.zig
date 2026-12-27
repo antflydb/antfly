@@ -26,6 +26,7 @@ const Allocator = std.mem.Allocator;
 const Storage = @import("../../lsm_backend.zig").Storage;
 const Protection = @import("../../lsm_backend/wal_cipher.zig").Protection;
 const frame = @import("../../lsm_backend/wal_checkpoint.zig");
+const pointer = @import("../../lsm_backend/index_root_pointer.zig");
 pub const file_name = ".antfly-index-generation";
 const magic = "AFIDXGN1";
 const legacy_version: u32 = 1;
@@ -43,11 +44,18 @@ pub const Context = struct {
 
     fn derive(self: Context, path: []const u8) !?Protection {
         const parent = self.parent orelse return null;
-        try parent.requireIndexMetadata();
+        const name = std.fs.path.basename(path);
+        try parent.requireNamedIndex(name);
+        // Restore stages in the canonical index directory. Only the shadow
+        // root may change on publication, never the index being certified.
+        const staging = std.fs.path.dirname(path) orelse return error.InvalidIndexGenerationManifest;
+        if (!std.mem.eql(u8, std.fs.path.basename(staging), "indexes")) return error.InvalidIndexGenerationManifest;
         const target = self.publication_path orelse path;
         const indexes = std.fs.path.dirname(target) orelse return error.InvalidIndexGenerationManifest;
         const shadow = std.fs.path.dirname(indexes) orelse return error.InvalidIndexGenerationManifest;
-        if (!std.mem.eql(u8, std.fs.path.basename(indexes), "indexes")) return error.InvalidIndexGenerationManifest;
+        if (!std.mem.eql(u8, name, std.fs.path.basename(target)) or
+            !pointer.validRepairIndexComponents(std.fs.path.basename(shadow), std.fs.path.basename(indexes), name))
+            return error.InvalidIndexGenerationManifest;
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         hash.update(std.fs.path.basename(shadow));
         hash.update("/");
@@ -133,6 +141,8 @@ pub fn writeReadyForPhysicalFormatWithStorage(
     if (generation_id == 0 or index_name.len == 0 or index_name.len > max_index_name_bytes) {
         return error.InvalidIndexGenerationManifest;
     }
+    if (context.parent != null and !std.mem.eql(u8, index_name, std.fs.path.basename(index_path)))
+        return error.InvalidIndexGenerationManifest;
     const path = try manifestPathAlloc(alloc, index_path);
     defer alloc.free(path);
     const plain = try encode(alloc, generation_id, index_name, config_hash, ready_applied_sequence, physical_format);
@@ -210,7 +220,11 @@ pub fn decodeWithContext(context: Context, alloc: Allocator, index_path: []const
         };
         defer alloc.free(plain);
         defer std.crypto.secureZero(u8, plain);
-        return decode(alloc, plain);
+        var manifest = try decode(alloc, plain);
+        errdefer manifest.deinit(alloc);
+        if (!std.mem.eql(u8, manifest.index_name, std.fs.path.basename(index_path)))
+            return error.InvalidIndexGenerationManifest;
+        return manifest;
     }
     return try decode(alloc, raw);
 }
@@ -549,4 +563,36 @@ test "index generation manifest inherits directory protection through staging an
         try writeReadyForPhysicalFormatWithStorage(.{ .files = storage }, a, path, 42, name, 44, 123, .dense_native_v2);
         try std.testing.expectError(error.InvalidIndexGenerationManifest, validateReadyWithStorage(context, a, path, 42, name, 44));
     }
+}
+
+test "index generation manifest rejects protected staging and receipt identity mismatches" {
+    const a = std.testing.allocator;
+    var files = @import("../../lsm_backend/mod.zig").MemoryStorage.init(a);
+    defer files.deinit();
+    const storage = files.storage();
+    var parent = Protection.initForDirectory(std.testing.io, &@splat(1), @splat(2));
+    defer parent.deinit();
+    parent.index_format = .graph;
+    const context = Context{ .files = storage, .parent = &parent };
+    const canonical = "/db/indexes/people";
+    const target = "/db/.repair-shadow-42/indexes/people";
+    const write = writeReadyForPhysicalFormatWithStorage;
+    try std.testing.expectError(error.InvalidIndexGenerationManifest, write(context, a, target, 42, "other", 44, 123, .legacy_lsm));
+    try std.testing.expectError(error.FileNotFound, storage.readFileAlloc(a, target ++ "/" ++ file_name, max_manifest_bytes));
+    var staged = context;
+    for ([_][]const u8{ "/db/.repair-shadow-42/indexes/other", "/db/.repair-shadow-/indexes/people", "/db/other/indexes/people" }) |invalid| {
+        staged.publication_path = invalid;
+        try std.testing.expectError(error.InvalidIndexGenerationManifest, write(staged, a, canonical, 42, "people", 44, 123, .dense_native_v2));
+        try std.testing.expectError(error.FileNotFound, storage.readFileAlloc(a, canonical ++ "/" ++ file_name, max_manifest_bytes));
+    }
+
+    // A reader must reject inconsistent authenticated bytes even when the
+    // caller (such as an inventory scan) did not supply an expected name.
+    var key = (try context.derive(target)).?;
+    defer key.deinit();
+    const plain = try encode(a, 42, "other", 44, 123, .dense_native_v2);
+    defer a.free(plain);
+    const sealed = try frame.seal(a, &key, plain);
+    defer a.free(sealed);
+    try std.testing.expectError(error.InvalidIndexGenerationManifest, decodeWithContext(context, a, target, sealed));
 }

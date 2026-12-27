@@ -264,6 +264,27 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("storage-batch-contract-test", "Verify collector OOM ownership and bounded provider batches without HTTP discovery")
         .dependOn(&addFilteredTestRunArtifact(b, batch_contract_tests).step);
 
+    const protected_generation_tests = b.addTest(.{
+        .name = "protected-storage-generation-tests",
+        .root_module = batch_contract_mod,
+        .filters = selectTestFilters(b, &.{
+            "index generation manifest",
+            "active repair shadow root validation",
+            "repair shadow cleanup",
+            "relational index system source staging",
+            "relational index system retained source",
+            "relational index system rewrite tail",
+            "protected LEANN",
+            "replicated LEANN shadow retains",
+            "encrypted leann shadow staging",
+        }),
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    const protected_generation_run = addFilteredTestRunArtifact(b, protected_generation_tests);
+    protected_generation_run.addArg("--require-no-skips");
+    b.step("antfly-storage-protection-test", "Verify protected source staging, rewrite spools, index publication and LEANN recovery")
+        .dependOn(&protected_generation_run.step);
+
     const cypher_control_wire_tests = b.addTest(.{
         .root_module = batch_contract_mod,
         .filters = &.{ "distributed txn private control wire", "completion begin wire", "internal batch topology control", "ordered artifact inventory private batch", "ordered artifact inventory merge proof adoption is private", "artifact publication upload control is private", "row policy publication Raft codec", "internal batch graph endpoint cleanup", "leann record survives the internal batch wire", "time series document revision wire" },

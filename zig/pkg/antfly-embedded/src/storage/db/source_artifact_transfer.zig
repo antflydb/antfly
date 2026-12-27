@@ -18,6 +18,7 @@
 //! Data is fsynced before its receipt, and publication follows full shared AFB
 //! verification. Interrupted transfer resumes at an exact bounded byte offset.
 const std = @import("std");
+const snapshot_files = @import("antfly_runtime_fs").snapshot_files;
 const Allocator = std.mem.Allocator;
 const DB = @import("antfly_source_root").antfly_sources.physical_db.DB;
 const pin = @import("source_pin.zig");
@@ -308,7 +309,7 @@ pub fn receive(db: *DB, descriptor: Descriptor, chunk: Chunk, cancellation: Canc
             else => return err,
         }
     else
-        try std.Io.Dir.cwd().createFile(lease.io, path, .{ .read = true, .truncate = false });
+        try snapshot_files.createFile(lease.io, .cwd(), path, .preserve);
     defer file.close(lease.io);
     var archive = try storage.Artifact.init(db.alloc, lease.io, file, db.core.primary_store_owner.storageMount(), descriptor.scope.pin(), if (current.next_offset == 0) .create else .{ .reopen = current.next_offset });
     defer archive.deinit();

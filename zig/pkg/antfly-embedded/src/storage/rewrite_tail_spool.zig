@@ -17,6 +17,7 @@
 //! source generation. Its receipt is not target progress: only the shared
 //! restore page's replicated CAS can acknowledge transformed effects.
 const std = @import("std");
+const snapshot_files = @import("antfly_runtime_fs").snapshot_files;
 const contract = @import("db/relational/schema_change/rewrite_contract.zig");
 const staging = @import("db/restore_staging_contract.zig");
 const native = @import("db/native_backup.zig");
@@ -201,7 +202,7 @@ pub fn resetCorruptCopy(alloc: std.mem.Allocator, io: std.Io, root: []const u8, 
     try persistReceipt(alloc, io, root, state_path, receipt);
     const path = try std.fmt.allocPrint(alloc, "{s}/rewrite-frame.ref3", .{root});
     defer alloc.free(path);
-    const file = try fs.createFilePortable(io, path, .{ .read = true, .truncate = false });
+    const file = try snapshot_files.createFile(io, .cwd(), path, .preserve);
     defer file.close(io);
     try file.setLength(io, 0);
     try file.sync(io);
@@ -270,7 +271,7 @@ fn receiveScoped(alloc: std.mem.Allocator, io: std.Io, owner: ?*const Protection
             receipt = previous;
         }
     }
-    const file = try fs.createFilePortable(io, path, .{ .read = true, .truncate = false });
+    const file = try snapshot_files.createFile(io, .cwd(), path, .preserve);
     defer file.close(io);
     if (chunk.offset > receipt.next) return .{ .next = receipt.next };
     const pin = receipt.artifactPin();

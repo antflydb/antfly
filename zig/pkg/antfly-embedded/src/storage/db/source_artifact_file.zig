@@ -17,6 +17,7 @@
 //! receipts refer to logical bytes. Each replica seals its own local copy.
 //! A WAL-only mount does not enroll durable artifacts.
 const std = @import("std");
+const snapshot_files = @import("antfly_runtime_fs").snapshot_files;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const codec = @import("../backup_codec.zig");
 const Mount = @import("protection.zig").Mount;
@@ -391,4 +392,35 @@ test "relational index system retained source authenticates blocks, retries and 
         try file.writePositionalAll(io, &before, position);
         try std.testing.expectError(error.SourceSnapshotCorrupt, fresh.reader().readAt(&result, block));
     }
+}
+
+test "relational index system source staging protects interrupted copies and rejects retained aliases" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const name = "source.receiving";
+    const content = "acknowledged bytes";
+    {
+        const file = try snapshot_files.createFile(io, tmp.dir, name, .preserve);
+        defer file.close(io);
+        try std.testing.expect(snapshot_files.canLink(try file.stat(io)));
+        try file.writePositionalAll(io, content, 0);
+        if (@import("builtin").os.tag != .windows) try file.setPermissions(io, .fromMode(0o644));
+    }
+    {
+        const file = try snapshot_files.createFile(io, tmp.dir, name, .preserve);
+        defer file.close(io);
+        try std.testing.expect(snapshot_files.canLink(try file.stat(io)));
+        var bytes: [content.len]u8 = undefined;
+        try std.testing.expectEqual(content.len, try file.readPositionalAll(io, &bytes, 0));
+        try std.testing.expectEqualStrings(content, &bytes);
+    }
+    if (@import("builtin").os.tag == .windows) return;
+    std.Io.Dir.hardLink(tmp.dir, name, tmp.dir, "retained", io, .{}) catch |err| switch (err) {
+        error.OperationUnsupported, error.PermissionDenied, error.AccessDenied => return,
+        else => return err,
+    };
+    try std.testing.expectError(error.InvalidSnapshotStagingFile, snapshot_files.createFile(io, tmp.dir, name, .replace));
+    var bytes: [content.len]u8 = undefined;
+    try std.testing.expectEqualStrings(content, try tmp.dir.readFile(io, "retained", &bytes));
 }

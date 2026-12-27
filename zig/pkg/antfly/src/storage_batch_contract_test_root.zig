@@ -31,6 +31,13 @@ test {
     _ = @import("antfly_local_sources").storage_artifact_input_capture;
     _ = @import("antfly_local_sources").storage_db_artifact_producer_input;
     _ = @import("antfly_local_sources").storage_db_privacy_read;
+    // Keep physical protection contracts reachable without instantiating
+    // an entire serving catalog in each test.
+    _ = @import("antfly_local_sources").storage_db_source_artifact_file;
+    _ = @import("antfly_local_sources").storage_rewrite_tail_spool;
+    _ = @import("antfly_local_sources").storage_db_catalog_index_manager;
+    _ = @import("antfly_local_sources").storage_db_derived_index_generation_manifest;
+    _ = @import("antfly_local_sources").storage_leann_store;
 }
 
 // Keep wire validation visible to the focused control filter as well as the
