@@ -111,6 +111,15 @@ ISSUER_FOCUS = "oauth-issuer-tls"
 RANKED_FOCUS = "ranked-grant-revocation"
 RANKED_PROOFS = {"local": "mapped-token-expired", "lite": "encrypted-lite-key-revoked"}
 RANKED_CASE = "test_standalone_ranked_grant_revocation"
+REMOTE_DOCUMENT_FOCUS = "remote-document-grants"
+REMOTE_DOCUMENT_STATUS = {
+    "present": 200,
+    "hidden": 404,
+    "missing": 404,
+    "page": 200,
+    "empty": 200,
+    "unfiltered": 200,
+}
 DERIVED_FOCUS = "encrypted-derived-grants"
 RAFT_DERIVED_FOCUS = "encrypted-raft-derived-grants"
 QUEPAXA_DERIVED_FOCUS = "encrypted-quepaxa-derived-grants"
@@ -376,6 +385,11 @@ FOCUSED = {
     GO_TLS_FOCUS: {"test_post_quantum_ingress": GO_TLS_CASES},
     ISSUER_FOCUS: {"test_auth": ISSUER_CASES},
     RANKED_FOCUS: {"test_auth": {RANKED_CASE: tuple(RANKED_PROOFS)}},
+    REMOTE_DOCUMENT_FOCUS: {
+        "test_remote_document_revocation": {
+            "test_remote_document_grant_revocation": ("raft", "quepaxa")
+        }
+    },
     TENANT_VOLUME_FOCUS: {
         "test_tenant_failover": {
             "test_mounted_tenant_streamed_snapshot": tuple(TENANT_STORAGE_ROUTES),
@@ -1034,6 +1048,35 @@ def issuer_measurements(case, name):
     }
 
 
+def remote_document_grants(case, backend):
+    # Keep both changes and the retry bound to the same remote read surface.
+    # A deleted key may be rejected by authentication or the release check.
+    observations = {}
+    for prop in case.findall("./properties/property"):
+        key = prop.get("name", "")
+        if not key.startswith("remote_document_grant"):
+            continue
+        surface = key.removeprefix("remote_document_grant.")
+        owner = REMOTE_DOCUMENT_STATUS.get(surface)
+        valid = {f"{backend}:{owner}:403:{status}:401": status for status in (401, 403)}
+        value = prop.get("value")
+        if owner is None or surface in observations or value not in valid:
+            raise ValueError(
+                f"invalid remote document grant evidence: {backend}/{surface}"
+            )
+        observations[surface] = {
+            "owner_status": owner,
+            "filter_replacement_status": 403,
+            "key_withdrawal_status": valid[value],
+            "key_retry_status": 401,
+        }
+    if missing := REMOTE_DOCUMENT_STATUS.keys() - observations.keys():
+        raise ValueError(
+            f"missing remote document grant evidence: {backend}/{sorted(missing)}"
+        )
+    return observations
+
+
 def verify_results(path, matrix, *, require_volume=False):
     expected = expected_cases(matrix)
     archive_marker = "encrypted_archive_destination_remount"
@@ -1173,6 +1216,11 @@ def verify_results(path, matrix, *, require_volume=False):
             if checks != ["rerank-regrant", "embedding-regrant", RANKED_PROOFS[engine]]:
                 raise ValueError(f"invalid ranked revocation evidence: {name}")
             timings.setdefault("ranked_revocation", {})[engine] = checks
+        if matrix == FOCUSED[REMOTE_DOCUMENT_FOCUS]:
+            backend = name.rsplit("[", 1)[1].removesuffix("]")
+            timings.setdefault("remote_document_grants", {})[backend] = (
+                remote_document_grants(case, backend)
+            )
         if issuer := issuer_measurements(case, name):
             timings.setdefault("issuer_tls", {})[ISSUER_TESTS[name]] = issuer
         timings.update(relay_measurements(case, name))
@@ -1363,6 +1411,7 @@ def qualify_focused(
         PEER_DISK_FOCUS,
         OWNER_FOCUS,
         QUEPAXA_DERIVED_FOCUS,
+        REMOTE_DOCUMENT_FOCUS,
         INDEX_UPGRADE_FOCUS,
         TENANT_STORAGE_FOCUS,
         TENANT_CHAIN_FOCUS,

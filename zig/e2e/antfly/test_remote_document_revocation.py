@@ -1,0 +1,268 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""A nonvoting gateway must recheck ordinary reads after remote dispatch."""
+
+import base64
+import json
+import os
+import threading
+from concurrent.futures import Future
+from contextlib import ExitStack
+from pathlib import Path
+
+import pytest
+import requests
+from conftest import AUTH_BOOTSTRAP_PASSWORD, DEFAULT_ANTFLY_BIN, resolve_binary_path
+from helpers import wait_until
+from test_auth import AuthApi
+from test_backup_restore import (
+    ThreeByThreeBackupCluster,
+    _create_cluster_table_when_admitted,
+    _encrypted_frozen_cluster,
+    _placement_rosters,
+    _quepaxa_session_keys,
+    _seed_cluster_docs_when_writable,
+)
+from test_context_sources_auth import _as, _create_user
+from test_managed_raft_upgrade import record_traffic
+
+
+class _RemoteReads:
+    """Change the gateway's own grant once an owner request is on the wire."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.pending = None
+        self.traffic = {}
+
+    def observe(self, index, path, body):
+        with self.lock:
+            if self.pending is None:
+                return False
+            match, change, done = self.pending
+            if not match(path, body):
+                return False
+            self.pending = None
+        try:
+            change()
+        except Exception as exc:
+            done.set_exception(exc)
+        else:
+            done.set_result((index, path))
+        # Forward the original request, including its original filter.
+        return False
+
+    def during(self, match, change, read, owner_status):
+        starts = {index: len(log) for index, log in self.traffic.items()}
+        done = Future()
+        with self.lock:
+            self.pending = (match, change, done)
+        try:
+            response = read()
+        finally:
+            with self.lock:
+                self.pending = None
+        assert done.done(), ("no intercepted owner read", response.status_code)
+        index, path = done.result()
+        # Prove an owner actually completed the lookup or page. A proxy
+        # rejection or an unrelated failed RPC is not revocation evidence.
+        assert any(
+            route == path and status == owner_status
+            for _, route, status, _ in self.traffic[index][starts[index] :]
+        ), (path, owner_status)
+        return response
+
+
+@pytest.fixture(params=("raft", "quepaxa"))
+def remote_document_cluster(request, monkeypatch, tmp_path):
+    backend = request.param
+    if backend == "quepaxa" and os.environ.get("ANTFLY_E2E_QUEPAXA") != "1":
+        pytest.skip("set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification")
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    if not Path(binary).is_file() or Path(binary).name != "antfly":
+        pytest.skip("requires the packaged antfly CLI")
+
+    reads = _RemoteReads()
+
+    class Cluster(ThreeByThreeBackupCluster):
+        auth_enabled = True
+
+        def _data_command(self, index):
+            proxy, reads.traffic[index] = record_traffic(
+                cleanup,
+                self.data_ports[index],
+                None,
+                deny=lambda path, body: reads.observe(index, path, body),
+            )
+            return [*super()._data_command(index), "--api-advertise-url", proxy]
+
+    with ExitStack() as cleanup:
+        if backend == "quepaxa":
+            _quepaxa_session_keys(monkeypatch, tmp_path)
+            cluster = Cluster(
+                binary,
+                backend=backend,
+                root_parent=tmp_path,
+                data_voters=4,
+                protect_quepaxa_replica=True,
+            )
+        else:
+            cluster, _ = _encrypted_frozen_cluster(
+                binary, monkeypatch, tmp_path, data_voters=4, cluster_type=Cluster
+            )
+        cleanup.callback(cluster.stop)
+        yield cluster, reads
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_remote_document_grant_revocation(remote_document_cluster, record_property):
+    cluster, reads = remote_document_cluster
+    table = "remote_grants"
+    visible = {"title": "protected gold marker", "tier": "gold"}
+    hidden = {"title": "protected silver marker", "tier": "silver"}
+    with requests.Session() as seed:
+        seed.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _create_cluster_table_when_admitted(cluster, seed, table, {"num_shards": 1})
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(
+                table, shard_count=1, replica_count=3
+            ),
+            timeout_s=90,
+        )
+        assert topology, cluster.debug_logs()
+        _, groups = topology
+        (group,) = groups
+        owners = _placement_rosters(cluster.last_metadata_snapshots[0], groups)[group]
+        (gateway,) = set(cluster.data_node_ids) - owners
+        _seed_cluster_docs_when_writable(
+            cluster, seed, table, {"doc-a": visible, "doc-b": hidden}
+        )
+
+    # Basic accounts and their derived keys are scoped to the serving listener.
+    api = AuthApi(cluster.data_api_urls[cluster.data_node_ids.index(gateway)], cluster)
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    reader = "remote_reader"
+    _create_user(api, reader, [(table, "read")])
+    policy = f"/auth/v1/users/{reader}/row-filters/{table}"
+    keys = f"/auth/v1/users/{reader}/api-keys"
+    api.put(policy, {"term": {"tier": "gold"}})
+    prefix = f"/internal/v1/groups/{group}/tables/"
+    documents = f"{api.url}/tables/{table}/documents"
+
+    def check(surface):
+        key = {"present": "doc-a", "hidden": "doc-b", "missing": "doc-missing"}.get(
+            surface
+        )
+        expected = 404 if surface in ("hidden", "missing") else 200
+        filtered = surface != "unfiltered"
+        start, end = ("none-", "none.") if surface == "empty" else ("doc-", "doc.")
+        token = api.post(keys, {"name": f"remote-{surface}"})
+
+        def replace_filter():
+            api.put(policy, {"term": {"tier": "silver"}})
+            if filtered:
+                api.put(policy, {"term": {"tier": "gold"}})
+            else:
+                api.delete(policy)
+
+        def match(path, body):
+            if not path.startswith(prefix):
+                return False
+            if key is None:
+                if not path.endswith("/documents"):
+                    return False
+                payload = json.loads(body)
+                return (
+                    payload.get("from") == start
+                    and bool(payload.get("filter_query")) == filtered
+                )
+            if not path.endswith("/document-read"):
+                return False
+            payload = json.loads(body)
+            return (
+                payload["operation"] == "lookup"
+                and bool(payload.get("credential_filter_json"))
+                and payload["key_base64"]
+                == base64.urlsafe_b64encode(key.encode()).decode().rstrip("=")
+            )
+
+        def fetch(*, as_owner=False):
+            creds = (
+                {"auth": (reader, reader)}
+                if as_owner
+                else {"headers": {"Authorization": f"Bearer {token['encoded']}"}}
+            )
+            if key is not None:
+                return requests.get(
+                    f"{documents}/{key}",
+                    params={"fields": "title,tier", "read_consistency": "read_index"},
+                    timeout=30,
+                    **creds,
+                )
+            return requests.post(
+                documents,
+                json={"from": start, "to": end, "fields": ["title", "tier"]},
+                timeout=30,
+                **creds,
+            )
+
+        def allowed(response):
+            assert response.status_code == expected, response.text
+            if filtered:
+                assert hidden["title"] not in response.text
+            if surface == "present":
+                assert response.json() == visible
+            elif expected == 404:
+                assert visible["title"] not in response.text
+            else:
+                rows = [json.loads(line) for line in response.text.splitlines() if line]
+                want = [] if surface == "empty" else [{"_id": "doc-a", **visible}]
+                if not filtered:
+                    want.append({"_id": "doc-b", **hidden})
+                assert rows == want
+
+        def denied(response, statuses):
+            assert response.status_code in statuses, (surface, response.text)
+            assert "X-Antfly-Version" not in response.headers
+            for value in (visible["title"], hidden["title"], "doc-a", "doc-b", '"_id"'):
+                assert value not in response.text
+
+        allowed(fetch())
+        replaced = reads.during(match, replace_filter, fetch, expected)
+        denied(replaced, (403,))
+        allowed(fetch())
+
+        def revoke_key():
+            api.delete(f"{keys}/{token['key_id']}")
+
+        withdrawn = reads.during(match, revoke_key, fetch, expected)
+        denied(withdrawn, (401, 403))
+        retry = fetch()
+        denied(retry, (401,))
+        allowed(fetch(as_owner=True))
+        # Both intercepted owner replies matched the same status. Record it
+        # alongside the gateway outcomes only after the fresh owner control.
+        record_property(
+            f"remote_document_grant.{surface}",
+            f"{cluster.data_backend}:{expected}:{replaced.status_code}:"
+            f"{withdrawn.status_code}:{retry.status_code}",
+        )
+
+    for surface in ("present", "hidden", "missing", "page", "empty"):
+        check(surface)
+    # A key without a row filter remains revocable as the first page arrives.
+    api.delete(policy)
+    check("unfiltered")

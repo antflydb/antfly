@@ -32,6 +32,14 @@ TIMINGS = {
     "aes_restore_to_verified_read_seconds": 6.25,
     "detached_restart_to_verified_reads_seconds": 10.4,
 }
+REMOTE_DOCUMENT_STATUS = {
+    "present": 200,
+    "hidden": 404,
+    "missing": 404,
+    "page": 200,
+    "empty": 200,
+    "unfiltered": 200,
+}
 
 
 def expiry_metrics(backend):
@@ -195,6 +203,17 @@ def results(path, names, *, volume=False):
             )
             for step in ("rerank-regrant", "embedding-regrant", outcome):
                 ET.SubElement(props, "property", name="ranked_revocation", value=step)
+        if module == "test_remote_document_revocation":
+            backend = test.rsplit("[", 1)[1].removesuffix("]")
+            props = ET.SubElement(case, "properties")
+            for surface, status in REMOTE_DOCUMENT_STATUS.items():
+                withdrawal = 401 if surface == "empty" else 403
+                ET.SubElement(
+                    props,
+                    "property",
+                    name=f"remote_document_grant.{surface}",
+                    value=f"{backend}:{status}:403:{withdrawal}:401",
+                )
         if name in local.ISSUER_TESTS:
             mode, policy, group, leaf, accepted = local.ISSUER_VARIANTS[
                 local.ISSUER_TESTS[name]
@@ -312,8 +331,7 @@ def test_relay_requires_paired_sessions(tmp_path, channel, change):
         local.verify_results(path, matrix)
 
 
-@pytest.mark.parametrize("focus,backend", local.DERIVED_BACKENDS.items())
-def test_derived_inventory_matches_pytest_collection(focus, backend):
+def collected_cases(module, *selectors):
     # Catch missing or renamed evidence before starting any voter. The
     # recovery CI environment does not install the E2E xdist scheduler.
     result = subprocess.run(
@@ -330,9 +348,8 @@ def test_derived_inventory_matches_pytest_collection(focus, backend):
             "no:cacheprovider",
             "-p",
             "no:e2e_scheduler",
-            "test_context_sources_auth.py",
-            "-k",
-            backend,
+            module,
+            *selectors,
         ],
         cwd=local.E2E,
         env={**os.environ, "PYTEST_ADDOPTS": "", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
@@ -340,12 +357,21 @@ def test_derived_inventory_matches_pytest_collection(focus, backend):
         text=True,
     )
     assert result.returncode == 0, result.stdout
-    cases = [
-        line
-        for line in result.stdout.splitlines()
-        if line.startswith("test_context_sources_auth.py::")
-    ]
-    assert sorted(cases) == sorted(local.expected_cases(local.FOCUSED[focus]))
+    return sorted(
+        line for line in result.stdout.splitlines() if line.startswith(module + "::")
+    )
+
+
+@pytest.mark.parametrize("focus,backend", local.DERIVED_BACKENDS.items())
+def test_derived_inventory_matches_pytest_collection(focus, backend):
+    cases = collected_cases("test_context_sources_auth.py", "-k", backend)
+    assert cases == sorted(local.expected_cases(local.FOCUSED[focus]))
+
+
+def test_remote_document_inventory_matches_pytest_collection():
+    cases = collected_cases("test_remote_document_revocation.py")
+    matrix = local.FOCUSED[local.REMOTE_DOCUMENT_FOCUS]
+    assert cases == sorted(local.expected_cases(matrix))
 
 
 def test_exact_inventory(tmp_path):
@@ -613,6 +639,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("tenant-chain-recovery", 4, {"antfly", "tenant_sdk"}),
         ("protected-tenant-recovery", 4, {"antfly", "tenant_sdk"}),
         ("ranked-grant-revocation", 2, {"antfly", "go"}),
+        ("remote-document-grants", 2, {"antfly"}),
         ("oauth-issuer-tls", 18, {"antfly", "proxy", "go", "openssl"}),
         ("go-sdk-ingress", 4, {"antfly", "go_tls", "psql", "openssl", "haproxy"}),
         ("encrypted-native-archives", 4, {"antfly"}),
@@ -688,6 +715,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                     local.GO_TLS_FOCUS,
                     local.ISSUER_FOCUS,
                     local.RANKED_FOCUS,
+                    local.REMOTE_DOCUMENT_FOCUS,
                 )
                 else name
                 for name in expected
@@ -721,6 +749,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                 local.PEER_DISK_FOCUS,
                 local.OWNER_FOCUS,
                 local.QUEPAXA_DERIVED_FOCUS,
+                local.REMOTE_DOCUMENT_FOCUS,
                 local.TENANT_STORAGE_FOCUS,
                 local.TENANT_CHAIN_FOCUS,
                 local.TENANT_FLEET_FOCUS,
@@ -747,6 +776,19 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
         assert all(row["group"] == "SecP384r1MLKEM1024" for row in rotated)
     assert len(calls) == 1
     assert report["scope"] == "local-loopback/" + focus
+    if focus == local.REMOTE_DOCUMENT_FOCUS:
+        assert report["remote_document_grants"] == {
+            backend: {
+                surface: {
+                    "owner_status": status,
+                    "filter_replacement_status": 403,
+                    "key_withdrawal_status": 401 if surface == "empty" else 403,
+                    "key_retry_status": 401,
+                }
+                for surface, status in REMOTE_DOCUMENT_STATUS.items()
+            }
+            for backend in ("raft", "quepaxa")
+        }
     if focus == local.PEER_DISK_FOCUS:
         assert report["peer_recovery"] == {
             name: dict(backend="raft", verified_directories=42)
@@ -1615,6 +1657,63 @@ def test_ranked_revocation_requires_both_model_checks_and_credential(tmp_path, c
         props[-1].set("value", suite[1].find("properties")[-1].get("value"))
     ET.ElementTree(suite).write(path)
     with pytest.raises(ValueError, match="ranked revocation"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "missing-case",
+        "absent",
+        "duplicate",
+        "unknown",
+        "wrong-backend",
+        "wrong-owner",
+        "filter-released",
+        "withdrawal-released",
+        "retry-authenticated",
+        "truncated",
+        "missing-value",
+        *REMOTE_DOCUMENT_STATUS,
+    ],
+)
+def test_remote_document_grant_evidence(tmp_path, backend, change):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.REMOTE_DOCUMENT_FOCUS]
+    suite = results(path, sorted(local.expected_cases(matrix)))
+    case = next(c for c in suite if c.get("name").endswith(f"[{backend}]"))
+    props = case.find("properties")
+    if change == "missing-case":
+        suite.remove(case)
+    elif change == "absent":
+        case.remove(props)
+    elif change == "duplicate":
+        props.append(props[0])
+    elif change == "unknown":
+        ET.SubElement(props, "property", name="remote_document_grant.other", value="ok")
+    elif change in REMOTE_DOCUMENT_STATUS:
+        props.remove(props.find(f"property[@name='remote_document_grant.{change}']"))
+    elif change == "missing-value":
+        del props[0].attrib["value"]
+    else:
+        other = "quepaxa" if backend == "raft" else "raft"
+        bad = {
+            "wrong-backend": f"{other}:200:403:403:401",
+            "wrong-owner": f"{backend}:404:403:403:401",
+            "filter-released": f"{backend}:200:200:403:401",
+            "withdrawal-released": f"{backend}:200:403:200:401",
+            "retry-authenticated": f"{backend}:200:403:403:403",
+            "truncated": f"{backend}:200:403:403",
+        }
+        props[0].set("value", bad[change])
+    ET.ElementTree(suite).write(path)
+    reason = (
+        "missing required tests"
+        if change == "missing-case"
+        else "remote document grant"
+    )
+    with pytest.raises(ValueError, match=reason):
         local.verify_results(path, matrix)
 
 

@@ -69,7 +69,14 @@ pub const ScanResponseCapture = struct {
     max_bytes: usize,
 
     pub fn init(alloc: std.mem.Allocator, opts: db_types.ScanOptions) ScanResponseCapture {
-        return .{ .alloc = alloc, .max_bytes = if (opts.isRelational() or opts.row_policy_principal_proof.len != 0) 16 * 1024 * 1024 else std.math.maxInt(usize) };
+        if (opts.isRelational() or opts.row_policy_principal_proof.len != 0) return initProtected(alloc);
+        return .{ .alloc = alloc, .max_bytes = std.math.maxInt(usize) };
+    }
+
+    /// A credential or filter can require bounded publication even when
+    /// there is no signed row-policy proof on the storage request.
+    pub fn initProtected(alloc: std.mem.Allocator) ScanResponseCapture {
+        return .{ .alloc = alloc, .max_bytes = 16 * 1024 * 1024 };
     }
 
     pub fn deinit(self: *ScanResponseCapture) void {

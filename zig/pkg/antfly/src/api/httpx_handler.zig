@@ -14903,6 +14903,7 @@ pub const AntflyApiHandler = struct {
         const alloc = ctx.allocator;
         const binding = (try self.resolvePublicTableBinding(ctx, table_name, &authenticated_identity)) orelse return ctx.response.build();
         defer binding.deinit(alloc);
+        const admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity);
         const decoded_table_name = binding.physical;
         // The OpenAPI request body is optional; an absent body is the default
         // unbounded-range scan, just like an explicitly empty legacy request.
@@ -14928,7 +14929,7 @@ pub const AntflyApiHandler = struct {
                 std.log.warn("external lake rows read failed table={s} err={s}", .{ decoded_table_name, @errorName(err) });
                 return switch (err) {
                     error.Forbidden => jsonErrorResponse(ctx, 403, "forbidden"),
-                    error.TableNotFound => jsonErrorResponse(ctx, 404, "not found"),
+                    error.TableNotFound => releaseScanPage(ctx, admission, null, relational),
                     error.ExternalLakeRowIndexNotFound => jsonErrorResponse(ctx, 404, "relational index not found"),
                     error.ExternalLakePartialIndexNotImplied => jsonErrorResponse(ctx, 400, "query conditions must imply the partial index predicate"),
                     error.ExternalLakeIndexNotPublished, error.ExternalLakeRowIndexNotPublished => jsonErrorResponse(ctx, 503, "relational index publication is not ready"),
@@ -14941,10 +14942,7 @@ pub const AntflyApiHandler = struct {
             };
             if (lake_result) |ndjson| {
                 defer alloc.free(ndjson);
-                var writer = try ctx.streamResponseWithContentType(200, "application/x-ndjson");
-                try writer.write(ndjson);
-                try writer.close();
-                return ctx.response.build();
+                return releaseScanPage(ctx, admission, ndjson, relational);
             }
         };
         scan_req.opts.execution_deadline_ns = request.deadline_ns;
@@ -14977,11 +14975,7 @@ pub const AntflyApiHandler = struct {
         defer if (row_filter_json) |value| alloc.free(value);
         if (row_filter_json) |value| try http_server_mod.injectRowFilterIntoScanRequest(alloc, &scan_req, value);
 
-        const source = self.api_server.table_reads orelse {
-            if (relational) return jsonErrorResponse(ctx, 404, "not found");
-            _ = ctx.status(404);
-            return ctx.text("not found");
-        };
+        const source = self.api_server.table_reads orelse return releaseScanPage(ctx, admission, null, relational);
 
         // A bounded relational page is published only after every selected
         // owner accepts its schema fence. This keeps late shard failures from
@@ -14996,7 +14990,7 @@ pub const AntflyApiHandler = struct {
                     error.RowPolicyCatalogChanged, error.RowPolicyReadersActive => jsonErrorResponse(ctx, 409, "row policy publication changed"),
                     error.RowPolicyUnsupported => jsonErrorResponse(ctx, 409, "row policy does not support this read"),
                     error.RowPolicyAuthorityUnavailable => jsonErrorResponse(ctx, 503, "row policy authority unavailable"),
-                    error.TableNotFound => jsonErrorResponse(ctx, 404, "not found"),
+                    error.TableNotFound => releaseScanPage(ctx, admission, null, relational),
                     error.TopologyChanged, error.IdentityReadGenerationChanged, error.DocIdentityNamespaceMismatch => jsonErrorResponse(ctx, 409, "read topology changed"),
                     error.Canceled, error.Cancelled => error.Canceled,
                     error.Timeout, error.DeadlineExceeded => jsonErrorResponse(ctx, 504, "request deadline exceeded"),
@@ -15006,14 +15000,9 @@ pub const AntflyApiHandler = struct {
                         break :blk jsonErrorResponse(ctx, 503, "relational read unavailable");
                     },
                 };
-            }) orelse {
-                return jsonErrorResponse(ctx, 404, "not found");
-            };
+            }) orelse return releaseScanPage(ctx, admission, null, relational);
             defer result.deinit(alloc);
-            var writer = try ctx.streamResponseWithContentType(200, "application/x-ndjson");
-            try writer.write(result.ndjson);
-            try writer.close();
-            return ctx.response.build();
+            return releaseScanPage(ctx, admission, result.ndjson, relational);
         }
 
         const HttpScanSink = struct {
@@ -15037,9 +15026,11 @@ pub const AntflyApiHandler = struct {
             }
         };
         var stream = HttpScanSink{ .ctx = ctx };
-        // A protected owner can reject the scan after its stream starts.
-        // Delay HTTP success until the entire bounded page is authorized.
-        var page = table_reads.ScanResponseCapture.init(alloc, scan_req.opts);
+        // Credential-only reads have no signed row-policy proof. Buffer the
+        // bounded page for all revocable reads until the final owner returns.
+        // Anonymous scans without filters can still stream directly.
+        const protected_page = admission != null or row_policy_proof != null or row_filter_json != null;
+        var page = table_reads.ScanResponseCapture.initProtected(alloc);
         defer page.deinit();
         const found = source.scanStream(
             alloc,
@@ -15048,7 +15039,7 @@ pub const AntflyApiHandler = struct {
             scan_req.to,
             scan_req.opts,
             .read_index,
-            if (row_policy_proof != null) page.sink() else stream.sink(),
+            if (protected_page) page.sink() else stream.sink(),
         ) catch |err| {
             if (stream.writer != null) return err;
             if (http_route_helpers.scanRequestError(err)) |response| {
@@ -15068,10 +15059,7 @@ pub const AntflyApiHandler = struct {
                     _ = ctx.status(503);
                     return ctx.text("row policy authority unavailable");
                 },
-                error.TableNotFound => {
-                    _ = ctx.status(404);
-                    return ctx.text("not found");
-                },
+                error.TableNotFound => return releaseScanPage(ctx, admission, null, relational),
                 error.HAReadRequiresPrimary, error.ReadRequiresPrimary => {
                     _ = ctx.status(503);
                     return ctx.text("read requires primary");
@@ -15121,12 +15109,26 @@ pub const AntflyApiHandler = struct {
                 else => return err,
             };
         };
-        if (!found) {
-            _ = ctx.status(404);
-            return ctx.text("not found");
-        }
-        if (row_policy_proof != null) try page.publish(stream.sink());
+        if (!found) return releaseScanPage(ctx, admission, null, relational);
+        if (protected_page) return releaseScanPage(ctx, admission, page.bytes.items, relational);
         try stream.writer.?.close();
+        return ctx.response.build();
+    }
+
+    // Confirm the original admission before the first header, including
+    // empty pages and absence. No authorization lock spans owner I/O.
+    fn releaseScanPage(ctx: *httpx.Context, admission: ?ApiHttpServer.ManagedReadFence, page: ?[]const u8, comptime relational: bool) !httpx.Response {
+        if (admission) |live| live.checkAgent() catch {
+            if (relational) return jsonErrorResponse(ctx, 403, "forbidden");
+            return textResponse(ctx, 403, "forbidden");
+        };
+        const ndjson = page orelse {
+            if (relational) return jsonErrorResponse(ctx, 404, "not found");
+            return textResponse(ctx, 404, "not found");
+        };
+        var writer = try ctx.streamResponseWithContentType(200, "application/x-ndjson");
+        if (ndjson.len != 0) try writer.write(ndjson);
+        try writer.close();
         return ctx.response.build();
     }
 
@@ -15248,8 +15250,7 @@ pub const AntflyApiHandler = struct {
         const decoded_key = (try decodePathParamOrBadRequest(ctx, key)) orelse return ctx.text("invalid path parameter");
         defer alloc.free(decoded_key);
         const source = self.api_server.table_reads orelse {
-            _ = ctx.status(404);
-            return ctx.text("not found");
+            return releaseDocumentAbsence(ctx, admission);
         };
 
         var lookup_opts = http_route_helpers.parseLookupOptions(alloc, ctx.request.uri.query orelse "") catch |err| switch (err) {
@@ -15314,8 +15315,7 @@ pub const AntflyApiHandler = struct {
                     var response = try public_table_http.storageReadTemporarilyUnavailableOwnedResponse(alloc);
                     return respondOwnedApiResponse(ctx, &response);
                 };
-                _ = ctx.status(404);
-                return ctx.text("not found");
+                return releaseDocumentAbsence(ctx, admission);
             },
             error.HAReadRequiresPrimary, error.ReadRequiresPrimary => {
                 _ = ctx.status(503);
@@ -15376,8 +15376,7 @@ pub const AntflyApiHandler = struct {
                 var response = try public_table_http.storageReadTemporarilyUnavailableOwnedResponse(alloc);
                 return respondOwnedApiResponse(ctx, &response);
             };
-            _ = ctx.status(404);
-            return ctx.text("not found");
+            return releaseDocumentAbsence(ctx, admission);
         };
         defer result.deinit(alloc);
 
@@ -15420,7 +15419,7 @@ pub const AntflyApiHandler = struct {
             error.DeadlineExceeded, error.Timeout => return textResponse(ctx, 504, "request deadline exceeded"),
             error.Cancelled, error.Canceled => return textResponse(ctx, 408, "request canceled"),
             else => return err,
-        }) orelse return textResponse(ctx, 404, "not found");
+        }) orelse return releaseDocumentAbsence(ctx, admission);
         defer owned.deinit();
         const version = owned.row.version orelse return textResponse(ctx, 503, "managed document version unavailable");
         return if (options.opts.fields.len == 0)
@@ -15483,7 +15482,7 @@ pub const AntflyApiHandler = struct {
             error.DeadlineExceeded, error.Timeout => return textResponse(ctx, 504, "request deadline exceeded"),
             error.Cancelled, error.Canceled => return textResponse(ctx, 408, "request canceled"),
             else => return err,
-        }) orelse return textResponse(ctx, 404, "not found");
+        }) orelse return releaseDocumentAbsence(ctx, admission);
         defer result.deinit();
 
         var decoded = std.json.parseFromSlice(std.json.Value, a, result.row.json, .{ .parse_numbers = false }) catch |err| switch (err) {
@@ -15502,7 +15501,7 @@ pub const AntflyApiHandler = struct {
         if (try http_server_mod.resolveEffectiveRowFilterJson(a, identity, selection.logical)) |row_filter| {
             defer a.free(row_filter);
             if (!try server.docJsonMatchesRowFilter(selection.key, visible, row_filter))
-                return textResponse(ctx, 404, "not found");
+                return releaseDocumentAbsence(ctx, admission);
         }
         if (options.opts.fields.len == 0) return formatDocumentLookup(ctx, admission, visible, result.row.version);
         const document_query = @import("antfly_local_sources").storage_db_document_query;
@@ -15511,6 +15510,11 @@ pub const AntflyApiHandler = struct {
         const json = try std.json.Stringify.valueAlloc(a, projected, .{});
         defer a.free(json);
         return formatDocumentLookup(ctx, admission, json, result.row.version);
+    }
+
+    fn releaseDocumentAbsence(ctx: *httpx.Context, admission: ?ApiHttpServer.ManagedReadFence) !httpx.Response {
+        if (admission) |live| live.checkAgent() catch return textResponse(ctx, 403, "forbidden");
+        return textResponse(ctx, 404, "not found");
     }
 
     fn formatDocumentLookup(ctx: *httpx.Context, admission: ?ApiHttpServer.ManagedReadFence, json: []const u8, version: u64) !httpx.Response {
@@ -27845,6 +27849,55 @@ test "httpx document and artifact release rejects stale admission after policy r
     try std.testing.expectEqual(@as(u16, 403), response.status.code);
     try std.testing.expectEqualStrings("forbidden", response.body.?);
     try std.testing.expect(response.headers.get("X-Antfly-Version") == null);
+}
+
+test "httpx document and artifact release withholds revoked scans and absence before HTTP success" {
+    const a = std.testing.allocator;
+    var auth = try initTestAuthManager(a);
+    try bindTestAuthManager(a, &auth);
+    defer auth.manager.deinit();
+    defer auth.policy_store.deinit();
+    defer auth.store.deinit();
+    var permission = try usermgr.Permission.initOwned(a, .table, "docs", .read);
+    defer permission.deinit(a);
+    var user = try auth.manager.createUser("viewer", "secret", &.{permission});
+    defer user.deinit(a);
+    const admission = ApiHttpServer.ManagedReadFence.agent(.{
+        .username = @constCast("viewer"),
+        .credential_principal = @constCast("basic:viewer"),
+        .user_instance_id = user.instance_id,
+        .live_user_manager = &auth.manager,
+        .admitted_authorization_revision = auth.manager.authorization_revision.load(.acquire),
+    }).?;
+    try admission.checkAgent();
+    var page = table_reads.ScanResponseCapture.initProtected(a);
+    defer page.deinit();
+    try std.testing.expectEqual(@as(usize, 16 * 1024 * 1024), page.max_bytes);
+    try page.sink().start();
+    try page.sink().write("private-source\n");
+    try auth.manager.setRowFilter("viewer", "docs", "{}");
+    try auth.manager.removeRowFilter("viewer", "docs");
+    inline for (.{ false, true }) |relational| {
+        for ([_]?[]const u8{ page.bytes.items, "", null }) |body| {
+            var request = try httpx.Request.init(a, .POST, "/");
+            defer request.deinit();
+            var ctx = httpx.Context.init(a, std.testing.io, &request);
+            defer ctx.deinit();
+            var response = try AntflyApiHandler.releaseScanPage(&ctx, admission, body, relational);
+            defer response.deinit();
+            try std.testing.expectEqual(@as(u16, 403), response.status.code);
+            try std.testing.expect(std.mem.indexOf(u8, response.body.?, "private-source") == null);
+        }
+    }
+    for ([_]?ApiHttpServer.ManagedReadFence{ admission, null }) |live| {
+        var request = try httpx.Request.init(a, .GET, "/");
+        defer request.deinit();
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try AntflyApiHandler.releaseDocumentAbsence(&ctx, live);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, if (live != null) 403 else 404), response.status.code);
+    }
 }
 
 test "httpx schema rewrite authorizes incoming dependencies before source admission" {
