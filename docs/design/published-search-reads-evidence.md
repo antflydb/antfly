@@ -9,6 +9,30 @@ such as `-Dstatement-timeline=migrate`. For current qualification use the
 
 ## Implementation and qualification evidence
 
+- At `f6c9afa76d` run 2114py3 passed 138 offline checks, with six
+  skipped and 36 cluster cases excluded. The red control previously
+  lost the projection when it completed before the timeout. The report
+  now keeps the last 64 positions and follows up to 16 timed-out
+  positions through completion, even across workload phases.
+- On debug server 2110 (`6385a2a964`), control A completed the plain
+  32,000-row and distributed fallback cases. The indexed single-range
+  seed returned HTTP 409 with an unknown outcome in A, B and C. No
+  batch was resubmitted. In B and C, the second 5,000-row batch stalled
+  at log position 15 after projection took 461 and 260 ms respectively.
+  Native work took 6,515 and 11,092 ms. Collection took 6,520 and
+  11,097 ms. Both had zero measured dispatch delay. In C, about 7.38 s
+  elapsed between primary input and footprint staging. This interval
+  includes commit participants and does not isolate algebraic work.
+  The host had concurrent builds. These are failure traces, not latency
+  samples for the optimized comparison.
+- The stronger worker isolation checks in `704326d73b` passed on server
+  2110 for parked participant commit and projection (2110commitC and
+  2110projC). Both observed three sibling full-index writes, ReadIndex
+  reads and exact accelerated hourly results during the hold. The
+  literal row negative control on that server failed to reach the hold.
+  Repeat all three with row dispatch from `76c96f9463` and deferred
+  ordered algebraic work from `4d9b5fa5f1`.
+
 - Run 2114py1 on `7d1c91c950` passed 137 offline tests, with six skipped
   and 36 cluster cases excluded. The new negative control failed first
   on `38e28e1eff`. A control arm accepted a generic scan as an ordinary

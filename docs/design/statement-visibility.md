@@ -992,6 +992,21 @@ probe. The optional history timestamp remains a separate field.
 Scope the in-process permit to the exact stamped bytes and installed
 target. Never downgrade a failed stamped write to legacy encoding.
 
+A literal row entry that passes these checks uses the same per-group
+ordered worker as transaction participants. Its apply receipt, owner
+invalidation and completion notification must finish in order. A
+projection alone cannot release an indexed write or advance the applied
+frontier. A worker blocked on one range must leave other ranges free
+to drive consensus, commit rows and serve reads.
+
+A timeline row with active derived workers and a separate visibility
+barrier leaves algebraic updates in the ordered replay journal even if
+the previous index cursor was caught up. This preserves a single
+durable mutation and its replay hints after redelivery. The full-index
+barrier still waits for the target sequence. An engine with no worker
+retains inline publication. Client-side retries cannot establish the
+outcome of a write whose response was lost.
+
 Qualification still excludes identified return requests, transforms,
 predicates, policy-bound batches and transaction control commands. These
 require an authoritative ordered outcome before projecting effects.

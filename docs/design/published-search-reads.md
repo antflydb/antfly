@@ -61,8 +61,8 @@ workloads and report outliers separately from correctness failures.
 
 - [x] Main incorporates upstream `2070d57fa3` through merge
   `a0e910f105`. Eight Raft checks passed again at `38e28e1eff`.
-- [x] Run 2114py1 passed 137 offline checks including equal scan
-  fallback rules for the three comparison arms. Six were skipped and
+- [x] Run 2114py3 passed 138 offline checks including equal scan
+  fallback rules and bounded timeout correlation. Six were skipped and
   36 cluster cases excluded. The joined OpenAPI and Rust mirror
   matched. Fourteen schema tests and 16 Go package suites passed.
 - [ ] Verify that the final ranked pin rejects a disconnected or
@@ -70,7 +70,16 @@ workloads and report outliers separately from correctness failures.
   A watch crossing retirement must wake at an unchanged applied index.
 - [ ] At a fixed clock, recover a lost close after leader handoff or
   a cold start. A future hint must leave a reachable decision runnable.
-  Require idle followers to avoid active retries.
+  Require idle followers to avoid active retries. Test independent
+  leaders with no shared memory and a stationary physical clock.
+- [ ] Repeat the 32,000-row plain and indexed controls. Require every
+  batch to finish without ambiguous outcomes or internal timeouts.
+  Pause a caught-up worker and verify one pending journal record,
+  exact persisted cursor recovery and both hourly counts after resume.
+- [ ] Park row apply, participant commit and projection independently
+  for ten seconds. Require sibling writes, ReadIndex and exact indexed
+  histograms during the hold. Forbid early success, then verify all
+  ten parked rows and buckets without resubmission.
 - [ ] Verify decision receipts with handoff disabled, normal handoff,
   remote forwarding and all four restart cases. Both completed and
   pending decisions need a usable revision. Check empty, mismatched
