@@ -49,6 +49,21 @@ pub const StartPlan = struct {
     needs_proposal: bool = false,
 };
 
+/// The client nonce identifies a rollout, but each election needs a new
+/// signed cut. Delayed reports and queued begin commands must never revert
+/// an election within the same durable cohort.
+pub fn planBegin(prior: ?activation.Cut, cut: activation.Cut) !StartPlan {
+    _ = try cut.encode();
+    if (prior) |saved| {
+        if (std.meta.eql(saved, cut)) return .{ .result = .{ .collecting = saved } };
+        if (saved.data_group == cut.data_group and std.meta.eql(saved.metadata_incarnation, cut.metadata_incarnation) and
+            std.meta.eql(saved.cohort, cut.cohort) and
+            (cut.leader_term < saved.leader_term or (cut.leader_term == saved.leader_term and cut.leader != saved.leader)))
+            return error.CheckpointActivationChanged;
+    }
+    return .{ .result = .{ .collecting = cut }, .needs_proposal = true };
+}
+
 /// Store reports are only hints for choosing an intent. The live participants
 /// must prove their actual leader, term and applied frontier before voting.
 pub const LeaderObservation = struct {
@@ -302,11 +317,11 @@ pub fn apply(a: A, txn: anytype, metadata_group: u64, current: Current, command:
     var approval_buf: [144]u8 = undefined;
     switch (command) {
         .begin => {
-            if (same_intent) return;
+            if (!(try planBegin(prior, cut)).needs_proposal) return;
             if (observe) return error.MetadataMutationOutcomeUnknown;
             const encoded = try std.json.Stringify.valueAlloc(a, cut, .{});
             defer a.free(encoded);
-            // A replacement nonce must acquire every approval anew.
+            // A replacement cut must acquire every approval anew.
             try clearApprovals(a, txn, metadata_group, current.group);
             try txn.put(intent, encoded);
         },
@@ -407,6 +422,10 @@ test "checkpoint policy activation persists each verified vote until every curre
         .cohort = @splat(5),
         .nonce = @splat(6),
     };
+    var previous = cut;
+    previous.leader = 2;
+    previous.leader_term -= 1;
+    var previous_vote: activation.Approval = undefined;
     var voters: [3]activation.Voter = undefined;
     var public: [3]signing.PqPublicKey = undefined;
     var approvals: [3]activation.Approval = undefined;
@@ -418,10 +437,29 @@ test "checkpoint policy activation persists each verified vote until every curre
         voter.* = .{ .node = node, .store = node + 10, .physical_root = node + 20, .reporter = node + 30, .classical_key = ed.public_key.toBytes(), .pq_key_id = signing.pqKeyId(key) };
         const message = try voter.message(cut);
         approval.* = .{ .classical = (try ed.sign(&message, null)).toBytes(), .pq = (try pq.signWithContext(&message, null, activation.context)).toBytes() };
+        if (node == previous.leader) {
+            const old = try voter.message(previous);
+            previous_vote = .{ .classical = (try ed.sign(&old, null)).toBytes(), .pq = (try pq.signWithContext(&old, null, activation.context)).toBytes() };
+        }
     }
     var current: Current = .{ .cluster = cut.metadata_incarnation, .group = cut.data_group, .cohort = cut.cohort, .catalog_revision = cut.catalog_revision, .commit_index = 51, .voters = &voters };
     try t.expectError(error.MetadataMutationOutcomeUnknown, apply(a, &memory, 1, current, .{ .begin = cut }, true));
+    // A data election changes neither the client nonce nor the catalog.
+    // Retry must retire old votes and refuse delayed begin commands.
+    current.approving_key = &public[1];
+    const old_vote: Command = .{ .approve = .{ .cut = previous, .node = previous.leader, .proof = previous_vote } };
+    try apply(a, &memory, 1, current, .{ .begin = previous }, false);
+    try apply(a, &memory, 1, current, old_vote, false);
+    try t.expect((try planBegin(previous, cut)).needs_proposal);
     try apply(a, &memory, 1, current, .{ .begin = cut }, false);
+    try t.expectEqual(@as(usize, 1), memory.rows.count());
+    try t.expect(!(try planBegin(cut, cut)).needs_proposal);
+    try t.expectError(error.CheckpointActivationChanged, apply(a, &memory, 1, current, old_vote, false));
+    try t.expectError(error.CheckpointActivationChanged, apply(a, &memory, 1, current, .{ .begin = previous }, false));
+    previous.nonce = @splat(7);
+    try t.expectError(error.CheckpointActivationChanged, planBegin(cut, previous));
+    previous.leader_term = cut.leader_term;
+    try t.expectError(error.CheckpointActivationChanged, planBegin(cut, previous));
     try t.expectEqual(cut, (try readIntent(a, &memory, 1, cut.data_group)).?);
     const Node = struct { identity: struct { node_id: u64 } };
     const replicas = [_]Node{ .{ .identity = .{ .node_id = voters[0].node } }, .{ .identity = .{ .node_id = voters[1].node } } };

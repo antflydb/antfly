@@ -31862,12 +31862,6 @@ pub const ApplyStore = struct {
         const revision = (try stagingGet(&txn, try catalogRevisionKeyForGroup(&buf, group))) orelse return error.CheckpointActivationChanged;
         if (revision.len != @sizeOf(u64)) return error.InvalidCatalogRecord;
         const catalog_revision = std.mem.readInt(u64, revision[0..8], .little);
-        if (try checkpoint_rollout.readIntent(a, &txn, group, data_group)) |intent| {
-            if (std.meta.eql(intent.nonce, request.nonce) and std.meta.eql(intent.cohort, commitment) and
-                std.meta.eql(intent.metadata_incarnation, cluster) and intent.catalog_revision == catalog_revision)
-                return .{ .result = .{ .collecting = intent } };
-        }
-
         var leader: checkpoint_rollout.LeaderObservation = .{};
         for (retained.members.replicas) |member| {
             const store = try self.requireManagedFileStoreTxn(&txn, group, member.identity);
@@ -31890,8 +31884,10 @@ pub const ApplyStore = struct {
             .cohort = commitment,
             .nonce = request.nonce,
         };
-        _ = try cut.encode();
-        return .{ .result = .{ .collecting = cut }, .needs_proposal = true };
+        // A retry may span a data leader election without a catalog change.
+        // Only resume approvals if the observed leader and term still match.
+        const prior = try checkpoint_rollout.readIntent(a, &txn, group, data_group);
+        return checkpoint_rollout.planBegin(prior, cut);
     }
 
     const CheckpointRolloutMode = enum { preflight, commit, observe };
