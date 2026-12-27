@@ -146,6 +146,10 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
         return false;
     }
 
+    pub fn pausedWorkerCovers(_: *@This(), _: []const u8, _: u64) bool {
+        return false;
+    }
+
     pub fn resumeWorker(_: *@This(), _: []const u8, _: ?runtime_types.WorkerActivation) void {}
 
     pub fn addWorker(self: *@This(), name: []const u8, kind: index_manager_mod.ManagedIndexRef, applied_sequence: u64) !void {
@@ -300,6 +304,7 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
     // Shared cleanup backoff survives worker yields and foreground wakes.
     truncate_retry_not_before_ns: u64 = 0,
     truncate_retry_backoff: catch_up_policy.RecoverableRetryBackoff = .{},
+    truncate_retry_error: ?anyerror = null,
     force_catch_up_sequence: u64 = 0,
     // Pressure skips coalescing, but cannot turn a bounded replay window
     // into a visibility barrier for an unrelated later target.
@@ -601,10 +606,16 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
             self.mutex.lockUncancelable(io);
             const stopping = self.shutdown or worker.stop;
             const pending = self.computeMinPersistedLocked() > self.last_truncated_sequence;
+            // A structural owner cannot park here indefinitely while holding
+            // the catalog. Count failures by other dispatchers too, since
+            // they may win every retry claim. Leave the backlog and healthy
+            // registration intact so cleanup can recover after the rollback.
+            const exhausted = if (self.truncate_retry_backoff.exhausted()) self.truncate_retry_error else null;
             const delay = self.truncate_retry_not_before_ns -| platform_time.awakeNs(io);
             self.mutex.unlock(io);
             if (stopping) return error.WorkerStopping;
             if (!pending) break;
+            if (exhausted) |err| return err;
             if (delay > 0) {
                 io.sleep(Io.Duration.fromNanoseconds(@intCast(delay)), .awake) catch {};
             } else {
@@ -620,6 +631,20 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
             return err;
         };
         return true;
+    }
+
+    pub fn pausedWorkerCovers(self: *DerivedRuntime, name: []const u8, sequence: u64) bool {
+        const io = self.ioContext();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.shutdown or self.last_error_name != null) return false;
+        for (self.workers.items) |worker| {
+            if (!std.mem.eql(u8, worker.name, name)) continue;
+            return worker.paused and !worker.stop and worker.last_error_name == null and
+                !worker.dispatch_active and !worker.visibility_flush_active and
+                worker.applied_sequence >= sequence and worker.persisted_sequence >= sequence;
+        }
+        return false;
     }
 
     pub fn resumeWorker(self: *DerivedRuntime, name: []const u8, replacement: ?runtime_types.WorkerActivation) void {
@@ -1094,6 +1119,7 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
                     self.truncates_in_flight -= 1;
                     self.truncate_retry_not_before_ns = 0;
                     self.truncate_retry_backoff.reset();
+                    self.truncate_retry_error = null;
                     self.cond.broadcast(io);
                     if (self.shutdown) return error.WorkerStopping;
                     try wait.check();
@@ -1585,6 +1611,7 @@ fn truncateWithVisibilityWait(runtime: *DerivedRuntime, sequence: u64, wait: run
         runtime.truncate_fn(runtime.ctx, sequence) catch |err| {
             if (!isRecoverablePersistError(err)) return err;
             runtime.mutex.lockUncancelable(io);
+            runtime.truncate_retry_error = err;
             const delay = catch_up_policy.recordRecoverableRetry(&runtime.recoverable_retry_counters, runtime.backlog.resource_manager, &runtime.truncate_retry_backoff, err);
             // Never loop forever on a permanently (not just momentarily)
             // failing truncate_fn: this wait blocks a foreground caller's
@@ -1620,6 +1647,7 @@ fn completeWorkerTruncateAttempt(runtime: *DerivedRuntime, sequence: u64, io: Io
         runtime.truncates_in_flight -= 1;
         runtime.last_claimed_truncate_sequence = runtime.last_truncated_sequence;
         if (isRecoverablePersistError(err)) {
+            runtime.truncate_retry_error = err;
             const delay = catch_up_policy.recordRecoverableRetry(&runtime.recoverable_retry_counters, runtime.backlog.resource_manager, &runtime.truncate_retry_backoff, err);
             runtime.truncate_retry_not_before_ns = platform_time.awakeNs(io) +| delay;
             runtime.signalWorkers(io);
@@ -1636,6 +1664,7 @@ fn completeWorkerTruncateAttempt(runtime: *DerivedRuntime, sequence: u64, io: Io
     runtime.truncates_in_flight -= 1;
     runtime.truncate_retry_not_before_ns = 0;
     runtime.truncate_retry_backoff.reset();
+    runtime.truncate_retry_error = null;
     runtime.cond.broadcast(io);
 }
 
@@ -2660,7 +2689,10 @@ test "io threaded visibility waits preserve dirty progress across repair and reb
     // Budget expiration before an install resumes both cursors as they
     // were. A live position is not evidence that it is safe to retire.
     try std.testing.expect(try runtime.pauseWorker("text"));
+    try std.testing.expect(runtime.pausedWorkerCovers("text", 7));
+    try std.testing.expect(!runtime.pausedWorkerCovers("text", 9));
     runtime.resumeWorker("text", null);
+    try std.testing.expect(!runtime.pausedWorkerCovers("text", 7));
     try std.testing.expectEqual(9, worker.applied_sequence);
     try std.testing.expectEqual(7, worker.persisted_sequence);
     try std.testing.expectEqual(7, runtime.last_truncated_sequence);
@@ -3450,6 +3482,50 @@ test "derived worker pause session close failure keeps retention and fails healt
     try std.testing.expectEqual(@as(?u64, 1), runtime.appliedSequence("paused"));
     try std.testing.expectEqual(@as(u64, 1), runtime.computeMinPersistedLocked());
     try std.testing.expect(!worker.paused);
+}
+
+test "io threaded visibility waits roll back a pause after cleanup retries are exhausted" {
+    const Probe = struct {
+        calls: usize = 0,
+        fn persist(_: *anyopaque, _: []const u8, _: u64, _: bool) !bool {
+            return error.UnexpectedProgressFlush;
+        }
+        fn truncate(raw: *anyopaque, sequence: u64) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expectEqual(7, sequence);
+            self.calls += 1;
+            if (self.calls == 1) return error.InputOutput;
+        }
+    };
+    const alloc = std.testing.allocator;
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(alloc);
+    var probe: Probe = .{};
+    var runtime = try DerivedRuntime.init(alloc, undefined, &probe, testThreadedRuntimeApply, Probe.persist, Probe.truncate, null, null, null, null, &manager, null);
+    defer runtime.deinit();
+    const worker = try addVisibilityTestWorker(&runtime, "text", 7, 7);
+    try runtime.trackBacklogBytes(7, 64);
+    const retained = runtime.backlog.retained_bytes;
+    try std.testing.expect(retained > 0);
+
+    // Start at the last permitted attempt, without sleeping through backoff.
+    while (!runtime.truncate_retry_backoff.exhausted()) _ = runtime.truncate_retry_backoff.nextDelayNs();
+    runtime.truncate_retry_backoff.failures -= 1;
+    try std.testing.expectError(error.InputOutput, runtime.pauseWorker("text"));
+    try std.testing.expectEqual(1, probe.calls);
+    try std.testing.expect(!worker.paused);
+    try runtime.failIfUnhealthy();
+    try std.testing.expectEqual(7, worker.persisted_sequence);
+    try std.testing.expectEqual(0, runtime.truncates_in_flight);
+    try std.testing.expectEqual(0, runtime.last_claimed_truncate_sequence);
+    try std.testing.expectEqual(retained, runtime.backlog.retained_bytes);
+
+    runtime.truncate_retry_not_before_ns = 0;
+    try runtime.waitForAll(7);
+    try std.testing.expectEqual(2, probe.calls);
+    try std.testing.expectEqual(0, runtime.backlog.retained_bytes);
+    try std.testing.expect(try runtime.pauseWorker("text"));
+    runtime.resumeWorker("text", null);
 }
 
 test "derived worker pause drains active truncation retries and releases backlog" {

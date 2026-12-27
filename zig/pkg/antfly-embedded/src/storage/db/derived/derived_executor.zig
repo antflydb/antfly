@@ -64,6 +64,7 @@ pub const Executor = struct {
         fail_if_unhealthy: *const fn (ptr: *anyopaque) anyerror!void,
         add_worker: *const fn (ptr: *anyopaque, name: []const u8, kind: index_manager_mod.ManagedIndexRef, applied_sequence: u64) anyerror!void,
         pause_worker: *const fn (ptr: *anyopaque, name: []const u8) anyerror!bool,
+        paused_worker_covers: *const fn (ptr: *anyopaque, name: []const u8, sequence: u64) bool,
         resume_worker: *const fn (ptr: *anyopaque, name: []const u8, replacement: ?WorkerActivation) void,
         remove_worker: *const fn (ptr: *anyopaque, name: []const u8) void,
         capacity_blocked: ?*const fn (*anyopaque, []const u8) bool = null,
@@ -126,6 +127,12 @@ pub const Executor = struct {
     /// The structural owner must resume it or remove it after catalog commit.
     pub fn pauseWorker(self: *Executor, name: []const u8) !bool {
         return try self.vtable.pause_worker(self.ptr, name);
+    }
+
+    /// A registration can change after a visibility barrier and before the
+    /// structural owner pauses it. Verify the durable cursor of that owner.
+    pub fn pausedWorkerCovers(self: *Executor, name: []const u8, sequence: u64) bool {
+        return self.vtable.paused_worker_covers(self.ptr, name, sequence);
     }
 
     /// Rollback reuses the existing registration and never allocates.
@@ -466,7 +473,7 @@ const ManualRuntime = struct {
         token: CatchUpSessionToken,
     };
 
-    fn catchUpWorker(self: *ManualRuntime, worker: *ManualWorker) !CatchUpResult {
+    fn catchUpWorker(self: *ManualRuntime, worker: *ManualWorker, sequence: u64) !CatchUpResult {
         wal_trace.recordOp(.derived_worker_turn);
         const token = if (self.begin_catch_up_fn) |begin_catch_up|
             try begin_catch_up(self.ctx, worker.kind)
@@ -497,6 +504,7 @@ const ManualRuntime = struct {
             ApplySession.apply,
             .{
                 .resource_manager = self.backlog.resource_manager,
+                .target_sequence = sequence,
             },
         );
         catch_up_open = false;
@@ -521,22 +529,12 @@ const ManualRuntime = struct {
         worker.persisted_sequence = sequence;
     }
 
-    fn waitForVisibility(self: *ManualRuntime, sequence: u64, selection: ?[]const []const u8, wait: VisibilityWait) !void {
-        for (self.workers.items) |*worker| {
-            if (selection) |names| if (!indexNameInList(worker.name, names)) continue;
-            worker.target_sequence = @max(worker.target_sequence, sequence);
-            // Manual execution cannot wait for a structural owner on this same thread.
-            if (worker.paused) return error.DerivedWorkerPaused;
+    fn replayThrough(self: *ManualRuntime, worker: *ManualWorker, sequence: u64, wait: VisibilityWait) !void {
+        // The last applicable record can precede the requested fence. Close
+        // its session before proving the remaining suffix in a fresh pass.
+        while (worker.applied_sequence < sequence) {
             try wait.check();
-            if (worker.target_sequence <= worker.applied_sequence) {
-                // An inline advance or a failed post-swap checkpoint can
-                // leave the live cursor ahead even without work to replay.
-                if (worker.persisted_sequence < worker.applied_sequence)
-                    try self.persistThrough(worker, worker.applied_sequence, wait);
-                continue;
-            }
-
-            const result = try self.catchUpWorker(worker);
+            const result = try self.catchUpWorker(worker, sequence);
             var session_open = true;
             defer {
                 if (session_open) if (self.finish_catch_up_fn) |finish_catch_up| {
@@ -547,9 +545,9 @@ const ManualRuntime = struct {
             try wait.check();
             const caught_up_sequence = if (stats.appliedSequenceAdvance(worker.applied_sequence)) |applied_sequence|
                 applied_sequence
-            else if (stats.shouldTryTargetAdvance(worker.applied_sequence, worker.target_sequence) and
-                try self.canAdvanceToTarget(worker, worker.applied_sequence, worker.target_sequence, stats.targetAdvanceFromSequence(worker.applied_sequence, worker.target_sequence)))
-                worker.target_sequence
+            else if (stats.shouldTryTargetAdvance(worker.applied_sequence, sequence) and
+                try self.canAdvanceToTarget(worker, worker.applied_sequence, sequence, stats.targetAdvanceFromSequence(worker.applied_sequence, sequence)))
+                sequence
             else
                 worker.applied_sequence;
             session_open = false;
@@ -557,20 +555,33 @@ const ManualRuntime = struct {
                 try finish_catch_up(self.ctx, worker.kind, result.token, caught_up_sequence, true)
             else
                 CatchUpFinishResult{};
-            if (caught_up_sequence > worker.applied_sequence) {
-                if (finish_result.applied_sequence_persisted)
-                    worker.persisted_sequence = caught_up_sequence
-                else
-                    try self.persistThrough(worker, caught_up_sequence, wait);
-                worker.applied_sequence = caught_up_sequence;
-                if (worker.kind.kind == .dense_vector) {
-                    if (self.backlog.resource_manager) |manager|
-                        manager.noteDenseReplayAdvance(caught_up_sequence, worker.target_sequence);
-                }
-                if (self.applied_sequence_advanced_fn) |callback| callback(self.ctx, worker.name, caught_up_sequence);
-            } else if (worker.persisted_sequence < worker.applied_sequence) {
-                try self.persistThrough(worker, worker.applied_sequence, wait);
+            // A missing producer or readiness proof needs another owner to
+            // make progress. A manual caller cannot wait on its own thread.
+            if (caught_up_sequence <= worker.applied_sequence) return error.EnrichmentRetryInProgress;
+            if (finish_result.applied_sequence_persisted)
+                worker.persisted_sequence = caught_up_sequence
+            else
+                try self.persistThrough(worker, caught_up_sequence, wait);
+            worker.applied_sequence = caught_up_sequence;
+            if (worker.kind.kind == .dense_vector) {
+                if (self.backlog.resource_manager) |manager|
+                    manager.noteDenseReplayAdvance(caught_up_sequence, worker.target_sequence);
             }
+            if (self.applied_sequence_advanced_fn) |callback| callback(self.ctx, worker.name, caught_up_sequence);
+        }
+    }
+
+    fn waitForVisibility(self: *ManualRuntime, sequence: u64, selection: ?[]const []const u8, wait: VisibilityWait) !void {
+        for (self.workers.items) |*worker| {
+            if (selection) |names| if (!indexNameInList(worker.name, names)) continue;
+            worker.target_sequence = @max(worker.target_sequence, sequence);
+            if (worker.paused) return error.DerivedWorkerPaused;
+            try wait.check();
+            try self.replayThrough(worker, sequence, wait);
+            // An inline advance or a failed post-swap checkpoint can
+            // leave the live cursor ahead even without work to replay.
+            if (worker.persisted_sequence < worker.applied_sequence)
+                try self.persistThrough(worker, worker.applied_sequence, wait);
         }
 
         try wait.check();
@@ -594,6 +605,64 @@ fn computeMinPersisted(workers: []const ManualWorker) u64 {
     var floor: u64 = std.math.maxInt(u64);
     for (workers) |worker| floor = @min(floor, worker.persisted_sequence);
     return floor;
+}
+
+test "statement repair manual visibility requires coverage of the requested suffix" {
+    const journal_mod = @import("change_journal.zig");
+    const Probe = struct {
+        allow: bool = false,
+        checks: usize = 0,
+        saved: u64 = 0,
+        retired: u64 = 0,
+
+        fn apply(_: *anyopaque, _: derived_types.DerivedBatch, _: index_manager_mod.ManagedIndexRef, _: CatchUpSessionToken) !bool {
+            return true;
+        }
+        fn coverage(raw: *anyopaque, _: index_manager_mod.ManagedIndexRef, from: u64, target: u64, _: u64) !bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expectEqual(1, from);
+            try std.testing.expectEqual(2, target);
+            self.checks += 1;
+            return self.allow;
+        }
+        fn persist(raw: *anyopaque, _: []const u8, sequence: u64, _: bool) !bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.saved = sequence;
+            return true;
+        }
+        fn truncate(raw: *anyopaque, sequence: u64) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expect(sequence <= self.saved);
+            self.retired = sequence;
+        }
+    };
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/manual-visibility", .{tmp.sub_path}, 0);
+    defer a.free(path);
+    var journal = try journal_mod.Journal.open(path, .{ .backend = .lsm_memory, .lsm_options = .{ .wal_enabled = false } });
+    defer journal.close();
+    const payload = try journal_mod.encodeRecord(a, .{ .sequence = 1, .changed_doc_keys = &.{"a"}, .target_hints = &.{.full_text} });
+    defer a.free(payload);
+    _ = try journal.appendOpaque(payload);
+    var probe: Probe = .{};
+    var executor = try initManual(a, replay_source_mod.Source.fromJournal(&journal), &probe, Probe.apply, Probe.persist, Probe.truncate, null, null, Probe.coverage, null, null, null);
+    defer executor.deinit(a);
+    try executor.addWorker("text", .{ .name = "text", .kind = .full_text }, 0);
+    executor.requestSequence(3);
+    try std.testing.expectError(error.EnrichmentRetryInProgress, executor.waitForIndexes(2, &.{"text"}));
+    try std.testing.expectEqual(1, probe.checks);
+    try std.testing.expectEqual(1, probe.saved);
+    try std.testing.expectEqual(1, executor.appliedSequence("text").?);
+    try std.testing.expectError(error.EnrichmentRetryInProgress, executor.waitForAll(2));
+    try std.testing.expectEqual(0, probe.retired);
+    probe.allow = true;
+    try executor.waitForAll(2);
+    try std.testing.expectEqual(2, executor.appliedSequence("text").?);
+    try std.testing.expectEqual(2, probe.saved);
+    try std.testing.expectEqual(2, probe.retired);
+    try std.testing.expectEqual(1, executor.snapshotStats().max_replay_lag_sequences);
 }
 
 test "statement repair manual barriers require a durable checkpoint after a sealed generation swap" {
@@ -697,6 +766,7 @@ const manual_vtable = Executor.VTable{
     .fail_if_unhealthy = manualFailIfUnhealthy,
     .add_worker = manualAddWorker,
     .pause_worker = manualPauseWorker,
+    .paused_worker_covers = manualPausedWorkerCovers,
     .resume_worker = manualResumeWorker,
     .remove_worker = manualRemoveWorker,
     .applied_sequence = manualAppliedSequence,
@@ -746,6 +816,15 @@ fn manualAddWorker(ptr: *anyopaque, name: []const u8, kind: index_manager_mod.Ma
 fn manualPauseWorker(ptr: *anyopaque, name: []const u8) !bool {
     const runtime: *ManualRuntime = @ptrCast(@alignCast(ptr));
     return try runtime.pauseWorker(name);
+}
+
+fn manualPausedWorkerCovers(ptr: *anyopaque, name: []const u8, sequence: u64) bool {
+    const runtime: *ManualRuntime = @ptrCast(@alignCast(ptr));
+    for (runtime.workers.items) |worker| {
+        if (std.mem.eql(u8, worker.name, name))
+            return worker.paused and worker.applied_sequence >= sequence and worker.persisted_sequence >= sequence;
+    }
+    return false;
 }
 
 fn manualResumeWorker(ptr: *anyopaque, name: []const u8, replacement: ?WorkerActivation) void {
@@ -877,6 +956,7 @@ const io_threaded_vtable = Executor.VTable{
     .fail_if_unhealthy = ioThreadedFailIfUnhealthy,
     .add_worker = ioThreadedAddWorker,
     .pause_worker = ioThreadedPauseWorker,
+    .paused_worker_covers = ioThreadedPausedWorkerCovers,
     .resume_worker = ioThreadedResumeWorker,
     .remove_worker = ioThreadedRemoveWorker,
     .capacity_blocked = ioThreadedCapacityBlocked,
@@ -930,6 +1010,11 @@ fn ioThreadedAddWorker(ptr: *anyopaque, name: []const u8, kind: index_manager_mo
 fn ioThreadedPauseWorker(ptr: *anyopaque, name: []const u8) !bool {
     const runtime: *io_threaded_runtime_mod.DerivedRuntime = @ptrCast(@alignCast(ptr));
     return try runtime.pauseWorker(name);
+}
+
+fn ioThreadedPausedWorkerCovers(ptr: *anyopaque, name: []const u8, sequence: u64) bool {
+    const runtime: *io_threaded_runtime_mod.DerivedRuntime = @ptrCast(@alignCast(ptr));
+    return runtime.pausedWorkerCovers(name, sequence);
 }
 
 fn ioThreadedResumeWorker(ptr: *anyopaque, name: []const u8, replacement: ?WorkerActivation) void {

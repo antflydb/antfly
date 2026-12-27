@@ -210,6 +210,11 @@ for required in \
     "db apply fences wait through their borrowed runtime without pinning a busy progress writer" \
     "db split prepare and finalize produce destination shard and trim parent range" \
     "db split prepare and finalize work with durable lsm primary backend" \
+    "statement repair drains the text producer before stopping merge capacity" \
+    "statement repair split rejects missing and stale registrations at an unchanged source tip" \
+    "statement repair split checks the durable replay lane without background workers" \
+    "statement repair manual visibility requires coverage of the requested suffix" \
+    "io threaded visibility waits roll back a pause after cleanup retries are exhausted" \
     "statement repair retries missing worker after interrupted pointer activation" \
     "statement repair split drains foreground enrichment before consumers" \
     "statement repair split drains workers before apply and resumes after an overtaking write" \
