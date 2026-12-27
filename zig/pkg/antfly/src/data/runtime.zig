@@ -7040,6 +7040,7 @@ pub const ManagedRaftRanges = struct {
     progress: @import("managed_range_progress.zig").Relay,
     mutex: std.Io.Mutex = .init,
     mounts: std.AutoArrayHashMapUnmanaged(u64, *ManagedCohortMount) = .empty,
+    checkpoint_report_cursor: usize = 0,
     // Serialize file ownership transitions without holding the Raft lock
     // over storage open, route drain or shutdown.
     owner_transition: std.Io.Mutex = .init,
@@ -7483,11 +7484,35 @@ pub const ManagedRaftRanges = struct {
         }
     }
 
-    fn checkpointRaftReport(host: *ControlledRaftHost, group: u64, now_ms: u64) antfly.metadata.table_manager.GroupStatusReport {
+    // A quiet public cohort can finish replay or a write below the WAL's
+    // next batched completion watermark. Certify at most one such owner per
+    // heartbeat or full report, under the same mutex as Raft progress.
+    // Private replacement owners certify in progressLocked instead.
+    const CheckpointReportBatch = struct {
+        next: ?usize = null,
+
+        fn applied(self: *@This(), slot: ?usize, wal: *@import("../raft/storage/wal_replica_state.zig").WalReplicaState, state: raft_engine.core.Status) u64 {
+            const applied_index = state.applied_index;
+            const durable = wal.durableCompletedAppliedIndex();
+            if (slot == null or self.next != null or applied_index <= durable or
+                applied_index != state.hard.commit_index or applied_index != wal.completedAppliedIndex() or
+                wal.append_in_progress or wal.asynchronous_failure != null) return @min(applied_index, durable);
+            // Count an attempt even on failure so a busy or failed disk
+            // cannot monopolize the status path. Retry on a later report.
+            self.next = slot.? + 1;
+            _ = wal.ensureDurablyAppliedThrough(state.hard.current_term, applied_index) catch |err| {
+                std.log.warn("managed checkpoint report deferred group={d} err={s}", .{ state.group_id, @errorName(err) });
+                return durable;
+            };
+            return @min(applied_index, wal.durableCompletedAppliedIndex());
+        }
+    };
+
+    fn checkpointRaftReport(host: *ControlledRaftHost, group: u64, now_ms: u64, batch: *CheckpointReportBatch, slot: ?usize) antfly.metadata.table_manager.GroupStatusReport {
         var report: antfly.metadata.table_manager.GroupStatusReport = .{ .group_id = group };
         if (host.raft.host.raftStatus(group)) |raft| {
             const conf = raft.conf_state;
-            report.raft_applied_index = @min(raft.applied_index, host.replica.wal.durableCompletedAppliedIndex());
+            report.raft_applied_index = batch.applied(slot, &host.replica.wal, raft);
             report.raft_term = raft.hard.current_term;
             report.raft_membership_index = raft.applied_index;
             report.updated_at_millis = now_ms;
@@ -7518,27 +7543,36 @@ pub const ManagedRaftRanges = struct {
         var fresh: std.ArrayList(antfly.metadata.table_manager.GroupStatusReport) = .empty;
         defer fresh.deinit(alloc);
         var private = self.private_owners.iterator();
+        var batch: CheckpointReportBatch = .{};
         var index: usize = 0;
         while (true) {
             var report: antfly.metadata.table_manager.GroupStatusReport = undefined;
             if (index < self.mounts.count()) {
-                const mount = self.mounts.values()[index];
+                const slot = (self.checkpoint_report_cursor + index) % self.mounts.count();
+                const mount = self.mounts.values()[slot];
                 index += 1;
                 const id = mount.plan.group.group_id;
+                const certifiable = mount.pending_compaction == null and !mount.replacement_fenced and !mount.rotation_fenced;
                 report = if (mount.physical_file != null and !mount.selection_uncertain.load(.acquire) and !mount.compaction_failed)
-                    checkpointRaftReport(mount.host, id, now_ms)
+                    checkpointRaftReport(mount.host, id, now_ms, &batch, if (certifiable) slot else null)
                 else
                     .{ .group_id = id };
             } else if (private.next()) |entry| {
-                // Withhold the predecessor's old leadership when the
-                // receiver is staging or its cut cannot be sampled.
+                // A staging or fenced owner cannot speak for its predecessor.
                 report = .{ .group_id = entry.key_ptr.* };
                 if (entry.value_ptr.mount) |mount| {
                     if (mount.driver.lock.tryLock()) {
                         defer mount.driver.lock.unlock(self.io);
                         if (mount.requireCurrent()) |_|
-                            report = checkpointRaftReport(mount.host, entry.key_ptr.*, now_ms)
+                            report = checkpointRaftReport(mount.host, entry.key_ptr.*, now_ms, &batch, null)
                         else |_| {}
+                    } else if (entry.value_ptr.installed != null) {
+                        // Approving the installed file reopens it under the
+                        // progress lock. Publishing only its runtime row
+                        // would withdraw this voter's Raft facts mid-ballot.
+                        // Drop the sample, never renew a cached term or
+                        // wait for a driver while holding the ranges mutex.
+                        return error.ManagedCheckpointReportBusy;
                     }
                 }
             } else break;
@@ -7550,6 +7584,7 @@ pub const ManagedRaftRanges = struct {
                 try fresh.append(alloc, report);
             }
         }
+        if (batch.next) |next| self.checkpoint_report_cursor = next;
         if (fresh.items.len == 0) return;
         const old_len = statuses.*.len;
         statuses.* = try alloc.realloc(statuses.*, old_len + fresh.items.len);
@@ -9060,6 +9095,80 @@ pub const ManagedRaftRanges = struct {
     }
 };
 
+test "managed replacement control reports idle successor progress only after durable certification" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Wal = @import("../raft/storage/wal_replica_state.zig").WalReplicaState;
+    const Batch = ManagedRaftRanges.CheckpointReportBatch;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "wrap.json", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const key = try tmp.dir.realPathFileAlloc(t.io, "wrap.json", a);
+    defer a.free(key);
+    var layout = try antfly.raft.storage.ReplicaPathLayout.initForReplica(a, std.fs.path.dirname(key).?, 197, 3);
+    defer layout.deinit(a);
+    const options: @import("../raft/storage/wal_replica_state.zig").WalReplicaStateConfig = .{
+        .wal = .{ .directory_keyring = .{ .owner = "fixture-group197-replica3-consensus", .keyring_path = key } },
+        .managed_row_log = true,
+    };
+    {
+        var wal = try Wal.init(a, layout, options);
+        defer wal.deinit();
+        try wal.groupStorage().persistReady(197, .{
+            .hard_state = .{ .current_term = 2, .commit_index = 1 },
+            .entries = &.{ .{ .term = 2, .index = 1 }, .{ .term = 2, .index = 2 } },
+        });
+        try wal.setAppliedIndex(1);
+        // The second Ready advances commit only. Its applied watermark is
+        // the evidence needed to recover the commit after a crash.
+        try wal.groupStorage().persistReady(197, .{ .hard_state = .{ .current_term = 2, .commit_index = 2 } });
+        try wal.setAppliedIndex(2);
+        try t.expectEqual(@as(u64, 1), wal.durable_hard_state.commit_index);
+        try t.expectEqual(@as(u64, 1), wal.durableCompletedAppliedIndex());
+        var state: raft_engine.core.Status = .{
+            .id = 3,
+            .group_id = 197,
+            .hard = wal.store.hard_state,
+            .soft = .{},
+            .conf_state = wal.store.conf_state,
+            .last_index = 2,
+            .applied_index = 2,
+        };
+        const writes = wal.statsSnapshot().applied_index_persist_calls;
+        var batch: Batch = .{};
+        try t.expectEqual(@as(u64, 1), batch.applied(null, &wal, state));
+        wal.append_in_progress = true;
+        try t.expectEqual(@as(u64, 1), batch.applied(0, &wal, state));
+        wal.append_in_progress = false;
+        wal.asynchronous_failure = error.InputOutput;
+        try t.expectEqual(@as(u64, 1), batch.applied(0, &wal, state));
+        wal.asynchronous_failure = null;
+        state.applied_index = 1;
+        try t.expectEqual(@as(u64, 1), batch.applied(0, &wal, state));
+        try t.expect(batch.next == null);
+        state.applied_index = 2;
+        state.hard.current_term += 1;
+        try t.expectEqual(@as(u64, 1), batch.applied(2, &wal, state));
+        try t.expectEqual(@as(?usize, 3), batch.next);
+        state.hard = wal.store.hard_state;
+        try t.expectEqual(@as(u64, 1), batch.applied(3, &wal, state));
+        try t.expectEqual(writes, wal.statsSnapshot().applied_index_persist_calls);
+        batch = .{};
+        try t.expectEqual(@as(u64, 2), batch.applied(3, &wal, state));
+        try t.expectEqual(@as(?usize, 4), batch.next);
+        batch = .{};
+        try t.expectEqual(@as(u64, 2), batch.applied(3, &wal, state));
+        try t.expect(batch.next == null);
+        try t.expectEqual(writes + 1, wal.statsSnapshot().applied_index_persist_calls);
+    }
+    var reopened = try Wal.init(a, layout, options);
+    defer reopened.deinit();
+    try t.expectEqual(@as(u64, 2), reopened.store.hard_state.commit_index);
+    try t.expectEqual(@as(u64, 2), reopened.durableCompletedAppliedIndex());
+}
+
 test "managed replacement control excludes concurrent original owners and permits release on cold restart" {
     const t = std.testing;
     var server: DataServer = undefined;
@@ -9160,6 +9269,33 @@ test "managed replacement control incoming and successor work excludes serving a
         try ranges.refreshCheckpointRaftReports(t.allocator, &reports, 99);
         try t.expectEqual(2, reports.len);
         try t.expectEqualDeep(antfly.metadata.table_manager.GroupStatusReport{ .group_id = group, .relocation_generation = 9 }, reports[0]);
+        try t.expectEqualDeep(other, reports[1]);
+
+        // Signing holds the driver lock across file verification. Never
+        // substitute a zero row or omit a private-only group in this window.
+        var private_mount: IncomingLearnerMount = undefined;
+        private_mount.driver.lock = .init;
+        private_mount.floor.observed = null;
+        const owner = ranges.private_owners.getPtr(group).?;
+        owner.mount = &private_mount;
+        defer owner.* = .{};
+        {
+            try private_mount.driver.lock.lock(t.io);
+            defer private_mount.driver.lock.unlock(t.io);
+            reports[0].local_leader = true;
+            try ranges.refreshCheckpointRaftReports(t.allocator, &reports, 100);
+            try t.expect(!reports[0].local_leader);
+            owner.installed = .{ .placement = undefined, .recipient = undefined };
+            try t.expectError(error.ManagedCheckpointReportBusy, ranges.refreshCheckpointRaftReports(t.allocator, &reports, 101));
+            var empty = try t.allocator.alloc(antfly.metadata.table_manager.GroupStatusReport, 0);
+            defer t.allocator.free(empty);
+            try t.expectError(error.ManagedCheckpointReportBusy, ranges.refreshCheckpointRaftReports(t.allocator, &empty, 102));
+        }
+        // When the cut is readable again, its actual floor still controls
+        // admission. This fixture has no valid floor.
+        reports[0].local_voter = true;
+        try ranges.refreshCheckpointRaftReports(t.allocator, &reports, 103);
+        try t.expect(!reports[0].local_voter);
         try t.expectEqualDeep(other, reports[1]);
     }
     try t.expect(try ranges.existing(ticket, request) == null);
@@ -41346,7 +41482,7 @@ pub const DataServer = struct {
             // A completed future can wake its waiter before Threaded releases
             // the reserved worker slot. Retain the queued report and retry on
             // the next control round instead of terminating the data process.
-            error.ConcurrencyUnavailable => self.markStoreStatusDirtyImmediate(),
+            error.ConcurrencyUnavailable, error.ManagedCheckpointReportBusy => self.markStoreStatusDirtyImmediate(),
             // Split runtime can briefly observe placement before the
             // local replica root is fully provisioned on disk.
             error.LsmRootWriterAlreadyOpen,
@@ -44002,8 +44138,8 @@ pub const DataServer = struct {
 
     // Called under the publication lock, including by deterministic failure tests.
     fn handleStoreReportFailure(self: *DataServer, err: anyerror) void {
-        if (err == error.StaleLocalGroupStatusGeneration) {
-            // The local observation was superseded before publication.
+        if (err == error.StaleLocalGroupStatusGeneration or err == error.ManagedCheckpointReportBusy) {
+            // The local observation was superseded or incomplete.
             // Collect the new generation on the next control round without
             // discarding the acknowledged report base or delaying the retry.
             self.store_report_update_retry_at_ms = 0;

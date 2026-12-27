@@ -4466,6 +4466,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "wal replica state refuses a retained suffix",
             "wal replica state resumes deferred reclamation",
             "managed replica WAL pairs",
+            "managed replacement control reports idle successor progress",
+            "managed table file acknowledgment authenticates",
             "managed replica WAL requires the committed change",
             "managed cohort checkpoint offers",
             "managed cohort peer envelopes",
