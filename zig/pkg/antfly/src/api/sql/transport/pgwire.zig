@@ -4293,7 +4293,10 @@ const Job = struct {
         errdefer if (command_scope.failed(identity, null) catch true) {
             if (self.request.diagnostics) |diagnostic| diagnostic.transaction_status = .failed;
         };
-        const native_connection = if (self.kind == .execute and profile == null) try self.credential.ensureNativeConnection(server, identity, self.request) else null;
+        const native_connection = if (self.kind == .execute and profile == null)
+            self.credential.ensureNativeConnection(server, identity, self.request) catch |err| return @import("antfly_local_sources").sql_errors.commandAdmissionError(err)
+        else
+            null;
         if (native_connection) |id| {
             connection_lease = try server.sql_connection_admission.acquire(server.alloc, server.embedding_provider_runtime.io, .init(id, self.credential.sessionPrincipal()));
             if (try command_scope.start(server, context, identity, &connection_lease.?, .{ .statement = self.request.statement, .parameters = self.request.parameters, .database = self.request.database }))

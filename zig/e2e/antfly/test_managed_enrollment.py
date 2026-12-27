@@ -251,6 +251,7 @@ def _reserve_enrollment_through_pgwire(conn, statement, enrollment_id):
     psycopg = pytest.importorskip("psycopg")
     assert conn.autocommit
     preadmission_messages = (
+        "The metadata group could not admit the SQL command. No SQL statement was executed.",
         "The relation catalog publication is not ready to authorize this DDL. "
         "No schema change was admitted.",
         "The metadata cluster is not yet ready for coordinated catalog publication. "
@@ -4587,10 +4588,27 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
         public_query = "SELECT visits FROM enrolled_records WHERE _id = 'visit-1'"
         private_query = "SELECT notes FROM enrolled_records WHERE _id = 'visit-1'"
 
-        def select(conn, query, params=None, *, prepare=None):
+        def select(conn, query, params=None, *, prepare=None, observe=None):
+            reconcile = False
+
             def run():
+                nonlocal reconcile
                 try:
+                    if reconcile:
+                        result = conn.execute(observe, params, prepare=prepare)
+                        state = json.loads(result.fetchone()[0])["state"]
+                        assert state in ("unknown", "committed"), state
+                        reconcile = False
+                    reconcile = observe is not None
                     return conn.execute(query, params, prepare=prepare)
+                except psycopg.errors.QueryCanceled:
+                    # This fixture sends no CancelRequest. Reads can expire
+                    # during recovery. A ticketed write must observe first.
+                    return None
+                except psycopg.errors.StatementCompletionUnknown:
+                    if observe is None:
+                        raise
+                    return None
                 except psycopg.errors.TooManyConnections as error:
                     if (
                         json.loads(error.diag.message_detail or "{}").get("retryable")
@@ -4618,21 +4636,36 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             else:
                 url = http_sql_url + f"/prepared/{prepared_id}/execute"
 
+            reconcile = False
+
             def call():
+                nonlocal reconcile
+                attempt = "observe" if reconcile else action
+                payload = {**request, "managed_write": {**managed, "action": attempt}}
                 try:
                     response = requests.post(
                         url,
-                        json=request,
+                        json=payload,
                         auth=(writer, password),
                         timeout=5,
                     )
                 except (requests.ConnectionError, requests.Timeout):
+                    reconcile = action == "execute"
                     return None
-                if response.status_code in (503, 504):
+                if response.status_code in (503, 504) or (
+                    response.status_code == 409
+                    and response.json().get("code") == "40003"
+                ):
+                    reconcile = action == "execute"
                     return None
-                if action == "execute" and response.status_code == 409:
-                    if response.json().get("code") == "40003":
-                        return None
+                if reconcile:
+                    assert response.status_code == 200, response.text
+                    state = response.json()["managed_write"]["state"]
+                    assert state in ("unknown", "committed"), state
+                    # Reissue the same ticket to check the original SQL
+                    # completion, including when OBSERVE found its receipt.
+                    reconcile = False
+                    return None
                 return response
 
             response = wait_until(
@@ -4878,7 +4911,11 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             ) == {"state": "unknown"}
             assert (
                 select(
-                    writer_conn, pg_execute, (pg_managed_key,), prepare=True
+                    writer_conn,
+                    pg_execute,
+                    (pg_managed_key,),
+                    prepare=True,
+                    observe=pg_observe,
                 ).statusmessage
                 == "DELETE 0"
             )
@@ -4911,7 +4948,11 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 with connect(origin, writer, password) as reconnected:
                     assert (
                         select(
-                            reconnected, pg_execute, (pg_managed_key,), prepare=True
+                            reconnected,
+                            pg_execute,
+                            (pg_managed_key,),
+                            prepare=True,
+                            observe=pg_observe,
                         ).statusmessage
                         == "DELETE 0"
                     )
@@ -7020,6 +7061,7 @@ def _verified_managed_write(writer, statement, params, *, tag="UPDATE 1"):
     def resolve():
         nonlocal acknowledged, observe_first, ambiguous, unknown
         if not observe_first:
+            observe_first = True
             try:
                 assert command(f"EXECUTE '{ticket}'").statusmessage == tag
             except (
@@ -7031,7 +7073,6 @@ def _verified_managed_write(writer, statement, params, *, tag="UPDATE 1"):
                 ambiguous += 1
             else:
                 acknowledged = True
-            observe_first = True
         result = receipt(f"OBSERVE '{ticket}'")
         if result is None:
             return None
@@ -7100,6 +7141,11 @@ def test_managed_update_ticket_recovery(statement, params, tag):
     run([("PREPARE", read_deadline), prepare, lost, (observe, read_deadline), applied])
     run([prepare, acknowledged, (observe, read_deadline), applied])
     run([prepare, ("EXECUTE 'original'", psycopg.errors.QueryCanceled()), applied])
+
+    class AdmissionBusy(psycopg.errors.TooManyConnections):
+        diag = Mock(message_detail='{"retryable":true}')
+
+    run([prepare, ("EXECUTE 'original'", AdmissionBusy()), applied])
     run(
         [prepare, lost, (observe, psycopg.errors.InternalError_())],
         psycopg.errors.InternalError_,

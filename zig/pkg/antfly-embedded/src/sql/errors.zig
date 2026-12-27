@@ -141,6 +141,16 @@ pub fn notApplied(err: anyerror) anyerror {
     };
 }
 
+/// Use only while establishing the native connection or taking its command
+/// lease, before dispatching the SQL statement.
+pub fn commandAdmissionError(err: anyerror) anyerror {
+    return switch (err) {
+        error.SessionWriteUnavailableBeforeProposal, error.SessionWriteNotLeaderBeforeProposal => error.SqlCommandAdmissionUnavailable,
+        error.SessionWriteOutcomeUnknown => error.SqlMutationOutcomeUnknown,
+        else => err,
+    };
+}
+
 pub fn describe(err: anyerror) Diagnostic {
     if (comptime @import("builtin").mode == .debug) {
         const Once = struct {
@@ -519,6 +529,7 @@ pub fn describe(err: anyerror) Diagnostic {
         error.PreDecisionDeadlineExceeded => .{ .code = "57014", .message = "The statement's deadline expired before it committed; nothing was applied.", .hint = "Retry with a longer deadline.", .retryable = true },
         error.OutcomeReconciliationRequired, error.SqlReconciliationRequired => .{ .code = "55000", .message = "An earlier commit's outcome is unresolved; this statement was not applied.", .hint = "Reconcile the earlier receipt. Lite connections recover on their next call; other handles must reopen the database.", .retryable = false },
         error.CommitVisibilityNotSatisfied, error.CommitPropagationIncomplete => .{ .code = "AF001", .message = "The mutation committed, but its derived visibility is still pending.", .hint = "Do not replay the statement.", .retryable = false },
+        error.SqlCommandAdmissionUnavailable => .{ .code = "53300", .message = "The metadata group could not admit the SQL command.", .hint = "No SQL statement was executed. Retry after a bounded delay.", .retryable = true },
         error.SqlWriteCapacityUnavailable, error.SqlPlanCacheBusy, error.Backpressured, error.DenseRepairBackpressure => .{ .code = "53300", .message = "SQL execution capacity is temporarily exhausted.", .hint = "Retry after a bounded delay; reduce concurrent requests.", .retryable = true },
         error.StorageOwnerAdmissionPending, error.SqlStatementReadUnavailable, error.CatalogRoutingSnapshotTimeout, error.MetadataLinearizableReadTimeout, error.TopologyChanged, error.DocIdentityNamespaceMismatch, error.StorageReadTemporarilyUnavailable, error.ReadUnavailable, error.NotLeader, error.LeaderUnavailable, error.GroupLeaderUnavailable, error.ReadIndexTimeout, error.EnrichmentRetryInProgress, error.CypherSnapshotNotReady, error.CypherSnapshotRequired, error.PrivacyPending, error.PrivacyStale, error.PrivacyPublicationPending, error.PrivacyInspectionFailed, error.EnrichmentSourceChanged, error.ArtifactPublicationPending, error.ArtifactCatalogDrift, error.IndexRebuilding, error.CatalogRoutingUnavailable => .{ .code = "53300", .message = "A consistent SQL statement read is temporarily unavailable.", .hint = "Retry the complete statement after a bounded delay.", .retryable = true },
         error.RestoreValidationPending => .{ .code = "53300", .message = "The source owner is not ready to admit a schema rewrite.", .hint = "No rewrite job was admitted; wait for the table owner to become ready before retrying the DDL.", .retryable = true },
@@ -628,6 +639,18 @@ test "SQL graph owner admission failures retain retryable read diagnostics" {
     try std.testing.expectEqualStrings("42501", describe(error.Forbidden).code);
     try std.testing.expectEqualStrings("57014", describe(error.DeadlineExceeded).code);
     try std.testing.expectEqual(@as(?bool, false), describe(error.SqlMutationOutcomeUnknown).retryable);
+}
+
+test "SQL command admission preserves the session publication boundary" {
+    for ([_]anyerror{ error.SessionWriteUnavailableBeforeProposal, error.SessionWriteNotLeaderBeforeProposal }) |failure| {
+        const value = describe(commandAdmissionError(failure));
+        try std.testing.expectEqualStrings("53300", value.code);
+        try std.testing.expectEqual(@as(?bool, true), value.retryable);
+    }
+    const uncertain = describe(commandAdmissionError(error.SessionWriteOutcomeUnknown));
+    try std.testing.expectEqualStrings("40003", uncertain.code);
+    try std.testing.expectEqual(@as(?bool, false), uncertain.retryable);
+    try std.testing.expectEqual(error.Forbidden, commandAdmissionError(error.Forbidden));
 }
 
 test "SQL FK decoder upgrade is definite nonadmission not an ambiguous DDL outcome" {

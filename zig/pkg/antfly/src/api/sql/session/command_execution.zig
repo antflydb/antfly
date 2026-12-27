@@ -493,6 +493,9 @@ pub const Request = struct {
     signal: admission.Signal = .{},
 
     pub fn start(self: *Request, server: *@import("../../http_server.zig").ApiHttpServer, context: @import("antfly_local_sources").api_operation.RequestContext, identity: ?@import("../../http_server.zig").AuthenticatedIdentity, lease: *admission.Lease, body: anytype) !bool {
+        return self.startBeforeExecution(server, context, identity, lease, body) catch |err| return @import("antfly_local_sources").sql_errors.commandAdmissionError(err);
+    }
+    fn startBeforeExecution(self: *Request, server: *@import("../../http_server.zig").ApiHttpServer, context: @import("antfly_local_sources").api_operation.RequestContext, identity: ?@import("../../http_server.zig").AuthenticatedIdentity, lease: *admission.Lease, body: anytype) !bool {
         if (self.loan != null) return error.InvalidSqlConnection;
         const store = server.txn_sessions.durable orelse return false;
         var enrolled = try source.load(store, server.alloc, lease.key.connection);
