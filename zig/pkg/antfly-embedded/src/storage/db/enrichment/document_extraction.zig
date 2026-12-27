@@ -551,10 +551,7 @@ pub fn effectiveOcrConfigJson(config: Config) []const u8 {
     return config.ocr_config_json;
 }
 
-pub const OcrExecutor = enum {
-    reader,
-    generator,
-};
+pub const OcrExecutor = @import("execution_policy.zig").OutputAdapter;
 
 pub fn ocrProducerType(config: Config) @import("asset_producer.zig").ProducerType {
     return switch (config.ocr_executor) {
@@ -2462,8 +2459,10 @@ pub const Config = struct {
 fn rotatedInvocation(alloc: Allocator, kind: @import("asset_producer.zig").ProducerType, raw: []const u8, model: []const u8, budget: ?u32) ![]u8 {
     var data = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{ .parse_numbers = false });
     defer data.deinit();
-    if (budget) |limit| try @import("execution_policy.zig").setOutputTokenBudget(data.arena.allocator(), &data.value, limit);
-    var spec = try @import("asset_producer.zig").ModelSpec.init(kind, &data.value);
+    const adapter: OcrExecutor = if (kind == .generator) .generator else .reader;
+    const target = adapter.target(&data.value);
+    if (budget) |limit| try adapter.setBudget(data.arena.allocator(), target, limit);
+    var spec = try @import("asset_producer.zig").ModelSpec.init(kind, target);
     try spec.replace(data.arena.allocator(), model);
     return std.json.Stringify.valueAlloc(alloc, data.value, .{});
 }
@@ -2515,7 +2514,6 @@ pub fn applyExecutionPolicy(alloc: Allocator, config: *Config, execution_json: [
 }
 
 pub fn applyParsedExecutionPolicy(alloc: Allocator, config: *Config, policy: *const @import("execution_policy.zig").ExecutionPolicy) !void {
-    const execution = @import("execution_policy.zig");
     if (policy.invocation_model) |*model| {
         if (config.transcription_config_json.len == 0) return error.InvalidEnrichmentExecutionConfig;
         const next = try rotatedInvocation(alloc, .transcriber, config.transcription_config_json, model.slice(), null);
@@ -2541,11 +2539,52 @@ pub fn applyParsedExecutionPolicy(alloc: Allocator, config: *Config, policy: *co
     if (policy.ocr_recovery_model) |*model| try rotateOcrModel(alloc, config, model.slice(), true, policy.max_output_tokens_per_item);
     config.max_ocr_recovery_regions = policy.max_ocr_recovery_regions;
     if (policy.ocr_reader_model == null) {
-        if (try execution.withOutputTokenBudgetAlloc(alloc, config.ocr_config_json, policy.max_output_tokens_per_item)) |updated| {
+        if (try config.ocr_executor.withBudgetAlloc(alloc, config.ocr_config_json, policy.max_output_tokens_per_item)) |updated| {
             if (config.ocr_config_json.len > 0) alloc.free(config.ocr_config_json);
             config.ocr_config_json = updated;
         }
     }
+}
+
+test "content aware OCR reader budget leaves unknown generator options intact across rotations" {
+    const a = std.testing.allocator;
+    const recipe =
+        \\{"ocr":{"reader":{"provider":"openai","model":"original","max_tokens":9,"max_completion_tokens":31,"generator":{"max_tokens":47}}}}
+    ;
+    for ([_][]const u8{
+        "{\"max_output_tokens_per_item\":73}",
+        "{\"ocr_reader_model\":\"new\",\"max_output_tokens_per_item\":73}",
+    }) |policy| {
+        var config = try parseConfig(a, recipe);
+        defer config.deinit(a);
+        try applyExecutionPolicy(a, &config, policy);
+        const raw = effectiveOcrConfigJson(config);
+        const parsed = try std.json.parseFromSlice(reader_config.Config, a, raw, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(?i64, 73), parsed.value.max_tokens);
+        try std.testing.expect(std.mem.indexOf(u8, raw, "\"max_completion_tokens\":31") != null);
+        try std.testing.expect(std.mem.indexOf(u8, raw, "\"generator\":{\"max_tokens\":47}") != null);
+    }
+}
+
+test "content aware OCR generator rotation binds the credentialed adapter and records its name" {
+    const a = std.testing.allocator;
+    const recipe =
+        \\{"ocr":{"generator":{"provider":"vertex","model":"wrapper","generator":{"provider":"openai","model":"sent","max_completion_tokens":11}}}}
+    ;
+    var config = try parseConfig(a, recipe);
+    defer config.deinit(a);
+    try std.testing.expectEqualStrings("sent", config.ocr_model);
+    try std.testing.expectEqualStrings("sent", config.ocr_quality.configured_reader);
+    try applyExecutionPolicy(a, &config,
+        \\{"ocr_reader_model":"next","max_output_tokens_per_item":73}
+    );
+    try std.testing.expectEqualStrings("next", config.ocr_quality.configured_reader);
+    var parsed = try @import("../../../generating/producer_config.zig").parse(a, effectiveOcrConfigJson(config));
+    defer parsed.deinit(a);
+    try std.testing.expectEqualStrings("next", parsed.generator.model);
+    try std.testing.expectEqual(@as(?i64, 73), parsed.generator.max_completion_tokens);
+    try std.testing.expect(std.mem.indexOf(u8, effectiveOcrConfigJson(config), "\"model\":\"wrapper\"") != null);
 }
 
 test "recovery model requires immutable reader pins and inherits effective invocation settings" {
@@ -3459,7 +3498,7 @@ pub fn parseConfig(alloc: Allocator, raw: []const u8) !Config {
 /// The provider config of a reader, generator or transcriber. Every provider
 /// except Apple's native frameworks must name a model; there is no implicit
 /// default.
-fn producerConfigJsonAlloc(alloc: Allocator, value: std.json.Value, model_out: ?*[]const u8) ![]const u8 {
+fn producerModelName(value: std.json.Value) ![]const u8 {
     if (value != .object) return error.InvalidDocumentExtractionConfig;
     const provider = value.object.get("provider") orelse return error.InvalidDocumentExtractionConfig;
     if (provider != .string or provider.string.len == 0) return error.InvalidDocumentExtractionConfig;
@@ -3467,6 +3506,11 @@ fn producerConfigJsonAlloc(alloc: Allocator, value: std.json.Value, model_out: ?
     if (model) |m| if (m != .string) return error.InvalidDocumentExtractionConfig;
     const model_name = if (model) |m| m.string else "";
     if (model_name.len == 0 and !std.mem.eql(u8, provider.string, "apple")) return error.DocumentExtractionModelRequired;
+    return model_name;
+}
+
+fn producerConfigJsonAlloc(alloc: Allocator, value: std.json.Value, model_out: ?*[]const u8) ![]const u8 {
+    const model_name = try producerModelName(value);
     const raw = try std.json.Stringify.valueAlloc(alloc, value, .{});
     errdefer alloc.free(raw);
     if (model_out) |out| if (model_name.len > 0) {
@@ -3556,9 +3600,13 @@ fn parseOcrOptions(alloc: Allocator, object: std.json.ObjectMap, config: *Config
     const reader = ocr.get("reader");
     const generator = ocr.get("generator");
     if (reader != null and generator != null) return error.InvalidDocumentExtractionConfig;
-    const producer = reader orelse generator orelse return error.DocumentExtractionModelRequired;
+    var producer = reader orelse generator orelse return error.DocumentExtractionModelRequired;
     config.ocr_executor = if (reader != null) .reader else .generator;
-    config.ocr_config_json = try producerConfigJsonAlloc(alloc, producer, &config.ocr_model);
+    // Preserve the existing document envelope and its admission rules.
+    // For a nested generator the provider owns parsing of its options.
+    const nested = config.ocr_executor.nested(&producer);
+    config.ocr_config_json = try producerConfigJsonAlloc(alloc, producer, if (nested == null) &config.ocr_model else null);
+    if (nested) |adapter| config.ocr_model = try alloc.dupe(u8, try producerModelName(adapter.*));
     config.pinned_ocr_reader = reader != null and std.mem.eql(u8, producer.object.get("provider").?.string, "antfly") and
         @import("asset_producer.zig").immutableAntflyModel(config.ocr_model);
     if (ocr.get("recovery_model")) |model| {

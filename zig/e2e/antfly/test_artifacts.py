@@ -2055,6 +2055,91 @@ def test_pdf_reader_rotation_superseded_by_source_or_producer(
     ]
 
 
+def test_pdf_generator_rotation_uses_dispatched_adapter_for_replay(
+    stateful_api, pdf_ocr_e2e_server
+):
+    api, server = stateful_api, pdf_ocr_e2e_server
+    table = f"pdf_generator_rotation_{time.time_ns()}"
+    api.create_table(table, num_shards=1)
+    path = _table_artifact_path(table, DOCUMENT_UNITS_ARTIFACT)
+    server.generator_text = "Open weekdays from nine until five\nAB12345678"
+    artifact = _document_units_asset_enrichment()
+    # The generator runtime dispatches the nested provider when a legacy
+    # envelope also has model fields of its own.
+    recipe = artifact["producer_json"]
+    recipe["config"]["ocr"] = {
+        "mode": "always",
+        "render": {"dpi": 72},
+        "generator": {
+            "provider": "openai",
+            "model": "envelope",
+            "generator": {
+                "provider": "openai",
+                "model": "outgoing",
+                "url": server.base_url + "/v1",
+                "api_key": "fixture",
+                "max_tokens": 11,
+            },
+        },
+    }
+    artifact["producer_json"] = json.dumps(recipe)
+    artifact["execution"] = {"max_output_tokens_per_item": 73}
+    api.put(path + "/enrichment", artifact)
+
+    def replace():
+        return api._request(
+            "PATCH",
+            path + "/enrichment",
+            {
+                "role": "generator",
+                "provider": "openai",
+                "model": "replacement",
+                "reprocess": {"selection": "previous_model"},
+            },
+        )
+
+    if api.uses_stateful_raft:
+        # v0.3 has no replicated extraction worker. Reject before
+        # installation so a retry cannot observe a changed model.
+        for _ in range(2):
+            reply = replace()
+            assert reply.status_code == 405, reply.text
+        assert not server.generator_calls
+        return
+
+    pdf = base64.b64encode(_region_window_pdf(1, footer="AB12345678")).decode()
+    api.batch_write(
+        table,
+        inserts={
+            "one": {
+                "filename": "one.pdf",
+                "mime_type": "application/pdf",
+                "url": "data:application/pdf;base64," + pdf,
+                "version": "1",
+            }
+        },
+        sync_level="write",
+    )
+    first = wait_until(lambda: _manifest_ready(api, table, "one"), timeout_s=60)
+    assert first
+    reply = replace()
+    assert reply.status_code == 202, reply.text
+    job = _advance_generator_job(
+        api, path + f"/reprocess-jobs/{reply.json()['job_id']}/advance"
+    )
+    assert job["reprocessed"] == 1
+
+    def published():
+        current = _manifest_ready(api, table, "one")
+        return current and current["generation"] > first["generation"]
+
+    assert wait_until(published, timeout_s=60)
+    assert [(call["model"], call["max_tokens"]) for call in server.generator_calls] == [
+        ("outgoing", 73),
+        ("replacement", 73),
+    ]
+
+
 def test_pdf_reader_rotation_preserves_results_and_selects_previous_model(
     stateful_api, pdf_ocr_e2e_server
 ):

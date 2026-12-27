@@ -272,7 +272,8 @@ pub fn modelSpec(kind: ProducerType, cfg: *std.json.Value) !ModelSpec {
         else => return error.InvalidEnrichmentExecutionConfig,
     };
     if (!models.compatible(inner.*)) return error.InvalidEnrichmentExecutionConfig;
-    if (kind == .decision or kind == .generator or kind == .extractor) {
+    if (kind == .generator) return ModelSpec.init(kind, @import("execution_policy.zig").OutputAdapter.generator.target(inner));
+    if (kind == .decision or kind == .extractor) {
         if (inner.object.getPtr("generator")) |generator| {
             if (generator.* != .null) return ModelSpec.init(.generator, generator);
         }
@@ -450,8 +451,8 @@ pub fn parseInvocation(alloc: Allocator, raw: []const u8, execution_json: []cons
     if (producer_type == .reader or producer_type == .generator) {
         if (policy.max_output_tokens_per_item) |budget| {
             if (config_value != .object) return error.InvalidEnrichmentExecutionConfig;
-            const target = if (producer_type == .generator) config_value.object.getPtr("generator") orelse &config_value else &config_value;
-            try execution.setOutputTokenBudget(parsed.arena.allocator(), target, budget);
+            const adapter: execution.OutputAdapter = if (producer_type == .generator) .generator else .reader;
+            try adapter.setBudget(parsed.arena.allocator(), adapter.target(&config_value), budget);
         }
     }
     const digest = if (policy.invocation_model) |*name| blk: {
@@ -1902,6 +1903,23 @@ test "content aware OCR model rotation attributes the adapter before and after r
         try std.testing.expect(!std.mem.eql(u8, &expected, &original));
         try std.testing.expectEqual(expected, updated.invocation_digest.?);
     }
+}
+
+test "content aware OCR reader budget targets the reader even with extra provider options" {
+    const a = std.testing.allocator;
+    const adapter =
+        \\{"provider":"openai","model":"original","max_tokens":9,"max_completion_tokens":31,"generator":{"max_tokens":47}}
+    ;
+    const policy =
+        \\{"invocation_model":"new","max_output_tokens_per_item":73}
+    ;
+    var resolved = try parseInvocation(a, "{\"type\":\"reader\",\"config\":" ++ adapter ++ "}", policy);
+    defer resolved.deinit(a);
+    const parsed = try std.json.parseFromSlice(@import("antfly_reader_config").Config, a, resolved.config_json, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("new", parsed.value.model.?);
+    try std.testing.expectEqual(@as(?i64, 73), parsed.value.max_tokens);
+    try std.testing.expect(std.mem.indexOf(u8, resolved.config_json, "\"max_completion_tokens\":31") != null);
 }
 
 test "content aware OCR generator rotation preserves the OpenAI completion token field" {

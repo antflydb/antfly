@@ -1478,13 +1478,20 @@ pub const ModelChange = struct {
                 .detector => Rotation.detector,
                 else => return error.InvalidModel,
             };
-            const spec = switch (slot) {
+            var spec = switch (slot) {
                 1 => ocr.object.get("recovery_generator") orelse primary,
                 Rotation.detector => ocr.object.get("detector") orelse return error.InvalidModel,
                 else => primary,
             };
-            provider_name = try text(spec, "provider");
-            original = if (slot == 1 and !ocr.object.contains("recovery_generator")) try text(ocr, "recovery_model") else try text(spec, "model");
+            if (slot == 0 and ocr.object.contains("generator")) {
+                const assets = @import("antfly_local_sources").storage_db_enrichment_asset_producer;
+                const dispatch = assets.modelSpec(.generator, &spec) catch return error.InvalidModel;
+                provider_name = dispatch.provider;
+                original = dispatch.model;
+            } else {
+                provider_name = try text(spec, "provider");
+                original = if (slot == 1 and !ocr.object.contains("recovery_generator")) try text(ocr, "recovery_model") else try text(spec, "model");
+            }
             if (visual and !std.mem.eql(u8, self.provider, "antfly")) {
                 if (self.role != .captioner or self.revision == null) return error.InvalidModel;
                 visual_provider = self.provider;
@@ -1621,6 +1628,22 @@ test "model rotation accepts only compatible invocation slots and replay selecti
         change.role = pair[1];
         try std.testing.expect((try change.prepare(a, old, "item", 0)).?.job != null);
     }
+}
+
+test "model rotation matches the provider and previous model the OCR generator dispatches" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const recipe =
+        \\{"type":"document_extraction","config":{"ocr":{"generator":{"provider":"vertex","model":"wrapper","generator":{"provider":"openai","model":"sent"}}}}}
+    ;
+    const catalog = try std.json.Stringify.valueAlloc(a, .{ .enrichments = .{.{ .name = "pdf", .kind = "asset", .producer_json = recipe }} }, .{});
+    var change = ModelChange{ .role = .generator, .provider = "vertex", .model = "next", .reprocess = .{ .selection = .previous_model } };
+    try std.testing.expectError(error.ProviderMismatch, change.prepare(a, catalog, "pdf", 0));
+    change.provider = "openai";
+    const update = (try change.prepare(a, catalog, "pdf", 0)).?;
+    const rotation = db_mod.types.ModelRotation;
+    try std.testing.expectEqual(rotation.withGeneration(rotation.bind(false, "sent", recipe, "next", ""), 1), update.job.?.model_binding.?);
 }
 
 test "model rotation matches canonical registry captions and rejects literal review selection" {
