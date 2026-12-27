@@ -11264,7 +11264,7 @@ pub const DataServer = struct {
                 var signal = antfly.common.http.http_common.RequestCancellation.fromToken(cancellation);
                 var lane = try server.acquireDataRaftForwardLaneUntil(group_id, job.budget.deadline_ns.?, .{ .discovery = .cached, .cancellation = &signal });
                 defer lane.release();
-                var executor = antfly.common.http.IoHttpExecutor.init(a, lane.io(), .{});
+                var executor = try server.initForwardingExecutor(a, lane.io(), .{});
                 defer executor.deinit();
                 var client = antfly.public_api.ApiHttpClient.init(a, executor.executor());
                 _ = client.withInternalServiceAuth(server.api_server_cfg.internal_service_secret, server.api_server_cfg.internal_service_issuer);
@@ -16254,7 +16254,7 @@ pub const DataServer = struct {
         var cancellation = antfly.common.http.http_common.RequestCancellation.fromToken(bounded.cancellation);
         var lane = try self.acquireDataRaftForwardLaneUntil(group, deadline, .{ .discovery = .cached, .cancellation = &cancellation });
         defer lane.release();
-        var executor = antfly.common.http.IoHttpExecutor.init(self.alloc, lane.io(), .{});
+        var executor = try self.initForwardingExecutor(self.alloc, lane.io(), .{});
         defer executor.deinit();
         var client = antfly.public_api.ApiHttpClient.init(self.alloc, executor.executor());
         _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
@@ -25544,7 +25544,7 @@ pub const DataServer = struct {
         var cancellation = antfly.common.http.http_common.RequestCancellation.fromToken(context.cancellation);
         var lane = try self.acquireDataRaftForwardLaneUntil(group, deadline, .{ .discovery = .cached, .cancellation = &cancellation });
         defer lane.release();
-        var executor = antfly.common.http.IoHttpExecutor.init(alloc, lane.io(), .{});
+        var executor = try self.initForwardingExecutor(alloc, lane.io(), .{});
         defer executor.deinit();
         var client = antfly.public_api.ApiHttpClient.init(alloc, executor.executor());
         _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
@@ -26001,7 +26001,7 @@ pub const DataServer = struct {
             !std.meta.eql(snapshot.status.metadata_incarnation, fence.metadata_incarnation)) return error.TopologyChanged;
         var lane = try self.acquireDataRaftForwardLane();
         defer lane.release();
-        var executor = antfly.common.http.IoHttpExecutor.init(alloc, lane.io(), .{});
+        var executor = try self.initForwardingExecutor(alloc, lane.io(), .{});
         defer executor.deinit();
         var client = antfly.public_api.ApiHttpClient.init(alloc, executor.executor());
         _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
@@ -26321,7 +26321,7 @@ pub const DataServer = struct {
                 if (target == .local) break;
                 var lane = try self.acquireDataRaftForwardLane();
                 defer lane.release();
-                var executor = antfly.common.http.IoHttpExecutor.init(allocator, lane.io(), .{});
+                var executor = try self.initForwardingExecutor(allocator, lane.io(), .{});
                 defer executor.deinit();
                 var client = antfly.public_api.ApiHttpClient.init(allocator, executor.executor());
                 _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
@@ -29206,6 +29206,17 @@ pub const DataServer = struct {
         return @import("../replication/transport/mod.zig").peerHttpExecutorConfig(.{});
     }
 
+    /// A lane owns the IO and the caller owns the request limits. Every
+    /// inter-node hop must use the peer trust roots and TLS policy, including
+    /// the short-lived clients used when routing a write to another voter.
+    fn initForwardingExecutor(self: *DataServer, alloc: std.mem.Allocator, io: std.Io, options: antfly.common.http.IoHttpExecutorConfig) !antfly.common.http.IoHttpExecutor {
+        const peer = try self.forwardingPeerConfig();
+        var config = options;
+        config.tls_key_exchange = peer.tls_key_exchange;
+        config.tls_ca_file = peer.tls_ca_file;
+        return antfly.common.http.IoHttpExecutor.init(alloc, io, config);
+    }
+
     fn distributedReadExecutor(self: *DataServer) !antfly.common.http.RequestExecutor {
         if (self.distributed_read_http_executor == null) {
             const runtime = self.backend_runtime orelse return error.BackendRuntimeUnavailable;
@@ -29831,7 +29842,7 @@ pub const DataServer = struct {
         var cancellation = antfly.raft.transport.http_common.RequestCancellation.fromToken(context.cancellation);
         var lane = try self.acquireDataRaftForwardLaneUntil(group, clock.deadline_ns.?, .{ .discovery = .cached, .cancellation = &cancellation });
         defer lane.release();
-        var executor = antfly.common.http.IoHttpExecutor.init(alloc, lane.io(), .{ .max_response_bytes = if (kind == .page) @import("../api/history_page_operations.zig").wire.prefixSize(input.request) + @as(usize, input.request.max_bytes) else if (kind == .bootstrap_page) @import("../api/history_page_operations.zig").Bootstrap.wire.prefixSize(input.request) + @as(usize, input.request.max_bytes) else if (kind == .decision) @import("../api/history_decision_operations.zig").max_reply_bytes else if (kind == .source_retirement_control) RetirementHttp.max_reply_bytes else if (kind == .source_scope_control) ScopeControlHttp.max_reply_bytes else if (kind == .legacy_inventory_observe) LegacyInventoryHttp.max_reply_bytes else if (kind == .legacy_terminal_control) LegacyTerminalHttp.max_reply_bytes else if (kind == .source_producer_control) ProducerControlHttp.max_reply_bytes else if (kind == .source_producer_closure_observe) ProducerRead.max_observation_bytes else if (kind == .source_scope_observe) ScopeRead.max_bytes else if (kind == .source_plan_chunk) SourcePlanHttp.max_bytes else @import("../api/history_control_operations.zig").wire.max_bytes });
+        var executor = try self.initForwardingExecutor(alloc, lane.io(), .{ .max_response_bytes = if (kind == .page) @import("../api/history_page_operations.zig").wire.prefixSize(input.request) + @as(usize, input.request.max_bytes) else if (kind == .bootstrap_page) @import("../api/history_page_operations.zig").Bootstrap.wire.prefixSize(input.request) + @as(usize, input.request.max_bytes) else if (kind == .decision) @import("../api/history_decision_operations.zig").max_reply_bytes else if (kind == .source_retirement_control) RetirementHttp.max_reply_bytes else if (kind == .source_scope_control) ScopeControlHttp.max_reply_bytes else if (kind == .legacy_inventory_observe) LegacyInventoryHttp.max_reply_bytes else if (kind == .legacy_terminal_control) LegacyTerminalHttp.max_reply_bytes else if (kind == .source_producer_control) ProducerControlHttp.max_reply_bytes else if (kind == .source_producer_closure_observe) ProducerRead.max_observation_bytes else if (kind == .source_scope_observe) ScopeRead.max_bytes else if (kind == .source_plan_chunk) SourcePlanHttp.max_bytes else @import("../api/history_control_operations.zig").wire.max_bytes });
         defer executor.deinit();
         var client = antfly.public_api.ApiHttpClient.init(alloc, executor.executor());
         _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
@@ -31804,11 +31815,7 @@ pub const DataServer = struct {
                                 // the Raft process that selected the route.
                                 var forward_lane = try self.acquireDataRaftForwardLaneUntil(group_id, deadline_ns, route);
                                 defer forward_lane.release();
-                                var executor = antfly.common.http.IoHttpExecutor.init(
-                                    alloc,
-                                    forward_lane.io(),
-                                    .{},
-                                );
+                                var executor = try self.initForwardingExecutor(alloc, forward_lane.io(), .{});
                                 defer executor.deinit();
                                 var client = antfly.public_api.ApiHttpClient.init(
                                     alloc,
@@ -32239,11 +32246,7 @@ pub const DataServer = struct {
 
         var forward_lane = try self.acquireDataRaftForwardLaneUntil(group_id, deadline_ns, route);
         defer forward_lane.release();
-        var executor = antfly.common.http.IoHttpExecutor.init(
-            alloc,
-            forward_lane.io(),
-            .{},
-        );
+        var executor = try self.initForwardingExecutor(alloc, forward_lane.io(), .{});
         defer executor.deinit();
         var client = antfly.public_api.ApiHttpClient.init(alloc, executor.executor());
         _ = client.withInternalServiceAuth(
@@ -33926,7 +33929,7 @@ pub const DataServer = struct {
                 if (clients.len == 0) return error.GroupLeaderUnavailable;
                 var lane = try self.acquireDataRaftForwardLane();
                 defer lane.release();
-                var executor = antfly.common.http.IoHttpExecutor.init(a, lane.io(), .{});
+                var executor = try self.initForwardingExecutor(a, lane.io(), .{});
                 defer executor.deinit();
                 var client = antfly.public_api.ApiHttpClient.init(a, executor.executor());
                 _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
@@ -34099,7 +34102,7 @@ pub const DataServer = struct {
         }
         var lane = try self.acquireDataRaftForwardLane();
         defer lane.release();
-        var executor = antfly.common.http.IoHttpExecutor.init(a, lane.io(), .{});
+        var executor = try self.initForwardingExecutor(a, lane.io(), .{});
         defer executor.deinit();
         var client = antfly.public_api.ApiHttpClient.init(a, executor.executor());
         _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
@@ -34750,7 +34753,7 @@ pub const DataServer = struct {
                     // different Io backend (notably during replay/simulation).
                     var lane = try self.acquireDataRaftForwardLane();
                     defer lane.release();
-                    var executor = antfly.common.http.IoHttpExecutor.init(alloc, lane.io(), .{});
+                    var executor = try self.initForwardingExecutor(alloc, lane.io(), .{});
                     defer executor.deinit();
                     var client = antfly.public_api.ApiHttpClient.init(alloc, executor.executor());
                     _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);

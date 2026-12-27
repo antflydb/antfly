@@ -4602,10 +4602,13 @@ pub const ApiHttpClient = struct {
                 });
                 return error.RaftBatchWriteTransportOutcomeUnknown;
             }
-            // Local executor saturation is a rejected attempt only while the
-            // transport certifies that no request bytes could have been sent.
-            if (forwarding != null and delivery == .not_sent and err == error.ConcurrencyUnavailable)
-                return error.LeaderUnavailable;
+            // A peer may be rotating certificates or have no executor capacity.
+            // Rerouting is safe only with transport proof that the write was
+            // never sent. The next peer must meet the same TLS policy.
+            if (forwarding != null and delivery == .not_sent) switch (err) {
+                error.TlsAlert, error.ConcurrencyUnavailable => return error.LeaderUnavailable,
+                else => {},
+            };
             return err;
         };
         defer resp.deinit(self.alloc);
@@ -8145,6 +8148,8 @@ fn consumerTests() type {
                     failure_after_send,
                     capacity_before_send,
                     capacity_after_send,
+                    tls_before_send,
+                    tls_after_send,
                     refused_after_send,
                     failure_unknown,
                 };
@@ -8210,6 +8215,14 @@ fn consumerTests() type {
                             tracker.markMayHaveBeenSent();
                             return error.ConcurrencyUnavailable;
                         },
+                        .tls_before_send => {
+                            tracker.markNotSent();
+                            return error.TlsAlert;
+                        },
+                        .tls_after_send => {
+                            tracker.markMayHaveBeenSent();
+                            return error.TlsAlert;
+                        },
                         .refused_after_send => {
                             tracker.markMayHaveBeenSent();
                             return error.ConnectionRefused;
@@ -8267,6 +8280,11 @@ fn consumerTests() type {
             try std.testing.expectError(error.LeaderUnavailable, OutcomeExecutor.fetch(&client));
 
             executor.mode = .capacity_after_send;
+            try std.testing.expectError(error.RaftBatchWriteTransportOutcomeUnknown, OutcomeExecutor.fetch(&client));
+
+            executor.mode = .tls_before_send;
+            try std.testing.expectError(error.LeaderUnavailable, OutcomeExecutor.fetch(&client));
+            executor.mode = .tls_after_send;
             try std.testing.expectError(error.RaftBatchWriteTransportOutcomeUnknown, OutcomeExecutor.fetch(&client));
 
             executor.mode = .refused_after_send;
