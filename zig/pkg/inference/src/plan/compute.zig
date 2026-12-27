@@ -3663,6 +3663,12 @@ fn Wrapper(comptime op: Op) type {
                 .lazy => return lazy(self, &args),
                 .effect => return effect(self, &args),
                 .eager => {
+                    // A frame that holds its buffers (Metal) takes a host
+                    // copy as one more command; run outside it, the copy
+                    // would be a command buffer and a wait of its own.
+                    if (comptime traits.entry(op).behavior == .immediate) {
+                        if (self.inner.traits().frames_hold_buffers) return lazy(self, &args);
+                    }
                     const sig = signature(self, &args) catch |err| {
                         if (fallible) return err;
                         self.deferred_error = err;

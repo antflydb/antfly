@@ -37,6 +37,8 @@ pub const Entry = struct {
         // Reads host data only, no tensor: runs at once on the wrapped
         // backend without ending the pending segment, so a host upload never
         // lands inside a segment's frame (a CUDA graph refuses host copies).
+        // On a backend whose frames hold buffers (Metal) it stays a node of
+        // the segment, where the frame takes the copy.
         immediate,
     } = .ordinary,
     trace: ?[]const u8 = null,
