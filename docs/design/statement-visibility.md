@@ -122,6 +122,11 @@ remote placements. A volume of ordinary notifications cannot start
 these probes. Each visit has its own bounded sampling budget, even
 after slow route discovery. A failed sample waits for a later periodic
 pass. The QuePaxa target rotates across eligible voters on each pass.
+Each scheduling slot keeps its greatest eligible observation and the
+greatest logical suffix at the nearest future tick. Recheck both at the
+next physical sample. This handles a voter that reports a high tick only
+when the local clock is low, even after a much higher local reservation.
+An observation ahead of local time cannot trigger a proposal by itself.
 
 A local sample borrows a resident owner and checks the mount under the
 apply fence. An authenticated peer request carries the same table,

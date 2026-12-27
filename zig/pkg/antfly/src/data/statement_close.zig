@@ -337,7 +337,7 @@ pub const CloseSchedule = struct {
     reachable: [64]std.atomic.Value(u128) = @splat(.init(0)),
     // Only the sweep worker updates these from durable observations.
     // Its sample can predate a concurrent publication or a clock rollback.
-    observed: [64]u128 = @splat(0),
+    observed: [64]Observed = @splat(.{}),
     detached: [64]u128 = @splat(0),
     attempted: [64]std.atomic.Value(u128) = @splat(.init(0)),
     next_early_ns: std.atomic.Value(u64) = .init(0),
@@ -406,6 +406,35 @@ pub const CloseSchedule = struct {
         if (progress.seal == null) self.observeAssignment(table, @backingInt(progress.last));
     }
 
+    // Keep just the best eligible observation and the next physical tick
+    // that could become eligible. A rotating voter may report a logical
+    // suffix only on the low half of an oscillating clock. A high outlier
+    // (including an aborted local reservation) must not displace that tick.
+    const Observed = struct {
+        ready: u128 = 0,
+        ahead: u128 = 0,
+
+        fn record(self: *Observed, at: u128, physical_ns: u64) void {
+            const tick = at >> 64;
+            if (tick <= physical_ns) {
+                self.ready = @max(self.ready, at);
+            } else if (self.ahead == 0 or tick < self.ahead >> 64) {
+                self.ahead = at;
+            } else if (tick == self.ahead >> 64) {
+                self.ahead = @max(self.ahead, at);
+            }
+        }
+
+        fn sample(self: *Observed, physical_ns: u64) u128 {
+            // A rollback can change eligibility in either direction.
+            const prior = self.*;
+            self.* = .{};
+            self.record(prior.ready, physical_ns);
+            self.record(prior.ahead, physical_ns);
+            return self.ready;
+        }
+    };
+
     // A remote sample supplies only the committed row time. Never accept
     // another range's closed floor, vote, owner proof or physical clock.
     pub fn observeAssignment(self: *CloseSchedule, table: []const u8, at: u128) void {
@@ -413,10 +442,10 @@ pub const CloseSchedule = struct {
         if (at == 0 or at == std.math.maxInt(u128)) return;
         // A new decision may have arrived since the sweep clock was
         // sampled. An old observation must never look like clock rollback.
-        if (at >> 64 > sample or at <= @backingInt(Time.tick(sample / quantum * quantum))) return;
-        raise(&self.reachable[slot(table)], at);
-        const observed = &self.observed[slot(table)];
-        if (observed.* < at or observed.* >> 64 > sample) observed.* = at;
+        if (at <= @backingInt(Time.tick(sample / quantum * quantum))) return;
+        const i = slot(table);
+        self.observed[i].record(at, sample);
+        if (at >> 64 <= sample) raise(&self.reachable[i], at);
     }
 
     // When the rounded clock advances it covers the earlier logical
@@ -628,6 +657,7 @@ pub const CloseSchedule = struct {
             const floor = self.detached[i];
             const sample = self.sample_slots & (@as(u64, 1) << i) != 0;
             const future = floor >> 64 > physical_ns;
+            const observed = self.observed[i].sample(physical_ns);
             if (!future) raise(&self.reachable[i], floor);
             if (!sample and !future) continue;
 
@@ -638,7 +668,7 @@ pub const CloseSchedule = struct {
             const prior = self.reachable[i].load(.acquire);
             const ready = @max(
                 if (sample and highest >> 64 <= physical_ns) highest else 0,
-                if (self.observed[i] >> 64 <= physical_ns) self.observed[i] else 0,
+                observed,
                 if (prior >> 64 <= physical_ns) prior else 0,
             );
             if (future) {
@@ -1107,6 +1137,38 @@ fn checkStationaryClose(initial: visibility.Progress, mounted: bool) !void {
         try std.testing.expect(!alternating.needsPeerClock());
         alternating.finish(at + q);
         try std.testing.expectEqual(at + period, alternating.periodic_ns);
+    }
+
+    // Compose the rollback with alternating ticks. The outlier remains
+    // in the atomic publisher hint. On the lower tick the local owner
+    // revisits its own earlier assignment before the next higher tick.
+    const suffix = try future.next();
+    for ([_]usize{ 2, 3 }) |cadence| {
+        var rolled: CloseSchedule = .{};
+        rolled.dispatch(0);
+        _ = rolled.sweepTime(physical + q);
+        rolled.observeAssignment("docs", @backingInt(higher_tick));
+        rolled.finish(0);
+        for (1..2 * cadence + 1) |turn| {
+            const now = turn * period;
+            const high = turn % cadence == 0;
+            rolled.dispatch(now);
+            _ = rolled.sweepTime(if (high) physical + 1 else physical);
+            try std.testing.expect(rolled.needsPeerClock());
+            const through = try rolled.target("docs", mounted).through(idle);
+            if (high and turn == 2 * cadence) try std.testing.expectEqual(suffix, through.?);
+            if (!high and turn > 1) try std.testing.expectEqual(decision, through.?);
+            rolled.observeAssignment("docs", @backingInt(decision));
+            // Two peers, both current. Or three rotating voters where the
+            // only stale voter always coincides with the higher clock.
+            if (cadence == 2 or !high) {
+                rolled.observeAssignment("docs", @backingInt(higher_tick));
+                rolled.observeAssignment("docs", @backingInt(suffix));
+                rolled.observeAssignment("docs", @backingInt(future));
+            }
+            rolled.finish(now);
+            try std.testing.expect(!rolled.due(now + q));
+        }
     }
 
     // The only notification precedes clock catch-up and every group
