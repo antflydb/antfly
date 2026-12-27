@@ -54323,6 +54323,14 @@ test "ordered artifact inventory mixed item outcomes preserve retries across pub
     }
 }
 
+// Writes predating activation acquire their source positions through
+// the Raft baseline before the worker can dispatch the producer.
+fn applyTestRaftProducerBaseline(db: *@import("antfly_source_root").antfly_sources.physical_db.DB, index: u64) !void {
+    var baseline = (try @import("../artifact_producer_baseline.zig").prepareRaft(std.testing.allocator, db.core.store)) orelse return error.TestUnexpectedResult;
+    defer baseline.deinit();
+    try server_test_adapter.applyOrdered(db, .{ .artifact_publication = baseline.command }, .{ .term = 1, .index = index });
+}
+
 fn testOrderedMixedOutcomes(source_count: usize, document_mask: u8, action: OrderedMixedAction, failing_index: ?usize) !void {
     const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
     const a = std.testing.allocator;
@@ -54442,6 +54450,7 @@ fn testOrderedMixedOutcomes(source_count: usize, document_mask: u8, action: Orde
     var activation: ordered_publication.Command = .{ .mode = .activate, .namespace = catalog.namespace, .authority_epoch = catalog.binding.epoch, .catalog_digest = catalog.binding.digest, .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) };
     activation.publication_digest = activation.digest();
     try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = activation }, .{ .term = 1, .index = 3 });
+    try applyTestRaftProducerBaseline(&db, 4);
     try db.reconfigureEnrichmentRuntimePaused(.{ .enable_without_producers = true, .asset_producer = harness.provider(), .inline_retry_max_attempts = 1 });
     const runtime = db.enrichment_runtime orelse return error.TestUnexpectedResult;
     try std.testing.expect(try runtime.ownership.ensureLease(runtime.clock.nowRealtimeMs()));
@@ -54499,7 +54508,7 @@ fn testOrderedMixedOutcomes(source_count: usize, document_mask: u8, action: Orde
     while (applied < harness.commands.items.len) : (applied += 1) {
         var command = try @import("../artifact_publication_transport_codec.zig").decodeBorrowed(a, harness.commands.items[applied]);
         defer command.deinit();
-        try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = command.command }, .{ .term = 1, .index = 4 + applied });
+        try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = command.command }, .{ .term = 1, .index = 5 + applied });
     }
     harness.action = .pending;
     harness.recovering = true;
@@ -54516,7 +54525,7 @@ fn testOrderedMixedOutcomes(source_count: usize, document_mask: u8, action: Orde
         while (applied < harness.commands.items.len) : (applied += 1) {
             var command = try @import("../artifact_publication_transport_codec.zig").decodeBorrowed(a, harness.commands.items[applied]);
             defer command.deinit();
-            try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = command.command }, .{ .term = 1, .index = 4 + applied });
+            try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = command.command }, .{ .term = 1, .index = 5 + applied });
         }
     }
     var completed: PreparedAssetBatch = .{};
@@ -54771,9 +54780,7 @@ fn testOrderedAssetLifecycle(generated: bool, graph: bool, scenario: enum { reti
         // failure nor a stale accepted target can be recovered by advancing.
         try std.testing.expectError(error.ArtifactPublicationPending, db.reprocessArtifactPage(alloc, "copy", .{}, &posted));
         try std.testing.expect(posted.probe == null and harness.calls == 0);
-        var baseline = (try @import("../artifact_producer_baseline.zig").prepareRaft(alloc, db.core.store)).?;
-        defer baseline.deinit();
-        try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = baseline.command }, .{ .term = 1, .index = 5 });
+        try applyTestRaftProducerBaseline(&db, 5);
         var result = try db.reprocessArtifactPage(alloc, "copy", .{}, &posted);
         defer result.deinit(alloc);
         try std.testing.expectEqual(1, result.reprocessed);
@@ -54805,9 +54812,7 @@ fn testOrderedAssetLifecycle(generated: bool, graph: bool, scenario: enum { reti
         try std.testing.expectError(error.ArtifactPublicationPending, processAsset(runtime, request, &batch, &prepared_sources, &window, &scope));
         try std.testing.expectEqual(0, batch.items.items.len);
         try std.testing.expectEqual(0, harness.provider_calls);
-        var baseline = (try @import("../artifact_producer_baseline.zig").prepareRaft(alloc, db.core.store)).?;
-        defer baseline.deinit();
-        try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = baseline.command }, .{ .term = 1, .index = 4 });
+        try applyTestRaftProducerBaseline(&db, 4);
 
         // A pre-rotation catalog has no invocation fields on the wire.
         // It still needs one dispatch across retries and receipt polling.
