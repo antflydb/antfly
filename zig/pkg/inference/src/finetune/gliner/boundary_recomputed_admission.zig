@@ -59,8 +59,9 @@ fn addWork(a: u64, b: u64) !u64 {
 }
 fn shapeBytes(shape: ml.Shape) !usize {
     if (shape.rank_ > 8 or (shape.dtype != .f32 and shape.dtype != .i32)) return error.InvalidRecomputeShape;
-    for (shape.dims[0..shape.rank_], shape.bounds[0..shape.rank_]) |dim, bound| {
-        if (dim <= 0 or dim > std.math.maxInt(i32) or bound != 0) return error.InvalidRecomputeShape;
+    if (shape.hasBounds()) return error.InvalidRecomputeShape;
+    for (shape.dims[0..shape.rank_]) |dim| {
+        if (dim <= 0 or dim > std.math.maxInt(i32)) return error.InvalidRecomputeShape;
     }
     return seeded.shapeBytes(shape);
 }

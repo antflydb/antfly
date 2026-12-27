@@ -6536,6 +6536,7 @@ fn buildColdNativeWhisper(self: *ColdNativeWhisper, session: Session, allocator:
     try self.program.?.schedule.setHostWorkspaceAllocator(allocator);
     trace.mark("cold.initial_phase");
     if (trace.enabled) std.debug.print("whisper_setup: initial rows={?d} source={} prepared={}\n", .{ initial_rows, initial_source != null, self.program.?.initial != null });
+    if (trace.enabled) std.debug.print("whisper_setup: metadata host_bytes={d} retained_definition_bytes={d} nodes={d}\n", .{ metadata.admittedAmounts().host_scratch_bytes, whisperRetainedDefinitionHostBytes(session) catch 0, self.program.?.schedule.definition.graph.nodeCount() });
     var requirements = @import("prepared_storage_admission.zig").Builder{ .allocator = metadata.allocator() };
     defer requirements.deinit();
     if (session.run_admission) |policy| {

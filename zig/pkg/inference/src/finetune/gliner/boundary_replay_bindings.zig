@@ -77,13 +77,13 @@ fn string(hash: *Sha, value: []const u8) void {
 }
 fn sameShape(a: Shape, b: Shape) bool {
     return a.dtype == b.dtype and a.rank_ == b.rank_ and a.rank_ <= 8 and
-        std.mem.eql(i64, a.dims[0..a.rank_], b.dims[0..b.rank_]) and
-        std.mem.eql(i64, a.bounds[0..a.rank_], b.bounds[0..b.rank_]);
+        std.mem.eql(i64, a.dims[0..a.rank_], b.dims[0..b.rank_]) and Shape.boundsEq(a, b);
 }
 fn maskBytes(shape: Shape, limits: Limits) !usize {
     if (shape.dtype != .f32 or shape.rank_ == 0 or shape.rank_ > 8) return error.InvalidBoundaryReplayShape;
-    for (shape.dims[0..shape.rank_], shape.bounds[0..shape.rank_]) |dim, bound| {
-        if (dim <= 0 or dim > std.math.maxInt(i32) or bound != 0) return error.InvalidBoundaryReplayShape;
+    if (shape.hasBounds()) return error.InvalidBoundaryReplayShape;
+    for (shape.dims[0..shape.rank_]) |dim| {
+        if (dim <= 0 or dim > std.math.maxInt(i32)) return error.InvalidBoundaryReplayShape;
     }
     const bytes = try transfer.shapeBytes(shape);
     if (bytes > limits.max_mask_bytes) return error.BoundaryReplayLimitExceeded;

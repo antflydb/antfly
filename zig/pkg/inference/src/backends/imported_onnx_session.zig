@@ -3520,8 +3520,8 @@ fn specializeGraphDynamicDimsForPlanner(graph: *Graph, fallback_dim: i64) void {
 fn specializeShapeDynamicDimsForPlanner(shape: *ml.graph.Shape, fallback_dim: i64) void {
     for (0..shape.rank()) |axis| {
         if (shape.dims[axis] >= 0) continue;
-        shape.dims[axis] = if (shape.bounds[axis] > 0) @min(shape.bounds[axis], fallback_dim) else fallback_dim;
-        shape.bounds[axis] = 0;
+        shape.dims[axis] = if (shape.bound(@intCast(axis))) |limit| @min(limit, fallback_dim) else fallback_dim;
+        shape.clearBound(@intCast(axis));
     }
 }
 
