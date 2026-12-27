@@ -37,7 +37,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from http.client import HTTPConnection
@@ -12725,6 +12725,8 @@ def _finish_transaction_once(cluster, db, statement):
     expected = {"COMMIT": "committed", "ROLLBACK": "aborted"}[statement]
     try:
         db.execute(statement)
+        if statement == "ROLLBACK":
+            assert db.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
         return
     except psycopg.errors.StatementCompletionUnknown as exc:
         detail = json.loads(exc.diag.message_detail or "{}")
@@ -14129,6 +14131,69 @@ def test_encrypted_raft_session_rollback_retention(monkeypatch, request):
     _check_encrypted_session_expiry(monkeypatch, request, "raft", continuity=True)
 
 
+def _poll_session_probe(connection, begin_if_available, *, timeout_s=None):
+    # An HTTP receipt can resolve the original ROLLBACK while libpq still
+    # reports INERROR. Psycopg's connection context manager would send
+    # COMMIT on return or ROLLBACK on failure, even with autocommit enabled.
+    with closing(connection) as db:
+        if timeout_s is None:
+            return begin_if_available(db)
+        return wait_until(
+            lambda: begin_if_available(db), timeout_s=timeout_s, interval_s=2
+        )
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+@pytest.mark.parametrize("outcome", ["idle", "stale", "aborted", "unresolved"])
+def test_session_probe_closes_without_another_command(monkeypatch, persistent, outcome):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    psycopg = pytest.importorskip("psycopg")
+    tx = "a" * 32
+
+    class Unknown(psycopg.errors.StatementCompletionUnknown):
+        diag = SimpleNamespace(
+            message_detail=json.dumps(dict(transaction_id=tx, retryable=False))
+        )
+
+    # A plain close is the only permitted cleanup. A connection context
+    # would require __exit__ to commit or roll back the failed socket.
+    db = SimpleNamespace(
+        info=SimpleNamespace(
+            port=1001,
+            transaction_status=psycopg.pq.TransactionStatus.IDLE
+            if outcome == "idle"
+            else psycopg.pq.TransactionStatus.INERROR,
+        ),
+        execute=Mock(
+            side_effect=Unknown() if outcome in ("aborted", "unresolved") else None
+        ),
+        close=Mock(),
+    )
+    cluster = SimpleNamespace(pgwire_ports=[1001])
+    observe = Mock(
+        side_effect=AssertionError("unresolved") if outcome == "unresolved" else None
+    )
+    monkeypatch.setitem(globals(), "_observe_transaction_decision", observe)
+
+    def finish(connection):
+        _finish_transaction_once(cluster, connection, "ROLLBACK")
+        return True
+
+    if outcome in ("stale", "unresolved"):
+        with pytest.raises(AssertionError):
+            _poll_session_probe(db, finish, timeout_s=1 if persistent else None)
+    else:
+        assert _poll_session_probe(db, finish, timeout_s=1 if persistent else None)
+    db.execute.assert_called_once_with("ROLLBACK")
+    if outcome in ("aborted", "unresolved"):
+        observe.assert_called_once_with(cluster, 0, tx, "aborted")
+    else:
+        observe.assert_not_called()
+    db.close.assert_called_once_with()
+
+
 def _check_encrypted_session_expiry(monkeypatch, request, backend, *, continuity=False):
     from encrypted_volumes import encrypted_image
 
@@ -14170,8 +14235,16 @@ def _check_encrypted_session_expiry(monkeypatch, request, backend, *, continuity
                     try:
                         db.execute("BEGIN")
                     except psycopg.errors.TooManyConnections:
+                        assert (
+                            db.info.transaction_status
+                            == psycopg.pq.TransactionStatus.IDLE
+                        )
                         denials.append(time.monotonic_ns() - started)
                         return False
+                    assert (
+                        db.info.transaction_status
+                        == psycopg.pq.TransactionStatus.INTRANS
+                    )
                     admissions.append(
                         (
                             time.monotonic_ns() - started,
@@ -14198,14 +14271,13 @@ def _check_encrypted_session_expiry(monkeypatch, request, backend, *, continuity
                             f"startup_ns={time.monotonic_ns() - connecting}"
                         )
                         raise
-                    with connection as db:
-                        connections.append(
-                            (
-                                time.monotonic_ns() - connecting,
-                                cluster.pgwire_ports.index(db.info.port) + 1,
-                            )
+                    connections.append(
+                        (
+                            time.monotonic_ns() - connecting,
+                            cluster.pgwire_ports.index(connection.info.port) + 1,
                         )
-                        return begin_if_available(db)
+                    )
+                    return _poll_session_probe(connection, begin_if_available)
 
                 assert not begin_on_new_connection(), "session limit was ignored"
                 cluster.restart_cold_majority(
@@ -14231,10 +14303,9 @@ def _check_encrypted_session_expiry(monkeypatch, request, backend, *, continuity
             else:
                 # Observe the replacement owner's quota on one connection,
                 # independently of repeated authentication and discovery.
-                with cluster.connect() as probe:
-                    assert wait_until(
-                        lambda: begin_if_available(probe), timeout_s=150, interval_s=2
-                    ), cluster.debug_logs()
+                assert _poll_session_probe(
+                    cluster.connect(), begin_if_available, timeout_s=150
+                ), cluster.debug_logs()
             released, issuer = admissions[0]
             initial_denials = len(denials)
             assert issuer != owner
@@ -14254,11 +14325,11 @@ def _check_encrypted_session_expiry(monkeypatch, request, backend, *, continuity
                 # Keep one new socket through the successful probe's rollback
                 # retention. Only SQLSTATE 53300 is pollable. Never replay a
                 # statement after a connection, scope or uncertain outcome error.
-                with cluster.connect() as second:
-                    second_start = time.monotonic_ns() - started
-                    assert wait_until(
-                        lambda: begin_if_available(second), timeout_s=90, interval_s=2
-                    ), cluster.debug_logs()
+                second = cluster.connect()
+                second_start = time.monotonic_ns() - started
+                assert _poll_session_probe(second, begin_if_available, timeout_s=90), (
+                    cluster.debug_logs()
+                )
             if backend == "quepaxa" or continuity:
                 assert len(denials) > initial_denials, (
                     "rollback retention was not exercised"
