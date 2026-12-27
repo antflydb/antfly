@@ -28,6 +28,7 @@ from pathlib import Path
 from recovery.archives import (
     PLAIN_AFE_PAYLOADS,
     lite_probe_digest,
+    require_restore_envelope,
     valid_archive_size,
     valid_lite_recovery,
     valid_lite_restore,
@@ -437,13 +438,6 @@ _REPORT_FIELDS = {
     "started_at",
     "completed_at",
 }
-_LITE_PROTECTION = {
-    "sha256",
-    "key_dependency",
-    "cipher",
-    "envelope_cipher",
-    "wrapping_key_id",
-}
 
 
 def _verify_lite(report):
@@ -452,13 +446,7 @@ def _verify_lite(report):
     restore = report["lite_restore"]
     original = report["original_archive"]
     for stream, key in ((original, "original"), (archive, "replacement")):
-        if stream.keys() != _LITE_PROTECTION | {
-            "stream_id",
-            "size_bytes",
-            "payload_format",
-        }:
-            raise ValueError("unexpected kind archive evidence")
-        EnvelopeDependency.read(stream, "afe", required=True)
+        require_restore_envelope(stream, "afe", required=True)
         binary_digest(stream["sha256"])
         if (
             stream["payload_format"] not in PLAIN_AFE_PAYLOADS
@@ -467,9 +455,7 @@ def _verify_lite(report):
             or stream["wrapping_key_id"] != key
         ):
             raise ValueError("invalid kind archive rotation input")
-    if file.keys() != _LITE_PROTECTION | {"file_id", "documents"}:
-        raise ValueError("unexpected kind file evidence")
-    EnvelopeDependency.read(file, "aflite", required=True)
+    require_restore_envelope(file, "aflite", required=True)
     if (
         report["rejections"] != LITE_REJECTIONS
         or original["stream_id"] == archive["stream_id"]

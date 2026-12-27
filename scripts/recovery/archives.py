@@ -48,11 +48,28 @@ from .key_dependency import (
 PLAIN_AFE_PAYLOADS = frozenset({"embedded", "other"})
 
 
+_RESTORE_PROTECTION = frozenset(
+    {"sha256", "cipher", "envelope_cipher", "wrapping_key_id"}
+)
+_RESTORE_STREAM = _RESTORE_PROTECTION | {"stream_id", "size_bytes", "payload_format"}
+_RESTORE_FILE = _RESTORE_PROTECTION | {"file_id", "documents"}
+
+
+def require_restore_envelope(row, fmt, *, required=False):
+    """Validate the published drill receipt, never a raw native inventory row."""
+    # Older restores can omit the descriptor. Never silently project away
+    # additional wrappers or cipher claims from a replayed receipt.
+    fields = _RESTORE_FILE if fmt == "aflite" else _RESTORE_STREAM
+    if not isinstance(row, dict) or row.keys() - {"key_dependency"} != fields:
+        raise ValueError("unexpected recovery envelope fields")
+    EnvelopeDependency.read(row, fmt, required=required)
+
+
 def valid_lite_recovery(proof):
     """The closed recovery destination was authenticated and fully scanned."""
     if isinstance(proof, dict):
         try:
-            EnvelopeDependency.read(proof, "aflite")
+            require_restore_envelope(proof, "aflite")
         except (KeyError, ValueError, TypeError):
             return False
     return (
@@ -232,7 +249,7 @@ def archive_bindings(copy, fmt, *, local):
 def match_archive_payload(pin, report, copy):
     archive = report["archive"]
     managed = "managed_checks_sha256" in pin
-    EnvelopeDependency.read(
+    require_restore_envelope(
         archive, "managed_afe" if managed else "afe", required=managed
     )
     if (

@@ -10528,6 +10528,18 @@ def pinned_s3_versions(inventories, tmp_path):
     return plan, reports, receipts, verify
 
 
+@pytest.mark.parametrize("section", ["archive", "file_protection"])
+def test_s3_restore_rejects_unreconciled_wrappers(pinned_s3_versions, section):
+    _, _, receipts, verify = pinned_s3_versions
+    row = receipts[0] if section == "archive" else receipts[0]["lite_restore"]
+    row[section]["wrappers"] = [{"wrapping_key_id": "retired"}]
+    report = verify()
+    assert report["status"] == evidence.UNVERIFIED
+    assert "dependency_manifest" not in report
+    audited = next(row for row in report["scopes"] if row["id"] == "s3")
+    assert audited["archive_recovery_count"] == 1
+
+
 def test_fleet_pins_individual_restore_receipts_before_first_audit(
     pinned_s3_versions, tmp_path, monkeypatch
 ):
