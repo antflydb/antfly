@@ -14374,6 +14374,121 @@ passed. The failed steps are `finetune-tests` (no matching test) and the
 quant kernel codegen compile exceeding its declared memory bound. `zig
 build check` passed on the laptop.
 
+## Whisper on Metal: the Q8_0 transcript, where the plan's extra memory lives, and the PyTorch gaps by stage, 2026-12-27
+
+`w3` is the non-plan decoder (wolfspider baseline), `r6` this section's
+tree before its one fix (ReleaseFast, `-Dstrip=true`). Debug builds for
+the per-operation comparisons: `do` is 17e359383f's parent (Q8_0 still on
+the non-plan decoder), `dn` this tree, both with a temporary per-operation
+hash (`cb.toFloat32` of each step value, Wyhash; not committed).
+
+### The Q8_0 dense transcript
+
+Q8_0 large-v3-turbo, 5 s clip, pipelining off, every step of every layer
+(q, self attention, cross q, cross attention, cross projection, normed
+residuals, GELU, fc2, logits; 660 values):
+
+| Plan configuration | Values differing from the non-plan decoder |
+|--------------------|-------------------------------------------|
+| default (half cross K/V) | from the first layer's cross attention on (2.8346e-3 against 2.8335e-3) |
+| `ANTFLY_WHISPER_METAL_DISABLE_HALF_CROSS_CACHE=1` (F32 cross K/V) | 0 |
+
+So no plan kernel computes a different value: with the non-plan decoder's
+F32 cross K/V the plan is bit-identical. The non-plan decoder kept Q8_0
+cross K/V in F32 (64 F32 planes on large-v3, 8 on turbo in the buffer
+trace); the plan stores them in half, as it does for float16 and F32
+checkpoints and as whisper.cpp does for every checkpoint.
+
+The dense clip still differs with F32 cross K/V (`d0306c95`, 494 words).
+The first differing step has identical logits on both sides (hash
+`fbb9bc2d`): the non-plan decoder drew the token on the host, the plan
+draws it on the device, as both decoders do for float16 and F32
+checkpoints. The difference is the sampler, in a temperature 0.2 retry of
+the third window; every greedy attempt matches.
+
+Reference: the clip's script (`dense.txt`), word error rate over the
+matched prefix:
+
+| Decoder | Transcript | Words | WER against the script |
+|---------|-----------|-------|------------------------|
+| plan (default) | `d50b62ea` | 482 | 8.1% |
+| non-plan (`w3`) | `f5e9e14a` | 483 | 8.4% |
+| whisper.cpp Q8_0, greedy (`-bs 1 -bo 1`) | | 4 | stops after the first words |
+
+whisper.cpp gives the same 17, 77 and 489 words as ours on 5, 30 and
+180 s (Q8_0 converted with `whisper-quantize`, kept at
+`ggerganov/whisper.cpp-q8_0`), and 4 words on the dense clip with both
+Q8_0 and float16. The plan's output is reference-validated against the
+script, not bit-matched to the non-plan decoder; the default stays half
+cross K/V.
+
+That comparison found a bug: the F32 cross K/V opt-out failed every
+Q8_0 request with `InvalidPreparedDecoderOutput`. A V plane's reference
+spans the plane while its offset counts from the bank's buffer, so
+`preparedDecoderOutputCompatible` refused it. Extents are now measured
+against the owning buffer (test "Metal prepared decoder output accepts
+either plane of an F32 K/V pair"); 5 s and 30 s give `59e3d794` and
+`45df3ec9` with the opt-out.
+
+### Where the extra memory is
+
+Owned Metal buffers at the request's high-water mark
+(`ANTFLY_METAL_TRACE_BUFFER_ALLOC_MIN_MB=0.0625`, large-v3 30 s,
+wolfspider): plan 3,479 MiB, non-plan 3,397 MiB. The plan's high-water
+mark is at slab allocation, with the encoder's activations still held by
+the deferred encoder frame (two 21.98, four 14.66, one 11.25 MiB); the
+non-plan decoder's is in the decode phase. The process peaks are only
+8 to 12 MB apart (3,753 and 3,757 against 3,745), because private pages
+commit on first write. Two ways of keeping the slabs out of the encoder's
+window changed the process peak by no more than run-to-run noise:
+
+| Change | turbo | large-v3 |
+|--------|-------|----------|
+| wait for the encoder frame before the slabs (previous section) | 9 to 38 MB below non-plan, 2 ms slower at 5 s | peak unchanged, 9 ms slower at 5 s |
+| release the self-attention banks' pages until the cross frame finishes (`setPurgeableState`, stinkbug) | 0 to 4 MB | not measured |
+
+Neither is kept. The worker's footprint at rest (`footprint`, turbo,
+stinkbug, after five requests): plan 1,761 MB against 1,752 MB; the
+difference is untagged VM (Zig heap, 17 against 11 MB) and malloc (51
+against 49 MB). The plan's host metadata (`ANTFLY_WHISPER_TRACE_SETUP=1`
+with a temporary print): per request 2.1 MB on turbo (4 decoder layers,
+180 nodes) and 5.9 MB on small (12 layers, 516 nodes), plus retained
+definitions of 1.06 and 2.87 MB. About 0.5 MB a layer a request and
+0.25 MB a layer retained, so about 15 and 8 MB on large-v3 (inferred, not
+measured). That is the size of the remaining excess; the largest pieces
+are graph and descriptor arrays grown by doubling (one descriptor is 704
+bytes, one node 376) and per-node preparation state. Not closed.
+
+### Against PyTorch MPS float16, by stage
+
+Wolfspider, one session, `r6`:
+
+| Size | Clip | Plan | PyTorch | Plan encoder frame (GPU) | PyTorch encoder |
+|------|------|------|---------|--------------------------|-----------------|
+| small | 5 s | 85.8 | 85.0 | 37.2 | 37.0 |
+| | 30 s | 194.9 | 201.6 | | 37.1 |
+| medium | 5 s | 223.2 | 219.6 | 117.0 | 115.5 |
+| | 30 s | 491.4 | 500.4 | | 115.5 |
+
+The encoder is within 1.3% of PyTorch's. At 30 s the plan is ahead by 3
+and 2%. At 5 s it is 0.9% (small) and 1.6% (medium) behind; the rest is
+the cross K/V frame (4.8 ms small, 15.9 ms medium, GPU) and the prompt
+frame (3.9 ms small), which PyTorch spends inside its first decoder step.
+Tried on small 5 s, encoder frame (stinkbug): 64x64, 64x32 and 32x128
+float16 encoder tiles instead of 32x64 (-0.3 to +0.5 ms), and half
+encoder activations (`ANTFLY_WHISPER_METAL_ENCODER_HALF_ACTIVATIONS=1`,
+-0.6 ms, other numerics). Not kept; the 5 s gaps are not closed.
+
+### Tests
+
+Debug, `-Dstrip=true`, stinkbug: `"either plane of an F32 K/V pair"
+whisper Whisper transcription "half-store projection" "Metal planned"
+"Metal packed assigned pair and QKV" embedding "layer norm slot" quant`.
+The inference binary: 1,546 selected, 1,443 passed, 103 skipped. Every
+other binary's selected tests passed; the failed steps are
+`finetune-tests` (no matching test) and the quant kernel codegen compile
+over its memory bound. `zig build check` passed on the laptop.
+
 ## Not done
 
 - **Gemma 4 multimodal and short requests on Metal** (see Gemma 4 on
