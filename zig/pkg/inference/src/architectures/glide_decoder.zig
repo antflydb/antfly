@@ -741,7 +741,7 @@ const Forward = struct {
         if (rotary_dim == 0 or rotary_dim != expected_rotary) return error.UnsupportedGlideRope;
 
         if (comptime build_options.enable_cuda) {
-            if (self.hand_built and fused != null and cb.isDirect(.cuda) and head_dim == 256 and m == n and n >= 1024) {
+            if (self.hand_built and fused != null and cb.isDirect(.cuda) and head_dim == 256 and m == n and n >= 1024 and n <= max_projection_rows) {
                 if (try self.fullAttentionCuda(hidden, layer, queries, heads, kv_heads)) |out| {
                     fused.?.* = true;
                     return out;
@@ -1179,7 +1179,7 @@ const Forward = struct {
         const norm_w = try self.weight(layer, "linear_attn.norm.weight");
         defer cb.free(norm_w);
         const Residual = @import("../ops/cuda/gated_projection.zig").Residual;
-        const matrix = if (fused != null and n >= 1024) try self.weight(layer, "linear_attn.out_proj.weight") else null;
+        const matrix = if (fused != null and n >= 1024 and n <= max_projection_rows) try self.weight(layer, "linear_attn.out_proj.weight") else null;
         defer if (matrix) |weight_ct| cb.free(weight_ct);
         const projection: ?Residual = opt: {
             const plan = (try Residual.bind(cb, hidden, matrix orelse break :opt null, n, dims.value_dim, dims.hidden_size)) orelse break :opt null;

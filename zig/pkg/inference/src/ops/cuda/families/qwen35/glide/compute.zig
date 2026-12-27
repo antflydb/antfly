@@ -144,10 +144,13 @@ pub fn sharedProjections(comptime count: usize, cb: *const ops.ComputeBackend, i
 }
 
 /// Rows the staged F16 projections and the residual output projection
-/// (`gated_projection.Residual`) take: 16,384, where they were qualified;
-/// `ANTFLY_GLIDE_CUDA_SHARED_ROWS` raises it for measurement.
+/// (`gated_projection.Residual`) take: every row the recurrence takes
+/// (262,144). They were first qualified to 16,384; past it the Decider
+/// projected each weight from its own F32-to-F16 conversion, and staging
+/// the input once took 38,912 tokens from 8.06 to 7.08 s with the same
+/// probabilities. `ANTFLY_GLIDE_CUDA_SHARED_ROWS` lowers it.
 pub fn sharedRowLimit() usize {
-    const raw = platform.env.getenvUsize("ANTFLY_GLIDE_CUDA_SHARED_ROWS") orelse return 16384;
+    const raw = platform.env.getenvUsize("ANTFLY_GLIDE_CUDA_SHARED_ROWS") orelse return 262144;
     return @min(raw, 262144);
 }
 
