@@ -1133,7 +1133,9 @@ pub const Rows = struct {
     }
 
     pub fn deinit(self: *Rows) void {
-        if (!self.committed) self.append.abort();
+        // After a commit this releases only the staging metadata, which a
+        // step of more pages than the staging keeps inline allocates.
+        self.append.abort();
         if (self.logits) |t| self.cb.free(t);
         for (&self.next) |*kinds| for (kinds) |*candidate| if (candidate.*) |tensor| {
             self.cb.free(tensor);
@@ -1441,8 +1443,8 @@ fn adoptHistories(cb: *const ComputeBackend, seq: *Sequence, next: *[visit_count
 pub fn append(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, seq: *Sequence, input: Input) !CT {
     const rows = try validateInput(model, seq, input);
     var kv_append = try seq.pages.prepareAppend(rows);
-    var committed = false;
-    defer if (!committed) kv_append.abort();
+    // `abort` after a commit releases the staging metadata only.
+    defer kv_append.abort();
     var state: Step = .{ .cb = cb, .raw_cb = cb, .allocator = allocator, .model = model, .seq = seq, .append = &kv_append, .position = @intCast(seq.position()), .rows = rows, .wide = true };
     defer state.deinit();
     try state.uploadPageIds();
@@ -1452,7 +1454,6 @@ pub fn append(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *c
     errdefer cb.free(logits);
     if (framed) try cb.decoderRuntimeSubmitAndWaitFrame();
     kv_append.commit();
-    committed = true;
     adoptHistories(cb, seq, &state.next);
     return logits;
 }
@@ -1464,8 +1465,8 @@ pub fn appendPlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, all
     const text = model.text;
     const rows = try validateInput(model, seq, input);
     var kv_append = try seq.pages.prepareAppend(rows);
-    var committed = false;
-    defer if (!committed) kv_append.abort();
+    // `abort` after a commit releases the staging metadata only.
+    defer kv_append.abort();
     const position: usize = seq.position();
     var attempt: usize = 0;
     while (true) : (attempt += 1) {
@@ -1482,7 +1483,6 @@ pub fn appendPlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, all
             };
             state.deinit();
             kv_append.commit();
-            committed = true;
             adoptHistories(cb, seq, &detached);
             return raw_logits;
         };
