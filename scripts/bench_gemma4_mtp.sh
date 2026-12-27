@@ -48,7 +48,6 @@ Environment:
   MTP_MATERIALIZE_REPLAY=auto|0|1
   MTP_DEDICATED_RUNTIME=auto|0|1
   MTP_VERIFY_DEVICE_RESULT=auto|0|1
-  MTP_MASKED_SELECT_HIDDEN_FUSION=auto|0|1
   MTP_POSITION_MODE=target_constant|target_absolute|legacy_one
   MTP_TARGET_HIDDEN_SOURCE=final|pre_norm
   MTP_CONCAT_ORDER=embedding_activation|activation_embedding
@@ -105,7 +104,6 @@ MTP_ASSISTANT_REPLAY="${MTP_ASSISTANT_REPLAY:-auto}"
 MTP_MATERIALIZE_REPLAY="${MTP_MATERIALIZE_REPLAY:-auto}"
 MTP_DEDICATED_RUNTIME="${MTP_DEDICATED_RUNTIME:-auto}"
 MTP_VERIFY_DEVICE_RESULT="${MTP_VERIFY_DEVICE_RESULT:-auto}"
-MTP_MASKED_SELECT_HIDDEN_FUSION="${MTP_MASKED_SELECT_HIDDEN_FUSION:-auto}"
 MTP_POSITION_MODE="${MTP_POSITION_MODE:-}"
 MTP_TARGET_HIDDEN_SOURCE="${MTP_TARGET_HIDDEN_SOURCE:-}"
 MTP_CONCAT_ORDER="${MTP_CONCAT_ORDER:-}"
@@ -228,9 +226,6 @@ run_case() {
     fi
     if [[ "$MTP_VERIFY_DEVICE_RESULT" != "auto" ]]; then
       env_args+=("ANTFLY_GEMMA4_MTP_VERIFY_DEVICE_RESULT=$MTP_VERIFY_DEVICE_RESULT")
-    fi
-    if [[ "$MTP_MASKED_SELECT_HIDDEN_FUSION" != "auto" ]]; then
-      env_args+=("ANTFLY_GEMMA4_MTP_MASKED_SELECT_HIDDEN_FUSION=$MTP_MASKED_SELECT_HIDDEN_FUSION")
     fi
     if [[ -n "$MTP_POSITION_MODE" ]]; then
       env_args+=("ANTFLY_GEMMA4_MTP_POSITION_MODE=$MTP_POSITION_MODE")
@@ -459,17 +454,6 @@ headers = [
     "draft_mtp_preproject_fused_bf16_weight_hits",
     "draft_mtp_preproject_fused_f16_weight_hits",
     "draft_mtp_preproject_fused_fallbacks",
-    "draft_mtp_masked_select_fused_hits",
-    "draft_mtp_masked_select_fused_f32_weight_hits",
-    "draft_mtp_masked_select_fused_bf16_weight_hits",
-    "draft_mtp_masked_select_fused_f16_weight_hits",
-    "draft_mtp_masked_select_fused_fallbacks",
-    "draft_mtp_masked_select_hidden_fused_hits",
-    "draft_mtp_masked_select_hidden_fused_bf16_hits",
-    "draft_mtp_masked_select_hidden_multiblock_hits",
-    "draft_mtp_masked_select_hidden_fused_fallbacks",
-    "draft_mtp_masked_argmax_hits",
-    "draft_mtp_masked_argmax_fallbacks",
     "draft_kv_attempts",
     "draft_kv_successes",
     "draft_kv_reads",
@@ -669,17 +653,6 @@ for stem in sorted(stems):
         draft_field("mtp_preproject_fused_bf16_weight_hits"),
         draft_field("mtp_preproject_fused_f16_weight_hits"),
         draft_field("mtp_preproject_fused_fallbacks"),
-        draft_field("mtp_masked_select_fused_hits"),
-        draft_field("mtp_masked_select_fused_f32_weight_hits"),
-        draft_field("mtp_masked_select_fused_bf16_weight_hits"),
-        draft_field("mtp_masked_select_fused_f16_weight_hits"),
-        draft_field("mtp_masked_select_fused_fallbacks"),
-        draft_field("mtp_masked_select_hidden_fused_hits"),
-        draft_field("mtp_masked_select_hidden_fused_bf16_hits"),
-        draft_field("mtp_masked_select_hidden_multiblock_hits"),
-        draft_field("mtp_masked_select_hidden_fused_fallbacks"),
-        draft_field("mtp_masked_argmax_hits"),
-        draft_field("mtp_masked_argmax_fallbacks"),
         draft_field("device_kv_attempts"),
         draft_field("device_kv_successes"),
         draft_field("device_kv_reads"),
