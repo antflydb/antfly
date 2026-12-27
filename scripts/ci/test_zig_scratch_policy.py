@@ -473,7 +473,19 @@ def root_signing_calls(source):
     pairs = delimiter_pairs(ts)
     skip = -1
     functions = []
-    signer_types = {"State", "PqIdentity", "Proof"}
+    signer_types = {
+        "State",
+        "PqIdentity",
+        "Proof",
+        "ConsensusProof",
+        "Receipt",
+        "ReadyReceipt",
+        "CertifiedPreparation",
+        "SignedSnapshotParent",
+        "SignedPreparation",
+        "SignedPage",
+        "SignedPageRequest",
+    }
     aliases = []
     references = []
     for i, token in enumerate(ts):
@@ -512,13 +524,11 @@ def root_signing_calls(source):
             arity = argument_count(ts, pairs, i + 1) if ts[i + 1].value == "(" else None
             yield owner, ts[i - 2].value + ".signWithReplacement", arity
             continue
-        # State.sign takes one argument, Proof.sign and PqIdentity.sign
-        # take two. An explicit self adds one more, including through an
-        # alias. Counting by arity also covers inferred receiver types.
+        # Count all arities. ConsensusProof.sign takes four arguments,
+        # and schema and checkpoint receipts take up to seven. Inferred
+        # receivers and new adapters must not escape review by adding context.
         if ts[i + 1].value == "(":
-            arity = argument_count(ts, pairs, i + 1)
-            if 1 <= arity <= 3:
-                yield owner, ts[i - 2].value, arity
+            yield owner, ts[i - 2].value, argument_count(ts, pairs, i + 1)
             continue
         # A function pointer can be invoked under any name. Include bound
         # references and callbacks but skip unrelated numeric sign fields.
@@ -794,6 +804,29 @@ class HybridProofPolicy(unittest.TestCase):
             ],
         )
 
+    def test_contextual_proof_writers_require_review(self):
+        source = """
+            const Adapter = detached.ConsensusProof;
+            test "fixture" { _ = try Adapter.sign(family, root, pq, message); }
+            fn attest() !void {
+                _ = try detached.ConsensusProof.sign(family, root, pq, try digest(x, y));
+                _ = try @field(Adapter, "sign")(family, root, pq, digest(x, y),);
+                _ = try signer.sign(a, b, c, d, e, f, g, h);
+                _ = try prepared.sign();
+                register(Adapter.sign);
+            }
+        """
+        self.assertEqual(
+            list(root_signing_calls(source)),
+            [
+                ("attest", "ConsensusProof", 4),
+                ("attest", "Adapter", 4),
+                ("attest", "signer", 8),
+                ("attest", "prepared", 0),
+                ("attest", "Adapter", None),
+            ],
+        )
+
     def test_loaded_root_signer_inventory(self):
         # Counting primitive KeyPair references alone misses new proof issuance
         # via an existing signing identity. Pin the calling adapter as well
@@ -896,6 +929,8 @@ class HybridProofPolicy(unittest.TestCase):
                 ("boot", "SignedBinding", 2, 1),
             ],
             server + "api/kernel_owner_source.zig": [
+                ("attestSchemaBootstrapAtRoot", "CertifiedPreparation", 4, 1),
+                ("attestSnapshotParentMode", "SignedSnapshotParent", 6, 1),
                 ("initializeRelationBindingForDescriptor", "SignedBinding", 2, 1),
                 ("adoptedRelationBindingForDescriptorAtRoot", "SignedBinding", 2, 1),
                 ("replaceNativeEmptyImageAtRoot", "SignedBinding", 2, 1),
@@ -910,6 +945,8 @@ class HybridProofPolicy(unittest.TestCase):
                 ("sign", "proof", 2, 7),
             ],
             server + "api/native_backup_repository.zig": [
+                ("sign", "mldsa", 4, 1),
+                ("sign", "slhdsa", 4, 1),
                 ("publish", "Invocation", None, 1),
             ],
             server + "api/relational_fk_generation_publication.zig": [
@@ -931,6 +968,7 @@ class HybridProofPolicy(unittest.TestCase):
                 ("sign", "proof", 2, 2),
             ],
             server + "api/sql/catalog/relation_lifetimes.zig": [
+                ("sign", "common_relation_owner_authority", 6, 1),
                 ("ownerMinter", "Bridge", None, 1),
             ],
             server
@@ -938,12 +976,19 @@ class HybridProofPolicy(unittest.TestCase):
                 ("verifySelinuxChallengeWire", "Approval", 2, 1),
             ],
             server + "api/sql/triggers/authority.zig": [
+                ("sign", "authority", 5, 1),
                 ("minter", "Bridge", None, 1),
             ],
             server + "data/managed_replica.zig": [
                 ("ticketRequest", "request", 2, 1),
             ],
             server + "data/runtime.zig": [
+                ("approveCheckpointActivation", "signer", 6, 1),
+                ("nativeCanceledRestoreDrainOperation", "Receipt", 5, 1),
+                ("nativePrimaryRetirementDrainOperation", "Receipt", 5, 1),
+                ("raftIndexRecoverControl", "grant", 4, 1),
+                ("signCheckpointOffer", "signer", 6, 1),
+                ("stageNativeReturnBundle", "Receipt", 4, 1),
                 ("resolveCheckpointAuthority", ")", 2, 1),
                 ("approveCheckpointActivation", ")", 2, 1),
                 ("runManagedCheckpointProofRollout", ")", 2, 1),
@@ -990,6 +1035,7 @@ class HybridProofPolicy(unittest.TestCase):
                 ("countersignRead", "read", 2, 1),
             ],
             meta + "native_primary_readiness.zig": [
+                ("signProof", "Receipt", 5, 1),
                 ("sign", "family", 2, 1),
             ],
             meta + "native_restore_acceptance.zig": [
@@ -1021,6 +1067,10 @@ class HybridProofPolicy(unittest.TestCase):
                 ("signQuePaxa", "proof", 2, 1),
             ],
             meta + "schema_validation/ledger.zig": [
+                ("bootstrapRequest", "CertifiedPreparation", 4, 1),
+                ("bootstrapRequest", "SignedPreparation", 7, 2),
+                ("parentRequest", "SignedSnapshotParent", 6, 1),
+                ("preparation", "SignedPreparation", 7, 1),
                 ("signed", "SignedNativeObservation", 3, 1),
                 ("signed", "SignedRaftObservation", 3, 1),
             ],
@@ -1043,6 +1093,13 @@ class HybridProofPolicy(unittest.TestCase):
                 ("signHybrid", "native_reporter", 2, 1),
             ],
             meta + "storage/apply_store.zig": [
+                ("runManagedHiddenTableRecovery", "principal_authority", 6, 11),
+                ("testInitialFkHiddenPlacement", "SignedPageRequest", 6, 2),
+                ("testSchemaRootAdoption", "CertifiedPreparation", 4, 1),
+                ("testSchemaRootAdoption", "SignedPreparation", 7, 1),
+                ("testSchemaValidationProof", "CertifiedPreparation", 4, 1),
+                ("testSchemaValidationProof", "SignedPreparation", 7, 4),
+                ("testSchemaValidationProof", "SignedSnapshotParent", 6, 1),
                 ("resignSchemaReceipt", "proof", 2, 1),
                 ("testSchemaValidationProof", "proof", 2, 9),
                 ("testNativeClaimDelivery", "proof", 2, 7),
@@ -1073,9 +1130,11 @@ class HybridProofPolicy(unittest.TestCase):
                 ("signSource", "Receipt", 3, 1),
             ],
             server + "standalone/runtime.zig": [
+                ("exerciseStandalonePolicyPublication", "authority", 6, 2),
                 ("ensureNativeReporterVerifier", "proof", 3, 1),
             ],
             "antfly-embedded/src/sql/trigger_native_admission_test.zig": [
+                ("sign", "authority", 5, 2),
                 ("ownerAuthorityFixture", "DynamicSigner", None, 1),
                 ("checkPreparationAuthority", "Signer", None, 1),
                 ("checkStatementOnlyReceipt", "Signer", None, 1),
@@ -1090,6 +1149,101 @@ class HybridProofPolicy(unittest.TestCase):
             "antfly-embedded/src/system_catalog/security_labels.zig": [
                 ("sign", "codec", 3, 1),
                 ("approve", "Approval", 2, 1),
+            ],
+            "antfly-embedded/src/storage/db/row_policy_bundle.zig": [
+                ("measureTenantPolicy", "role_authority", 6, 1),
+            ],
+            "antfly-embedded/src/storage/db/row_policy_schema_pair_test.zig": [
+                ("token", "authority", 6, 1),
+            ],
+            "antfly-embedded/src/usermgr/user_manager.zig": [
+                ("signManagedSqlGrant", "authority", 6, 1),
+                ("signRowPolicyRolesImpl", "authority", 6, 1),
+                ("signRowPolicySqlRolesAuthorized", "authority", 6, 1),
+            ],
+            server + "api/http_server.zig": [
+                ("rowPolicyWriteProofForPurpose", "provider", 7, 1),
+                ("signRowPolicyPrincipal", "authority", 6, 1),
+                ("signRowPolicyPrincipal", "row_policy_authority", 6, 1),
+            ],
+            server + "api/httpx_handler.zig": [
+                ("internalReplicationSnapshotAttestation", "driver", 4, 1),
+            ],
+            server + "api/native_point_client.zig": [
+                ("restoreRead", "authority", 6, 1),
+                ("writeToOwners", "authority", 6, 1),
+            ],
+            server + "api/replication_subscription_apply.zig": [
+                ("makePageCommand", "signer", 4, 1),
+            ],
+            server + "api/replication_subscription_capture.zig": [
+                ("sealBootstrap", "signer", 4, 1),
+            ],
+            server + "api/sql/execution/authorization_runtime.zig": [
+                ("sign", "prior", 7, 2),
+            ],
+            server + "api/sql/execution/execution.zig": [
+                ("partitionReadProof", "authority", 6, 1),
+            ],
+            server + "api/sql/execution/policy_integrity_reads.zig": [
+                ("authorize", "provider", 7, 1),
+            ],
+            server
+            + "api/sql/testing/lifecycle/sql_replication_catalog_integration_test.zig": [
+                ("verifyRemoteSubscriptionSigner", "signer", 4, 1),
+            ],
+            server + "data/fk_retirement_worker.zig": [
+                ("fetch", "SignedPageRequest", 6, 1),
+            ],
+            server + "data/quepaxa_replica.zig": [
+                ("signSuccessorReadiness", "ReadyReceipt", 4, 1),
+            ],
+            server + "data/quepaxa_table.zig": [
+                ("attestSplitCutover", "Receipt", 6, 1),
+            ],
+            meta + "http_client.zig": [
+                ("forwardSystemCatalogWithControl", "authority", 6, 1),
+                ("prepareSchemaValidationGrant", "authority", 6, 1),
+                ("readSystemCatalog", "authority", 6, 1),
+                ("submitQueryPopulationJob", "authority", 6, 1),
+                ("submitScopeRetirementWithControl", "authority", 6, 1),
+                ("submitTableRetirementWithControl", "authority", 6, 1),
+            ],
+            meta + "http_server.zig": [
+                ("expectCatalogAdministrativeGrants", "authority", 6, 2),
+            ],
+            meta + "quepaxa_split_cutover.zig": [
+                ("sign", "ConsensusProof", 4, 1),
+            ],
+            meta + "quepaxa_successor_plan.zig": [
+                ("sign", "ConsensusProof", 4, 1),
+            ],
+            meta + "quepaxa_successor_reconciliation.zig": [
+                ("execute", "authority", 6, 1),
+            ],
+            meta + "schema_validation/root_epoch.zig": [
+                ("signQuePaxaReplay", "ConsensusProof", 4, 1),
+            ],
+            meta + "schema_validation/source_outbox.zig": [
+                ("initForOwner", "SignedSnapshotParent", 6, 1),
+            ],
+            meta + "server.zig": [
+                ("exerciseMetadataAdminListener", ")", 6, 1),
+            ],
+            transport + "managed_checkpoint_signer.zig": [
+                ("signOffer", "self", 6, 1),
+            ],
+            transport + "managed_snapshot_peer.zig": [
+                ("signCheckpoint", "owner", 6, 1),
+            ],
+            server + "replication/return_readiness.zig": [
+                ("sign", "ConsensusProof", 4, 1),
+            ],
+            server + "storage/backup_repository.zig": [
+                ("attestPublication", "signer", 4, 1),
+            ],
+            server + "storage/hot_standby/db_integration_test.zig": [
+                ("exerciseRowPolicyRestart", "row_policy_authority_mod", 6, 1),
             ],
         }
         for path, calls in adapters.items():
@@ -1514,6 +1668,8 @@ class HybridProofPolicy(unittest.TestCase):
             [
                 (fixture, "exerciseCatalogRuntime", "sign:ed25519"),
                 (fixture, "exerciseCatalogRuntime", "sign:)/1"),
+                (fixture, "exerciseCatalogRuntime", "sign:SignedPage/6"),
+                (fixture, "exerciseCatalogRuntime", "sign:SignedPage/6"),
                 (tls, "verifyMldsa87", "mldsa87"),
                 (tls, "verifyEd25519", "ed25519"),
                 (client, "clientHello", "sign:ecdsa"),
@@ -1871,6 +2027,49 @@ class HybridProofPolicy(unittest.TestCase):
                     self.assertTrue(verify.endswith(f"catchreturnerror.{failure};}}"))
                 else:
                     self.assertIn("try" + call, verify)
+
+    def test_quepaxa_schema_replay_authenticates_current_and_retained_epochs(self):
+        # A signature verifies the assignment, but only the enrollment row
+        # identifies which ML-DSA key could authorize that historical cut.
+        root = ROOT / "antfly/src/metadata/schema_validation"
+        epoch = (root / "root_epoch.zig").read_text()
+        ledger = (root / "ledger.zig").read_text()
+        self.assertIn("proof:ConsensusProof,", "".join(t.value for t in tokens(epoch)))
+        self.assertIn(
+            "self.lineage.quepaxa_replay.proof=tryConsensusProof.sign("
+            ".quepaxa_schema_replay,root,pq,tryself.quepaxaReplayDigest());",
+            function_flow(epoch, "signQuePaxaReplay"),
+        )
+        self.assertIn(
+            "self.lineage.quepaxa_replay.proof.verify(.quepaxa_schema_replay,"
+            "signer.public_key,tryself.quepaxaReplayDigest())catchreturnerror.InvalidGenerationPublication;",
+            function_flow(epoch, "requireDestination"),
+        )
+        enrollment = function_flow(epoch, "verifyReplayEnrollment")
+        self.assertIn(
+            "retainedRootVerifier(fixed.allocator(),reader,group,signer,true)"
+            "orelsereturnerror.InvalidGenerationPublication;",
+            enrollment,
+        )
+        self.assertIn(
+            "if(!self.lineage.quepaxa_replay.proof.matchesEnrollment(public))"
+            "returnerror.InvalidGenerationPublication;",
+            enrollment,
+        )
+        self.assertIn(
+            "tryrequest.requireDestination(head,owner,retained);"
+            "tryrequest.verifyReplayEnrollment(txn,request.lookup.group);",
+            function_flow(ledger, "prepareRootAdoption"),
+        )
+        self.assertIn(
+            "tryself.request.requireDestination(head,self.source_owner,retained);",
+            function_flow(epoch.split("pub const Epoch = struct {", 1)[1], "validate"),
+        )
+        self.assertIn(
+            "tryresult.validate(head,retained);"
+            "tryresult.request.verifyReplayEnrollment(txn,lookup.group);",
+            function_flow(ledger, "readRootEpoch"),
+        )
 
     def test_consensus_proof_authenticates_both_keys_and_the_same_transcript(self):
         source = (ROOT / "antfly/src/metadata/detached_proof.zig").read_text()
