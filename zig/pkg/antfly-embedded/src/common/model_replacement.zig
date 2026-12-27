@@ -18,9 +18,12 @@
 const std = @import("std");
 
 pub fn validName(id: []const u8) bool {
-    if (id.len == 0 or id.len > 256 or id[0] == '/' or id[id.len - 1] == '/' or
-        std.mem.indexOf(u8, id, "..") != null or std.mem.indexOf(u8, id, "//") != null) return false;
-    for (id) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "._-@:/", c) == null) return false;
+    if (id.len > 256 or std.mem.indexOf(u8, id, "..") != null) return false;
+    var parts = std.mem.splitScalar(u8, id, '/');
+    while (parts.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, ".")) return false;
+        for (part) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "._-@:", c) == null) return false;
+    }
     return true;
 }
 
@@ -28,9 +31,13 @@ pub fn sameConnection(current: []const u8, next: []const u8) bool {
     const prefix = "connections/";
     const sep = "/models/";
     if (!std.mem.startsWith(u8, current, prefix)) return !std.mem.startsWith(u8, next, prefix);
-    const position = std.mem.indexOf(u8, current, sep) orelse return false;
-    return position > prefix.len and next.len > position + sep.len and
-        std.mem.startsWith(u8, next, current[0 .. position + sep.len]);
+    // A connection is exactly one segment. Its name can itself be
+    // "models", and the model that follows can contain more slashes.
+    const rest = current[prefix.len..];
+    const end = std.mem.indexOfScalar(u8, rest, '/') orelse return false;
+    if (end == 0 or !std.mem.startsWith(u8, rest[end..], sep)) return false;
+    const start = prefix.len + end + sep.len;
+    return current.len > start and next.len > start and std.mem.startsWith(u8, next, current[0..start]);
 }
 
 /// Ignore null optionals emitted by typed clients. An embedding-based

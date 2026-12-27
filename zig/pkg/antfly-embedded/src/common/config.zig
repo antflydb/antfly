@@ -3705,6 +3705,25 @@ fn applyModelReplacements(tree: *std.json.Value) !void {
     }
 }
 
+test "common config model replacements keep qualified model names inside one connection" {
+    const a = std.testing.allocator;
+    const base =
+        \\{"generators":{"advisor":{"provider":"antfly","model":"connections/models/models/old"}},
+        \\"model_replacements":{"generators/advisor":{"model":
+    ;
+    const valid = "connections/models/models/vendor/model.v1:latest";
+    var cfg = try Config.parseFromSlice(a, base ++ "\"" ++ valid ++ "\"}}}");
+    defer cfg.deinit();
+    try std.testing.expectEqualStrings(valid, (try cfg.registry.getGeneratorConfig("advisor")).model);
+    inline for (.{ "other", "connections/other/models/new", "connections/models/models/", "connections/models/models/./new" }) |invalid| {
+        try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(a, base ++ "\"" ++ invalid ++ "\"}}}"));
+    }
+    const models = @import("model_replacement.zig");
+    try std.testing.expect(!models.sameConnection("connections/a/b/models/old", "connections/a/b/models/new"));
+    try std.testing.expect(!models.sameConnection("connections//models/old", "connections//models/new"));
+    try std.testing.expect(!models.sameConnection("connections/site/models/", "connections/site/models/new"));
+}
+
 test "common config model replacements resolve named inference without changing the embedding space" {
     const models = @import("model_replacement.zig");
     try std.testing.expect(!models.sameConnection("original", "connections/other/models/next"));
