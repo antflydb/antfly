@@ -1237,6 +1237,38 @@ pub const MoeRoutedExpertsRequest = struct {
     /// `up_cap` are ignored and may be left at zero. Only meaningful with
     /// `separate_gate_up`.
     no_cap: bool = false,
+    /// `w1` stacks each expert's gate rows and then its up rows
+    /// (`[experts, 2 * inter_size, hidden_size]`, a GGUF `ffn_gate_up_exps`
+    /// bank); `w3` is ignored. Plain experts only.
+    packed_gate_up: bool = false,
+};
+
+/// Grouped-query attention over token-major rows whose keys come in
+/// segments that are never concatenated (a cached prefix, then the current
+/// rows). `query` is `[rows, heads * dim]`; `keys[i]` and `values[i]` are
+/// `[n_i, kv_heads * dim]` F32. Unmasked, every row sees every key. Causal,
+/// the query rows are the last `rows` of the keys, a row sees its own key and
+/// the `window - 1` before it (all of them for 0), and a row inside a visible
+/// span `[first, end)` (key positions, ordered and disjoint) also sees the
+/// span's later keys. Scores are scaled by `score_scale`. Returns token-major
+/// F32 `[rows, heads * dim]`, or null when the backend has no kernel for the
+/// geometry.
+pub const GroupedAttentionRequest = struct {
+    query: CT,
+    keys: []const CT,
+    values: []const CT,
+    rows: usize,
+    heads: usize,
+    kv_heads: usize,
+    dim: usize,
+    score_scale: f32 = 1.0,
+    causal: bool = false,
+    window: usize = 0,
+    spans: []const [2]u32 = &.{},
+    /// The query is `[heads, rows, dim]`, each segment `[kv_heads, n, dim]`,
+    /// and the result `[rows, heads, dim]`. A backend may take causal
+    /// head-major attention over a single segment only.
+    head_major_operands: bool = false,
 };
 
 pub const BlockScaledFormat = enum { nvfp4, mxfp8 };
@@ -4251,6 +4283,8 @@ pub const ComputeBackend = struct {
         /// `moeRoutedExperts`, with the routes as explicit tensors.
         moeSelectRoutesTensor: ?*const fn (ctx: *anyopaque, request: *const MoeSelectRoutesTensorRequest) anyerror!?MoeRoutes = null,
         moeRoutedExperts: ?*const fn (ctx: *anyopaque, request: *const MoeRoutedExpertsRequest) anyerror!?CT = null,
+        /// Segmented grouped-query attention (`GroupedAttentionRequest`).
+        groupedAttention: ?*const fn (ctx: *anyopaque, request: *const GroupedAttentionRequest) anyerror!?CT = null,
         /// Residual stack depth mix (`ResidualDepthMixRequest`).
         residualDepthMix: ?*const fn (ctx: *anyopaque, request: *const ResidualDepthMixRequest) anyerror!?CT = null,
         /// Causal four-tap convolution with carried history (`CausalTapConvRequest`).
@@ -8530,6 +8564,12 @@ pub const ComputeBackend = struct {
 
     pub fn moeRoutedExperts(self: *const ComputeBackend, request: *const MoeRoutedExpertsRequest) !?CT {
         const op = self.vtable.moeRoutedExperts orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn groupedAttention(self: *const ComputeBackend, request: *const GroupedAttentionRequest) !?CT {
+        const op = self.vtable.groupedAttention orelse return null;
+        if (request.keys.len == 0 or request.keys.len != request.values.len) return error.InvalidShape;
         return op(self.ptr, request);
     }
 

@@ -105,6 +105,7 @@ const embedding_gemma2_policy_mod = @import("families/embedding_gemma2/policy.zi
 const periodic_workspace = @import("../../execution/periodic_workspace.zig");
 const kernels_mod = @import("kernels.zig");
 const quant_plane_mod = @import("quant_plane.zig");
+const grouped_bf16_mod = @import("grouped_bf16_matmul.zig");
 const dense_bf16_tiles_mod = @import("dense_bf16_tiles.zig");
 const dense_q4_0_i8_tiles_mod = @import("dense_q4_0_i8_tiles.zig");
 const cublaslt_mod = @import("cublaslt.zig");
@@ -5246,6 +5247,7 @@ pub const CudaCompute = struct {
     offloaded_nf4: std.StringHashMapUnmanaged(OffloadedWeight) = .empty,
     block_scaled_weight_decoder: @import("block_scaled_projection_training.zig").Module = .{},
     quant_plane: quant_plane_mod.Module = .{},
+    grouped_bf16: grouped_bf16_mod.Module = .{},
     dense_bf16_tiles: dense_bf16_tiles_mod.Module = .{},
     dense_q4_0_i8_tiles: dense_q4_0_i8_tiles_mod.Module = .{},
     /// Gemma 4 runs its multi-row Q4_0 projections on int8 activation tiles
@@ -7671,6 +7673,7 @@ pub const CudaCompute = struct {
         var auxiliary_quotas = self.detachAuxiliaryCacheData(current) catch platform.inference_process_supervisor.restartWorker();
         self.block_scaled_weight_decoder.deinit(&self.ctx);
         self.quant_plane.deinit(&self.ctx);
+        self.grouped_bf16.deinit(&self.ctx);
         self.dense_bf16_tiles.deinit(&self.ctx);
         self.dense_q4_0_i8_tiles.deinit(&self.ctx);
         self.block_scaled_experts.deinit(&self.ctx);
@@ -24130,7 +24133,7 @@ pub fn persistentRowSoftmaxF32(cb: *const ops.ComputeBackend, input: CT, width: 
 /// pages, identity table) and the query rows go in slices of at most 2,048,
 /// the kernels' largest packet. The kernels round the query and the tile
 /// probabilities to F16 and accumulate in F32.
-pub fn headMajorCausalFlashAttention(cb: *const ops.ComputeBackend, query: CT, key: CT, value: CT, window: usize, score_scale: f32) !?CT {
+fn headMajorCausalFlashAttention(cb: *const ops.ComputeBackend, query: CT, key: CT, value: CT, window: usize, score_scale: f32) !?CT {
     return headMajorCausalFlashAttentionSpans(cb, query, key, value, window, score_scale, &.{});
 }
 
@@ -24139,7 +24142,7 @@ pub fn headMajorCausalFlashAttention(cb: *const ops.ComputeBackend, query: CT, k
 /// than a non-zero window returns null: the kernels keep the window below a
 /// row. Non-empty spans take the grouped flash kernels directly, at any
 /// length and on every layer.
-pub fn headMajorCausalFlashAttentionSpans(cb: *const ops.ComputeBackend, query: CT, key: CT, value: CT, window: usize, score_scale: f32, spans: []const [2]u32) !?CT {
+fn headMajorCausalFlashAttentionSpans(cb: *const ops.ComputeBackend, query: CT, key: CT, value: CT, window: usize, score_scale: f32, spans: []const [2]u32) !?CT {
     if (!owns(cb)) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     const q = (try cb.tensorShapeFixed(3, query)) orelse return error.InvalidShape;
@@ -24299,7 +24302,7 @@ fn headMajorSpanFlashAttention(self: *CudaCompute, query: CT, key: CT, value: CT
 
 /// Keys and values of one span of an unmasked attention, head-major F32
 /// [kv_heads, rows, dim] each.
-pub const KvSegment = struct { key: CT, value: CT };
+const KvSegment = struct { key: CT, value: CT };
 
 /// Unmasked grouped-query attention over dense head-major F32 operands:
 /// `query` is [heads, rows, dim]; the keys and values are the `segments` in
@@ -24311,7 +24314,7 @@ pub const KvSegment = struct { key: CT, value: CT };
 /// converted once, in one pass, to token-major F16 rows; the kernel rounds
 /// the query and the tile probabilities to F16 and keeps scores, softmax and
 /// output in F32.
-pub fn headMajorUnmaskedFlashAttention(cb: *const ops.ComputeBackend, query: CT, segments: []const KvSegment, score_scale: f32) !?CT {
+fn headMajorUnmaskedFlashAttention(cb: *const ops.ComputeBackend, query: CT, segments: []const KvSegment, score_scale: f32) !?CT {
     if (!owns(cb) or segments.len == 0) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     const flash = @import("unmasked_gqa_flash.zig");
@@ -24362,6 +24365,91 @@ pub fn headMajorUnmaskedFlashAttention(cb: *const ops.ComputeBackend, query: CT,
         .kv_heads = kv_heads,
         .dim = dim,
         .scale = score_scale,
+    })) return null;
+    return output.intoTensor();
+}
+
+/// `ComputeBackend.groupedAttention` through the grouped flash kernels
+/// (widths 256 and 512, compute 8.0 and up). With `head_major_operands`
+/// the query is `[heads, rows, dim]` and each segment `[kv_heads, n, dim]`
+/// and the result `[rows, heads, dim]`; causal head-major attention takes
+/// one segment. Token-major operands convert each segment once into one run
+/// of F16 key and value rows, so a cached prefix and the current rows are
+/// never concatenated. The kernels round the query and the tile
+/// probabilities to F16 and keep scores, softmax and output in F32.
+fn groupedAttentionOp(ctx: *anyopaque, request: *const ops.GroupedAttentionRequest) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const cb = &self.computeBackend();
+    const r = request;
+    if (r.keys.len == 0 or r.keys.len != r.values.len or r.rows == 0 or r.heads == 0 or r.kv_heads == 0 or r.dim == 0 or r.heads % r.kv_heads != 0) return error.InvalidShape;
+    if (r.head_major_operands) {
+        if (!r.causal) {
+            var segments: [4]KvSegment = undefined;
+            if (r.keys.len > segments.len) return null;
+            for (r.keys, r.values, 0..) |key, value, i| segments[i] = .{ .key = key, .value = value };
+            return headMajorUnmaskedFlashAttention(cb, r.query, segments[0..r.keys.len], r.score_scale);
+        }
+        if (r.keys.len != 1) return null;
+        return headMajorCausalFlashAttentionSpans(cb, r.query, r.keys[0], r.values[0], r.window, r.score_scale, r.spans);
+    }
+    if (!@import("unmasked_gqa_flash.zig").supported(self.ctx.info.compute_major, self.ctx.info.driver_version, r.heads, r.kv_heads, r.dim)) return null;
+    const width = r.kv_heads * r.dim;
+    const query = tensorFromCt(r.query);
+    try ensureF32(query);
+    try ensureCount(query, try checkedMul(r.rows, r.heads * r.dim));
+    var keys: usize = 0;
+    for (r.keys, r.values) |key_ct, value_ct| {
+        const key = tensorFromCt(key_ct);
+        const value = tensorFromCt(value_ct);
+        try ensureF32(key);
+        try ensureF32(value);
+        if (key.elem_count != value.elem_count or key.elem_count % width != 0 or key.elem_count == 0) return error.InvalidShape;
+        keys += key.elem_count / width;
+    }
+    if (r.causal and keys < r.rows) return error.InvalidShape;
+    if (r.spans.len != 0) {
+        if (!r.causal or !kernels_mod.visibleSpansOrdered(r.spans)) return error.InvalidShape;
+        for (r.spans) |span| if (span[1] > keys or (r.window != 0 and span[1] - span[0] > r.window)) return null;
+    }
+    var span_buffer: buffer_mod.DeviceBuffer = .{};
+    defer if (span_buffer.ptr != 0) releaseDeviceBuffer(self, &span_buffer);
+    if (r.spans.len != 0) {
+        const words = try self.allocator.alloc(u32, 1 + 2 * r.spans.len);
+        defer self.allocator.free(words);
+        words[0] = @intCast(r.spans.len);
+        for (r.spans, 0..) |span, i| words[1 + 2 * i ..][0..2].* = span;
+        span_buffer = try uploadTempU32(self, words);
+    }
+    const kv_bytes = try checkedMul(try checkedMul(keys, width), @sizeOf(u16));
+    var operands: [2]buffer_mod.DeviceBuffer = .{ .{}, .{} };
+    defer for (&operands) |*buffer| releaseDeviceBuffer(self, buffer);
+    for (&operands, 0..) |*buffer, which| {
+        buffer.* = try allocOperationScratch(self, kv_bytes);
+        var first: usize = 0;
+        for (if (which == 0) r.keys else r.values) |segment| {
+            const tensor = tensorFromCt(segment);
+            const count = tensor.elem_count;
+            try self.kernels.launchF32ToF16(&self.ctx, try buffer.borrowRange(first * @sizeOf(u16), count * @sizeOf(u16)), tensor.buffer, count);
+            first += count;
+        }
+    }
+    var output = try OwnedF32Output.alloc2(self, r.rows, r.heads * r.dim, r.rows * r.heads * r.dim);
+    defer output.deinit();
+    if (!try self.kernels.grouped_flash.run(&self.ctx, .{
+        .out = output.buffer,
+        .q = query.buffer,
+        .k = operands[0],
+        .v = operands[1],
+        .rows = r.rows,
+        .keys = keys,
+        .heads = r.heads,
+        .kv_heads = r.kv_heads,
+        .dim = r.dim,
+        .scale = r.score_scale,
+        .causal = r.causal,
+        .query_offset = if (r.causal) keys - r.rows else 0,
+        .window = if (r.causal) r.window else 0,
+        .spans = if (r.spans.len != 0) span_buffer else null,
     })) return null;
     return output.intoTensor();
 }
@@ -31560,7 +31648,13 @@ const RouteGrouping = struct {
     max_tiles: usize,
 
     fn build(compute: *CudaCompute, ids: buffer_mod.DeviceBuffer, routes: usize, experts: usize) !?RouteGrouping {
-        if (compute.kernels.route_group_count == null or compute.kernels.q4_0_grouped_mm == null) return null;
+        if (compute.kernels.q4_0_grouped_mm == null) return null;
+        return buildRows(compute, ids, routes, experts);
+    }
+
+    /// The grouping alone, for any grouped product kernel.
+    fn buildRows(compute: *CudaCompute, ids: buffer_mod.DeviceBuffer, routes: usize, experts: usize) !?RouteGrouping {
+        if (compute.kernels.route_group_count == null) return null;
         // CUDA has no narrow-tile kernel variant (plan-2106): always the
         // wide tile row count.
         const max_tiles = @import("antfly_tile").quant_matmul.maxTiles(routes, experts, @import("antfly_tile").quant_matmul.max_group_tile_rows);
@@ -32228,6 +32322,8 @@ fn residualSum3Op(ctx: *anyopaque, request: *const ops.ResidualSum3Request) anye
 
 fn moeRoutedExpertsOp(ctx: *anyopaque, request: *const ops.MoeRoutedExpertsRequest) anyerror!?CT {
     if (request.block_scaled_format) |format| return routedExpertsBlockScaled(@ptrCast(@alignCast(ctx)), request, format);
+    if (isBf16Weight(tensorFromCt(request.w1))) return routedExpertsBf16(@ptrCast(@alignCast(ctx)), request);
+    if (request.packed_gate_up) return null;
     if (moeTunedSchedulesEnabled()) if (try gemma4_family.a4bScheduleRoutedExperts(ctx, request)) |output| return output;
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const k = request.top_k;
@@ -32308,6 +32404,82 @@ fn moeRoutedExpertsOp(ctx: *anyopaque, request: *const ops.MoeRoutedExpertsReque
     if (grouping) |*g| {
         if (!try g.project(self, down_format, down.buffer, activated.buffer, down_w, 0, request.inter_size, request.hidden_size)) return null;
     } else if (!try project(self, down_format, down.buffer, activated.buffer, routes, down_w, ids.buffer, routes, 0, request.inter_size, request.hidden_size, request.num_experts)) return null;
+    var output = try OwnedF32Output.alloc2(self, request.total, request.hidden_size, try checkedMul(request.total, request.hidden_size));
+    defer output.deinit();
+    try self.kernels.launchRouteReduce(&self.ctx, output.buffer, down.buffer, weights.buffer, request.total, k, request.hidden_size);
+    return output.intoTensor();
+}
+
+/// Routed experts over BF16 banks: routes grouped by expert on the device
+/// (`RouteGrouping`), the BF16 grouped tiles for gate, up and down (reading
+/// the gate and up halves of a stacked bank with `packed_gate_up`), the
+/// gated activation and the weighted route sum. No route crosses to the
+/// host, so a plan records the whole call.
+fn routedExpertsBf16(self: *CudaCompute, request: *const ops.MoeRoutedExpertsRequest) !?CT {
+    const k = request.top_k;
+    const routes = try checkedMul(request.total, k);
+    if (request.total == 0 or k == 0 or k > 8 or !grouped_bf16_mod.supportsDevice(&self.ctx.info) or
+        request.hidden_size % 32 != 0 or request.inter_size % 32 != 0) return null;
+    const ids = tensorFromCt(request.route_ids);
+    const weights = tensorFromCt(request.route_weights);
+    if (ids.elem_count != routes or weights.elem_count != routes) return error.InvalidShape;
+    const gate_w = tensorFromCt(request.w1);
+    const up_w = if (request.packed_gate_up) gate_w else tensorFromCt(request.w3);
+    const down_w = tensorFromCt(request.w2);
+    if (!isBf16Weight(up_w) or !isBf16Weight(down_w)) return null;
+    const gate_rows: usize = if (request.packed_gate_up) 2 * request.inter_size else request.inter_size;
+    if (gate_w.elem_count != try checkedMul(try checkedMul(request.num_experts, gate_rows), request.hidden_size) or
+        down_w.elem_count != try checkedMul(try checkedMul(request.num_experts, request.hidden_size), request.inter_size)) return error.InvalidShape;
+    if (!request.packed_gate_up and up_w.elem_count != gate_w.elem_count) return error.InvalidShape;
+    const input = tensorFromCt(request.input);
+    try ensureF32(input);
+    try ensureCount(input, try checkedMul(request.total, request.hidden_size));
+    var grouping = (try RouteGrouping.buildRows(self, ids.buffer, routes, request.num_experts)) orelse return null;
+    defer grouping.deinit(self);
+    var gate = try OwnedF32Output.alloc2(self, routes, request.inter_size, try checkedMul(routes, request.inter_size));
+    defer gate.deinit();
+    var up = try OwnedF32Output.alloc2(self, routes, request.inter_size, try checkedMul(routes, request.inter_size));
+    defer up.deinit();
+    const base: grouped_bf16_mod.Module.Request = .{
+        .output = gate.buffer,
+        .input = input.buffer,
+        .weight = gate_w.buffer,
+        .sorted = grouping.sorted,
+        .tiles = grouping.tiles,
+        .tile_count = grouping.tile_count,
+        .max_tiles = grouping.max_tiles,
+        .routes_per_input = k,
+        .in_dim = request.hidden_size,
+        .out_dim = request.inter_size,
+        .source_out_dim = gate_rows,
+        .row_offset = 0,
+    };
+    try self.grouped_bf16.run(&self.ctx, base);
+    var up_request = base;
+    up_request.output = up.buffer;
+    up_request.weight = up_w.buffer;
+    up_request.row_offset = if (request.packed_gate_up) request.inter_size else 0;
+    try self.grouped_bf16.run(&self.ctx, up_request);
+    var activated = try OwnedF32Output.alloc2(self, routes, request.inter_size, try checkedMul(routes, request.inter_size));
+    defer activated.deinit();
+    try self.kernels.launchActivationMultiplyF32(&self.ctx, activated.buffer, gate.buffer, up.buffer, try checkedMul(routes, request.inter_size), @backingInt(request.activation));
+    var down = try OwnedF32Output.alloc2(self, routes, request.hidden_size, try checkedMul(routes, request.hidden_size));
+    defer down.deinit();
+    try self.grouped_bf16.run(&self.ctx, .{
+        .output = down.buffer,
+        .input = activated.buffer,
+        .weight = down_w.buffer,
+        .sorted = grouping.sorted,
+        .tiles = grouping.tiles,
+        .tile_count = grouping.tile_count,
+        .max_tiles = grouping.max_tiles,
+        .routes_per_input = 0,
+        .in_dim = request.inter_size,
+        .out_dim = request.hidden_size,
+        .source_out_dim = request.hidden_size,
+        .row_offset = 0,
+    });
+    self.stats.launch_linear += 3;
     var output = try OwnedF32Output.alloc2(self, request.total, request.hidden_size, try checkedMul(request.total, request.hidden_size));
     defer output.deinit();
     try self.kernels.launchRouteReduce(&self.ctx, output.buffer, down.buffer, weights.buffer, request.total, k, request.hidden_size);
@@ -39465,6 +39637,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .runGatedDecoderBlock = &runGatedDecoderBlockOp,
     .moeSelectRoutesTensor = &moeSelectRoutesTensorOp,
     .moeRoutedExperts = &moeRoutedExpertsOp,
+    .groupedAttention = &groupedAttentionOp,
     .residualDepthMix = &residualDepthMixOp,
     .residualSum3 = &residualSum3Op,
     .weightedRowsRms = &@import("block_decoder_ops.zig").weightedRowsRmsOp,
@@ -67100,4 +67273,236 @@ test "CUDA configured decoder schedule shares the aligned workspace and reproves
     try std.testing.expectEqual(@as(usize, 0), compute.temp_buffers.buffers.items.len);
     try synchronizeAndDrainDeferredDeviceFrees(&compute);
     try std.testing.expect(compute.stats.device_free_calls == frees + 1);
+}
+
+test "CUDA grouped attention over token-major key segments agrees with an F64 oracle" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.testing.init(a) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer compute.deinit();
+    const cb = &compute.computeBackend();
+    if (!@import("unmasked_gqa_flash.zig").supported(compute.ctx.info.compute_major, compute.ctx.info.driver_version, 16, 8, 256)) return error.SkipZigTest;
+    // A prompt chunk after a retained sliding prefix (causal, window, an
+    // image span), a global chunk with no window, and a canvas over a
+    // prefix (unmasked).
+    const Case = struct { kv_heads: usize, dim: usize, rows: usize, prefix: usize, causal: bool, window: usize, spans: []const [2]u32 };
+    for ([_]Case{
+        .{ .kv_heads = 8, .dim = 256, .rows = 300, .prefix = 200, .causal = true, .window = 256, .spans = &.{.{ 260, 380 }} },
+        .{ .kv_heads = 2, .dim = 512, .rows = 97, .prefix = 61, .causal = true, .window = 0, .spans = &.{ .{ 70, 90 }, .{ 100, 140 } } },
+        .{ .kv_heads = 2, .dim = 512, .rows = 256, .prefix = 333, .causal = false, .window = 0, .spans = &.{} },
+        .{ .kv_heads = 8, .dim = 256, .rows = 40, .prefix = 0, .causal = true, .window = 16, .spans = &.{} },
+    }) |case| {
+        const heads: usize = 16;
+        const keys = case.prefix + case.rows;
+        const kv_width = case.kv_heads * case.dim;
+        var prng = std.Random.DefaultPrng.init(keys * 7 + case.dim);
+        const random = prng.random();
+        const q = try a.alloc(f32, case.rows * heads * case.dim);
+        defer a.free(q);
+        const k = try a.alloc(f32, keys * kv_width);
+        defer a.free(k);
+        const v = try a.alloc(f32, keys * kv_width);
+        defer a.free(v);
+        for (q) |*x| x.* = random.floatNorm(f32) * 0.08;
+        for (k, v) |*x, *y| {
+            x.* = random.floatNorm(f32);
+            y.* = random.floatNorm(f32);
+        }
+        const query = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(q, &.{ @intCast(case.rows), @intCast(heads * case.dim) }));
+        defer cb.free(query);
+        var segments: [4]CT = undefined;
+        var count: usize = 0;
+        defer for (segments[0..count]) |t| cb.free(t);
+        const split = [_]usize{ 0, case.prefix, keys };
+        for ([_][]f32{ k, v }) |source| {
+            for (0..2) |part| {
+                if (split[part + 1] == split[part]) continue;
+                segments[count] = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(source[split[part] * kv_width .. split[part + 1] * kv_width], &.{ @intCast(split[part + 1] - split[part]), @intCast(kv_width) }));
+                count += 1;
+            }
+        }
+        const per = count / 2;
+        const mixed = (try cb.groupedAttention(&.{
+            .query = query,
+            .keys = segments[0..per],
+            .values = segments[per..count],
+            .rows = case.rows,
+            .heads = heads,
+            .kv_heads = case.kv_heads,
+            .dim = case.dim,
+            .causal = case.causal,
+            .window = case.window,
+            .spans = case.spans,
+        })) orelse return error.SkipZigTest;
+        defer cb.free(mixed);
+        const actual = try cb.toFloat32(mixed, a);
+        defer a.free(actual);
+        var worst: f64 = 0;
+        const scores = try a.alloc(f64, keys);
+        defer a.free(scores);
+        for ([_]usize{ 0, 1, 15, 59, 61, 62, 75, 99, case.rows - 1 }) |row| {
+            if (row >= case.rows) continue;
+            const position = case.prefix + row;
+            for (0..heads) |head| {
+                const kv_head = head / (heads / case.kv_heads);
+                var maximum: f64 = -std.math.inf(f64);
+                for (0..keys) |token| {
+                    var visible = !case.causal or (token <= position and (case.window == 0 or position - token < case.window));
+                    if (case.causal) for (case.spans) |span| {
+                        if (position >= span[0] and position < span[1] and token >= span[0] and token < span[1]) visible = true;
+                    };
+                    if (!visible) {
+                        scores[token] = -std.math.inf(f64);
+                        continue;
+                    }
+                    var dot: f64 = 0;
+                    for (0..case.dim) |d| dot += @as(f64, q[(row * heads + head) * case.dim + d]) * @as(f64, k[token * kv_width + kv_head * case.dim + d]);
+                    scores[token] = dot;
+                    maximum = @max(maximum, dot);
+                }
+                var denominator: f64 = 0;
+                for (scores) |*score| {
+                    score.* = if (std.math.isInf(score.*)) 0 else @exp(score.* - maximum);
+                    denominator += score.*;
+                }
+                for (0..case.dim) |d| {
+                    var numerator: f64 = 0;
+                    for (0..keys) |token| numerator += scores[token] * @as(f64, v[token * kv_width + kv_head * case.dim + d]);
+                    worst = @max(worst, @abs(@as(f64, actual[(row * heads + head) * case.dim + d]) - numerator / denominator));
+                }
+            }
+        }
+        // F16 keys, values, queries and tile probabilities.
+        std.testing.expect(worst < 4e-3) catch |err| {
+            std.debug.print("grouped attention case kv_heads={d} dim={d} causal={} worst={e}\n", .{ case.kv_heads, case.dim, case.causal, worst });
+            return err;
+        };
+    }
+}
+
+test "CUDA routed experts over BF16 banks agree with a host reference" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.testing.init(a) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer compute.deinit();
+    const cb = &compute.computeBackend();
+    if (!grouped_bf16_mod.supportsDevice(&compute.ctx.info)) return error.SkipZigTest;
+    const round = @import("antfly_tile").fexpr.roundBf16Value;
+    const experts: usize = 8;
+    const top_k: usize = 3;
+    const hidden: usize = 96;
+    const inner: usize = 64;
+    for ([_]usize{ 5, 130 }) |rows| {
+        var prng = std.Random.DefaultPrng.init(rows);
+        const random = prng.random();
+        const x = try a.alloc(f32, rows * hidden);
+        defer a.free(x);
+        for (x) |*value| value.* = random.floatNorm(f32);
+        const gate_up = try a.alloc(u16, experts * 2 * inner * hidden);
+        defer a.free(gate_up);
+        const down = try a.alloc(u16, experts * hidden * inner);
+        defer a.free(down);
+        for ([_][]u16{ gate_up, down }) |bank| for (bank) |*w| {
+            w.* = @intCast(@as(u32, @bitCast(round(random.floatNorm(f32) * 0.1))) >> 16);
+        };
+        const logits = try a.alloc(f32, rows * experts);
+        defer a.free(logits);
+        for (logits) |*l| l.* = random.floatNorm(f32);
+        const scales = try a.alloc(f32, experts);
+        defer a.free(scales);
+        for (scales, 0..) |*sc, e| sc.* = 0.5 + @as(f32, @floatFromInt(e)) * 0.1;
+
+        const input = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(x, &.{ @intCast(rows), @intCast(hidden) }));
+        defer cb.free(input);
+        const logits_ct = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(logits, &.{ @intCast(rows), @intCast(experts) }));
+        defer cb.free(logits_ct);
+        const scale_ct = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(scales, &.{@intCast(experts)}));
+        defer cb.free(scale_ct);
+        const gate_up_bank = try compute.uploadBf16Bank(std.mem.sliceAsBytes(gate_up), null, null, .projection);
+        defer cb.free(gate_up_bank);
+        const down_bank = try compute.uploadBf16Bank(std.mem.sliceAsBytes(down), null, null, .projection);
+        defer cb.free(down_bank);
+        const routes = (try cb.moeSelectRoutesTensor(&.{ .layer_index = 0, .router_logits = logits_ct, .total = rows, .num_experts = experts, .top_k = top_k, .expert_scale = scale_ct })) orelse return error.SkipZigTest;
+        defer cb.free(routes.ids);
+        defer cb.free(routes.weights);
+        const out = (try cb.moeRoutedExperts(&.{
+            .layer_index = 0,
+            .input = input,
+            .route_ids = routes.ids,
+            .route_weights = routes.weights,
+            .w1 = gate_up_bank,
+            .w3 = gate_up_bank,
+            .w2 = down_bank,
+            .expert_scale = null,
+            .total = rows,
+            .hidden_size = hidden,
+            .inter_size = inner,
+            .num_experts = experts,
+            .top_k = top_k,
+            .activation = .gelu_new,
+            .packed_gate_up = true,
+        })) orelse return error.TestUnexpectedResult;
+        defer cb.free(out);
+        const actual = try cb.toFloat32(out, a);
+        defer a.free(actual);
+
+        const bf = struct {
+            fn f(bits: u16) f64 {
+                return @as(f32, @bitCast(@as(u32, bits) << 16));
+            }
+        }.f;
+        var worst: f64 = 0;
+        var largest: f64 = 0;
+        const act = try a.alloc(f64, inner);
+        defer a.free(act);
+        for (0..rows) |row| {
+            // The selection: the top-k logits, softmax over them, times the scale.
+            var chosen: [3]usize = undefined;
+            var taken: [8]bool = @splat(false);
+            for (&chosen) |*slot| {
+                var best: usize = 0;
+                var best_value = -std.math.inf(f32);
+                for (logits[row * experts ..][0..experts], 0..) |l, e| if (!taken[e] and l > best_value) {
+                    best = e;
+                    best_value = l;
+                };
+                taken[best] = true;
+                slot.* = best;
+            }
+            var total: f64 = 0;
+            for (chosen) |e| total += @exp(@as(f64, logits[row * experts + e] - logits[row * experts + chosen[0]]));
+            for (0..hidden) |c| {
+                var expected: f64 = 0;
+                for (chosen) |e| {
+                    const w = @exp(@as(f64, logits[row * experts + e] - logits[row * experts + chosen[0]])) / total * scales[e];
+                    for (0..inner) |j| {
+                        var g: f64 = 0;
+                        var u: f64 = 0;
+                        for (0..hidden) |h| {
+                            const xv: f64 = round(x[row * hidden + h]);
+                            g += xv * bf(gate_up[(e * 2 * inner + j) * hidden + h]);
+                            u += xv * bf(gate_up[(e * 2 * inner + inner + j) * hidden + h]);
+                        }
+                        const gelu = 0.5 * g * (1 + std.math.tanh(0.7978845608028654 * (g + 0.044715 * g * g * g)));
+                        act[j] = round(@floatCast(gelu * u));
+                    }
+                    var y: f64 = 0;
+                    for (0..inner) |j| y += act[j] * bf(down[(e * hidden + c) * inner + j]);
+                    expected += w * y;
+                }
+                worst = @max(worst, @abs(expected - actual[row * hidden + c]));
+                largest = @max(largest, @abs(expected));
+            }
+        }
+        std.testing.expect(worst <= 2e-2 * @max(largest, 1)) catch |err| {
+            std.debug.print("BF16 routed experts rows={d} worst={e} largest={e}\n", .{ rows, worst, largest });
+            return err;
+        };
+    }
 }

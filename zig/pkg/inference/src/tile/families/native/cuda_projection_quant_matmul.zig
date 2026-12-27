@@ -38,3 +38,10 @@ pub const plane_entries = [_]quant_matmul.Plane{
 };
 
 pub const plane_source = quant_matmul.renderCudaPlaneSource(&plane_entries);
+
+/// Routed experts over BF16 banks (standalone image `grouped_bf16_matmul`).
+pub const grouped_bf16_entries = [_]quant_matmul.GroupedBf16{
+    .{ .name = "antfly_bf16_grouped_mm" },
+};
+
+pub const grouped_bf16_source = quant_matmul.renderCudaGroupedBf16Source(&grouped_bf16_entries);
