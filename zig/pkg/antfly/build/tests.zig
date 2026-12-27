@@ -811,6 +811,12 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .filters = hidden_quepaxa_placement_filters,
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
+    // Both runners exercise testInitialFkHiddenPlacement. Debug retains
+    // the catalog, cold owners and hybrid receipts in the same stack frame.
+    if (optimize == .debug) {
+        initial_fk_admission_tests.stack_size = 32 * 1024 * 1024;
+        hidden_quepaxa_placement_tests.stack_size = 32 * 1024 * 1024;
+    }
     const hidden_quepaxa_placement_run = addFilteredTestRunArtifactWithRuntimeFilters(b, hidden_quepaxa_placement_tests, hidden_quepaxa_placement_filters);
     hidden_quepaxa_placement_run.addArg("--require-no-skips");
     b.step("quepaxa-hidden-fk-placement-test", "Verify private QuePaxa placement admission and recovery").dependOn(&hidden_quepaxa_placement_run.step);
@@ -4308,6 +4314,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "native backup transfer checks a split cipher prefix before accepting the body",
             "three voter encrypted Raft quorum",
             "managed replica WAL authenticates consensus entries",
+            "managed replica WAL pairs",
+            "managed replica WAL requires the committed change",
             "wal replica state commit-only Ready avoids sync",
             "wal replica state batches applied watermark persistence",
             "managed Raft rollback fixture",
@@ -4393,6 +4401,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const managed_proof_tests = b.addTest(.{
         .root_module = managed_proof_mod,
         .filters = &.{
+            "managed replica WAL pairs",
+            "managed replica WAL requires the committed change",
             "managed cohort checkpoint offers",
             "managed cohort peer envelopes",
             "managed cohort activation requires",
