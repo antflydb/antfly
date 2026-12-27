@@ -762,14 +762,21 @@ pub fn runLocalStorage(init: std.process.Init, kind: []const u8, iterator: *std.
         std.debug.print("Verified the directory primary wrapping key. Retained backups keep their original wrapping keys.\n", .{});
         return;
     }
-    if (std.mem.eql(u8, kind, "encrypt-standalone-workflows")) {
+    const rotate_workflows = std.mem.eql(u8, kind, "rewrap-standalone-workflows");
+    if (rotate_workflows or std.mem.eql(u8, kind, "encrypt-standalone-workflows")) {
         const root = iterator.next() orelse return error.InvalidArguments;
         const keyring = iterator.next() orelse return error.InvalidArguments;
-        const lite = if (iterator.next()) |flag| blk: {
-            if (!std.mem.eql(u8, flag, "--lite") or iterator.next() != null) return error.InvalidArguments;
-            break :blk true;
-        } else false;
-        const report = try @import("../storage/workflow_directory.zig").encryptStandalone(init.gpa, init.io, root, keyring, lite);
+        const next = if (rotate_workflows) iterator.next() orelse return error.InvalidArguments else null;
+        var lite = false;
+        var dry_run = false;
+        while (iterator.next()) |flag| {
+            if (!lite and std.mem.eql(u8, flag, "--lite")) {
+                lite = true;
+            } else if (rotate_workflows and !dry_run and std.mem.eql(u8, flag, "--dry-run")) {
+                dry_run = true;
+            } else return error.InvalidArguments;
+        }
+        const report = try @import("../storage/workflow_directory.zig").manageStandalone(init.gpa, init.io, root, keyring, next, lite, dry_run);
         defer init.gpa.free(report);
         return printVerification(init.io, report);
     }
@@ -1040,6 +1047,7 @@ fn printUsage() void {
     std.debug.print("Usage: antfly storage export-encrypted-directory <directory> <backup.afe> <archive-keyring> [--source-keyring <owner-id> <keyring>]\n", .{});
     std.debug.print("Usage: antfly storage restore-encrypted-directory <backup.afe> <new-directory> <archive-keyring> <owner-id> <directory-keyring> [--source-sha256 HEX] [--protected-authority <config.json> < signing-secret]\n", .{});
     std.debug.print("Usage: antfly storage rewrap-directory-primary <stopped-primary-directory> <owner-id> <current-keyring> <new-keyring> [--table-id N | --workflow ROLE]\n", .{});
+    std.debug.print("Usage: antfly storage rewrap-standalone-workflows <stopped-replica-root> <current-keyring> <new-keyring> [--lite] [--dry-run]\n", .{});
     std.debug.print("Usage: antfly storage encrypt-standalone-workflows <stopped-replica-root> <keyring> [--lite]\n", .{});
     std.debug.print("Usage: antfly storage encrypt-workflow-store <stopped-directory> <session-owner> <join|artifact_reprocess|document|research|retrieval|repair|restore|incoming_graph> <keyring>\n", .{});
     std.debug.print("Usage: antfly storage encrypt-workflow-artifacts <plaintext-root> <session-owner> <new-root> <new-keyring> [--max-input-bytes N]\n", .{});

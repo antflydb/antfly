@@ -8166,17 +8166,39 @@ def test_released_workflow_directory_enrollment(
         verify = ("verify-directory-key", marker, session)
         assert storage(*verify, old, "--workflow", "repair") == evidence
         storage(*verify, old, "--workflow", "research", reject=True)
-        for member, role in roles.items():
-            suffix = ("--workflow", role) if role else ()
-            storage(
-                "rewrap-directory-primary",
-                server.replica_root / member,
-                session,
-                old,
-                new,
-                *suffix,
-            )
-        replacement = storage(*enroll, new)
+        rotate = ("rewrap-standalone-workflows", server.replica_root, old, new)
+        plan = storage(*rotate, "--dry-run")
+        assert plan["dry_run"] and plan["target_key_id"] == "second"
+        assert plan["stores"] == inventory["stores"]
+        identity = server.replica_root / "root_identity.checkpoint"
+        saved_identity = identity.rename(tmp_path / "saved.identity")
+        storage(*rotate, reject=True)
+        storage(*enroll, old, reject=True)
+        assert not identity.exists()
+        saved_identity.rename(identity)
+        late = withheld / "directory.key"
+        saved_key = late.rename(tmp_path / "saved.key")
+        storage(*rotate, reject=True)
+        assert not late.exists()
+        late.write_bytes(marker.read_bytes())
+        storage(*rotate, reject=True)
+        saved_key.replace(late)
+        assert storage(*enroll, old) == inventory
+
+        # Model interruption after a single durable publication.
+        storage(
+            "rewrap-directory-primary", root, session, old, new, "--workflow", "repair"
+        )
+        partial = storage(*rotate, "--dry-run")["stores"]
+        assert partial["api-repair-jobs"]["wrapping_key_id"] == "second"
+        assert (
+            partial["incoming-graph-routes"]
+            == inventory["stores"]["incoming-graph-routes"]
+        )
+        replacement = storage(*rotate)
+        assert replacement["stores"]["api-repair-jobs"] == partial["api-repair-jobs"]
+        assert storage(*rotate) == replacement
+        assert storage(*enroll, new) == replacement
         for member, prior in inventory["stores"].items():
             current = replacement["stores"][member]
             assert current["store_id"] == prior["store_id"]
@@ -8187,6 +8209,21 @@ def test_released_workflow_directory_enrollment(
         assert rotated["store_id"] == evidence["store_id"]
         assert rotated["wrapping_key_id"] == "second"
         assert rotated["sha256"] != evidence["sha256"]
+        # Matching key labels do not establish that a recipient can open a store.
+        renamed = tmp_path / "same-id.json"
+        renamed.touch(mode=0o600)
+        fresh = json.loads(new.read_text())
+        fresh["keys"][0]["key"] = os.urandom(32).hex()
+        renamed.write_text(json.dumps(fresh))
+        same_id = ("rewrap-standalone-workflows", server.replica_root, new, renamed)
+        final = storage(*same_id)
+        assert storage(*same_id) == final
+        storage(*verify, new, "--workflow", "repair", reject=True)
+        for member, prior in replacement["stores"].items():
+            current = final["stores"][member]
+            assert current["store_id"] == prior["store_id"]
+            assert current["sha256"] != prior["sha256"]
+        replacement, new = final, renamed
         artifacts = server.root / "document-artifacts"
         assert artifacts.is_dir()
         protected = server.root / "protected-documents"

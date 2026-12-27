@@ -1922,3 +1922,25 @@ data key. The 37 focused Zig tests and 118 policy checks passed.
 The `serve` case in `test_released_workflow_directory_enrollment`
 requires a newly packaged server. The offline fixture cannot qualify
 live standalone startup, Lite startup or HA promotion.
+
+### Standalone workflow rotation
+
+Stop the replica and run
+`antfly storage rewrap-standalone-workflows <replica-root> <current-keyring> <replacement-keyring> --dry-run`.
+Use `--lite` on both invocations when sessions and repairs live in the
+Lite database. The plan reports the existing per-store evidence and
+the target wrapping key ID. Run again without `--dry-run` to publish.
+The replica lease covers the roster check, authenticated read-only
+preflight, individual envelope publications and recovery checks. Each
+directory publishes independently. After an interruption keep both
+keyrings and repeat the same command before starting the server.
+A successful response includes each reopened store's identity and new
+envelope digest. This operation leaves data keys unchanged. Rotate
+document artifacts, Lite files and retained copies separately before
+considering retirement of any old key.
+
+The stripped offline storage fixture passed six process cases including
+the released v0.3.10 upgrade. The workflow case checked missing identity,
+missing and misplaced envelopes, a partial rotation, unchanged replay,
+and replacement key material under an unchanged key ID. These checks
+cover stopped stores. Live restart still requires the packaged server.

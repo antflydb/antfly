@@ -118,9 +118,9 @@ pub const Verification = struct {
     }
 };
 
-const verifySourcePath = @import("backup_generation.zig").verifySourcePath;
+pub const verifySourcePath = @import("backup_generation.zig").verifySourcePath;
 
-const keyringStat = @import("backup_generation.zig").keyringStat;
+pub const keyringStat = @import("backup_generation.zig").keyringStat;
 
 pub fn verify(alloc: Allocator, io: std.Io, path: []const u8, keyring: []const u8, max_input: u64, max_expanded: u64) !Verification {
     var source = try Dir.cwd().openFile(io, path, .{});

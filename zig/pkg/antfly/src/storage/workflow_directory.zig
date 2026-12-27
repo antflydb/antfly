@@ -60,6 +60,14 @@ const sessions = @import("session_directory.zig");
 const Mount = local.common_directory_key_mount.Mount;
 const Managed = local.common_directory_key.Managed;
 
+const entries = [_]struct { name: []const u8, role: ?Role }{
+    .{ .name = sessions.directory, .role = null },
+    .{ .name = "api-restore-jobs", .role = .restore },
+    .{ .name = "api-research-jobs", .role = .research },
+    .{ .name = "api-repair-jobs", .role = .repair },
+    .{ .name = "incoming-graph-routes", .role = .incoming_graph },
+};
+
 /// The session and its siblings share a provider, never a directory key.
 /// Keep this context at a stable address until every borrowed backend closes.
 pub const Standalone = struct {
@@ -68,8 +76,29 @@ pub const Standalone = struct {
 
     pub fn init(a: std.mem.Allocator, io: std.Io, replica: []const u8, keyring: ?[]const u8) !Standalone {
         const path = keyring orelse return .{};
-        const identity = try local.storage_db_root_identity.loadOrCreate(a, io, replica);
-        const binding = sessions.owner(identity.incarnation);
+        const identity = local.storage_db_root_identity.load(a, io, replica) catch |err| switch (err) {
+            error.FileNotFound => blk: {
+                // A replacement identity would orphan previously enrolled children.
+                for (entries) |entry| {
+                    const child = try std.fs.path.join(a, &.{ replica, entry.name, "directory.key" });
+                    defer a.free(child);
+                    _ = std.Io.Dir.cwd().statFile(io, child, .{ .follow_symlinks = false }) catch |stat_err| switch (stat_err) {
+                        error.FileNotFound => continue,
+                        else => return stat_err,
+                    };
+                    return error.InvalidNativeCheckpoint;
+                }
+                var ring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = path };
+                a.free(try ring.activeIdAlloc(a));
+                break :blk try local.storage_db_root_identity.loadOrCreate(a, io, replica);
+            },
+            else => return err,
+        };
+        return mountIdentity(a, identity.incarnation, path);
+    }
+
+    fn mountIdentity(a: std.mem.Allocator, incarnation: u128, path: []const u8) !Standalone {
+        const binding = sessions.owner(incarnation);
         const mount = try Mount.init(a, .{ .keyring_path = path, .owner = &binding });
         errdefer mount.deinit();
         a.free(try mount.keyring.activeIdAlloc(a));
@@ -91,20 +120,35 @@ pub const Standalone = struct {
     }
 };
 
+const files = local.common_backup_files;
+const Backend = local.storage_lsm_backend.Backend;
+
+fn inspect(a: std.mem.Allocator, io: std.Io, path: []const u8, key: Managed, ring: []const u8) ![]u8 {
+    if (!try @import("directory_enrollment.zig").hasEnvelope(io, path)) return error.InvalidNativeCheckpoint;
+    const envelope = try std.fs.path.join(a, &.{ path, "directory.key" });
+    defer a.free(envelope);
+    const report = try files.verifyDirectoryKey(a, io, envelope, key.owner, ring);
+    errdefer a.free(report);
+    var db = try Backend.open(a, path, .{
+        .backend = .{ .read_only = true, .create_if_missing = false },
+        .directory_key = key,
+    });
+    defer db.close();
+    return report;
+}
+
+fn field(report: std.json.Value, name: []const u8) ![]const u8 {
+    const value = report.object.get(name) orelse return error.InvalidDirectoryKeyEnvelope;
+    return value.string;
+}
+
 /// Only the native stores live under the replica root. Document payloads
 /// are migrated separately because the artifact root can be on another volume.
-pub fn encryptStandalone(a: std.mem.Allocator, io: std.Io, replica: []const u8, keyring: []const u8, lite: bool) ![]u8 {
+pub fn manageStandalone(a: std.mem.Allocator, io: std.Io, replica: []const u8, keyring: []const u8, replacement: ?[]const u8, lite: bool, dry_run: bool) ![]u8 {
     const root = try std.Io.Dir.cwd().realPathFileAlloc(io, replica, a);
     defer a.free(root);
     var lease = try @import("../standalone/root_lease.zig").Lease.acquire(io, root);
     defer lease.deinit(io);
-    const entries = [_]struct { name: []const u8, role: ?Role }{
-        .{ .name = sessions.directory, .role = null },
-        .{ .name = "api-restore-jobs", .role = .restore },
-        .{ .name = "api-research-jobs", .role = .research },
-        .{ .name = "api-repair-jobs", .role = .repair },
-        .{ .name = "incoming-graph-routes", .role = .incoming_graph },
-    };
     // Check the complete roster before publishing any new envelopes.
     // Compiled Lite stores sessions and repairs in the database file.
     var present: [entries.len]bool = @splat(false);
@@ -119,22 +163,73 @@ pub fn encryptStandalone(a: std.mem.Allocator, io: std.Io, replica: []const u8, 
         if (info.kind != .directory) return error.InvalidArguments;
         present[i] = true;
     }
-    var context = try Standalone.init(a, io, root, keyring);
+    if (dry_run and replacement == null) return error.InvalidArguments;
+    const initial = try files.keyringStat(io, keyring);
+    const target = if (replacement) |next| try files.keyringStat(io, next) else initial;
+    var context = if (replacement != null)
+        try Standalone.mountIdentity(a, (try local.storage_db_root_identity.load(a, io, root)).incarnation, keyring)
+    else
+        try Standalone.init(a, io, root, keyring);
     defer context.deinit();
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const out = arena.allocator();
     var stores = std.json.ObjectMap.empty;
+    var next_ring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = replacement orelse keyring };
+    const recipient = try next_ring.activeIdAlloc(out);
+    // The published envelope and authenticated WAL marker are the durable
+    // progress record. Never use plaintext enrollment to recover a rotation.
+    if (replacement) |next| {
+        for (entries, present) |entry, found| {
+            var resumed = false;
+            if (!found) continue;
+            try lease.check(io);
+            const path = try std.fs.path.join(out, &.{ root, entry.name });
+            const key = context.key(entry.role).?;
+            var destination = key;
+            destination.provider = next_ring.provider();
+            const json = inspect(a, io, path, key, keyring) catch |err| switch (err) {
+                error.CorruptInput, error.Unavailable => blk: {
+                    resumed = true;
+                    break :blk try inspect(a, io, path, destination, next);
+                },
+                else => return err,
+            };
+            defer a.free(json);
+            const report = try std.json.parseFromSliceLeaky(std.json.Value, out, json, .{ .allocate = .alloc_always });
+            if (resumed and !std.mem.eql(u8, try field(report, "wrapping_key_id"), recipient)) return error.LsmDirectoryKeyChanged;
+            try stores.put(out, entry.name, report);
+        }
+        try files.verifySourcePath(io, keyring, initial);
+        try files.verifySourcePath(io, next, target);
+        try lease.check(io);
+        if (dry_run) return std.json.Stringify.valueAlloc(a, .{ .version = 1, .dry_run = true, .target_key_id = recipient, .session_owner = context.key(null).?.owner, .stores = std.json.Value{ .object = stores } }, .{});
+    }
     for (entries, present) |entry, found| {
         if (!found) continue;
         try lease.check(io);
+        try files.verifySourcePath(io, keyring, initial);
         const path = try std.fs.path.join(out, &.{ root, entry.name });
         const key = context.key(entry.role).?;
         const namespaces: []const ?[]const u8 = if (entry.role) |role| role.namespaces() else &.{ null, sessions.trusted_namespace };
-        const json = try sessions.enrollStopped(a, io, path, key.owner, keyring, namespaces);
+        const json = if (replacement) |next| blk: {
+            try files.verifySourcePath(io, next, target);
+            try Backend.rewrapClosedDirectoryKeyTo(a, path, key, next_ring.provider(), recipient);
+            var destination = key;
+            destination.provider = next_ring.provider();
+            break :blk try inspect(a, io, path, destination, next);
+        } else try sessions.enrollStopped(a, io, path, key.owner, keyring, namespaces);
         defer a.free(json);
-        try stores.put(out, entry.name, try std.json.parseFromSliceLeaky(std.json.Value, out, json, .{ .allocate = .alloc_always }));
+        const report = try std.json.parseFromSliceLeaky(std.json.Value, out, json, .{ .allocate = .alloc_always });
+        if (replacement != null) {
+            const prior = stores.get(entry.name).?;
+            if (!std.mem.eql(u8, try field(prior, "store_id"), try field(report, "store_id")) or
+                !std.mem.eql(u8, try field(report, "wrapping_key_id"), recipient)) return error.LsmDirectoryKeyChanged;
+        }
+        try stores.put(out, entry.name, report);
     }
+    try files.verifySourcePath(io, keyring, initial);
+    if (replacement) |next| try files.verifySourcePath(io, next, target);
     try lease.check(io);
     if (stores.count() == 0) return error.InvalidArguments;
     return std.json.Stringify.valueAlloc(a, .{ .version = 1, .session_owner = context.key(null).?.owner, .stores = std.json.Value{ .object = stores } }, .{});
