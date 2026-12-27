@@ -18874,11 +18874,11 @@ test "a plan segment's failed recording leaves decode graph capture on" {
     // Inside a plan frame the recording fails and the plan reruns the
     // segment unframed; decode graphs stay available.
     self.plan_frame.active = true;
-    try std.testing.expectError(error.CudaGraphCaptureUnsafeTempAlloc, self.allocRetainedDeviceBuffer(64));
+    try std.testing.expectError(error.CudaGraphCaptureUnsafeTempAlloc, allocRetainedDeviceBuffer(&self, 64));
     try std.testing.expect(!self.debug_cuda_graph_capture_disabled);
     // A decode-graph capture that meets the same work stops capturing.
     self.plan_frame.active = false;
-    try std.testing.expectError(error.CudaGraphCaptureUnsafeTempAlloc, self.allocRetainedDeviceBuffer(64));
+    try std.testing.expectError(error.CudaGraphCaptureUnsafeTempAlloc, allocRetainedDeviceBuffer(&self, 64));
     try std.testing.expect(self.debug_cuda_graph_capture_disabled);
 }
 
