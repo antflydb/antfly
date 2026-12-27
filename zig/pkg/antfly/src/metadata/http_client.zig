@@ -1822,14 +1822,14 @@ pub const MetadataHttpClient = struct {
             return error.MetadataMutationOutcomeUnknown;
         };
         defer response.deinit(self.alloc);
-        if (mutationWasNotApplied(response)) {
+        const outcome = catalogMutationOutcome(response, &possible_submission) catch |err| {
+            if (err == error.RaftMutationRequestNotSent) delivery.markNotSent();
+            return err;
+        };
+        if (response.status == 503 and std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_not_applied)) {
             possible_submission = false;
             return error.MetadataMutationNotApplied;
         }
-        const outcome = responseHeader(response, routes.Routes.raft_mutation_outcome_header) orelse {
-            if (response.status == 404 or response.status == 405 or response.status == 426) return error.TableTopologyProtocolUpgradeRequired;
-            return error.MetadataMutationOutcomeUnknown;
-        };
         if (std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_not_proposed)) {
             possible_submission = false;
             if (std.mem.eql(u8, path, routes.Routes.internal_query_population_job)) {
@@ -1839,6 +1839,11 @@ pub const MetadataHttpClient = struct {
                 if (@import("retirement/scope/wire.zig").definiteHttpFailure(response.status, response.body)) |err| return err;
             }
             if (@import("schema_validation/read.zig").ownerReadHttpFailure(response.status, response.body)) |err| return err;
+            // catalog_rpc emits a generic authority response on preflight
+            // and a typed one when the handler rejected before proposing.
+            // A status, body or broad retry header alone is never proof.
+            if (@import("authority.zig").isAuthorityUnavailable(response.status, response.body)) return error.NotLeader;
+            possible_submission = true;
             return error.MetadataMutationOutcomeUnknown;
         }
         if (response.status < 200 or response.status >= 300 or !std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_committed)) return error.MetadataMutationOutcomeUnknown;
@@ -1947,7 +1952,6 @@ pub const MetadataHttpClient = struct {
         var delivery: http_common.RequestDeliveryTracker = .{};
         // A compare or backup write can return a tiny acknowledgment, but
         // the executor must also be able to read the complete refusal proof.
-        const dispatch_rejection = "{\"error\":\"REQUEST_DISPATCH_UNAVAILABLE\",\"message\":\"request was not dispatched\"}";
         const success_limit = catalogResponseLimit(input);
         const wire_limit = if (success_limit) |limit| @max(limit, dispatch_rejection.len) else null;
         possible_submission = true;
@@ -1960,16 +1964,9 @@ pub const MetadataHttpClient = struct {
             return error.MetadataMutationOutcomeUnknown;
         };
         defer response.deinit(self.alloc);
-        const outcome = responseHeader(response, routes.Routes.raft_mutation_outcome_header) orelse {
-            // httpx sends this response when it rejects a request before
-            // dispatching the handler. Preserve that proof across forwarding.
-            if (response.status == 503 and std.mem.eql(u8, response.body, dispatch_rejection)) {
-                possible_submission = false;
-                return error.RaftMutationRequestNotSent;
-            }
+        const outcome = catalogMutationOutcome(response, &possible_submission) catch |err| {
             if (input == .transaction_session_compare) std.log.debug("transaction session compare missing outcome status={} bytes={}", .{ response.status, response.body.len });
-            if (response.status == 404 or response.status == 405 or response.status == 426) return error.TableTopologyProtocolUpgradeRequired;
-            return error.MetadataMutationOutcomeUnknown;
+            return err;
         };
         if (std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_unknown)) {
             if (input == .transaction_session_compare) std.log.debug("transaction session compare owner reported unknown status={} bytes={}", .{ response.status, response.body.len });
@@ -2962,14 +2959,33 @@ pub const MetadataHttpClient = struct {
         );
     }
 
-    fn mutationWasNotApplied(resp: http_common.HttpResponse) bool {
-        if (resp.status != 503) return false;
+    const dispatch_rejection = "{\"error\":\"REQUEST_DISPATCH_UNAVAILABLE\",\"message\":\"request was not dispatched\"}";
+
+    fn uniqueMutationOutcome(resp: http_common.HttpResponse) !?[]const u8 {
         var outcome: ?[]const u8 = null;
         for (resp.headers) |header| {
             if (!std.ascii.eqlIgnoreCase(header.name, routes.Routes.raft_mutation_outcome_header)) continue;
-            if (outcome != null) return false;
+            if (outcome != null) return error.MetadataMutationOutcomeUnknown;
             outcome = std.mem.trim(u8, header.value, " \t\r\n");
         }
+        return outcome;
+    }
+
+    fn catalogMutationOutcome(resp: http_common.HttpResponse, possible_submission: *bool) ![]const u8 {
+        if (try uniqueMutationOutcome(resp)) |outcome| return outcome;
+        // Only a headerless, exact httpx refusal proves the handler was
+        // never dispatched. A conflicting or unknown outcome takes priority.
+        if (resp.status == 503 and std.mem.eql(u8, resp.body, dispatch_rejection)) {
+            possible_submission.* = false;
+            return error.RaftMutationRequestNotSent;
+        }
+        if (resp.status == 404 or resp.status == 405 or resp.status == 426) return error.TableTopologyProtocolUpgradeRequired;
+        return error.MetadataMutationOutcomeUnknown;
+    }
+
+    fn mutationWasNotApplied(resp: http_common.HttpResponse) bool {
+        if (resp.status != 503) return false;
+        const outcome = uniqueMutationOutcome(resp) catch return false;
         return std.mem.eql(u8, outcome orelse return false, routes.Routes.raft_mutation_outcome_not_applied);
     }
 
@@ -5910,6 +5926,7 @@ test "system catalog schema validation binary submissions bind raw grants exact 
         failure: ?anyerror = null,
         not_sent: bool = false,
         expected_grant: ?[]const u8 = null,
+        duplicate_outcome: bool = false,
         calls: usize = 0,
         fn execute(raw: *anyopaque, alloc: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -5938,7 +5955,8 @@ test "system catalog schema validation binary submissions bind raw grants exact 
                 }
                 alloc.free(headers);
             }
-            for (headers, [_][]const u8{ routes.Routes.raft_mutation_outcome_header, "content-type" }, [_][]const u8{ self.outcome, self.media }) |*header, name, header_value| {
+            const second_header = if (self.duplicate_outcome) routes.Routes.raft_mutation_outcome_header else "content-type";
+            for (headers, [_][]const u8{ routes.Routes.raft_mutation_outcome_header, second_header }, [_][]const u8{ self.outcome, self.media }) |*header, name, header_value| {
                 const owned_name = try alloc.dupe(u8, name);
                 errdefer alloc.free(owned_name);
                 header.* = .{ .name = owned_name, .value = try alloc.dupe(u8, header_value) };
@@ -6016,6 +6034,21 @@ test "system catalog schema validation binary submissions bind raw grants exact 
     executor.body = "InvalidGenerationPublication";
     try std.testing.expectError(error.InvalidGenerationPublication, client.submitSchemaValidationControlled("http://metadata.invalid", command, 25, false, null));
     executor.body = "InvalidGenerationPublication suffix";
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.submitSchemaValidationControlled("http://metadata.invalid", command, 25, false, null));
+    executor.status = 503;
+    for ([_][]const u8{ "metadata authority unavailable", "MetadataSnapshotUnavailable", "MetadataLinearizableReadTimeout" }) |rejection| {
+        executor.body = rejection;
+        executor.outcome = routes.Routes.raft_mutation_outcome_not_proposed;
+        try std.testing.expectError(error.NotLeader, client.submitSchemaValidationControlled("http://metadata.invalid", command, 25, false, null));
+        executor.duplicate_outcome = true;
+        executor.media = routes.Routes.raft_mutation_outcome_unknown;
+        try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.submitSchemaValidationControlled("http://metadata.invalid", command, 25, false, null));
+        executor.duplicate_outcome = false;
+        executor.outcome = routes.Routes.raft_mutation_outcome_unknown;
+        try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.submitSchemaValidationControlled("http://metadata.invalid", command, 25, false, null));
+    }
+    executor.outcome = routes.Routes.raft_mutation_outcome_not_proposed;
+    executor.body = "MetadataSnapshotUnavailable suffix";
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.submitSchemaValidationControlled("http://metadata.invalid", command, 25, false, null));
     executor.failure = error.ConnectionResetByPeer;
     const before = executor.calls;

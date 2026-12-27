@@ -202,7 +202,7 @@ pub fn metadataReadError(ctx: *httpx.Context, err: anyerror) !httpx.Response {
     if (metadata_authority.isRetryableError(err)) {
         try ctx.setHeader("Retry-After", "1");
         try ctx.setHeader(http_common.metadata_not_leader_header, http_common.metadata_not_leader_value);
-        return ctx.status(503).text("metadata authority unavailable");
+        return ctx.status(503).text(metadata_authority.unavailable_message);
     }
     return switch (err) {
         error.InvalidArgument => ctx.status(400).text("invalid path parameter"),
@@ -281,7 +281,7 @@ pub fn metadataMutationError(ctx: *httpx.Context, err: anyerror) !httpx.Response
         // blind replay.
         try ctx.setHeader("Retry-After", "1");
         try ctx.setHeader(http_common.metadata_not_leader_header, http_common.metadata_not_leader_value);
-        return ctx.status(503).text("metadata authority unavailable");
+        return ctx.status(503).text(metadata_authority.unavailable_message);
     }
     return metadataReadError(ctx, err);
 }

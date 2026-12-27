@@ -363,9 +363,9 @@ pub fn definition(tag: Tag) Policy {
         .schema_validation_discover => .{ .access = .read, .grant = .service, .setting_read = true, .authority = .schema_validation },
         .schema_validation_work => .{ .access = .read, .grant = .service, .setting_read = true, .worker = .maintenance, .authority = .schema_validation },
         .schema_validation_prepare => .{ .access = .read, .grant = .admin, .authority = .schema_validation },
-        .schema_validation_receipt_read => .{ .access = .read, .grant = .service, .setting_read = true, .authority = .schema_validation },
-        .schema_validation_status => .{ .access = .read, .grant = .admin, .authority = .schema_validation },
-        .schema_validation_submit => .{ .wire = .schema_validation, .access = .mutation, .grant = .admission, .setting_read = true, .submission = .handler, .retry = .conditional, .decoder = .schema_validation, .worker = .maintenance, .authority = .schema_validation },
+        .schema_validation_receipt_read => .{ .access = .read, .grant = .service, .setting_read = true, .authority = .schema_validation, .consistency = .linearizable_receipt },
+        .schema_validation_status => .{ .access = .read, .grant = .admin, .authority = .schema_validation, .consistency = .linearizable_receipt },
+        .schema_validation_submit => .{ .wire = .schema_validation, .access = .mutation, .grant = .admission, .setting_read = true, .submission = .handler, .retry = .conditional, .pre_admission = .not_applied, .decoder = .schema_validation, .worker = .maintenance, .authority = .schema_validation },
         .sql_graph_preparation_read => .{ .access = .read, .grant = .admin, .setting_read = true },
         .sql_graph_preparation_admit => .{ .access = .mutation, .grant = .admin, .submission = .handler, .retry = .conditional, .projection = .independent },
         .sql_graph_preparation_outcome => .{ .access = .read, .grant = .admin, .setting_read = true },
@@ -641,6 +641,11 @@ test "catalog routing preserves admission certainty and capability floors" {
     try std.testing.expectEqual(error.NotLeader, ordinary.routedMutationError(error.NotLeader));
     const raw: Call = .{ .schema_validation_submit = "" };
     try std.testing.expectEqual(.schema_validation, raw.wire());
+    try std.testing.expectEqual(error.MetadataMutationNotApplied, raw.routedMutationError(error.NotLeader));
+    try std.testing.expectEqual(error.MetadataMutationOutcomeUnknown, raw.routedMutationError(error.MetadataMutationOutcomeUnknown));
+    for ([_]Call{ .{ .schema_validation_receipt_read = undefined }, .{ .schema_validation_status = undefined } }) |read| {
+        try std.testing.expectEqual(.linearizable_receipt, read.policy().consistency);
+    }
     const resume_call: Call = .{ .native_primary_writer_resume_cut = undefined };
     try std.testing.expectEqual(.unsupported_peer, resume_call.readFailure(error.UnsupportedOperation, false));
     try std.testing.expectEqual(.propagate, resume_call.readFailure(error.Forbidden, false));

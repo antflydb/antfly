@@ -37,6 +37,7 @@ from helpers import (
     execute_distributed_sql,
     retryable_precommit_read,
     wait_for_ddl_restore,
+    wait_for_schema_validation,
     wait_until,
 )
 
@@ -1300,6 +1301,15 @@ def test_initial_not_valid_fk_enforces_new_rows_after_cold_restart(
         assert validation.status_code in (200, 202), (
             validation.text,
             cluster.debug_logs(),
+        )
+
+        receipt = validation.json()["ddl_receipt"]
+        assert int(receipt["table_id"]) == cluster.table_ids[child]
+        wait_for_schema_validation(
+            session,
+            f"{cluster.data_api_urls[0]}/tables/{child}",
+            receipt["schema_validation_token"],
+            cluster.debug_logs,
         )
 
         def validated():

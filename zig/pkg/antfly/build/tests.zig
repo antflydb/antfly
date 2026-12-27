@@ -1228,6 +1228,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "system catalog schema validation reads bind projection and never serialize authority",
         "system catalog schema validation recovery token binds immutable metadata table and plan identity without granting authority",
         "system catalog schema validation admission waits for known nonsends with one prepared identity and never retries uncertainty",
+        "system catalog schema validation observes late admission without replay and rejects foreign receipts",
         "system catalog schema validation administrative observations use the read transport without weakening authority",
         "system catalog read identity avoids diagnostic inventories and fences replacement",
     }) |required| schema_submission_audit.addArgs(&.{ "--filter", required });

@@ -1929,7 +1929,7 @@ test "system catalog schema validation submissions preflight once observe exact 
             self.accepted = true;
             return 9;
         }
-        fn waitForTransitionAppliedWithContext(self: *@This(), receipt: u64, _: operation.RequestContext) !void {
+        pub fn waitForTransitionAppliedWithContext(self: *@This(), receipt: u64, _: operation.RequestContext) !void {
             try std.testing.expect(!self.locked);
             try std.testing.expectEqual(@as(u64, 9), receipt);
             self.waits += 1;

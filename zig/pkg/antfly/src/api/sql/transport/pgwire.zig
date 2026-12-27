@@ -1681,7 +1681,9 @@ pub const Adapter = struct {
             if (admitted.live_user_manager == null or admitted.user_instance_id == null) return;
         }
         var job: Job = .{ .adapter = self, .alloc = a, .credential = credential, .request = request, .kind = .notification_connect };
-        try self.dispatch(&job);
+        // Notification discovery reads the catalog before ReadyForQuery.
+        // A missing quorum here cannot have run a client statement.
+        self.dispatch(&job) catch |err| return @import("antfly_local_sources").sql_errors.commandAdmissionError(err);
     }
 
     fn hasNotifications(_: *anyopaque, identity: wire.Identity) bool {
@@ -3563,10 +3565,15 @@ const Credential = struct {
     notification_observation: @import("../notifications/hub.zig").Observation = .{},
 
     fn ensureNativeConnection(self: *Credential, server: *http.ApiHttpServer, identity_value: ?http.AuthenticatedIdentity, request: wire.Request) !?[32]u8 {
+        // Startup, notifications, DISCARD and ordinary commands all acquire
+        // or renew the same wire identity before executing their own work.
+        // Scope this mapping to connection admission. Later session writes
+        // may already follow an application effect.
+        const admissionError = @import("antfly_local_sources").sql_errors.commandAdmissionError;
         if (!server.source.supports(.sql_command_ownership)) return null;
         if (self.native_connection) |id| {
             const store = server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
-            try @import("../session/connections.zig").keepWireAlive(store, server.alloc, id, http.transactionPrincipal(identity_value) orelse return error.Unauthorized, server.localSessionNodeId(), try server.sql_connection_admission.executionInstance(server.embedding_provider_runtime.io), @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, server.cfg.session_ttl_ns);
+            @import("../session/connections.zig").keepWireAlive(store, server.alloc, id, http.transactionPrincipal(identity_value) orelse return error.Unauthorized, server.localSessionNodeId(), try server.sql_connection_admission.executionInstance(server.embedding_provider_runtime.io), @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, server.cfg.session_ttl_ns) catch |err| return admissionError(err);
             return id;
         }
         const store = server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
@@ -3576,7 +3583,7 @@ const Credential = struct {
         const id = @import("../execution/resource_routing.zig").encode(server.localSessionNodeId(), random);
         const principal = http.transactionPrincipal(identity_value) orelse return error.Unauthorized;
         const now_ms = @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms;
-        _ = try @import("../session/connections.zig").mutate(store, .{ .create = .{
+        _ = @import("../session/connections.zig").mutate(store, .{ .create = .{
             .id = id,
             .principal = principal,
             .owner_node_id = server.localSessionNodeId(),
@@ -3586,7 +3593,7 @@ const Credential = struct {
             .namespace = request.namespace orelse "public",
             .baseline = request.setting_baseline orelse &.{},
             .principal_instance = try http.sqlPrincipalInstance(server, identity_value),
-        } }, principal, server.localSessionNodeId(), now_ms);
+        } }, principal, server.localSessionNodeId(), now_ms) catch |err| return admissionError(err);
         self.native_connection = id;
         return id;
     }
@@ -4294,7 +4301,7 @@ const Job = struct {
             if (self.request.diagnostics) |diagnostic| diagnostic.transaction_status = .failed;
         };
         const native_connection = if (self.kind == .execute and profile == null)
-            self.credential.ensureNativeConnection(server, identity, self.request) catch |err| return @import("antfly_local_sources").sql_errors.commandAdmissionError(err)
+            try self.credential.ensureNativeConnection(server, identity, self.request)
         else
             null;
         if (native_connection) |id| {
