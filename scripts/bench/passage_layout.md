@@ -696,6 +696,56 @@ Keep this separate from `ANTFLY_EXPERIMENT_VECTOR_WRITE_CACHE=all`, which
 changes the vector writer. Check process and device bytes, page faults,
 write volume and latency for each phase before attributing a gain.
 
+### Cold posting reads and bounded output retention
+
+These Linux experiments leave HBC geometry, quantization and scoring unchanged.
+The fixture keeps grouped LSM merge reads and compact vector metadata reads on,
+and merge scratch off. It clears the unconditional table-retention and
+directory-priming controls in the child. Each case runs in a fresh process.
+
+| Case | Additional settings |
+| --- | --- |
+| `posting_control` | No additional treatment |
+| `posting_selected` | `ANTFLY_EXPERIMENT_SELECTED_POSTING_READS=1` |
+| `posting_adaptive` | `ANTFLY_EXPERIMENT_ADAPTIVE_POSTING_READS=1` |
+| `posting_keep` | `ANTFLY_EXPERIMENT_RETAIN_POSTING_PAGES=1` |
+| `table_keep` | `ANTFLY_EXPERIMENT_RETAIN_TABLE_PAGES=1` |
+| `keep_both` | Both retention settings |
+| `posting_combined` | Both retention settings plus adaptive reads |
+
+For example, run the mirrored comparison on a dedicated Linux filesystem
+and cgroup. Set the device number to the backing volume's major and minor.
+
+```sh
+ANTFLY_BENCH_DENSE_IO_DEVICE=253:16 \
+  python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
+  --cases posting_control posting_selected posting_adaptive posting_keep table_keep keep_both posting_combined \
+          posting_combined keep_both table_keep posting_keep posting_adaptive posting_selected posting_control \
+  --cycles 1 --rows 65536 --filtered --transition-queries 128 --idle-ms 15000 --cycle-truth --check-order
+```
+
+When traversal selects one posting at a time, the selected mode issues a
+positional read of at most 256 KiB for a cold leaf without a projection plane.
+The adaptive mode does this only after the same request has selected another
+posting in the same aligned group of 32. Four tagged counters bound each
+request's history. For a flat frontier, adaptive mode caps sparse extents at
+256 KiB and allows up to 1 MiB at 1/8 density or above. Neither path reads
+across gaps in the selection. The original mapped entry remains authoritative
+for checksum validation and scoring.
+
+The retention settings exempt recently written clean pages from discard.
+Each output class has a process-wide 16 MiB burst allowance that refills at
+2 MiB/s. The writer skips admission under measured memory pressure, respects
+existing file limits and only considers bytes still in its last writeback
+window. Pages remain evictable. The rate limits describe cache advice,
+not guaranteed resident memory.
+
+Compare `posting_activity` against the device counters. Zero calls indicate
+that the corresponding read treatment was inactive. Count consolidation,
+quiet time and the following search together to catch I/O shifted to earlier
+phases. Check the first request, p95, p99, warm pass, bytes, memory and exact
+order separately. The measured I/O includes concurrent work on the device.
+
 ### Page-backed merge scratch and idle attribution
 
 `ANTFLY_EXPERIMENT_LSM_MERGE_SCRATCH=1` independently requests up to

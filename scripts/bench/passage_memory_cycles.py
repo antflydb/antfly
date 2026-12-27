@@ -20,6 +20,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import statistics
 import subprocess
@@ -65,6 +66,71 @@ MERGE_CASES = {
 }
 
 
+# Every comparison keeps grouped merge reads and compact metadata fixed.
+# The unbounded benchmark-only table switch would obscure retention costs.
+POSTING_CASES = {
+    "posting_control": (),
+    "posting_selected": ("SELECTED_POSTING_READS",),
+    "posting_adaptive": ("ADAPTIVE_POSTING_READS",),
+    "posting_keep": ("RETAIN_POSTING_PAGES",),
+    "table_keep": ("RETAIN_TABLE_PAGES",),
+    "keep_both": ("RETAIN_POSTING_PAGES", "RETAIN_TABLE_PAGES"),
+    "posting_combined": (
+        "ADAPTIVE_POSTING_READS",
+        "RETAIN_POSTING_PAGES",
+        "RETAIN_TABLE_PAGES",
+    ),
+}
+POSTING_SWITCHES = sorted({s for arm in POSTING_CASES.values() for s in arm})
+
+
+def posting_environment(base, name):
+    if name not in POSTING_CASES:
+        return base
+    env = merge_environment(base, "merge_reads")
+    for key in (
+        "ANTFLY_BENCH_RETAIN_SST_PAGES",
+        "ANTFLY_BENCH_PRIME_VECTOR_DIRECTORY",
+        "ANTFLY_BENCH_WIDE_POSTINGS",
+    ):
+        env.pop(key, None)
+    env.update(
+        ANTFLY_EXPERIMENT_COMPACT_METADATA_READS="1",
+        ANTFLY_EXPERIMENT_ORDERED_POSTING_READS="1",
+        ANTFLY_EXPERIMENT_KEEP_SMALL_POSTINGS="0",
+        ANTFLY_EXPERIMENT_CHECKPOINT_SCRATCH="0",
+        ANTFLY_BENCH_MAINTENANCE_IO="1",
+    )
+    for key in POSTING_SWITCHES:
+        env["ANTFLY_EXPERIMENT_" + key] = str(int(key in POSTING_CASES[name]))
+    return env
+
+
+def posting_activity(lines):
+    # One record per completed advice or successful single-leaf read. A zero
+    # is useful evidence that a treatment did not reach the selected path.
+    totals = dict(
+        selected_reads=0,
+        selected_bytes=0,
+        ordered_reads=0,
+        ordered_bytes=0,
+        tables_bytes=0,
+        postings_bytes=0,
+    )
+    for line in lines:
+        if match := re.search(
+            r"passage_output_admission kind=(tables|postings) bytes=(\d+)", line
+        ):
+            totals[match[1] + "_bytes"] += int(match[2])
+        elif match := re.search(r"passage_selected_read bytes=(\d+)", line):
+            totals["selected_reads"] += 1
+            totals["selected_bytes"] += int(match[1])
+        elif match := re.search(r"passage_ordered_reads calls=(\d+) bytes=(\d+)", line):
+            totals["ordered_reads"] += int(match[1])
+            totals["ordered_bytes"] += int(match[2])
+    return totals
+
+
 def merge_environment(base, name):
     if name not in MERGE_CASES and name not in ORDINAL_CASES:
         return base
@@ -83,6 +149,7 @@ CASES = {
     "both": {},
     "sync": {"SYNC": "1"},
     **{name: {"SYNC": "1", "COLLECT": "1"} for name in MERGE_CASES},
+    **{name: {"SYNC": "1", "COLLECT": "1"} for name in POSTING_CASES},
     "capture": {"SYNC": "1", "COLLECT": "1"},
     "capture_pool": {"SYNC": "1", "COLLECT": "1", "WAL_POOL": "1"},
     "pool": {"SYNC": "1", "COLLECT": "1", "WAL_POOL": "1"},
@@ -859,6 +926,19 @@ def main():
         parser.error(
             "use --read-repeats with both indexes and at most 100000 repetitions"
         )
+    if any(name in POSTING_CASES for name in args.cases) and (
+        not set(args.cases) <= POSTING_CASES.keys()
+        or args.scratch_arms
+        or not (
+            args.filtered
+            and args.check_order
+            and args.transition_queries
+            and args.cycle_truth
+        )
+    ):
+        parser.error(
+            "use only posting cases with --filtered --check-order --transition-queries N --cycle-truth"
+        )
     compare_merges = any(c in ("merge_scratch", "merge_both") for c in args.cases)
     if compare_merges and (
         args.scratch_arms or not set(args.cases) <= MERGE_CASES.keys()
@@ -934,7 +1014,7 @@ def main():
         env.pop("ANTFLY_EXPERIMENT_PACK_EXACT_CAPTURE", None)
         # Force both arms explicitly so a shell override cannot contaminate
         # the control. Leave unrelated cases alone.
-        env = merge_environment(env, name)
+        env = posting_environment(merge_environment(env, name), name)
         if compare_merges:
             # Keep other checkpoint users out of the shared scratch counters.
             env[SCRATCH_KEYS["checkpoint"]] = "0"
@@ -1025,6 +1105,8 @@ def main():
             summary["paired_admission"] = paired_admission(
                 result.stdout.splitlines(), args.cycles
             )
+        if name in POSTING_CASES:
+            summary["posting_activity"] = posting_activity(result.stdout.splitlines())
         if scratch := scratch_summary(samples):
             summary["scratch"] = scratch
             summary["filtered"] = args.filtered
@@ -1045,6 +1127,10 @@ def main():
                         "FLEX_REPLAY",
                         "LSM_MERGE_READS",
                         "LSM_MERGE_SCRATCH",
+                        "COMPACT_METADATA_READS",
+                        "ORDERED_POSTING_READS",
+                        "KEEP_SMALL_POSTINGS",
+                        *POSTING_SWITCHES,
                         "SNAPSHOT_ORDINAL_RANGES",
                         "SNAPSHOT_ORDINAL_WINDOWS",
                         "ORDINAL_EXPAND",
