@@ -17,6 +17,7 @@
 """Stage authenticated native repository generations for an isolated restore."""
 
 import argparse
+import errno
 import hashlib
 import json
 import re
@@ -179,6 +180,8 @@ def stage(args):
             "refs": refs,
             "retained_workspace": True,
         }
+    if args.timeout <= 0:
+        raise ValueError("expected positive authentication timeout")
     if args.antfly is None or args.manifest_openssl_library is None:
         raise ValueError("missing native recovery verifier")
     if args.published_receipt_sha256 is not None:
@@ -374,6 +377,12 @@ def verify_generation(args, copy, destination, verified_pins, blob_reports, prep
         blob_reports,
     )
     if report["status"] != "verified":
+        if report.get("reason") == "verification_timeout":
+            # Keep the private bytes under the original marker. Resume must
+            # authenticate the complete selection before publishing any refs.
+            raise TimeoutError(
+                errno.ETIMEDOUT, "native recovery verification timed out"
+            )
         raise ValueError("unverified recovery inputs")
     verified_pins.update(verified[copy["ref"]])
     return {
@@ -441,7 +450,10 @@ def main(argv=None):
     ):
         parser.add_argument("--" + field, type=Path)
     parser.add_argument(
-        "--timeout", type=int, default=900, help="Authentication timeout in seconds"
+        "--timeout",
+        type=int,
+        default=900,
+        help="Authentication timeout per generation in seconds. After timeout, use --resume or --cancel on the private copy",
     )
     parser.add_argument(
         "--max-copy-bytes",

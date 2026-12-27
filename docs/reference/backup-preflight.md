@@ -1008,6 +1008,14 @@ Resuming checks the source metadata again and opens only the source
 blobs with missing bytes. The final invocation needs enough time to
 verify the complete staged selection.
 
+Set `--timeout` to a positive number of seconds for each generation's
+authentication. The default is 900 seconds. If authentication times out
+before publication, staging exits 2 without a receipt and keeps the private
+copy. Retry with `--resume` and a larger timeout, or stop the unpublished
+selection with `--cancel`. A retry rechecks every signature and encrypted
+object. It reuses complete staged blobs without reading their payloads
+from the donor again.
+
 If staging stops before completion, repeat the command with `--resume`
 and the same approved inventory digest, ordered references, reference
 file path and destination. Keep the original snapshot mounted read-only.

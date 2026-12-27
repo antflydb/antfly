@@ -5887,6 +5887,12 @@ def test_lake_cache_retirement_pins_and_profile(tmp_path, monkeypatch):
         "interrupted_transfer",
         "interrupted_sync",
         "interrupted_corrupt",
+        "timeout_manifest",
+        "timeout_blob",
+        "timeout_cancel",
+        "timeout_corrupt",
+        "timeout_after_scan",
+        "invalid_timeout",
         "invalid_budget",
         "resume_partial",
         "resume_corrupt",
@@ -6311,6 +6317,80 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
             assert checked == ["verify-manifest", "verify", "verify"]
         else:
             assert status == 2 and not console.out
+        return
+    if case == "invalid_timeout":
+
+        def no_copy(*args, **kwargs):
+            pytest.fail("staged bytes with an invalid authentication budget")
+
+        monkeypatch.setattr(staging.NativeStage, "metadata", no_copy)
+        arguments.extend(["--timeout", "0"])
+    if case.startswith("timeout_"):
+        from recovery import staging as workspace
+
+        scanned = []
+        clock = SimpleNamespace(now=0)
+
+        def interrupt(command, timeout):
+            scanned.append(command[3])
+            if case == "timeout_manifest" or len(scanned) == 3:
+                if case == "timeout_after_scan":
+                    clock.now += 900
+                else:
+                    raise subprocess.TimeoutExpired(command, timeout)
+            return verify(command, timeout)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(repository, "native_report", interrupt)
+            patch.setattr(
+                repository, "time", SimpleNamespace(monotonic=lambda: clock.now)
+            )
+            assert staging.main(arguments) == 2
+            assert not capsys.readouterr().out
+        assert scanned == (
+            ["verify-manifest"]
+            if case == "timeout_manifest"
+            else ["verify-manifest", "verify", "verify"]
+        )
+        assert not (dest / "refs").exists()
+        assert (dest / "refs.pending/daily").read_bytes() == original
+        paths = [dest / "blobs/sha256" / donor.name for donor in reports]
+        inodes = [path.stat().st_ino for path in paths]
+        assert [path.read_bytes() for path in paths] == [
+            donor.read_bytes() for donor in reports
+        ]
+
+        def no_read(*args):
+            pytest.fail("retry re-read a complete donor blob")
+
+        monkeypatch.setattr(workspace, "open_pinned", no_read)
+        if case == "timeout_cancel":
+            cancel = arguments[: arguments.index("--antfly")] + ["--cancel"]
+            assert staging.main(cancel) == 0
+            cancelled = capsys.readouterr().out
+            assert json.loads(cancelled)["status"] == "cancelled"
+            assert staging.main(cancel) == 0 and capsys.readouterr().out == cancelled
+        if case == "timeout_corrupt":
+            paths[-1].write_bytes(b"x" * paths[-1].stat().st_size)
+        scanned.clear()
+
+        def record(command, timeout):
+            scanned.append(command[3])
+            return verify(command, timeout)
+
+        monkeypatch.setattr(repository, "native_report", record)
+        status = staging.main([*arguments, "--resume", "--max-copy-bytes", "1"])
+        assert inodes == [path.stat().st_ino for path in paths]
+        assert scanned == (
+            [] if case == "timeout_cancel" else ["verify-manifest", "verify", "verify"]
+        )
+        if case in ("timeout_cancel", "timeout_corrupt"):
+            assert status == 2 and not capsys.readouterr().out
+            assert not (dest / "refs").exists()
+        else:
+            assert status == 0
+            assert json.loads(capsys.readouterr().out)["verified_object_count"] == 2
+            assert (dest / "refs/daily").read_bytes() == original
         return
     if case == "invalid_budget":
         arguments.extend(["--max-copy-bytes", "0"])
