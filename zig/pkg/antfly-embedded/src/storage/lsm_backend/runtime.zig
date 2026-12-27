@@ -1183,6 +1183,8 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
         source_blocks: []SourceBlockLease,
         source_run_leases: []?*RunSourceLease = &.{},
         source_result_retention: []ResultBlockRetention = &.{},
+        // Ordinals in the current run's TableIndex, valid only while the
+        // corresponding source block is leased. A spill or run change clears both.
         source_block_indices: []?usize,
         source_table_indices: []?*const lsm_table_file.TableIndex,
         source_table_index_handles: []?cache_mod.Handle,
@@ -1199,6 +1201,7 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
         current_key: ?[]const u8 = null,
         test_full_forward_seek: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
         test_seek_sources: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
+        test_leased_block_hits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
         current_visible_source: ?usize = null,
         upper_bound: ?[]const u8 = null,
         forward_positions_stale: bool = false,
@@ -1525,6 +1528,17 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
             }
         }
 
+        /// Both the current entry and its successor must fit in one lease.
+        /// A reverse probe can leave a different block loaded for this source.
+        fn leasedBlockForNext(self: *@This(), source: usize, index: *const lsm_table_file.TableIndex, following: usize) ?usize {
+            const ordinal = self.source_block_indices[source] orelse return null;
+            if (ordinal >= index.blockCount() or self.source_blocks[source] == .none) return null;
+            const block = &index.blocks[ordinal];
+            if (following <= block.first_entry_index or following - block.first_entry_index >= block.entry_count) return null;
+            if (comptime builtin.is_test) self.test_leased_block_hits += 1;
+            return ordinal;
+        }
+
         /// Sequential prefix scans often skip one adjacent entry (for
         /// example a document's expiry). Reuse the ordered snapshot or
         /// already leased block. Never probe another block, move a mutable
@@ -1550,11 +1564,10 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
                 }
                 return false;
             }
-            const offset = self.source_block_indices[source] orelse return false;
             const index = self.source_table_indices[source] orelse return false;
-            const block_index = index.findBlockIndexForEntry(following) orelse return false;
+            const block_index = self.leasedBlockForNext(source, index, following) orelse return false;
             const block = index.blocks[block_index];
-            if (block.relative_offset != offset) return false;
+            const offset = block.relative_offset;
             const bytes = self.source_blocks[source].bytes() orelse return false;
             var idx = following;
             while (idx <= @min(following + 1, block.lastEntryIndex())) : (idx += 1) {
@@ -2502,7 +2515,7 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
             block_index: usize,
         ) ![]const u8 {
             if (self.source_block_indices[source_index]) |loaded_index| {
-                if (loaded_index == window.relative_offset) {
+                if (loaded_index == block_index) {
                     self.backend.recordCursorBlockReuse();
                     return self.source_blocks[source_index].bytes().?;
                 }
@@ -2536,7 +2549,7 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
             if (comptime @hasDecl(BackendType, "retainCachedRunSource")) {
                 if (self.source_run_leases.len != 0 and self.source_run_leases[source_index] == null) self.source_run_leases[source_index] = self.backend.retainCachedRunSource(run.path.?);
             }
-            self.source_block_indices[source_index] = window.relative_offset;
+            self.source_block_indices[source_index] = block_index;
             try self.prefetchNextSourceBlock(source_index, run, index, block_index);
             return bytes;
         }
@@ -2557,7 +2570,7 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
 
             const next_window = index.blockWindow(next_block_index);
             if (self.source_block_indices[source_index]) |loaded_index| {
-                if (loaded_index == next_window.relative_offset) return;
+                if (loaded_index == next_block_index) return;
             }
             var handle = try loadRunTableBlockHandle(self.backend, run, index, next_window, self.namespace.retainDataBlocks());
             defer handle.release();
@@ -2673,13 +2686,16 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
         ) !?lsm_table_file.BorrowedDecoded.PositionedEntry {
             const index = try self.tableIndexForRunSource(source_index, run);
             if (current + 1 >= index.entryCount()) return null;
-            const scan_prefix = if (self.source_entries[source_index]) |entry|
+            // The current key already proves its prefix occurs in this block.
+            // Keep the normal decode, namespace, upper bound and reuse accounting.
+            const resident = self.leasedBlockForNext(source_index, index, current + 1);
+            const scan_prefix = if (resident != null) null else if (self.source_entries[source_index]) |entry|
                 self.boundedScanPrefix(index, entry.key)
             else
                 null;
 
             try requireTableBlocks(index);
-            var block_index = index.findBlockIndexForEntry(current) orelse return error.RunStateUnavailable;
+            var block_index = resident orelse (index.findBlockIndexForEntry(current) orelse return error.RunStateUnavailable);
             var idx = current + 1;
             while (block_index < index.blockCount()) : (block_index += 1) {
                 const block = index.blocks[block_index];
@@ -13526,6 +13542,108 @@ test "lsm presence probes avoid value copies across source tiers (#1095)" {
             }
         }
     }
+}
+
+test "lsm merge cursor reuses leased block ordinals on adjacent seeks and next" {
+    const Backend = @import("../lsm_backend.zig").Backend;
+    const a = std.testing.allocator;
+    var storage = storage_io.MemoryStorage.init(a);
+    defer storage.deinit();
+    var cache = cache_mod.Cache.init(a, 1024 * 1024);
+    defer cache.deinit();
+    var backend = try Backend.open(a, "/leased-block-ordinal", .{ .storage = storage.storage(), .flush_threshold = 1, .cache = &cache, .table_prefix_extractor = .first_separator });
+    defer backend.close();
+    const ns: backend_types.Namespace = .{ .name = "docs" };
+    {
+        // Isolate the short keys in a block with a nonzero byte offset.
+        const pad: [lsm_table_file.default_block_size]u8 = @splat('p');
+        var write = try backend.beginWrite();
+        errdefer write.abort();
+        try write.put(ns, "a", &pad);
+        for ([_][]const u8{ "b:0", "b:1", "b:2", "c" }) |key| try write.put(ns, key, key);
+        try write.put(ns, "d", &pad);
+        try write.put(ns, "e", "end");
+        try write.put(.{ .name = "other" }, "z", "foreign");
+        try write.commit();
+    }
+    while (try backend.runMaintenanceStep()) {}
+    var read = try backend.beginRead();
+    defer read.abort();
+    var cursor = try read.openCursor(ns);
+    defer cursor.close();
+    try std.testing.expectEqualStrings("a", (try cursor.first()).?.key);
+    try std.testing.expectEqualStrings("b:0", (try cursor.next()).?.key);
+    try std.testing.expectEqual(0, cursor.test_leased_block_hits);
+    const before = backend.snapshotReadStats();
+    try std.testing.expectEqualStrings("b:2", (try cursor.seekAtOrAfter("b:2")).?.value);
+    try std.testing.expectEqual(1, cursor.test_leased_block_hits);
+    try std.testing.expectEqualStrings("c", (try cursor.next()).?.value);
+    try std.testing.expectEqual(2, cursor.test_leased_block_hits);
+    const after = backend.snapshotReadStats();
+    try std.testing.expectEqual(before.cursor_block_loads, after.cursor_block_loads);
+    try std.testing.expectEqual(before.cursor_block_readaheads, after.cursor_block_readaheads);
+    try std.testing.expectEqual(3, after.table_entry_parses - before.table_entry_parses);
+    try std.testing.expectEqual(1, after.cursor_block_reuses - before.cursor_block_reuses);
+    try std.testing.expectEqual(1, after.cursor_table_index_hits - before.cursor_table_index_hits);
+
+    try std.testing.expectEqualStrings("d", (try cursor.seekAtOrAfter("d")).?.key);
+    try std.testing.expectEqualStrings("end", (try cursor.next()).?.value);
+    try std.testing.expectEqual(2, cursor.test_leased_block_hits);
+    try std.testing.expect((try cursor.next()) == null);
+    try std.testing.expect((try cursor.next()) == null);
+    try std.testing.expectEqualStrings("c", (try cursor.seekAtOrAfter("c")).?.key);
+    try std.testing.expectEqualStrings("b:0", (try cursor.seekAtOrAfter("b:0")).?.key);
+    cursor.setUpperBound("b:2");
+    try std.testing.expectEqualStrings("b:1", (try cursor.next()).?.key);
+    try std.testing.expect((try cursor.next()) == null);
+}
+
+test "lsm merge cursor falls back after a spill and keeps pinned precedence" {
+    const Backend = @import("../lsm_backend.zig").Backend;
+    const a = std.testing.allocator;
+    var storage = storage_io.MemoryStorage.init(a);
+    defer storage.deinit();
+    var backend = try Backend.open(a, "/leased-block-spill", .{ .storage = storage.storage(), .flush_threshold = 1, .compact_threshold_runs = 100 });
+    defer backend.close();
+    const ns: backend_types.Namespace = .{ .name = "docs" };
+    {
+        var write = try backend.beginWrite();
+        errdefer write.abort();
+        for ([_][]const u8{ "a", "b", "c", "d" }) |key| try write.put(ns, key, key);
+        try write.commit();
+    }
+    while (try backend.runMaintenanceStep()) {}
+    var original = try backend.beginRead();
+    defer original.abort();
+    {
+        var write = try backend.beginWrite();
+        errdefer write.abort();
+        try write.delete(ns, "b");
+        try write.put(ns, "c", "new");
+        try write.commit();
+    }
+    while (try backend.runMaintenanceStep()) {}
+    try std.testing.expectEqual(2, backend.runs.count());
+    var updated = try backend.beginRead();
+    defer updated.abort();
+    for ([_]bool{ false, true }) |bounded| {
+        var cursor = try updated.openCursor(ns);
+        defer cursor.close();
+        if (bounded) cursor.boundPersistedRunBlockResidency();
+        try std.testing.expectEqualStrings("a", (try cursor.first()).?.key);
+        // The newer tombstone wins at b. The older source must advance
+        // without borrowing a block it lost when the winner changed.
+        try std.testing.expectEqualStrings("new", (try cursor.next()).?.value);
+        try std.testing.expectEqualStrings("d", (try cursor.next()).?.value);
+        try std.testing.expect((try cursor.next()) == null);
+        try std.testing.expectEqualStrings("a", (try cursor.seekAtOrAfter("a")).?.key);
+        try std.testing.expectEqualStrings("new", (try cursor.seekAtOrAfter("b")).?.value);
+    }
+    var prior = try original.openCursor(ns);
+    defer prior.close();
+    try std.testing.expectEqualStrings("a", (try prior.first()).?.key);
+    try std.testing.expectEqualStrings("b", (try prior.seekAtOrAfter("b")).?.value);
+    try std.testing.expectEqualStrings("c", (try prior.next()).?.value);
 }
 
 test "lsm length-only forward cursor uses spilled lengths and retains the advancing block" {
