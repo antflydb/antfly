@@ -9344,7 +9344,9 @@ attributed further.
 
 ### Not done (this section)
 
-- **Gemma 4 prefill at depth** (1.03 to 1.14 times llama.cpp past 31,771
+- (Grouped flash prefill: ahead of llama.cpp at 31,770 and 130,900 tokens
+  on E4B and A4B; see Attention and temporaries at depth on the GB10, round
+  two.) **Gemma 4 prefill at depth** (1.03 to 1.14 times llama.cpp past 31,771
   tokens) was not worked on: the flash prefill block still serves one query
   head.
 - **Decider past 16,384 tokens**: 1.30 to 1.37 times PyTorch at 16,384 and
@@ -12225,13 +12227,403 @@ load rejects corruption outside sampled identity windows`.
 - A4B still runs on the non-plan resident runtime on CUDA; the plan path
   was not measured here.
 
+## Attention and temporaries at depth on the GB10, round two, 2026-12-26
+
+Follow-up to Attention at depth on the GB10 without cuDNN, same GB10
+(glowworm), shared with other tenants (their GPU share is given where it
+was not near zero). ReleaseFast `-Dstrip=true` CUDA builds; every new
+default has a switch, so "off" is the same binary with it off. Kernel
+figures come from standalone `nvcc -arch=sm_121` harnesses (a host F64
+reference on 24 sampled rows of three heads, 15 to 20 launches under the GPU
+lock, device otherwise idle). Medians; "measured" means this session.
+Binaries: c1 is the first tree of the round (the 65,536 fix, high-water
+reuse with any larger buffer, the 64-row width-256 kernel), c2 adds the
+128-row kernel and served the Gemma 4 rows, c4 is the final tree (720ca28fd6:
+spans, and the excess-bounded fit) and served the Decider, DiffusionGemma
+and image rows.
+
+### Decider past 40,000 tokens
+
+What failed: raising `glide.default_decoder_max_len` past 40,000 failed with
+`InvalidTensorShape` at 65,536 tokens after admission.
+
+Verified cause (found by reading the checks along the forward rather than
+from a trace; the unstripped Debug build waited behind the shared build
+lock and was cancelled once the cause was found): `gatedDeltaLinearCore` and
+its batch twin returned `InvalidTensorShape` for `n > 65535`
+(`gated_delta_core.zig`), because the recurrent core's prefix convolution
+(`lighton_prefix_conv_normalize_cached_gates`, launched by `prepareGlide` and
+the parallel-prefix `run`) put one block per token in `gridDim.y`, whose
+limit is 65,535. Two more bounds sat behind it: the tiled FFN declined past
+40,000 rows (`glideGatedFfnNoBias`, which would have sent those rows to the
+generic FFN) and the non-fused chunk workspace (`glide/delta.zig`) refused
+past 65,535.
+
+Fix (029f878b03): tokens past 65,535 continue in `blockIdx.z`
+(`gated_delta.prefixConvGrid`; the kernel skips the padding rows, so a
+launch of fewer tokens is the old launch); the token bound is now the one
+the kernels' 32-bit signed row offsets set (`gated_delta.maxPrefixTokens`,
+2^31 / channels: 262,144 for the Decider's 8,192 channels, 209,715 for 48
+value heads); the FFN and chunk workspace take the same range; and
+`default_decoder_max_len` is 262,144, the checkpoint's
+`max_position_embeddings` (the joint protocol sets `max_length: null`).
+`lighton_recurrent.ptx` was regenerated with NVCC 13.0.88
+(`regen_cuda_standalone.py --family gated_delta --write`). A Debug test runs
+the convolution on 70,000 tokens and compares rows past 65,535 bit for bit
+with a short prefix's.
+
+Measured at 65,536 tokens (first build, before the round's other changes):
+0 flips against the eager oracle, largest probability difference 0.0063,
+35.3 to 37.2 s against PyTorch's graph 14.8 s (earlier), 17,135 MiB against
+its 21,104.
+
+### Decider: the time outside kernels was cuMemAlloc
+
+What failed: at 38,912 tokens a forward took 19.3 s against PyTorch's
+graph 7.4 s; about 3.2 s was the flash kernel, 3.7 s cuBLASLt, and about
+8 s was outside kernels and grew faster than the tokens.
+
+Verified cause (nsys of the earlier binary, `cuda_api_sum`, seven forwards
+at 38,912 tokens): 2,840 `cuMemAlloc` calls took 58.3 s and 2,840
+`cuMemFree` 17.2 s, about 100 allocations of about 20 ms a forward. The
+per-layer temporaries of a long segment (the 1.27 GB mixed projection, the
+attention's F16 copies, the FFN tiles) exceed the 1 GiB temporary cache, so
+each went back to the driver after use and the next layer allocated it
+again; cuMemAlloc of a gigabyte on the GB10 costs about 20 ms. A 16,384-token
+profile of the same binary had 701 allocations taking 13.7 s in seven
+forwards.
+
+Fix (f03030716e, 720ca28fd6): request high-water reuse
+(`request_high_water.zig`). Within a request (a GLiDE readout, a joint
+Decider forward, a DiffusionGemma generation) an idle temporary stays cached
+while the bytes the context holds stay under the most the request had in
+use; a miss first gives back idle buffers that would pass that mark; a
+larger idle buffer serves a temporary only while the request's handed-out
+excess stays within the ordinary cache budget (a hit hands out the requested
+length and the release subtracts the excess); and the cache is trimmed to
+the ordinary budget when the request ends, so an idle server holds what it
+held before. `ANTFLY_INFERENCE_CUDA_REQUEST_HIGH_WATER_REUSE=0` turns it
+off; `ANTFLY_INFERENCE_CUDA_TRACE_HIGH_WATER=1` prints each request's peak,
+held and cached bytes, hits and misses. Two fit rules were measured and
+dropped on the way: any larger buffer (4 to 7 misses a request, but
+DiffusionGemma's in-use peak rose from 61 to 72 GB at 31,770 tokens) and at
+most twice the size (194 misses and 169 evictions a 38,912-token request,
+29.5 s of cuMemAlloc in seven forwards).
+
+Measured with the final binary (c4: reuse on, off, PyTorch's graph, on
+again, three samples each, other tenants idle; ms, 0 flips against the
+eager oracle in every row; device MiB is nvidia-smi's peak for the
+process):
+
+| Tokens | Reuse | Reuse off | PyTorch graph | Device MiB: reuse / off / PyTorch |
+|---:|---:|---:|---:|---|
+| 16,384 | 2,644 (2,664 again) | 3,434 | **2,576** | 12,164 / 11,567 / 12,118 |
+| 38,912 | 10,091 (10,141 again) | 18,268 | **7,489** | 14,651 / 14,314 / 16,244 |
+| 65,536 | 21,067 (20,882 again) | 34,380 | **14,663** | 18,484 / 17,135 / 21,104 |
+| 131,072 | 56,953 (57,549 again) | 80,851 | **41,628** | 24,986 / 24,057 / 32,008 |
+
+(One sample a cell at 65,536 and 131,072.) Largest probability difference
+against the eager oracle: 0.0063 at 65,536 and 0.0096 at 131,072 (PyTorch's
+graph 0.0086 and 0.0103).
+
+The 16,384-token row is now within 3% of PyTorch (it was 1.30 to 1.37
+times), 38,912 is 1.35 times (it was 2.4 to 2.6), and 65,536 and 131,072,
+refused before, are 1.43 and 1.37 times, at 12 to 22% less memory. Reuse costs 597 and
+337 MiB over the off arm (the deferred-free queue and the excess bound),
+still at or under PyTorch's. What is left at 38,912 is kernel time: in the
+round's first profile with reuse (c1) a forward was about 10.2 s of kernels
+and wall time 11.0 s, of which the flash kernel was 3.6 s (eight calls of
+450 ms; the 128-row CTA took the square standalone shape from 82 to 57 ms,
+which the 38,912 reuse rows show as about 0.9 s a forward), cuBLASLt's
+FFN and projection GEMMs 3.8 s at about 80 TFLOPS, F32-to-F16 conversions
+0.53 s, the gated delta recurrence 0.51 s and its convolution 0.36 s.
+
+### Grouped flash kernels
+
+`unmasked_gqa_flash` (src/ops/cuda, PTX for compute 8.0 built with CUDA
+13.0, source hash checked by a test) grows from the Decider's square
+width-256 kernel into one grouped-query family (47786eb9d9, 3f1b131a13):
+
+- Width 256: 128 query rows of one head a CTA on eight warps (was 64 on
+  four). One CTA fills an SM's shared memory (two stages of 32-key K and V
+  tiles, 66 KiB), so four warps left the SM half idle. Same arithmetic per
+  row (F16 query and tile probabilities, F32 scores, softmax and output).
+- Width 512 (new): a 16-row group's four warps split the width into
+  quarters; each scores its quarter of a 16-key tile into F32 partials that
+  meet in shared memory, every warp adds them in quarter order (so the four
+  keep identical maxima, sums and F16 probabilities) and multiplies its 128
+  value columns. Rows are (row, query head) pairs of one KV head, query
+  heads fastest, so a CTA's rows share every staged tile. 255 registers, no
+  stack.
+- Both take a key count apart from the query rows, causal rows (query row r
+  at `query_offset + r`) with an optional window, 16-row page tables, and
+  visible spans (below); a conversion kernel writes head-major F32 rows
+  straight to token-major F16 rows.
+
+Standalone, ms (TFLOPS counting visible pairs; idle device; "production"
+is the kernel each shape took before, the Q16 or 8-head template flash
+prefill; max error against F64 in the last column, ours / production):
+
+| Shape | Production | Grouped | Speedup | Max error |
+|---|---:|---:|---:|---|
+| Decider square, 16 heads on 4, width 256, 16,384 | 78.6 to 82.7 (53, the 64-row version) | **57.0** (77) | 1.44 | 5.6e-6 |
+| A4B global, 2,048 causal rows after 30,000 keys | 71.3 (29) | **54.8** (38) | 1.30 | 4.9e-6 / 5.1e-6 |
+| A4B global, after 128,000 | 296.0 (29) | **245.3** (35) | 1.21 | 2.9e-6 / 2.4e-6 |
+| A4B sliding (16 on 8, window 1,024), after 30,000 | 2.18 (16) | **0.90** (38) | 2.4 | 2.0e-5 / 1.3e-7 |
+| E2B global (8 on 1, 512), after 30,000 | 38.6 (27) | **33.1** (32) | 1.17 | 4.9e-6 / 5.6e-6 |
+| E2B global, after 128,000 | 157.2 (28) | **140.1** (31) | 1.12 | 2.6e-6 / 2.6e-6 |
+| E4B global (8 on 2, 512), after 128,000 | 157.1 (28) | **132.9** (33) | 1.18 | 3.0e-6 / 2.3e-6 |
+| E2B/E4B sliding (window 512), after 30,000 | 0.58 (15) | **0.40 to 0.43** (20 to 22) | 1.35 | 3.3e-5 / 3.8e-5 |
+| DiffusionGemma canvas, 256 rows over 32,026 keys (512) | materialized | **7.5** (36) | – | 4.4e-6 |
+| DiffusionGemma canvas, 256 rows over 1,279 keys (256) | materialized | **0.10** (53) | – | 2.0e-5 |
+
+The A4B sliding template is the compensated one (the query split into two
+F16 halves): its error is 1.3e-7 where ours is 2e-5, the same order as the
+8-head templates'. The width-256 prefill rows were measured before the
+128-row change, which moved the A4B sliding row by a further 5%. A variant
+with a named barrier for the width-512 partial exchange measured the same.
+
+### Gemma 4 prefill at depth
+
+What failed: prefill past 31,771 tokens was 1.03 to 1.14 times llama.cpp
+(the section above), the flash prefill CTA serving one query head over 64
+rows and 16-key tiles with four barriers a tile.
+
+Fix (47786eb9d9): the paged attention dispatch sends causal F16 prefill
+chunks of 512 rows and up (`kernels.groupedFlashPrefillEligible`: one
+sequence whose keys end at its last row, width 256 or 512, contiguous or
+16-row pages, no mask or bias) to the grouped kernels; shorter chunks keep
+theirs, since short prompts' continuations were qualified on them. Scores
+are divided by sqrt(width) as every kernel of that ABI does.
+`ANTFLY_INFERENCE_CUDA_GROUPED_FLASH_PREFILL=0` restores the old kernels.
+
+Served (`bench.sh`/`depth_bench.py` as before, 65 greedy tokens, warm
+servers, llama.cpp v1.2.0 at `-c` the window; each row ran this build (n),
+llama.cpp (l), the switch off (e) and this build again in one session, two
+of ours, one of each other; prefill ms, measured on c2, other tenants' GPU
+share in the last column, ours / theirs):
+
+| Model | Prompt tokens | Grouped | llama.cpp | Off | Others |
+|---|---:|---:|---:|---:|---|
+| E2B | 31,770 | **1,888** | 2,023 | 2,058 | 0-40 / 20 |
+| E2B | 130,900 | 17,915 | **17,518** | 20,133 | 16-37 / 42 |
+| E4B | 31,770 | **4,253** | 4,653 | 4,564 | 2-71 / 46 |
+| E4B | 130,900 | **30,867** | 31,989 | 34,384 | 9-22 / 22 |
+| A4B | 31,774 | **9,683** | 11,429 | 10,683 | 5-62 / 51 |
+| A4B | 130,904 | **70,173** | 78,673 | 81,375 | 1-11 / 9 |
+| A4B | 262,004 | 296,863 | **257,700** | 331,375 | 19-21 / 4 |
+
+Whole requests follow prefill (E2B 130,900: 18,973 against 18,611; A4B
+262,004: 299,358 against 260,230). Device memory is unchanged by the switch
+(the kernels take no workspace). Prefill is ahead of llama.cpp at every
+depth on E4B and at 31,770 and 130,904 on A4B; E2B at 130,900 is level
+(2% behind with the other tenant at 16 to 37% during ours), and A4B at
+262,004 is still 15% behind (10% faster than before, with the other tenant
+at about 20% during ours and 4% during llama.cpp's).
+
+Outputs (`validate_llama.py`, 64 greedy tokens from our prompt ids; "old"
+is the same server with the switch off):
+
+| Model | Prompt tokens | Grouped against llama.cpp | Old against llama.cpp |
+|---|---:|---|---|
+| E2B | 391 / 31,763 | 64 of 64 | 64 of 64 |
+| E2B | 130,893 | same to 63, end of turn | same |
+| E4B | 391 | 64 of 64 | 64 of 64 |
+| E4B | 31,763 | same to 62, end of turn | same |
+| E4B | 130,893 | differs at 53 (margin 0.124) | differs at 53 (margin 0.174) |
+| A4B | 395 / 31,767 / 261,997 | same to 54 / 61 / 58, end of turn | same |
+| A4B | 130,897 | same to 58, end of turn | differs at 50 (margin 0.22) |
+
+First tokens' top 1 agree everywhere; the mean relative logit error against
+llama.cpp is 0.091 / 0.115 (E2B, grouped / old), 0.148 / 0.153 (E4B) and
+0.557 / 0.482 (A4B, top-5 overlap 17 / 18 of 20): the A4B sliding layers
+lost the compensated template's extra query precision.
+
+### DiffusionGemma
+
+What failed: 2.6 and 2.4 times vLLM at 3,480 and 31,770 tokens (the
+section above), the refinement passes' canvas attention still materialized
+over the whole prefix, and the rest of prefill unattributed.
+
+Fixes (47786eb9d9, f03030716e and successors):
+
+- **Canvas attention on the grouped kernels.** A refinement's 256 canvas
+  rows attend the cached prefix and the canvas as two spans, each converted
+  once from head-major F32 to token-major F16 (`headMajorToTokenF16`)
+  instead of concatenated (`LayerKv.joined`), transposed and converted, and
+  the scores are never materialized
+  (`ANTFLY_DIFFUSIONGEMMA_CUDA_FLASH_CANVAS_ATTENTION=0`).
+- **Prefill chunks take the grouped kernels** through the head-major causal
+  adapter (the dispatch above).
+- **Request high-water reuse** (below the Decider): about 100 large
+  cuMemAlloc calls a 31,770-token request's prefill chunk went away.
+
+Served (`diffusion_depth.sh`, 512 tokens with end of turn ignored, warm
+servers, a 122-token request first; two requests a cell, ms; device MiB
+nvidia-smi's peak for the server; vLLM's 71,103 MiB is its preallocated
+pool, its derived use the earlier 52,757 to 56,661). The round's two
+binaries ran a session each, new defaults, every switch off
+(`ANTFLY_INFERENCE_CUDA_GROUPED_FLASH_PREFILL=0
+ANTFLY_DIFFUSIONGEMMA_CUDA_FLASH_CANVAS_ATTENTION=0
+ANTFLY_INFERENCE_CUDA_REQUEST_HIGH_WATER_REUSE=0`), vLLM, new defaults
+again:
+
+| Prompt tokens | c1 (any larger buffer) | c4 (excess bounded, final) | All off | vLLM (measured) |
+|---:|---:|---:|---:|---:|
+| 3,480 | 6,422 / 6,114 | 7,890 / 7,609 | 8,356 (c1 session), 8,041 (c4) | **3,102** |
+| 31,770 | 34,909 / 34,288 | 63,539 / 53,836 | 70,939 (c1), 70,347 (c4) | **19,365** |
+| Device MiB at 31,770 | 73,221 | 56,056 / 56,399 | 61,302 / 61,188 | 52,757 to 56,661 derived |
+| Decode ms a token at 31,770 | 4.1 | 6.5 / 4.4 | 7.1 / 7.2 | 1.26 |
+
+The fit rule is the trade: with any larger buffer allowed the 31,770-token
+request is twice as fast as everything off but holds 12 GB more than it
+(its in-use peak was 71.6 GB, the buffers inflated by oversized hits); with
+the excess bounded by the 1 GiB cache it holds 5 GB less than everything off
+(and within vLLM's derived use) but makes about 3,300 fresh allocations a
+request (trace) and gains only 10 to 25%. Prefill attention is no longer
+the term: 3.5 s of a 31-second request (below).
+
+What is left in prefill (nsys over the server, one warm 122-token request
+and one 31,770-token request, measured): of about 31 s, attention is 3.5 s
+of kernels (width 512 3.05 s over 226 calls, width 256 0.50 s); kernels in
+all are about 20 s, and the host spends 14.6 s in cuStreamSynchronize over
+1,944 calls and 6.9 s in 39,104 cuMemcpyHtoDAsync calls: the routed-expert
+step crosses to the host every layer of every chunk (the top-8 selection's
+ids and weights come back for host expert grouping, and the grouped
+operands go up again). The largest kernels are small elementwise
+publication steps: BF16 rounding (2.2 s, 22,482 calls), transposes (1.9 s),
+RMS norms over BF16 values (1.8 s), the BF16 source pack and widen (3.1 s),
+and the expert GEMMs (cutlass WMMA BF16 16x16 tiles, 2.5 s over 74,000
+calls). None of that is attention.
+
+### Visible spans: A4B images and DiffusionGemma media on CUDA
+
+Added scope (user, 2026-12-26): a CUDA flash prefill that takes image
+spans, for Gemma 4 A4B images (the reference and llama.cpp make an image's
+soft tokens mutually visible on sliding layers; global layers stay causal)
+and DiffusionGemma's media prompts (image and frame spans both ways, on
+every layer), which stayed on materialized prefill.
+
+Fix (3f1b131a13): the grouped flash kernels take visible spans (a count,
+then disjoint `[first, end)` positions): a causal row inside a span also sees
+the span's later keys, and the window still bounds the keys before it (the
+Metal rule). The CUDA backend implements
+`decoderRuntimeSetPrefillVisibleSpans`; while spans are set, every
+sliding-window prefill chunk takes the grouped kernels at any length or
+fails (never a kernel that would ignore them), and generation now sets the
+spans on CUDA as it did on Metal (`frameVisibleSpans`, no square mask).
+Text requests set none, so text outputs are unchanged by it.
+DiffusionGemma's media attention takes the same kernels through the
+head-major causal adapter with spans on every layer, when no span is longer
+than a sliding window (the kernels keep the window below a row, the
+materialized mask does not); otherwise it stays materialized.
+`ANTFLY_INFERENCE_CUDA_PREFILL_VISIBLE_SPANS=0`,
+`ANTFLY_INFERENCE_GEMMA4_IMAGE_VISIBILITY=0` and
+`ANTFLY_DIFFUSIONGEMMA_CUDA_FLASH_MEDIA_ATTENTION=0` restore the old paths.
+Debug tests: the spans against an F64 oracle at both widths (window 512
+with spans after a prefix, no window, a prefix of keys before the query
+rows), and the backend setter (ordered spans taken, overlapping refused).
+
+**A4B images against llama.cpp** (`image_parity.py`, new: three 1440 x 432
+images, an invoice, a receipt and a shipping note, twelve prompts each, 48
+greedy tokens without a thought on both; llama-server v1.2.0 with
+`--mmproj`, whose mtmd decodes A4B images non-causally; prompt token counts
+equal on all 36; c4 binary, one of our servers at a time; the server's
+trace confirms 25 span launches a request, one per sliding layer):
+
+| A4B, 36 requests | Same 48 tokens as llama.cpp | Common prefix, characters |
+|---|---|---|
+| causal (`..._IMAGE_VISIBILITY=0`) | 17 | 1,789 of 3,489 (51%) |
+| image spans | **25** | **2,174 of 3,489 (62%)** |
+
+The 768 x 512 cards were dropped from this set: our preprocessing gives them
+about 200 soft tokens where llama.cpp gives about 285, so their answers
+cannot be compared token for token (a first run with them: 26 against 21 of
+36, prompt counts unequal on 24).
+
+**DiffusionGemma media** (`diffusion_media_bench.py`, two requests a case after
+a warm-up, answers stop at end of turn; c4 binary: the media flash path on,
+off (`..._FLASH_MEDIA_ATTENTION=0`, request reuse still on), on again, then
+vLLM, each arm started only after the device had been idle for 30 s; total
+ms, every answer the expected one):
+
+| Case | Prompt tokens | Flash media | Off | Flash again | vLLM | Device MiB: ours / vLLM pool |
+|---|---:|---:|---:|---:|---:|---|
+| invoice | 297 | 1,791 | 1,652 | 1,735 | **1,183** | 51,013 / 70,571 |
+| eight images | 2,129 | 6,885 | 8,641 | 7,966 | **2,794** | 52,621 / 70,827 |
+| 32-frame video | 2,370 | 7,961 | 9,003 | 8,186 | **2,717** | 53,145 / 70,835 |
+
+The spans path takes 0.7 to 1.7 s off the multi-image and video requests
+(the invoice's 297 rows were already cheap materialized) and about 0.5 to
+0.9 GB off their peaks; they remain 2.5 to 3 times vLLM's, the same
+prefill and refinement costs as the text rows above.
+
+### Plan and non-plan paths
+
+Every served number in this section came from a non-plan forward (inferred
+from the routes, not instrumented per request): the Decider's
+`glide_decoder` forward on the CUDA backend, Gemma 4's CUDA generation
+prefill (A4B on its resident `cuda_a4b` decoder; E2B and E4B prefill through
+`decoder_prefill`'s eager chunk forward, with the planned plain-KV path
+serving decode only), and DiffusionGemma's resident session. Where each
+change sits:
+
+| Change | Reached from | On the plan? |
+|---|---|---|
+| Prefix convolution past 65,535 tokens, token bounds | `gatedDeltaLinearCore` (called directly by `glide_decoder`) and the recurrent module | No: a direct CUDA call; the op it implements would carry it once the Decider forward runs through `PlanCompute` and calls it as a backend op |
+| Grouped flash for square GLiDE segments | `segmentAttentionGrouped` backend op | Yes: a plan forward calling the op reaches it |
+| Grouped flash prefill for Gemma 4 | paged GQA attention backend op (`launchGqaAttentionDecodeTurboquantF32`) | Yes: the plan's typed paged-GQA entry calls the same op |
+| Visible spans for A4B images | `decoderRuntimeSetPrefillVisibleSpans` (decoder region, hidden from the plan) plus the paged GQA op | Partly: the kernel is on the op; the spans should travel in the paged GQA request (its visibility) instead of a backend-wide setter |
+| DiffusionGemma canvas and media attention | `cuda_compute.headMajor*FlashAttention`, called directly from `diffusion_gemma.zig` | No: needs a backend op (head-major grouped attention with key segments, causal window and spans) with a plan lowering, called by the DiffusionGemma forward |
+| Request high-water reuse | the CUDA temporary cache, opened by the GLiDE readout and the DiffusionGemma session | No: a planned forward already replays its allocations at planned offsets (`plan/layout.zig`, `plan_arena`), which would subsume it |
+
+### Not done
+
+- **Everything above runs on non-plan forwards** (table above). The
+  kernels behind the paged GQA and segment attention ops are reachable from
+  the plan; DiffusionGemma's canvas and media attention, the Decider's
+  recurrent core call and the request high-water hooks are not, and need
+  backend ops (or the plan's own arena) to count.
+- **Decider past 16,384 tokens**: 1.35 times PyTorch at 38,912 and 1.43 at
+  65,536, now kernel time: the flash kernel (about 55 to 77 TFLOPS), the
+  F16 conversions and recurrence around it, and cuBLASLt's GEMMs at about
+  80 TFLOPS. 262,144 tokens were not run.
+- **DiffusionGemma** is 2.5 to 2.8 times vLLM at 3,480 and 31,770 tokens
+  with the final fit rule (1.8 to 2.0 with any larger buffer, at +12 GB).
+  Prefill is bound by the routed-expert host round trips (14.6 s of
+  stream synchronization and 39,104 uploads in a 31,770-token request) and
+  BF16 publication kernels, not attention. A fit rule that keeps the
+  faster reuse without the memory (an excess bound proportional to the
+  request's peak, say) was not measured.
+- **Gemma 4 prefill** is still 15% behind llama.cpp on A4B at 262,004 tokens
+  (with another tenant at about 20% during ours) and level on E2B at 130,900;
+  the width-512 kernel reaches 31 to 38 TFLOPS. A4B's logit error against
+  llama.cpp rose (0.557 against 0.482 mean relative) where the compensated
+  sliding template was replaced.
+- **DiffusionGemma media against vLLM**: 1.5 times on one image, 2.5 to
+  3 times on eight images and a 32-frame video.
+- Five ReleaseFast builds were made this round against the rule's three
+  (the shared build lock made each one a multi-hour wait, and two fit
+  rules had to be measured and dropped).
+- The CUDA kernel images (`inference_cuda_kernels.*`) did not change: the
+  new kernels are standalone PTX (`unmasked_gqa_flash.ptx`,
+  `lighton_recurrent.ptx`), so the Q4 evidence receipts were not re-bound.
+
 ## Not done
 
 - **Gemma 4 multimodal and short requests on Metal** (see Gemma 4 on
   Metal: image attention on A4B, multimodal requests and the short-prompt
   gaps): E4B's first token on a 21-token prompt is 12% behind llama.cpp,
-  E2B's image first token 3%, A4B's 187-token prefill 4%; A4B's image
-  spans are Metal-only.
+  E2B's image first token 3%, A4B's 187-token prefill 4%. A4B's image
+  spans now also run on CUDA (see Attention and temporaries at depth on
+  the GB10, round two).
+- **CUDA attention and temporaries at depth** (see Attention and
+  temporaries at depth on the GB10, round two): every number there came
+  from a non-plan forward; DiffusionGemma's canvas and media attention, the
+  Decider's recurrent-core call and the request high-water hooks are not on
+  the plan. Decider is 1.35 to 1.43 times PyTorch past 38,912 tokens (kernel
+  time), DiffusionGemma 2.5 to 2.8 times vLLM (routed-expert host round
+  trips), A4B prefill 15% behind llama.cpp at 262,004 tokens.
 - **A4B prefill at depth on Metal** (see Gemma 4 on Metal: A4B prefill at
   depth by kernel): 2.2% behind llama.cpp at 31,932 tokens and 1.6% at
   63,847, the long request 4.4%, with the ordered K/V pair; A4B now takes
