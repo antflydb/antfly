@@ -15,6 +15,7 @@
 
 """Bind approved service observations to a complete set of archive recoveries."""
 
+import hashlib
 import re
 
 from . import transport
@@ -101,6 +102,18 @@ def requests(plan, verified, operation):
             raise ValueError("duplicate recovery route")
         selected[resource] = row
     return selected
+
+
+def request_binding(config, request, *, event_sha256=None):
+    """Reconcile a matched media GET across separately pinned fleet scopes."""
+    key = (
+        "recovery_request",
+        request["operation"],
+        config["deployment"],
+        config["run_id"],
+        hashlib.sha256(request["request_id"].encode()).hexdigest(),
+    )
+    return key, (request["resource_sha256"], request["principal_sha256"], event_sha256)
 
 
 def check_freshness(receipt, now):

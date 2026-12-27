@@ -491,7 +491,7 @@ def verify_s3_tls(
     return report
 
 
-def verify_s3_recovery(config, restores, observations, now):
+def verify_s3_recovery(config, restores, observations, now, bindings):
     """Join an entire retirement scope to one streamed replay of its approved logs."""
     plan, checked = object_transport.verify(config, observations, now)
     downloads = s3_transport.bind(plan, checked, restores, now)
@@ -502,20 +502,29 @@ def verify_s3_recovery(config, restores, observations, now):
             raise VerificationError("CloudTrail digest differs from plan")
         logs[log["path"]] = pins
     with cloudtrail_records(logs, observations=logs.__getitem__) as records:
-        _verify_s3_recovery_reads(records, downloads)
+        complete = _verify_s3_recovery_reads(records, downloads)
     proof = object_transport.receipt(
         config, plan, checked, [row["started_at"] for row in restores], now
     )
     proof["cloudtrail_log_sha256"] = sorted(
         log["sha256"] for log in config["cloudtrail"]
     )
+    # Publish only after the complete scope passed transport, data-event
+    # and freshness checks. One CloudTrail export may cover several scopes.
+    for download in downloads.values():
+        request = download.request
+        event_id, digest = complete[request["request_id"]]
+        bindings.append(
+            object_transport.request_binding(config, request, event_sha256=digest)
+        )
+        bindings.append((("s3_recovery_event", event_id), digest))
     return proof
 
 
 def _verify_s3_recovery_reads(records, downloads):
     sessions = {(bucket, key, principal) for bucket, key, _, principal in downloads}
     requests = {d.request["request_id"] for d in downloads.values()}
-    complete, other, seen = set(), set(), {}
+    complete, other, seen = {}, set(), {}
     for event in records:
         event_id = event.get("eventID")
         request_id = event.get("requestID")
@@ -565,9 +574,10 @@ def _verify_s3_recovery_reads(records, downloads):
         download.confirm_get(row)
         if request_id in complete:
             raise VerificationError("ambiguous S3 recovery GET")
-        complete.add(request_id)
-    if complete != requests:
+        complete[request_id] = event_id, row["sha256"]
+    if complete.keys() != requests:
         raise VerificationError("missing CloudTrail recovery GET")
+    return complete
 
 
 def verify_kms_tls(audit, region, key_arn, writer, recovery, tls_policy):

@@ -85,20 +85,7 @@ def verify(config, restores, observations, now, bindings):
             for side in ("client", "server")
         ):
             raise ValueError("GCS request outside media download interval")
-        # Distinct fleet scopes can pin separate transport plans for one
-        # deployment run. A repeated media GET observation must still refer
-        # to the same generation and authenticated service principal.
-        matched.append(
-            (
-                (
-                    "gcs_media",
-                    config["deployment"],
-                    config["run_id"],
-                    media["request_id_sha256"],
-                ),
-                (resource, row["principal_sha256"]),
-            )
-        )
+        matched.append(object_transport.request_binding(config, row))
     if requests:
         raise ValueError("GCS transport inventory includes unmatched generations")
     receipt = object_transport.receipt(

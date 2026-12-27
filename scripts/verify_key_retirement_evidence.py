@@ -2808,6 +2808,7 @@ def match_s3_archives(entry, audit, scan, sources, result, now, *, roster=None):
                 restores,
                 partial(roster.observe_file, sources=sources),
                 now,
+                scan.envelope_bindings,
             )
         except (OSError, ValueError, TypeError, KeyError, VerificationError) as error:
             result.update(status=UNVERIFIED, reason=str(error))

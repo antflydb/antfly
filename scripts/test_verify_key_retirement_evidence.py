@@ -11196,6 +11196,100 @@ def test_s3_fleet_requires_exact_tls_receipts_for_identical_versions(
         assert "s3-request" not in json.dumps(result)
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        "overlap",
+        "distinct",
+        "swapped_requests",
+        "swapped_events",
+        "changed_export",
+        "changed_event_id",
+    ],
+)
+def test_s3_fleet_binds_download_across_transport_plans(
+    pinned_s3_versions, tmp_path, case
+):
+    from test_verify_aws_storage_encryption import s3_transport_fixture
+
+    plan, reports, receipts, verify = pinned_s3_versions
+    entry = next(s for s in plan["scopes"] if s["audit"] == evidence.S3)
+    plan.update(scopes=[entry], fleet_retiring_keys=entry["retiring_keys"])
+    scope = dict(deployment="offline", run_id="restore-1")
+    versions = [r["version"] for r in receipts]
+    for report in receipts:
+        when = report["started_at"]
+        report.update(
+            environment="s3",
+            media_request=dict(**scope, started_at=when, completed_at=when),
+        )
+
+    def approve(target, *, second):
+        fixtures = []
+        for i, receipt in enumerate(receipts):
+            version = receipt["version"]
+            resource = f"s3://backup/vault/backup?versionId={version}"
+            item = s3_transport_fixture(receipt, resource, version)
+            event = item["records"][1]
+            if second:
+                if case in ("distinct", "swapped_events"):
+                    request = "new-" + version
+                elif case == "swapped_requests":
+                    request = "s3-request" + versions[1 - i]
+                else:
+                    request = event["requestID"]
+                for side in ("client_request", "server_request"):
+                    item["evidence"]["hops"][0][side]["request_id"] = request
+                event["requestID"] = request
+                if case in ("distinct", "swapped_requests", "changed_event_id"):
+                    event["eventID"] = "new-event-" + version
+                elif case == "swapped_events":
+                    event["eventID"] = "reader" + versions[1 - i]
+                elif case == "changed_export":
+                    event["extra"] = "changed"
+            fixtures.append(item)
+        first, last = fixtures
+        first["plan"]["required_service_probes"].extend(
+            last["plan"]["required_service_probes"]
+        )
+        config = target["recovery_transport"] = dict(scope)
+        for field in ("plan", "evidence"):
+            document = first[field]
+            document["hops"].extend(last[field]["hops"])
+            path = tmp_path / f"{target['id']}-{field}.json"
+            path.write_text(json.dumps(document))
+            config[field] = path.name
+            config[field + "_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        log = tmp_path / f"{target['id']}-log.json"
+        log.write_text(json.dumps(dict(Records=[f["records"][1] for f in fixtures])))
+        config["cloudtrail"] = [
+            dict(path=log.name, sha256=hashlib.sha256(log.read_bytes()).hexdigest())
+        ]
+
+    approve(entry, second=False)
+    assert verify()["status"] == evidence.CLEAR
+    nested = deepcopy(entry)
+    nested.update(id="nested", report="nested.json", inventory="nested.inventory")
+    inventory = json.loads((tmp_path / entry["inventory"]).read_bytes())
+    audit = reports["nested"] = deepcopy(reports["s3"])
+    inventory["prefix"] = nested["scope"]["prefix"] = audit["prefix"] = "vault/b"
+    path = tmp_path / nested["inventory"]
+    path.write_text(json.dumps(inventory))
+    nested["inventory_sha256"] = audit["inventory_sha256"] = hashlib.sha256(
+        path.read_bytes()
+    ).hexdigest()
+    approve(nested, second=True)
+    plan["scopes"] = [nested]
+    assert verify()["status"] == evidence.CLEAR
+    plan["scopes"] = [entry, nested]
+    result = verify()
+    conflict = case not in ("overlap", "distinct")
+    assert result["status"] == (evidence.UNVERIFIED if conflict else evidence.CLEAR)
+    assert ("dependency_manifest" in result) is not conflict
+    if conflict:
+        assert set(result["fleet"]["unverified_scopes"]) == {"s3", "nested"}
+
+
 @pytest.mark.parametrize("section", ["archive", "file_protection"])
 def test_s3_restore_rejects_unreconciled_wrappers(pinned_s3_versions, section):
     _, _, receipts, verify = pinned_s3_versions
