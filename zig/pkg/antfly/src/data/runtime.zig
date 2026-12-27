@@ -12918,7 +12918,11 @@ pub const DataServer = struct {
         pub fn readCurrent(self: *@This(), group: u64, id: [16]u8) !@import("statement_entry.zig").ParticipantProbe {
             const timer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer.begin();
             defer timer.end(.terminal_confirmation_ns);
-            const current = try readStatementParticipantOwner(self.server, self.alloc, group, self.table, id, self.fence, self.deadline, self.cancellation);
+            self.confirmed = null;
+            var budget = ObservationBudget{ .deadline = self.deadline };
+            const current = try self.readWithBudget(&budget, ParticipantOwner, readStatementParticipantOwner, .{
+                self.server, self.alloc, group, self.table, id, self.fence, self.deadline, self.cancellation,
+            });
             self.confirmed = current;
             return current.participant;
         }
@@ -12966,10 +12970,18 @@ pub const DataServer = struct {
         }
 
         fn readSelected(self: *const @This(), id: [16]u8, peer: antfly.metadata_api.CatalogRouteFence, budget: *ObservationBudget) !@import("statement_entry.zig").ParticipantProbe {
+            return self.readWithBudget(budget, @import("statement_entry.zig").ParticipantProbe, observe, .{ self, peer.route.group_id, id, peer });
+        }
+
+        // A committed participant can outlive the exact applied prefix in
+        // its proof. Recapture the read under the original fence and budget.
+        // Proposal delivery, receipt publication and projection waits remain
+        // outside this loop, including when a terminal reply was lost.
+        fn readWithBudget(self: *const @This(), budget: *ObservationBudget, comptime Result: type, comptime read_once: anytype, args: anytype) !Result {
             while (true) {
                 try self.cancellation.check();
-                if (platform_time.monotonicNs() >= self.deadline) return error.ReadUnavailable;
-                return self.observe(peer.route.group_id, id, peer) catch |err| {
+                if (platform_time.monotonicNs() >= budget.deadline) return error.ReadUnavailable;
+                return @call(.auto, read_once, args) catch |err| {
                     try self.cancellation.check();
                     try self.server.waitForStatementObservation(budget, err);
                     continue;
@@ -12977,7 +12989,7 @@ pub const DataServer = struct {
             }
         }
 
-        fn observe(self: @This(), group: u64, id: [16]u8, peer: antfly.metadata_api.CatalogRouteFence) !@import("statement_entry.zig").ParticipantProbe {
+        fn observe(self: *const @This(), group: u64, id: [16]u8, peer: antfly.metadata_api.CatalogRouteFence) !@import("statement_entry.zig").ParticipantProbe {
             const server = self.server;
             if (server.quepaxa_shards) |shards| switch (shards.route(group)) {
                 .mounted => return readStatementParticipantControlled(server, self.alloc, group, self.table, id, peer, self.deadline, self.cancellation),
@@ -75552,6 +75564,39 @@ fn consumerTests() type {
             server.quepaxa_shards = null;
             server.data_raft = null;
             server.background_jobs_shutdown = .init(false);
+            // The first read lost its exact prefix to an unrelated close.
+            // Only the newly confirmed root may be used for projection.
+            const Reader = struct {
+                calls: usize = 0,
+                failure: anyerror = error.ReadUnavailable,
+
+                fn owner(s: *@This()) !DataServer.ParticipantOwner {
+                    s.calls += 1;
+                    if (s.calls == 1) return s.failure;
+                    var result = DataServer.ParticipantOwner{ .participant = .{ .phase = .committed, .count = 1, .timestamp = 37 }, .root = 77 };
+                    result.participant.groups[0] = 11;
+                    std.mem.writeInt(u128, &result.participant.logical, 37, .big);
+                    try result.participant.validate(11);
+                    return result;
+                }
+            };
+            {
+                var reader = Reader{};
+                var peers = DataServer.StatementPeers{ .server = server, .table = "docs", .alloc = a, .deadline = deadline, .fence = fence };
+                var budget = DataServer.ObservationBudget{ .deadline = deadline };
+                const confirmed = try peers.readWithBudget(&budget, DataServer.ParticipantOwner, Reader.owner, .{&reader});
+                try std.testing.expectEqual(2, reader.calls);
+                try std.testing.expectEqual(77, confirmed.root);
+                try std.testing.expectEqual(deadline, budget.deadline);
+                reader = .{ .failure = error.TopologyChanged };
+                try std.testing.expectError(error.TopologyChanged, peers.readWithBudget(&budget, DataServer.ParticipantOwner, Reader.owner, .{&reader}));
+                try std.testing.expectEqual(1, reader.calls);
+                peers.confirmed = confirmed;
+                var stop = std.atomic.Value(bool).init(true);
+                peers.cancellation = .fromAtomic(&stop);
+                try std.testing.expectError(error.Canceled, peers.readCurrent(11, @splat(3)));
+                try std.testing.expect(peers.confirmed == null);
+            }
             for (2..4) |revision| {
                 var peers = DataServer.StatementPeers{ .server = server, .table = "docs", .alloc = a, .deadline = deadline, .fence = fence };
                 defer peers.deinit();
