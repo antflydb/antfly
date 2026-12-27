@@ -4131,19 +4131,31 @@ class MetadataPgwireRecoveryCluster(ThreeByThreeBackupCluster):
         command[command.index("--config") + 1] = str(self.metadata_configs[node_id - 1])
         return command
 
-    def connect(self):
+    def connect(self, *, startup_deadline=None):
         psycopg = pytest.importorskip("psycopg")
+        discovery_s = 30
+        if startup_deadline is not None:
+            discovery_s = min(discovery_s, startup_deadline - time.monotonic())
+            if discovery_s <= 0:
+                raise TimeoutError("pgwire discovery exceeded the probe deadline")
         if self.backend == "quepaxa":
             index = wait_until(
                 self.quepaxa_metadata_work_owner_once,
-                timeout_s=30,
+                timeout_s=discovery_s,
                 ready_when=lambda node: node is not None,
             )
             assert index is not None, self.debug_logs()
         else:
-            leader = self.metadata_stable_leader_id(timeout_s=30)
+            leader = self.metadata_stable_leader_id(timeout_s=discovery_s)
             assert leader is not None, self.debug_logs()
             index = leader - 1
+        timeout = 8
+        if startup_deadline is not None:
+            # Authentication has a 5s budget. Authenticated settings and
+            # owner enrollment then have 30s before ReadyForQuery.
+            timeout = min(36, int(startup_deadline - time.monotonic()))
+            if timeout < 2:  # libpq's minimum nonzero connect timeout
+                raise TimeoutError("pgwire startup exceeded the probe deadline")
         return psycopg.connect(
             host=self.host,
             port=self.pgwire_ports[index],
@@ -4152,48 +4164,110 @@ class MetadataPgwireRecoveryCluster(ThreeByThreeBackupCluster):
             password=AUTH_BOOTSTRAP_PASSWORD,
             sslmode="disable",
             autocommit=True,
-            connect_timeout=8,
+            connect_timeout=timeout,
         )
 
-    def connect_after_recovery(self):
-        """Retry explicit startup contention only, before issuing any SQL."""
+    def connect_after_recovery(self, *, startup_deadline=None):
+        """Reconnect only on a definite startup rejection before any SQL."""
         psycopg = pytest.importorskip("psycopg")
-        deadline = time.monotonic() + 10
+        deadline = (
+            startup_deadline if startup_deadline is not None else time.monotonic() + 10
+        )
         while True:
             try:
-                return self.connect()
+                return self.connect(startup_deadline=startup_deadline)
             except psycopg.OperationalError as exc:
-                # libpq reports startup failures as text without diagnostic fields.
-                message = str(exc)
-                if (
-                    "The database was busy with competing work; the statement was not applied."
-                    not in message
-                    or 'DETAIL:  {"retryable":true}' not in message
-                    or time.monotonic() >= deadline
-                ):
+                if not _retryable_pgwire_startup(exc) or time.monotonic() >= deadline:
                     raise
                 time.sleep(0.5)
 
 
-@pytest.mark.parametrize("fault", ["busy", "uncertain", "nonretryable", "timeout"])
+def _retryable_pgwire_startup(exc):
+    # libpq can discard startup SQLSTATE. Match only the complete server
+    # diagnostic. An unknown outcome, timeout or extra diagnostics must stop.
+    lines = str(exc).strip().splitlines()
+    if len(lines) != 2 or lines[1] != 'DETAIL:  {"retryable":true}':
+        return False
+    message = lines[0].rsplit("ERROR:  ", 1)[-1]
+    if message == "The database is temporarily unavailable for new connections.":
+        return exc.sqlstate in (None, "57P03")
+    return (
+        message
+        == "The database was busy with competing work; the statement was not applied."
+        and exc.sqlstate in (None, "55P03")
+    )
+
+
+@pytest.mark.parametrize(
+    ("remaining", "timeout"), [(None, 8), (80, 36), (9, 7), (3, None)]
+)
+def test_recovery_pgwire_budget_includes_owner_discovery(
+    monkeypatch, remaining, timeout
+):
+    from unittest.mock import Mock
+
+    psycopg = pytest.importorskip("psycopg")
+    cluster = Mock(backend="quepaxa", pgwire_ports=[1, 2, 3])
+    dial = Mock()
+    monkeypatch.setattr(psycopg, "connect", dial)
+    monkeypatch.setattr(time, "monotonic", Mock(side_effect=[100, 102]))
+    discover = Mock(return_value=1)
+    monkeypatch.setitem(globals(), "wait_until", discover)
+    deadline = 100 + remaining if remaining is not None else None
+    if timeout is None:
+        with pytest.raises(TimeoutError):
+            MetadataPgwireRecoveryCluster.connect(cluster, startup_deadline=deadline)
+        dial.assert_not_called()
+    else:
+        MetadataPgwireRecoveryCluster.connect(cluster, startup_deadline=deadline)
+        assert dial.call_count == 1
+        assert dial.call_args.kwargs["connect_timeout"] == timeout
+        assert dial.call_args.kwargs["port"] == 2
+    assert discover.call_args.kwargs["timeout_s"] == min(30, remaining or 30)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "busy",
+        "quorum",
+        "uncertain",
+        "nonretryable",
+        "timeout",
+        "other",
+        "receipt",
+        "wrong_state",
+    ],
+)
 def test_recovery_startup_retries_only_definite_contention(monkeypatch, fault):
     from unittest.mock import Mock
 
     psycopg = pytest.importorskip("psycopg")
-    message = (
-        "The database was busy with competing work; the statement was not applied."
-        if fault != "uncertain"
-        else "The transaction outcome is unknown."
+    unavailable = "The database is temporarily unavailable for new connections."
+    message = {
+        "quorum": unavailable,
+        "wrong_state": unavailable,
+        "receipt": unavailable,
+        "uncertain": "The connection enrollment outcome is unknown.",
+        "other": "The SQL operation could not be completed.",
+    }.get(
+        fault,
+        "The database was busy with competing work; the statement was not applied.",
     )
     detail = "false" if fault == "nonretryable" else "true"
-    error = psycopg.OperationalError(f'{message}\nDETAIL:  {{"retryable":{detail}}}')
+    suffix = "\ntransaction receipt" if fault == "receipt" else ""
+    error = psycopg.OperationalError(
+        f'connection failed: ERROR:  {message}\nDETAIL:  {{"retryable":{detail}}}{suffix}'
+    )
+    if fault == "wrong_state":
+        error.sqlstate = "40003"
     connection = object()
     cluster = Mock()
     cluster.connect.side_effect = [error, connection]
     monkeypatch.setattr(time, "sleep", Mock())
     if fault == "timeout":
         monkeypatch.setattr(time, "monotonic", Mock(side_effect=[0, 10]))
-    if fault == "busy":
+    if fault in {"busy", "quorum"}:
         assert (
             MetadataPgwireRecoveryCluster.connect_after_recovery(cluster) is connection
         )
@@ -12538,10 +12612,15 @@ def test_frozen_checkpoint_setup_requires_explicit_nonapplication(monkeypatch, c
 
 
 def _commit_frozen_once(cluster, db):
-    """Observe a durable decision by transaction ID without resubmitting COMMIT."""
+    _finish_transaction_once(cluster, db, "COMMIT")
+
+
+def _finish_transaction_once(cluster, db, statement):
+    """Resolve a lost terminal reply without submitting another statement."""
     psycopg = pytest.importorskip("psycopg")
+    expected = {"COMMIT": "committed", "ROLLBACK": "aborted"}[statement]
     try:
-        db.execute("COMMIT")
+        db.execute(statement)
         return
     except psycopg.errors.StatementCompletionUnknown as exc:
         detail = json.loads(exc.diag.message_detail or "{}")
@@ -12553,17 +12632,22 @@ def _commit_frozen_once(cluster, db):
         ):
             raise
 
-    _observe_committed_transaction(
-        cluster, cluster.pgwire_ports.index(db.info.port), tx
+    _observe_transaction_decision(
+        cluster, cluster.pgwire_ports.index(db.info.port), tx, expected
     )
 
 
 def _observe_committed_transaction(cluster, original, tx):
+    return _observe_transaction_decision(cluster, original, tx, "committed")
+
+
+def _observe_transaction_decision(cluster, original, tx, expected):
     """Follow metadata ownership using only the original durable receipt."""
     assert re.fullmatch("[0-9a-f]{32}", tx)
+    assert expected in ("aborted", "committed")
     observations = {}
 
-    def committed():
+    def decided():
         if cluster.backend == "quepaxa":
             current = cluster.quepaxa_metadata_work_owner_once()
         else:
@@ -12589,22 +12673,35 @@ def _observe_committed_transaction(cluster, original, tx):
         assert receipt["durable"] is True
         state = receipt["disposition"]
         observations[observer] = state
-        if state in ("outcome_unknown", "committed_pending"):
+        if state == "outcome_unknown" or (
+            expected == "committed" and state == "committed_pending"
+        ):
             return False
-        assert state == "committed", state
+        assert state == expected, state
         return receipt
 
-    receipt = wait_until(committed, timeout_s=30)
+    receipt = wait_until(decided, timeout_s=30)
     assert receipt, observations
     return receipt
 
 
 @pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize("statement", ["COMMIT", "ROLLBACK"])
 @pytest.mark.parametrize(
     "outcome",
-    ["committed", "aborted", "wrong_id", "volatile", "missing_id", "unresolved"],
+    [
+        "committed",
+        "aborted",
+        "wrong_id",
+        "volatile",
+        "missing_id",
+        "unresolved",
+        "active",
+    ],
 )
-def test_frozen_commit_observes_only_original_decision(monkeypatch, backend, outcome):
+def test_frozen_commit_observes_only_original_decision(
+    monkeypatch, backend, statement, outcome
+):
     from types import SimpleNamespace
     from unittest.mock import Mock
 
@@ -12636,14 +12733,17 @@ def test_frozen_commit_observes_only_original_decision(monkeypatch, backend, out
         )
         return SimpleNamespace(status_code=200, headers={}, json=lambda: receipt)
 
-    end = {"aborted": "aborted", "unresolved": "outcome_unknown"}.get(
-        outcome, "committed"
-    )
+    expected = "committed" if statement == "COMMIT" else "aborted"
+    end = {"unresolved": "outcome_unknown"}.get(outcome, outcome)
+    if outcome in {"wrong_id", "volatile"}:
+        end = expected
     get = Mock(
         side_effect=[
             SimpleNamespace(status_code=404),
             response("outcome_unknown"),
-            response("committed_pending"),
+            response(
+                "committed_pending" if statement == "COMMIT" else "outcome_unknown"
+            ),
             response(end, final=True),
         ]
     )
@@ -12651,15 +12751,15 @@ def test_frozen_commit_observes_only_original_decision(monkeypatch, backend, out
     monkeypatch.setitem(
         globals(), "wait_until", lambda probe, **kwargs: any(probe() for _ in range(4))
     )
-    if outcome == "committed":
-        _commit_frozen_once(cluster, db)
+    if outcome == expected:
+        _finish_transaction_once(cluster, db, statement)
     elif outcome == "missing_id":
         with pytest.raises(Unknown):
-            _commit_frozen_once(cluster, db)
+            _finish_transaction_once(cluster, db, statement)
     else:
         with pytest.raises(AssertionError):
-            _commit_frozen_once(cluster, db)
-    db.execute.assert_called_once_with("COMMIT")
+            _finish_transaction_once(cluster, db, statement)
+    db.execute.assert_called_once_with(statement)
     hosts = (
         []
         if outcome == "missing_id"
@@ -13959,6 +14059,8 @@ def _check_encrypted_session_expiry(monkeypatch, request, backend, *, continuity
                 assert owner == cluster.pgwire_ports.index(abandoned.info.port)
                 denials = []
                 admissions = []
+                connections = []
+                startup_deadline = None
 
                 def begin_if_available(db):
                     try:
@@ -13972,11 +14074,33 @@ def _check_encrypted_session_expiry(monkeypatch, request, backend, *, continuity
                             cluster.pgwire_ports.index(db.info.port),
                         )
                     )
-                    db.execute("ROLLBACK")
+                    _finish_transaction_once(cluster, db, "ROLLBACK")
                     return True
 
                 def begin_on_new_connection():
-                    with cluster.connect() as db:
+                    connecting = time.monotonic_ns()
+                    try:
+                        connection = (
+                            cluster.connect_after_recovery(
+                                startup_deadline=startup_deadline
+                            )
+                            if startup_deadline is not None
+                            else cluster.connect()
+                        )
+                    except psycopg.OperationalError as exc:
+                        exc.add_note(
+                            f"session probes denied={len(denials)} "
+                            f"admitted={len(admissions)} "
+                            f"startup_ns={time.monotonic_ns() - connecting}"
+                        )
+                        raise
+                    with connection as db:
+                        connections.append(
+                            (
+                                time.monotonic_ns() - connecting,
+                                cluster.pgwire_ports.index(db.info.port) + 1,
+                            )
+                        )
                         return begin_if_available(db)
 
                 assert not begin_on_new_connection(), "session limit was ignored"
@@ -13993,6 +14117,8 @@ def _check_encrypted_session_expiry(monkeypatch, request, backend, *, continuity
             if backend == "raft" or continuity:
                 # Shared command owners retain a detached abort decision
                 # for a second TTL. Each poll here authenticates anew.
+                if backend == "quepaxa":
+                    startup_deadline = time.monotonic() + 150
                 assert wait_until(
                     begin_on_new_connection,
                     timeout_s=150,
@@ -14015,6 +14141,8 @@ def _check_encrypted_session_expiry(monkeypatch, request, backend, *, continuity
                         "no repeated reconnects before admission"
                     )
                 second_start = time.monotonic_ns() - started
+                if continuity:
+                    startup_deadline = time.monotonic() + 90
                 assert wait_until(
                     begin_on_new_connection, timeout_s=90, interval_s=2
                 ), "released slot unavailable to a new client"
@@ -14053,6 +14181,13 @@ def _check_encrypted_session_expiry(monkeypatch, request, backend, *, continuity
         observations[field] = admissions[1][0]
     for key, value in observations.items():
         request.node.user_properties.append(("session_expiry_" + key, value))
+    slowest_ns, slowest_voter = max(connections)
+    request.node.user_properties.extend(
+        [
+            ("pgwire_slowest_startup_ns", slowest_ns),
+            ("pgwire_slowest_startup_voter", slowest_voter),
+        ]
+    )
     record_volume_evidence(request)
 
 

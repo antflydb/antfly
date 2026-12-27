@@ -3992,7 +3992,10 @@ const Job = struct {
     fn run(self: *Job) void {
         defer self.done.set(self.request.io);
         self.runInner() catch |err| {
-            if (std.mem.eql(u8, execution.diagnostic(err).code, "XX000")) {
+            // Enrollment runs before ReadyForQuery. The protocol owner
+            // classifies and logs startup failures, including login settings
+            // which do not pass through this statement worker.
+            if (self.kind != .notification_connect and std.mem.eql(u8, execution.diagnostic(err).code, "XX000")) {
                 if (!@import("builtin").is_test) {
                     std.log.err("pgwire statement failed internally err={s}", .{@errorName(err)});
                 } else if (self.request.copy_source_statement != null) {
