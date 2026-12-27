@@ -2314,7 +2314,8 @@ checks the source prefix against its witness before emitting bytes. The
 stripped baseline Debug snapshot test passed on macOS arm64, including a
 split prefix, a mislabeled source, rejection before staging and a cold
 plaintext spool under protected policy. All 44 shard HTTP cases passed
-before the final source-prefix check on links and copies. The linked
+again at `6fa8a0f5d5` with the final source checks on links and copies.
+The linked
 `quepaxa-mounted-table-test` still needs to run for the new voter restart
 and retired cleanup assertions. Its 18 GiB build reservation exceeds the
 16 GiB secondary host.
