@@ -361,6 +361,97 @@ test "retained read client search cohort distinguishes transaction debt from pri
         try std.testing.expectEqual(@as(u64, 1), primary.conflictCount(reason));
 }
 
+test "retained read client search cohort ranked captures share exclusion until the last release" {
+    var path = try TestDirectory.init("ranked-shared-capture");
+    defer path.cleanup();
+    var db = try db_mod.DB.open(std.testing.allocator, path.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    const primary = db.core.snapshot_admission;
+    const replay = db.core.snapshot_replay_admission;
+    for ([_]bool{ false, true }) |leader_first| {
+        const misses = primary.conflictCount(.primary);
+        var first = (try db.tryRankedStatementReadFence()) orelse return error.UnexpectedContention;
+        defer first.release();
+        var second = (try db.tryRankedStatementReadFence()) orelse return error.UnexpectedContention;
+        defer second.release();
+        try std.testing.expectEqual(misses, primary.conflictCount(.primary));
+        const target = try db.statementFenceSequence(&first);
+        try std.testing.expectEqual(target, try db.statementFenceSequence(&second));
+        try std.testing.expect((try db.tryStatementReadFence()) == null);
+        try std.testing.expect((try db.tryEmbeddedBackupReadFence()) == null);
+        if (comptime @hasField(db_mod.DB.StatementReadFence, "primary")) {
+            for ([_]*db_mod.DB.StatementReadFence{ &first, &second }) |held| {
+                try std.testing.expectError(error.InvalidArgument, db.captureRelationalStatementSnapshotAtFence(held));
+                try std.testing.expectError(error.InvalidArgument, held.primary.borrowMutation());
+                try std.testing.expectError(error.InvalidArgument, held.replay.borrowMutation());
+            }
+        }
+        const retired = if (leader_first) &first else &second;
+        const retained = if (leader_first) &second else &first;
+        retired.release();
+        retired.release();
+        if (comptime @hasField(db_mod.DB.StatementReadFence, "primary"))
+            try std.testing.expectError(error.SqlStatementSnapshotRequired, db.statementFenceSequence(retired));
+        try std.testing.expectEqual(target, try db.statementFenceSequence(retained));
+        try std.testing.expect((try db.tryRankedStatementReadFence()) == null);
+        try std.testing.expect(primary.tryAcquireMutation() == null);
+        try std.testing.expect(replay.tryAcquireMutation() == null);
+        retained.release();
+        inline for (.{ primary, replay }) |gate| {
+            var writer = gate.tryAcquireMutation() orelse return error.LeakedFence;
+            writer.release();
+        }
+    }
+    var ordinary = (try db.tryStatementReadFence()) orelse return error.LeakedFence;
+    defer ordinary.release();
+    try std.testing.expect((try db.tryRankedStatementReadFence()) == null);
+}
+
+test "retained read client search cohort ranked captures bound each group and validate debt on join" {
+    if (comptime !@hasField(db_mod.DB.StatementReadFence, "primary")) return error.SkipZigTest;
+    var path = try TestDirectory.init("ranked-capture-debt");
+    defer path.cleanup();
+    var db = try db_mod.DB.open(std.testing.allocator, path.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    const primary = db.core.snapshot_admission;
+    const replay = db.core.snapshot_replay_admission;
+    {
+        var refs: [@TypeOf(primary.ranked).limit]db_mod.DB.StatementReadFence = undefined;
+        var held: usize = 0;
+        defer for (refs[0..held]) |*fence| fence.release();
+        for (&refs) |*fence| {
+            fence.* = (try db.tryRankedStatementReadFence()) orelse return error.UnexpectedContention;
+            held += 1;
+        }
+        try std.testing.expect((try db.tryRankedStatementReadFence()) == null);
+    }
+    const id: @import("antfly_local_sources").storage_transactions.TxnId = @splat(34);
+    _ = try db.beginTransactionWithId(id, 10);
+    try db.writeIntents(id, &.{.{ .key = "b", .value = "{}" }}, &.{});
+    {
+        // Model the first caller after publishing exclusion and before
+        // checking its debt. A joining caller must still check for itself.
+        var pending = db_mod.DB.StatementReadFence{
+            .owner = &db,
+            .primary = primary.tryAcquireCapture().?,
+            .replay = replay.tryAcquireLogicalCapture().?,
+        };
+        pending.shareRanked();
+        defer pending.release();
+        try std.testing.expect((try db.tryRankedStatementReadFence()) == null);
+        try std.testing.expectEqual(@as(u64, 1), primary.conflictCount(.transaction));
+        try std.testing.expect(primary.tryAcquireMutation() == null);
+        try std.testing.expect(replay.tryAcquireMutation() == null);
+    }
+    inline for (.{ primary, replay }) |gate| {
+        var writer = gate.tryAcquireMutation() orelse return error.LeakedFence;
+        writer.release();
+    }
+    try db.commitTransaction(id, 11);
+    var ready = (try db.tryRankedStatementReadFence()) orelse return error.LeakedFence;
+    defer ready.release();
+}
+
 test "retained read client search cohort intersects native primary pins after coordinator loss" {
     const a = std.testing.allocator;
     const native = @import("antfly_local_sources").storage_statement_read_fence;

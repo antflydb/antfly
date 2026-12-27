@@ -235,6 +235,9 @@ for required in \
     "data runtime background worker capacity is reserved and closes with its owner" \
     "rejects an advanced physical interval before apply" \
     "catalog backed router routes metadata-owned writes to placement leader api url" \
+    "storage.db snapshot admission VOPR ranked captures yield to queued primary and replay writers" \
+    "retained read client search cohort ranked captures share exclusion until the last release" \
+    "retained read client search cohort ranked captures bound each group and validate debt on join" \
     "retained read client search cohort distinguishes duplicate retirement from capacity at admission" \
     "retained read client search cohort charges retirement followers without consuming resolution" \
     "retained read client search cohort resumes a single participant after either lost ACK" \

@@ -33,6 +33,10 @@ pub const SnapshotAdmission = struct {
 
     active_mutations: @import("antfly_platform").atomic.Value(u64) = .init(0),
 
+    // Only the primary admission publishes the pair. Each ranked caller
+    // retains its own reference while checking debt and pinning its view.
+    ranked: RankedPair = .{},
+
     // Per-primary diagnostics. Do not infer the reason from a later
     // observation of a lock or a transaction that may have resolved.
     conflicts: [3]@import("antfly_platform").atomic.Value(u64) = @splat(.init(0)),
@@ -119,21 +123,90 @@ pub const SnapshotAdmission = struct {
         admission: *SnapshotAdmission,
         active: bool = true,
 
-        pub fn borrowMutation(self: *const @This()) MutationLease {
-            std.debug.assert(self.active);
+        pub fn borrowMutation(self: *const @This()) !MutationLease {
+            if (!self.active) return error.InvalidArgument;
             self.admission.markMutation();
             return .{ .admission = self.admission, .capture = self };
         }
 
         pub fn release(self: *@This()) void {
             if (!self.active) return;
-            self.admission.lock.unlockExclusive();
-            if (self.physical) self.admission.physical_lock.unlockExclusive();
+            self.admission.unlockCapture(self.physical);
             self.active = false;
         }
 
         pub fn deinit(self: *@This()) void {
             self.release();
+        }
+    };
+
+    fn unlockCapture(self: *SnapshotAdmission, physical: bool) void {
+        self.lock.unlockExclusive();
+        if (physical) self.physical_lock.unlockExclusive();
+    }
+
+    /// One bounded group of ranked readers may retain the same exclusion.
+    /// It owns no request, policy, transaction, snapshot or consensus proof.
+    /// The first departure closes the group so overlapping arrivals cannot
+    /// extend its lifetime indefinitely, even for a nonblocking apply owner.
+    pub const RankedPair = struct {
+        pub const limit: u32 = 8;
+        const draining: u32 = 1 << 31;
+        readers: std.atomic.Value(u32) = .init(0),
+        owner: *const anyopaque = undefined,
+        primary: *SnapshotAdmission = undefined,
+        replay: *SnapshotAdmission = undefined,
+
+        pub fn publish(self: *@This(), owner: *const anyopaque, primary: *CaptureLease, replay: *CaptureLease) void {
+            if (!primary.active or !primary.physical or &primary.admission.ranked != self or !replay.active or replay.physical)
+                @panic("invalid ranked capture transfer");
+            std.debug.assert(self.readers.load(.monotonic) == 0);
+            self.owner = owner;
+            self.primary = primary.admission;
+            self.replay = replay.admission;
+            primary.active = false;
+            replay.active = false;
+            self.readers.store(1, .release);
+        }
+
+        fn queued(lock: *const apply_rw_lock_mod.ApplyRwLock) bool {
+            return lock.shared_waiters.load(.acquire) != 0 or lock.exclusive_waiters.load(.acquire) != 0;
+        }
+
+        pub fn tryJoin(self: *@This(), owner: *const anyopaque, replay: *SnapshotAdmission) bool {
+            const count = self.readers.load(.acquire);
+            if (count == 0 or count >= limit) return false;
+            // A successful increment owns the pair current at the CAS, even
+            // if an earlier group drained between the load and increment.
+            // Only now may we inspect its immutable fields.
+            if (self.readers.cmpxchgStrong(count, count + 1, .acq_rel, .acquire) != null) return false;
+            const primary = self.primary;
+            if (self.owner != owner or self.replay != replay or
+                queued(&primary.physical_lock) or queued(&primary.lock) or queued(&replay.lock))
+            {
+                self.release();
+                return false;
+            }
+            return true;
+        }
+
+        pub fn release(self: *@This()) void {
+            var state = self.readers.load(.acquire);
+            while (true) {
+                const count = state & ~draining;
+                std.debug.assert(count != 0 and count <= limit);
+                const next: u32 = if (count == 1) 0 else draining | (count - 1);
+                if (self.readers.cmpxchgWeak(state, next, .acq_rel, .acquire)) |observed| {
+                    state = observed;
+                    continue;
+                }
+                if (next != 0) return;
+                // No new publisher can replace these fields until primary
+                // unlocks. Do not touch the group after that point.
+                self.replay.unlockCapture(false);
+                self.primary.unlockCapture(true);
+                return;
+            }
         }
     };
 
@@ -293,7 +366,7 @@ test "storage.db snapshot admission capture explicitly lends maintenance permiss
     var admission: SnapshotAdmission = .{};
     var capture = admission.acquireCapture();
     defer capture.release();
-    var maintenance = capture.borrowMutation();
+    var maintenance = try capture.borrowMutation();
     defer maintenance.release();
     var nested = maintenance.retain();
     defer nested.release();
@@ -437,6 +510,45 @@ test "storage.db snapshot admission VOPR explicit retain passes a queued capture
     try capture.await(io);
     try std.testing.expect(done);
     try std.testing.expectEqual(@as(i96, 0), std.Io.Clock.awake.now(io).nanoseconds);
+}
+
+test "storage.db snapshot admission VOPR ranked captures yield to queued primary and replay writers" {
+    const Work = struct {
+        fn mutate(admission: *SnapshotAdmission, io: std.Io, done: *bool) anyerror!void {
+            var writer = try admission.acquireMutationIo(io, null);
+            defer writer.release();
+            done.* = true;
+        }
+    };
+    for ([_]bool{ false, true }) |write_replay| {
+        var runtime = try AdmissionVoprHarness.vopr.vopr_io.VoprIo.init(.{});
+        defer runtime.deinit();
+        const io = runtime.io();
+        const harness: AdmissionVoprHarness = .{ .runtime = &runtime };
+        var primary: SnapshotAdmission = .{ .lock = .{ .io = io }, .physical_lock = .{ .io = io } };
+        var replay: SnapshotAdmission = .{ .lock = .{ .io = io } };
+        var source = primary.tryAcquireCapture().?;
+        var logical = replay.tryAcquireLogicalCapture().?;
+        primary.ranked.publish(&primary, &source, &logical);
+        var held = true;
+        var done = false;
+        var writer = io.async(Work.mutate, .{ if (write_replay) &replay else &primary, io, &done });
+        defer {
+            if (held) primary.ranked.release();
+            _ = runtime.cancelAndDrainTasksForTeardown(std.testing.allocator, 64) catch @panic("admission cleanup failed");
+            _ = writer.cancel(io) catch {};
+        }
+        try harness.resumeTask(writer);
+        try std.testing.expect(runtime.futureTaskSnapshot(writer.any_future.?).?.waiting_on_futex);
+        try std.testing.expect(!primary.ranked.tryJoin(&primary, &replay));
+        try std.testing.expect(!done);
+        primary.ranked.release();
+        held = false;
+        try harness.drain();
+        try writer.await(io);
+        try std.testing.expect(done);
+        try std.testing.expectEqual(@as(i96, 0), std.Io.Clock.awake.now(io).nanoseconds);
+    }
 }
 
 test "storage.db snapshot admission lease can be released by another Io worker" {

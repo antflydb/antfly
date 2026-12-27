@@ -29919,6 +29919,7 @@ pub const DB = struct {
     /// exclusive admission lock or waiting for replay while replay is frozen.
     pub fn captureQueryCutAtStatementFence(self: *DB, request: @import("native_query_cut_contract.zig").Request, fence: *const StatementReadFence, cancellation: types.CancellationToken) !void {
         if (comptime storage_engine.enabled) return storage_engine.call("captureQueryCutAtStatementFence", .{ self, request, (fence.handle orelse return error.InvalidArgument), cancellation });
+        if (!fence.primary.active or !fence.replay.active) return error.InvalidArgument;
         const cut = @import("native_query_cut.zig");
         try request.validate(cut.nowMs());
         if (!request.create or request.table_id != self.core.identity_namespace.table_id) return error.CatalogGenerationChanged;
@@ -30828,7 +30829,10 @@ pub const DB = struct {
                 profile.next("projection_worker_drain");
                 structural = .{
                     .db = self,
-                    .snapshot_mutation = capture.borrowMutation(),
+                    .snapshot_mutation = capture.borrowMutation() catch |err| {
+                        self.local_execution.index_structural_mutation_mutex.unlock();
+                        return err;
+                    },
                     .operation = "native query cut",
                     .index_name = "*",
                     .restart_text_merge = false,
@@ -30837,7 +30841,7 @@ pub const DB = struct {
                 profile.next("catalog_pin");
                 try structural.?.acquireCatalogReadWithCancellation(io, cancellation);
             } else {
-                structural = self.beginDrainedIndexStructuralMutationWithLease("native snapshot", "*", capture.borrowMutation());
+                structural = self.beginDrainedIndexStructuralMutationWithLease("native snapshot", "*", try capture.borrowMutation());
                 if (!structural.?.acquireCatalogBarrierUntil(std.math.maxInt(u64))) unreachable;
             }
             profile.next("replay_admission");
@@ -43506,7 +43510,7 @@ pub const DB = struct {
     }
     pub fn graphEdgesForCypherCapturePageAuthorizedAt(self: *DB, fence: *const StatementReadFence, alloc: Allocator, index_name: []const u8, key: []const u8, edge_types: []const []const u8, direction: graph_mod.EdgeDirection, cursor: ?graph_mod.CypherEdgeScanCursor, limits: graph_mod.EdgePageLimits, ttl_now_ns: u64, principal_proof: []const u8, database: []const u8) !graph_mod.CypherEdgePage {
         if (comptime storage_engine.enabled) return storage_engine.call("graphEdgesForCypherCapturePageAuthorizedAt", .{ self, (fence.handle orelse return error.InvalidArgument), alloc, index_name, key, edge_types, direction, cursor, limits, ttl_now_ns, principal_proof, database });
-        if (fence.owner != @as(*const anyopaque, self)) return error.CypherSnapshotRequired;
+        if (fence.owner != @as(*const anyopaque, self) or !fence.primary.active or !fence.replay.active) return error.CypherSnapshotRequired;
         return self.graphEdgesForCypherPageInternal(alloc, index_name, key, edge_types, direction, cursor, limits, ttl_now_ns, principal_proof, database, fence);
     }
     fn graphEdgesForCypherPageInternal(self: *DB, alloc: Allocator, index_name: []const u8, key: []const u8, edge_types: []const []const u8, direction: graph_mod.EdgeDirection, cursor: ?graph_mod.CypherEdgeScanCursor, limits: graph_mod.EdgePageLimits, ttl_now_ns: u64, principal_proof: []const u8, database: []const u8, capture_fence: ?*const StatementReadFence) !graph_mod.CypherEdgePage {
@@ -58735,7 +58739,7 @@ pub const DB = struct {
     /// of those owners to finish resolution. Never drain it under this fence.
     pub fn statementFenceSequence(self: *DB, fence: *const StatementReadFence) !u64 {
         if (comptime storage_engine.enabled) return storage_engine.call("statementFenceSequence", .{ self, fence.handle orelse return error.InvalidArgument });
-        if (!fence.primary.active or !fence.replay.active or fence.primary.admission != self.core.snapshot_admission or fence.replay.admission != self.core.snapshot_replay_admission) return error.SqlStatementSnapshotRequired;
+        if (!fence.permitsRanked(self, self.core.snapshot_admission, self.core.snapshot_replay_admission)) return error.SqlStatementSnapshotRequired;
         return self.core.nextDerivedSequence();
     }
 
@@ -58773,37 +58777,44 @@ pub const DB = struct {
         const allow_unresolved = mode == .backup;
         const admission = self.core.snapshot_admission;
         const shard = self.core.identity_namespace.shard_id;
-        var primary = admission.tryAcquireCapture() orelse {
-            if (!allow_unresolved) {
-                Conflict.sample(.primary, admission).record();
-                admission.recordConflict(.primary, shard);
-            }
-            return null;
-        };
-        errdefer primary.release();
         const gate = self.core.snapshot_replay_admission;
-        var replay = (if (allow_unresolved) gate.tryAcquireCapture() else gate.tryAcquireLogicalCapture()) orelse {
-            primary.release();
-            if (!allow_unresolved) {
-                Conflict.sample(.replay, gate).record();
-                admission.recordConflict(.replay, shard);
-            }
-            return null;
+        var fence: StatementReadFence = acquire: {
+            var primary = admission.tryAcquireCapture() orelse {
+                if (mode == .ranked) {
+                    if (StatementReadFence.tryJoinRanked(self, admission, gate)) |joined| break :acquire joined;
+                }
+                if (!allow_unresolved) {
+                    Conflict.sample(.primary, admission).record();
+                    admission.recordConflict(.primary, shard);
+                }
+                return null;
+            };
+            const replay = (if (allow_unresolved) gate.tryAcquireCapture() else gate.tryAcquireLogicalCapture()) orelse {
+                primary.release();
+                if (!allow_unresolved) {
+                    Conflict.sample(.replay, gate).record();
+                    admission.recordConflict(.replay, shard);
+                }
+                return null;
+            };
+            var held: StatementReadFence = .{ .owner = self, .primary = primary, .replay = replay };
+            if (mode == .ranked) held.shareRanked();
+            break :acquire held;
         };
-        errdefer replay.release();
+        errdefer fence.release();
+        // Each caller checks its own transaction debt under both gates.
         // SQL pins only the primary row store. External vector payloads are
         // irrelevant to this visibility cut; the full-backup capability gate
         // would incorrectly reject ordinary SQL on such tables.
         var manager = try self.core.initTxnManager();
         defer manager.deinit();
         if (!allow_unresolved and try manager.hasReadDebtForFence(mode == .ranked)) {
-            replay.release();
-            primary.release();
+            fence.release();
             Conflict.record(.transaction);
             admission.recordConflict(.transaction, shard);
             return null;
         }
-        return .{ .owner = self, .primary = primary, .replay = replay };
+        return fence;
     }
 
     /// Owns a retained schema/store snapshot and its authorization predicate.
