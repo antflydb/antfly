@@ -130,12 +130,7 @@ pub fn serve(self: *const @import("http_server.zig").MetadataHttpServer, ctx: *h
     // failure must not preserve a stale not-proposed response header.
     try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_unknown);
     if (input.isMutation() and !input.tracksSQLSubmission()) context.markSQLSubmission();
-    // Native recovery shares the wire format with ordinary SQL jobs.
-    // Only native operations use the separately fenced recovery worker.
-    const response = (if (raw_population and input.query_population_job.isNativeRecovery() and self.native_recovery != null)
-        self.native_recovery.?.execute(self.native_recovery.?.ptr, ctx.allocator, context, input.query_population_job)
-    else
-        callback(self.source.ptr, ctx.allocator, context, input)) catch |err| {
+    const response = callback(self.source.ptr, ctx.allocator, context, input) catch |err| {
         if (err == error.MetadataMutationNotApplied) return metadataMutationError(ctx, err);
         if (compare_rejected and (err == error.CatalogGenerationChanged or err == error.ResolverCurationConflict)) {
             try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_applied);

@@ -337,11 +337,11 @@ pub const MetadataServer = struct {
             const mux = try alloc.create(MetadataAdminMux);
             mux.* = .{
                 .admin = admin_http_server,
-                .public_api = public_http_server,
+                .app = app,
                 .svc = svc,
             };
             owned_admin_mux = mux;
-            svc.query_population_jobs = .{ .ptr = mux, .execute = MetadataAdminMux.queryPopulationJob };
+            svc.query_population_jobs = restore_dispatch.populationPort(mux, MetadataAdminMux.acquirePopulationWork);
 
             const listener_server_config = metadataAdminHttpxConfig(listener_cfg, null);
             http_observer_lease = try (try svc.ensureBackendRuntime()).acquireWorkers(.{});
@@ -647,7 +647,7 @@ pub const MetadataServer = struct {
             const now = @import("antfly_platform").time.monotonicNs();
             self.maintenance.tick(self.catalogMaintenanceHost(), runtime.durable_jobs, self.restore_supervisor_owner_id, now);
             if (self.owned_admin_mux) |mux| {
-                poller.tick(mux.public_api, &self.restore_supervisor_stop, MetadataAdminMux.ensureRestoreLeadershipIfLocalLeader, .{mux});
+                poller.tick(&mux.app.server, &self.restore_supervisor_stop, MetadataAdminMux.ensureRestoreLeadershipIfLocalLeader, .{mux});
             } else if (self.owned_public_http_server) |api| {
                 catalog_maintenance.scheduleSessions(api);
             }
@@ -934,32 +934,34 @@ const MetadataAdminHttpRuntime = struct {
 
 const MetadataAdminMux = struct {
     admin: *metadata_http_server.MetadataHttpServer,
-    public_api: *public_api_kernel.ApiHttpServer,
+    app: *hosted_catalog.Application,
     svc: *service.MetadataHttpService,
     restore_leadership_mutex: std.atomic.Mutex = .unlocked,
     dispatch: restore_dispatch.Dispatch = .{},
 
-    fn queryPopulationJob(ptr: *anyopaque, alloc: std.mem.Allocator, context: @import("antfly_local_sources").api_operation.RequestContext, request: @import("query_population_job.zig").Request) ![]u8 {
-        const self: *MetadataAdminMux = @ptrCast(@alignCast(ptr));
-        if (!try self.ensureRestoreLeadershipIfLocalLeader()) return error.NotLeader;
-        return self.public_api.executeQueryPopulationJob(alloc, context, request);
+    fn ensureRestoreLeadershipIfLocalLeader(self: *MetadataAdminMux) !bool {
+        _ = self.acquirePopulationWork(.{}) catch |err| return if (err == error.NotLeader) false else err;
+        return true;
     }
 
-    fn ensureRestoreLeadershipIfLocalLeader(self: *MetadataAdminMux) !bool {
+    fn acquirePopulationWork(self: *MetadataAdminMux, context: api_operation.RequestContext) !api_operation.GroupWorkToken {
         // Serialize both the supervisor wake and request-triggered admission.
         // A term may be reused by a restored catalog with a new incarnation.
         platform_sync.lockYielding(&self.restore_leadership_mutex);
         defer self.restore_leadership_mutex.unlock();
-        const token = self.svc.acquireCatalogWork(.{}) catch |err| {
-            self.dispatch.suspendWork();
-            return if (err == error.NotLeader) false else err;
+        try context.ensureActive();
+        const token = self.svc.acquireCatalogWork(context) catch |err| {
+            // A cancelled request cannot take down an active dispatcher.
+            if (err == error.NotLeader) self.dispatch.suspendWork();
+            return err;
         };
-        if (self.dispatch.readyFor(token)) return true;
+        if (self.dispatch.readyFor(token)) return token;
         self.dispatch.suspendWork();
-        try self.svc.ensureLinearizableRead();
-        try @import("catalog_session.zig").validateWorkAuthority(self.svc, .{ .metadata_work = token });
-        try self.dispatch.prepare(self.public_api, token);
-        return true;
+        try self.svc.ensureLinearizableReadWithContext(context);
+        const session = @import("catalog_session.zig");
+        try session.validateWorkAuthority(self.svc, try session.assignedContext(context, token));
+        try self.dispatch.prepare(&self.app.server, token);
+        return token;
     }
 };
 

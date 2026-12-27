@@ -2272,7 +2272,7 @@ fn catalogWorkerSource(group: anytype, owner: WorkToken, request: operation.Requ
     return .{ .session = session };
 }
 
-pub const ReplicationSourceRound = enum { snapshot, streaming };
+const source_schedule = @import("replication_source_schedule.zig");
 
 pub fn prepareNativeSourceCheckpointTransfer(
     group: anytype,
@@ -2310,15 +2310,15 @@ pub fn prepareNativeSourceCheckpointTransfer(
 
 pub fn runReplicationSourceRound(
     group: anytype,
-    owner: WorkToken,
     hosted: *@import("../api/hosted_completion.zig").Hosted,
     runner: @import("replication_backfill.zig").SnapshotBackfillRunner,
     retained: ?@import("../api/source_payload_retention.zig").Store,
     lake_resolver: ?@import("quepaxa_replication_source_worker.zig").LakeResolver,
-    phase: ReplicationSourceRound,
+    phase: source_schedule.Phase,
     cursor: *@import("replication_backfill.zig").SourceRoundCursor,
     request: operation.RequestContext,
 ) !void {
+    const owner = request.metadata_work orelse return error.NotLeader;
     const Adapter = AdapterFor(@TypeOf(group.*));
     var session = Adapter.CatalogMutation.init(group, request);
     session.catalog_worker = owner;
@@ -2340,20 +2340,7 @@ pub fn runReplicationSourceRound(
     guarded_runner.external_destination = if (lake_resolver != null) lake_owner.port() else null;
     guarded_runner.work_permit = worker.permit();
     guarded_runner.native_bootstrap_admission = Adapter.ReplicationSourceWorker.native_bootstrap_admission;
-    const backfill = @import("replication_backfill.zig");
-    switch (phase) {
-        .snapshot => _ = try backfill.runSnapshotRound(runner.alloc, &worker, guarded_runner, backfill.default_runtime_quantum_ns, cursor),
-        .streaming => _ = try backfill.runStreamingRound(runner.alloc, &worker, .{
-            .alloc = runner.alloc,
-            .io = runner.io,
-            .registry = runner.registry,
-            .write_source = runner.write_source,
-            .external_destination = guarded_runner.external_destination,
-            .secret_store = runner.secret_store,
-            .destination_authorizer = runner.destination_authorizer,
-            .work_permit = guarded_runner.work_permit,
-        }, backfill.default_runtime_quantum_ns, cursor),
-    }
+    return source_schedule.runPhase(&worker, guarded_runner, phase, cursor, request);
 }
 
 /// Finish installing the actor for a snapshot whose last page and cleanup

@@ -20,6 +20,8 @@ const std = @import("std");
 const sync = @import("antfly_platform").sync;
 const Token = @import("antfly_local_sources").api_operation.GroupWorkToken;
 const maintenance = @import("catalog_maintenance.zig");
+const population = @import("query_population_job.zig");
+const Context = @import("antfly_local_sources").api_operation.RequestContext;
 
 /// Synchronize only the copy. No callers hold this lock over an RPC, an
 /// authority read or a wait for an old dispatcher to stop.
@@ -81,6 +83,38 @@ pub const Dispatch = struct {
         self.ready.store(token.generation, .release);
     }
 };
+
+/// All hosted job operations use the catalog's validation, decoder and
+/// consistent-read path. The scheduler may have changed while it ran, so
+/// prove ownership again before invoking the application exactly once.
+pub fn populationPort(host: anytype, comptime acquire: anytype) population.Port {
+    const Host = @TypeOf(host);
+    const Adapter = struct {
+        fn execute(raw: *anyopaque, a: std.mem.Allocator, context: Context, job: population.Request) anyerror![]u8 {
+            if (!context.setting_admin) return error.Forbidden;
+            try context.ensureActive();
+            const self: Host = @ptrCast(@alignCast(raw));
+            // Leadership loss before dispatch is a proven routing failure.
+            // A stale queued token must instead fail at its coordinator.
+            const owner = try acquire(self, context);
+            try context.ensureActive();
+            if (!self.dispatch.readyFor(owner)) return error.NotLeader;
+            if (context.restore_work) |scheduled| {
+                if (!std.meta.eql(owner, scheduled)) return error.MetadataMutationNotApplied;
+            }
+            if (context.metadata_work) |scheduled| {
+                if (!std.meta.eql(owner, scheduled)) return error.MetadataMutationNotApplied;
+            }
+            var owned = context;
+            owned.restore_work = owner;
+            // The native planner can submit catalog commands of its own.
+            if (job.isNativeRecovery()) owned.metadata_work = owner;
+            // From here on the destination owns the submission outcome.
+            return self.app.server.executeQueryPopulationJob(a, owned, job);
+        }
+    };
+    return .{ .ptr = host, .execute = Adapter.execute };
+}
 
 /// Poll once per host wake. Session renewal is local. Only a prepared
 /// worker may dispatch restore jobs. A failed wake is retried by the next
@@ -165,5 +199,83 @@ test "catalog restore dispatch recovers after a failed wake, suspension and inca
         poller.tick(&api, &stop, Api.admit, .{&api});
         try std.testing.expectEqual(4, api.dispatched);
         try std.testing.expectEqual(5, api.renewed);
+    }
+}
+
+test "catalog restore dispatch proves native authority at the read cut and never replays execution" {
+    const a = std.testing.allocator;
+    const Api = struct {
+        executed: usize = 0,
+        owner: ?Token = null,
+
+        pub fn prepareRestoreLeadership(_: *@This(), _: u64) !void {}
+        pub fn executeQueryPopulationJob(self: *@This(), _: std.mem.Allocator, ctx: Context, job: population.Request) ![]u8 {
+            try std.testing.expect(job.isNativeRecovery());
+            try std.testing.expectEqualDeep(self.owner, ctx.restore_work);
+            try std.testing.expectEqualDeep(self.owner, ctx.metadata_work);
+            self.executed += 1;
+            ctx.markSQLSubmission();
+            return error.MetadataSnapshotUnavailable;
+        }
+    };
+    const Host = struct {
+        app: struct { server: Api = .{} } = .{},
+        dispatch: Dispatch = .{},
+        token: Token,
+        decoder: usize = 0,
+        reads: usize = 0,
+        captures: usize = 0,
+        lost: bool = false,
+
+        pub fn ensureTableTopologyProtocolReadyWithContext(self: *@This(), _: Context, version: u16) !u16 {
+            self.decoder += 1;
+            return version;
+        }
+        pub fn ensureLinearizableReadWithContext(self: *@This(), _: Context) !void {
+            self.reads += 1;
+            if (self.reads == 1) return error.MetadataSnapshotUnavailable;
+        }
+        fn capture(self: *@This(), _: Context) !Token {
+            self.captures += 1;
+            if (self.lost) return error.NotLeader;
+            return self.token;
+        }
+        fn run(self: *@This(), context: Context, request: population.Request) ![]u8 {
+            return @import("../system_catalog/operations.zig").callQueryPopulationJob(self, std.testing.allocator, context, request, populationPort(self, capture));
+        }
+    };
+    const job = try population.testLostNative();
+    try job.validate(a);
+    inline for (.{ .raft, .quepaxa }) |engine| {
+        var host: Host = .{ .token = .{ .engine = engine, .group = 17, .node = 1, .generation = 8, .incarnation = @splat(1) } };
+        var submitted = false;
+        var context: Context = .{ .setting_admin = true, .sql_completion_submission = &submitted };
+        try std.testing.expectError(error.Forbidden, host.run(.{}, job));
+        try std.testing.expectEqual(0, host.decoder);
+        try host.dispatch.prepare(&host.app.server, host.token);
+        host.lost = true;
+        try std.testing.expectError(error.NotLeader, host.run(context, job));
+        try std.testing.expectEqual(2, host.reads);
+        try std.testing.expectEqual(1, host.captures);
+        host.lost = false;
+        const stale = host.token;
+        host.token.incarnation = @splat(7);
+        try std.testing.expectError(error.NotLeader, host.run(context, job));
+        try host.dispatch.prepare(&host.app.server, host.token);
+        context.restore_work = stale;
+        try std.testing.expectError(error.MetadataMutationNotApplied, host.run(context, job));
+        context.restore_work = null;
+        context.metadata_work = stale;
+        try std.testing.expectError(error.MetadataMutationNotApplied, host.run(context, job));
+        context.metadata_work = null;
+        try std.testing.expect(!submitted);
+        try std.testing.expectEqual(0, host.app.server.executed);
+        host.app.server.owner = host.token;
+        try std.testing.expectError(error.MetadataSnapshotUnavailable, host.run(context, job));
+        try std.testing.expect(submitted);
+        try std.testing.expectEqual(1, host.app.server.executed);
+        try std.testing.expectEqual(5, host.captures);
+        try std.testing.expectEqual(5, host.decoder);
+        try std.testing.expectEqual(6, host.reads);
     }
 }

@@ -95,7 +95,7 @@ pub fn Runtime(comptime Group: type) type {
                 .session_host = @import("quepaxa_sessions.zig").host(group),
                 .status = catalog_http.catalogStatusSource(group),
             });
-            group.query_population_jobs = .{ .ptr = self, .execute = executeQueryPopulationJob };
+            group.query_population_jobs = restore_dispatch.populationPort(self, acquirePopulationWork);
             return self;
         }
 
@@ -159,22 +159,7 @@ pub fn Runtime(comptime Group: type) type {
                 .update = update,
                 .available = available,
                 .require_current = requireCurrent,
-                .native_recovery = .{ .ptr = self, .execute = recoverNative },
             };
-        }
-
-        fn recoverNative(ptr: *anyopaque, a: std.mem.Allocator, context: @import("antfly_local_sources").api_operation.RequestContext, request: @import("query_population_job.zig").Request) ![]u8 {
-            if (!context.setting_admin) return error.Forbidden;
-            if (!request.isNativeRecovery()) return error.UnsupportedOperation;
-            try context.ensureActive();
-            const self: *Self = @ptrCast(@alignCast(ptr));
-            // A cached scheduler assignment may outlive a quorum change.
-            // Prove ownership before planning. Publication fences it again.
-            _ = capture(ptr, self.dispatch.ready.load(.acquire)) catch |err| switch (err) {
-                error.NotLeader => return error.MetadataMutationNotApplied,
-                else => return err,
-            };
-            return self.app.server.executeQueryPopulationJob(a, context, request);
         }
 
         fn register(ptr: *anyopaque, server: *@import("httpx").Server) !void {
@@ -203,10 +188,9 @@ pub fn Runtime(comptime Group: type) type {
             return true;
         }
 
-        fn executeQueryPopulationJob(ptr: *anyopaque, alloc: std.mem.Allocator, context: @import("antfly_local_sources").api_operation.RequestContext, request: @import("query_population_job.zig").Request) ![]u8 {
-            const self: *Self = @ptrCast(@alignCast(ptr));
-            if (!available(ptr)) return error.NotLeader;
-            return self.app.server.executeQueryPopulationJob(alloc, context, request);
+        fn acquirePopulationWork(self: *Self, context: @import("antfly_local_sources").api_operation.RequestContext) !WorkToken {
+            try context.ensureActive();
+            return capture(self, self.dispatch.ready.load(.acquire));
         }
 
         fn isCurrent(ptr: *anyopaque, generation: u64) bool {

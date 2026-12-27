@@ -81,6 +81,14 @@ callbacks at compile time. A gateway enables negotiated features only when
 every configured metadata endpoint supports them. Older peers contribute
 only the released feature mask.
 
+[Gateway delivery](../data/remote_catalog_delivery.zig) pins the endpoint
+order and spends one request budget across discovery and delivery. A
+request that never reached admission can try another endpoint. A rejected
+conditional proposal can be rebuilt only when the next attempt carries
+the same precondition. A coordinator must consult its own durable step.
+Losing a response or failing to copy an applied result invalidates the
+cached view without authorizing another write.
+
 ## Request and worker lifetime
 
 [Hosted application startup](hosted_catalog.zig) wires storage sources,
@@ -126,6 +134,12 @@ deadline and assignment cover the probe and the conditional write. Gateways
 retain the data-side trigger until all configured metadata peers advertise
 the recovery worker. Triggers carry no permission to change a grant.
 
+The [changefeed scheduler](replication_source_schedule.zig) gives snapshot
+and streaming work separate scan positions and time budgets. It resets
+both positions when the full assignment changes. The durable source
+checkpoint still controls what data may be replayed. Shutdown, loss of
+authority or an uncertain write stops the current pass.
+
 The [backup cohort client](../api/backup_cohort_catalog.zig) carries the
 checkpoint grant on the conditional write and on the reads used to resolve
 lost replies. The same three operations are available through a remote
@@ -145,6 +159,12 @@ return to the same node. [Restore dispatch](restore_dispatch.zig) opens the
 job store for the current assignment before polling. Restore staging carries
 the worker assignment through shared dispatch. The same assignment guards
 the read and the conditional proposal, including after a lost reply.
+[SQL population and native recovery](../api/catalog_population.zig)
+share the same catalog call and admission checks. A worker must first open
+the queue for the captured assignment. Under the queue lock, admission and
+cancellation check the original owner, generation and catalog incarnation.
+A retired worker cannot borrow a successor's queue.
+
 A deployment-level standby promotion requires a separate fence.
 
 Both a catalog transition and a prepared transaction can carry a logical
@@ -154,6 +174,12 @@ before submission. Each backend certifies the activated decoder set.
 [Managed enrollment](catalog_lifecycle.zig) checks publication readiness at
 reservation. A successor must be able to finish publishing a sealed cohort
 even when the former owner is unavailable for decoder activation.
+
+[Point routing](../api/managed_point_client.zig) uses the highest reported
+term in the enrolled voter set to pick an initial endpoint. The report
+can be absent while a file mounts. It grants no permission to write.
+The destination checks the signed grant and current assignment. A proxy
+timeout after delivery leaves the outcome unknown.
 
 [Post-commit observation](../api/catalog_observation.zig) sends one
 [convergence request](catalog_convergence.zig) through the mounted source.
@@ -196,7 +222,9 @@ and any body-bound grant before dispatch.
   - hosted backend entry points
 - [catalog_admin.zig](catalog_admin.zig) and [catalog_client.zig](catalog_client.zig)
   - shared session bindings and typed catalog calls
-- [remote_catalog.zig](../data/remote_catalog.zig)
+- [catalog_tables.zig](catalog_tables.zig) and [status_source.zig](../api/status_source.zig)
+  - public and internal table callbacks, schema identity and commit receipts
+- [remote_catalog.zig](../data/remote_catalog.zig) and [remote_catalog_delivery.zig](../data/remote_catalog_delivery.zig)
   - gateway transport, reply handling and cache invalidation
 - [catalog_provisioning.zig](catalog_provisioning.zig)
   - managed cohort preparation, publication and recovery

@@ -87,7 +87,7 @@ const backfill_state_mod = @import("antfly_local_sources").storage_db_backfill_s
 const internal_keys = @import("antfly_local_sources").storage_internal_keys;
 const foreign_mod = @import("../foreign/mod.zig");
 
-const cdc_replication_round_interval_ms: u64 = 1_000;
+const source_schedule = @import("replication_source_schedule.zig");
 pub const metadata_run_round_slow_threshold_ns: u64 = std.time.ns_per_s;
 const metadata_run_round_slow_phase_threshold_ns: u64 = 500 * std.time.ns_per_ms;
 const metadata_run_round_trace_max_phases: usize = 32;
@@ -7700,53 +7700,7 @@ pub const replicationCutoverAuthorityMatches = @import("source_control.zig").cut
 
 pub const replicationCutoverRetirementMatches = @import("source_control.zig").cutoverRetirementMatches;
 
-pub fn isExpectedCdcRoundError(err: anyerror) bool {
-    return switch (err) {
-        error.UnknownReplicationSource,
-        error.UnsupportedReplicationSource,
-        error.UnsupportedReplicationStreaming,
-        error.UnsupportedReplicationTransform,
-        error.UnsupportedReplicationRoute,
-        error.ReplicationExactCutoverRequired,
-        error.InvalidReplicationSourceConfig,
-        error.InvalidReplicationSourceRow,
-        error.LibpqUnavailable,
-        error.ForeignAuthFailed,
-        error.ForeignConnectionFailed,
-        error.ForeignConnectionPoolLimitExceeded,
-        error.ForeignColumnCacheLimitExceeded,
-        error.ForeignQueryFailed,
-        error.ForeignProviderIdentityMismatch,
-        error.ExactCutoverProviderIdentityMismatch,
-        error.ReplicationCutoverAuthorityLost,
-        error.ReplicationSourceConfigChanged,
-        error.InvalidReplicationCutoverIntent,
-        error.ForeignReplicationSlotMissing,
-        error.ForeignTableNotFound,
-        error.ExactCutoverCleanupPending,
-        error.CdcWorkLeaseLost,
-        error.CdcWorkShuttingDown,
-        error.CdcWorkLeaseRenewalTimeout,
-        // A newly provisioned data group can be temporarily leaderless while
-        // its hosted owner installs and elects the group. That is source-local
-        // CDC deferral, unlike loss of this metadata service's own authority.
-        error.GroupLeaderUnavailable,
-        error.MetadataMutationApplyTimeout,
-        error.Timeout,
-        error.FileNotFound,
-        error.InvalidQueryRequest,
-        // The hosted data owner serializes writers. CDC hitting an already
-        // active local writer is ordinary bounded contention, not a failed
-        // maintenance job; the next scheduled round owns the retry.
-        error.LsmRootWriterAlreadyOpen,
-        error.WriterLocked,
-        error.LmdbUnexpected,
-        error.Corrupted,
-        error.UnknownColumn,
-        => true,
-        else => false,
-    };
-}
+pub const isExpectedCdcRoundError = source_schedule.isExpectedCdcRoundError;
 
 test "metadata durable cutover acknowledgement is attempt scoped" {
     const fingerprint = @as([std.crypto.hash.sha2.Sha256.digest_length]u8, @splat(0x5a));
@@ -8010,17 +7964,8 @@ pub const MetadataService = struct {
     store_status_backfill_marker_cache: StoreStatusBackfillMarkerCache = .{},
     cdc_backfill_registry: foreign_mod.Registry = .{},
     cdc_next_round_at_ms: u64 = 0,
-    // Resume points for the snapshot and streaming backfill coordinators,
-    // carried across rounds on this leader so a source stuck past its
-    // round's quantum does not starve sources later in the table/source
-    // list every round (see replication_backfill.SourceRoundCursor).
-    // In-memory scheduling state only: it resets on restart or on a
-    // leadership change (a new MetadataService), which is fine -- the
-    // worst case is one extra round at the old resume order, not lost
-    // replication work. Guarded by `cdc_runtime_mutex`, the same lock that
-    // already serializes this leader's other CDC round state.
-    cdc_snapshot_cursor: metadata_replication_backfill.SourceRoundCursor = .{},
-    cdc_streaming_cursor: metadata_replication_backfill.SourceRoundCursor = .{},
+    // Protected by cdc_runtime_mutex. Reassignment resets both scans.
+    cdc_schedule: source_schedule.Schedule = .{},
     secret_store: ?*common_secrets.FileStore = null,
     internal_service_secret: ?[]const u8 = null,
     internal_service_issuer: ?[]const u8 = null,
@@ -10716,10 +10661,7 @@ pub const MetadataService = struct {
         write_source.backend_runtime = runtime;
         _ = write_source.withSecretStore(self.secret_store);
         _ = write_source.withDestinationAuthorization(self.destination_authorizer);
-        var cursors = loadCdcCursors(self);
-        defer storeCdcCursors(self, cursors);
-
-        const summary = metadata_replication_backfill.runSnapshotRound(self.alloc, self, .{
+        try runCdcSchedule(self, owner, .{
             .alloc = self.alloc,
             .io = runtime.io() orelse std.Options.debug_io,
             .registry = &self.cdc_backfill_registry,
@@ -10727,51 +10669,7 @@ pub const MetadataService = struct {
             .secret_store = self.secret_store,
             .work_permit = pass.permit(),
             .destination_authorizer = self.destination_authorizer,
-        }, metadata_replication_backfill.default_runtime_quantum_ns, &cursors.snapshot) catch |err| {
-            if (!isExpectedCdcRoundError(err)) return err;
-            std.log.warn("metadata cdc snapshot round skipped: {s}", .{@errorName(err)});
-            return;
-        };
-        if (summary.sources_considered > 0) {
-            std.log.info(
-                "metadata cdc snapshot round tables={d} sources={d} started={d} resumed={d} completed={d} yielded={d}",
-                .{
-                    summary.tables_considered,
-                    summary.sources_considered,
-                    summary.sources_started,
-                    summary.sources_resumed,
-                    summary.sources_completed,
-                    summary.sources_yielded,
-                },
-            );
-        }
-        const stream_summary = metadata_replication_backfill.runStreamingRound(self.alloc, self, .{
-            .alloc = self.alloc,
-            .io = runtime.io() orelse std.Options.debug_io,
-            .registry = &self.cdc_backfill_registry,
-            .write_source = write_source.source(),
-            .secret_store = self.secret_store,
-            .work_permit = pass.permit(),
-            .destination_authorizer = self.destination_authorizer,
-        }, metadata_replication_backfill.default_runtime_quantum_ns, &cursors.streaming) catch |err| {
-            if (!isExpectedCdcRoundError(err)) return err;
-            std.log.warn("metadata cdc streaming round skipped: {s}", .{@errorName(err)});
-            return;
-        };
-        if (stream_summary.sources_considered > 0) {
-            std.log.info(
-                "metadata cdc streaming round tables={d} sources={d} started={d} resumed={d} skipped={d} polled={d} changes={d}",
-                .{
-                    stream_summary.tables_considered,
-                    stream_summary.sources_considered,
-                    stream_summary.sources_started,
-                    stream_summary.sources_resumed,
-                    stream_summary.sources_skipped_pending_snapshot,
-                    stream_summary.sources_polled,
-                    stream_summary.changes_applied,
-                },
-            );
-        }
+        });
     }
 };
 
@@ -10891,12 +10789,8 @@ pub const MetadataHttpService = struct {
     store_status_backfill_marker_cache: StoreStatusBackfillMarkerCache = .{},
     cdc_backfill_registry: foreign_mod.Registry = .{},
     cdc_next_round_at_ms: u64 = 0,
-    // See MetadataService.cdc_snapshot_cursor / cdc_streaming_cursor: the
-    // same persisted-resume-point fix, guarded by the same
-    // `cdc_runtime_mutex` this struct already uses for its other CDC round
-    // state.
-    cdc_snapshot_cursor: metadata_replication_backfill.SourceRoundCursor = .{},
-    cdc_streaming_cursor: metadata_replication_backfill.SourceRoundCursor = .{},
+    // Protected by cdc_runtime_mutex. Reassignment resets both scans.
+    cdc_schedule: source_schedule.Schedule = .{},
     secret_store: ?*common_secrets.FileStore = null,
     internal_service_secret: ?[]const u8 = null,
     internal_service_issuer: ?[]const u8 = null,
@@ -16234,10 +16128,7 @@ pub const MetadataHttpService = struct {
             .check = checkCdcLakeOwner,
         };
         const lake_destination = if (self.cdc_lake_owner != null) lake_owner.port() else null;
-        var cursors = loadCdcCursors(self);
-        defer storeCdcCursors(self, cursors);
-
-        const summary = metadata_replication_backfill.runSnapshotRound(self.alloc, self, .{
+        try runCdcSchedule(self, owner, .{
             .alloc = self.alloc,
             .io = runtime.io() orelse std.Options.debug_io,
             .registry = &self.cdc_backfill_registry,
@@ -16247,55 +16138,7 @@ pub const MetadataHttpService = struct {
             .secret_store = self.secret_store,
             .work_permit = pass.permit(),
             .destination_authorizer = self.destination_authorizer,
-        }, metadata_replication_backfill.default_runtime_quantum_ns, &cursors.snapshot) catch |err| {
-            if (!isExpectedCdcRoundError(err)) return err;
-            if (comptime builtin.is_test) {
-                std.debug.print("metadata http cdc snapshot round skipped: {s}\n", .{@errorName(err)});
-            }
-            std.log.warn("metadata http cdc snapshot round skipped: {s}", .{@errorName(err)});
-            return;
-        };
-        if (summary.sources_considered > 0) {
-            std.log.info(
-                "metadata http cdc snapshot round tables={d} sources={d} started={d} resumed={d} completed={d} yielded={d}",
-                .{
-                    summary.tables_considered,
-                    summary.sources_considered,
-                    summary.sources_started,
-                    summary.sources_resumed,
-                    summary.sources_completed,
-                    summary.sources_yielded,
-                },
-            );
-        }
-        const stream_summary = metadata_replication_backfill.runStreamingRound(self.alloc, self, .{
-            .alloc = self.alloc,
-            .io = runtime.io() orelse std.Options.debug_io,
-            .registry = &self.cdc_backfill_registry,
-            .write_source = write_source,
-            .external_destination = lake_destination,
-            .secret_store = self.secret_store,
-            .work_permit = pass.permit(),
-            .destination_authorizer = self.destination_authorizer,
-        }, metadata_replication_backfill.default_runtime_quantum_ns, &cursors.streaming) catch |err| {
-            if (!isExpectedCdcRoundError(err)) return err;
-            std.log.warn("metadata http cdc streaming round skipped: {s}", .{@errorName(err)});
-            return;
-        };
-        if (stream_summary.sources_considered > 0) {
-            std.log.info(
-                "metadata http cdc streaming round tables={d} sources={d} started={d} resumed={d} skipped={d} polled={d} changes={d}",
-                .{
-                    stream_summary.tables_considered,
-                    stream_summary.sources_considered,
-                    stream_summary.sources_started,
-                    stream_summary.sources_resumed,
-                    stream_summary.sources_skipped_pending_snapshot,
-                    stream_summary.sources_polled,
-                    stream_summary.changes_applied,
-                },
-            );
-        }
+        });
     }
 };
 
@@ -18143,26 +17986,18 @@ test "metadata cdc provider quantum is bounded by observed lease remainder" {
     );
 }
 
-const CdcRoundCursors = struct {
-    snapshot: metadata_replication_backfill.SourceRoundCursor,
-    streaming: metadata_replication_backfill.SourceRoundCursor,
-};
-
-/// Read both round cursors under `cdc_runtime_mutex`, the same lock that
-/// already guards this leader's other CDC round state
-/// (`cdc_job_in_flight`, `cdc_next_round_at_ms`, ...).
-fn loadCdcCursors(service: anytype) CdcRoundCursors {
+fn runCdcSchedule(service: anytype, owner: api_operation.GroupWorkToken, runner: metadata_replication_backfill.SnapshotBackfillRunner) !void {
+    // The host admits at most one job. Do not hold the cursor lock while
+    // waiting for a provider, a peer or a conditional status commit.
     service.cdc_runtime_mutex.lockUncancelable(std.Options.debug_io);
-    defer service.cdc_runtime_mutex.unlock(std.Options.debug_io);
-    return .{ .snapshot = service.cdc_snapshot_cursor, .streaming = service.cdc_streaming_cursor };
-}
-
-/// Persist both round cursors after a round, under the same lock.
-fn storeCdcCursors(service: anytype, cursors: CdcRoundCursors) void {
-    service.cdc_runtime_mutex.lockUncancelable(std.Options.debug_io);
-    defer service.cdc_runtime_mutex.unlock(std.Options.debug_io);
-    service.cdc_snapshot_cursor = cursors.snapshot;
-    service.cdc_streaming_cursor = cursors.streaming;
+    var schedule = service.cdc_schedule;
+    service.cdc_runtime_mutex.unlock(std.Options.debug_io);
+    defer {
+        service.cdc_runtime_mutex.lockUncancelable(std.Options.debug_io);
+        defer service.cdc_runtime_mutex.unlock(std.Options.debug_io);
+        service.cdc_schedule = schedule;
+    }
+    try schedule.run(owner, &service.cdc_shutdown, source_schedule.runPhase, .{ service, runner });
 }
 
 fn proposeCdcTransition(service: anytype, owner: ?api_operation.GroupWorkToken, command: metadata_storage.TransitionCommand) !void {
@@ -18282,7 +18117,7 @@ fn scheduleReplicationBackfillJob(service: anytype) !void {
         JobContext.deinit(ctx);
         return err;
     };
-    service.cdc_next_round_at_ms = now_ms + cdc_replication_round_interval_ms;
+    service.cdc_next_round_at_ms = now_ms +| source_schedule.interval_ms;
 }
 
 fn syncLocalSchemaProgress(

@@ -85,23 +85,49 @@ pub const WorkKind = enum {
 const WorkContext = @import("antfly_local_sources").api_operation.RequestContext;
 
 fn workContext(permit: ?WorkPermit, deadline: ?u64) WorkContext {
-    return .{ .deadline_ns = deadline, .metadata_work = if (permit) |work| work.catalog_work else null };
+    return .{
+        .deadline_ns = deadline,
+        .metadata_work = if (permit) |work| work.catalog_work else null,
+        .cancellation = if (permit) |work| work.cancellation else .none,
+    };
 }
 
 pub const WorkPermit = struct {
-    /// Raft catalog workers retain their scheduling assignment across all
-    /// callbacks. Other engines can bind the assignment in the sink itself.
+    /// Hosted workers must use the assignment under which they were queued.
     catalog_work: ?@import("antfly_local_sources").api_operation.GroupWorkToken = null,
+    cutoff_ns: ?u64 = null,
+    cancellation: @FieldType(WorkContext, "cancellation") = .none,
     ptr: *anyopaque,
     checkpoint_fn: *const fn (ptr: *anyopaque, kind: WorkKind) anyerror!void,
     deadline_fn: *const fn (ptr: *anyopaque) anyerror!u64,
 
+    pub fn forPhase(self: @This(), request: WorkContext) !@This() {
+        const local = try request.platformDeadline();
+        const owner = self.catalog_work orelse return error.NotLeader;
+        if (!std.meta.eql(owner, request.metadata_work orelse return error.NotLeader)) return error.NotLeader;
+        var active = self;
+        const deadline = local.deadline_ns orelse return error.DeadlineExceeded;
+        active.cutoff_ns = @min(self.cutoff_ns orelse deadline, deadline);
+        active.cancellation = request.cancellation;
+        return active;
+    }
+
+    fn ensureActive(self: @This()) !void {
+        try self.cancellation.check();
+        if (self.cutoff_ns) |deadline| if (platform_time.monotonicNs() >= deadline) return error.DeadlineExceeded;
+    }
+
     pub fn checkpoint(self: @This(), kind: WorkKind) !void {
+        try self.ensureActive();
         try self.checkpoint_fn(self.ptr, kind);
+        try self.ensureActive();
     }
 
     pub fn deadlineNs(self: @This()) !u64 {
-        return try self.deadline_fn(self.ptr);
+        try self.ensureActive();
+        const deadline = try self.deadline_fn(self.ptr);
+        try self.ensureActive();
+        return @min(deadline, self.cutoff_ns orelse deadline);
     }
 };
 

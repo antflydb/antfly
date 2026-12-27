@@ -1523,7 +1523,6 @@ pub const MetadataHttpServer = struct {
     catalog_features: u32 = metadata_api.catalog_capabilities.forPeerMaintenance(metadata_api.catalog_capabilities.hosted(true), false),
     alloc: std.mem.Allocator = std.heap.page_allocator,
     transfers: snapshot_transfer.Transfers = .{},
-    native_recovery: ?@import("query_population_job.zig").Port = null,
     source: AdminSource,
     secret_publication: ?*@import("secret_store.zig").Backend = null,
     changefeed_scan: ?@import("../api/changefeed_metadata.zig").ScanPort = null,
@@ -5226,9 +5225,6 @@ fn expectCatalogAdministrativeGrants(calls: []const @import("../system_catalog/s
         calls: usize = 0,
         identity_reads: usize = 0,
         expected: std.meta.Tag(Call) = .snapshot,
-        fn unexpectedRecovery(_: *anyopaque, _: std.mem.Allocator, _: operation.RequestContext, _: @import("query_population_job.zig").Request) ![]u8 {
-            return error.TestUnexpectedResult;
-        }
         fn status(_: *anyopaque) !metadata_api.MetadataStatus {
             return error.TestUnexpectedResult;
         }
@@ -5252,9 +5248,6 @@ fn expectCatalogAdministrativeGrants(calls: []const @import("../system_catalog/s
     };
     var fixture: Fixture = .{};
     var server = MetadataHttpServer.init(a, .{ .setting_authority_secret = "sequence-grant-fixture", .setting_authority_issuer = "cluster-fixture" }, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .admin_snapshot = Fixture.snapshot, .free_admin_snapshot = Fixture.freeSnapshot, .system_catalog = Fixture.catalog, .catalog_identity = Fixture.identity } });
-    // Ordinary admission and cancellation must reach the catalog even
-    // when the server also hosts a native recovery worker.
-    server.native_recovery = .{ .ptr = &fixture, .execute = Fixture.unexpectedRecovery };
     // Authorization/framing only; this callback never admits synthetic DDL.
     for (calls) |call| {
         fixture.expected = std.meta.activeTag(call);
@@ -5385,6 +5378,7 @@ test "SQL scope retirement population job admission observation cancellation req
         .{ .query_population_job = .{ .admit = .{ .scope = .cluster, .source_kind = .query_population, .backup_id = "definition", .location = "metadata://query-population", .connection = "internal", .idempotency_namespace = "population", .idempotency_key = "capture", .table_names = &.{"projection"}, .generation_plan_json = "{}" } } },
         .{ .query_population_job = .{ .observe = ref } },
         .{ .query_population_job = .{ .cancel = ref } },
+        .{ .query_population_job = try wire.testLostNative() },
     });
 }
 

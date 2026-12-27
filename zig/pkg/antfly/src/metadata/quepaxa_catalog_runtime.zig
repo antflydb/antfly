@@ -69,7 +69,6 @@ pub const HostedPort = struct {
     recovery: @import("../api/catalog_recovery.zig").Driver,
     catalog_features: u32,
     secret_store: ?*@import("antfly_local_sources").common_secrets.FileStore,
-    native_recovery: @import("query_population_job.zig").Port,
     ptr: *anyopaque,
     register: *const fn (*anyopaque, *httpx.Server) anyerror!void,
     update: *const fn (*anyopaque, ?WorkToken, *const std.atomic.Value(bool)) void,
@@ -221,7 +220,6 @@ pub fn Server(comptime voters: usize) type {
             try self.http_server.get("/healthz", httpx.Handler.bind(self, health));
             try self.http_server.get("/readyz", httpx.Handler.bind(self, readiness));
             try routes.MetadataHttpServer.registerNodeRegistrationBackend(&self.http_server, &self.registration);
-            if (application) |app| self.admin.native_recovery = app.native_recovery;
             const features = @import("catalog_capabilities.zig");
             self.admin.catalog_features = if (application) |app| app.catalog_features else features.forPeerMaintenance(features.hosted(false), false);
             self.admin.pg_publications = catalog_http.pgPublicationPort(&host.voter.catalog);
@@ -312,6 +310,7 @@ pub fn Server(comptime voters: usize) type {
 
         pub fn runReplicationSources(self: *Self, io: std.Io, root: []const u8, config: @import("../api/http_server.zig").ApiHttpServerConfig, retained: ?@import("../api/source_payload_retention.zig").Store, lake_resolver: ?@import("quepaxa_replication_source_worker.zig").LakeResolver) void {
             const backfill = @import("replication_backfill.zig");
+            const source_schedule = @import("replication_source_schedule.zig");
             const foreign = @import("../foreign/mod.zig");
             const table_writes = @import("antfly_source_root").antfly_sources.table_writes;
             const router_api = @import("../api/table_router.zig");
@@ -339,40 +338,31 @@ pub fn Server(comptime voters: usize) type {
             _ = writes.withSecretStore(config.secret_store);
             _ = writes.withDestinationAuthorization(authorizer);
             _ = writes.withInternalServiceAuth(credentials.secret, credentials.issuer);
-            var cursors = [_]backfill.SourceRoundCursor{ .{}, .{} };
-            const phases = [_]catalog_http.ReplicationSourceRound{ .snapshot, .streaming };
-            var assignment: ?WorkToken = null;
+            const runner: backfill.SnapshotBackfillRunner = .{
+                .alloc = self.alloc,
+                .io = io,
+                .registry = &registry,
+                .write_source = writes.source(),
+                .secret_store = config.secret_store,
+                .destination_authorizer = authorizer,
+            };
+            var schedule: source_schedule.Schedule = .{};
             var last_error: ?anyerror = null;
             while (!self.stopping.load(.acquire)) {
                 if (group.localWork()) |owner| {
-                    if (assignment == null or !std.meta.eql(assignment.?, owner)) {
-                        assignment = owner;
-                        cursors = .{ .{}, .{} };
-                        history_policy_cache = .{};
-                    }
-                    for (phases, &cursors) |phase, *cursor| {
-                        if (self.stopping.load(.acquire)) return;
-                        const request: RequestContext = .{ .cancellation = .fromAtomic(&self.stopping), .deadline_ns = time.monotonicNs() +| backfill.default_runtime_quantum_ns };
-                        if (catalog_http.runReplicationSourceRound(group, owner, &delivery, .{
-                            .alloc = self.alloc,
-                            .io = io,
-                            .registry = &registry,
-                            .write_source = writes.source(),
-                            .secret_store = config.secret_store,
-                            .destination_authorizer = authorizer,
-                        }, retained, lake_resolver, phase, cursor, request)) {
-                            last_error = null;
-                        } else |err| switch (err) {
-                            error.Canceled, error.Cancelled => io.checkCancel() catch return,
-                            error.NotLeader, error.DeadlineExceeded, error.MetadataSnapshotUnavailable => {},
-                            else => if (last_error == null or last_error.? != err) {
-                                last_error = err;
-                                std.log.warn("QuePaxa replication source round deferred err={s}", .{@errorName(err)});
-                            },
-                        }
+                    if (!schedule.matches(owner)) history_policy_cache = .{};
+                    if (schedule.run(owner, &self.stopping, catalog_http.runReplicationSourceRound, .{ group, &delivery, runner, retained, lake_resolver })) {
+                        last_error = null;
+                    } else |err| switch (err) {
+                        error.Canceled, error.Cancelled => io.checkCancel() catch return,
+                        error.NotLeader, error.DeadlineExceeded, error.MetadataSnapshotUnavailable => {},
+                        else => if (last_error == null or last_error.? != err) {
+                            last_error = err;
+                            std.log.warn("QuePaxa replication source round deferred err={s}", .{@errorName(err)});
+                        },
                     }
                 }
-                io.sleep(.fromSeconds(1), .awake) catch return;
+                io.sleep(.fromMilliseconds(source_schedule.interval_ms), .awake) catch return;
             }
         }
 
@@ -442,8 +432,6 @@ pub fn Server(comptime voters: usize) type {
             };
             scheduler.run(io, &self.stopping, Driver{ .server = self, .manager = manager }, Driver.advance);
         }
-
-        const RequestContext = @import("antfly_local_sources").api_operation.RequestContext;
 
         pub fn runSplitReconciliation(self: *Self, io: std.Io, allocation: @import("reconciler.zig").Reconciler.Config) void {
             const splitting = @import("quepaxa_split_reconciliation.zig");
