@@ -323,7 +323,7 @@ def _merge_and_rejoin(
         } == set(voters)
         backups._assert_group_local_rows(cluster, topology, expected, voters=voters)
         rankings(table, voters)
-        _check_local_postings(
+        postings = _check_local_postings(
             cluster,
             session,
             topology,
@@ -343,6 +343,7 @@ def _merge_and_rejoin(
                     cluster, group, cluster.data_node_ids[index], "profiles"
                 )
         assert provider.stats() == cut
+        return postings
 
     check(all_voters)
     # This voter knows the final topology but misses the replacement of
@@ -372,16 +373,17 @@ def _merge_and_rejoin(
     expected[old] = None
     check((0, 1))
     cluster.restart_cold_majority(metadata=False, voters=(1, 2))
-    check((1, 2))
+    quorum = check((1, 2))
     assert all(not path.exists() for path in staged)
-    _recover_placement_indexes(cluster, groups, markers, check)
+    recovery = _recover_placement_indexes(cluster, groups, markers, check)
     restored = wait_until(
         lambda: cluster.fully_replicated_topology(table, shard_count=shard_count),
         timeout_s=90,
     )
     assert restored == topology, cluster.debug_logs()
     assert _ranges(cluster, restored) == ranges
-    check(all_voters)
+    assert check(all_voters) == recovery["cold"]
+    cluster.mixed_index_recovery = dict(recovery, groups=list(ranges), quorums=[quorum])
     return cut
 
 
@@ -432,7 +434,7 @@ def test_merged_postings_check_each_voter_and_owner(monkeypatch, fault):
     monkeypatch.setattr(mixed, "wait_until", lambda observe, **kwargs: observe())
 
     def check():
-        _check_local_postings(
+        return _check_local_postings(
             cluster,
             SimpleNamespace(post=post),
             (42, set(ranges)),
@@ -445,7 +447,11 @@ def test_merged_postings_check_each_voter_and_owner(monkeypatch, fault):
         )
 
     if fault is None:
-        check()
+        assert check() == [
+            [group, node, {"generated": count, "profiles": count}]
+            for group, count in ((20, 2), (30, 1))
+            for node in (4, 6)
+        ]
     else:
         with pytest.raises(pytest.fail.Exception) as failure:
             check()

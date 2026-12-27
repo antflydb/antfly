@@ -3091,6 +3091,11 @@ def protected_index_cluster(request, monkeypatch):
             request.node.user_properties.append(("index_storage_only", backend))
         else:
             record_volume_evidence(request)
+        if recovery := getattr(cluster, "mixed_index_recovery", None):
+            evidence = dict(recovery, backend=cluster.backend, case=request.node.name)
+            request.node.user_properties.append(
+                ("mixed_index_recovery", json.dumps(evidence, sort_keys=True))
+            )
 
     return start
 

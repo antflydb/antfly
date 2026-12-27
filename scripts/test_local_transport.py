@@ -116,11 +116,52 @@ def replacement_evidence(catalog):
     }
 
 
+def mixed_index_evidence(name):
+    # Deliberately use nonmonotonic group IDs and independent fixture counts.
+    split = "split" in name
+    rotation = "mixed_index_rejoin" in name
+    rollback = name.endswith("merge_rejoin[quepaxa]")
+    if rotation:
+        layout = [(42, {"profiles": 3, "generated": 2})]
+    elif split:
+        layout = [(g, {"profiles": 1, "generated": 1, "terms": 1}) for g in (90, 23)]
+    elif rollback:
+        layout = [(g, {"profiles": 1, "generated": 1}) for g in (51, 90, 23)]
+    else:
+        layout = [
+            (90, {"profiles": 2, "generated": 2}),
+            (23, {"profiles": 1, "generated": 1}),
+        ]
+    cold = [[g, n, counts] for g, counts in sorted(layout) for n in (4, 5, 6)]
+    quorums = []
+    if rotation:
+        quorums.append([[42, n, {"profiles": 2, "generated": 2}] for n in (4, 6)])
+    if not split or "-rejoin]" in name or "row_grants" in name:
+        quorums.append([v for v in cold if v[1] in (5, 6)])
+    return {
+        "case": name.split("::")[1],
+        "backend": "raft" if "[raft" in name else "quepaxa",
+        "groups": [g for g, _ in layout],
+        "restarts": 2,
+        "stopped": [v[:2] for v in cold],
+        "rotated": [[42, 6]] if rotation else [],
+        "quorums": quorums,
+        "cold": cold,
+    }
+
+
 def results(path, names, *, volume=False):
     suite = ET.Element("testsuite")
     for name in names:
         module, test = name.split(".py::")
         case = ET.SubElement(suite, "testcase", classname=module, name=test)
+        if name in local.MIXED_INDEX_CASES:
+            ET.SubElement(
+                ET.SubElement(case, "properties"),
+                "property",
+                name="mixed_index_recovery",
+                value=json.dumps(mixed_index_evidence(name)),
+            )
         if catalog := local.REPLACEMENT_CASES.get(name):
             ET.SubElement(
                 ET.SubElement(case, "properties"),
@@ -468,6 +509,7 @@ def test_derived_inventory_requires_query_builder_revocation(tmp_path, focus, ba
     [
         "test_encrypted_mixed_split",
         "test_encrypted_mixed_merge",
+        "test_encrypted_mixed_rejoin",
         "test_encrypted_merge_access",
         "test_encrypted_split_access",
     ],
@@ -480,6 +522,9 @@ def test_mixed_inventory_matches_pytest_collection(module):
     ]
     matrix = {module: local.FOCUSED[local.REPLICA_FOCUS][module]}
     assert cases == sorted(local.expected_cases(matrix))
+    assert set(cases) == {
+        name for name in local.MIXED_INDEX_CASES if name.startswith(f"{module}.py::")
+    }
 
 
 def test_checkpoint_replacement_inventory_matches_pytest_collection():
@@ -1135,6 +1180,12 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
         assert report["raft_session_continuity"] == continuity_metrics("raft")
         assert report["quepaxa_session_continuity"] == continuity_metrics("quepaxa")
         assert "signed_recovery" not in report
+    if focus == local.REPLICA_FOCUS:
+        assert report["mixed_index_recovery"] == {
+            name: mixed_index_evidence(name) for name in local.MIXED_INDEX_CASES
+        }
+    else:
+        assert "mixed_index_recovery" not in report
     if focus in (local.REPLICA_FOCUS, local.SESSION_FOCUS):
         assert report["raft_session_expiry"] == expiry_metrics("raft")
         assert report["quepaxa_session_expiry"] == expiry_metrics("quepaxa")
@@ -1737,6 +1788,122 @@ def test_index_rejoin_is_required_for_replica_recovery(
     assert case in expected
     results(path, expected - {case}, volume=True)
     with pytest.raises(ValueError, match=f"missing required tests.*{case_name}"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize("name", sorted(local.MIXED_INDEX_CASES))
+@pytest.mark.parametrize("change", ["missing", "duplicate", "skipped", "partial"])
+def test_each_mixed_recovery_requires_its_own_cold_evidence(tmp_path, name, change):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.REPLICA_FOCUS]
+    suite = results(path, local.expected_cases(matrix), volume=True)
+    case = suite.find(f"./testcase[@name='{name.split('::')[1]}']")
+    props = case.find("properties")
+    prop = props.find("property[@name='mixed_index_recovery']")
+    if change == "missing":
+        props.remove(prop)
+    elif change == "duplicate":
+        ET.SubElement(props, "property", prop.attrib)
+    elif change == "skipped":
+        ET.SubElement(case, "skipped")
+    else:
+        row = json.loads(prop.get("value"))
+        row["cold"].pop()
+        prop.set("value", json.dumps(row))
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="mixed index recovery|test did not pass"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "backend",
+        "case",
+        "same-group",
+        "wrong-group",
+        "wrong-voter",
+        "missing-store",
+        "duplicate-store",
+        "missing-index",
+        "count",
+        "boolean",
+        "float",
+        "wrong-rotation",
+        "missing-rotation",
+        "unexpected-rotation",
+        "old-quorum",
+        "missing-quorum",
+        "quorum-order",
+        "warm",
+        "too-many",
+        "unexpected-field",
+        "duplicate-field",
+        "suite",
+        "storage-only",
+    ],
+)
+def test_mixed_recovery_reconciles_placement_and_ownership(tmp_path, change):
+    matrix = local.FOCUSED[local.REPLICA_FOCUS]
+    path = tmp_path / "report.xml"
+    suite = results(path, local.expected_cases(matrix), volume=True)
+    name = (
+        f"{local.MIXED_REJOIN}[quepaxa]"
+        if change
+        in ("missing-rotation", "wrong-rotation", "quorum-order", "old-quorum")
+        else f"{local.MIXED_SPLIT}[raft-rejoin]"
+    )
+    props = suite.find(f"./testcase[@name='{name.split('::')[1]}']/properties")
+    prop = props.find("property[@name='mixed_index_recovery']")
+    row = json.loads(prop.get("value"))
+    if change == "backend":
+        row["backend"] = "quepaxa"
+    elif change == "case":
+        row["case"] = "test_encrypted_split_row_grants"
+    elif change == "same-group":
+        row["groups"][1] = row["groups"][0]
+    elif change == "wrong-group":
+        row["cold"][0][0] = 91
+    elif change == "wrong-voter":
+        row["cold"][0][1] = 7
+    elif change == "missing-store":
+        row["stopped"].pop()
+    elif change == "duplicate-store":
+        row["stopped"][0] = row["stopped"][1]
+    elif change == "missing-index":
+        row["cold"][0][2].pop("terms")
+    elif change in ("count", "boolean", "float"):
+        row["cold"][0][2]["profiles"] = {"count": 2, "boolean": True, "float": 1.0}[
+            change
+        ]
+    elif change == "wrong-rotation":
+        row["rotated"][0][1] = 4
+    elif change == "missing-rotation":
+        row["rotated"].clear()
+    elif change == "unexpected-rotation":
+        row["rotated"].append(row["stopped"][0])
+    elif change == "old-quorum":
+        row["quorums"][1][0][2]["profiles"] = 2
+    elif change == "missing-quorum":
+        row["quorums"].pop()
+    elif change == "quorum-order":
+        row["quorums"].reverse()
+    elif change in ("warm", "too-many"):
+        row["restarts"] = 0 if change == "warm" else 5
+    elif change == "unexpected-field":
+        row["cold"][0][2]["document"] = "private"
+    elif change == "suite":
+        ET.SubElement(ET.SubElement(suite, "properties"), "property", prop.attrib)
+    elif change == "storage-only":
+        ET.SubElement(props, "property", name="index_storage_only", value="raft")
+    else:
+        assert change == "duplicate-field"
+    value = json.dumps(row)
+    if change == "duplicate-field":
+        value = value.replace('"restarts": 2', '"restarts": 2, "restarts": 2')
+    prop.set("value", value)
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="mixed index recovery"):
         local.verify_results(path, matrix)
 
 

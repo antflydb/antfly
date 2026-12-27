@@ -124,6 +124,35 @@ DISCONNECT_CASES = {
     for backend in ("raft", "quepaxa")
 }
 REPLICA_FOCUS = "encrypted-replica-recovery"
+MIXED_SPLIT = "test_encrypted_mixed_split.py::test_encrypted_mixed_split_cold_restart"
+MIXED_MERGE = "test_encrypted_mixed_merge.py::test_encrypted_mixed_merge_rejoin"
+MIXED_REJOIN = "test_encrypted_mixed_rejoin.py::test_encrypted_mixed_index_rejoin"
+MIXED_INDEX_CASES = {
+    **{
+        f"{MIXED_SPLIT}[{backend}{suffix}]": (backend, f"split{suffix}")
+        for backend in ("raft", "quepaxa")
+        for suffix in ("", "-rejoin")
+    },
+    **{
+        f"{MIXED_REJOIN}[{backend}]": (backend, "rotation")
+        for backend in ("raft", "quepaxa")
+    },
+    f"{MIXED_MERGE}[raft]": ("raft", "merge"),
+    f"{MIXED_MERGE}[quepaxa]": ("quepaxa", "rollback"),
+    f"{MIXED_MERGE}[quepaxa-atomic]": ("quepaxa", "merge"),
+    "test_encrypted_mixed_merge.py::test_encrypted_guarded_merge_adoption_restarts[guarded_adoption]": (
+        "quepaxa",
+        "merge",
+    ),
+    "test_encrypted_merge_access.py::test_encrypted_guarded_merge_row_grants": (
+        "quepaxa",
+        "merge",
+    ),
+    "test_encrypted_split_access.py::test_encrypted_split_row_grants": (
+        "quepaxa",
+        "split-rejoin",
+    ),
+}
 NATIVE_FOCUS = "encrypted-native-archives"
 ROTATION_FOCUS = "encrypted-managed-rotation"
 MANAGED_SQL_FOCUS = "encrypted-managed-sql"
@@ -1300,6 +1329,80 @@ def managed_sql_grants(case, unmatched):
     return {"checks": checks, "elapsed_seconds": elapsed}
 
 
+def mixed_index_recovery(case, name, unmatched):
+    """Reconcile stopped stores, interrupted quorums and the final cold reads."""
+    message = f"invalid mixed index recovery evidence: {name}"
+    props = case.findall("./properties/property[@name='mixed_index_recovery']")
+    if (
+        len(props) != 1
+        or case.find("./properties/property[@name='index_storage_only']") is not None
+    ):
+        raise ValueError(message)
+    try:
+        row = json.loads(props[0].get("value", ""), object_pairs_hook=unique_fields)
+        # Compare JSON types exactly. A boolean or float cannot attest a count.
+        observed = json.dumps(row, sort_keys=True)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(message) from exc
+
+    backend, phase = MIXED_INDEX_CASES[name]
+    # Group IDs are assigned at runtime. Their order follows the verified
+    # key ranges, so a merged receiver owns two sources and its neighbor one.
+    sizes = {
+        "split": (1, 1),
+        "split-rejoin": (1, 1),
+        "merge": (2, 1),
+        "rollback": (1, 1, 1),
+        "rotation": (3,),
+    }[phase]
+    if not isinstance(row, dict):
+        raise ValueError(message)
+    groups = row.get("groups")
+    restarts = row.get("restarts")
+    if (
+        not isinstance(groups, list)
+        or len(groups) != len(sizes)
+        or any(type(group) is not int or not 0 < group < 2**64 for group in groups)
+        or len(set(groups)) != len(groups)
+        or type(restarts) is not int
+        or not 1 <= restarts <= 4
+    ):
+        raise ValueError(message)
+
+    def postings(voters, *, before_insert=False):
+        probes = []
+        for group, count in zip(groups, sizes, strict=True):
+            counts = {"profiles": count, "generated": count}
+            if phase.startswith("split"):
+                counts["terms"] = count
+            if phase == "rotation":
+                # Only the first cold majority precedes the extra authored row.
+                counts = {"profiles": 2 if before_insert else 3, "generated": 2}
+            probes.extend([group, node, counts] for node in voters)
+        return sorted(probes)
+
+    quorums = []
+    if phase == "rotation":
+        quorums.append(postings((4, 6), before_insert=True))
+    if phase != "split":
+        quorums.append(postings((5, 6)))
+    cold = postings((4, 5, 6))
+    expected = {
+        "case": case.get("name"),
+        "backend": backend,
+        "groups": groups,
+        "restarts": restarts,
+        "stopped": [probe[:2] for probe in cold],
+        "rotated": [[groups[0], 6]] if phase == "rotation" else [],
+        "quorums": quorums,
+        "cold": cold,
+    }
+    if observed != json.dumps(expected, sort_keys=True):
+        raise ValueError(message)
+    unmatched.remove(props[0])
+    return row
+
+
 def checkpoint_replacement(case, catalog, unmatched):
     """Reconcile the sealed prefix, the replaced slot and both cold reads."""
     message = f"invalid managed checkpoint replacement evidence for {catalog}"
@@ -1425,6 +1528,11 @@ def verify_results(path, matrix, *, require_volume=False):
         for prop in report.iter("property")
         if prop.get("name", "").startswith("managed_sql_grant")
     }
+    unmatched_mixed = {
+        prop
+        for prop in report.iter("property")
+        if prop.get("name", "").startswith("mixed_index_recovery")
+    }
     unmatched_replacements = {
         prop
         for prop in report.iter("property")
@@ -1500,6 +1608,10 @@ def verify_results(path, matrix, *, require_volume=False):
             for prop in case.findall("./properties/property")
             if prop.get("name") == "local_managed_rotation"
         ]
+        if name in MIXED_INDEX_CASES:
+            timings.setdefault("mixed_index_recovery", {})[name] = mixed_index_recovery(
+                case, name, unmatched_mixed
+            )
         if catalog := REPLACEMENT_CASES.get(name):
             timings.setdefault("managed_checkpoint_replacement", {})[catalog] = (
                 checkpoint_replacement(case, catalog, unmatched_replacements)
@@ -1587,6 +1699,8 @@ def verify_results(path, matrix, *, require_volume=False):
         seen.add(name)
     if unmatched_sql:
         raise ValueError("misplaced managed SQL grant evidence")
+    if unmatched_mixed:
+        raise ValueError("misplaced mixed index recovery evidence")
     if unmatched_replacements:
         raise ValueError("misplaced managed checkpoint replacement evidence")
     if missing := expected - seen:

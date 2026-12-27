@@ -187,7 +187,7 @@ def _recover_mixed_indexes(cluster, session, provider):
             apis=[cluster.data_api_urls[i] for i in voters],
             retired_sources=retired,
         )
-        _check_local_postings(
+        postings = _check_local_postings(
             cluster,
             session,
             topology,
@@ -208,6 +208,7 @@ def _recover_mixed_indexes(cluster, session, provider):
             _check_generated_coverage(
                 session, cluster.data_api_urls[i], table, len(rows), len(generated)
             )
+        return postings
 
     def publish_generated(first, second, *, offline=()):
         generated.clear()
@@ -252,13 +253,13 @@ def _recover_mixed_indexes(cluster, session, provider):
     # Force the lagging voter into the recovery quorum. Then commit a new
     # external vector that only it can supply to the next cold majority.
     cluster.restart_cold_majority(metadata=False, voters=(0, 2))
-    check((0, 2))
+    first = check((0, 2))
     assert all(not path.exists() for path in staged)
     profiles[extra] = 13
     write({extra: _leann_doc("profiles", 13)}, offline=(1,))
     check((0, 2))
     cluster.restart_cold_majority(metadata=False, voters=(1, 2))
-    check((1, 2))
+    second = check((1, 2))
     assert provider.stats() == cut
 
     def audit_rotation():
@@ -294,8 +295,9 @@ def _recover_mixed_indexes(cluster, session, provider):
         )
 
     def check_reopened(voters):
-        check(voters)
+        postings = check(voters)
         assert provider.stats() == cut
+        return postings
 
     raft_ids = None
     if cluster.backend == "raft":
@@ -305,13 +307,21 @@ def _recover_mixed_indexes(cluster, session, provider):
         }
         raft_ids[successor] = "rejoined"
 
-    _recover_placement_indexes(
+    recovery = _recover_placement_indexes(
         cluster,
         topology[1],
         markers,
         check_reopened,
         audit_rotation=audit_rotation,
         raft_key_ids=raft_ids,
+    )
+    restored = wait_until(
+        lambda: cluster.fully_replicated_topology(table, shard_count=1), timeout_s=90
+    )
+    assert restored == topology, cluster.debug_logs()
+    assert _ranges(cluster, restored) == ranges
+    cluster.mixed_index_recovery = dict(
+        recovery, groups=list(ranges), quorums=[first, second]
     )
     return cut
 
@@ -383,23 +393,21 @@ def _check_local_postings(
                     f"{cluster.data_urls[i]}/internal/v1/groups/{group}/tables/"
                     f"{quote(physical, safe='')}/query"
                 )
-                pending[f"{label} node={cluster.data_node_ids[i]}"] = (
-                    url,
-                    name,
-                    expected,
-                )
+                node = cluster.data_node_ids[i]
+                pending[f"{label} node={node}"] = (url, name, expected, group, node)
 
     # A short final poll may time out after a long run of HTTP 503s.
     # Retain bounded per-probe counts so a deadline cannot hide that history.
     attempts = {label: {} for label in pending}
     mismatches = {}
+    observed = {}
 
     def observe(label, outcome):
         counts = attempts[label]
         counts[outcome] = counts.get(outcome, 0) + 1
 
     def settled():
-        for label, (url, name, expected) in list(pending.items()):
+        for label, (url, name, expected, group, node) in list(pending.items()):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return False
@@ -427,11 +435,15 @@ def _check_local_postings(
             (result,) = response.json()["responses"]
             if result.get("error"):
                 pytest.fail(f"{label} group query failed")
-            error = _ownership_error(result["hits"]["hits"], expected, retired)
+            hits = result["hits"]["hits"]
+            error = _ownership_error(hits, expected, retired)
             if error:
                 observe(label, "ownership mismatch")
                 mismatches[label] = error
             else:
+                # Only a complete, exact owner match contributes evidence.
+                # Never retain document IDs, query vectors or response bodies.
+                observed.setdefault((group, node), {})[name] = len(hits)
                 del pending[label]
         return not pending
 
@@ -446,6 +458,7 @@ def _check_local_postings(
             for label in pending
         }
         pytest.fail(f"{phase} postings did not settle: {failures}")
+    return [[group, node, counts] for (group, node), counts in sorted(observed.items())]
 
 
 def _recover_placement_indexes(
@@ -472,14 +485,14 @@ def _recover_placement_indexes(
             (primary, owner), (_, journal_owner) = backups._table_directory_stores(
                 root, group, identity, cluster.backend
             )
-            stores.append((primary, owner, ring, journal_owner))
+            stores.append((group, node, primary, owner, ring, journal_owner))
 
     def scan():
         pending = set()
         notes = {}
         for node in cluster.data_node_ids:
             assert_voter_no_cleartext(cluster._data_volume(node), node, markers)
-        for primary, owner, ring, _ in stores:
+        for _, _, primary, owner, ring, _ in stores:
             if sparse:
                 backups.verify_index_lsm(
                     cluster.cli_binary, primary, owner, ring, "terms", "sparse"
@@ -498,6 +511,9 @@ def _recover_placement_indexes(
             print("mixed index WAL recovery", path, notes[path], flush=True)
         return pending
 
+    stopped = []
+    rotated = []
+
     def audit():
         from collect_vector_inventory import collect
 
@@ -507,7 +523,7 @@ def _recover_placement_indexes(
         if audit_rotation is not None:
             audit_rotation()
         replicated = cluster.backend == "quepaxa"
-        for primary, owner, ring, journal_owner in stores:
+        for group, node, primary, owner, ring, journal_owner in stores:
             backups.verify_leann_files(
                 cluster.cli_binary,
                 primary,
@@ -535,8 +551,15 @@ def _recover_placement_indexes(
                 binary=cluster.cli_binary,
                 keyring_profiles={"primary": {"keyring": ring}},
             )
+            stopped.append([group, node])
+            if ring != default_ring:
+                assert audit_rotation is not None
+                rotated.append([group, node])
 
-    _recover_and_audit(cluster, scan, audit, check)
+    cold, restarts = _recover_and_audit(cluster, scan, audit, check)
+    return dict(
+        stopped=sorted(stopped), rotated=sorted(rotated), cold=cold, restarts=restarts
+    )
 
 
 def _recover_and_audit(cluster, scan, audit, check_reopened):
@@ -560,13 +583,15 @@ def _recover_and_audit(cluster, scan, audit, check_reopened):
         cluster.restart_cold_majority(
             metadata=False, voters=voters, inspect_stopped=stopped
         )
-        check_reopened(voters)
+        observed = check_reopened(voters)
         if verified:
-            return
+            return observed, 4 - remaining
     raise AssertionError("stopped inventory was never verified")
 
 
-@pytest.mark.parametrize("case", ["settled", "replay", "persistent", "scan", "audit"])
+@pytest.mark.parametrize(
+    "case", ["settled", "replay", "persistent", "scan", "audit", "cold-read"]
+)
 def test_mixed_rejoin_writer_recovery_gate(case):
     from unittest.mock import Mock
 
@@ -587,7 +612,12 @@ def test_mixed_rejoin_writer_recovery_gate(case):
     elif case == "audit":
         audit.side_effect = ValueError("invalid inventory")
 
-    if case == "persistent":
+    if case == "cold-read":
+        check.side_effect = ValueError("invalid cold read")
+        with pytest.raises(ValueError, match="invalid cold read"):
+            _recover_and_audit(cluster, scan, audit, check)
+        audit.assert_called_once()
+    elif case == "persistent":
         with pytest.raises(AssertionError, match="still needs writer recovery"):
             _recover_and_audit(cluster, scan, audit, check)
         assert scan.call_count == 4 and check.call_count == 3
@@ -599,8 +629,17 @@ def test_mixed_rejoin_writer_recovery_gate(case):
         assert audit.call_count == int(case == "audit")
         check.assert_not_called()
     else:
-        _recover_and_audit(cluster, scan, audit, check)
-        assert scan.call_count == check.call_count == (3 if case == "replay" else 1)
+        check.side_effect = (
+            ["initial", "partial", "final"] if case == "replay" else ["final"]
+        )
+        observed, restarts = _recover_and_audit(cluster, scan, audit, check)
+        assert observed == "final"
+        assert (
+            restarts
+            == scan.call_count
+            == check.call_count
+            == (3 if case == "replay" else 1)
+        )
         audit.assert_called_once()
 
 
@@ -647,9 +686,15 @@ def test_mixed_placement_audits_each_voter_and_keyring(tmp_path, monkeypatch, ba
     markers = (b"private-row-marker",)
     rotation = Mock()
     raft_ids = {default: "test", rotated: "rejoined"} if backend == "raft" else None
-    _recover_placement_indexes(
+    evidence = _recover_placement_indexes(
         cluster, groups, markers, check, audit_rotation=rotation, raft_key_ids=raft_ids
     )
+    assert evidence == {
+        "stopped": [[group, node] for group in sorted(groups) for node in volumes],
+        "rotated": [[11, 6], [29, 6]],
+        "cold": check.return_value,
+        "restarts": 1,
+    }
     check.assert_called_once_with((0, 1, 2))
     rotation.assert_called_once_with()
     backups._assert_table_protection.assert_called_once_with(

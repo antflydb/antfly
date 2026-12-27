@@ -51,7 +51,7 @@ def _check_split_postings(
 ):
     terms = sorted({v["indices"][0] for n, v, _ in probes if n == "terms"})
     assert terms
-    _check_local_postings(
+    return _check_local_postings(
         cluster,
         session,
         placement,
@@ -105,7 +105,7 @@ def test_split_posting_diagnostics(monkeypatch, recover):
     monkeypatch.setattr(mixed, "wait_until", lambda fn, **kwargs: fn() or fn())
 
     def check():
-        _check_split_postings(
+        return _check_split_postings(
             cluster,
             SimpleNamespace(post=post),
             (42, set(ranges)),
@@ -119,7 +119,10 @@ def test_split_posting_diagnostics(monkeypatch, recover):
         )
 
     if recover:
-        check()
+        assert check() == [
+            [group, 7, {"profiles": 1, "generated": 1, "terms": 1}]
+            for group in (31, 50)
+        ]
         assert len(calls) == 8
         return
     with pytest.raises(pytest.fail.Exception) as error:
@@ -320,8 +323,9 @@ def _split_and_recover(cluster, session, provider, *, rejoin, row_access=None):
                 raise
         # Keep the existing 45-second probe window across both checks.
         deadline = time.monotonic() + 45
+        postings = None
         if len(ranges) == 2:
-            _check_split_postings(
+            postings = _check_split_postings(
                 cluster,
                 session,
                 placement,
@@ -368,6 +372,7 @@ def _split_and_recover(cluster, session, provider, *, rejoin, row_access=None):
 
         if row_access is not None:
             row_access(cluster, table, voters, ranges, generated, rows, probes)
+        return postings
 
     voters = (0, 1, 2)
     for sources in (external, generated):
@@ -414,7 +419,7 @@ def _split_and_recover(cluster, session, provider, *, rejoin, row_access=None):
             pytest.fail("split ownership changed during recovery")
         assert provider.stats() == cut
         try:
-            assert_indexes(split, split_ranges, active, filler)
+            postings = assert_indexes(split, split_ranges, active, filler)
         except (AssertionError, pytest.fail.Exception) as exc:
             observations = {
                 cluster.data_node_ids[i]: backups._replay_observation(
@@ -430,8 +435,10 @@ def _split_and_recover(cluster, session, provider, *, rejoin, row_access=None):
             raise
         assert provider.stats() == cut
         offsets = log_positions()
+        return postings
 
     check(voters)
+    quorums = []
     if rejoin:
         # Interrupt the journal of the new child and replace its authored
         # postings while the voter is down. The next majority must include
@@ -485,8 +492,13 @@ def _split_and_recover(cluster, session, provider, *, rejoin, row_access=None):
         assert written and written["inserted"] == 1
         check((0, 1))
         cluster.restart_cold_majority(metadata=False, voters=(1, 2))
-        check((1, 2))
+        quorums.append(check((1, 2)))
         assert all(not path.exists() for path in staged)
 
-    _recover_placement_indexes(cluster, split[1], markers, check, sparse=True)
+    recovery = _recover_placement_indexes(
+        cluster, split[1], markers, check, sparse=True
+    )
+    cluster.mixed_index_recovery = dict(
+        recovery, groups=list(split_ranges), quorums=quorums
+    )
     return cut
