@@ -10996,6 +10996,143 @@ mask test is CPU-only and compiles with the CUDA tests).
   planned rerankers' different hash at 32 pairs were not traced.
 - BGE-M3, ModernBERT and NomicBERT checkpoints are on no host; not measured.
 
+### GLiNER2.5 on plans, 2026-12-27
+
+GLiNER2.5's extraction requests on CUDA and Metal never reached a plan:
+the encoder, the span and boundary heads, the relation, classification and
+record scorers all go through one request context
+(`architectures/gliner/boundary_device_math.zig`) that sends every
+operation through the `relative_boundary` region (`glinerBoundaryDevice`
+over a `Request` union, plus the region's packed Q/K/V, fused FFN, scope
+and download entries). A union request is not something `PlanCompute` can
+record, and the region is hidden under a converted plan.
+
+**What changed.**
+
+- The boundary operations are `ComputeBackend` entries a plan records like
+  any other: `boundaryUpload`, `boundaryWeight` (checkpoint, resident,
+  derived, reduced-precision matrix or an activation as its own F32
+  tensor), `boundaryLinear`, `boundaryEmbedding`, `boundaryKernel` (one
+  boundary kernel kind with its inputs as a slice), `boundaryPackedQkv`,
+  `boundaryFusedFfn` (`boundaryFusedFfnAvailable` reports the program) and
+  `relativeBoundaryAttention`, the DeBERTa disentangled attention with
+  compact relative rows and a device mask, typed instead of a kernel kind.
+  Each runs the same request as the region on the same kernels (CUDA
+  `resident_structured.zig`, Metal `metal_compute.zig` and
+  `metal/families/gliner.zig`); none of the attention bodies changed. On
+  Metal the packed Q/K/V and the fused FFN take request-local scratch in
+  place of a scope's workspace, encoded into the plan segment's frame.
+- Over a backend that hides the region but has these entries (a plan), the
+  context issues every request as one of them (`Context.planned`); the
+  plan owns segments and frames, so the scope, streaming and workspace
+  logic is skipped.
+- `boundary_request_device.execute` runs the whole request (encoder, heads,
+  scorer and decoding) through `plan.runOnce` with a process-wide
+  `plan.Cache` keyed by the model geometry and the request's shapes when
+  `ANTFLY_INFERENCE_GLINER_PLAN=1`. It is off by default (below). Windowed
+  long documents take the same path.
+- `stageReadback`: a copy of a tensor into shared storage inside the
+  producing segment, the plan form of the scope path's staged downloads.
+  Without it a planned 80-word request on Metal waited for seven small
+  readbacks one by one (10.4 against 8.4 ms direct). The head now checks
+  its inputs against the encoder context's recorded sizes instead of two
+  `tensorShape` calls that ended the encoder's segment.
+- A new trait behavior, `immediate`, for entries that read only host data:
+  they run when called, without ending the pending segment. On CUDA a
+  host upload inside a segment's frame is refused by the CUDA graph
+  (`CudaGraphCaptureUnsafeHostCopy`), the frame declines and the whole
+  forward reruns, which made every planned request about twice as long as
+  the direct one (4,096 words 398 against 201 ms; with plan graphs off,
+  204). On Metal, where frames hold their buffers, an upload outside the
+  frame is a command buffer and a wait of its own (80 words 15.3 / 10.8
+  ms), so there it stays a node.
+
+**Outputs.** Identical between the planned and the direct path: the same
+response bytes on every Metal row below, and on CUDA the Debug parity
+tests give the same values on both paths (before the exact-F32 fix below
+both paths failed with the same numbers, 0.5063165 base and 0.55242586
+multi).
+
+**Results on Metal.** wolfspider (M4 Max, 36 GB), ReleaseFast
+`-Dstrip=true` of 148c1d49f3, warm server, gliner2.5-base-v1, the sweep's
+gliner25 cases (`scripts/reference/sweep/metal_gliner.py`), medians, two
+rounds each, the same binary for both arms. PyTorch MPS from an earlier
+session of the same day on the same host (`ref_torch.py` with `"device":
+"mps"`).
+
+| Case | Plan ms | Direct ms | PyTorch MPS f32 | PyTorch MPS bf16 | Entity F1, ours to MPS f32 |
+|---|---|---|---|---|---|
+| 80 words, 4 labels | 9.2 / 8.9 | 8.5 / 8.4 | 12.6 | 11.8 | 1.000 (15/15) |
+| 384 words, 32 labels | 51.0 / 51.0 | 51.8 / 51.9 | 64.6 | 60.1 | 1.000 (29/29) |
+| 4,096 words, 4 labels | 2,972 / 2,962 | 3,023 / 3,023 | 4,594 | 4,282 | 1.000 (17/17) |
+| 8 x 384 words | 289.5 / 288.7 | 294.6 / 295.1 | 392.3 | 355.7 | 1.000 (220/220) |
+
+Physical footprint of the worker after the cases: 1,130 MiB planned,
+1,437 MiB direct (the scope's admitted workspace is not allocated on the
+plan path). PyTorch MPS's driver allocation: 1,050 MiB (f32, short rows)
+to 9.7 GiB (f32, 4,096 words); bf16 1,114 MiB to 6.0 GiB.
+
+**Results on CUDA.** glowworm (GB10), ReleaseFast `-Dstrip=true` of
+148c1d49f3, `sweep.py --groups gliner25 --arms ours` once per arm, each
+arm after three GPU utilization samples at or below 5% (all quiet, 0%),
+two interleaved rounds. PyTorch from the same day's 15:10 session of the
+same sweep (earlier binary; the references do not depend on it).
+
+| Case | Direct ms | Plan ms | Plan, plan graphs off | PyTorch bf16 | PyTorch f32 |
+|---|---|---|---|---|---|
+| 80 words, 4 labels | 9.9 / 7.9 | 12.5 / 12.6 | 11.9 / 12.0 | 7.2 | 11.6 |
+| 384 words, 32 labels | 17.1 / 15.5 | 19.5 / 19.9 | 19.0 / 18.9 | 17.3 | 32.2 |
+| 4,096 words, 4 labels | 203 / 200 | 217 / 207 | 206 / 205 | 1,355 | 2,173 |
+| 8 x 384 words | 90.1 / 91.3 | 97.1 / 95.6 | 94.2 / 95.4 | 107 | 224 |
+
+Entity F1 to PyTorch f32 on the planned arm 1.000 on every row (bf16:
+1.000, 1.000, 0.971, 0.998, as for the direct path). Peak device memory:
+1,172 MiB direct, 1,317–1,321 MiB planned (the plan's arena), PyTorch bf16
+4,951 and f32 7,943.
+
+**Where the CUDA plan is still behind.** With `ANTFLY_INFERENCE_PLAN_STATS`
+an 80-word request is 507 nodes in two segments (the boundary entries
+issue 125 separate linears on CUDA, which has no packed Q/K/V or fused
+FFN entry) and 20 eager calls (13 uploads, 7 readbacks); executing the
+nodes takes about 4 ms of host time, of which the backend calls are about
+1 ms (measured with per-node timing, which inflates it). Plan graphs make
+no difference (the two segments re-record every request: "static segment
+... did not relaunch"). The gap is host time per node in the plan
+executor, not kernels: the 4,096-word row, which is GPU-bound, is within
+2–7%.
+
+**Not done.**
+
+- The plan is not the default (`planned_by_default = false`): CUDA is 25 to
+  55% behind the direct path at 80 and 384 words and 2–7% behind on the
+  long rows; Metal is level or ahead except 80 words (5% behind). Until
+  that holds, the direct path, the `relative_boundary` region and the
+  captured program path stay; nothing was deleted.
+- The `relative_boundary` region also serves Laya and GLiNER fine-tuning
+  (`finetune/seeded_device_state.zig`, `finetune/gliner/boundary_train_step.zig`)
+  and the resident preparation of the Metal owner (`publishDerived`); those
+  would need the planned entries before the region can go.
+- The captured program path (`archProgramForward`) is the generic hidden
+  state task and the PJRT program capture, not the extraction requests; it
+  was not changed.
+- CUDA: per-node plan overhead for the boundary nodes; packed Q/K/V and
+  fused FFN entries on CUDA would cut the node count by a quarter.
+- Decide variants and the multilingual checkpoints were covered by the
+  Debug parity tests on CUDA only (they are not on wolfspider); the timed
+  rows are base only.
+
+**Tests.** CUDA (glowworm, Debug, filters "GLiNER2.5 multilingual frozen
+CUDA family profiles", "gliner boundary device CUDA", "plan compute"):
+68 selected, 65 passed, 3 skipped, including the new planned variants of
+the family profiles and the base and multi pipeline parity. The pinned
+CUDA parity tests had been failing their F32 tolerances on both paths
+since F32 boundary models default to the F16 tensor-core attention and
+TF32 projections; they now open their sessions with exact F32
+(`exactF32CudaSession`). Metal (wolfspider, Debug, filters "gliner
+boundary device Metal", "on plans", "plan compute"): 79 selected, 68
+passed, 11 skipped (multilingual checkpoints absent), including the
+planned base pipeline parity.
+
 ## Whisper on Metal: failed windows, a half cross-attention cache, base and medium, concurrency, 2026-12-26
 
 One M4 Max (36 GB, shared; load average 2 to 9 while timing, noted per
