@@ -5388,6 +5388,17 @@ const LocalStandaloneMetadata = struct {
         return !self.standaloneRelationPublicationSupported();
     }
 
+    // HA cannot snapshot or mirror primary roots that reference an
+    // independently owned vector store. Check the persisted ownership
+    // before starting either role, regardless of metadata protection.
+    fn requireHotStandbyTableStorage(self: *LocalStandaloneMetadata) !void {
+        var tables = self.manager.tables.valueIterator();
+        while (tables.next()) |table| {
+            if (table.storage.dense_embeddings == .vector_store)
+                return error.VectorStoreRequiresLocalSingleShardTable;
+        }
+    }
+
     fn deriveCreatedTableRecord(self: *LocalStandaloneMetadata, table_name: []const u8, req: antfly.public_api.tables.CreateTableRequest) !antfly.metadata.TableRecord {
         if (self.haRejectsReplicationSources()) {
             if (req.replication_sources_json) |sources| {
@@ -8371,8 +8382,6 @@ pub fn runFromIterator(
     // Until that paired metadata transport is available, reject admission
     // before any source freeze or target reservation can be delivered.
     local_metadata.coordinated_lifecycle_allowed = !hot_standby_role_requested;
-    // Reject persisted experimental tables before HA can snapshot or mirror
-    // primary roots whose references need a separate source-store lifecycle.
     if (hot_standby_role_requested) {
         if (local_metadata.lifecycle_store) |store| {
             const pending_json = try store.fkInitialCreateWorkJson(alloc, group_ids.main_metadata_group_id, 0);
@@ -8385,11 +8394,7 @@ pub fn runFromIterator(
                 return error.PendingInitialFkPublication;
             }
         }
-        var tables = local_metadata.manager.tables.valueIterator();
-        while (tables.next()) |table| {
-            if (table.storage.dense_embeddings == .vector_store)
-                return error.VectorStoreRequiresLocalSingleShardTable;
-        }
+        try local_metadata.requireHotStandbyTableStorage();
     }
     if (lite_path != null) {
         if (comptime control_only_storage_sources) {
@@ -12489,6 +12494,7 @@ test "standalone table storage defaults persist without migrating legacy tables"
         var legacy = try std.json.parseFromSlice(antfly.metadata.TableRecord, alloc, "{\"table_id\":7,\"name\":\"legacy\"}", .{});
         defer legacy.deinit();
         try std.testing.expectEqual(.primary_lsm, legacy.value.storage.dense_embeddings);
+        try metadata.requireHotStandbyTableStorage();
         try LocalStandaloneMetadata.createTable(&metadata, alloc, "new", .{});
         try LocalStandaloneMetadata.createTable(&metadata, alloc, "opt_out", .{ .storage = .{ .dense_embeddings = .primary_lsm } });
         try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, LocalStandaloneMetadata.createTable(&metadata, alloc, "managed", .{ .storage = .{ .primary_key_policy_id = .{ .bytes = @splat(1) } } }));
@@ -12517,6 +12523,7 @@ test "standalone table storage defaults persist without migrating legacy tables"
     }
     var reopened = try LocalStandaloneMetadata.init(alloc, 1, 1, "http://127.0.0.1:8080", ".", path, backend.ptr(), null, .local);
     defer reopened.deinit();
+    try std.testing.expectError(error.VectorStoreRequiresLocalSingleShardTable, reopened.requireHotStandbyTableStorage());
     try std.testing.expectEqual(.vector_store, reopened.findTableByNameLocked("new").?.storage.dense_embeddings);
     try std.testing.expectEqual(.vector_store, reopened.findTableByNameLocked("table:scoped-default").?.storage.dense_embeddings);
     try std.testing.expectEqual(.primary_lsm, reopened.findTableByNameLocked("table:scoped-standby").?.storage.dense_embeddings);
@@ -15235,6 +15242,7 @@ test "standalone protected metadata captures both port routes and reopens the in
         const policy = try MetadataStoragePolicy.resolve(.local, null, ring, true, false);
         var metadata = try LocalStandaloneMetadata.initWithMetadataPolicy(alloc, 1, 1, "http://localhost", root, catalog, backend.ptr(), null, .local, policy);
         defer metadata.deinit();
+        try LocalStandaloneMetadata.createTable(&metadata, alloc, "seeded", .{ .storage = .{ .dense_embeddings = .primary_lsm } });
         var cancellation: antfly.common.runtime_lifecycle.CancellationSource = .{};
         try metadata.awaitInitialRelationPublication(io, cancellation.token());
         try t.expectError(error.FileNotFound, tmp.dir.access(io, "catalog.json.store", .{}));
@@ -15255,6 +15263,8 @@ test "standalone protected metadata captures both port routes and reopens the in
     var reopened = try LocalStandaloneMetadata.initWithMetadataPolicy(alloc, 1, 1, "http://localhost", root, catalog, backend.ptr(), null, .local, installed);
     defer reopened.deinit();
     try t.expectEqualDeep(original, reopened.metadata_incarnation.?);
+    try reopened.requireHotStandbyTableStorage();
+    try t.expectEqual(.primary_lsm, reopened.findTableByNameLocked("seeded").?.storage.dense_embeddings);
 }
 
 test "standalone shared catalog resumes private restore and publishes atomically" {
