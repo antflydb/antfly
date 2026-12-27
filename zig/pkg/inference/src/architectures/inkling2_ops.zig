@@ -1328,3 +1328,264 @@ test "Inkling ops schedule leaves the stack full" {
     }
     try std.testing.expectEqual(@as(usize, block_slots - 1), depth);
 }
+
+/// Row consistency of every op a several-row step issues, one op at a time:
+/// each op runs once over `rows` rows of seeded inputs on the released
+/// weights and once per row, and the rows' outputs are compared bit for
+/// bit (BF16 outputs read back through an exact identity projection).
+/// Prints one line per op; `inkling2-ops --check-ops N`.
+pub fn checkRowOps(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, rows: u32) !void {
+    const text = model.text;
+    const hidden: u32 = text.hidden_size;
+    var many = try Sequence.initRows(cb, allocator, model, 64, rows);
+    defer many.deinit(cb);
+    var one = try Sequence.init(cb, allocator, model, 64);
+    defer one.deinit(cb);
+    var append_many = try many.pages.prepareAppend(rows);
+    defer append_many.abort();
+    var append_one = try one.pages.prepareAppend(1);
+    defer append_one.abort();
+    var wide: Step = .{ .cb = cb, .raw_cb = cb, .allocator = allocator, .model = model, .seq = &many, .append = &append_many, .position = 3, .rows = rows };
+    defer wide.deinit();
+    var narrow: Step = .{ .cb = cb, .raw_cb = cb, .allocator = allocator, .model = model, .seq = &one, .append = &append_one, .position = 3 };
+    defer narrow.deinit();
+
+    var identities: std.AutoHashMapUnmanaged(u32, CT) = .empty;
+    defer {
+        var it = identities.valueIterator();
+        while (it.next()) |t| cb.free(t.*);
+        identities.deinit(allocator);
+    }
+    const Reader = struct {
+        cb: *const ComputeBackend,
+        allocator: std.mem.Allocator,
+        identities: *std.AutoHashMapUnmanaged(u32, CT),
+        fn read(self: @This(), tensor: CT, count: u32, cols: u32, f32_values: bool) ![]f32 {
+            if (f32_values) return self.cb.toFloat32(tensor, self.allocator);
+            const entry = try self.identities.getOrPut(self.allocator, cols);
+            if (!entry.found_existing) {
+                const bytes = try self.allocator.alloc(u8, @as(usize, cols) * cols * 2);
+                defer self.allocator.free(bytes);
+                @memset(bytes, 0);
+                for (0..cols) |i| std.mem.writeInt(u16, bytes[(i * cols + i) * 2 ..][0..2], 0x3f80, .little);
+                entry.value_ptr.* = try uploadBf16(self.cb, bytes, cols, cols);
+            }
+            const widened = (try self.cb.bf16Linear(&.{ .input = tensor, .weight = entry.value_ptr.*, .rows = count, .in_width = cols, .out_width = cols, .f32_output = true })) orelse return error.UnsupportedOperation;
+            defer self.cb.free(widened);
+            return self.cb.toFloat32(widened, self.allocator);
+        }
+    };
+    const reader: Reader = .{ .cb = cb, .allocator = allocator, .identities = &identities };
+    const seeded = struct {
+        fn upload(c: *const ComputeBackend, a: std.mem.Allocator, count: usize, cols: usize, seed: u64, scale: f32) !CT {
+            const bytes = try a.alloc(u8, count * cols * 2);
+            defer a.free(bytes);
+            var prng = std.Random.DefaultPrng.init(seed);
+            const random = prng.random();
+            for (0..count * cols) |i| {
+                const value: f32 = (random.float(f32) - 0.5) * 2 * scale;
+                std.mem.writeInt(u16, bytes[i * 2 ..][0..2], @truncate(@as(u32, @bitCast(value)) >> 16), .little);
+            }
+            return uploadBf16(c, bytes, count, cols);
+        }
+    }.upload;
+    const Compare = struct {
+        fn rowsEqual(label: []const u8, wide_values: []const f32, narrow_values: []const []const f32, cols: usize) void {
+            var mismatched: usize = 0;
+            var max_diff: f32 = 0;
+            for (narrow_values, 0..) |values, r| {
+                var row_diff: f32 = 0;
+                for (values[0..cols], wide_values[r * cols ..][0..cols]) |a, b| {
+                    if (@as(u32, @bitCast(a)) != @as(u32, @bitCast(b))) row_diff = @max(row_diff, @max(@abs(a - b), std.math.floatMin(f32)));
+                }
+                if (row_diff != 0) mismatched += 1;
+                max_diff = @max(max_diff, row_diff);
+            }
+            std.debug.print("check-ops: {s}: mismatched_rows={d}/{d} max_abs_diff={e}\n", .{ label, mismatched, narrow_values.len, max_diff });
+        }
+    };
+    var narrow_values: [max_step_rows][]f32 = undefined;
+    var narrow_count: usize = 0;
+    defer for (narrow_values[0..narrow_count]) |v| allocator.free(v);
+    const reset = struct {
+        fn run(a: std.mem.Allocator, values: *[max_step_rows][]f32, count: *usize) void {
+            for (values[0..count.*]) |v| a.free(v);
+            count.* = 0;
+        }
+    }.run;
+
+    const core = text.loop_config.core_start;
+    const global_layer = blk: {
+        for (model.layers, 0..) |layer, index| if (!layer.local and index >= core and index < text.loop_config.core_end) break :blk index;
+        break :blk core;
+    };
+    const layer = &model.layers[global_layer];
+    const x = try seeded(cb, allocator, rows, hidden, 1, 2);
+    defer cb.free(x);
+    const q_width = @as(u32, text.num_attention_heads) * text.head_dim;
+    const kv_width = @as(u32, text.num_key_value_heads) * text.head_dim;
+
+    // Projections.
+    const projections = [_]struct { name: []const u8, weight: CT, in_width: u32, out_width: u32, f32_out: bool, softcap: f32 = 0 }{
+        .{ .name = "bf16Linear k", .weight = layer.key, .in_width = hidden, .out_width = kv_width, .f32_out = false },
+        .{ .name = "bf16Linear router", .weight = layer.router, .in_width = hidden, .out_width = text.n_routed_experts, .f32_out = true },
+        .{ .name = "bf16Linear head", .weight = model.unembed, .in_width = hidden, .out_width = text.unpadded_vocab_size, .f32_out = true, .softcap = text.final_logit_softcapping },
+    };
+    for (projections) |p| {
+        const out = (try cb.bf16Linear(&.{ .input = x, .weight = p.weight, .rows = rows, .in_width = p.in_width, .out_width = p.out_width, .f32_output = p.f32_out, .softcap = p.softcap })) orelse return error.UnsupportedOperation;
+        defer cb.free(out);
+        const wide_values = try reader.read(out, rows, p.out_width, p.f32_out);
+        defer allocator.free(wide_values);
+        reset(allocator, &narrow_values, &narrow_count);
+        for (0..rows) |r| {
+            const input = try narrow.rowsView(x, r, 1, hidden);
+            const single = (try cb.bf16Linear(&.{ .input = input, .weight = p.weight, .rows = 1, .in_width = p.in_width, .out_width = p.out_width, .f32_output = p.f32_out, .softcap = p.softcap })) orelse return error.UnsupportedOperation;
+            defer cb.free(single);
+            narrow_values[r] = try reader.read(single, 1, p.out_width, p.f32_out);
+            narrow_count += 1;
+        }
+        Compare.rowsEqual(p.name, wide_values, narrow_values[0..rows], p.out_width);
+    }
+
+    // Head norm with the length scale.
+    {
+        const q = try seeded(cb, allocator, rows, q_width, 2, 3);
+        defer cb.free(q);
+        const out = (try cb.logScaledHeadNorm(&.{ .input = q, .gamma = layer.q_scale, .rows = rows, .heads = text.num_attention_heads, .dim = text.head_dim, .position = 2000, .log_floor = text.log_scaling_n_floor, .log_alpha = text.log_scaling_alpha, .clip = text.qk_l2_clip_threshold, .epsilon = text.rms_norm_eps })) orelse return error.UnsupportedOperation;
+        defer cb.free(out);
+        const wide_values = try reader.read(out, rows, q_width, false);
+        defer allocator.free(wide_values);
+        reset(allocator, &narrow_values, &narrow_count);
+        for (0..rows) |r| {
+            const single = (try cb.logScaledHeadNorm(&.{ .input = try narrow.rowsView(q, r, 1, q_width), .gamma = layer.q_scale, .rows = 1, .heads = text.num_attention_heads, .dim = text.head_dim, .position = @intCast(2000 + r), .log_floor = text.log_scaling_n_floor, .log_alpha = text.log_scaling_alpha, .clip = text.qk_l2_clip_threshold, .epsilon = text.rms_norm_eps })) orelse return error.UnsupportedOperation;
+            defer cb.free(single);
+            narrow_values[r] = try reader.read(single, 1, q_width, false);
+            narrow_count += 1;
+        }
+        Compare.rowsEqual("logScaledHeadNorm", wide_values, narrow_values[0..rows], q_width);
+    }
+
+    // Depth mixes over a seeded stack (normalized BF16 and F32), then the
+    // gated controller, through the step's own calls.
+    {
+        const sources = 4;
+        const stack_values = try seeded(cb, allocator, block_slots * @as(usize, rows), hidden, 3, 4);
+        defer cb.free(stack_values);
+        // Slot-major [slots, rows, hidden] for the wide step; row r's
+        // [slots, 1, hidden] for the narrow one.
+        try wide.copyRows(many.stack, 0, stack_values, 0, block_slots * rows);
+        const bank_values = try seeded(cb, allocator, 2 * @as(usize, rows), hidden, 4, 4);
+        defer cb.free(bank_values);
+        try wide.copyRows(many.bank, 0, bank_values, 0, 2 * rows);
+        const query = layer.attn_query[0].?;
+        const last_wide = try wide.block(sources - 1);
+        const mixed = try wide.mix(last_wide, null, sources, query, layer.norms[0]);
+        const mixed_f32 = try wide.mix(last_wide, null, sources, query, null);
+        const gated = try wide.controller(global_layer, .attn, mixed_f32, layer.norms[0].?);
+        const wide_mixed = try reader.read(mixed, rows, hidden, false);
+        defer allocator.free(wide_mixed);
+        const wide_mixed_f32 = try reader.read(mixed_f32, rows, hidden, true);
+        defer allocator.free(wide_mixed_f32);
+        const wide_gated = try reader.read(gated, rows, hidden, false);
+        defer allocator.free(wide_gated);
+        var narrow_mixed: [max_step_rows][]f32 = undefined;
+        var narrow_f32: [max_step_rows][]f32 = undefined;
+        var narrow_gated: [max_step_rows][]f32 = undefined;
+        var made: usize = 0;
+        defer for (0..made) |r| {
+            allocator.free(narrow_mixed[r]);
+            allocator.free(narrow_f32[r]);
+            allocator.free(narrow_gated[r]);
+        };
+        for (0..rows) |r| {
+            for (0..block_slots) |slot| try narrow.copyRows(one.stack, slot, stack_values, slot * rows + r, 1);
+            for (0..2) |slot| try narrow.copyRows(one.bank, slot, bank_values, slot * rows + r, 1);
+            narrow.releaseBankMessages();
+            const last_one = try narrow.block(sources - 1);
+            const m = try narrow.mix(last_one, null, sources, query, layer.norms[0]);
+            const m32 = try narrow.mix(last_one, null, sources, query, null);
+            const g = try narrow.controller(global_layer, .attn, m32, layer.norms[0].?);
+            narrow_mixed[r] = try reader.read(m, 1, hidden, false);
+            narrow_f32[r] = try reader.read(m32, 1, hidden, true);
+            narrow_gated[r] = try reader.read(g, 1, hidden, false);
+            made += 1;
+        }
+        Compare.rowsEqual("residualDepthMix gamma", wide_mixed, narrow_mixed[0..rows], hidden);
+        Compare.rowsEqual("residualDepthMix f32", wide_mixed_f32, narrow_f32[0..rows], hidden);
+        Compare.rowsEqual("gatedResidual", wide_gated, narrow_gated[0..rows], hidden);
+    }
+
+    // Four-tap convolution with a carried history (the narrow rows chain
+    // their histories as one-row steps do).
+    {
+        const history = try seeded(cb, allocator, 3, hidden, 5, 2);
+        defer cb.free(history);
+        try wide.copyRows(many.histories[0][2], 0, history, 0, 3);
+        try narrow.copyRows(one.histories[0][2], 0, history, 0, 3);
+        const out = try wide.tapConv(0, 2, x, layer.attn_taps);
+        const wide_values = try reader.read(out, rows, hidden, false);
+        defer allocator.free(wide_values);
+        reset(allocator, &narrow_values, &narrow_count);
+        for (0..rows) |r| {
+            const single = try narrow.tapConv(0, 2, try narrow.rowsView(x, r, 1, hidden), layer.attn_taps);
+            narrow_values[r] = try reader.read(single, 1, hidden, false);
+            narrow_count += 1;
+            // The next row reads this row's history.
+            const next = narrow.next[0][2].?;
+            narrow.next[0][2] = null;
+            cb.free(one.histories[0][2]);
+            one.histories[0][2] = next;
+            narrow.position += 1;
+        }
+        narrow.position = 3;
+        Compare.rowsEqual("causalTapConv", wide_values, narrow_values[0..rows], hidden);
+    }
+
+    // Routed experts (route selection and the block-scaled experts).
+    for ([_]usize{ global_layer, layer_count - 1 }) |index| {
+        const out = try wide.experts(index, x);
+        const wide_values = try reader.read(out, rows, hidden, false);
+        defer allocator.free(wide_values);
+        reset(allocator, &narrow_values, &narrow_count);
+        for (0..rows) |r| {
+            const single = try narrow.experts(index, try narrow.rowsView(x, r, 1, hidden));
+            narrow_values[r] = try reader.read(single, 1, hidden, false);
+            narrow_count += 1;
+        }
+        var label_buf: [48]u8 = undefined;
+        Compare.rowsEqual(try std.fmt.bufPrint(&label_buf, "moe layer {d} ({s})", .{ index, @tagName(model.layers[index].format) }), wide_values, narrow_values[0..rows], hidden);
+    }
+
+    // Residual sum and indexed norm.
+    {
+        const y = try seeded(cb, allocator, rows, hidden, 6, 2);
+        defer cb.free(y);
+        const sum = (try cb.residualSum3(&.{ .previous = x, .a = y, .b = x, .values = rows * hidden })) orelse return error.UnsupportedOperation;
+        defer cb.free(sum);
+        const wide_values = try reader.read(sum, rows, hidden, false);
+        defer allocator.free(wide_values);
+        reset(allocator, &narrow_values, &narrow_count);
+        for (0..rows) |r| {
+            const xr = try narrow.rowsView(x, r, 1, hidden);
+            const single = (try cb.residualSum3(&.{ .previous = xr, .a = try narrow.rowsView(y, r, 1, hidden), .b = xr, .values = hidden })) orelse return error.UnsupportedOperation;
+            defer cb.free(single);
+            narrow_values[r] = try reader.read(single, 1, hidden, false);
+            narrow_count += 1;
+        }
+        Compare.rowsEqual("residualSum3", wide_values, narrow_values[0..rows], hidden);
+        var ids: [max_step_rows]u32 = undefined;
+        for (ids[0..rows], 0..) |*id, r| id.* = @intCast(r);
+        const normed = (try cb.indexedRowRms(&.{ .table = x, .gamma = layer.mlp_norm, .ids = ids[0..rows], .table_rows = rows, .width = hidden, .epsilon = text.rms_norm_eps })) orelse return error.UnsupportedOperation;
+        defer cb.free(normed);
+        const wide_norm = try reader.read(normed, rows, hidden, false);
+        defer allocator.free(wide_norm);
+        reset(allocator, &narrow_values, &narrow_count);
+        for (0..rows) |r| {
+            const single = (try cb.indexedRowRms(&.{ .table = x, .gamma = layer.mlp_norm, .ids = ids[r..][0..1], .table_rows = rows, .width = hidden, .epsilon = text.rms_norm_eps })) orelse return error.UnsupportedOperation;
+            defer cb.free(single);
+            narrow_values[r] = try reader.read(single, 1, hidden, false);
+            narrow_count += 1;
+        }
+        Compare.rowsEqual("indexedRowRms", wide_norm, narrow_values[0..rows], hidden);
+    }
+}

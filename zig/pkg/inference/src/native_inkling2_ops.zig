@@ -94,6 +94,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     var max_tokens: usize = 32;
     var use_plan = false;
     var check_rows: u32 = 0;
+    var check_ops: u32 = 0;
     var use_dspark = false;
     var baseline = true;
     var speculative_k: u32 = dspark.proposal_rows;
@@ -137,6 +138,12 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                 const value = try std.fmt.parseInt(u32, args[i + 1], 10);
                 if (std.mem.eql(u8, args[i], "--speculative-k")) speculative_k = value else prefill_rows = value;
             }
+            i += 2;
+            continue;
+        }
+        if (std.mem.eql(u8, args[i], "--check-ops")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            check_ops = try std.fmt.parseInt(u32, args[i + 1], 10);
             i += 2;
             continue;
         }
@@ -211,6 +218,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     const plan: ?*plan_mod.PlanCompute = if (use_plan) try plan_mod.PlanCompute.create(allocator, cb.*, plan_options) else null;
     defer if (plan) |p| p.destroy();
 
+    if (check_ops != 0) return inkling2.checkRowOps(cb, allocator, &model, check_ops);
     if (check_rows != 0) return checkRows(cb, allocator, &model, prompt.suffix, max_tokens, check_rows);
     if (use_dspark) {
         if (speculative_k == 0 or speculative_k > dspark.proposal_rows or prefill_rows == 0 or prefill_rows > inkling2.max_step_rows) return error.InvalidArguments;
