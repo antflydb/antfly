@@ -455,7 +455,9 @@ def verify_vector_inventory(primaries, copies):
 
 
 @_stable_index_scan
-def verify_dense_postings(binary, primary, owner, ring, name, *additional):
+def verify_dense_postings(
+    binary, primary, owner, ring, name, *additional, recovery_notes=None
+):
     """Authenticate all stores and require a checkpoint for each requested index."""
     files = native_vector_files(primary)
 
@@ -475,6 +477,7 @@ def verify_dense_postings(binary, primary, owner, ring, name, *additional):
     unbound = set()
     committed = {}
     active = set()
+    controls = {}
     descriptors = {}
     postings = set()
     for path, identity in files.items():
@@ -486,6 +489,11 @@ def verify_dense_postings(binary, primary, owner, ring, name, *additional):
         )
         if control["control_cipher"] != "aes256-gcm":
             raise ValueError("invalid index control cipher")
+        if recovery_notes is not None:
+            controls[path.parent] = (
+                control["active_extent"],
+                control["sealed_extents"],
+            )
         for member, descriptor in checkpoint_members(path, identity, control):
             if "committed_bytes" in descriptor:
                 committed[member] = descriptor["committed_bytes"]
@@ -564,6 +572,19 @@ def verify_dense_postings(binary, primary, owner, ring, name, *additional):
                 raise ValueError(f"invalid authenticated WAL coverage: {path}")
             if prefix is not None and not report["checkpoint_at_eof"]:
                 unbound.add(path)
+            if path in unbound and recovery_notes is not None:
+                # Diagnostics only. Physical frames never prove a committed
+                # boundary without an authenticated checkpoint.
+                stat = path.stat()
+                current, sealed = controls.get(path.parent, (None, []))
+                recovery_notes[path] = {
+                    "size": stat.st_size,
+                    "inode": stat.st_ino,
+                    "generation": identity["generation"],
+                    "active_extent": current,
+                    "sealed_extents": sealed,
+                    "checkpoint_at_eof": report.get("checkpoint_at_eof"),
+                }
     # Physical verification covers all frames. The writer must still
     # publish the committed cut for an active suffix before retirement.
     return unbound

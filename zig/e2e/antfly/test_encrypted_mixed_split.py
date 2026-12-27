@@ -616,6 +616,7 @@ def _split_and_recover(cluster, session, provider, *, rejoin, row_access=None):
 
     def scan():
         pending = set()
+        notes = {}
         for node in cluster.data_node_ids:
             assert_voter_no_cleartext(cluster.data_volumes[node - 4], node, markers)
         for primary, owner, _ in stores:
@@ -624,9 +625,16 @@ def _split_and_recover(cluster, session, provider, *, rejoin, row_access=None):
             )
             pending.update(
                 backups.verify_dense_postings(
-                    cluster.cli_binary, primary, owner, ring, "generated"
+                    cluster.cli_binary,
+                    primary,
+                    owner,
+                    ring,
+                    "generated",
+                    recovery_notes=notes,
                 )
             )
+        for path in sorted(pending):
+            print("split WAL recovery", path, notes[path], flush=True)
         return pending
 
     def audit():

@@ -519,8 +519,20 @@ def test_vector_audit_verifies_sealed_active_and_retained_files(
         with pytest.raises(ValueError, match="member|segment|WAL"):
             encrypted_indexes.verify_dense_postings(*probe_args, "dense")
     else:
-        pending = encrypted_indexes.verify_dense_postings(*probe_args, "dense")
+        diagnostics = {}
+        pending = encrypted_indexes.verify_dense_postings(
+            *probe_args, "dense", recovery_notes=diagnostics
+        )
         assert (store / "wal-3.afvw" in pending) == (fault == "tail")
+        assert set(diagnostics) == pending
+        for path, note in diagnostics.items():
+            assert note["active_extent"] == {"generation": 3, "committed_bytes": 8}
+            assert note["sealed_extents"] == [{"generation": 2, "committed_bytes": 1}]
+            assert note["inode"] == path.stat().st_ino
+            assert note["size"] == path.stat().st_size
+            assert note["checkpoint_at_eof"] == (
+                False if note["generation"] == 3 else None
+            )
         assert seen == {path.name for path in store.iterdir()}
 
 
