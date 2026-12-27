@@ -2400,14 +2400,12 @@ fn metadataJobCas(svc: *service.MetadataHttpService, key: []const u8, expected: 
     if (std.mem.startsWith(u8, key, "privacy/")) {
         // Privacy belongs to the catalog even if agent jobs moved elsewhere.
         const receipt = try service.proposeCatalogWithContext(svc, .{ .metadata_work = token orelse return error.NotLeader }, command);
-        try svc.waitForTransitionApplied(receipt);
+        try @import("transition_commit.zig").awaitReceipt(svc, .{}, receipt, .workflow);
     } else {
         _ = if (token) |grant| try svc.publishJobCommand(command, grant) else try svc.proposeTransitionCommandAndWaitAppliedInTerm(command, term);
     }
-    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-    const current = (try store.getJobState(svc.alloc, svc.metadata_group_id, key)) orelse return deletion or std.mem.startsWith(u8, key, "privacy/") and std.mem.eql(u8, value, "\x00");
-    defer svc.alloc.free(current);
-    return !deletion and std.mem.eql(u8, current, value);
+    const observation = if (svc.projectedStore()) |store| store.getJobState(svc.alloc, svc.metadata_group_id, key) else error.MissingMetadataStore;
+    return @import("job_state.zig").confirmPublication(svc.alloc, key, value, observation);
 }
 
 test "metadata SQL session routing uses issuer IDs and orchestration endpoints" {

@@ -121,11 +121,11 @@ pub fn Store(comptime Group: type) type {
                     error.PrefixChanged => continue,
                     else => return err,
                 };
-                _ = try group.waitForApplied(receipt);
-                const current = (try group.store.getJobState(a, cut.group, key)) orelse
-                    return deletion or std.mem.startsWith(u8, key, "privacy/") and std.mem.eql(u8, value, metadata_jobs.delete_sentinel);
-                defer a.free(current);
-                return !deletion and std.mem.eql(u8, current, value);
+                _ = group.waitForApplied(receipt) catch |err| {
+                    if (std.mem.startsWith(u8, key, "privacy/")) return @import("transition_commit.zig").outcomeUnknown(err);
+                    return err;
+                };
+                return metadata_jobs.confirmPublication(a, key, value, group.store.getJobState(a, cut.group, key));
             }
             return error.MetadataMutationNotApplied;
         }
