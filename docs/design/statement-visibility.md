@@ -8,6 +8,20 @@ databases retain their native single-statement capability. No installed
 distributed fleet requires a background nomination or migration sweep.
 Never infer a new timeline from an existing table's local counters.
 
+## Qualification controls
+
+Use `-Dstatement-timeline=fresh` for a new distributed test cluster.
+The `recover` mode resumes durable preparations after restart without
+starting new ones. The `off` build is a comparison control. Creating a
+table establishes its identity. Reads and table names cannot enroll a
+table or create a timeline.
+
+`-Dstatement-terminal-trace=true` enables diagnostics. Tests that pause
+storage or suppress transaction delivery must also pass
+`-Dstatement-test-faults=true` at build time. This option requires both
+fresh mode and tracing. Use fault-enabled binaries only on isolated
+fixtures. Build the release and performance controls without injection.
+
 ## Decision and evidence
 
 Move the proof of visibility to commit and replay. A new coordinator must
@@ -167,6 +181,14 @@ prove overlapping retention under skew or provide exact reconstruction.
 
 ### First-page failure and durable cursor ownership
 
+A partially captured join can hold both apply fences and retained
+cursors. On failure, release local ownership and prioritize remote
+apply fences before spending the remaining cleanup allowance on
+immutable readers. Share that allowance across all relations and
+partially opened aliases. Dispose every local handle even if the
+remote lease must expire. No remote cleanup path may extend an apply
+fence or require successful memory allocation during cancellation.
+
 An ordinary statement releases its native readers on unwind. A sorted
 first page can also create a durable continuation before reranking or
 final authorization. The following ownership protocol is required before
@@ -322,6 +344,14 @@ preserve its distinct outcome through the runtime callback and the
 private HTTP response. Never assert that a decision was unproposed
 based on a failed resolve or status request. A recovered coordinator
 must consult the durable decision before acting on ambiguous delivery.
+
+Forward a relative budget to the next process. Its receiver converts
+the remaining time to its own monotonic clock and applies the earliest
+local bound to owner discovery, proposal admission and visibility.
+A synchronous callback may borrow the receiver's cancellation token.
+Async work owns its own deadline and cannot retain that pointer. An
+RPC timeout after dispatch leaves completion unknown. Reconcile the
+transaction ID against durable state before resuming.
 
 Treat an acknowledgement as a request to inspect durable state. Seal the
 decision after every participant reports the matching roster, ordinal,
