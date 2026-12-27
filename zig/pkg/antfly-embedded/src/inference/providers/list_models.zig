@@ -772,8 +772,9 @@ test "parse openai models with kind heuristics" {
     try std.testing.expectEqual(ModelKind.transcriber, result.models[2].kind);
 }
 
-test "parse trustedrouter models by what they return" {
-    const alloc = std.testing.allocator;
+test "TrustedRouter discovery labels models by what they return" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
     const body =
         \\{"object":"list","data":[
         \\  {"id":"deepseek/deepseek-v4-flash","name":"DeepSeek V4 Flash","architecture":{"output_modalities":["text"]}},
@@ -783,8 +784,33 @@ test "parse trustedrouter models by what they return" {
         \\  {"id":"acme/listener","name":"Listener","architecture":{"output_modalities":["transcription"]}}
         \\]}
     ;
-    var result = try parseTrustedRouterModels(alloc, body);
-    defer result.deinit(alloc);
+    const Check = struct {
+        fn request(info: httpx.testing_mod.RequestInfo) !void {
+            try std.testing.expectEqualStrings("Bearer fixture", info.header("Authorization") orelse return error.MissingFixtureAuthorization);
+            try std.testing.expectEqualStrings("Antfly", info.header("X-Title") orelse return error.MissingFixtureAttribution);
+        }
+    };
+    var server = try httpx.TestServer.start(a, io, &.{.{
+        .method = .GET,
+        .path = "/v1/models",
+        .assert_request = Check.request,
+        .respond = .{ .body = body },
+    }});
+    defer server.deinit();
+    var serving = try io.concurrent(httpx.TestServer.handleOne, .{&server});
+    defer serving.cancel(io) catch {};
+    const url = try server.url("/v1");
+    defer a.free(url);
+    var client = httpx.Client.initWithConfig(a, io, .{ .keep_alive = false });
+    defer client.deinit();
+    var result = try listModels(a, &client, .{
+        .provider = .trustedrouter,
+        .url = url,
+        .api_key = "fixture",
+        .headers = &.{.{ "X-Title", "Antfly" }},
+    }, 2_000);
+    defer result.deinit(a);
+    try serving.await(io);
     const expected = [_]struct { []const u8, ModelKind }{
         .{ "deepseek/deepseek-v4-flash", .generator },
         .{ "baai/bge-m3", .embedder },
