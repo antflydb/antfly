@@ -31659,8 +31659,11 @@ const RouteGrouping = struct {
         // wide tile row count.
         const max_tiles = @import("antfly_tile").quant_matmul.maxTiles(routes, experts, @import("antfly_tile").quant_matmul.max_group_tile_rows);
         if (max_tiles > 65535) return null;
-        const counts_bytes = experts * 4;
-        const total = counts_bytes * 2 + routes * 4 + max_tiles * 16 + 16;
+        // The tile list is read as uint4: keep it 16-byte aligned for any
+        // expert or route count.
+        const counts_bytes = std.mem.alignForward(usize, experts * 4, 16);
+        const sorted_bytes = std.mem.alignForward(usize, routes * 4, 16);
+        const total = counts_bytes * 2 + sorted_bytes + max_tiles * 16 + 16;
         var scratch = try allocDeviceBuffer(compute, total);
         errdefer releaseDeviceBuffer(compute, &scratch);
         const counts = buffer_mod.DeviceBuffer{ .ptr = scratch.ptr, .len = counts_bytes };
@@ -31671,8 +31674,8 @@ const RouteGrouping = struct {
             .counts = counts,
             .cursors = .{ .ptr = scratch.ptr + counts_bytes, .len = counts_bytes },
             .sorted = .{ .ptr = scratch.ptr + 2 * counts_bytes, .len = routes * 4 },
-            .tile_count = .{ .ptr = scratch.ptr + 2 * counts_bytes + routes * 4, .len = 16 },
-            .tiles = .{ .ptr = scratch.ptr + 2 * counts_bytes + routes * 4 + 16, .len = max_tiles * 16 },
+            .tile_count = .{ .ptr = scratch.ptr + 2 * counts_bytes + sorted_bytes, .len = 16 },
+            .tiles = .{ .ptr = scratch.ptr + 2 * counts_bytes + sorted_bytes + 16, .len = max_tiles * 16 },
             .max_tiles = max_tiles,
         };
         compute.kernels.launchRouteGroups(&compute.ctx, ids, self.counts, self.cursors, self.sorted, self.tiles, self.tile_count, routes, experts, max_tiles) catch |err| switch (err) {
