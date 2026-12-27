@@ -42399,13 +42399,17 @@ fn transducerJointInputOp(ctx: *anyopaque, request: *const ops.TransducerJointIn
     const projector_weight = try getDataChecked(request.projector_weight);
     const projector_bias = try getDataChecked(request.projector_bias);
     const state = try getDataChecked(request.state);
-    if (state.len < transducer_step.State.len or hidden.len < w or projector_weight.len < w * w or projector_bias.len < w or w == 0) return error.InvalidTensorShape;
-    const frames: usize = @intFromFloat(state[transducer_step.State.frames]);
-    if (projected.len < frames * w) return error.InvalidTensorShape;
-    var owned_output = try OwnedDenseOutput.alloc(self, request.window * w);
+    const batch = request.batch;
+    if (batch == 0 or batch > transducer_step.max_batch or state.len < batch * transducer_step.State.len or hidden.len < batch * w or
+        projector_weight.len < w * w or projector_bias.len < w or w == 0) return error.InvalidTensorShape;
+    for (0..batch) |b| {
+        const frames: usize = @intFromFloat(state[b * transducer_step.State.len + transducer_step.State.frames]);
+        if (frames > 0 and (batch > 1 and frames > request.frame_stride or projected.len < (b * request.frame_stride + frames) * w)) return error.InvalidTensorShape;
+    }
+    var owned_output = try OwnedDenseOutput.alloc(self, batch * request.window * w);
     defer owned_output.deinit();
-    transducer_step.jointInput(projected, hidden, projector_weight, projector_bias, state, owned_output.storage.?, request.window, w);
-    return try owned_output.intoShape(&.{ @intCast(request.window), @intCast(w) });
+    transducer_step.jointInputBatch(projected, hidden, projector_weight, projector_bias, state, owned_output.storage.?, .{ .window = @intCast(request.window), .width = @intCast(w), .batch = @intCast(batch), .frame_stride = @intCast(request.frame_stride) });
+    return try owned_output.intoShape(&.{ @intCast(batch * request.window), @intCast(w) });
 }
 
 fn transducerGreedyAdvanceOp(_: *anyopaque, request: *const ops.TransducerAdvanceRequest) anyerror!bool {
@@ -42415,10 +42419,12 @@ fn transducerGreedyAdvanceOp(_: *anyopaque, request: *const ops.TransducerAdvanc
     const log = try getDataChecked(request.log);
     const input = try getDataChecked(request.input);
     if (request.duration_count == 0 or request.duration_count > transducer_step.max_durations or request.outputs != request.vocab + request.duration_count or
-        logits.len < request.window * request.outputs or state.len < transducer_step.State.len or
-        log.len < request.log_capacity * transducer_step.log_stride or input.len < request.width or table.len < request.vocab * request.width)
+        request.batch == 0 or request.batch > transducer_step.max_batch or
+        logits.len < request.batch * request.window * request.outputs or state.len < request.batch * transducer_step.State.len or
+        log.len < request.batch * request.log_capacity * transducer_step.log_stride or input.len < request.batch * request.width or table.len < request.vocab * request.width)
         return error.InvalidTensorShape;
-    transducer_step.greedyAdvance(logits, table, state, log, input, .{
+    transducer_step.greedyAdvanceBatch(logits, table, state, log, input, .{
+        .batch = @intCast(request.batch),
         .window = @intCast(request.window),
         .vocab = @intCast(request.vocab),
         .outputs = @intCast(request.outputs),
@@ -42443,10 +42449,11 @@ fn lstmStepMaskedOp(_: *anyopaque, request: *const ops.LstmStepMaskedRequest) an
     const hidden_in = try getDataChecked(request.hidden_in);
     const hidden_out = try getDataChecked(request.hidden_out);
     const state = try getDataChecked(request.state);
-    if (input.len < (if (request.projected_input) 4 * h else n) or (!request.projected_input and input_weight.len < 4 * h * n) or
-        state_weight.len < 4 * h * h or bias.len < 4 * h or cell.len < h or hidden_in.len < h or hidden_out.len < h or
-        state.len < transducer_step.State.len or hidden_in.ptr == hidden_out.ptr) return error.InvalidTensorShape;
-    transducer_step.lstmStep(input, input_weight, state_weight, bias, cell, hidden_in, hidden_out, state, .{ .width = @intCast(h), .input_width = @intCast(n), .projected_input = @intFromBool(request.projected_input) });
+    const batch = request.batch;
+    if (batch == 0 or batch > transducer_step.max_batch or input.len < batch * (if (request.projected_input) 4 * h else n) or (!request.projected_input and input_weight.len < 4 * h * n) or
+        state_weight.len < 4 * h * h or bias.len < 4 * h or cell.len < batch * h or hidden_in.len < batch * h or hidden_out.len < batch * h or
+        state.len < batch * transducer_step.State.len or hidden_in.ptr == hidden_out.ptr) return error.InvalidTensorShape;
+    transducer_step.lstmStepBatch(input, input_weight, state_weight, bias, cell, hidden_in, hidden_out, state, .{ .width = @intCast(h), .input_width = @intCast(n), .projected_input = @intFromBool(request.projected_input), .batch = @intCast(batch) });
     return true;
 }
 

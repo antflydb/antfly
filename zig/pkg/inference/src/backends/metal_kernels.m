@@ -2721,7 +2721,7 @@ typedef struct antfly_metal_decode_runtime {
     size_t moe_routes_saved_capacities[2];
     bool moe_routes_bound;
     bool dense_gemv_initialization_attempted;
-    id<MTLComputePipelineState> dense_gemv_pipelines[10];
+    id<MTLComputePipelineState> dense_gemv_pipelines[11];
     bool decode_wide_initialization_attempted;
     id<MTLComputePipelineState> decode_wide_pipelines[4];
     bool shared_decode_initialization_attempted;
@@ -14867,6 +14867,9 @@ static NSString *antfly_metal_shader_source(void) {
            "kernel void antfly_apply_linear_f16_gemv_rows4_activation(device const float *input [[buffer(0)]], device const half *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_apply_linear_params &p [[buffer(4)]], constant uint &activation_kind [[buffer(5)]], ushort lane [[thread_index_in_simdgroup]], uint group [[threadgroup_position_in_grid]]) {\n"
            "    antfly_dense_gemv<half, 4u, true>(input, weight, bias, output, p.in_dim, p.out_dim, group, uint(lane), activation_kind);\n"
            "}\n"
+           "kernel void antfly_apply_linear_gemv_rows4_batch8(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_linear_params &p [[buffer(4)]], ushort lane [[thread_index_in_simdgroup]], uint2 group [[threadgroup_position_in_grid]]) {\n"
+           "    antfly_dense_gemv_batch<float, 4u, 8u>(input, weight, bias, output, p.rows, p.in_dim, p.out_dim, group.x, group.y, uint(lane));\n"
+           "}\n"
            // tile-codegen:end quant_metal.dense_gemv family
            "template<uint Columns,uint Planes,bool Separate=false> __attribute__((always_inline)) inline void antfly_bf16_gemv_vec4(\n"
            "    device const float *x,device const ushort *w0,device const ushort *w1,\n"
@@ -24845,54 +24848,75 @@ static NSString *antfly_metal_shader_source(void) {
            "}\n"
            // tile-codegen:end recurrence.gated_delta_step family
            // tile-codegen:begin recurrence.transducer_step family (do not edit; run: zig build tile-kernel-codegen -- --write)
-           "struct AntflyTransducerJointParams { unsigned int window; unsigned int width; };\n"
-           "struct AntflyTransducerAdvanceParams { unsigned int window; unsigned int vocab; unsigned int outputs; unsigned int blank; unsigned int max_symbols; unsigned int duration_count; unsigned int width; unsigned int log_capacity; unsigned int durations[8]; };\n"
-           "struct AntflyLstmStepParams { unsigned int width; unsigned int input_width; unsigned int projected_input; };\n"
+           "struct AntflyTransducerJointParams { unsigned int window; unsigned int width; unsigned int batch; unsigned int frame_stride; };\n"
+           "struct AntflyTransducerAdvanceParams { unsigned int window; unsigned int vocab; unsigned int outputs; unsigned int blank; unsigned int max_symbols; unsigned int duration_count; unsigned int width; unsigned int log_capacity; unsigned int batch; unsigned int durations[8]; };\n"
+           "struct AntflyLstmStepParams { unsigned int width; unsigned int input_width; unsigned int projected_input; unsigned int batch; };\n"
            "kernel void antfly_lstm_step_masked_f32(device const float *input [[buffer(0)]], device const float *input_weight [[buffer(1)]], device const float *state_weight [[buffer(2)]], device const float *bias [[buffer(3)]], device float *cell [[buffer(4)]], device const float *hidden_in [[buffer(5)]], device float *hidden_out [[buffer(6)]], device const float *state [[buffer(7)]], constant AntflyLstmStepParams &p [[buffer(8)]], uint j [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {\n"
-           "    const uint h = p.width, n = p.input_width;\n"
+           "    const uint h = p.width, n = p.input_width, batch = p.batch;\n"
            "    if (j >= h) return;\n"
-           "    if (state[4] == 0.0f) {\n"
-           "        if (lane == 0u) hidden_out[j] = hidden_in[j];\n"
-           "        return;\n"
-           "    }\n"
-           "    float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };\n"
+           "    const uint input_stride = p.projected_input != 0u ? 4u * h : n;\n"
+           "    float acc[8][4];\n"
+           "    for (uint b = 0u; b < 8u; ++b) for (uint g = 0u; g < 4u; ++g) acc[b][g] = 0.0f;\n"
            "    if (p.projected_input == 0u) {\n"
            "        for (uint k = lane; k < n; k += 32u) {\n"
-           "            const float x = input[k];\n"
-           "            for (uint g = 0u; g < 4u; ++g) acc[g] += input_weight[(g * h + j) * n + k] * x;\n"
+           "            float wv[4];\n"
+           "            for (uint g = 0u; g < 4u; ++g) wv[g] = input_weight[(g * h + j) * n + k];\n"
+           "            for (uint b = 0u; b < 8u; ++b) {\n"
+           "                if (b >= batch) break;\n"
+           "                const float x = input[b * input_stride + k];\n"
+           "                for (uint g = 0u; g < 4u; ++g) acc[b][g] += wv[g] * x;\n"
+           "            }\n"
            "        }\n"
            "    }\n"
            "    for (uint k = lane; k < h; k += 32u) {\n"
-           "        const float x = hidden_in[k];\n"
-           "        for (uint g = 0u; g < 4u; ++g) acc[g] += state_weight[(g * h + j) * h + k] * x;\n"
+           "        float wv[4];\n"
+           "        for (uint g = 0u; g < 4u; ++g) wv[g] = state_weight[(g * h + j) * h + k];\n"
+           "        for (uint b = 0u; b < 8u; ++b) {\n"
+           "            if (b >= batch) break;\n"
+           "            const float x = hidden_in[b * h + k];\n"
+           "            for (uint g = 0u; g < 4u; ++g) acc[b][g] += wv[g] * x;\n"
+           "        }\n"
            "    }\n"
-           "    float pre[4];\n"
-           "    for (uint g = 0u; g < 4u; ++g) {\n"
-           "        float sum = simd_sum(acc[g]);\n"
-           "        if (p.projected_input != 0u) sum += input[g * h + j];\n"
-           "        pre[g] = sum + bias[g * h + j];\n"
+           "    // Every lane holds every sum; lane b finishes sequence b.\n"
+           "    float pre[4] = { 0.0f, 0.0f, 0.0f, 0.0f };\n"
+           "    for (uint b = 0u; b < 8u; ++b) {\n"
+           "        if (b >= batch) break;\n"
+           "        for (uint g = 0u; g < 4u; ++g) {\n"
+           "            float sum = simd_sum(acc[b][g]);\n"
+           "            if (p.projected_input != 0u) sum += input[b * input_stride + g * h + j];\n"
+           "            if (lane == b) pre[g] = sum + bias[g * h + j];\n"
+           "        }\n"
            "    }\n"
-           "    if (lane != 0u) return;\n"
+           "    if (lane >= batch) return;\n"
+           "    const uint b = lane;\n"
+           "    if (state[b * 8u + 4u] == 0.0f) {\n"
+           "        hidden_out[b * h + j] = hidden_in[b * h + j];\n"
+           "        return;\n"
+           "    }\n"
            "    const float i_gate = 1.0f / (1.0f + precise::exp(-pre[0]));\n"
            "    const float f_gate = 1.0f / (1.0f + precise::exp(-pre[1]));\n"
            "    const float g_gate = precise::tanh(pre[2]);\n"
            "    const float o_gate = 1.0f / (1.0f + precise::exp(-pre[3]));\n"
-           "    const float kept = f_gate * cell[j];\n"
+           "    const float kept = f_gate * cell[b * h + j];\n"
            "    const float added = i_gate * g_gate;\n"
            "    const float c = kept + added;\n"
-           "    cell[j] = c;\n"
-           "    hidden_out[j] = o_gate * precise::tanh(c);\n"
+           "    cell[b * h + j] = c;\n"
+           "    hidden_out[b * h + j] = o_gate * precise::tanh(c);\n"
            "}\n"
            "kernel void antfly_transducer_joint_input_f32(device const float *projected [[buffer(0)]], device const float *hidden [[buffer(1)]], device const float *projector_weight [[buffer(2)]], device const float *projector_bias [[buffer(3)]], device const float *state [[buffer(4)]], device float *output [[buffer(5)]], constant AntflyTransducerJointParams &p [[buffer(6)]], uint j [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {\n"
-           "    if (j >= p.width) return;\n"
-           "    float sum = 0.0f;\n"
-           "    for (uint k = lane; k < p.width; k += 32u) sum += projector_weight[j * p.width + k] * hidden[k];\n"
-           "    const float prediction = simd_sum(sum) + projector_bias[j];\n"
-           "    const uint frame = (uint)state[0], frames = (uint)state[2];\n"
-           "    for (uint r = lane; r < p.window; r += 32u) {\n"
-           "        if (frames == 0u) { output[r * p.width + j] = 0.0f; continue; }\n"
-           "        const uint row = min(frame + r, frames - 1u);\n"
-           "        output[r * p.width + j] = fmax(projected[row * p.width + j] + prediction, 0.0f);\n"
+           "    const uint w = p.width;\n"
+           "    if (j >= w) return;\n"
+           "    for (uint b = 0u; b < p.batch; ++b) {\n"
+           "        float sum = 0.0f;\n"
+           "        for (uint k = lane; k < w; k += 32u) sum += projector_weight[j * w + k] * hidden[b * w + k];\n"
+           "        const float prediction = simd_sum(sum) + projector_bias[j];\n"
+           "        const uint frame = (uint)state[b * 8u + 0u], frames = (uint)state[b * 8u + 2u];\n"
+           "        for (uint r = lane; r < p.window; r += 32u) {\n"
+           "            const uint out = (b * p.window + r) * w + j;\n"
+           "            if (frames == 0u) { output[out] = 0.0f; continue; }\n"
+           "            const uint row = b * p.frame_stride + min(frame + r, frames - 1u);\n"
+           "            output[out] = fmax(projected[row * w + j] + prediction, 0.0f);\n"
+           "        }\n"
            "    }\n"
            "}\n"
            "static inline uint antfly_transducer_first_max(device const float *values, uint count, threadgroup float *vals, threadgroup uint *ids, uint tid) {\n"
@@ -24917,7 +24941,12 @@ static NSString *antfly_metal_shader_source(void) {
            "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "    return (count == 0u || isnan(values[0]) || found == 0xffffffffu) ? 0u : found;\n"
            "}\n"
-           "kernel void antfly_transducer_greedy_advance_f32(device const float *logits [[buffer(0)]], device const float *table [[buffer(1)]], device float *state [[buffer(2)]], device float *log [[buffer(3)]], device float *input [[buffer(4)]], constant AntflyTransducerAdvanceParams &p [[buffer(5)]], uint tid [[thread_position_in_threadgroup]]) {\n"
+           "kernel void antfly_transducer_greedy_advance_f32(device const float *logits [[buffer(0)]], device const float *table [[buffer(1)]], device float *state [[buffer(2)]], device float *log [[buffer(3)]], device float *input [[buffer(4)]], constant AntflyTransducerAdvanceParams &p [[buffer(5)]], uint tid [[thread_position_in_threadgroup]], uint sequence [[threadgroup_position_in_grid]]) {\n"
+           "    if (sequence >= p.batch) return;\n"
+           "    logits += sequence * p.window * p.outputs;\n"
+           "    state += sequence * 8u;\n"
+           "    log += sequence * p.log_capacity * 4u;\n"
+           "    input += sequence * p.width;\n"
            "    threadgroup float vals[256];\n"
            "    threadgroup uint ids[256];\n"
            "    uint frame = (uint)state[0];\n"
@@ -44494,7 +44523,7 @@ void antfly_metal_decode_runtime_destroy(antfly_metal_decode_runtime *runtime) {
     runtime->prefill_attention_sg8_stride_count = 0;
     runtime->prefill_ordered_query_pair_pipeline = nil;
     runtime->resident_packed_norm_pipeline = nil;
-    for (size_t index = 0; index < 10u; ++index) runtime->dense_gemv_pipelines[index] = nil;
+    for (size_t index = 0; index < 11u; ++index) runtime->dense_gemv_pipelines[index] = nil;
     for (size_t index = 0; index < 4u; ++index) runtime->decode_wide_pipelines[index] = nil;
     for (size_t index = 0; index < 4u; ++index) runtime->quant_row_gemv_pipelines[index] = nil;
     antfly_metal_clear_pipeline_catalog(runtime, antfly_metal_clear_index_attention_paged_1x_pipeline, antfly_metal_clear_index_attention_paged_1x_pipeline - antfly_metal_clear_index_attention_paged_1x_pipeline + 1u);
@@ -54134,7 +54163,7 @@ static int antfly_metal_try_dense_gemv_rows(antfly_metal_decode_runtime *runtime
     id<MTLBuffer> output, size_t output_offset, id<MTLCommandBuffer> command_buffer, bool frame_owned) {
     static int disabled = -1;
     if (disabled < 0) disabled = antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_DENSE_GEMV_ROWS")) ? 1 : 0;
-    if (disabled || !antfly_metal_parallel_row_kernels(runtime) || rows < 2u || rows > 16u || out_dim < 4u ||
+    if (disabled || !antfly_metal_parallel_row_kernels(runtime) || rows < 2u || rows > 32u || out_dim < 4u ||
         in_dim == 0u || in_dim > UINT32_MAX || out_dim > UINT32_MAX ||
         (runtime->linear_weight_dtypes[slot] != ANTFLY_METAL_DENSE_LINEAR_DTYPE_F16 &&
          runtime->linear_weight_dtypes[slot] != ANTFLY_METAL_DENSE_LINEAR_DTYPE_F32) ||
@@ -54145,12 +54174,15 @@ static int antfly_metal_try_dense_gemv_rows(antfly_metal_decode_runtime *runtime
     // input row keeps the one-row kernel's lane chunks and `simd_sum`, so a
     // row's sums are the bits the one-row kernel gives it.
     const bool f32_weights = runtime->linear_weight_dtypes[slot] == ANTFLY_METAL_DENSE_LINEAR_DTYPE_F32;
+    if (!f32_weights && rows > 16u) return 0;
     const size_t weight_element = f32_weights ? sizeof(float) : sizeof(uint16_t);
     if (runtime->linear_weight_buffers[slot] == nil || runtime->linear_bias_buffers[slot] == nil ||
         out_dim * in_dim * weight_element > runtime->linear_weight_buffers[slot].length - runtime->linear_weight_offsets[slot] ||
         out_dim * sizeof(float) > runtime->linear_bias_buffers[slot].length) return 0;
     antfly_metal_initialize_dense_gemv(runtime);
-    id<MTLComputePipelineState> pipeline = runtime->dense_gemv_pipelines[f32_weights ? 6 : 7];
+    // F32 rows past four take eight rows per weight read.
+    const uint32_t batch_rows = f32_weights && rows > 4u && runtime->dense_gemv_pipelines[10] != nil ? 8u : 4u;
+    id<MTLComputePipelineState> pipeline = runtime->dense_gemv_pipelines[batch_rows == 8u ? 10 : (f32_weights ? 6 : 7)];
     if (pipeline == nil) return 0;
     if (!frame_owned && (antfly_metal_decode_runtime_retain_frame_resource(runtime, input) != 0 ||
         antfly_metal_decode_runtime_retain_frame_resource(runtime, output) != 0)) return -10;
@@ -54165,7 +54197,7 @@ static int antfly_metal_try_dense_gemv_rows(antfly_metal_decode_runtime *runtime
     antfly_metal_set_compute_pipeline(enc, pipeline);
     antfly_metal_bind_four_buffers(enc, input, input_offset, runtime->linear_weight_buffers[slot], runtime->linear_weight_offsets[slot],
         runtime->linear_bias_buffers[slot], 0, output, output_offset, &params, sizeof(params));
-    antfly_metal_dispatch_threadgroups(enc, MTLSizeMake((out_dim + 3u) / 4u, (rows + 3u) / 4u, 1), MTLSizeMake(32u, 1, 1));
+    antfly_metal_dispatch_threadgroups(enc, MTLSizeMake((out_dim + 3u) / 4u, (rows + batch_rows - 1u) / batch_rows, 1), MTLSizeMake(32u, 1, 1));
     if (!planned_encoder) [enc endEncoding];
     antfly_metal_maybe_trace_dense_linear_dispatch("linear_multi_row_device", slot, rows, in_dim, out_dim,
                                                     "f16_gemv_rows4_batch4", !frame_owned, planned_encoder, false, false, false);
@@ -62653,7 +62685,7 @@ static bool antfly_metal_dense_gemv_split(size_t in_dim, size_t out_dim) {
 static void antfly_metal_initialize_dense_gemv(antfly_metal_decode_runtime *runtime) {
     if (runtime->dense_gemv_initialization_attempted) return;
     runtime->dense_gemv_initialization_attempted = true;
-    NSString *const names[10] = {
+    NSString *const names[11] = {
         @"antfly_apply_linear_gemv_rows4",
         @"antfly_apply_linear_f16_gemv_rows4",
         @"antfly_apply_linear_bf16_gemv_rows4",
@@ -62664,8 +62696,9 @@ static void antfly_metal_initialize_dense_gemv(antfly_metal_decode_runtime *runt
         @"antfly_apply_linear_f16_gemv_rows4_batch4",
         @"antfly_apply_linear_bf16_gemv_rows4_batch4",
         @"antfly_apply_linear_f16_gemv_rows4_activation",
+        @"antfly_apply_linear_gemv_rows4_batch8",
     };
-    for (size_t index = 0; index < 10u; ++index) {
+    for (size_t index = 0; index < 11u; ++index) {
         id<MTLComputePipelineState> pipeline = antfly_metal_make_pipeline(runtime->device, runtime->library, names[index]);
         if (pipeline != nil && pipeline.threadExecutionWidth == 32u && pipeline.maxTotalThreadsPerThreadgroup >= (index >= 3u && index < 6u ? 256u : 32u))
             runtime->dense_gemv_pipelines[index] = pipeline;

@@ -150,6 +150,15 @@ const batch_entry =
     \\
 ;
 
+// Up to eight input rows per weight read: a transducer's joint head over
+// several windows' rows reads its weights once.
+const batch8_entry =
+    \\kernel void {{name}}(device const float *input [[buffer(0)]], device const {{weight_type}} *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_linear_params &p [[buffer(4)]], ushort lane [[thread_index_in_simdgroup]], uint2 group [[threadgroup_position_in_grid]]) {
+    \\    antfly_dense_gemv_batch<{{weight_type}}, 4u, 8u>(input, weight, bias, output, p.rows, p.in_dim, p.out_dim, group.x, group.y, uint(lane));
+    \\}
+    \\
+;
+
 pub const source_0 = program.metal(program.join(&.{
     helpers,
     program.render(entry, .{ .name = "antfly_apply_linear_gemv_rows4", .weight_type = "float" }),
@@ -162,4 +171,5 @@ pub const source_0 = program.metal(program.join(&.{
     program.render(batch_entry, .{ .name = "antfly_apply_linear_f16_gemv_rows4_batch4", .weight_type = "half" }),
     program.render(batch_entry, .{ .name = "antfly_apply_linear_bf16_gemv_rows4_batch4", .weight_type = "ushort" }),
     program.render(activation_entry, .{ .name = "antfly_apply_linear_f16_gemv_rows4_activation", .weight_type = "half" }),
+    program.render(batch8_entry, .{ .name = "antfly_apply_linear_gemv_rows4_batch8", .weight_type = "float" }),
 }));

@@ -50,14 +50,21 @@
 //! |--------|---------|------|---------|
 //! | lstm step | input, input weight, state weight, bias, cell, hidden in, hidden out, state, params | `width` workgroups | 32 |
 //! | joint input | projected, hidden, projector weight, projector bias, state, output, params | `width` workgroups | 32 |
-//! | greedy advance | logits, table, state, log, input, params | one workgroup | `advance_threads` |
+//! | greedy advance | logits, table, state, log, input, params | `batch` workgroups | `advance_threads` |
 //!
-//! `StepParams` is `{ width, input_width, projected_input }`;
-//! `JointParams` is `{ window, width }`; `AdvanceParams` is
-//! `{ window, vocab, outputs, blank, max_symbols, duration_count, width,
-//! log_capacity, durations[8] }` (all `uint`). With `projected_input` the
-//! input already holds the four gates' input products (`[4 * width]`) and
-//! the input weight is not read.
+//! `StepParams` is `{ width, input_width, projected_input, batch }`;
+//! `JointParams` is `{ window, width, batch, frame_stride }`;
+//! `AdvanceParams` is `{ window, vocab, outputs, blank, max_symbols,
+//! duration_count, width, log_capacity, batch, durations[8] }` (all `uint`).
+//! With `projected_input` the input already holds the four gates' input
+//! products (`[4 * width]`) and the input weight is not read.
+//!
+//! Every program decodes `batch` independent sequences (up to `max_batch`)
+//! at once, sequence `b` at row `b` of each state and activation; the LSTM
+//! and projection weights are read once for all of them. Sequence `b`'s
+//! encoder rows start at row `b * frame_stride` of `projected`, its joint
+//! rows at row `b * window` of the joint input and logits, its log at entry
+//! `b * log_capacity`.
 
 const std = @import("std");
 
@@ -89,7 +96,7 @@ pub const State = struct {
 /// Each logged label: id, frame, duration, unused.
 pub const log_stride = 4;
 
-pub const JointParams = extern struct { window: u32, width: u32 };
+pub const JointParams = extern struct { window: u32, width: u32, batch: u32, frame_stride: u32 };
 
 pub const AdvanceParams = extern struct {
     window: u32,
@@ -100,10 +107,14 @@ pub const AdvanceParams = extern struct {
     duration_count: u32,
     width: u32,
     log_capacity: u32,
+    batch: u32,
     durations: [max_durations]u32,
 };
 
-pub const StepParams = extern struct { width: u32, input_width: u32, projected_input: u32 };
+pub const StepParams = extern struct { width: u32, input_width: u32, projected_input: u32, batch: u32 };
+
+/// Sequences one program decodes at most.
+pub const max_batch = 8;
 
 pub const joint_kernel = "antfly_transducer_joint_input_f32";
 pub const advance_kernel = "antfly_transducer_greedy_advance_f32";
@@ -191,6 +202,21 @@ pub fn greedyAdvance(logits: []const f32, table: []const f32, state: []f32, log:
     if (emitted) |id| @memcpy(input[0..p.width], table[id * p.width ..][0..p.width]);
 }
 
+pub fn jointInputBatch(projected: []const f32, hidden: []const f32, projector_weight: []const f32, projector_bias: []const f32, state: []const f32, output: []f32, p: JointParams) void {
+    const w: usize = p.width;
+    for (0..p.batch) |b| jointInput(projected[b * p.frame_stride * w ..], hidden[b * w ..], projector_weight, projector_bias, state[b * State.len ..], output[b * p.window * w ..], p.window, w);
+}
+
+pub fn greedyAdvanceBatch(logits: []const f32, table: []const f32, state: []f32, log: []f32, input: []f32, p: AdvanceParams) void {
+    for (0..p.batch) |b| greedyAdvance(logits[b * p.window * p.outputs ..], table, state[b * State.len ..], log[b * p.log_capacity * log_stride ..], input[b * p.width ..], p);
+}
+
+pub fn lstmStepBatch(input: []const f32, input_weight: []const f32, state_weight: []const f32, bias: []const f32, cell: []f32, hidden_in: []const f32, hidden_out: []f32, state: []const f32, p: StepParams) void {
+    const h: usize = p.width;
+    const n: usize = if (p.projected_input != 0) 4 * h else p.input_width;
+    for (0..p.batch) |b| lstmStep(input[b * n ..], input_weight, state_weight, bias, cell[b * h ..], hidden_in[b * h ..], hidden_out[b * h ..], state[b * State.len ..], p);
+}
+
 fn sigmoid(x: f32) f32 {
     return 1.0 / (1.0 + @exp(-x));
 }
@@ -253,9 +279,9 @@ fn bind(comptime lang: Lang, comptime i: u32) []const u8 {
 
 fn structs() []const u8 {
     return fmt(
-        \\struct AntflyTransducerJointParams {{ unsigned int window; unsigned int width; }};
-        \\struct AntflyTransducerAdvanceParams {{ unsigned int window; unsigned int vocab; unsigned int outputs; unsigned int blank; unsigned int max_symbols; unsigned int duration_count; unsigned int width; unsigned int log_capacity; unsigned int durations[{d}]; }};
-        \\struct AntflyLstmStepParams {{ unsigned int width; unsigned int input_width; unsigned int projected_input; }};
+        \\struct AntflyTransducerJointParams {{ unsigned int window; unsigned int width; unsigned int batch; unsigned int frame_stride; }};
+        \\struct AntflyTransducerAdvanceParams {{ unsigned int window; unsigned int vocab; unsigned int outputs; unsigned int blank; unsigned int max_symbols; unsigned int duration_count; unsigned int width; unsigned int log_capacity; unsigned int batch; unsigned int durations[{d}]; }};
+        \\struct AntflyLstmStepParams {{ unsigned int width; unsigned int input_width; unsigned int projected_input; unsigned int batch; }};
         \\
     , .{max_durations});
 }
@@ -269,19 +295,23 @@ fn jointSource(comptime lang: Lang) []const u8 {
     , .{ joint_kernel, D.in, D.in, D.in, D.in, D.in, D.out });
     const prologue = if (lang == .metal) "" else "    const unsigned int j = blockIdx.x, lane = threadIdx.x;\n";
     return signature ++ " {\n" ++ prologue ++ fmt(
-        \\    if (j >= p.width) return;
-        \\    float sum = 0.0f;
-        \\    for ({0s} k = lane; k < p.width; k += 32u) sum += projector_weight[j * p.width + k] * hidden[k];
-        \\    const float prediction = {4s}(sum) + projector_bias[j];
-        \\    const {0s} frame = ({0s})state[{1d}], frames = ({0s})state[{2d}];
-        \\    for ({0s} r = lane; r < p.window; r += 32u) {{
-        \\        if (frames == 0u) {{ output[r * p.width + j] = 0.0f; continue; }}
-        \\        const {0s} row = min(frame + r, frames - 1u);
-        \\        output[r * p.width + j] = {3s}(projected[row * p.width + j] + prediction, 0.0f);
+        \\    const {0s} w = p.width;
+        \\    if (j >= w) return;
+        \\    for ({0s} b = 0u; b < p.batch; ++b) {{
+        \\        float sum = 0.0f;
+        \\        for ({0s} k = lane; k < w; k += 32u) sum += projector_weight[j * w + k] * hidden[b * w + k];
+        \\        const float prediction = {4s}(sum) + projector_bias[j];
+        \\        const {0s} frame = ({0s})state[b * {5d}u + {1d}u], frames = ({0s})state[b * {5d}u + {2d}u];
+        \\        for ({0s} r = lane; r < p.window; r += 32u) {{
+        \\            const {0s} out = (b * p.window + r) * w + j;
+        \\            if (frames == 0u) {{ output[out] = 0.0f; continue; }}
+        \\            const {0s} row = b * p.frame_stride + min(frame + r, frames - 1u);
+        \\            output[out] = {3s}(projected[row * w + j] + prediction, 0.0f);
+        \\        }}
         \\    }}
         \\}}
         \\
-    , .{ D.uint_t, State.frame, State.frames, D.fmax, D.lane_sum });
+    , .{ D.uint_t, State.frame, State.frames, D.fmax, D.lane_sum, State.len });
 }
 
 fn stepSource(comptime lang: Lang) []const u8 {
@@ -292,54 +322,81 @@ fn stepSource(comptime lang: Lang) []const u8 {
         \\extern "C" __global__ void __launch_bounds__(32) {s}({s}input, {s}input_weight, {s}state_weight, {s}bias, {s}cell, {s}hidden_in, {s}hidden_out, {s}state, const AntflyLstmStepParams p)
     , .{ step_kernel, D.in, D.in, D.in, D.in, D.out, D.in, D.out, D.in });
     const prologue = if (lang == .metal) "" else "    const unsigned int j = blockIdx.x, lane = threadIdx.x;\n";
+    const unroll = if (lang == .metal) "" else "#pragma unroll\n";
     return signature ++ " {\n" ++ prologue ++ fmt(
-        \\    const {0s} h = p.width, n = p.input_width;
+        \\    const {0s} h = p.width, n = p.input_width, batch = p.batch;
         \\    if (j >= h) return;
-        \\    if (state[{1d}] == 0.0f) {{
-        \\        if (lane == 0u) hidden_out[j] = hidden_in[j];
-        \\        return;
-        \\    }}
-        \\    float acc[4] = {{ 0.0f, 0.0f, 0.0f, 0.0f }};
+        \\    const {0s} input_stride = p.projected_input != 0u ? 4u * h : n;
+        \\    float acc[{6d}][4];
+        \\{5s}    for ({0s} b = 0u; b < {6d}u; ++b) for ({0s} g = 0u; g < 4u; ++g) acc[b][g] = 0.0f;
         \\    if (p.projected_input == 0u) {{
         \\        for ({0s} k = lane; k < n; k += 32u) {{
-        \\            const float x = input[k];
-        \\            for ({0s} g = 0u; g < 4u; ++g) acc[g] += input_weight[(g * h + j) * n + k] * x;
+        \\            float wv[4];
+        \\            for ({0s} g = 0u; g < 4u; ++g) wv[g] = input_weight[(g * h + j) * n + k];
+        \\{5s}            for ({0s} b = 0u; b < {6d}u; ++b) {{
+        \\                if (b >= batch) break;
+        \\                const float x = input[b * input_stride + k];
+        \\                for ({0s} g = 0u; g < 4u; ++g) acc[b][g] += wv[g] * x;
+        \\            }}
         \\        }}
         \\    }}
         \\    for ({0s} k = lane; k < h; k += 32u) {{
-        \\        const float x = hidden_in[k];
-        \\        for ({0s} g = 0u; g < 4u; ++g) acc[g] += state_weight[(g * h + j) * h + k] * x;
+        \\        float wv[4];
+        \\        for ({0s} g = 0u; g < 4u; ++g) wv[g] = state_weight[(g * h + j) * h + k];
+        \\{5s}        for ({0s} b = 0u; b < {6d}u; ++b) {{
+        \\            if (b >= batch) break;
+        \\            const float x = hidden_in[b * h + k];
+        \\            for ({0s} g = 0u; g < 4u; ++g) acc[b][g] += wv[g] * x;
+        \\        }}
         \\    }}
-        \\    float pre[4];
-        \\    for ({0s} g = 0u; g < 4u; ++g) {{
-        \\        float sum = {4s}(acc[g]);
-        \\        if (p.projected_input != 0u) sum += input[g * h + j];
-        \\        pre[g] = sum + bias[g * h + j];
+        \\    // Every lane holds every sum; lane b finishes sequence b.
+        \\    float pre[4] = {{ 0.0f, 0.0f, 0.0f, 0.0f }};
+        \\{5s}    for ({0s} b = 0u; b < {6d}u; ++b) {{
+        \\        if (b >= batch) break;
+        \\        for ({0s} g = 0u; g < 4u; ++g) {{
+        \\            float sum = {4s}(acc[b][g]);
+        \\            if (p.projected_input != 0u) sum += input[b * input_stride + g * h + j];
+        \\            if (lane == b) pre[g] = sum + bias[g * h + j];
+        \\        }}
         \\    }}
-        \\    if (lane != 0u) return;
+        \\    if (lane >= batch) return;
+        \\    const {0s} b = lane;
+        \\    if (state[b * {7d}u + {1d}u] == 0.0f) {{
+        \\        hidden_out[b * h + j] = hidden_in[b * h + j];
+        \\        return;
+        \\    }}
         \\    const float i_gate = 1.0f / (1.0f + {2s}(-pre[0]));
         \\    const float f_gate = 1.0f / (1.0f + {2s}(-pre[1]));
         \\    const float g_gate = {3s}(pre[2]);
         \\    const float o_gate = 1.0f / (1.0f + {2s}(-pre[3]));
-        \\    const float kept = f_gate * cell[j];
+        \\    const float kept = f_gate * cell[b * h + j];
         \\    const float added = i_gate * g_gate;
         \\    const float c = kept + added;
-        \\    cell[j] = c;
-        \\    hidden_out[j] = o_gate * {3s}(c);
+        \\    cell[b * h + j] = c;
+        \\    hidden_out[b * h + j] = o_gate * {3s}(c);
         \\}}
         \\
-    , .{ D.uint_t, State.emitted, D.exp, D.tanh, D.lane_sum });
+    , .{ D.uint_t, State.emitted, D.exp, D.tanh, D.lane_sum, unroll, max_batch, State.len });
 }
 
 fn advanceSource(comptime lang: Lang) []const u8 {
     const D = Dialect(lang);
     const n = advance_threads;
     const signature = if (lang == .metal) fmt(
-        \\kernel void {s}({s}logits{s}, {s}table{s}, {s}state{s}, {s}log{s}, {s}input{s}, constant AntflyTransducerAdvanceParams &p{s}, uint tid [[thread_position_in_threadgroup]])
+        \\kernel void {s}({s}logits{s}, {s}table{s}, {s}state{s}, {s}log{s}, {s}input{s}, constant AntflyTransducerAdvanceParams &p{s}, uint tid [[thread_position_in_threadgroup]], uint sequence [[threadgroup_position_in_grid]])
     , .{ advance_kernel, D.in, bind(lang, 0), D.in, bind(lang, 1), D.out, bind(lang, 2), D.out, bind(lang, 3), D.out, bind(lang, 4), bind(lang, 5) }) else fmt(
         \\extern "C" __global__ void __launch_bounds__({d}) {s}({s}logits, {s}table, {s}state, {s}log, {s}input, const AntflyTransducerAdvanceParams p)
     , .{ n, advance_kernel, D.in, D.in, D.out, D.out, D.out });
-    const prologue = if (lang == .metal) "" else "    const unsigned int tid = threadIdx.x;\n";
+    const prologue = (if (lang == .metal) "" else "    const unsigned int tid = threadIdx.x, sequence = blockIdx.x;\n") ++
+        \\    if (sequence >= p.batch) return;
+        \\    logits += sequence * p.window * p.outputs;
+        \\    state += sequence * 
+    ++ fmt("{d}u;\n", .{State.len}) ++
+        \\    log += sequence * p.log_capacity * 
+    ++ fmt("{d}u;\n", .{log_stride}) ++
+        \\    input += sequence * p.width;
+        \\
+    ;
     // The first maximum of `values[0, count)`: each thread scans its strided
     // share with `>` (so the lowest index of its share wins), then the paired
     // tree keeps the larger value, else the lower index. NaN is never larger;
@@ -477,7 +534,7 @@ test "transducer step renders both dialects" {
     try std.testing.expect(std.mem.indexOf(u8, metal, "threadgroup float vals[256]") != null);
     try std.testing.expect(std.mem.indexOf(u8, cuda, "threadgroup") == null);
     try std.testing.expect(std.mem.indexOf(u8, metal, "__shared__") == null);
-    try std.testing.expectEqual(@as(usize, 64), @sizeOf(AdvanceParams));
+    try std.testing.expectEqual(@as(usize, 68), @sizeOf(AdvanceParams));
 }
 
 test "first maximum is the in-order scan with ties and NaN" {
@@ -491,7 +548,7 @@ test "greedy advance walks a window as the step loop does" {
     // Vocabulary of 3 with blank 2, durations {0, 1, 2}.
     const v = 3;
     const outputs = v + 3;
-    var p = AdvanceParams{ .window = 4, .vocab = v, .outputs = outputs, .blank = 2, .max_symbols = 2, .duration_count = 3, .width = 2, .log_capacity = 8, .durations = @splat(0) };
+    var p = AdvanceParams{ .window = 4, .vocab = v, .outputs = outputs, .blank = 2, .max_symbols = 2, .duration_count = 3, .width = 2, .log_capacity = 8, .batch = 1, .durations = @splat(0) };
     p.durations[0] = 0;
     p.durations[1] = 1;
     p.durations[2] = 2;
@@ -523,7 +580,7 @@ test "greedy advance walks a window as the step loop does" {
 }
 
 test "lstm step advances only after an emitted label" {
-    const p = StepParams{ .width = 1, .input_width = 2, .projected_input = 0 };
+    const p = StepParams{ .width = 1, .input_width = 2, .projected_input = 0, .batch = 1 };
     const input = [_]f32{ 1, 2 };
     // Rows: input, forget, cell, output gates of the one unit.
     const input_weight = [_]f32{ 1, 0, 0, 1, 1, 1, 0, 0 };

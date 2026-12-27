@@ -1388,7 +1388,10 @@ pub const CopyElementsRequest = struct { dst: CT, dst_first: usize, src: CT, src
 /// `relu(projected[min(frame + r, frames - 1)] + p)` for `window` rows `r`,
 /// with `p = projector_weight * hidden + projector_bias` (the prediction
 /// network's output): `[window, width]`.
-pub const TransducerJointInputRequest = struct { projected: CT, hidden: CT, projector_weight: CT, projector_bias: CT, state: CT, window: usize, width: usize };
+/// `batch` sequences: sequence `b`'s rows start at row `b * frame_stride` of
+/// `projected`, row `b` of `hidden` and `state`, row `b * window` of the
+/// result.
+pub const TransducerJointInputRequest = struct { projected: CT, hidden: CT, projector_weight: CT, projector_bias: CT, state: CT, window: usize, width: usize, batch: usize = 1, frame_stride: usize = 0 };
 
 /// The greedy walk over a window's joint logits `[window, outputs]` (labels
 /// then durations): advances `state`, appends emitted labels to `log`
@@ -1409,6 +1412,9 @@ pub const TransducerAdvanceRequest = struct {
     log_capacity: usize,
     duration_count: usize,
     durations: [8]u32,
+    /// Sequences: `b`'s logits at row `b * window`, state at row `b`, log at
+    /// entry `b * log_capacity`, input at row `b`.
+    batch: usize = 1,
 };
 
 /// One LSTM layer step (PyTorch gate order: input, forget, cell, output):
@@ -1431,6 +1437,9 @@ pub const LstmStepMaskedRequest = struct {
     width: usize,
     input_width: usize,
     projected_input: bool,
+    /// Sequences, each a row of `input`, `cell`, the hidden states and
+    /// `state`; the weights are shared.
+    batch: usize = 1,
 };
 
 /// `out = input @ weight^T` for BF16 rows `[rows, in_width]` and a BF16
