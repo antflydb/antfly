@@ -20,6 +20,7 @@ const std = @import("std");
 const checkpoint = @import("../storage/hot_standby/metadata_effects.zig");
 const enrollment = @import("store_root_enrollment.zig");
 const managed_policy = @import("managed_checkpoint_policy.zig");
+const managed_cohort = @import("managed_replica_cohort.zig");
 const rollout = @import("managed_checkpoint_rollout.zig");
 const topology = @import("topology_protocol.zig");
 const hybrid = @import("hybrid_proof.zig");
@@ -74,6 +75,8 @@ const Row = struct {
 };
 
 const PublicRows = struct {
+    const Commitment = struct { group: u64, digest: [32]u8 };
+
     previous: [128]u8 = undefined,
     len: usize = 0,
     pending: ?[32]u8 = null,
@@ -82,9 +85,11 @@ const PublicRows = struct {
     required_version: u16,
     active_version: u16 = 0,
     cluster: ?[32]u8 = null,
-    // Committed floors sort before rollouts. Retain only the group numbers
-    // and merge them with the ordered rollout groups to detect conflicts.
-    floors: std.ArrayList(u64) = .empty,
+    // Private cohorts sort before floors, and floors before rollouts.
+    // Merge the three ordered streams without retaining the signed rosters.
+    cohorts: std.ArrayList(Commitment) = .empty,
+    cohort_index: usize = 0,
+    floor_count: usize = 0,
     floor_index: usize = 0,
     waiting_for_intent: ?u64 = null,
     managed_key: [128]u8 = undefined,
@@ -103,6 +108,27 @@ const PublicRows = struct {
         if (self.cluster) |prior| {
             if (!std.meta.eql(prior, cluster)) return invalid;
         } else self.cluster = cluster;
+    }
+
+    /// The public archive cannot supply a private roster. Compute its
+    /// commitment from the original input even for verify-only merges.
+    fn cohortHasher(self: *PublicRows, a: std.mem.Allocator, row: *const Row) !?std.crypto.hash.Blake3 {
+        const key = row.key();
+        const prefix = managed_cohort.all_groups_prefix;
+        if (!self.policies.managed_checkpoint or !std.mem.startsWith(u8, key, prefix)) return null;
+        if (self.active_version != 0 or row.key_len != key.len or row.value_len == 0 or row.value_len > managed_cohort.max_bytes)
+            return invalid;
+        const rest = key[prefix.len..];
+        const split = std.mem.indexOfScalar(u8, rest, ':') orelse return invalid;
+        const owner = std.fmt.parseInt(u64, rest[0..split], 10) catch return invalid;
+        const group = std.fmt.parseInt(u64, rest[split + 1 ..], 16) catch return invalid;
+        var buf: [128]u8 = undefined;
+        if (!@import("antfly_local_sources").common_group_ids.isDataGroupId(group) or
+            !std.mem.eql(u8, key, try managed_cohort.key(&buf, owner, group))) return invalid;
+        try self.bindGroup(owner);
+        if (self.cohorts.getLastOrNull()) |last| if (last.group >= group) return invalid;
+        try self.cohorts.append(a, .{ .group = group, .digest = undefined });
+        return managed_cohort.durableHasher();
     }
 
     fn managedValue(self: *PublicRows, a: std.mem.Allocator, input: *std.Io.Reader, row: *const Row, buffer: []u8) !?[]const u8 {
@@ -124,13 +150,22 @@ const PublicRows = struct {
         if (floor) {
             const current = try managed_policy.decodeSnapshotRow(floor_prefix, key, value);
             try self.bindCluster(current.scope.metadata_incarnation);
-            try self.floors.append(a, current.scope.data_group);
+            const rows = self.cohorts.items;
+            const data_group = current.scope.data_group;
+            while (self.cohort_index < rows.len and rows[self.cohort_index].group < data_group)
+                self.cohort_index += 1;
+            if (self.cohort_index == rows.len or rows[self.cohort_index].group != data_group or
+                !std.mem.eql(u8, &rows[self.cohort_index].digest, &current.cohort)) return invalid;
+            // Reuse the consumed prefix to index just the activated groups.
+            rows[self.floor_count] = rows[self.cohort_index];
+            self.floor_count += 1;
+            self.cohort_index += 1;
         } else {
             const decoded = try rollout.decodeSnapshotRow(a, group, key, value);
-            const groups = self.floors.items;
-            while (self.floor_index < groups.len and groups[self.floor_index] < decoded.group)
+            const groups = self.cohorts.items[0..self.floor_count];
+            while (self.floor_index < groups.len and groups[self.floor_index].group < decoded.group)
                 self.floor_index += 1;
-            if (self.floor_index < groups.len and groups[self.floor_index] == decoded.group) return invalid;
+            if (self.floor_index < groups.len and groups[self.floor_index].group == decoded.group) return invalid;
             // Approval keys sort before their intent. The next group cannot
             // start until the previous group's intent has been observed.
             if (self.waiting_for_intent) |pending| if (pending != decoded.group) return invalid;
@@ -248,7 +283,7 @@ fn transform(a: std.mem.Allocator, input: *std.Io.Reader, archive: ?*std.Io.Read
         if (@field(policies, @tagName(floor))) required = @max(required, floor.version());
     }
     var public: PublicRows = .{ .policies = policies, .required_version = required };
-    defer public.floors.deinit(a);
+    defer public.cohorts.deinit(a);
     var buffer: [64 * 1024]u8 = undefined;
     defer std.crypto.secureZero(u8, &buffer);
     var current = try Row.read(input);
@@ -289,13 +324,17 @@ fn transform(a: std.mem.Allocator, input: *std.Io.Reader, archive: ?*std.Io.Read
         } else if (try public.policyValue(a, input, row, &buffer)) |marker| {
             if (archive == null) hash.update(marker) else try writer.write(marker);
         } else {
+            var roster = try public.cohortHasher(a, row);
+            defer if (roster) |*state| std.crypto.secureZero(u8, std.mem.asBytes(state));
             var left = row.value_len + row.key_len - row.key().len;
             while (left != 0) {
                 const chunk = buffer[0..@min(buffer.len, left)];
                 try input.readSliceAll(chunk);
+                if (roster) |*state| state.update(chunk);
                 if (archive == null) hash.update(chunk) else try writer.write(chunk);
                 left -= chunk.len;
             }
+            if (roster) |*state| state.final(&public.cohorts.items[public.cohorts.items.len - 1].digest);
         }
         current = try Row.read(input);
     }

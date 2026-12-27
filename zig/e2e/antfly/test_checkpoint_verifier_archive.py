@@ -24,6 +24,7 @@ from pathlib import Path
 
 import conftest as harness
 import pytest
+from blake3 import blake3
 
 
 def _enrollment(root):
@@ -494,10 +495,23 @@ def test_checkpoint_verifier_archive_validates_managed_rollouts(storage, tmp_pat
     foreign = b"fedcba9876543210fedcba9876543210"
     prefix = f"metadata:{21:016x}:managed-checkpoint-proof-".encode()
 
+    # AFVER001 only checks byte commitments. Standby installation separately
+    # verifies the enrollment and signatures of a real three-voter roster.
+    def roster(group):
+        return (
+            b"\0\0__metadata__:managed_replica_cohort:v1:21:"
+            + f"{group:016x}".encode(),
+            b"private-roster-" + bytes([group]) * (70001 if group == 3 else 64),
+        )
+
     def floor(group, *, owner=cluster, revision=17):
+        digest = blake3(b"antfly/managed-durable-replica-cohort/v1" + roster(group)[1])
         return (
             prefix + f"floor:{group:016x}".encode(),
-            b"AFCPQF1\0" + owner + struct.pack(">QQ", group, revision) + b"c" * 32,
+            b"AFCPQF1\0"
+            + owner
+            + struct.pack(">QQ", group, revision)
+            + digest.digest(),
         )
 
     def intent(group, *, owner=cluster):
@@ -544,15 +558,25 @@ def test_checkpoint_verifier_archive_validates_managed_rollouts(storage, tmp_pat
         [(prefix + b"rollout:bad", b"x"), intent(2)],
     )
     for policy in (
-        [floor(1)],
-        [_activation(group=22), floor(1)],
-        [_activation(version=335), floor(1)],
+        [roster(1), floor(1)],
+        [_activation(), floor(1)],
+        [_activation(), roster(2), floor(1)],
+        [_activation(), roster(1), roster(1), floor(1)],
+        [_activation(), (roster(1)[0], roster(2)[1]), floor(1)],
+        [_activation(), (roster(3)[0], roster(3)[1][:-1] + b"x"), floor(3)],
+        [
+            _activation(),
+            (roster(1)[0].replace(b":21:", b":22:"), roster(1)[1]),
+            floor(1),
+        ],
+        [_activation(group=22), roster(1), floor(1)],
+        [_activation(version=335), roster(1), floor(1)],
         [_activation(owner=foreign), intent(1)],
         [_activation(members=0), intent(1)],
-        [_activation(fingerprint=0), floor(1)],
-        [_activation(), _activation(), floor(1)],
+        [_activation(fingerprint=0), roster(1), floor(1)],
+        [_activation(), _activation(), roster(1), floor(1)],
         [(_activation()[0], b"x" * 1025), intent(1)],
-        *([_activation(), *rows] for rows in invalid),
+        *([_activation(), roster(1), roster(2), *rows] for rows in invalid),
     ):
         data = _checkpoint([*records, *policy], flags=8)
         pin = hashlib.sha256(data).hexdigest()
@@ -566,6 +590,10 @@ def test_checkpoint_verifier_archive_validates_managed_rollouts(storage, tmp_pat
     # group can share one checkpoint. The public archive never owns either.
     policy = [
         _activation(),
+        roster(1),
+        roster(2),
+        roster(3),
+        roster(4),
         floor(1),
         floor(3),
         approval(2, 4),
@@ -578,6 +606,7 @@ def test_checkpoint_verifier_archive_validates_managed_rollouts(storage, tmp_pat
     source.write_bytes(data)
     storage(source, archive, pin)
     assert prefix not in archive.read_bytes()
+    assert b"private-roster-" not in archive.read_bytes()
     source.write_bytes(_checkpoint(policy, flags=8))
     storage(source, recovered, pin, archive=archive)
     assert recovered.read_bytes() == data

@@ -309,11 +309,17 @@ pub const Cohort = struct {
     }
 };
 
+/// Stream the canonical row when the caller cannot retain its private bytes.
+pub fn durableHasher() std.crypto.hash.Blake3 {
+    var hash = std.crypto.hash.Blake3.init(.{});
+    hash.update("antfly/managed-durable-replica-cohort/v1");
+    return hash;
+}
+
 /// The durable row is canonically encoded at admission. Bind any later
 /// file reservation to the full signed membership, including its order.
 pub fn durableDigest(bytes: []const u8) [32]u8 {
-    var hash = std.crypto.hash.Blake3.init(.{});
-    hash.update("antfly/managed-durable-replica-cohort/v1");
+    var hash = durableHasher();
     hash.update(bytes);
     var result: [32]u8 = undefined;
     hash.final(&result);
