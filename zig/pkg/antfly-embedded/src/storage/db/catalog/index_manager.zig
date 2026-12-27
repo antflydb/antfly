@@ -27135,7 +27135,8 @@ pub const IndexManager = struct {
         }
         const effective_execution = try enrichment_catalog.serializeCatalog(self.alloc, self.enrichments.items);
         defer self.alloc.free(effective_execution);
-        try @import("enrichment_execution.zig").stage(self.alloc, txn, effective_execution);
+        const frozen = try @import("../artifact_semantics.zig").executionIdentity(self.alloc, expected.enrichments);
+        try @import("enrichment_execution.zig").stageWithEncoding(self.alloc, txn, effective_execution, frozen.context);
         try @import("../artifact_local_publication.zig").stageCatalogCompatibility(self.alloc, txn);
         inline for (.{ index_catalog_key, enrichment_catalog_key, resolver_catalog_key }, .{ expected.indexes, expected.enrichments, expected.resolvers }) |key, value| {
             if (value.len != 0) try txn.put(key, value) else txn.delete(key) catch |err| switch (err) {
@@ -27729,14 +27730,18 @@ pub const IndexManager = struct {
         var txn = try runtime_store.store.beginWrite();
         errdefer txn.abort();
         try @import("../artifact_local_publication.zig").stageCatalogCompatibility(self.alloc, &txn);
-        try @import("enrichment_execution.zig").stage(self.alloc, &txn, data);
+        const settings = @import("enrichment_execution.zig");
         if (txn.get(enrichment_catalog_key)) |previous| {
-            if (std.meta.eql(try @import("../artifact_semantics.zig").digest(self.alloc, "", previous, ""), try @import("../artifact_semantics.zig").digest(self.alloc, "", data, ""))) {
+            const identity = @import("../artifact_semantics.zig").executionIdentity;
+            const frozen = try identity(self.alloc, previous);
+            if (std.meta.eql(frozen.digest, (try identity(self.alloc, data)).digest)) {
+                try settings.stageWithEncoding(self.alloc, &txn, data, frozen.context);
                 try txn.commit();
                 _ = self.write_plan_generation.fetchAdd(1, .release);
                 return;
             }
         } else |err| if (err != error.NotFound) return err;
+        try settings.stage(self.alloc, &txn, data);
         try @import("../relational/integrity/topology.zig").requireUnfencedOrUnchanged(&txn, enrichment_catalog_key, data);
         // Removed source definitions lose readiness in the same durable DDL
         // transaction. Re-adding identical configuration must backfill again.
@@ -47782,6 +47787,63 @@ test "parseTextConfig canonicalizes artifact name and accepts internal chunk nam
     var internal = try parseTextConfig(alloc, "{\"chunk_name\":\"internal_chunks_v1\"}");
     defer internal.deinit(alloc);
     try std.testing.expectEqualStrings("internal_chunks_v1", internal.source_artifact_name.?);
+}
+
+test "content aware OCR model rotation preserves v0.3 ordered catalog and execution on reopen" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0);
+    defer a.free(path);
+    var store = try docstore_mod.DocStore.open(a, path, .{});
+    defer store.close();
+
+    // The v0.3 writer predates context sources. Its immutable definition
+    // contains the initial recipe and the overlay selects a different model.
+    const name = "summary";
+    const current = try enrichment_catalog.serializeCatalog(a, &.{.{
+        .name = name,
+        .kind = .asset,
+        .source_field = "body",
+        .producer_json = "{\"type\":\"generator\"}",
+    }});
+    defer a.free(current);
+    const previous = try std.mem.replaceOwned(u8, a, current, ",\"context_sources_json\":\"\"", "");
+    defer a.free(previous);
+    const semantics = @import("../artifact_semantics.zig");
+    const definition = try semantics.digest(a, "", previous, "");
+    try std.testing.expect(!std.meta.eql(definition, try semantics.digest(a, "", current, "")));
+    const policy = "{\"invocation_model\":\"acme/updated\",\"model_generation\":2}";
+    const overlay = try std.json.Stringify.valueAlloc(a, .{ .version = 1, .rows = .{.{ .name = name, .definition = definition, .execution_json = policy }} }, .{});
+    defer a.free(overlay);
+    try store.put(enrichment_catalog_key, previous);
+    try store.put(@import("enrichment_execution.zig").key, overlay);
+
+    for (0..2) |_| {
+        var manager = try IndexManager.init(a, path);
+        defer manager.deinit();
+        try manager.loadEnrichmentCatalog(&store);
+        try std.testing.expectEqualStrings(policy, manager.getEnrichment(.asset, name).?.execution_json);
+        try manager.persistEnrichmentCatalog(&store);
+        const after = try store.get(a, enrichment_catalog_key);
+        defer a.free(after);
+        try std.testing.expectEqualStrings(previous, after);
+        // A reader of the original format still has to recognize the
+        // execution binding while those catalog bytes remain installed.
+        const saved = try store.get(a, @import("enrichment_execution.zig").key);
+        defer a.free(saved);
+        try std.testing.expectEqualStrings(overlay, saved);
+    }
+
+    // A newly declared context really is a different recipe.
+    const changed = try std.mem.replaceOwned(u8, a, current, "\"context_sources_json\":\"\"", "\"context_sources_json\":\"context\"");
+    defer a.free(changed);
+    try store.put(enrichment_catalog_key, changed);
+    try store.put(@import("enrichment_execution.zig").key, overlay);
+    var manager = try IndexManager.init(a, path);
+    defer manager.deinit();
+    try manager.loadEnrichmentCatalog(&store);
+    try std.testing.expectEqualStrings("", manager.getEnrichment(.asset, name).?.execution_json);
 }
 
 test "enrichment catalog reload owns each field once and rolls back on failed overlay" {
