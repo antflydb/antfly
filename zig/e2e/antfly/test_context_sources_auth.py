@@ -4545,6 +4545,27 @@ def test_graph_source_qualifiers_preserve_row_grants_and_membership(
     )
     table_id = api.get(f"/tables/{table}")["table_id"]
     physical = _physical_table(api, table_id)
+    # Exercise a join across distinct ranges instead of letting all three
+    # documents land on the last shard of the replicated fixture.
+    origin, peer, other = "origin", "peer", "other"
+    if num_shards == NUM_SHARDS:
+        ranges = sorted(
+            (
+                row
+                for row in _artifact_metadata(api)["ranges"]
+                if int(row["table_id"]) == int(table_id)
+            ),
+            key=lambda row: row["start_key"],
+        )
+        assert len({row["group_id"] for row in ranges}) == 3
+        origin, peer, other = [
+            (row["start_key"] or "0000") + "-" + suffix
+            for row, suffix in zip(ranges, (origin, peer, other), strict=True)
+        ]
+        for row, key in zip(ranges, (origin, peer, other), strict=True):
+            assert row["start_key"] <= key
+            assert row["end_key"] is None or key < row["end_key"]
+
     forms = {"logical": table, "physical": physical, "local": None}
     api.post(
         f"/tables/{table}/indexes/manual",
@@ -4557,19 +4578,19 @@ def test_graph_source_qualifiers_preserve_row_grants_and_membership(
                 "target": key,
                 **({"metadata": {"target_table": qualifier}} if qualifier else {}),
             }
-            for key in ("peer", "other")
+            for key in (peer, other)
         ]
     api.batch_write(
         table,
         {
             "inserts": {
-                "origin": {
+                origin: {
                     "body": "public anchor",
                     "org": "alpha",
                     "_edges": {"manual": edges},
                 },
-                "peer": {"body": "public neighbor", "org": "alpha"},
-                "other": {
+                peer: {"body": "public neighbor", "org": "alpha"},
+                other: {
                     "body": "private comet",
                     "title": secrets.token_hex(24),
                     "org": "beta",
@@ -4582,7 +4603,10 @@ def test_graph_source_qualifiers_preserve_row_grants_and_membership(
     )
     reader = "source_link_reader"
     _create_user(api, reader, [(table, "read")])
+    observer = "source_link_observer"
+    _create_user(api, observer, [(table, "read")])
     keys = f"/auth/v1/users/{reader}/api-keys"
+    inherited = api.post(keys, {"name": "inherited"})
     limited = api.post(
         keys, {"name": "scoped", "row_filter": {table: {"term": {"org": "alpha"}}}}
     )
@@ -4612,32 +4636,38 @@ def test_graph_source_qualifiers_preserve_row_grants_and_membership(
     # qualifiers. Its independent anchors ignore retrieval filters but
     # both bindings must stay inside the source row grant.
     match = _manual_match(mode="return", target_table=table)["graph_queries"]["matches"]
-    match["match"]["nodes"]["a"] = {"filter": {"ids": ["origin"]}}
+    match["match"]["nodes"]["a"] = {"filter": {"ids": [origin]}}
     match["match"]["edges"][0]["types"] = ["physical"]
     match["return"]["fields"] = ["body"]
     query["graph_queries"]["matches"] = match
 
     def check(expected, authorized, **filters):
         page = api.post(f"/tables/{table}/query", {**query, **filters})["responses"][0]
-        assert [hit["_id"] for hit in page["hits"]["hits"]] == ["origin"]
+        assert [hit["_id"] for hit in page["hits"]["hits"]] == [origin]
         for name in forms:
             nodes = page["graph_results"][name]["nodes"]
             assert {node["key"] for node in nodes} == expected, (name, nodes)
         rows = page["graph_results"]["matches"]["rows"]
         assert {(row["a"]["key"], row["b"]["key"]) for row in rows} == {
-            ("origin", key) for key in authorized
+            (origin, key) for key in authorized
         }
-        if "other" not in authorized:
+        for row in rows:
+            target = row["b"]
+            expected_body = (
+                "private comet" if target["key"] == other else "public neighbor"
+            )
+            assert target["document"]["body"] == expected_body
+        if other not in authorized:
             assert "private comet" not in str(page)
 
     _as(api, reader, reader)
-    both = {"peer", "other"}
+    both = {peer, other}
     check(both, both)
-    check({"peer"}, both, filter_query={"query": "body:public"})
-    check({"peer"}, both, exclusion_query={"query": "body:private"})
+    check({peer}, both, filter_query={"query": "body:public"})
+    check({peer}, both, exclusion_query={"query": "body:private"})
     api.s.headers["Authorization"] = f"Bearer {limited['encoded']}"
-    check({"peer"}, {"peer"})
-    check(set(), {"peer"}, exclusion_query={"query": "body:neighbor"})
+    check({peer}, {peer})
+    check(set(), {peer}, exclusion_query={"query": "body:neighbor"})
 
     def denied_anchor(token):
         api.s.headers["Authorization"] = f"Bearer {token['encoded']}"
@@ -4649,19 +4679,35 @@ def test_graph_source_qualifiers_preserve_row_grants_and_membership(
         assert "public anchor" not in str(page)
 
     denied_anchor(no_anchor)
-    # Reuse the same token and query after narrowing the owner's policy.
-    # Its alpha-only scope must intersect the new beta-only owner grant.
+    # Alternate two principals on a warm gateway. Narrowing the owner must
+    # drop only the beta neighbor from traversal and MATCH for its live key.
     policy = f"/auth/v1/users/{reader}/row-filters/{table}"
+    api.s.headers["Authorization"] = f"Bearer {inherited['encoded']}"
+    check(both, both)
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.put(policy, {"term": {"org": "alpha"}})
+    api.s.headers["Authorization"] = f"Bearer {inherited['encoded']}"
+    check({peer}, {peer})
+    _as(api, observer, observer)
+    check(both, both)
+    _as(api, reader, reader)
+    check({peer}, {peer})
+
+    # Replace the policy without a grant gap. The alpha-only key must
+    # intersect the new beta-only owner grant and lose its anchor too.
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     api.put(policy, {"term": {"org": "beta"}})
+    denied_anchor(inherited)
     denied_anchor(limited)
     if isinstance(api, _QuePaxaArtifactApi):
         api.restart()
         denied_anchor(limited)
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     assert api.request_raw("DELETE", policy).status_code == 204
+    api.s.headers["Authorization"] = f"Bearer {inherited['encoded']}"
+    check(both, both)
     api.s.headers["Authorization"] = f"Bearer {limited['encoded']}"
-    check({"peer"}, {"peer"})
+    check({peer}, {peer})
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     api.delete(f"{keys}/{limited['key_id']}")
     api.s.headers["Authorization"] = f"Bearer {limited['encoded']}"
