@@ -8045,6 +8045,205 @@ profile's decode took (inferred; that run's text was not kept).
   every runtime; ours answers `OUTPUT_TRUNCATED` where the reference
   returns the cut text.
 
+## LightOnOCR-3: the vision tower on plans, and full-size pages on CUDA, 2026-12-27
+
+Goal: the vision tower as a planned ops forward on Metal and CUDA,
+replacing the block loop with its hand-built Metal frames and its CUDA
+fused-block calls, then deleting the non-plan tower; and CUDA reading
+pages at the checkpoint's 16,384 merged tokens.
+
+### What changed
+
+- `architectures/qwen3vl_vision_ops.zig` is the tower from positioned patch
+  embeddings to projected tokens (the blocks, the post-norm and the 2x2
+  merger), written against `ComputeBackend` entries only. Pages above
+  16,384 patches project and run their MLP in 16,384-row chunks, as the
+  Metal block loop did.
+- `qwen3vl_projector.runTower` runs it through a plan on Metal and CUDA by
+  default (`plan.runDetachedWith`, a process-wide `plan.Cache` keyed by the
+  page geometry, `adopt_foreign` for the request's weight tensors).
+  `ANTFLY_QWEN35_VISION_PLAN=0` or `ANTFLY_INFERENCE_PLAN=0` run the same
+  forward on the backend directly. The native backend and Qwen3-VL's
+  DeepStack towers keep the block loop.
+- `splitRotaryQkv` moved from `regions.vision` to a top-level entry, so the
+  planned forward records Metal's packed rotary QKV (which feeds the
+  half-precision packed attention). Before the move the plan took the
+  split-and-`visionRope` fallback.
+- CUDA's fused encoder-block entries are plan rewrites
+  (`ops/cuda/families/qwen35/lightonocr/plan_rewrites.zig`):
+  `layerNorm → linear(3H)` to `lightOnVisionNormQkv`,
+  `layerNorm → linear → gelu → linear → add` to `lightOnVisionMlp`, and
+  `linear → add` to `lightOnVisionOutputResidual`. 108 of the 0.8B tower's
+  184 nodes are rewritten.
+- CUDA tower segments run unrecorded (`frames = false`) and outside the
+  planned device arena (new `plan.Options.device_arena = false`).
+  Recorded, the fused entries' library workspace and the chunked page's
+  buffers failed the capture and each declined frame reran the forward:
+  the 16,384-row page ran its tower over and over (stopped after 20
+  minutes). Unframed, the arena held a page's peak activations for the
+  rest of the process.
+- Found on the way, fixed (d7072ef6bb): a failed recording inside a plan
+  frame set CUDA's process-wide capture-disabled latch
+  (`debug_cuda_graph_capture_disabled`; the server log's
+  `cuda_graph_capture_probe: unsafe_temp_alloc ... disabled=1`), so every
+  later decode step lost its graph replay. With the recorded tower the dense
+  page took 122,419 ms against 84,975 with the block loop in the same binary,
+  and the 8,160-row page 111,610 against 51,466. Inside a plan frame a
+  probe now only fails the frame. A test checks the latch both ways.
+- CUDA's page cap is the checkpoint's 16,384 merged tokens, as on Metal
+  (`pageMergedTokenCap`). The default F32 tower's attention
+  (`antfly_qwen3vl_vision_attention_tc_bf16_m32n16`) streams over keys
+  with no length bound; the 4,096 cap was cuDNN's, which only the opt-in
+  BF16 vision profile uses, and that profile's block now declines a longer
+  page instead of failing.
+
+### Deleted
+
+From `qwen3vl_projector.zig` (about 680 lines): `VisionFrameGroup` (block
+frames, streamed frame pairs and the framed tail) and its test,
+`ResidentVisionScope`, `visionBlockStreamPoint`, `visionMlpRowChunked`
+and the Metal row chunking in `visionLinear`, the CUDA calls in the block
+loop (`tryLightOnVisionNormQkv`, `tryLightOnVisionMlp`,
+`tryLightOnBf16VisionBlock`, the fused QKV attention and output-residual
+calls, the BF16 widening in `layerNormNamed`), and the batched path's own
+block loop. From `cuda_compute.zig`: `lightOnVisionBf16ToF32` and
+`lightOnVisionAttention`, which nothing reached any more.
+
+### Outputs
+
+Debug, CLI `read`, the planned tower against the block loop it replaced
+(both in one binary, before the deletion); character error rate of the
+text against the page's known text:
+
+| Page | Metal (wolfspider) | CUDA (glowworm) |
+|------|--------------------|-----------------|
+| 1,024 rows | identical, 0 | identical, 0 |
+| 4,096 rows | identical, 0 | identical, 0 |
+| 8,160 rows (full size) | identical, 0 | identical, 0 |
+| 16,384 rows (full size) | identical, 0 | identical, 0 |
+| dense, 4,096 rows | identical, 0.21% | identical, 0.21% |
+
+On the final tree (Debug, after the deletion) the planned tower's text is
+still identical to the deleted block loop's on all five pages on both
+backends. The direct forward (`ANTFLY_QWEN35_VISION_PLAN=0`) is identical
+on Metal; on CUDA it lacks the rewrites' fused entries and differs on the
+dense page (0.34% against 0.21%), so it is a fallback, not a qualified
+path.
+
+The CUDA 8,160- and 16,384-row pages are new: before this change CUDA
+resized them to 4,032 and 4,096 merged tokens; they now encode 32,640 and
+65,536 patches (`patches=65536` in the host timing line) and read with
+CER 0, as vLLM's text does (100% of words).
+
+All 40 pages (the four variants of ten pages, Metal, ReleaseFast, warm
+server, one request each): the planned tower's text is identical to the
+block loop's on all 40, with the same 136,692 tokens; mean CER against the
+truth 0.135% in both, the same per-page figures as the 2026-12-26 table.
+The 40 pages took 982.4 s planned and 986.2 s with the block loop.
+
+### Metal against PyTorch MPS
+
+wolfspider (M4 Max, 36 GB), ReleaseFast of 76d670bda0 (the planned tower
+and the block loop in one binary), warm server over HTTP, alone on the
+host's lock; median of n after w warm-ups (1,024: 5 after 2; 4,096: 3
+after 1; the others 2 after 1); ms. PyTorch 2.16 MPS in bfloat16 on
+stinkbug (same chip and memory, the only host with it installed) the same
+afternoon. MiB is the server footprint after the row (its cumulative peak).
+
+| Page | Planned tower | Block loop (non-plan) | PyTorch MPS | Planned MiB (peak) | Block loop MiB (peak) | PyTorch MiB (peak) |
+|------|---------------|-----------------------|-------------|--------------------|-----------------------|--------------------|
+| 1,024 rows | 3,967.8 | 4,029.6 | 5,352.8 | 2,222 (2,482) | 2,214 (2,489) | 3,158 |
+| 4,096 rows | 19,863.5 | 19,905.6 | 25,124.2 | 2,334 (3,284) | 2,324 (3,474) | 4,410 (4,414) |
+| 8,160 rows | 30,257.2 | 30,328.4 | 37,202.1 | 2,410 (4,132) | 2,393 (4,598) | 5,695 (5,705) |
+| 16,384 rows | 53,394.3 | 53,162.2 | 58,886.9 | 2,583 (5,890) | 2,560 (6,234) | 7,943 (8,488) |
+| dense, 4,096 rows | 52,387.3 | 52,358.9 | 64,612.6 | 2,633 (5,890) | 2,607 (6,234) | 7,331 (8,488) |
+
+The planned tower is within 0.5% of the block loop on every row (0.2 to
+1.5% faster up to 8,160 rows, 0.44% slower on the 16 Mpx page) and its
+peak is 190 to 470 MiB lower (the plan frees each activation after its
+last reader instead of holding a frame group's predecessors). It is 9 to
+26% ahead of PyTorch MPS with a peak 31 to 37% lower. The 16 Mpx page's
+tower is 147 segments: each row chunk's `copyRows2D` answers the host
+whether it copied, so it ends a segment (the likely source of the 0.44%,
+not measured separately).
+
+### CUDA against vLLM
+
+glowworm (GB10), ReleaseFast, the sweep (`scripts/reference/sweep`, groups
+`lightonocr3-0.8B` and the new `lightonocr3-0.8B-full`, whose vLLM runs
+with `--max-model-len 24576` for the 16,398-token prompt); vLLM 0.35 in
+bfloat16, run in the same session as the planned column; medians of n
+after w warm-ups as in the groups; ms. "Block loop" is the non-plan tower
+before the deletion and "planned, recorded" the planned tower with its
+segments recorded as graphs (both 76d670bda0); "planned" is the final
+arrangement and "direct" the ops forward without a plan (d7072ef6bb, which
+still had the device arena).
+
+| Page | Block loop (non-plan) | Planned, recorded | Planned | Direct ops forward | vLLM | Planned / vLLM |
+|------|-----------------------|-------------------|---------|--------------------|------|----------------|
+| 1,024 rows | 5,337.8 | 5,624.7 | 5,318.2 | 5,350.9 | 4,972.2 | 1.07 |
+| dense, 4,096 rows | 84,974.9 | 122,418.8 | 85,111.1 | 85,748.8 | 68,539 | 1.24 |
+| 8,160 rows (was resized to 4,032) | 51,465.5 | 111,610.2 | 51,925.3 | 51,974.9 | 33,190.7 | 1.56 |
+| 16,384 rows (was resized to 4,096) | 99,452.8 | stopped after 20 min | 99,503.6 | 100,276.9 | 39,896.5 | 2.49 |
+
+| Device MiB, peak | Block loop | Planned (with the arena) | Direct | vLLM (fair) |
+|------------------|-----------|--------------------------|--------|-------------|
+| 1,024 and dense pages | 3,325 | 3,661 | 3,582 | 13,219 (4,454) |
+| full-size pages | 4,987 | 6,301 | 5,179 | 22,785 (4,180) |
+
+The planned tower is level with the block loop: 0.4% faster on the 1,024
+page, 0.2% and 0.9% slower on the dense and 8,160-row pages, 0.05% on the
+16 Mpx page. Its device peak was 336 MiB and 1.3 GB higher because of the
+planned device arena; without the arena (the direct column) it is 79 and
+192 MiB above the block loop. b713e73384 takes the tower's plan out of the
+arena: its effect is not measured yet (the release build with it was still queued at the time of writing).
+
+All four pages are behind vLLM, as on 2026-12-26 (1.09 and 1.27 times),
+and more at depth: the 16 Mpx page's 16,398-token context decodes 3,800
+tokens in 2.49 times vLLM's time. The tower is level with the code it
+replaced, so the gap is the decode (inferred; the 2026-12-26 profile put
+the dense page's time in decode kernels, decode attention at depth 23%),
+which on CUDA still runs the reader's non-plan executor (below). Not
+profiled again this round. The full-size pages' device peak is above
+vLLM's fair figure (4,987 for the block loop against 4,180).
+
+### Tests
+
+Debug, wolfspider (76906e41b8, the deletion): `zig build test -Dstrip=true
+-Dmetal=true -- --test-filter "LightOnOCR3" --test-filter "Qwen3-VL"
+--test-filter "plan compute" --test-filter "media residency Qwen3 VL"`:
+965 selected, 961 passed, 4 skipped, none failed (the run exits 1 because
+the finetune test binary matched no filter). It includes `LightOnOCR3
+Metal and CUDA pages encode up to the checkpoint's 16,384 merged tokens
+with a row-chunked MLP budget` (the CUDA cap is now 16,384) and `media
+residency Qwen3 VL positions and prompt Metal parity`.
+CUDA: the same filters plus `a plan segment's failed recording` were queued on glowworm and had not run at the time of writing.
+
+### What is not done
+
+- The CUDA decode and prefill do not run planned. The reader route decodes
+  through the reader epoch's executor (`decoder_step_executor`,
+  `bounded_decode_graph`); Qwen 3.5's planned step
+  (`ANTFLY_GPT_PLAIN_KV_QWEN35=1`) serves only the generation pipeline. On
+  Metal the decode is the planned step but the prompt prefill is not
+  planned either. Moving the reader's decode and prefill onto plans is the
+  next piece of this model's work, and the 0.8B CUDA gap to vLLM (1.07 to
+  2.49 times, worst at depth) is there: per-kernel attribution, launches
+  per token (317 on 2026-12-26) and the decode attention at depth were not
+  re-measured or changed this round.
+- The 4B was not measured this round on either backend (its tower takes
+  the same forward and rewrites).
+- Metal's 16 Mpx page is 0.44% slower planned than with the block loop;
+  its 147 segments come from each row chunk's `copyRows2D`, whose success
+  flag ends a segment.
+- The CUDA BF16 vision profile (`ANTFLY_CUDA_LIGHTON_PRECISION_PROFILE=bf16_vision`)
+  no longer has a caller for its block (`lightOnBf16VisionBlock`); the
+  planned tower takes the F32 fused entries, and the profile's BF16 bias
+  mirrors are still prepared. A rewrite onto the BF16 block, or deleting
+  the profile, is left.
+- `Limits.metal_frame_blocks` and `metal_frame_pipeline` now only size
+  admission; the frames they described are gone.
+
 ## References for Decider, Inkling 2 and DiffusionGemma, 2026-12-25
 
 Three tier 1 models had no reference in this plan. What each runtime

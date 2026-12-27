@@ -58,14 +58,18 @@ Other shapes retain the existing dispatch. The CPU fallback uses vectorized
 recurrence and activations. Measure release-build latency on deployment
 hardware before setting an SLO; this does not qualify CUDA or vLLM throughput.
 
-On Metal a page encodes at the checkpoint's own maximum, 16,777,216 pixels:
-16,384 merged vision tokens, 65,536 unmerged patches. The packed half-precision
-image attention streams over keys at any of those lengths. Above 16,384
-patches the tower's projections and MLP run in 16,384-row chunks, so the
-up-projection and its activation hold one chunk rather than the page, and
-admission charges one chunk. CUDA keeps the earlier cap of 4,096 merged
-tokens (16,384 patches, the cuDNN vision attention's limit); a larger page is
-resized down to it there. Qualified
+On Metal and CUDA a page encodes at the checkpoint's own maximum,
+16,777,216 pixels: 16,384 merged vision tokens, 65,536 unmerged patches.
+Metal's packed half-precision image attention and CUDA's tensor-core image
+attention stream over keys at any of those lengths. Above 16,384 patches the
+tower's projections and MLP run in 16,384-row chunks, so the up-projection
+and its activation hold one chunk rather than the page, and admission
+charges one chunk. A page whose full size exceeds the scratch budget is
+resized to 4,096 merged tokens.
+
+The tower is one ops forward (`architectures/qwen3vl_vision_ops.zig`) that
+runs through a plan; CUDA's fused block entries are that plan's rewrites.
+`ANTFLY_QWEN35_VISION_PLAN=0` runs the same forward without a plan. Qualified
 LightOn single-token split attention supports contexts of 192 through 16,384
 tokens, including image, prompt, and generated tokens. Longer contexts retain
 the generic fallback and need separate latency measurements. The numerical
