@@ -6481,6 +6481,18 @@ fn finalizeOneNativeSchemaMigration(service: anytype) !void {
     try service.waitForTransitionAppliedWithContext(receipt, request);
 }
 
+fn proposeRelationActivation(
+    service: anytype,
+    request: api_operation.RequestContext,
+    readiness: TableTopologyProtocolReadiness,
+    activation: metadata_topology_protocol.Activation,
+) !MetadataProposalReceipt {
+    const bytes = try std.json.Stringify.valueAlloc(service.alloc, activation, .{});
+    defer service.alloc.free(bytes);
+    try service.validateTableTopologyProtocolReadinessWithContext(request, readiness);
+    return service.proposeTopologyActivationWithContext(bytes, readiness, request);
+}
+
 fn runRelationReconciliationRound(service: anytype) !void {
     const store = service.projectedStore() orelse {
         if (service.relation_reconciliation_worker.lane.tryLock()) {
@@ -6517,10 +6529,8 @@ fn runRelationReconciliationRound(service: anytype) !void {
             const durable = try self.store.topologyActivation(self.service.metadata_group_id);
             if (durable == null or !durable.?.satisfies(activation)) {
                 try self.store.cancelRelationPublicationProof(self.service.metadata_group_id);
-                const bytes = try std.json.Stringify.valueAlloc(self.service.alloc, activation, .{});
-                defer self.service.alloc.free(bytes);
-                try self.service.validateTableTopologyProtocolReadinessWithContext(request, readiness);
-                return .{ .appended = self.finishAppend(try self.service.proposeTopologyActivationWithReceipt(bytes, readiness)) };
+                const receipt = try proposeRelationActivation(self.service, request, readiness, activation);
+                return .{ .appended = self.finishAppend(receipt) };
             }
             return .{ .ready = activation };
         }
@@ -23361,6 +23371,60 @@ test "metadata control loop preserves prepared state while renewing its lease" {
 
 test "relation reconciliation worker HTTP capability observation does not append wait or publish ready cache" {
     try checkMetadataPublication(false);
+}
+
+test "relation reconciliation worker preserves the activation deadline and cancellation while waiting for proposal admission" {
+    const Clock = @import("vopr").vopr_io.VoprIo;
+    const Contended = struct {
+        clock: *Clock,
+        cancel: bool,
+        stopped: std.atomic.Value(bool) = .init(false),
+        attempted: bool = false,
+
+        fn tryLock(self: *@This()) bool {
+            // Expire the request on the first failed acquisition. A second
+            // attempt would admit the proposal if the request were lost.
+            if (self.attempted) return true;
+            self.attempted = true;
+            if (self.cancel) self.stopped.store(true, .release) else self.clock.advance(1) catch unreachable;
+            return false;
+        }
+    };
+    const Service = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        runtime_mutex: Contended,
+
+        fn validateTableTopologyProtocolReadinessWithContext(_: *@This(), request: api_operation.RequestContext, _: TableTopologyProtocolReadiness) !void {
+            try request.ensureActive();
+        }
+        fn proposeTopologyActivationWithContext(self: *@This(), bytes: []const u8, readiness: TableTopologyProtocolReadiness, request: api_operation.RequestContext) !MetadataProposalReceipt {
+            _ = try topologyActivationAdmission(self, bytes, readiness);
+            try lockProposalRuntime(self, request);
+            return error.UnexpectedAdmission;
+        }
+        fn lockRuntime(_: *@This()) void {}
+        fn unlockRuntime(_: *@This()) void {}
+    };
+    const readiness = try tableTopologyProtocolReadiness(1, metadata_topology_protocol.relation_publication_version, "0123456789abcdef0123456789abcdef".*, &.{1});
+    const activation = metadata_topology_protocol.Activation{
+        .version = readiness.required_version,
+        .incarnation = readiness.metadata_incarnation.?,
+        .member_count = readiness.protected_member_count,
+        .membership_fingerprint = readiness.protected_membership_fingerprint,
+    };
+    inline for (.{ false, true }) |cancel| {
+        var clock = try Clock.init(.{});
+        defer clock.deinit();
+        const io = clock.io();
+        var service = Service{ .runtime_mutex = .{ .clock = &clock, .cancel = cancel } };
+        const request = api_operation.RequestContext{
+            .deadline_ns = 1,
+            .deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&io),
+            .cancellation = .fromAtomic(&service.runtime_mutex.stopped),
+        };
+        try std.testing.expectError(if (cancel) error.Canceled else error.DeadlineExceeded, proposeRelationActivation(&service, request, readiness, activation));
+        try std.testing.expect(service.runtime_mutex.attempted);
+    }
 }
 
 test "statement recovery cursor carries only the physical queue key across the projection wire" {
