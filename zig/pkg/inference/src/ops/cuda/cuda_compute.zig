@@ -5387,6 +5387,9 @@ pub const CudaCompute = struct {
     } = null,
     stats: RuntimeStats = .{},
     dispatch_stats: CudaDispatchStats = .{},
+    /// Weights served from another backend under a name prefix
+    /// (`attachCompanionWeights`). Both share the device's primary context.
+    companion_weights: ?struct { prefix: []u8, backend: ops.ComputeBackend } = null,
     q4_route_census_enabled: bool = false,
     q4_route_op_override: ?CudaQ4RouteOp = null,
     bf16_mirror_row_selector: Bf16MirrorRowSelector = .production,
@@ -7515,6 +7518,8 @@ pub const CudaCompute = struct {
         self.deinitUsing(current, true);
     }
     fn deinitUsing(self: *CudaCompute, current: CacheCleanup, require_owner_empty: bool) void {
+        if (self.companion_weights) |companion| self.allocator.free(companion.prefix);
+        self.companion_weights = null;
         @import("plan_frame.zig").deinit(self);
         releaseKvStatePool(self);
         if (self.rms_q8_ring.ptr != 0) releaseDeviceBuffer(self, &self.rms_q8_ring);
@@ -18163,8 +18168,25 @@ fn materializeLazyWeight(self: *CudaCompute, name: []const u8) !*CudaTensor {
     return self.resident_weights.getPtr(name) orelse error.MissingWeight;
 }
 
+fn attachCompanionWeightsOp(ctx: *anyopaque, prefix: []const u8, maybe_companion: ?*const ops.ComputeBackend) anyerror!bool {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const companion = maybe_companion orelse {
+        if (self.companion_weights) |previous| self.allocator.free(previous.prefix);
+        self.companion_weights = null;
+        return true;
+    };
+    if (prefix.len == 0 or companion.ptr == ctx) return false;
+    const owned = try self.allocator.dupe(u8, prefix);
+    if (self.companion_weights) |previous| self.allocator.free(previous.prefix);
+    self.companion_weights = .{ .prefix = owned, .backend = companion.withoutSynchronousBorrows() };
+    return true;
+}
+
 pub fn getWeight(ctx: *anyopaque, name: []const u8) anyerror!CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (self.companion_weights) |companion| if (std.mem.startsWith(u8, name, companion.prefix)) {
+        return companion.backend.getWeight(name[companion.prefix.len..]);
+    };
     if (self.gemma4.a4b_runtime) |*runtime| {
         if (runtime.packed_markers.getPtr(name)) |tensor| return tensor;
     }
@@ -39874,6 +39896,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .finishI32ScalarDownload = &finishI32ScalarDownloadOp,
     .drainI32ScalarDownload = &drainI32ScalarDownloadOp,
     .copyTensorFromBackend = &copyTensorFromBackendOp,
+    .attachCompanionWeights = &attachCompanionWeightsOp,
     .tensorDType = &tensorDTypeOp,
     .tensorShape = &tensorShapeOp,
     .tensorShapeMatches = &tensorShapeMatchesOp,

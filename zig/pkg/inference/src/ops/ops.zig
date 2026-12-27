@@ -4923,6 +4923,12 @@ pub const ComputeBackend = struct {
         /// declined. The caller has resolved the runtime shape and checked its extent.
         receiveFloat32: ?*const fn (*const ComputeBackend, *const ComputeBackend, CT, []const i32, usize) anyerror!?CT = null,
         copyTensorFromBackend: ?*const fn (ctx: *anyopaque, source: *const ComputeBackend, src_tensor: CT) anyerror!?CT = null,
+        /// Serve weight names that start with `prefix` from `companion`, a
+        /// backend of the same kind on the same device, with the prefix
+        /// removed. The tensors stay the companion's (one copy, freed through
+        /// it); this backend's kernels read them. Used to run a drafter in the
+        /// target's plan. A null companion detaches. False declines.
+        attachCompanionWeights: ?*const fn (ctx: *anyopaque, prefix: []const u8, companion: ?*const ComputeBackend) anyerror!bool = null,
 
         /// Return the logical tensor dtype when the backend can report it.
         tensorDType: ?*const fn (ctx: *anyopaque, tensor: CT) anyerror!tensor_mod.DType = null,
@@ -7937,6 +7943,12 @@ pub const ComputeBackend = struct {
     pub fn residentTrainingEndBatch(self: *const ComputeBackend, commit: bool) !void {
         const op = self.vtable.residentTrainingEndBatch orelse return;
         return op(self.ptr, commit);
+    }
+
+    pub fn attachCompanionWeights(self: *const ComputeBackend, prefix: []const u8, companion: ?*const ComputeBackend) !bool {
+        const attach = self.vtable.attachCompanionWeights orelse return false;
+        if (companion) |other| if (other.kind() != self.kind()) return false;
+        return attach(self.ptr, prefix, companion);
     }
 
     pub fn copyTensorFromBackend(self: *const ComputeBackend, src_backend: *const ComputeBackend, src_tensor: CT) !?CT {

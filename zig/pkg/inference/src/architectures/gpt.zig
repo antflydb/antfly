@@ -1586,6 +1586,21 @@ pub fn forwardFinalHiddenRows(
     return result.hidden;
 }
 
+/// The final-norm hidden rows of prepared input embeddings and their
+/// per-layer inputs (`forwardFinalHiddenRows` after its lookups).
+pub fn forwardFinalHiddenRowsFromEmbeddings(
+    cb: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    config: Config,
+    hidden: CT,
+    batch: usize,
+    seq_len: usize,
+    decode_context: ?*const DecodeContext,
+    ple_vectors: ?CT,
+) !CT {
+    return (try forwardFinalHiddenTensorFromEmbeddings(cb, allocator, config, hidden, batch, seq_len, decode_context, ple_vectors)).hidden;
+}
+
 /// Run embeddings and transformer layers for KV/cache side effects without
 /// projecting logits or materializing anything on the host.
 pub fn forwardHiddenOnly(

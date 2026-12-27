@@ -4350,10 +4350,13 @@ pub const NativeGenerationPipeline = struct {
                 &json_grammar,
                 if (gbnf_grammar != null) &(gbnf_grammar.?) else null,
             ))
-                try self.makePlannedMtp(draft_pipeline.cb, draft_gpt_config, decode_state, &mtp_activation)
+                try self.makePlannedMtp(&draft_pipeline.cb, draft_gpt_config, &mtp_activation)
             else
                 null;
-            defer if (planned_mtp) |*planned| planned.deinit();
+            defer if (planned_mtp) |planned| {
+                self.cb.free(planned.activation);
+                _ = self.cb.attachCompanionWeights(planned_speculation.companion_prefix, null) catch false;
+            };
             if (planned_mtp != null) speculative_stats.mtp_graph_replay_status = "planned";
             if (use_gemma4_mtp and enter_speculative_loop and planned_mtp == null) {
                 var accepted_decoder = self.physicalDecoder();
@@ -7758,17 +7761,13 @@ pub const NativeGenerationPipeline = struct {
         grammar_complete: bool,
     };
 
-    /// A Gemma 4 assistant drafting for planned verify steps
-    /// (`planned_speculation`): its draft plan and the activation that
-    /// feeds its next draft, on the assistant's backend.
+    /// A Gemma 4 assistant drafting in the target's plan
+    /// (`planned_speculation`): its weights served by the target's backend,
+    /// and the activation that feeds the next round's first draft, on the
+    /// target's backend.
     const PlannedMtp = struct {
-        draft: planned_speculation.Draft,
+        assistant: planned_speculation.Assistant,
         activation: ops.CT,
-
-        fn deinit(self: *PlannedMtp) void {
-            self.draft.cb.free(self.activation);
-            self.draft.deinit();
-        }
     };
 
     /// Speculative rounds take planned draft and verify steps where the
@@ -7795,45 +7794,22 @@ pub const NativeGenerationPipeline = struct {
 
     fn makePlannedMtp(
         self: *NativeGenerationPipeline,
-        draft_cb: ops.ComputeBackend,
+        draft_cb: *const ops.ComputeBackend,
         draft_config: gpt_mod.Config,
-        decode_state: *NativeDecodeState,
         seed: *const speculative_activation.State,
-    ) !PlannedMtp {
+    ) !?PlannedMtp {
         const allocator = self.allocator;
-        const config = try gemma4_mtp.assistantConfigForTarget(self.gpt_config, draft_config);
-        const manager = decode_state.kv_manager orelse return error.InvalidPagedKvState;
-        const ring: gpt_arch.PlainKvCache.Ring = if (decode_state.kv_view) |view| .{ .max_inflight_tokens = view.max_inflight_tokens, .allow_swa_ring = view.allow_swa_ring } else .{};
-        var cache = (try gpt_arch.PlainKvCache.initPaged(&draft_cb, allocator, &self.gpt_config, manager, decode_state.kv_storage, decode_state.sequence_id.?, decode_state.pool_id.?, ring)) orelse return error.UnsupportedOperation;
-        errdefer cache.deinit(&draft_cb);
-        var options = plan_mod.optionsFor(&draft_cb);
-        options.adopt_foreign = true;
-        const plan = try plan_mod.PlanCompute.create(allocator, draft_cb, options);
-        errdefer plan.destroy();
+        const mapped = try gemma4_mtp.assistantConfigForTarget(self.gpt_config, draft_config);
+        if (!try self.cb.attachCompanionWeights(planned_speculation.companion_prefix, draft_cb)) return null;
         const backbone: usize = self.gpt_config.hidden_size;
-        // The seed is the prompt's last hidden row: own a copy of it.
-        const activation = blk: {
-            if (seed.device) |device| {
-                const values = try draft_cb.toFloat32(device, allocator);
-                defer allocator.free(values);
-                if (values.len != backbone) return error.InvalidTensorShape;
-                break :blk try draft_cb.fromFloat32Shape(values, &.{ 1, @intCast(backbone) });
-            }
-            const host = seed.host orelse return error.MissingGemma4MtpActivation;
-            if (host.len != backbone) return error.InvalidTensorShape;
-            break :blk try draft_cb.fromFloat32Shape(host, &.{ 1, @intCast(backbone) });
-        };
+        // The seed is the prompt's last hidden row, on the assistant's
+        // backend or the host; the round reads it on the target's.
+        const values = if (seed.device) |device| try draft_cb.toFloat32(device, allocator) else try allocator.dupe(f32, seed.host orelse return error.MissingGemma4MtpActivation);
+        defer allocator.free(values);
+        if (values.len != backbone) return error.InvalidTensorShape;
         return .{
-            .draft = .{
-                .allocator = allocator,
-                .cb = draft_cb,
-                .plan = plan,
-                .cache = cache,
-                .config = config,
-                .backbone_hidden = backbone,
-                .screened = gemma4_mtp.screenedHead(draft_config),
-            },
-            .activation = activation,
+            .assistant = planned_speculation.Assistant.init(mapped, gemma4_mtp.screenedHead(draft_config)),
+            .activation = try self.cb.fromFloat32Shape(values, &.{ 1, @intCast(backbone) }),
         };
     }
 
@@ -7864,39 +7840,14 @@ pub const NativeGenerationPipeline = struct {
         plain.drain(&self.cb);
         try plain.plan.setPipelined(false);
 
-        // Draft: every step queries at the newest token's position.
-        var drafts: [planned_speculation.max_rows]i64 = undefined;
-        const embed_w = try gpt_arch.getEmbeddingWeight(&self.cb, self.gpt_config);
-        defer self.cb.free(embed_w);
-        const backbone: usize = self.gpt_config.hidden_size;
-        var source = token_ids[start];
-        var drafted: usize = 0;
-        while (drafted < count) : (drafted += 1) {
-            const embedded = try self.cb.embeddingLookup(embed_w, &.{source}, 1, backbone);
-            const scaled = try gpt_arch.maybeScaleTokenEmbeddings(&self.cb, allocator, self.gpt_config, embedded, 1, backbone);
-            defer self.cb.free(scaled);
-            const on_draft = (try planned.draft.cb.copyTensorFromBackend(&self.cb, scaled)) orelse return error.UnsupportedBackend;
-            defer planned.draft.cb.free(on_draft);
-            const step = try planned.draft.step(on_draft, planned.activation, start);
-            planned.draft.cb.free(planned.activation);
-            planned.activation = step.activation;
-            drafts[drafted] = @intCast(step.token);
-            token_ids[seq_len.* + drafted] = drafts[drafted];
-            source = drafts[drafted];
-        }
-
-        // Verify the newest token and the drafts in one planned step.
-        var verified = try planned_speculation.verify(plain.plan, allocator, &self.gpt_config, &plain.cache, token_ids[start .. start + count + 1], start, self.gpt_config.suppressTokenIds());
-        defer self.cb.free(verified.activation);
+        const verified = try planned_speculation.round(plain.plan, &self.cb, allocator, &self.gpt_config, &planned.assistant, &plain.cache, token_ids[start], start, count, planned.activation, self.gpt_config.suppressTokenIds());
+        self.cb.free(planned.activation);
+        planned.activation = verified.activation;
+        for (0..count) |i| token_ids[seq_len.* + i] = verified.drafts[i];
         var round_penalties = try penalty_state.clone(allocator);
         defer round_penalties.deinit(allocator);
-        const result = try self.acceptVerifiedDraftTokenChoicesGreedy(token_ids, seq_len.*, drafts[0..count], verified.choices[0 .. count + 1], &round_penalties, true, config);
+        const result = try self.acceptVerifiedDraftTokenChoicesGreedy(token_ids, seq_len.*, verified.drafts[0..count], verified.choices[0 .. count + 1], &round_penalties, true, config);
         if (!result.hit_eos and result.matched_drafts != verified.matched) return error.InvalidSpeculativeState;
-
-        // The row that chose the next token feeds the next draft.
-        const next = (try planned.draft.cb.copyTensorFromBackend(&self.cb, verified.activation)) orelse return error.UnsupportedBackend;
-        planned.draft.cb.free(planned.activation);
-        planned.activation = next;
 
         if (result.accepted > 0) try decode_state.appendGeneratedTokens(result.accepted);
         plain.cache.positions = seq_len.* + result.accepted - 1;

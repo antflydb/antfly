@@ -1631,6 +1631,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         weight_handle_name: ?[]const u8 = null,
         weight_handle_refs: usize = 0,
         weight_handle_compute_owned: bool = false,
+        /// A companion backend's weight (`attachCompanionWeights`): frees
+        /// from any other backend go to its owner.
+        companion_owner: ?*anyopaque = null,
+        companion_owner_vtable: ?*const ops.ComputeBackend.VTable = null,
         shared_data_refcount: ?*usize = null,
         logical_shape: ?[]i64 = null,
         view_strides: ?[]usize = null,
@@ -2066,6 +2070,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     ocr_last_stage_samples: u64 = 0,
     screen_ordering_device_cache: ?MetalTensor = null,
     screen_ordering_weight_name: ?[]u8 = null,
+    /// Weights served from another backend under a name prefix
+    /// (`attachCompanionWeights`).
+    companion_weights: ?CompanionWeights = null,
     attention_mask_device_cache: ?MetalTensor = null,
     attention_mask_values_cache: []i64 = &.{},
     attention_mask_batch: usize = 0,
@@ -6982,6 +6989,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         for (&self.ocr_carriers) |*entry| if (entry.*) |*tensor| tensor.deinit();
         if (self.screen_ordering_device_cache) |*tensor| tensor.deinit();
         if (self.screen_ordering_weight_name) |name| self.allocator.free(name);
+        if (self.companion_weights) |companion| self.allocator.free(companion.prefix);
+        self.companion_weights = null;
         if (self.attention_mask_device_cache) |*tensor| tensor.deinit();
         if (self.attention_mask_values_cache.len != 0) self.allocator.free(self.attention_mask_values_cache);
         if (self.deberta_relative_index_device_cache) |*tensor| tensor.deinit();
@@ -10594,6 +10603,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const owner: *MetalCompute = @ptrCast(@alignCast(ctx));
         if (owner.audio_capture) |capture| capture.forget(tensor);
         const buf = toBuf(tensor);
+        if (buf.companion_owner) |companion| if (companion != ctx) {
+            const backend: ops.ComputeBackend = .{ .ptr = companion, .vtable = buf.companion_owner_vtable.? };
+            return backend.free(tensor);
+        };
         if (buf.persistent_model) return;
         if (buf.weight_handle_name) |name| {
             const self: *MetalCompute = @ptrCast(@alignCast(ctx));
@@ -35732,8 +35745,35 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return lookupWeight(ctx, name, false);
     }
 
+    const CompanionWeights = struct {
+        prefix: []u8,
+        backend: ops.ComputeBackend,
+    };
+
+    fn attachCompanionWeightsOp(ctx: *anyopaque, prefix: []const u8, maybe_companion: ?*const ops.ComputeBackend) anyerror!bool {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const companion = maybe_companion orelse {
+            if (self.companion_weights) |previous| self.allocator.free(previous.prefix);
+            self.companion_weights = null;
+            return true;
+        };
+        if (prefix.len == 0 or companion.ptr == ctx) return false;
+        const owned = try self.allocator.dupe(u8, prefix);
+        if (self.companion_weights) |previous| self.allocator.free(previous.prefix);
+        self.companion_weights = .{ .prefix = owned, .backend = companion.withoutSynchronousBorrows() };
+        return true;
+    }
+
     fn lookupWeight(ctx: *anyopaque, name: []const u8, shared: bool) anyerror!CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        if (self.companion_weights) |companion| if (std.mem.startsWith(u8, name, companion.prefix)) {
+            const rest = name[companion.prefix.len..];
+            const tensor = if (shared) try companion.backend.getWeight(rest) else try companion.backend.acquireWeight(rest);
+            const buf = toBuf(tensor);
+            buf.companion_owner = companion.backend.ptr;
+            buf.companion_owner_vtable = companion.backend.vtable;
+            return tensor;
+        };
 
         var name_buf: [1024]u8 = undefined;
         const name_z: [:0]const u8 = blk: {
@@ -43316,6 +43356,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.residentTrainingInstruction = residentTrainingInstructionOp;
         vt.residentTrainingPrimitive = residentTrainingPrimitiveOp;
         vt.copyTensorFromBackend = copyTensorFromBackendOp;
+        vt.attachCompanionWeights = attachCompanionWeightsOp;
         vt.tensorDType = tensorDTypeOp;
         vt.tensorShape = tensorShapeOp;
         vt.tensorShapeMatches = tensorShapeMatchesOp;
