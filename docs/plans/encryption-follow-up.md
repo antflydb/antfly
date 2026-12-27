@@ -2094,3 +2094,23 @@ cover both the topology and encrypted credential file. A detached encrypted
 copy outside the capture layout can be audited individually by generation
 and digest. Such a copy cannot establish completeness for a capture root.
 Operators still need to identify every retained volume and external copy.
+
+### Account recovery validation before publication
+
+Offline auth migration now passes each compared record to the same
+identity validator used for portable standby installation. It validates
+the complete account set before publishing. Cold verification repeats
+the check before issuing a directory inventory. Legacy passwords without
+instance IDs remain readable. An API key bound to a particular account
+instance must match that instance. Reusing the username cannot satisfy
+the binding. Empty, uninitialized stores may still be bootstrapped.
+
+The verifier pins the directory envelope and keyring across the read.
+Migration checks the projected keyring generation again before publishing.
+A rejected source remains in its original location. Resolve any pending
+account deletion using the original runtime before retrying migration.
+
+Focused stripped tests rejected duplicate instances before publication
+and on cold reopen, and rejected an API key attached to a recreated
+account. The v0.3.10 offline upgrade, workflow enrollment and generated
+standby credential inventory passed with the rebuilt storage fixture.

@@ -53,6 +53,12 @@ pub fn enroll(a: std.mem.Allocator, io: std.Io, path: []const u8, transition: *l
 }
 
 pub fn verifyRecords(a: std.mem.Allocator, source: *lsm.Backend, target: *lsm.Backend, name: ?[]const u8) !void {
+    return verifyRecordsObserved(a, source, target, name, null);
+}
+
+/// Feed the exact compared bytes to an optional domain validator before
+/// publication. Avoid a second pass over a stopped store.
+pub fn verifyRecordsObserved(a: std.mem.Allocator, source: *lsm.Backend, target: *lsm.Backend, name: ?[]const u8, observer: anytype) !void {
     var source_store = try source.runtimeStore(a, .{ .name = name });
     defer source_store.deinit();
     var target_store = try target.runtimeStore(a, .{ .name = name });
@@ -71,6 +77,8 @@ pub fn verifyRecords(a: std.mem.Allocator, source: *lsm.Backend, target: *lsm.Ba
         const candidate = to orelse return error.MetadataMigrationStateChanged;
         if (!std.mem.eql(u8, record.key, candidate.key) or !std.mem.eql(u8, record.value, candidate.value))
             return error.MetadataMigrationStateChanged;
+        if (comptime @TypeOf(observer) != @TypeOf(null))
+            try observer.observe(name, candidate.key, candidate.value);
         from = try left.next();
         to = try right.next();
     }

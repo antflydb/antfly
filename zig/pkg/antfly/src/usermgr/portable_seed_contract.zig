@@ -43,7 +43,10 @@ pub fn validPassword(value: []const u8) bool {
 fn decodeBase64Alloc(alloc: std.mem.Allocator, raw: []const u8) ![]u8 {
     const size = try std.base64.standard.Decoder.calcSizeForSlice(raw);
     const out = try alloc.alloc(u8, size);
-    errdefer alloc.free(out);
+    errdefer {
+        std.crypto.secureZero(u8, out);
+        alloc.free(out);
+    }
     try std.base64.standard.Decoder.decode(out, raw);
     return out;
 }
@@ -105,6 +108,7 @@ pub const PersistedApiKey = struct {
         const decoder = std.base64.standard.Decoder;
         if ((decoder.calcSizeForSlice(encoded) catch return error.InvalidApiKeyRecord) != size) return error.InvalidApiKeyRecord;
         var bytes: [size]u8 = undefined;
+        defer std.crypto.secureZero(u8, &bytes);
         decoder.decode(&bytes, encoded) catch return error.InvalidApiKeyRecord;
     }
 };
@@ -224,7 +228,10 @@ fn validateEntries(alloc: std.mem.Allocator, entries: []const PortableAuthSeedEn
         const key = decodeBase64Alloc(alloc, entry.key_base64) catch return error.InvalidPortableAuthSeed;
         defer alloc.free(key);
         const value = decodeBase64Alloc(alloc, entry.value_base64) catch return error.InvalidPortableAuthSeed;
-        defer alloc.free(value);
+        defer {
+            std.crypto.secureZero(u8, value);
+            alloc.free(value);
+        }
         try identities.observe(entry.namespace, key, value);
         previous_namespace = entry.namespace;
         previous_key = entry.key_base64;

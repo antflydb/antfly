@@ -3634,6 +3634,27 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             capture.index("identities.observe("), capture.index("identities.finish()")
         )
 
+    def test_auth_directory_validates_credentials_before_publish_and_receipt(self):
+        source = (ROOT / "antfly/src/storage/auth_directory.zig").read_text()
+        migration = function_flow(source, "migrate")
+        self.assertLess(
+            migration.index("verifyRecordsObserved("), migration.index("audit.finish()")
+        )
+        self.assertLess(
+            migration.index("audit.finish()"), migration.index("stage.publishNew()")
+        )
+        reopen = function_flow(source, "verify")
+        for name in ("users_namespace", "casbin_namespace"):
+            self.assertLess(
+                reopen.index(f"audit.scan(a,&backend,contract.{name})"),
+                reopen.index("audit.finish()"),
+            )
+        self.assertLess(
+            reopen.index("audit.finish()"), reopen.index("inventory.appendInventory(")
+        )
+        self.assertIn("self.identities.observe(", function_flow(source, "observe"))
+        self.assertIn("self.identities.finish()", function_flow(source, "finish"))
+
     def test_derived_release_translates_errors_across_compiled_libraries(self):
         # The API and execution libraries can assign different numeric IDs
         # to error.Forbidden even when a single-module unit test passes.

@@ -19,6 +19,7 @@
 const std = @import("std");
 const local = @import("antfly_local_sources");
 const identity = local.storage_db_root_identity;
+const files = local.common_backup_files;
 const enrollment = @import("directory_enrollment.zig");
 const lsm = local.storage_lsm_backend;
 const Mount = local.common_directory_key_mount.Mount;
@@ -108,6 +109,7 @@ pub fn migrate(a: std.mem.Allocator, io: std.Io, source: []const u8, output: []c
     const target = try std.fs.path.join(a, &.{ parent, name });
     defer a.free(target);
     if (cwd.statFile(io, target, .{ .follow_symlinks = false })) |_| return error.PathAlreadyExists else |err| if (err != error.FileNotFound) return err;
+    const provider = try files.keyringStat(io, keyring);
     const state = try identity.newState(io);
     const binding = owner(state);
     const mount = try Mount.init(a, .{ .owner = &binding, .keyring_path = keyring });
@@ -128,8 +130,13 @@ pub fn migrate(a: std.mem.Allocator, io: std.Io, source: []const u8, output: []c
         try identity.installStaged(dir, io, state);
         var restored = try lsm.Backend.open(a, stage.path(), .{ .directory_key = mount.root() });
         defer restored.close();
-        for (namespaces) |namespace| try enrollment.verifyRecords(a, &original, &restored, namespace);
+        var audit = Audit.init(a);
+        defer audit.identities.deinit();
+        for (namespaces) |namespace| try enrollment.verifyRecordsObserved(a, &original, &restored, namespace, &audit);
+        try audit.finish();
     }
+    // A projected secret can be replaced while the checkpoint is copied.
+    try files.verifySourcePath(io, keyring, provider);
     if (try stage.publishNew() != .durable) return error.DurabilityOutcomeUnknown;
     try transition.reconcilePublished();
 }
@@ -137,20 +144,24 @@ pub fn migrate(a: std.mem.Allocator, io: std.Io, source: []const u8, output: []c
 pub fn verify(a: std.mem.Allocator, io: std.Io, path: []const u8, keyring: []const u8) ![]u8 {
     const absolute = try std.Io.Dir.cwd().realPathFileAlloc(io, path, a);
     defer a.free(absolute);
+    const provider = try files.keyringStat(io, keyring);
+    const envelope = try std.fs.path.join(a, &.{ absolute, "directory.key" });
+    defer a.free(envelope);
+    const initial = try std.Io.Dir.cwd().statFile(io, envelope, .{ .follow_symlinks = false });
+    if (initial.kind != .file) return error.InvalidDirectoryKeyEnvelope;
     var protection = try Protection.open(a, io, absolute, keyring, false);
     defer protection.deinit();
     const key = protection.key().?;
-    const files = local.common_backup_files;
-    const provider = try files.keyringStat(io, keyring);
     var backend = try lsm.Backend.open(a, absolute, .{
         .backend = .{ .create_if_missing = false, .read_only = true },
         .directory_key = key,
     });
     defer backend.close();
-    const users = try countRecords(a, &backend, contract.users_namespace);
-    const policies = try countRecords(a, &backend, contract.casbin_namespace);
-    const envelope = try std.fs.path.join(a, &.{ absolute, "directory.key" });
-    defer a.free(envelope);
+    var audit = Audit.init(a);
+    defer audit.identities.deinit();
+    try audit.scan(a, &backend, contract.users_namespace);
+    try audit.scan(a, &backend, contract.casbin_namespace);
+    try audit.finish();
     const json = try local.common_backup_files.verifyDirectoryKey(a, io, envelope, key.owner, keyring);
     defer a.free(json);
     const report = try std.json.parseFromSlice(std.json.Value, a, json, .{});
@@ -161,30 +172,57 @@ pub fn verify(a: std.mem.Allocator, io: std.Io, path: []const u8, keyring: []con
     var copies: std.ArrayList(inventory.RetainedCopy) = .empty;
     try inventory.appendInventory(arena.allocator(), io, &copies, absolute, keyring, "auth", key.owner, report.value);
     try files.verifySourcePath(io, keyring, provider);
+    try files.verifySourcePath(io, envelope, initial);
     const current = try identity.load(a, io, absolute);
     if (!std.mem.eql(u8, &owner(current), key.owner)) return error.LsmDirectoryKeyChanged;
     return std.json.Stringify.valueAlloc(a, .{
         .version = 1,
         .owner = key.owner,
         .directory = report.value,
-        .user_records = users,
-        .policy_records = policies,
+        .user_records = audit.users,
+        .policy_records = audit.policies,
         .retention_inventory = .{ .version = 1, .copies = copies.items },
     }, .{ .emit_null_optional_fields = false });
 }
 
-fn countRecords(a: std.mem.Allocator, backend: *lsm.Backend, namespace: []const u8) !u64 {
-    var store = try backend.runtimeStore(a, .{ .name = namespace });
-    defer store.deinit();
-    var txn = try store.beginRead();
-    defer txn.abort();
-    var cursor = try txn.openCursor();
-    defer cursor.close();
-    var current = try cursor.first();
-    var count: u64 = 0;
-    while (current != null) : (current = try cursor.next()) count += 1;
-    return count;
-}
+const Audit = struct {
+    identities: contract.Identities,
+    users: u64 = 0,
+    policies: u64 = 0,
+
+    fn init(a: std.mem.Allocator) Audit {
+        return .{ .identities = contract.Identities.init(a) };
+    }
+
+    pub fn observe(self: *Audit, namespace: ?[]const u8, key: []const u8, value: []const u8) !void {
+        const name = namespace orelse return; // Default namespace is copied byte-for-byte.
+        try self.identities.observe(name, key, value);
+        if (std.mem.eql(u8, name, contract.users_namespace)) {
+            self.users += 1;
+        } else {
+            self.policies += 1;
+        }
+    }
+
+    fn finish(self: *const Audit) !void {
+        // A new, empty database can still be bootstrapped. A populated one
+        // must have consistent accounts, credential ownership and policies.
+        if (self.users != 0 or self.policies != 0) try self.identities.finish();
+    }
+
+    fn scan(self: *Audit, a: std.mem.Allocator, backend: *lsm.Backend, name: []const u8) !void {
+        var store = try backend.runtimeStore(a, .{ .name = name });
+        defer store.deinit();
+        var txn = try store.beginRead();
+        defer txn.abort();
+        var cursor = try txn.openCursor();
+        defer cursor.close();
+        var current = try cursor.first();
+        while (current) |entry| : (current = try cursor.next()) {
+            try self.observe(name, entry.key, entry.value);
+        }
+    }
+};
 
 test "auth directory protection survives seed installation and rejects unprotected reopen" {
     const a = std.testing.allocator;
@@ -260,4 +298,79 @@ test "auth directory protection survives seed installation and rejects unprotect
     defer read.abort();
     try std.testing.expectEqualStrings("x", try read.get(.{ .name = contract.users_namespace }, "userpass:test"));
     try std.testing.expectEqualStrings("x", try read.get(.{ .name = contract.casbin_namespace }, "p::test"));
+}
+
+test "auth directory protection rejects inconsistent account instances before publication and after reopen" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const source = try std.fs.path.join(a, &.{ root, "plain" });
+    defer a.free(source);
+    const db = try std.fs.path.join(a, &.{ root, "encrypted" });
+    defer a.free(db);
+    const path = try std.fs.path.join(a, &.{ root, "keys" });
+    defer a.free(path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "keys", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    for ([_]bool{ false, true }) |protected| {
+        {
+            var protection = if (protected) try Protection.init(a, io, db, path) else Protection{};
+            defer protection.deinit();
+            var backend = try lsm.BackendHandle.open(a, if (protected) db else source, .{ .directory_key = protection.key() });
+            defer backend.close();
+            var store = try backend.backend.runtimeNamespaceStore(a);
+            defer store.deinit();
+            var txn = try store.beginWrite();
+            errdefer txn.abort();
+            const ns: local.storage_backend_types.Namespace = .{ .name = contract.users_namespace };
+            const id: [16]u8 = @splat(1);
+            try txn.put(ns, "userpass:a", "legacy");
+            try txn.put(ns, "userpass:b", "legacy");
+            try txn.put(ns, "userinstance:a", &id);
+            try txn.put(ns, "userinstance:b", &id);
+            try txn.commit();
+        }
+        if (protected) {
+            try std.testing.expectError(error.InvalidPortableAuthSeed, verify(a, io, db, path));
+        } else {
+            try std.testing.expectError(error.InvalidPortableAuthSeed, migrate(a, io, source, db, path));
+            try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "encrypted", .{}));
+        }
+    }
+}
+
+test "auth directory protection requires a credential to belong to the recovered account instance" {
+    const a = std.testing.allocator;
+    const ns = contract.users_namespace;
+    const id: [16]u8 = @splat(1);
+    const replacement: [16]u8 = @splat(2);
+    const api_key: contract.PersistedApiKey = .{
+        .owner_instance = id,
+        .key_id = "reader-key",
+        .secret_hash = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        .secret_salt = "AAAAAAAAAAAAAAAAAAAAAA==",
+        .username = "reader",
+        .name = "reader-credential",
+        .permissions = &.{},
+        .row_filter = &.{},
+        .created_at_ns = 1,
+    };
+    const encoded = try std.json.Stringify.valueAlloc(a, api_key, .{});
+    defer a.free(encoded);
+    for ([_]bool{ false, true }) |recreated| {
+        var audit = Audit.init(a);
+        defer audit.identities.deinit();
+        try audit.observe(ns, "apikey:reader-key", encoded);
+        try audit.observe(ns, "userinstance:reader", if (recreated) &replacement else &id);
+        try audit.observe(ns, "userpass:reader", "stored");
+        if (recreated) {
+            try std.testing.expectError(error.InvalidPortableAuthSeed, audit.finish());
+        } else {
+            try audit.finish();
+        }
+    }
 }

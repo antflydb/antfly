@@ -470,6 +470,7 @@ jobs:
             scripts/test_frozen_inventory.py \
             scripts/verify_retained_backup_keys.py \
             scripts/test_verify_retained_backup_keys.py \
+            scripts/test_standby_inventory.py \
             scripts/verify_key_retirement_evidence.py \
             scripts/test_verify_key_retirement_evidence.py \
             scripts/verify_gcs_retirement.py \
@@ -855,10 +856,10 @@ jobs:
       - name: Check storage, authorization and hybrid proof boundaries
         run: python3 -m unittest discover -s scripts/ci -p test_zig_scratch_policy.py
 
-      - name: Verify user manager storage and API key revocation
+      - name: Verify encrypted auth directories, user storage and API key revocation
         if: needs.changes.outputs.zig_tests == 'true'
         working-directory: zig
-        run: zig build antfly-usermgr-storage-test -Doptimize=Debug -Dcpu=baseline -Dstrip=true -j1 --summary all
+        run: zig build antfly-usermgr-storage-test antfly-auth-directory-test -Doptimize=Debug -Dcpu=baseline -Dstrip=true -j1 --summary all
 
       - name: Verify encrypted LEANN persistence and bounded graph serialization
         if: needs.changes.outputs.zig_tests == 'true'
@@ -2400,6 +2401,7 @@ jobs:
           scripts/test_collect_raft_snapshot_inventory.py
           scripts/test_frozen_inventory.py
           scripts/test_verify_retained_backup_keys.py
+          scripts/test_standby_inventory.py
           scripts/test_verify_key_retirement_evidence.py
           scripts/test_verify_gcs_retirement.py
           scripts/test_verify_gcs_native_copies.py
