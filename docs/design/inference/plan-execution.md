@@ -14873,6 +14873,110 @@ tree.
   arm.
 - GLiDE readouts on the ops forward (above).
 
+## Planned programs' host metadata: one bounded axis per shape, 2026-12-27
+
+`b0` is plan-2106 before this section, `a1` this section's tree
+(ReleaseFast, `-Dstrip=true`). Numbers are measured unless marked.
+
+### Where the bytes were
+
+Sizes from `@compileLog` (removed): a `Shape` was 136 bytes, 64 of them
+one bound per axis. Only `initBounded` writes a bound, and it writes one
+axis. A kernel descriptor holds four shapes (704 bytes), a graph node one
+(376), a physical `KernelPlan` a descriptor plus three auxiliary plans
+(1,272), and a route binding one (192). A Whisper program also allocates
+several arrays with one entry per node. Turbo's decode graph has 180
+nodes, small's 516 and large-v3's 1,356.
+
+### Change
+
+`Shape` keeps one bounded axis (`bound_axis`, `bound_value`), with
+`bound`, `clearBound`, `hasBounds` and `boundsEq`. The ONNX importer, the
+planner specialization and the GLiNER finetune shape checks use those
+methods.
+
+| Type | Bytes before | Bytes after |
+|------|--------------|-------------|
+| `Shape` | 136 | 80 |
+| `kernel_descriptor.Descriptor` | 704 | 480 |
+| `graph.Node` | 376 | 320 |
+| `?KernelPlan` | 1,272 | 880 |
+| `kernel_route.Binding` | 192 | 136 |
+
+### Whisper program metadata
+
+Measured with `ANTFLY_WHISPER_TRACE_SETUP=1`, which now prints these
+fields. Turbo and small are from Debug on stinkbug; large-v3 is ReleaseFast
+on wolfspider.
+
+| Model | Nodes | Per request before | Per request after | Retained before | Retained after |
+|-------|-------|--------------------|-------------------|-----------------|----------------|
+| turbo | 180 | 2,115,273 | 1,670,657 (−21%) | 1,064,737 | 856,704 (−20%) |
+| small | 516 | 5,952,104 | 4,662,513 (−22%) | 2,869,981 | 2,128,092 (−26%) |
+| large-v3 | 1,356 | ~15.2 MB (inferred) | 12,028,216 | ~7.5 MB (inferred) | 5,902,729 |
+
+### Process peaks and heap at rest
+
+Wolfspider, one session, two rounds. Peak in MB; transcripts are
+identical in every configuration.
+
+| Model | Clip | `w3` (non-plan) | `b0` | `a1` |
+|-------|------|-----------------|------|------|
+| large-v3 | 5 s | 3,743–3,744 | 3,752–3,753 | 3,750 |
+| | 30 s | 3,747–3,748 | 3,762 | 3,759–3,760 |
+| | 180 s | 3,815 | 3,843–3,844 | 3,838 |
+| | dense | 3,932–3,936 | 3,888–3,889 | 3,882–3,883 |
+| turbo | 5 s | 2,075–2,076 | 2,078–2,079 | 2,078 |
+| | 30 s | 2,077–2,078 | 2,087–2,088 | 2,086–2,087 |
+| | 180 s | 2,105–2,107 | 2,115–2,116 | 2,112–2,114 |
+| | dense | 2,121–2,123 | 2,115–2,117 | 2,113–2,117 |
+
+Timings are unchanged. For example, large-v3 5 s is 420.7 ms against `b0`'s
+420.6–420.8 and `w3`'s 426.7–426.8. The peaks fall 2 to 6 MB on large-v3
+and 0 to 3 MB on turbo.
+
+Worker heap at rest after eight requests (`footprint`: untagged VM plus
+malloc, MB), from `memprobe.py`:
+
+| Model | Host | `b0` | `a1` |
+|-------|------|------|------|
+| large-v3 | wolfspider | 151.0–159.0 | 147.9–148.0 |
+| turbo | wolfspider | 138.6–139.6 | 138.6 |
+| small | stinkbug | 88.9–89.0 | 87.9 |
+| Gemma 4 E2B (chat) | stinkbug | 268.3–268.4 | 268.4 |
+| EmbeddingGemma 2 (embed) | stinkbug | 355.1–356.1 | 353.0 |
+
+The Zig heap's freed pages stay resident, so a smaller per-request
+allocation shows at rest only where requests reach the heap's high-water
+mark (large-v3). Gemma 4 E2B and EmbeddingGemma 2 keep their program
+metadata in malloc and show no change at rest; their per-request
+metadata was not measured.
+
+### Not done
+
+- The plan is still 6 to 23 MB above the non-plan decoder on large-v3's
+  5, 30 and 180 s clips (50 MB below on the dense clip), and 2 to 9 MB above
+  on turbo's short clips. The remaining per-node state is mostly
+  `TensorDesc` (two per `PhysicalOutputLayout.Check`, 376 bytes; one per
+  buffer-plan `LogicalSlot`, 224 bytes), each descriptor copied into its
+  `KernelPlan`, and op attributes inside `graph.Node`.
+- Overlapping the cross K/V frame with the prompt frame (the cross frame's
+  wait deferred to the prompt's submit, as the encoder's is): small 5 s
+  83.9 against 83.6 ms on stinkbug, no gain, so not kept. The frame
+  timeline (`ANTFLY_METAL_TRACE_FRAME_LIFECYCLE=1`) shows 0.45 ms between
+  the cross frame's completion and the prompt's commit, and 0.4 ms
+  between the prompt's completion and the first step. Removing the second
+  gap needs the first token chosen on the device; the no-speech probe
+  currently reads the prompt logits on the host.
+- Same-session PyTorch numbers on wolfspider, small: 5 s 86.6–86.9 against
+  84.4 ms, 30 s 214.4–214.6 against 202.6. Medium: 5 s 223.6–224.0 against
+  221.0, 30 s 502.7–513.3 against 499.0. Small 30 s ran at 194.9 ms on the
+  same binary in the previous session and at 197 on stinkbug, so this
+  session's small numbers are suspect; not resolved.
+- Planning the self-attention slabs into the same memory as the encoder
+  activations needs the encoder on the decoder's plan. The encoder runs
+  as ComputeBackend ops before the program exists. Not started.
+
 ## Not done
 
 - **Gemma 4 multimodal and short requests on Metal** (see Gemma 4 on
