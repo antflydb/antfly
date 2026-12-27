@@ -1664,7 +1664,7 @@ def match_local_inventory(
     require_voter_controls=False,
 ):
     copies = {row["ref"]: row for row in report["copies"]}
-    expected = local_inventory(raw)
+    expected = local_inventory(raw, key_descriptors=require_voter_controls)
     directory_claims = set()
     if copies.keys() != {item["ref"] for item in expected}:
         raise ValueError("local retention references differ from inventory")

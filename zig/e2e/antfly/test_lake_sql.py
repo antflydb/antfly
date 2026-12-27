@@ -8185,6 +8185,17 @@ def test_released_workflow_directory_enrollment(
         saved_key.replace(late)
         assert storage(*enroll, old) == inventory
 
+        # A damaged optional WAL control must fail before the first rewrap.
+        replay = withheld / "wal" / "replay.index"
+        previous = replay.read_bytes() if replay.exists() else None
+        replay.write_bytes(bytes(84))
+        storage(*rotate, reject=True)
+        if previous is None:
+            replay.unlink()
+        else:
+            replay.write_bytes(previous)
+        assert storage(*enroll, old) == inventory
+
         # Model interruption after a single durable publication.
         storage(
             "rewrap-directory-primary", root, session, old, new, "--workflow", "repair"
@@ -8199,6 +8210,11 @@ def test_released_workflow_directory_enrollment(
         assert replacement["stores"]["api-repair-jobs"] == partial["api-repair-jobs"]
         assert storage(*rotate) == replacement
         assert storage(*enroll, new) == replacement
+        from retained_root import check_workflow_retirement
+
+        check_workflow_retirement(
+            binary, tmp_path, server.replica_root, roles, replacement, new
+        )
         for member, prior in inventory["stores"].items():
             current = replacement["stores"][member]
             assert current["store_id"] == prior["store_id"]
@@ -8245,6 +8261,6 @@ def test_released_workflow_directory_enrollment(
                 assert response.json()["job_id"] == job.json()["job_id"]
                 assert name in response.text
                 server.pause()
-                assert storage(*enroll, new) == replacement
+                assert storage(*enroll, new)["stores"] == replacement["stores"]
     finally:
         server.stop()

@@ -36,7 +36,7 @@ from .key_dependency import (
     raft_transfer_roles,
     validate_wal_owner,
 )
-from .replica_directories import table_owners as table_owners
+from .replica_directories import WORKFLOW_ROLES, table_owners as table_owners
 
 
 class VerificationError(Exception):
@@ -261,7 +261,7 @@ def enrollment_envelopes(marker):
         if table_primary(table):
             return (table / "directory.key",)
     independent = {
-        "api-transaction-sessions",
+        *WORKFLOW_ROLES,
         "data-apply-store",
         "metadata-apply-store",
         "table-db",

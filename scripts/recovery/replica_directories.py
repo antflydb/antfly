@@ -17,6 +17,7 @@
 
 import hashlib
 import re
+from pathlib import Path
 from typing import NamedTuple
 
 
@@ -213,3 +214,78 @@ def table_directories(backend, root, group):
         Directory("primary", path, primary),
         Directory("primary", path + "/change_journal", journal),
     )
+
+
+# Keep the persisted role tags in sync with workflow_directory.Role.
+WORKFLOW_ROLES = {
+    "api-transaction-sessions": None,
+    "api-restore-jobs": "restore",
+    "api-research-jobs": "research",
+    "api-repair-jobs": "repair",
+    "incoming-graph-routes": "incoming_graph",
+}
+
+
+def workflow_owner(session, role):
+    if role is None:
+        return session
+    return hashlib.sha256(
+        f"antfly/api-workflow/v1/{role}/{session}".encode()
+    ).hexdigest()
+
+
+def validate_workflow_inventory(rosters, copies):
+    """Reconstruct each expected physical role from the independently pinned root."""
+    if not isinstance(rosters, list):
+        raise ValueError("invalid standalone workflow inventory")
+    roots = {}
+    required = set()
+    for row in rosters:
+        if (
+            not isinstance(row, dict)
+            or row.keys() != {"root", "session_owner", "lite"}
+            or type(row["lite"]) is not bool
+            or not isinstance(row["root"], str)
+            or not isinstance(row["session_owner"], str)
+            or not re.fullmatch(
+                r"antfly/data-sessions/v1/[0-9a-f]{32}", row["session_owner"]
+            )
+            or row["session_owner"].endswith("0" * 32)
+        ):
+            raise ValueError("invalid standalone workflow roster")
+        root = Path(row["root"])
+        if (
+            root.anchor != "/"
+            or str(root) != row["root"]
+            or ".." in root.parts
+            or root in roots
+            or "\x00" in row["root"]
+        ):
+            raise ValueError("invalid standalone workflow root")
+        roots[root] = row["session_owner"]
+        for name, role in WORKFLOW_ROLES.items():
+            if not row["lite"] or role not in (None, "repair"):
+                required.add(root / name / "directory.key")
+
+    seen = set()
+    for copy in copies:
+        if copy["format"] != "directory_key" or "disposition" in copy:
+            continue
+        path = Path(copy["path"])
+        name = path.parent.name
+        if name not in WORKFLOW_ROLES or path.name != "directory.key":
+            continue
+        root = path.parent.parent
+        if root not in roots and WORKFLOW_ROLES[name] is None:
+            # Raft and QuePaxa voter inventories also include a session store.
+            continue
+        if (
+            root not in roots
+            or path in seen
+            or str(path) != copy["path"]
+            or copy["owner"] != workflow_owner(roots[root], WORKFLOW_ROLES[name])
+        ):
+            raise ValueError("standalone workflow envelope differs from roster")
+        seen.add(path)
+    if required - seen:
+        raise ValueError("incomplete standalone workflow inventory")

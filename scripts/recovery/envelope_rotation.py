@@ -41,7 +41,7 @@ from .quepaxa import (
     metadata_role,
     parse_consensus_owner,
 )
-from .replica_directories import raft_catalog_location, replica_wal_path
+from .replica_directories import WORKFLOW_ROLES, raft_catalog_location, replica_wal_path
 from .key_dependency import EnvelopeDependency, valid_name
 
 
@@ -422,7 +422,7 @@ def store_control_members(store, kind, key, members):
             if path in members:
                 require(spec is not None, "unexpected plaintext WAL seek list")
                 expected[path] = spec[0]
-    elif store.name == "api-transaction-sessions" or any(
+    elif store.name in WORKFLOW_ROLES or any(
         store / "wal" / name in members for name in WAL_CONTROLS
     ):
         raise ValueError("unexpected unlogged voter store")
@@ -488,7 +488,7 @@ def voter_control_family(base, item):
     store = Path(os.path.abspath(base / item["path"])).parent
     if (
         owner.startswith("antfly/data-sessions/")
-        or store.name == "api-transaction-sessions"
+        or store.name in WORKFLOW_ROLES
         or replica_table_store(store)
     ):
         return "primary"

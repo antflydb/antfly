@@ -340,163 +340,6 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         defer init.gpa.free(report);
         return printVerification(init.io, report);
     }
-    const verify_checkpoint = std.mem.eql(u8, kind, "verify-directory-checkpoint");
-    const verify_index_checkpoint = std.mem.eql(u8, kind, "verify-directory-index-checkpoint");
-    const verify_wal = std.mem.eql(u8, kind, "verify-directory-wal-segment");
-    const verify_index_wal = std.mem.eql(u8, kind, "verify-directory-index-wal");
-    const verify_index_control = std.mem.eql(u8, kind, "verify-directory-index-control");
-    const verify_source_artifact = std.mem.eql(u8, kind, "verify-directory-source-artifact");
-    const verify_source_control = std.mem.eql(u8, kind, "verify-directory-source-control");
-    const verify_manifest = std.mem.eql(u8, kind, "verify-directory-manifest");
-    const verify_index = std.mem.eql(u8, kind, "verify-directory-index-artifact");
-    if (verify_checkpoint or verify_index_checkpoint or verify_wal or verify_index_wal or verify_index_control or verify_source_control or verify_source_artifact or verify_manifest or verify_index) {
-        const path = iterator.next() orelse return error.InvalidArguments;
-        const envelope_path = if (verify_index_checkpoint or verify_wal or verify_index_wal or verify_index_control or verify_source_control or verify_source_artifact or verify_manifest or verify_index) iterator.next() orelse return error.InvalidArguments else null;
-        const owner = iterator.next() orelse return error.InvalidArguments;
-        const keyring = iterator.next() orelse return error.InvalidArguments;
-        if (path.len == 0 or owner.len == 0 or keyring.len == 0) return error.InvalidArguments;
-        const local = @import("antfly_local_sources");
-        const json = if (verify_checkpoint or verify_index_checkpoint) checkpoint: {
-            var ring: local.common_secret_keyring.Keyring = .{ .alloc = init.gpa, .io = init.io, .path = keyring };
-            const managed: local.storage_lsm_backend.DirectoryKey = .{ .io = init.io, .owner = owner, .provider = ring.provider() };
-            if (verify_index_checkpoint) {
-                const options = try parseArtifactOptions(iterator);
-                const scope = options.lsm_scope orelse return error.InvalidArguments;
-                const name = options.index_name orelse return error.InvalidArguments;
-                if (envelope_path.?.len == 0) return error.InvalidArguments;
-                break :checkpoint try local.storage_db_native_backup.verifyManagedIndexCheckpoint(init.gpa, init.io, path, managed, options.limit, .{
-                    .envelope = envelope_path.?,
-                    .lsm_scope = scope,
-                    .index_name = name,
-                });
-            }
-            const limit = try parseInputLimit(iterator);
-            break :checkpoint try local.storage_db_native_backup.verifyManagedPrimaryCheckpoint(init.gpa, init.io, path, managed, limit);
-        } else artifact: {
-            const envelope = envelope_path orelse return error.InvalidArguments;
-            const variant = iterator.next() orelse return error.InvalidArguments;
-            if (verify_source_artifact) {
-                if (envelope.len == 0 or variant.len != 64) return error.InvalidArguments;
-                var pin: [32]u8 = undefined;
-                _ = std.fmt.hexToBytes(&pin, variant) catch return error.InvalidArguments;
-                if (std.mem.allEqual(u8, &pin, 0) or !std.mem.eql(u8, variant, &std.fmt.bytesToHex(pin, .lower))) return error.InvalidArguments;
-                break :artifact try local.common_backup_files.verifyDirectorySourceArtifact(init.gpa, init.io, .{
-                    .path = path,
-                    .envelope = envelope,
-                    .owner = owner,
-                    .keyring = keyring,
-                    .source_pin = pin,
-                }, try parseInputLimit(iterator));
-            }
-            if (verify_source_control) {
-                const name = std.meta.stringToEnum(local.common_backup_files.DirectorySourceControl.Name, variant) orelse return error.InvalidArguments;
-                if (envelope.len == 0) return error.InvalidArguments;
-                break :artifact try local.common_backup_files.verifyDirectorySourceControl(init.gpa, init.io, .{
-                    .path = path,
-                    .envelope = envelope,
-                    .owner = owner,
-                    .keyring = keyring,
-                    .control_name = name,
-                }, try parseInputLimit(iterator));
-            }
-            if (verify_index_control) {
-                const control_kind = std.meta.stringToEnum(local.common_backup_files.DirectoryIndexWal.Kind, variant) orelse return error.InvalidArguments;
-                const options = try parseArtifactOptions(iterator);
-                if (options.lsm_scope != null or envelope.len == 0) return error.InvalidArguments;
-                break :artifact try local.common_backup_files.verifyDirectoryIndexControl(init.gpa, init.io, .{
-                    .path = path,
-                    .envelope = envelope,
-                    .owner = owner,
-                    .keyring = keyring,
-                    .kind = control_kind,
-                    .index_name = options.index_name,
-                }, options.limit);
-            }
-            const identity = std.fmt.parseInt(u64, iterator.next() orelse return error.InvalidArguments, 10) catch return error.InvalidArguments;
-            const manifest_kind = if (verify_manifest)
-                std.meta.stringToEnum(local.common_backup_files.DirectoryManifestArtifact.Kind, variant) orelse return error.InvalidArguments
-            else
-                null;
-            const zero_id_manifest = if (manifest_kind) |tag| switch (tag) {
-                .sealed, .wal_protection, .unlogged_protection, .wal_current, .wal_checkpoint, .wal_replay => true,
-                .journal, .checkpoint, .descriptor, .next => false,
-            } else false;
-            if (envelope.len == 0 or (!verify_index and (identity == 0) != zero_id_manifest)) return error.InvalidArguments;
-            if (verify_index_wal) {
-                const wal_kind = std.meta.stringToEnum(local.common_backup_files.DirectoryIndexWal.Kind, variant) orelse return error.InvalidArguments;
-                const boundary = iterator.next() orelse return error.InvalidArguments;
-                const prefix: ?usize = if (std.mem.eql(u8, boundary, "--checkpoint-prefix"))
-                    std.fmt.parseInt(usize, iterator.next() orelse return error.InvalidArguments, 10) catch return error.InvalidArguments
-                else
-                    null;
-                if (prefix == 0) return error.InvalidArguments;
-                const committed: ?usize = if (prefix != null or std.mem.eql(u8, boundary, "--frames-only")) null else std.fmt.parseInt(usize, boundary, 10) catch return error.InvalidArguments;
-                const options = try parseArtifactOptions(iterator);
-                if (options.lsm_scope != null) return error.InvalidArguments;
-                break :artifact try local.common_backup_files.verifyDirectoryIndexWal(init.gpa, init.io, .{
-                    .path = path,
-                    .envelope = envelope,
-                    .owner = owner,
-                    .keyring = keyring,
-                    .kind = wal_kind,
-                    .generation = identity,
-                    .committed_bytes = committed,
-                    .checkpoint_prefix = prefix,
-                    .index_name = options.index_name,
-                }, options.limit);
-            }
-            if (verify_index) {
-                const artifact_kind = std.meta.stringToEnum(local.common_backup_files.DirectoryIndexArtifact.Kind, variant) orelse return error.InvalidArguments;
-                const selector = if (artifact_kind == .directory_run or artifact_kind == .index_repair) null else iterator.next() orelse return error.InvalidArguments;
-                const shard = if (artifact_kind.usesShard())
-                    std.fmt.parseInt(u32, selector.?, 10) catch return error.InvalidArguments
-                else
-                    null;
-                const options = try parseArtifactOptions(iterator);
-                if (options.index_name != null) return error.InvalidArguments;
-                break :artifact try local.common_backup_files.verifyDirectoryIndexArtifact(init.gpa, init.io, .{
-                    .path = path,
-                    .envelope = envelope,
-                    .owner = owner,
-                    .keyring = keyring,
-                    .kind = artifact_kind,
-                    .artifact_id = identity,
-                    .index_name = if (shard == null) selector else null,
-                    .shard = shard,
-                    .lsm_scope = options.lsm_scope,
-                }, options.limit);
-            }
-            if (manifest_kind) |artifact_kind| {
-                const sequence = std.fmt.parseInt(u64, iterator.next() orelse return error.InvalidArguments, 10) catch return error.InvalidArguments;
-                const options = try parseArtifactOptions(iterator);
-                break :artifact try local.common_backup_files.verifyDirectoryManifestArtifact(init.gpa, init.io, .{
-                    .path = path,
-                    .envelope = envelope,
-                    .owner = owner,
-                    .keyring = keyring,
-                    .kind = artifact_kind,
-                    .manifest_id = identity,
-                    .sequence = sequence,
-                    .lsm_scope = options.lsm_scope,
-                    .index_name = options.index_name,
-                }, options.limit);
-            }
-            const lane = std.meta.stringToEnum(local.storage_lsm_backend_wal.Lane, variant) orelse return error.InvalidArguments;
-            const options = try parseArtifactOptions(iterator);
-            break :artifact try local.common_backup_files.verifyDirectoryWalSegment(init.gpa, init.io, .{
-                .path = path,
-                .envelope = envelope,
-                .owner = owner,
-                .keyring = keyring,
-                .lane = lane,
-                .segment = identity,
-                .lsm_scope = options.lsm_scope,
-                .index_name = options.index_name,
-            }, options.limit);
-        };
-        defer init.gpa.free(json);
-        return printVerification(init.io, json);
-    }
     if (std.mem.eql(u8, kind, "export-encrypted-directory")) {
         return exportEncryptedDirectory(init, iterator);
     }
@@ -726,6 +569,163 @@ fn readCohortCut(iterator: *std.process.Args.Iterator) !@import("../data/storage
 
 /// Local directory and artifact operations do not require the server runtime.
 pub fn runLocalStorage(init: std.process.Init, kind: []const u8, iterator: *std.process.Args.Iterator) !void {
+    const verify_checkpoint = std.mem.eql(u8, kind, "verify-directory-checkpoint");
+    const verify_index_checkpoint = std.mem.eql(u8, kind, "verify-directory-index-checkpoint");
+    const verify_wal = std.mem.eql(u8, kind, "verify-directory-wal-segment");
+    const verify_index_wal = std.mem.eql(u8, kind, "verify-directory-index-wal");
+    const verify_index_control = std.mem.eql(u8, kind, "verify-directory-index-control");
+    const verify_source_artifact = std.mem.eql(u8, kind, "verify-directory-source-artifact");
+    const verify_source_control = std.mem.eql(u8, kind, "verify-directory-source-control");
+    const verify_manifest = std.mem.eql(u8, kind, "verify-directory-manifest");
+    const verify_index = std.mem.eql(u8, kind, "verify-directory-index-artifact");
+    if (verify_checkpoint or verify_index_checkpoint or verify_wal or verify_index_wal or verify_index_control or verify_source_control or verify_source_artifact or verify_manifest or verify_index) {
+        const path = iterator.next() orelse return error.InvalidArguments;
+        const envelope_path = if (verify_index_checkpoint or verify_wal or verify_index_wal or verify_index_control or verify_source_control or verify_source_artifact or verify_manifest or verify_index) iterator.next() orelse return error.InvalidArguments else null;
+        const owner = iterator.next() orelse return error.InvalidArguments;
+        const keyring = iterator.next() orelse return error.InvalidArguments;
+        if (path.len == 0 or owner.len == 0 or keyring.len == 0) return error.InvalidArguments;
+        const local = @import("antfly_local_sources");
+        const json = if (verify_checkpoint or verify_index_checkpoint) checkpoint: {
+            var ring: local.common_secret_keyring.Keyring = .{ .alloc = init.gpa, .io = init.io, .path = keyring };
+            const managed: local.storage_lsm_backend.DirectoryKey = .{ .io = init.io, .owner = owner, .provider = ring.provider() };
+            if (verify_index_checkpoint) {
+                const options = try parseArtifactOptions(iterator);
+                const scope = options.lsm_scope orelse return error.InvalidArguments;
+                const name = options.index_name orelse return error.InvalidArguments;
+                if (envelope_path.?.len == 0) return error.InvalidArguments;
+                break :checkpoint try local.storage_db_native_backup.verifyManagedIndexCheckpoint(init.gpa, init.io, path, managed, options.limit, .{
+                    .envelope = envelope_path.?,
+                    .lsm_scope = scope,
+                    .index_name = name,
+                });
+            }
+            const limit = try parseInputLimit(iterator);
+            break :checkpoint try local.storage_db_native_backup.verifyManagedPrimaryCheckpoint(init.gpa, init.io, path, managed, limit);
+        } else artifact: {
+            const envelope = envelope_path orelse return error.InvalidArguments;
+            const variant = iterator.next() orelse return error.InvalidArguments;
+            if (verify_source_artifact) {
+                if (envelope.len == 0 or variant.len != 64) return error.InvalidArguments;
+                var pin: [32]u8 = undefined;
+                _ = std.fmt.hexToBytes(&pin, variant) catch return error.InvalidArguments;
+                if (std.mem.allEqual(u8, &pin, 0) or !std.mem.eql(u8, variant, &std.fmt.bytesToHex(pin, .lower))) return error.InvalidArguments;
+                break :artifact try local.common_backup_files.verifyDirectorySourceArtifact(init.gpa, init.io, .{
+                    .path = path,
+                    .envelope = envelope,
+                    .owner = owner,
+                    .keyring = keyring,
+                    .source_pin = pin,
+                }, try parseInputLimit(iterator));
+            }
+            if (verify_source_control) {
+                const name = std.meta.stringToEnum(local.common_backup_files.DirectorySourceControl.Name, variant) orelse return error.InvalidArguments;
+                if (envelope.len == 0) return error.InvalidArguments;
+                break :artifact try local.common_backup_files.verifyDirectorySourceControl(init.gpa, init.io, .{
+                    .path = path,
+                    .envelope = envelope,
+                    .owner = owner,
+                    .keyring = keyring,
+                    .control_name = name,
+                }, try parseInputLimit(iterator));
+            }
+            if (verify_index_control) {
+                const control_kind = std.meta.stringToEnum(local.common_backup_files.DirectoryIndexWal.Kind, variant) orelse return error.InvalidArguments;
+                const options = try parseArtifactOptions(iterator);
+                if (options.lsm_scope != null or envelope.len == 0) return error.InvalidArguments;
+                break :artifact try local.common_backup_files.verifyDirectoryIndexControl(init.gpa, init.io, .{
+                    .path = path,
+                    .envelope = envelope,
+                    .owner = owner,
+                    .keyring = keyring,
+                    .kind = control_kind,
+                    .index_name = options.index_name,
+                }, options.limit);
+            }
+            const identity = std.fmt.parseInt(u64, iterator.next() orelse return error.InvalidArguments, 10) catch return error.InvalidArguments;
+            const manifest_kind = if (verify_manifest)
+                std.meta.stringToEnum(local.common_backup_files.DirectoryManifestArtifact.Kind, variant) orelse return error.InvalidArguments
+            else
+                null;
+            const zero_id_manifest = if (manifest_kind) |tag| switch (tag) {
+                .sealed, .wal_protection, .unlogged_protection, .wal_current, .wal_checkpoint, .wal_replay => true,
+                .journal, .checkpoint, .descriptor, .next => false,
+            } else false;
+            if (envelope.len == 0 or (!verify_index and (identity == 0) != zero_id_manifest)) return error.InvalidArguments;
+            if (verify_index_wal) {
+                const wal_kind = std.meta.stringToEnum(local.common_backup_files.DirectoryIndexWal.Kind, variant) orelse return error.InvalidArguments;
+                const boundary = iterator.next() orelse return error.InvalidArguments;
+                const prefix: ?usize = if (std.mem.eql(u8, boundary, "--checkpoint-prefix"))
+                    std.fmt.parseInt(usize, iterator.next() orelse return error.InvalidArguments, 10) catch return error.InvalidArguments
+                else
+                    null;
+                if (prefix == 0) return error.InvalidArguments;
+                const committed: ?usize = if (prefix != null or std.mem.eql(u8, boundary, "--frames-only")) null else std.fmt.parseInt(usize, boundary, 10) catch return error.InvalidArguments;
+                const options = try parseArtifactOptions(iterator);
+                if (options.lsm_scope != null) return error.InvalidArguments;
+                break :artifact try local.common_backup_files.verifyDirectoryIndexWal(init.gpa, init.io, .{
+                    .path = path,
+                    .envelope = envelope,
+                    .owner = owner,
+                    .keyring = keyring,
+                    .kind = wal_kind,
+                    .generation = identity,
+                    .committed_bytes = committed,
+                    .checkpoint_prefix = prefix,
+                    .index_name = options.index_name,
+                }, options.limit);
+            }
+            if (verify_index) {
+                const artifact_kind = std.meta.stringToEnum(local.common_backup_files.DirectoryIndexArtifact.Kind, variant) orelse return error.InvalidArguments;
+                const selector = if (artifact_kind == .directory_run or artifact_kind == .index_repair) null else iterator.next() orelse return error.InvalidArguments;
+                const shard = if (artifact_kind.usesShard())
+                    std.fmt.parseInt(u32, selector.?, 10) catch return error.InvalidArguments
+                else
+                    null;
+                const options = try parseArtifactOptions(iterator);
+                if (options.index_name != null) return error.InvalidArguments;
+                break :artifact try local.common_backup_files.verifyDirectoryIndexArtifact(init.gpa, init.io, .{
+                    .path = path,
+                    .envelope = envelope,
+                    .owner = owner,
+                    .keyring = keyring,
+                    .kind = artifact_kind,
+                    .artifact_id = identity,
+                    .index_name = if (shard == null) selector else null,
+                    .shard = shard,
+                    .lsm_scope = options.lsm_scope,
+                }, options.limit);
+            }
+            if (manifest_kind) |artifact_kind| {
+                const sequence = std.fmt.parseInt(u64, iterator.next() orelse return error.InvalidArguments, 10) catch return error.InvalidArguments;
+                const options = try parseArtifactOptions(iterator);
+                break :artifact try local.common_backup_files.verifyDirectoryManifestArtifact(init.gpa, init.io, .{
+                    .path = path,
+                    .envelope = envelope,
+                    .owner = owner,
+                    .keyring = keyring,
+                    .kind = artifact_kind,
+                    .manifest_id = identity,
+                    .sequence = sequence,
+                    .lsm_scope = options.lsm_scope,
+                    .index_name = options.index_name,
+                }, options.limit);
+            }
+            const lane = std.meta.stringToEnum(local.storage_lsm_backend_wal.Lane, variant) orelse return error.InvalidArguments;
+            const options = try parseArtifactOptions(iterator);
+            break :artifact try local.common_backup_files.verifyDirectoryWalSegment(init.gpa, init.io, .{
+                .path = path,
+                .envelope = envelope,
+                .owner = owner,
+                .keyring = keyring,
+                .lane = lane,
+                .segment = identity,
+                .lsm_scope = options.lsm_scope,
+                .index_name = options.index_name,
+            }, options.limit);
+        };
+        defer init.gpa.free(json);
+        return printVerification(init.io, json);
+    }
     if (std.mem.eql(u8, kind, "verify-directory-key")) {
         const path = iterator.next() orelse return error.InvalidArguments;
         const owner = iterator.next() orelse return error.InvalidArguments;

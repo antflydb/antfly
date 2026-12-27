@@ -21,6 +21,8 @@ from dataclasses import asdict, dataclass, fields
 
 from .quepaxa import metadata_role, require_generation_selector
 from .replica_directories import (
+    WORKFLOW_ROLES,
+    workflow_owner,
     group_projection,
     replica_table_path,
     replica_wal_path,
@@ -443,10 +445,11 @@ class EnvelopeDependency:
         if (
             metadata_role(owner) is not None
             or (isinstance(owner, str) and owner.startswith("antfly/metadata-raft/"))
+            or directory.rsplit("/", 1)[-1] in WORKFLOW_ROLES
             or directory == "wal"
             or replica_wal_path(directory)
             or re.search(
-                r"(?:^|/)(?:api-transaction-sessions|data-apply-store|"
+                r"(?:^|/)(?:data-apply-store|"
                 r"data-apply-groups/group-[1-9][0-9]*|metadata-apply-store|"
                 r"replicas/wal|quepaxa-history-archives/(?:[0-9a-f]{64}/)?[1-9][0-9]*-[1-9][0-9]*/wal)\Z",
                 directory,
@@ -606,9 +609,7 @@ class EnvelopeDependency:
                 session = row.get("owner")
                 if not valid_name(session) or (owner is not None and owner != session):
                     raise ValueError("invalid workflow session owner")
-                member = hashlib.sha256(
-                    b"antfly/api-workflow/v1/document/" + session.encode()
-                ).hexdigest()
+                member = workflow_owner(session, "document")
         elif fmt == "lake_cache_key":
             scope, role = "antfly/lake-range-cache/v1", "cache_envelope"
             recovery = "disposable"

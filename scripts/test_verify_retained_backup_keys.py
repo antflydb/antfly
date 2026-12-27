@@ -7669,3 +7669,47 @@ def test_native_stage_checks_roster_through_final_validation(
         if not published:
             assert not (root / "refs").exists()
             assert stage.marker.is_dir()
+
+
+@pytest.mark.parametrize("lite", [False, True])
+def test_standalone_inventory_binds_workflow_roles_to_session(lite):
+    root = "/mount/native"
+    owner = "antfly/data-sessions/v1/" + "a1" * 16
+    roles = {
+        "api-restore-jobs": "restore",
+        "api-research-jobs": "research",
+        "incoming-graph-routes": "incoming_graph",
+    }
+    if not lite:
+        roles.update({"api-repair-jobs": "repair", "api-transaction-sessions": None})
+    copies = [
+        dict(
+            ref=name,
+            path=f"{root}/{name}/directory.key",
+            format="directory_key",
+            owner=hashlib.sha256(
+                f"antfly/api-workflow/v1/{role}/{owner}".encode()
+            ).hexdigest()
+            if role
+            else owner,
+            sha256=hashlib.sha256(name.encode()).hexdigest(),
+        )
+        for name, role in roles.items()
+    ]
+    roster = dict(root=root, session_owner=owner, lite=lite)
+    document = dict(version=1, standalone_workflows=[roster], copies=copies)
+    for parse in (retention.inventory, fleet.local_inventory):
+        assert parse(json.dumps(document)) == copies
+        with pytest.raises(ValueError, match="requires key descriptors"):
+            parse(json.dumps(document), key_descriptors=False)
+        for invalid in (
+            dict(standalone_workflows=[]),
+            dict(standalone_workflows=[roster, roster]),
+            dict(standalone_workflows=[dict(roster, lite=1)]),
+            dict(standalone_workflows=[dict(roster, session_owner=owner[:-1] + "2")]),
+            dict(copies=copies[1:]),
+            dict(copies=[*copies, dict(copies[0], ref="duplicate")]),
+            dict(copies=[dict(copies[0], owner=copies[1]["owner"]), *copies[1:]]),
+        ):
+            with pytest.raises(ValueError, match="standalone workflow"):
+                parse(json.dumps(document | invalid))

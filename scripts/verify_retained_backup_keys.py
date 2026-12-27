@@ -2048,7 +2048,7 @@ def main(argv=None):
     try:
         inventory_generation = recovery_generation(args.inventory.absolute())
         raw = inventory_generation[0].read_bytes()
-        copies = inventory(raw)
+        copies = inventory(raw, key_descriptors=args.require_key_descriptors)
     except (OSError, ValueError) as exc:
         print(f"Invalid retention inventory ({exc})", file=sys.stderr)
         return 2

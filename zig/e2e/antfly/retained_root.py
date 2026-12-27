@@ -310,3 +310,80 @@ def check_retained_root(
         } == {"historical", "current"}
         _verify_fleet_recovery(binary, inventory, both, rings)
     return report
+
+
+def check_workflow_retirement(binary, base, replica, roles, replacement, ring):
+    """Replay the native inventory against independent physical mounts."""
+    inventory = replacement["retention_inventory"]
+    manifest = base / "workflow-inventory.json"
+    manifest.write_text(json.dumps(inventory))
+    scripts = Path(__file__).resolve().parents[3] / "scripts"
+    roots = [str(replica.resolve() / member) for member in roles]
+    command = [
+        sys.executable,
+        scripts / "verify_retained_backup_keys.py",
+        manifest,
+        "--antfly",
+        binary,
+        "--require-key-descriptors",
+        *(v for root in roots for v in ("--directory-envelope-root", root)),
+        "--directory-keyring",
+        ring,
+        "--retiring-key",
+    ]
+    report = base / "workflow-audit.json"
+    plan = base / "workflow-plan.json"
+    for target, expected in (("first", 0), ("second", 1)):
+        audit = subprocess.run([*command, target], capture_output=True, timeout=60)
+        assert audit.stdout, audit.stderr
+        result = json.loads(audit.stdout)
+        assert audit.returncode == expected, [
+            (item.get("ref"), item.get("reason"))
+            for item in result["copies"] + result["directory_envelope_coverage"]
+            if item.get("reason")
+        ]
+        rows = result["copies"]
+        keys = {row["ref"] for row in rows if row["format"] == "directory_key"}
+        assert keys == roles.keys()
+        assert len(rows) >= len(roles) * 3
+        assert all(row["key_dependency"]["key_reference"] == "second" for row in rows)
+        report.write_bytes(audit.stdout)
+        scope = dict(
+            id="workflows",
+            audit="retained-backup-keys",
+            scope=dict(repository_roots=[], directory_envelope_roots=roots),
+            inventory=manifest.name,
+            inventory_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest(),
+            key_dependency_version=1,
+            report=report.name,
+            retiring_keys=[target],
+            retiring_archive_ciphers=[],
+        )
+        plan.write_text(
+            json.dumps(
+                dict(
+                    version=3,
+                    not_before=result["started_at"],
+                    valid_until=(
+                        datetime.now(timezone.utc) + timedelta(minutes=5)
+                    ).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    fleet_retiring_keys=[target],
+                    scopes=[scope],
+                )
+            )
+        )
+        replay = subprocess.run(
+            [sys.executable, scripts / "verify_key_retirement_evidence.py", plan],
+            capture_output=True,
+            timeout=30,
+        )
+        assert replay.returncode == expected, (replay.stdout, replay.stderr)
+        if expected:
+            dependencies = json.loads(replay.stdout)["fleet"]["keys"][0]["dependencies"]
+            assert {item["ref"] for item in dependencies} == {
+                row["ref"] for row in rows
+            }
+    missing = [row for row in inventory["copies"] if row.get("kind") != "wal_current"]
+    manifest.write_text(json.dumps(dict(inventory, copies=missing)))
+    rejected = subprocess.run([*command, "first"], capture_output=True, timeout=60)
+    assert rejected.returncode == 2

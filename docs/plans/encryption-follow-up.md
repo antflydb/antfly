@@ -1944,3 +1944,30 @@ the released v0.3.10 upgrade. The workflow case checked missing identity,
 missing and misplaced envelopes, a partial rotation, unchanged replay,
 and replacement key material under an unchanged key ID. These checks
 cover stopped stores. Live restart still requires the packaged server.
+
+### Retiring a standalone workflow wrapping key
+
+A successful enrollment or rewrap now returns `retention_inventory`.
+Save that JSON object as the inventory for the stopped native workflow
+directories. Compare its absolute root, mode, session owner and roster
+with the independently approved replica before pinning its SHA-256.
+The inventory lists the per-role envelopes, authenticated WAL protection
+markers, current indexes and any checkpoint or replay indexes. A dry run
+does not publish a retirement inventory.
+
+Run `scripts/verify_retained_backup_keys.py` on this inventory with
+`--require-key-descriptors`, `--directory-keyring`, the candidate
+`--retiring-key` and one `--directory-envelope-root` per native role
+directory. For fleet replay pin the same roots and inventory digest in
+a local scope with `key_dependency_version` set to 1. A missing role,
+wrong session-derived owner, missing WAL control or stale digest fails
+verification. Recapture evidence after a restart that changes the WAL.
+Include document volumes, Lite files, table stores and retained media
+in their own scopes. A clear workflow audit alone cannot authorize
+fleet retirement.
+
+The stopped v0.3.10 upgrade fixture checked the five mounted roles
+through both audit commands. The predecessor was clear within that
+scope. The successor was required by every envelope and WAL control.
+The test rejected a missing current WAL control and failed preflight
+on a corrupt replay index before changing the first envelope.

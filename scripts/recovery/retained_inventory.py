@@ -28,6 +28,7 @@ from recovery.replica_directories import (
     replica_wal_path,
     table_owners,
     raft_catalog_location,
+    validate_workflow_inventory,
 )
 from recovery.quepaxa_journals import SELECTOR_NAME, transfer_member
 from recovery.quepaxa import (
@@ -324,7 +325,7 @@ def valid_cache_owner(owner):
     )
 
 
-def inventory(raw):
+def inventory(raw, *, key_descriptors=None):
     manifest = json.loads(raw, object_pairs_hook=unique_fields)
     if (
         not isinstance(manifest, dict)
@@ -676,6 +677,11 @@ def inventory(raw):
     for copy in copies:
         if "control_ref" in copy and copy["control_ref"] not in controls:
             raise ValueError(f"unknown index WAL control reference for {copy['ref']}")
+    if manifest.get("standalone_workflows") and key_descriptors is False:
+        raise ValueError(
+            "standalone workflow audit requires key descriptors and WAL coverage"
+        )
+    validate_workflow_inventory(manifest.get("standalone_workflows", []), copies)
     return copies
 
 
