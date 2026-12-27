@@ -320,10 +320,23 @@ func testLocalNativeGCSExtraction(t *testing.T, options nativeCorpusSmokeOptions
 		run := func(action, pipeline string, extra ...string) string {
 			var out bytes.Buffer
 			args := []string{"--action", action, "--pipeline", pipeline, "--url", endpoint, "--table", "gcs_e2e", "--state", root}
-			if err := runMigration(append(args, extra...), &out); err != nil {
-				t.Fatalf("%s: %v", action, err)
+			deadline := time.Now().Add(time.Minute)
+			for {
+				err := runMigration(append(args, extra...), &out)
+				if err == nil {
+					return out.String()
+				}
+				// Candidate qualification can finish while the source index
+				// is publishing. Only repeat its read-only preflight failure.
+				if !errors.Is(err, errMigrationSourcePending) || time.Now().After(deadline) {
+					t.Fatalf("%s: %v", action, err)
+				}
+				select {
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				case <-time.After(200 * time.Millisecond):
+				}
 			}
-			return out.String()
 		}
 		run("stage", "v2", "--reader-config", readerConfig, "--recovery-model", "test/recovery@"+strings.Repeat("b", 40), "--source-connection", "gcs-e2e", "--inference-url", inferenceURL)
 		job := run("start", "v2")
