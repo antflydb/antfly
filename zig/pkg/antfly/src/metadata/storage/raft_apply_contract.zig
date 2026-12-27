@@ -705,33 +705,7 @@ pub const CatalogProjectionRequest = union(enum) {
     managed_raft_bootstrap_ticket: @import("../managed_table_file.zig").TicketRequest,
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        if (try source.next() != .object_begin) return error.UnexpectedToken;
-        const tag = selected: {
-            const token = try source.nextAllocMax(allocator, .alloc_if_needed, options.max_value_len.?);
-            const name = switch (token) {
-                inline .string, .allocated_string => |name| name,
-                else => return error.UnexpectedToken,
-            };
-            defer if (token == .allocated_string) allocator.free(name);
-            break :selected std.meta.stringToEnum(std.meta.Tag(@This()), name) orelse return error.UnknownField;
-        };
-        var result: @This() = undefined;
-        switch (tag) {
-            inline else => |selected| try parseProjectionPayload(&result, selected, allocator, source, options),
-        }
-        if (try source.next() != .object_end) return error.UnexpectedToken;
-        return result;
-    }
-
-    // Debug codegen otherwise reserves independent parser temporaries for
-    // every payload in one frame, even though a request selects only one.
-    noinline fn parseProjectionPayload(out: *@This(), comptime tag: std.meta.Tag(@This()), allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !void {
-        const Payload = @FieldType(@This(), @tagName(tag));
-        const value: Payload = if (Payload == void) empty: {
-            if (try source.next() != .object_begin or try source.next() != .object_end) return error.UnexpectedToken;
-            break :empty {};
-        } else try std.json.innerParse(Payload, allocator, source, options);
-        out.* = @unionInit(@This(), @tagName(tag), value);
+        return @import("../../system_catalog/tagged_request.zig").parse(@This(), allocator, source, options);
     }
 };
 

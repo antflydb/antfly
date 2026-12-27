@@ -544,6 +544,10 @@ pub const Call = union(enum) {
         return result;
     }
 
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return @import("tagged_request.zig").parse(@This(), allocator, source, options);
+    }
+
     pub fn policy(self: @This()) Policy {
         return operation_policy.definition(std.meta.activeTag(self));
     }
