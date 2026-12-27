@@ -2252,3 +2252,16 @@ tests passed. The clustered range case now exercises score access after
 grant withdrawal. It was collected but still needs a rebuilt server, as
 do the historical server cases. Hosted CI and live quorum activation
 remain separate checks.
+
+### Managed checkpoint approvals after voter replacement
+
+At `b72c5f47fb` replacing an intent and publishing its floor clear
+receipts under the exact metadata and data group prefix. Previously
+a three-to-two voter transition left the departed voter's receipt in
+storage, which could make the next checkpoint unrestorable. The regression
+failed before the fix. On macOS arm64, stripped baseline Debug passed
+all 52 tests in `antfly-managed-raft-proof-test`. A DocStore test synced
+and reopened before and after cleanup, then counted zero receipts for
+the target and three each for two neighboring groups. This covers the
+transaction and persistence boundaries. Live quorum changes still need
+cluster qualification.
