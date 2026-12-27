@@ -1087,6 +1087,23 @@ recomputes this commitment before publishing the dependency manifest.
 Recollect audits that lack descriptors for active spools. A released
 directory must have a matching scope tombstone and no remaining key.
 
+Native restores can use several independently wrapped keys for one
+restore scope. Each entry in `restore_spools` starts with the 64 lowercase
+hex digits of the scope. The transfer key uses the scope alone. A suffix
+identifies the other keys where present.
+
+| Suffix | Material protected |
+| --- | --- |
+| `.legacy-manifest` | Locally verified identity of a legacy native manifest |
+| `.store`, `.change-journal` | Logical input files and their download progress |
+| `.vectors-working`, `.vectors-staged`, `.vectors` | Vector files in the working tree, staged decoder and published decoder |
+
+Logical inputs can exist without a transfer key at the work root. A
+published vector tree can share files with the working tree. Keep both
+locations in the audit while they exist, even when the key digests match.
+The verifier passes the original scope to Antfly for every key. Resume
+the restore to authenticate the staged data before approving a restart.
+
 The verifier rejects missing, duplicate, unknown or overlapping classifications.
 It checks root coverage even in scopes without live voters. A successful
 `fleet.voter_recovery` reports the number of recovered live stores in

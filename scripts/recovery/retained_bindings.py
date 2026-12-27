@@ -45,6 +45,7 @@ from .key_dependency import (
     quepaxa_package_digest,
     raft_transfer_roles,
     raft_wrapper_cipher_fields,
+    restore_spool_slot,
 )
 from .managed_generations import SELECTOR, selector_cut
 from .standby_seed import SEEDS
@@ -223,10 +224,19 @@ def directory_bindings(item, row):
         return
     index_format = None
     if fmt == "directory_key":
-        for scope, spool in row.get("restore_spools", {}).items():
+        for slot, spool in row.get("restore_spools", {}).items():
+            scope, role = restore_spool_slot(slot)
+            # A published decoder can hard-link its working vector tree.
+            # Other envelopes have independent identities, even in one scope.
+            identity = scope + ".vectors" if role.startswith("vectors") else slot
             yield (
                 spool["sha256"],
-                ("restore_spool_key", item["owner"], scope, spool["wrapping_key_id"]),
+                (
+                    "restore_spool_key",
+                    item["owner"],
+                    identity,
+                    spool["wrapping_key_id"],
+                ),
             )
         digest = item["sha256"]
         index_format = row.get("index_format")

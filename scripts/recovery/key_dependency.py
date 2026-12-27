@@ -1398,6 +1398,41 @@ def restore_decoder_owner(scope, primary_owner):
     ).hexdigest()
 
 
+# The engine opens separate envelopes under one authenticated 32-byte scope.
+# Keep the plain scope for the original transfer key. Every other slot names
+# one fixed on-disk location, including both links of a retained vector tree.
+_RESTORE_SPOOL_PATHS = {
+    "": (".materializing", ()),
+    "legacy-manifest": (".materializing", ("legacy-manifest",)),
+    "store": (".materializing", ("logical-inputs", "store.bin")),
+    "change-journal": (".materializing", ("logical-inputs", "change-journal.bin")),
+    "vectors-working": (".materializing", ("files", ".restore-vector-spool")),
+    "vectors-staged": (".restore-stage-0-{scope}", (".restore-vector-spool",)),
+    "vectors": ("", (".restore-vector-spool",)),
+}
+
+
+def restore_spool_slot(slot):
+    if isinstance(slot, str):
+        scope, dot, role = slot.partition(".")
+        if (
+            re.fullmatch("[0-9a-f]{64}", scope)
+            and (not dot or role)
+            and role in _RESTORE_SPOOL_PATHS
+        ):
+            return scope, role
+    raise ValueError("invalid restore spool slot")
+
+
+def restore_spool_paths(table, slot):
+    scope, role = restore_spool_slot(slot)
+    suffix, parts = _RESTORE_SPOOL_PATHS[role]
+    root = table.with_name(
+        "table-db.restore-source-" + scope + suffix.format(scope=scope)
+    )
+    return root, root.joinpath(*parts, "source.spool.key")
+
+
 def restore_spool_descriptors(copy, *, owner=None):
     """Reconstruct every restore progress owner from its enrolled primary."""
     if "restore_spools" not in copy:
@@ -1411,18 +1446,24 @@ def restore_spool_descriptors(copy, *, owner=None):
         raise ValueError("unexpected restore spool evidence")
     primary = EnvelopeDependency.read(copy, "directory_key", owner=owner, required=True)
     descriptors = {}
-    for scope, proof in spools.items():
+    for slot, proof in spools.items():
+        scope, _ = restore_spool_slot(slot)
         if (
-            not isinstance(scope, str)
-            or not re.fullmatch("[0-9a-f]{64}", scope)
-            or not isinstance(proof, dict)
+            not isinstance(proof, dict)
+            or proof.keys()
+            != {
+                "format",
+                "sha256",
+                "wrapping_key_id",
+                "envelope_cipher",
+                "key_dependency",
+            }
             or proof.get("format") != "restore_spool_key"
-            or not isinstance(proof.get("sha256"), str)
-            or not re.fullmatch("[0-9a-f]{64}", proof["sha256"])
+            or not valid_source_pin(proof.get("sha256"))
         ):
             raise ValueError("invalid restore spool identity")
         member = restore_decoder_owner(scope, primary.member)
-        descriptors[scope] = EnvelopeDependency.read(
+        descriptors[slot] = EnvelopeDependency.read(
             proof,
             "restore_spool_key",
             required=True,

@@ -506,11 +506,11 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
         elif fmt == "directory_index_artifact":
             suites = suite(copy.get("index_cipher"), RUN_CIPHERS.values())
         elif fmt == "directory_key":
-            for scope, descriptor in spools.items():
+            for slot, descriptor in spools.items():
                 add(
                     "restore_spool",
                     descriptor.key_reference,
-                    scope,
+                    slot,
                     {descriptor.cipher},
                     descriptor=descriptor,
                 )

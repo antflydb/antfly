@@ -586,6 +586,257 @@ def test_spool_retirement_is_independent_of_the_live_directory(spool_row):
     assert spool["recovery"] == "cold_reopen_and_read"
 
 
+def _native_spools(group, row, state):
+    # These are physical writer paths from restore_native_logical,
+    # restore_materialization and restore_vector_spool, independent of the reader.
+    scope = "a" * 64
+    source = group / ("table-db.restore-source-" + scope)
+    work = group / (source.name + ".materializing")
+    template = row["restore_spools"].pop(scope)
+    keys = {}
+
+    def file(path, data):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+    def key(root, suffix, role):
+        path = root / "source.spool.key"
+        slot = scope + suffix
+        if not path.exists():
+            file(path, role.encode())
+        keys[slot] = path
+        row["restore_spools"][slot] = dict(
+            template,
+            sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+            wrapping_key_id=role,
+            key_dependency=dict(template["key_dependency"], key_reference=role),
+        )
+
+    file(group / "table-db/directory.key", b"live")
+    file(work / "native-generation.json", b"manifest")
+    key(work / "legacy-manifest", ".legacy-manifest", "legacy")
+    file(work / "legacy-manifest/identity.enc", bytes(80))
+    for role in ("store", "change-journal"):
+        part = work / "logical-inputs" / (role + ".bin")
+        key(part, "." + role, role)
+        file(part / "source.afb.enc", bytes(128))
+        file(part / "progress", bytes(64))
+    if state == "logical":
+        return keys
+    key(work, "", "transfer")
+    file(work / "progress-vectors.enc", bytes(128))
+    vectors = work / "files/.restore-vector-spool"
+    if state in ("working", "linked"):
+        key(vectors, ".vectors-working", "vectors")
+        file(vectors / "scope.enc", bytes(40))
+        file(vectors / ("a" * 64) / "body.enc", bytes(128))
+    if state != "working":
+        decoder = source
+        suffix = ".vectors"
+        if state == "staged":
+            decoder = group / (source.name + ".restore-stage-0-" + scope)
+            suffix = ".vectors-staged"
+        file(decoder / "directory.key", b"archived")
+        file(decoder / "restore-source.scope", bytes.fromhex(scope))
+        file(decoder / "restore-source.native-manifest", b"manifest")
+        tree = decoder / vectors.name
+        if state == "linked":
+            import os
+
+            shutil.copytree(vectors, tree, copy_function=os.link)
+        else:
+            file(tree / "scope.enc", bytes(40))
+            file(tree / ("a" * 64) / "body.enc", bytes(128))
+        key(tree, suffix, "vectors")
+    return keys
+
+
+@pytest.mark.parametrize(
+    "state", ["logical", "working", "staged", "published", "linked"]
+)
+@pytest.mark.parametrize("narrow", [False, True])
+def test_restore_spools_follow_each_native_key_across_publication(
+    tmp_path, spool_row, state, narrow
+):
+    from recovery.generations import current_generations
+    from recovery.retained_bindings import retention_conflict
+    from recovery.retained_dependencies import retained_dependencies
+    from recovery.retained_inventory import (
+        directory_envelope_members,
+        restore_spool_inventory,
+        table_sibling_snapshot,
+    )
+    from recovery.snapshots import (
+        SnapshotPaths,
+        MountedGenerations,
+        check_mounts,
+        verify_mounted_files,
+    )
+
+    group = tmp_path / "group-6"
+    table = group / "table-db"
+    root = table if narrow else group
+    keys = _native_spools(group, spool_row, state)
+    _, pins = table_sibling_snapshot(table)
+    assert restore_spool_inventory(pins) == {table: keys}
+    assert restore_spool_inventory(directory_envelope_members(group)[2]) == {
+        table: keys
+    }
+    uses = retained_dependencies(spool_row, False, owner="primary").components
+    assert {use.member for use in uses if use.role == "restore_spool"} == keys.keys()
+    assert {use.key_reference for use in uses} == {
+        "current",
+        *(k.read_text() for k in keys.values()),
+    }
+
+    paths = SnapshotPaths()
+    for path in group.rglob("directory.key"):
+        item = dict(
+            path=str(path),
+            format="directory_key",
+            sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+            owner="primary" if path.parent == table else "archived",
+        )
+        if path.parent == table:
+            spool_row.update(
+                status="requires_key",
+                expected_sha256=item["sha256"],
+                object_id="b" * 32,
+            )
+            assert retention_conflict([item], [spool_row]) is None
+        paths.register(tmp_path, item, spool_row if path.parent == table else {})
+    policy = dict(directory_envelope_roots=[str(root)], repository_roots=[])
+    owners = check_mounts([("local", policy, paths.paths)], {"local"})
+    generations = MountedGenerations()
+
+    def verify():
+        return verify_mounted_files(
+            owners, {"local"}, paths.envelopes, inventory=paths, generations=generations
+        )
+
+    assert verify()["verified_payloads"] == len(keys)
+    assert current_generations(pins.items())
+    generations.check()
+    last = keys[next(reversed(keys))]
+    last.write_bytes(b"changed after verification")
+    assert not current_generations(pins.items())
+    with pytest.raises(ValueError, match="changed during verification"):
+        generations.check()
+    generations = MountedGenerations()
+    with pytest.raises(ValueError, match="differs from audit"):
+        verify()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "root",
+        "legacy",
+        "store",
+        "journal",
+        "payload",
+        "marker",
+        "unknown",
+        "moved",
+        "released",
+    ],
+)
+def test_nested_spool_keys_cannot_be_lost_on_retry(tmp_path, spool_row, change):
+    from recovery.retained_inventory import table_sibling_snapshot
+
+    group = tmp_path / "group-6"
+    scope = "a" * 64
+    keys = _native_spools(group, spool_row, "linked")
+    work = keys[scope].parent
+    if change == "payload":
+        keys[scope + ".store"].with_name("source.afb.enc").unlink()
+    elif change == "marker":
+        keys[scope + ".vectors"].with_name("scope.enc").write_bytes(bytes(39))
+    elif change == "unknown":
+        (work / "logical-inputs/another.bin").mkdir()
+        (work / "logical-inputs/another.bin/source.spool.key").write_bytes(b"other")
+    elif change == "moved":
+        keys[scope + ".vectors-working"].rename(work / "source.spool.key.next")
+    elif change == "released":
+        (work / "restore-source.released").write_bytes(bytes.fromhex(scope))
+    else:
+        suffix = {
+            "root": "",
+            "legacy": ".legacy-manifest",
+            "store": ".store",
+            "journal": ".change-journal",
+        }[change]
+        keys[scope + suffix].unlink()
+    with pytest.raises(ValueError):
+        table_sibling_snapshot(group / "table-db")
+
+
+def test_collector_verifies_every_slot_with_the_same_scope(
+    tmp_path, spool_row, monkeypatch
+):
+    from types import SimpleNamespace
+    import verify_retained_backup_keys as audit
+    from recovery.retained_inventory import table_sibling_snapshot
+
+    group = tmp_path / "group-6"
+    table = group / "table-db"
+    keys = _native_spools(group, spool_row, "working")
+    pin = hashlib.sha256((table / "directory.key").read_bytes()).hexdigest()
+    item = dict(
+        ref="t",
+        format="directory_key",
+        path=str(table / "directory.key"),
+        owner="primary",
+        sha256=pin,
+    )
+    proofs = spool_row.pop("restore_spools")
+    keyring = tmp_path / "ring"
+    keyring.write_text("{}")
+    args = SimpleNamespace(
+        inventory=tmp_path / "inventory",
+        retiring_keys={"change-journal"},
+        antfly="fixture",
+        file_keyring=None,
+        archive_keyring=None,
+        directory_keyring=str(keyring),
+        max_input_bytes=None,
+        timeout=20,
+        spool_pins={table: (keys, table_sibling_snapshot(table)[1])},
+    )
+    seen = []
+    replace = False
+
+    def scan(command, timeout):
+        if command[2] == "verify-directory-key":
+            return dict(
+                spool_row,
+                sha256=pin,
+                index_format="graph",
+                required_wal_cipher="aes256-gcm",
+                store_id="b" * 32,
+            )
+        assert command[2] == "verify-restore-spool-key"
+        assert command[4:6] == ["primary", "a" * 64]
+        seen.append(command[3])
+        if replace:
+            command[3].write_bytes(b"changed")
+        (slot,) = [s for s, k in keys.items() if k == command[3]]
+        return proofs[slot]
+
+    monkeypatch.setattr(audit, "native_report", scan)
+    result = audit.verify(item, args, {})
+    assert result["status"] == "requires_key"
+    assert set(seen) == set(keys.values()) and len(seen) == len(keys)
+    assert result["restore_spools"] == proofs
+    store = proofs["a" * 64 + ".store"]
+    expected = store["sha256"]
+    store["sha256"] = proofs["a" * 64 + ".change-journal"]["sha256"]
+    assert audit.verify(item, args, {})["status"] == "unverified"
+    store["sha256"] = expected
+    replace = True
+    assert audit.verify(item, args, {})["reason"] == "source_changed"
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -600,6 +851,8 @@ def test_spool_retirement_is_independent_of_the_live_directory(spool_row):
         "recovery",
         "omitted",
         "parent",
+        "bad_slot",
+        "nested",
     ],
 )
 def test_spool_descriptor_requires_authenticated_primary_and_scope(spool_row, change):
@@ -619,6 +872,10 @@ def test_spool_descriptor_requires_authenticated_primary_and_scope(spool_row, ch
         del proof["key_dependency"]
     elif change == "parent":
         del spool_row["key_dependency"]
+    elif change == "bad_slot":
+        spools["a" * 64 + ".../store.bin"] = spools.pop("a" * 64)
+    elif change == "nested":
+        proof["wrappers"] = [{"wrapping_key_id": "hidden"}]
     else:
         proof["key_dependency"][change] = "other"
     with pytest.raises(ValueError):
@@ -687,13 +944,60 @@ def test_restart_pins_restore_sources_until_observation(voter, missing):
     assert not current_generations(observed)
 
 
+def test_restart_rechecks_nested_logical_keys_after_recovery(tmp_path, spool_row):
+    from recovery.restart_files import RestartFiles
+
+    group = tmp_path / "group-8"
+    keys = _native_spools(group, spool_row, "logical")
+    primary = group / "table-db/directory.key"
+    item = dict(
+        ref="p",
+        path=str(primary),
+        format="directory_key",
+        owner="primary",
+        sha256=hashlib.sha256(primary.read_bytes()).hexdigest(),
+    )
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(json.dumps(dict(version=1, copies=[item])))
+    mount = dict(
+        id="local",
+        audit="retained-backup-keys",
+        inventory=inventory.name,
+        inventory_sha256=hashlib.sha256(inventory.read_bytes()).hexdigest(),
+    )
+    use = dict(
+        cluster="ring",
+        voter="a",
+        scope_id="local",
+        ref="p",
+        envelope_sha256=item["sha256"],
+    )
+    uses = {"live": [use]}
+    for slot, proof in spool_row["restore_spools"].items():
+        uses[proof["wrapping_key_id"]] = [
+            dict(use, restore_scope=slot, spool_sha256=proof["sha256"])
+        ]
+    files = RestartFiles(tmp_path, [mount])
+    files.check("ring", ["a"], uses)
+    files.check("ring", ["a"], uses)
+    with pytest.raises(ValueError, match="unlisted restart"):
+        files.check("ring", ["a"], dict(uses, store=[]))
+    keys["a" * 64 + ".store"].write_bytes(b"replaced")
+    with pytest.raises(ValueError, match="differs from audit"):
+        files.check("ring", ["a"], uses)
+
+
 @pytest.mark.parametrize("change", ["omit", "substitute", "stale", "different_owner"])
-def test_fleet_replays_the_restore_spool_cut(tmp_path, spool_row, change):
+@pytest.mark.parametrize("suffix", ["", ".change-journal", ".vectors-working"])
+def test_fleet_replays_the_restore_spool_cut(tmp_path, spool_row, change, suffix):
     from recovery.index_controls import secondary_commitment
     from recovery.retained_inventory import restore_spool_commitment
     from verify_key_retirement_evidence import match_local_inventory
 
     root = tmp_path / "group-5/table-db"
+    slot = "a" * 64 + suffix
+    proofs = spool_row["restore_spools"]
+    proofs[slot] = proofs.pop("a" * 64)
     item = dict(
         ref="primary",
         path=str(root / "directory.key"),
@@ -725,11 +1029,14 @@ def test_fleet_replays_the_restore_spool_cut(tmp_path, spool_row, change):
         )
 
     bindings = replay()
-    assert ("b" * 64, ("restore_spool_key", "primary", "a" * 64, "earlier")) in bindings
+    assert (
+        "b" * 64,
+        ("restore_spool_key", "primary", slot.removesuffix("-working"), "earlier"),
+    ) in bindings
     if change == "omit":
         del spool_row["restore_spools"]
     elif change == "substitute":
-        spool_row["restore_spools"]["a" * 64]["sha256"] = "f" * 64
+        spool_row["restore_spools"][slot]["sha256"] = "f" * 64
     elif change == "stale":
         del coverage["restore_spools_sha256"]
     else:

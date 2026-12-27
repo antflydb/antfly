@@ -38,7 +38,11 @@ from .index_controls import (
     frozen_index_controls,
     index_restart_controls,
 )
-from .key_dependency import quepaxa_package_digest, validate_wal_owner
+from .key_dependency import (
+    quepaxa_package_digest,
+    restore_spool_paths,
+    validate_wal_owner,
+)
 from .quepaxa import (
     Shard,
     applied_checkpoint,
@@ -551,16 +555,8 @@ class RestartFiles:
                             digest,
                         )
                     if "restore_scope" in use:
-                        scope = use["restore_scope"]
-                        if not re.fullmatch("[0-9a-f]{64}", scope):
-                            raise ValueError("invalid spool scope")
-                        expect(
-                            directory.with_name(
-                                f"table-db.restore-source-{scope}.materializing"
-                            )
-                            / "source.spool.key",
-                            use["spool_sha256"],
-                        )
+                        _, key = restore_spool_paths(directory, use["restore_scope"])
+                        expect(key, use["spool_sha256"])
                 if wal := replica_wal_path(directory):
                     table_groups.add(
                         directory.parents[2 if wal["raft"] or wal["generation"] else 1]

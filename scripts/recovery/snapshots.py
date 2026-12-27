@@ -58,6 +58,7 @@ from recovery.key_dependency import (
     checkpoint_run_ids,
     quepaxa_package_digest,
     restore_decoder_owner,
+    restore_spool_paths,
 )
 from recovery.quepaxa_journals import (
     HISTORY_PACKAGE,
@@ -637,15 +638,12 @@ class SnapshotPaths:
                 raise ValueError("invalid mounted restore spool owner")
             return
         scopes = {}
-        for scope, proof in audit.get("restore_spools", {}).items():
-            if len(scope) != 64 or any(c not in "0123456789abcdef" for c in scope):
-                raise ValueError("invalid mounted restore spool scope")
-            work = table.with_name(f"table-db.restore-source-{scope}.materializing")
-            self.paths.add(work)
-            key = work / "source.spool.key"
+        for slot, proof in audit.get("restore_spools", {}).items():
+            root, key = restore_spool_paths(table, slot)
+            self.paths.add(root)
             if self.payloads.setdefault(key, proof["sha256"]) != proof["sha256"]:
                 raise ValueError("conflicting mounted restore spool digest")
-            scopes[scope] = key
+            scopes[slot] = key
         if self.restore_spools.setdefault(table, scopes) != scopes:
             raise ValueError("conflicting mounted restore spool inventory")
 

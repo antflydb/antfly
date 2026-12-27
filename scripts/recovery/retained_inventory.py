@@ -81,6 +81,7 @@ from recovery.managed_generations import (
     track_managed_member,
 )
 from recovery.key_dependency import (
+    restore_spool_paths,
     valid_source_pin,
     valid_name,
     valid_snapshot_pin,
@@ -902,13 +903,22 @@ RESTORE_DECODER_STAGE = re.compile(
     r"table-db\.restore-source-([0-9a-f]{64})\.restore-stage-0-\1"
 )
 PRIMARY_SPOOL = ".restore-primary-spool"
+VECTOR_SPOOL = ".restore-vector-spool"
 # FileCipher seals an empty scope marker with a 24-byte salt and a GCM tag.
 PRIMARY_MARKER_BYTES = 24 + 16
 
 
 def primary_spool_member(path):
     """Track all encrypted parts, even outside a full payload walk."""
-    if PRIMARY_SPOOL in path.parts[-3:]:
+    if PRIMARY_SPOOL in path.parts[-3:] or VECTOR_SPOOL in path.parts[-3:]:
+        return True
+    if (
+        path.parent.name == "legacy-manifest"
+        and path.parents[1].name.startswith("table-db.restore-source-")
+    ) or (
+        "logical-inputs" in path.parts[-3:]
+        and any(p.startswith("table-db.restore-source-") for p in path.parts[-4:])
+    ):
         return True
     # A released decoder or materialization is a tombstone. Include even
     # unrecognized immediate children so a stale payload cannot be hidden by
@@ -1107,17 +1117,104 @@ def _restore_directories(generations, *, materializing, group=None):
         raise ValueError("released restore directory still contains retained members")
 
 
+def _restore_file(path, generations, *, size=None):
+    if (
+        path not in generations
+        or (size is not None and generations[path][2] != size)
+        or not stat.S_ISREG(path.lstat().st_mode)
+    ):
+        raise ValueError("missing or malformed restore spool member")
+
+
+def _vector_spool_slot(tree, generations):
+    """Match restore_vector_spool.openTree, retainTree and decoder publication."""
+    decoder = tree.parent
+    working = decoder.name == "files"
+    source = decoder.parent if working else decoder
+    match = RESTORE_SOURCE.fullmatch(source.name)
+    if match and bool(match[2]) == working:
+        role = "vectors-working" if working else "vectors"
+    elif not working and (match := RESTORE_DECODER_STAGE.fullmatch(source.name)):
+        role = "vectors-staged"
+    else:
+        raise ValueError("invalid restore vector spool location")
+    if (
+        source / "restore-source.released" in generations
+        or decoder / "restore-source.released" in generations
+        or decoder / PRIMARY_SPOOL in generations
+    ):
+        raise ValueError("invalid restore vector spool location")
+    _restore_file(tree / "scope.enc", generations, size=PRIMARY_MARKER_BYTES)
+    if not working or decoder / "restore-source.scope" in generations:
+        _check_restore_scope(decoder / "restore-source.scope", match[1], generations)
+        _restore_file(decoder / "directory.key", generations)
+        # Without a native manifest the immutable vector file list is
+        # authenticated separately by the legacy logical decoder.
+        manifest = decoder / "restore-source.native-manifest"
+        inventory = tree / "inventory.enc"
+        if manifest not in generations and inventory not in generations:
+            # loadRetainedNativeManifest also reads a previously committed
+            # manifest beside the work journal.
+            work = source.with_name(f"table-db.restore-source-{match[1]}.materializing")
+            manifest = work / "native-generation.json"
+        if manifest in generations:
+            _restore_file(manifest, generations)
+            if not generations[manifest][2]:
+                raise ValueError("empty restore vector manifest")
+        else:
+            _restore_file(inventory, generations)
+            if generations[inventory][2] <= PRIMARY_MARKER_BYTES + 12:
+                raise ValueError("incomplete restore vector inventory")
+    return source.parent / "table-db", f"{match[1]}.{role}"
+
+
 def restore_spool_inventory(generations):
-    """Require a committed key for each unfinished protected materialization."""
-    pending = {path for path in generations if path.name.startswith("source.spool.key")}
+    """Account for each independent progress, logical input and vector key."""
+    pending = set()
+    work_members = {}
     tables = {}
-    for path, scope in _restore_directories(generations, materializing=True):
-        key = path / "source.spool.key"
-        if key not in generations:
+
+    def enroll(table, slot):
+        _, key = restore_spool_paths(table, slot)
+        if not live_table_root(table) or key not in generations:
             raise ValueError("missing restore spool key")
-        pending.remove(key)
-        tables.setdefault(path.parent / "table-db", {})[scope] = key
-    if pending:
+        _restore_file(key, generations)
+        tables.setdefault(table, {})[slot] = key
+
+    for path in generations:
+        if path.name.startswith("source.spool.key"):
+            pending.add(path)
+        if path.parent.name.endswith(".materializing"):
+            work_members.setdefault(path.parent, set()).add(path.name)
+        if path.name == VECTOR_SPOOL:
+            enroll(*_vector_spool_slot(path, generations))
+
+    for work, scope in _restore_directories(generations, materializing=True):
+        table = work.parent / "table-db"
+        members = work_members.get(work, set())
+        # pinLegacyNativeForOwner and stepPinnedPart each open an independent
+        # envelope. Logical-only restores need no root progress key.
+        if "legacy-manifest" in members:
+            enroll(table, scope + ".legacy-manifest")
+            _restore_file(work / "legacy-manifest/identity.enc", generations, size=80)
+        if "logical-inputs" in members:
+            _restore_file(work / "native-generation.json", generations)
+            for role in ("store", "change-journal"):
+                part = work / "logical-inputs" / (role + ".bin")
+                if role == "store" or part in generations:
+                    enroll(table, scope + "." + role)
+                    _restore_file(part / "source.afb.enc", generations)
+        if not members.intersection(
+            {"legacy-manifest", "logical-inputs"}
+        ) or members - {
+            "legacy-manifest",
+            "logical-inputs",
+            "native-generation.json",
+            "backup-seal-receipt.json",
+        }:
+            enroll(table, scope)
+
+    if pending != {key for slots in tables.values() for key in slots.values()}:
         raise ValueError("unaccounted restore spool key")
     return tables
 
@@ -1145,8 +1242,16 @@ def table_sibling_snapshot(table):
     expected.update(
         key for root, _, key in restore_primary_envelopes(generations) if root == group
     )
-    if restore_spool_inventory(generations).keys() - {table}:
+    spools = restore_spool_inventory(generations)
+    if spools.keys() - {table}:
         raise ValueError("unexpected nested restore spool")
+    # An archived primary may have its own directory envelope beside the
+    # vector tree before the decoder moves to its published name.
+    for key in spools.get(table, {}).values():
+        if key.parent.name == VECTOR_SPOOL:
+            directory_key = key.parents[1] / "directory.key"
+            if directory_key in generations:
+                expected.add(directory_key)
     if envelopes != expected or not required <= envelopes:
         raise ValueError("incomplete table sibling coverage")
     cache = {}

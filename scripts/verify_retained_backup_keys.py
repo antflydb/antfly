@@ -107,6 +107,7 @@ from recovery.key_dependency import (
     quepaxa_transfer,
     raft_wrapper_cipher_fields,
     raft_wrapper_suites,
+    restore_spool_slot,
     source_artifact_cipher,
     valid_cipher_count,
     validate_wrapper_layers,
@@ -1499,7 +1500,8 @@ def verify(copy, args, verified_sources, blob_reports=None):
             if table in getattr(args, "spool_pins", {}):
                 keys, pins = args.spool_pins[table]
                 spools = {}
-                for scope, path in sorted(keys.items()):
+                for slot, path in sorted(keys.items()):
+                    scope, _ = restore_spool_slot(slot)
                     digest = pin_inventory_file(path, pins[path], {})[1]
                     proof = native_report(
                         [
@@ -1518,9 +1520,11 @@ def verify(copy, args, verified_sources, blob_reports=None):
                         or proof["sha256"] != digest
                     ):
                         raise ValueError("restore spool identity mismatch")
-                    spools[scope] = proof
+                    spools[slot] = proof
                     observed.append((path, pins[path]))
                 if spools:
+                    if not current_generations(observed):
+                        return {"status": "unverified", "reason": "source_changed"}
                     compaction["restore_spools"] = spools
         elif fmt == "aflite":
             if (
