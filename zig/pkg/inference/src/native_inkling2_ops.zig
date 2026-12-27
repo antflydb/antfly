@@ -99,6 +99,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     var speculative_k: u32 = dspark.proposal_rows;
     var prefill_rows: u32 = 1;
     var prompt_file: ?[]const u8 = null;
+    var rounds: usize = 1;
     var i: usize = 2;
     while (i < args.len) {
         if (std.mem.eql(u8, args[i], "--plan")) {
@@ -114,6 +115,12 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         if (std.mem.eql(u8, args[i], "--no-baseline")) {
             baseline = false;
             i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, args[i], "--rounds")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            rounds = try std.fmt.parseInt(usize, args[i + 1], 10);
+            i += 2;
             continue;
         }
         if (std.mem.eql(u8, args[i], "--speculative-k") or std.mem.eql(u8, args[i], "--prefill-rows") or std.mem.eql(u8, args[i], "--prompt-file")) {
@@ -206,25 +213,38 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         var draft = try dspark.Draft.load(cb, allocator, dir, draft_config, &model);
         defer draft.deinit(cb);
         std.log.info("inkling2 ops: dspark load={d:.2}s", .{@as(f64, @floatFromInt(load_clock() - draft_started)) / 1e9});
+        // Rounds alternate the arms (greedy, dspark, greedy, ...) so a
+        // shared device's load changes reach both.
         var reference: ?Generated = null;
         defer if (reference) |*r| r.deinit(allocator);
-        if (baseline) reference = try generate(cb, plan, allocator, &model, null, prompt.suffix, max_tokens, turn_end, prefill_rows, speculative_k);
-        var speculative = try generate(cb, plan, allocator, &model, &draft, prompt.suffix, max_tokens, turn_end, prefill_rows, speculative_k);
+        var speculative: Generated = .{};
         defer speculative.deinit(allocator);
-        for ([_]?*const Generated{ if (reference) |*r| r else null, &speculative }, [_][]const u8{ "greedy", "dspark" }) |maybe, label| {
-            const g = maybe orelse continue;
-            std.debug.print("inkling2-ops: backend={s} arm={s} prompt_tokens={d} prefill_s={d:.2} generated={d} decode_s={d:.3} decode_tok_per_s={d:.3} passes={d} proposed={d} accepted={d} acceptance={d:.3} tokens_per_pass={d:.3}\nids:", .{
-                @tagName(backend), label,      prompt.suffix.len, g.prefill_s,                                                                                           g.ids.items.len,                                                                                        g.decode_s, @as(f64, @floatFromInt(g.ids.items.len)) / @max(g.decode_s, 1e-9),
-                g.passes,          g.proposed, g.accepted,        if (g.proposed == 0) 0 else @as(f64, @floatFromInt(g.accepted)) / @as(f64, @floatFromInt(g.proposed)), if (g.passes == 0) 0 else @as(f64, @floatFromInt(g.ids.items.len)) / @as(f64, @floatFromInt(g.passes)),
-            });
-            for (g.ids.items) |id| std.debug.print(" {d}", .{id});
-            std.debug.print("\n", .{});
+        for (0..rounds) |round| {
+            for ([_]bool{ false, true }) |drafting| {
+                if (!drafting and !baseline) continue;
+                var g = try generate(cb, plan, allocator, &model, if (drafting) &draft else null, prompt.suffix, max_tokens, turn_end, prefill_rows, speculative_k);
+                std.debug.print("inkling2-ops: backend={s} plan={} round={d} arm={s} prompt_tokens={d} prefill_s={d:.2} generated={d} decode_s={d:.3} decode_tok_per_s={d:.3} passes={d} proposed={d} accepted={d} acceptance={d:.3} tokens_per_pass={d:.3}\n", .{
+                    @tagName(backend), use_plan,   round,      if (drafting) "dspark" else "greedy",                                                                  prompt.suffix.len,                                                                                      g.prefill_s, g.ids.items.len, g.decode_s, @as(f64, @floatFromInt(g.ids.items.len)) / @max(g.decode_s, 1e-9),
+                    g.passes,          g.proposed, g.accepted, if (g.proposed == 0) 0 else @as(f64, @floatFromInt(g.accepted)) / @as(f64, @floatFromInt(g.proposed)), if (g.passes == 0) 0 else @as(f64, @floatFromInt(g.ids.items.len)) / @as(f64, @floatFromInt(g.passes)),
+                });
+                if (drafting) {
+                    speculative.deinit(allocator);
+                    speculative = g;
+                } else {
+                    if (reference) |*r| r.deinit(allocator);
+                    reference = g;
+                }
+                g = .{};
+            }
+            if (reference) |r| {
+                const same = std.mem.eql(u32, r.ids.items, speculative.ids.items);
+                std.debug.print("inkling2-ops: round={d} dspark_matches_greedy={}\n", .{ round, same });
+                if (!same) return error.Inkling2SpeculativeMismatch;
+            }
         }
-        if (reference) |r| {
-            const same = std.mem.eql(u32, r.ids.items, speculative.ids.items);
-            std.debug.print("inkling2-ops: dspark_matches_greedy={}\n", .{same});
-            if (!same) return error.Inkling2SpeculativeMismatch;
-        }
+        std.debug.print("ids:", .{});
+        for (speculative.ids.items) |id| std.debug.print(" {d}", .{id});
+        std.debug.print("\n", .{});
         std.debug.print("text: ", .{});
         for (speculative.ids.items, 0..) |id, index| {
             const piece = try tokenizer.decodeToken(allocator, @intCast(id), index == 0);
