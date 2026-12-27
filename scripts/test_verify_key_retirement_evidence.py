@@ -13624,6 +13624,7 @@ def test_retirement_across_mounted_handoff(
     monkeypatch,
     mounted_artifact_standby,
     artifact_plan,
+    snapshot_plan,
     backup_plan,
     voter_plan,
     standby_files,
@@ -13773,6 +13774,21 @@ def test_retirement_across_mounted_handoff(
             rejected
         )
         return {row["check"]: row["reason"] for row in rejected["failures"]}
+
+    def check_live_pins(observation):
+        # The departing voter still holds audited bytes. The incoming voter
+        # must have the transfer keys even before its own restart.
+        live = observation["live_inputs"]
+        for row, field, changed in (
+            (live["1"]["stores"]["live-1"], "envelope_sha256", digest),
+            (live["4"], "available_keys", [k for k in keys if k != native]),
+        ):
+            with monkeypatch.context() as patch:
+                patch.setitem(row, field, changed)
+                assert (
+                    blocked()["voter_recovery"]
+                    == "live voter stores or keyring changed"
+                )
 
     for missing in keys[1:]:
         pin["keyrings"]["4"] = [k for k in keys if k != missing]
@@ -13930,6 +13946,7 @@ def test_retirement_across_mounted_handoff(
                 # The departing voter's envelope stays pinned, but the old
                 # replica no longer needs to advance its application cursor.
                 cursors["1"].unlink()
+            check_live_pins(voter["restart"]["transition"])
             step = reconcile(**options, checkpoint_out=approved)
             assert step["status"] == evidence.PROGRESS, step
             assert step["clusters"]["cluster-1"]["voter"] == voter["voter"]
@@ -13951,6 +13968,29 @@ def test_retirement_across_mounted_handoff(
         options["resume_from"] = checkpoint
     assert progress["clusters"]["cluster-1"]["next_check"] == "verify_retirement"
     options.update(rotation_progress=False, dependency_manifest=True)
+    check_live_pins(final["cluster-1"])
+    # Re-pin each changed drill, leaving the provider audits, mounted bytes
+    # and completed rolling checkpoint intact. Each half of the standby
+    # pair must still join to its own exact provider snapshot.
+    snapshot_sources = {
+        row["local_scope_id"]: row["source"] for row in snapshot_plan[2]["copies"]
+    }
+    pair_scopes = plan["standby_recovery"]["snapshot_scopes"]["seed-a"]
+    original_pin = plan["snapshot_recovery"]["sha256"]
+    for role, field, changed in (
+        ("checkpoint", "id", "42"),
+        ("archive", "snapshot_id", "snap-abcd4321"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setitem(snapshot_sources[pair_scopes[role]], field, changed)
+            publish()
+            assert plan["snapshot_recovery"]["sha256"] != original_pin
+            assert (
+                blocked()["snapshot_recovery"]
+                == "missing, duplicate or inconsistent snapshot recovery"
+            )
+    publish()
+    assert plan["snapshot_recovery"]["sha256"] == original_pin
     # A checkpoint with the same key names but a different cut is insufficient.
     altered = deepcopy(progress)
     altered["voter_key_index"][native][0]["transfer_scope"] = "cd" * 16
@@ -14007,8 +14047,11 @@ def test_retirement_across_mounted_handoff(
     )
     (standby,) = manifest["standby_copies"]
     assert standby["ref"] == "seed-a"
-    for role, source in plan["standby_recovery"]["snapshot_scopes"]["seed-a"].items():
-        assert standby["restored_from"][role]["local_scope_id"] == source
+    for role, source in pair_scopes.items():
+        restored = standby["restored_from"][role]
+        assert restored["local_scope_id"] == source
+        assert restored["resource"] == snapshot_sources[source]
+        assert restored["snapshot_recovery_sha256"] == original_pin
 
 
 def test_standby_snapshot_scopes_mandatory_in_version_nine(standby_plan, standby_cli):
