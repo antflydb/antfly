@@ -59,6 +59,7 @@ from .key_dependency import (
     transfer_descriptors,
     valid_cipher_count,
 )
+from .native import check_backup_id
 from .retained_inventory import (
     ARTIFACT_ROOTS,
     LAKE_CACHE_FORMAT,
@@ -320,6 +321,10 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
                     descriptor=descriptors.get((row["role"], row["path"])),
                 )
         elif fmt == "native_repository":
+            # Historical key-only receipts can omit the backup ID. When
+            # supplied it must be a valid native publication reference.
+            if "backup_id" in copy:
+                check_backup_id(copy["backup_id"])
             if type(copy["verified_object_count"]) is not int or copy[
                 "verified_object_count"
             ] != len(wrappers):

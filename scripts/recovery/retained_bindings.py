@@ -46,6 +46,7 @@ from .key_dependency import (
     raft_transfer_roles,
     raft_wrapper_cipher_fields,
 )
+from .manifest_trust import policy_binding, trust_pin
 from .retained_inventory import (
     ARTIFACT_ROOTS,
     LAKE_CACHE_FORMAT,
@@ -553,6 +554,18 @@ def local_copy_bindings(copy):
                 if field in wrapper:
                     yield (field, digest, role, member), wrapper[field]
         return
+    if fmt == "native_repository":
+        # A canonical manifest carries its backup ID. Independent signers
+        # may re-attest the same manifest, but identical detached signatures
+        # must describe one manifest, repository, generation and verifier pair.
+        manifest = copy["expected_sha256"]
+        if "backup_id" in copy:
+            yield ("native_manifest_backup", manifest), copy["backup_id"]
+        trust = trust_pin(copy)
+        yield (
+            ("native_signature_set", trust["signature_set_sha256"]),
+            (manifest, policy_binding(trust)),
+        )
     if fmt in BACKUP_FORMATS:
         yield from retained_archive_bindings(copy, fmt, local=True)
 

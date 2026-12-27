@@ -1944,8 +1944,20 @@ def test_local_inventory_binds_components_and_destruction(
         evidence.match_local_inventory(raw, {"copies": [row]})
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        "signer",
+        "manifest",
+        "repository",
+        "generation",
+        "backup_id",
+        "new_signatures",
+        "new_policy",
+    ],
+)
 def test_native_repository_generation_pins_one_signer_pair_across_scopes(
-    inventories, tmp_path
+    inventories, tmp_path, change
 ):
     plan, reports, write, now = inventories
     original = next(entry for entry in plan["scopes"] if entry["id"] == "local")
@@ -1970,7 +1982,12 @@ def test_native_repository_generation_pins_one_signer_pair_across_scopes(
         identity = dict(
             format="native_repository",
             ref=name,
-            manifest_trust=dict(manifest_trust(), signature_set_sha256=manifest),
+            manifest_trust=dict(
+                manifest_trust(),
+                signature_set_sha256=hashlib.sha256(
+                    (name + ".sigset").encode()
+                ).hexdigest(),
+            ),
         )
         item = dict(
             **identity,
@@ -1981,6 +1998,7 @@ def test_native_repository_generation_pins_one_signer_pair_across_scopes(
         )
         row = dict(
             **identity,
+            backup_id=name,
             expected_sha256=manifest,
             manifest_sha256=manifest,
             verified_object_count=2,
@@ -2010,15 +2028,38 @@ def test_native_repository_generation_pins_one_signer_pair_across_scopes(
             path.read_bytes()
         ).hexdigest()
     assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
-    # Both the second audit and its independent inventory claim the same
-    # different signer for the existing generation. They conflict with the first.
-    row["manifest_trust"]["slhdsa_key_sha256"] = "fe" * 32
+    # Keep the second audit and its independent inventory consistent. The
+    # conflict can only be detected by comparing the two retained scopes.
+    first = reports["daily"]["copies"][0]
+    trust = row["manifest_trust"]
+    if change == "signer":
+        trust["slhdsa_key_sha256"] = "fe" * 32
+    else:
+        if change != "manifest":
+            row["manifest_sha256"] = row["expected_sha256"] = item["sha256"] = first[
+                "manifest_sha256"
+            ]
+            if change != "backup_id":
+                row["backup_id"] = first["backup_id"]
+        if change in ("manifest", "repository", "generation"):
+            trust["signature_set_sha256"] = first["manifest_trust"][
+                "signature_set_sha256"
+            ]
+        if change == "repository":
+            trust["repository_id"] = "fe" * 32
+        elif change in ("generation", "new_policy"):
+            trust["generation"] = row["manifest_policy_generation"] = 4
     path.write_text(json.dumps(dict(version=1, copies=[item])))
     entry["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
         path.read_bytes()
     ).hexdigest()
-    result = evidence.reconcile(write(), lambda: now)
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    if change in ("new_signatures", "new_policy"):
+        assert result["status"] == evidence.CLEAR
+        assert "dependency_manifest" in result
+        return
     assert result["status"] == evidence.UNVERIFIED
+    assert "dependency_manifest" not in result
     assert set(result["fleet"]["unverified_scopes"]) == {"daily", "weekly"}
 
 
@@ -4211,6 +4252,8 @@ def test_raft_mirrors_bind_the_same_wrappers(inventories, tmp_path, fmt, change)
         "blob-cipher",
         "blob-envelope-cipher",
         "partial-descriptors",
+        "invalid-backup-id",
+        "null-backup-id",
     ],
 )
 def test_native_repository_blobs_reconcile_with_independent_afe(
@@ -4313,6 +4356,8 @@ def test_native_repository_blobs_reconcile_with_independent_afe(
         del catalog["key_dependency"]
     elif change == "manifest":
         rows[-2]["manifest_sha256"] = "ab" * 32
+    elif change in ("invalid-backup-id", "null-backup-id"):
+        rows[-2]["backup_id"] = "../mirror" if change == "invalid-backup-id" else None
     elif change == "catalog":
         catalog["role"] = "encrypted_shard"
     elif change == "digest":
@@ -4710,7 +4755,14 @@ def test_replay_native_repository_coverage(inventories, tmp_path, change):
     )
     for ref, digest, shard in (("one", "d1", "b1"), ("two", "d2", "b2")):
         identity = dict(
-            ref=ref, format="native_repository", manifest_trust=manifest_trust()
+            ref=ref,
+            format="native_repository",
+            manifest_trust=dict(
+                manifest_trust(),
+                signature_set_sha256=hashlib.sha256(
+                    (ref + ".sigset").encode()
+                ).hexdigest(),
+            ),
         )
         document["copies"].append(
             dict(
@@ -4718,7 +4770,7 @@ def test_replay_native_repository_coverage(inventories, tmp_path, change):
                 path="repository",
                 sha256=digest * 32,
                 policy="policy",
-                signature_set="signatures",
+                signature_set=ref + ".sigset",
             )
         )
         report["copies"].append(
@@ -14448,6 +14500,7 @@ def test_native_gcs_indexes_repository_blobs_by_content_and_not_manifest():
         "batch_duplicate_ref",
         "batch_duplicate_backup",
         "batch_duplicate_manifest",
+        "batch_duplicate_signature",
         "batch_mixed_inventory",
         "batch_mixed_repository",
         "batch_changed_signer",
@@ -14663,6 +14716,10 @@ def test_complete_signed_native_generation_on_gcs(
             generation_sha256="dc" * 32,
         )
         sibling["manifest_trust"]["signature_set_sha256"] = "ac" * 32
+        if fault == "batch_duplicate_signature":
+            sibling["manifest_trust"]["signature_set_sha256"] = staged[
+                "manifest_trust"
+            ]["signature_set_sha256"]
         document["copies"].append(
             dict(
                 document["copies"][-1],
@@ -14732,6 +14789,18 @@ def test_complete_signed_native_generation_on_gcs(
         assert result["status"] == evidence.UNVERIFIED
         assert "dependency_manifest" not in result
         assert "gcs" in result["fleet"]["unverified_scopes"]
+        if fault == "batch_duplicate_signature":
+            assert "local" in result["fleet"]["unverified_scopes"]
+            key = next(
+                row
+                for row in result["fleet"]["keys"]
+                if row["key"] == audit["retiring_keys"][0]
+            )
+            assert key["dependencies"] == [
+                dict(
+                    scope_id="gcs", name=download["name"], generation="2", state="live"
+                )
+            ]
         return
     assert result["status"] == evidence.DEPENDENCY, result["scopes"]
     scope = next(s for s in result["scopes"] if s["id"] == "gcs")

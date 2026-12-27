@@ -1074,8 +1074,9 @@ def test_native_reuses_only_unchanged_archive_and_keyring_verification(
     ]
 
 
+@pytest.mark.parametrize("fault", [None, "unknown_profile", "reused_signatures"])
 def test_native_profiles_bind_each_copy_to_its_policy_and_role_keyrings(
-    native_inventory, monkeypatch, capsys
+    native_inventory, monkeypatch, capsys, fault
 ):
     manifest, reports, _, _ = native_inventory
     root = manifest.parent
@@ -1103,15 +1104,30 @@ def test_native_profiles_bind_each_copy_to_its_policy_and_role_keyrings(
     copy.pop("policy")
     previous_pin = _native_policy(root / "previous-policy", 1)
     current_pin = _native_policy(root / "active-policy", 2)
+    previous = dict(
+        copy, ref="previous", recovery_profile="previous", manifest_trust=previous_pin
+    )
+    if fault != "reused_signatures":
+        previous["signature_set"] = "previous.sigset"
+        (root / previous["signature_set"]).write_bytes(b"previous signatures")
+        previous_pin["signature_set_sha256"] = hashlib.sha256(
+            b"previous signatures"
+        ).hexdigest()
     inventory["copies"] = [
-        {
-            **copy,
-            "ref": name,
-            "recovery_profile": name,
-            "manifest_trust": previous_pin if name == "previous" else current_pin,
-        }
-        for name in ("previous", "current", "unknown")
+        previous,
+        dict(
+            copy, ref="current", recovery_profile="current", manifest_trust=current_pin
+        ),
     ]
+    if fault == "unknown_profile":
+        inventory["copies"].append(
+            dict(
+                copy,
+                ref="unknown",
+                recovery_profile="unknown",
+                manifest_trust=current_pin,
+            )
+        )
     manifest.write_text(json.dumps(inventory))
     commands = []
 
@@ -1134,16 +1150,13 @@ def test_native_profiles_bind_each_copy_to_its_policy_and_role_keyrings(
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
 
     monkeypatch.setattr(retention.subprocess, "run", scan)
-    assert (
-        retention.main(
-            [
-                *native_audit_args(manifest, "archive-recovery"),
-                "--native-recovery-profiles",
-                str(profile_path),
-            ]
-        )
-        == 2
-    )
+    assert retention.main(
+        [
+            *native_audit_args(manifest, "archive-recovery"),
+            "--native-recovery-profiles",
+            str(profile_path),
+        ]
+    ) == (2 if fault else 1)
     assert commands == [
         "previous-policy",
         "previous-catalog",
@@ -1151,9 +1164,14 @@ def test_native_profiles_bind_each_copy_to_its_policy_and_role_keyrings(
         "active-policy",
         "catalog",
     ]
-    result = json.loads(capsys.readouterr().out)["copies"]
+    audit = json.loads(capsys.readouterr().out)
+    result = audit["copies"]
     assert [entry["manifest_policy_generation"] for entry in result[:2]] == [1, 2]
-    assert result[-1]["reason"] == "missing_recovery_configuration"
+    assert [entry["status"] for entry in result[:2]] == ["requires_key"] * 2
+    if fault == "unknown_profile":
+        assert result[-1]["reason"] == "missing_recovery_configuration"
+    elif fault == "reused_signatures":
+        assert audit["reason"] == "conflicting_retained_evidence"
 
 
 @pytest.mark.parametrize(
