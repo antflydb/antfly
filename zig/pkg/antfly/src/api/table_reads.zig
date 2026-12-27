@@ -4192,6 +4192,29 @@ pub const ProvisionedTableReadSource = struct {
         return true;
     }
 
+    /// Resolve the entire participant set again when a leader refuses
+    /// readiness. No cursor has opened and no statement rows have been
+    /// evaluated. An ambiguous remote call remains a hard restart.
+    fn admitStatementParticipant(
+        self: *ProvisionedTableReadSource,
+        alloc: std.mem.Allocator,
+        route: table_router.GroupRoute,
+        fence: metadata_api.CatalogRouteFence,
+        group: u64,
+        table: []const u8,
+        schema_version: u32,
+        request: ProvisionedConsistencyRequest,
+        deadline_ns: ?u64,
+    ) !void {
+        switch (route) {
+            .local => admitRoutedStatementGroupWithRequest(alloc, self.catalog, self.read_safety_barrier, fence, group, table, request) catch |err| switch (err) {
+                error.NotLeader => return error.ReadUnavailable,
+                else => return err,
+            },
+            .remote => |remote| try @import("retained_read_client.zig").Client.admit(alloc, self.distributedInternalExecutor(), remote.base_uri, table, fence, schema_version, deadline_ns),
+        }
+    }
+
     fn openRelationalSnapshotCohort(ptr: *anyopaque, alloc: std.mem.Allocator, targets: []const @import("antfly_local_sources").api_table_read_source.RelationalSnapshotTarget, consistency: raft_mod.ReadConsistency, cancellation: ?@import("antfly_cancellation").CancellationToken, deadline_ns: ?u64) !@import("antfly_local_sources").api_table_read_source.RelationalStatementSnapshot {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
         try self.ensureHotStandbyReadAllowed(consistency);
@@ -4245,10 +4268,16 @@ pub const ProvisionedTableReadSource = struct {
                 else
                     .local;
                 errdefer route.deinit(temp);
-                if (consistency != .stale) switch (route) {
-                    .local => try admitRoutedStatementGroupWithRequest(alloc, self.catalog, self.read_safety_barrier, cut.prepared.fenceAt(group_index, deadline_ns, cancellation), group, target.table, .{ .scan = .{ .from_key = "", .to_key = "", .opts = target_opts } }),
-                    .remote => |remote| try @import("retained_read_client.zig").Client.admit(alloc, self.distributedInternalExecutor(), remote.base_uri, target.table, cut.prepared.fenceAt(group_index, deadline_ns, cancellation), target.schema_version, deadline_ns),
-                };
+                if (consistency != .stale) try self.admitStatementParticipant(
+                    alloc,
+                    route,
+                    cut.prepared.fenceAt(group_index, deadline_ns, cancellation),
+                    group,
+                    target.table,
+                    target.schema_version,
+                    .{ .scan = .{ .from_key = "", .to_key = "", .opts = target_opts } },
+                    deadline_ns,
+                );
                 try participants.append(temp, .{ .cut = cut_index, .group = group_index, .route = route });
             }
         }
@@ -4333,12 +4362,16 @@ pub const ProvisionedTableReadSource = struct {
                 const row_request = input.opts.relational_query orelse try std.json.parseFromSliceLeaky(db_mod.types.RelationalRowQuery, temporary, input.opts.relational_query_json, .{ .parse_numbers = false });
                 break :schema row_request.schema_version orelse return error.InvalidRetainedReadQuery;
             } else 0;
-            if (consistency != .stale) switch (route.*) {
-                .local => try admitRoutedStatementGroupWithRequest(alloc, self.catalog, self.read_safety_barrier, prepared.fenceAt(participant.group_index, input.opts.execution_deadline_ns, input.opts.cancellation), group, input.table, .{ .scan = .{ .from_key = input.from, .to_key = input.to, .opts = input.opts } }),
-                .remote => |remote| {
-                    try @import("retained_read_client.zig").Client.admit(alloc, self.distributedInternalExecutor(), remote.base_uri, input.table, prepared.fenceAt(participant.group_index, input.opts.execution_deadline_ns, input.opts.cancellation), schema_version.*, input.opts.execution_deadline_ns);
-                },
-            };
+            if (consistency != .stale) try self.admitStatementParticipant(
+                alloc,
+                route.*,
+                prepared.fenceAt(participant.group_index, input.opts.execution_deadline_ns, input.opts.cancellation),
+                group,
+                input.table,
+                schema_version.*,
+                .{ .scan = .{ .from_key = input.from, .to_key = input.to, .opts = input.opts } },
+                input.opts.execution_deadline_ns,
+            );
         }
         const fences = try temporary.alloc(Fence, participants.items.len);
         var held: usize = 0;
