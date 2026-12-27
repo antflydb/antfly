@@ -3281,6 +3281,73 @@ class _PendingAnswers:
             timeout=60,
         )
 
+    def check_research_resume(self, client, token, *, prior=None):
+        """A signed plan belongs to the effective read scope that created it."""
+        calls = 0
+        question = "Which source should the report use?"
+
+        def reply(_payload):
+            nonlocal calls
+            calls += 1
+            return _answer_response(
+                json.dumps({"clarification": {"question": question}})
+            )
+
+        def plan(stream, state=None):
+            body = {
+                **self.bodies["research", stream],
+                "queries": [
+                    {"table": table} for table in ("outputs", "notes", "inputs")
+                ],
+            }
+            if state is not None:
+                body["research_state"] = state
+            return requests.post(
+                client.url + "/agents/research",
+                headers={"Authorization": f"Bearer {token['encoded']}"},
+                json=body,
+                timeout=30,
+            )
+
+        previous_reply = self.generator.reply
+        self.generator.reply = reply
+        try:
+            if prior is not None:
+                for stream in (False, True):
+                    denied = plan(stream, prior)
+                    assert calls == 0 and not self.generator.errors
+                    if stream:
+                        assert denied.status_code == 200, denied.text
+                        assert "event: error" in denied.text
+                        assert "InvalidResearchState" in denied.text
+                        assert "event: done" not in denied.text
+                    else:
+                        assert denied.status_code == 400, denied.text
+                        assert "research_state" in denied.text
+                    assert question not in denied.text
+                    assert prior["signature"] not in denied.text
+                    assert '"research_state"' not in denied.text
+
+            def accepted_plan(state, expected_calls):
+                accepted = plan(False, state)
+                assert accepted.status_code == 200, accepted.text
+                assert calls == expected_calls and not self.generator.errors
+                result = accepted.json()
+                assert result["status"] == "clarification_required"
+                assert result["questions"][0]["question"] == question
+                state = result["research_state"]
+                assert state["signature"] and state["phase"] == "plan"
+                assert state["usage"]["llm_calls"] == expected_calls
+                return state
+
+            # Reuse the exact checkpoint that resumed successfully, with
+            # retained usage distinguishing that resume from a fresh request.
+            state = accepted_plan(None, 1)
+            accepted_plan(state, 2)
+            return state
+        finally:
+            self.generator.reply = previous_reply
+
     def withdraw(self, cluster, ids):
         _as(self.api, "admin", AUTH_BOOTSTRAP_PASSWORD)
         for call in self.bodies:
@@ -3873,15 +3940,6 @@ def test_standby_promotion_preserves_ranked_graph_grants(
     )
     api.post(f"{walker}/roles", {"role": role})
     inherited_key = api.post(f"{walker}/api-keys", {"name": "inherited"})
-    _revoke_during_rerank(
-        api,
-        inference_reranker_server,
-        inherited_key,
-        ranked_alias,
-        lambda: api.put(role_policy, {"term": {"org": "permitted"}}),
-    )
-    assert api.get(f"{walker}/row-filters") == []
-    streamed_key = api.post(credentials, {"name": "withdraw-after-seed"})
     answer_query = {
         "full_text_index": "live",
         "full_text_search": {"field": "statement", "match": "moon"},
@@ -3891,6 +3949,19 @@ def test_standby_promotion_preserves_ranked_graph_grants(
     pending = _PendingAnswers(
         request, api, buffered=answer_query, streaming=answer_query, research=True
     )
+    research = pending.check_research_resume(api, inherited_key)
+    _revoke_during_rerank(
+        api,
+        inference_reranker_server,
+        inherited_key,
+        ranked_alias,
+        lambda: api.put(role_policy, {"term": {"org": "permitted"}}),
+    )
+    assert api.get(f"{walker}/row-filters") == []
+    # Check on the issuing process before a restart can independently
+    # invalidate a plan. The inherited filter is the sole grant change.
+    pending.check_research_resume(api, inherited_key, prior=research)
+    streamed_key = api.post(credentials, {"name": "withdraw-after-seed"})
     identity, check_revoked = _seed_context_standby(
         cluster, monkeypatch, api, projection, sources=sources
     )
@@ -4069,6 +4140,7 @@ def test_standby_promotion_preserves_ranked_graph_grants(
     _check_promoted_source_revocation(promoted, verify, denied, check_revoked)
     check_streamed_withdrawal(promoted)
     pending.check_revoked(promoted, answer_ids)
+    pending.check_research_resume(promoted, inherited_key, prior=research)
     reject_unreplicated_deletion(promoted)
     _as(promoted, "admin", AUTH_BOOTSTRAP_PASSWORD)
     blocked = promoted.request_raw("DELETE", row_policy)
