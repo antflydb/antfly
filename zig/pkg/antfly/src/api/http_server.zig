@@ -2571,6 +2571,22 @@ pub const AuthenticatedIdentity = struct {
     metadata_json: []u8 = &.{},
     roles: [][]u8 = &.{},
 
+    /// Stored A2A artifacts include hits and model output. Unlike durable
+    /// jobs, these tasks live in one process, so also pin the local admission
+    /// revision to prevent an old task resurfacing after revoke and regrant.
+    pub fn a2aTaskAuthority(self: AuthenticatedIdentity, arena: std.mem.Allocator) ![]const u8 {
+        const scope = try ApiHttpServer.agentJobReadScope(arena, self);
+        var hash = std.Io.Writer.Hashing(std.crypto.hash.sha2.Sha256).initHasher(std.crypto.hash.sha2.Sha256.init(.{}), &.{});
+        try std.json.Stringify.value(.{
+            .domain = "antfly:a2a-task:v1",
+            .scope = scope,
+            .session = self.tenant_session,
+            .revision = self.admitted_authorization_revision,
+            .oauth_revision = if (self.oauth_policy) |policy| policy.revision else @as(?u64, null),
+        }, .{}, &hash.writer);
+        return arena.dupe(u8, &std.fmt.bytesToHex(hash.hasher.finalResult(), .lower));
+    }
+
     pub fn bindTenantSession(self: *AuthenticatedIdentity, alloc: std.mem.Allocator) !void {
         const module = usermgr.row_policy_authority.tenant_scope;
         const tenant = module.selected(alloc, self.metadata_json) catch |err| switch (err) {
@@ -52625,11 +52641,12 @@ test "api http server serves retrieval agent event stream" {
     try std.testing.expect(saw_hit);
     try std.testing.expect(saw_done);
 
+    const a2a_body = "{\"jsonrpc\":\"2.0\",\"id\":\"retrieval-stream\",\"method\":\"message/stream\",\"params\":{\"taskId\":\"rt1\",\"contextId\":\"rc1\",\"message\":{\"kind\":\"message\",\"role\":\"user\",\"metadata\":{\"skill\":\"retrieval\"},\"parts\":[{\"kind\":\"text\",\"text\":\"find hello\"},{\"kind\":\"data\",\"data\":{\"queries\":[{\"table\":\"docs\",\"full_text_search\":{\"query\":\"body:hello\"},\"limit\":5}]}}]}}}";
     var a2a_resp = try executeHttpxTestRequest(&server, .{
         .method = .POST,
         .uri = routes.Routes.a2a,
         .content_type = "application/json",
-        .body = "{\"jsonrpc\":\"2.0\",\"id\":\"retrieval-stream\",\"method\":\"message/stream\",\"params\":{\"taskId\":\"rt1\",\"contextId\":\"rc1\",\"message\":{\"kind\":\"message\",\"role\":\"user\",\"metadata\":{\"skill\":\"retrieval\"},\"parts\":[{\"kind\":\"text\",\"text\":\"find hello\"},{\"kind\":\"data\",\"data\":{\"queries\":[{\"table\":\"docs\",\"full_text_search\":{\"query\":\"body:hello\"},\"limit\":5}]}}]}}}",
+        .body = a2a_body,
     });
     defer a2a_resp.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 200), a2a_resp.status);
@@ -52657,6 +52674,53 @@ test "api http server serves retrieval agent event stream" {
     try std.testing.expect(saw_a2a_hit);
     try std.testing.expect(saw_a2a_result);
     try std.testing.expect(saw_a2a_completed);
+
+    // Both credentials are administrators with the same effective grants.
+    // A task belongs to its admitting credential and policy revision.
+    {
+        var auth = try initTestAuthManager(alloc);
+        try bindTestAuthManager(alloc, &auth);
+        defer auth.manager.deinit();
+        defer auth.policy_store.deinit();
+        defer auth.store.deinit();
+        var grant = try usermgr.Permission.initOwned(alloc, .@"*", "*", .admin);
+        defer grant.deinit(alloc);
+        var admin = try auth.manager.createUser("admin", "admin", &.{grant});
+        defer admin.deinit(alloc);
+        var key = try auth.manager.createApiKey("admin", "agent", &.{}, &.{}, null);
+        defer key.deinit(alloc);
+        const bearer = try std.fmt.allocPrint(alloc, "Bearer {s}", .{key.encoded});
+        defer alloc.free(bearer);
+        const basic = try encodeBasicAuthorization(alloc, "admin", "admin");
+        defer alloc.free(basic);
+        var secured = ApiHttpServer.init(alloc, .{ .experimental = true, .auth_enabled = true, .user_manager = &auth.manager }, source.iface(), table_source.source(), null);
+        defer secured.deinit();
+        const Call = struct {
+            fn post(api: *ApiHttpServer, credential: []const u8, body: []const u8, visible: bool) !void {
+                var result = try executeHttpxTestRequest(api, .{
+                    .method = .POST,
+                    .uri = routes.Routes.a2a,
+                    .content_type = "application/json",
+                    .authorization = credential,
+                    .body = body,
+                });
+                defer result.deinit(std.testing.allocator);
+                try std.testing.expectEqual(@as(u16, 200), result.status);
+                try std.testing.expectEqual(visible, std.mem.indexOf(u8, result.body, "\"name\":\"hit\"") != null);
+                if (!visible) try std.testing.expect(std.mem.indexOf(u8, result.body, "-32004") != null);
+            }
+        };
+        const poll = "{\"jsonrpc\":\"2.0\",\"id\":\"get\",\"method\":\"tasks/get\",\"params\":{\"id\":\"rt1\"}}";
+        const cancel = "{\"jsonrpc\":\"2.0\",\"id\":\"cancel\",\"method\":\"tasks/cancel\",\"params\":{\"id\":\"rt1\"}}";
+        try Call.post(&secured, basic, a2a_body, true);
+        try Call.post(&secured, bearer, poll, false);
+        try Call.post(&secured, bearer, cancel, false);
+        try Call.post(&secured, basic, poll, true);
+        try auth.manager.setRowFilter("admin", "docs", "{\"term\":{\"title\":\"beta\"}}");
+        try Call.post(&secured, basic, poll, false);
+        try auth.manager.removeRowFilter("admin", "docs");
+        try Call.post(&secured, basic, poll, false);
+    }
 
     const secret = "a2a-retrieval-trusted-principal-secret";
     server.cfg.trusted_principal_secret = secret;

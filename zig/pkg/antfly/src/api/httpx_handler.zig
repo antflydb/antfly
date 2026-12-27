@@ -3140,6 +3140,8 @@ pub const AntflyApiHandler = struct {
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |response| return response;
         const body = (try ctx.body()) orelse "";
+        const admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity);
+        if (admission) |live| live.checkAgent() catch return jsonErrorResponse(ctx, 403, "forbidden");
         var response = try protocol_adapters.executeA2aRequest(
             self.api_server,
             ctx.header("authorization"),
@@ -3148,6 +3150,9 @@ pub const AntflyApiHandler = struct {
             authenticated_identity,
         );
         defer response.deinit(self.api_server.alloc);
+        // Even message/stream is buffered here. A policy change while a
+        // later model was running invalidates the earlier queued artifacts.
+        if (admission) |live| live.checkAgent() catch return jsonErrorResponse(ctx, 403, "forbidden");
         _ = ctx.status(response.status);
         try ctx.setHeader("content-type", response.content_type);
         _ = ctx.response.body(response.body);

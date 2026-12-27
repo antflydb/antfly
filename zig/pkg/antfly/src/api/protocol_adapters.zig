@@ -2037,6 +2037,7 @@ pub fn executeA2aRequest(
         query_embedding_security_scope,
         authenticated_identity,
     );
+    if (authenticated_identity) |user| dispatcher.task_authority = try user.a2aTaskAuthority(arena_impl.allocator());
     if (isJsonRpcMethod(arena_impl.allocator(), body, "message/stream")) {
         var sink = A2aSseSink{};
         defer sink.out.deinit(server_ptr.alloc);
@@ -2231,22 +2232,12 @@ fn buildA2aDispatcher(
         }
     };
 
-    const task_authority = try std.fmt.allocPrint(
-        dispatcher_alloc,
-        "{s}:{d}:{s}",
-        .{
-            @tagName(query_embedding_security_scope.domain),
-            query_embedding_security_scope.value.len,
-            query_embedding_security_scope.value,
-        },
-    );
     var dispatcher = a2a.Dispatcher{
         .io = server_ptr.inferenceIo(),
         .name = "Antfly",
         .version = "1.0.0",
         .base_url = routes.Routes.a2a,
         .task_store = server_ptr.a2a_tasks.iface(),
-        .task_authority = task_authority,
     };
     const contexts = try dispatcher_alloc.alloc(HandlerContext, 3);
     contexts[0] = .{

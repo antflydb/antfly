@@ -3626,6 +3626,78 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             self.assertIn("ManagedReadFence.generationControl(admission)", serving)
             self.assertIn("agentJobReadable(", serving)
 
+    def test_a2a_tasks_inherit_the_admitted_agent_read_scope(self):
+        api = ROOT / "antfly/src/api"
+        server = (api / "http_server.zig").read_text()
+        authority = function_flow(server, "a2aTaskAuthority")
+        # The durable scope binds credentials and grants. In-memory tasks
+        # additionally distinguish tenant sessions and revoke/regrant cycles.
+        self.assertIn("agentJobReadScope(", authority)
+        self.assertNotIn(".username", authority)
+        for field in ("tenant_session", "admitted_authorization_revision"):
+            self.assertIn("." + field, authority)
+        self.assertRegex(authority, r"\.oauth_policy\)\|(\w+)\|\1\.revision")
+        scope = function_flow(server, "agentJobReadScope")
+        for field in (
+            "credential_principal",
+            "user_instance_id",
+            "trusted_changefeed_owner",
+            "gateway_policy",
+            "permissions",
+            "roles",
+            "row_filter",
+            "metadata_json",
+        ):
+            with self.subTest(field=field):
+                self.assertIn("identity." + field, scope)
+
+        adapters = (api / "protocol_adapters.zig").read_text()
+        dispatch = function_flow(adapters, "executeA2aRequest")
+        # Both buffered JSON and SSE share one fallible assignment. Failure
+        # must never fall back to the owner's embedding cache partition.
+        assignments = re.findall(r"\.task_authority=([^;]+);", dispatch)
+        self.assertEqual(len(assignments), 1)
+        identity = re.search(r"if\(authenticated_identity\)\|(\w+)\|", dispatch)
+        self.assertIsNotNone(identity)
+        self.assertTrue(
+            assignments[0].startswith(f"try{identity[1]}.a2aTaskAuthority(")
+        )
+        self.assertNotRegex(assignments[0], "catch|orelse")
+        for call in (".handleJsonRpc(", ".handleJsonRpcStream("):
+            self.assertLess(dispatch.index(".task_authority="), dispatch.index(call))
+
+        library = (ROOT.parent / "lib/a2a/src/root.zig").read_text()
+        for method, operations in (
+            ("handleJsonRpc", ("get", "cancel")),
+            ("executeMessage", ("reserve", "save")),
+            ("executeMessageStream", ("reserve", "save")),
+        ):
+            flow = function_flow(library, method)
+            for operation in operations:
+                with self.subTest(method=method, operation=operation):
+                    keys = re.findall(rf"\.{operation}\([^,()]+,([^,()]+),", flow)
+                    self.assertTrue(keys)
+                    self.assertEqual(set(keys), {"self.task_authority"})
+
+    def test_a2a_buffered_artifacts_recheck_authority_before_release(self):
+        api = ROOT / "antfly/src/api"
+        route = function_flow((api / "httpx_handler.zig").read_text(), "a2aRoute")
+        # A streaming response may have staged hits before a later model
+        # call lost its grant. Validate again before exposing any bytes.
+        admission = route.index("ManagedReadFence.agent(authenticated_identity)")
+        dispatch = route.index(".executeA2aRequest(")
+        release = route.index(".response.body(")
+        self.assertRegex(route[dispatch:release], r",authenticated_identity,?\);")
+        for stage in (route[admission:dispatch], route[dispatch:release]):
+            self.assertIn(".checkAgent()catchreturn", stage)
+        server = (api / "http_server.zig").read_text()
+        check = function_flow(server, "checkAgent")
+        self.assertIn("confirmReadRevision(", check)
+        self.assertIn("oauthPolicyCurrent(", check)
+        oauth = function_flow(server, "oauthPolicyCurrent")
+        for condition in (".expires", ".watch.current(", "binding.current("):
+            self.assertIn(condition, oauth)
+
     def test_ha_key_withdrawal_requires_local_and_remote_apply(self):
         runtime = (ROOT / "antfly/src/standalone/runtime.zig").read_text()
         replay = function_flow(runtime, "applyHotStandbyMetadata")
