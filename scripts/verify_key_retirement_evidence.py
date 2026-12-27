@@ -3822,7 +3822,7 @@ def reconcile(
         if fleet_ciphers:
             manifest["archive_cipher_index"] = archive_cipher_index(manifest["scopes"])
 
-    def check_current():
+    def check_current(*, failures=None):
         if any("mounted_files" in fleet_result[name] for name in recoveries):
             mounts.check()
         if not current_generations(
@@ -3831,17 +3831,24 @@ def reconcile(
             raise ValueError("retirement evidence changed during fleet reconciliation")
         if not current_generations(plan_sources):
             raise ValueError("retirement plan changed during fleet reconciliation")
-        if checkpoint_sources and not current_generations(checkpoint_sources):
-            raise ValueError(
+        cursors_current = not checkpoint_sources or current_generations(
+            checkpoint_sources
+        )
+        verification_time()
+        if not cursors_current:
+            reason = (
                 "QuePaxa application checkpoint changed during fleet reconciliation"
             )
-        verification_time()
+            if failures is None:
+                raise ValueError(reason)
+            # A cursor race alone permits fresh sampling. Never hide a failed
+            # audit or recovery behind that retryable classification.
+            failures.append({"check": "voter_recovery", "reason": reason})
 
     if rotation_progress or resume_from is not None:
         # Never expose a clearance (even per key) from partial restart evidence.
         # A retained dependency may persist until after the live rollout.
         if status == UNVERIFIED:
-            check_current()
             failures = [
                 {"check": name, "reason": row.get("reason", UNVERIFIED)}
                 for name, row in [
@@ -3850,6 +3857,7 @@ def reconcile(
                 ]
                 if row["status"] == UNVERIFIED
             ]
+            check_current(failures=failures)
             return {
                 "status": UNVERIFIED,
                 "plan_sha256": plan_digest,

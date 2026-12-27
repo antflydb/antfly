@@ -440,15 +440,17 @@ def verify_checkpoint_publication(
         os.fsync(stream.fileno())
     os.fsync(directory)
     # Sync may outlast the approved evidence window or a mounted generation.
-    if check_current is not None:
-        check_current()
-    # Check through the caller's path too. The open directory can outlive
-    # its name, and a replacement can even contain identical progress.
-    if (
-        file_generation(os.fstat(stream.fileno())) != generation
-        or file_generation(path.lstat()) != generation
-    ):
-        raise ValueError("checkpoint changed during sync")
+    try:
+        if check_current is not None:
+            check_current()
+    finally:
+        # The open directory can outlive its name. Always check the caller's
+        # path so a retryable cursor race cannot mask a replaced checkpoint.
+        if (
+            file_generation(os.fstat(stream.fileno())) != generation
+            or file_generation(path.lstat()) != generation
+        ):
+            raise ValueError("checkpoint changed during sync")
     return generation
 
 

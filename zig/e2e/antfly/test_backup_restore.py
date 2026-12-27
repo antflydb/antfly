@@ -8341,6 +8341,30 @@ def _replay_observation(path, offset=0):
                     name = match[2].decode("ascii")
                     counts[f"{name}_owner"] = tuple(int(match[i]) for i in (1, 3, 4, 5))
                 continue
+            elif b"antfly_stall_graph " in line:
+                if match := re.search(
+                    rb" barrier=(\d{1,20}) group=\d{1,20} phase=(begin|quorum|visible|failed) at_ns=(\d{1,20})\s*$",
+                    line,
+                ):
+                    phase = match[2].decode("ascii")
+                    counts[f"graph_{phase}"] = (int(match[1]), int(match[3]))
+                continue
+            elif b"antfly_stall_visibility " in line:
+                if match := re.search(
+                    rb" group=\d{1,20} generation=(\d{1,20}) cut=([012]) sequence=(\d{1,20}) "
+                    rb"slices=(\d{1,20}) at_ns=(\d{1,20})\s*$",
+                    line,
+                ):
+                    counts["visibility"] = tuple(map(int, match.groups()))
+                continue
+            elif b"antfly_stall_leann " in line:
+                if match := re.search(
+                    rb" ordinal=(\d{1,20}) target=(\d{1,20}) oldest=(\d{1,20}) "
+                    rb"dirty=(\d{1,20}) awaiting=(\d{1,20}) applied=(\d{1,20}) at_ns=(\d{1,20})\s*$",
+                    line,
+                ):
+                    counts["leann"] = tuple(map(int, match.groups()))
+                continue
             elif b"antfly_stall_dense " in line:
                 if match := re.search(
                     rb" query=(\d{1,20}) group=\d{1,20} phase=(read_gate|encode|"
@@ -8394,6 +8418,11 @@ def test_replay_observation_limits_index_progress_to_the_live_handoff(tmp_path):
             b"antfly_stall_owner_progress id=4 group=42 generation=3 index=private applied=1 target=2 at_ns=18\n"
             b"antfly_stall_dense query=5 group=42 phase=kernel_query at_ns=19\n"
             b"antfly_stall_dense query=6 group=42 phase=private at_ns=20\n"
+            b"antfly_stall_graph barrier=7 group=42 phase=quorum at_ns=21\n"
+            b"antfly_stall_graph barrier=8 group=42 phase=private at_ns=22\n"
+            b"antfly_stall_visibility group=42 generation=2 cut=1 sequence=21 slices=20 at_ns=23\n"
+            b"antfly_stall_leann ordinal=1 target=70 oldest=65 dirty=6 awaiting=4 applied=90 at_ns=24\n"
+            b"antfly_stall_leann ordinal=2 target=72 oldest=66 dirty=7 awaiting=5 applied=91 at_ns=25 key=private\n"
         )
     assert _replay_observation(log, cut) == {
         "dense_pending": 3,
@@ -8405,6 +8434,9 @@ def test_replay_observation_limits_index_progress_to_the_live_handoff(tmp_path):
         "generated_unavailable": 1,
         "profiles_owner": (2, 250, 300, 17),
         "dense_query": (5, "kernel_query", 19),
+        "graph_quorum": (7, 21),
+        "visibility": (2, 1, 21, 20, 23),
+        "leann": (1, 70, 65, 6, 4, 90, 24),
     }
 
 
@@ -18440,7 +18472,7 @@ def _roll_audited_voters(
         snapshot_voters=snapshot_voters,
         admitted=admitted,
     )
-    result = _run_rolling_verification(
+    result, _ = _run_rolling_verification(
         [
             sys.executable,
             "-B",
@@ -18568,60 +18600,74 @@ def test_rolling_placement_discards_partial_samples(monkeypatch):
 
 
 def _run_rolling_verification(command, output=None):
-    # A serving QuePaxa voter can advance during the inventory walk. Only
-    # resample an unpublished decision when the verifier isolated a cursor
-    # race. Keep the original deadline and rerun the entire verification.
+    # A serving QuePaxa voter can advance even during the directory sync
+    # after exclusive rename. Exit 2 never acknowledges that file. Preserve
+    # it and rerun the entire audit from the last acknowledged checkpoint
+    # under a fresh name, within the original deadline.
     deadline = time.monotonic() + 30
     for attempt in range(4):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("rolling verification deadline expired")
-        result = subprocess.run(command, capture_output=True, timeout=remaining)
-        if (
-            result.returncode != 2
-            or attempt == 3
-            or (output is not None and os.path.lexists(output))
-        ):
-            return result
+        args = list(command)
+        candidate = output
+        if output is not None:
+            if attempt:
+                candidate = output.with_name(
+                    f"{output.stem}-retry-{attempt}{output.suffix}"
+                )
+            if os.path.lexists(candidate):
+                raise FileExistsError(candidate)
+            args.extend(["--checkpoint-out", candidate])
+        result = subprocess.run(args, capture_output=True, timeout=remaining)
+        if result.returncode != 2 or attempt == 3:
+            return result, candidate
         reply = json.loads(result.stdout)
-        if reply.get("status") != "unverified":
-            return result
-        if reply.get("failures") != [
-            {
-                "check": "voter_recovery",
-                "reason": "QuePaxa application checkpoint changed during sampling",
-            }
-        ] and reply != {
+        cursor_race = reply == {
             "status": "unverified",
             "reason": "QuePaxa application checkpoint changed during fleet reconciliation",
-        }:
-            return result
+        }
+        sampling_race = (
+            reply.keys() <= {"status", "plan_sha256", "failures"}
+            and reply.get("status") == "unverified"
+            and reply.get("failures")
+            == [
+                {
+                    "check": "voter_recovery",
+                    "reason": "QuePaxa application checkpoint changed during sampling",
+                }
+            ]
+            and (candidate is None or not os.path.lexists(candidate))
+        )
+        if not (cursor_race or sampling_race):
+            return result, candidate
         time.sleep(0.1 * (attempt + 1))
 
 
 @pytest.mark.parametrize(
-    "mode", ["sampling", "publication", "inventory", "published", "busy"]
+    "mode", ["sampling", "publication", "inventory", "mixed", "busy", "final"]
 )
-def test_rolling_verification_retries_only_unpublished_cursor_races(
+def test_rolling_verification_retries_only_isolated_cursor_races(
     tmp_path, monkeypatch, mode
 ):
-    output = tmp_path / "progress"
+    output = None if mode == "final" else tmp_path / "progress.json"
     calls = []
 
     def verify(command, *, capture_output, timeout):
         assert capture_output and 0 < timeout <= 30
-        calls.append(timeout)
-        if mode == "published":
-            output.write_bytes(b"prior")
+        calls.append(command)
         if len(calls) > 1 and mode != "busy":
-            return subprocess.CompletedProcess(command, 3, b"{}")
+            return subprocess.CompletedProcess(
+                command, 0 if mode == "final" else 3, b"{}"
+            )
         reply = {
             "status": "unverified",
             "reason": "QuePaxa application checkpoint changed during fleet reconciliation",
         }
-        if mode == "sampling":
+        if mode in ("sampling", "mixed"):
             reply = {
                 "status": "unverified",
+                "plan_sha256": "01" * 32,
                 "failures": [
                     {
                         "check": "voter_recovery",
@@ -18629,17 +18675,61 @@ def test_rolling_verification_retries_only_unpublished_cursor_races(
                     }
                 ],
             }
+            if mode == "mixed":
+                reply["failures"].append(
+                    {"check": "voter_recovery", "reason": "invalid successor keyring"}
+                )
         elif mode == "inventory":
             reply["reason"] = "retirement evidence changed during fleet reconciliation"
+            command[-1].write_bytes(b"unverified")
         return subprocess.CompletedProcess(command, 2, json.dumps(reply).encode())
 
     monkeypatch.setattr(subprocess, "run", verify)
     monkeypatch.setattr(time, "sleep", lambda _: None)
-    result = _run_rolling_verification(["verify"], output)
+    result, candidate = _run_rolling_verification(["verify"], output)
     if mode in ("sampling", "publication"):
         assert result.returncode == 3 and len(calls) == 2
+    elif mode == "final":
+        assert result.returncode == 0 and calls == [["verify"], ["verify"]]
+        assert candidate is None
     else:
         assert result.returncode == 2 and len(calls) == (4 if mode == "busy" else 1)
+
+
+def test_rolling_verification_resamples_after_unacknowledged_rename(
+    tmp_path, monkeypatch
+):
+    previous = tmp_path / "previous.json"
+    previous.write_bytes(b"acknowledged")
+    output = tmp_path / "next.json"
+    command = ["verify", "--rotation-progress", "--resume-from", previous, "plan"]
+    attempts = []
+
+    def verify(args, *, capture_output, timeout):
+        assert args[:-2] == command and args[-2] == "--checkpoint-out"
+        candidate = args[-1]
+        assert not candidate.exists()
+        assert previous.read_bytes() == b"acknowledged"
+        attempts.append(candidate)
+        if len(attempts) == 1:
+            candidate.write_bytes(b"unacknowledged")
+            reply = {
+                "status": "unverified",
+                "reason": "QuePaxa application checkpoint changed during fleet reconciliation",
+            }
+            return subprocess.CompletedProcess(args, 2, json.dumps(reply).encode())
+        candidate.write_bytes(b'{"status":"rotation_progress"}')
+        return subprocess.CompletedProcess(args, 3, candidate.read_bytes())
+
+    monkeypatch.setattr(subprocess, "run", verify)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    result, candidate = _run_rolling_verification(command, output)
+    assert result.returncode == 3 and candidate.read_bytes() == result.stdout
+    assert attempts == [output, candidate] and output != candidate
+    assert output.read_bytes() == b"unacknowledged"
+    with pytest.raises(FileExistsError):
+        _run_rolling_verification(command, output)
+    assert len(attempts) == 2
 
 
 def _roll_recovered_voters(
@@ -18814,8 +18904,6 @@ def _roll_recovered_voters(
             "-B",
             REPO_ROOT.parent / "scripts/verify_key_retirement_evidence.py",
             "--rotation-progress",
-            "--checkpoint-out",
-            output,
             *(["--resume-from", checkpoint] if checkpoint else []),
         ]
         if checkpoint is None and expected_snapshot_key:
@@ -18829,7 +18917,9 @@ def _roll_recovered_voters(
             missing = plan.with_name("missing-transfer-key.json")
             missing.write_text(json.dumps(incomplete))
             denied = subprocess.run(
-                [*command, missing], capture_output=True, timeout=30
+                [*command, missing, "--checkpoint-out", output],
+                capture_output=True,
+                timeout=30,
             )
             assert denied.returncode == 2 and not output.exists(), denied.stderr
             assert json.loads(denied.stdout)["failures"] == [
@@ -18838,7 +18928,7 @@ def _roll_recovered_voters(
                     "reason": "invalid successor keyring for voter",
                 }
             ]
-        result = _run_rolling_verification([*command, plan], output)
+        result, output = _run_rolling_verification([*command, plan], output)
         assert result.returncode == 3, (result.stdout, result.stderr, output.exists())
         progress = json.loads(output.read_bytes())
         assert progress == json.loads(result.stdout)

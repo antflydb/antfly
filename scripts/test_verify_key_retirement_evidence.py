@@ -9998,6 +9998,98 @@ def test_live_restart_inventory_stays_pinned_through_checkpoint(
     assert json.loads(checkpoint.read_bytes()) == verified
 
 
+@pytest.mark.parametrize("voter_plan", [4], indirect=True)
+def test_live_quepaxa_cursor_moves_after_checkpoint_rename(
+    mounted_plan, voter_plan, backup_plan, tmp_path, monkeypatch
+):
+    plan, _ = mounted_plan
+    plan["version"] = 5
+    del plan["snapshot_recovery"]
+    plan["voter_recovery"].update(
+        retained_directories={"local": ["generation"]}, verify_restart_files=True
+    )
+    rolling = make_rolling_plan(voter_plan, "local")
+    _, _, document, reconcile = rolling
+    pin, _ = _configure_handoff(voter_plan, rolling, "quepaxa", True, False)
+    document.update(voters=[], final={})
+    (scope,) = plan["scopes"]
+    inventory = tmp_path / scope["inventory"]
+    items = json.loads(inventory.read_bytes())
+    cursors = {}
+    for voter in pin["order"]:
+        copy = next(row for row in items["copies"] if row["ref"] == "live-" + voter)
+        root = tmp_path / f"replica/{voter}/group-17/node-{voter}"
+        key = root / "wal/directory.key"
+        key.parent.mkdir(parents=True)
+        (tmp_path / copy["path"]).rename(key)
+        copy["path"] = str(key.relative_to(tmp_path))
+        cursors[voter] = root / "quepaxa-applied.v1"
+        cursors[voter].write_bytes(bytes.fromhex(_checkpoint(7)))
+    inventory.write_text(json.dumps(items))
+    _bind_live_owners(voter_plan, {})
+    for row in backup_plan[3]["copies"]:
+        row["inventory_sha256"] = scope["inventory_sha256"]
+    backup_plan[5]()
+    prior = tmp_path / "prior.json"
+    options = dict(rotation_progress=True)
+    initial = reconcile(**options, checkpoint_out=prior)
+    assert initial["status"] == evidence.PROGRESS, initial
+    options["resume_from"] = prior
+    rejected = tmp_path / "unacknowledged.json"
+    sync = os.fsync
+
+    def advance(fd):
+        sync(fd)
+        if rejected.exists():
+            cursors["2"].write_bytes(bytes.fromhex(_checkpoint(8)))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", advance)
+        with pytest.raises(
+            ValueError,
+            match="application checkpoint changed during fleet reconciliation",
+        ):
+            reconcile(**options, checkpoint_out=rejected)
+    original = rejected.read_bytes()
+    assert json.loads(original) == initial
+    # A fresh attempt must re-audit every peer, even one whose cursor stayed put.
+    peer = cursors["3"].parent / "wal/directory.key"
+    key = peer.read_bytes()
+    peer.write_bytes(b"unapproved")
+    fresh = tmp_path / "fresh.json"
+    assert reconcile(**options, checkpoint_out=fresh)["status"] == evidence.UNVERIFIED
+    assert not fresh.exists()
+    peer.write_bytes(key)
+    verified = reconcile(**options, checkpoint_out=fresh)
+    assert verified == json.loads(fresh.read_bytes())
+    assert verified["voter_key_index"] == initial["voter_key_index"]
+    assert verified["clusters"]["cluster-1"]["mounted_data_checkpoints"]["2"] == {
+        "17": _checkpoint(8)
+    }
+    assert rejected.read_bytes() == original == prior.read_bytes()
+
+    # A cursor change cannot turn an independently failed backup into
+    # the isolated race that permits the operator to repeat verification.
+    backup_plan[3]["copies"][0]["data_verified"] = False
+    backup_plan[5]()
+    check = evidence.check_rolling_recovery
+
+    def after_sample(*args, **kwargs):
+        result = check(*args, **kwargs)
+        cursors["2"].write_bytes(bytes.fromhex(_checkpoint(9)))
+        return result
+
+    monkeypatch.setattr(evidence, "check_rolling_recovery", after_sample)
+    blocked = tmp_path / "blocked.json"
+    failed = reconcile(**options, checkpoint_out=blocked)
+    assert not blocked.exists()
+    assert failed["status"] == evidence.UNVERIFIED
+    assert {row["check"] for row in failed["failures"]} == {
+        "backup_recovery",
+        "voter_recovery",
+    }
+
+
 def test_local_only_rolling_mount_rechecks_pinned_copies(
     mounted_plan, voter_plan, backup_plan, tmp_path, monkeypatch
 ):

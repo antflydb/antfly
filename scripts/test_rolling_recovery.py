@@ -257,7 +257,8 @@ def test_retry_rejects_untrusted_or_changed_checkpoint(tmp_path, monkeypatch, fa
 
 @pytest.mark.parametrize("retry", [False, True])
 @pytest.mark.parametrize(
-    "change", ["replace", "redirect", "permissions", "alias", "rewrite"]
+    "change",
+    ["replace", "replace_and_advance", "redirect", "permissions", "alias", "rewrite"],
 )
 def test_rotation_checkpoint_must_survive_directory_sync(
     tmp_path, monkeypatch, retry, change
@@ -278,7 +279,7 @@ def test_rotation_checkpoint_must_survive_directory_sync(
         sync(fd)
         if not rolling.stat.S_ISDIR(rolling.os.fstat(fd).st_mode):
             return
-        if change == "replace":
+        if change in ("replace", "replace_and_advance"):
             peer.replace(output)
         elif change == "redirect":
             root.rename(tmp_path / "previous")
@@ -291,9 +292,17 @@ def test_rotation_checkpoint_must_survive_directory_sync(
         else:
             output.write_bytes(b"other checkpoint")
 
+    def check_current():
+        if change == "replace_and_advance" and not peer.exists():
+            raise ValueError(
+                "QuePaxa application checkpoint changed during fleet reconciliation"
+            )
+
     monkeypatch.setattr(rolling.os, "fsync", change_publication)
-    with pytest.raises(ValueError, match="checkpoint"):
-        rolling.publish_checkpoint(output, current, retry=retry)
+    with pytest.raises(ValueError, match="^checkpoint changed during sync$"):
+        rolling.publish_checkpoint(
+            output, current, retry=retry, check_current=check_current
+        )
     assert output.exists()
     assert not list(tmp_path.rglob(".rotation-*"))
 
