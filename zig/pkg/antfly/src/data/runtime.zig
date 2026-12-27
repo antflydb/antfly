@@ -30810,9 +30810,10 @@ pub const DataServer = struct {
         self: *DataServer,
         alloc: std.mem.Allocator,
         group_id: u64,
+        minimum_version: u16,
         deadline_ns: u64,
         cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation,
-    ) !u64 {
+    ) !DataRaftBatchProtocolPreflight {
         const raft = self.data_raft orelse return error.GroupLeaderUnavailable;
         var plan = blk: {
             lockAtomic(&self.data_raft_mutex);
@@ -30821,9 +30822,24 @@ pub const DataServer = struct {
             break :blk try self.dataRaftProtocolProbePlanLocked(alloc, raft, group_id, status.conf_state, raft.host.http_host.host.cfg.local_node_id);
         };
         defer plan.deinit(alloc);
+        return self.probeModelRotationReaders(alloc, plan, minimum_version, deadline_ns, cancellation);
+    }
+
+    fn probeModelRotationReaders(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        plan: DataRaftProtocolProbePlan,
+        minimum_version: u16,
+        deadline_ns: u64,
+        cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation,
+    ) !DataRaftBatchProtocolPreflight {
         if (!plan.routes_complete) return error.LeaderUnavailable;
+        const raft = self.data_raft orelse return error.GroupLeaderUnavailable;
         var client = antfly.public_api.ApiHttpClient.init(alloc, raft.host.http_host.request_executor);
         _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
+        // One response covers both capabilities. Keep the peer minimum
+        // for any pending batch barrier, scoped to this exact proposal.
+        var ceiling: u16 = std.math.maxInt(u16);
         for (plan.peers) |peer| {
             if (!self.dataRaftProtocolProbeActive(deadline_ns, cancellation)) return error.LeaderUnavailable;
             const caps = client.fetchDataRaftCapabilities(
@@ -30831,10 +30847,12 @@ pub const DataServer = struct {
                 @min(self.dataRaftBatchHttpTimeoutMs(deadline_ns), data_raft_protocol_capability_probe_timeout_ms),
                 cancellation,
             ) catch return error.LeaderUnavailable;
-            if (caps.artifact_effect_protocol < @import("../common/data_raft_protocol.zig").artifact_effect_protocol)
+            if (caps.data_raft_batch_protocol_version < minimum_version or
+                caps.artifact_effect_protocol < @import("../common/data_raft_protocol.zig").artifact_effect_protocol)
                 return error.TableTopologyProtocolUpgradeRequired;
+            ceiling = @min(ceiling, caps.data_raft_batch_protocol_version);
         }
-        return plan.conf_state_fingerprint;
+        return .{ .conf_state_fingerprint = plan.conf_state_fingerprint, .activatable_version = ceiling };
     }
 
     fn requireArtifactJournalStandbys(self: *DataServer, req: antfly.db.types.BatchRequest) !void {
@@ -30994,7 +31012,7 @@ pub const DataServer = struct {
             var restore_owner_descriptor: ?antfly.public_api.ProvisionedKernelOwnerSource.OwnedRestoreDescriptor = null;
             defer if (restore_owner_descriptor) |*descriptor| descriptor.deinit(alloc);
             var protocol_preflight: DataRaftBatchProtocolPreflight = .{};
-            var artifact_roster: ?u64 = null;
+            var artifact_preflight: ?DataRaftBatchProtocolPreflight = null;
             var protocol_activation_entry: ?*DataRaftProtocolActivationEntry = null;
             var protocol_activation_lock_owned = false;
             var routed_write_admission: ?antfly.public_api.table_writes.ProvisionedTableWriteSource.RoutedWriteAdmission = null;
@@ -31075,7 +31093,7 @@ pub const DataServer = struct {
                     }
                 }
                 if (antfly.db.types.installsCatalogEffectProtocol(req, protocol.artifact_effect_protocol))
-                    artifact_roster = try self.requireModelRotationReaders(alloc, group_id, deadline_ns, route.cancellation);
+                    artifact_preflight = try self.requireModelRotationReaders(alloc, group_id, minimum_protocol_version, deadline_ns, route.cancellation);
                 const activation_entry = try self.dataRaftProtocolActivationEntry(group_id);
                 protocol_activation_entry = activation_entry;
                 const active = activation_entry.protocol_version.load(.acquire);
@@ -31164,6 +31182,8 @@ pub const DataServer = struct {
                     activation_entry.observeDurable(durable_version);
                     if (durable_version >= required_protocol_version) {
                         protocol_preflight.activatable_version = durable_version;
+                    } else if (artifact_preflight) |checked| {
+                        protocol_preflight = checked;
                     } else {
                         var protocol_plan: DataRaftProtocolProbePlan = preflight: {
                             lockAtomic(&self.data_raft_mutex);
@@ -31451,8 +31471,8 @@ pub const DataServer = struct {
                             const provider = raft.host.owned_wal_replica_provider orelse return error.IdentifiedBatchUnsupported;
                             if (!provider.supportsNativeReturnIdentifiedRows(group_id)) return error.IdentifiedBatchUnsupported;
                         }
-                        if (artifact_roster) |fingerprint| {
-                            if (fingerprint != dataRaftConfStateFingerprint(status.conf_state)) return error.TopologyChanged;
+                        if (artifact_preflight) |checked| {
+                            if (checked.conf_state_fingerprint != dataRaftConfStateFingerprint(status.conf_state)) return error.TopologyChanged;
                         }
                         // Recheck the shared state while proposal ordering is
                         // locked. A concurrent request may have appended the
@@ -71241,6 +71261,52 @@ fn consumerTests() type {
                 try std.testing.expectEqual(.unavailable, missing.failure);
                 try std.testing.expectEqualSlices(usize, &.{ 3, 3, 2 }, &fake.probes);
             }
+        }
+
+        test "raft model protocol preflight checks the artifact reader independently of the batch floor" {
+            const a = std.testing.allocator;
+            const Peer = struct {
+                upgraded: bool = false,
+                probes: usize = 0,
+                fn execute(ptr: *anyopaque, allocator: std.mem.Allocator, request: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.probes += 1;
+                    const old = !self.upgraded and std.mem.startsWith(u8, request.uri, "http://peer-3/");
+                    const response = if (old)
+                        \\{"data_raft_batch_protocol_version":122}
+                    else
+                        \\{"data_raft_batch_protocol_version":37,"artifact_effect_protocol":29}
+                    ;
+                    return .{ .status = 200, .body = try allocator.dupe(u8, response) };
+                }
+            };
+            var fake: Peer = .{};
+            var http_host: antfly.raft.HttpHost = undefined;
+            http_host.request_executor = .{ .ptr = &fake, .vtable = &.{ .execute = Peer.execute } };
+            var raft: antfly.raft.ManagedHttpHostService = undefined;
+            raft.host.http_host = &http_host;
+            var server: DataServer = undefined;
+            server.alloc = a;
+            server.backend_runtime = null;
+            server.data_raft = &raft;
+            server.api_server_cfg = .{};
+            var plan = DataRaftProtocolProbePlan{
+                .routes_complete = true,
+                .conf_state_fingerprint = 123,
+                .peers = &.{ .{ .node_id = 2, .raft_url = "http://peer-2" }, .{ .node_id = 3, .raft_url = "http://peer-3" } },
+            };
+            const deadline = std.math.maxInt(u64);
+            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, server.probeModelRotationReaders(a, plan, 37, deadline, null));
+            fake.upgraded = true;
+            const checked = try server.probeModelRotationReaders(a, plan, 37, deadline, null);
+            try std.testing.expectEqual(plan.conf_state_fingerprint, checked.conf_state_fingerprint);
+            try std.testing.expectEqual(@as(u16, 37), checked.activatable_version);
+            try std.testing.expectEqual(@as(usize, 4), fake.probes);
+            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, server.probeModelRotationReaders(a, plan, 38, deadline, null));
+            try std.testing.expectError(error.LeaderUnavailable, server.probeModelRotationReaders(a, plan, 37, 0, null));
+            plan.routes_complete = false;
+            try std.testing.expectError(error.LeaderUnavailable, server.probeModelRotationReaders(a, plan, 37, deadline, null));
+            try std.testing.expectEqual(@as(usize, 5), fake.probes);
         }
 
         test "raft cleanup protocol preflight rejects mixed decoders and rechecks upgraded peers" {
