@@ -56,6 +56,9 @@ const Worker = struct {
     test_record_boundaries: if (builtin.is_test) ?bool else void = if (builtin.is_test) null else {},
     paused: bool = false,
     dispatch_active: bool = false,
+    // Held while a foreground barrier publishes this registration's
+    // progress outside the runtime mutex. Structural owners drain it.
+    visibility_flush_active: bool = false,
     future: ?Scheduler.Handle = null,
     next_delay_ms: ?u64 = 0,
     idle_since_ns: ?u64 = null,
@@ -78,25 +81,6 @@ const Worker = struct {
     notification_epoch: u64 = 0,
     last_error_name: ?[]const u8 = null,
 };
-
-const PersistSnapshot = struct {
-    name: []u8,
-    sequence: u64,
-};
-
-fn freePersistSnapshots(alloc: Allocator, snapshots: []PersistSnapshot) void {
-    for (snapshots) |snapshot| alloc.free(snapshot.name);
-    if (snapshots.len > 0) alloc.free(snapshots);
-}
-
-fn appendPersistSnapshot(alloc: Allocator, snapshots: *std.ArrayListUnmanaged(PersistSnapshot), worker: *const Worker) !void {
-    const name = try alloc.dupe(u8, worker.name);
-    errdefer alloc.free(name);
-    try snapshots.append(alloc, .{
-        .name = name,
-        .sequence = worker.applied_sequence,
-    });
-}
 
 fn forcePersistAppliedSequence(worker: *const Worker) bool {
     return catch_up_policy.forIndex(worker.kind, worker.runtime.backlog.resource_manager).force_persist_applied_sequence;
@@ -162,7 +146,7 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
         return false;
     }
 
-    pub fn resumeWorker(_: *@This(), _: []const u8) void {}
+    pub fn resumeWorker(_: *@This(), _: []const u8, _: ?runtime_types.WorkerActivation) void {}
 
     pub fn addWorker(self: *@This(), name: []const u8, kind: index_manager_mod.ManagedIndexRef, applied_sequence: u64) !void {
         _ = self;
@@ -304,6 +288,10 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
     cond: Io.Condition = .init,
     capacity_blocks: std.atomic.Value(usize) = .init(0),
     workers: std.ArrayListUnmanaged(*Worker) = .empty,
+    // A replacement with the same name must establish its own watermark
+    // when a visibility flush runs outside the mutex.
+    roster_revision: u64 = 0,
+    visibility_waiters: usize = 0,
     shutdown: bool = false,
     last_error_name: ?[]const u8 = null,
     // Claims exclude duplicate cleanup; completion alone releases backlog credit.
@@ -440,6 +428,12 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
         const io = self.ioContext();
         self.beginShutdown();
 
+        // The waiters can be inside a borrowed progress callback or
+        // performing journal retirement without the runtime mutex.
+        self.mutex.lockUncancelable(io);
+        while (self.visibility_waiters != 0) self.cond.waitUncancelable(io, &self.mutex);
+        self.mutex.unlock(io);
+
         // An in-flight dispatch can still scan every worker to compute the
         // journal watermark. Keep the entire roster alive until all callbacks
         // have returned, and never hold the runtime mutex while joining.
@@ -563,28 +557,18 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
         worker.kind.name = worker.name;
 
         self.mutex.lockUncancelable(io);
-        worker.target_sequence = @max(worker.target_sequence, self.last_notified_sequence);
-        self.workers.append(self.alloc, worker) catch |err| {
-            self.mutex.unlock(io);
-            return err;
-        };
-        self.mutex.unlock(io);
-        errdefer {
-            self.mutex.lockUncancelable(io);
-            const idx = for (self.workers.items, 0..) |candidate, i| {
-                if (candidate == worker) break i;
-            } else unreachable;
-            _ = self.workers.orderedRemove(idx);
-            self.mutex.unlock(io);
-        }
-
-        self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
+        // Publish only a fully registered worker. On registration failure
+        // no visibility waiter can have borrowed its name or cursor.
+        try self.workers.ensureUnusedCapacity(self.alloc, 1);
+        worker.target_sequence = @max(worker.target_sequence, self.last_notified_sequence);
         if (self.scheduler == null) {
             self.scheduler = try Scheduler.create(self.alloc, io, 8);
             self.owns_scheduler = true;
         }
         worker.future = try self.scheduler.?.registerClass(.derived, worker, workerStep);
+        self.workers.appendAssumeCapacity(worker);
+        self.roster_revision +%= 1;
     }
 
     /// Keep the worker in the retention set while its scheduler callback drains.
@@ -604,10 +588,12 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
             return error.DerivedWorkerAlreadyPaused;
         }
         worker.paused = true;
-        while (worker.dispatch_active) self.cond.waitUncancelable(io, &self.mutex);
+        self.roster_revision +%= 1;
+        while (worker.dispatch_active or worker.visibility_flush_active)
+            self.cond.waitUncancelable(io, &self.mutex);
         const close_failed = worker.catch_up_close_failed;
         self.mutex.unlock(io);
-        errdefer self.resumeWorker(name);
+        errdefer self.resumeWorker(name, null);
         if (close_failed) return RuntimeError.AsyncWorkerFailed;
         // Structural callers drain cleanup without occupying a shared scheduler
         // slot. Keep this paused worker in the retention set until completion.
@@ -636,13 +622,43 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
         return true;
     }
 
-    pub fn resumeWorker(self: *DerivedRuntime, name: []const u8) void {
+    pub fn resumeWorker(self: *DerivedRuntime, name: []const u8, replacement: ?runtime_types.WorkerActivation) void {
         const io = self.ioContext();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         for (self.workers.items) |worker| {
             if (!std.mem.eql(u8, worker.name, name)) continue;
+            if (replacement) |generation| {
+                // The old cursor and session were drained before the swap.
+                // The scheduler's pointer remains valid and notifications
+                // arriving while paused still bound the new replay target.
+                std.debug.assert(worker.paused and !worker.dispatch_active and !worker.visibility_flush_active);
+                std.debug.assert(!worker.catch_up_open and worker.replay_cursor == null);
+                setCapacityBlocked(worker, false);
+                const successor: Worker = .{
+                    .runtime = self,
+                    .name = worker.name,
+                    .kind = worker.kind,
+                    .future = worker.future,
+                    .stop = worker.stop,
+                    .applied_sequence = generation.sequence,
+                    .persisted_sequence = if (generation.checkpoint_saved) generation.sequence else 0,
+                    .target_sequence = @max(worker.target_sequence, generation.sequence),
+                };
+                // A parked scheduler callback may read runtime before
+                // taking this mutex, even with dispatch_active clear.
+                // Never overwrite the registration to reset a generation.
+                inline for (comptime std.meta.fieldNames(Worker)) |field| {
+                    if (comptime (std.mem.eql(u8, field, "runtime") or
+                        std.mem.eql(u8, field, "name") or
+                        std.mem.eql(u8, field, "kind") or
+                        std.mem.eql(u8, field, "future") or
+                        std.mem.eql(u8, field, "stop"))) continue;
+                    @field(worker, field) = @field(successor, field);
+                }
+            }
             worker.paused = false;
+            self.roster_revision +%= 1;
             // Wake the original scheduler registration; no restart allocation.
             if (self.scheduler) |scheduler| scheduler.wake(worker);
             self.cond.broadcast(io);
@@ -660,8 +676,18 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
             self.mutex.unlock(io);
             return;
         };
-        const worker = self.workers.orderedRemove(idx);
+        const worker = self.workers.items[idx];
         worker.stop = true;
+        self.roster_revision +%= 1;
+        // A named flush must finish while this registration still owns
+        // its name. Waiting releases the mutex, so re-find the slot.
+        while (worker.visibility_flush_active) self.cond.waitUncancelable(io, &self.mutex);
+        for (self.workers.items, 0..) |candidate, i| {
+            if (candidate != worker) continue;
+            _ = self.workers.orderedRemove(i);
+            break;
+        } else unreachable;
+        self.roster_revision +%= 1;
         self.signalWorkers(io);
         self.mutex.unlock(io);
 
@@ -902,67 +928,59 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
         return try self.waitForAllWithVisibilityWait(sequence, .{});
     }
 
-    /// Forced-persist step shared by `waitForAllWithVisibilityWait`/
-    /// `waitForIndexesWithVisibilityWait`: every consumer whose worker has
-    /// already caught up to `sequence` needs its progress durably visible
-    /// before either of those can return. `self.persist_batch_fn`, when
-    /// set, notes every consumer in `persist_snapshots` before flushing
-    /// once (see `runtime_types.PersistBatchFn`'s doc comment) instead of
-    /// this falling back to one `persist_fn` call -- and one possible
-    /// native commit -- per consumer. Called with `self.mutex` unlocked
-    /// (matching `persist_fn`'s own calling convention: a persist call may
-    /// do real I/O); returns with `self.mutex` locked only when it returns
-    /// an error (mirroring the per-consumer fallback's own `catch` below,
-    /// so a caller with `defer self.mutex.unlock(io)` higher up stays
-    /// correct either way), unlocked on every success path.
-    fn persistSnapshots(self: *DerivedRuntime, io: Io, persist_snapshots: []const PersistSnapshot, all_persisted: *bool) !void {
-        if (self.persist_batch_fn) |batch_fn| {
-            var stack_args: [16]runtime_types.PersistSnapshotArg = undefined;
-            const heap_args: ?[]runtime_types.PersistSnapshotArg = if (persist_snapshots.len > stack_args.len)
-                try self.alloc.alloc(runtime_types.PersistSnapshotArg, persist_snapshots.len)
-            else
-                null;
-            defer if (heap_args) |heap| self.alloc.free(heap);
-            const args = heap_args orelse stack_args[0..persist_snapshots.len];
-            for (persist_snapshots, args[0..persist_snapshots.len]) |snapshot, *out| out.* = .{ .index_name = snapshot.name, .sequence = snapshot.sequence };
-            const persisted = batch_fn(self.ctx, args[0..persist_snapshots.len], true) catch |err| {
-                self.mutex.lockUncancelable(io);
-                return err;
-            };
-            self.mutex.lockUncancelable(io);
-            if (persisted) {
-                for (persist_snapshots) |snapshot| {
-                    for (self.workers.items) |worker| {
-                        if (std.mem.eql(u8, worker.name, snapshot.name)) {
-                            worker.persisted_sequence = @max(worker.persisted_sequence, snapshot.sequence);
-                            break;
-                        }
-                    }
-                }
-            } else {
-                all_persisted.* = false;
-            }
-            self.mutex.unlock(io);
-            return;
+    /// Returns with the mutex held on every path, including allocator and
+    /// callback failures. Durable workers still constrain journal cleanup.
+    fn persistDirtyLocked(self: *DerivedRuntime, io: Io, selection: ?[]const []const u8) !bool {
+        const roster = self.roster_revision;
+        var leased: std.MultiArrayList(struct {
+            worker: *Worker,
+            snapshot: runtime_types.PersistSnapshotArg,
+        }) = .empty;
+        defer leased.deinit(self.alloc);
+        for (self.workers.items) |worker| {
+            if (worker.applied_sequence <= worker.persisted_sequence) continue;
+            if (selection) |names| if (!indexNameInList(worker.name, names)) continue;
+            std.debug.assert(!worker.visibility_flush_active and !worker.paused and !worker.stop);
+            try leased.append(self.alloc, .{
+                .worker = worker,
+                .snapshot = .{ .index_name = worker.name, .sequence = worker.applied_sequence },
+            });
         }
-        for (persist_snapshots) |snapshot| {
-            const persisted = self.persist_fn(self.ctx, snapshot.name, snapshot.sequence, true) catch |err| {
-                self.mutex.lockUncancelable(io);
-                return err;
-            };
-            self.mutex.lockUncancelable(io);
-            if (persisted) {
-                for (self.workers.items) |worker| {
-                    if (std.mem.eql(u8, worker.name, snapshot.name)) {
-                        worker.persisted_sequence = @max(worker.persisted_sequence, snapshot.sequence);
-                        break;
-                    }
-                }
-            } else {
-                all_persisted.* = false;
-            }
-            self.mutex.unlock(io);
+        if (leased.len == 0) return true;
+
+        // One caller owns each selected dirty worker until publication
+        // resolves. Disjoint barriers and replay remain independently
+        // runnable. Names remain borrowed through the callback only.
+        const workers = leased.items(.worker);
+        const snapshots = leased.items(.snapshot);
+        for (workers) |worker| worker.visibility_flush_active = true;
+        defer {
+            for (workers) |worker| worker.visibility_flush_active = false;
+            self.cond.broadcast(io);
         }
+        if (self.persist_batch_fn) |batch| {
+            self.mutex.unlock(io);
+            const persisted = flush: {
+                defer self.mutex.lockUncancelable(io);
+                break :flush try batch(self.ctx, snapshots, true);
+            };
+            if (!persisted) return false;
+        }
+
+        // Credit only this registration and the value we submitted.
+        // Replay can advance and unrelated workers can change meanwhile.
+        var complete = true;
+        for (workers, snapshots) |worker, snapshot| {
+            const persisted = if (self.persist_batch_fn == null) flush: {
+                self.mutex.unlock(io);
+                defer self.mutex.lockUncancelable(io);
+                break :flush try self.persist_fn(self.ctx, snapshot.index_name, snapshot.sequence, true);
+            } else true;
+            if (persisted) {
+                worker.persisted_sequence = @max(worker.persisted_sequence, snapshot.sequence);
+            } else complete = false;
+        }
+        return complete and self.roster_revision == roster;
     }
 
     pub fn waitForAllWithVisibilityWait(
@@ -970,95 +988,7 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
         sequence: u64,
         wait: runtime_types.VisibilityWait,
     ) !void {
-        const io = self.ioContext();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        self.force_catch_up_sequence = @max(self.force_catch_up_sequence, sequence);
-        for (self.workers.items) |worker| {
-            if (sequence > worker.target_sequence) worker.notification_epoch +%= 1;
-            worker.target_sequence = @max(worker.target_sequence, sequence);
-        }
-        self.signalWorkers(io);
-
-        while (true) {
-            if (self.last_error_name != null) return RuntimeError.AsyncWorkerFailed;
-
-            var all_applied = true;
-            for (self.workers.items) |worker| {
-                if (worker.last_error_name != null) return RuntimeError.AsyncWorkerFailed;
-                if (worker.applied_sequence < sequence and worker.capacity_state.load(.acquire) == .stalled)
-                    return error.CapacityUnavailable;
-                if (worker.catch_up_open) {
-                    worker.catch_up_close_requested = true;
-                }
-                if (worker.paused or worker.applied_sequence < sequence or worker.catch_up_active or worker.catch_up_open or worker.catch_up_close_active or worker.catch_up_close_failed) {
-                    all_applied = false;
-                }
-            }
-            if (all_applied and self.truncates_in_flight == 0) {
-                var all_persisted = true;
-                var snapshots = std.ArrayListUnmanaged(PersistSnapshot).empty;
-                defer snapshots.deinit(self.alloc);
-                errdefer {
-                    for (snapshots.items) |snapshot| self.alloc.free(snapshot.name);
-                }
-                for (self.workers.items) |worker| {
-                    if (worker.applied_sequence == 0) continue;
-                    try appendPersistSnapshot(self.alloc, &snapshots, worker);
-                }
-                const persist_snapshots = try snapshots.toOwnedSlice(self.alloc);
-                snapshots = .empty;
-                defer freePersistSnapshots(self.alloc, persist_snapshots);
-                self.mutex.unlock(io);
-                try self.persistSnapshots(io, persist_snapshots, &all_persisted);
-                self.mutex.lockUncancelable(io);
-                if (!all_persisted) {
-                    self.mutex.unlock(io);
-                    io.sleep(Io.Duration.zero, .awake) catch {};
-                    self.mutex.lockUncancelable(io);
-                    try wait.check();
-                    continue;
-                }
-                if (self.truncates_in_flight != 0) {
-                    self.mutex.unlock(io);
-                    io.sleep(Io.Duration.fromMilliseconds(1), .awake) catch {};
-                    self.mutex.lockUncancelable(io);
-                    try wait.check();
-                    continue;
-                }
-                const truncate_sequence = truncate: {
-                    const min_persisted = self.computeMinPersistedLocked();
-                    if (min_persisted > self.last_claimed_truncate_sequence) {
-                        self.last_claimed_truncate_sequence = min_persisted;
-                        break :truncate min_persisted;
-                    }
-                    break :truncate 0;
-                };
-                if (truncate_sequence > 0) {
-                    self.truncates_in_flight += 1;
-                    self.mutex.unlock(io);
-                    truncateWithVisibilityWait(self, truncate_sequence, wait, io) catch |err| {
-                        self.mutex.lockUncancelable(io);
-                        self.truncates_in_flight -= 1;
-                        self.last_claimed_truncate_sequence = self.last_truncated_sequence;
-                        self.signalWorkers(io);
-                        return err;
-                    };
-                    self.mutex.lockUncancelable(io);
-                    self.last_truncated_sequence = @max(self.last_truncated_sequence, truncate_sequence);
-                    self.backlog.releaseThrough(truncate_sequence);
-                    self.truncates_in_flight -= 1;
-                    self.truncate_retry_not_before_ns = 0;
-                    self.truncate_retry_backoff.reset();
-                    self.cond.broadcast(io);
-                }
-                return;
-            }
-            try wait.check();
-            self.mutex.unlock(io);
-            io.sleep(Io.Duration.fromNanoseconds(std.time.ns_per_ms), .awake) catch {};
-            self.mutex.lockUncancelable(io);
-        }
+        return self.waitForVisibility(sequence, null, wait);
     }
 
     pub fn waitForIndexes(self: *DerivedRuntime, sequence: u64, index_names: []const []const u8) !void {
@@ -1072,60 +1002,67 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
         wait: runtime_types.VisibilityWait,
     ) !void {
         if (index_names.len == 0) return;
+        return self.waitForVisibility(sequence, index_names, wait);
+    }
+
+    fn waitForVisibility(
+        self: *DerivedRuntime,
+        sequence: u64,
+        selection: ?[]const []const u8,
+        wait: runtime_types.VisibilityWait,
+    ) !void {
         const io = self.ioContext();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        var changed = false;
-        for (self.workers.items) |worker| {
-            if (!indexNameInList(worker.name, index_names)) continue;
-            const next = @max(worker.target_sequence, sequence);
-            if (next != worker.target_sequence) worker.notification_epoch +%= 1;
-            changed = changed or next != worker.target_sequence;
-            worker.target_sequence = next;
+        if (self.shutdown) return error.WorkerStopping;
+        self.visibility_waiters += 1;
+        defer {
+            self.visibility_waiters -= 1;
+            if (self.shutdown and self.visibility_waiters == 0) self.cond.broadcast(io);
         }
-        if (changed) self.signalWorkers(io);
-
+        if (selection == null) self.force_catch_up_sequence = @max(self.force_catch_up_sequence, sequence);
+        var requested: ?u64 = null;
         while (true) {
+            if (self.shutdown) return error.WorkerStopping;
+            const roster = self.roster_revision;
+            if (requested != roster) {
+                var changed = false;
+                for (self.workers.items) |worker| {
+                    if (selection) |names| if (!indexNameInList(worker.name, names)) continue;
+                    if (sequence <= worker.target_sequence) continue;
+                    worker.notification_epoch +%= 1;
+                    worker.target_sequence = sequence;
+                    changed = true;
+                }
+                if (changed or selection == null) self.signalWorkers(io);
+                requested = roster;
+            }
             if (self.last_error_name != null) return RuntimeError.AsyncWorkerFailed;
 
             var all_applied = true;
             for (self.workers.items) |worker| {
-                if (!indexNameInList(worker.name, index_names)) continue;
+                if (selection) |names| if (!indexNameInList(worker.name, names)) continue;
                 if (worker.last_error_name != null) return RuntimeError.AsyncWorkerFailed;
                 if (worker.applied_sequence < sequence and worker.capacity_state.load(.acquire) == .stalled)
                     return error.CapacityUnavailable;
                 if (worker.catch_up_open) {
                     worker.catch_up_close_requested = true;
                 }
-                if (worker.paused or worker.applied_sequence < sequence or worker.catch_up_active or worker.catch_up_open or worker.catch_up_close_active or worker.catch_up_close_failed) {
+                if (worker.paused or worker.stop or worker.visibility_flush_active or worker.applied_sequence < sequence or worker.catch_up_active or worker.catch_up_open or worker.catch_up_close_active or worker.catch_up_close_failed) {
                     all_applied = false;
                 }
             }
             if (all_applied and self.truncates_in_flight == 0) {
-                var all_persisted = true;
-                var snapshots = std.ArrayListUnmanaged(PersistSnapshot).empty;
-                defer snapshots.deinit(self.alloc);
-                errdefer {
-                    for (snapshots.items) |snapshot| self.alloc.free(snapshot.name);
-                }
-                for (self.workers.items) |worker| {
-                    if (!indexNameInList(worker.name, index_names)) continue;
-                    if (worker.applied_sequence == 0) continue;
-                    try appendPersistSnapshot(self.alloc, &snapshots, worker);
-                }
-                const persist_snapshots = try snapshots.toOwnedSlice(self.alloc);
-                snapshots = .empty;
-                defer freePersistSnapshots(self.alloc, persist_snapshots);
-                self.mutex.unlock(io);
-                try self.persistSnapshots(io, persist_snapshots, &all_persisted);
-                self.mutex.lockUncancelable(io);
-                if (!all_persisted) {
+                try wait.check();
+                if (!try self.persistDirtyLocked(io, selection)) {
                     self.mutex.unlock(io);
                     io.sleep(Io.Duration.zero, .awake) catch {};
                     self.mutex.lockUncancelable(io);
                     try wait.check();
                     continue;
                 }
+                if (self.shutdown) return error.WorkerStopping;
+                try wait.check();
                 if (self.truncates_in_flight != 0) {
                     self.mutex.unlock(io);
                     io.sleep(Io.Duration.fromMilliseconds(1), .awake) catch {};
@@ -1158,6 +1095,9 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
                     self.truncate_retry_not_before_ns = 0;
                     self.truncate_retry_backoff.reset();
                     self.cond.broadcast(io);
+                    if (self.shutdown) return error.WorkerStopping;
+                    try wait.check();
+                    if (self.roster_revision != roster) continue;
                 }
                 return;
             }
@@ -1630,7 +1570,9 @@ fn truncateWithVisibilityWait(runtime: *DerivedRuntime, sequence: u64, wait: run
         try wait.check();
         runtime.mutex.lockUncancelable(io);
         const remaining = runtime.truncate_retry_not_before_ns -| platform_time.awakeNs(io);
+        const stopping = runtime.shutdown;
         runtime.mutex.unlock(io);
+        if (stopping) return error.WorkerStopping;
         if (remaining != 0) {
             var sleep_ns = @min(remaining, 10 * std.time.ns_per_ms);
             if (wait.deadline_ns) |deadline| {
@@ -2640,6 +2582,231 @@ test "io threaded scheduled terminal pass releases its retained session" {
     try std.testing.expectEqual(@as(u64, 1), capture.finish_calls.load(.monotonic));
 }
 
+// Eliminate races with a scheduler while simulating exact recovery, apply
+// and replacement boundaries under the same mutex as a real worker.
+fn addVisibilityTestWorker(runtime: *DerivedRuntime, name: []const u8, applied: u64, durable: u64) !*Worker {
+    const io = runtime.ioContext();
+    runtime.mutex.lockUncancelable(io);
+    defer runtime.mutex.unlock(io);
+    const worker = try runtime.alloc.create(Worker);
+    errdefer runtime.alloc.destroy(worker);
+    const owned = try runtime.alloc.dupe(u8, name);
+    errdefer runtime.alloc.free(owned);
+    worker.* = .{
+        .runtime = runtime,
+        .name = owned,
+        .kind = .{ .name = owned, .kind = .full_text },
+        .applied_sequence = applied,
+        .target_sequence = applied,
+        .persisted_sequence = durable,
+    };
+    try runtime.workers.append(runtime.alloc, worker);
+    runtime.roster_revision +%= 1;
+    return worker;
+}
+
+test "io threaded visibility waits flush only dirty workers and keep the common retirement floor" {
+    const Probe = struct {
+        flushes: usize = 0,
+        retired: u64 = 0,
+
+        fn persist(_: *anyopaque, _: []const u8, _: u64, _: bool) !bool {
+            return error.UnexpectedIndividualFlush;
+        }
+        fn batch(raw: *anyopaque, snapshots: []const runtime_types.PersistSnapshotArg, force: bool) !bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expect(force);
+            try std.testing.expectEqual(1, snapshots.len);
+            try std.testing.expectEqualStrings("text", snapshots[0].index_name);
+            try std.testing.expectEqual(9, snapshots[0].sequence);
+            self.flushes += 1;
+            // First flush is inconclusive. Only the next can advance the floor.
+            return self.flushes != 1;
+        }
+        fn truncate(raw: *anyopaque, sequence: u64) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expect(sequence > self.retired);
+            self.retired = sequence;
+        }
+    };
+
+    for ([_]bool{ false, true }) |selected| {
+        var probe: Probe = .{};
+        var runtime = try DerivedRuntime.init(std.testing.allocator, undefined, &probe, testThreadedRuntimeApply, Probe.persist, Probe.truncate, null, null, null, null, null, Probe.batch);
+        defer runtime.deinit();
+        const current = try addVisibilityTestWorker(&runtime, "durable", 9, 9);
+        const pending = try addVisibilityTestWorker(&runtime, "text", 9, 7);
+        try runtime.waitForIndexes(9, &.{"durable"});
+        try std.testing.expectEqual(0, probe.flushes);
+        try std.testing.expectEqual(7, probe.retired);
+        if (selected) try runtime.waitForIndexes(9, &.{"text"}) else try runtime.waitForAll(9);
+        try std.testing.expectEqual(9, pending.persisted_sequence);
+        try std.testing.expectEqual(9, probe.retired);
+        try runtime.waitForAll(9);
+        try runtime.waitForIndexes(9, &.{ "text", "durable" });
+        try std.testing.expectEqual(2, probe.flushes);
+        // Skipping an already durable write must not skip worker health.
+        current.last_error_name = "test failure";
+        try std.testing.expectError(RuntimeError.AsyncWorkerFailed, runtime.waitForAll(9));
+        current.last_error_name = null;
+    }
+}
+
+test "io threaded visibility waits preserve dirty progress across repair and rebind sealed workers" {
+    var capture: TestThreadedRuntimeCapture = .{};
+    var runtime = try DerivedRuntime.init(std.testing.allocator, undefined, &capture, testThreadedRuntimeApply, testThreadedRuntimePersist, testThreadedRuntimeTruncate, null, null, null, null, null, null);
+    defer runtime.deinit();
+    const worker = try addVisibilityTestWorker(&runtime, "text", 9, 7);
+    // Budget expiration before an install resumes both cursors as they
+    // were. A live position is not evidence that it is safe to retire.
+    try std.testing.expect(try runtime.pauseWorker("text"));
+    runtime.resumeWorker("text", null);
+    try std.testing.expectEqual(9, worker.applied_sequence);
+    try std.testing.expectEqual(7, worker.persisted_sequence);
+    try std.testing.expectEqual(7, runtime.last_truncated_sequence);
+    capture.fail_next_forced_persist.store(true, .monotonic);
+    try std.testing.expectError(error.Canceled, runtime.waitForAll(9));
+    try std.testing.expect(!worker.visibility_flush_active);
+    try std.testing.expectEqual(7, runtime.last_truncated_sequence);
+    try runtime.waitForAll(9);
+    try std.testing.expectEqual(9, runtime.last_truncated_sequence);
+
+    // A pointer swap without its final checkpoint still needs a flush.
+    try std.testing.expect(try runtime.pauseWorker("text"));
+    runtime.resumeWorker("text", .{ .sequence = 11 });
+    try std.testing.expectEqual(11, worker.applied_sequence);
+    try runtime.waitForIndexes(11, &.{"text"});
+    try std.testing.expectEqual(11, capture.persisted_sequence.load(.acquire));
+    try std.testing.expectEqual(11, runtime.last_truncated_sequence);
+
+    // An already checkpointed swap needs no second publication, and a
+    // later write received while paused must stay on the replay schedule.
+    try std.testing.expect(try runtime.pauseWorker("text"));
+    runtime.notifyIndexes(15, &.{"text"});
+    runtime.resumeWorker("text", .{ .sequence = 13, .checkpoint_saved = true });
+    try std.testing.expectEqual(15, worker.target_sequence);
+    try runtime.waitForAll(13);
+    try std.testing.expectEqual(13, worker.applied_sequence);
+    try std.testing.expectEqual(11, capture.persisted_sequence.load(.acquire));
+    try std.testing.expectEqual(13, runtime.last_truncated_sequence);
+}
+
+test "io threaded visibility waits release progress leases on shutdown during a blocked flush" {
+    const Probe = struct {
+        runtime: *DerivedRuntime = undefined,
+        fn persist(raw: *anyopaque, _: []const u8, _: u64, _: bool) !bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const runtime = self.runtime;
+            runtime.beginShutdown();
+            const io = runtime.ioContext();
+            runtime.mutex.lockUncancelable(io);
+            defer runtime.mutex.unlock(io);
+            try std.testing.expectEqual(1, runtime.visibility_waiters);
+            try std.testing.expect(runtime.workers.items[0].visibility_flush_active);
+            return true;
+        }
+        fn truncate(_: *anyopaque, _: u64) !void {}
+    };
+    var probe = Probe{};
+    var runtime = try DerivedRuntime.init(std.testing.allocator, undefined, &probe, testThreadedRuntimeApply, Probe.persist, Probe.truncate, null, null, null, null, null, null);
+    defer runtime.deinit();
+    probe.runtime = &runtime;
+    const worker = try addVisibilityTestWorker(&runtime, "text", 7, 4);
+    try std.testing.expectError(error.WorkerStopping, runtime.waitForAll(7));
+    try std.testing.expectEqual(0, runtime.visibility_waiters);
+    try std.testing.expect(!worker.visibility_flush_active);
+    try std.testing.expectError(error.WorkerStopping, runtime.waitForIndexes(7, &.{"text"}));
+}
+
+test "io threaded visibility waits never credit a replacement with an earlier flush" {
+    const Probe = struct {
+        io: Io,
+        entered: Io.Event = .unset,
+        release: Io.Event = .unset,
+        paused: Io.Event = .unset,
+        flushes: std.atomic.Value(u32) = .init(0),
+
+        fn persist(raw: *anyopaque, name: []const u8, sequence: u64, force: bool) !bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expect(force);
+            try std.testing.expectEqual(7, sequence);
+            if (self.flushes.fetchAdd(1, .monotonic) == 0) {
+                self.entered.set(self.io);
+                self.release.waitUncancelable(self.io);
+            }
+            try std.testing.expectEqualStrings("text", name);
+            return true;
+        }
+        fn batch(raw: *anyopaque, snapshots: []const runtime_types.PersistSnapshotArg, force: bool) !bool {
+            try std.testing.expectEqual(1, snapshots.len);
+            return persist(raw, snapshots[0].index_name, snapshots[0].sequence, force);
+        }
+        fn truncate(_: *anyopaque, _: u64) !void {}
+        fn flush(runtime: *DerivedRuntime) !bool {
+            const io = runtime.ioContext();
+            runtime.mutex.lockUncancelable(io);
+            defer runtime.mutex.unlock(io);
+            return runtime.persistDirtyLocked(io, null);
+        }
+        fn pause(self: *@This(), runtime: *DerivedRuntime) !void {
+            try std.testing.expect(try runtime.pauseWorker("text"));
+            self.paused.set(self.io);
+        }
+    };
+    for ([_]bool{ false, true }) |batched| {
+        var probe: Probe = undefined;
+        var runtime = try DerivedRuntime.init(std.testing.allocator, undefined, &probe, testThreadedRuntimeApply, Probe.persist, Probe.truncate, null, null, null, null, null, if (batched) Probe.batch else null);
+        defer runtime.deinit();
+        const io = runtime.ioContext();
+        probe = .{ .io = io };
+        const old = try addVisibilityTestWorker(&runtime, "text", 7, 4);
+        const timeout: Io.Timeout = .{ .duration = .{ .raw = Io.Duration.fromSeconds(10), .clock = .awake } };
+        var flushing = try io.concurrent(Probe.flush, .{&runtime});
+        defer {
+            probe.release.set(io);
+            _ = flushing.await(io) catch {};
+        }
+        try probe.entered.waitTimeout(io, timeout);
+        // A second waiter must honor its own deadline without submitting
+        // another copy of the progress record.
+        {
+            runtime.mutex.lockUncancelable(io);
+            defer runtime.mutex.unlock(io);
+            try std.testing.expect(old.visibility_flush_active);
+            try std.testing.expectEqual(7, old.applied_sequence);
+            try std.testing.expect(old.persisted_sequence < 7);
+        }
+        const second_deadline = platform_time.monotonicNs() + 4 * std.time.ns_per_ms;
+        try std.testing.expectError(error.EnrichmentWaitTimeout, runtime.waitForAllWithVisibilityWait(7, .{ .deadline_ns = second_deadline }));
+        try std.testing.expectEqual(1, probe.flushes.load(.acquire));
+        var pausing = try io.concurrent(Probe.pause, .{ &probe, &runtime });
+        defer {
+            probe.release.set(io);
+            pausing.await(io) catch {};
+        }
+        const deadline = platform_time.monotonicNs() + 10 * std.time.ns_per_s;
+        while (true) {
+            runtime.mutex.lockUncancelable(io);
+            const draining = old.paused;
+            runtime.mutex.unlock(io);
+            if (draining) break;
+            if (platform_time.monotonicNs() >= deadline) return error.TestUnexpectedResult;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+        try std.testing.expect(!probe.paused.isSet());
+        probe.release.set(io);
+        try pausing.await(io);
+        // Our callback was authoritative only for the old registration.
+        try std.testing.expect(!try flushing.await(io));
+        try std.testing.expectEqual(7, old.persisted_sequence);
+        runtime.removeWorker("text");
+        _ = try addVisibilityTestWorker(&runtime, "text", 7, 4);
+        try runtime.waitForAll(7);
+        try std.testing.expectEqual(2, probe.flushes.load(.acquire));
+        try std.testing.expectEqual(7, runtime.last_truncated_sequence);
+    }
+}
+
 test "io threaded forced persist errors unwind snapshot ownership safely" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -2670,13 +2837,17 @@ test "io threaded forced persist errors unwind snapshot ownership safely" {
     );
     defer runtime.deinit();
 
-    try runtime.addWorker("text_idx", .{ .name = "text_idx", .kind = .full_text }, 1);
+    const worker = try addVisibilityTestWorker(&runtime, "text_idx", 1, 0);
 
     capture.fail_next_forced_persist.store(true, .monotonic);
     try std.testing.expectError(error.Canceled, runtime.waitForAll(1));
 
     capture.fail_next_forced_persist.store(true, .monotonic);
     try std.testing.expectError(error.Canceled, runtime.waitForIndexes(1, &.{"text_idx"}));
+    try std.testing.expectEqual(0, worker.persisted_sequence);
+    try runtime.waitForAll(1);
+    try std.testing.expectEqual(1, worker.persisted_sequence);
+    try std.testing.expectEqual(1, runtime.last_truncated_sequence);
 }
 
 test "io threaded applied callback observes published watermark outside runtime lock" {
@@ -3249,7 +3420,7 @@ test "derived worker pause retains registration watermark and allocation-free re
     runtime.mutex.unlock(io);
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
     runtime.alloc = failing.allocator();
-    runtime.resumeWorker("paused");
+    runtime.resumeWorker("paused", null);
     // Pause once more before examining fields that the resumed dispatch owns.
     try std.testing.expect(try runtime.pauseWorker("paused"));
     runtime.alloc = alloc;

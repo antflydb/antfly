@@ -1385,7 +1385,7 @@ pub fn algebraicConstraintsForRequestAlloc(
     alloc: std.mem.Allocator,
     req: db_mod.types.SearchRequest,
 ) !?[]db_mod.aggregations.FixedConstraint {
-    if (try temporalMaterializedConstraintsAlloc(alloc, req)) |constraints| return constraints;
+    if (try temporalMaterializedConstraintsAlloc(alloc, req, null)) |constraints| return constraints;
     if (req.filter_text != null) return null;
     var out = std.ArrayListUnmanaged(db_mod.aggregations.FixedConstraint).empty;
     errdefer freeAlgebraicConstraints(alloc, out.items);
@@ -8044,13 +8044,23 @@ pub fn supportsPrimaryRowFilters(req: db_mod.types.SearchRequest) bool {
 /// Only a root histogram can supply the hit total directly. Grouped-only
 /// reductions prove the same predicate on an independent count layout.
 pub fn temporalStatementConstraints(a: std.mem.Allocator, req: db_mod.types.SearchRequest) !?[]db_mod.aggregations.FixedConstraint {
+    return temporalStatementConstraintsWithRequests(a, req, null);
+}
+
+/// Capture already owns the decoded request for execution. Use that very
+/// same slice to establish coverage, including the filtered-range proof.
+pub fn temporalStatementConstraintsWithRequests(
+    a: std.mem.Allocator,
+    req: db_mod.types.SearchRequest,
+    parsed: ?[]const db_mod.aggregations.SearchAggregationRequest,
+) !?[]db_mod.aggregations.FixedConstraint {
     if (req.limit != 0 or req.offset != 0 or !canConsiderAlgebraicAggregations(req) or req.aggregations_json.len == 0) return null;
     // Buckets describe the complete owner range. Even a fully proved time
     // predicate cannot substitute for a separate per-document authority cut.
     if (req.authorization_filter_query_json.len != 0 or req.document_authority_mode != .none or
         req.list_filters.len != 0 or req.doc_filter_bindings.len != 0 or req.hierarchy_children != null) return null;
-    const requests = try query_contract.parseAggregationRequestsJson(a, req.aggregations_json);
-    defer query_contract.freeAggregationRequests(a, requests);
+    const requests = parsed orelse try query_contract.parseAggregationRequestsJson(a, req.aggregations_json);
+    defer if (parsed == null) query_contract.freeAggregationRequests(a, requests);
     if (requests.len == 0) return null;
     for (requests) |request| {
         const h = db_mod.aggregations.temporalHistogram(request) orelse return null;
@@ -8064,13 +8074,20 @@ pub fn temporalStatementConstraints(a: std.mem.Allocator, req: db_mod.types.Sear
             h.date_bounds_start.len != 0 or h.date_bounds_end.len != 0 or h.bucket_origin.len != 0) return null;
         return &.{};
     }
-    return temporalMaterializedConstraintsAlloc(a, req);
+    return temporalMaterializedConstraintsAlloc(a, req, requests);
 }
 
-fn temporalMaterializedConstraintsAlloc(a: std.mem.Allocator, req: db_mod.types.SearchRequest) !?[]db_mod.aggregations.FixedConstraint {
+fn temporalMaterializedConstraintsAlloc(
+    a: std.mem.Allocator,
+    req: db_mod.types.SearchRequest,
+    parsed: ?[]const db_mod.aggregations.SearchAggregationRequest,
+) !?[]db_mod.aggregations.FixedConstraint {
     if (req.query != .match_all or (if (req.full_text) |text| text != .match_all else false) or req.aggregations_json.len == 0) return null;
-    const requests = query_contract.parseAggregationRequestsJson(a, req.aggregations_json) catch return null;
-    defer query_contract.freeAggregationRequests(a, requests);
+    const requests = parsed orelse (query_contract.parseAggregationRequestsJson(a, req.aggregations_json) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    });
+    defer if (parsed == null) query_contract.freeAggregationRequests(a, requests);
     if (requests.len == 0) return null;
     var field: []const u8 = "";
     var range: ?db_mod.algebraic.ir.TimeRange = null;

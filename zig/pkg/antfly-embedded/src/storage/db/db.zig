@@ -15419,6 +15419,11 @@ pub const DB = struct {
         }
     };
 
+    fn tryBeginIndexCatalogIncarnationGuard(self: *DB) ?IndexCatalogIncarnationGuard {
+        if (!self.local_execution.index_structural_mutation_mutex.tryLock()) return null;
+        return .{ .db = self };
+    }
+
     fn beginIndexCatalogIncarnationGuard(self: *DB) IndexCatalogIncarnationGuard {
         lockAtomicWithBackoff(&self.local_execution.index_structural_mutation_mutex);
         return .{ .db = self };
@@ -20317,7 +20322,9 @@ pub const DB = struct {
     ) !void {
         if (!self.start_index_workers or self.executor.appliedSequence(intent.index_name) != null) return;
 
-        // Callers hold apply or a catalog read lease across this check.
+        // Callers serialize worker registration with split and replacement
+        // before taking apply or a catalog read lease. Never wait for the
+        // structural owner while holding a lease its drain may require.
         const cfg = self.core.index_manager.get(intent.index_name) orelse return error.IndexNotFound;
         if (cfg.kind != intent.kind or types.indexConfigHash(cfg.*) != intent.config_hash) {
             return error.IndexConfigMismatch;
@@ -22678,6 +22685,11 @@ pub const DB = struct {
                 .replace_last_error = true,
             });
         }
+        // Atomic admission defers the first worker until activation. The
+        // process can survive an error between the pointer swap and worker
+        // registration. Keep the durable intent (and replay pin) until the
+        // recovered cursor has a consumer, including cleanup-only retries.
+        try self.ensureManagedAdmissionCanonicalWorker(alloc, entry.intent);
         if (comptime builtin.is_test) {
             if (test_index_repair_reconcile_fence_hook) |hook| {
                 if (hook.before_retirement) |before_retirement| try before_retirement(hook.ptr, self, repair_id);
@@ -23446,6 +23458,8 @@ pub const DB = struct {
 
     fn retireServiceableInitialBuild(self: *DB, alloc: Allocator, repair_id: u128, intent: index_repair_state.IndexRepairIntent) !?IndexRepairAdvanceResult {
         {
+            var registration = self.tryBeginIndexCatalogIncarnationGuard() orelse return .{ .repair_id = repair_id, .busy = true };
+            defer registration.release();
             var lease = self.tryAcquireIndexCatalogReadLease() orelse return .{ .repair_id = repair_id, .busy = true };
             defer lease.release();
             if (!try self.managedAdmissionGenerationIsServiceable(alloc, intent)) return null;
@@ -24110,6 +24124,8 @@ pub const DB = struct {
             // evidence of damaged artifacts. A certified partial generation
             // must continue through its canonical worker even when provider
             // failures or new writes keep source coverage incomplete.
+            var registration = self.tryBeginIndexCatalogIncarnationGuard() orelse return .{ .repair_id = repair_id, .busy = true };
+            defer registration.release();
             var lease = self.tryAcquireIndexCatalogReadLease() orelse return .{ .repair_id = repair_id, .busy = true };
             defer lease.release();
             try self.ensureManagedAdmissionCanonicalWorker(alloc, entry.intent);
@@ -25421,6 +25437,8 @@ pub const DB = struct {
                 // decision with status: retain a certified partial generation,
                 // retire a complete admission, or commit preflight before an
                 // observer can publish the old canonical proof as ready.
+                var registration = self.beginIndexCatalogIncarnationGuard();
+                defer registration.release();
                 lockApply(self);
                 defer self.core.unlockApply();
                 var current = try self.loadIndexRepairEntryById(alloc, repair_id);
@@ -26368,34 +26386,6 @@ pub const DB = struct {
         );
         if (ready_sequence != converged_sequence) return error.IndexGenerationManifestMismatch;
         try checkArtifactRepairActivationOwner(options);
-        // The ordinary derived worker owns an in-memory replay cursor and
-        // applied watermark that are independent of the durable projection
-        // checkpoint. Stop it before publication. Otherwise it can resume
-        // after the pointer swap from its pre-repair cursor and apply journal
-        // history that the shadow's snapshot already includes, corrupting the
-        // newly activated generation with stale deletes. The replacement is
-        // caught up under the activation fence below; reinstall the worker at
-        // that exact baseline after publication.
-        var worker_reinstall_needed = false;
-        var worker_reinstall_sequence: u64 = 0;
-        defer if (worker_reinstall_needed) {
-            self.executor.addWorker(cfg.name, index_ref, worker_reinstall_sequence) catch |err| {
-                std.log.err(
-                    "failed to restore derived worker after index repair activation index={s} sequence={} err={s}",
-                    .{ cfg.name, worker_reinstall_sequence, @errorName(err) },
-                );
-            };
-            const restore_target = self.core.nextDerivedSequence();
-            if (restore_target > worker_reinstall_sequence) self.executor.notifyIndexes(restore_target, &.{cfg.name});
-        };
-        if (self.start_index_workers) {
-            worker_reinstall_sequence = try self.core.loadAppliedSequence(alloc, cfg.name);
-            worker_reinstall_needed = true;
-            if (self.executor.appliedSequence(cfg.name)) |worker_applied| {
-                self.executor.removeWorker(cfg.name);
-                worker_reinstall_sequence = @max(worker_reinstall_sequence, worker_applied);
-            }
-        }
         // Final publication detaches and later destroys the active inline
         // generation. Drain maintenance before starting the bounded reader
         // pause: this work has no catalog effect and may wait for an active
@@ -26405,6 +26395,15 @@ pub const DB = struct {
             cfg.name,
         );
         defer structural_guard.deinit();
+        // Catalog ownership spans pause through resume. Otherwise a split
+        // can see the registration half rebound or retire its old cursor.
+        // Keep the worker registered while paused. A failed attempt before
+        // the swap resumes its exact live and durable watermarks. After the
+        // swap, a cursor on the old generation must never replay into the new
+        // one, even if status publication or a later hook fails.
+        var worker_paused = self.start_index_workers and try self.executor.pauseWorker(cfg.name);
+        var activation: ?derived_executor_mod.WorkerActivation = null;
+        defer if (worker_paused) self.executor.resumeRepairedWorker(cfg.name, activation);
         const activation_started_ns = self.repairPacingNowNs();
         const activation_deadline_ns = activation_started_ns +| max_activation_pause_ns;
         if (!structural_guard.acquireCatalogBarrierUntil(activation_deadline_ns)) {
@@ -26592,6 +26591,8 @@ pub const DB = struct {
         );
         unpublished_replacement = null;
         shadow_installed = true;
+        self.retirePendingProgressLocked(cfg.name);
+        activation = .{ .sequence = manifest_sequence };
         if (self.shadow_index_repair_hook) |hook| {
             if (hook.after_pointer_activation) |after_activation| try after_activation(hook.ptr, self, cfg.name);
         }
@@ -26619,6 +26620,7 @@ pub const DB = struct {
             .generation = final_update.generation,
             .config_hash = final_update.config_hash,
         });
+        activation.?.checkpoint_saved = true;
         // The pointer and clean checkpoint are now ordered before any later
         // foreground apply. Release the write fence before operator hooks,
         // intent cleanup, and generation garbage collection. Capture the
@@ -26643,14 +26645,17 @@ pub const DB = struct {
             shadow_manager.deinit();
             shadow_manager_open = false;
         }
-        structural_guard.release();
-        if (worker_reinstall_needed) {
-            worker_reinstall_sequence = final_target;
-            try self.executor.addWorker(cfg.name, index_ref, worker_reinstall_sequence);
-            worker_reinstall_needed = false;
+        if (self.start_index_workers) {
+            if (worker_paused) {
+                self.executor.resumeRepairedWorker(cfg.name, activation);
+                worker_paused = false;
+            } else {
+                try self.executor.addWorker(cfg.name, index_ref, final_target);
+            }
             const current_target = self.core.nextDerivedSequence();
-            if (current_target > worker_reinstall_sequence) self.executor.notifyIndexes(current_target, &.{cfg.name});
+            if (current_target > final_target) self.executor.notifyIndexes(current_target, &.{cfg.name});
         }
+        structural_guard.release();
         if (self.core.index_manager.resource_manager) |manager| {
             manager.recordIndexRepairActivation(activation_pause_ns, max_activation_pause_ns);
         }
@@ -29379,6 +29384,90 @@ pub const DB = struct {
         return self.splitWithOptions(curr_range, split_key, dest_dir1, dest_dir2, .{ .prepare_only = prepare_only });
     }
 
+    /// A split narrows the range of the existing indexes. It does not
+    /// replace their catalog registrations or reset their replay cursors.
+    /// Drain borrowed sessions before taking apply exclusive. A visibility
+    /// callback or replay task can itself be waiting for shared apply.
+    const SplitWorkers = struct {
+        replication_mutation: ?MutationBarrier.SharedLease,
+        snapshot_mutation: snapshot_admission_mod.SnapshotAdmission.MutationLease,
+        catalog: IndexCatalogIncarnationGuard,
+        refs: []index_manager_mod.ManagedIndexRef = &.{},
+        paused: usize = 0,
+        apply_locked: bool = false,
+
+        /// A stale or failed acquisition releases its paused workers.
+        fn lockAt(guard: *@This(), target: u64) !bool {
+            const db = guard.catalog.db;
+            errdefer guard.deinit();
+            try db.lockApplyForPortableRuntime();
+            guard.apply_locked = true;
+            if (db.core.nextDerivedSequence() == target) return true;
+            guard.deinit();
+            return false;
+        }
+
+        fn deinit(guard: *@This()) void {
+            const db = guard.catalog.db;
+            if (guard.apply_locked) db.core.unlockApply();
+            for (guard.refs[0..guard.paused]) |ref| db.executor.resumeWorker(ref.name);
+            for (guard.refs) |ref| db.alloc.free(@constCast(ref.name));
+            db.alloc.free(guard.refs);
+            guard.catalog.release();
+            guard.snapshot_mutation.release();
+            if (guard.replication_mutation) |*lease| lease.release();
+        }
+    };
+
+    fn pauseSplitWorkers(self: *DB) !SplitWorkers {
+        var replication_mutation = self.acquireReplicationMutationShared();
+        self.enforceReplicationWriteGate() catch |err| {
+            if (replication_mutation) |*lease| lease.release();
+            return err;
+        };
+        const snapshot_mutation = self.core.snapshot_admission.acquireMutation();
+        var guard: SplitWorkers = .{
+            .replication_mutation = replication_mutation,
+            .snapshot_mutation = snapshot_mutation,
+            .catalog = self.beginIndexCatalogIncarnationGuard(),
+        };
+        errdefer guard.deinit();
+        if (self.start_index_workers) {
+            {
+                try self.lockApplySharedForPortableRuntime();
+                defer self.core.unlockApplyShared();
+                guard.refs = try self.core.managedIndexes(self.alloc);
+            }
+            for (guard.refs) |ref| {
+                _ = try self.executor.pauseWorker(ref.name);
+                guard.paused += 1;
+            }
+        }
+        return guard;
+    }
+
+    /// The structural owner serializes the roster with managed worker
+    /// registration, repair, replacement and deletion. A write
+    /// overtaking the drain invalidates the cut, so release it before retry.
+    fn acquireSplitWorkers(self: *DB, target: u64) !?SplitWorkers {
+        if (self.core.nextDerivedSequence() != target) return null;
+        var guard = try self.pauseSplitWorkers();
+        if (try guard.lockAt(target)) return guard;
+        return null;
+    }
+
+    /// Producer work may itself commit (graph cleanup or enrichment).
+    /// Never hold a mutation lease across that drain. A queued snapshot
+    /// could otherwise block the nested commit while waiting on our lease.
+    fn acquireDrainedSplitWorkers(self: *DB) !SplitWorkers {
+        try self.enforceReplicationWriteGate();
+        while (true) {
+            const target = self.core.nextDerivedSequence();
+            try self.runMaintenanceUntil(target, .{});
+            if (try self.acquireSplitWorkers(target)) |ready| return ready;
+        }
+    }
+
     pub fn splitWithOptions(
         self: *DB,
         curr_range: types.ByteRange,
@@ -29394,20 +29483,8 @@ pub const DB = struct {
         }
         if ((options.destination_protection != null or options.destination_directory_key != null) and
             (self.primary_backend != .lsm or self.core.primary_store_owner.lsmBackend() == null)) return error.Unsupported;
-        var replication_mutation = self.acquireReplicationMutationShared();
-        defer if (replication_mutation) |*lease| lease.release();
-        try self.enforceReplicationWriteGate();
-        var snapshot_mutation = self.core.snapshot_admission.acquireMutation();
-        defer snapshot_mutation.release();
-        while (true) {
-            const target_sequence = self.core.nextDerivedSequence();
-            try self.runMaintenanceUntil(target_sequence, .{});
-
-            try self.lockApplyForPortableRuntime();
-            if (self.core.nextDerivedSequence() == target_sequence) break;
-            self.core.unlockApply();
-        }
-        defer self.core.unlockApply();
+        var guard = try self.acquireDrainedSplitWorkers();
+        defer guard.deinit();
 
         try self.requireSupportedRelationalTopology();
         if (!byteRangesEqual(self.core.byteRange(), curr_range)) return error.KeyOutOfRange;
@@ -29453,13 +29530,8 @@ pub const DB = struct {
     }
 
     pub fn finalizeSplit(self: *DB, new_range: types.ByteRange) !void {
-        var replication_mutation = self.acquireReplicationMutationShared();
-        defer if (replication_mutation) |*lease| lease.release();
-        try self.enforceReplicationWriteGate();
-        var snapshot_mutation = self.core.snapshot_admission.acquireMutation();
-        defer snapshot_mutation.release();
-        try self.lockApplyForPortableRuntime();
-        defer self.core.unlockApply();
+        var guard = try self.acquireDrainedSplitWorkers();
+        defer guard.deinit();
         try finalizeSplitLocked(self, new_range);
     }
 
@@ -33319,8 +33391,14 @@ pub const DB = struct {
 
         if (std.mem.eql(u8, phase, "runtime_repair") or std.mem.eql(u8, phase, "reset_watermarks")) {
             std.log.info("restore runtime repair phase=reset_index_watermarks", .{});
-            try self.resetManagedIndexAppliedSequencesForRestoreRepair(alloc);
-            try self.refreshManagedIndexWorkersLocked();
+            // Restore runs before serving. Serialize registration changes
+            // with local catalog repair and never drain under apply.
+            {
+                var catalog = self.beginIndexCatalogIncarnationGuard();
+                defer catalog.deinit();
+                try self.resetManagedIndexAppliedSequencesForRestoreRepair(alloc);
+                try self.refreshManagedIndexWorkersLocked();
+            }
             try self.updateRestoreRuntimeRepairPhaseWithIo(alloc, io, "rebuild_graph", false);
             return true;
         }
@@ -44596,6 +44674,7 @@ pub const DB = struct {
             .managed => try self.core.addManagedIndex(cfg, admission_write),
         };
         catalog_committed = true;
+        if (replaces) |old| self.retirePendingProgressLocked(old);
         if (old_repair) |id| self.removeIndexRepairIntentAndPin(self.alloc, id) catch |err| {
             std.log.warn("index replacement committed with stale repair intent name={s} err={s}", .{ replaces.?, @errorName(err) });
         };
@@ -47541,6 +47620,7 @@ pub const DB = struct {
         const removed = try self.core.deleteManagedIndex(name, admission_key);
         if (removed) {
             catalog_deleted = true;
+            self.retirePendingProgressLocked(name);
             if (builtin.is_test and test_fail_managed_index_delete_after_catalog_commit)
                 return error.TestManagedIndexDeleteCrash;
             self.core.index_manager.clearManagedAdmissionSnapshotForIndex(name);
@@ -50934,6 +51014,17 @@ pub const DB = struct {
         return self.core.index_manager.vectorBlockBaseMaintenanceNeeded();
     }
 
+    /// The old worker has drained and the catalog change committed under
+    /// exclusive apply. A deferred progress note has no meaning for a new
+    /// generation that reuses the name. Never take the flush mutex here,
+    /// since a publisher can be holding it while waiting for shared apply.
+    fn retirePendingProgressLocked(self: *DB, name: []const u8) void {
+        const ctx = self.async_context;
+        var seq_lock = lockAtomicWithBackoffProfiledIo(&ctx.applied_sequence_mutex, &ctx.stats.applied_sequence_mutex, ctx.io orelse std.Options.debug_io);
+        defer seq_lock.unlock();
+        ctx.applied_sequence_coalescer.removePending(ctx.alloc, name);
+    }
+
     fn flushAppliedSequencesForIdle(self: *DB) !void {
         return self.flushAppliedSequences(true);
     }
@@ -50944,7 +51035,7 @@ pub const DB = struct {
         const io = ctx.io orelse std.Options.debug_io;
         ctx.applied_sequence_flush_mutex.lockUncancelable(io);
         defer ctx.applied_sequence_flush_mutex.unlock(io);
-        const published = try flushPendingAppliedSequencesLocked(ctx, force, &lifecycle_completed);
+        const published = try flushPendingAppliedSequencesLocked(ctx, force, &lifecycle_completed, &.{});
         if (lifecycle_completed) {
             notifyQueryVisibilityHook(self.async_context, .publish_blocking);
         } else if (published) {
@@ -68297,7 +68388,8 @@ pub const DB = struct {
         var arena = std.heap.ArenaAllocator.init(a);
         errdefer arena.deinit();
         const temporal_contract = @import("../../api/query_execution_contract.zig");
-        const constraints = if (fence != null) try temporal_contract.temporalStatementConstraints(arena.allocator(), req) else null;
+        const aggregates = try @import("../../api/query_contract.zig").parseAggregationRequestsJson(arena.allocator(), req.aggregations_json);
+        const constraints = if (fence != null) try temporal_contract.temporalStatementConstraintsWithRequests(arena.allocator(), req, aggregates) else null;
         const membership = fence != null and temporal_contract.primaryMembershipPage(req) and RankedStatement.supportsReductionPage(req);
         if (membership) shape.order_by = &.{};
         if (fence != null and direct == null and req.full_text_queries.len == 0 and (req.full_text == null or req.full_text.? == .match_all) and !hybrid and temporal_contract.supportsPrimaryRowFilters(req)) {
@@ -68324,7 +68416,6 @@ pub const DB = struct {
         if (primary and (req.list_filters.len != 0 or req.doc_filter_bindings.len != 0)) return error.UnsupportedQueryRequest;
         if (!primary and !vector_only and !statementTextSupported(term, indexed_all or (hybrid and fence != null), 32)) return error.UnsupportedQueryRequest;
         // Identify all required readers before acquiring the apply boundary.
-        const aggregates = try @import("../../api/query_contract.zig").parseAggregationRequestsJson(arena.allocator(), req.aggregations_json);
         if (grouped_unit and !aggregations_mod.supportsStatementRows(aggregates)) return error.UnsupportedQueryRequest;
         const background = !aggregations_mod.supportsStatementRows(aggregates);
         // The vector partner remains the first scorer. Background counts
@@ -79877,6 +79968,28 @@ fn oldestTargetAdvanceStuck(ctx: *AsyncContext, timeout_ns: u64, now_ns: u64) !?
     return ctx.target_advance.oldestStuck(ctx.alloc, timeout_ns, now_ns);
 }
 
+test "statement repair retires deferred progress before an index name can be reused" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("statement-retired-progress");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    const cfg = types.IndexConfig{ .name = "text", .kind = .full_text, .config_json = "{}" };
+    try db.addIndex(cfg);
+    const ctx = db.async_context;
+    try ctx.applied_sequence_coalescer.note(ctx.alloc, "text", 19);
+    try std.testing.expect(try db.deleteIndex(cfg.name));
+    try std.testing.expect(!ctx.applied_sequence_coalescer.pending.contains(cfg.name));
+    try db.addIndex(cfg);
+    const baseline = try db.core.loadAppliedSequence(a, cfg.name);
+    try db.flushAppliedSequences(true);
+    try std.testing.expectEqual(baseline, try db.core.loadAppliedSequence(a, cfg.name));
+}
+
 test "db apply fences wait through their borrowed runtime only for mandatory flushes" {
     var apply_mutex: apply_rw_lock_mod.ApplyRwLock = .{};
     var resource_manager = resource_manager_mod.ResourceManager.init(.{});
@@ -79895,7 +80008,7 @@ test "db apply fences wait through their borrowed runtime only for mandatory flu
     {
         apply_mutex.lockExclusive();
         defer apply_mutex.unlockExclusive();
-        try std.testing.expect(!try flushPendingAppliedSequencesLocked(&ctx, false, &completed));
+        try std.testing.expect(!try flushPendingAppliedSequencesLocked(&ctx, false, &completed, &.{}));
     }
     try std.testing.expect(!completed);
     try std.testing.expectEqual(0, ctx.applied_sequence_coalescer.last_flush_ns);
@@ -85658,9 +85771,9 @@ fn finalizeSplitLocked(self: *DB, new_range: types.ByteRange) !void {
     // its durable pages before returning; a retained owner's source may lie
     // in the moved range and must be visible as soon as this split completes.
     while (try self.core.index_manager.runGraphOwnershipCleanupStep()) {}
-    try self.refreshManagedIndexWorkersLocked();
+    // Source worker registrations and watermarks survive the range
+    // change. SplitWorkers resumes them after releasing exclusive apply.
     try self.closeShadowIndexManagerLocked();
-    try self.refreshManagedIndexWorkersLocked();
 }
 
 /// Withdraw moved graph artifact contributions from this shard. The
@@ -88014,7 +88127,7 @@ fn persistAppliedSequencesBatchAsync(ctx_ptr: *anyopaque, snapshots: []const der
         _ = ctx.stats.applied_sequence.forced_flush_calls.fetchAdd(1, .monotonic);
         for (snapshots) |snapshot| try ctx.applied_sequence_coalescer.note(ctx.alloc, snapshot.index_name, snapshot.sequence);
     }
-    const published = try flushPendingAppliedSequencesLocked(ctx, true, &lifecycle_completed);
+    const published = try flushPendingAppliedSequencesLocked(ctx, true, &lifecycle_completed, snapshots);
     if (published) {
         for (snapshots) |snapshot| {
             if (ctx.index_manager.denseProjectionCheckpointMetadata(snapshot.index_name) == null) {
@@ -88027,25 +88140,7 @@ fn persistAppliedSequencesBatchAsync(ctx_ptr: *anyopaque, snapshots: []const der
 
 fn persistAppliedSequenceAsync(ctx_ptr: *anyopaque, index_name: []const u8, sequence: u64, force: bool) !bool {
     const ctx: *AsyncContext = @ptrCast(@alignCast(ctx_ptr));
-    if (force) {
-        var lifecycle_completed = false;
-        const io = ctx.io orelse std.Options.debug_io;
-        ctx.applied_sequence_flush_mutex.lockUncancelable(io);
-        defer ctx.applied_sequence_flush_mutex.unlock(io);
-        {
-            var seq_lock = lockAtomicWithBackoffProfiledIo(&ctx.applied_sequence_mutex, &ctx.stats.applied_sequence_mutex, io);
-            defer seq_lock.unlock();
-            _ = ctx.stats.applied_sequence.note_calls.fetchAdd(1, .monotonic);
-            _ = ctx.stats.applied_sequence.forced_flush_calls.fetchAdd(1, .monotonic);
-            try ctx.applied_sequence_coalescer.note(ctx.alloc, index_name, sequence);
-        }
-        const published = try flushPendingAppliedSequencesLocked(ctx, true, &lifecycle_completed);
-        const dense_index = ctx.index_manager.denseProjectionCheckpointMetadata(index_name) != null;
-        if (published and !dense_index) {
-            DB.notifyQueryVisibilityHook(ctx, .publish_consistent);
-        }
-        return published;
-    }
+    if (force) return persistAppliedSequencesBatchAsync(ctx_ptr, &.{.{ .index_name = index_name, .sequence = sequence }}, true);
     // Best-effort: skip entirely rather than wait if a flush is already in
     // flight, instead of blocking this (possibly synchronous, foreground)
     // caller on it.
@@ -88070,7 +88165,7 @@ fn persistAppliedSequenceAsync(ctx_ptr: *anyopaque, index_name: []const u8, sequ
             return false;
         }
     }
-    const published = try flushPendingAppliedSequencesLocked(ctx, false, &lifecycle_completed);
+    const published = try flushPendingAppliedSequencesLocked(ctx, false, &lifecycle_completed, &.{.{ .index_name = index_name, .sequence = sequence }});
     const dense_index = ctx.index_manager.denseProjectionCheckpointMetadata(index_name) != null;
     if (published and !dense_index) {
         DB.notifyQueryVisibilityHook(ctx, .publish_consistent);
@@ -88521,20 +88616,33 @@ test "db apply fences wait through their borrowed runtime without pinning a busy
         defer gate.unlock();
         ctx.store.runtime_store.write_gate = &gate;
         defer ctx.store.runtime_store.write_gate = original;
-        try std.testing.expect(!try flushPendingAppliedSequencesLocked(ctx, false, &completed));
+        try std.testing.expect(!try flushPendingAppliedSequencesLocked(ctx, false, &completed, &.{}));
         try std.testing.expectEqual(1, coalescer.pending.get("text").?.sequence);
         try std.testing.expectEqual(last_flush, coalescer.last_flush_ns);
         try std.testing.expect(coalescer.join_after_ns != 0);
         // Reproduce a gate held beyond the shared-fence fairness deadline.
         coalescer.join_after_ns = 1;
-        try std.testing.expect(!try flushPendingAppliedSequencesLocked(ctx, false, &completed));
+        try std.testing.expect(!try flushPendingAppliedSequencesLocked(ctx, false, &completed, &.{}));
         try std.testing.expectEqual(1, coalescer.join_after_ns);
         try std.testing.expectEqual(last_flush, coalescer.last_flush_ns);
         try std.testing.expectEqual(1, coalescer.pending.get("text").?.sequence);
         try std.testing.expect(ctx.apply_mutex.tryLockExclusive());
         ctx.apply_mutex.unlockExclusive();
     }
-    try std.testing.expect(try flushPendingAppliedSequencesLocked(ctx, true, &completed));
+    // A dense session can abort after another worker has already
+    // requested a barrier. Neither a missing nor a stale note qualifies.
+    const required = [_]derived_executor_mod.PersistSnapshotArg{
+        .{ .index_name = "text", .sequence = 1 },
+        .{ .index_name = "withdrew", .sequence = 7 },
+    };
+    try coalescer.note(ctx.alloc, "withdrew", 7);
+    coalescer.removePending(ctx.alloc, "withdrew");
+    try std.testing.expect(!try flushPendingAppliedSequencesLocked(ctx, true, &completed, &required));
+    try coalescer.note(ctx.alloc, "withdrew", 6);
+    try std.testing.expect(!try flushPendingAppliedSequencesLocked(ctx, true, &completed, &required));
+    coalescer.removePending(ctx.alloc, "withdrew");
+    try std.testing.expectEqual(1, coalescer.pending.get("text").?.sequence);
+    try std.testing.expect(try flushPendingAppliedSequencesLocked(ctx, true, &completed, required[0..1]));
     try std.testing.expectEqual(0, coalescer.pending.count());
     try std.testing.expectEqual(1, try apply_state.loadAppliedSequence(alloc, ctx.store, "text"));
 }
@@ -88689,6 +88797,25 @@ fn flushFinishedDenseAppliedSequenceLocked(
     return true;
 }
 
+/// Under sequence and shared apply, validate the same set we copy.
+/// A canceled catch-up session can withdraw its own note while another
+/// worker waits for apply. Publishing the leftovers cannot acknowledge
+/// a missing worker, even when the rest of the batch is still dirty.
+fn captureRequiredProgress(
+    ctx: *AsyncContext,
+    required: []const derived_executor_mod.PersistSnapshotArg,
+    updates: *std.ArrayListUnmanaged(apply_state.AppliedSequenceUpdate),
+) !bool {
+    const coalescer = &ctx.applied_sequence_coalescer;
+    if (coalescer.pending.count() == 0) return false;
+    for (required) |snapshot| {
+        const note = coalescer.pending.get(snapshot.index_name) orelse return false;
+        if (note.sequence < snapshot.sequence) return false;
+    }
+    try coalescer.capture(ctx.alloc, updates);
+    return true;
+}
+
 /// Captures the coalescer under `applied_sequence_mutex` -- a brief critical
 /// section that never yields -- then runs the durable commit below without
 /// that lock held. The caller must hold `applied_sequence_flush_mutex` for
@@ -88702,6 +88829,7 @@ fn flushPendingAppliedSequencesLocked(
     ctx: *AsyncContext,
     force: bool,
     lifecycle_completed: *bool,
+    required: []const derived_executor_mod.PersistSnapshotArg,
 ) !bool {
     var text_stage_ns: u64 = 0;
     var publish_ns: u64 = 0;
@@ -88740,7 +88868,9 @@ fn flushPendingAppliedSequencesLocked(
             },
             .wait_shared => {},
         }
-        try coalescer.capture(ctx.alloc, &updates);
+        // Only an admitted shared reader can bind a name to this generation.
+        // A blocking flush takes its snapshot after acquiring apply below.
+        if (admitted_at != null and !try captureRequiredProgress(ctx, required, &updates)) return false;
     }
     const sync_ns: u64 = 0;
     var posting_publish_ns: u64 = 0;
@@ -88756,6 +88886,9 @@ fn flushPendingAppliedSequencesLocked(
         if (admitted_at == null) {
             try lockApplySharedForPortableRuntimeAsync(ctx);
             admitted_at = ctx.apply_mutex.sharedTraceStart();
+            var seq_lock = lockAtomicWithBackoffProfiledIo(&ctx.applied_sequence_mutex, &ctx.stats.applied_sequence_mutex, ctx.io orelse std.Options.debug_io);
+            defer seq_lock.unlock();
+            if (!try captureRequiredProgress(ctx, required, &updates)) return false;
         }
         var hold_start = monotonicTimeNs();
         const enriched_updates = try appliedSequenceUpdatesWithConfigHashes(ctx.alloc, ctx.index_manager, updates.items);
@@ -144421,6 +144554,14 @@ fn awaitManagedAdmissionPublicationForTest(db: *DB, alloc: Allocator, repair_id:
 }
 
 test "db managed repair scheduler defers canonical worker until shadow activation" {
+    try exerciseDeferredWorkerActivation(false);
+}
+
+test "statement repair retries missing worker after interrupted pointer activation" {
+    try exerciseDeferredWorkerActivation(true);
+}
+
+fn exerciseDeferredWorkerActivation(interrupt: bool) !void {
     const alloc = std.testing.allocator;
     var path_tmp = try TestDirectory.init("db");
     defer path_tmp.cleanup();
@@ -144469,15 +144610,36 @@ test "db managed repair scheduler defers canonical worker until shadow activatio
         .replace_last_error = true,
     });
 
+    const CrashHook = struct {
+        fn afterSnapshot(_: *anyopaque, _: *DB, _: []const u8, _: u64) !void {}
+        fn afterActivation(_: *anyopaque, _: *DB, _: []const u8) !void {
+            return error.TestCrashAfterPointerActivation;
+        }
+    };
+    var hook_ctx: u8 = 0;
+    if (interrupt) db.shadow_index_repair_hook = .{
+        .ptr = &hook_ctx,
+        .after_snapshot_build = CrashHook.afterSnapshot,
+        .after_pointer_activation = CrashHook.afterActivation,
+    };
+    var interrupted = false;
     var repaired = false;
     for (0..16) |_| {
-        const step = try db.advanceIndexRepairIntent(alloc, repair_id, repair_completion_test_options);
+        const step = db.advanceIndexRepairIntent(alloc, repair_id, repair_completion_test_options) catch |err| {
+            if (!interrupt or interrupted or err != error.TestCrashAfterPointerActivation) return err;
+            db.shadow_index_repair_hook = null;
+            interrupted = true;
+            try std.testing.expect(db.executor.appliedSequence(cfg.name) == null);
+            try std.testing.expectEqual(repair_id, (try db.indexRepairIdForIndex(alloc, cfg.name)).?);
+            continue;
+        };
         if (step.repaired) {
             repaired = true;
             break;
         }
         try std.testing.expect(!step.terminal);
     }
+    try std.testing.expectEqual(interrupt, interrupted);
     try std.testing.expect(repaired);
     const durable_applied = try db.core.loadAppliedSequence(alloc, cfg.name);
     try std.testing.expectEqual(durable_applied, db.executor.appliedSequence(cfg.name).?);
@@ -147720,6 +147882,22 @@ test "statement repair corrects paused temporal deletes and replacements on the 
     defer after_replay.deinit();
     try std.testing.expect(after_replay.temporal.?.delta_after == null);
     try std.testing.expectEqual(before_replay.reader.revision, after_replay.reader.revision);
+
+    // A second barrier can follow an already confirmed full_index reply.
+    // Neither the scoped nor the full barrier should re-publish these
+    // same postings or leave a different histogram behind.
+    const confirmed = after_replay.reader.revision;
+    const progress = &db.async_context.stats.applied_sequence;
+    const before_waits = progress.forced_flush_calls.load(.monotonic);
+    try db.executor.waitForAll(confirmed);
+    try db.executor.waitForIndexes(confirmed, &.{T.cfg.name});
+    try std.testing.expectEqual(before_waits, progress.forced_flush_calls.load(.monotonic));
+    var repeated = try T.capture(&db, T.request);
+    defer repeated.deinit();
+    try std.testing.expectEqual(confirmed, repeated.reader.revision);
+    try std.testing.expect(repeated.temporal.?.delta_after == null);
+    try T.expectMaterialized(&repeated);
+
     // Alter the current primary, projection and identity after both pins.
     // Neither pin may count this resurrection or apply the delta twice.
     try db.batch(.{ .writes = &.{.{ .key = "drop", .value = T.early }}, .sync_level = .full_index });
@@ -147877,6 +148055,35 @@ test "statement repair reports observed primary and replay capture conflicts sep
     inline for (.{ "owner_registry", "owner_transition", "owner_cold_slot", "owner_unavailable", "pin_native", "pin_prefix" }) |reason| {
         try std.testing.expectEqual(1, std.mem.count(u8, output.written(), "antfly_statement_capture_conflicts_total{observed=\"" ++ reason ++ "\"} "));
     }
+}
+
+test "statement repair reuses decoded histogram plans without bypassing filters or authority" {
+    const T = StatementTemporalCoverageTest;
+    const contract = @import("../../api/query_contract.zig");
+    const parsed = try contract.parseAggregationRequestsJson(T.a, T.request.aggregations_json);
+    defer contract.freeAggregationRequests(T.a, parsed);
+    // An unfiltered proof is allocation-free once capture has parsed the
+    // request. The raw path must still report malformed or exhausted input.
+    var exhausted = std.testing.FailingAllocator.init(T.a, .{ .fail_index = 0 });
+    const a = exhausted.allocator();
+    try std.testing.expect(try T.wire.temporalStatementConstraintsWithRequests(a, T.request, parsed) != null);
+    try std.testing.expectError(error.OutOfMemory, T.wire.temporalStatementConstraints(a, T.request));
+
+    var req = T.request;
+    req.filter_query_json =
+        \\{"date_range":{"field":"ts","start":"2026-11-06T13:00:00Z","end":"2026-11-06T14:00:00Z","inclusive_start":true,"inclusive_end":false}}
+    ;
+    const raw = try T.wire.temporalStatementConstraints(T.a, req) orelse return error.TestUnexpectedResult;
+    defer T.wire.freeAlgebraicConstraints(T.a, raw);
+    const reused = try T.wire.temporalStatementConstraintsWithRequests(T.a, req, parsed) orelse return error.TestUnexpectedResult;
+    defer T.wire.freeAlgebraicConstraints(T.a, reused);
+    try std.testing.expectEqualDeep(raw, reused);
+
+    req.authorization_filter_query_json = "{}";
+    try std.testing.expect(try T.wire.temporalStatementConstraintsWithRequests(a, req, parsed) == null);
+    req.authorization_filter_query_json = "";
+    req.exclusion_query_json = "{}";
+    try std.testing.expect(try T.wire.temporalStatementConstraintsWithRequests(a, req, parsed) == null);
 }
 
 test "statement repair checks typed source paths even when a JSON conjunct supplies the temporal range" {
@@ -173176,6 +173383,72 @@ test "db shadow index manager backfills split-off range and ignores parent-range
 
     try db.closeShadowIndexManager();
     try std.testing.expectEqualStrings("", db.getShadowIndexDir());
+}
+
+test "statement repair split drains foreground enrichment before consumers" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("split-producer");
+    defer tmp.cleanup();
+    var gated = GateDenseEmbedder{};
+    var db = try DB.open(a, tmp.path(), .{
+        .start_optional_runtime_workers = false,
+        .enrichment = .{ .owner_id = "review", .dense_embedder = gated.interface(), .inline_retry_max_attempts = 1 },
+    });
+    defer db.close();
+    try db.addIndex(.{ .name = "chunks", .kind = .dense_vector, .config_json =
+        \\{"field":"embedding","dims":3,"publication_policy":"progressive","execution":{"embedding":{"batch_items":1}},"generator":{"kind":"dense_embedding","source_field":"body","chunk_name":"chunks_v1","chunk_size":8,"chunk_overlap":0,"embedding_name":"chunk_dense"}}
+    });
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"abcdefgh\"}" }}, .sync_level = .write });
+    var guard = try db.acquireDrainedSplitWorkers();
+    defer guard.deinit();
+    try std.testing.expectEqual(@as(usize, 1), gated.successful_requests.load(.acquire));
+    try std.testing.expectEqual(db.core.nextDerivedSequence(), db.executor.appliedSequence("chunks").?);
+}
+
+test "statement repair split drains workers before apply and resumes after an overtaking write" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("split-worker-fence");
+    defer tmp.cleanup();
+    const path = tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var db = try DB.open(alloc, std.mem.span(path), .{
+        .start_optional_runtimes = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    try db.addIndex(.{ .name = "title", .kind = .full_text, .config_json = "{\"field\":\"title\"}" });
+    const original = db.core.nextDerivedSequence();
+    {
+        var guard = try db.pauseSplitWorkers();
+        var owned = true;
+        defer if (owned) guard.deinit();
+        // A deferred worker may have no registration to pause. The repair
+        // owner cannot attach it while this roster is quiesced.
+        try std.testing.expect(db.tryBeginIndexCatalogIncarnationGuard() == null);
+        try std.testing.expectError(error.DerivedWorkerAlreadyPaused, db.executor.pauseWorker("title"));
+        // Reproduce a foreground commit between the maintenance drain
+        // and the split's final apply fence. A full-index write would
+        // itself wait for the paused worker.
+        try db.batch(.{
+            .writes = &.{.{ .key = "a", .value = "{\"title\":\"new\"}" }},
+            .sync_level = .write,
+        });
+        try std.testing.expect(db.core.nextDerivedSequence() > original);
+        owned = false;
+        if (try guard.lockAt(original)) {
+            guard.deinit();
+            return error.TestUnexpectedResult;
+        }
+    }
+    const latest = db.core.nextDerivedSequence();
+    try db.runDerivedUntilWithVisibilityWait(latest, .{
+        .deadline_ns = db.backend_runtime.monotonicClock().nowRealtimeNs() + 10 * std.time.ns_per_s,
+        .clock = db.backend_runtime.monotonicClock(),
+    });
+    var ready = try db.acquireSplitWorkers(latest) orelse return error.TestUnexpectedResult;
+    ready.deinit();
+    try std.testing.expect(try db.executor.pauseWorker("title"));
+    db.executor.resumeWorker("title");
 }
 
 test "db split prepare and finalize produce destination shard and trim parent range" {
