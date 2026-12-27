@@ -667,6 +667,82 @@ def _schema(parent=None):
     return result
 
 
+@backups._replication_backends(auth_enabled=True, enroll_store_roots=True)
+def test_mcp_initial_fk_retains_publication_identity_after_cold_quorum(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    parent, child = "mcp_parent", "mcp_child"
+    with requests.Session() as session:
+        session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+        backups._create_full_roster_table(
+            cluster, session, parent, {"num_shards": 3, "schema": _schema()}
+        )
+        assert backups._wait_for_constraints_enforced(
+            session, cluster.data_api_urls[0], parent
+        )
+        url = cluster.data_api_urls[1].removesuffix("/db/v1") + "/mcp/v1"
+        opened = session.post(
+            url,
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            timeout=15,
+        )
+        opened.raise_for_status()
+        # Submit CREATE once. A poll or a cold gateway must never resubmit it.
+        created = session.post(
+            url,
+            headers={"Mcp-Session-Id": opened.headers["Mcp-Session-Id"]},
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_table",
+                    "arguments": {
+                        "tableName": child,
+                        "fields": json.dumps(_schema(parent)),
+                        "numShards": 3,
+                    },
+                },
+            },
+            timeout=60,
+        )
+        created.raise_for_status()
+        response = created.json()
+        assert "error" not in response, response
+        result = response["result"]
+        assert not result.get("isError"), result
+        receipt = json.loads(result["content"][0]["text"])
+        assert receipt["code"] == "fk_initial_create_publication", receipt
+        assert receipt["state"] == "pending", receipt
+        assert re.fullmatch("[0-9a-f]{32}", receipt["publication_id"])
+        assert int(receipt["catalog_id"]) > 0
+        assert backups._wait_for_constraints_enforced(
+            session, cluster.data_api_urls[2], child
+        )
+        cluster.restart_cold_majority(metadata=True)
+        assert wait_until(
+            lambda: cluster.refresh_table_identity(child, session), timeout_s=60
+        ), cluster.debug_logs()
+        assert cluster.table_ids[child] == int(receipt["table_id"])
+        assert backups._wait_for_constraints_enforced(
+            session, cluster.data_api_urls[0], child
+        )
+        cluster.restart_crashed_node(metadata=True, index=0)
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(child), timeout_s=90
+        ), cluster.debug_logs()
+        backups._assert_constraint_rejected(
+            cluster, session, child, {"z:orphan": {"id": 17}}, "ForeignKeyParentMissing"
+        )
+        backups._seed_cluster_docs_when_writable(
+            cluster, session, parent, {"0:parent": {"id": 17}}
+        )
+        backups._seed_cluster_docs_when_writable(
+            cluster, session, child, {"z:child": {"id": 17}}
+        )
+
+
 @backups._replication_backends(auth_enabled=True, automatic_split_bytes=32 * 1024)
 @pytest.mark.parametrize(
     "with_references", [False, True], ids=["unique", "foreign-key"]

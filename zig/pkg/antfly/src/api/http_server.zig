@@ -16,6 +16,7 @@
 const std = @import("std");
 const convergence = @import("../metadata/catalog_convergence.zig");
 const catalog_observation = @import("catalog_observation.zig");
+const catalog_create = @import("catalog_create.zig");
 pub const CatalogWait = convergence.Request;
 pub const CommittedMutationOutcome = catalog_observation.Outcome;
 const table_callbacks = @import("../metadata/catalog_tables.zig");
@@ -15535,7 +15536,7 @@ pub const ApiHttpServer = struct {
             defer if (logical_target) |target| target.deinit(self.alloc);
             const logical_name = if (logical_target) |target| try target.value.resourceNameAlloc(self.alloc) else try self.alloc.dupe(u8, table_name);
             defer self.alloc.free(logical_name);
-            (if (logical_target != null) self.createNativeOrLegacyTable(logical_name, table_name, create_req, null) else self.source.createTable(self.alloc, table_name, create_req)) catch |err| switch (err) {
+            (if (logical_target != null) self.createRestoredTable(logical_name, table_name, create_req) else self.source.createTable(self.alloc, table_name, create_req)) catch |err| switch (err) {
                 error.UnsupportedOperation => {},
                 else => return err,
             };
@@ -28881,25 +28882,14 @@ pub const ApiHttpServer = struct {
         alloc.free(result);
     }
 
-    fn createNativeOrLegacyTable(self: *ApiHttpServer, logical_name: []const u8, physical_name: []const u8, request: tables_api.CreateTableRequest, identity: ?AuthenticatedIdentity) !void {
+    fn createRestoredTable(self: *ApiHttpServer, logical_name: []const u8, physical_name: []const u8, request: tables_api.CreateTableRequest) !void {
         if (request.storage) |settings| try settings.requireServerPrimaryAvailable();
         if (self.source.vtable.system_catalog == null) return self.source.createTable(self.alloc, physical_name, request);
-        const target = try system_catalog.Target.parse(logical_name);
-        if (request.tablespace_name) |name| if (identity) |value| {
-            if (!permissionsAllow(value.permissions, .tablespace, name, .read)) return error.Forbidden;
-        };
         const expanded = try tables_api.expandSchemaDerivedAlgebraicIndexesAlloc(self.alloc, physical_name, request.indexes_json orelse tables_api.default_indexes_json, tables_api.effectiveSchemaJson(request.schema_json));
         defer self.alloc.free(expanded);
         var prepared = request;
         prepared.indexes_json = expanded;
-        const body = try tables_api.encodeStoredCreateTableRequestAlloc(self.alloc, prepared);
-        defer self.alloc.free(body);
-        const result = try self.source.systemCatalog(self.alloc, .{}, .{ .mutate = .{
-            .mutation = .{ .action = .create, .kind = .table, .database = target.database, .namespace = target.namespace, .name = target.table, .tablespace = request.tablespace_name },
-            .create_table_json = body,
-            .physical_name = physical_name,
-        } });
-        self.alloc.free(result);
+        return catalog_create.submit(self, self.alloc, try system_catalog.Target.parse(logical_name), physical_name, prepared, null, .{});
     }
 
     pub fn sealCatalogReplicationSources(self: *ApiHttpServer, alloc: std.mem.Allocator, json: []const u8, source_table: []const u8, principal: []const u8, authorizer: stored_destination_authorization.Authorizer, context: api_operation.RequestContext) ![]u8 {
@@ -28958,7 +28948,8 @@ pub const ApiHttpServer = struct {
         var request = table_contract.parseCreateTableRequest(self.alloc, bound_body orelse body) catch |err|
             return try contextual_operations.textAlloc(self.alloc, 400, table_contract.createTableRequestErrorMessage(err, body));
         defer request.deinit(self.alloc);
-        const bound_schema = self.bindResolvedForeignKeySchema(self.alloc, try system_catalog.Target.parse(logical_name), table_name, tables_api.effectiveSchemaJson(request.schema_json), "", authenticated_identity, .{}) catch |err| {
+        const scope = try system_catalog.Target.parse(logical_name);
+        const bound_schema = self.bindResolvedForeignKeySchema(self.alloc, scope, table_name, tables_api.effectiveSchemaJson(request.schema_json), "", authenticated_identity, .{}) catch |err| {
             if (err == error.Forbidden) return contextualJsonErrorResponse(self.alloc, 403, "foreign key declarations require admin permission on every referenced parent table");
             return contextualWitnessDDLError(self.alloc, err);
         };
@@ -29076,15 +29067,25 @@ pub const ApiHttpServer = struct {
         if (request.indexes_json) |old| self.alloc.free(old);
         request.indexes_json = sealed_indexes_json;
 
-        @import("relational_witness_ddl.zig").validateArtifactNames(self.alloc, sealed_indexes_json) catch |err| return contextualWitnessDDLError(self.alloc, err);
-        const supported_schema = self.preparePartialWitnessSchema(self.alloc, table_name, tables_api.effectiveSchemaJson(request.schema_json), "", .{}) catch |err| return contextualWitnessDDLError(self.alloc, err);
-        if (request.schema_json) |old| self.alloc.free(old);
-        request.schema_json = supported_schema;
-        const derived_indexes_json = tables_api.expandSchemaDerivedAlgebraicIndexesAlloc(self.alloc, table_name, request.indexes_json orelse tables_api.default_indexes_json, supported_schema) catch return contextualJsonErrorResponse(self.alloc, 400, "invalid schema-derived index configuration");
-        if (request.indexes_json) |old| self.alloc.free(old);
-        request.indexes_json = derived_indexes_json;
-        @import("antfly_local_sources").api_local_tables.validateLakeIndexCapacity(self.alloc, supported_schema, derived_indexes_json) catch return contextualJsonErrorResponse(self.alloc, 400, "lake index declaration limit exceeded");
-        self.createNativeOrLegacyTable(logical_name, table_name, request, authenticated_identity) catch |err| return switch (err) {
+        const kind = catalog_create.prepare(self, self.alloc, table_name, &request, .{}) catch |err| return switch (err) {
+            error.InvalidDerivedIndexes => contextualJsonErrorResponse(self.alloc, 400, "invalid schema-derived index configuration"),
+            error.LakeIndexCapacityExceeded => contextualJsonErrorResponse(self.alloc, 400, "lake index declaration limit exceeded"),
+            error.ManagedPrimaryKeyPolicyUnavailable => contextualJsonErrorResponse(self.alloc, 501, "managed primary key policies require native table creation"),
+            else => contextualWitnessDDLError(self.alloc, err),
+        };
+        if (kind == .initial_fk) {
+            var stage: catalog_create.Stage = .prepare;
+            return catalog_create.beginInitial(self, self.alloc, .{}, authenticated_identity, scope, request, &stage) catch |err| {
+                const failure = catalog_create.problem(stage, err) orelse return contextualWitnessDDLError(self.alloc, err);
+                return switch (failure.kind) {
+                    .json => contextualJsonErrorResponse(self.alloc, failure.status, failure.message),
+                    .not_admitted => contextualRetryableTextResponse(self.alloc, failure.status, failure.message),
+                    .not_applied => contextualMutationNotAppliedResponse(self.alloc),
+                };
+            };
+        }
+        const target = if (self.source.vtable.system_catalog == null) null else scope;
+        catalog_create.submit(self, self.alloc, target, table_name, request, authenticated_identity, .{}) catch |err| return switch (err) {
             error.ResolverCurationConflict => try contextual_operations.textAlloc(self.alloc, 409, "resolver configuration conflicts with the destination namespace"),
             error.ForeignKeyPartialSupportIndexRequired, error.ForeignKeyPartialSupportIndexConflict => contextualWitnessDDLError(self.alloc, err),
             error.DatabaseNotFound, error.NamespaceNotFound, error.TablespaceNotFound, error.CatalogAlreadyExists, error.CatalogGenerationChanged, error.InvalidCatalogName, error.InvalidCatalogMutation, error.CatalogCommandTooLarge, error.Forbidden => try contextualJsonErrorResponse(self.alloc, system_catalog.httpStatus(err), @errorName(err)),

@@ -72,6 +72,7 @@ const public_table_http = @import("public_table_http.zig");
 const query_request_diagnostics = @import("query_request_diagnostics.zig");
 const stored_destination_authorization = @import("antfly_local_sources").api_stored_destination_authorization;
 const tables_api = @import("tables.zig");
+const catalog_create = @import("catalog_create.zig");
 const table_contract = @import("table_contract.zig");
 const table_index_config = @import("antfly_local_sources").api_table_index_config;
 const table_reads = if (builtin.is_test) @import("antfly_source_root").antfly_sources.table_reads else @import("antfly_local_sources").api_table_read_source;
@@ -265,10 +266,10 @@ test "initial foreign-key create distinguishes unknown admission from accepted w
         .child_table_id = 2,
         .state = .pending,
     };
-    try std.testing.expectEqual(@as(u16, 202), AntflyApiHandler.fkInitialCreateHttpStatus(base));
+    try std.testing.expectEqual(@as(u16, 202), catalog_create.publicationStatus(base));
     var uncertain = base;
     uncertain.state = .admission_unknown;
-    try std.testing.expectEqual(@as(u16, 409), AntflyApiHandler.fkInitialCreateHttpStatus(uncertain));
+    try std.testing.expectEqual(@as(u16, 409), catalog_create.publicationStatus(uncertain));
 }
 
 test "gzip request bodies are decoded with an expanded-size limit" {
@@ -698,7 +699,7 @@ fn witnessDDLError(ctx: *httpx.Context, err: anyerror) !httpx.Response {
     };
 }
 
-const fk_publication_upgrade_message = "coordinated foreign-key publication requires a metadata cluster upgrade; no schema change was admitted";
+const fk_publication_upgrade_message = catalog_create.upgrade_message;
 
 fn fkPublicationUpgradeRequired(err: anyerror) bool {
     // Only the exact all-member decoder rejection proves the DDL was not
@@ -707,13 +708,12 @@ fn fkPublicationUpgradeRequired(err: anyerror) bool {
     return err == error.TableTopologyProtocolUpgradeRequired;
 }
 
-fn initialFkPublicationError(ctx: *httpx.Context, stage: enum { prepare, begin }, err: anyerror) !httpx.Response {
-    if (fkPublicationUpgradeRequired(err))
-        return AntflyApiHandler.metadataMutationNotAdmittedTextResponse(ctx, fk_publication_upgrade_message);
-    if (err == error.MetadataMutationNotApplied)
-        return AntflyApiHandler.metadataMutationNotAppliedResponse(ctx, "Initial foreign key publication was superseded before application.");
-    if (stage == .prepare and @import("fk_initial_create_plan_builder.zig").transientPreparationRead(err))
-        return AntflyApiHandler.metadataMutationNotAdmittedTextResponse(ctx, "Initial foreign key preparation is temporarily unavailable. No child CREATE was admitted.");
+fn initialFkPublicationError(ctx: *httpx.Context, stage: catalog_create.Stage, err: anyerror) !httpx.Response {
+    if (catalog_create.problem(stage, err)) |failure| return switch (failure.kind) {
+        .json => AntflyApiHandler.jsonErrorResponse(ctx, failure.status, failure.message),
+        .not_admitted => AntflyApiHandler.metadataMutationNotAdmittedTextResponse(ctx, failure.message),
+        .not_applied => AntflyApiHandler.metadataMutationNotAppliedResponse(ctx, failure.message),
+    };
     return witnessDDLError(ctx, err) catch |unexpected| {
         std.log.warn("initial foreign key publication failed stage={s} err={s}", .{ @tagName(stage), @errorName(unexpected) });
         return unexpected;
@@ -11866,10 +11866,6 @@ pub const AntflyApiHandler = struct {
         };
     }
 
-    fn fkInitialCreateHttpStatus(accepted: http_server_mod.ApiHttpServer.FkInitialCreateBegin) u16 {
-        return if (accepted.state == .admission_unknown) 409 else 202;
-    }
-
     pub fn globalQuery(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         var authenticated_identity: ?AuthenticatedIdentity = null;
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
@@ -12902,32 +12898,6 @@ pub const AntflyApiHandler = struct {
         return try self.api_server.resolveCatalogRestoreNameAlloc(alloc, operationContext(ctx, identity.*), logical, identity, ctx.header("idempotency-key"));
     }
 
-    fn createCatalogTable(self: *AntflyApiHandler, ctx: *httpx.Context, physical_name: []const u8, logical_name: []const u8, req: tables_api.CreateTableRequest, identity: ?AuthenticatedIdentity) !void {
-        const alloc = ctx.allocator;
-        const route = try system_catalog_routes.parseAlloc(alloc, http_server_mod.stripApiPrefix(ctx.request.uri.path));
-        defer if (route) |value| value.deinit(alloc);
-        if (route == null and self.api_server.source.vtable.system_catalog == null) {
-            // The local no-catalog backend cannot publish an initial child FK
-            // generation with its parent owners. Reject before persisting an
-            // inert or unenforced table through this fallback.
-            if (try @import("../metadata/fk_generation_publication.zig").schemaHasForeignKeys(alloc, tables_api.effectiveSchemaJson(req.schema_json)))
-                return error.ForeignKeyGenerationPublicationRequired;
-            return self.api_server.source.createTable(alloc, physical_name, req);
-        }
-        const target: system_catalog.Target = if (route) |value| try value.target() else try system_catalog.Target.literal(logical_name);
-        if (req.tablespace_name) |tablespace| if (identity) |value| {
-            if (!http_server_mod.permissionsAllow(value.permissions, .tablespace, tablespace, .read)) return error.Forbidden;
-        };
-        const definition = try tables_api.encodeStoredCreateTableRequestAlloc(alloc, req);
-        defer alloc.free(definition);
-        const result = try self.api_server.source.systemCatalog(alloc, operationContext(ctx, null), .{ .mutate = .{
-            .mutation = .{ .action = .create, .kind = .table, .database = target.database, .namespace = target.namespace, .name = target.table, .tablespace = req.tablespace_name },
-            .create_table_json = definition,
-            .physical_name = physical_name,
-        } });
-        alloc.free(result);
-    }
-
     pub fn listQuerySources(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         return self.catalogResource(ctx, null);
     }
@@ -13662,84 +13632,26 @@ pub const AntflyApiHandler = struct {
         };
         if (create_req.indexes_json) |old| alloc.free(old);
         create_req.indexes_json = sealed_indexes_json;
-        @import("relational_witness_ddl.zig").validateArtifactNames(alloc, sealed_indexes_json) catch |err| return witnessDDLError(ctx, err);
-        const fk_schema = tables_api.effectiveSchemaJson(create_req.schema_json);
-        const has_initial_fk = try @import("../metadata/fk_generation_publication.zig").schemaHasForeignKeys(alloc, fk_schema);
-        // Initial FK-bearing CREATE computes support in its immutable plan.
-        // Parent schema changes and hidden child reservation are owned by one
-        // metadata begin transaction; ingress must not publish parent CASes.
-        const supported_schema = if (has_initial_fk)
-            try alloc.dupe(u8, fk_schema)
-        else
-            self.api_server.preparePartialWitnessSchema(alloc, decoded_table_name, fk_schema, "", operationContext(ctx, authenticated_identity)) catch |err| return witnessDDLError(ctx, err);
-        if (create_req.schema_json) |old| alloc.free(old);
-        create_req.schema_json = supported_schema;
-        const derived_indexes_json = tables_api.expandSchemaDerivedAlgebraicIndexesAlloc(alloc, decoded_table_name, create_req.indexes_json orelse tables_api.default_indexes_json, supported_schema) catch return jsonErrorResponse(ctx, 400, "invalid schema-derived index configuration");
-        if (create_req.indexes_json) |old| alloc.free(old);
-        create_req.indexes_json = derived_indexes_json;
-        @import("antfly_local_sources").api_local_tables.validateLakeIndexCapacity(alloc, supported_schema, derived_indexes_json) catch return jsonErrorResponse(ctx, 400, "lake index declaration limit exceeded");
-        if (has_initial_fk) {
-            const request_context = operationContext(ctx, authenticated_identity);
-            var plan_arena = std.heap.ArenaAllocator.init(alloc);
-            defer plan_arena.deinit();
-            const plan_alloc = plan_arena.allocator();
-            const plan = @import("fk_initial_create_plan_builder.zig").build(self.api_server, plan_alloc, request_context, authenticated_identity, create_scope, create_req) catch |err| switch (err) {
-                error.Forbidden => return jsonErrorResponse(ctx, 403, "initial foreign key publication requires admin permission on every affected parent"),
-                error.CatalogAlreadyExists,
-                error.TableAlreadyExists,
-                error.GenerationPublicationChanged,
-                error.CatalogGenerationChanged,
-                error.TableGenerationChanged,
-                => return jsonErrorResponse(ctx, 409, "table name or owner generation changed; refresh and retry"),
-                error.ForeignKeyParentSchemaPending => return jsonErrorResponse(ctx, 503, "parent support-index schema migration is still settling; no child CREATE was admitted, retry after parent maintenance completes"),
-                error.DeadlineExceeded => return jsonErrorResponse(ctx, 503, "initial foreign-key preparation timed out; no child CREATE was admitted, retry after parent maintenance completes"),
-                error.MetadataCapabilityUnavailable, error.UnsupportedOperation => return jsonErrorResponse(ctx, 409, "coordinated initial foreign key publication is unavailable on this deployment"),
-                else => return initialFkPublicationError(ctx, .prepare, err),
-            };
-            // Build both responses before the durable begin. An allocator
-            // failure after commit must not erase the caller's recovery handle.
-            const id_hex = std.fmt.bytesToHex(plan.id, .lower);
-            const catalog_id_text = try std.fmt.allocPrint(alloc, "{d}", .{plan.catalog_id});
-            defer alloc.free(catalog_id_text);
-            const table_id_text = try std.fmt.allocPrint(alloc, "{d}", .{plan.child.table_id});
-            defer alloc.free(table_id_text);
-            const pending_response = try std.json.Stringify.valueAlloc(alloc, .{
-                .code = "fk_initial_create_publication",
-                .publication_id = id_hex[0..],
-                .catalog_id = catalog_id_text,
-                .table_id = table_id_text,
-                .state = "pending",
-                .message = "Initial foreign key table publication is running. Poll for the table; do not replay an uncertain submission.",
-            }, .{});
-            defer alloc.free(pending_response);
-            const unknown_response = try std.json.Stringify.valueAlloc(alloc, .{
-                .code = "fk_initial_create_publication",
-                .publication_id = id_hex[0..],
-                .catalog_id = catalog_id_text,
-                .table_id = table_id_text,
-                .state = "admission_unknown",
-                .message = "Initial foreign key table admission is unresolved. Retain this publication ID, refresh table status, and do not replay CREATE.",
-            }, .{});
-            defer alloc.free(unknown_response);
-            const accepted = self.api_server.submitFkInitialCreatePlan(plan_alloc, request_context, plan) catch |err| switch (err) {
-                error.Forbidden => return jsonErrorResponse(ctx, 403, "initial foreign key publication requires admin permission on every affected parent"),
-                error.CatalogAlreadyExists,
-                error.TableAlreadyExists,
-                error.GenerationPublicationChanged,
-                error.CatalogGenerationChanged,
-                error.TableGenerationChanged,
-                => return jsonErrorResponse(ctx, 409, "table name or owner generation changed; refresh and retry"),
-                error.MetadataCapabilityUnavailable, error.UnsupportedOperation => return jsonErrorResponse(ctx, 409, "coordinated initial foreign key publication is unavailable on this deployment"),
-                else => return initialFkPublicationError(ctx, .begin, err),
-            };
-            return jsonResponse(ctx, fkInitialCreateHttpStatus(accepted), if (accepted.state == .admission_unknown) unknown_response else pending_response);
+        const context = operationContext(ctx, authenticated_identity);
+        const kind = catalog_create.prepare(self.api_server, alloc, decoded_table_name, &create_req, context) catch |err| switch (err) {
+            error.InvalidDerivedIndexes => return jsonErrorResponse(ctx, 400, "invalid schema-derived index configuration"),
+            error.LakeIndexCapacityExceeded => return jsonErrorResponse(ctx, 400, "lake index declaration limit exceeded"),
+            else => return witnessDDLError(ctx, err),
+        };
+        if (kind == .initial_fk) {
+            var stage: catalog_create.Stage = .prepare;
+            var receipt = catalog_create.beginInitial(self.api_server, alloc, context, authenticated_identity, create_scope, create_req, &stage) catch |err|
+                return initialFkPublicationError(ctx, stage, err);
+            defer receipt.deinit(alloc);
+            return jsonResponse(ctx, receipt.status, receipt.body);
         }
+        const target = if (create_route == null and self.api_server.source.vtable.system_catalog == null) null else create_scope;
         std.log.info("public create table begin table={s}", .{decoded_table_name});
         const metadata_create_start_ns = platform_time.monotonicNs();
         var metadata_create_attempts: usize = 0;
         while (true) {
             metadata_create_attempts += 1;
-            self.createCatalogTable(ctx, decoded_table_name, logical_table_name, create_req, authenticated_identity) catch |err| switch (err) {
+            catalog_create.submit(self.api_server, alloc, target, decoded_table_name, create_req, authenticated_identity, operationContext(ctx, null)) catch |err| switch (err) {
                 error.ResolverCurationConflict => return jsonErrorResponse(ctx, system_catalog.httpStatus(err), "resolver configuration conflicts with the destination namespace"),
                 error.ForeignKeyPartialSupportIndexRequired, error.ForeignKeyPartialSupportIndexConflict => return witnessDDLError(ctx, err),
                 error.TableAlreadyExists, error.CatalogAlreadyExists, error.CatalogGenerationChanged => {

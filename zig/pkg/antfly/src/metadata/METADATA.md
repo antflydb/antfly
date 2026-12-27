@@ -249,6 +249,13 @@ after completing compaction. The restart fixture checks both the new
 counter value and the snapshot index on the serving voter before killing
 it. The managed native range uses Raft data voters with either catalog.
 
+[Table creation](../api/catalog_create.zig) prepares the stored request once
+for REST and MCP. An initial foreign key reserves the hidden child and parent
+support indexes in one publication plan. Both transports allocate the pending
+and uncertain responses before submitting that plan, so either outcome has
+the same publication, catalog and child IDs. Observe that identity after a
+lost reply. Replaying CREATE can target a different generation.
+
 [Post-commit observation](../api/catalog_observation.zig) sends one
 [convergence request](catalog_convergence.zig) through the mounted source.
 That request carries the caller's deadline and cancellation. A timeout never
