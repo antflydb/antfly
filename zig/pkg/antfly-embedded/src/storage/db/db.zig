@@ -56128,8 +56128,6 @@ const addPrecomputeAssetProducerBytes = local_mutation.addPrecomputeAssetProduce
 
 const precomputeAssetProducerBatchItemBytes = local_mutation.precomputeAssetProducerBatchItemBytes;
 
-const precomputeAssetProducerBatchBytes = local_mutation.precomputeAssetProducerBatchBytes;
-
 const isRetryableAssetProducerError = local_mutation.isRetryableAssetProducerError;
 
 const appendPrecomputeAssetProducerBatchItem = local_mutation.appendPrecomputeAssetProducerBatchItem;
@@ -91466,6 +91464,47 @@ test "db asset producer enrichments execute fake providers and skip unchanged st
     try std.testing.expectError(error.NotFound, db.core.store.get(alloc, asset_key));
     try std.testing.expectError(error.NotFound, db.core.store.get(alloc, marker_key));
     try std.testing.expectError(error.NotFound, db.core.store.get(alloc, state_key));
+}
+
+test "db asset producer enrichments enforce rotated reader attachment limits before dispatch" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var fake = TestAssetProducer{};
+    var db = try DB.open(alloc, std.mem.span(path), .{
+        .enrichment = .{ .owner_id = "worker-a", .asset_producer = fake.producer() },
+    });
+    defer db.close();
+    try db.addEnrichment(.{
+        .name = "read_image",
+        .kind = .asset,
+        .field = "image",
+        .content_type = "text/plain",
+        .producer_json =
+        \\{"type":"reader","config":{"provider":"antfly","model":"owner/reader@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+        ,
+        .execution = .{
+            .invocation_model = types.ExecutionModelName.init("owner/new@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+            .batch_items = 4,
+            .max_encoded_bytes_per_attachment = 3,
+        },
+    });
+
+    try std.testing.expectError(error.EncodedAttachmentTooLarge, db.batch(.{
+        .writes = &.{
+            .{ .key = "doc:a", .value = "{\"image\":\"data:image/png;base64,YWJj\"}" },
+            .{ .key = "doc:b", .value = "{\"image\":\"data:image/png;base64,YWJjZA==\"}" },
+        },
+        .sync_level = .enrichments,
+    }));
+    try std.testing.expectEqual(@as(usize, 0), fake.reader_calls);
+    try db.batch(.{
+        .writes = &.{.{ .key = "doc:a", .value = "{\"image\":\"data:image/png;base64,YWJj\"}" }},
+        .sync_level = .enrichments,
+    });
+    try std.testing.expectEqual(@as(usize, 1), fake.reader_calls);
 }
 
 test "db asset producer enrichments batch compatible generated assets" {

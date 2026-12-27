@@ -2459,22 +2459,16 @@ pub const Config = struct {
 
 /// Budgets belong to execution, not the serialized recipe used by source
 /// fingerprints. Parsed OCR config owns its invocation JSON independently.
-fn rotatedInvocation(alloc: Allocator, raw: []const u8, model: []const u8) ![]u8 {
-    var data = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
+fn rotatedInvocation(alloc: Allocator, kind: @import("asset_producer.zig").ProducerType, raw: []const u8, model: []const u8, budget: ?u32) ![]u8 {
+    var data = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{ .parse_numbers = false });
     defer data.deinit();
-    if (data.value != .object) return error.InvalidEnrichmentExecutionConfig;
-    const provider = data.value.object.get("provider") orelse return error.InvalidEnrichmentExecutionConfig;
-    if (provider != .string) return error.InvalidEnrichmentExecutionConfig;
-    if (std.mem.eql(u8, provider.string, "antfly")) {
-        if (!@import("asset_producer.zig").immutableAntflyModel(model)) return error.InvalidEnrichmentExecutionConfig;
-    } else if (std.mem.indexOfScalar(u8, model, '@') != null) return error.InvalidEnrichmentExecutionConfig;
-    const slot = data.value.object.getPtr("model") orelse return error.InvalidEnrichmentExecutionConfig;
-    if (slot.* != .string or !@import("../../../common/model_replacement.zig").sameConnection(slot.string, model)) return error.InvalidEnrichmentExecutionConfig;
-    slot.* = .{ .string = model };
+    if (budget) |limit| try @import("execution_policy.zig").setOutputTokenBudget(data.arena.allocator(), &data.value, limit);
+    var spec = try @import("asset_producer.zig").ModelSpec.init(kind, &data.value);
+    try spec.replace(data.arena.allocator(), model);
     return std.json.Stringify.valueAlloc(alloc, data.value, .{});
 }
 
-fn rotateOcrModel(alloc: Allocator, config: *Config, model: []const u8, recovery: bool) !void {
+fn rotateOcrModel(alloc: Allocator, config: *Config, model: []const u8, recovery: bool, budget: ?u32) !void {
     const name = if (recovery) &config.ocr_recovery_model else &config.ocr_model;
     var no_generator: []const u8 = "";
     const raw = if (recovery) &no_generator else &config.ocr_config_json;
@@ -2494,7 +2488,7 @@ fn rotateOcrModel(alloc: Allocator, config: *Config, model: []const u8, recovery
     } else try alloc.dupe(u8, model);
     errdefer alloc.free(next);
     if (raw.len > 0) {
-        const invocation = try rotatedInvocation(alloc, raw.*, wire_model);
+        const invocation = try rotatedInvocation(alloc, if (recovery or config.ocr_executor == .generator) .generator else .reader, raw.*, wire_model, budget);
         errdefer alloc.free(invocation);
         if (recovery or config.ocr_executor == .generator) {
             try validateGeneratorConfigJson(alloc, invocation, !recovery and config.ocr_mode == .visual_descriptions);
@@ -2524,7 +2518,7 @@ pub fn applyParsedExecutionPolicy(alloc: Allocator, config: *Config, policy: *co
     const execution = @import("execution_policy.zig");
     if (policy.invocation_model) |*model| {
         if (config.transcription_config_json.len == 0) return error.InvalidEnrichmentExecutionConfig;
-        const next = try rotatedInvocation(alloc, config.transcription_config_json, model.slice());
+        const next = try rotatedInvocation(alloc, .transcriber, config.transcription_config_json, model.slice(), null);
         alloc.free(config.transcription_config_json);
         config.transcription_config_json = next;
     }
@@ -2534,7 +2528,7 @@ pub fn applyParsedExecutionPolicy(alloc: Allocator, config: *Config, policy: *co
     }
     if (policy.ocr_detector_model) |*model| {
         if (config.detector_json.len == 0) return error.InvalidEnrichmentExecutionConfig;
-        const next = try rotatedInvocation(alloc, config.detector_json, model.slice());
+        const next = try rotatedInvocation(alloc, .reader, config.detector_json, model.slice(), null);
         errdefer alloc.free(next);
         try validateReaderConfigJson(alloc, next, "");
         const name = try alloc.dupe(u8, model.slice());
@@ -2543,12 +2537,14 @@ pub fn applyParsedExecutionPolicy(alloc: Allocator, config: *Config, policy: *co
         alloc.free(config.detector_model);
         config.detector_model = name;
     }
-    if (policy.ocr_reader_model) |*model| try rotateOcrModel(alloc, config, model.slice(), false);
-    if (policy.ocr_recovery_model) |*model| try rotateOcrModel(alloc, config, model.slice(), true);
+    if (policy.ocr_reader_model) |*model| try rotateOcrModel(alloc, config, model.slice(), false, policy.max_output_tokens_per_item);
+    if (policy.ocr_recovery_model) |*model| try rotateOcrModel(alloc, config, model.slice(), true, policy.max_output_tokens_per_item);
     config.max_ocr_recovery_regions = policy.max_ocr_recovery_regions;
-    if (try execution.withOutputTokenBudgetAlloc(alloc, config.ocr_config_json, policy.max_output_tokens_per_item)) |updated| {
-        if (config.ocr_config_json.len > 0) alloc.free(config.ocr_config_json);
-        config.ocr_config_json = updated;
+    if (policy.ocr_reader_model == null) {
+        if (try execution.withOutputTokenBudgetAlloc(alloc, config.ocr_config_json, policy.max_output_tokens_per_item)) |updated| {
+            if (config.ocr_config_json.len > 0) alloc.free(config.ocr_config_json);
+            config.ocr_config_json = updated;
+        }
     }
 }
 
@@ -9025,6 +9021,26 @@ test "content aware OCR model rotation changes the invocation without changing t
     try std.testing.expect(std.mem.indexOf(u8, raw, "owner/large" ++ pin) != null);
     try std.testing.expect(std.mem.indexOf(u8, raw, "https://inference.example") != null);
     try std.testing.expect(std.mem.indexOf(u8, raw, "8192") != null);
+}
+
+test "content aware OCR model rotation validates provider IDs for media adapters" {
+    const a = std.testing.allocator;
+    var config = try parseConfig(a,
+        \\{"transcription":{"transcriber":{"provider":"cloudflare","account_id":"account","model":"@cf/openai/whisper"}}}
+    );
+    defer config.deinit(a);
+    try std.testing.expectError(error.InvalidEnrichmentExecutionConfig, applyExecutionPolicy(a, &config,
+        \\{"invocation_model":"@cf/openai/whisper@fake"}
+    ));
+    try std.testing.expectError(error.InvalidEnrichmentExecutionConfig, applyExecutionPolicy(a, &config,
+        \\{"invocation_model":"@cf/cloudflare/clef"}
+    ));
+    try applyExecutionPolicy(a, &config,
+        \\{"invocation_model":"@cf/openai/whisper-large-v3-turbo"}
+    );
+    try std.testing.expectEqualStrings(
+        \\{"provider":"cloudflare","account_id":"account","model":"@cf/openai/whisper-large-v3-turbo"}
+    , config.transcription_config_json);
 }
 
 test "content aware OCR detector rotation keeps render identity and changes the detection cache model" {

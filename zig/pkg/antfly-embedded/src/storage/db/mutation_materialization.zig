@@ -2517,20 +2517,17 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             documents: *std.ArrayListUnmanaged(derived_types.DerivedDocument),
             coverage_outcomes: *std.ArrayListUnmanaged(PrecomputedCoverageOutcome),
         ) !void {
-            const policy = enrichment_types.parseExecutionPolicyJson(alloc, item.request.execution_json) catch enrichment_types.ExecutionPolicy{};
-            const max_items = @max(@as(usize, 1), policy.batch_items orelse 1);
-            const max_bytes = @max(@as(usize, 1), policy.batch_bytes orelse std.math.maxInt(usize));
+            const max_items = item.limits.batch_items orelse 1;
+            const max_bytes = item.limits.batch_bytes orelse std.math.maxInt(usize);
+            var next = item;
+            next.batch_bytes = precomputeAssetProducerBatchItemBytes(item);
             if (items.items.len > 0) {
-                const current_bytes = precomputeAssetProducerBatchBytes(items.items);
-                const item_bytes = precomputeAssetProducerBatchItemBytes(item);
-                if (!samePrecomputeAssetProducerBatchKey(items.items[0], item) or
-                    items.items.len >= max_items or
-                    addPrecomputeAssetProducerBytes(current_bytes, item_bytes) > max_bytes)
-                {
+                const total = addPrecomputeAssetProducerBytes(items.items[items.items.len - 1].batch_bytes, next.batch_bytes);
+                if (!samePrecomputeAssetProducerBatchKey(items.items[0], item) or items.items.len >= max_items or total > max_bytes) {
                     try flushPrecomputeAssetProducerBatch(alloc, db, items, artifact_writes, documents, coverage_outcomes);
-                }
+                } else next.batch_bytes = total;
             }
-            try items.append(alloc, item);
+            try items.append(alloc, next);
         }
 
         pub fn appendPrecomputedArtifactCoverageOutcomes(
@@ -5623,12 +5620,17 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             precompute_mode: execution_resources.GeneratedPrecomputeMode,
             pending_child_work: *bool,
         ) !void {
-            var producer_cfg = try asset_producer_mod.parseProducerConfig(alloc, request.producer_json);
-            defer producer_cfg.deinit(alloc);
+            const siblings: []const PrecomputeAssetProducerBatchItem = if (deferred_asset_producer_items) |items| items.items else &.{};
+            var producer_cfg = try asset_producer_mod.parseBatchProducer(alloc, request, siblings);
+            // Keep one owner through every fallible step, including a
+            // flush of an earlier batch. Successful admission moves these
+            // allocations together without copying rendered media.
+            var enqueued = false;
+            defer if (!enqueued) producer_cfg.deinit(alloc);
 
             const artifact_name = requestArtifactName(request);
             const key = try internal_keys.artifactNamedPrefixAlloc(alloc, request.doc_key, "asset", artifact_name);
-            defer alloc.free(key);
+            defer if (!enqueued) alloc.free(key);
 
             // Resolved once, under IndexManager.catalog_mutex.lockShared(), before
             // any chunking/inference work below; both the "no source text" delete
@@ -5671,7 +5673,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // is re-driven by the per-document replay record once the upstream lands.
             const consumes_upstream = request.upstream_artifact_name.len > 0 and
                 producer_cfg.type != .document_extraction;
-            var source_text: ?[]const u8 = if (consumes_upstream) blk: {
+            var source_text: ?[]u8 = if (consumes_upstream) blk: {
                 const upstream_key = try internal_keys.artifactNamedPrefixAlloc(alloc, request.doc_key, "asset", request.upstream_artifact_name);
                 defer alloc.free(upstream_key);
                 var i = artifact_writes.items.len;
@@ -5687,18 +5689,18 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 }
                 break :blk try S.ownerField(db, "core").*.getStoreValue(alloc, upstream_key);
             } else try extractAssetSourceValue(alloc, db, doc_value, request);
+            defer if (!enqueued) if (source_text) |text| alloc.free(text);
             if (consumes_upstream and source_text != null and @import("../../privacy/document.zig").isProtectedArtifactName(request.upstream_artifact_name)) {
                 const sanitized = try @import("../../privacy/consumer.zig").document(alloc, source_text.?);
                 alloc.free(source_text.?);
                 source_text = sanitized;
             }
             if (consumes_upstream and source_text != null and (request.source_field.len != 0 or request.source_template.len != 0)) {
-                const upstream = source_text.?;
-                defer alloc.free(upstream);
-                source_text = try extractAssetSourceValue(alloc, db, upstream, request);
+                const projected = try extractAssetSourceValue(alloc, db, source_text.?, request);
+                alloc.free(source_text.?);
+                source_text = projected;
             }
             if (source_text == null or source_text.?.len == 0) {
-                if (source_text) |s| alloc.free(s);
                 try appendFullTextDeleteDocument(alloc, documents, key, text_indexes);
                 if (producer_cfg.type == .document_extraction) {
                     try appendDocumentExtractionDeleteKeys(alloc, db, &document_extraction_view, request.doc_key, artifact_name, key, artifact_delete_keys);
@@ -5707,12 +5709,13 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 }
                 try appendOwnedKey(alloc, artifact_delete_keys, key);
                 const state_key = try assetStateKeyAlloc(alloc, request.doc_key, artifact_name);
-                errdefer alloc.free(state_key);
-                try artifact_delete_keys.append(alloc, state_key);
+                artifact_delete_keys.append(alloc, state_key) catch |err| {
+                    alloc.free(state_key);
+                    return err;
+                };
                 try appendPrecomputedArtifactCoverageOutcomesForStages(db, alloc, coverage_outcomes, request, .skipped, !document_extraction_view.children_pending);
                 return;
             }
-            defer alloc.free(source_text.?);
 
             if (producer_cfg.type == .document_extraction) {
                 try computeDocumentExtractionAssetRequestDerived(
@@ -5758,18 +5761,18 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try renderSourcePartsJson(alloc, db, doc_value, request)
             else
                 null;
-            defer if (source_parts_json) |value| alloc.free(value);
+            defer if (!enqueued) if (source_parts_json) |value| alloc.free(value);
 
             const state_key = if (producer_cfg.type != .copy)
                 try assetStateKeyAlloc(alloc, request.doc_key, artifact_name)
             else
                 null;
-            defer if (state_key) |value| alloc.free(value);
+            defer if (!enqueued) if (state_key) |value| alloc.free(value);
             const state_value = if (producer_cfg.type != .copy)
                 try assetStateValueAlloc(alloc, source_text.?, source_parts_json, request.producer_json)
             else
                 null;
-            defer if (state_value) |value| alloc.free(value);
+            defer if (!enqueued) if (state_value) |value| alloc.free(value);
             if (!force_reprocess and state_key != null and state_value != null) cached: {
                 var read = try S.ownerField(db, "core").*.store.beginAtomicBatchRead();
                 defer read.abort();
@@ -5781,42 +5784,36 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 return;
             }
 
-            try asset_producer_mod.applyBinding(alloc, &producer_cfg, request.execution_json);
-            if (producer_cfg.type == .reader or producer_cfg.type == .generator) {
-                if (try enrichment_types.withGenerationBudgetAlloc(alloc, producer_cfg.config_json, request.execution_json)) |updated| {
-                    alloc.free(producer_cfg.config_json);
-                    producer_cfg.config_json = updated;
-                }
-            }
+            const input: asset_producer_mod.Request = .{
+                .producer_type = producer_cfg.type,
+                .max_encoded_bytes_per_attachment = producer_cfg.limits.max_encoded_bytes_per_attachment,
+                .config_json = producer_cfg.config_json,
+                .source_text = source_text.?,
+                .source_parts_json = source_parts_json,
+                .content_type = request.content_type,
+            };
             if (producer_cfg.type != .copy) {
+                // Check only new invocations. A tighter execution budget
+                // must never invalidate an already accepted artifact.
+                if (input.max_encoded_bytes_per_attachment) |limit|
+                    try @import("enrichment/attachment_limit.zig").validateAsset(alloc, input, limit);
                 if (deferred_asset_producer_items) |items| {
                     const request_clone = try enrichment_types.cloneGeneratedRequest(alloc, request);
                     errdefer enrichment_types.freeGeneratedRequest(alloc, request_clone);
-                    const config_json = producer_cfg.config_json;
-                    producer_cfg.config_json = "";
-                    errdefer if (config_json.len > 0) alloc.free(@constCast(config_json));
-                    const item_source_text = try alloc.dupe(u8, source_text.?);
-                    errdefer alloc.free(item_source_text);
-                    const item_source_parts_json = if (source_parts_json) |parts| try alloc.dupe(u8, parts) else null;
-                    errdefer if (item_source_parts_json) |parts| alloc.free(parts);
-                    const item_artifact_key = try alloc.dupe(u8, key);
-                    errdefer alloc.free(item_artifact_key);
-                    const item_state_key = try alloc.dupe(u8, state_key.?);
-                    errdefer alloc.free(item_state_key);
-                    const item_state_value = try alloc.dupe(u8, state_value.?);
-                    errdefer alloc.free(item_state_value);
                     const item = PrecomputeAssetProducerBatchItem{
                         .request = request_clone,
+                        .limits = producer_cfg.limits,
                         .producer_type = producer_cfg.type,
-                        .config_json = @constCast(config_json),
-                        .source_text = item_source_text,
-                        .source_parts_json = item_source_parts_json,
-                        .artifact_key = item_artifact_key,
-                        .state_key = item_state_key,
-                        .state_value = item_state_value,
+                        .config_json = @constCast(producer_cfg.config_json),
+                        .source_text = source_text.?,
+                        .source_parts_json = source_parts_json,
+                        .artifact_key = key,
+                        .state_key = state_key.?,
+                        .state_value = state_value.?,
                         .invocation_digest = producer_cfg.invocation_digest,
                     };
                     try appendPrecomputeAssetProducerBatchItem(alloc, db, items, item, artifact_writes, documents, coverage_outcomes);
+                    enqueued = true;
                     return;
                 }
             }
@@ -5825,13 +5822,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 const runtime = S.ownerField(db, "enrichment_runtime").* orelse return error.MissingAssetProducer;
                 var producer = runtime.config.asset_producer orelse return error.MissingAssetProducer;
                 if (requestContext(artifact_writes)) |context| producer = producer.withInvocationContext(@import("enrichment/asset_producer.zig").InvocationContext.fromRequestContext(context));
-                const input: asset_producer_mod.Request = .{
-                    .producer_type = producer_cfg.type,
-                    .config_json = producer_cfg.config_json,
-                    .source_text = source_text.?,
-                    .source_parts_json = source_parts_json,
-                    .content_type = request.content_type,
-                };
                 if (requestContext(artifact_writes)) |context| {
                     try context.check();
                     if (!try producer.foregroundBoundedForRequests(alloc, &.{input})) return error.UnboundedEnrichmentProvider;
@@ -10090,12 +10080,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try keys.append(alloc, ref.doc_key);
             }
             return try keys.toOwnedSlice(alloc);
-        }
-
-        pub fn precomputeAssetProducerBatchBytes(items: []const PrecomputeAssetProducerBatchItem) usize {
-            var total: usize = 0;
-            for (items) |item| total = addPrecomputeAssetProducerBytes(total, precomputeAssetProducerBatchItemBytes(item));
-            return total;
         }
 
         pub fn precomputeAssetProducerBatchItemBytes(item: PrecomputeAssetProducerBatchItem) usize {

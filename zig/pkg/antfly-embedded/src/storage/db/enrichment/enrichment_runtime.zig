@@ -1295,10 +1295,15 @@ fn requestGeneratedTextBatchPolicy(alloc: Allocator, request: enrichment_types.G
 }
 
 fn generatedTextPolicyForExecution(request: enrichment_types.GeneratedEnrichmentRequest, execution: *const enrichment_types.ExecutionPolicy) GeneratedTextBatchPolicy {
+    var policy = directBatchPolicy(asset_producer_mod.BatchLimits.fromPolicy(execution));
+    policy.retry_fingerprint = requestFailureFingerprint(request);
+    return policy;
+}
+
+fn directBatchPolicy(execution: asset_producer_mod.BatchLimits) GeneratedTextBatchPolicy {
     const operator_max_items = generatedOcrBatchMaxItems();
     const requested_items = execution.batch_items orelse generatedOcrBatchItems();
     return .{
-        .retry_fingerprint = requestFailureFingerprint(request),
         .max_items = @max(@as(usize, 1), @min(requested_items, operator_max_items)),
         .max_bytes = execution.batch_bytes orelse generatedOcrBatchBytes(),
         .max_encoded_bytes_per_attachment = execution.max_encoded_bytes_per_attachment,
@@ -7284,7 +7289,7 @@ const AssetProducerBatchItem = struct {
     invocation_digest: ?[32]u8 = null,
     replay_completion: ?[32]u8 = null,
     producer_context: ?@import("../artifact_producer_context.zig").Token = null,
-    max_encoded_bytes_per_attachment: ?usize = null,
+    limits: asset_producer_mod.BatchLimits = .{},
 
     fn asRequest(self: *const @This()) asset_producer_mod.Request {
         return .{
@@ -7293,7 +7298,7 @@ const AssetProducerBatchItem = struct {
             .source_text = self.source_text,
             .source_parts_json = self.source_parts_json,
             .content_type = self.request.content_type,
-            .max_encoded_bytes_per_attachment = self.max_encoded_bytes_per_attachment,
+            .max_encoded_bytes_per_attachment = self.limits.max_encoded_bytes_per_attachment,
         };
     }
 };
@@ -20139,7 +20144,7 @@ fn processAsset(
         }
         return;
     };
-    var producer_cfg = try asset_producer_mod.parseProducerConfig(runtime.alloc, request.producer_json);
+    var producer_cfg = try asset_producer_mod.parseBatchProducer(runtime.alloc, request, deferred_assets.items.items);
     defer producer_cfg.deinit(runtime.alloc);
 
     const artifact_name = requestArtifactName(request);
@@ -20400,13 +20405,6 @@ fn processAsset(
             }
         }
     }
-    try asset_producer_mod.applyBinding(runtime.alloc, &producer_cfg, request.execution_json);
-    if (producer_cfg.type == .reader or producer_cfg.type == .generator) {
-        if (try enrichment_types.withGenerationBudgetAlloc(runtime.alloc, producer_cfg.config_json, request.execution_json)) |updated| {
-            runtime.alloc.free(producer_cfg.config_json);
-            producer_cfg.config_json = updated;
-        }
-    }
     // The captured authority already checked the catalog protocol. A
     // cache hit or a legacy publication cannot invent dispatch provenance.
     if (context) |*token| {
@@ -20422,6 +20420,7 @@ fn processAsset(
     try deferred_assets.append(runtime, window, .{
         .request = request,
         .producer_type = producer_cfg.type,
+        .limits = producer_cfg.limits,
         .invocation_digest = producer_cfg.invocation_digest,
         .replay_completion = replay_completion,
         .config_json = @constCast(config_json),
@@ -20651,7 +20650,7 @@ const PreparedAssetBatch = struct {
     }
 
     fn append(self: *@This(), runtime: *EnrichmentRuntime, window: *GeneratedReplayWindow, item: AssetProducerBatchItem, scope: *FailureScope) !void {
-        const policy = try requestGeneratedTextBatchPolicy(runtime.alloc, item.request);
+        const policy = directBatchPolicy(item.limits);
         if (policy.max_encoded_bytes_per_attachment) |limit|
             try attachment_limit.validateAsset(runtime.alloc, item.asRequest(), limit);
         const item_bytes = assetProducerRetainedBytes(item);
@@ -20660,16 +20659,14 @@ const PreparedAssetBatch = struct {
                 self.items.items.len >= policy.max_items or
                 addUsizeSaturating(self.retained_bytes, item_bytes) > policy.max_bytes))
             try self.flush(runtime, window, scope);
-        var admitted = item;
-        admitted.max_encoded_bytes_per_attachment = policy.max_encoded_bytes_per_attachment;
-        try self.items.append(runtime.alloc, admitted);
+        try self.items.append(runtime.alloc, item);
         self.materialized = true;
         self.retained_bytes = addUsizeSaturating(self.retained_bytes, item_bytes);
     }
 
     fn flushIfFull(self: *@This(), runtime: *EnrichmentRuntime, window: *GeneratedReplayWindow, scope: *FailureScope) !void {
         if (self.items.items.len == 0) return;
-        const policy = try requestGeneratedTextBatchPolicy(runtime.alloc, self.items.items[0].request);
+        const policy = directBatchPolicy(self.items.items[0].limits);
         if (self.items.items.len >= policy.max_items or self.retained_bytes >= policy.max_bytes)
             try self.flush(runtime, window, scope);
     }
@@ -20830,7 +20827,7 @@ fn flushAssetProducerBatch(
     var deferred_retry_error: ?anyerror = null;
     var start: usize = 0;
     while (start < items.items.len) {
-        const policy = try requestGeneratedTextBatchPolicy(runtime.alloc, items.items[start].request);
+        const policy = directBatchPolicy(items.items[start].limits);
         const seed_budget = if (runtime.retry_scheduler) |scheduler|
             try scheduler.inputBudget(runtime, items.items[start].request, null, if (items.items[start].raw_doc.len != 0) items.items[start].raw_doc else null)
         else
@@ -55202,7 +55199,9 @@ test "asset preparation is lazy and byte bounded across retryable provider batch
         }
         fn notify(_: *anyopaque, _: u64) void {}
         fn item(a: Allocator, request: enrichment_types.GeneratedEnrichmentRequest, source: []const u8) !AssetProducerBatchItem {
+            const policy = try enrichment_types.parseExecutionPolicyJson(a, request.execution_json);
             return .{
+                .limits = asset_producer_mod.BatchLimits.fromPolicy(&policy),
                 .request = request,
                 .producer_type = .generator,
                 .config_json = try a.dupe(u8, "{}"),
