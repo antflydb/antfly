@@ -911,6 +911,7 @@ def test_pdf_transcript_edit_republishes_without_reader(
     assert server.stats()["png_requests"] == reads
 
 
+@pytest.mark.usefixtures("_local_pdf_publication")
 @pytest.mark.parametrize(
     "alternate_result", ["matching", "stamp", "transcript", "compare"]
 )
@@ -2181,8 +2182,16 @@ def test_pdf_reader_rotation_preserves_results_and_selects_previous_model(
         # Replaying the active binding is a no-op. A rejected change must
         # leave it active and must not install the proposed reader.
         replay = {"selection": "previous_model", "limit": 1}
-        assert change("b", reprocess=replay).status_code == 405
-        assert change("a", reprocess=replay).status_code == 200
+        for request in (
+            {"selection": "incomplete"},
+            {"selection": "needs_review", "reasons": ["footer_only"]},
+            {"selection": "all"},
+            replay,
+        ):
+            denied = change("b", reprocess=request)
+            assert denied.status_code == 405, denied.text
+            assert "document extraction replay unavailable" in denied.text
+            assert change("a", reprocess=request).status_code == 200
         assert change("b", reprocess=replay).status_code == 405
         assert change("b").status_code == 200
         assert change("b", reprocess=replay).status_code == 200
