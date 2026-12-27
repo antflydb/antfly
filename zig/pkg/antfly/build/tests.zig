@@ -3776,6 +3776,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "HTTP connection reconciles",
         "HTTP connection publishes",
         "durable SQL session rejects malformed connection id without leaking principal",
+        "durable SQL session retries only a rejected compare or witnessed non-submission",
+        "managed write recovery requires read-specific retry evidence",
         "httpx SQL connection routes preserve settings and retire prepared resources",
         "SQL pgwire native HTTP resources forward",
         "SQL pgwire native HTTP connection capacity proves no execution and failed forwarding stays unknown",

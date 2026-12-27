@@ -2115,12 +2115,15 @@ pub const DurableSessionStore = struct {
         };
     }
 
-    // At commit the replicated adapter uses SessionLeaseLost only for a
-    // definitive compare rejection. Concurrent session counts or command
-    // lease refreshes can invalidate a cut. Rebuild with the original
-    // identity and recheck every fence. A lost reply is never replayable.
+    // The replicated adapter distinguishes a rejected compare and a failed
+    // pre-proposal fence check from a lost acknowledgement. Rebuild the
+    // guarded session edit with its original identity and recheck every
+    // fence. This must never authorize executing the SQL body again.
     pub fn retrySessionCompare(err: anyerror, attempt: usize) bool {
-        return err == error.SessionLeaseLost and attempt < 3;
+        return switch (err) {
+            error.SessionLeaseLost, error.SessionWriteNotLeaderBeforeProposal, error.SessionWriteUnavailableBeforeProposal => attempt < 3,
+            else => false,
+        };
     }
 
     /// A remote writer can lose its read cut while assembling a guarded
@@ -13554,6 +13557,16 @@ test "distributed txn graph admission reserves terminal and acknowledgement capa
     try std.testing.expect((try registry.markTerminalCoordinatorAcknowledged(a, @splat(10))) != null);
     try std.testing.expectEqual(SessionDisposition.committed, (try registry.getStatusForPrincipal(a, @splat(10), "alice")).?.disposition);
     try std.testing.expectEqual(@as(usize, 1), try registry.cleanupExpired(a, std.math.maxInt(u64)));
+}
+
+test "durable SQL session retries only a rejected compare or witnessed non-submission" {
+    for ([_]anyerror{ error.SessionLeaseLost, error.SessionWriteNotLeaderBeforeProposal, error.SessionWriteUnavailableBeforeProposal }) |err| {
+        try std.testing.expect(DurableSessionStore.retrySessionCompare(err, 0));
+        try std.testing.expect(DurableSessionStore.retrySessionCompare(err, 2));
+        try std.testing.expect(!DurableSessionStore.retrySessionCompare(err, 3));
+    }
+    for ([_]anyerror{ error.NotLeader, error.Timeout, error.DeadlineExceeded, error.SessionWriteOutcomeUnknown, error.MetadataMutationOutcomeUnknown, error.OutOfMemory }) |err|
+        try std.testing.expect(!DurableSessionStore.retrySessionCompare(err, 0));
 }
 
 test "distributed txn graph admission distinguishes lost commit acknowledgments from staging failures" {

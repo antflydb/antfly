@@ -678,14 +678,26 @@ pub fn pointWrite(statement: local.sql_ast.Statement) ?PointWrite {
 /// PREPARE and OBSERVE take a fresh catalog cut and read the receipt. A
 /// transient quorum failure says nothing about the original write's outcome.
 pub fn receiptReadError(err: anyerror) anyerror {
-    if (err == error.QuorumUnavailable or @import("../catalog/ddl_read.zig").unavailable(err))
-        return error.SqlStatementReadUnavailable;
-    return err;
+    // A receipt-only command can finish reading and then lose its session
+    // compare before proposal. Preserve the SQL admission witness even at
+    // that late boundary. EXECUTE has its own post-effect handling.
+    const classified = local.sql_errors.commandAdmissionError(err);
+    if (classified == error.SqlCommandAdmissionUnavailable or classified == error.QuorumUnavailable or
+        @import("../catalog/ddl_read.zig").unavailable(classified)) return error.SqlStatementReadUnavailable;
+    return classified;
 }
 
 test "managed write recovery requires read-specific retry evidence" {
-    for ([_]anyerror{ error.QuorumUnavailable, error.MetadataSnapshotUnavailable, error.ReadUnavailable }) |err|
-        try std.testing.expectEqual(error.SqlStatementReadUnavailable, receiptReadError(err));
+    for ([_]anyerror{ error.QuorumUnavailable, error.MetadataSnapshotUnavailable, error.ReadUnavailable, error.SessionWriteUnavailableBeforeProposal, error.SessionWriteNotLeaderBeforeProposal }) |err| {
+        const diagnostic = local.sql_errors.describe(receiptReadError(err));
+        try std.testing.expectEqualStrings("53300", diagnostic.code);
+        try std.testing.expectEqual(@as(?bool, true), diagnostic.retryable);
+    }
+    for ([_]anyerror{ error.SessionWriteOutcomeUnknown, error.MetadataMutationOutcomeUnknown }) |err| {
+        const diagnostic = local.sql_errors.describe(receiptReadError(err));
+        try std.testing.expectEqualStrings("40003", diagnostic.code);
+        try std.testing.expectEqual(@as(?bool, false), diagnostic.retryable);
+    }
     for ([_]anyerror{ error.Forbidden, error.DeadlineExceeded, error.ManagedWriteOutcomeUnknown, error.ManagedOperationIdExpired, error.InvalidCatalogRecord }) |err|
         try std.testing.expectEqual(err, receiptReadError(err));
 }
