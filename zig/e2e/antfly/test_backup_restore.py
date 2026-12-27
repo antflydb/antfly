@@ -12928,11 +12928,12 @@ def _quepaxa_catalog_samples(cluster, incarnation, *, offline=None, cut=None):
 
 
 def _rolling_catalog_rotation(monkeypatch, request, backend):
-    """Keep a writable majority while replacing the catalog wrapping key."""
+    """Keep a writable majority while replacing catalog and account keys."""
     from encrypted_volumes import encrypted_image
     from test_encrypted_volume_recovery import keyring
 
     monkeypatch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
+    from recovery.metadata_auth import AuthMount
     from recovery.replica_directories import raft_catalog_stores
     from recovery.replica_roster import raft_catalog_caught_up
     from recovery.rolling import (
@@ -12946,18 +12947,35 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
 
     raft = backend == "raft"
     with encrypted_image(f"{backend}-rolling-catalog") as work:
-        roles = ("METADATA",) if raft else ("WAL", "METADATA")
+        roles = ("METADATA", "AUTH") if raft else ("WAL", "METADATA", "AUTH")
+        auth_setting = "ANTFLY_AUTH_DIRECTORY_KEYRING"
+        auth_ring = keyring(work / "AUTH.json", "AUTH")
+        data_auth = keyring(work / "data-auth.json", "data-auth")
+
+        class CatalogCluster(MetadataPgwireRecoveryCluster):
+            def _start(self):
+                # Data gateways have their own accounts outside this rollout.
+                self.process_env[auth_setting] = str(auth_ring)
+                for voter in self.data_node_ids:
+                    overrides = self.voter_consensus_keyrings.setdefault(voter, {})
+                    overrides[auth_setting] = str(data_auth)
+                super()._start()
+
         next_rings = {
             role: keyring(work / f"{role}-next.json", role + "-next") for role in roles
         }
         if raft:
-            cluster, rings = _encrypted_frozen_cluster(binary, monkeypatch, work)
+            cluster, rings = _encrypted_frozen_cluster(
+                binary, monkeypatch, work, cluster_type=CatalogCluster
+            )
         else:
             rings = _quepaxa_session_keys(monkeypatch, work)
-            cluster = MetadataPgwireRecoveryCluster(
-                binary, backend=backend, root_parent=work
-            )
+            cluster = CatalogCluster(binary, backend=backend, root_parent=work)
         try:
+            assert cluster.metadata_auth_enabled
+            # Every restart must recover the administrator from disk.
+            cluster.process_env.pop("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD")
+            rings["AUTH"] = auth_ring
             assert work.is_mount() and cluster.root.stat().st_dev == work.stat().st_dev
             query = "SELECT amount, note FROM rolling_catalog ORDER BY id"
             marker = secrets.token_hex(32)
@@ -13013,6 +13031,7 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
             assert cut
             order = [leader, *(i for i in range(3) if i != leader)]
             identities = set()
+            accounts = {}
             steps = []
             for amount, index in enumerate(order, 1):
                 if raft:
@@ -13024,6 +13043,7 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
                     before = _quepaxa_catalog_samples(cluster, incarnation)
                 node = index + 1
                 root = cluster.root / f"metadata-{node}-replicas"
+                auth_root = cluster.root / f"metadata-{node}" / "metadata" / "auth"
                 inputs = (
                     binary,
                     backend,
@@ -13034,20 +13054,36 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
                     rings,
                     next_rings,
                 )
-                _metadata_rotation_plan(*inputs, expect_open=True)
+                _metadata_rotation_plan(*inputs, auth_root=auth_root, expect_open=True)
                 proc = cluster.metadata_procs[index]
                 proc.kill()
                 proc.wait(timeout=10)
                 _assert_markers_absent(root, [marker.encode()])
-                command, plan = _metadata_rotation_plan(*inputs)
+                command, plan = _metadata_rotation_plan(*inputs, auth_root=auth_root)
+                auth = AuthMount.capture(auth_root, auth_root.stat(), "auth")
+                assert plan["auth"] == auth.document()
+                stores = (
+                    raft_catalog_stores(node)
+                    if raft
+                    else {
+                        t.role: t
+                        for t in catalog_targets(node, incarnation.encode().hex())
+                    }
+                )
+                stores["auth"] = auth.target()
+                assert plan["stores"].keys() == stores.keys()
+                records = _catalog_account_counts(
+                    binary, auth, auth_ring, plan["stores"]["auth"]
+                )
 
                 def step(*args):
                     return json.loads(
-                        subprocess.check_output([*command, *args], timeout=30)
+                        subprocess.check_output([*command, *args], timeout=90)
                     )
 
+                assert step()["pending"] == list(stores)
                 partial_result = step("--advance")
-                assert partial_result["pending"] == ["apply" if raft else "metadata"]
+                assert partial_result["pending"] == list(stores)[1:]
                 assert step() == partial_result
                 with cluster.connect_after_recovery() as db:
                     assert db.info.port != cluster.pgwire_ports[index]
@@ -13086,16 +13122,15 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
                     cut = during[0]["index"]
                     assert cut > before[0]["index"]
                 assert cut and cut > previous
+                catalog_only = step("--advance")
+                assert catalog_only["pending"] == ["auth"]
+                assert catalog_only["stores"]["auth"] == plan["stores"]["auth"]
+                assert step() == catalog_only
                 completed = step("--advance")
                 assert completed["pending"] == [] and step("--advance") == completed
-                stores = (
-                    raft_catalog_stores(node)
-                    if raft
-                    else {
-                        t.role: t
-                        for t in catalog_targets(node, incarnation.encode().hex())
-                    }
-                )
+                assert completed["auth"] == plan["auth"]
+                assert completed["stores"].keys() == stores.keys()
+                accounts[node] = (root, auth, completed["stores"]["auth"], records)
                 for label, target in stores.items():
                     role = target.role.upper()
                     path = root / target.path
@@ -13114,9 +13149,12 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
                         require_unavailable=True,
                     )
                 for role, ring in next_rings.items():
-                    cluster.process_env[f"ANTFLY_{backend.upper()}_{role}_KEYRING"] = (
-                        str(ring)
+                    setting = (
+                        auth_setting
+                        if role == "AUTH"
+                        else f"ANTFLY_{backend.upper()}_{role}_KEYRING"
                     )
+                    cluster.process_env[setting] = str(ring)
                 cluster.restart_crashed_node(metadata=True, index=index)
                 if raft:
                     after = wait_until(partial(caught_up, cut), timeout_s=45)
@@ -13146,8 +13184,21 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
                         prior_prefix,
                     )
                 steps.append([node, cut])
-            assert len(identities) == 6
-            cluster.restart_cold_majority(metadata=True, voters=(order[0], order[2]))
+            assert len(identities) == 9
+            auth_ring.rename(work / "withdrawn-AUTH.json")
+            cluster.restart_cold_majority(
+                metadata=True,
+                voters=(order[0], order[2]),
+                inspect_stopped=partial(
+                    _audit_rolling_catalog,
+                    binary,
+                    backend,
+                    work,
+                    incarnation,
+                    accounts,
+                    next_rings,
+                ),
+            )
             with cluster.connect_after_recovery() as db:
                 assert wait_until(
                     partial(_frozen_read, db, query, [(3, marker)]), timeout_s=45
@@ -13160,6 +13211,118 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
     record_volume_evidence(request)
 
 
+def _catalog_account_counts(binary, auth, ring, receipt):
+    report = json.loads(
+        subprocess.check_output(
+            [binary, "storage", "verify-auth-store", auth.root, ring],
+            stdin=subprocess.DEVNULL,
+            timeout=60,
+        )
+    )
+    assert report["version"] == 1 and report["owner"] == auth.owner
+    assert report["directory"] == receipt
+    users, policies = report["user_records"], report["policy_records"]
+    assert type(users) is int and users > 0
+    assert type(policies) is int and policies >= 0
+    return users, policies
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"owner": "other-voter"},
+        {"directory": {"store_id": "different-store"}},
+        {"user_records": 0},
+        {"policy_records": -1},
+    ],
+)
+def test_rolling_catalog_account_audit_rejects_invalid_recovery(monkeypatch, change):
+    from types import SimpleNamespace
+
+    auth = SimpleNamespace(root=Path("metadata-1/metadata/auth"), owner="voter")
+    receipt = {"store_id": "original"}
+    report = dict(
+        version=1,
+        owner=auth.owner,
+        directory=receipt,
+        user_records=1,
+        policy_records=0,
+    )
+    monkeypatch.setattr(
+        subprocess, "check_output", lambda *a, **kw: json.dumps(report).encode()
+    )
+    assert _catalog_account_counts("antfly", auth, "AUTH-next", receipt) == (1, 0)
+    report.update(change)
+    with pytest.raises(AssertionError):
+        _catalog_account_counts("antfly", auth, "AUTH-next", receipt)
+
+
+def _audit_rolling_catalog(binary, backend, work, incarnation, accounts, next_rings):
+    """Verify every stopped account store and its catalog using successor keys only."""
+    scripts = REPO_ROOT.parent / "scripts"
+    collect = [
+        sys.executable,
+        "-B",
+        scripts / f"collect_{backend}_catalog_inventory.py",
+        "--members",
+        *map(str, sorted(accounts)),
+    ]
+    if backend == "quepaxa":
+        collect.extend(["--incarnation", incarnation])
+    roots = []
+    expected = {}
+    for node, (root, auth, receipt, records) in accounts.items():
+        roots.extend([root, auth.root])
+        collect.extend(["--voter", str(node), root])
+        if backend == "quepaxa":
+            collect.append("WAL-next")
+        collect.extend(["METADATA-next", "--auth-root", root, auth.root, "AUTH-next"])
+        assert (
+            _catalog_account_counts(binary, auth, next_rings["AUTH"], receipt)
+            == records
+        )
+        expected[auth.root / "directory.key"] = (auth.owner, receipt["sha256"])
+    inventory = work / "rolling-inventory.json"
+    inventory.write_bytes(subprocess.check_output(collect, timeout=30))
+    copies = json.loads(inventory.read_bytes())["copies"]
+    assert {
+        Path(row["path"]): (row["owner"], row["sha256"])
+        for row in copies
+        if row["format"] == "directory_key" and row["recovery_profile"] == "AUTH-next"
+    } == expected
+    profiles = work / "rolling-profiles.json"
+    profiles.write_text(
+        json.dumps(
+            {
+                role + "-next": {"keyring": str(path)}
+                for role, path in next_rings.items()
+            }
+        )
+    )
+    report = json.loads(
+        subprocess.check_output(
+            [
+                sys.executable,
+                "-B",
+                scripts / "verify_retained_backup_keys.py",
+                inventory,
+                "--antfly",
+                binary,
+                "--require-key-descriptors",
+                "--keyring-profiles",
+                profiles,
+                *(arg for role in next_rings for arg in ("--retiring-key", role)),
+                *(arg for root in roots for arg in ("--directory-envelope-root", root)),
+            ],
+            timeout=90,
+        )
+    )
+    assert report["status"] == "verified_clear"
+    assert sorted(
+        item["envelope_count"] for item in report["directory_envelope_coverage"]
+    ) == [1, 1, 1, 2, 2, 2]
+
+
 def _metadata_rotation_plan(
     binary,
     backend,
@@ -13170,6 +13333,7 @@ def _metadata_rotation_plan(
     rings,
     next_rings,
     *,
+    auth_root=None,
     agent_group=None,
     voter_generation=None,
     expect_open=False,
@@ -13189,6 +13353,8 @@ def _metadata_rotation_plan(
         "--incarnation",
         incarnation,
     ]
+    if auth_root is not None:
+        command.extend(["--auth-root", auth_root])
     if agent_group is not None:
         command.extend(["--agent-group", str(agent_group)])
     if voter_generation is not None:
@@ -13202,7 +13368,7 @@ def _metadata_rotation_plan(
         ), result.stderr
         assert not result.stdout and not plan.exists()
         return
-    raw = subprocess.check_output(command, timeout=30)
+    raw = subprocess.check_output(command, timeout=90 if auth_root is not None else 30)
     plan.write_bytes(raw)
     command.extend(
         ["--plan", plan, "--expect-plan-sha256", hashlib.sha256(raw).hexdigest()]
