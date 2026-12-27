@@ -188,7 +188,7 @@ def _validate_member(state, initial):
         if phase in ("copying", "complete"):
             valid = extras == {"file_id", "rows"}
         elif phase == "cancelling":
-            valid = not extras or extras == {"rows", "file_id"}
+            valid = extras in (set(), {"file_id"}, {"rows", "file_id"})
         elif phase == "cancelled":
             valid = extras in ({"cancelled_version"}, {"cancelled_version", "rows"})
             if state.get("cancelled_version") is None:
@@ -998,7 +998,7 @@ def _rewrap(table, plan, state, secret, cancel, check, pin_active):
     )
 
 
-def _rotation_file(policy, plan, *, rows=None):
+def _rotation_file(policy, plan, *, rows=None, before_first_receipt=False):
     """Bind the native page result to the authenticated catalog reservation."""
     job = policy.get("field_rekey")
     _require(
@@ -1006,7 +1006,10 @@ def _rotation_file(policy, plan, *, rows=None):
         and job is not None
         and _raw(job["operation_id"]).hex() == plan["operation_id"]
         and _raw(job["source_file_id"]).hex() == plan["expected_file_id"]
-        and job["source_fenced"] is True
+        and (
+            job["source_fenced"] is True
+            or (before_first_receipt and job["source_fenced"] is False)
+        )
         and job["file_key_id"] == plan["file_key_id"]
         and job["field_key_id"] == plan["field_key_id"]
         and type(job["rows_copied"]) is type(rows)
@@ -1021,10 +1024,29 @@ def _rotation_file(policy, plan, *, rows=None):
     return candidate
 
 
+def _unacknowledged_successor(table, plan):
+    # A crash can leave a signed reservation before even the source
+    # fence or candidate file exists. Bind cancellation to that exact
+    # successor, including after native cleanup loses its reply.
+    policy = table.policy()
+    candidate = _cancelled_version(policy, plan)
+    job = policy.get("field_rekey")
+    if job is not None and job["rows_copied"] is None:
+        _require(candidate is None, "ambiguous rotation cancellation")
+        candidate = _rotation_file(policy, plan, before_first_receipt=True)
+    return candidate
+
+
 def _require_rotation_file(
     table, plan, state, secret, *, cancel, pin_active=None, resuming=False
 ):
     """Bind the candidate and return its published identity after a lost reply."""
+    if cancel and "rows" not in state:
+        _require(
+            _unacknowledged_successor(table, plan) == state.get("file_id"),
+            "rotation successor changed",
+        )
+        return
     if "file_id" not in state:
         # A one-page rotation can reach cutover before even the first page
         # receipt arrives. Only the exact signed operation can settle it.
@@ -1128,6 +1150,7 @@ def _rotate(table, plan, state, secret, cancel, pin_active, pin_predecessor):
             table, plan, secret, pin_active, pin_predecessor
         )
         _require((version is None) == (cleanup is None), "missing cancellation record")
+        _require(version == state.get("file_id"), "rotation successor changed")
         cancelled = _bind_active(state, active)
         cancelled.pop("file_id", None)
         return dict(cancelled, phase="cancelled", cancelled_version=version)
@@ -1821,7 +1844,14 @@ def advance(
                 "rotation source changed before cancellation",
             )
             if state["phase"] != "cancelling":
-                _require_rotation_file(table, plan, state, operator_secret, cancel=True)
+                if "rows" in state:
+                    _require_rotation_file(
+                        table, plan, state, operator_secret, cancel=True
+                    )
+                else:
+                    candidate = _unacknowledged_successor(table, plan)
+                    if candidate is not None:
+                        state = dict(state, file_id=candidate)
                 state = save(dict(state, phase="cancelling"))
         elif cursor.generation is None:
             state = save(state)

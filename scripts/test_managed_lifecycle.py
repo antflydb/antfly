@@ -579,6 +579,86 @@ def test_offline_rotation_first_receipt_survives_close(tmp_path, monkeypatch, fa
     table.rekey_field.assert_called_once()
 
 
+@pytest.mark.parametrize("fenced", [False, True])
+@pytest.mark.parametrize("fault", ["replace", "disappear", "replace_record"])
+def test_cancel_before_first_rotation_receipt_binds_reservation(
+    tmp_path, fenced, fault
+):
+    db = Mock()
+    table = db.protected_table.return_value
+    plan = rotation()
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "state"
+    version = "ab" * 16
+    table.key_dependencies.return_value = dict(file_id=plan["expected_file_id"])
+
+    def step(cancel=False):
+        return advance(db, plan, path, operator_secret=secret, cancel=cancel)
+
+    def interrupt(**kwargs):
+        table.policy.return_value = dict(
+            field_rekey=dict(rotation_job(plan), source_fenced=fenced)
+        )
+        raise OSError("lost first page")
+
+    table.rekey_field.side_effect = interrupt
+    with pytest.raises(OSError, match="lost first page"):
+        step()
+    table.rekey_field.side_effect = OSError("lost cancellation")
+    with pytest.raises(OSError, match="lost cancellation"):
+        step(cancel=True)
+    intent = path.read_bytes()
+    state = json.loads(intent)
+    assert state["phase"] == "cancelling" and state["file_id"] == version
+    assert "rows" not in state
+
+    def cancelled(file_id):
+        record = dict(
+            version=bytes.fromhex(file_id),
+            keys=dict(
+                file_id=bytes.fromhex(file_id),
+                file_wrapping_key_id="new",
+                field_wrapping_key_id="new",
+            ),
+            cancelled_rekey=dict(
+                operation_id=bytes.fromhex(plan["operation_id"]),
+                source_file_id=bytes.fromhex(plan["expected_file_id"]),
+            ),
+        )
+        return dict(retired_generations=dict(files=[record]))
+
+    table.rekey_field.reset_mock()
+    table.policy.return_value = {
+        "replace": dict(field_rekey=rotation_job(plan, "cd" * 16)),
+        "disappear": {},
+        "replace_record": cancelled("cd" * 16),
+    }[fault]
+    with pytest.raises(ValueError, match="rotation successor changed"):
+        step(cancel=True)
+    assert path.read_bytes() == intent
+    table.rekey_field.assert_not_called()
+
+    table.policy.return_value = cancelled(version)
+    table.file_inventory.return_value = dict(
+        file_generations=[
+            dict(role="active", version=None, presence="file"),
+            dict(role="cancelled", version=version, presence="missing"),
+        ]
+    )
+    table.rekey_field.side_effect = None
+    table.rekey_field.return_value = dict(
+        cancelled=True,
+        complete=False,
+        rows_copied=0,
+        cleanup="absent",
+        file_id=plan["expected_file_id"],
+    )
+    receipt = step(cancel=True)
+    assert receipt["phase"] == "cancelled" and receipt["cancelled_version"] == version
+    assert step(cancel=True) == receipt
+    table.rekey_field.assert_called_once()
+
+
 def test_rotate_checkpoint_and_cancel(tmp_path):
     db = Mock()
     table = db.protected_table.return_value
@@ -754,6 +834,12 @@ def test_contradictory_cancellation_preserves_retry_intent(tmp_path, change):
     with pytest.raises(ValueError, match="invalid rotation cancellation"):
         advance(db, plan, path, operator_secret=secret, cancel=True)
     assert json.loads(path.read_bytes())["phase"] == "cancelling"
+    # An intent to cancel without a reservation cannot acquire one on retry.
+    table.policy.return_value = dict(field_rekey=rotation_job(plan))
+    with pytest.raises(ValueError, match="rotation successor changed"):
+        advance(db, plan, path, operator_secret=secret, cancel=True)
+    table.rekey_field.assert_called_once()
+    table.policy.return_value = {}
     table.rekey_field.return_value = result
     saved = advance(db, plan, path, operator_secret=secret, cancel=True)
     assert saved["phase"] == "cancelled" and saved["cancelled_version"] is None
