@@ -63,8 +63,7 @@ pub fn requested() bool {
 /// Whether `text` can run here: grouped attention, device routes and BF16
 /// routed experts over resident banks.
 pub fn supported(cb: *const ComputeBackend, text: *const model.TextModel) bool {
-    if (cb.vtable.groupedAttention == null or cb.vtable.moeSelectRoutesTensor == null or cb.vtable.moeRoutedExperts == null or
-        cb.vtable.rmsNormHeadsRope == null) return false;
+    if (cb.vtable.groupedAttention == null or cb.vtable.moeSelectRoutesTensor == null or cb.vtable.moeRoutedExperts == null) return false;
     for (text.layers) |layer| {
         if (layer.moe.gate_up.resident != null and layer.moe.down.resident != null) continue;
         // Metal streams the banks from the file mapping in place.
@@ -554,9 +553,9 @@ pub const Planned = struct {
         defer f.free(k_raw);
         const v_raw = if (att.v) |w| try f.linearNoBias(normed, w, rows, width, kv_width) else k_raw;
         defer if (att.v != null) f.free(v_raw);
-        const query = try need(try f.rmsNormHeadsRope(q_raw, att.q_norm, rows, q_width, att.dim, att.rotary_dim, att.epsilon, att.theta, 1, position, rows, false, 1), "rmsNormHeadsRope");
+        const query = try headNormRope(f, q_raw, att.q_norm, rows, q_width, att, position);
         defer f.free(query);
-        const key = try need(try f.rmsNormHeadsRope(k_raw, att.k_norm, rows, kv_width, att.dim, att.rotary_dim, att.epsilon, att.theta, 1, position, rows, false, 1), "rmsNormHeadsRope");
+        const key = try headNormRope(f, k_raw, att.k_norm, rows, kv_width, att, position);
         var key_owned = true;
         defer if (key_owned) f.free(key);
         const v_lanes = try f.primReshape(v_raw, &.{ @intCast(rows * att.kv_heads), att.dim });
@@ -741,6 +740,20 @@ fn scaled(f: *const ComputeBackend, x: CT, factor: f32) !CT {
     const scalar = try f.fromFloat32Shape(&.{factor}, &.{1});
     defer f.free(scalar);
     return f.multiply(x, scalar);
+}
+
+/// Per-head RMS norm, then rotary positions in Gemma 4's paired-halves
+/// layout: one fused op where the backend has it, else the norm over head
+/// lanes and `rope`.
+fn headNormRope(f: *const ComputeBackend, input: CT, weight: CT, rows: usize, width: usize, att: model.DecoderAttentionWeights, position: usize) !CT {
+    if (try f.rmsNormHeadsRope(input, weight, rows, width, att.dim, att.rotary_dim, att.epsilon, att.theta, 1, position, rows, false, 1)) |out| return out;
+    const lanes = try f.primReshape(input, &.{ @intCast(rows * (width / att.dim)), att.dim });
+    defer f.free(lanes);
+    const normed = try f.rmsNorm(lanes, weight, att.dim, att.epsilon);
+    defer f.free(normed);
+    const flat = try f.primReshape(normed, &.{ @intCast(rows), @intCast(width) });
+    defer f.free(flat);
+    return f.rope(flat, rows, att.dim, att.rotary_dim, att.theta, 1, position, false);
 }
 
 /// Token embedding scaled by `sqrt(hidden)` (the checkpoint's BF16 factor).
