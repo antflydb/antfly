@@ -1232,6 +1232,14 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     var slabs = @import("../owner_slabs.zig"){ .pages = pages.allocator(), .fallback = platform.allocator.processAllocator(std.heap.page_allocator) };
     const recycle = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_RECYCLE");
     if (recycle and (selected != .small or exact != 0)) return error.InvalidFixture;
+    const construction_only = platform.env.getenvBool("ANTFLY_EXPERIMENT_CONSTRUCTION_SLABS");
+    if (construction_only) {
+        if (!recycle) return error.InvalidFixture;
+        try slabs.useConstructionPool(@TypeOf(slabs).ConstructionPool.capacity, null);
+        // Charge claimed slabs, never the untouched virtual reservation.
+        pages.backing = slabs.pages;
+        slabs.pages = pages.allocator();
+    }
     var heap_live = true;
     defer if (heap_live) {
         slabs.deinit();
@@ -1457,6 +1465,12 @@ pub fn run(comptime DB: type, path: []const u8) !void {
         try transition.pass(f, &db, 0, .reopened);
         try transition.pass(f, &db, 0, .warm);
         if (owners) try f.sample(&db, 0, "reopened_warm", null);
+    }
+    if (slabs.construction) |pool| {
+        std.debug.print("memory_construction_slabs {f}\n", .{std.json.fmt(.{
+            .peak = pages.peak.load(.monotonic),
+            .fallbacks = pool.misses.load(.monotonic),
+        }, .{})});
     }
     slabs.deinit();
     heap_live = false;

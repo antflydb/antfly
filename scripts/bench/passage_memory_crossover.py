@@ -72,8 +72,22 @@ def records(lines, kind):
     ]
 
 
-def check(lines, queries, *, release, transient, owners):
+def check(lines, queries, *, release, transient, owners, construction=False):
     result = transition_summary(lines, queries, False)
+    slab_samples = records(lines, "memory_construction_slabs")
+    if len(slab_samples) != int(construction):
+        raise ValueError("unexpected construction slab sample count")
+    if construction:
+        (slab,) = slab_samples
+        if (
+            type(slab.get("peak")) is not int
+            or not 0 < slab["peak"] <= 512 * 1024**2
+            or slab["peak"] % 32768
+            or type(slab.get("fallbacks")) is not int
+            or slab["fallbacks"] < 0
+        ):
+            raise ValueError("unexercised or invalid construction slab pool")
+        result["construction_slabs"] = slab
     if not all(i["device"] is not None for i in result["intervals"].values()):
         raise ValueError("missing device counters")
     samples = records(lines, "memory_cycle")
@@ -191,10 +205,18 @@ def run(args):
         TRANSIENT_BUILD=int(args.transient),
         ORIGINS=int(args.owners),
         SITES=int(args.owners),
-        PAGE_CLASS={"ordinary": 0, "slabs": 1, "medium": 2, "large": 3}[args.allocator],
-        RECYCLE=int(args.allocator == "slabs"),
+        PAGE_CLASS={
+            "ordinary": 0,
+            "slabs": 1,
+            "construction": 1,
+            "medium": 2,
+            "large": 3,
+        }[args.allocator],
+        RECYCLE=int(args.allocator in ("slabs", "construction")),
     )
     settings = {"ANTFLY_BENCH_MEMORY_" + k: v for k, v in env.items()}
+    if args.allocator == "construction":
+        settings["ANTFLY_EXPERIMENT_CONSTRUCTION_SLABS"] = 1
     settings.update(
         ANTFLY_BENCH_MAINTENANCE_IO=1,
         ANTFLY_BENCH_DENSE_IO_DEVICE=args.device_id,
@@ -250,6 +272,7 @@ def run(args):
         release=args.release,
         transient=args.transient,
         owners=args.owners,
+        construction=args.allocator == "construction",
     )
     result = dict(sha256=args.sha256, settings=settings, **summary)
     if args.reference:
@@ -278,7 +301,7 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
         "--allocator",
-        choices=("ordinary", "slabs", "medium", "large"),
+        choices=("ordinary", "slabs", "construction", "medium", "large"),
         default="ordinary",
     )
     for name in (
