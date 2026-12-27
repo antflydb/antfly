@@ -5210,7 +5210,9 @@ def _retrieval_ingress(api):
 @pytest.mark.parametrize(
     "derived_artifact_auth_api", ["encrypted-raft", "encrypted-quepaxa"], indirect=True
 )
-def test_shuffle_join_rechecks_right_row_grants(derived_artifact_auth_api: AuthApi):
+def test_shuffle_join_rechecks_right_row_grants(
+    derived_artifact_auth_api: AuthApi, inference_reranker_server
+):
     api = derived_artifact_auth_api
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     for table in ("join_orders", "join_customers"):
@@ -5266,6 +5268,9 @@ def test_shuffle_join_rechecks_right_row_grants(derived_artifact_auth_api: AuthA
 
         result = _wait_until(read)
         assert result is not None
+        check_join(result, tier)
+
+    def check_join(result, tier):
         response = result.json()["responses"][0]
         profile = response["profile"]["join"]
         assert profile["distributed_execution"] is True
@@ -5294,12 +5299,85 @@ def test_shuffle_join_rechecks_right_row_grants(derived_artifact_auth_api: AuthA
 
     check("join_reader")
     policy = "/auth/v1/users/join_reader/row-filters/join_customers"
-    for tier in ("gold", "silver"):
-        _as(ingress, "admin", AUTH_BOOTSTRAP_PASSWORD)
-        ingress.put(policy, {"term": {"tier": tier}})
+    _as(ingress, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    token = ingress.post("/auth/v1/users/join_reader/api-keys", {"name": "shuffle"})
+    server = inference_reranker_server
+
+    def buffered():
+        # The first line has already buffered the joined rows when the
+        # second line calls the model with just the public order body.
+        lines = [
+            {"table": "join_orders", **query},
+            {
+                "table": "join_orders",
+                "full_text_search": query["full_text_search"],
+                "fields": ["body"],
+                "profile": True,
+                "limit": 1,
+                "reranker": {
+                    "provider": "antfly",
+                    "model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
+                    "url": server.url,
+                    "field": "body",
+                },
+            },
+        ]
+        return requests.post(
+            ingress.url + "/query",
+            headers={
+                "Authorization": f"Bearer {token['encoded']}",
+                "Content-Type": "application/x-ndjson",
+            },
+            data="".join(json.dumps(line) + "\n" for line in lines),
+            timeout=30,
+        )
+
+    def check_buffered(tier):
+        result = buffered()
+        assert result.status_code == 200, result.text
+        check_join(result, tier)
+        _, ranked = result.json()["responses"]
+        assert ranked["profile"]["reranker"]["documents_reranked"] > 0
+        assert ranked["hits"]["hits"][0]["_source"]["body"] == "shipment"
+
+    changed = threading.Event()
+
+    def replace_and_restore():
+        server.before_reply = None
+        ingress.put(policy, {"term": {"tier": "silver"}})
+        ingress.put(policy, {"term": {"tier": "gold"}})
+        changed.set()
+
+    ingress.put(policy, {"term": {"tier": "gold"}})
+    check_buffered("gold")
+    server.before_reply = replace_and_restore
+    try:
+        blocked = buffered()
+    finally:
+        server.before_reply = None
+    assert changed.is_set(), blocked.text
+    assert blocked.status_code == 403, blocked.text
+    for marker in (
+        '"hits"',
+        '"profile"',
+        '"responses"',
+        '"worker_attempts"',
+        "shipment",
+    ):
+        assert marker not in blocked.text
+    for customer in customers.values():
+        assert customer["title"] not in blocked.text
+
+    def check_isolation(tier):
+        check_buffered(tier)
         check("join_reader", tier)
         check("join_control")
         check("join_reader", tier)
+
+    check_isolation("gold")
+    _as(ingress, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    ingress.put(policy, {"term": {"tier": "silver"}})
+    check_isolation("silver")
     _as(ingress, "admin", AUTH_BOOTSTRAP_PASSWORD)
     ingress.delete(policy)
     check("join_reader")
