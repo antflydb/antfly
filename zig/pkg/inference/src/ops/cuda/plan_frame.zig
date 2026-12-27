@@ -258,7 +258,7 @@ pub fn stepScalars(self: *CudaCompute, position_offset: usize) ?buffer_mod.Devic
     const bank = stepBank(self) orelse return null;
     const step = self.plan_frame.step.?;
     if (position_offset == step.position) return bank;
-    if (position_offset == step.length) breakStep(self);
+    if (position_offset == step.length) breakStepFor(self, "rotary at the step's length");
     return null;
 }
 
@@ -267,7 +267,7 @@ pub fn stepScalars(self: *CudaCompute, position_offset: usize) ?buffer_mod.Devic
 pub fn stepWriteScalars(self: *CudaCompute, total_tokens: usize, suffix_tokens: usize) ?buffer_mod.DeviceBuffer {
     const bank = stepBank(self) orelse return null;
     if (total_tokens == self.plan_frame.step.?.length and suffix_tokens == 1) return bank;
-    breakStep(self);
+    breakStepFor(self, "kv write shape");
     return null;
 }
 
@@ -277,15 +277,32 @@ pub fn stepAttentionScalars(self: *CudaCompute, kv_tokens: usize, total_tokens: 
     const bank = stepBank(self) orelse return null;
     const length = self.plan_frame.step.?.length;
     if (kv_tokens == length and total_tokens == length) return bank;
-    breakStep(self);
+    breakStepFor(self, "attention length");
     return null;
 }
 
 /// A launch inside a decode step's frame took the step's own values: the
 /// recording cannot run another step.
 pub fn breakStep(self: *CudaCompute) void {
+    breakStepFor(self, "step value");
+}
+
+pub fn breakStepFor(self: *CudaCompute, cause: []const u8) void {
     if (self.plan_frame.step == null) return;
-    if (self.plan_frame.log) |*log| log.broken = true;
+    if (self.plan_frame.log) |*log| markBroken(log, cause);
+}
+
+/// Under `ANTFLY_INFERENCE_PLAN_STATS=1`, the first reasons a recording
+/// became unreplayable, capped at 32 lines.
+var broken_diag_logged: u8 = 0;
+fn markBroken(log: *Log, cause: []const u8) void {
+    if (!log.broken and broken_diag_logged < 32) {
+        if (platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS")) |value| if (std.mem.eql(u8, value, "1")) {
+            broken_diag_logged += 1;
+            std.log.info("cuda plan frame {x}: not replayable: {s} (after {d} events)", .{ log.key, cause, log.events.items.len });
+        };
+    }
+    log.broken = true;
 }
 
 /// KV layers cover their sequence's reserved blocks while a step is
@@ -339,20 +356,30 @@ fn dropLog(self: *CudaCompute) void {
 pub fn notePlace(self: *CudaCompute, len: usize, address: u64) void {
     const log = if (self.plan_frame.log) |*log| log else return;
     log.events.append(self.allocator, .{ .place = .{ .len = len, .address = address } }) catch {
-        log.broken = true;
+        markBroken(log, "event log allocation");
     };
 }
 
 pub fn notePlaceMissed(self: *CudaCompute) void {
-    if (self.plan_frame.log) |*log| log.broken = true;
+    if (self.plan_frame.log) |*log| markBroken(log, "arena place missed");
 }
 
-pub fn noteOrdinaryAllocation(self: *CudaCompute) void {
-    if (self.plan_frame.log) |*log| log.broken = true;
+pub fn noteOrdinaryAllocation(self: *CudaCompute, len: usize) void {
+    if (self.plan_frame.log) |*log| markBrokenBytes(log, "ordinary allocation", len);
 }
 
-pub fn noteOrdinaryRelease(self: *CudaCompute) void {
-    if (self.plan_frame.log) |*log| log.broken = true;
+pub fn noteOrdinaryRelease(self: *CudaCompute, len: usize) void {
+    if (self.plan_frame.log) |*log| markBrokenBytes(log, "ordinary release", len);
+}
+
+fn markBrokenBytes(log: *Log, cause: []const u8, len: usize) void {
+    if (!log.broken and broken_diag_logged < 32) {
+        if (platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS")) |value| if (std.mem.eql(u8, value, "1")) {
+            broken_diag_logged += 1;
+            std.log.info("cuda plan frame {x}: not replayable: {s} of {d} bytes (after {d} events)", .{ log.key, cause, len, log.events.items.len });
+        };
+    }
+    log.broken = true;
 }
 
 pub fn noteRelease(self: *CudaCompute, address: u64) void {
@@ -370,17 +397,17 @@ pub fn noteRelease(self: *CudaCompute, address: u64) void {
     } else false;
     const event: Event = if (placed_here) .{ .release = address } else for (log.inputs, 0..) |input, at| {
         if (input == address) {
-            if (!log.dying[at]) log.broken = true;
+            if (!log.dying[at]) markBroken(log, "release of a live input");
             break .{ .release_input = @intCast(at) };
         }
     } else unnamed: {
         // A tensor the frame was not told about: a relaunch would leave
         // its header pointing at a freed place.
-        log.broken = true;
+        markBroken(log, "release of an unnamed tensor");
         break :unnamed .{ .release = address };
     };
     log.events.append(self.allocator, event) catch {
-        log.broken = true;
+        markBroken(log, "event log allocation");
     };
 }
 

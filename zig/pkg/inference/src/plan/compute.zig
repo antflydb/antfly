@@ -653,6 +653,9 @@ pub const PlanCompute = struct {
 
     opaque_by_op: [op_count]u64 = @splat(0),
     eager_by_op: [op_count]u64 = @splat(0),
+    /// What ended the pending segment (`ANTFLY_INFERENCE_PLAN_TRACE_SEGMENTS`).
+    flush_cause: []const u8 = "?",
+    trace_segments_forward: ?u64 = null,
     profile_calls: [op_count]u64 = @splat(0),
     profile_ns: [op_count]u64 = @splat(0),
     /// `ANTFLY_INFERENCE_PLAN_PROFILE_SYNC=1` with profiling (`noteProfile`).
@@ -836,6 +839,7 @@ pub const PlanCompute = struct {
     /// A view into a settled plan. Ownership stays with the plan handle.
     pub fn borrow(self: *PlanCompute, tensor: CT) !CT {
         const handle = try handleOf(tensor);
+        self.flush_cause = "borrow";
         if (handle.pending or handle.pending_uses != 0) try self.flush();
         return handle.inner orelse error.PlanValueUnavailable;
     }
@@ -851,6 +855,7 @@ pub const PlanCompute = struct {
     pub fn detach(self: *PlanCompute, tensor: CT) !CT {
         const handle = try handleOf(tensor);
         if (handle.persistent or handle.external) return error.PlanForeignTensor;
+        self.flush_cause = "detach";
         if (handle.pending or handle.pending_uses != 0) try self.flush();
         const inner = handle.inner orelse return error.PlanValueUnavailable;
         self.destroyHandle(handle);
@@ -1024,6 +1029,7 @@ pub const PlanCompute = struct {
         defer if (self.options.profile) {
             self.stats.forward_ns += monotonicNs() -| self.forward_start;
         };
+        self.flush_cause = "end";
         self.flush() catch |err| {
             self.endArenas(false);
             return err;
@@ -1465,6 +1471,7 @@ pub const PlanCompute = struct {
     /// write or retain a caller-owned page table or visibility mask. Only
     /// the schedule escapes.
     fn runBorrowedAttention(self: *PlanCompute, comptime op: Op, args: Wrapper(op).Arguments) !?CT {
+        self.flush_cause = @tagName(op);
         try self.flush();
         defer _ = self.scratch.reset(.retain_capacity);
         var stored = args;
@@ -1483,6 +1490,7 @@ pub const PlanCompute = struct {
         var segment = [_]*Node{&node};
         self.stats.nodes += 1;
         self.stats.segments += 1;
+        if (self.traceSegments()) std.log.info("plan segment trace: forward={d} borrowed {s}", .{ self.stats.forwards, @tagName(op) });
         const ordinal = self.segment_ordinal;
         self.segment_ordinal +%= 1;
         const scheduled = try self.prepareSegment(ordinal, &segment);
@@ -1512,6 +1520,10 @@ pub const PlanCompute = struct {
         self.stats.segments += 1;
         const ordinal = self.segment_ordinal;
         self.segment_ordinal +%= 1;
+        if (self.traceSegments()) std.log.info("plan segment trace: forward={d} ordinal={d} nodes={d} first={s} last={s} cause={s}", .{
+            self.stats.forwards, ordinal, self.nodes.items.len, @tagName(self.nodes.items[0].op), @tagName(self.nodes.items[self.nodes.items.len - 1].op), self.flush_cause,
+        });
+        self.flush_cause = "?";
 
         const nodes = self.prepareSegment(ordinal, self.nodes.items) catch |err| {
             for (self.nodes.items) |node| self.discard(node);
@@ -1679,6 +1691,18 @@ pub const PlanCompute = struct {
     /// a planned decode step has been timed with it.
     fn streamAheadEnabled() bool {
         return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PLAN_STREAM_AHEAD", false);
+    }
+
+    /// `ANTFLY_INFERENCE_PLAN_TRACE_SEGMENTS=<n>` logs each segment of the
+    /// plan's `n`th forward: its size, its first and last call, and what
+    /// ended it.
+    fn traceSegments(self: *PlanCompute) bool {
+        if (self.trace_segments_forward == null) {
+            const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_TRACE_SEGMENTS") orelse "";
+            self.trace_segments_forward = std.fmt.parseInt(u64, value, 10) catch 0;
+        }
+        const forward = self.trace_segments_forward.?;
+        return forward != 0 and self.stats.forwards == forward;
     }
 
     fn relaunchDiagEnabled() bool {
@@ -3307,6 +3331,7 @@ fn Wrapper(comptime op: Op) type {
                 break :blk handle.persistent;
             } else false;
             defer self.readback = null;
+            if (!settled) self.flush_cause = name;
             if (!settled) self.flush() catch |err| {
                 if (fallible) return err;
                 self.deferred_error = err;

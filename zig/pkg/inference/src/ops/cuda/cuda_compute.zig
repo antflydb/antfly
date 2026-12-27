@@ -11152,7 +11152,7 @@ pub const CudaKvDeviceStorage = struct {
             }
             return;
         }
-        plan_frame_mod.breakStep(self.compute);
+        plan_frame_mod.breakStepFor(self.compute, "kv write without step words");
         const dst_offset = try checkedMul(token_start, layer.value_row_bytes);
         if (cudaDebugDecodeScalarsReady(self.compute)) {
             try self.compute.kernels.launchKvWriteSuffixDecodeScalarsF32(
@@ -34213,7 +34213,7 @@ fn gqaDenseAttention(
         if (batch == 1 and q_seq_len == 1 and bias_mode == 0 and mask_len == 0 and sliding_window == 0 and kv_position_offset == 0)
             bank
         else step: {
-            plan_frame_mod.breakStep(self);
+            plan_frame_mod.breakStepFor(self, if (sliding_window != 0) "dense attention window" else "dense attention shape");
             break :step null;
         }
     else
@@ -34832,7 +34832,7 @@ fn gqaPagedAttentionInto(
     const launch_kind = launch_result.kind;
     if (launch_result.shared) self.stats.launch_attention_gqa_decode_shared += 1;
     // Only the wide decode kernel is known to take every value from the words.
-    if (step_scalars != null and launch_kind != .decode_wide) plan_frame_mod.breakStep(self);
+    if (step_scalars != null and launch_kind != .decode_wide) plan_frame_mod.breakStepFor(self, "paged attention kernel without step words");
     if (launch_result.splitk_online_fallback) |fallback| {
         noteGqaSplitkOnlineDecodeStats(&self.stats, fallback, head_dim);
     }

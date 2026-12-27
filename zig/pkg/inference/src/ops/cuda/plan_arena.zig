@@ -116,7 +116,7 @@ pub fn place(self: *CudaCompute, len: usize) ?buffer_mod.DeviceBuffer {
 pub fn record(self: *CudaCompute, buffer: buffer_mod.DeviceBuffer, len: usize) void {
     const state = &self.plan_arena;
     const planner = if (state.planner) |*planner| planner else return;
-    plan_frame.noteOrdinaryAllocation(self);
+    plan_frame.noteOrdinaryAllocation(self, len);
     if (!planner.recording() or buffer.ptr == 0) return;
     platform.sync.lockYielding(&state.lock);
     defer state.lock.unlock();
@@ -129,13 +129,13 @@ pub fn release(self: *CudaCompute, buffer: *buffer_mod.DeviceBuffer) bool {
     const state = &self.plan_arena;
     const planner = if (state.planner) |*planner| planner else return false;
     if (!planner.owns(buffer.ptr) and !planner.recording()) {
-        plan_frame.noteOrdinaryRelease(self);
+        plan_frame.noteOrdinaryRelease(self, buffer.len);
         return false;
     }
     platform.sync.lockYielding(&state.lock);
     defer state.lock.unlock();
     if (!planner.release(buffer.ptr)) {
-        plan_frame.noteOrdinaryRelease(self);
+        plan_frame.noteOrdinaryRelease(self, buffer.len);
         return false;
     }
     plan_frame.noteRelease(self, buffer.ptr);
