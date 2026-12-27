@@ -52,18 +52,18 @@ fn bundledQ4_0TcHmmaBf16Supported(compute_major: i32, compute_minor: i32) bool {
 
 // The portable compute_75 PTX exports this symbol with an empty SM80-only
 // body. A non-null symbol is insufficient: require a matching SASS image.
-fn gemma4VisionRegisterArtifactEligible(has_mma_body: bool, compute_major: i32, compute_minor: i32) bool {
+fn registerTileArtifactEligible(has_mma_body: bool, compute_major: i32, compute_minor: i32) bool {
     return has_mma_body and ((compute_major == 8 and compute_minor == 9) or (compute_major == 12 and compute_minor == 1));
 }
 
-test "Gemma4 CUDA vision register attention declines portable PTX stubs and other devices" {
-    try std.testing.expect(gemma4VisionRegisterArtifactEligible(true, 8, 9));
-    try std.testing.expect(!gemma4VisionRegisterArtifactEligible(false, 8, 9));
-    try std.testing.expect(gemma4VisionRegisterArtifactEligible(true, 12, 1));
-    try std.testing.expect(!gemma4VisionRegisterArtifactEligible(false, 12, 1));
+test "CUDA register attention tiles decline portable PTX stubs and other devices" {
+    try std.testing.expect(registerTileArtifactEligible(true, 8, 9));
+    try std.testing.expect(!registerTileArtifactEligible(false, 8, 9));
+    try std.testing.expect(registerTileArtifactEligible(true, 12, 1));
+    try std.testing.expect(!registerTileArtifactEligible(false, 12, 1));
     for ([_][2]i32{ .{ 7, 5 }, .{ 8, 0 }, .{ 9, 0 }, .{ 13, 0 } }) |cc| {
-        try std.testing.expect(!gemma4VisionRegisterArtifactEligible(true, cc[0], cc[1]));
-        try std.testing.expect(!gemma4VisionRegisterArtifactEligible(false, cc[0], cc[1]));
+        try std.testing.expect(!registerTileArtifactEligible(true, cc[0], cc[1]));
+        try std.testing.expect(!registerTileArtifactEligible(false, cc[0], cc[1]));
     }
 }
 
@@ -126,64 +126,23 @@ const BertPrefillAttentionMode = enum {
     generic,
     exact,
     exact_q8,
-    tensor_core,
 };
-
-const bert_prefill_attention_mma_seq_len: usize = 256;
-const bert_prefill_attention_mma_head_dim: usize = 64;
-const bert_prefill_attention_mma_query_tile: usize = 16;
-const bert_prefill_attention_mma_threads: usize = 256;
-// f16 V-hi plus f32 S/P/V/O. QK is exact FP32; the P*V residual correction
-// fits below CUDA's 48 KiB default dynamic-shared-memory limit.
-const bert_prefill_attention_mma_shared_bytes: usize = 45312;
 
 fn parseBertPrefillAttentionMode(value: []const u8) ?BertPrefillAttentionMode {
     if (std.ascii.eqlIgnoreCase(value, "generic")) return .generic;
     if (std.ascii.eqlIgnoreCase(value, "exact")) return .exact;
     if (std.ascii.eqlIgnoreCase(value, "exact-q8") or std.ascii.eqlIgnoreCase(value, "exact_q8")) return .exact_q8;
-    if (std.ascii.eqlIgnoreCase(value, "tensor-core") or
-        std.ascii.eqlIgnoreCase(value, "tensor_core") or
-        std.ascii.eqlIgnoreCase(value, "mma")) return .tensor_core;
     return null;
 }
 
-// `exact` is the production default. Tensor-core is a deliberate opt-in: it
-// changes the FP32 Q/K/V arithmetic contract, so it must be qualified for a
-// model and retrieval-quality target before deployment. The legacy boolean is
-// retained for existing experiment scripts; MODE is the canonical interface.
+// `exact` is the production default (16 query rows per block); `exact_q8`
+// takes 8, `generic` the dense rows.
 fn bertPrefillAttentionMode() BertPrefillAttentionMode {
     if (!bertPrefillAttentionEnabled()) return .generic;
     if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_BERT_PREFILL_ATTENTION_MODE")) |value| {
         return parseBertPrefillAttentionMode(value) orelse .exact;
     }
-    if (platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_BERT_PREFILL_ATTENTION_MMA", false)) return .tensor_core;
     return .exact;
-}
-
-fn bertPrefillAttentionMmaComputeEligible(compute_major: i32, compute_minor: i32) bool {
-    // The checked-in portable CUDA artifact targets sm_75. Do not select a
-    // WMMA symbol on an older device and rely on module-load/JIT failure.
-    return compute_major > 7 or (compute_major == 7 and compute_minor >= 5);
-}
-
-fn bertPrefillAttentionMmaShapeEligible(
-    batch: usize,
-    seq_len: usize,
-    num_heads: usize,
-    head_dim: usize,
-    causal: bool,
-    has_mask: bool,
-    bias_mode: u32,
-    head_major: bool,
-) bool {
-    return batch > 0 and
-        num_heads > 0 and
-        !causal and
-        !has_mask and
-        bias_mode == 0 and
-        head_major and
-        seq_len == bert_prefill_attention_mma_seq_len and
-        head_dim == bert_prefill_attention_mma_head_dim;
 }
 
 pub fn generatedGqaScorePreworkEnabled() bool {
@@ -1291,6 +1250,8 @@ pub const GqaAttentionRequest = struct {
 const dense_gqa = @import("../../tile/families/dense_gqa_d128.zig");
 const lora_up_add = @import("../../tile/families/lora_up_add_f32.zig").schedule;
 const standalone = @import("../../tile/cuda_standalone.zig");
+const attention_unmasked = @import("../../tile/attention_unmasked.zig");
+const tile_attention = @import("antfly_tile").attention;
 const embedded = @import("embedded_module.zig");
 const MemorillaProgram = embedded.EmbeddedModule(struct {
     pub const image = embedded.profile(standalone.memorilla).image;
@@ -2823,8 +2784,9 @@ pub const KernelModule = struct {
     linear_f16_rowpair_qkv_f32: driver_mod.CUfunction = null,
     linear_f32_rowpair_f32: driver_mod.CUfunction = null,
     linear_f32_rowpair_gelu_f32: driver_mod.CUfunction = null,
-    flash_attention_unmasked_f16_hd64_w4: driver_mod.CUfunction = null,
-    flash_attention_unmasked_f16_hd64_w8: driver_mod.CUfunction = null,
+    /// Generated from `tile/attention_unmasked.zig` `flashRows`.
+    attention_flash_rows_f16_d64_w4: driver_mod.CUfunction = null,
+    attention_flash_rows_f16_d64_w8: driver_mod.CUfunction = null,
     add_bias_gelu_rows_f32: driver_mod.CUfunction = null,
     argmax_last_row_f32: driver_mod.CUfunction = null,
     argmax_rows_f32: driver_mod.CUfunction = null,
@@ -2911,7 +2873,9 @@ pub const KernelModule = struct {
     elementwise_f32: driver_mod.CUfunction = null,
     elementwise_broadcast_f32: driver_mod.CUfunction = null,
     primitive_where_f32: driver_mod.CUfunction = null,
-    head_major_attention_f32: driver_mod.CUfunction = null,
+    /// Generated from `tile/attention_unmasked.zig` `region_rows`.
+    attention_region_rows_f32_head_major: driver_mod.CUfunction = null,
+    attention_region_rows_f32_head_major_key_columns: driver_mod.CUfunction = null,
     tiled_row_matmul_f32: driver_mod.CUfunction = null,
     wide_tiled_row_matmul_f32: driver_mod.CUfunction = null,
     short_row_matmul_f32: driver_mod.CUfunction = null,
@@ -2969,16 +2933,30 @@ pub const KernelModule = struct {
     im2col_ntc_k3_s1_p1_f32: driver_mod.CUfunction = null,
     im2col_nct_k3_s2_p1_f32: driver_mod.CUfunction = null,
     im2col_ntc_k3_s2_p1_f32: driver_mod.CUfunction = null,
-    attention_f32: driver_mod.CUfunction = null,
-    attention_f32_block: driver_mod.CUfunction = null,
+    /// Generated from `tile/attention_unmasked.zig` `dense_threads` / `dense_rows`.
+    attention_dense_threads_f32_token_major: driver_mod.CUfunction = null,
+    attention_dense_threads_f32_head_major: driver_mod.CUfunction = null,
+    attention_dense_rows_f32_token_major: driver_mod.CUfunction = null,
+    attention_dense_rows_f32_head_major: driver_mod.CUfunction = null,
     laya_action_features_f32: driver_mod.CUfunction = null,
-    laya_local_attention_f32: driver_mod.CUfunction = null,
     laya_packed_geglu_f32: driver_mod.CUfunction = null,
-    laya_attention_warp_f32: driver_mod.CUfunction = null,
     gliner_qkv_rope_f32: driver_mod.CUfunction = null,
-    gliner_encoder_attention_f32: driver_mod.CUfunction = null,
-    gliner_encoder_attention_tc_f16: driver_mod.CUfunction = null,
-    gliner_encoder_attention_tc_f16_m64: driver_mod.CUfunction = null,
+    /// Generated from `tile/attention_unmasked.zig` `window_rows`.
+    attention_window_rows_f32: driver_mod.CUfunction = null,
+    /// Generated from `tile/attention_unmasked.zig` `tiles`.
+    attention_tiles_f16_d32_token_major: driver_mod.CUfunction = null,
+    attention_tiles_f16_d32_head_major: driver_mod.CUfunction = null,
+    attention_tiles_f16_d64_token_major: driver_mod.CUfunction = null,
+    attention_tiles_f16_d64_head_major: driver_mod.CUfunction = null,
+    attention_tiles_f16_d72_token_major: driver_mod.CUfunction = null,
+    attention_tiles_f16_d72_head_major: driver_mod.CUfunction = null,
+    attention_tiles_f16_d128_token_major: driver_mod.CUfunction = null,
+    attention_tiles_f16_d128_head_major: driver_mod.CUfunction = null,
+    attention_tiles_shared_ready: u8 = 0,
+    /// Generated from `tile/attention_unmasked.zig` window and register tiles.
+    attention_window_tiles_f16_d64: driver_mod.CUfunction = null,
+    attention_window_tiles_f16_m64_d64: driver_mod.CUfunction = null,
+    attention_register_tiles_f16_d64: driver_mod.CUfunction = null,
     gliner_boundary_attention_f32: driver_mod.CUfunction = null,
     gliner_boundary_attention_tc_f16: driver_mod.CUfunction = null,
     gliner_boundary_attention_tc_f16_m64: driver_mod.CUfunction = null,
@@ -2987,16 +2965,12 @@ pub const KernelModule = struct {
     // tower.  Kept separate from the general attention dispatcher so only the
     // architecture with the qualified layout/semantics can select it.
     qwen3vl_vision_attention_tc_bf16_m32n16: driver_mod.CUfunction = null,
-    // Generated-shape BERT prefill attention: full, head-major [B,H,256,64].
-    // It replaces the legacy block-wide reduction performed once per key.
-    attention_f32_bert_prefill_s256_hd64: driver_mod.CUfunction = null,
-    // Eight independent query rows per block for the occupancy-sensitive
-    // encoder prefill path.
-    attention_f32_bert_prefill_s256_hd64_q8: driver_mod.CUfunction = null,
-    // Exact sixteen-query tile. It preserves q8 arithmetic while reducing
-    // prefill grid traffic for the BERT 256x64 contract.
-    attention_f32_bert_prefill_s256_hd64_q16: driver_mod.CUfunction = null,
-    attention_f32_bert_prefill_s256_hd64_mma: driver_mod.CUfunction = null,
+    /// Generated from `tile/attention_unmasked.zig`: head-major unmasked
+    /// 256 x 64 rows with the exact encoder reduction, one row or 8/16 query
+    /// rows per block.
+    attention_exact_rows_f32_d64: driver_mod.CUfunction = null,
+    attention_exact_query_tile8_f32_d64: driver_mod.CUfunction = null,
+    attention_exact_query_tile16_f32_d64: driver_mod.CUfunction = null,
     cross_attention_f32: driver_mod.CUfunction = null,
     cross_split_hd64_f32: driver_mod.CUfunction = null,
     cross_split_hd64_f16: driver_mod.CUfunction = null,
@@ -3215,7 +3189,9 @@ pub const KernelModule = struct {
     primitive_softmax_f32: driver_mod.CUfunction = null,
     prefix_softmax_bf16_warp32: driver_mod.CUfunction = null,
     prefix_softmax_bf16_block1024: driver_mod.CUfunction = null,
-    row_softmax_f32_warp32: driver_mod.CUfunction = null,
+    /// Generated from `tile/attention_unmasked.zig` `scoreSoftmax`.
+    attention_score_softmax_f32_t32: driver_mod.CUfunction = null,
+    attention_score_softmax_f32_t1024: driver_mod.CUfunction = null,
     sdpa_f32_hd72_scores_q8k32: driver_mod.CUfunction = null,
     sdpa_f32_hd72_scores_q32k32: driver_mod.CUfunction = null,
     sdpa_f32_hd72_scores_q64k32: driver_mod.CUfunction = null,
@@ -3262,7 +3238,6 @@ pub const KernelModule = struct {
     linear_q4_0_bf16_staged_64x64: driver_mod.CUfunction = null,
     gemma4_vision_norm_rope_f32: driver_mod.CUfunction = null,
     spatial_rms_rope_f32_hd72: driver_mod.CUfunction = null,
-    gemma4_vision_attention_registers: driver_mod.CUfunction = null,
     linear_gemma4_q4_0_bf16_raw: driver_mod.CUfunction = null,
     activation_multiply_fused_gate_up_f32: driver_mod.CUfunction = null,
     linear_q8_0_f32_tile4: driver_mod.CUfunction = null,
@@ -3466,12 +3441,10 @@ pub const KernelModule = struct {
         if (std.mem.eql(u8, field, "group_routes_u32_tile4096_pad16") or std.mem.eql(u8, field, "routed_gate_up_q4_0_q8_1_mma16x8_f32") or std.mem.eql(u8, field, "routed_down_q4_0_q8_1_mma16x8_f32")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "gemma4_vision_norm_rope_f32")) return "antfly_gemma4_vision_norm_rope_f32";
         if (std.mem.eql(u8, field, "spatial_rms_rope_f32_hd72")) return "antfly_spatial_rms_rope_f32_hd72";
-        if (std.mem.eql(u8, field, "gemma4_vision_attention_registers")) return "antfly_gemma4_vision_attention_registers";
         if (std.mem.eql(u8, field, "linear_gemma4_q4_0_bf16_raw")) return "antfly_linear_gemma4_q4_0_bf16_raw";
         if (std.mem.startsWith(u8, field, "sdpa_f32_hd72_")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "prefix_softmax_bf16_warp32") or std.mem.eql(u8, field, "prefix_softmax_bf16_block1024")) return "antfly_" ++ field;
         // Reuse the existing unmasked F32 row program's historical device ABI.
-        if (std.mem.eql(u8, field, "row_softmax_f32_warp32")) return "antfly_embedding_gemma2_training_softmax_f32";
         if (std.mem.eql(u8, field, "e4b_head_prefetch_l2")) return "antfly_gemma4_e4b_head_prefetch_l2";
         if (std.mem.eql(u8, field, "e4b_pair_prefetch_l2")) return "antfly_gemma4_e4b_pair_prefetch_l2";
         if (std.mem.eql(u8, field, "e4b_down_prefetch_l2")) return "antfly_gemma4_e4b_down_prefetch_l2";
@@ -3589,8 +3562,10 @@ pub const KernelModule = struct {
             "gliner_gru_combine_f32",
             "concat_lastdim_f32",
             "conv2d_f32",
-            "attention_f32",
-            "attention_f32_block",
+            "attention_dense_threads_f32_token_major",
+            "attention_dense_threads_f32_head_major",
+            "attention_dense_rows_f32_token_major",
+            "attention_dense_rows_f32_head_major",
         };
         inline for (required) |name| {
             if (std.mem.eql(u8, field, name)) return .required;
@@ -3649,7 +3624,7 @@ pub const KernelModule = struct {
             std.mem.eql(u8, field, "value_contiguous_f16_cols4_full_tiles_warp_prefix") or
             std.mem.eql(u8, field, "value_contiguous_f16_cols4_splitk_partial") or
             std.mem.eql(u8, field, "value_contiguous_f16_cols4_splitk_combine")) return cuda_artifact.is_fatbin and major == 12 and minor == 1;
-        if (comptime std.mem.eql(u8, field, "gemma4_vision_attention_registers")) return gemma4VisionRegisterArtifactEligible(cuda_artifact.hasBf16WmmaCodeFor(major, minor), major, minor);
+        if (comptime std.mem.eql(u8, field, "attention_register_tiles_f16_d64")) return registerTileArtifactEligible(cuda_artifact.hasBf16WmmaCodeFor(major, minor), major, minor);
         if (comptime std.mem.eql(u8, field, "linear_gemma4_q4_0_bf16_raw")) return bundledQ4_0TcHmmaBf16Supported(major, minor);
         if (comptime std.mem.eql(u8, field, "e4b_down_prefetch_l2")) return major == 12 and minor == 1;
         if (comptime std.mem.eql(u8, field, "linear_q4_0_f32_tc_hmma_bf16")) return bundledQ4_0TcHmmaBf16Supported(major, minor);
@@ -4657,8 +4632,7 @@ pub const KernelModule = struct {
         return self.hasQwen3EmbeddingPrimitives() and
             self.qwen3vl_mrope_f32 != null and
             self.qwen3vl_vision_rope_f32 != null and
-            self.attention_f32 != null and
-            self.attention_f32_block != null and
+            self.hasDenseAttention() and
             self.layer_norm_f32 != null;
     }
 
@@ -4693,7 +4667,7 @@ pub const KernelModule = struct {
     pub fn hasLayaPrimitives(self: *const KernelModule) bool {
         return self.hasClipClapPrimitives() and self.rope_f32 != null and
             self.slice_last_dim_f32 != null and self.elementwise_f32 != null and
-            self.laya_local_attention_f32 != null and self.laya_action_features_f32 != null;
+            self.attention_dense_rows_f32_token_major != null and self.laya_action_features_f32 != null;
     }
 
     pub fn hasClipClapPrimitives(self: *const KernelModule) bool {
@@ -4708,8 +4682,7 @@ pub const KernelModule = struct {
             self.embedding_lookup_f32 != null and
             self.concat_lastdim_f32 != null and
             self.conv2d_f32 != null and
-            self.attention_f32 != null and
-            self.attention_f32_block != null;
+            self.hasDenseAttention();
     }
 
     pub fn hasGemma4A4BResidentQ4_0Primitives(self: *const KernelModule) bool {
@@ -8078,31 +8051,48 @@ pub const KernelModule = struct {
             problem.key_rows == 0 or problem.key_rows > 1024 or problem.heads == 0 or problem.head_dim == 0 or
             problem.head_dim > 256 or problem.batch_heads == 0 or problem.batch_heads % problem.heads != 0)
             return error.InvalidCudaState;
-        const function = self.head_major_attention_f32 orelse return error.CudaKernelUnavailable;
         for (inputs[0..problem.input_count], problem.input_shapes[0..problem.input_count]) |buffer, shape| {
             try checkBytes(buffer, @intCast(shape.numElements() orelse return error.InvalidCudaState));
         }
         const rows = try checkedTensorElements(problem.batch_heads, problem.query_rows);
         try checkBytes(output, try checkedTensorElements(rows, problem.head_dim));
-        var arguments: launch_abi.ArgumentsFor("HEAD_MAJOR_ATTENTION") = .{
-            .output = output.ptr,
-            .q = inputs[0].ptr,
-            .k = inputs[1].ptr,
-            .v = inputs[2].ptr,
-            .bias = if (problem.input_count == 4) inputs[3].ptr else 0,
-            .query_rows = problem.query_rows,
-            .key_rows = problem.key_rows,
-            .heads = problem.heads,
-            .head_dim = problem.head_dim,
-            .score_scale = problem.score_scale,
-            .key_contract_last = @intFromBool(problem.key_contract_last),
-            .bias_batch_stride = problem.bias_strides[0],
-            .bias_head_stride = problem.bias_strides[1],
-            .bias_query_stride = problem.bias_strides[2],
-            .bias_key_stride = problem.bias_strides[3],
+        try self.launchRegionRows(ctx, output, inputs[0], inputs[1], inputs[2], if (problem.input_count == 4) inputs[3] else .{}, problem.batch_heads, problem.heads, problem.query_rows, problem.key_rows, problem.head_dim, problem.score_scale, problem.key_contract_last, .{ problem.bias_strides[0], problem.bias_strides[1], problem.bias_strides[2], problem.bias_strides[3] });
+    }
+
+    /// Head-major rows of the graph-lowered attention region
+    /// (`tile/attention_unmasked.zig` `region_rows`); a null bias is absent.
+    pub fn launchRegionRows(self: *KernelModule, ctx: *context_mod.CudaContext, output: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, bias: buffer_mod.DeviceBuffer, batch_heads: usize, heads: usize, query_rows: usize, key_rows: usize, head_dim: usize, scale: f32, key_contract_last: bool, bias_strides: [4]usize) driver_mod.Error!void {
+        if (heads == 0 or batch_heads % heads != 0 or key_rows == 0 or key_rows > 1024 or head_dim == 0 or head_dim > 256) return error.InvalidCudaState;
+        var p: tile_attention.Params = .{
+            .batch = try toU32(batch_heads / heads),
+            .tq = try toU32(query_rows),
+            .tk = try toU32(key_rows),
+            .heads = try toU32(heads),
+            .head_dim = try toU32(head_dim),
+            .scale = scale,
+            .bias_batch = try toU32(bias_strides[0]),
+            .bias_head = try toU32(bias_strides[1]),
+            .bias_query = try toU32(bias_strides[2]),
+            .bias_key = try toU32(bias_strides[3]),
+            .bias_present = @intFromBool(bias.ptr != 0),
         };
-        var params = launch_abi.fieldsFor("HEAD_MAJOR_ATTENTION", &arguments);
-        try ctx.launchKernel(function, try toU32(rows), 1, 1, 128, 1, 1, 4 * problem.key_rows, ctx.stream, &params, null);
+        var q_ptr = q.ptr;
+        var k_ptr = k.ptr;
+        var v_ptr = v.ptr;
+        var dst_ptr = output.ptr;
+        var bias_ptr = bias.ptr;
+        var params = [_]?*anyopaque{ @ptrCast(&q_ptr), @ptrCast(&k_ptr), @ptrCast(&v_ptr), @ptrCast(&dst_ptr), @ptrCast(&bias_ptr), @ptrCast(&p) };
+        inline for (.{ false, true }) |columns| {
+            if (key_contract_last != columns) {
+                const desc = comptime attention_unmasked.region_rows.withLayout(.head_major, if (columns) .columns else .rows);
+                const function = @field(self, desc.name["antfly_".len..]) orelse return error.CudaKernelUnavailable;
+                const geometry = tile_attention.launch(desc, p);
+                try ctx.makeCurrent();
+                try ctx.launchKernel(function, geometry.grid[0], geometry.grid[1], geometry.grid[2], geometry.threads, 1, 1, geometry.shared_bytes, ctx.stream, &params, null);
+                ctx.noteKernelLaunch();
+                return;
+            }
+        }
     }
 
     pub fn supportsShortRowMatmul(self: *const KernelModule, rows: usize, width: usize, columns: usize) bool {
@@ -9381,47 +9371,11 @@ pub const KernelModule = struct {
         return true;
     }
 
+    /// Windowed dense rows with required key padding (Laya local layers).
     pub fn launchLayaLocalAttentionF32(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, mask: buffer_mod.DeviceBuffer, batch: usize, seq: usize, heads: usize, dim: usize, radius: usize) driver_mod.Error!void {
         if (batch == 0 or seq == 0 or seq > 512 or dim == 0 or dim > 128 or heads == 0) return error.InvalidCudaState;
-        const count = try checkedTensorElements(try checkedTensorElements(batch, seq), try checkedTensorElements(heads, dim));
-        try checkBytes(dst, count);
-        try checkBytes(q, count);
-        try checkBytes(k, count);
-        try checkBytes(v, count);
         try checkRawBytes(mask, try checkedTensorElements(batch, seq) * @sizeOf(i64));
-        var dst_ptr = dst.ptr;
-        var q_ptr = q.ptr;
-        var k_ptr = k.ptr;
-        var v_ptr = v.ptr;
-        var mask_ptr = mask.ptr;
-        var batch_u32 = try toU32(batch);
-        var seq_u32 = try toU32(seq);
-        var heads_u32 = try toU32(heads);
-        var dim_u32 = try toU32(dim);
-        var radius_u32 = try toU32(radius);
-        var params = [_]?*anyopaque{ @ptrCast(&dst_ptr), @ptrCast(&q_ptr), @ptrCast(&k_ptr), @ptrCast(&v_ptr), @ptrCast(&mask_ptr), @ptrCast(&batch_u32), @ptrCast(&seq_u32), @ptrCast(&heads_u32), @ptrCast(&dim_u32), @ptrCast(&radius_u32) };
-        try launchBlocks(self.laya_local_attention_f32 orelse return error.CudaKernelUnavailable, ctx, try checkedTensorElements(try checkedTensorElements(batch, seq), heads), 128, &params);
-    }
-    pub fn launchLayaAttentionWarpF32(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, mask: buffer_mod.DeviceBuffer, batch: usize, seq: usize, heads: usize, dim: usize, radius: usize) driver_mod.Error!void {
-        if (batch == 0 or seq == 0 or seq > 512 or (dim != 64 and dim != 128) or heads == 0) return error.InvalidCudaState;
-        const count = try checkedTensorElements(try checkedTensorElements(batch, seq), try checkedTensorElements(heads, dim));
-        try checkBytes(dst, count);
-        try checkBytes(q, count);
-        try checkBytes(k, count);
-        try checkBytes(v, count);
-        try checkRawBytes(mask, try checkedTensorElements(batch, seq) * @sizeOf(i64));
-        var dst_ptr = dst.ptr;
-        var q_ptr = q.ptr;
-        var k_ptr = k.ptr;
-        var v_ptr = v.ptr;
-        var mask_ptr = mask.ptr;
-        var batch_u32 = try toU32(batch);
-        var seq_u32 = try toU32(seq);
-        var heads_u32 = try toU32(heads);
-        var dim_u32 = try toU32(dim);
-        var radius_u32 = try toU32(radius);
-        var params = [_]?*anyopaque{ @ptrCast(&dst_ptr), @ptrCast(&q_ptr), @ptrCast(&k_ptr), @ptrCast(&v_ptr), @ptrCast(&mask_ptr), @ptrCast(&batch_u32), @ptrCast(&seq_u32), @ptrCast(&heads_u32), @ptrCast(&dim_u32), @ptrCast(&radius_u32) };
-        try launchBlocks(self.laya_attention_warp_f32 orelse return error.CudaKernelUnavailable, ctx, try checkedTensorElements(try checkedTensorElements(batch, seq), heads), 128, &params);
+        try self.launchDenseAttention(.rows, ctx, dst, q, k, v, mask, .{}, batch, seq, heads, dim, false, 0, false, try toU32(radius));
     }
     pub fn launchGlinerQkvRopeF32(self: *KernelModule, ctx: *context_mod.CudaContext, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, packed_input: buffer_mod.DeviceBuffer, batch: usize, seq: usize, heads: usize, dim: usize, theta: f32) driver_mod.Error!void {
         if (batch == 0 or seq == 0 or heads == 0 or dim == 0 or dim % 2 != 0 or !std.math.isFinite(theta) or theta <= 0) return error.InvalidCudaState;
@@ -9442,28 +9396,73 @@ pub const KernelModule = struct {
         var params = [_]?*anyopaque{ @ptrCast(&q_ptr), @ptrCast(&k_ptr), @ptrCast(&v_ptr), @ptrCast(&packed_ptr), @ptrCast(&batch_u32), @ptrCast(&seq_u32), @ptrCast(&heads_u32), @ptrCast(&dim_u32), @ptrCast(&theta_f32) };
         try launch1d(self.gliner_qkv_rope_f32 orelse return error.CudaKernelUnavailable, ctx, count / 2, &params);
     }
-    pub fn launchGlinerEncoderAttentionF32(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, mask: buffer_mod.DeviceBuffer, batch: usize, seq: usize, heads: usize, dim: usize, radius: usize) driver_mod.Error!void {
-        if (batch == 0 or seq == 0 or seq > 8192 or (dim != 64 and dim != 128) or heads == 0) return error.InvalidCudaState;
+    /// Windowed F32 rows (`tile/attention_unmasked.zig` `window_rows`):
+    /// token-major Q/K/V/output of `heads * dim` columns, optional I64 key
+    /// padding (a null buffer admits every key), radius at least `seq` for
+    /// unwindowed attention.
+    pub fn launchWindowRowsAttentionF32(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, mask: buffer_mod.DeviceBuffer, batch: usize, seq: usize, heads: usize, dim: usize, radius: usize) driver_mod.Error!void {
+        const desc = attention_unmasked.window_rows;
+        if (batch == 0 or seq == 0 or seq > desc.schedule.row_block.max_keys or (dim != 64 and dim != 128) or heads == 0) return error.InvalidCudaState;
         const count = try checkedTensorElements(try checkedTensorElements(batch, seq), try checkedTensorElements(heads, dim));
         try checkBytes(dst, count);
         try checkBytes(q, count);
         try checkBytes(k, count);
         try checkBytes(v, count);
-        // The kernel also accepts null for unmasked vision attention.
         if (mask.ptr != 0) try checkRawBytes(mask, try checkedTensorElements(batch, seq) * @sizeOf(i64));
-        var dst_ptr = dst.ptr;
+        const width = try toU32(heads * dim);
+        var p: tile_attention.Params = .{ .batch = try toU32(batch), .tq = try toU32(seq), .tk = try toU32(seq), .heads = try toU32(heads), .ld_q = width, .ld_k = width, .ld_v = width, .ld_o = width, .window = try toU32(radius), .head_dim = try toU32(dim) };
+        const geometry = tile_attention.launch(desc, p);
         var q_ptr = q.ptr;
         var k_ptr = k.ptr;
         var v_ptr = v.ptr;
+        var dst_ptr = dst.ptr;
         var mask_ptr = mask.ptr;
-        var batch_u32 = try toU32(batch);
-        var seq_u32 = try toU32(seq);
-        var heads_u32 = try toU32(heads);
-        var dim_u32 = try toU32(dim);
-        var radius_u32 = try toU32(radius);
-        var params = [_]?*anyopaque{ @ptrCast(&dst_ptr), @ptrCast(&q_ptr), @ptrCast(&k_ptr), @ptrCast(&v_ptr), @ptrCast(&mask_ptr), @ptrCast(&batch_u32), @ptrCast(&seq_u32), @ptrCast(&heads_u32), @ptrCast(&dim_u32), @ptrCast(&radius_u32) };
-        const window = @min(seq, radius *| 2 +| 1);
-        try launchBlocksShared(self.gliner_encoder_attention_f32 orelse return error.CudaKernelUnavailable, ctx, try checkedTensorElements(try checkedTensorElements(batch, seq), heads), 128, window * @sizeOf(f32), &params);
+        var params = [_]?*anyopaque{ @ptrCast(&q_ptr), @ptrCast(&k_ptr), @ptrCast(&v_ptr), @ptrCast(&dst_ptr), @ptrCast(&mask_ptr), @ptrCast(&p) };
+        try ctx.makeCurrent();
+        try ctx.launchKernel(self.attention_window_rows_f32 orelse return error.CudaKernelUnavailable, geometry.grid[0], geometry.grid[1], geometry.grid[2], geometry.threads, 1, 1, geometry.shared_bytes, ctx.stream, &params, null);
+        ctx.noteKernelLaunch();
+    }
+    /// Tensor-core F16 attention tiles (`tile/attention_unmasked.zig`
+    /// `tiles`): unmasked or I64 key-padded, no bias or causality, head
+    /// widths 32, 64, 72 and 128, token- or head-major. Returns false when no
+    /// generated kernel serves the shape.
+    pub fn launchAttentionTilesF16(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, mask: buffer_mod.DeviceBuffer, batch: usize, seq: usize, heads: usize, dim: usize, head_major: bool, scale: f32) driver_mod.Error!bool {
+        if (batch == 0 or seq == 0 or heads == 0) return error.InvalidCudaState;
+        // The flash rows use sm_80 mma.sync; older devices keep the F32 kernels.
+        if (ctx.info.compute_major < 8) return false;
+        const count = try checkedTensorElements(try checkedTensorElements(batch, seq), try checkedTensorElements(heads, dim));
+        try checkBytes(dst, count);
+        try checkBytes(q, count);
+        try checkBytes(k, count);
+        try checkBytes(v, count);
+        if (mask.ptr != 0) try checkRawBytes(mask, try checkedTensorElements(batch, seq) * @sizeOf(i64));
+        inline for (attention_unmasked.tile_widths, 0..) |width, wi| inline for (attention_unmasked.tile_layouts, 0..) |layout, li| {
+            if (dim == width and head_major == (layout == .head_major)) {
+                const desc = comptime attention_unmasked.tiles(width, layout);
+                const function = @field(self, desc.name["antfly_".len..]) orelse return false;
+                const row = try toU32(heads * dim);
+                var p: tile_attention.Params = .{ .batch = try toU32(batch), .tq = try toU32(seq), .tk = try toU32(seq), .heads = try toU32(heads), .ld_q = row, .ld_k = row, .ld_v = row, .ld_o = row, .scale = scale };
+                const geometry = tile_attention.launch(desc, p);
+                const bit: u8 = @as(u8, 1) << @intCast(wi * 2 + li);
+                if (geometry.shared_bytes > 48 * 1024 and self.attention_tiles_shared_ready & bit == 0) {
+                    if (ctx.debug_graph_capture_active) return false;
+                    const set_attribute = ctx.driver.fns.cuFuncSetAttribute orelse return false;
+                    if (set_attribute(function, 8, @intCast(geometry.shared_bytes)) != 0) return false;
+                    self.attention_tiles_shared_ready |= bit;
+                }
+                var q_ptr = q.ptr;
+                var k_ptr = k.ptr;
+                var v_ptr = v.ptr;
+                var dst_ptr = dst.ptr;
+                var mask_ptr = mask.ptr;
+                var params = [_]?*anyopaque{ @ptrCast(&q_ptr), @ptrCast(&k_ptr), @ptrCast(&v_ptr), @ptrCast(&dst_ptr), @ptrCast(&mask_ptr), @ptrCast(&p) };
+                try ctx.makeCurrent();
+                try ctx.launchKernel(function, geometry.grid[0], geometry.grid[1], geometry.grid[2], geometry.threads, 1, 1, geometry.shared_bytes, ctx.stream, &params, null);
+                ctx.noteKernelLaunch();
+                return true;
+            }
+        };
+        return false;
     }
     pub fn launchSpatialRmsRopeF32(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, weight: buffer_mod.DeviceBuffer, rows: usize, head_dim: usize, grid_x: usize, grid_y: usize, eps: f32, theta: f32, scale: f32) driver_mod.Error!void {
         if (rows == 0 or grid_x == 0 or grid_y == 0) return error.InvalidCudaState;
@@ -9494,57 +9493,67 @@ pub const KernelModule = struct {
         }
     }
 
-    pub fn launchGemma4VisionRegisterAttention(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, mask: buffer_mod.DeviceBuffer, batch: usize, seq: usize) driver_mod.Error!void {
-        if (!gemma4VisionRegisterArtifactEligible(cuda_artifact.hasBf16WmmaCodeFor(ctx.info.compute_major, ctx.info.compute_minor), ctx.info.compute_major, ctx.info.compute_minor)) return error.CudaKernelUnavailable;
-        if (batch == 0 or batch > 4 or seq < 512 or seq > 3136) return error.InvalidCudaState;
-        const count = try checkedTensorElements(try checkedTensorElements(batch, seq), 768);
-        try checkBytes(dst, count);
-        try checkBytes(q, count);
-        try checkBytes(k, count);
-        try checkBytes(v, count);
-        try checkRawBytes(mask, try checkedTensorElements(try checkedTensorElements(batch, seq), @sizeOf(i64)));
-        var dst_ptr = dst.ptr;
-        var q_ptr = q.ptr;
-        var k_ptr = k.ptr;
-        var v_ptr = v.ptr;
-        var mask_ptr = mask.ptr;
-        var batch_u32 = try toU32(batch);
-        var seq_u32 = try toU32(seq);
-        var heads_u32: u32 = 12;
-        var dim_u32: u32 = 64;
-        var radius_u32 = seq_u32;
-        var params = [_]?*anyopaque{ @ptrCast(&dst_ptr), @ptrCast(&q_ptr), @ptrCast(&k_ptr), @ptrCast(&v_ptr), @ptrCast(&mask_ptr), @ptrCast(&batch_u32), @ptrCast(&seq_u32), @ptrCast(&heads_u32), @ptrCast(&dim_u32), @ptrCast(&radius_u32) };
-        try launchBlocks(self.gemma4_vision_attention_registers orelse return error.CudaKernelUnavailable, ctx, try checkedTensorElements(batch * 12, (seq + 63) / 64), 256, &params);
+    /// Register tiles (`tile/attention_unmasked.zig` `register_tiles_f16`):
+    /// token-major head width 64, I64 key padding, unwindowed.
+    pub fn launchRegisterTilesF16(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, mask: buffer_mod.DeviceBuffer, batch: usize, seq: usize, heads: usize) driver_mod.Error!void {
+        if (!registerTileArtifactEligible(cuda_artifact.hasBf16WmmaCodeFor(ctx.info.compute_major, ctx.info.compute_minor), ctx.info.compute_major, ctx.info.compute_minor)) return error.CudaKernelUnavailable;
+        if (batch == 0 or seq == 0 or seq > 8192 or heads == 0) return error.InvalidCudaState;
+        try self.launchGeneratedAttention(attention_unmasked.register_tiles_f16, self.attention_register_tiles_f16_d64, ctx, dst, q, k, v, mask, batch, seq, heads, seq);
     }
 
-    pub fn launchGlinerEncoderAttentionTcF16(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, mask: buffer_mod.DeviceBuffer, batch: usize, seq: usize, heads: usize, dim: usize, radius: usize) driver_mod.Error!void {
+    /// F16 window tiles (`tile/attention_unmasked.zig` `window_tiles_f16`,
+    /// `window_tiles_f16_m64` for unwindowed sequences of 2,048 or more).
+    pub fn launchWindowTilesF16(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, mask: buffer_mod.DeviceBuffer, batch: usize, seq: usize, heads: usize, dim: usize, radius: usize) driver_mod.Error!void {
         if (ctx.info.compute_major < 7 or batch == 0 or seq == 0 or seq > 8192 or dim != 64 or heads == 0) return error.InvalidCudaState;
+        try checkRawBytes(mask, try checkedTensorElements(batch, seq) * @sizeOf(i64));
+        // Longer global sequences amortize a wider query tile. Keep the
+        // smaller tile for local attention and short contexts.
+        if (seq >= 2048 and radius >= seq and self.attention_window_tiles_f16_m64_d64 != null)
+            return self.launchGeneratedAttention(attention_unmasked.window_tiles_f16_m64, self.attention_window_tiles_f16_m64_d64, ctx, dst, q, k, v, mask, batch, seq, heads, @min(radius, seq));
+        try self.launchGeneratedAttention(attention_unmasked.window_tiles_f16, self.attention_window_tiles_f16_d64, ctx, dst, q, k, v, mask, batch, seq, heads, @min(radius, seq));
+    }
+
+    /// Token-major self-attention through a generated description of
+    /// `tile/attention_unmasked.zig`: Q/K/V/output rows of `heads * dim`.
+    fn launchGeneratedAttention(self: *KernelModule, comptime desc: tile_attention.Attention, function: driver_mod.CUfunction, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, mask: buffer_mod.DeviceBuffer, batch: usize, seq: usize, heads: usize, window: usize) driver_mod.Error!void {
+        _ = self;
+        const dim = desc.head_dim;
         const count = try checkedTensorElements(try checkedTensorElements(batch, seq), try checkedTensorElements(heads, dim));
         try checkBytes(dst, count);
         try checkBytes(q, count);
         try checkBytes(k, count);
         try checkBytes(v, count);
-        try checkRawBytes(mask, try checkedTensorElements(batch, seq) * @sizeOf(i64));
-        var dst_ptr = dst.ptr;
+        if (mask.ptr != 0) try checkRawBytes(mask, try checkedTensorElements(batch, seq) * @sizeOf(i64));
+        const row = try toU32(heads * dim);
+        var p: tile_attention.Params = .{ .batch = try toU32(batch), .tq = try toU32(seq), .tk = try toU32(seq), .heads = try toU32(heads), .ld_q = row, .ld_k = row, .ld_v = row, .ld_o = row, .window = try toU32(window) };
+        const geometry = tile_attention.launch(desc, p);
         var q_ptr = q.ptr;
         var k_ptr = k.ptr;
         var v_ptr = v.ptr;
+        var dst_ptr = dst.ptr;
         var mask_ptr = mask.ptr;
-        var batch_u32 = try toU32(batch);
-        var seq_u32 = try toU32(seq);
-        var heads_u32 = try toU32(heads);
-        var dim_u32 = try toU32(dim);
-        var radius_u32 = try toU32(@min(radius, seq));
-        var params = [_]?*anyopaque{ @ptrCast(&dst_ptr), @ptrCast(&q_ptr), @ptrCast(&k_ptr), @ptrCast(&v_ptr), @ptrCast(&mask_ptr), @ptrCast(&batch_u32), @ptrCast(&seq_u32), @ptrCast(&heads_u32), @ptrCast(&dim_u32), @ptrCast(&radius_u32) };
-        // Longer global sequences amortize a wider query tile. Keep the
-        // smaller tile for local attention and short contexts.
-        const wide = seq >= 2048 and radius >= seq and self.gliner_encoder_attention_tc_f16_m64 != null;
-        const tile: usize = if (wide) 64 else 32;
-        const kernel = if (wide) self.gliner_encoder_attention_tc_f16_m64 else self.gliner_encoder_attention_tc_f16;
-        try launchBlocks(kernel orelse return error.CudaKernelUnavailable, ctx, try checkedTensorElements(try checkedTensorElements(batch, heads), (seq + tile - 1) / tile), 256, &params);
+        var params = [_]?*anyopaque{ @ptrCast(&q_ptr), @ptrCast(&k_ptr), @ptrCast(&v_ptr), @ptrCast(&dst_ptr), @ptrCast(&mask_ptr), @ptrCast(&p) };
+        try ctx.makeCurrent();
+        try ctx.launchKernel(function orelse return error.CudaKernelUnavailable, geometry.grid[0], geometry.grid[1], geometry.grid[2], geometry.threads, 1, 1, geometry.shared_bytes, ctx.stream, &params, null);
+        ctx.noteKernelLaunch();
     }
     /// Unmasked width-64 attention over token-major F32 planes with F16
     /// tensor-core products and an F32 online softmax (one pass over keys).
+    pub fn launchFlashRows(self: *KernelModule, comptime desc: tile_attention.Attention, function: driver_mod.CUfunction, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, batch: usize, seq: usize, heads: usize) driver_mod.Error!void {
+        _ = self;
+        const row = try toU32(heads * 64);
+        var p: tile_attention.Params = .{ .batch = try toU32(batch), .tq = try toU32(seq), .tk = try toU32(seq), .heads = try toU32(heads), .ld_q = row, .ld_k = row, .ld_v = row, .ld_o = row, .scale = 0.125 };
+        const geometry = tile_attention.launch(desc, p);
+        var q_ptr = q.ptr;
+        var k_ptr = k.ptr;
+        var v_ptr = v.ptr;
+        var dst_ptr = dst.ptr;
+        var params = [_]?*anyopaque{ @ptrCast(&q_ptr), @ptrCast(&k_ptr), @ptrCast(&v_ptr), @ptrCast(&dst_ptr), @ptrCast(&p) };
+        try ctx.makeCurrent();
+        try ctx.launchKernel(function orelse return error.CudaKernelUnavailable, geometry.grid[0], geometry.grid[1], geometry.grid[2], geometry.threads, 1, 1, geometry.shared_bytes, ctx.stream, &params, null);
+        ctx.noteKernelLaunch();
+    }
+
     pub fn launchFlashAttentionUnmaskedF16Hd64(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, batch: usize, seq: usize, heads: usize) driver_mod.Error!void {
         if (ctx.info.compute_major < 8 or batch == 0 or seq == 0 or heads == 0) return error.InvalidCudaState;
         const count = try checkedTensorElements(try checkedTensorElements(batch, seq), try checkedTensorElements(heads, 64));
@@ -9558,19 +9567,11 @@ pub const KernelModule = struct {
         // Eight warps (128 rows a CTA) unless that leaves too few CTAs to fill
         // the device; then four.
         const wide_blocks = try checkedTensorElements(try checkedTensorElements(batch, heads), (seq + 127) / 128);
-        const wide = wide_blocks >= 2 * @as(usize, @intCast(@max(ctx.info.multiprocessor_count, 1))) and heads <= 16 and self.flash_attention_unmasked_f16_hd64_w8 != null;
-        const rows: usize = if (wide) 128 else 64;
-        const function = (if (wide) self.flash_attention_unmasked_f16_hd64_w8 else self.flash_attention_unmasked_f16_hd64_w4) orelse return error.CudaKernelUnavailable;
-        var dst_ptr = dst.ptr;
-        var q_ptr = q.ptr;
-        var k_ptr = k.ptr;
-        var v_ptr = v.ptr;
-        var seq_u32 = try toU32(seq);
-        var heads_u32 = try toU32(heads);
-        var scale: f32 = 0.125;
-        var params = launch_abi.addresses(.{ &dst_ptr, &q_ptr, &k_ptr, &v_ptr, &seq_u32, &heads_u32, &scale });
-        const blocks = try checkedTensorElements(try checkedTensorElements(batch, heads), (seq + rows - 1) / rows);
-        try launchBlocks(function, ctx, blocks, if (wide) 256 else 128, &params);
+        const wide = wide_blocks >= 2 * @as(usize, @intCast(@max(ctx.info.multiprocessor_count, 1))) and heads <= 16 and self.attention_flash_rows_f16_d64_w8 != null;
+        if (wide)
+            try self.launchFlashRows(comptime attention_unmasked.flashRows(8), self.attention_flash_rows_f16_d64_w8, ctx, dst, q, k, v, batch, seq, heads)
+        else
+            try self.launchFlashRows(comptime attention_unmasked.flashRows(4), self.attention_flash_rows_f16_d64_w4, ctx, dst, q, k, v, batch, seq, heads);
     }
     pub fn launchLayaPackedGegluF32(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, src: buffer_mod.DeviceBuffer, rows: usize, width: usize) driver_mod.Error!void {
         if (rows == 0 or width == 0) return error.InvalidCudaState;
@@ -9716,63 +9717,86 @@ pub const KernelModule = struct {
         if (bias_mode != 0) try checkBytes(bias, try checkedTensorElements(if (bias_mode == 2) batch * num_heads else num_heads, try checkedTensorElements(seq_len, seq_len)));
         if (count == 0) return;
 
-        var dst_ptr = dst.ptr;
+        const attention_mode = bertPrefillAttentionMode();
+        const exact_shape = !causal and !has_mask and bias_mode == 0 and head_major and seq_len == 256 and head_dim == 64;
+        if (attention_mode == .exact and exact_shape and self.attention_exact_query_tile16_f32_d64 != null) {
+            try self.launchExactAttention(comptime attention_unmasked.exactQueryTile(16), self.attention_exact_query_tile16_f32_d64, ctx, dst, q, k, v, batch, num_heads);
+        } else if (attention_mode != .generic and bertPrefillAttentionQueryTilingEnabled() and exact_shape and self.attention_exact_query_tile8_f32_d64 != null) {
+            try self.launchExactAttention(comptime attention_unmasked.exactQueryTile(8), self.attention_exact_query_tile8_f32_d64, ctx, dst, q, k, v, batch, num_heads);
+        } else if (attention_mode != .generic and exact_shape and self.attention_exact_rows_f32_d64 != null) {
+            try self.launchExactAttention(attention_unmasked.exact_rows, self.attention_exact_rows_f32_d64, ctx, dst, q, k, v, batch, num_heads);
+        } else if (seq_len <= 512 and head_dim <= 128) {
+            try self.launchDenseAttention(.rows, ctx, dst, q, k, v, if (has_mask) mask else .{}, bias, batch, seq_len, num_heads, head_dim, causal, bias_mode, head_major, std.math.maxInt(u32));
+        } else {
+            try self.launchDenseAttention(.threads, ctx, dst, q, k, v, if (has_mask) mask else .{}, bias, batch, seq_len, num_heads, head_dim, causal, bias_mode, head_major, std.math.maxInt(u32));
+        }
+    }
+
+    /// Head-major [batch, heads, 256, 64] through an exact description.
+    pub fn launchExactAttention(self: *KernelModule, comptime desc: tile_attention.Attention, function: driver_mod.CUfunction, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, batch: usize, heads: usize) driver_mod.Error!void {
+        _ = self;
+        var p: tile_attention.Params = .{ .batch = try toU32(batch), .tq = 256, .tk = 256, .heads = try toU32(heads) };
+        const geometry = tile_attention.launch(desc, p);
         var q_ptr = q.ptr;
         var k_ptr = k.ptr;
         var v_ptr = v.ptr;
+        var dst_ptr = dst.ptr;
+        var params = [_]?*anyopaque{ @ptrCast(&q_ptr), @ptrCast(&k_ptr), @ptrCast(&v_ptr), @ptrCast(&dst_ptr), @ptrCast(&p) };
+        try ctx.makeCurrent();
+        try ctx.launchKernel(function orelse return error.CudaKernelUnavailable, geometry.grid[0], geometry.grid[1], geometry.grid[2], geometry.threads, 1, 1, geometry.shared_bytes, ctx.stream, &params, null);
+        ctx.noteKernelLaunch();
+    }
+
+    pub fn hasDenseAttention(self: *const KernelModule) bool {
+        return self.attention_dense_threads_f32_token_major != null and self.attention_dense_threads_f32_head_major != null and
+            self.attention_dense_rows_f32_token_major != null and self.attention_dense_rows_f32_head_major != null;
+    }
+
+    /// Dense F32 attention through `tile/attention_unmasked.zig`
+    /// (`dense_rows` up to 512 keys and width 128, else `dense_threads`).
+    /// `bias_mode` 1 is one [heads, seq, seq] plane, 2 one per batch.
+    fn launchDenseAttention(self: *KernelModule, comptime which: enum { rows, threads }, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, mask: buffer_mod.DeviceBuffer, bias: buffer_mod.DeviceBuffer, batch: usize, seq: usize, heads: usize, dim: usize, causal: bool, bias_mode: u32, head_major: bool, window: u32) driver_mod.Error!void {
+        const base = switch (which) {
+            .rows => attention_unmasked.dense_rows,
+            .threads => attention_unmasked.dense_threads,
+        };
+        const plane = try toU32(seq * seq);
+        const row = try toU32(heads * dim);
+        var p: tile_attention.Params = .{
+            .batch = try toU32(batch),
+            .tq = try toU32(seq),
+            .tk = try toU32(seq),
+            .heads = try toU32(heads),
+            .ld_q = row,
+            .ld_k = row,
+            .ld_v = row,
+            .ld_o = row,
+            .causal = @intFromBool(causal),
+            .window = window,
+            .bias_batch = if (bias_mode == 2) try toU32(heads * seq * seq) else 0,
+            .bias_head = plane,
+            .bias_query = try toU32(seq),
+            .bias_key = 1,
+            .head_dim = try toU32(dim),
+            .bias_present = @intFromBool(bias_mode != 0),
+        };
+        var q_ptr = q.ptr;
+        var k_ptr = k.ptr;
+        var v_ptr = v.ptr;
+        var dst_ptr = dst.ptr;
         var mask_ptr = mask.ptr;
         var bias_ptr = bias.ptr;
-        var batch_u32 = try toU32(batch);
-        var seq_len_u32 = try toU32(seq_len);
-        var num_heads_u32 = try toU32(num_heads);
-        var head_dim_u32 = try toU32(head_dim);
-        var causal_u32: u32 = if (causal) 1 else 0;
-        var has_mask_u32: u32 = if (has_mask) 1 else 0;
-        var bias_mode_u32 = bias_mode;
-        var head_major_u32: u32 = if (head_major) 1 else 0;
-        var params = launch_abi.addresses(.{ &dst_ptr, &q_ptr, &k_ptr, &v_ptr, &mask_ptr, &bias_ptr, &batch_u32, &seq_len_u32, &num_heads_u32, &head_dim_u32, &causal_u32, &has_mask_u32, &bias_mode_u32, &head_major_u32 });
-        const attention_mode = bertPrefillAttentionMode();
-        if (attention_mode == .tensor_core and
-            bertPrefillAttentionMmaComputeEligible(ctx.info.compute_major, ctx.info.compute_minor) and
-            bertPrefillAttentionMmaShapeEligible(batch, seq_len, num_heads, head_dim, causal, has_mask, bias_mode, head_major) and
-            self.attention_f32_bert_prefill_s256_hd64_mma != null)
-        {
-            const query_tiles = seq_len / bert_prefill_attention_mma_query_tile;
-            try launchBlocksShared(
-                self.attention_f32_bert_prefill_s256_hd64_mma,
-                ctx,
-                try checkedTensorElements(try checkedTensorElements(batch, num_heads), query_tiles),
-                bert_prefill_attention_mma_threads,
-                bert_prefill_attention_mma_shared_bytes,
-                &params,
-            );
-        } else if (attention_mode == .exact and !causal and !has_mask and bias_mode == 0 and head_major and
-            seq_len == bert_prefill_attention_mma_seq_len and head_dim == bert_prefill_attention_mma_head_dim and
-            self.attention_f32_bert_prefill_s256_hd64_q16 != null)
-        {
-            const query_tiles = seq_len / 16;
-            try launchBlocks(
-                self.attention_f32_bert_prefill_s256_hd64_q16,
-                ctx,
-                try checkedTensorElements(try checkedTensorElements(batch, num_heads), query_tiles),
-                512,
-                &params,
-            );
-        } else if (attention_mode != .generic and bertPrefillAttentionQueryTilingEnabled() and !causal and !has_mask and bias_mode == 0 and head_major and
-            seq_len == 256 and head_dim == 64 and
-            self.attention_f32_bert_prefill_s256_hd64_q8 != null)
-        {
-            const query_tiles = seq_len / 8;
-            try launchBlocks(self.attention_f32_bert_prefill_s256_hd64_q8, ctx, try checkedTensorElements(try checkedTensorElements(batch, num_heads), query_tiles), 256, &params);
-        } else if (attention_mode != .generic and !causal and !has_mask and bias_mode == 0 and head_major and
-            seq_len == 256 and head_dim == 64 and
-            self.attention_f32_bert_prefill_s256_hd64 != null)
-        {
-            try launchBlocks(self.attention_f32_bert_prefill_s256_hd64, ctx, try checkedTensorElements(try checkedTensorElements(batch, seq_len), num_heads), 256, &params);
-        } else if (seq_len <= 512 and head_dim <= 128) {
-            try launchBlocks(self.attention_f32_block, ctx, try checkedTensorElements(try checkedTensorElements(batch, seq_len), num_heads), 128, &params);
-        } else {
-            try launch1d(self.attention_f32, ctx, count, &params);
+        var params = [_]?*anyopaque{ @ptrCast(&q_ptr), @ptrCast(&k_ptr), @ptrCast(&v_ptr), @ptrCast(&dst_ptr), @ptrCast(&mask_ptr), @ptrCast(&bias_ptr), @ptrCast(&p) };
+        inline for (attention_unmasked.dense_layouts) |layout| {
+            if (head_major == (layout == .head_major)) {
+                const desc = comptime attention_unmasked.denseLayout(base, layout);
+                const function = @field(self, desc.name["antfly_".len..]) orelse return error.CudaKernelUnavailable;
+                const geometry = tile_attention.launch(desc, p);
+                try ctx.makeCurrent();
+                try ctx.launchKernel(function, geometry.grid[0], geometry.grid[1], geometry.grid[2], geometry.threads, 1, 1, geometry.shared_bytes, ctx.stream, &params, null);
+                ctx.noteKernelLaunch();
+                return;
+            }
         }
     }
 
@@ -13368,29 +13392,22 @@ pub const KernelModule = struct {
             try self.launchPersistentRowSoftmaxF32(ctx, .{ output, input, .{} }, try toU32(rows), try toU32(width), false);
             return 1;
         }
-        const threads: u32 = switch (wide_schedule) {
-            .warp_32 => 32,
-            .register_block_1024 => 1024,
+        var pointers = [_]driver_mod.CUdeviceptr{ output.ptr, input.ptr };
+        // One [rows, width] plane: batch 1, one head.
+        var p: tile_attention.ScoreSoftmaxParams = .{ .batch = 1, .heads = 1, .rows = try toU32(rows), .width = try toU32(width) };
+        var params = [_]?*anyopaque{ @ptrCast(&pointers[0]), @ptrCast(&pointers[1]), @ptrCast(&p) };
+        const function = switch (wide_schedule) {
+            .warp_32 => self.attention_score_softmax_f32_t32,
+            .register_block_1024 => self.attention_score_softmax_f32_t1024,
+        } orelse return error.CudaKernelUnavailable;
+        const geometry = switch (wide_schedule) {
+            .warp_32 => tile_attention.scoreSoftmaxLaunch(attention_unmasked.scoreSoftmax(32), p),
+            .register_block_1024 => tile_attention.scoreSoftmaxLaunch(attention_unmasked.scoreSoftmax(1024), p),
         };
-        const function = self.row_softmax_f32_warp32 orelse return error.CudaKernelUnavailable;
         try ctx.makeCurrent();
-        var first: usize = 0;
-        var launches: usize = 0;
-        while (first < rows) {
-            const groups = (rows - first) / width;
-            const live_rows = if (groups == 0) rows - first else groups * width;
-            var pointers = [_]driver_mod.CUdeviceptr{ output.ptr + first * width * 4, input.ptr + first * width * 4, 0 };
-            var batch: u32 = 1;
-            var sequence = try toU32(width);
-            var heads = try toU32(@max(groups, 1));
-            var radius: u32 = 0;
-            var params = launch_abi.addresses(.{ &pointers[0], &pointers[1], &pointers[2], &batch, &sequence, &heads, &radius });
-            try ctx.launchKernel(function, try toU32(if (groups == 0) live_rows else width), heads, 1, threads, 1, 1, 0, ctx.stream, &params, null);
-            ctx.noteKernelLaunch();
-            launches += 1;
-            first += live_rows;
-        }
-        return launches;
+        try ctx.launchKernel(function, geometry.grid[0], geometry.grid[1], geometry.grid[2], geometry.threads, 1, 1, 0, ctx.stream, &params, null);
+        ctx.noteKernelLaunch();
+        return 1;
     }
 
     pub fn launchWideRowSoftmaxF32(self: *KernelModule, ctx: *context_mod.CudaContext, output: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, rows: usize, width: usize) driver_mod.Error!void {
@@ -23874,29 +23891,12 @@ test "CUDA SM89 Flash prefill telemetry is bounded per head and query bucket" {
     );
 }
 
-test "BERT tensor-core prefill mode is explicit and shape-bounded" {
+test "BERT exact prefill modes parse and reject unknown names" {
     try std.testing.expectEqual(BertPrefillAttentionMode.generic, parseBertPrefillAttentionMode("generic").?);
     try std.testing.expectEqual(BertPrefillAttentionMode.exact, parseBertPrefillAttentionMode("exact").?);
     try std.testing.expectEqual(BertPrefillAttentionMode.exact_q8, parseBertPrefillAttentionMode("exact-q8").?);
-    try std.testing.expectEqual(BertPrefillAttentionMode.tensor_core, parseBertPrefillAttentionMode("tensor-core").?);
-    try std.testing.expectEqual(BertPrefillAttentionMode.tensor_core, parseBertPrefillAttentionMode("MMA").?);
+    try std.testing.expect(parseBertPrefillAttentionMode("tensor-core") == null);
     try std.testing.expect(parseBertPrefillAttentionMode("fast") == null);
-
-    try std.testing.expect(bertPrefillAttentionMmaComputeEligible(7, 5));
-    try std.testing.expect(bertPrefillAttentionMmaComputeEligible(8, 0));
-    try std.testing.expect(!bertPrefillAttentionMmaComputeEligible(7, 0));
-    try std.testing.expect(!bertPrefillAttentionMmaComputeEligible(6, 1));
-
-    try std.testing.expect(bertPrefillAttentionMmaShapeEligible(1, 256, 12, 64, false, false, 0, true));
-    try std.testing.expect(bertPrefillAttentionMmaShapeEligible(32, 256, 12, 64, false, false, 0, true));
-    try std.testing.expect(!bertPrefillAttentionMmaShapeEligible(0, 256, 12, 64, false, false, 0, true));
-    try std.testing.expect(!bertPrefillAttentionMmaShapeEligible(1, 512, 12, 64, false, false, 0, true));
-    try std.testing.expect(!bertPrefillAttentionMmaShapeEligible(1, 256, 12, 128, false, false, 0, true));
-    try std.testing.expect(!bertPrefillAttentionMmaShapeEligible(1, 256, 12, 64, true, false, 0, true));
-    try std.testing.expect(!bertPrefillAttentionMmaShapeEligible(1, 256, 12, 64, false, true, 0, true));
-    try std.testing.expect(!bertPrefillAttentionMmaShapeEligible(1, 256, 12, 64, false, false, 1, true));
-    try std.testing.expect(!bertPrefillAttentionMmaShapeEligible(1, 256, 12, 64, false, false, 0, false));
-    try std.testing.expectEqual(@as(usize, 45312), bert_prefill_attention_mma_shared_bytes);
 }
 
 test "generated CUDA paged score prework selects exact Gemma 4 F16 boundaries" {

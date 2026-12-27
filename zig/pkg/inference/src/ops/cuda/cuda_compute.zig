@@ -40,6 +40,7 @@ const request_high_water = @import("request_high_water.zig");
 const gliner_family = @import("families/gliner/compute.zig");
 const lightonocr_family = @import("families/qwen35/lightonocr/compute.zig");
 test {
+    _ = @import("attention_bit_identity.zig");
     _ = deberta_family;
     _ = embedding_gemma2_family;
     _ = florence_family;
@@ -1422,6 +1423,7 @@ pub const RuntimeStats = struct {
     f32_tiled_attention_calls: usize = 0,
     gemma4_vision_norm_rope_calls: usize = 0,
     gemma4_vision_f16_calls: usize = 0,
+    attention_tiles_f16_launches: usize = 0,
     launch_qwen3vl_vision_attention: usize = 0,
     launch_attention_gqa_decode: usize = 0,
     launch_attention_gqa_decode_generated: usize = 0,
@@ -8413,7 +8415,7 @@ pub const CudaCompute = struct {
             .gliner2 => self.kernels.hasGliner2Primitives(),
             .gliner2_training => self.kernels.hasGliner2TrainingPrimitives(),
             .gliner25_boundary => self.kernels.hasGliner25InferencePrimitives(),
-            .gliner25_modern_bert => self.kernels.hasLayaPrimitives() and self.kernels.gliner_encoder_attention_f32 != null,
+            .gliner25_modern_bert => self.kernels.hasLayaPrimitives() and self.kernels.attention_window_rows_f32 != null,
             .florence2 => self.kernels.hasFlorence2Primitives(),
             .gemma4 => self.kernels.hasQuantMatmulMvpPrimitives() and
                 self.kernels.hasBf16WeightPrimitives() and
@@ -8622,7 +8624,7 @@ pub const CudaCompute = struct {
         if (policy.projections == .f16 and !canUseF16TensorCoreWeights(self)) return error.CudaKernelUnavailable;
         if (policy.encoder_attention == .f16 and
             (self.ctx.info.compute_major < 7 or (self.ctx.info.compute_major == 7 and self.ctx.info.compute_minor < 5) or
-                self.kernels.gliner_encoder_attention_tc_f16 == null)) return error.CudaKernelUnavailable;
+                self.kernels.attention_window_tiles_f16_d64 == null)) return error.CudaKernelUnavailable;
         if (policy.cross_kv == .f16 and policy.cross_schedule != .split_kv_128) return error.InvalidCudaState;
         if (policy.cross_schedule == .split_kv_128) {
             if (self.kernels.cross_split_hd64_merge_f32 == null or
@@ -32956,7 +32958,7 @@ fn silu(ctx: *anyopaque, input: CT) anyerror!CT {
 }
 pub fn layaWarpEligible(self: *const CudaCompute, batch: usize, seq: usize, dim: usize) bool {
     return self.laya_optimizations and batch >= 2 and seq > 0 and seq <= 512 and
-        (dim == 64 or dim == 128) and self.kernels.laya_attention_warp_f32 != null;
+        (dim == 64 or dim == 128) and self.kernels.attention_window_rows_f32 != null;
 }
 
 // GLiNER's ModernBERT profile uses uniform, full-head split-half RoPE.
@@ -33011,7 +33013,7 @@ fn glinerQ8F16AttentionEligible(self: *const CudaCompute, batch: usize, seq: usi
     return self.gliner.encoder_attention and self.gliner.q8_f16_mirrors and self.gliner.q8_f16_attention and
         self.gliner.boundary_f16_mirrors.count() == 112 and
         batch > 0 and seq >= 512 and seq <= 7999 and heads == 28 and dim == 64 and
-        self.ctx.info.compute_major >= 7 and self.kernels.gliner_encoder_attention_tc_f16 != null;
+        self.ctx.info.compute_major >= 7 and self.kernels.attention_window_tiles_f16_d64 != null;
 }
 
 test "GLiNER Decide CUDA Q8 long-context attention requires complete supported mirror profile" {
@@ -33023,7 +33025,7 @@ test "GLiNER Decide CUDA Q8 long-context attention requires complete supported m
     compute.gliner.q8_f16_mirrors = true;
     compute.gliner.q8_f16_attention = true;
     compute.ctx.info.compute_major = 8;
-    compute.kernels.gliner_encoder_attention_tc_f16 = @ptrFromInt(1);
+    compute.kernels.attention_window_tiles_f16_d64 = @ptrFromInt(1);
     defer compute.gliner.boundary_f16_mirrors.deinit(std.testing.allocator);
     for (0..111) |index| try compute.gliner.boundary_f16_mirrors.put(std.testing.allocator, index + 1, .{});
     try std.testing.expect(!glinerQ8F16AttentionEligible(&compute, 1, 2048, 28, 64));
@@ -33038,9 +33040,9 @@ test "GLiNER Decide CUDA Q8 long-context attention requires complete supported m
     compute.ctx.info.compute_major = 6;
     try std.testing.expect(!glinerQ8F16AttentionEligible(&compute, 1, 2048, 28, 64));
     compute.ctx.info.compute_major = 8;
-    compute.kernels.gliner_encoder_attention_tc_f16 = null;
+    compute.kernels.attention_window_tiles_f16_d64 = null;
     try std.testing.expect(!glinerQ8F16AttentionEligible(&compute, 1, 2048, 28, 64));
-    compute.kernels.gliner_encoder_attention_tc_f16 = @ptrFromInt(1);
+    compute.kernels.attention_window_tiles_f16_d64 = @ptrFromInt(1);
     compute.gliner.q8_f16_attention = false;
     try std.testing.expect(!glinerQ8F16AttentionEligible(&compute, 1, 2048, 28, 64));
     compute.gliner.q8_f16_attention = true;
@@ -33065,15 +33067,15 @@ pub fn encoderLocalAttention(ctx: *anyopaque, q: CT, k: CT, v: CT, mask: []const
     var profile = beginPrefillProfile(self, .attention, batch * seq);
     defer if (profile) |*scope| scope.end();
     if ((self.gliner.mixed_attention and dim == 64) or glinerQ8F16AttentionEligible(self, batch, seq, heads, dim)) {
-        try self.kernels.launchGlinerEncoderAttentionTcF16(&self.ctx, output.buffer, tensorFromCt(q).buffer, tensorFromCt(k).buffer, tensorFromCt(v).buffer, mask_device, batch, seq, heads, dim, radius);
+        try self.kernels.launchWindowTilesF16(&self.ctx, output.buffer, tensorFromCt(q).buffer, tensorFromCt(k).buffer, tensorFromCt(v).buffer, mask_device, batch, seq, heads, dim, radius);
         self.stats.gliner_encoder_f16_attention_launches += 1;
-        if (seq >= 2048 and radius >= seq and self.kernels.gliner_encoder_attention_tc_f16_m64 != null)
+        if (seq >= 2048 and radius >= seq and self.kernels.attention_window_tiles_f16_m64_d64 != null)
             self.stats.gliner_encoder_wide_attention_launches += 1;
     } else if (self.gliner.encoder_attention) {
-        try self.kernels.launchGlinerEncoderAttentionF32(&self.ctx, output.buffer, tensorFromCt(q).buffer, tensorFromCt(k).buffer, tensorFromCt(v).buffer, mask_device, batch, seq, heads, dim, radius);
+        try self.kernels.launchWindowRowsAttentionF32(&self.ctx, output.buffer, tensorFromCt(q).buffer, tensorFromCt(k).buffer, tensorFromCt(v).buffer, mask_device, batch, seq, heads, dim, radius);
         self.stats.gliner_encoder_f32_attention_launches += 1;
     } else if (layaWarpEligible(self, batch, seq, dim)) {
-        try self.kernels.launchLayaAttentionWarpF32(&self.ctx, output.buffer, tensorFromCt(q).buffer, tensorFromCt(k).buffer, tensorFromCt(v).buffer, mask_device, batch, seq, heads, dim, radius);
+        try self.kernels.launchWindowRowsAttentionF32(&self.ctx, output.buffer, tensorFromCt(q).buffer, tensorFromCt(k).buffer, tensorFromCt(v).buffer, mask_device, batch, seq, heads, dim, radius);
         self.stats.laya_warp_attention += 1;
     } else {
         try self.kernels.launchLayaLocalAttentionF32(&self.ctx, output.buffer, tensorFromCt(q).buffer, tensorFromCt(k).buffer, tensorFromCt(v).buffer, mask_device, batch, seq, heads, dim, radius);
@@ -33172,21 +33174,32 @@ pub fn sdpaLaunch(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, mask: ?[]const 
             return createTensor(self, device, shape, count);
         }
     }
+    // BERT-family encoders take the F16 tensor-core tiles
+    // (`tile/attention_unmasked.zig`), validated against F64 and the F32
+    // schedule's embeddings; ANTFLY_INFERENCE_CUDA_ATTENTION_TILES=0
+    // restores the F32 kernels.
+    if (bias_mode == 0 and self.capability_profile == .bert_encoder and attentionTilesEnabled()) {
+        if (try self.kernels.launchAttentionTilesF16(&self.ctx, device, q_tensor.buffer, k_tensor.buffer, v_tensor.buffer, mask_device, batch, seq_len, num_heads, head_dim, head_major, 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))))) {
+            self.stats.attention_tiles_f16_launches += 1;
+            self.stats.launch_attention += 1;
+            return createTensor(self, device, shape, count);
+        }
+    }
     // Mixed candidates retain F32 softmax/output accumulation and use F16
     // attention operands even when encoder matrix weights are BF16.
     if (!head_major and has_mask and bias_mode == 0 and ((self.gliner.mixed_attention and head_dim == 64) or glinerQ8F16AttentionEligible(self, batch, seq_len, num_heads, head_dim))) {
-        try self.kernels.launchGlinerEncoderAttentionTcF16(&self.ctx, device, q_tensor.buffer, k_tensor.buffer, v_tensor.buffer, mask_device, batch, seq_len, num_heads, head_dim, seq_len);
+        try self.kernels.launchWindowTilesF16(&self.ctx, device, q_tensor.buffer, k_tensor.buffer, v_tensor.buffer, mask_device, batch, seq_len, num_heads, head_dim, seq_len);
         self.stats.gliner_encoder_f16_attention_launches += 1;
-        if (seq_len >= 2048 and self.kernels.gliner_encoder_attention_tc_f16_m64 != null)
+        if (seq_len >= 2048 and self.kernels.attention_window_tiles_f16_m64_d64 != null)
             self.stats.gliner_encoder_wide_attention_launches += 1;
         self.stats.launch_attention += 1;
         return createTensor(self, device, shape, count);
     }
     if (!head_major and self.gliner.encoder_attention and has_mask and bias_mode == 0) {
-        try self.kernels.launchGlinerEncoderAttentionF32(&self.ctx, device, q_tensor.buffer, k_tensor.buffer, v_tensor.buffer, mask_device, batch, seq_len, num_heads, head_dim, seq_len);
+        try self.kernels.launchWindowRowsAttentionF32(&self.ctx, device, q_tensor.buffer, k_tensor.buffer, v_tensor.buffer, mask_device, batch, seq_len, num_heads, head_dim, seq_len);
         self.stats.gliner_encoder_f32_attention_launches += 1;
     } else if (!head_major and has_mask and bias_mode == 0 and layaWarpEligible(self, batch, seq_len, head_dim)) {
-        try self.kernels.launchLayaAttentionWarpF32(&self.ctx, device, q_tensor.buffer, k_tensor.buffer, v_tensor.buffer, mask_device, batch, seq_len, num_heads, head_dim, seq_len);
+        try self.kernels.launchWindowRowsAttentionF32(&self.ctx, device, q_tensor.buffer, k_tensor.buffer, v_tensor.buffer, mask_device, batch, seq_len, num_heads, head_dim, seq_len);
         self.stats.laya_warp_attention += 1;
     } else if (head_major) {
         try self.kernels.launchAttentionF32(&self.ctx, device, q_tensor.buffer, k_tensor.buffer, v_tensor.buffer, mask_device, bias_buffer, batch, seq_len, num_heads, head_dim, false, has_mask, bias_mode, true);
@@ -33655,7 +33668,7 @@ pub fn denseSeq2seqF16Attention(self: *CudaCompute, q: CT, k: CT, v: CT, batch: 
         try ensureCount(value, count);
     }
     if (!sameShape(qt.shape, kt.shape) or !sameShape(qt.shape, vt.shape)) return error.InvalidShape;
-    if (self.kernels.gliner_encoder_attention_tc_f16 == null) return error.CudaKernelUnavailable;
+    if (self.kernels.attention_window_tiles_f16_d64 == null) return error.CudaKernelUnavailable;
     if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return error.CudaGraphCaptureUnsafeMatmulPlan;
     if (self.ctx.driver.fns.cuStreamIsCapturing == null) return error.CudaGraphCaptureUnsafeMatmulPlan;
     if (try self.ctx.streamCaptureActive()) return error.CudaGraphCaptureUnsafeMatmulPlan;
@@ -33663,7 +33676,7 @@ pub fn denseSeq2seqF16Attention(self: *CudaCompute, q: CT, k: CT, v: CT, batch: 
         if (try tryReducedVisionCudnn(self, qt, kt, vt, batch, sequence, heads, dim)) |output| return output;
     }
     if (self.runtime_policy.seq2seq.flash_attention and self.ctx.info.compute_major >= 8 and
-        (self.kernels.flash_attention_unmasked_f16_hd64_w4 != null or self.kernels.flash_attention_unmasked_f16_hd64_w8 != null))
+        (self.kernels.attention_flash_rows_f16_d64_w4 != null or self.kernels.attention_flash_rows_f16_d64_w8 != null))
     {
         var output = try OwnedF32Output.alloc(self, qt.shape, count);
         defer output.deinit();
@@ -33677,7 +33690,7 @@ pub fn denseSeq2seqF16Attention(self: *CudaCompute, q: CT, k: CT, v: CT, batch: 
     var output = try OwnedF32Output.alloc(self, qt.shape, count);
     defer output.deinit();
     errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
-    try self.kernels.launchGlinerEncoderAttentionTcF16(&self.ctx, output.buffer, qt.buffer, kt.buffer, vt.buffer, mask, batch, sequence, heads, dim, sequence);
+    try self.kernels.launchWindowTilesF16(&self.ctx, output.buffer, qt.buffer, kt.buffer, vt.buffer, mask, batch, sequence, heads, dim, sequence);
     self.stats.launch_attention += 1;
     return output.intoTensor();
 }
@@ -33692,7 +33705,7 @@ pub fn cudaF32TiledAttentionEnabled(qualified_default: bool) bool {
 pub fn tryUnmaskedTiledF32Attention(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct: CT, batch: usize, sequence: usize, heads: usize, dim: usize, video_batch_after_first: bool, single_image_hd72: bool) !?CT {
     if (self.cublaslt == null or !cudaCublasLtEnabled() or self.ctx.info.compute_major < 8 or
         self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
-        (if (sequence <= 1024) self.kernels.gliner25_softmax_f32 == null else self.kernels.row_softmax_f32_warp32 == null) or
+        (if (sequence <= 1024) self.kernels.gliner25_softmax_f32 == null else self.kernels.attention_score_softmax_f32_t32 == null) or
         batch == 0 or batch > 16 or sequence == 0 or sequence > 8192 or heads == 0 or heads > 64 or (dim != 64 and dim != 72 and dim != 128)) return null;
     // The scalar token-major schedule used above 512 keys accumulates its
     // denominator and value products in increasing key order. Preserve that
@@ -33879,8 +33892,8 @@ pub fn unmaskedQueryTileAttention(self: *CudaCompute, schedule: QueryTileAttenti
         if (try tryUnmaskedTiledF32Attention(self, q_ct, k_ct, v_ct, batch, seq_len, num_heads, head_dim, false, false)) |output| return output;
     }
     const tensor_core = schedule == .tensor_core_f16 and head_dim == 64 and self.ctx.info.compute_major >= 8 and
-        self.kernels.gliner_encoder_attention_tc_f16 != null;
-    if (!tensor_core and ((head_dim != 64 and head_dim != 128) or self.kernels.gliner_encoder_attention_f32 == null)) return null;
+        self.kernels.attention_window_tiles_f16_d64 != null;
+    if (!tensor_core and ((head_dim != 64 and head_dim != 128) or self.kernels.attention_window_rows_f32 == null)) return null;
     const q = tensorFromCt(q_ct);
     const k = tensorFromCt(k_ct);
     const v = tensorFromCt(v_ct);
@@ -33895,17 +33908,21 @@ pub fn unmaskedQueryTileAttention(self: *CudaCompute, schedule: QueryTileAttenti
     defer if (profile) |*scope| scope.end();
     if (tensor_core) {
         const mask = try uploadAllOnesAttentionMask(self, try checkedMul(batch, seq_len));
-        try self.kernels.launchGlinerEncoderAttentionTcF16(&self.ctx, output.buffer, q.buffer, k.buffer, v.buffer, mask, batch, seq_len, num_heads, head_dim, seq_len);
+        try self.kernels.launchWindowTilesF16(&self.ctx, output.buffer, q.buffer, k.buffer, v.buffer, mask, batch, seq_len, num_heads, head_dim, seq_len);
     } else {
-        try self.kernels.launchGlinerEncoderAttentionF32(&self.ctx, output.buffer, q.buffer, k.buffer, v.buffer, .{}, batch, seq_len, num_heads, head_dim, seq_len);
+        try self.kernels.launchWindowRowsAttentionF32(&self.ctx, output.buffer, q.buffer, k.buffer, v.buffer, .{}, batch, seq_len, num_heads, head_dim, seq_len);
     }
     self.stats.launch_attention += 1;
     return output.intoTensor();
 }
 
+fn attentionTilesEnabled() bool {
+    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_ATTENTION_TILES", true);
+}
+
 fn sdpaUnmaskedAttention(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize, allow_planned_f16: bool, video_batch_after_first: bool) anyerror!CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    const f16_shape = batch > 0 and batch <= 4 and seq_len > 0 and seq_len <= 3136 and num_heads == 12 and head_dim == 64 and self.kernels.gliner_encoder_attention_tc_f16 != null;
+    const f16_shape = batch > 0 and batch <= 4 and seq_len > 0 and seq_len <= 3136 and num_heads == 12 and head_dim == 64 and self.kernels.attention_window_tiles_f16_d64 != null;
     const f16_requested = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_VISION_F16", true);
     // The explicit native plan supplies the reduced-storage contract. Keep
     // ordinary F32 callers and the historical SM89 selector precedence intact.
@@ -33913,13 +33930,37 @@ fn sdpaUnmaskedAttention(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, batch: u
         (if (self.gemma4.native_plan) |plan| plan.vision_f16 else false);
     const sm121 = self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1;
     const tiled_vision = allow_planned_f16 and num_heads == 16 and head_dim == 72;
+    // Width-72 vision attention takes the F16 tensor-core tiles in place of
+    // the F32 vendor products; ANTFLY_INFERENCE_CUDA_ATTENTION_TILES=0
+    // restores them.
+    if (tiled_vision and attentionTilesEnabled()) {
+        const q = tensorFromCt(q_ct);
+        const k = tensorFromCt(k_ct);
+        const v = tensorFromCt(v_ct);
+        try ensureF32(q);
+        try ensureF32(k);
+        try ensureF32(v);
+        const count = try checkedMul(try checkedMul(batch, seq_len), try checkedMul(num_heads, head_dim));
+        try ensureCount(q, count);
+        try ensureCount(k, count);
+        try ensureCount(v, count);
+        var output = try OwnedF32Output.alloc(self, q.shape, count);
+        defer output.deinit();
+        var profile = beginPrefillProfile(self, .attention, seq_len);
+        defer if (profile) |*scope| scope.end();
+        if (try self.kernels.launchAttentionTilesF16(&self.ctx, output.buffer, q.buffer, k.buffer, v.buffer, .{}, batch, seq_len, num_heads, head_dim, false, 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))))) {
+            self.stats.attention_tiles_f16_launches += 1;
+            self.stats.launch_attention += 1;
+            return output.intoTensor();
+        }
+    }
     if (!planned_f16 and cudaF32TiledAttentionEnabled(sm121 and (self.gemma4.native_plan != null or tiled_vision)) and seq_len >= 512) {
         if (try tryUnmaskedTiledF32Attention(self, q_ct, k_ct, v_ct, batch, seq_len, num_heads, head_dim, video_batch_after_first, false)) |result| return result;
     }
     // Reuse the full-precision encoder kernel's warp-reduced scores. The
     // generic >512-patch path recomputes every QK dot for each output channel.
     if (batch == 0 or num_heads == 0 or seq_len == 0 or seq_len > 8192 or
-        (head_dim != 64 and head_dim != 128) or self.kernels.gliner_encoder_attention_f32 == null)
+        (head_dim != 64 and head_dim != 128) or self.kernels.attention_window_rows_f32 == null)
         return sdpaLaunch(ctx, q_ct, k_ct, v_ct, null, null, batch, seq_len, num_heads, head_dim);
     const q = tensorFromCt(q_ct);
     const k = tensorFromCt(k_ct);
@@ -33943,16 +33984,16 @@ fn sdpaUnmaskedAttention(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, batch: u
         // GB10's measured crossover is lower than SM89's. Retain the
         // historical threshold for that separately qualified target.
         const register_min_rows: usize = if (planned_f16) 512 else 2048;
-        if (seq_len >= register_min_rows and self.kernels.gemma4_vision_attention_registers != null and
+        if (seq_len >= register_min_rows and self.kernels.attention_register_tiles_f16_d64 != null and
             platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_VISION_REGISTER_ATTENTION", true))
         {
-            try self.kernels.launchGemma4VisionRegisterAttention(&self.ctx, output.buffer, q.buffer, k.buffer, v.buffer, mask_device, batch, seq_len);
+            try self.kernels.launchRegisterTilesF16(&self.ctx, output.buffer, q.buffer, k.buffer, v.buffer, mask_device, batch, seq_len, num_heads);
         } else {
-            try self.kernels.launchGlinerEncoderAttentionTcF16(&self.ctx, output.buffer, q.buffer, k.buffer, v.buffer, mask_device, batch, seq_len, num_heads, head_dim, seq_len);
+            try self.kernels.launchWindowTilesF16(&self.ctx, output.buffer, q.buffer, k.buffer, v.buffer, mask_device, batch, seq_len, num_heads, head_dim, seq_len);
         }
         self.stats.gemma4_vision_f16_calls += 1;
     } else {
-        try self.kernels.launchGlinerEncoderAttentionF32(&self.ctx, output.buffer, q.buffer, k.buffer, v.buffer, .{}, batch, seq_len, num_heads, head_dim, seq_len);
+        try self.kernels.launchWindowRowsAttentionF32(&self.ctx, output.buffer, q.buffer, k.buffer, v.buffer, .{}, batch, seq_len, num_heads, head_dim, seq_len);
     }
     self.stats.launch_attention += 1;
     return output.intoTensor();
@@ -42403,7 +42444,7 @@ const AssignedHeadMajorAttention = struct {
 
     fn supported(compute: *const CudaCompute, program: ops.kernel_descriptor.HeadMajorAttention) bool {
         return compute.graph_fused_attention and compute.training_blas == null and
-            compute.kernels.head_major_attention_f32 != null and program.key_rows <= 1024 and program.head_dim <= 256;
+            compute.kernels.attention_region_rows_f32_head_major != null and program.key_rows <= 1024 and program.head_dim <= 256;
     }
 
     fn matches(raw: *anyopaque, request: region.Validate) bool {
@@ -43147,7 +43188,7 @@ const DenseAssignedAttention = struct {
         if (!reduced and !cudaAuthoredF32DecoderPolicy(self)) return null;
         if ((self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) and
             (!self.debug_cuda_graph_capture_active or descriptor.operation != .dense_attention_rows or result.mask_bytes != 0)) return null;
-        if (result.causal) return if (self.kernels.attention_f32 != null) result else null;
+        if (result.causal) return if (self.kernels.hasDenseAttention()) result else null;
         if (!reduced and self.kernels.cross_attention_f32 == null) return null;
         result.split = self.runtime_policy.seq2seq.cross_schedule == .split_kv_128 and (reduced or result.keys >= 128);
         if (result.split) {
@@ -49745,15 +49786,15 @@ test "LightOn CUDA graph capability has no benchmark GPU allowlist and explains 
 test "CUDA Laya portable warp eligibility depends on loaded symbol and shape" {
     var compute = metadataOnlyTestCompute();
     compute.laya_optimizations = true;
-    compute.kernels.laya_attention_warp_f32 = @ptrFromInt(1);
+    compute.kernels.attention_window_rows_f32 = @ptrFromInt(1);
     try std.testing.expect(layaWarpEligible(&compute, 2, 512, 64));
     try std.testing.expect(layaWarpEligible(&compute, 4, 128, 128));
     try std.testing.expect(!layaWarpEligible(&compute, 1, 512, 64));
     try std.testing.expect(!layaWarpEligible(&compute, 2, 513, 64));
     try std.testing.expect(!layaWarpEligible(&compute, 2, 512, 256));
-    compute.kernels.laya_attention_warp_f32 = null;
+    compute.kernels.attention_window_rows_f32 = null;
     try std.testing.expect(!layaWarpEligible(&compute, 2, 512, 64));
-    compute.kernels.laya_attention_warp_f32 = @ptrFromInt(1);
+    compute.kernels.attention_window_rows_f32 = @ptrFromInt(1);
     compute.laya_optimizations = false;
     try std.testing.expect(!layaWarpEligible(&compute, 2, 512, 64));
 }
@@ -57615,7 +57656,7 @@ test "CUDA dense seq2seq F16 encoder attention takes the flash kernel and matche
         error.CudaKernelUnavailable => return error.SkipZigTest,
         else => return err,
     };
-    if (compute.kernels.flash_attention_unmasked_f16_hd64_w4 == null or compute.kernels.flash_attention_unmasked_f16_hd64_w8 == null or compute.ctx.info.compute_major < 8) return error.SkipZigTest;
+    if (compute.kernels.attention_flash_rows_f16_d64_w4 == null or compute.kernels.attention_flash_rows_f16_d64_w8 == null or compute.ctx.info.compute_major < 8) return error.SkipZigTest;
     const cb = compute.computeBackend();
     const dimension = 64;
     const Case = struct { sequence: usize, heads: usize };
@@ -62856,7 +62897,10 @@ test "CUDA dense decoder readiness preserves F32 policy and exact attention scra
     compute.dispatch_stats.enabled = false;
     compute.ctx.debug_graph_capture_active = false;
     compute.kernels = .{};
-    compute.kernels.attention_f32 = @ptrFromInt(16);
+    compute.kernels.attention_dense_threads_f32_token_major = @ptrFromInt(16);
+    compute.kernels.attention_dense_threads_f32_head_major = @ptrFromInt(16);
+    compute.kernels.attention_dense_rows_f32_token_major = @ptrFromInt(16);
+    compute.kernels.attention_dense_rows_f32_head_major = @ptrFromInt(16);
     compute.kernels.cross_attention_f32 = @ptrFromInt(16);
     compute.kernels.cross_split_hd64_f32 = @ptrFromInt(16);
     compute.kernels.cross_split_hd64_merge_f32 = @ptrFromInt(16);
@@ -66281,7 +66325,7 @@ test "CUDA tiled F32 unmasked attention preserves frozen and F64 outputs with li
             else blk: {
                 const tensor = try cb.fromFloat32Shape(v_data, &shape);
                 errdefer cb.free(tensor);
-                try compute.kernels.launchGlinerEncoderAttentionF32(&compute.ctx, tensorFromCt(tensor).buffer, tensorFromCt(q).buffer, tensorFromCt(k).buffer, tensorFromCt(v).buffer, .{}, c.batch, c.sequence, c.heads, c.dim, c.sequence);
+                try compute.kernels.launchWindowRowsAttentionF32(&compute.ctx, tensorFromCt(tensor).buffer, tensorFromCt(q).buffer, tensorFromCt(k).buffer, tensorFromCt(v).buffer, .{}, c.batch, c.sequence, c.heads, c.dim, c.sequence);
                 break :blk tensor;
             };
             defer cb.free(frozen);
@@ -66614,10 +66658,10 @@ test "Gemma4 CUDA vision FP16 attention preserves scaled bidirectional rows and 
             for (expected, full) |want, got| try std.testing.expectApproxEqAbs(want, got, 0.00001);
         }
         if (seq >= (if (gb10) @as(usize, 512) else 2048)) {
-            const kernel = compute.kernels.gemma4_vision_attention_registers;
+            const kernel = compute.kernels.attention_register_tiles_f16_d64;
             try std.testing.expect(kernel != null);
-            compute.kernels.gemma4_vision_attention_registers = null;
-            defer compute.kernels.gemma4_vision_attention_registers = kernel;
+            compute.kernels.attention_register_tiles_f16_d64 = null;
+            defer compute.kernels.attention_register_tiles_f16_d64 = kernel;
             const legacy_ct = try sdpaUnmaskedReduced(&compute, qt, kt, vt, batch, seq, 12, 64);
             defer cb.free(legacy_ct);
             const legacy = try cb.toFloat32(legacy_ct, a);

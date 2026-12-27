@@ -17,5 +17,5 @@
   ],
   "source_sha256": "183fac35c44a8bf3b280f1721296b1df7982c082deee7ab399eff2d1400b97c2",
   "artifact_sha256": "3ea357226784ecaa0f8bd3b59d81ffb4fd945facf0ec15f1f02b66c9dd846169",
-  "nvcc_version": "nvcc: NVIDIA (R) Cuda compiler driver\nCopyright (c) 2005-2026 NVIDIA Corporation\nBuilt on Thu_Mar_19_11:12:51_PM_PDT_2026\nCuda compilation tools, release 13.2, V13.2.78\nBuild cuda_13.2.r13.2/compiler.37668154_0"
+  "nvcc_version": "nvcc: NVIDIA (R) Cuda compiler driver\nCopyright (c) 2005-2026 NVIDIA Corporation\nBuilt on Thu_Mar_19_11:11:41_PM_PDT_2026\nCuda compilation tools, release 13.2, V13.2.78\nBuild cuda_13.2.r13.2/compiler.37668154_0"
 }

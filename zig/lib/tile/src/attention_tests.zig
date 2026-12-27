@@ -445,7 +445,7 @@ test "new schedules render their arithmetic for CUDA and Metal" {
     const b = comptime gpu.renderKernel(rendered.row_block_dot, .cuda);
     try std.testing.expect(contains(b, "dot_tree[tid] = (dot_tree[tid] + dot_tree[tid + stride])"));
     try std.testing.expect(contains(b, "rsqrtf((float)p.head_dim)"));
-    try std.testing.expect(contains(b, "(p.bias_present != 0u ? bias["));
+    try std.testing.expect(contains(b, "if (valid && p.bias_present != 0u) sc += bias[b * p.bias_batch"));
     try std.testing.expect(contains(b, "x < p.head_dim; x += 128u"));
     const t = comptime gpu.renderKernel(rendered.row_tails, .cuda);
     try std.testing.expect(contains(t, "if (lane + 224u < p.head_dim) part += qv[7]"));
@@ -492,4 +492,40 @@ test "validation covers the new schedules" {
     try std.testing.expectError(error.FragmentsShape, V(.{ .name = "x", .head_dim = 64, .schedule = .{ .matrix_tile = .{ .query_rows = 16, .warps = 8, .accumulate = .fragments } }, .storage = .{ .operand = .f16, .probabilities = .f16 }, .softmax = .{ .finite_guard = true } }));
     try std.testing.expectError(error.QueryPaddingWithoutMask, attention.validateScoreSoftmax(.{ .name = "x", .query_padding = true }));
     try std.testing.expectEqual([3]u32{ 32, 4, 2 }, attention.launch(rendered.query_tile, .{ .batch = 2, .tq = 256, .tk = 256, .heads = 4 }).grid);
+}
+
+test "matrix tiles pad head dims to 16 and match the F64 oracle at widths 32, 72 and 128" {
+    inline for (.{ 32, 72, 128 }) |width| {
+        const att: Attention = .{ .name = std.fmt.comptimePrint("tiles{d}", .{width}), .head_dim = width, .layout = if (width == 72) .head_major else .token_major, .schedule = .{ .matrix_tile = .{} }, .storage = .{ .operand = .f16, .probabilities = .f16 }, .mask = .{ .causal = .none, .key_padding = .i64 }, .scale = .{ .apply = .score }, .softmax = .{ .finite_guard = true } };
+        try expectClose(att, .{ .tq = 90, .tk = 90, .padded = 7, .scale = 1.0 / @sqrt(@as(f32, width)) }, f16_tolerance);
+        if (width == 72) {
+            const src = comptime gpu.renderKernel(att, .cuda);
+            try std.testing.expect(contains(src, "qi < q_len && c < 72u ?"));
+            try std.testing.expect(contains(src, "x < 2560u"));
+            try std.testing.expect(contains(src, "if (qi < q_len && c < 72u) out["));
+            try std.testing.expectEqual(@as(u32, 88), attention.matrixShared(att).pitch);
+        }
+    }
+}
+
+test "warp-row flash tiles match the F64 oracle and render the flash schedule" {
+    const flash: Attention = .{ .name = "antfly_tile_attention_flash_rows_f16_d64", .head_dim = 64, .schedule = .{ .matrix_tile = .{ .query_rows = 64, .key_cols = 64, .warps = 4, .accumulate = .warp_rows } }, .storage = .{ .operand = .f16, .probabilities = .f16 }, .mask = .{ .causal = .none }, .scale = .{ .apply = .query }, .softmax = .{ .finite_guard = true, .final = .reciprocal } };
+    try expectClose(flash, .{ .tq = 150, .tk = 150, .scale = 0.125 }, f16_tolerance);
+    const masked = comptime blk: {
+        var x = flash;
+        x.name = "antfly_tile_attention_flash_rows_f16_d72";
+        x.head_dim = 72;
+        x.mask = .{ .causal = .none, .key_padding = .i64 };
+        x.scale = .{ .apply = .score };
+        break :blk x;
+    };
+    try expectClose(masked, .{ .tq = 100, .tk = 100, .padded = 9, .scale = 1.0 / @sqrt(72.0) }, f16_tolerance);
+    const src = comptime gpu.renderKernel(flash, .cuda);
+    try std.testing.expect(contains(src, "__floats2half2_rn((r0 < q_len ? (q["));
+    try std.testing.expect(contains(src, "sum0 += p0 + p1;"));
+    try std.testing.expect(contains(src, "const float base0 = isfinite(next0) ? next0 : 0.0f"));
+    try std.testing.expect(contains(src, "l0 += __shfl_xor_sync(0xffffffffu, l0, 1);"));
+    try std.testing.expect(contains(src, "vt[col * 72u + row]"));
+    try std.testing.expect(contains(src, "o[n][0] * i0"));
+    try std.testing.expectError(error.WarpRowsShape, attention.validate(.{ .name = "x", .head_dim = 64, .schedule = .{ .matrix_tile = .{ .query_rows = 32, .warps = 4, .accumulate = .warp_rows } }, .storage = .{ .operand = .f16, .probabilities = .f16 }, .softmax = .{ .finite_guard = true } }));
 }

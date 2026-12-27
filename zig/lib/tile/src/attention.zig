@@ -107,7 +107,13 @@ pub const ScaleApply = enum { query, score, score_rn };
 pub const Scale = struct {
     source: ScaleSource = .param,
     apply: ScaleApply = .query,
+    /// Where a present bias fuses with the scale as `fma(dot, scale, bias)`
+    /// (one rounding): never, or only in the maximum pass of a two-pass
+    /// schedule (`thread_per_output`), as an original's compiler chose.
+    fused_bias: FusedBias = .none,
 };
+
+pub const FusedBias = enum { none, max_pass };
 
 /// Per-lane dot accumulation. `contract` writes `acc += a * b` and lets the
 /// compiler fuse it (NVCC does); `fma` is an explicit fused multiply-add;
@@ -214,7 +220,15 @@ pub const QueryTile = struct {
 /// rescaled by a store/scale/reload through scratch that aliases the score
 /// tile; probabilities are staged in registers and published after every
 /// score read. Its arithmetic is the `shared` mode's.
-pub const MatrixAccumulate = enum { shared, registers, fragments };
+/// `warp_rows`: CUDA PTX m16n8k16 flash rows. Each warp owns 16 query rows
+/// end to end: query fragments in registers (scaled at the F16 operand
+/// rounding when `scale.apply = .query`), keys staged row-major and values
+/// transposed per key tile, scores, the online state and the output in F32
+/// registers, probabilities packed to F16 as the P*V operand. A row with no
+/// finite score so far subtracts zero (`finite_guard`); each lane keeps a
+/// partial denominator (pairs of probabilities summed first) folded by
+/// butterfly shuffles at the end.
+pub const MatrixAccumulate = enum { shared, registers, fragments, warp_rows };
 
 /// One block per `query_rows` queries of one head; keys in `key_cols`
 /// tiles with an online softmax. Rows in shared memory are padded by `skew`
@@ -323,6 +337,7 @@ pub const ValidationError = error{
     QueryTileSplit,
     OptionalBias,
     FragmentsShape,
+    WarpRowsShape,
 };
 
 /// Checks a description. Renderers call this at comptime.
@@ -358,7 +373,7 @@ pub fn validate(att: Attention) ValidationError!void {
             if (att.softmax.reduce == .tree and (att.softmax.tree_threads < 32 or att.softmax.tree_threads % 32 != 0 or !std.math.isPowerOfTwo(att.softmax.tree_threads))) return error.TreeThreads;
         },
         .matrix_tile => |m| {
-            if (att.head_dim % 16 != 0) return error.MatrixHeadDim;
+            if (m.accumulate != .shared and m.accumulate != .warp_rows and att.head_dim % 16 != 0) return error.MatrixHeadDim;
             if (m.query_rows % 16 != 0 or m.key_cols % 32 != 0 or m.query_rows == 0) return error.MatrixTileShape;
             if (m.warps == 0 or m.warps > 32 or m.query_rows % m.warps != 0) return error.MatrixWarps;
             if (att.storage.operand == .f32) return error.MatrixOperand;
@@ -367,6 +382,8 @@ pub fn validate(att: Attention) ValidationError!void {
             if (att.split != null) return error.MatrixSplit;
             if (m.accumulate == .registers and (att.storage.operand != .f16 or m.warps != 2 * (m.query_rows / 16) or att.head_dim % 32 != 0))
                 return error.RegistersShape;
+            if (m.accumulate == .warp_rows and (att.storage.operand != .f16 or m.query_rows != 16 * m.warps or m.key_cols % 16 != 0))
+                return error.WarpRowsShape;
             if (m.accumulate == .fragments and ((m.query_rows / 16) * (att.head_dim / 16) % m.warps != 0 or m.warps % (att.head_dim / 16) != 0))
                 return error.FragmentsShape;
         },
@@ -436,9 +453,15 @@ pub const MatrixShared = struct {
     total: u32,
 };
 
+/// Head dimension of the matrix tiles: rounded up to 16, padded with zero
+/// columns that are staged but never stored.
+pub fn matrixHeadDim(att: Attention) u32 {
+    return (att.head_dim + 15) / 16 * 16;
+}
+
 pub fn matrixShared(comptime att: Attention) MatrixShared {
     const m = att.schedule.matrix_tile;
-    const pitch = att.head_dim + m.skew;
+    const pitch = matrixHeadDim(att) + m.skew;
     // WMMA and simdgroup loads need 32-byte aligned tile origins.
     const align32 = struct {
         fn f(x: u32) u32 {
@@ -449,9 +472,16 @@ pub fn matrixShared(comptime att: Attention) MatrixShared {
     const k = align32(q + m.query_rows * pitch * 2);
     const v = align32(k + m.key_cols * pitch * 2);
     const probabilities = align32(v + m.key_cols * pitch * 2);
+    if (m.accumulate == .warp_rows) {
+        // Keys row-major (pitch head + skew), values transposed (pitch keys + 8).
+        const v_off = align32(m.key_cols * pitch * 2);
+        const total = align32(v_off + matrixHeadDim(att) * (m.key_cols + 8) * 2);
+        return .{ .pitch = pitch, .q = 0, .k = 0, .v = v_off, .probabilities = total, .scores = total, .output = total, .maximum = total, .denominator = total, .alpha = total, .total = total };
+    }
     const prob_pitch: u32 = switch (m.accumulate) {
         .registers, .fragments => m.key_cols + 8,
         .shared => m.key_cols,
+        .warp_rows => unreachable,
     };
     if (m.accumulate == .fragments) {
         // Scores (pitch key_cols + 4) alias the probabilities and the
@@ -466,7 +496,7 @@ pub fn matrixShared(comptime att: Attention) MatrixShared {
     const scores = align32(probabilities + m.query_rows * prob_pitch * 2);
     const scores_bytes: u32 = if (m.accumulate == .registers) 0 else m.query_rows * m.key_cols * 4;
     const output = align32(scores + scores_bytes);
-    const output_bytes: u32 = if (m.accumulate == .registers) 0 else m.query_rows * att.head_dim * 4;
+    const output_bytes: u32 = if (m.accumulate == .registers) 0 else m.query_rows * matrixHeadDim(att) * 4;
     const maximum = align32(output + output_bytes);
     const denominator = maximum + m.query_rows * 4;
     const alpha = denominator + m.query_rows * 4;
@@ -678,6 +708,10 @@ fn stageRound(comptime att: Attention) Element {
 /// association, accumulation contract and bias. The dot runs in head-dim
 /// order; lane-split schedules reduce in a tree on the GPU.
 fn score(comptime att: Attention, a: Args, r: Rows, b: usize, h: usize, i: usize, j: usize) f32 {
+    return scoreFused(att, a, r, b, h, i, j, false);
+}
+
+fn scoreFused(comptime att: Attention, a: Args, r: Rows, b: usize, h: usize, i: usize, j: usize, fused: bool) f32 {
     const g = h / att.kv_group;
     const s = scaleValue(att, a);
     var acc: f32 = 0;
@@ -690,6 +724,8 @@ fn score(comptime att: Attention, a: Args, r: Rows, b: usize, h: usize, i: usize
             .separate_rn => if (e == 0) qv * kv else acc + qv * kv,
         };
     }
+    const biased = att.bias != .none and !(att.optional_bias and !a.bias_present);
+    if (fused and att.scale.apply != .query and biased) return @mulAdd(f32, acc, s, biasValue(att, a, b, h, i, j));
     if (att.scale.apply != .query) acc *= s;
     if (att.bias != .none) acc += biasValue(att, a, b, h, i, j);
     return acc;
@@ -736,8 +772,9 @@ fn accumulate(comptime att: Attention, a: Args, r: Rows, b: usize, h: usize, i: 
         },
         .thread_per_output, .row_block, .query_tile => {
             var m = initMax(att);
+            const fused_max = att.scale.fused_bias == .max_pass and att.schedule == .thread_per_output;
             for (begin..end) |j| {
-                if (visible(att, a, r, i, j)) m = @max(m, score(att, a, r, b, h, i, j));
+                if (visible(att, a, r, i, j)) m = @max(m, scoreFused(att, a, r, b, h, i, j, fused_max));
             }
             var l: f32 = 0;
             for (begin..end) |j| {

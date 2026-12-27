@@ -2462,69 +2462,8 @@ extern "C" __global__ void antfly_conv2d_f32(ANTFLY_CUDA_CONV2D_F32_PARAMS) {
 }
 // tile-codegen:end convolution.direct family
 
-// tile-codegen:begin attention.direct.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void antfly_attention_f32(ANTFLY_CUDA_DENSE_ATTENTION_PARAMS) {
-    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    unsigned int hidden = num_heads * head_dim;
-    unsigned int total = batch * seq_len * hidden;
-    if (idx >= total) return;
-    unsigned int d = idx % head_dim;
-    unsigned int head;
-    unsigned int qi;
-    unsigned int b;
-    if (head_major) {
-        unsigned int tmp = idx / head_dim;
-        qi = tmp % seq_len;
-        tmp /= seq_len;
-        head = tmp % num_heads;
-        b = tmp / num_heads;
-    } else {
-        unsigned int tmp = idx / head_dim;
-        head = tmp % num_heads;
-        tmp /= num_heads;
-        qi = tmp % seq_len;
-        b = tmp / seq_len;
-    }
-    float scale = rsqrtf((float)head_dim);
-    float max_score = -3.402823466e+38f;
-    for (unsigned int ki = 0; ki < seq_len; ++ki) {
-        if (causal && ki > qi) continue;
-        if (has_mask && mask[b * seq_len + ki] == 0ll) continue;
-        float score = 0.0f;
-        unsigned int q_base = head_major ? ((b * num_heads + head) * seq_len + qi) * head_dim : (b * seq_len + qi) * hidden + head * head_dim;
-        unsigned int k_base = head_major ? ((b * num_heads + head) * seq_len + ki) * head_dim : (b * seq_len + ki) * hidden + head * head_dim;        for (unsigned int j = 0; j < head_dim; ++j) {
-            score += q[q_base + j] * k[k_base + j];
 
-        }
-        score *= scale;
-        if (bias_mode == 1u) score += bias[(head * seq_len + qi) * seq_len + ki];
-        if (bias_mode == 2u) score += bias[((b * num_heads + head) * seq_len + qi) * seq_len + ki];
-        max_score = fmaxf(max_score, score);
-    }
-    float denom = 0.0f;
-    float acc = 0.0f;
-    for (unsigned int ki = 0; ki < seq_len; ++ki) {
-        if (causal && ki > qi) continue;
-        if (has_mask && mask[b * seq_len + ki] == 0ll) continue;
-        float score = 0.0f;
-        unsigned int q_base = head_major ? ((b * num_heads + head) * seq_len + qi) * head_dim : (b * seq_len + qi) * hidden + head * head_dim;
-        unsigned int k_base = head_major ? ((b * num_heads + head) * seq_len + ki) * head_dim : (b * seq_len + ki) * hidden + head * head_dim;        for (unsigned int j = 0; j < head_dim; ++j) {
-            score += q[q_base + j] * k[k_base + j];
-
-        }
-        score *= scale;
-        if (bias_mode == 1u) score += bias[(head * seq_len + qi) * seq_len + ki];
-        if (bias_mode == 2u) score += bias[((b * num_heads + head) * seq_len + qi) * seq_len + ki];
-        float e = expf(score - max_score);
-        denom += e;
-        unsigned int v_idx = head_major ? ((b * num_heads + head) * seq_len + ki) * head_dim + d : (b * seq_len + ki) * hidden + head * head_dim + d;
-        acc += e * v[v_idx];
-    }
-    dst[idx] = denom > 0.0f ? acc / denom : 0.0f;
-}
-// tile-codegen:end attention.direct.0 family
-
-// tile-codegen:begin attention.direct.35 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:begin attention.direct.29 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 // Keep each score in channel order while sharing its key across query accumulators.
 template<unsigned queries_per_lane>
 __device__ __forceinline__ void sdpa_f32_hd72_scores(float *scores, const float *query, const float *key,
@@ -2574,9 +2513,9 @@ extern "C" __global__ void antfly_sdpa_f32_hd72_scores_q64k32(float *scores, con
                                                              unsigned first_query, unsigned rows) {
     sdpa_f32_hd72_scores<8>(scores, query, key, sequence, heads, head_dim, first_query, rows);
 }
-// tile-codegen:end attention.direct.35 family
+// tile-codegen:end attention.direct.29 family
 
-// tile-codegen:begin attention.direct.36 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:begin attention.direct.30 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 // Each warp reuses one 72-channel value vector across eight query rows.
 // Keep both sums in logical key order to preserve the ordered value result.
 extern "C" __global__ void antfly_sdpa_f32_hd72_values_ordered_q8(
@@ -2950,14 +2889,98 @@ extern "C" __global__ void antfly_paged_values_f16_q4_c256_f32(ANTFLY_CUDA_PAGED
 
 #endif
 
-// tile-codegen:end attention.direct.36 family
+// tile-codegen:end attention.direct.30 family
 
 
 // tile-codegen:begin attention.block.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void antfly_attention_f32_block(ANTFLY_CUDA_DENSE_ATTENTION_PARAMS) {
-    constexpr bool Local = false;
-    const unsigned int radius = 0u;
-#include "../kernels/block_local_attention.cuh"
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#ifndef ANTFLY_TILE_ATTENTION_EX_PARAMS
+#define ANTFLY_TILE_ATTENTION_EX_PARAMS
+struct antfly_tile_attention_ex_params { unsigned int batch; unsigned int tq; unsigned int tk; unsigned int heads; unsigned int ld_q; unsigned int ld_k; unsigned int ld_v; unsigned int ld_o; unsigned int causal; unsigned int q_offset; unsigned int window; unsigned int relative_max; unsigned int bias_batch; unsigned int bias_head; unsigned int bias_query; unsigned int bias_key; unsigned int splits; unsigned int head_dim; unsigned int bias_present; float scale; };
+#endif
+extern "C" __global__ void __launch_bounds__(128) antfly_attention_dense_rows_f32_token_major(const float *__restrict__ q,
+    const float *__restrict__ k,
+    const float *__restrict__ v,
+    float *__restrict__ out,
+    const long long *__restrict__ mask,
+    const float *__restrict__ bias,
+    const antfly_tile_attention_ex_params p) {
+    const uint3 tg = blockIdx;
+    const unsigned int tid = threadIdx.x, lane = tid & 31u, sg = tid >> 5u;
+    (void)lane; (void)sg;
+    const unsigned int i = tg.x;
+    const unsigned int h = tg.y;
+    const unsigned int b = tg.z;
+    if (h >= p.heads || b >= p.batch) return;
+    const unsigned int g = h;
+    const unsigned int q_len = p.tq;
+    const unsigned int k_len = p.tk;
+    (void)g; (void)k_len;
+    if (i >= q_len) return;
+    const unsigned int qpos = p.q_offset + i;
+    (void)qpos;
+    unsigned int key_begin = 0u;
+    unsigned int key_end = k_len;
+    if ((p.causal != 0u) && qpos + 1u < key_end) key_end = qpos + 1u;
+    if (p.window < k_len) {
+        key_begin = qpos > p.window ? qpos - p.window : 0u;
+        if (qpos + p.window + 1u < key_end) key_end = qpos + p.window + 1u;
+    }
+    if (key_begin > key_end) key_begin = key_end;
+    if (key_end - key_begin > 512u) return;
+    extern __shared__ float scores[];
+    __shared__ float row_stats[2];
+    __shared__ float tree[128];
+    __shared__ float dot_tree[128];
+    for (unsigned int j = key_begin; j < key_end; ++j) {
+        const bool valid = (true && (!mask || mask[(b * p.tk + j)] != 0));
+        float part = 0.0f;
+        if (valid) for (unsigned int x = tid; x < p.head_dim; x += 128u) part += q[(b * p.tq + i) * p.ld_q + h * p.head_dim + x] * k[(b * p.tk + j) * p.ld_k + g * p.head_dim + x];
+        dot_tree[tid] = part;
+        __syncthreads();
+        for (unsigned int stride = 64u; stride > 0u; stride >>= 1u) {
+            if (tid < stride) dot_tree[tid] = (dot_tree[tid] + dot_tree[tid + stride]);
+            __syncthreads();
+        }
+        if (tid == 0u) {
+            float sc = valid ? __fmul_rn(dot_tree[0], rsqrtf((float)p.head_dim)) : (__int_as_float(0xff800000));
+            if (valid && p.bias_present != 0u) sc += bias[b * p.bias_batch + h * p.bias_head + i * p.bias_query + j * p.bias_key];
+            scores[j - key_begin] = sc;
+        }
+        __syncthreads();
+    }
+    if (tid < 128u) {
+        float x = (__int_as_float(0xff800000));
+        for (unsigned int j = key_begin + tid; j < key_end; j += 128u) x = fmaxf(x, scores[j - key_begin]);
+        tree[tid] = x;
+    }
+    __syncthreads();
+    for (unsigned int stride = 64u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) tree[tid] = fmaxf(tree[tid], tree[tid + stride]);
+        __syncthreads();
+    }
+    if (tid == 0u) row_stats[0] = tree[0];
+    __syncthreads();
+    const float row_max = row_stats[0];
+    if (tid < 128u) {
+        float x = 0.0f;
+        for (unsigned int j = key_begin + tid; j < key_end; j += 128u) { const float pr = (isfinite(row_max) ? expf((scores[j - key_begin] - row_max)) : 0.0f); scores[j - key_begin] = pr; x = (x + pr); }
+        tree[tid] = x;
+    }
+    __syncthreads();
+    for (unsigned int stride = 64u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) tree[tid] = (tree[tid] + tree[tid + stride]);
+        __syncthreads();
+    }
+    if (tid == 0u) row_stats[1] = tree[0];
+    __syncthreads();
+    const float row_sum = row_stats[1];
+    for (unsigned int e = tid; e < p.head_dim; e += 128u) {
+        float acc = 0.0f;
+        for (unsigned int j = key_begin; j < key_end; ++j) acc += scores[j - key_begin] * v[(b * p.tk + j) * p.ld_v + g * p.head_dim + e];
+        out[(b * p.tq + i) * p.ld_o + h * p.head_dim + e] = (row_sum > 0.0f ? (acc / row_sum) : 0.0f);
+    }
 }
 // tile-codegen:end attention.block.0 family
 
@@ -2973,7 +2996,7 @@ extern "C" __global__ void antfly_attention_f32_block(ANTFLY_CUDA_DENSE_ATTENTIO
 // The symbol remains present in the portable sm_75 artifact, but its body is
 // intentionally empty there.  Runtime dispatch requires SM80+ before it can
 // select this kernel.
-// tile-codegen:begin attention.direct.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:begin attention.direct.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ __launch_bounds__(256) void antfly_qwen3vl_vision_attention_tc_bf16_m32n16(
     float* dst,
     const float* q,
@@ -2986,7 +3009,7 @@ extern "C" __global__ __launch_bounds__(256) void antfly_qwen3vl_vision_attentio
 ) {
 #include "../kernels/vision_bf16_attention_m32n16.cuh"
 }
-// tile-codegen:end attention.direct.1 family
+// tile-codegen:end attention.direct.0 family
 
 // Shape-specialized BERT encoder prefill attention for the BGE-M3/XLM-R hot
 // path: full attention over head-major [batch, heads, 256, 64] tensors.
@@ -2998,241 +3021,12 @@ extern "C" __global__ __launch_bounds__(256) void antfly_qwen3vl_vision_attentio
 // phase boundaries. It is deliberately narrow and selected only when all
 // semantics match exactly (non-causal, unmasked, unbiased, head-major S=256
 // and D=64); other attention routes retain the generic implementation.
-// tile-codegen:begin attention.direct.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void antfly_attention_f32_bert_prefill_s256_hd64(ANTFLY_CUDA_DENSE_ATTENTION_PARAMS) {
-    (void)mask;
-    (void)bias;
-    (void)causal;
-    (void)has_mask;
-    (void)bias_mode;
-    (void)head_major;
 
-    const unsigned int row_id = blockIdx.x;
-    const unsigned int total_rows = batch * seq_len * num_heads;
-    if (row_id >= total_rows || seq_len != 256u || head_dim != 64u) return;
 
-    const unsigned int head = row_id % num_heads;
-    const unsigned int row = row_id / num_heads;
-    const unsigned int qi = row % seq_len;
-    const unsigned int b = row / seq_len;
-    const unsigned int tid = threadIdx.x;
-    const unsigned int lane = tid & 31u;
-    const unsigned int warp = tid >> 5u;
-    const unsigned int base = ((b * num_heads + head) * seq_len) * 64u;
-    const unsigned int q_base = base + qi * 64u;
-    const float q0 = q[q_base + lane];
-    const float q1 = q[q_base + lane + 32u];
-
-    __shared__ float scores[256];
-    __shared__ float reductions[8];
-    __shared__ float scratch[128];
-    __shared__ float shared_max;
-    __shared__ float shared_denom;
-
-    float local_max = -3.402823466e+38f;
-    for (unsigned int ki = warp; ki < 256u; ki += 8u) {
-        const unsigned int k_base = base + ki * 64u;
-        // Match the generic block kernel's separate products followed by a
-        // round-to-nearest tree add.  A fused multiply-add here is fast but
-        // causes enough encoder-layer drift to be visible in final embeddings.
-        const float dot_lo = q0 * k[k_base + lane];
-        const float dot_hi = q1 * k[k_base + lane + 32u];
-        float dot = __fadd_rn(dot_lo, dot_hi);
-        #pragma unroll
-        for (unsigned int offset = 16u; offset > 0u; offset >>= 1u) {
-            dot = __fadd_rn(dot, __shfl_down_sync(0xffffffffu, dot, offset));
-        }
-        if (lane == 0u) {
-            const float score = dot * 0.125f;
-            scores[ki] = score;
-            local_max = fmaxf(local_max, score);
-        }
-    }
-
-    if (lane == 0u) reductions[warp] = local_max;
-    __syncthreads();
-    if (warp == 0u) {
-        float value = lane < 8u ? reductions[lane] : -3.402823466e+38f;
-        #pragma unroll
-        for (unsigned int offset = 16u; offset > 0u; offset >>= 1u) {
-            value = fmaxf(value, __shfl_down_sync(0xffffffffu, value, offset));
-        }
-        if (lane == 0u) shared_max = value;
-    }
-    __syncthreads();
-
-    // Preserve the generic S=256 denominator order: 128 lanes each sum two
-    // scores, then the same 128-way reduction tree.  This costs six phase
-    // barriers per row, versus seven barriers for every one of 256 keys.
-    if (tid < 128u) {
-        float denom_part = 0.0f;
-        #pragma unroll
-        for (unsigned int ki = tid; ki < 256u; ki += 128u) {
-            const float e = expf(scores[ki] - shared_max);
-            scores[ki] = e;
-            denom_part = __fadd_rn(denom_part, e);
-        }
-        scratch[tid] = denom_part;
-    }
-    __syncthreads();
-    #pragma unroll
-        for (unsigned int stride = 128u >> 1; stride > 0u; stride >>= 1) {
-        if (tid < stride) {
-            scratch[tid] = __fadd_rn(scratch[tid], scratch[tid + stride]);
-        }
-        __syncthreads();
-    }
-
-    if (tid == 0u) shared_denom = scratch[0];
-    __syncthreads();
-
-    if (tid < 64u) {
-        float acc = 0.0f;
-        #pragma unroll 4
-        for (unsigned int ki = 0u; ki < 256u; ++ki) {
-            acc += scores[ki] * v[base + ki * 64u + tid];
-        }
-        dst[q_base + tid] = acc / shared_denom;
-    }
-}
-// tile-codegen:end attention.direct.2 family
-
-// Eight-query tile of the same S=256, D=64 BERT attention.  Each warp owns a
-// query row, which removes the cross-warp hand-offs in the single-query
-// schedule and gives BERT's medium-batch prefill enough independent work to
-// fill the GPU.  The reduction tree deliberately mirrors the single-query
-// generic kernel so encoder embeddings remain bit-stable.
-template<unsigned int Queries, typename Index>
-__device__ __forceinline__ void antfly_bert_prefill_hd64_impl(
-    float* dst,
-    const float* q,
-    const float* k,
-    const float* v,
-    const long long* mask,
-    const float* bias,
-    unsigned int batch,
-    unsigned int seq_len,
-    unsigned int num_heads,
-    unsigned int head_dim,
-    unsigned int causal,
-    unsigned int has_mask,
-    unsigned int bias_mode,
-    unsigned int head_major
-) {
-    (void)mask;
-    (void)bias;
-    (void)causal;
-    (void)has_mask;
-    (void)bias_mode;
-    (void)head_major;
-
-    const Index tile_id = blockIdx.x;
-    const unsigned int tiles_per_head = 256u / Queries;
-    const Index total_tiles = static_cast<Index>(batch) * num_heads * tiles_per_head;
-    if (tile_id >= total_tiles || seq_len != 256u || head_dim != 64u || (Queries == 16u && blockDim.x != 512u)) return;
-
-    const unsigned int tid = threadIdx.x;
-    const unsigned int lane = tid & 31u;
-    const unsigned int warp = tid >> 5u;
-    const unsigned int tile = static_cast<unsigned int>(tile_id % tiles_per_head);
-    const Index tmp = tile_id / tiles_per_head;
-    const unsigned int head = static_cast<unsigned int>(tmp % num_heads);
-    const unsigned int b = static_cast<unsigned int>(tmp / num_heads);
-    const unsigned int qi = tile * Queries + warp;
-    const Index base = (static_cast<Index>(b) * num_heads + head) * 256u * 64u;
-    const Index q_base = base + qi * 64u;
-    const float q0 = q[q_base + lane];
-    const float q1 = q[q_base + lane + 32u];
-
-    __shared__ float scores[Queries][256];
-    __shared__ float kv_tile[32][64];
-    float max_score = -3.402823466e+38f;
-    for (unsigned int key_start = 0u; key_start < 256u; key_start += 32u) {
-        for (unsigned int element = tid; element < 32u * 64u; element += blockDim.x) {
-            kv_tile[element / 64u][element % 64u] = k[base + key_start * 64u + element];
-        }
-        __syncthreads();
-        #pragma unroll
-        for (unsigned int key = 0u; key < 32u; ++key) {
-            const float dot_lo = q0 * kv_tile[key][lane];
-            const float dot_hi = q1 * kv_tile[key][lane + 32u];
-            float dot = __fadd_rn(dot_lo, dot_hi);
-            #pragma unroll
-            for (unsigned int offset = 16u; offset > 0u; offset >>= 1u) {
-                dot = __fadd_rn(dot, __shfl_down_sync(0xffffffffu, dot, offset));
-            }
-            if (lane == 0u) {
-                const float score = dot * 0.125f;
-                scores[warp][key_start + key] = score;
-                max_score = fmaxf(max_score, score);
-            }
-        }
-        __syncthreads();
-    }
-    max_score = __shfl_sync(0xffffffffu, max_score, 0);
-    __syncwarp();
-
-    const unsigned int score_base = lane;
-    const float e0 = expf(scores[warp][score_base] - max_score);
-    const float e1 = expf(scores[warp][score_base + 32u] - max_score);
-    const float e2 = expf(scores[warp][score_base + 64u] - max_score);
-    const float e3 = expf(scores[warp][score_base + 96u] - max_score);
-    const float e4 = expf(scores[warp][score_base + 128u] - max_score);
-    const float e5 = expf(scores[warp][score_base + 160u] - max_score);
-    const float e6 = expf(scores[warp][score_base + 192u] - max_score);
-    const float e7 = expf(scores[warp][score_base + 224u] - max_score);
-    scores[warp][score_base] = e0;
-    scores[warp][score_base + 32u] = e1;
-    scores[warp][score_base + 64u] = e2;
-    scores[warp][score_base + 96u] = e3;
-    scores[warp][score_base + 128u] = e4;
-    scores[warp][score_base + 160u] = e5;
-    scores[warp][score_base + 192u] = e6;
-    scores[warp][score_base + 224u] = e7;
-    float denom = __fadd_rn(
-        __fadd_rn(__fadd_rn(e0, e4), __fadd_rn(e2, e6)),
-        __fadd_rn(__fadd_rn(e1, e5), __fadd_rn(e3, e7))
-    );
-    #pragma unroll
-    for (unsigned int offset = 16u; offset > 0u; offset >>= 1u) {
-        denom = __fadd_rn(denom, __shfl_down_sync(0xffffffffu, denom, offset));
-    }
-    denom = __shfl_sync(0xffffffffu, denom, 0);
-    __syncwarp();
-
-    float acc0 = 0.0f;
-    float acc1 = 0.0f;
-    for (unsigned int key_start = 0u; key_start < 256u; key_start += 32u) {
-        for (unsigned int element = tid; element < 32u * 64u; element += blockDim.x) {
-            kv_tile[element / 64u][element % 64u] = v[base + key_start * 64u + element];
-        }
-        __syncthreads();
-        #pragma unroll
-        for (unsigned int key = 0u; key < 32u; ++key) {
-            const float weight = scores[warp][key_start + key];
-            acc0 += weight * kv_tile[key][lane];
-            acc1 += weight * kv_tile[key][lane + 32u];
-        }
-        __syncthreads();
-    }
-    dst[q_base + lane] = acc0 / denom;
-    dst[q_base + lane + 32u] = acc1 / denom;
-}
-
-// tile-codegen:begin attention.f32_hd64_prefill.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void antfly_attention_f32_bert_prefill_s256_hd64_q8(ANTFLY_CUDA_DENSE_ATTENTION_PARAMS) {
-    antfly_bert_prefill_hd64_impl<8, unsigned int>(dst, q, k, v, mask, bias, batch, seq_len, num_heads, head_dim, causal, has_mask, bias_mode, head_major);
-}
-// tile-codegen:end attention.f32_hd64_prefill.0 family
 
 // Sixteen-query version of the exact q8 schedule above. It preserves every
 // per-row arithmetic and reduction order, but doubles query rows per launch
 // block to reduce grid traffic and improve occupancy on encoder prefill.
-// tile-codegen:begin attention.f32_hd64_prefill.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void antfly_attention_f32_bert_prefill_s256_hd64_q16(ANTFLY_CUDA_DENSE_ATTENTION_PARAMS) {
-    antfly_bert_prefill_hd64_impl<16, unsigned long long>(dst, q, k, v, mask, bias, batch, seq_len, num_heads, head_dim, causal, has_mask, bias_mode, head_major);
-}
-// tile-codegen:end attention.f32_hd64_prefill.1 family
 
 // Opt-in WMMA candidate for full BERT/XLM-R prefill attention. A block owns
 // 16 query rows for one [batch, head] pair and streams all 256 keys in four
@@ -3240,174 +3034,8 @@ extern "C" __global__ void antfly_attention_f32_bert_prefill_s256_hd64_q16(ANTFL
 // dominant P*V term uses f16 tensor cores and then adds the two FP32 residual
 // terms, so value/probability narrowing does not change the result. Online
 // softmax and output stay f32. This is separate from the exact q8 path above.
-// tile-codegen:begin attention.direct.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void antfly_attention_f32_bert_prefill_s256_hd64_mma(ANTFLY_CUDA_DENSE_ATTENTION_PARAMS) {
-    (void)mask;
-    (void)bias;
-    (void)causal;
-    (void)has_mask;
-    (void)bias_mode;
-    (void)head_major;
 
-    constexpr unsigned int tile_m = 16u;
-    constexpr unsigned int tile_n = 64u;
-    constexpr unsigned int dim = 64u;
-    constexpr unsigned int kv_pitch = 72u;
-    constexpr unsigned int score_pitch = 72u;
-    constexpr float attention_scale = 0.125f;
-    const unsigned long long tile_id = blockIdx.x;
-    const unsigned int tiles_per_head = 16u;
-    const unsigned long long total_tiles = static_cast<unsigned long long>(batch) * num_heads * tiles_per_head;
-    if (tile_id >= total_tiles || seq_len != 256u || head_dim != dim || blockDim.x != 256u) return;
-
-    const unsigned int tid = threadIdx.x;
-    const unsigned int lane = tid & 31u;
-    const unsigned int warp = tid >> 5u;
-    const unsigned int tile = static_cast<unsigned int>(tile_id % tiles_per_head);
-    const unsigned long long tmp = tile_id / tiles_per_head;
-    const unsigned int head = static_cast<unsigned int>(tmp % num_heads);
-    const unsigned int b = static_cast<unsigned int>(tmp / num_heads);
-    const unsigned int query_start = tile * tile_m;
-    const size_t base = (static_cast<size_t>(b) * num_heads + head) * 256u * dim;
-
-    extern __shared__ __align__(32) unsigned char mma_smem[];
-    half* kv_tile = reinterpret_cast<half*>(mma_smem) + tile_m * dim;
-    float* scores = reinterpret_cast<float*>(kv_tile + tile_n * kv_pitch);
-    float* probabilities = scores + tile_m * score_pitch;
-    half* probabilities_hi = reinterpret_cast<half*>(probabilities + tile_m * score_pitch);
-    float* value_tile = reinterpret_cast<float*>(probabilities_hi + tile_m * score_pitch);
-    float* output = value_tile + tile_n * kv_pitch;
-    __shared__ float alpha[tile_m];
-
-    for (unsigned int index = tid; index < tile_m * dim; index += blockDim.x) {
-        output[index] = 0.0f;
-    }
-    __syncthreads();
-
-    float max0 = -3.402823466e+38f;
-    float max1 = -3.402823466e+38f;
-    float denom0 = 0.0f;
-    float denom1 = 0.0f;
-
-    for (unsigned int key_start = 0u; key_start < 256u; key_start += tile_n) {
-        // One warp owns two query rows. Its lanes evaluate two score columns
-        // apiece, matching the FP32 dot-product contract of the exact path.
-        #pragma unroll
-        for (unsigned int sub = 0u; sub < 2u; ++sub) {
-            const unsigned int row = warp * 2u + sub;
-            const unsigned int ja = lane;
-            const unsigned int jb = lane + 32u;
-            float score_a = 0.0f;
-            float score_b = 0.0f;
-            #pragma unroll
-            for (unsigned int d = 0u; d < dim; ++d) {
-                const float query = q[base + (query_start + row) * dim + d];
-                score_a += query * k[base + (key_start + ja) * dim + d];
-                score_b += query * k[base + (key_start + jb) * dim + d];
-            }
-            scores[row * score_pitch + ja] = score_a;
-            scores[row * score_pitch + jb] = score_b;
-        }
-        __syncthreads();
-
-        #pragma unroll
-        for (unsigned int sub = 0u; sub < 2u; ++sub) {
-            const unsigned int row = warp * 2u + sub;
-            const unsigned int ja = lane;
-            const unsigned int jb = lane + 32u;
-            const float score_a = scores[row * score_pitch + ja] * attention_scale;
-            const float score_b = scores[row * score_pitch + jb] * attention_scale;
-            float tile_max = fmaxf(score_a, score_b);
-            #pragma unroll
-            for (unsigned int offset = 16u; offset > 0u; offset >>= 1u) {
-                tile_max = fmaxf(tile_max, __shfl_down_sync(0xffffffffu, tile_max, offset));
-            }
-            tile_max = __shfl_sync(0xffffffffu, tile_max, 0u);
-
-            float* running_max = sub == 0u ? &max0 : &max1;
-            float* running_denom = sub == 0u ? &denom0 : &denom1;
-            const float new_max = fmaxf(*running_max, tile_max);
-            const float scale_old = *running_max > -3.402823466e+38f ? expf(*running_max - new_max) : 0.0f;
-            const float p_a = expf(score_a - new_max);
-            const float p_b = expf(score_b - new_max);
-            float sum = p_a + p_b;
-            #pragma unroll
-            for (unsigned int offset = 16u; offset > 0u; offset >>= 1u) {
-                sum += __shfl_down_sync(0xffffffffu, sum, offset);
-            }
-            sum = __shfl_sync(0xffffffffu, sum, 0u);
-            *running_max = new_max;
-            *running_denom = *running_denom * scale_old + sum;
-            probabilities[row * score_pitch + ja] = p_a;
-            probabilities[row * score_pitch + jb] = p_b;
-            probabilities_hi[row * score_pitch + ja] = __float2half(p_a);
-            probabilities_hi[row * score_pitch + jb] = __float2half(p_b);
-            if (lane == 0u) alpha[row] = scale_old;
-        }
-        __syncthreads();
-
-        for (unsigned int index = tid; index < tile_m * dim; index += blockDim.x) {
-            const unsigned int row = index / dim;
-            output[index] *= alpha[row];
-        }
-        for (unsigned int index = tid; index < tile_n * dim; index += blockDim.x) {
-            const unsigned int row = index / dim;
-            const unsigned int col = index % dim;
-            const float value = v[base + (key_start + row) * dim + col];
-            kv_tile[row * kv_pitch + col] = __float2half(value);
-            value_tile[row * kv_pitch + col] = value;
-        }
-        __syncthreads();
-
-        if (warp < 4u) {
-            const unsigned int column_chunk = warp;
-            wmma::fragment<wmma::accumulator, 16, 16, 16, float> output_acc;
-            wmma::load_matrix_sync(output_acc, output + column_chunk * 16u, dim, wmma::mem_row_major);
-            ANTFLY_CUDA_WMMA_PV16_F32(
-                unsigned int kb = 0u; kb < 4u; ++kb,
-                half, output_acc, probabilities_hi + kb * 16u, score_pitch, kv_tile + (kb * 16u) * kv_pitch + column_chunk * 16u, kv_pitch)
-            wmma::store_matrix_sync(output + column_chunk * 16u, output_acc, dim, wmma::mem_row_major);
-        }
-        __syncthreads();
-
-        // Reconstruct P*V exactly with respect to the full-precision softmax
-        // probability and value: p*v = ph*vh + (p-ph)*v + ph*(v-vh).
-        // Tensor cores compute the first, dominant term; each thread owns two
-        // output columns for the two rows assigned to its warp.
-        const unsigned int row0 = warp * 2u;
-        const unsigned int row1 = row0 + 1u;
-        for (unsigned int col = lane; col < dim; col += 32u) {
-            float correction0 = 0.0f;
-            float correction1 = 0.0f;
-            #pragma unroll
-            for (unsigned int key = 0u; key < tile_n; ++key) {
-                const float p0 = probabilities[row0 * score_pitch + key];
-                const float p1 = probabilities[row1 * score_pitch + key];
-                const float ph0 = __half2float(probabilities_hi[row0 * score_pitch + key]);
-                const float ph1 = __half2float(probabilities_hi[row1 * score_pitch + key]);
-                const float value = value_tile[key * kv_pitch + col];
-                const float value_hi = __half2float(kv_tile[key * kv_pitch + col]);
-                correction0 += (p0 - ph0) * value + ph0 * (value - value_hi);
-                correction1 += (p1 - ph1) * value + ph1 * (value - value_hi);
-            }
-            output[row0 * dim + col] += correction0;
-            output[row1 * dim + col] += correction1;
-        }
-        __syncthreads();
-    }
-
-    const unsigned int row0 = warp * 2u;
-    const unsigned int row1 = row0 + 1u;
-    const float inv_denom0 = denom0 > 0.0f ? 1.0f / denom0 : 0.0f;
-    const float inv_denom1 = denom1 > 0.0f ? 1.0f / denom1 : 0.0f;
-    for (unsigned int col = lane; col < dim; col += 32u) {
-        dst[base + (query_start + row0) * dim + col] = output[row0 * dim + col] * inv_denom0;
-        dst[base + (query_start + row1) * dim + col] = output[row1 * dim + col] * inv_denom1;
-    }
-}
-// tile-codegen:end attention.direct.3 family
-
-// tile-codegen:begin attention.direct.4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:begin attention.direct.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_cross_attention_f32(
     float* dst,
     const float* q,
@@ -3463,9 +3091,9 @@ extern "C" __global__ void antfly_cross_attention_f32(
     }
     dst[idx] = denom > 0.0f ? acc / denom : 0.0f;
 }
-// tile-codegen:end attention.direct.4 family
+// tile-codegen:end attention.direct.1 family
 
-// tile-codegen:begin attention.direct.5 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:begin attention.direct.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_cross_attention_q1_f32(
     float* dst,
     const float* q,
@@ -3550,7 +3178,7 @@ extern "C" __global__ void antfly_cross_attention_q1_f32(
         dst[dst_idx] = denom > 0.0f ? acc / denom : 0.0f;
     }
 }
-// tile-codegen:end attention.direct.5 family
+// tile-codegen:end attention.direct.2 family
 
 // tile-codegen:begin tensor.layout.direct.12 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_token_to_nchw_f32(ANTFLY_CUDA_TOKEN_TO_NCHW_F32_PARAMS) {
@@ -3624,7 +3252,7 @@ extern "C" __global__ void antfly_unpad_windows_f32(ANTFLY_CUDA_PACK_WINDOWS_F32
 }
 // tile-codegen:end tensor.layout.direct.15 family
 
-// tile-codegen:begin attention.direct.6 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:begin attention.direct.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_channel_scores_softmax_f32(
     float* scores,
     const float* qkv,
@@ -3707,9 +3335,9 @@ extern "C" __global__ void antfly_channel_scores_softmax_f32(
         scores[score_idx] = denom > 0.0f ? row_scores[tid] / denom : 0.0f;
     }
 }
-// tile-codegen:end attention.direct.6 family
+// tile-codegen:end attention.direct.3 family
 
-// tile-codegen:begin attention.direct.7 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:begin attention.direct.4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_channel_apply_f32(
     float* dst,
     const float* qkv,
@@ -3738,7 +3366,7 @@ extern "C" __global__ void antfly_channel_apply_f32(
     }
     dst[idx] = acc;
 }
-// tile-codegen:end attention.direct.7 family
+// tile-codegen:end attention.direct.4 family
 
 __device__ float antfly_load_tail_weight_f32(const void* ptr, unsigned int dtype, unsigned int offset) {
     if (dtype == 1u) return __half2float(reinterpret_cast<const __half*>(ptr)[offset]);
@@ -4072,7 +3700,7 @@ extern "C" __global__ void antfly_rms_norm_heads_rope_decode_scalars_f32(ANTFLY_
 }
 // tile-codegen:end reduce.rope.4 family
 
-// tile-codegen:begin attention.direct.8 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:begin attention.direct.5 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_gqa_attention_f32(
     float* dst,
     const float* q,
@@ -4150,7 +3778,7 @@ extern "C" __global__ void antfly_gqa_attention_f32(
 
     dst[idx] = denom > 0.0f ? acc / denom : 0.0f;
 }
-// tile-codegen:end attention.direct.8 family
+// tile-codegen:end attention.direct.5 family
 
 // tile-codegen:begin attention.gqa_fast family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_gqa_attention_decode_scalars_fast_f32(
@@ -8665,7 +8293,7 @@ __device__ __forceinline__ void antfly_tq_fast_online_impl(ANTFLY_CUDA_PAGED_ATT
     }
 }
 
-// tile-codegen:begin attention.direct.9 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:begin attention.direct.6 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_gqa_attention_decode_turboquant_fast_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
     if (decode_scalars != 0) {
         ANTFLY_DECODE_REPLAY_TOTAL(decode_scalars)
@@ -8700,7 +8328,7 @@ extern "C" __global__ void antfly_gqa_attention_decode_turboquant_fast_f32(ANTFL
     unsigned int q_base = head * head_dim;
     antfly_tq_fast_online_impl(dst, q, k, v, block_table, attn_or_mask, bias, batch, q_seq_len, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, total_sequence_len, mask_len, bias_mode, key_row_bytes, base_key_row_bytes, value_row_bytes, block_count, page_size_tokens, format, value_format, physical_token_capacity, decode_scalars, lane, q_base, kv_head, key_start, key_end);
 }
-// tile-codegen:end attention.direct.9 family
+// tile-codegen:end attention.direct.6 family
 
 // tile-codegen:begin attention.gqa_decode_wide.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_gqa_attention_decode_turboquant_wide_f32(
@@ -9021,7 +8649,7 @@ extern "C" __global__ void __launch_bounds__(256) antfly_decode_attention_f16_co
 }
 // tile-codegen:end attention.decode_shared_cuda.1 family
 
-// tile-codegen:begin attention.direct.10 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:begin attention.direct.7 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_gqa_attention_prefill_turboquant_fast_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
     (void)attn_or_mask;
     (void)bias;
@@ -9064,7 +8692,7 @@ extern "C" __global__ void antfly_gqa_attention_prefill_turboquant_fast_f32(ANTF
     unsigned int q_base = (b * q_seq_len + qi) * q_hidden + head * head_dim;
     antfly_tq_fast_online_impl(dst, q, k, v, block_table, attn_or_mask, bias, batch, q_seq_len, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, total_sequence_len, mask_len, bias_mode, key_row_bytes, base_key_row_bytes, value_row_bytes, block_count, page_size_tokens, format, value_format, physical_token_capacity, decode_scalars, lane, q_base, kv_head, key_start, key_end);
 }
-// tile-codegen:end attention.direct.10 family
+// tile-codegen:end attention.direct.7 family
 
 // Exact-F16 paged GQA prefill candidate. One CTA owns a 16-query tile for a
 // single query head. Keys are visited once in chronological order and reused
@@ -9072,7 +8700,7 @@ extern "C" __global__ void antfly_gqa_attention_prefill_turboquant_fast_f32(ANTF
 // dimension, preserving the established fast kernel's F32 block-reduction
 // topology while avoiding both BF16 staging and K/V tile regrouping.
 // Grid: (num_heads, ceil(q_seq_len / 16)); blockDim.x = head_dim (256 or 512).
-// tile-codegen:begin attention.direct.11 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:begin attention.direct.8 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_gqa_attention_prefill_tiled_f16_exact_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
     (void)attn_or_mask;
     (void)bias;
@@ -9217,14 +8845,14 @@ extern "C" __global__ void antfly_gqa_attention_prefill_tiled_f16_exact_f32(ANTF
         }
     }
 }
-// tile-codegen:end attention.direct.11 family
+// tile-codegen:end attention.direct.8 family
 
 // Raw-F16 warp-tiled GQA prefill candidate. Eight warps own two queries each.
 // For every 32-key span, lanes compute QK scores independently in parallel,
 // then replay those scores and raw F16 values in chronological key order so
 // online-softmax/PV semantics never depend on a BF16 staging tile.
 // Grid: (num_heads, ceil(q_seq_len / 16)); blockDim.x = 256.
-// tile-codegen:begin attention.direct.12 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:begin attention.direct.9 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_gqa_attention_prefill_tiled_f16_warp_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
     (void)attn_or_mask;
     (void)bias;
@@ -9372,7 +9000,7 @@ extern "C" __global__ void antfly_gqa_attention_prefill_tiled_f16_warp_f32(ANTFL
         }
     }
 }
-// tile-codegen:end attention.direct.12 family
+// tile-codegen:end attention.direct.9 family
 
 // Tiled prefill attention over turboquant pages. Each warp owns TWO query
 // rows (TILE_M = 16 rows per block, 8 warps) so every K/V element staged
@@ -9389,7 +9017,7 @@ __device__ __forceinline__ float antfly_bf16_bits_to_f32(unsigned short bits) {
     return __uint_as_float(((unsigned int)bits) << 16);
 }
 
-// tile-codegen:begin attention.direct.13 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:begin attention.direct.10 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_gqa_attention_prefill_turboquant_tiled_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
     (void)attn_or_mask;
     (void)bias;
@@ -9621,7 +9249,7 @@ extern "C" __global__ void antfly_gqa_attention_prefill_turboquant_tiled_f32(ANT
         }
     }
 }
-// tile-codegen:end attention.direct.13 family
+// tile-codegen:end attention.direct.10 family
 
 // Tensor-core (wmma f16, 16x16x16) variant of the tiled prefill kernel.
 // One block handles 16 query rows for one head; keys stream through shared
@@ -9634,12 +9262,12 @@ extern "C" __global__ void antfly_gqa_attention_prefill_turboquant_tiled_f32(ANT
 // are post-norm and P is in [0,1], where f16 carries more mantissa than
 // bf16. Requires the >48KB dynamic-smem opt-in on the function (65280 bytes
 // at head_dim 256); host code sets CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE.
-// tile-codegen:begin attention.direct.14 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:begin attention.direct.11 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_gqa_attention_prefill_turboquant_mma_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
 #define ANTFLY_TQ_MMA_PREFILL_ROWS 16u
 #include "../kernels/tq_mma_prefill.cuh"
 }
-// tile-codegen:end attention.direct.14 family
+// tile-codegen:end attention.direct.11 family
 
 // TILE_M=32 variant of the tensor-core prefill kernel (head_dim <= 256,
 // sm80+ shared-memory budget: 320*head_dim + 14848 bytes, 96768 at 256).
@@ -9648,28 +9276,28 @@ extern "C" __global__ void antfly_gqa_attention_prefill_turboquant_mma_f32(ANTFL
 // 32x64 score matrix (m-chunk = warp/4, n-chunk = warp%4), then four query
 // rows for the online softmax, then 2*(head_dim/16) output tiles round-robin
 // for O += P*V.
-// tile-codegen:begin attention.direct.15 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:begin attention.direct.12 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_gqa_attention_prefill_turboquant_mma_m32_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
 #define ANTFLY_TQ_MMA_PREFILL_ROWS 32u
 #include "../kernels/tq_mma_prefill.cuh"
 }
-// tile-codegen:end attention.direct.15 family
+// tile-codegen:end attention.direct.12 family
 
-// tile-codegen:begin attention.direct.32 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:begin attention.direct.26 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_gqa_attention_prefill_turbo3_mma_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
 #define ANTFLY_TQ_MMA_RESIDUAL 1
 #define ANTFLY_TQ_MMA_PREFILL_ROWS 16u
 #include "../kernels/tq_mma_prefill.cuh"
 }
-// tile-codegen:end attention.direct.32 family
+// tile-codegen:end attention.direct.26 family
 
-// tile-codegen:begin attention.direct.33 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:begin attention.direct.27 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_gqa_attention_prefill_turbo3_mma_m32_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
 #define ANTFLY_TQ_MMA_RESIDUAL 1
 #define ANTFLY_TQ_MMA_PREFILL_ROWS 32u
 #include "../kernels/tq_mma_prefill.cuh"
 }
-// tile-codegen:end attention.direct.33 family
+// tile-codegen:end attention.direct.27 family
 
 // Opt-in E4B F16 decode: independent warp softmax avoids per-key CTA barriers.
 // Each CTA emits the existing split-attention partial ABI. Window-relative
@@ -10035,7 +9663,7 @@ template <unsigned HeadDim, unsigned Group> __device__ __forceinline__ void antf
     }
 }
 
-// tile-codegen:begin attention.direct.37 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:begin attention.direct.31 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void __launch_bounds__(256, 3) antfly_gqa_attention_decode_f16_staged_group_stage1_f32(
     float* partial_acc,
     float* partial_meta,
@@ -10079,9 +9707,9 @@ extern "C" __global__ void __launch_bounds__(256, 3) antfly_gqa_attention_decode
     else if (head_dim == 512 && group == 8) ANTFLY_STAGED_GROUP_STAGE1(512, 8);
 #undef ANTFLY_STAGED_GROUP_STAGE1
 }
-// tile-codegen:end attention.direct.37 family
+// tile-codegen:end attention.direct.31 family
 
-// tile-codegen:begin attention.direct.29 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:begin attention.direct.24 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_gqa_attention_decode_f16_warp_stage1_f32(
     float* partial_acc,
     float* partial_meta,
@@ -10111,7 +9739,7 @@ extern "C" __global__ void antfly_gqa_attention_decode_f16_warp_stage1_f32(
     else if (head_dim == 512) antfly_gqa_attention_decode_f16_warp_stage1_body<512>(partial_acc, partial_meta, q, k, v, block_table, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, key_row_bytes, value_row_bytes, block_count, page_size_tokens, format, value_format, physical_token_capacity, decode_scalars, chunk_size, chunk_count);
 }
 
-// tile-codegen:end attention.direct.29 family
+// tile-codegen:end attention.direct.24 family
 
 
 // The online update and split publication are one schedule; the identity
@@ -10192,25 +9820,25 @@ __device__ __forceinline__ void antfly_tq_split_stage1_impl(ANTFLY_CUDA_TQ_SPLIT
     }
 }
 
-// tile-codegen:begin attention.direct.34 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:begin attention.direct.28 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_gqa_attention_decode_turbo3_split_stage1_f32(ANTFLY_CUDA_TQ_SPLIT_STAGE1_PARAMS) {
     antfly_tq_split_stage1_impl<false, true>(partial_acc, partial_meta, q, k, v, block_table, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, key_row_bytes, value_row_bytes, block_count, page_size_tokens, format, value_format, physical_token_capacity, decode_scalars, chunk_size, chunk_count);
 }
-// tile-codegen:end attention.direct.34 family
+// tile-codegen:end attention.direct.28 family
 
-// tile-codegen:begin attention.direct.16 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:begin attention.direct.13 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_gqa_attention_decode_turboquant_split_stage1_f32(ANTFLY_CUDA_TQ_SPLIT_STAGE1_PARAMS) {
     antfly_tq_split_stage1_impl<false >(partial_acc, partial_meta, q, k, v, block_table, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, key_row_bytes, value_row_bytes, block_count, page_size_tokens, format, value_format, physical_token_capacity, decode_scalars, chunk_size, chunk_count);
 }
-// tile-codegen:end attention.direct.16 family
+// tile-codegen:end attention.direct.13 family
 
-// tile-codegen:begin attention.direct.17 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:begin attention.direct.14 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_gqa_attention_decode_turboquant_split_stage1_polar4_int8_identity_f32(ANTFLY_CUDA_TQ_SPLIT_STAGE1_PARAMS) {
     antfly_tq_split_stage1_impl<true >(partial_acc, partial_meta, q, k, v, block_table, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, key_row_bytes, value_row_bytes, block_count, page_size_tokens, format, value_format, physical_token_capacity, decode_scalars, chunk_size, chunk_count);
 }
-// tile-codegen:end attention.direct.17 family
+// tile-codegen:end attention.direct.14 family
 
-// tile-codegen:begin attention.direct.18 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:begin attention.direct.15 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_gqa_attention_decode_turboquant_split_stage2_f32(
     float* dst,
     const float* partial_acc,
@@ -10270,9 +9898,9 @@ extern "C" __global__ void antfly_gqa_attention_decode_turboquant_split_stage2_f
         dst[head * head_dim + lane] = shared_denom > 0.0f ? acc / shared_denom : 0.0f;
     }
 }
-// tile-codegen:end attention.direct.18 family
+// tile-codegen:end attention.direct.15 family
 
-// tile-codegen:begin attention.direct.19 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:begin attention.direct.16 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_gqa_attention_decode_turboquant_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
     if (decode_scalars != 0) {
         ANTFLY_DECODE_REPLAY_TOTAL(decode_scalars)
@@ -10486,7 +10114,7 @@ extern "C" __global__ void antfly_gqa_attention_decode_turboquant_f32(ANTFLY_CUD
         dst[out_idx] = shared_denom > 0.0f ? acc / shared_denom : 0.0f;
     }
 }
-// tile-codegen:end attention.direct.19 family
+// tile-codegen:end attention.direct.16 family
 
 __device__ float antfly_q8_0_value_broadcast_scale(const unsigned char* bp, unsigned int lane) {
     float d = 0.0f;
@@ -16807,7 +16435,7 @@ score += qd * kd + qd * k_r[rel_base + d] + q_r[rel_base + d] * kd;
 // One block owns one (batch, head, query) row. Scores are computed once per
 // key and shared by every output channel; the legacy kernel recomputed all
 // three DeBERTa dot products twice for every channel.
-// tile-codegen:begin attention.direct.20 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:begin attention.direct.17 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_deberta_attention_f32(ANTFLY_CUDA_DEBERTA_ATTENTION_F32_PARAMS) {
     unsigned int row = blockIdx.x;
     unsigned int qi = row % seq_len;
@@ -16876,7 +16504,7 @@ extern "C" __global__ void antfly_deberta_attention_f32(ANTFLY_CUDA_DEBERTA_ATTE
         dst[(b * seq_len + qi) * hidden + head_off + d] = denom > 0.0f ? acc / denom : 0.0f;
     }
 }
-// tile-codegen:end attention.direct.20 family
+// tile-codegen:end attention.direct.17 family
 
 // Training kernels intentionally use FP32 state.  They share the inference
 // stream, so graph outputs, accumulated gradients, clipping and AdamW updates
@@ -17620,7 +17248,7 @@ extern "C" __global__ void antfly_deberta_attention_backward_f32(ANTFLY_CUDA_DEB
 // keeps the normalized probabilities in shared memory, then cooperatively
 // applies V.  GLiNER2's 64-wide heads and <=512-token encoder inputs fit the
 // fixed shared-memory tile; other shapes retain the general implementation.
-// tile-codegen:begin attention.direct.21 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:begin attention.direct.18 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_deberta_attention_fused_f32(ANTFLY_CUDA_DEBERTA_ATTENTION_PARAMS) {
     constexpr unsigned int kThreads = 256u;
     constexpr unsigned int kWarps = kThreads / 32u;
@@ -17716,13 +17344,13 @@ partial += q_r[rel_base + j] * k_value;
         dst[(b * seq_len + qi) * hidden + head_off + tid] = denom > 0.0f ? acc / denom : 0.0f;
     }
 }
-// tile-codegen:end attention.direct.21 family
+// tile-codegen:end attention.direct.18 family
 
 // FP32 streaming DeBERTa attention: eight independent query warps per block.
 // Keep Q and online-softmax accumulators in registers. No reduced-precision
 // conversion or shared score tile is needed. The exact Decide CUDA profile
 // selects this route; other profiles retain their existing attention dispatch.
-// tile-codegen:begin attention.direct.30 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:begin attention.direct.25 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_deberta_attention_stream_f32(
     float* dst,
     const float* q,
@@ -17801,59 +17429,8 @@ score += qr1 * k1;
     dst[q_base + lane + 32u] = value1 * inv_sum;
 }
 
-// tile-codegen:end attention.direct.30 family
+// tile-codegen:end attention.direct.25 family
 
-// tile-codegen:begin attention.direct.31 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void antfly_head_major_attention_f32(ANTFLY_CUDA_HEAD_MAJOR_ATTENTION_PARAMS) {
-    extern __shared__ float probabilities[];
-    __shared__ float denominator;
-    const unsigned int row = blockIdx.x;
-    const unsigned int head_batch = row / query_rows;
-    const unsigned int query = row % query_rows;
-    const unsigned int lane = threadIdx.x % 32u;
-    const unsigned int warp = threadIdx.x / 32u;
-    const size_t key_base = (size_t)head_batch * key_rows * head_dim;
-    const size_t bias_base = (size_t)(head_batch / heads) * bias_batch_stride
-        + (size_t)(head_batch % heads) * bias_head_stride + (size_t)query * bias_query_stride;
-    for (unsigned int key = warp; key < key_rows; key += 4u) {
-        float dot = 0.0f;
-        for (unsigned int d = lane; d < head_dim; d += 32u) {
-            const size_t key_index = key_contract_last
-                ? (size_t)key * head_dim + d
-                : (size_t)d * key_rows + key;
-            dot += q[(size_t)row * head_dim + d] * k[key_base + key_index];
-        }
-        dot = antfly_warp_reduce_sum_f32(dot);
-        if (lane == 0u) {
-            float score = __fmul_rn(dot, score_scale);
-            if (bias != nullptr) score += bias[bias_base + (size_t)key * bias_key_stride];
-            probabilities[key] = score;
-        }
-    }
-    __syncthreads();
-    // Match the primitive softmax's ordered denominator reduction.
-    if (threadIdx.x == 0u) {
-        float max_score = -3.402823466e+38f;
-        for (unsigned int key = 0; key < key_rows; ++key) max_score = fmaxf(max_score, probabilities[key]);
-        float sum = 0.0f;
-        for (unsigned int key = 0; key < key_rows; ++key) {
-            const float weight = expf(probabilities[key] - max_score);
-            probabilities[key] = weight;
-            sum += weight;
-        }
-        denominator = sum;
-    }
-    __syncthreads();
-    for (unsigned int key = threadIdx.x; key < key_rows; key += blockDim.x) probabilities[key] /= denominator;
-    __syncthreads();
-    for (unsigned int d = threadIdx.x; d < head_dim; d += blockDim.x) {
-        float value = 0.0f;
-        for (unsigned int key = 0; key < key_rows; ++key)
-            value += probabilities[key] * v[key_base + (size_t)key * head_dim + d];
-        output[(size_t)row * head_dim + d] = value;
-    }
-}
-// tile-codegen:end attention.direct.31 family
 
 
 // FP16-storage DeBERTa-v3 encoder prefill attention.  Unlike the F32 fused
@@ -17869,7 +17446,7 @@ extern "C" __global__ void antfly_head_major_attention_f32(ANTFLY_CUDA_HEAD_MAJO
 // and k).  They are therefore evaluated with coalesced half loads and FP32
 // accumulation.  Tensor-core score/PV candidates belong in a separate
 // materialized-score schedule; this streaming route is the latency baseline.
-// tile-codegen:begin attention.direct.22 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:begin attention.direct.19 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_deberta_attention_stream_f16(ANTFLY_CUDA_DEBERTA_ATTENTION_STREAM_F16_PARAMS) {
     constexpr unsigned int kWarpsPerBlock = 8u;
     constexpr unsigned int kHeadDim = 64u;
@@ -17927,7 +17504,7 @@ extern "C" __global__ void antfly_deberta_attention_stream_f16(ANTFLY_CUDA_DEBER
     dst[q_base + lane] = value0 * inv_sum;
     dst[q_base + lane + 32u] = value1 * inv_sum;
 }
-// tile-codegen:end attention.direct.22 family
+// tile-codegen:end attention.direct.19 family
 
 // Generated tensor-core schedule for DeBERTa-v3 encoder prefill.  A CTA owns
 // sixteen query rows of one [batch, head] matrix and streams 32-key blocks.
@@ -17944,12 +17521,12 @@ extern "C" __global__ void antfly_deberta_attention_stream_f16(ANTFLY_CUDA_DEBER
 // correctness fallback for all other shapes.
 
 
-// tile-codegen:begin attention.direct.23 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:begin attention.direct.20 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ __launch_bounds__(256) void antfly_deberta_attention_tc_f16_m16n32(ANTFLY_CUDA_DEBERTA_ATTENTION_PARAMS) {
     constexpr unsigned int QueryTile = 16u, KeyTile = 32u;
 #include "../kernels/relative_attention_tensor_tiles.cuh"
 }
-// tile-codegen:end attention.direct.23 family
+// tile-codegen:end attention.direct.20 family
 
 // Larger-query generated tensor-core DeBERTa prefill schedule.  The M16xN32
 // variant above minimizes per-CTA shared memory, but it rereads every K/V row
@@ -17957,12 +17534,12 @@ extern "C" __global__ __launch_bounds__(256) void antfly_deberta_attention_tc_f1
 // tensor-core work while halving CTA count and K/V rereads.  Its 42 KiB static
 // shared footprint remains below the portable 48 KiB limit, so it needs no
 // occupancy or shared-memory carveout API special case on SM80+.
-// tile-codegen:begin attention.direct.24 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:begin attention.direct.21 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ __launch_bounds__(256) void antfly_deberta_attention_tc_f16_m32n16(ANTFLY_CUDA_DEBERTA_ATTENTION_PARAMS) {
     constexpr unsigned int QueryTile = 32u, KeyTile = 16u;
 #include "../kernels/relative_attention_tensor_tiles.cuh"
 }
-// tile-codegen:end attention.direct.24 family
+// tile-codegen:end attention.direct.21 family
 
 // Pack graph-layout [B, S, H, D] tensors into the head-major layout consumed
 // by strided-batched tensor-core GEMMs. Relative projections are intentionally
@@ -19239,22 +18816,94 @@ extern "C" __global__ void antfly_row_softmax_f32_vec4_block1024(
 
 // Laya inference kernels. Keep outside compiler-owned generated regions.
 // tile-codegen:begin attention.block.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void antfly_laya_local_attention_f32(
-    float* dst,
-    const float* q,
-    const float* k,
-    const float* v,
-    const long long* mask,
-    unsigned int batch,
-    unsigned int seq_len,
-    unsigned int num_heads,
-    unsigned int head_dim,
-    unsigned int radius
-) {
-    constexpr bool Local = true;
-    const unsigned int head_major = 0u, causal = 0u, has_mask = 1u, bias_mode = 0u;
-    const float* bias = nullptr;
-#include "../kernels/block_local_attention.cuh"
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#ifndef ANTFLY_TILE_ATTENTION_EX_PARAMS
+#define ANTFLY_TILE_ATTENTION_EX_PARAMS
+struct antfly_tile_attention_ex_params { unsigned int batch; unsigned int tq; unsigned int tk; unsigned int heads; unsigned int ld_q; unsigned int ld_k; unsigned int ld_v; unsigned int ld_o; unsigned int causal; unsigned int q_offset; unsigned int window; unsigned int relative_max; unsigned int bias_batch; unsigned int bias_head; unsigned int bias_query; unsigned int bias_key; unsigned int splits; unsigned int head_dim; unsigned int bias_present; float scale; };
+#endif
+extern "C" __global__ void __launch_bounds__(128) antfly_attention_dense_rows_f32_head_major(const float *__restrict__ q,
+    const float *__restrict__ k,
+    const float *__restrict__ v,
+    float *__restrict__ out,
+    const long long *__restrict__ mask,
+    const float *__restrict__ bias,
+    const antfly_tile_attention_ex_params p) {
+    const uint3 tg = blockIdx;
+    const unsigned int tid = threadIdx.x, lane = tid & 31u, sg = tid >> 5u;
+    (void)lane; (void)sg;
+    const unsigned int i = tg.x;
+    const unsigned int h = tg.y;
+    const unsigned int b = tg.z;
+    if (h >= p.heads || b >= p.batch) return;
+    const unsigned int g = h;
+    const unsigned int q_len = p.tq;
+    const unsigned int k_len = p.tk;
+    (void)g; (void)k_len;
+    if (i >= q_len) return;
+    const unsigned int qpos = p.q_offset + i;
+    (void)qpos;
+    unsigned int key_begin = 0u;
+    unsigned int key_end = k_len;
+    if ((p.causal != 0u) && qpos + 1u < key_end) key_end = qpos + 1u;
+    if (p.window < k_len) {
+        key_begin = qpos > p.window ? qpos - p.window : 0u;
+        if (qpos + p.window + 1u < key_end) key_end = qpos + p.window + 1u;
+    }
+    if (key_begin > key_end) key_begin = key_end;
+    if (key_end - key_begin > 512u) return;
+    extern __shared__ float scores[];
+    __shared__ float row_stats[2];
+    __shared__ float tree[128];
+    __shared__ float dot_tree[128];
+    for (unsigned int j = key_begin; j < key_end; ++j) {
+        const bool valid = (true && (!mask || mask[(b * p.tk + j)] != 0));
+        float part = 0.0f;
+        if (valid) for (unsigned int x = tid; x < p.head_dim; x += 128u) part += q[((b * p.heads + h) * p.tq + i) * p.head_dim + x] * k[((b * p.heads + g) * p.tk + j) * p.head_dim + x];
+        dot_tree[tid] = part;
+        __syncthreads();
+        for (unsigned int stride = 64u; stride > 0u; stride >>= 1u) {
+            if (tid < stride) dot_tree[tid] = (dot_tree[tid] + dot_tree[tid + stride]);
+            __syncthreads();
+        }
+        if (tid == 0u) {
+            float sc = valid ? __fmul_rn(dot_tree[0], rsqrtf((float)p.head_dim)) : (__int_as_float(0xff800000));
+            if (valid && p.bias_present != 0u) sc += bias[b * p.bias_batch + h * p.bias_head + i * p.bias_query + j * p.bias_key];
+            scores[j - key_begin] = sc;
+        }
+        __syncthreads();
+    }
+    if (tid < 128u) {
+        float x = (__int_as_float(0xff800000));
+        for (unsigned int j = key_begin + tid; j < key_end; j += 128u) x = fmaxf(x, scores[j - key_begin]);
+        tree[tid] = x;
+    }
+    __syncthreads();
+    for (unsigned int stride = 64u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) tree[tid] = fmaxf(tree[tid], tree[tid + stride]);
+        __syncthreads();
+    }
+    if (tid == 0u) row_stats[0] = tree[0];
+    __syncthreads();
+    const float row_max = row_stats[0];
+    if (tid < 128u) {
+        float x = 0.0f;
+        for (unsigned int j = key_begin + tid; j < key_end; j += 128u) { const float pr = (isfinite(row_max) ? expf((scores[j - key_begin] - row_max)) : 0.0f); scores[j - key_begin] = pr; x = (x + pr); }
+        tree[tid] = x;
+    }
+    __syncthreads();
+    for (unsigned int stride = 64u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) tree[tid] = (tree[tid] + tree[tid + stride]);
+        __syncthreads();
+    }
+    if (tid == 0u) row_stats[1] = tree[0];
+    __syncthreads();
+    const float row_sum = row_stats[1];
+    for (unsigned int e = tid; e < p.head_dim; e += 128u) {
+        float acc = 0.0f;
+        for (unsigned int j = key_begin; j < key_end; ++j) acc += scores[j - key_begin] * v[((b * p.heads + g) * p.tk + j) * p.head_dim + e];
+        out[((b * p.heads + h) * p.tq + i) * p.head_dim + e] = (row_sum > 0.0f ? (acc / row_sum) : 0.0f);
+    }
 }
 // tile-codegen:end attention.block.1 family
 
@@ -19295,79 +18944,2368 @@ extern "C" __global__ void antfly_laya_action_features_f32(
 }
 // tile-codegen:end sequence.transforms.direct.3 family
 
-// Four warps score independent keys. No block barrier inside the key loop.
-// All reductions and activations remain FP32; no tensor-core narrowing.
-template<unsigned int MaxSequence, bool CompactScores>
-__device__ __forceinline__ void antfly_small_warp_attention_impl(float* dst, const float* q, const float* k, const float* v,
-    const long long* mask, unsigned int batch, unsigned int seq,
-    unsigned int heads, unsigned int dim, unsigned int radius, float* scores){
-    const unsigned int row = blockIdx.x;
-    if (row >= batch * seq * heads || seq == 0u || seq > MaxSequence ||
-        (dim != 64u && dim != 128u) || blockDim.x != 128u) return;
-    const unsigned int tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5u;
-    const unsigned int head = row % heads, qi = (row / heads) % seq;
-    const unsigned int b = row / (heads * seq), hidden = heads * dim;
-    const unsigned int base = (b * seq + qi) * hidden + head * dim;
-    const unsigned int begin = qi > radius ? qi - radius : 0u;
-    const unsigned int end = radius >= seq - 1u - qi ? seq : qi + radius + 1u;
-    float query[4];
-    #pragma unroll
-    for (unsigned int j = 0; j < 4u; ++j)
-        query[j] = lane + j * 32u < dim ? q[base + lane + j * 32u] : 0.0f;
+// tile-codegen:begin attention.warp family (do not edit; run: zig build tile-kernel-codegen -- --write)
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#ifndef ANTFLY_TILE_ATTENTION_EX_PARAMS
+#define ANTFLY_TILE_ATTENTION_EX_PARAMS
+struct antfly_tile_attention_ex_params { unsigned int batch; unsigned int tq; unsigned int tk; unsigned int heads; unsigned int ld_q; unsigned int ld_k; unsigned int ld_v; unsigned int ld_o; unsigned int causal; unsigned int q_offset; unsigned int window; unsigned int relative_max; unsigned int bias_batch; unsigned int bias_head; unsigned int bias_query; unsigned int bias_key; unsigned int splits; unsigned int head_dim; unsigned int bias_present; float scale; };
+#endif
+extern "C" __global__ void __launch_bounds__(128) antfly_attention_window_rows_f32(const float *__restrict__ q,
+    const float *__restrict__ k,
+    const float *__restrict__ v,
+    float *__restrict__ out,
+    const long long *__restrict__ mask,
+    const antfly_tile_attention_ex_params p) {
+    const uint3 tg = blockIdx;
+    const unsigned int tid = threadIdx.x, lane = tid & 31u, sg = tid >> 5u;
+    (void)lane; (void)sg;
+    const unsigned int i = tg.x;
+    const unsigned int h = tg.y;
+    const unsigned int b = tg.z;
+    if (h >= p.heads || b >= p.batch) return;
+    const unsigned int g = h;
+    const unsigned int q_len = p.tq;
+    const unsigned int k_len = p.tk;
+    (void)g; (void)k_len;
+    if (i >= q_len) return;
+    const unsigned int qpos = p.q_offset + i;
+    (void)qpos;
+    unsigned int key_begin = 0u;
+    unsigned int key_end = k_len;
+    if (p.window < k_len) {
+        key_begin = qpos > p.window ? qpos - p.window : 0u;
+        if (qpos + p.window + 1u < key_end) key_end = qpos + p.window + 1u;
+    }
+    if (key_begin > key_end) key_begin = key_end;
+    if (key_end - key_begin > 8192u) return;
+    extern __shared__ float scores[];
     __shared__ float partial[4];
-    __shared__ float maximum, denominator;
-    for (unsigned int ki = begin + warp; ki < end; ki += 4u) {
-        const bool valid = !mask || mask[b * seq + ki] != 0ll;
-        float dot = 0.0f;
-        if (valid) {
-            const unsigned int kb = (b * seq + ki) * hidden + head * dim;
-            #pragma unroll
-            for (unsigned int j = 0; j < 4u; ++j)
-                if (lane + j * 32u < dim) dot += query[j] * k[kb + lane + j * 32u];
+    __shared__ float row_stats[2];
+    float qv[4];
+    qv[0] = (lane + 0u < p.head_dim) ? q[(b * p.tq + i) * p.ld_q + h * p.head_dim + lane + 0u] : 0.0f;
+    qv[1] = (lane + 32u < p.head_dim) ? q[(b * p.tq + i) * p.ld_q + h * p.head_dim + lane + 32u] : 0.0f;
+    qv[2] = (lane + 64u < p.head_dim) ? q[(b * p.tq + i) * p.ld_q + h * p.head_dim + lane + 64u] : 0.0f;
+    qv[3] = (lane + 96u < p.head_dim) ? q[(b * p.tq + i) * p.ld_q + h * p.head_dim + lane + 96u] : 0.0f;
+    for (unsigned int j = key_begin + sg; j < key_end; j += 4u) {
+        const bool valid = (true && (!mask || mask[(b * p.tk + j)] != 0));
+        float part = 0.0f;
+        if (lane + 0u < p.head_dim) part += qv[0] * k[(b * p.tk + j) * p.ld_k + g * p.head_dim + lane + 0u];
+        if (lane + 32u < p.head_dim) part += qv[1] * k[(b * p.tk + j) * p.ld_k + g * p.head_dim + lane + 32u];
+        if (lane + 64u < p.head_dim) part += qv[2] * k[(b * p.tk + j) * p.ld_k + g * p.head_dim + lane + 64u];
+        if (lane + 96u < p.head_dim) part += qv[3] * k[(b * p.tk + j) * p.ld_k + g * p.head_dim + lane + 96u];
+        if (!valid) part = 0.0f;
+        for (unsigned int off = 16u; off > 0u; off >>= 1u) part = (part + __shfl_down_sync(0xffffffffu, part, off));
+        if (lane == 0u) {
+            float sc = valid ? (part * rsqrtf((float)p.head_dim)) : (__int_as_float(0xff800000));
+            scores[j - key_begin] = sc;
         }
-        for (unsigned int shift = 16u; shift; shift >>= 1u)
-            dot += __shfl_down_sync(0xffffffffu, dot, shift);
-        if (lane == 0u) scores[ki - (CompactScores ? begin : 0u)] = valid ? dot * rsqrtf((float)dim) : -INFINITY;
     }
     __syncthreads();
-    float m = -INFINITY;
-    for (unsigned int ki = begin + tid; ki < end; ki += 128u) m = fmaxf(m, scores[ki - (CompactScores ? begin : 0u)]);
-    for (unsigned int shift = 16u; shift; shift >>= 1u)
-        m = fmaxf(m, __shfl_down_sync(0xffffffffu, m, shift));
-    if (lane == 0u) partial[warp] = m;
+    {
+        float x = (__int_as_float(0xff800000));
+        for (unsigned int j = key_begin + tid; j < key_end; j += 128u) x = fmaxf(x, scores[j - key_begin]);
+        for (unsigned int off = 16u; off > 0u; off >>= 1u) x = fmaxf(x, __shfl_down_sync(0xffffffffu, x, off));
+        if (lane == 0u) partial[sg] = x;
+    }
     __syncthreads();
-    if (tid == 0u) maximum = fmaxf(fmaxf(partial[0], partial[1]), fmaxf(partial[2], partial[3]));
+    if (tid == 0u) row_stats[0] = fmaxf(fmaxf(partial[0], partial[1]), fmaxf(partial[2], partial[3]));
+    __syncthreads();
+    const float row_max = row_stats[0];
+    {
+        float x = 0.0f;
+        for (unsigned int j = key_begin + tid; j < key_end; j += 128u) { const float pr = (isfinite(row_max) ? expf((scores[j - key_begin] - row_max)) : 0.0f); scores[j - key_begin] = pr; x = (x + pr); }
+        for (unsigned int off = 16u; off > 0u; off >>= 1u) x = (x + __shfl_down_sync(0xffffffffu, x, off));
+        if (lane == 0u) partial[sg] = x;
+    }
+    __syncthreads();
+    if (tid == 0u) row_stats[1] = ((partial[0] + partial[1]) + (partial[2] + partial[3]));
+    __syncthreads();
+    const float row_sum = row_stats[1];
+    for (unsigned int e = tid; e < p.head_dim; e += 128u) {
+        float acc = 0.0f;
+        for (unsigned int j = key_begin; j < key_end; ++j) acc += scores[j - key_begin] * v[(b * p.tk + j) * p.ld_v + g * p.head_dim + e];
+        out[(b * p.tq + i) * p.ld_o + h * p.head_dim + e] = (row_sum > 0.0f ? (acc / row_sum) : 0.0f);
+    }
+}
+// tile-codegen:end attention.warp family
+
+// tile-codegen:begin attention.tiles_f16.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <mma.h>
+#ifndef ANTFLY_TILE_ATTENTION_EX_PARAMS
+#define ANTFLY_TILE_ATTENTION_EX_PARAMS
+struct antfly_tile_attention_ex_params { unsigned int batch; unsigned int tq; unsigned int tk; unsigned int heads; unsigned int ld_q; unsigned int ld_k; unsigned int ld_v; unsigned int ld_o; unsigned int causal; unsigned int q_offset; unsigned int window; unsigned int relative_max; unsigned int bias_batch; unsigned int bias_head; unsigned int bias_query; unsigned int bias_key; unsigned int splits; unsigned int head_dim; unsigned int bias_present; float scale; };
+#endif
+extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d32_token_major(const float *__restrict__ q,
+    const float *__restrict__ k,
+    const float *__restrict__ v,
+    float *__restrict__ out,
+    const long long *__restrict__ mask,
+    const antfly_tile_attention_ex_params p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint3 tg = blockIdx;
+    const unsigned int tid = threadIdx.x, lane = tid & 31u, sg = tid >> 5u;
+    (void)lane; (void)sg;
+    const unsigned int h = tg.y;
+    const unsigned int b = tg.z;
+    if (h >= p.heads || b >= p.batch) return;
+    const unsigned int g = h;
+    const unsigned int q_len = p.tq;
+    const unsigned int k_len = p.tk;
+    (void)g; (void)k_len;
+    const unsigned int start = tg.x * 64u;
+    if (start >= q_len) return;
+    extern __shared__ __align__(128) unsigned char antfly_attention_smem[];
+    half *ks = (half *)(antfly_attention_smem + 0);
+    half *vt = (half *)(antfly_attention_smem + 5120);
+    const unsigned int r0 = start + sg * 16u + lane / 4u, r1 = r0 + 8u, c = (lane % 4u) * 2u;
+    unsigned int qa[2][4];
+    {
+        __half2 pair;
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 32u + (0u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 32u + (0u + c + 1u)] * p.scale) : 0.0f)); qa[0][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 32u + (0u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 32u + (0u + c + 1u)] * p.scale) : 0.0f)); qa[0][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 32u + (0u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 32u + (0u + c + 9u)] * p.scale) : 0.0f)); qa[0][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 32u + (0u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 32u + (0u + c + 9u)] * p.scale) : 0.0f)); qa[0][3] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 32u + (16u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 32u + (16u + c + 1u)] * p.scale) : 0.0f)); qa[1][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 32u + (16u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 32u + (16u + c + 1u)] * p.scale) : 0.0f)); qa[1][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 32u + (16u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 32u + (16u + c + 9u)] * p.scale) : 0.0f)); qa[1][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 32u + (16u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 32u + (16u + c + 9u)] * p.scale) : 0.0f)); qa[1][3] = *reinterpret_cast<unsigned int *>(&pair);
+    }
+    float o[4][4];
+    #pragma unroll
+    for (unsigned int i = 0u; i < 4u; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f;
+    float m0 = (-INFINITY), m1 = (-INFINITY), l0 = 0.0f, l1 = 0.0f;
+    unsigned int tile_begin = 0u;
+    unsigned int tile_end = k_len;
+    for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
+        __syncthreads();
+        for (unsigned int i = tid; i < 2048u; i += 128u) {
+            const unsigned int row = i / 32u, col = i % 32u, key = key0 + row;
+            const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
+            ks[row * 40u + col] = __float2half_rn(ok ? k[(b * p.tk + key) * p.ld_k + g * 32u + col] : 0.0f);
+            vt[col * 72u + row] = __float2half_rn(ok ? v[(b * p.tk + key) * p.ld_v + g * 32u + col] : 0.0f);
+        }
+        __syncthreads();
+        float sc[8][4];
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            sc[n][0] = sc[n][1] = sc[n][2] = sc[n][3] = 0.0f;
+            #pragma unroll
+            for (unsigned int step = 0u; step < 2u; ++step) {
+                unsigned int frag[2];
+                const half *kp = ks + (n * 8u + lane / 4u) * 40u + step * 16u + c;
+                frag[0] = *reinterpret_cast<const unsigned int *>(kp);
+                frag[1] = *reinterpret_cast<const unsigned int *>(kp + 8);
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(sc[n][0]), "+f"(sc[n][1]), "+f"(sc[n][2]), "+f"(sc[n][3]) : "r"(qa[step][0]), "r"(qa[step][1]), "r"(qa[step][2]), "r"(qa[step][3]), "r"(frag[0]), "r"(frag[1]));
+            }
+        }
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            const unsigned int key = key0 + n * 8u + c;
+            sc[n][0] = (r0 < q_len && key < k_len && (true && (!mask || mask[(b * p.tk + key)] != 0))) ? sc[n][0] : (-INFINITY);
+            sc[n][1] = (r0 < q_len && (key + 1u) < k_len && (true && (!mask || mask[(b * p.tk + (key + 1u))] != 0))) ? sc[n][1] : (-INFINITY);
+            sc[n][2] = (r1 < q_len && key < k_len && (true && (!mask || mask[(b * p.tk + key)] != 0))) ? sc[n][2] : (-INFINITY);
+            sc[n][3] = (r1 < q_len && (key + 1u) < k_len && (true && (!mask || mask[(b * p.tk + (key + 1u))] != 0))) ? sc[n][3] : (-INFINITY);
+        }
+        float next0 = m0, next1 = m1;
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            next0 = fmaxf(next0, fmaxf(sc[n][0], sc[n][1]));
+            next1 = fmaxf(next1, fmaxf(sc[n][2], sc[n][3]));
+        }
+        next0 = fmaxf(next0, __shfl_xor_sync(0xffffffffu, next0, 1));
+        next0 = fmaxf(next0, __shfl_xor_sync(0xffffffffu, next0, 2));
+        next1 = fmaxf(next1, __shfl_xor_sync(0xffffffffu, next1, 1));
+        next1 = fmaxf(next1, __shfl_xor_sync(0xffffffffu, next1, 2));
+        const float base0 = isfinite(next0) ? next0 : 0.0f, base1 = isfinite(next1) ? next1 : 0.0f;
+        const float a0 = expf(m0 - base0), a1 = expf(m1 - base1);
+        m0 = next0;
+        m1 = next1;
+        float sum0 = 0.0f, sum1 = 0.0f;
+        unsigned int pa[4][4];
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            const float p0 = expf(sc[n][0] - base0), p1 = expf(sc[n][1] - base0);
+            const float p2 = expf(sc[n][2] - base1), p3 = expf(sc[n][3] - base1);
+            sum0 += p0 + p1;
+            sum1 += p2 + p3;
+            __half2 lo = __floats2half2_rn(p0, p1), hi = __floats2half2_rn(p2, p3);
+            pa[n / 2u][(n & 1u) * 2u + 0u] = *reinterpret_cast<unsigned int *>(&lo);
+            pa[n / 2u][(n & 1u) * 2u + 1u] = *reinterpret_cast<unsigned int *>(&hi);
+        }
+        l0 = l0 * a0 + sum0;
+        l1 = l1 * a1 + sum1;
+        #pragma unroll
+        for (unsigned int i = 0u; i < 4u; ++i) {
+            o[i][0] *= a0; o[i][1] *= a0;
+            o[i][2] *= a1; o[i][3] *= a1;
+        }
+        #pragma unroll
+        for (unsigned int step = 0u; step < 4u; ++step) {
+            #pragma unroll
+            for (unsigned int n = 0u; n < 4u; ++n) {
+                unsigned int frag[2];
+                const half *vp = vt + (n * 8u + lane / 4u) * 72u + step * 16u + c;
+                frag[0] = *reinterpret_cast<const unsigned int *>(vp);
+                frag[1] = *reinterpret_cast<const unsigned int *>(vp + 8);
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(o[n][0]), "+f"(o[n][1]), "+f"(o[n][2]), "+f"(o[n][3]) : "r"(pa[step][0]), "r"(pa[step][1]), "r"(pa[step][2]), "r"(pa[step][3]), "r"(frag[0]), "r"(frag[1]));
+            }
+        }
+    }
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
+    const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
+    #pragma unroll
+    for (unsigned int n = 0u; n < 4u; ++n) {
+        const unsigned int col = n * 8u + c;
+        if (r0 < q_len) out[(b * p.tq + r0) * p.ld_o + h * 32u + col] = o[n][0] * i0;
+        if (r0 < q_len) out[(b * p.tq + r0) * p.ld_o + h * 32u + col + 1u] = o[n][1] * i0;
+        if (r1 < q_len) out[(b * p.tq + r1) * p.ld_o + h * 32u + col] = o[n][2] * i1;
+        if (r1 < q_len) out[(b * p.tq + r1) * p.ld_o + h * 32u + col + 1u] = o[n][3] * i1;
+    }
+#endif
+}
+// tile-codegen:end attention.tiles_f16.0 family
+// tile-codegen:begin attention.tiles_f16.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <mma.h>
+#ifndef ANTFLY_TILE_ATTENTION_EX_PARAMS
+#define ANTFLY_TILE_ATTENTION_EX_PARAMS
+struct antfly_tile_attention_ex_params { unsigned int batch; unsigned int tq; unsigned int tk; unsigned int heads; unsigned int ld_q; unsigned int ld_k; unsigned int ld_v; unsigned int ld_o; unsigned int causal; unsigned int q_offset; unsigned int window; unsigned int relative_max; unsigned int bias_batch; unsigned int bias_head; unsigned int bias_query; unsigned int bias_key; unsigned int splits; unsigned int head_dim; unsigned int bias_present; float scale; };
+#endif
+extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d32_head_major(const float *__restrict__ q,
+    const float *__restrict__ k,
+    const float *__restrict__ v,
+    float *__restrict__ out,
+    const long long *__restrict__ mask,
+    const antfly_tile_attention_ex_params p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint3 tg = blockIdx;
+    const unsigned int tid = threadIdx.x, lane = tid & 31u, sg = tid >> 5u;
+    (void)lane; (void)sg;
+    const unsigned int h = tg.y;
+    const unsigned int b = tg.z;
+    if (h >= p.heads || b >= p.batch) return;
+    const unsigned int g = h;
+    const unsigned int q_len = p.tq;
+    const unsigned int k_len = p.tk;
+    (void)g; (void)k_len;
+    const unsigned int start = tg.x * 64u;
+    if (start >= q_len) return;
+    extern __shared__ __align__(128) unsigned char antfly_attention_smem[];
+    half *ks = (half *)(antfly_attention_smem + 0);
+    half *vt = (half *)(antfly_attention_smem + 5120);
+    const unsigned int r0 = start + sg * 16u + lane / 4u, r1 = r0 + 8u, c = (lane % 4u) * 2u;
+    unsigned int qa[2][4];
+    {
+        __half2 pair;
+        pair = __floats2half2_rn((r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 32u + (0u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 32u + (0u + c + 1u)] * p.scale) : 0.0f)); qa[0][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 32u + (0u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 32u + (0u + c + 1u)] * p.scale) : 0.0f)); qa[0][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 32u + (0u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 32u + (0u + c + 9u)] * p.scale) : 0.0f)); qa[0][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 32u + (0u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 32u + (0u + c + 9u)] * p.scale) : 0.0f)); qa[0][3] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 32u + (16u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 32u + (16u + c + 1u)] * p.scale) : 0.0f)); qa[1][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 32u + (16u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 32u + (16u + c + 1u)] * p.scale) : 0.0f)); qa[1][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 32u + (16u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 32u + (16u + c + 9u)] * p.scale) : 0.0f)); qa[1][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 32u + (16u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 32u + (16u + c + 9u)] * p.scale) : 0.0f)); qa[1][3] = *reinterpret_cast<unsigned int *>(&pair);
+    }
+    float o[4][4];
+    #pragma unroll
+    for (unsigned int i = 0u; i < 4u; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f;
+    float m0 = (-INFINITY), m1 = (-INFINITY), l0 = 0.0f, l1 = 0.0f;
+    unsigned int tile_begin = 0u;
+    unsigned int tile_end = k_len;
+    for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
+        __syncthreads();
+        for (unsigned int i = tid; i < 2048u; i += 128u) {
+            const unsigned int row = i / 32u, col = i % 32u, key = key0 + row;
+            const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
+            ks[row * 40u + col] = __float2half_rn(ok ? k[((b * p.heads + g) * p.tk + key) * 32u + col] : 0.0f);
+            vt[col * 72u + row] = __float2half_rn(ok ? v[((b * p.heads + g) * p.tk + key) * 32u + col] : 0.0f);
+        }
+        __syncthreads();
+        float sc[8][4];
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            sc[n][0] = sc[n][1] = sc[n][2] = sc[n][3] = 0.0f;
+            #pragma unroll
+            for (unsigned int step = 0u; step < 2u; ++step) {
+                unsigned int frag[2];
+                const half *kp = ks + (n * 8u + lane / 4u) * 40u + step * 16u + c;
+                frag[0] = *reinterpret_cast<const unsigned int *>(kp);
+                frag[1] = *reinterpret_cast<const unsigned int *>(kp + 8);
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(sc[n][0]), "+f"(sc[n][1]), "+f"(sc[n][2]), "+f"(sc[n][3]) : "r"(qa[step][0]), "r"(qa[step][1]), "r"(qa[step][2]), "r"(qa[step][3]), "r"(frag[0]), "r"(frag[1]));
+            }
+        }
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            const unsigned int key = key0 + n * 8u + c;
+            sc[n][0] = (r0 < q_len && key < k_len && (true && (!mask || mask[(b * p.tk + key)] != 0))) ? sc[n][0] : (-INFINITY);
+            sc[n][1] = (r0 < q_len && (key + 1u) < k_len && (true && (!mask || mask[(b * p.tk + (key + 1u))] != 0))) ? sc[n][1] : (-INFINITY);
+            sc[n][2] = (r1 < q_len && key < k_len && (true && (!mask || mask[(b * p.tk + key)] != 0))) ? sc[n][2] : (-INFINITY);
+            sc[n][3] = (r1 < q_len && (key + 1u) < k_len && (true && (!mask || mask[(b * p.tk + (key + 1u))] != 0))) ? sc[n][3] : (-INFINITY);
+        }
+        float next0 = m0, next1 = m1;
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            next0 = fmaxf(next0, fmaxf(sc[n][0], sc[n][1]));
+            next1 = fmaxf(next1, fmaxf(sc[n][2], sc[n][3]));
+        }
+        next0 = fmaxf(next0, __shfl_xor_sync(0xffffffffu, next0, 1));
+        next0 = fmaxf(next0, __shfl_xor_sync(0xffffffffu, next0, 2));
+        next1 = fmaxf(next1, __shfl_xor_sync(0xffffffffu, next1, 1));
+        next1 = fmaxf(next1, __shfl_xor_sync(0xffffffffu, next1, 2));
+        const float base0 = isfinite(next0) ? next0 : 0.0f, base1 = isfinite(next1) ? next1 : 0.0f;
+        const float a0 = expf(m0 - base0), a1 = expf(m1 - base1);
+        m0 = next0;
+        m1 = next1;
+        float sum0 = 0.0f, sum1 = 0.0f;
+        unsigned int pa[4][4];
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            const float p0 = expf(sc[n][0] - base0), p1 = expf(sc[n][1] - base0);
+            const float p2 = expf(sc[n][2] - base1), p3 = expf(sc[n][3] - base1);
+            sum0 += p0 + p1;
+            sum1 += p2 + p3;
+            __half2 lo = __floats2half2_rn(p0, p1), hi = __floats2half2_rn(p2, p3);
+            pa[n / 2u][(n & 1u) * 2u + 0u] = *reinterpret_cast<unsigned int *>(&lo);
+            pa[n / 2u][(n & 1u) * 2u + 1u] = *reinterpret_cast<unsigned int *>(&hi);
+        }
+        l0 = l0 * a0 + sum0;
+        l1 = l1 * a1 + sum1;
+        #pragma unroll
+        for (unsigned int i = 0u; i < 4u; ++i) {
+            o[i][0] *= a0; o[i][1] *= a0;
+            o[i][2] *= a1; o[i][3] *= a1;
+        }
+        #pragma unroll
+        for (unsigned int step = 0u; step < 4u; ++step) {
+            #pragma unroll
+            for (unsigned int n = 0u; n < 4u; ++n) {
+                unsigned int frag[2];
+                const half *vp = vt + (n * 8u + lane / 4u) * 72u + step * 16u + c;
+                frag[0] = *reinterpret_cast<const unsigned int *>(vp);
+                frag[1] = *reinterpret_cast<const unsigned int *>(vp + 8);
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(o[n][0]), "+f"(o[n][1]), "+f"(o[n][2]), "+f"(o[n][3]) : "r"(pa[step][0]), "r"(pa[step][1]), "r"(pa[step][2]), "r"(pa[step][3]), "r"(frag[0]), "r"(frag[1]));
+            }
+        }
+    }
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
+    const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
+    #pragma unroll
+    for (unsigned int n = 0u; n < 4u; ++n) {
+        const unsigned int col = n * 8u + c;
+        if (r0 < q_len) out[((b * p.heads + h) * p.tq + r0) * 32u + col] = o[n][0] * i0;
+        if (r0 < q_len) out[((b * p.heads + h) * p.tq + r0) * 32u + col + 1u] = o[n][1] * i0;
+        if (r1 < q_len) out[((b * p.heads + h) * p.tq + r1) * 32u + col] = o[n][2] * i1;
+        if (r1 < q_len) out[((b * p.heads + h) * p.tq + r1) * 32u + col + 1u] = o[n][3] * i1;
+    }
+#endif
+}
+// tile-codegen:end attention.tiles_f16.1 family
+// tile-codegen:begin attention.tiles_f16.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <mma.h>
+#ifndef ANTFLY_TILE_ATTENTION_EX_PARAMS
+#define ANTFLY_TILE_ATTENTION_EX_PARAMS
+struct antfly_tile_attention_ex_params { unsigned int batch; unsigned int tq; unsigned int tk; unsigned int heads; unsigned int ld_q; unsigned int ld_k; unsigned int ld_v; unsigned int ld_o; unsigned int causal; unsigned int q_offset; unsigned int window; unsigned int relative_max; unsigned int bias_batch; unsigned int bias_head; unsigned int bias_query; unsigned int bias_key; unsigned int splits; unsigned int head_dim; unsigned int bias_present; float scale; };
+#endif
+extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d64_token_major(const float *__restrict__ q,
+    const float *__restrict__ k,
+    const float *__restrict__ v,
+    float *__restrict__ out,
+    const long long *__restrict__ mask,
+    const antfly_tile_attention_ex_params p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint3 tg = blockIdx;
+    const unsigned int tid = threadIdx.x, lane = tid & 31u, sg = tid >> 5u;
+    (void)lane; (void)sg;
+    const unsigned int h = tg.y;
+    const unsigned int b = tg.z;
+    if (h >= p.heads || b >= p.batch) return;
+    const unsigned int g = h;
+    const unsigned int q_len = p.tq;
+    const unsigned int k_len = p.tk;
+    (void)g; (void)k_len;
+    const unsigned int start = tg.x * 64u;
+    if (start >= q_len) return;
+    extern __shared__ __align__(128) unsigned char antfly_attention_smem[];
+    half *ks = (half *)(antfly_attention_smem + 0);
+    half *vt = (half *)(antfly_attention_smem + 9216);
+    const unsigned int r0 = start + sg * 16u + lane / 4u, r1 = r0 + 8u, c = (lane % 4u) * 2u;
+    unsigned int qa[4][4];
+    {
+        __half2 pair;
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (0u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (0u + c + 1u)] * p.scale) : 0.0f)); qa[0][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (0u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (0u + c + 1u)] * p.scale) : 0.0f)); qa[0][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (0u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (0u + c + 9u)] * p.scale) : 0.0f)); qa[0][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (0u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (0u + c + 9u)] * p.scale) : 0.0f)); qa[0][3] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (16u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (16u + c + 1u)] * p.scale) : 0.0f)); qa[1][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (16u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (16u + c + 1u)] * p.scale) : 0.0f)); qa[1][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (16u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (16u + c + 9u)] * p.scale) : 0.0f)); qa[1][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (16u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (16u + c + 9u)] * p.scale) : 0.0f)); qa[1][3] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (32u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (32u + c + 1u)] * p.scale) : 0.0f)); qa[2][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (32u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (32u + c + 1u)] * p.scale) : 0.0f)); qa[2][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (32u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (32u + c + 9u)] * p.scale) : 0.0f)); qa[2][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (32u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (32u + c + 9u)] * p.scale) : 0.0f)); qa[2][3] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (48u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (48u + c + 1u)] * p.scale) : 0.0f)); qa[3][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (48u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (48u + c + 1u)] * p.scale) : 0.0f)); qa[3][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (48u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (48u + c + 9u)] * p.scale) : 0.0f)); qa[3][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (48u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (48u + c + 9u)] * p.scale) : 0.0f)); qa[3][3] = *reinterpret_cast<unsigned int *>(&pair);
+    }
+    float o[8][4];
+    #pragma unroll
+    for (unsigned int i = 0u; i < 8u; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f;
+    float m0 = (-INFINITY), m1 = (-INFINITY), l0 = 0.0f, l1 = 0.0f;
+    unsigned int tile_begin = 0u;
+    unsigned int tile_end = k_len;
+    for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
+        __syncthreads();
+        for (unsigned int i = tid; i < 4096u; i += 128u) {
+            const unsigned int row = i / 64u, col = i % 64u, key = key0 + row;
+            const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
+            ks[row * 72u + col] = __float2half_rn(ok ? k[(b * p.tk + key) * p.ld_k + g * 64u + col] : 0.0f);
+            vt[col * 72u + row] = __float2half_rn(ok ? v[(b * p.tk + key) * p.ld_v + g * 64u + col] : 0.0f);
+        }
+        __syncthreads();
+        float sc[8][4];
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            sc[n][0] = sc[n][1] = sc[n][2] = sc[n][3] = 0.0f;
+            #pragma unroll
+            for (unsigned int step = 0u; step < 4u; ++step) {
+                unsigned int frag[2];
+                const half *kp = ks + (n * 8u + lane / 4u) * 72u + step * 16u + c;
+                frag[0] = *reinterpret_cast<const unsigned int *>(kp);
+                frag[1] = *reinterpret_cast<const unsigned int *>(kp + 8);
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(sc[n][0]), "+f"(sc[n][1]), "+f"(sc[n][2]), "+f"(sc[n][3]) : "r"(qa[step][0]), "r"(qa[step][1]), "r"(qa[step][2]), "r"(qa[step][3]), "r"(frag[0]), "r"(frag[1]));
+            }
+        }
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            const unsigned int key = key0 + n * 8u + c;
+            sc[n][0] = (r0 < q_len && key < k_len && (true && (!mask || mask[(b * p.tk + key)] != 0))) ? sc[n][0] : (-INFINITY);
+            sc[n][1] = (r0 < q_len && (key + 1u) < k_len && (true && (!mask || mask[(b * p.tk + (key + 1u))] != 0))) ? sc[n][1] : (-INFINITY);
+            sc[n][2] = (r1 < q_len && key < k_len && (true && (!mask || mask[(b * p.tk + key)] != 0))) ? sc[n][2] : (-INFINITY);
+            sc[n][3] = (r1 < q_len && (key + 1u) < k_len && (true && (!mask || mask[(b * p.tk + (key + 1u))] != 0))) ? sc[n][3] : (-INFINITY);
+        }
+        float next0 = m0, next1 = m1;
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            next0 = fmaxf(next0, fmaxf(sc[n][0], sc[n][1]));
+            next1 = fmaxf(next1, fmaxf(sc[n][2], sc[n][3]));
+        }
+        next0 = fmaxf(next0, __shfl_xor_sync(0xffffffffu, next0, 1));
+        next0 = fmaxf(next0, __shfl_xor_sync(0xffffffffu, next0, 2));
+        next1 = fmaxf(next1, __shfl_xor_sync(0xffffffffu, next1, 1));
+        next1 = fmaxf(next1, __shfl_xor_sync(0xffffffffu, next1, 2));
+        const float base0 = isfinite(next0) ? next0 : 0.0f, base1 = isfinite(next1) ? next1 : 0.0f;
+        const float a0 = expf(m0 - base0), a1 = expf(m1 - base1);
+        m0 = next0;
+        m1 = next1;
+        float sum0 = 0.0f, sum1 = 0.0f;
+        unsigned int pa[4][4];
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            const float p0 = expf(sc[n][0] - base0), p1 = expf(sc[n][1] - base0);
+            const float p2 = expf(sc[n][2] - base1), p3 = expf(sc[n][3] - base1);
+            sum0 += p0 + p1;
+            sum1 += p2 + p3;
+            __half2 lo = __floats2half2_rn(p0, p1), hi = __floats2half2_rn(p2, p3);
+            pa[n / 2u][(n & 1u) * 2u + 0u] = *reinterpret_cast<unsigned int *>(&lo);
+            pa[n / 2u][(n & 1u) * 2u + 1u] = *reinterpret_cast<unsigned int *>(&hi);
+        }
+        l0 = l0 * a0 + sum0;
+        l1 = l1 * a1 + sum1;
+        #pragma unroll
+        for (unsigned int i = 0u; i < 8u; ++i) {
+            o[i][0] *= a0; o[i][1] *= a0;
+            o[i][2] *= a1; o[i][3] *= a1;
+        }
+        #pragma unroll
+        for (unsigned int step = 0u; step < 4u; ++step) {
+            #pragma unroll
+            for (unsigned int n = 0u; n < 8u; ++n) {
+                unsigned int frag[2];
+                const half *vp = vt + (n * 8u + lane / 4u) * 72u + step * 16u + c;
+                frag[0] = *reinterpret_cast<const unsigned int *>(vp);
+                frag[1] = *reinterpret_cast<const unsigned int *>(vp + 8);
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(o[n][0]), "+f"(o[n][1]), "+f"(o[n][2]), "+f"(o[n][3]) : "r"(pa[step][0]), "r"(pa[step][1]), "r"(pa[step][2]), "r"(pa[step][3]), "r"(frag[0]), "r"(frag[1]));
+            }
+        }
+    }
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
+    const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
+    #pragma unroll
+    for (unsigned int n = 0u; n < 8u; ++n) {
+        const unsigned int col = n * 8u + c;
+        if (r0 < q_len) out[(b * p.tq + r0) * p.ld_o + h * 64u + col] = o[n][0] * i0;
+        if (r0 < q_len) out[(b * p.tq + r0) * p.ld_o + h * 64u + col + 1u] = o[n][1] * i0;
+        if (r1 < q_len) out[(b * p.tq + r1) * p.ld_o + h * 64u + col] = o[n][2] * i1;
+        if (r1 < q_len) out[(b * p.tq + r1) * p.ld_o + h * 64u + col + 1u] = o[n][3] * i1;
+    }
+#endif
+}
+// tile-codegen:end attention.tiles_f16.2 family
+// tile-codegen:begin attention.tiles_f16.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <mma.h>
+#ifndef ANTFLY_TILE_ATTENTION_EX_PARAMS
+#define ANTFLY_TILE_ATTENTION_EX_PARAMS
+struct antfly_tile_attention_ex_params { unsigned int batch; unsigned int tq; unsigned int tk; unsigned int heads; unsigned int ld_q; unsigned int ld_k; unsigned int ld_v; unsigned int ld_o; unsigned int causal; unsigned int q_offset; unsigned int window; unsigned int relative_max; unsigned int bias_batch; unsigned int bias_head; unsigned int bias_query; unsigned int bias_key; unsigned int splits; unsigned int head_dim; unsigned int bias_present; float scale; };
+#endif
+extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d64_head_major(const float *__restrict__ q,
+    const float *__restrict__ k,
+    const float *__restrict__ v,
+    float *__restrict__ out,
+    const long long *__restrict__ mask,
+    const antfly_tile_attention_ex_params p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint3 tg = blockIdx;
+    const unsigned int tid = threadIdx.x, lane = tid & 31u, sg = tid >> 5u;
+    (void)lane; (void)sg;
+    const unsigned int h = tg.y;
+    const unsigned int b = tg.z;
+    if (h >= p.heads || b >= p.batch) return;
+    const unsigned int g = h;
+    const unsigned int q_len = p.tq;
+    const unsigned int k_len = p.tk;
+    (void)g; (void)k_len;
+    const unsigned int start = tg.x * 64u;
+    if (start >= q_len) return;
+    extern __shared__ __align__(128) unsigned char antfly_attention_smem[];
+    half *ks = (half *)(antfly_attention_smem + 0);
+    half *vt = (half *)(antfly_attention_smem + 9216);
+    const unsigned int r0 = start + sg * 16u + lane / 4u, r1 = r0 + 8u, c = (lane % 4u) * 2u;
+    unsigned int qa[4][4];
+    {
+        __half2 pair;
+        pair = __floats2half2_rn((r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 64u + (0u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 64u + (0u + c + 1u)] * p.scale) : 0.0f)); qa[0][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 64u + (0u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 64u + (0u + c + 1u)] * p.scale) : 0.0f)); qa[0][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 64u + (0u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 64u + (0u + c + 9u)] * p.scale) : 0.0f)); qa[0][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 64u + (0u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 64u + (0u + c + 9u)] * p.scale) : 0.0f)); qa[0][3] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 64u + (16u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 64u + (16u + c + 1u)] * p.scale) : 0.0f)); qa[1][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 64u + (16u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 64u + (16u + c + 1u)] * p.scale) : 0.0f)); qa[1][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 64u + (16u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 64u + (16u + c + 9u)] * p.scale) : 0.0f)); qa[1][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 64u + (16u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 64u + (16u + c + 9u)] * p.scale) : 0.0f)); qa[1][3] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 64u + (32u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 64u + (32u + c + 1u)] * p.scale) : 0.0f)); qa[2][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 64u + (32u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 64u + (32u + c + 1u)] * p.scale) : 0.0f)); qa[2][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 64u + (32u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 64u + (32u + c + 9u)] * p.scale) : 0.0f)); qa[2][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 64u + (32u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 64u + (32u + c + 9u)] * p.scale) : 0.0f)); qa[2][3] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 64u + (48u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 64u + (48u + c + 1u)] * p.scale) : 0.0f)); qa[3][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 64u + (48u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 64u + (48u + c + 1u)] * p.scale) : 0.0f)); qa[3][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 64u + (48u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 64u + (48u + c + 9u)] * p.scale) : 0.0f)); qa[3][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 64u + (48u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 64u + (48u + c + 9u)] * p.scale) : 0.0f)); qa[3][3] = *reinterpret_cast<unsigned int *>(&pair);
+    }
+    float o[8][4];
+    #pragma unroll
+    for (unsigned int i = 0u; i < 8u; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f;
+    float m0 = (-INFINITY), m1 = (-INFINITY), l0 = 0.0f, l1 = 0.0f;
+    unsigned int tile_begin = 0u;
+    unsigned int tile_end = k_len;
+    for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
+        __syncthreads();
+        for (unsigned int i = tid; i < 4096u; i += 128u) {
+            const unsigned int row = i / 64u, col = i % 64u, key = key0 + row;
+            const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
+            ks[row * 72u + col] = __float2half_rn(ok ? k[((b * p.heads + g) * p.tk + key) * 64u + col] : 0.0f);
+            vt[col * 72u + row] = __float2half_rn(ok ? v[((b * p.heads + g) * p.tk + key) * 64u + col] : 0.0f);
+        }
+        __syncthreads();
+        float sc[8][4];
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            sc[n][0] = sc[n][1] = sc[n][2] = sc[n][3] = 0.0f;
+            #pragma unroll
+            for (unsigned int step = 0u; step < 4u; ++step) {
+                unsigned int frag[2];
+                const half *kp = ks + (n * 8u + lane / 4u) * 72u + step * 16u + c;
+                frag[0] = *reinterpret_cast<const unsigned int *>(kp);
+                frag[1] = *reinterpret_cast<const unsigned int *>(kp + 8);
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(sc[n][0]), "+f"(sc[n][1]), "+f"(sc[n][2]), "+f"(sc[n][3]) : "r"(qa[step][0]), "r"(qa[step][1]), "r"(qa[step][2]), "r"(qa[step][3]), "r"(frag[0]), "r"(frag[1]));
+            }
+        }
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            const unsigned int key = key0 + n * 8u + c;
+            sc[n][0] = (r0 < q_len && key < k_len && (true && (!mask || mask[(b * p.tk + key)] != 0))) ? sc[n][0] : (-INFINITY);
+            sc[n][1] = (r0 < q_len && (key + 1u) < k_len && (true && (!mask || mask[(b * p.tk + (key + 1u))] != 0))) ? sc[n][1] : (-INFINITY);
+            sc[n][2] = (r1 < q_len && key < k_len && (true && (!mask || mask[(b * p.tk + key)] != 0))) ? sc[n][2] : (-INFINITY);
+            sc[n][3] = (r1 < q_len && (key + 1u) < k_len && (true && (!mask || mask[(b * p.tk + (key + 1u))] != 0))) ? sc[n][3] : (-INFINITY);
+        }
+        float next0 = m0, next1 = m1;
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            next0 = fmaxf(next0, fmaxf(sc[n][0], sc[n][1]));
+            next1 = fmaxf(next1, fmaxf(sc[n][2], sc[n][3]));
+        }
+        next0 = fmaxf(next0, __shfl_xor_sync(0xffffffffu, next0, 1));
+        next0 = fmaxf(next0, __shfl_xor_sync(0xffffffffu, next0, 2));
+        next1 = fmaxf(next1, __shfl_xor_sync(0xffffffffu, next1, 1));
+        next1 = fmaxf(next1, __shfl_xor_sync(0xffffffffu, next1, 2));
+        const float base0 = isfinite(next0) ? next0 : 0.0f, base1 = isfinite(next1) ? next1 : 0.0f;
+        const float a0 = expf(m0 - base0), a1 = expf(m1 - base1);
+        m0 = next0;
+        m1 = next1;
+        float sum0 = 0.0f, sum1 = 0.0f;
+        unsigned int pa[4][4];
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            const float p0 = expf(sc[n][0] - base0), p1 = expf(sc[n][1] - base0);
+            const float p2 = expf(sc[n][2] - base1), p3 = expf(sc[n][3] - base1);
+            sum0 += p0 + p1;
+            sum1 += p2 + p3;
+            __half2 lo = __floats2half2_rn(p0, p1), hi = __floats2half2_rn(p2, p3);
+            pa[n / 2u][(n & 1u) * 2u + 0u] = *reinterpret_cast<unsigned int *>(&lo);
+            pa[n / 2u][(n & 1u) * 2u + 1u] = *reinterpret_cast<unsigned int *>(&hi);
+        }
+        l0 = l0 * a0 + sum0;
+        l1 = l1 * a1 + sum1;
+        #pragma unroll
+        for (unsigned int i = 0u; i < 8u; ++i) {
+            o[i][0] *= a0; o[i][1] *= a0;
+            o[i][2] *= a1; o[i][3] *= a1;
+        }
+        #pragma unroll
+        for (unsigned int step = 0u; step < 4u; ++step) {
+            #pragma unroll
+            for (unsigned int n = 0u; n < 8u; ++n) {
+                unsigned int frag[2];
+                const half *vp = vt + (n * 8u + lane / 4u) * 72u + step * 16u + c;
+                frag[0] = *reinterpret_cast<const unsigned int *>(vp);
+                frag[1] = *reinterpret_cast<const unsigned int *>(vp + 8);
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(o[n][0]), "+f"(o[n][1]), "+f"(o[n][2]), "+f"(o[n][3]) : "r"(pa[step][0]), "r"(pa[step][1]), "r"(pa[step][2]), "r"(pa[step][3]), "r"(frag[0]), "r"(frag[1]));
+            }
+        }
+    }
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
+    const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
+    #pragma unroll
+    for (unsigned int n = 0u; n < 8u; ++n) {
+        const unsigned int col = n * 8u + c;
+        if (r0 < q_len) out[((b * p.heads + h) * p.tq + r0) * 64u + col] = o[n][0] * i0;
+        if (r0 < q_len) out[((b * p.heads + h) * p.tq + r0) * 64u + col + 1u] = o[n][1] * i0;
+        if (r1 < q_len) out[((b * p.heads + h) * p.tq + r1) * 64u + col] = o[n][2] * i1;
+        if (r1 < q_len) out[((b * p.heads + h) * p.tq + r1) * 64u + col + 1u] = o[n][3] * i1;
+    }
+#endif
+}
+// tile-codegen:end attention.tiles_f16.3 family
+// tile-codegen:begin attention.tiles_f16.4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <mma.h>
+#ifndef ANTFLY_TILE_ATTENTION_EX_PARAMS
+#define ANTFLY_TILE_ATTENTION_EX_PARAMS
+struct antfly_tile_attention_ex_params { unsigned int batch; unsigned int tq; unsigned int tk; unsigned int heads; unsigned int ld_q; unsigned int ld_k; unsigned int ld_v; unsigned int ld_o; unsigned int causal; unsigned int q_offset; unsigned int window; unsigned int relative_max; unsigned int bias_batch; unsigned int bias_head; unsigned int bias_query; unsigned int bias_key; unsigned int splits; unsigned int head_dim; unsigned int bias_present; float scale; };
+#endif
+extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d72_token_major(const float *__restrict__ q,
+    const float *__restrict__ k,
+    const float *__restrict__ v,
+    float *__restrict__ out,
+    const long long *__restrict__ mask,
+    const antfly_tile_attention_ex_params p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint3 tg = blockIdx;
+    const unsigned int tid = threadIdx.x, lane = tid & 31u, sg = tid >> 5u;
+    (void)lane; (void)sg;
+    const unsigned int h = tg.y;
+    const unsigned int b = tg.z;
+    if (h >= p.heads || b >= p.batch) return;
+    const unsigned int g = h;
+    const unsigned int q_len = p.tq;
+    const unsigned int k_len = p.tk;
+    (void)g; (void)k_len;
+    const unsigned int start = tg.x * 64u;
+    if (start >= q_len) return;
+    extern __shared__ __align__(128) unsigned char antfly_attention_smem[];
+    half *ks = (half *)(antfly_attention_smem + 0);
+    half *vt = (half *)(antfly_attention_smem + 11264);
+    const unsigned int r0 = start + sg * 16u + lane / 4u, r1 = r0 + 8u, c = (lane % 4u) * 2u;
+    unsigned int qa[5][4];
+    {
+        __half2 pair;
+        pair = __floats2half2_rn((r0 < q_len && (0u + c) < 72u ? (q[(b * p.tq + r0) * p.ld_q + h * 72u + (0u + c)] * p.scale) : 0.0f), (r0 < q_len && (0u + c + 1u) < 72u ? (q[(b * p.tq + r0) * p.ld_q + h * 72u + (0u + c + 1u)] * p.scale) : 0.0f)); qa[0][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len && (0u + c) < 72u ? (q[(b * p.tq + r1) * p.ld_q + h * 72u + (0u + c)] * p.scale) : 0.0f), (r1 < q_len && (0u + c + 1u) < 72u ? (q[(b * p.tq + r1) * p.ld_q + h * 72u + (0u + c + 1u)] * p.scale) : 0.0f)); qa[0][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len && (0u + c + 8u) < 72u ? (q[(b * p.tq + r0) * p.ld_q + h * 72u + (0u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len && (0u + c + 9u) < 72u ? (q[(b * p.tq + r0) * p.ld_q + h * 72u + (0u + c + 9u)] * p.scale) : 0.0f)); qa[0][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len && (0u + c + 8u) < 72u ? (q[(b * p.tq + r1) * p.ld_q + h * 72u + (0u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len && (0u + c + 9u) < 72u ? (q[(b * p.tq + r1) * p.ld_q + h * 72u + (0u + c + 9u)] * p.scale) : 0.0f)); qa[0][3] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len && (16u + c) < 72u ? (q[(b * p.tq + r0) * p.ld_q + h * 72u + (16u + c)] * p.scale) : 0.0f), (r0 < q_len && (16u + c + 1u) < 72u ? (q[(b * p.tq + r0) * p.ld_q + h * 72u + (16u + c + 1u)] * p.scale) : 0.0f)); qa[1][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len && (16u + c) < 72u ? (q[(b * p.tq + r1) * p.ld_q + h * 72u + (16u + c)] * p.scale) : 0.0f), (r1 < q_len && (16u + c + 1u) < 72u ? (q[(b * p.tq + r1) * p.ld_q + h * 72u + (16u + c + 1u)] * p.scale) : 0.0f)); qa[1][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len && (16u + c + 8u) < 72u ? (q[(b * p.tq + r0) * p.ld_q + h * 72u + (16u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len && (16u + c + 9u) < 72u ? (q[(b * p.tq + r0) * p.ld_q + h * 72u + (16u + c + 9u)] * p.scale) : 0.0f)); qa[1][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len && (16u + c + 8u) < 72u ? (q[(b * p.tq + r1) * p.ld_q + h * 72u + (16u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len && (16u + c + 9u) < 72u ? (q[(b * p.tq + r1) * p.ld_q + h * 72u + (16u + c + 9u)] * p.scale) : 0.0f)); qa[1][3] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len && (32u + c) < 72u ? (q[(b * p.tq + r0) * p.ld_q + h * 72u + (32u + c)] * p.scale) : 0.0f), (r0 < q_len && (32u + c + 1u) < 72u ? (q[(b * p.tq + r0) * p.ld_q + h * 72u + (32u + c + 1u)] * p.scale) : 0.0f)); qa[2][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len && (32u + c) < 72u ? (q[(b * p.tq + r1) * p.ld_q + h * 72u + (32u + c)] * p.scale) : 0.0f), (r1 < q_len && (32u + c + 1u) < 72u ? (q[(b * p.tq + r1) * p.ld_q + h * 72u + (32u + c + 1u)] * p.scale) : 0.0f)); qa[2][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len && (32u + c + 8u) < 72u ? (q[(b * p.tq + r0) * p.ld_q + h * 72u + (32u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len && (32u + c + 9u) < 72u ? (q[(b * p.tq + r0) * p.ld_q + h * 72u + (32u + c + 9u)] * p.scale) : 0.0f)); qa[2][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len && (32u + c + 8u) < 72u ? (q[(b * p.tq + r1) * p.ld_q + h * 72u + (32u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len && (32u + c + 9u) < 72u ? (q[(b * p.tq + r1) * p.ld_q + h * 72u + (32u + c + 9u)] * p.scale) : 0.0f)); qa[2][3] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len && (48u + c) < 72u ? (q[(b * p.tq + r0) * p.ld_q + h * 72u + (48u + c)] * p.scale) : 0.0f), (r0 < q_len && (48u + c + 1u) < 72u ? (q[(b * p.tq + r0) * p.ld_q + h * 72u + (48u + c + 1u)] * p.scale) : 0.0f)); qa[3][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len && (48u + c) < 72u ? (q[(b * p.tq + r1) * p.ld_q + h * 72u + (48u + c)] * p.scale) : 0.0f), (r1 < q_len && (48u + c + 1u) < 72u ? (q[(b * p.tq + r1) * p.ld_q + h * 72u + (48u + c + 1u)] * p.scale) : 0.0f)); qa[3][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len && (48u + c + 8u) < 72u ? (q[(b * p.tq + r0) * p.ld_q + h * 72u + (48u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len && (48u + c + 9u) < 72u ? (q[(b * p.tq + r0) * p.ld_q + h * 72u + (48u + c + 9u)] * p.scale) : 0.0f)); qa[3][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len && (48u + c + 8u) < 72u ? (q[(b * p.tq + r1) * p.ld_q + h * 72u + (48u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len && (48u + c + 9u) < 72u ? (q[(b * p.tq + r1) * p.ld_q + h * 72u + (48u + c + 9u)] * p.scale) : 0.0f)); qa[3][3] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len && (64u + c) < 72u ? (q[(b * p.tq + r0) * p.ld_q + h * 72u + (64u + c)] * p.scale) : 0.0f), (r0 < q_len && (64u + c + 1u) < 72u ? (q[(b * p.tq + r0) * p.ld_q + h * 72u + (64u + c + 1u)] * p.scale) : 0.0f)); qa[4][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len && (64u + c) < 72u ? (q[(b * p.tq + r1) * p.ld_q + h * 72u + (64u + c)] * p.scale) : 0.0f), (r1 < q_len && (64u + c + 1u) < 72u ? (q[(b * p.tq + r1) * p.ld_q + h * 72u + (64u + c + 1u)] * p.scale) : 0.0f)); qa[4][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len && (64u + c + 8u) < 72u ? (q[(b * p.tq + r0) * p.ld_q + h * 72u + (64u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len && (64u + c + 9u) < 72u ? (q[(b * p.tq + r0) * p.ld_q + h * 72u + (64u + c + 9u)] * p.scale) : 0.0f)); qa[4][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len && (64u + c + 8u) < 72u ? (q[(b * p.tq + r1) * p.ld_q + h * 72u + (64u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len && (64u + c + 9u) < 72u ? (q[(b * p.tq + r1) * p.ld_q + h * 72u + (64u + c + 9u)] * p.scale) : 0.0f)); qa[4][3] = *reinterpret_cast<unsigned int *>(&pair);
+    }
+    float o[10][4];
+    #pragma unroll
+    for (unsigned int i = 0u; i < 10u; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f;
+    float m0 = (-INFINITY), m1 = (-INFINITY), l0 = 0.0f, l1 = 0.0f;
+    unsigned int tile_begin = 0u;
+    unsigned int tile_end = k_len;
+    for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
+        __syncthreads();
+        for (unsigned int i = tid; i < 5120u; i += 128u) {
+            const unsigned int row = i / 80u, col = i % 80u, key = key0 + row;
+            const bool ok = key < k_len && col < 72u && (!mask || mask[(b * p.tk + key)] != 0);
+            ks[row * 88u + col] = __float2half_rn(ok ? k[(b * p.tk + key) * p.ld_k + g * 72u + col] : 0.0f);
+            vt[col * 72u + row] = __float2half_rn(ok ? v[(b * p.tk + key) * p.ld_v + g * 72u + col] : 0.0f);
+        }
+        __syncthreads();
+        float sc[8][4];
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            sc[n][0] = sc[n][1] = sc[n][2] = sc[n][3] = 0.0f;
+            #pragma unroll
+            for (unsigned int step = 0u; step < 5u; ++step) {
+                unsigned int frag[2];
+                const half *kp = ks + (n * 8u + lane / 4u) * 88u + step * 16u + c;
+                frag[0] = *reinterpret_cast<const unsigned int *>(kp);
+                frag[1] = *reinterpret_cast<const unsigned int *>(kp + 8);
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(sc[n][0]), "+f"(sc[n][1]), "+f"(sc[n][2]), "+f"(sc[n][3]) : "r"(qa[step][0]), "r"(qa[step][1]), "r"(qa[step][2]), "r"(qa[step][3]), "r"(frag[0]), "r"(frag[1]));
+            }
+        }
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            const unsigned int key = key0 + n * 8u + c;
+            sc[n][0] = (r0 < q_len && key < k_len && (true && (!mask || mask[(b * p.tk + key)] != 0))) ? sc[n][0] : (-INFINITY);
+            sc[n][1] = (r0 < q_len && (key + 1u) < k_len && (true && (!mask || mask[(b * p.tk + (key + 1u))] != 0))) ? sc[n][1] : (-INFINITY);
+            sc[n][2] = (r1 < q_len && key < k_len && (true && (!mask || mask[(b * p.tk + key)] != 0))) ? sc[n][2] : (-INFINITY);
+            sc[n][3] = (r1 < q_len && (key + 1u) < k_len && (true && (!mask || mask[(b * p.tk + (key + 1u))] != 0))) ? sc[n][3] : (-INFINITY);
+        }
+        float next0 = m0, next1 = m1;
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            next0 = fmaxf(next0, fmaxf(sc[n][0], sc[n][1]));
+            next1 = fmaxf(next1, fmaxf(sc[n][2], sc[n][3]));
+        }
+        next0 = fmaxf(next0, __shfl_xor_sync(0xffffffffu, next0, 1));
+        next0 = fmaxf(next0, __shfl_xor_sync(0xffffffffu, next0, 2));
+        next1 = fmaxf(next1, __shfl_xor_sync(0xffffffffu, next1, 1));
+        next1 = fmaxf(next1, __shfl_xor_sync(0xffffffffu, next1, 2));
+        const float base0 = isfinite(next0) ? next0 : 0.0f, base1 = isfinite(next1) ? next1 : 0.0f;
+        const float a0 = expf(m0 - base0), a1 = expf(m1 - base1);
+        m0 = next0;
+        m1 = next1;
+        float sum0 = 0.0f, sum1 = 0.0f;
+        unsigned int pa[4][4];
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            const float p0 = expf(sc[n][0] - base0), p1 = expf(sc[n][1] - base0);
+            const float p2 = expf(sc[n][2] - base1), p3 = expf(sc[n][3] - base1);
+            sum0 += p0 + p1;
+            sum1 += p2 + p3;
+            __half2 lo = __floats2half2_rn(p0, p1), hi = __floats2half2_rn(p2, p3);
+            pa[n / 2u][(n & 1u) * 2u + 0u] = *reinterpret_cast<unsigned int *>(&lo);
+            pa[n / 2u][(n & 1u) * 2u + 1u] = *reinterpret_cast<unsigned int *>(&hi);
+        }
+        l0 = l0 * a0 + sum0;
+        l1 = l1 * a1 + sum1;
+        #pragma unroll
+        for (unsigned int i = 0u; i < 10u; ++i) {
+            o[i][0] *= a0; o[i][1] *= a0;
+            o[i][2] *= a1; o[i][3] *= a1;
+        }
+        #pragma unroll
+        for (unsigned int step = 0u; step < 4u; ++step) {
+            #pragma unroll
+            for (unsigned int n = 0u; n < 10u; ++n) {
+                unsigned int frag[2];
+                const half *vp = vt + (n * 8u + lane / 4u) * 72u + step * 16u + c;
+                frag[0] = *reinterpret_cast<const unsigned int *>(vp);
+                frag[1] = *reinterpret_cast<const unsigned int *>(vp + 8);
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(o[n][0]), "+f"(o[n][1]), "+f"(o[n][2]), "+f"(o[n][3]) : "r"(pa[step][0]), "r"(pa[step][1]), "r"(pa[step][2]), "r"(pa[step][3]), "r"(frag[0]), "r"(frag[1]));
+            }
+        }
+    }
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
+    const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
+    #pragma unroll
+    for (unsigned int n = 0u; n < 10u; ++n) {
+        const unsigned int col = n * 8u + c;
+        if (r0 < q_len && col < 72u) out[(b * p.tq + r0) * p.ld_o + h * 72u + col] = o[n][0] * i0;
+        if (r0 < q_len && col + 1u < 72u) out[(b * p.tq + r0) * p.ld_o + h * 72u + col + 1u] = o[n][1] * i0;
+        if (r1 < q_len && col < 72u) out[(b * p.tq + r1) * p.ld_o + h * 72u + col] = o[n][2] * i1;
+        if (r1 < q_len && col + 1u < 72u) out[(b * p.tq + r1) * p.ld_o + h * 72u + col + 1u] = o[n][3] * i1;
+    }
+#endif
+}
+// tile-codegen:end attention.tiles_f16.4 family
+// tile-codegen:begin attention.tiles_f16.5 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <mma.h>
+#ifndef ANTFLY_TILE_ATTENTION_EX_PARAMS
+#define ANTFLY_TILE_ATTENTION_EX_PARAMS
+struct antfly_tile_attention_ex_params { unsigned int batch; unsigned int tq; unsigned int tk; unsigned int heads; unsigned int ld_q; unsigned int ld_k; unsigned int ld_v; unsigned int ld_o; unsigned int causal; unsigned int q_offset; unsigned int window; unsigned int relative_max; unsigned int bias_batch; unsigned int bias_head; unsigned int bias_query; unsigned int bias_key; unsigned int splits; unsigned int head_dim; unsigned int bias_present; float scale; };
+#endif
+extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d72_head_major(const float *__restrict__ q,
+    const float *__restrict__ k,
+    const float *__restrict__ v,
+    float *__restrict__ out,
+    const long long *__restrict__ mask,
+    const antfly_tile_attention_ex_params p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint3 tg = blockIdx;
+    const unsigned int tid = threadIdx.x, lane = tid & 31u, sg = tid >> 5u;
+    (void)lane; (void)sg;
+    const unsigned int h = tg.y;
+    const unsigned int b = tg.z;
+    if (h >= p.heads || b >= p.batch) return;
+    const unsigned int g = h;
+    const unsigned int q_len = p.tq;
+    const unsigned int k_len = p.tk;
+    (void)g; (void)k_len;
+    const unsigned int start = tg.x * 64u;
+    if (start >= q_len) return;
+    extern __shared__ __align__(128) unsigned char antfly_attention_smem[];
+    half *ks = (half *)(antfly_attention_smem + 0);
+    half *vt = (half *)(antfly_attention_smem + 11264);
+    const unsigned int r0 = start + sg * 16u + lane / 4u, r1 = r0 + 8u, c = (lane % 4u) * 2u;
+    unsigned int qa[5][4];
+    {
+        __half2 pair;
+        pair = __floats2half2_rn((r0 < q_len && (0u + c) < 72u ? (q[((b * p.heads + h) * p.tq + r0) * 72u + (0u + c)] * p.scale) : 0.0f), (r0 < q_len && (0u + c + 1u) < 72u ? (q[((b * p.heads + h) * p.tq + r0) * 72u + (0u + c + 1u)] * p.scale) : 0.0f)); qa[0][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len && (0u + c) < 72u ? (q[((b * p.heads + h) * p.tq + r1) * 72u + (0u + c)] * p.scale) : 0.0f), (r1 < q_len && (0u + c + 1u) < 72u ? (q[((b * p.heads + h) * p.tq + r1) * 72u + (0u + c + 1u)] * p.scale) : 0.0f)); qa[0][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len && (0u + c + 8u) < 72u ? (q[((b * p.heads + h) * p.tq + r0) * 72u + (0u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len && (0u + c + 9u) < 72u ? (q[((b * p.heads + h) * p.tq + r0) * 72u + (0u + c + 9u)] * p.scale) : 0.0f)); qa[0][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len && (0u + c + 8u) < 72u ? (q[((b * p.heads + h) * p.tq + r1) * 72u + (0u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len && (0u + c + 9u) < 72u ? (q[((b * p.heads + h) * p.tq + r1) * 72u + (0u + c + 9u)] * p.scale) : 0.0f)); qa[0][3] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len && (16u + c) < 72u ? (q[((b * p.heads + h) * p.tq + r0) * 72u + (16u + c)] * p.scale) : 0.0f), (r0 < q_len && (16u + c + 1u) < 72u ? (q[((b * p.heads + h) * p.tq + r0) * 72u + (16u + c + 1u)] * p.scale) : 0.0f)); qa[1][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len && (16u + c) < 72u ? (q[((b * p.heads + h) * p.tq + r1) * 72u + (16u + c)] * p.scale) : 0.0f), (r1 < q_len && (16u + c + 1u) < 72u ? (q[((b * p.heads + h) * p.tq + r1) * 72u + (16u + c + 1u)] * p.scale) : 0.0f)); qa[1][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len && (16u + c + 8u) < 72u ? (q[((b * p.heads + h) * p.tq + r0) * 72u + (16u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len && (16u + c + 9u) < 72u ? (q[((b * p.heads + h) * p.tq + r0) * 72u + (16u + c + 9u)] * p.scale) : 0.0f)); qa[1][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len && (16u + c + 8u) < 72u ? (q[((b * p.heads + h) * p.tq + r1) * 72u + (16u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len && (16u + c + 9u) < 72u ? (q[((b * p.heads + h) * p.tq + r1) * 72u + (16u + c + 9u)] * p.scale) : 0.0f)); qa[1][3] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len && (32u + c) < 72u ? (q[((b * p.heads + h) * p.tq + r0) * 72u + (32u + c)] * p.scale) : 0.0f), (r0 < q_len && (32u + c + 1u) < 72u ? (q[((b * p.heads + h) * p.tq + r0) * 72u + (32u + c + 1u)] * p.scale) : 0.0f)); qa[2][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len && (32u + c) < 72u ? (q[((b * p.heads + h) * p.tq + r1) * 72u + (32u + c)] * p.scale) : 0.0f), (r1 < q_len && (32u + c + 1u) < 72u ? (q[((b * p.heads + h) * p.tq + r1) * 72u + (32u + c + 1u)] * p.scale) : 0.0f)); qa[2][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len && (32u + c + 8u) < 72u ? (q[((b * p.heads + h) * p.tq + r0) * 72u + (32u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len && (32u + c + 9u) < 72u ? (q[((b * p.heads + h) * p.tq + r0) * 72u + (32u + c + 9u)] * p.scale) : 0.0f)); qa[2][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len && (32u + c + 8u) < 72u ? (q[((b * p.heads + h) * p.tq + r1) * 72u + (32u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len && (32u + c + 9u) < 72u ? (q[((b * p.heads + h) * p.tq + r1) * 72u + (32u + c + 9u)] * p.scale) : 0.0f)); qa[2][3] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len && (48u + c) < 72u ? (q[((b * p.heads + h) * p.tq + r0) * 72u + (48u + c)] * p.scale) : 0.0f), (r0 < q_len && (48u + c + 1u) < 72u ? (q[((b * p.heads + h) * p.tq + r0) * 72u + (48u + c + 1u)] * p.scale) : 0.0f)); qa[3][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len && (48u + c) < 72u ? (q[((b * p.heads + h) * p.tq + r1) * 72u + (48u + c)] * p.scale) : 0.0f), (r1 < q_len && (48u + c + 1u) < 72u ? (q[((b * p.heads + h) * p.tq + r1) * 72u + (48u + c + 1u)] * p.scale) : 0.0f)); qa[3][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len && (48u + c + 8u) < 72u ? (q[((b * p.heads + h) * p.tq + r0) * 72u + (48u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len && (48u + c + 9u) < 72u ? (q[((b * p.heads + h) * p.tq + r0) * 72u + (48u + c + 9u)] * p.scale) : 0.0f)); qa[3][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len && (48u + c + 8u) < 72u ? (q[((b * p.heads + h) * p.tq + r1) * 72u + (48u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len && (48u + c + 9u) < 72u ? (q[((b * p.heads + h) * p.tq + r1) * 72u + (48u + c + 9u)] * p.scale) : 0.0f)); qa[3][3] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len && (64u + c) < 72u ? (q[((b * p.heads + h) * p.tq + r0) * 72u + (64u + c)] * p.scale) : 0.0f), (r0 < q_len && (64u + c + 1u) < 72u ? (q[((b * p.heads + h) * p.tq + r0) * 72u + (64u + c + 1u)] * p.scale) : 0.0f)); qa[4][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len && (64u + c) < 72u ? (q[((b * p.heads + h) * p.tq + r1) * 72u + (64u + c)] * p.scale) : 0.0f), (r1 < q_len && (64u + c + 1u) < 72u ? (q[((b * p.heads + h) * p.tq + r1) * 72u + (64u + c + 1u)] * p.scale) : 0.0f)); qa[4][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len && (64u + c + 8u) < 72u ? (q[((b * p.heads + h) * p.tq + r0) * 72u + (64u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len && (64u + c + 9u) < 72u ? (q[((b * p.heads + h) * p.tq + r0) * 72u + (64u + c + 9u)] * p.scale) : 0.0f)); qa[4][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len && (64u + c + 8u) < 72u ? (q[((b * p.heads + h) * p.tq + r1) * 72u + (64u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len && (64u + c + 9u) < 72u ? (q[((b * p.heads + h) * p.tq + r1) * 72u + (64u + c + 9u)] * p.scale) : 0.0f)); qa[4][3] = *reinterpret_cast<unsigned int *>(&pair);
+    }
+    float o[10][4];
+    #pragma unroll
+    for (unsigned int i = 0u; i < 10u; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f;
+    float m0 = (-INFINITY), m1 = (-INFINITY), l0 = 0.0f, l1 = 0.0f;
+    unsigned int tile_begin = 0u;
+    unsigned int tile_end = k_len;
+    for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
+        __syncthreads();
+        for (unsigned int i = tid; i < 5120u; i += 128u) {
+            const unsigned int row = i / 80u, col = i % 80u, key = key0 + row;
+            const bool ok = key < k_len && col < 72u && (!mask || mask[(b * p.tk + key)] != 0);
+            ks[row * 88u + col] = __float2half_rn(ok ? k[((b * p.heads + g) * p.tk + key) * 72u + col] : 0.0f);
+            vt[col * 72u + row] = __float2half_rn(ok ? v[((b * p.heads + g) * p.tk + key) * 72u + col] : 0.0f);
+        }
+        __syncthreads();
+        float sc[8][4];
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            sc[n][0] = sc[n][1] = sc[n][2] = sc[n][3] = 0.0f;
+            #pragma unroll
+            for (unsigned int step = 0u; step < 5u; ++step) {
+                unsigned int frag[2];
+                const half *kp = ks + (n * 8u + lane / 4u) * 88u + step * 16u + c;
+                frag[0] = *reinterpret_cast<const unsigned int *>(kp);
+                frag[1] = *reinterpret_cast<const unsigned int *>(kp + 8);
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(sc[n][0]), "+f"(sc[n][1]), "+f"(sc[n][2]), "+f"(sc[n][3]) : "r"(qa[step][0]), "r"(qa[step][1]), "r"(qa[step][2]), "r"(qa[step][3]), "r"(frag[0]), "r"(frag[1]));
+            }
+        }
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            const unsigned int key = key0 + n * 8u + c;
+            sc[n][0] = (r0 < q_len && key < k_len && (true && (!mask || mask[(b * p.tk + key)] != 0))) ? sc[n][0] : (-INFINITY);
+            sc[n][1] = (r0 < q_len && (key + 1u) < k_len && (true && (!mask || mask[(b * p.tk + (key + 1u))] != 0))) ? sc[n][1] : (-INFINITY);
+            sc[n][2] = (r1 < q_len && key < k_len && (true && (!mask || mask[(b * p.tk + key)] != 0))) ? sc[n][2] : (-INFINITY);
+            sc[n][3] = (r1 < q_len && (key + 1u) < k_len && (true && (!mask || mask[(b * p.tk + (key + 1u))] != 0))) ? sc[n][3] : (-INFINITY);
+        }
+        float next0 = m0, next1 = m1;
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            next0 = fmaxf(next0, fmaxf(sc[n][0], sc[n][1]));
+            next1 = fmaxf(next1, fmaxf(sc[n][2], sc[n][3]));
+        }
+        next0 = fmaxf(next0, __shfl_xor_sync(0xffffffffu, next0, 1));
+        next0 = fmaxf(next0, __shfl_xor_sync(0xffffffffu, next0, 2));
+        next1 = fmaxf(next1, __shfl_xor_sync(0xffffffffu, next1, 1));
+        next1 = fmaxf(next1, __shfl_xor_sync(0xffffffffu, next1, 2));
+        const float base0 = isfinite(next0) ? next0 : 0.0f, base1 = isfinite(next1) ? next1 : 0.0f;
+        const float a0 = expf(m0 - base0), a1 = expf(m1 - base1);
+        m0 = next0;
+        m1 = next1;
+        float sum0 = 0.0f, sum1 = 0.0f;
+        unsigned int pa[4][4];
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            const float p0 = expf(sc[n][0] - base0), p1 = expf(sc[n][1] - base0);
+            const float p2 = expf(sc[n][2] - base1), p3 = expf(sc[n][3] - base1);
+            sum0 += p0 + p1;
+            sum1 += p2 + p3;
+            __half2 lo = __floats2half2_rn(p0, p1), hi = __floats2half2_rn(p2, p3);
+            pa[n / 2u][(n & 1u) * 2u + 0u] = *reinterpret_cast<unsigned int *>(&lo);
+            pa[n / 2u][(n & 1u) * 2u + 1u] = *reinterpret_cast<unsigned int *>(&hi);
+        }
+        l0 = l0 * a0 + sum0;
+        l1 = l1 * a1 + sum1;
+        #pragma unroll
+        for (unsigned int i = 0u; i < 10u; ++i) {
+            o[i][0] *= a0; o[i][1] *= a0;
+            o[i][2] *= a1; o[i][3] *= a1;
+        }
+        #pragma unroll
+        for (unsigned int step = 0u; step < 4u; ++step) {
+            #pragma unroll
+            for (unsigned int n = 0u; n < 10u; ++n) {
+                unsigned int frag[2];
+                const half *vp = vt + (n * 8u + lane / 4u) * 72u + step * 16u + c;
+                frag[0] = *reinterpret_cast<const unsigned int *>(vp);
+                frag[1] = *reinterpret_cast<const unsigned int *>(vp + 8);
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(o[n][0]), "+f"(o[n][1]), "+f"(o[n][2]), "+f"(o[n][3]) : "r"(pa[step][0]), "r"(pa[step][1]), "r"(pa[step][2]), "r"(pa[step][3]), "r"(frag[0]), "r"(frag[1]));
+            }
+        }
+    }
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
+    const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
+    #pragma unroll
+    for (unsigned int n = 0u; n < 10u; ++n) {
+        const unsigned int col = n * 8u + c;
+        if (r0 < q_len && col < 72u) out[((b * p.heads + h) * p.tq + r0) * 72u + col] = o[n][0] * i0;
+        if (r0 < q_len && col + 1u < 72u) out[((b * p.heads + h) * p.tq + r0) * 72u + col + 1u] = o[n][1] * i0;
+        if (r1 < q_len && col < 72u) out[((b * p.heads + h) * p.tq + r1) * 72u + col] = o[n][2] * i1;
+        if (r1 < q_len && col + 1u < 72u) out[((b * p.heads + h) * p.tq + r1) * 72u + col + 1u] = o[n][3] * i1;
+    }
+#endif
+}
+// tile-codegen:end attention.tiles_f16.5 family
+// tile-codegen:begin attention.tiles_f16.6 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <mma.h>
+#ifndef ANTFLY_TILE_ATTENTION_EX_PARAMS
+#define ANTFLY_TILE_ATTENTION_EX_PARAMS
+struct antfly_tile_attention_ex_params { unsigned int batch; unsigned int tq; unsigned int tk; unsigned int heads; unsigned int ld_q; unsigned int ld_k; unsigned int ld_v; unsigned int ld_o; unsigned int causal; unsigned int q_offset; unsigned int window; unsigned int relative_max; unsigned int bias_batch; unsigned int bias_head; unsigned int bias_query; unsigned int bias_key; unsigned int splits; unsigned int head_dim; unsigned int bias_present; float scale; };
+#endif
+extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d128_token_major(const float *__restrict__ q,
+    const float *__restrict__ k,
+    const float *__restrict__ v,
+    float *__restrict__ out,
+    const long long *__restrict__ mask,
+    const antfly_tile_attention_ex_params p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint3 tg = blockIdx;
+    const unsigned int tid = threadIdx.x, lane = tid & 31u, sg = tid >> 5u;
+    (void)lane; (void)sg;
+    const unsigned int h = tg.y;
+    const unsigned int b = tg.z;
+    if (h >= p.heads || b >= p.batch) return;
+    const unsigned int g = h;
+    const unsigned int q_len = p.tq;
+    const unsigned int k_len = p.tk;
+    (void)g; (void)k_len;
+    const unsigned int start = tg.x * 64u;
+    if (start >= q_len) return;
+    extern __shared__ __align__(128) unsigned char antfly_attention_smem[];
+    half *ks = (half *)(antfly_attention_smem + 0);
+    half *vt = (half *)(antfly_attention_smem + 17408);
+    const unsigned int r0 = start + sg * 16u + lane / 4u, r1 = r0 + 8u, c = (lane % 4u) * 2u;
+    unsigned int qa[8][4];
+    {
+        __half2 pair;
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 128u + (0u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 128u + (0u + c + 1u)] * p.scale) : 0.0f)); qa[0][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 128u + (0u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 128u + (0u + c + 1u)] * p.scale) : 0.0f)); qa[0][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 128u + (0u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 128u + (0u + c + 9u)] * p.scale) : 0.0f)); qa[0][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 128u + (0u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 128u + (0u + c + 9u)] * p.scale) : 0.0f)); qa[0][3] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 128u + (16u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 128u + (16u + c + 1u)] * p.scale) : 0.0f)); qa[1][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 128u + (16u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 128u + (16u + c + 1u)] * p.scale) : 0.0f)); qa[1][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 128u + (16u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 128u + (16u + c + 9u)] * p.scale) : 0.0f)); qa[1][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 128u + (16u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 128u + (16u + c + 9u)] * p.scale) : 0.0f)); qa[1][3] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 128u + (32u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 128u + (32u + c + 1u)] * p.scale) : 0.0f)); qa[2][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 128u + (32u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 128u + (32u + c + 1u)] * p.scale) : 0.0f)); qa[2][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 128u + (32u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 128u + (32u + c + 9u)] * p.scale) : 0.0f)); qa[2][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 128u + (32u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 128u + (32u + c + 9u)] * p.scale) : 0.0f)); qa[2][3] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 128u + (48u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 128u + (48u + c + 1u)] * p.scale) : 0.0f)); qa[3][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 128u + (48u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 128u + (48u + c + 1u)] * p.scale) : 0.0f)); qa[3][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 128u + (48u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 128u + (48u + c + 9u)] * p.scale) : 0.0f)); qa[3][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 128u + (48u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 128u + (48u + c + 9u)] * p.scale) : 0.0f)); qa[3][3] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 128u + (64u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 128u + (64u + c + 1u)] * p.scale) : 0.0f)); qa[4][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 128u + (64u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 128u + (64u + c + 1u)] * p.scale) : 0.0f)); qa[4][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 128u + (64u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 128u + (64u + c + 9u)] * p.scale) : 0.0f)); qa[4][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 128u + (64u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 128u + (64u + c + 9u)] * p.scale) : 0.0f)); qa[4][3] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 128u + (80u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 128u + (80u + c + 1u)] * p.scale) : 0.0f)); qa[5][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 128u + (80u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 128u + (80u + c + 1u)] * p.scale) : 0.0f)); qa[5][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 128u + (80u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 128u + (80u + c + 9u)] * p.scale) : 0.0f)); qa[5][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 128u + (80u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 128u + (80u + c + 9u)] * p.scale) : 0.0f)); qa[5][3] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 128u + (96u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 128u + (96u + c + 1u)] * p.scale) : 0.0f)); qa[6][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 128u + (96u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 128u + (96u + c + 1u)] * p.scale) : 0.0f)); qa[6][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 128u + (96u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 128u + (96u + c + 9u)] * p.scale) : 0.0f)); qa[6][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 128u + (96u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 128u + (96u + c + 9u)] * p.scale) : 0.0f)); qa[6][3] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 128u + (112u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 128u + (112u + c + 1u)] * p.scale) : 0.0f)); qa[7][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 128u + (112u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 128u + (112u + c + 1u)] * p.scale) : 0.0f)); qa[7][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 128u + (112u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 128u + (112u + c + 9u)] * p.scale) : 0.0f)); qa[7][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 128u + (112u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 128u + (112u + c + 9u)] * p.scale) : 0.0f)); qa[7][3] = *reinterpret_cast<unsigned int *>(&pair);
+    }
+    float o[16][4];
+    #pragma unroll
+    for (unsigned int i = 0u; i < 16u; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f;
+    float m0 = (-INFINITY), m1 = (-INFINITY), l0 = 0.0f, l1 = 0.0f;
+    unsigned int tile_begin = 0u;
+    unsigned int tile_end = k_len;
+    for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
+        __syncthreads();
+        for (unsigned int i = tid; i < 8192u; i += 128u) {
+            const unsigned int row = i / 128u, col = i % 128u, key = key0 + row;
+            const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
+            ks[row * 136u + col] = __float2half_rn(ok ? k[(b * p.tk + key) * p.ld_k + g * 128u + col] : 0.0f);
+            vt[col * 72u + row] = __float2half_rn(ok ? v[(b * p.tk + key) * p.ld_v + g * 128u + col] : 0.0f);
+        }
+        __syncthreads();
+        float sc[8][4];
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            sc[n][0] = sc[n][1] = sc[n][2] = sc[n][3] = 0.0f;
+            #pragma unroll
+            for (unsigned int step = 0u; step < 8u; ++step) {
+                unsigned int frag[2];
+                const half *kp = ks + (n * 8u + lane / 4u) * 136u + step * 16u + c;
+                frag[0] = *reinterpret_cast<const unsigned int *>(kp);
+                frag[1] = *reinterpret_cast<const unsigned int *>(kp + 8);
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(sc[n][0]), "+f"(sc[n][1]), "+f"(sc[n][2]), "+f"(sc[n][3]) : "r"(qa[step][0]), "r"(qa[step][1]), "r"(qa[step][2]), "r"(qa[step][3]), "r"(frag[0]), "r"(frag[1]));
+            }
+        }
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            const unsigned int key = key0 + n * 8u + c;
+            sc[n][0] = (r0 < q_len && key < k_len && (true && (!mask || mask[(b * p.tk + key)] != 0))) ? sc[n][0] : (-INFINITY);
+            sc[n][1] = (r0 < q_len && (key + 1u) < k_len && (true && (!mask || mask[(b * p.tk + (key + 1u))] != 0))) ? sc[n][1] : (-INFINITY);
+            sc[n][2] = (r1 < q_len && key < k_len && (true && (!mask || mask[(b * p.tk + key)] != 0))) ? sc[n][2] : (-INFINITY);
+            sc[n][3] = (r1 < q_len && (key + 1u) < k_len && (true && (!mask || mask[(b * p.tk + (key + 1u))] != 0))) ? sc[n][3] : (-INFINITY);
+        }
+        float next0 = m0, next1 = m1;
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            next0 = fmaxf(next0, fmaxf(sc[n][0], sc[n][1]));
+            next1 = fmaxf(next1, fmaxf(sc[n][2], sc[n][3]));
+        }
+        next0 = fmaxf(next0, __shfl_xor_sync(0xffffffffu, next0, 1));
+        next0 = fmaxf(next0, __shfl_xor_sync(0xffffffffu, next0, 2));
+        next1 = fmaxf(next1, __shfl_xor_sync(0xffffffffu, next1, 1));
+        next1 = fmaxf(next1, __shfl_xor_sync(0xffffffffu, next1, 2));
+        const float base0 = isfinite(next0) ? next0 : 0.0f, base1 = isfinite(next1) ? next1 : 0.0f;
+        const float a0 = expf(m0 - base0), a1 = expf(m1 - base1);
+        m0 = next0;
+        m1 = next1;
+        float sum0 = 0.0f, sum1 = 0.0f;
+        unsigned int pa[4][4];
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            const float p0 = expf(sc[n][0] - base0), p1 = expf(sc[n][1] - base0);
+            const float p2 = expf(sc[n][2] - base1), p3 = expf(sc[n][3] - base1);
+            sum0 += p0 + p1;
+            sum1 += p2 + p3;
+            __half2 lo = __floats2half2_rn(p0, p1), hi = __floats2half2_rn(p2, p3);
+            pa[n / 2u][(n & 1u) * 2u + 0u] = *reinterpret_cast<unsigned int *>(&lo);
+            pa[n / 2u][(n & 1u) * 2u + 1u] = *reinterpret_cast<unsigned int *>(&hi);
+        }
+        l0 = l0 * a0 + sum0;
+        l1 = l1 * a1 + sum1;
+        #pragma unroll
+        for (unsigned int i = 0u; i < 16u; ++i) {
+            o[i][0] *= a0; o[i][1] *= a0;
+            o[i][2] *= a1; o[i][3] *= a1;
+        }
+        #pragma unroll
+        for (unsigned int step = 0u; step < 4u; ++step) {
+            #pragma unroll
+            for (unsigned int n = 0u; n < 16u; ++n) {
+                unsigned int frag[2];
+                const half *vp = vt + (n * 8u + lane / 4u) * 72u + step * 16u + c;
+                frag[0] = *reinterpret_cast<const unsigned int *>(vp);
+                frag[1] = *reinterpret_cast<const unsigned int *>(vp + 8);
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(o[n][0]), "+f"(o[n][1]), "+f"(o[n][2]), "+f"(o[n][3]) : "r"(pa[step][0]), "r"(pa[step][1]), "r"(pa[step][2]), "r"(pa[step][3]), "r"(frag[0]), "r"(frag[1]));
+            }
+        }
+    }
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
+    const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
+    #pragma unroll
+    for (unsigned int n = 0u; n < 16u; ++n) {
+        const unsigned int col = n * 8u + c;
+        if (r0 < q_len) out[(b * p.tq + r0) * p.ld_o + h * 128u + col] = o[n][0] * i0;
+        if (r0 < q_len) out[(b * p.tq + r0) * p.ld_o + h * 128u + col + 1u] = o[n][1] * i0;
+        if (r1 < q_len) out[(b * p.tq + r1) * p.ld_o + h * 128u + col] = o[n][2] * i1;
+        if (r1 < q_len) out[(b * p.tq + r1) * p.ld_o + h * 128u + col + 1u] = o[n][3] * i1;
+    }
+#endif
+}
+// tile-codegen:end attention.tiles_f16.6 family
+// tile-codegen:begin attention.tiles_f16.7 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <mma.h>
+#ifndef ANTFLY_TILE_ATTENTION_EX_PARAMS
+#define ANTFLY_TILE_ATTENTION_EX_PARAMS
+struct antfly_tile_attention_ex_params { unsigned int batch; unsigned int tq; unsigned int tk; unsigned int heads; unsigned int ld_q; unsigned int ld_k; unsigned int ld_v; unsigned int ld_o; unsigned int causal; unsigned int q_offset; unsigned int window; unsigned int relative_max; unsigned int bias_batch; unsigned int bias_head; unsigned int bias_query; unsigned int bias_key; unsigned int splits; unsigned int head_dim; unsigned int bias_present; float scale; };
+#endif
+extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d128_head_major(const float *__restrict__ q,
+    const float *__restrict__ k,
+    const float *__restrict__ v,
+    float *__restrict__ out,
+    const long long *__restrict__ mask,
+    const antfly_tile_attention_ex_params p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint3 tg = blockIdx;
+    const unsigned int tid = threadIdx.x, lane = tid & 31u, sg = tid >> 5u;
+    (void)lane; (void)sg;
+    const unsigned int h = tg.y;
+    const unsigned int b = tg.z;
+    if (h >= p.heads || b >= p.batch) return;
+    const unsigned int g = h;
+    const unsigned int q_len = p.tq;
+    const unsigned int k_len = p.tk;
+    (void)g; (void)k_len;
+    const unsigned int start = tg.x * 64u;
+    if (start >= q_len) return;
+    extern __shared__ __align__(128) unsigned char antfly_attention_smem[];
+    half *ks = (half *)(antfly_attention_smem + 0);
+    half *vt = (half *)(antfly_attention_smem + 17408);
+    const unsigned int r0 = start + sg * 16u + lane / 4u, r1 = r0 + 8u, c = (lane % 4u) * 2u;
+    unsigned int qa[8][4];
+    {
+        __half2 pair;
+        pair = __floats2half2_rn((r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 128u + (0u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 128u + (0u + c + 1u)] * p.scale) : 0.0f)); qa[0][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 128u + (0u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 128u + (0u + c + 1u)] * p.scale) : 0.0f)); qa[0][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 128u + (0u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 128u + (0u + c + 9u)] * p.scale) : 0.0f)); qa[0][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 128u + (0u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 128u + (0u + c + 9u)] * p.scale) : 0.0f)); qa[0][3] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 128u + (16u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 128u + (16u + c + 1u)] * p.scale) : 0.0f)); qa[1][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 128u + (16u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 128u + (16u + c + 1u)] * p.scale) : 0.0f)); qa[1][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 128u + (16u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 128u + (16u + c + 9u)] * p.scale) : 0.0f)); qa[1][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 128u + (16u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 128u + (16u + c + 9u)] * p.scale) : 0.0f)); qa[1][3] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 128u + (32u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 128u + (32u + c + 1u)] * p.scale) : 0.0f)); qa[2][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 128u + (32u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 128u + (32u + c + 1u)] * p.scale) : 0.0f)); qa[2][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 128u + (32u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 128u + (32u + c + 9u)] * p.scale) : 0.0f)); qa[2][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 128u + (32u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 128u + (32u + c + 9u)] * p.scale) : 0.0f)); qa[2][3] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 128u + (48u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 128u + (48u + c + 1u)] * p.scale) : 0.0f)); qa[3][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 128u + (48u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 128u + (48u + c + 1u)] * p.scale) : 0.0f)); qa[3][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 128u + (48u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 128u + (48u + c + 9u)] * p.scale) : 0.0f)); qa[3][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 128u + (48u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 128u + (48u + c + 9u)] * p.scale) : 0.0f)); qa[3][3] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 128u + (64u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 128u + (64u + c + 1u)] * p.scale) : 0.0f)); qa[4][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 128u + (64u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 128u + (64u + c + 1u)] * p.scale) : 0.0f)); qa[4][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 128u + (64u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 128u + (64u + c + 9u)] * p.scale) : 0.0f)); qa[4][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 128u + (64u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 128u + (64u + c + 9u)] * p.scale) : 0.0f)); qa[4][3] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 128u + (80u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 128u + (80u + c + 1u)] * p.scale) : 0.0f)); qa[5][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 128u + (80u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 128u + (80u + c + 1u)] * p.scale) : 0.0f)); qa[5][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 128u + (80u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 128u + (80u + c + 9u)] * p.scale) : 0.0f)); qa[5][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 128u + (80u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 128u + (80u + c + 9u)] * p.scale) : 0.0f)); qa[5][3] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 128u + (96u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 128u + (96u + c + 1u)] * p.scale) : 0.0f)); qa[6][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 128u + (96u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 128u + (96u + c + 1u)] * p.scale) : 0.0f)); qa[6][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 128u + (96u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 128u + (96u + c + 9u)] * p.scale) : 0.0f)); qa[6][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 128u + (96u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 128u + (96u + c + 9u)] * p.scale) : 0.0f)); qa[6][3] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 128u + (112u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 128u + (112u + c + 1u)] * p.scale) : 0.0f)); qa[7][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 128u + (112u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 128u + (112u + c + 1u)] * p.scale) : 0.0f)); qa[7][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 128u + (112u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[((b * p.heads + h) * p.tq + r0) * 128u + (112u + c + 9u)] * p.scale) : 0.0f)); qa[7][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 128u + (112u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[((b * p.heads + h) * p.tq + r1) * 128u + (112u + c + 9u)] * p.scale) : 0.0f)); qa[7][3] = *reinterpret_cast<unsigned int *>(&pair);
+    }
+    float o[16][4];
+    #pragma unroll
+    for (unsigned int i = 0u; i < 16u; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f;
+    float m0 = (-INFINITY), m1 = (-INFINITY), l0 = 0.0f, l1 = 0.0f;
+    unsigned int tile_begin = 0u;
+    unsigned int tile_end = k_len;
+    for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
+        __syncthreads();
+        for (unsigned int i = tid; i < 8192u; i += 128u) {
+            const unsigned int row = i / 128u, col = i % 128u, key = key0 + row;
+            const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
+            ks[row * 136u + col] = __float2half_rn(ok ? k[((b * p.heads + g) * p.tk + key) * 128u + col] : 0.0f);
+            vt[col * 72u + row] = __float2half_rn(ok ? v[((b * p.heads + g) * p.tk + key) * 128u + col] : 0.0f);
+        }
+        __syncthreads();
+        float sc[8][4];
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            sc[n][0] = sc[n][1] = sc[n][2] = sc[n][3] = 0.0f;
+            #pragma unroll
+            for (unsigned int step = 0u; step < 8u; ++step) {
+                unsigned int frag[2];
+                const half *kp = ks + (n * 8u + lane / 4u) * 136u + step * 16u + c;
+                frag[0] = *reinterpret_cast<const unsigned int *>(kp);
+                frag[1] = *reinterpret_cast<const unsigned int *>(kp + 8);
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(sc[n][0]), "+f"(sc[n][1]), "+f"(sc[n][2]), "+f"(sc[n][3]) : "r"(qa[step][0]), "r"(qa[step][1]), "r"(qa[step][2]), "r"(qa[step][3]), "r"(frag[0]), "r"(frag[1]));
+            }
+        }
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            const unsigned int key = key0 + n * 8u + c;
+            sc[n][0] = (r0 < q_len && key < k_len && (true && (!mask || mask[(b * p.tk + key)] != 0))) ? sc[n][0] : (-INFINITY);
+            sc[n][1] = (r0 < q_len && (key + 1u) < k_len && (true && (!mask || mask[(b * p.tk + (key + 1u))] != 0))) ? sc[n][1] : (-INFINITY);
+            sc[n][2] = (r1 < q_len && key < k_len && (true && (!mask || mask[(b * p.tk + key)] != 0))) ? sc[n][2] : (-INFINITY);
+            sc[n][3] = (r1 < q_len && (key + 1u) < k_len && (true && (!mask || mask[(b * p.tk + (key + 1u))] != 0))) ? sc[n][3] : (-INFINITY);
+        }
+        float next0 = m0, next1 = m1;
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            next0 = fmaxf(next0, fmaxf(sc[n][0], sc[n][1]));
+            next1 = fmaxf(next1, fmaxf(sc[n][2], sc[n][3]));
+        }
+        next0 = fmaxf(next0, __shfl_xor_sync(0xffffffffu, next0, 1));
+        next0 = fmaxf(next0, __shfl_xor_sync(0xffffffffu, next0, 2));
+        next1 = fmaxf(next1, __shfl_xor_sync(0xffffffffu, next1, 1));
+        next1 = fmaxf(next1, __shfl_xor_sync(0xffffffffu, next1, 2));
+        const float base0 = isfinite(next0) ? next0 : 0.0f, base1 = isfinite(next1) ? next1 : 0.0f;
+        const float a0 = expf(m0 - base0), a1 = expf(m1 - base1);
+        m0 = next0;
+        m1 = next1;
+        float sum0 = 0.0f, sum1 = 0.0f;
+        unsigned int pa[4][4];
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            const float p0 = expf(sc[n][0] - base0), p1 = expf(sc[n][1] - base0);
+            const float p2 = expf(sc[n][2] - base1), p3 = expf(sc[n][3] - base1);
+            sum0 += p0 + p1;
+            sum1 += p2 + p3;
+            __half2 lo = __floats2half2_rn(p0, p1), hi = __floats2half2_rn(p2, p3);
+            pa[n / 2u][(n & 1u) * 2u + 0u] = *reinterpret_cast<unsigned int *>(&lo);
+            pa[n / 2u][(n & 1u) * 2u + 1u] = *reinterpret_cast<unsigned int *>(&hi);
+        }
+        l0 = l0 * a0 + sum0;
+        l1 = l1 * a1 + sum1;
+        #pragma unroll
+        for (unsigned int i = 0u; i < 16u; ++i) {
+            o[i][0] *= a0; o[i][1] *= a0;
+            o[i][2] *= a1; o[i][3] *= a1;
+        }
+        #pragma unroll
+        for (unsigned int step = 0u; step < 4u; ++step) {
+            #pragma unroll
+            for (unsigned int n = 0u; n < 16u; ++n) {
+                unsigned int frag[2];
+                const half *vp = vt + (n * 8u + lane / 4u) * 72u + step * 16u + c;
+                frag[0] = *reinterpret_cast<const unsigned int *>(vp);
+                frag[1] = *reinterpret_cast<const unsigned int *>(vp + 8);
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(o[n][0]), "+f"(o[n][1]), "+f"(o[n][2]), "+f"(o[n][3]) : "r"(pa[step][0]), "r"(pa[step][1]), "r"(pa[step][2]), "r"(pa[step][3]), "r"(frag[0]), "r"(frag[1]));
+            }
+        }
+    }
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
+    const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
+    #pragma unroll
+    for (unsigned int n = 0u; n < 16u; ++n) {
+        const unsigned int col = n * 8u + c;
+        if (r0 < q_len) out[((b * p.heads + h) * p.tq + r0) * 128u + col] = o[n][0] * i0;
+        if (r0 < q_len) out[((b * p.heads + h) * p.tq + r0) * 128u + col + 1u] = o[n][1] * i0;
+        if (r1 < q_len) out[((b * p.heads + h) * p.tq + r1) * 128u + col] = o[n][2] * i1;
+        if (r1 < q_len) out[((b * p.heads + h) * p.tq + r1) * 128u + col + 1u] = o[n][3] * i1;
+    }
+#endif
+}
+// tile-codegen:end attention.tiles_f16.7 family
+// tile-codegen:begin attention.window_tiles.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <mma.h>
+#ifndef ANTFLY_TILE_ATTENTION_EX_PARAMS
+#define ANTFLY_TILE_ATTENTION_EX_PARAMS
+struct antfly_tile_attention_ex_params { unsigned int batch; unsigned int tq; unsigned int tk; unsigned int heads; unsigned int ld_q; unsigned int ld_k; unsigned int ld_v; unsigned int ld_o; unsigned int causal; unsigned int q_offset; unsigned int window; unsigned int relative_max; unsigned int bias_batch; unsigned int bias_head; unsigned int bias_query; unsigned int bias_key; unsigned int splits; unsigned int head_dim; unsigned int bias_present; float scale; };
+#endif
+extern "C" __global__ void __launch_bounds__(256) antfly_attention_window_tiles_f16_d64(const float *__restrict__ q,
+    const float *__restrict__ k,
+    const float *__restrict__ v,
+    float *__restrict__ out,
+    const long long *__restrict__ mask,
+    const antfly_tile_attention_ex_params p) {
+    const uint3 tg = blockIdx;
+    const unsigned int tid = threadIdx.x, lane = tid & 31u, sg = tid >> 5u;
+    (void)lane; (void)sg;
+    const unsigned int h = tg.y;
+    const unsigned int b = tg.z;
+    if (h >= p.heads || b >= p.batch) return;
+    const unsigned int g = h;
+    const unsigned int q_len = p.tq;
+    const unsigned int k_len = p.tk;
+    (void)g; (void)k_len;
+    const unsigned int start = tg.x * 32u;
+    if (start >= q_len) return;
+    extern __shared__ __align__(128) unsigned char antfly_attention_smem[];
+    half *qt = (half *)(antfly_attention_smem + 0);
+    half *kt = (half *)(antfly_attention_smem + 4608);
+    half *vt = (half *)(antfly_attention_smem + 13824);
+    half *probabilities = (half *)(antfly_attention_smem + 23040);
+    float *scores = (float *)(antfly_attention_smem + 27136);
+    float *output = (float *)(antfly_attention_smem + 35328);
+    float *maximum = (float *)(antfly_attention_smem + 43520);
+    float *denominator = (float *)(antfly_attention_smem + 43648);
+    float *alpha = (float *)(antfly_attention_smem + 43776);
+    for (unsigned int x = tid; x < 2048u; x += 256u) {
+        const unsigned int row = x / 64u, c = x % 64u, qi = start + row;
+        qt[row * 72u + c] = __float2half_rn(qi < q_len ? q[(b * p.tq + qi) * p.ld_q + h * 64u + c] : 0.0f);
+        output[x] = 0.0f;
+    }
+    if (tid < 32u) { maximum[tid] = (__int_as_float(0xff800000)); denominator[tid] = 0.0f; }
+    __syncthreads();
+    unsigned int tile_begin = 0u;
+    unsigned int tile_end = k_len;
+    if (p.window < k_len) {
+        const unsigned int first = p.q_offset + start;
+        tile_begin = first > p.window ? ((first - p.window) / 64u) * 64u : 0u;
+        if (first + 32u + p.window < tile_end) tile_end = first + 32u + p.window;
+    }
+    for (unsigned int key_start = tile_begin; key_start < tile_end; key_start += 64u) {
+        for (unsigned int x = tid; x < 4096u; x += 256u) {
+            const unsigned int n = x / 64u, c = x % 64u, key = key_start + n;
+            const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
+            kt[n * 72u + c] = __float2half_rn(ok ? k[(b * p.tk + key) * p.ld_k + g * 64u + c] : 0.0f);
+            vt[n * 72u + c] = __float2half_rn(ok ? v[(b * p.tk + key) * p.ld_v + g * 64u + c] : 0.0f);
+        }
+        __syncthreads();
+        { const unsigned int t = sg;
+            const unsigned int qr = t / 4u, kc = t % 4u;
+            nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> dot;
+            nvcuda::wmma::fill_fragment(dot, 0.0f);
+            #pragma unroll
+            for (unsigned int d0 = 0u; d0 < 64u; d0 += 16u) {
+                nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, half, nvcuda::wmma::row_major> qf;
+                nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, half, nvcuda::wmma::col_major> kf;
+                nvcuda::wmma::load_matrix_sync(qf, qt + qr * 1152u + d0, 72);
+                nvcuda::wmma::load_matrix_sync(kf, kt + kc * 1152u + d0, 72);
+                nvcuda::wmma::mma_sync(dot, qf, kf, dot);
+            }
+            nvcuda::wmma::store_matrix_sync(scores + qr * 1024u + kc * 16u, dot, 64, nvcuda::wmma::mem_row_major);
+        }
+        __syncthreads();
+        #pragma unroll
+        for (unsigned int rr = 0u; rr < 4u; ++rr) {
+            const unsigned int row = sg * 4u + rr, qi = start + row;
+            float values[2];
+            float next_max = (__int_as_float(0xff800000));
+            #pragma unroll
+            for (unsigned int c = 0u; c < 2u; ++c) {
+                const unsigned int n = lane + 32u * c, key = key_start + n;
+                const bool ok = qi < q_len && key < k_len && (true && (!mask || mask[(b * p.tk + key)] != 0)) && (p.window >= k_len || ((p.q_offset + qi > key) ? p.q_offset + qi - key : key - p.q_offset - qi) <= p.window);
+                values[c] = ok ? (scores[row * 64u + n] * 1.25e-1f) : (__int_as_float(0xff800000));
+                next_max = fmaxf(next_max, values[c]);
+            }
+            for (unsigned int off = 16u; off > 0u; off >>= 1u) next_max = fmaxf(next_max, __shfl_down_sync(0xffffffffu, next_max, off));
+            next_max = __shfl_sync(0xffffffffu, next_max, 0);
+            const float m_new = fmaxf(maximum[row], next_max);
+            const float a = (isfinite(maximum[row]) ? __expf((maximum[row] - m_new)) : 0.0f);
+            float sum = 0.0f;
+            #pragma unroll
+            for (unsigned int c = 0u; c < 2u; ++c) {
+                const float pr = (isfinite(m_new) ? __expf((values[c] - m_new)) : 0.0f);
+                probabilities[row * 64u + lane + 32u * c] = __float2half_rn(pr);
+                sum = (sum + pr);
+            }
+            for (unsigned int off = 16u; off > 0u; off >>= 1u) sum = (sum + __shfl_down_sync(0xffffffffu, sum, off));
+            if (lane == 0u) {
+                alpha[row] = a;
+                denominator[row] = denominator[row] * a + sum;
+                maximum[row] = m_new;
+            }
+        }
+        __syncthreads();
+        for (unsigned int x = tid; x < 2048u; x += 256u) output[x] *= alpha[x / 64u];
+        __syncthreads();
+        { const unsigned int t = sg;
+            const unsigned int qr = t / 4u, dc = t % 4u;
+            nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> acc;
+            nvcuda::wmma::load_matrix_sync(acc, output + qr * 1024u + dc * 16u, 64, nvcuda::wmma::mem_row_major);
+            #pragma unroll
+            for (unsigned int n0 = 0u; n0 < 64u; n0 += 16u) {
+                nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, half, nvcuda::wmma::row_major> pf;
+                nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, half, nvcuda::wmma::row_major> vf;
+                nvcuda::wmma::load_matrix_sync(pf, probabilities + qr * 1024u + n0, 64);
+                nvcuda::wmma::load_matrix_sync(vf, vt + n0 * 72u + dc * 16u, 72);
+                nvcuda::wmma::mma_sync(acc, pf, vf, acc);
+            }
+            nvcuda::wmma::store_matrix_sync(output + qr * 1024u + dc * 16u, acc, 64, nvcuda::wmma::mem_row_major);
+        }
+        __syncthreads();
+    }
+    for (unsigned int x = tid; x < 2048u; x += 256u) {
+        const unsigned int row = x / 64u, c = x % 64u, qi = start + row;
+        if (qi < q_len) out[(b * p.tq + qi) * p.ld_o + h * 64u + c] = (denominator[row] > 0.0f ? (output[x] / denominator[row]) : 0.0f);
+    }
+}
+// tile-codegen:end attention.window_tiles.0 family
+// tile-codegen:begin attention.window_tiles.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <mma.h>
+#ifndef ANTFLY_TILE_ATTENTION_EX_PARAMS
+#define ANTFLY_TILE_ATTENTION_EX_PARAMS
+struct antfly_tile_attention_ex_params { unsigned int batch; unsigned int tq; unsigned int tk; unsigned int heads; unsigned int ld_q; unsigned int ld_k; unsigned int ld_v; unsigned int ld_o; unsigned int causal; unsigned int q_offset; unsigned int window; unsigned int relative_max; unsigned int bias_batch; unsigned int bias_head; unsigned int bias_query; unsigned int bias_key; unsigned int splits; unsigned int head_dim; unsigned int bias_present; float scale; };
+#endif
+extern "C" __global__ void __launch_bounds__(256) antfly_attention_window_tiles_f16_m64_d64(const float *__restrict__ q,
+    const float *__restrict__ k,
+    const float *__restrict__ v,
+    float *__restrict__ out,
+    const long long *__restrict__ mask,
+    const antfly_tile_attention_ex_params p) {
+    const uint3 tg = blockIdx;
+    const unsigned int tid = threadIdx.x, lane = tid & 31u, sg = tid >> 5u;
+    (void)lane; (void)sg;
+    const unsigned int h = tg.y;
+    const unsigned int b = tg.z;
+    if (h >= p.heads || b >= p.batch) return;
+    const unsigned int g = h;
+    const unsigned int q_len = p.tq;
+    const unsigned int k_len = p.tk;
+    (void)g; (void)k_len;
+    const unsigned int start = tg.x * 64u;
+    if (start >= q_len) return;
+    extern __shared__ __align__(128) unsigned char antfly_attention_smem[];
+    half *qt = (half *)(antfly_attention_smem + 0);
+    half *kt = (half *)(antfly_attention_smem + 9216);
+    half *vt = (half *)(antfly_attention_smem + 18432);
+    half *probabilities = (half *)(antfly_attention_smem + 27648);
+    float *scores = (float *)(antfly_attention_smem + 27648);
+    float *scratch = (float *)(antfly_attention_smem + 36864);
+    float *maximum = (float *)(antfly_attention_smem + 45568);
+    float *denominator = (float *)(antfly_attention_smem + 45824);
+    float *alpha = (float *)(antfly_attention_smem + 46080);
+    for (unsigned int x = tid; x < 4096u; x += 256u) {
+        const unsigned int row = x / 64u, c = x % 64u, qi = start + row;
+        qt[row * 72u + c] = __float2half_rn(qi < q_len ? q[(b * p.tq + qi) * p.ld_q + h * 64u + c] : 0.0f);
+    }
+    if (tid < 64u) { maximum[tid] = (__int_as_float(0xff800000)); denominator[tid] = 0.0f; }
+    __syncthreads();
+    nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> output[2];
+    #pragma unroll
+    for (unsigned int f = 0u; f < 2u; ++f) nvcuda::wmma::fill_fragment(output[f], 0.0f);
+    unsigned int tile_begin = 0u;
+    unsigned int tile_end = k_len;
+    if (p.window < k_len) {
+        const unsigned int first = p.q_offset + start;
+        tile_begin = first > p.window ? ((first - p.window) / 64u) * 64u : 0u;
+        if (first + 64u + p.window < tile_end) tile_end = first + 64u + p.window;
+    }
+    for (unsigned int key_start = tile_begin; key_start < tile_end; key_start += 64u) {
+        for (unsigned int x = tid; x < 4096u; x += 256u) {
+            const unsigned int n = x / 64u, c = x % 64u, key = key_start + n;
+            const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
+            kt[n * 72u + c] = __float2half_rn(ok ? k[(b * p.tk + key) * p.ld_k + g * 64u + c] : 0.0f);
+            vt[n * 72u + c] = __float2half_rn(ok ? v[(b * p.tk + key) * p.ld_v + g * 64u + c] : 0.0f);
+        }
+        __syncthreads();
+        #pragma unroll
+        for (unsigned int t_pass = 0u; t_pass < 2u; ++t_pass) { const unsigned int t = sg + t_pass * 8u;
+            const unsigned int qr = t / 4u, kc = t % 4u;
+            nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> dot;
+            nvcuda::wmma::fill_fragment(dot, 0.0f);
+            #pragma unroll
+            for (unsigned int d0 = 0u; d0 < 64u; d0 += 16u) {
+                nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, half, nvcuda::wmma::row_major> qf;
+                nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, half, nvcuda::wmma::col_major> kf;
+                nvcuda::wmma::load_matrix_sync(qf, qt + qr * 1152u + d0, 72);
+                nvcuda::wmma::load_matrix_sync(kf, kt + kc * 1152u + d0, 72);
+                nvcuda::wmma::mma_sync(dot, qf, kf, dot);
+            }
+            nvcuda::wmma::store_matrix_sync(scores + qr * 1088u + kc * 16u, dot, 68, nvcuda::wmma::mem_row_major);
+        }
+        __syncthreads();
+        float staged[8][2];
+        #pragma unroll
+        for (unsigned int rr = 0u; rr < 8u; ++rr) {
+            const unsigned int row = sg * 8u + rr, qi = start + row;
+            float values[2];
+            float next_max = (__int_as_float(0xff800000));
+            #pragma unroll
+            for (unsigned int c = 0u; c < 2u; ++c) {
+                const unsigned int n = lane + 32u * c, key = key_start + n;
+                const bool ok = qi < q_len && key < k_len && (true && (!mask || mask[(b * p.tk + key)] != 0)) && (p.window >= k_len || ((p.q_offset + qi > key) ? p.q_offset + qi - key : key - p.q_offset - qi) <= p.window);
+                values[c] = ok ? (scores[row * 68u + n] * 1.25e-1f) : (__int_as_float(0xff800000));
+                next_max = fmaxf(next_max, values[c]);
+            }
+            for (unsigned int off = 16u; off > 0u; off >>= 1u) next_max = fmaxf(next_max, __shfl_down_sync(0xffffffffu, next_max, off));
+            next_max = __shfl_sync(0xffffffffu, next_max, 0);
+            const float m_new = fmaxf(maximum[row], next_max);
+            const float a = (isfinite(maximum[row]) ? __expf((maximum[row] - m_new)) : 0.0f);
+            float sum = 0.0f;
+            #pragma unroll
+            for (unsigned int c = 0u; c < 2u; ++c) {
+                const float pr = (isfinite(m_new) ? __expf((values[c] - m_new)) : 0.0f);
+                staged[rr][c] = pr;
+                sum = (sum + pr);
+            }
+            for (unsigned int off = 16u; off > 0u; off >>= 1u) sum = (sum + __shfl_down_sync(0xffffffffu, sum, off));
+            if (lane == 0u) {
+                alpha[row] = a;
+                denominator[row] = denominator[row] * a + sum;
+                maximum[row] = m_new;
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (unsigned int rr = 0u; rr < 8u; ++rr)
+            #pragma unroll
+            for (unsigned int c = 0u; c < 2u; ++c) probabilities[(sg * 8u + rr) * 72u + lane + 32u * c] = __float2half_rn(staged[rr][c]);
+        __syncthreads();
+        {
+            const unsigned int t = sg + 0u, qr = t / 4u, dc = t % 4u, local = sg / 4u;
+            nvcuda::wmma::store_matrix_sync(scratch + local * 1088u + dc * 16u, output[0], 68, nvcuda::wmma::mem_row_major);
+            __syncthreads();
+            for (unsigned int x = tid; x < 2048u; x += 256u) scratch[(x / 64u) * 68u + x % 64u] *= alpha[0u + x / 64u];
+            __syncthreads();
+            nvcuda::wmma::load_matrix_sync(output[0], scratch + local * 1088u + dc * 16u, 68, nvcuda::wmma::mem_row_major);
+            #pragma unroll
+            for (unsigned int n0 = 0u; n0 < 64u; n0 += 16u) {
+                nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, half, nvcuda::wmma::row_major> pf;
+                nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, half, nvcuda::wmma::row_major> vf;
+                nvcuda::wmma::load_matrix_sync(pf, probabilities + qr * 1152u + n0, 72);
+                nvcuda::wmma::load_matrix_sync(vf, vt + n0 * 72u + dc * 16u, 72);
+                nvcuda::wmma::mma_sync(output[0], pf, vf, output[0]);
+            }
+            __syncthreads();
+        }
+        {
+            const unsigned int t = sg + 8u, qr = t / 4u, dc = t % 4u, local = sg / 4u;
+            nvcuda::wmma::store_matrix_sync(scratch + local * 1088u + dc * 16u, output[1], 68, nvcuda::wmma::mem_row_major);
+            __syncthreads();
+            for (unsigned int x = tid; x < 2048u; x += 256u) scratch[(x / 64u) * 68u + x % 64u] *= alpha[32u + x / 64u];
+            __syncthreads();
+            nvcuda::wmma::load_matrix_sync(output[1], scratch + local * 1088u + dc * 16u, 68, nvcuda::wmma::mem_row_major);
+            #pragma unroll
+            for (unsigned int n0 = 0u; n0 < 64u; n0 += 16u) {
+                nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, half, nvcuda::wmma::row_major> pf;
+                nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, half, nvcuda::wmma::row_major> vf;
+                nvcuda::wmma::load_matrix_sync(pf, probabilities + qr * 1152u + n0, 72);
+                nvcuda::wmma::load_matrix_sync(vf, vt + n0 * 72u + dc * 16u, 72);
+                nvcuda::wmma::mma_sync(output[1], pf, vf, output[1]);
+            }
+            __syncthreads();
+        }
+    }
+    nvcuda::wmma::store_matrix_sync(scratch + (sg / 4u) * 1088u + (sg % 4u) * 16u, output[0], 68, nvcuda::wmma::mem_row_major);
+    __syncthreads();
+    for (unsigned int x = tid; x < 2048u; x += 256u) {
+        const unsigned int row = 0u + x / 64u, c = x % 64u, qi = start + row;
+        if (qi < q_len) out[(b * p.tq + qi) * p.ld_o + h * 64u + c] = (denominator[row] > 0.0f ? (scratch[(x / 64u) * 68u + c] / denominator[row]) : 0.0f);
+    }
+    __syncthreads();
+    nvcuda::wmma::store_matrix_sync(scratch + (sg / 4u) * 1088u + (sg % 4u) * 16u, output[1], 68, nvcuda::wmma::mem_row_major);
+    __syncthreads();
+    for (unsigned int x = tid; x < 2048u; x += 256u) {
+        const unsigned int row = 32u + x / 64u, c = x % 64u, qi = start + row;
+        if (qi < q_len) out[(b * p.tq + qi) * p.ld_o + h * 64u + c] = (denominator[row] > 0.0f ? (scratch[(x / 64u) * 68u + c] / denominator[row]) : 0.0f);
+    }
+    __syncthreads();
+}
+// tile-codegen:end attention.window_tiles.1 family
+// tile-codegen:begin attention.window_tiles.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#ifndef ANTFLY_TILE_ATTENTION_EX_PARAMS
+#define ANTFLY_TILE_ATTENTION_EX_PARAMS
+struct antfly_tile_attention_ex_params { unsigned int batch; unsigned int tq; unsigned int tk; unsigned int heads; unsigned int ld_q; unsigned int ld_k; unsigned int ld_v; unsigned int ld_o; unsigned int causal; unsigned int q_offset; unsigned int window; unsigned int relative_max; unsigned int bias_batch; unsigned int bias_head; unsigned int bias_query; unsigned int bias_key; unsigned int splits; unsigned int head_dim; unsigned int bias_present; float scale; };
+#endif
+extern "C" __global__ void __launch_bounds__(256) antfly_attention_register_tiles_f16_d64(const float *__restrict__ q,
+    const float *__restrict__ k,
+    const float *__restrict__ v,
+    float *__restrict__ out,
+    const long long *__restrict__ mask,
+    const antfly_tile_attention_ex_params p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint3 tg = blockIdx;
+    const unsigned int tid = threadIdx.x, lane = tid & 31u, sg = tid >> 5u;
+    (void)lane; (void)sg;
+    const unsigned int h = tg.y;
+    const unsigned int b = tg.z;
+    if (h >= p.heads || b >= p.batch) return;
+    const unsigned int g = h;
+    const unsigned int q_len = p.tq;
+    const unsigned int k_len = p.tk;
+    (void)g; (void)k_len;
+    const unsigned int start = tg.x * 64u;
+    if (start >= q_len) return;
+    extern __shared__ __align__(128) unsigned char antfly_attention_smem[];
+    half *qt = (half *)(antfly_attention_smem + 0);
+    half *kt = (half *)(antfly_attention_smem + 9216);
+    half *vt = (half *)(antfly_attention_smem + 18432);
+    half *probabilities = (half *)(antfly_attention_smem + 27648);
+    float *maximum = (float *)(antfly_attention_smem + 36864);
+    float *denominator = (float *)(antfly_attention_smem + 37120);
+    float *alpha = (float *)(antfly_attention_smem + 37376);
+    for (unsigned int x = tid; x < 4096u; x += 256u) {
+        const unsigned int row = x / 64u, c = x % 64u, qi = start + row;
+        qt[row * 72u + c] = __float2half_rn(qi < q_len ? q[(b * p.tq + qi) * p.ld_q + h * 64u + c] : 0.0f);
+    }
+    if (tid < 64u) { maximum[tid] = (__int_as_float(0xff800000)); denominator[tid] = 0.0f; }
+    __syncthreads();
+    float output[4][4] = {};
+    unsigned int tile_begin = 0u;
+    unsigned int tile_end = k_len;
+    for (unsigned int key_start = tile_begin; key_start < tile_end; key_start += 64u) {
+        for (unsigned int x = tid; x < 4096u; x += 256u) {
+            const unsigned int n = x / 64u, c = x % 64u, key = key_start + n;
+            const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
+            kt[n * 72u + c] = __float2half_rn(ok ? k[(b * p.tk + key) * p.ld_k + g * 64u + c] : 0.0f);
+            vt[n * 72u + c] = __float2half_rn(ok ? v[(b * p.tk + key) * p.ld_v + g * 64u + c] : 0.0f);
+        }
+        __syncthreads();
+        if ((sg & 1u) == 0u) {
+            const unsigned int group = sg / 2u;
+            float sc[8][4] = {};
+            #pragma unroll
+            for (unsigned int d0 = 0u; d0 < 64u; d0 += 16u) {
+                unsigned int qa[4];
+                const unsigned int qa_addr = __cvta_generic_to_shared(qt + (group * 16u + lane % 16u) * 72u + d0 + (lane / 16u) * 8u);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(qa[0]), "=r"(qa[1]), "=r"(qa[2]), "=r"(qa[3]) : "r"(qa_addr));
+                #pragma unroll
+                for (unsigned int tile = 0u; tile < 8u; ++tile) {
+                    unsigned int kb[2];
+                    const unsigned int kb_addr = __cvta_generic_to_shared(kt + (tile * 8u + lane % 8u) * 72u + d0 + ((lane / 8u) % 2u) * 8u);
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];" : "=r"(kb[0]), "=r"(kb[1]) : "r"(kb_addr));
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};" : "+f"(sc[tile][0]), "+f"(sc[tile][1]), "+f"(sc[tile][2]), "+f"(sc[tile][3]) : "r"(qa[0]), "r"(qa[1]), "r"(qa[2]), "r"(qa[3]), "r"(kb[0]), "r"(kb[1]));
+                }
+            }
+            #pragma unroll
+            for (unsigned int r = 0u; r < 2u; ++r) {
+                const unsigned int row = group * 16u + lane / 4u + r * 8u, qi = start + row;
+                float values[16];
+                float next_max = (__int_as_float(0xff800000));
+                #pragma unroll
+                for (unsigned int c = 0u; c < 16u; ++c) {
+                    const unsigned int column = (c / 2u) * 8u + (lane % 4u) * 2u + c % 2u, key = key_start + column;
+                    const bool ok = qi < q_len && key < k_len && (true && (!mask || mask[(b * p.tk + key)] != 0));
+                    values[c] = ok ? (sc[c / 2u][r * 2u + c % 2u] * 1.25e-1f) : (__int_as_float(0xff800000));
+                    next_max = fmaxf(next_max, values[c]);
+                }
+                next_max = fmaxf(next_max, __shfl_xor_sync(0xffffffffu, next_max, 2, 4));
+                next_max = fmaxf(next_max, __shfl_xor_sync(0xffffffffu, next_max, 1, 4));
+                next_max = fmaxf(maximum[row], next_max);
+                const float correction = (isfinite(maximum[row]) ? __expf((maximum[row] - next_max)) : 0.0f);
+                float sum = 0.0f;
+                #pragma unroll
+                for (unsigned int c = 0u; c < 16u; ++c) {
+                    const float pr = (isfinite(next_max) ? __expf((values[c] - next_max)) : 0.0f);
+                    probabilities[row * 72u + (c / 2u) * 8u + (lane % 4u) * 2u + c % 2u] = __float2half_rn(pr);
+                    sum = (sum + pr);
+                }
+                sum = (sum + __shfl_xor_sync(0xffffffffu, sum, 2, 4));
+                sum = (sum + __shfl_xor_sync(0xffffffffu, sum, 1, 4));
+                if ((lane % 4u) == 0u) {
+                    alpha[row] = correction;
+                    denominator[row] = denominator[row] * correction + sum;
+                    maximum[row] = next_max;
+                }
+            }
+        }
+        __syncthreads();
+        const unsigned int query_group = sg / 2u, output_half = sg % 2u, first_row = query_group * 16u + lane / 4u;
+        #pragma unroll
+        for (unsigned int f = 0u; f < 4u; ++f) {
+            output[f][0] *= alpha[first_row];
+            output[f][1] *= alpha[first_row];
+            output[f][2] *= alpha[first_row + 8u];
+            output[f][3] *= alpha[first_row + 8u];
+        }
+        #pragma unroll
+        for (unsigned int n0 = 0u; n0 < 64u; n0 += 16u) {
+            unsigned int pa[4];
+            const unsigned int pa_addr = __cvta_generic_to_shared(probabilities + (query_group * 16u + lane % 16u) * 72u + n0 + (lane / 16u) * 8u);
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(pa[0]), "=r"(pa[1]), "=r"(pa[2]), "=r"(pa[3]) : "r"(pa_addr));
+            #pragma unroll
+            for (unsigned int f = 0u; f < 4u; ++f) {
+                unsigned int vb[2];
+                const unsigned int col = output_half * 32u + f * 8u;
+                const unsigned int vb_addr = __cvta_generic_to_shared(vt + (n0 + lane % 16u) * 72u + col);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];" : "=r"(vb[0]), "=r"(vb[1]) : "r"(vb_addr));
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};" : "+f"(output[f][0]), "+f"(output[f][1]), "+f"(output[f][2]), "+f"(output[f][3]) : "r"(pa[0]), "r"(pa[1]), "r"(pa[2]), "r"(pa[3]), "r"(vb[0]), "r"(vb[1]));
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (unsigned int f = 0u; f < 4u; ++f) {
+        #pragma unroll
+        for (unsigned int e = 0u; e < 4u; ++e) {
+            const unsigned int row = (sg / 2u) * 16u + lane / 4u + (e / 2u) * 8u, qi = start + row;
+            const unsigned int c = (sg % 2u) * 32u + f * 8u + (lane % 4u) * 2u + e % 2u;
+            if (qi < q_len) out[(b * p.tq + qi) * p.ld_o + h * 64u + c] = (denominator[row] > 0.0f ? (output[f][e] / denominator[row]) : 0.0f);
+        }
+    }
+#endif
+}
+// tile-codegen:end attention.window_tiles.2 family
+// tile-codegen:begin attention.dense_threads.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#ifndef ANTFLY_TILE_ATTENTION_EX_PARAMS
+#define ANTFLY_TILE_ATTENTION_EX_PARAMS
+struct antfly_tile_attention_ex_params { unsigned int batch; unsigned int tq; unsigned int tk; unsigned int heads; unsigned int ld_q; unsigned int ld_k; unsigned int ld_v; unsigned int ld_o; unsigned int causal; unsigned int q_offset; unsigned int window; unsigned int relative_max; unsigned int bias_batch; unsigned int bias_head; unsigned int bias_query; unsigned int bias_key; unsigned int splits; unsigned int head_dim; unsigned int bias_present; float scale; };
+#endif
+extern "C" __global__ void __launch_bounds__(256) antfly_attention_dense_threads_f32_token_major(const float *__restrict__ q,
+    const float *__restrict__ k,
+    const float *__restrict__ v,
+    float *__restrict__ out,
+    const long long *__restrict__ mask,
+    const float *__restrict__ bias,
+    const antfly_tile_attention_ex_params p) {
+    const unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned int e = gid % p.head_dim;
+    unsigned int rest = gid / p.head_dim;
+    const unsigned int h = rest % p.heads; rest /= p.heads;
+    const unsigned int i = rest % p.tq;
+    const unsigned int b = rest / p.tq;
+    if (b >= p.batch) return;
+    const unsigned int g = h;
+    const unsigned int q_len = p.tq;
+    const unsigned int k_len = p.tk;
+    (void)g; (void)k_len;
+    if (i >= q_len) return;
+    const unsigned int qpos = p.q_offset + i;
+    (void)qpos;
+    unsigned int key_begin = 0u;
+    unsigned int key_end = k_len;
+    if ((p.causal != 0u) && qpos + 1u < key_end) key_end = qpos + 1u;
+    if (key_begin > key_end) key_begin = key_end;
+    float max_score = (-3.402823466e+38f);
+    for (unsigned int j = key_begin; j < key_end; ++j) {
+        if (!(true && (!mask || mask[(b * p.tk + j)] != 0))) continue;
+        float score = 0.0f;
+        for (unsigned int x = 0u; x < p.head_dim; ++x) score += q[(b * p.tq + i) * p.ld_q + h * p.head_dim + x] * k[(b * p.tk + j) * p.ld_k + g * p.head_dim + x];
+        score = __fmul_rn(score, rsqrtf((float)p.head_dim));
+        if (p.bias_present != 0u) score += bias[b * p.bias_batch + h * p.bias_head + i * p.bias_query + j * p.bias_key];
+        max_score = fmaxf(max_score, score);
+    }
+    float denom = 0.0f;
+    float acc = 0.0f;
+    for (unsigned int j = key_begin; j < key_end; ++j) {
+        if (!(true && (!mask || mask[(b * p.tk + j)] != 0))) continue;
+        float score = 0.0f;
+        for (unsigned int x = 0u; x < p.head_dim; ++x) score += q[(b * p.tq + i) * p.ld_q + h * p.head_dim + x] * k[(b * p.tk + j) * p.ld_k + g * p.head_dim + x];
+        score = __fmul_rn(score, rsqrtf((float)p.head_dim));
+        if (p.bias_present != 0u) score += bias[b * p.bias_batch + h * p.bias_head + i * p.bias_query + j * p.bias_key];
+        const float w = expf((score - max_score));
+        denom = (denom + w);
+        acc += w * v[(b * p.tk + j) * p.ld_v + g * p.head_dim + e];
+    }
+    out[(b * p.tq + i) * p.ld_o + h * p.head_dim + e] = (denom > 0.0f ? (acc / denom) : 0.0f);
+}
+// tile-codegen:end attention.dense_threads.0 family
+// tile-codegen:begin attention.dense_threads.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#ifndef ANTFLY_TILE_ATTENTION_EX_PARAMS
+#define ANTFLY_TILE_ATTENTION_EX_PARAMS
+struct antfly_tile_attention_ex_params { unsigned int batch; unsigned int tq; unsigned int tk; unsigned int heads; unsigned int ld_q; unsigned int ld_k; unsigned int ld_v; unsigned int ld_o; unsigned int causal; unsigned int q_offset; unsigned int window; unsigned int relative_max; unsigned int bias_batch; unsigned int bias_head; unsigned int bias_query; unsigned int bias_key; unsigned int splits; unsigned int head_dim; unsigned int bias_present; float scale; };
+#endif
+extern "C" __global__ void __launch_bounds__(256) antfly_attention_dense_threads_f32_head_major(const float *__restrict__ q,
+    const float *__restrict__ k,
+    const float *__restrict__ v,
+    float *__restrict__ out,
+    const long long *__restrict__ mask,
+    const float *__restrict__ bias,
+    const antfly_tile_attention_ex_params p) {
+    const unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned int e = gid % p.head_dim;
+    unsigned int rest = gid / p.head_dim;
+    const unsigned int i = rest % p.tq; rest /= p.tq;
+    const unsigned int h = rest % p.heads;
+    const unsigned int b = rest / p.heads;
+    if (b >= p.batch) return;
+    const unsigned int g = h;
+    const unsigned int q_len = p.tq;
+    const unsigned int k_len = p.tk;
+    (void)g; (void)k_len;
+    if (i >= q_len) return;
+    const unsigned int qpos = p.q_offset + i;
+    (void)qpos;
+    unsigned int key_begin = 0u;
+    unsigned int key_end = k_len;
+    if ((p.causal != 0u) && qpos + 1u < key_end) key_end = qpos + 1u;
+    if (key_begin > key_end) key_begin = key_end;
+    float max_score = (-3.402823466e+38f);
+    for (unsigned int j = key_begin; j < key_end; ++j) {
+        if (!(true && (!mask || mask[(b * p.tk + j)] != 0))) continue;
+        float score = 0.0f;
+        for (unsigned int x = 0u; x < p.head_dim; ++x) score += q[((b * p.heads + h) * p.tq + i) * p.head_dim + x] * k[((b * p.heads + g) * p.tk + j) * p.head_dim + x];
+        if (p.bias_present != 0u) score = fmaf(score, rsqrtf((float)p.head_dim), bias[b * p.bias_batch + h * p.bias_head + i * p.bias_query + j * p.bias_key]);
+        else score = __fmul_rn(score, rsqrtf((float)p.head_dim));
+        max_score = fmaxf(max_score, score);
+    }
+    float denom = 0.0f;
+    float acc = 0.0f;
+    for (unsigned int j = key_begin; j < key_end; ++j) {
+        if (!(true && (!mask || mask[(b * p.tk + j)] != 0))) continue;
+        float score = 0.0f;
+        for (unsigned int x = 0u; x < p.head_dim; ++x) score += q[((b * p.heads + h) * p.tq + i) * p.head_dim + x] * k[((b * p.heads + g) * p.tk + j) * p.head_dim + x];
+        score = __fmul_rn(score, rsqrtf((float)p.head_dim));
+        if (p.bias_present != 0u) score += bias[b * p.bias_batch + h * p.bias_head + i * p.bias_query + j * p.bias_key];
+        const float w = expf((score - max_score));
+        denom = (denom + w);
+        acc += w * v[((b * p.heads + g) * p.tk + j) * p.head_dim + e];
+    }
+    out[((b * p.heads + h) * p.tq + i) * p.head_dim + e] = (denom > 0.0f ? (acc / denom) : 0.0f);
+}
+// tile-codegen:end attention.dense_threads.1 family
+// tile-codegen:begin attention.exact.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#ifndef ANTFLY_TILE_ATTENTION_EX_PARAMS
+#define ANTFLY_TILE_ATTENTION_EX_PARAMS
+struct antfly_tile_attention_ex_params { unsigned int batch; unsigned int tq; unsigned int tk; unsigned int heads; unsigned int ld_q; unsigned int ld_k; unsigned int ld_v; unsigned int ld_o; unsigned int causal; unsigned int q_offset; unsigned int window; unsigned int relative_max; unsigned int bias_batch; unsigned int bias_head; unsigned int bias_query; unsigned int bias_key; unsigned int splits; unsigned int head_dim; unsigned int bias_present; float scale; };
+#endif
+extern "C" __global__ void __launch_bounds__(256) antfly_attention_exact_rows_f32_d64(const float *__restrict__ q,
+    const float *__restrict__ k,
+    const float *__restrict__ v,
+    float *__restrict__ out,
+    const antfly_tile_attention_ex_params p) {
+    const uint3 tg = blockIdx;
+    const unsigned int tid = threadIdx.x, lane = tid & 31u, sg = tid >> 5u;
+    (void)lane; (void)sg;
+    const unsigned int i = tg.x;
+    const unsigned int h = tg.y;
+    const unsigned int b = tg.z;
+    if (h >= p.heads || b >= p.batch) return;
+    const unsigned int g = h;
+    const unsigned int q_len = p.tq;
+    const unsigned int k_len = p.tk;
+    (void)g; (void)k_len;
+    if (i >= q_len) return;
+    const unsigned int qpos = p.q_offset + i;
+    (void)qpos;
+    unsigned int key_begin = 0u;
+    unsigned int key_end = k_len;
+    if (key_begin > key_end) key_begin = key_end;
+    if (key_end - key_begin > 256u) return;
+    extern __shared__ float scores[];
+    __shared__ float row_stats[2];
+    __shared__ float tree[128];
+    float qv[2];
+    qv[0] = q[((b * p.heads + h) * p.tq + i) * 64u + lane + 0u];
+    qv[1] = q[((b * p.heads + h) * p.tq + i) * 64u + lane + 32u];
+    for (unsigned int j = key_begin + sg; j < key_end; j += 8u) {
+        const bool valid = (true);
+        float part = 0.0f;
+        part = __fmul_rn(qv[0], k[((b * p.heads + g) * p.tk + j) * 64u + lane + 0u]);
+        part = __fadd_rn(part, __fmul_rn(qv[1], k[((b * p.heads + g) * p.tk + j) * 64u + lane + 32u]));
+        if (!valid) part = 0.0f;
+        for (unsigned int off = 16u; off > 0u; off >>= 1u) part = __fadd_rn(part, __shfl_down_sync(0xffffffffu, part, off));
+        if (lane == 0u) {
+            float sc = valid ? (part * 1.25e-1f) : (__int_as_float(0xff800000));
+            scores[j - key_begin] = sc;
+        }
+    }
+    __syncthreads();
+    if (tid < 128u) {
+        float x = (-3.402823466e+38f);
+        for (unsigned int j = key_begin + tid; j < key_end; j += 128u) x = fmaxf(x, scores[j - key_begin]);
+        tree[tid] = x;
+    }
+    __syncthreads();
+    for (unsigned int stride = 64u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) tree[tid] = fmaxf(tree[tid], tree[tid + stride]);
+        __syncthreads();
+    }
+    if (tid == 0u) row_stats[0] = tree[0];
+    __syncthreads();
+    const float row_max = row_stats[0];
+    if (tid < 128u) {
+        float x = 0.0f;
+        for (unsigned int j = key_begin + tid; j < key_end; j += 128u) { const float pr = expf(__fsub_rn(scores[j - key_begin], row_max)); scores[j - key_begin] = pr; x = __fadd_rn(x, pr); }
+        tree[tid] = x;
+    }
+    __syncthreads();
+    for (unsigned int stride = 64u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) tree[tid] = __fadd_rn(tree[tid], tree[tid + stride]);
+        __syncthreads();
+    }
+    if (tid == 0u) row_stats[1] = tree[0];
+    __syncthreads();
+    const float row_sum = row_stats[1];
+    for (unsigned int e = tid; e < 64u; e += 256u) {
+        float acc = 0.0f;
+        for (unsigned int j = key_begin; j < key_end; ++j) acc += scores[j - key_begin] * v[((b * p.heads + g) * p.tk + j) * 64u + e];
+        out[((b * p.heads + h) * p.tq + i) * 64u + e] = (row_sum > 0.0f ? __fdiv_rn(acc, row_sum) : 0.0f);
+    }
+}
+// tile-codegen:end attention.exact.0 family
+// tile-codegen:begin attention.exact.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#ifndef ANTFLY_TILE_ATTENTION_EX_PARAMS
+#define ANTFLY_TILE_ATTENTION_EX_PARAMS
+struct antfly_tile_attention_ex_params { unsigned int batch; unsigned int tq; unsigned int tk; unsigned int heads; unsigned int ld_q; unsigned int ld_k; unsigned int ld_v; unsigned int ld_o; unsigned int causal; unsigned int q_offset; unsigned int window; unsigned int relative_max; unsigned int bias_batch; unsigned int bias_head; unsigned int bias_query; unsigned int bias_key; unsigned int splits; unsigned int head_dim; unsigned int bias_present; float scale; };
+#endif
+extern "C" __global__ void __launch_bounds__(256) antfly_attention_exact_query_tile8_f32_d64(const float *__restrict__ q,
+    const float *__restrict__ k,
+    const float *__restrict__ v,
+    float *__restrict__ out,
+    const antfly_tile_attention_ex_params p) {
+    const uint3 tg = blockIdx;
+    const unsigned int tid = threadIdx.x, lane = tid & 31u, sg = tid >> 5u;
+    (void)lane; (void)sg;
+    const unsigned int h = tg.y;
+    const unsigned int b = tg.z;
+    const unsigned int i = tg.x * 8u + sg;
+    if (h >= p.heads || b >= p.batch) return;
+    const unsigned int g = h;
+    const unsigned int q_len = p.tq;
+    const unsigned int k_len = p.tk;
+    (void)g; (void)k_len;
+    if (k_len > 256u) return;
+    const bool row_live = i < q_len;
+    const unsigned int qpos = p.q_offset + i;
+    (void)qpos;
+    unsigned int key_begin = 0u;
+    unsigned int key_end = k_len;
+    if (key_begin > key_end) key_begin = key_end;
+    __shared__ float scores[8][256];
+    __shared__ float tile[32][64];
+    float qv[2];
+    qv[0] = q[((b * p.heads + h) * p.tq + i) * 64u + lane + 0u];
+    qv[1] = q[((b * p.heads + h) * p.tq + i) * 64u + lane + 32u];
+    float max_score = (-3.402823466e+38f);
+    for (unsigned int key_start = 0u; key_start < k_len; key_start += 32u) {
+        for (unsigned int x = tid; x < 32u * 64u; x += 256u) {
+            const unsigned int n = x / 64u, c = x % 64u, key = key_start + n;
+            tile[n][c] = key < k_len ? k[((b * p.heads + g) * p.tk + key) * 64u + c] : 0.0f;
+        }
+        __syncthreads();
+        for (unsigned int n = 0u; n < 32u && key_start + n < k_len; ++n) {
+            const unsigned int j = key_start + n;
+            float part = 0.0f;
+            part = __fmul_rn(qv[0], tile[n][lane + 0u]);
+            part = __fadd_rn(part, __fmul_rn(qv[1], tile[n][lane + 32u]));
+            for (unsigned int off = 16u; off > 0u; off >>= 1u) part = __fadd_rn(part, __shfl_down_sync(0xffffffffu, part, off));
+            if (lane == 0u) {
+                const bool valid = row_live && j >= key_begin && j < key_end && (true);
+                float sc = valid ? (part * 1.25e-1f) : (__int_as_float(0xff800000));
+                scores[sg][j] = sc;
+                max_score = fmaxf(max_score, sc);
+            }
+        }
+        __syncthreads();
+    }
+    max_score = __shfl_sync(0xffffffffu, max_score, 0);
+    __syncwarp();
+    float tree_part[4];
+    tree_part[0] = 0.0f;
+    for (unsigned int r = lane + 0u; r < k_len; r += 128u) { const float pr = expf(__fsub_rn(scores[sg][r], max_score)); scores[sg][r] = pr; tree_part[0] = __fadd_rn(tree_part[0], pr); }
+    tree_part[1] = 0.0f;
+    for (unsigned int r = lane + 32u; r < k_len; r += 128u) { const float pr = expf(__fsub_rn(scores[sg][r], max_score)); scores[sg][r] = pr; tree_part[1] = __fadd_rn(tree_part[1], pr); }
+    tree_part[2] = 0.0f;
+    for (unsigned int r = lane + 64u; r < k_len; r += 128u) { const float pr = expf(__fsub_rn(scores[sg][r], max_score)); scores[sg][r] = pr; tree_part[2] = __fadd_rn(tree_part[2], pr); }
+    tree_part[3] = 0.0f;
+    for (unsigned int r = lane + 96u; r < k_len; r += 128u) { const float pr = expf(__fsub_rn(scores[sg][r], max_score)); scores[sg][r] = pr; tree_part[3] = __fadd_rn(tree_part[3], pr); }
+    tree_part[0] = __fadd_rn(tree_part[0], tree_part[2]);
+    tree_part[1] = __fadd_rn(tree_part[1], tree_part[3]);
+    tree_part[0] = __fadd_rn(tree_part[0], tree_part[1]);
+    float row_sum = tree_part[0];
+    for (unsigned int off = 16u; off > 0u; off >>= 1u) row_sum = __fadd_rn(row_sum, __shfl_down_sync(0xffffffffu, row_sum, off));
+    row_sum = __shfl_sync(0xffffffffu, row_sum, 0);
+    __syncwarp();
+    float acc[2];
+    acc[0] = 0.0f;
+    acc[1] = 0.0f;
+    for (unsigned int key_start = 0u; key_start < k_len; key_start += 32u) {
+        for (unsigned int x = tid; x < 32u * 64u; x += 256u) {
+            const unsigned int n = x / 64u, c = x % 64u, key = key_start + n;
+            tile[n][c] = key < k_len ? v[((b * p.heads + g) * p.tk + key) * 64u + c] : 0.0f;
+        }
+        __syncthreads();
+        for (unsigned int n = 0u; n < 32u && key_start + n < k_len; ++n) {
+            const float w = scores[sg][key_start + n];
+            acc[0] += w * tile[n][lane + 0u];
+            acc[1] += w * tile[n][lane + 32u];
+        }
+        __syncthreads();
+    }
+    if (!row_live) return;
+    out[((b * p.heads + h) * p.tq + i) * 64u + lane + 0u] = (row_sum > 0.0f ? __fdiv_rn(acc[0], row_sum) : 0.0f);
+    out[((b * p.heads + h) * p.tq + i) * 64u + lane + 32u] = (row_sum > 0.0f ? __fdiv_rn(acc[1], row_sum) : 0.0f);
+}
+// tile-codegen:end attention.exact.1 family
+// tile-codegen:begin attention.exact.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#ifndef ANTFLY_TILE_ATTENTION_EX_PARAMS
+#define ANTFLY_TILE_ATTENTION_EX_PARAMS
+struct antfly_tile_attention_ex_params { unsigned int batch; unsigned int tq; unsigned int tk; unsigned int heads; unsigned int ld_q; unsigned int ld_k; unsigned int ld_v; unsigned int ld_o; unsigned int causal; unsigned int q_offset; unsigned int window; unsigned int relative_max; unsigned int bias_batch; unsigned int bias_head; unsigned int bias_query; unsigned int bias_key; unsigned int splits; unsigned int head_dim; unsigned int bias_present; float scale; };
+#endif
+extern "C" __global__ void __launch_bounds__(512) antfly_attention_exact_query_tile16_f32_d64(const float *__restrict__ q,
+    const float *__restrict__ k,
+    const float *__restrict__ v,
+    float *__restrict__ out,
+    const antfly_tile_attention_ex_params p) {
+    const uint3 tg = blockIdx;
+    const unsigned int tid = threadIdx.x, lane = tid & 31u, sg = tid >> 5u;
+    (void)lane; (void)sg;
+    const unsigned int h = tg.y;
+    const unsigned int b = tg.z;
+    const unsigned int i = tg.x * 16u + sg;
+    if (h >= p.heads || b >= p.batch) return;
+    const unsigned int g = h;
+    const unsigned int q_len = p.tq;
+    const unsigned int k_len = p.tk;
+    (void)g; (void)k_len;
+    if (k_len > 256u) return;
+    const bool row_live = i < q_len;
+    const unsigned int qpos = p.q_offset + i;
+    (void)qpos;
+    unsigned int key_begin = 0u;
+    unsigned int key_end = k_len;
+    if (key_begin > key_end) key_begin = key_end;
+    __shared__ float scores[16][256];
+    __shared__ float tile[32][64];
+    float qv[2];
+    qv[0] = q[((b * p.heads + h) * p.tq + i) * 64u + lane + 0u];
+    qv[1] = q[((b * p.heads + h) * p.tq + i) * 64u + lane + 32u];
+    float max_score = (-3.402823466e+38f);
+    for (unsigned int key_start = 0u; key_start < k_len; key_start += 32u) {
+        for (unsigned int x = tid; x < 32u * 64u; x += 512u) {
+            const unsigned int n = x / 64u, c = x % 64u, key = key_start + n;
+            tile[n][c] = key < k_len ? k[((b * p.heads + g) * p.tk + key) * 64u + c] : 0.0f;
+        }
+        __syncthreads();
+        for (unsigned int n = 0u; n < 32u && key_start + n < k_len; ++n) {
+            const unsigned int j = key_start + n;
+            float part = 0.0f;
+            part = __fmul_rn(qv[0], tile[n][lane + 0u]);
+            part = __fadd_rn(part, __fmul_rn(qv[1], tile[n][lane + 32u]));
+            for (unsigned int off = 16u; off > 0u; off >>= 1u) part = __fadd_rn(part, __shfl_down_sync(0xffffffffu, part, off));
+            if (lane == 0u) {
+                const bool valid = row_live && j >= key_begin && j < key_end && (true);
+                float sc = valid ? (part * 1.25e-1f) : (__int_as_float(0xff800000));
+                scores[sg][j] = sc;
+                max_score = fmaxf(max_score, sc);
+            }
+        }
+        __syncthreads();
+    }
+    max_score = __shfl_sync(0xffffffffu, max_score, 0);
+    __syncwarp();
+    float tree_part[4];
+    tree_part[0] = 0.0f;
+    for (unsigned int r = lane + 0u; r < k_len; r += 128u) { const float pr = expf(__fsub_rn(scores[sg][r], max_score)); scores[sg][r] = pr; tree_part[0] = __fadd_rn(tree_part[0], pr); }
+    tree_part[1] = 0.0f;
+    for (unsigned int r = lane + 32u; r < k_len; r += 128u) { const float pr = expf(__fsub_rn(scores[sg][r], max_score)); scores[sg][r] = pr; tree_part[1] = __fadd_rn(tree_part[1], pr); }
+    tree_part[2] = 0.0f;
+    for (unsigned int r = lane + 64u; r < k_len; r += 128u) { const float pr = expf(__fsub_rn(scores[sg][r], max_score)); scores[sg][r] = pr; tree_part[2] = __fadd_rn(tree_part[2], pr); }
+    tree_part[3] = 0.0f;
+    for (unsigned int r = lane + 96u; r < k_len; r += 128u) { const float pr = expf(__fsub_rn(scores[sg][r], max_score)); scores[sg][r] = pr; tree_part[3] = __fadd_rn(tree_part[3], pr); }
+    tree_part[0] = __fadd_rn(tree_part[0], tree_part[2]);
+    tree_part[1] = __fadd_rn(tree_part[1], tree_part[3]);
+    tree_part[0] = __fadd_rn(tree_part[0], tree_part[1]);
+    float row_sum = tree_part[0];
+    for (unsigned int off = 16u; off > 0u; off >>= 1u) row_sum = __fadd_rn(row_sum, __shfl_down_sync(0xffffffffu, row_sum, off));
+    row_sum = __shfl_sync(0xffffffffu, row_sum, 0);
+    __syncwarp();
+    float acc[2];
+    acc[0] = 0.0f;
+    acc[1] = 0.0f;
+    for (unsigned int key_start = 0u; key_start < k_len; key_start += 32u) {
+        for (unsigned int x = tid; x < 32u * 64u; x += 512u) {
+            const unsigned int n = x / 64u, c = x % 64u, key = key_start + n;
+            tile[n][c] = key < k_len ? v[((b * p.heads + g) * p.tk + key) * 64u + c] : 0.0f;
+        }
+        __syncthreads();
+        for (unsigned int n = 0u; n < 32u && key_start + n < k_len; ++n) {
+            const float w = scores[sg][key_start + n];
+            acc[0] += w * tile[n][lane + 0u];
+            acc[1] += w * tile[n][lane + 32u];
+        }
+        __syncthreads();
+    }
+    if (!row_live) return;
+    out[((b * p.heads + h) * p.tq + i) * 64u + lane + 0u] = (row_sum > 0.0f ? __fdiv_rn(acc[0], row_sum) : 0.0f);
+    out[((b * p.heads + h) * p.tq + i) * 64u + lane + 32u] = (row_sum > 0.0f ? __fdiv_rn(acc[1], row_sum) : 0.0f);
+}
+// tile-codegen:end attention.exact.2 family
+// tile-codegen:begin attention.exact.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#ifndef ANTFLY_TILE_ATTENTION_EX_PARAMS
+#define ANTFLY_TILE_ATTENTION_EX_PARAMS
+struct antfly_tile_attention_ex_params { unsigned int batch; unsigned int tq; unsigned int tk; unsigned int heads; unsigned int ld_q; unsigned int ld_k; unsigned int ld_v; unsigned int ld_o; unsigned int causal; unsigned int q_offset; unsigned int window; unsigned int relative_max; unsigned int bias_batch; unsigned int bias_head; unsigned int bias_query; unsigned int bias_key; unsigned int splits; unsigned int head_dim; unsigned int bias_present; float scale; };
+#endif
+extern "C" __global__ void __launch_bounds__(128) antfly_attention_region_rows_f32_head_major(const float *__restrict__ q,
+    const float *__restrict__ k,
+    const float *__restrict__ v,
+    float *__restrict__ out,
+    const float *__restrict__ bias,
+    const antfly_tile_attention_ex_params p) {
+    const uint3 tg = blockIdx;
+    const unsigned int tid = threadIdx.x, lane = tid & 31u, sg = tid >> 5u;
+    (void)lane; (void)sg;
+    const unsigned int i = tg.x;
+    const unsigned int h = tg.y;
+    const unsigned int b = tg.z;
+    if (h >= p.heads || b >= p.batch) return;
+    const unsigned int g = h;
+    const unsigned int q_len = p.tq;
+    const unsigned int k_len = p.tk;
+    (void)g; (void)k_len;
+    if (i >= q_len) return;
+    const unsigned int qpos = p.q_offset + i;
+    (void)qpos;
+    unsigned int key_begin = 0u;
+    unsigned int key_end = k_len;
+    if (key_begin > key_end) key_begin = key_end;
+    if (key_end - key_begin > 1024u) return;
+    extern __shared__ float scores[];
+    __shared__ float row_stats[2];
+    float qv[8];
+    qv[0] = (lane + 0u < p.head_dim) ? q[((b * p.heads + h) * p.tq + i) * p.head_dim + lane + 0u] : 0.0f;
+    qv[1] = (lane + 32u < p.head_dim) ? q[((b * p.heads + h) * p.tq + i) * p.head_dim + lane + 32u] : 0.0f;
+    qv[2] = (lane + 64u < p.head_dim) ? q[((b * p.heads + h) * p.tq + i) * p.head_dim + lane + 64u] : 0.0f;
+    qv[3] = (lane + 96u < p.head_dim) ? q[((b * p.heads + h) * p.tq + i) * p.head_dim + lane + 96u] : 0.0f;
+    qv[4] = (lane + 128u < p.head_dim) ? q[((b * p.heads + h) * p.tq + i) * p.head_dim + lane + 128u] : 0.0f;
+    qv[5] = (lane + 160u < p.head_dim) ? q[((b * p.heads + h) * p.tq + i) * p.head_dim + lane + 160u] : 0.0f;
+    qv[6] = (lane + 192u < p.head_dim) ? q[((b * p.heads + h) * p.tq + i) * p.head_dim + lane + 192u] : 0.0f;
+    qv[7] = (lane + 224u < p.head_dim) ? q[((b * p.heads + h) * p.tq + i) * p.head_dim + lane + 224u] : 0.0f;
+    for (unsigned int j = key_begin + sg; j < key_end; j += 4u) {
+        const bool valid = (true);
+        float part = 0.0f;
+        if (lane + 0u < p.head_dim) part += qv[0] * k[((b * p.heads + g) * p.tk + j) * p.head_dim + lane + 0u];
+        if (lane + 32u < p.head_dim) part += qv[1] * k[((b * p.heads + g) * p.tk + j) * p.head_dim + lane + 32u];
+        if (lane + 64u < p.head_dim) part += qv[2] * k[((b * p.heads + g) * p.tk + j) * p.head_dim + lane + 64u];
+        if (lane + 96u < p.head_dim) part += qv[3] * k[((b * p.heads + g) * p.tk + j) * p.head_dim + lane + 96u];
+        if (lane + 128u < p.head_dim) part += qv[4] * k[((b * p.heads + g) * p.tk + j) * p.head_dim + lane + 128u];
+        if (lane + 160u < p.head_dim) part += qv[5] * k[((b * p.heads + g) * p.tk + j) * p.head_dim + lane + 160u];
+        if (lane + 192u < p.head_dim) part += qv[6] * k[((b * p.heads + g) * p.tk + j) * p.head_dim + lane + 192u];
+        if (lane + 224u < p.head_dim) part += qv[7] * k[((b * p.heads + g) * p.tk + j) * p.head_dim + lane + 224u];
+        if (!valid) part = 0.0f;
+        for (unsigned int off = 16u; off > 0u; off >>= 1u) part = (part + __shfl_down_sync(0xffffffffu, part, off));
+        if (lane == 0u) {
+            float sc = valid ? __fmul_rn(part, p.scale) : (__int_as_float(0xff800000));
+            if (valid && p.bias_present != 0u) sc += bias[b * p.bias_batch + h * p.bias_head + i * p.bias_query + j * p.bias_key];
+            scores[j - key_begin] = sc;
+        }
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        float x = (-3.402823466e+38f);
+        for (unsigned int j = key_begin; j < key_end; ++j) x = fmaxf(x, scores[j - key_begin]);
+        row_stats[0] = x;
+    }
+    __syncthreads();
+    const float row_max = row_stats[0];
+    if (tid == 0u) {
+        float x = 0.0f;
+        for (unsigned int j = key_begin; j < key_end; ++j) { const float pr = expf((scores[j - key_begin] - row_max)); scores[j - key_begin] = pr; x = (x + pr); }
+        row_stats[1] = x;
+    }
+    __syncthreads();
+    const float row_sum = row_stats[1];
+    for (unsigned int j = key_begin + tid; j < key_end; j += 128u) scores[j - key_begin] = (scores[j - key_begin] / row_sum);
+    __syncthreads();
+    for (unsigned int e = tid; e < p.head_dim; e += 128u) {
+        float acc = 0.0f;
+        for (unsigned int j = key_begin; j < key_end; ++j) acc += scores[j - key_begin] * v[((b * p.heads + g) * p.tk + j) * p.head_dim + e];
+        out[((b * p.heads + h) * p.tq + i) * p.head_dim + e] = acc;
+    }
+}
+// tile-codegen:end attention.exact.3 family
+// tile-codegen:begin attention.exact.4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#ifndef ANTFLY_TILE_ATTENTION_EX_PARAMS
+#define ANTFLY_TILE_ATTENTION_EX_PARAMS
+struct antfly_tile_attention_ex_params { unsigned int batch; unsigned int tq; unsigned int tk; unsigned int heads; unsigned int ld_q; unsigned int ld_k; unsigned int ld_v; unsigned int ld_o; unsigned int causal; unsigned int q_offset; unsigned int window; unsigned int relative_max; unsigned int bias_batch; unsigned int bias_head; unsigned int bias_query; unsigned int bias_key; unsigned int splits; unsigned int head_dim; unsigned int bias_present; float scale; };
+#endif
+extern "C" __global__ void __launch_bounds__(128) antfly_attention_region_rows_f32_head_major_key_columns(const float *__restrict__ q,
+    const float *__restrict__ k,
+    const float *__restrict__ v,
+    float *__restrict__ out,
+    const float *__restrict__ bias,
+    const antfly_tile_attention_ex_params p) {
+    const uint3 tg = blockIdx;
+    const unsigned int tid = threadIdx.x, lane = tid & 31u, sg = tid >> 5u;
+    (void)lane; (void)sg;
+    const unsigned int i = tg.x;
+    const unsigned int h = tg.y;
+    const unsigned int b = tg.z;
+    if (h >= p.heads || b >= p.batch) return;
+    const unsigned int g = h;
+    const unsigned int q_len = p.tq;
+    const unsigned int k_len = p.tk;
+    (void)g; (void)k_len;
+    if (i >= q_len) return;
+    const unsigned int qpos = p.q_offset + i;
+    (void)qpos;
+    unsigned int key_begin = 0u;
+    unsigned int key_end = k_len;
+    if (key_begin > key_end) key_begin = key_end;
+    if (key_end - key_begin > 1024u) return;
+    extern __shared__ float scores[];
+    __shared__ float row_stats[2];
+    float qv[8];
+    qv[0] = (lane + 0u < p.head_dim) ? q[((b * p.heads + h) * p.tq + i) * p.head_dim + lane + 0u] : 0.0f;
+    qv[1] = (lane + 32u < p.head_dim) ? q[((b * p.heads + h) * p.tq + i) * p.head_dim + lane + 32u] : 0.0f;
+    qv[2] = (lane + 64u < p.head_dim) ? q[((b * p.heads + h) * p.tq + i) * p.head_dim + lane + 64u] : 0.0f;
+    qv[3] = (lane + 96u < p.head_dim) ? q[((b * p.heads + h) * p.tq + i) * p.head_dim + lane + 96u] : 0.0f;
+    qv[4] = (lane + 128u < p.head_dim) ? q[((b * p.heads + h) * p.tq + i) * p.head_dim + lane + 128u] : 0.0f;
+    qv[5] = (lane + 160u < p.head_dim) ? q[((b * p.heads + h) * p.tq + i) * p.head_dim + lane + 160u] : 0.0f;
+    qv[6] = (lane + 192u < p.head_dim) ? q[((b * p.heads + h) * p.tq + i) * p.head_dim + lane + 192u] : 0.0f;
+    qv[7] = (lane + 224u < p.head_dim) ? q[((b * p.heads + h) * p.tq + i) * p.head_dim + lane + 224u] : 0.0f;
+    for (unsigned int j = key_begin + sg; j < key_end; j += 4u) {
+        const bool valid = (true);
+        float part = 0.0f;
+        if (lane + 0u < p.head_dim) part += qv[0] * k[((b * p.heads + g) * p.head_dim + lane + 0u) * p.tk + j];
+        if (lane + 32u < p.head_dim) part += qv[1] * k[((b * p.heads + g) * p.head_dim + lane + 32u) * p.tk + j];
+        if (lane + 64u < p.head_dim) part += qv[2] * k[((b * p.heads + g) * p.head_dim + lane + 64u) * p.tk + j];
+        if (lane + 96u < p.head_dim) part += qv[3] * k[((b * p.heads + g) * p.head_dim + lane + 96u) * p.tk + j];
+        if (lane + 128u < p.head_dim) part += qv[4] * k[((b * p.heads + g) * p.head_dim + lane + 128u) * p.tk + j];
+        if (lane + 160u < p.head_dim) part += qv[5] * k[((b * p.heads + g) * p.head_dim + lane + 160u) * p.tk + j];
+        if (lane + 192u < p.head_dim) part += qv[6] * k[((b * p.heads + g) * p.head_dim + lane + 192u) * p.tk + j];
+        if (lane + 224u < p.head_dim) part += qv[7] * k[((b * p.heads + g) * p.head_dim + lane + 224u) * p.tk + j];
+        if (!valid) part = 0.0f;
+        for (unsigned int off = 16u; off > 0u; off >>= 1u) part = (part + __shfl_down_sync(0xffffffffu, part, off));
+        if (lane == 0u) {
+            float sc = valid ? __fmul_rn(part, p.scale) : (__int_as_float(0xff800000));
+            if (valid && p.bias_present != 0u) sc += bias[b * p.bias_batch + h * p.bias_head + i * p.bias_query + j * p.bias_key];
+            scores[j - key_begin] = sc;
+        }
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        float x = (-3.402823466e+38f);
+        for (unsigned int j = key_begin; j < key_end; ++j) x = fmaxf(x, scores[j - key_begin]);
+        row_stats[0] = x;
+    }
+    __syncthreads();
+    const float row_max = row_stats[0];
+    if (tid == 0u) {
+        float x = 0.0f;
+        for (unsigned int j = key_begin; j < key_end; ++j) { const float pr = expf((scores[j - key_begin] - row_max)); scores[j - key_begin] = pr; x = (x + pr); }
+        row_stats[1] = x;
+    }
+    __syncthreads();
+    const float row_sum = row_stats[1];
+    for (unsigned int j = key_begin + tid; j < key_end; j += 128u) scores[j - key_begin] = (scores[j - key_begin] / row_sum);
+    __syncthreads();
+    for (unsigned int e = tid; e < p.head_dim; e += 128u) {
+        float acc = 0.0f;
+        for (unsigned int j = key_begin; j < key_end; ++j) acc += scores[j - key_begin] * v[((b * p.heads + g) * p.tk + j) * p.head_dim + e];
+        out[((b * p.heads + h) * p.tq + i) * p.head_dim + e] = acc;
+    }
+}
+// tile-codegen:end attention.exact.4 family
+// tile-codegen:begin attention.score_softmax.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#ifndef ANTFLY_TILE_SCORE_SOFTMAX_PARAMS
+#define ANTFLY_TILE_SCORE_SOFTMAX_PARAMS
+struct antfly_tile_score_softmax_params { unsigned int batch; unsigned int heads; unsigned int rows; unsigned int width; unsigned int window; };
+#endif
+extern "C" __global__ void __launch_bounds__(32) antfly_attention_score_softmax_f32_t32(
+    float *__restrict__ probabilities,
+    const float *__restrict__ scores,
+    const antfly_tile_score_softmax_params p) {
+    const uint3 tg = blockIdx;
+    const unsigned int tid = threadIdx.x, lane = tid & 31u, sg = tid >> 5u;
+    (void)lane; (void)sg;
+    const unsigned int row = tg.x, h = tg.y, b = tg.z;
+    if (row >= p.rows || h >= p.heads || b >= p.batch) return;
+    const size_t base = ((size_t)(b * p.heads + h) * p.rows + row) * p.width;
+    float maximum = (__int_as_float(0xff800000));
+    for (unsigned int key = tid; key < p.width; key += 32u) maximum = fmaxf(maximum, (true) ? scores[base + key] : (__int_as_float(0xff800000)));
+    for (unsigned int off = 16u; off > 0u; off >>= 1u) maximum = fmaxf(maximum, __shfl_down_sync(0xffffffffu, maximum, off));
+    maximum = __shfl_sync(0xffffffffu, maximum, 0);
+    float sum = 0.0f;
+    for (unsigned int key = tid; key < p.width; key += 32u) {
+        const float value = (true) ? expf(__fsub_rn(scores[base + key], maximum)) : 0.0f;
+        probabilities[base + key] = value;
+        sum = __fadd_rn(sum, value);
+    }
+    for (unsigned int off = 16u; off > 0u; off >>= 1u) sum = __fadd_rn(sum, __shfl_down_sync(0xffffffffu, sum, off));
+    sum = __shfl_sync(0xffffffffu, sum, 0);
+    for (unsigned int key = tid; key < p.width; key += 32u) probabilities[base + key] = sum > 0.0f ? __fdiv_rn(probabilities[base + key], sum) : 0.0f;
+}
+// tile-codegen:end attention.score_softmax.0 family
+// tile-codegen:begin attention.score_softmax.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#ifndef ANTFLY_TILE_SCORE_SOFTMAX_PARAMS
+#define ANTFLY_TILE_SCORE_SOFTMAX_PARAMS
+struct antfly_tile_score_softmax_params { unsigned int batch; unsigned int heads; unsigned int rows; unsigned int width; unsigned int window; };
+#endif
+extern "C" __global__ void __launch_bounds__(1024) antfly_attention_score_softmax_f32_t1024(
+    float *__restrict__ probabilities,
+    const float *__restrict__ scores,
+    const antfly_tile_score_softmax_params p) {
+    const uint3 tg = blockIdx;
+    const unsigned int tid = threadIdx.x, lane = tid & 31u, sg = tid >> 5u;
+    (void)lane; (void)sg;
+    const unsigned int row = tg.x, h = tg.y, b = tg.z;
+    if (row >= p.rows || h >= p.heads || b >= p.batch) return;
+    const size_t base = ((size_t)(b * p.heads + h) * p.rows + row) * p.width;
+    __shared__ float partial[32];
+    __shared__ float total[1];
+    float maximum = (__int_as_float(0xff800000));
+    for (unsigned int key = tid; key < p.width; key += 1024u) maximum = fmaxf(maximum, (true) ? scores[base + key] : (__int_as_float(0xff800000)));
+    for (unsigned int off = 16u; off > 0u; off >>= 1u) maximum = fmaxf(maximum, __shfl_down_sync(0xffffffffu, maximum, off));
+    if (lane == 0u) partial[sg] = maximum;
+    __syncthreads();
+    if (sg == 0u) {
+        float y = lane < 32u ? partial[lane] : (__int_as_float(0xff800000));
+        for (unsigned int off = 16u; off > 0u; off >>= 1u) y = fmaxf(y, __shfl_down_sync(0xffffffffu, y, off));
+        if (lane == 0u) total[0] = y;
+    }
+    __syncthreads();
+    maximum = total[0];
     __syncthreads();
     float sum = 0.0f;
-    for (unsigned int ki = begin + tid; ki < end; ki += 128u) {
-        float p = isfinite(maximum) ? expf(scores[ki - (CompactScores ? begin : 0u)] - maximum) : 0.0f;
-        scores[ki - (CompactScores ? begin : 0u)] = p;
-        sum += p;
+    for (unsigned int key = tid; key < p.width; key += 1024u) {
+        const float value = (true) ? expf(__fsub_rn(scores[base + key], maximum)) : 0.0f;
+        probabilities[base + key] = value;
+        sum = __fadd_rn(sum, value);
     }
-    for (unsigned int shift = 16u; shift; shift >>= 1u)
-        sum += __shfl_down_sync(0xffffffffu, sum, shift);
-    if (lane == 0u) partial[warp] = sum;
+    for (unsigned int off = 16u; off > 0u; off >>= 1u) sum = __fadd_rn(sum, __shfl_down_sync(0xffffffffu, sum, off));
+    if (lane == 0u) partial[sg] = sum;
     __syncthreads();
-    if (tid == 0u) denominator = (partial[0] + partial[1]) + (partial[2] + partial[3]);
-    __syncthreads();
-    if (tid < dim) {
-        float acc = 0.0f;
-        for (unsigned int ki = begin; ki < end; ++ki)
-            acc += scores[ki - (CompactScores ? begin : 0u)] * v[(b * seq + ki) * hidden + head * dim + tid];
-        dst[base + tid] = denominator > 0.0f ? acc / denominator : 0.0f;
+    if (sg == 0u) {
+        float y = lane < 32u ? partial[lane] : 0.0f;
+        for (unsigned int off = 16u; off > 0u; off >>= 1u) y = __fadd_rn(y, __shfl_down_sync(0xffffffffu, y, off));
+        if (lane == 0u) total[0] = y;
     }
+    __syncthreads();
+    sum = total[0];
+    __syncthreads();
+    for (unsigned int key = tid; key < p.width; key += 1024u) probabilities[base + key] = sum > 0.0f ? __fdiv_rn(probabilities[base + key], sum) : 0.0f;
 }
-
-// tile-codegen:begin attention.warp.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void antfly_laya_attention_warp_f32(
-    float* dst, const float* q, const float* k, const float* v,
-    const long long* mask, unsigned int batch, unsigned int seq,
-    unsigned int heads, unsigned int dim, unsigned int radius
-) {
-    __shared__ float scores[512];
-    antfly_small_warp_attention_impl<512u, false>(dst, q, k, v, mask, batch, seq, heads, dim, radius, scores);
-}
-// tile-codegen:end attention.warp.0 family
+// tile-codegen:end attention.score_softmax.1 family
 
 // tile-codegen:begin sequence.transforms.direct.4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_laya_packed_geglu_f32(
@@ -19416,107 +21354,17 @@ extern "C" __global__ void antfly_gliner_qkv_rope_f32(
 
 // GLiNER ModernBERT: dynamic shared scores cover only the attended key
 // window. Global layers support 8192 keys; local layers retain bounded scratch.
-// tile-codegen:begin attention.warp.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void antfly_gliner_encoder_attention_f32(
-    float* dst, const float* q, const float* k, const float* v,
-    const long long* mask, unsigned int batch, unsigned int seq,
-    unsigned int heads, unsigned int dim, unsigned int radius
-) {
-    extern __shared__ float scores[];
-    antfly_small_warp_attention_impl<8192u, true>(dst, q, k, v, mask, batch, seq, heads, dim, radius, scores);
-}
-// tile-codegen:end attention.warp.1 family
 
 // Diagnostic mixed-precision GLiNER global and local attention. FP16 Q/K/V and
 // probabilities feed tensor cores; online softmax and output accumulate F32.
 // M32/N64 amortizes synchronization across four key fragments. Unlike the
 // vision primitive this consumes per-document key masks, including empty rows.
-// tile-codegen:begin attention.direct.25 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ __launch_bounds__(256) void antfly_gliner_encoder_attention_tc_f16(
-    float* dst, const float* q, const float* k, const float* v,
-    const long long* mask, unsigned int batch, unsigned int seq,
-    unsigned int heads, unsigned int dim, unsigned int radius
-) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    constexpr unsigned int M = 32u, N = 64u, D = 64u, P = 72u, T = 256u; // Skew shared rows to avoid bank conflicts.
-    if (!seq || seq > 8192u || dim != D || blockDim.x != T) return;
-    const unsigned int tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5u;
-    const unsigned int tiles = (seq + M - 1u) / M;
-    const unsigned int start = (blockIdx.x % tiles) * M;
-    const unsigned int matrix = blockIdx.x / tiles, head = matrix % heads, b = matrix / heads;
-    if (b >= batch) return;
-    const unsigned int hidden = heads * D, head_off = head * D;
-    __shared__ __align__(16) half qt[M * P], kt[N * P], vt[N * P], probabilities[M * N];
-    __shared__ __align__(16) float scores[M * N], output[M * D];
-    __shared__ float maximum[M], denominator[M], alpha[M];
-    for (unsigned int i = tid; i < M * D; i += T) {
-        const unsigned int row = i / D, d = i % D;
-        qt[row * P + d] = __float2half_rn(start + row < seq ? q[(b * seq + start + row) * hidden + head_off + d] : 0.0f);
-        output[i] = 0.0f;
-    }
-    if (tid < M) { maximum[tid] = -INFINITY; denominator[tid] = 0.0f; }
-    __syncthreads();
-    const unsigned int key_begin = start > radius ? ((start - radius) / N) * N : 0u;
-    const unsigned int key_end = min(seq, start + M + radius);
-    for (unsigned int key_start = key_begin; key_start < key_end; key_start += N) {
-        for (unsigned int i = tid; i < D * N; i += T) {
-            // Keep adjacent lanes on adjacent head dimensions. K is consumed
-            // as a column-major D-by-N matrix, so neither global loads nor
-            // shared stores need the strided sequence-axis transpose.
-            const unsigned int n = i / D, d = i % D, key = key_start + n;
-            const bool valid = key < seq && (!mask || mask[b * seq + key] != 0ll);
-            const unsigned int offset = (b * seq + key) * hidden + head_off + d;
-            kt[n * P + d] = __float2half_rn(valid ? k[offset] : 0.0f);
-            vt[n * P + d] = __float2half_rn(valid ? v[offset] : 0.0f);
-        }
-        __syncthreads();
-        const unsigned int qr = warp / 4u, kc = warp % 4u;
-        ANTFLY_CUDA_WMMA_LIVE_DOT16_F32(dot, half, wmma::col_major, d, D, qt + qr * 16u * P + d, P, kt + kc * 16u * P + d, P, qf, kf)
-        wmma::store_matrix_sync(scores + qr * 16u * N + kc * 16u, dot, N, wmma::mem_row_major);
-        __syncthreads();
-        #pragma unroll
-        for (unsigned int group = 0u; group < 4u; ++group) {
-            const unsigned int row = warp * 4u + group;
-            float values[2];
-            float next_max = -INFINITY;
-            #pragma unroll
-            for (unsigned int j = 0u; j < 2u; ++j) {
-                const unsigned int n = lane + j * 32u, key = key_start + n;
-                const unsigned int query = start + row;
-                const bool valid = query < seq && key < seq && key + radius >= query && key <= query + radius &&
-                    (!mask || mask[b * seq + key] != 0ll);
-                values[j] = valid ? scores[row * N + n] * 0.125f : -INFINITY;
-                next_max = fmaxf(next_max, values[j]);
-            }
-            ANTFLY_CUDA_ATTENTION_ONLINE_ROW64(__expf, probabilities[row * N + lane + j * 32u] = __float2half_rn(p);)
-        }
-        __syncthreads();
-        for (unsigned int i = tid; i < M * D; i += T) output[i] *= alpha[i / D];
-        __syncthreads();
-        wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
-        wmma::load_matrix_sync(acc, output + qr * 16u * D + kc * 16u, D, wmma::mem_row_major);
-        ANTFLY_CUDA_WMMA_PV16_F32(
-            unsigned int n = 0u; n < N; n += 16u,
-            half, acc, probabilities + qr * 16u * N + n, N, vt + n * P + kc * 16u, P)
-        wmma::store_matrix_sync(output + qr * 16u * D + kc * 16u, acc, D, wmma::mem_row_major);
-        __syncthreads();
-    }
-    for (unsigned int i = tid; i < M * D; i += T) {
-        const unsigned int row = i / D, d = i % D;
-        if (start + row < seq)
-            dst[(b * seq + start + row) * hidden + head_off + d] = denominator[row] > 0.0f ? output[i] / denominator[row] : 0.0f;
-    }
-#else
-    (void)dst; (void)q; (void)k; (void)v; (void)mask; (void)batch; (void)seq; (void)heads; (void)dim; (void)radius;
-#endif
-}
-// tile-codegen:end attention.direct.25 family
 
 // Inference-only boundary attention uses the direct boundary descriptor ABI.
 // A block owns one query/head and reduces 64 keys at a time, avoiding the
 // per-key serial softmax recurrence of the generic boundary kernel. Query and
 // key masks retain the boundary contract: padded query outputs are zero.
-// tile-codegen:begin attention.direct.26 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:begin attention.direct.22 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_gliner_boundary_attention_f32(
     const float* q, const float* k, const float* v, const float* qr,
     const float* kr, const float* buckets_f32, const float* mask_f32,
@@ -19600,11 +21448,11 @@ extern "C" __global__ void antfly_gliner_boundary_attention_f32(
     }
     if (tid < dim) output[qo + tid] = invalid == 0u && state[1] > 0.0f ? value / state[1] : NAN;
 }
-// tile-codegen:end attention.direct.26 family
+// tile-codegen:end attention.direct.22 family
 
 // Diagnostic boundary FP16 attention: compact relative tiles use the exact
 // processor bucket map. Model storage, heads, softmax, and outputs remain F32.
-// tile-codegen:begin attention.direct.27 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:begin attention.direct.23 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ __launch_bounds__(256) void antfly_gliner_boundary_attention_tc_f16(ANTFLY_CUDA_GLINER_BOUNDARY_PARAMS) {
     const unsigned int batch = p.dims[0], seq_len = p.dims[1], num_heads = p.dims[2], head_dim = p.dims[3];
     const int* mask = reinterpret_cast<const int*>(mask_values);
@@ -19794,86 +21642,11 @@ extern "C" __global__ __launch_bounds__(256) void antfly_gliner_boundary_attenti
         }
     }
 }
-// tile-codegen:end attention.direct.27 family
+// tile-codegen:end attention.direct.23 family
 
 // Long global attention reuses each K/V tile across 64 queries. The online
 // output lives in WMMA fragments; score storage becomes probabilities and a
 // 32-row rescaling scratch after every lane has consumed its scores.
-// tile-codegen:begin attention.direct.28 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ __launch_bounds__(256) void antfly_gliner_encoder_attention_tc_f16_m64(
-    float* dst, const float* q, const float* k, const float* v,
-    const long long* mask, unsigned int batch, unsigned int seq,
-    unsigned int heads, unsigned int dim, unsigned int radius
-) {
-    constexpr unsigned int M = 64u, N = 64u, D = 64u, P = 72u, S = 68u, T = 256u;
-    if (!seq || seq > 8192u || dim != D || radius < seq || blockDim.x != T) return;
-    const unsigned int tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5u;
-    const unsigned int tiles = (seq + M - 1u) / M;
-    const unsigned int start = (blockIdx.x % tiles) * M;
-    const unsigned int matrix = blockIdx.x / tiles, head = matrix % heads, b = matrix / heads;
-    if (b >= batch) return;
-    const unsigned int hidden = heads * D, head_off = head * D;
-    __shared__ __align__(16) half qt[M * P], kt[N * P], vt[N * P];
-    __shared__ __align__(16) float shared_scores[M * P / 2u + 32u * S];
-    half* probabilities = reinterpret_cast<half*>(shared_scores);
-    float* scratch = shared_scores + M * P / 2u;
-    __shared__ float maximum[M], denominator[M], alpha[M];
-    wmma::fragment<wmma::accumulator, 16, 16, 16, float> output[2];
-    #pragma unroll
-    for (unsigned int g = 0u; g < 2u; ++g) wmma::fill_fragment(output[g], 0.0f);
-    for (unsigned int i = tid; i < M * D; i += T) {
-        const unsigned int row = i / D, d = i % D;
-        qt[row * P + d] = __float2half_rn(start + row < seq ? q[(b * seq + start + row) * hidden + head_off + d] : 0.0f);
-    }
-    if (tid < M) { maximum[tid] = -INFINITY; denominator[tid] = 0.0f; }
-    __syncthreads();
-    for (unsigned int key_start = 0u; key_start < seq; key_start += N) {
-        for (unsigned int i = tid; i < N * D; i += T) {
-            const unsigned int row = i / D, d = i % D, key = key_start + row;
-            const bool valid = key < seq && (!mask || mask[b * seq + key] != 0ll);
-            const unsigned int offset = (b * seq + key) * hidden + head_off + d;
-            kt[row * P + d] = __float2half_rn(valid ? k[offset] : 0.0f);
-            vt[row * P + d] = __float2half_rn(valid ? v[offset] : 0.0f);
-        }
-        __syncthreads();
-        #pragma unroll
-        for (unsigned int g = 0u; g < 2u; ++g) {
-            const unsigned int qr = warp / 4u + g * 2u, kc = warp % 4u;
-            ANTFLY_CUDA_WMMA_LIVE_DOT16_F32(dot, half, wmma::col_major, d, D, qt + qr * 16u * P + d, P, kt + kc * 16u * P + d, P, qf, kf)
-            wmma::store_matrix_sync(shared_scores + qr * 16u * S + kc * 16u, dot, S, wmma::mem_row_major);
-        }
-        __syncthreads();
-        float staged_probabilities[8][2];
-        #pragma unroll
-        for (unsigned int g = 0u; g < 8u; ++g) {
-            const unsigned int row = warp * 8u + g;
-            float values[2], next_max = -INFINITY;
-            #pragma unroll
-            for (unsigned int j = 0u; j < 2u; ++j) {
-                const unsigned int n = lane + j * 32u, key = key_start + n;
-                const bool valid = start + row < seq && key < seq && (!mask || mask[b * seq + key] != 0ll);
-                values[j] = valid ? shared_scores[row * S + n] * 0.125f : -INFINITY;
-                next_max = fmaxf(next_max, values[j]);
-            }
-            ANTFLY_CUDA_ATTENTION_ONLINE_ROW64(__expf, staged_probabilities[g][j] = p;)
-        }
-        ANTFLY_CUDA_ATTENTION_PUBLISH_HALF_ROWS64()
-        ANTFLY_CUDA_ATTENTION_PV_ROWS64(vt)
-    }
-    #pragma unroll
-    for (unsigned int g = 0u; g < 2u; ++g) {
-        wmma::store_matrix_sync(scratch + (warp / 4u) * 16u * S + (warp % 4u) * 16u, output[g], S, wmma::mem_row_major);
-        __syncthreads();
-        for (unsigned int i = tid; i < 32u * D; i += T) {
-            const unsigned int row = g * 32u + i / D, d = i % D;
-            if (start + row < seq)
-                dst[(b * seq + start + row) * hidden + head_off + d] = denominator[row] > 0.0f ? scratch[(i / D) * S + d] / denominator[row] : 0.0f;
-        }
-        __syncthreads();
-    }
-}
-
-// tile-codegen:end attention.direct.28 family
 
 // Wider direct boundary attention for sequences of at least 512 tokens.
 // Query/key fragments stay in registers; 16-column relative tiles scatter
@@ -20043,166 +21816,297 @@ extern "C" __global__ void antfly_cross_split_hd64_merge_f32(float* out,
 
 // tile-codegen:begin attention.flash_unmasked_hd64.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 #include <cuda_fp16.h>
-// Unmasked token-major attention over width-64 heads with F32 query, key,
-// value and output planes ([batch, sequence, heads * 64]). One CTA owns
-// Warps * 16 query rows of one head; each warp holds its 16 rows' query
-// fragments (pre-scaled, rounded to F16) in registers for the whole key loop.
-// Key tiles of 64 are staged once per CTA as F16, keys row-major and values
-// transposed, so both products read 32-bit shared words in mma.sync
-// m16n8k16 (F16 operands, F32 accumulators) fragment order. The online
-// softmax state and the output accumulators stay in F32 registers; the
-// probabilities are rounded to F16 for the P*V product. Keys past the end are
-// excluded; rows past the end are not written. A row with no finite score
-// writes zeros.
-__device__ __forceinline__ void antfly_flash_mma_m16n8k16_f16(float* c, const uint32_t* a, const uint32_t* b) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
-}
-__device__ __forceinline__ uint32_t antfly_flash_pack_half2(float lo, float hi) {
-    __half2 h = __floats2half2_rn(lo, hi);
-    return *reinterpret_cast<uint32_t*>(&h);
-}
-template <unsigned Warps>
-__device__ __forceinline__ void antfly_flash_attention_unmasked_f16_hd64_impl(float* __restrict__ out, const float* __restrict__ q,
-    const float* __restrict__ k, const float* __restrict__ v, unsigned seq, unsigned heads, float scale) {
+#include <cuda_bf16.h>
+#include <mma.h>
+#ifndef ANTFLY_TILE_ATTENTION_EX_PARAMS
+#define ANTFLY_TILE_ATTENTION_EX_PARAMS
+struct antfly_tile_attention_ex_params { unsigned int batch; unsigned int tq; unsigned int tk; unsigned int heads; unsigned int ld_q; unsigned int ld_k; unsigned int ld_v; unsigned int ld_o; unsigned int causal; unsigned int q_offset; unsigned int window; unsigned int relative_max; unsigned int bias_batch; unsigned int bias_head; unsigned int bias_query; unsigned int bias_key; unsigned int splits; unsigned int head_dim; unsigned int bias_present; float scale; };
+#endif
+extern "C" __global__ void __launch_bounds__(128) antfly_attention_flash_rows_f16_d64_w4(const float *__restrict__ q,
+    const float *__restrict__ k,
+    const float *__restrict__ v,
+    float *__restrict__ out,
+    const antfly_tile_attention_ex_params p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr unsigned D = 64, KT = 64, P = 72; // padded F16 row stride: conflict-free fragment reads
-    constexpr unsigned M = Warps * 16;
-    __shared__ __align__(16) half ks[KT * P];
-    __shared__ __align__(16) half vt[D * P];
-    const unsigned tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5u;
-    const unsigned qblocks = (seq + M - 1) / M;
-    const unsigned qb = blockIdx.x % qblocks, h = (blockIdx.x / qblocks) % heads, b = blockIdx.x / (qblocks * heads);
-    const unsigned hidden = heads * D;
-    const size_t base = (size_t)b * seq * hidden + h * D;
-    const unsigned r0 = qb * M + warp * 16 + lane / 4, r1 = r0 + 8;
-    const unsigned c = (lane % 4) * 2;
-    uint32_t qa[4][4];
-#pragma unroll
-    for (unsigned step = 0; step < 4; ++step) {
-        const unsigned d0 = step * 16 + c;
-        const float2 x0 = r0 < seq ? *reinterpret_cast<const float2*>(q + base + (size_t)r0 * hidden + d0) : make_float2(0, 0);
-        const float2 x1 = r1 < seq ? *reinterpret_cast<const float2*>(q + base + (size_t)r1 * hidden + d0) : make_float2(0, 0);
-        const float2 x2 = r0 < seq ? *reinterpret_cast<const float2*>(q + base + (size_t)r0 * hidden + d0 + 8) : make_float2(0, 0);
-        const float2 x3 = r1 < seq ? *reinterpret_cast<const float2*>(q + base + (size_t)r1 * hidden + d0 + 8) : make_float2(0, 0);
-        qa[step][0] = antfly_flash_pack_half2(x0.x * scale, x0.y * scale);
-        qa[step][1] = antfly_flash_pack_half2(x1.x * scale, x1.y * scale);
-        qa[step][2] = antfly_flash_pack_half2(x2.x * scale, x2.y * scale);
-        qa[step][3] = antfly_flash_pack_half2(x3.x * scale, x3.y * scale);
+    const uint3 tg = blockIdx;
+    const unsigned int tid = threadIdx.x, lane = tid & 31u, sg = tid >> 5u;
+    (void)lane; (void)sg;
+    const unsigned int h = tg.y;
+    const unsigned int b = tg.z;
+    if (h >= p.heads || b >= p.batch) return;
+    const unsigned int g = h;
+    const unsigned int q_len = p.tq;
+    const unsigned int k_len = p.tk;
+    (void)g; (void)k_len;
+    const unsigned int start = tg.x * 64u;
+    if (start >= q_len) return;
+    extern __shared__ __align__(128) unsigned char antfly_attention_smem[];
+    half *ks = (half *)(antfly_attention_smem + 0);
+    half *vt = (half *)(antfly_attention_smem + 9216);
+    const unsigned int r0 = start + sg * 16u + lane / 4u, r1 = r0 + 8u, c = (lane % 4u) * 2u;
+    unsigned int qa[4][4];
+    {
+        __half2 pair;
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (0u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (0u + c + 1u)] * p.scale) : 0.0f)); qa[0][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (0u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (0u + c + 1u)] * p.scale) : 0.0f)); qa[0][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (0u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (0u + c + 9u)] * p.scale) : 0.0f)); qa[0][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (0u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (0u + c + 9u)] * p.scale) : 0.0f)); qa[0][3] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (16u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (16u + c + 1u)] * p.scale) : 0.0f)); qa[1][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (16u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (16u + c + 1u)] * p.scale) : 0.0f)); qa[1][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (16u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (16u + c + 9u)] * p.scale) : 0.0f)); qa[1][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (16u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (16u + c + 9u)] * p.scale) : 0.0f)); qa[1][3] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (32u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (32u + c + 1u)] * p.scale) : 0.0f)); qa[2][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (32u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (32u + c + 1u)] * p.scale) : 0.0f)); qa[2][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (32u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (32u + c + 9u)] * p.scale) : 0.0f)); qa[2][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (32u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (32u + c + 9u)] * p.scale) : 0.0f)); qa[2][3] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (48u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (48u + c + 1u)] * p.scale) : 0.0f)); qa[3][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (48u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (48u + c + 1u)] * p.scale) : 0.0f)); qa[3][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (48u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (48u + c + 9u)] * p.scale) : 0.0f)); qa[3][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (48u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (48u + c + 9u)] * p.scale) : 0.0f)); qa[3][3] = *reinterpret_cast<unsigned int *>(&pair);
     }
     float o[8][4];
-#pragma unroll
-    for (unsigned i = 0; i < 8; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
-    float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;
-    for (unsigned key0 = 0; key0 < seq; key0 += KT) {
+    #pragma unroll
+    for (unsigned int i = 0u; i < 8u; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f;
+    float m0 = (-INFINITY), m1 = (-INFINITY), l0 = 0.0f, l1 = 0.0f;
+    unsigned int tile_begin = 0u;
+    unsigned int tile_end = k_len;
+    for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
         __syncthreads();
-        for (unsigned i = tid; i < KT * D / 4; i += Warps * 32) {
-            const unsigned row = i / (D / 4), d = (i % (D / 4)) * 4, key = key0 + row;
-            float4 kv = make_float4(0, 0, 0, 0), vv = make_float4(0, 0, 0, 0);
-            if (key < seq) {
-                kv = *reinterpret_cast<const float4*>(k + base + (size_t)key * hidden + d);
-                vv = *reinterpret_cast<const float4*>(v + base + (size_t)key * hidden + d);
-            }
-            *reinterpret_cast<uint32_t*>(ks + row * P + d) = antfly_flash_pack_half2(kv.x, kv.y);
-            *reinterpret_cast<uint32_t*>(ks + row * P + d + 2) = antfly_flash_pack_half2(kv.z, kv.w);
-            vt[(d + 0) * P + row] = __float2half_rn(vv.x);
-            vt[(d + 1) * P + row] = __float2half_rn(vv.y);
-            vt[(d + 2) * P + row] = __float2half_rn(vv.z);
-            vt[(d + 3) * P + row] = __float2half_rn(vv.w);
+        for (unsigned int i = tid; i < 4096u; i += 128u) {
+            const unsigned int row = i / 64u, col = i % 64u, key = key0 + row;
+            const bool ok = key < k_len;
+            ks[row * 72u + col] = __float2half_rn(ok ? k[(b * p.tk + key) * p.ld_k + g * 64u + col] : 0.0f);
+            vt[col * 72u + row] = __float2half_rn(ok ? v[(b * p.tk + key) * p.ld_v + g * 64u + col] : 0.0f);
         }
         __syncthreads();
-        float s[8][4];
-#pragma unroll
-        for (unsigned n = 0; n < 8; ++n) {
-            s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0.f;
-#pragma unroll
-            for (unsigned step = 0; step < 4; ++step) {
-                uint32_t frag[2];
-                const half* kp = ks + (n * 8 + lane / 4) * P + step * 16 + c;
-                frag[0] = *reinterpret_cast<const uint32_t*>(kp);
-                frag[1] = *reinterpret_cast<const uint32_t*>(kp + 8);
-                antfly_flash_mma_m16n8k16_f16(s[n], qa[step], frag);
+        float sc[8][4];
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            sc[n][0] = sc[n][1] = sc[n][2] = sc[n][3] = 0.0f;
+            #pragma unroll
+            for (unsigned int step = 0u; step < 4u; ++step) {
+                unsigned int frag[2];
+                const half *kp = ks + (n * 8u + lane / 4u) * 72u + step * 16u + c;
+                frag[0] = *reinterpret_cast<const unsigned int *>(kp);
+                frag[1] = *reinterpret_cast<const unsigned int *>(kp + 8);
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(sc[n][0]), "+f"(sc[n][1]), "+f"(sc[n][2]), "+f"(sc[n][3]) : "r"(qa[step][0]), "r"(qa[step][1]), "r"(qa[step][2]), "r"(qa[step][3]), "r"(frag[0]), "r"(frag[1]));
             }
         }
-        if (key0 + KT > seq) {
-#pragma unroll
-            for (unsigned n = 0; n < 8; ++n) {
-                const unsigned key = key0 + n * 8 + c;
-                if (key >= seq) { s[n][0] = -INFINITY; s[n][2] = -INFINITY; }
-                if (key + 1 >= seq) { s[n][1] = -INFINITY; s[n][3] = -INFINITY; }
-            }
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            const unsigned int key = key0 + n * 8u + c;
+            sc[n][0] = (r0 < q_len && key < k_len && (true)) ? sc[n][0] : (-INFINITY);
+            sc[n][1] = (r0 < q_len && (key + 1u) < k_len && (true)) ? sc[n][1] : (-INFINITY);
+            sc[n][2] = (r1 < q_len && key < k_len && (true)) ? sc[n][2] : (-INFINITY);
+            sc[n][3] = (r1 < q_len && (key + 1u) < k_len && (true)) ? sc[n][3] : (-INFINITY);
         }
         float next0 = m0, next1 = m1;
-#pragma unroll
-        for (unsigned n = 0; n < 8; ++n) {
-            next0 = fmaxf(next0, fmaxf(s[n][0], s[n][1]));
-            next1 = fmaxf(next1, fmaxf(s[n][2], s[n][3]));
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            next0 = fmaxf(next0, fmaxf(sc[n][0], sc[n][1]));
+            next1 = fmaxf(next1, fmaxf(sc[n][2], sc[n][3]));
         }
-        next0 = fmaxf(next0, __shfl_xor_sync(0xffffffff, next0, 1));
-        next0 = fmaxf(next0, __shfl_xor_sync(0xffffffff, next0, 2));
-        next1 = fmaxf(next1, __shfl_xor_sync(0xffffffff, next1, 1));
-        next1 = fmaxf(next1, __shfl_xor_sync(0xffffffff, next1, 2));
-        // A row with no finite score so far keeps a zero state.
-        const float base0 = isfinite(next0) ? next0 : 0.f, base1 = isfinite(next1) ? next1 : 0.f;
+        next0 = fmaxf(next0, __shfl_xor_sync(0xffffffffu, next0, 1));
+        next0 = fmaxf(next0, __shfl_xor_sync(0xffffffffu, next0, 2));
+        next1 = fmaxf(next1, __shfl_xor_sync(0xffffffffu, next1, 1));
+        next1 = fmaxf(next1, __shfl_xor_sync(0xffffffffu, next1, 2));
+        const float base0 = isfinite(next0) ? next0 : 0.0f, base1 = isfinite(next1) ? next1 : 0.0f;
         const float a0 = expf(m0 - base0), a1 = expf(m1 - base1);
         m0 = next0;
         m1 = next1;
-        float sum0 = 0.f, sum1 = 0.f;
-        uint32_t pa[4][4];
-#pragma unroll
-        for (unsigned n = 0; n < 8; ++n) {
-            const float p0 = expf(s[n][0] - base0), p1 = expf(s[n][1] - base0);
-            const float p2 = expf(s[n][2] - base1), p3 = expf(s[n][3] - base1);
+        float sum0 = 0.0f, sum1 = 0.0f;
+        unsigned int pa[4][4];
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            const float p0 = expf(sc[n][0] - base0), p1 = expf(sc[n][1] - base0);
+            const float p2 = expf(sc[n][2] - base1), p3 = expf(sc[n][3] - base1);
             sum0 += p0 + p1;
             sum1 += p2 + p3;
-            pa[n / 2][(n & 1) * 2 + 0] = antfly_flash_pack_half2(p0, p1);
-            pa[n / 2][(n & 1) * 2 + 1] = antfly_flash_pack_half2(p2, p3);
+            __half2 lo = __floats2half2_rn(p0, p1), hi = __floats2half2_rn(p2, p3);
+            pa[n / 2u][(n & 1u) * 2u + 0u] = *reinterpret_cast<unsigned int *>(&lo);
+            pa[n / 2u][(n & 1u) * 2u + 1u] = *reinterpret_cast<unsigned int *>(&hi);
         }
         l0 = l0 * a0 + sum0;
         l1 = l1 * a1 + sum1;
-#pragma unroll
-        for (unsigned i = 0; i < 8; ++i) {
+        #pragma unroll
+        for (unsigned int i = 0u; i < 8u; ++i) {
             o[i][0] *= a0; o[i][1] *= a0;
             o[i][2] *= a1; o[i][3] *= a1;
         }
-#pragma unroll
-        for (unsigned step = 0; step < 4; ++step) {
-#pragma unroll
-            for (unsigned n = 0; n < 8; ++n) {
-                uint32_t frag[2];
-                const half* vp = vt + (n * 8 + lane / 4) * P + step * 16 + c;
-                frag[0] = *reinterpret_cast<const uint32_t*>(vp);
-                frag[1] = *reinterpret_cast<const uint32_t*>(vp + 8);
-                antfly_flash_mma_m16n8k16_f16(o[n], pa[step], frag);
+        #pragma unroll
+        for (unsigned int step = 0u; step < 4u; ++step) {
+            #pragma unroll
+            for (unsigned int n = 0u; n < 8u; ++n) {
+                unsigned int frag[2];
+                const half *vp = vt + (n * 8u + lane / 4u) * 72u + step * 16u + c;
+                frag[0] = *reinterpret_cast<const unsigned int *>(vp);
+                frag[1] = *reinterpret_cast<const unsigned int *>(vp + 8);
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(o[n][0]), "+f"(o[n][1]), "+f"(o[n][2]), "+f"(o[n][3]) : "r"(pa[step][0]), "r"(pa[step][1]), "r"(pa[step][2]), "r"(pa[step][3]), "r"(frag[0]), "r"(frag[1]));
             }
         }
     }
-    l0 += __shfl_xor_sync(0xffffffff, l0, 1);
-    l0 += __shfl_xor_sync(0xffffffff, l0, 2);
-    l1 += __shfl_xor_sync(0xffffffff, l1, 1);
-    l1 += __shfl_xor_sync(0xffffffff, l1, 2);
-    const float i0 = l0 > 0.f ? 1.f / l0 : 0.f, i1 = l1 > 0.f ? 1.f / l1 : 0.f;
-#pragma unroll
-    for (unsigned n = 0; n < 8; ++n) {
-        const unsigned d = n * 8 + c;
-        if (r0 < seq) *reinterpret_cast<float2*>(out + base + (size_t)r0 * hidden + d) = make_float2(o[n][0] * i0, o[n][1] * i0);
-        if (r1 < seq) *reinterpret_cast<float2*>(out + base + (size_t)r1 * hidden + d) = make_float2(o[n][2] * i1, o[n][3] * i1);
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
+    const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
+    #pragma unroll
+    for (unsigned int n = 0u; n < 8u; ++n) {
+        const unsigned int col = n * 8u + c;
+        if (r0 < q_len) out[(b * p.tq + r0) * p.ld_o + h * 64u + col] = o[n][0] * i0;
+        if (r0 < q_len) out[(b * p.tq + r0) * p.ld_o + h * 64u + col + 1u] = o[n][1] * i0;
+        if (r1 < q_len) out[(b * p.tq + r1) * p.ld_o + h * 64u + col] = o[n][2] * i1;
+        if (r1 < q_len) out[(b * p.tq + r1) * p.ld_o + h * 64u + col + 1u] = o[n][3] * i1;
     }
-#else
-    (void)out; (void)q; (void)k; (void)v; (void)seq; (void)heads; (void)scale;
 #endif
-}
-extern "C" __global__ __launch_bounds__(128) void antfly_flash_attention_unmasked_f16_hd64_w4(float* out,
-    const float* q, const float* k, const float* v, unsigned seq, unsigned heads, float scale) {
-    antfly_flash_attention_unmasked_f16_hd64_impl<4>(out, q, k, v, seq, heads, scale);
 }
 // tile-codegen:end attention.flash_unmasked_hd64.0 family
 
 // tile-codegen:begin attention.flash_unmasked_hd64.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ __launch_bounds__(256) void antfly_flash_attention_unmasked_f16_hd64_w8(float* out,
-    const float* q, const float* k, const float* v, unsigned seq, unsigned heads, float scale) {
-    antfly_flash_attention_unmasked_f16_hd64_impl<8>(out, q, k, v, seq, heads, scale);
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <mma.h>
+#ifndef ANTFLY_TILE_ATTENTION_EX_PARAMS
+#define ANTFLY_TILE_ATTENTION_EX_PARAMS
+struct antfly_tile_attention_ex_params { unsigned int batch; unsigned int tq; unsigned int tk; unsigned int heads; unsigned int ld_q; unsigned int ld_k; unsigned int ld_v; unsigned int ld_o; unsigned int causal; unsigned int q_offset; unsigned int window; unsigned int relative_max; unsigned int bias_batch; unsigned int bias_head; unsigned int bias_query; unsigned int bias_key; unsigned int splits; unsigned int head_dim; unsigned int bias_present; float scale; };
+#endif
+extern "C" __global__ void __launch_bounds__(256) antfly_attention_flash_rows_f16_d64_w8(const float *__restrict__ q,
+    const float *__restrict__ k,
+    const float *__restrict__ v,
+    float *__restrict__ out,
+    const antfly_tile_attention_ex_params p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint3 tg = blockIdx;
+    const unsigned int tid = threadIdx.x, lane = tid & 31u, sg = tid >> 5u;
+    (void)lane; (void)sg;
+    const unsigned int h = tg.y;
+    const unsigned int b = tg.z;
+    if (h >= p.heads || b >= p.batch) return;
+    const unsigned int g = h;
+    const unsigned int q_len = p.tq;
+    const unsigned int k_len = p.tk;
+    (void)g; (void)k_len;
+    const unsigned int start = tg.x * 128u;
+    if (start >= q_len) return;
+    extern __shared__ __align__(128) unsigned char antfly_attention_smem[];
+    half *ks = (half *)(antfly_attention_smem + 0);
+    half *vt = (half *)(antfly_attention_smem + 9216);
+    const unsigned int r0 = start + sg * 16u + lane / 4u, r1 = r0 + 8u, c = (lane % 4u) * 2u;
+    unsigned int qa[4][4];
+    {
+        __half2 pair;
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (0u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (0u + c + 1u)] * p.scale) : 0.0f)); qa[0][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (0u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (0u + c + 1u)] * p.scale) : 0.0f)); qa[0][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (0u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (0u + c + 9u)] * p.scale) : 0.0f)); qa[0][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (0u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (0u + c + 9u)] * p.scale) : 0.0f)); qa[0][3] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (16u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (16u + c + 1u)] * p.scale) : 0.0f)); qa[1][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (16u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (16u + c + 1u)] * p.scale) : 0.0f)); qa[1][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (16u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (16u + c + 9u)] * p.scale) : 0.0f)); qa[1][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (16u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (16u + c + 9u)] * p.scale) : 0.0f)); qa[1][3] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (32u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (32u + c + 1u)] * p.scale) : 0.0f)); qa[2][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (32u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (32u + c + 1u)] * p.scale) : 0.0f)); qa[2][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (32u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (32u + c + 9u)] * p.scale) : 0.0f)); qa[2][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (32u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (32u + c + 9u)] * p.scale) : 0.0f)); qa[2][3] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (48u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (48u + c + 1u)] * p.scale) : 0.0f)); qa[3][0] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (48u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (48u + c + 1u)] * p.scale) : 0.0f)); qa[3][1] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (48u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (48u + c + 9u)] * p.scale) : 0.0f)); qa[3][2] = *reinterpret_cast<unsigned int *>(&pair);
+        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (48u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (48u + c + 9u)] * p.scale) : 0.0f)); qa[3][3] = *reinterpret_cast<unsigned int *>(&pair);
+    }
+    float o[8][4];
+    #pragma unroll
+    for (unsigned int i = 0u; i < 8u; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f;
+    float m0 = (-INFINITY), m1 = (-INFINITY), l0 = 0.0f, l1 = 0.0f;
+    unsigned int tile_begin = 0u;
+    unsigned int tile_end = k_len;
+    for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
+        __syncthreads();
+        for (unsigned int i = tid; i < 4096u; i += 256u) {
+            const unsigned int row = i / 64u, col = i % 64u, key = key0 + row;
+            const bool ok = key < k_len;
+            ks[row * 72u + col] = __float2half_rn(ok ? k[(b * p.tk + key) * p.ld_k + g * 64u + col] : 0.0f);
+            vt[col * 72u + row] = __float2half_rn(ok ? v[(b * p.tk + key) * p.ld_v + g * 64u + col] : 0.0f);
+        }
+        __syncthreads();
+        float sc[8][4];
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            sc[n][0] = sc[n][1] = sc[n][2] = sc[n][3] = 0.0f;
+            #pragma unroll
+            for (unsigned int step = 0u; step < 4u; ++step) {
+                unsigned int frag[2];
+                const half *kp = ks + (n * 8u + lane / 4u) * 72u + step * 16u + c;
+                frag[0] = *reinterpret_cast<const unsigned int *>(kp);
+                frag[1] = *reinterpret_cast<const unsigned int *>(kp + 8);
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(sc[n][0]), "+f"(sc[n][1]), "+f"(sc[n][2]), "+f"(sc[n][3]) : "r"(qa[step][0]), "r"(qa[step][1]), "r"(qa[step][2]), "r"(qa[step][3]), "r"(frag[0]), "r"(frag[1]));
+            }
+        }
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            const unsigned int key = key0 + n * 8u + c;
+            sc[n][0] = (r0 < q_len && key < k_len && (true)) ? sc[n][0] : (-INFINITY);
+            sc[n][1] = (r0 < q_len && (key + 1u) < k_len && (true)) ? sc[n][1] : (-INFINITY);
+            sc[n][2] = (r1 < q_len && key < k_len && (true)) ? sc[n][2] : (-INFINITY);
+            sc[n][3] = (r1 < q_len && (key + 1u) < k_len && (true)) ? sc[n][3] : (-INFINITY);
+        }
+        float next0 = m0, next1 = m1;
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            next0 = fmaxf(next0, fmaxf(sc[n][0], sc[n][1]));
+            next1 = fmaxf(next1, fmaxf(sc[n][2], sc[n][3]));
+        }
+        next0 = fmaxf(next0, __shfl_xor_sync(0xffffffffu, next0, 1));
+        next0 = fmaxf(next0, __shfl_xor_sync(0xffffffffu, next0, 2));
+        next1 = fmaxf(next1, __shfl_xor_sync(0xffffffffu, next1, 1));
+        next1 = fmaxf(next1, __shfl_xor_sync(0xffffffffu, next1, 2));
+        const float base0 = isfinite(next0) ? next0 : 0.0f, base1 = isfinite(next1) ? next1 : 0.0f;
+        const float a0 = expf(m0 - base0), a1 = expf(m1 - base1);
+        m0 = next0;
+        m1 = next1;
+        float sum0 = 0.0f, sum1 = 0.0f;
+        unsigned int pa[4][4];
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            const float p0 = expf(sc[n][0] - base0), p1 = expf(sc[n][1] - base0);
+            const float p2 = expf(sc[n][2] - base1), p3 = expf(sc[n][3] - base1);
+            sum0 += p0 + p1;
+            sum1 += p2 + p3;
+            __half2 lo = __floats2half2_rn(p0, p1), hi = __floats2half2_rn(p2, p3);
+            pa[n / 2u][(n & 1u) * 2u + 0u] = *reinterpret_cast<unsigned int *>(&lo);
+            pa[n / 2u][(n & 1u) * 2u + 1u] = *reinterpret_cast<unsigned int *>(&hi);
+        }
+        l0 = l0 * a0 + sum0;
+        l1 = l1 * a1 + sum1;
+        #pragma unroll
+        for (unsigned int i = 0u; i < 8u; ++i) {
+            o[i][0] *= a0; o[i][1] *= a0;
+            o[i][2] *= a1; o[i][3] *= a1;
+        }
+        #pragma unroll
+        for (unsigned int step = 0u; step < 4u; ++step) {
+            #pragma unroll
+            for (unsigned int n = 0u; n < 8u; ++n) {
+                unsigned int frag[2];
+                const half *vp = vt + (n * 8u + lane / 4u) * 72u + step * 16u + c;
+                frag[0] = *reinterpret_cast<const unsigned int *>(vp);
+                frag[1] = *reinterpret_cast<const unsigned int *>(vp + 8);
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(o[n][0]), "+f"(o[n][1]), "+f"(o[n][2]), "+f"(o[n][3]) : "r"(pa[step][0]), "r"(pa[step][1]), "r"(pa[step][2]), "r"(pa[step][3]), "r"(frag[0]), "r"(frag[1]));
+            }
+        }
+    }
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
+    const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
+    #pragma unroll
+    for (unsigned int n = 0u; n < 8u; ++n) {
+        const unsigned int col = n * 8u + c;
+        if (r0 < q_len) out[(b * p.tq + r0) * p.ld_o + h * 64u + col] = o[n][0] * i0;
+        if (r0 < q_len) out[(b * p.tq + r0) * p.ld_o + h * 64u + col + 1u] = o[n][1] * i0;
+        if (r1 < q_len) out[(b * p.tq + r1) * p.ld_o + h * 64u + col] = o[n][2] * i1;
+        if (r1 < q_len) out[(b * p.tq + r1) * p.ld_o + h * 64u + col + 1u] = o[n][3] * i1;
+    }
+#endif
 }
 // tile-codegen:end attention.flash_unmasked_hd64.1 family
 
@@ -20541,7 +22445,6 @@ extern "C" __global__ void antfly_spatial_pool_gemm_f32_bf16_phases(
 
 #include "../kernels/gemma4_q4_prefill.cuh"
 #include "../kernels/gemma4_vision_norm_rope.cuh"
-#include "../kernels/gemma4_vision_attention.cuh"
 
 // tile-codegen:begin tensor.layout.direct.45 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 #include "../kernels/source_scalar_programs.cuh"
