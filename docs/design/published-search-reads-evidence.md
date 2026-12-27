@@ -9,6 +9,19 @@ such as `-Dstatement-timeline=migrate`. For current qualification use the
 
 ## Implementation and qualification evidence
 
+- Run 2110py5 at `c92251dce0` passed 127 offline Python tests with
+  six skips and 35 cluster checks excluded. Ruff formatting and lint
+  passed. Regressions cover idle and busy neighbors, the fixture's
+  own processes, partial worker timings and missing control metrics.
+  Attribute the initial admission probe, decision collection, refresh
+  and terminal confirmation separately when present. Preserve the
+  unclassified residual for older workers.
+- Run 2110 began at `6385a2a964`. The data-runtime build rejected an
+  overly broad error return from typed temporal filter handling. The
+  remaining suites use `87b1841894` with allocation failure narrowed
+  to the declared error set. Rerun data separately. This mixed build
+  cannot qualify one release candidate.
+
 - Run 2110py2 passed 119 offline comparison and statement checks plus
   six selected participant-loss checks. The posted-response timer
   stops before decoding and validating the proof. The official clock

@@ -47,7 +47,7 @@ after voter replacement and a resolver timeout during the indexed seed.
 | Local storage | Reject an unpublished index even at a current replay cursor. Resume a paused replica build after reopening. Preserve recipes through schema changes. Verify global, negative and per-list filters at the pinned revision. Keep member-backed requests on one compatible reader or reject an unsupported explicit guarantee. |
 | Fresh distributed tables | Require a confirmed indexed seed. Distinguish unavailable owners, deadlines and ambiguous proposals through the callback and HTTP boundaries. Restore participant delivery during a single in-flight query. No second write or client retry. Verify exact results, one observation of every replacement voter through its own revision, then accelerated reads on every frontend. |
 | Sustained workload | Pass [#2164](https://github.com/antflydb/antfly/issues/2164) with the 120,000-row, 16-shard fixture. Check read-only, mixed and slow-reader execution, transaction retirement, zero leaked pins and eventual replay convergence. |
-| Performance | Measure acquisition, materialized, exact and full-index commit p99 against 20, 50, 200 and 250 ms. Use identical optimized flags, 120k rows, 16 ranges, 1,200 replacements and four readers at 100 ms. Report the original distribution and a separate balanced control. Exclude runs overlapping compilation from timing claims. |
+| Performance | Measure acquisition, materialized, exact and full-index commit p99 against 20, 50, 200 and 250 ms. Use identical optimized flags, 120k rows, 16 ranges, 1,200 replacements and four readers at 100 ms. Report the original distribution and a separate balanced control. Exclude runs overlapping compilation or other active Antfly workloads from timing claims. |
 | Stack | Repeat public Sources and CLI tests. Verify AJ and Boris receive only currently authorized results. Test delegated Slack separately from the four indexed sources. |
 
 **Release gates** require no mixed revisions, unauthorized delivery, leaks,
@@ -65,9 +65,17 @@ workloads and report outliers separately from correctness failures.
 - [x] Run 2108matrix used materializations on all 16 ranges and
   matched exact scans at 0, 5k, 10k and 12k rows. The skewed fixture
   leaves 12 ranges empty. All four decision-floor checks passed.
-- [x] Run 2110py2 passed 119 offline benchmark tests and six related
-  participant checks. The client measures delivery and proof validation
-  independently while keeping both in the end-to-end result.
+- [x] Run 2110py5 passed 127 offline benchmark and participant checks
+  at `c92251dce0`. Reject a timing comparison that overlaps outside
+  compilers or an active Antfly workload. Only compare metrics covered
+  by every repetition in both arms.
+- [ ] Rerun the data-runtime suite after the typed predicate compile
+  fix. Qualify single-decode histogram plans and confirm that a missed
+  apply notification permits a single early retry per new position.
+- [ ] Require one forced checkpoint per dirty worker under overlapping
+  waits. On repair rollback, preserve both the live cursor and durable
+  progress. On replacement, drain callbacks and rebind the paused
+  worker to the sealed generation before replay resumes.
 - [x] Run 2109 passed the LSM and Lite empty-cut checks, pinned
   identity traversal during replacement and both reader cohort suites.
   The replica replacement test failed before readmission. Missing cached
@@ -224,6 +232,14 @@ worker is busy. Pause experiments deliberately bracket the pause with
 synchronous samples. Report sampling time separately from gaps between
 confirmed writes. End workload and drain clocks at the last receipt even
 if a sample or reader is still in flight.
+
+For medium and release runs, exclude the two fixture processes from
+the outside workload check. Record an overlap if another Antfly process
+or group of processes uses at least 50 ms of CPU and a quarter of a core
+in one sample interval. This check can miss short processes between
+samples. Keep host load and memory pressure alongside the activity
+report and reject intervals with competing compilers. A complete
+correctness result on a busy host cannot qualify latency.
 
 ## Connector qualification
 

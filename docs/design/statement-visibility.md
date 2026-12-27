@@ -471,12 +471,28 @@ ranges consume the cooldown. Once all slots have an owner, retry in
 first-in, first-out order within each worker. A terminal failure stops
 deferred work. Join in-flight attempts and release every completed pin,
 including those after a gap in the original range order.
+Attribute a range's cumulative attempt time only to its own captures.
+Track queue delay and worker time separately. Operations on a sibling
+range can hide a cooldown but do not belong to the retried range.
+
+When the limiting shard cannot register an apply notification, recheck
+its completed position once. A strictly newer position permits one
+immediate attempt, even if it represents a non-row log entry. The new
+reader still has to prove an interval. A repeated position, missing
+prefix or regression keeps the original pacing. At the retry ceiling
+allow an early wake to refresh just the changed ranges. Probe the
+others at the deadline for the next full check. Replay lag, explicit
+minimums and short deadlines retain authoritative checks.
 
 An untouched range may have no visibility summary. Establish emptiness
 through the pinned ordinal head and the absence of both primary and
 identity keys in the same transaction. A missing summary by itself
 cannot prove that materialized counts cover all visible documents.
 A stale or ambiguous directory still needs an exact scan.
+
+Decode the histogram plan once per owner capture. Use those same
+requests for eligibility, predicate coverage and execution. A parsed
+plan cannot override per-document authorization or exclusions.
 
 Temporal reductions reuse those same pins. Workers claim their next
 range when ready so one slow range cannot delay independent ranges in
@@ -852,6 +868,20 @@ validation, append and release share one elapsed clock. An interrupted
 visit charges its last stage. A mounted owner may combine admission
 and validation with its append. Compare deltas across distinct metric
 generations and report attempts per committed replacement.
+
+The progress barrier borrows the registration of each dirty worker
+until its callback returns. Concurrent waiters share the publication
+and retain independent deadlines. Recheck the roster after releasing
+the mutex. The slowest durable registration bounds journal retirement,
+including workers outside a selected wait.
+
+A structural repair pauses the worker before taking the publication
+fence. Drain foreground progress callbacks and scheduled replay first.
+If the attempt yields before the pointer swap, resume the original
+registration with its live and persisted positions intact. After the
+swap, discard the old cursor and use the validated manifest position
+for replay. Only a saved progress checkpoint can confer retirement
+credit. Preserve notifications for later targets across the pause.
 
 A committed full-index request still waits for all required projections.
 Launch projection work only after all participants confirm delivery.
