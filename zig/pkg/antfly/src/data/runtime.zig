@@ -12193,6 +12193,7 @@ pub const DataServer = struct {
         deadline_ns: u64,
 
         stage: Stage = .hint,
+        submitted_ns: u64 = 0,
 
         // A failed observation may be retried by the next durable scan.
         // Keep the stage of the final failure without logging the table,
@@ -12213,6 +12214,10 @@ pub const DataServer = struct {
 
         fn run(ptr: *anyopaque) !void {
             const job: *@This() = @ptrCast(@alignCast(ptr));
+            const started_ns = if (trace_statement_rounds) platform_time.monotonicNs() else 0;
+            defer if (comptime trace_statement_rounds) {
+                if (job.submitted_ns != 0) std.debug.print("statement_recovery_work phase={s} stage={s} queue_ns={d} execution_ns={d}\n", .{ @tagName(job.decision.phase), @tagName(job.stage), started_ns -| job.submitted_ns, platform_time.monotonicNs() -| started_ns });
+            };
             job.recover() catch |err| {
                 if (comptime trace_statement_rounds) {
                     std.debug.print("statement_recovery phase={s} stage={s} error={s}\n", .{ @tagName(job.decision.phase), @tagName(job.stage), @errorName(err) });
@@ -12343,7 +12348,12 @@ pub const DataServer = struct {
         const incarnation = binding.domain() orelse return error.InvalidTimelineOwner;
         if (platform_time.monotonicNs() >= deadline) return error.Timeout;
         try cancellation.check();
-        try self.scheduleTimelineRecovery(table, id, timeline.lineage, incarnation, decision, 0);
+        // A concurrent hint can be an earlier phase or an older term.
+        // It cannot acknowledge this foreground handoff.
+        self.scheduleTimelineRecovery(table, id, timeline.lineage, incarnation, decision, 0) catch |err| switch (err) {
+            error.TimelineHintActive => return error.ResourceBudgetExceeded,
+            else => return err,
+        };
         return instant;
     }
 
@@ -12379,7 +12389,9 @@ pub const DataServer = struct {
     fn enqueueTimelineRecovery(ptr: *anyopaque, table: []const u8, id: [16]u8, lineage: [16]u8, incarnation: [16]u8, decision: @import("kernel_owner_abi").StatementParticipantResult, retry_cut: u64) anyerror!void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         self.scheduleTimelineRecovery(table, id, lineage, incarnation, decision, retry_cut) catch |err| switch (err) {
-            error.NotLeader => return, // best-effort sweep on every replica
+            // Background dispatch is advisory. Both cases leave the
+            // decision durable for point rechecks and the next scan.
+            error.NotLeader, error.TimelineHintActive => return,
             else => return err,
         };
     }
@@ -12400,6 +12412,7 @@ pub const DataServer = struct {
         errdefer self.alloc.destroy(job);
         job.* = .{ .server = self, .slot = slot, .table = try self.alloc.dupe(u8, table), .id = id, .lineage = lineage, .incarnation = incarnation, .decision = decision, .retry_cut = retry_cut, .deadline_ns = @import("statement_recovery.zig").operationDeadline(platform_time.monotonicNs()) };
         errdefer self.alloc.free(job.table);
+        if (trace_statement_rounds) job.submitted_ns = platform_time.monotonicNs();
         try runtime.durable_jobs.submit(.{ .owner_id = try self.dataServerBackgroundOwnerId(runtime), .class = .transaction_recovery, .ptr = job, .operation = "TimelineRecoveryJob.run", .run = TimelineRecoveryJob.run, .deinit = TimelineRecoveryJob.release });
     }
 
@@ -12799,6 +12812,10 @@ pub const DataServer = struct {
                 (held.phase == .committed or held.phase == .aborted) and
                 @import("statement_entry.zig").needsReplayConfirmation(alloc, table_name, group_id, req, held))
             {
+                // A terminal retry does no second apply. Attribute the cost
+                // of its linearizable proof separately within admission.
+                const confirmation_timer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer.begin();
+                defer confirmation_timer.end(.terminal_confirmation_ns);
                 const current = try readStatementParticipantControlled(self, alloc, group_id, table_name, id, fence, probe_deadline, route.visibility_cancellation);
                 if (try @import("statement_entry.zig").terminalReplay(alloc, table_name, group_id, req, current)) return null;
                 if (!std.meta.eql(current, held)) return error.ReadUnavailable;
@@ -30849,19 +30866,29 @@ pub const DataServer = struct {
         var budget = ObservationBudget{ .deadline = platform_time.monotonicNs() +| remaining };
         const recovery_api = @import("statement_recovery.zig");
         const participant = try @import("statement_entry.zig").transactionId(req);
+        var owner_budget = owner.catalog.budget(until);
+        owner_budget.cancellation = cancellation;
+        var refresh_projection = false;
         while (true) {
             try cancellation.check();
             try fence.admission_cancellation.check();
             if (platform_time.monotonicNs() >= budget.deadline) return error.DeadlineExceeded;
-            var desc = owner.loadDescriptorWithDeadline(alloc, group, table, until) catch |err| {
+            var candidate = fence;
+            // Once a proposal needs a new observation, do not repeatedly
+            // choose a stale index definition from the same replica.
+            defer refresh_projection = true;
+            var desc = (if (req.transaction != null and req.transaction.? == .resolve)
+                owner.loadDecisionDescriptor(alloc, table, &candidate, .{ .refresh = refresh_projection }, owner_budget)
+            else
+                owner.loadDescriptorWithDeadline(alloc, group, table, until)) catch |err| {
                 if (recovery_api.beforeMountedProposal(err) != error.MountedOwnerPending) return err;
                 try self.waitForStatementObservation(&budget, error.MountedOwnerPending);
                 continue;
             };
-            const input = (self.sampleStatementAdmission(alloc, group, table, fence, desc, req, .{
+            const input = (self.sampleStatementAdmission(alloc, group, table, candidate, desc, req, .{
                 .discovery = .catalog,
                 .visibility_cancellation = cancellation,
-                .write_route_fence = fence,
+                .write_route_fence = candidate,
                 .allow_remote_forward = false,
                 .forwarded_participant_only = authority == .forwarded_catalog,
                 .expired_coordinator = if (recovery) |operation| operation.expired else null,
@@ -30897,7 +30924,7 @@ pub const DataServer = struct {
                 .owner = owner,
                 .table = table,
                 .descriptor = desc,
-                .fence = fence,
+                .fence = candidate,
                 .participant = participant,
                 .deadline_ns = budget.deadline,
                 .cancellation = cancellation,
@@ -34604,7 +34631,7 @@ pub const DataServer = struct {
             // lose leadership, forward the original private authority and
             // let the receiving leader perform its own catalog admission.
             var backup_profile: ?DataRaftBatchProtocolPreflight = null;
-            const proposal_fence: ?antfly.metadata_api.CatalogRouteFence = backup: {
+            var proposal_fence: ?antfly.metadata_api.CatalogRouteFence = backup: {
                 const control = req.relational_topology orelse break :backup route.write_route_fence;
                 if (control.fence.role != .backup_snapshot or !statementProtocolReady() or !preflighted_local_leader or
                     req.restore_staging_scope != null or route.initial_child_bootstrap != null)
@@ -35015,7 +35042,18 @@ pub const DataServer = struct {
                             try owner_source.loadInitialChildDescriptor(alloc, group_id, table_name, bootstrap)
                         else if (onlineMergeMaintenanceScope(req)) |scope|
                             try owner_source.loadOnlineMergeMaintenanceDescriptor(alloc, group_id, table_name, scope)
-                        else if (completion_command)
+                        else if (routed_write_admission != null and routed_write_admission.?.decision_group != null and
+                            proposal_fence.?.statement_timeline != null)
+                        decision: {
+                            var budget = owner_source.catalog.budget(owner_source.catalog.routeFenceDeadline(proposal_fence.?));
+                            budget.deadline_ns = @min(budget.deadline_ns orelse std.math.maxInt(u64), budget.nowNs() +| (deadline_ns -| self.dataRaftMonotonicNs()));
+                            if (completion_command) {
+                                try completion_context.ensureActive();
+                                budget.deadline_ns = @min(budget.deadline_ns.?, budget.deadlineFrom(.{ .deadline_ns = completion_context.deadline_ns, .io = completion_context.deadline_io }) orelse std.math.maxInt(u64), budget.nowNs() +| 5 * std.time.ns_per_s);
+                            }
+                            budget.cancellation = if (completion_command) completion_context.cancellation else route.visibility_cancellation;
+                            break :decision try owner_source.loadDecisionDescriptor(alloc, table_name, &proposal_fence.?, .{ .admitted_revision = routed_write_admission.?.decision_revision }, budget);
+                        } else if (completion_command)
                             try owner_source.loadCompletionDescriptor(alloc, group_id, table_name, completion_context)
                         else
                             try owner_source.loadDescriptor(alloc, group_id, table_name);
@@ -35073,7 +35111,7 @@ pub const DataServer = struct {
                     if (!retryStatementObservation(err)) return err;
                     resample_admission = true;
                     continue :proposal_attempt;
-                } orelse return self.finishRaftVisibility(alloc, group_id, table_name, req.sync_level, route);
+                } orelse break :proposal_attempt;
                 break :preflight sample;
             };
             const statement_commands = @import("statement_entry.zig");
@@ -35654,6 +35692,12 @@ pub const DataServer = struct {
             }
             try self.sleepDataRaftBatchLeaderRetry();
         }
+
+        // Only an already applied terminal receipt reaches here. A return
+        // expression inside the loop runs before its defers. Leave the attempt
+        // first so index replay can run without holding proposal admission,
+        // the activation gate, or a descriptor lease against split handoff.
+        try self.finishRaftVisibility(alloc, group_id, table_name, req.sync_level, route);
     }
 
     fn acquireDataForwardingPeers(self: *DataServer, route: DataRaftBatchRoute, deadline_ns: u64) !?*ControlReadGeneration {

@@ -2343,6 +2343,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 var checked = target;
                 checked.descriptor = verified.view();
                 if (!std.meta.eql(try checked.admissionDigest(alloc), try target.admissionDigest(alloc))) return error.InvalidTimelineOwner;
+                // The structural digest intentionally ignores indexes. A
+                // replacement since observation requires a fresh proposal
+                // cut before ordering any of the old projection bytes.
+                if (gate.decision_group != null and !std.mem.eql(u8, checked.descriptor.indexes_json, target.descriptor.indexes_json))
+                    return error.StorageReadTemporarilyUnavailable;
             }
             try checkActive(source, read.fence, read.cancellation, deadline);
             return gate;

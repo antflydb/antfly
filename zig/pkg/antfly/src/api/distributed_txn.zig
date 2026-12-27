@@ -3221,6 +3221,16 @@ const ParticipantFanoutSlot = struct {
     /// before their response failed and therefore require an abort delivery.
     may_have_transaction_state: bool = false,
     propagation_pending: bool = false,
+    // Only the projection pass can set this, after a durable decision receipt.
+    projection_interrupted: bool = false,
+
+    fn failProjection(self: *ParticipantFanoutSlot, failure: anyerror) void {
+        self.err = if (isPostCommitVisibilityError(failure)) failure else error.CommitVisibilityNotSatisfied;
+        self.projection_interrupted = switch (failure) {
+            error.Canceled, error.Cancelled, error.DeadlineExceeded, error.Timeout, error.EnrichmentWaitCanceled, error.EnrichmentWaitTimeout => true,
+            else => false,
+        };
+    }
 
     fn reset(self: *ParticipantFanoutSlot) void {
         self.* = .{};
@@ -5095,16 +5105,10 @@ fn awaitParticipantProjection(
     };
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
-    const context = options.completion_context.platformDeadline() catch {
-        slot.err = error.CommitVisibilityNotSatisfied;
-        return;
-    };
+    const context = options.completion_context.platformDeadline() catch |err| return slot.failProjection(err);
     const deadline: u64 = @min(context.deadline_ns orelse std.math.maxInt(u64), options.external_deadline_ns orelse std.math.maxInt(u64));
     for (0..2) |attempt| {
-        allowStatementRediscovery(options) catch {
-            slot.err = error.CommitVisibilityNotSatisfied;
-            return;
-        };
+        allowStatementRediscovery(options) catch |err| return slot.failProjection(err);
         const until = if (attempt == 0) deadline else @min(deadline, platform_time.monotonicNs() +| coordinator_resolution_timeout_ns);
         const result = if (until == std.math.maxInt(u64))
             worker.resolveGroupWithCancellation(arena.allocator(), owner.group_id, owner.table_name, req, options.post_commit_cancellation)
@@ -5112,8 +5116,7 @@ fn awaitParticipantProjection(
             worker.resolveBarrierUntil(arena.allocator(), owner.group_id, owner.table_name, req, until, options.post_commit_cancellation);
         result catch |err| {
             if (attempt == 0 and retryStatementDelivery(err)) continue;
-            slot.err = if (isPostCommitVisibilityError(err)) err else error.CommitVisibilityNotSatisfied;
-            return;
+            return slot.failProjection(err);
         };
         return;
     }
@@ -7714,9 +7717,9 @@ fn finishStatementParticipants(worker: ParticipantWorker, txn_id: db_mod.types.T
     var timing = StatementWriteTimer.start();
     var targets: [64]StatementTarget = undefined;
     for (participants, 0..) |member, i| targets[i] = .{ .group_id = member.group_id, .table_name = member.table_name };
-    // The seal authorizes retirement only. The caller already waited for
-    // every required apply and index barrier. Strict, retained, aborted and
-    // incomplete deliveries cannot enter the asynchronous path.
+    // The seal certifies delivery only. Interrupted projection waits still
+    // report pending visibility to the caller. Strict, retained, aborted
+    // and incomplete deliveries cannot enter the asynchronous path.
     if (!options.retain_terminal and !options.report_post_commit_failure) {
         if (options.statement_retirement) |port| {
             if (StatementRetirement.handoff(port, txn_id, participants)) {
@@ -7801,7 +7804,11 @@ fn acknowledgeStatementWindow(worker: ParticipantWorker, txn_id: db_mod.types.Tx
         var completion = options;
         if (!committed) completion.statement_retirement = null;
         for (slots) |slot| {
-            if (slot.err != null or slot.propagation_pending) completion.statement_retirement = null;
+            // A canceled index wait must not force synchronous cleanup.
+            // Keep its error for the response. The same per-follower receipt
+            // check and ordered fallback still apply if the queue declines.
+            if (slot.propagation_pending or (slot.err != null and !slot.projection_interrupted))
+                completion.statement_retirement = null;
         }
         finishStatementParticipants(worker, txn_id, participants, ids, slots, completion, &pending) catch |err| {
             // The decision has one outstanding delivery barrier. Attribute
@@ -8739,6 +8746,35 @@ fn implementationTests() type {
                 try std.testing.expect(acknowledgeStatementWindow(direct.worker(), txn, live_members[0..n], canonical[0..n], handoff_slots[0..n], n, case != 0, strict));
                 try std.testing.expect(queue.job == null and direct.batches == n + 1);
                 handoff_slots = ready;
+            }
+            // Expiry after durable delivery must leave visibility pending
+            // without spending the expired request's budget on retirement.
+            var canceled = std.atomic.Value(bool).init(true);
+            for ([_]bool{ false, true }) |deadline| {
+                var interrupted = opt;
+                if (deadline) interrupted.external_deadline_ns = 1 else interrupted.post_commit_cancellation = .fromAtomic(&canceled);
+                var receipts = ready;
+                receipts[0] = .{};
+                var cleanup = Recorder{ .verify_ids = &canonical };
+                awaitStatementProjections(cleanup.worker(), &live_members, txn, 10_001, .full_index, &receipts, interrupted, null);
+                var incomplete = receipts;
+                incomplete[2] = .{ .err = error.LeaderUnavailable, .propagation_pending = true };
+                try std.testing.expect(acknowledgeStatementWindow(cleanup.worker(), txn, &live_members, &canonical, &incomplete, 3, true, interrupted));
+                try std.testing.expectEqual(error.IncompleteDelivery, incomplete[2].acknowledgement_err.?);
+                try std.testing.expect(queue.job == null and cleanup.batches == 0);
+                try std.testing.expect(acknowledgeStatementWindow(cleanup.worker(), txn, &live_members, &canonical, &receipts, 3, true, interrupted));
+                try std.testing.expect(queue.job != null and cleanup.batches == 0);
+                for (receipts) |receipt| {
+                    try std.testing.expectEqual(error.CommitVisibilityNotSatisfied, receipt.err.?);
+                    try std.testing.expect(!receipt.propagation_pending and receipt.acknowledgement_err == null);
+                }
+                // A declined submission still seals and retires in order.
+                var denied = Recorder{ .verify_ids = &canonical };
+                try std.testing.expect(acknowledgeStatementWindow(denied.worker(), txn, &live_members, &canonical, &receipts, 3, true, interrupted));
+                try std.testing.expectEqualSlices(u64, &.{ 7, 8, 9, 7 }, denied.order[0..denied.batches]);
+                try queue.job.?.run(std.testing.allocator, cleanup.worker(), null, std.math.maxInt(u64), .none);
+                try std.testing.expectEqualSlices(u64, &.{ 7, 8, 9, 7 }, cleanup.order[0..cleanup.batches]);
+                queue.job = null;
             }
             try std.testing.expect(acknowledgeStatementWindow(deferred.worker(), txn, &live_members, &canonical, &handoff_slots, 3, true, opt));
             // A full queue falls back to the same ordered protocol inline.

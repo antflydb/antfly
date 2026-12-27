@@ -1255,6 +1255,125 @@ test "transaction recovery executes production pass on borrowed VoprIo" {
     try vopr_io.ensureNoCapabilityViolation();
 }
 
+test "transaction recovery worker retries a notified coordinator behind the scan cursor on borrowed VoprIo" {
+    const vopr = @import("vopr");
+    const alloc = std.testing.allocator;
+    const identity = transactions_mod.RecoveryOwner{ .lineage = @splat(6), .incarnation = @splat(7) };
+    const id: transactions_mod.TxnId = @splat(11);
+    const Probe = struct {
+        calls: usize = 0,
+
+        fn owns(_: *anyopaque, _: []const u8) bool {
+            return false;
+        }
+        fn ack(_: *anyopaque, _: transactions_mod.TxnId, _: []const u8, _: []const u8) !void {
+            unreachable;
+        }
+        fn cleanup(_: *anyopaque, _: transactions_mod.TxnId, _: []const u8, _: u64, _: u64) !void {
+            unreachable;
+        }
+        fn enqueue(ptr: *anyopaque, owner: transactions_mod.RecoveryOwner, decision: transactions_mod.CoordinatorDecision, _: u64) !bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(identity, owner);
+            try std.testing.expectEqual(id, decision.id);
+            try std.testing.expectEqual(transactions_mod.TxnStatus.aborted, decision.status);
+            self.calls += 1;
+            if (self.calls == 1) return error.ResourceBudgetExceeded;
+            return false;
+        }
+
+        fn run(io: std.Io) !void {
+            const native = @import("antfly_local_sources").storage_statement_read_fence;
+            var backend = mem_backend.Backend.init(alloc, .{});
+            defer backend.close();
+            var store = try backend.runtimeStore(alloc, .{ .name = "vopr-point-recovery" });
+            defer store.deinit();
+            var manager = try transactions_mod.TxnManager.init(alloc, &store);
+            defer manager.deinit();
+            {
+                var write = try store.beginWrite();
+                errdefer write.abort();
+                _ = try native.test_receipts.stageVisibility(&write, .{ .owner = identity, .term = 1, .index = 1, .predecessor = 0 }, .{ .baseline = native.timeline.Time.tick(1) });
+                try write.commit();
+            }
+            // Leave a second record ahead of the one-record page cursor.
+            for ([_]transactions_mod.TxnId{ id, @splat(12) }) |key|
+                try manager.initTransactionWithParticipantsCreatedAtAndRole(key, 100, 100, &.{ "A", "B" }, true);
+
+            var owner = try background_runtime_mod.BackendRuntimeHandle.init(alloc, .{
+                .backend = .manual,
+                .borrowed_io = .{ .general = io },
+            });
+            defer owner.deinit();
+            var clock = platform_clock.ManualClock{ .now_realtime_ns = 500 };
+            var probe: @This() = .{};
+            var runtime = try Runtime.init(alloc, &store, owner.ptr(), .{
+                .enabled = true,
+                .interval_ms = 60_000,
+                .max_records_per_run = 1,
+                .replicated_metadata = true,
+                .timeline_enqueue_only = true,
+                .clock = clock.clock(),
+                .resolver_ctx = &probe,
+                .resolve_participant_fn = TestResolver.resolve,
+                .owns_recovery_fn = owns,
+                .acknowledge_participant_fn = ack,
+                .cleanup_transaction_fn = cleanup,
+                .recover_timeline_fn = enqueue,
+            });
+            defer runtime.deinit();
+            try runtime.start();
+            // Let the initial pass park while the coordinator is still pending.
+            try io.sleep(.fromMilliseconds(1), .awake);
+            try std.testing.expectEqual(1, runtime.stats().runs);
+            try std.testing.expectEqual(@as(?transactions_mod.TxnId, id), runtime.scan_after);
+
+            _ = try manager.resolveIntentsWithExtraBatch(id, .aborted, 200, .{
+                .timeline_decision = .{ .entry = .{ .owner = identity, .term = 1, .index = 2, .predecessor = 1 }, .commit = null },
+            });
+            runtime.notifyDelivery(id);
+            try io.sleep(.fromMilliseconds(249), .awake);
+            try std.testing.expectEqual(0, probe.calls);
+            try io.sleep(.fromMilliseconds(2), .awake);
+            try std.testing.expectEqual(1, probe.calls);
+            try io.sleep(.fromMilliseconds(250), .awake);
+            try std.testing.expectEqual(2, probe.calls);
+            const stats = runtime.stats();
+            try std.testing.expectEqual(3, stats.runs);
+            try std.testing.expectEqual(1, stats.notification_failures);
+            try std.testing.expectEqual(0, stats.notification_successes);
+            try std.testing.expectEqual(@as(?transactions_mod.TxnId, id), runtime.scan_after);
+        }
+    };
+
+    var sim = try vopr.vopr_io.VoprIo.init(.{
+        .required = .of(&.{ .clock_read, .task_scheduling, .synchronization, .sleep }),
+    });
+    defer sim.deinit();
+    var future = try sim.io().concurrent(Probe.run, .{sim.io()});
+    errdefer _ = sim.cancelAndDrainTasksForTeardown(alloc, 128) catch {};
+    const scheduler = sim.scheduler();
+    var enabled: vopr.transition.List = .{};
+    defer enabled.deinit(alloc);
+    var events: vopr.event.Sink = .{};
+    defer events.deinit(alloc);
+    for (0..128) |_| {
+        if (scheduler.quiescent()) break;
+        enabled.items.clearRetainingCapacity();
+        try scheduler.enumerateReady(&enabled, alloc);
+        try enabled.canonicalize();
+        try std.testing.expect(enabled.items.items.len != 0);
+        // Drain runnable work before advancing to the next virtual deadline.
+        const next = for (enabled.items.items) |candidate| {
+            if (!std.mem.eql(u8, candidate.name, "vopr-io.time_advance")) break candidate;
+        } else enabled.items.items[0];
+        try scheduler.executeReady(next.id, &events, alloc);
+    }
+    try std.testing.expect(scheduler.quiescent());
+    try future.await(sim.io());
+    try sim.ensureNoCapabilityViolation();
+}
+
 test "replicated recovery batches proven followers preserves uncertain debt and retains self handoff" {
     const alloc = std.testing.allocator;
     const Recorder = struct {

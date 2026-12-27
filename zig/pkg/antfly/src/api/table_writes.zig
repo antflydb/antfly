@@ -11984,6 +11984,7 @@ pub const ProvisionedTableWriteSource = struct {
         source: *ProvisionedTableWriteSource,
         table_name: []const u8,
         decision_group: ?u64 = null,
+        decision_revision: u64 = 0,
 
         pub fn deinit(self: *@This()) void {
             if (self.decision_group) |group| self.source.endGroupOperation(self.table_name, group);
@@ -12072,7 +12073,7 @@ pub const ProvisionedTableWriteSource = struct {
             budget.cancellation = if (pair.admission.ptr == null or std.meta.eql(pair.request, pair.admission)) pair.request else if (pair.request.ptr == null) pair.admission else .{ .ptr = &pair, .check_fn = CancellationPair.check, .is_cancelled_fn = CancellationPair.cancelled };
             const timer = CommitTelemetry.IoTimer.begin();
             defer timer.end(.decision_validate_ns);
-            table_catalog.validateRaftDecision(self.catalog, table_name, fence, budget) catch |err| switch (err) {
+            admission.decision_revision = table_catalog.admitRaftDecision(self.catalog, table_name, fence, budget) catch |err| switch (err) {
                 error.TableNotFound, error.TopologyChanged => return error.DecisionNotProposed,
                 else => return err,
             };

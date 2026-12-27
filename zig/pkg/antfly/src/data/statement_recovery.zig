@@ -39,11 +39,13 @@ pub const HintAdmission = struct {
         defer self.gate.unlock();
         const used = self.active.load(.acquire);
         const free = lane & ~used;
-        if (free == 0 or @popCount(used & lane) >= capacity) return error.ResourceBudgetExceeded;
+        // A duplicate is already represented. It must not stop the
+        // durable scan ahead of unrelated work, even at full capacity.
         var occupied = used;
         while (occupied != 0) : (occupied &= occupied - 1) {
-            if (std.meta.eql(self.keys[@ctz(occupied)], key)) return error.ResourceBudgetExceeded;
+            if (std.meta.eql(self.keys[@ctz(occupied)], key)) return error.TimelineHintActive;
         }
+        if (free == 0 or @popCount(used & lane) >= capacity) return error.ResourceBudgetExceeded;
         const slot = free & (0 -% free);
         self.keys[@ctz(slot)] = key;
         _ = self.active.fetchOr(slot, .release);
@@ -51,7 +53,10 @@ pub const HintAdmission = struct {
     }
 
     pub fn retirement(self: *@This(), key: Key, workers: u32) !u64 {
-        return self.reserve(key, ~recovery_mask, workers / 2);
+        return self.reserve(key, ~recovery_mask, workers / 2) catch |err| switch (err) {
+            error.TimelineHintActive => error.ResourceBudgetExceeded,
+            else => err,
+        };
     }
 
     pub fn recovery(self: *@This(), key: Key) !u64 {
@@ -76,9 +81,14 @@ test "retained read client search cohort bounds recovery fanout independently of
     } else return error.MissingCollision;
     const retired = try slots.retirement(first, 2);
     try std.testing.expectError(error.ResourceBudgetExceeded, slots.retirement(other, 2));
-    try std.testing.expectError(error.ResourceBudgetExceeded, slots.recovery(first));
+    try std.testing.expectError(error.TimelineHintActive, slots.recovery(first));
     const a = try slots.recovery(collision);
     const b = try slots.recovery(other);
+    // A duplicate of an admitted job must still be distinguishable
+    // from a third transaction that cannot fit in the recovery lane.
+    try std.testing.expectError(error.TimelineHintActive, slots.recovery(collision));
+    const busy = slots.active.load(.acquire);
+    try std.testing.expectEqual(@as(u32, 3), @as(u32, @popCount(busy)));
     slots.release(retired);
     try std.testing.expectError(error.ResourceBudgetExceeded, slots.recovery(first));
     try std.testing.expectError(error.ResourceBudgetExceeded, slots.retirement(collision, 2));

@@ -7450,6 +7450,18 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     /// The deadline is already in the catalog clock domain.
+    pub fn loadDecisionDescriptor(
+        self: *ProvisionedKernelOwnerSource,
+        alloc: std.mem.Allocator,
+        table: []const u8,
+        fence: *metadata_api.CatalogRouteFence,
+        options: table_catalog.DecisionProjection,
+        budget: table_catalog.RoutingBudget,
+    ) !LoadedDescriptor {
+        const projection = try table_catalog.decisionProjection(alloc, self.catalog, table, fence, options, budget);
+        return self.loadDescriptorFromProjection(alloc, fence.route.group_id, projection);
+    }
+
     pub fn loadDescriptorWithDeadline(
         self: *ProvisionedKernelOwnerSource,
         alloc: std.mem.Allocator,

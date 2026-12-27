@@ -2426,9 +2426,33 @@ pub fn generationDecisionRoute(generation: *RoutingGeneration, table_name: []con
     return fence;
 }
 
+// Route selection happens outside proposal admission. The transaction has
+// already bound the table topology to a metadata incarnation. A matching
+// active generation can supply a destination, never authority or absence.
+// The receiving leader must still call validateRaftDecision under its
+// structural gates, including when this node is the leader.
+fn cachedDecisionCandidate(catalog: CatalogSource, table: []const u8, epoch: u64, group: u64, budget: RoutingBudget) !?metadata_api.CatalogRouteFence {
+    if (catalog.vtable.decision_admission == null) return null;
+    const peek = catalog.vtable.cached_routing_generation orelse return null;
+    const generation = peek(catalog.ptr) orelse return null;
+    defer generation.release();
+    const route = generationDecisionRoute(generation, table, group, budget) catch |err| switch (err) {
+        error.TableNotFound, error.TopologyChanged, error.StorageReadTemporarilyUnavailable => return null,
+        else => return err,
+    };
+    // Native-local dispatch goes directly to the owner without this gate.
+    if (route.route.execution != .replicated or route.statement_timeline == null or
+        route.metadata_incarnation == null or route.catalog_revision == 0 or
+        epoch != decisionEpochForAuthority(route.metadata_group_id, route.metadata_incarnation, route.topology_epoch)) return null;
+    try budget.checkpoint();
+    return route;
+}
+
 pub fn raftDecisionRoute(alloc: std.mem.Allocator, source: CatalogSource, table_name: []const u8, epoch: u64, group: u64, budget: RoutingBudget) !metadata_api.CatalogRouteFence {
     const catalog = decisionCatalog(source);
     if (catalog.vtable.acquire_routing_generation) |acquire| {
+        try budget.checkpoint();
+        if (try cachedDecisionCandidate(catalog, table_name, epoch, group, budget)) |candidate| return candidate;
         const generation = try acquire(catalog.ptr, budget, true);
         defer generation.release();
         const fence = try generationDecisionRoute(generation, table_name, group, budget);
@@ -2443,6 +2467,12 @@ pub fn raftDecisionRoute(alloc: std.mem.Allocator, source: CatalogSource, table_
 }
 
 pub fn validateRaftDecision(source: CatalogSource, table_name: []const u8, fence: metadata_api.CatalogRouteFence, budget: RoutingBudget) !void {
+    _ = try admitRaftDecision(source, table_name, fence, budget);
+}
+
+// Only the authoritative check establishes a lower bound on the catalog
+// projection. Placement alone does not include the current index definition.
+pub fn admitRaftDecision(source: CatalogSource, table_name: []const u8, fence: metadata_api.CatalogRouteFence, budget: RoutingBudget) !u64 {
     const catalog = decisionCatalog(source);
     try fence.requireStatementReady();
     const capture = catalog.vtable.decision_admission orelse return error.CatalogRouteFenceUnsupported;
@@ -2470,6 +2500,61 @@ pub fn validateRaftDecision(source: CatalogSource, table_name: []const u8, fence
     if (!check.stable or check.metadata_group_id != fence.metadata_group_id or !std.meta.eql(check.metadata_incarnation, fence.metadata_incarnation)) return error.TopologyChanged;
     if (!check.route_checked and revision != check.catalog_revision) return error.CatalogRouteFenceUnsupported;
     try budget.checkpoint();
+    return check.catalog_revision;
+}
+
+pub const DecisionProjection = struct {
+    // Raft already holds the proposal gate. A mounted voter checks the
+    // candidate against its authoritative point immediately before use.
+    admitted_revision: u64 = 0,
+    refresh: bool = false,
+};
+
+/// Bind placement and physical indexes to the same point. Compact catalog
+/// snapshots omit the physical definition. Never consult them on a miss.
+pub fn decisionProjection(
+    alloc: std.mem.Allocator,
+    catalog: CatalogSource,
+    table: []const u8,
+    fence: *metadata_api.CatalogRouteFence,
+    options: DecisionProjection,
+    budget: RoutingBudget,
+) !TableGroupDescriptorProjection {
+    const bounded = catalog.vtable.table_routing_snapshot_with_budget != null;
+    for ([_]bool{ false, true }) |authoritative| {
+        try budget.checkpoint();
+        if (!authoritative and (options.refresh or (!bounded and catalog.vtable.table_routing_snapshot == null))) continue;
+        if (authoritative and !bounded and catalog.vtable.linearizable_table_routing_snapshot == null)
+            return error.CatalogRoutingUnavailable;
+        var point = (try captureTableRouting(alloc, catalog, table, budget, authoritative)) orelse {
+            if (!authoritative) continue;
+            return error.TopologyChanged;
+        };
+        defer point.deinit(alloc);
+        const cut = point.snapshot.value;
+        var candidate = fence.*;
+        if (!try bindDecisionProjection(&candidate, options.admitted_revision, metadata_api.CatalogRoutingChangeToken.fromSnapshot(cut))) {
+            if (!authoritative) continue;
+            return error.StorageReadTemporarilyUnavailable;
+        }
+        try point.validateGroupFence(candidate, budget);
+        var projection = (try descriptorProjectionFromRoutingSnapshot(alloc, cut, table, candidate.route.group_id)) orelse return error.TopologyChanged;
+        errdefer projection.deinit(alloc);
+        try budget.checkpoint();
+        fence.* = candidate;
+        return projection;
+    }
+    unreachable;
+}
+
+// Never pair current index bytes with a cached route's earlier revision.
+// Returning false requests a complete point projection from the authority.
+fn bindDecisionProjection(fence: *metadata_api.CatalogRouteFence, admitted_revision: u64, observation: ?metadata_api.CatalogRoutingChangeToken) !bool {
+    const observed = observation orelse return false;
+    if (!observed.authorityEql(.{ .metadata_group_id = fence.metadata_group_id, .metadata_incarnation = fence.metadata_incarnation })) return error.TopologyChanged;
+    if (observed.revision == 0 or observed.revision < @max(admitted_revision, fence.catalog_revision)) return false;
+    fence.catalog_revision = observed.revision;
+    return true;
 }
 
 /// Only call at the catalog check before admitting a BEGIN. A stale owner
@@ -4490,6 +4575,133 @@ fn consumerTests() type {
             const after_ranges = [_]*const metadata_table_manager.RangeRecord{&after};
             try std.testing.expect(topologyEpochFromSortedRanges(table, &before_ranges) !=
                 topologyEpochFromSortedRanges(table, &after_ranges));
+        }
+
+        test "decision dispatch uses an epoch-bound candidate only before authoritative admission" {
+            const Fixture = struct {
+                cached: ?*RoutingGeneration,
+                fresh: *RoutingGeneration,
+                loads: usize = 0,
+                admissions: usize = 0,
+                stable: bool = true,
+
+                fn peek(ptr: *anyopaque) ?*RoutingGeneration {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    const hit = self.cached orelse return null;
+                    hit.retain();
+                    return hit;
+                }
+                fn load(ptr: *anyopaque, _: RoutingBudget, authoritative: bool) !*RoutingGeneration {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try std.testing.expect(authoritative);
+                    self.loads += 1;
+                    self.fresh.retain();
+                    return self.fresh;
+                }
+                fn admit(ptr: *anyopaque, request: metadata_api.DecisionAdmissionRequest, _: RoutingBudget) !metadata_api.DecisionAdmission {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.admissions += 1;
+                    const check = request.route_check orelse return error.TestUnexpectedResult;
+                    try std.testing.expectEqual(7001, check.route.group_id);
+                    try std.testing.expect(check.statement_timeline != null);
+                    return .{ .stable = self.stable, .metadata_group_id = 1, .metadata_incarnation = @splat('a'), .catalog_revision = 17, .route_checked = true };
+                }
+            };
+            const a = std.testing.allocator;
+            const realm: [32]u8 = @splat('a');
+            var tables = [_]metadata_table_manager.TableRecord{.{ .table_id = 7, .name = "docs", .requires_statement_timeline = true }};
+            var ranges = [_]metadata_table_manager.RangeRecord{.{ .group_id = 7001, .range_id = 11, .table_id = 7, .start_key = "" }};
+            const pending = try RoutingGeneration.create(a, .{ .metadata_group_id = 1, .metadata_incarnation = realm, .catalog_revision = 16, .tables = &tables, .ranges = &ranges }, .{});
+            defer pending.release();
+            tables[0].statement_timeline = try metadata_table_manager.TableRecord.StatementTimeline.derive(realm, 7, 1);
+            const live = try RoutingGeneration.create(a, .{ .metadata_group_id = 1, .metadata_incarnation = realm, .catalog_revision = 17, .tables = &tables, .ranges = &ranges }, .{});
+            defer live.release();
+            var fixture = Fixture{ .cached = live, .fresh = live };
+            const source = CatalogSource{ .ptr = &fixture, .vtable = &.{
+                .admin_snapshot = emptyAdminSnapshot,
+                .free_admin_snapshot = emptyFreeAdminSnapshot,
+                .cached_routing_generation = Fixture.peek,
+                .acquire_routing_generation = Fixture.load,
+                .decision_admission = Fixture.admit,
+            } };
+            const live_route = try generationDecisionRoute(live, "docs", 7001, .{});
+            const epoch = decisionEpochForAuthority(1, realm, live_route.topology_epoch);
+            // Index DDL advanced the catalog without changing placement.
+            var stamped = live_route;
+            var observed = metadata_api.CatalogRoutingChangeToken{ .metadata_group_id = 1, .metadata_incarnation = realm, .revision = 17 };
+            try std.testing.expect(!try bindDecisionProjection(&stamped, 18, null));
+            try std.testing.expect(!try bindDecisionProjection(&stamped, 18, observed));
+            observed.revision = 19;
+            try std.testing.expect(try bindDecisionProjection(&stamped, 18, observed));
+            try std.testing.expectEqual(19, stamped.catalog_revision);
+            try std.testing.expectEqualDeep(live_route.statement_timeline, stamped.statement_timeline);
+            observed.metadata_group_id = 2;
+            try std.testing.expectError(error.TopologyChanged, bindDecisionProjection(&stamped, 18, observed));
+            _ = try localDecisionRoute(a, source, "docs", epoch, 7001, .none);
+            fixture.stable = false;
+            try std.testing.expectError(error.DecisionNotProposed, localDecisionRoute(a, source, "docs", epoch, 7001, .none));
+            try std.testing.expectEqual(0, fixture.loads);
+            try std.testing.expectEqual(2, fixture.admissions);
+
+            // The eventual voter stays on 17 even after a retry. A mounted
+            // rejection refreshes the point. Raft already has an admission floor.
+            const Points = struct {
+                tables: []metadata_table_manager.TableRecord,
+                ranges: []metadata_table_manager.RangeRecord,
+                eventual: usize = 0,
+                fresh: usize = 0,
+                released: usize = 0,
+
+                fn read(ptr: *anyopaque, name: []const u8, budget: RoutingBudget, authoritative: bool) !metadata_api.CatalogRoutingSnapshot {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try budget.checkpoint();
+                    try std.testing.expectEqualStrings("docs", name);
+                    if (authoritative) self.fresh += 1 else self.eventual += 1;
+                    self.tables[0].indexes_json = if (authoritative) "{\"new\":{}}" else "{\"old\":{}}";
+                    return .{ .metadata_group_id = 1, .metadata_incarnation = realm, .catalog_revision = if (authoritative) 18 else 17, .tables = self.tables, .ranges = self.ranges };
+                }
+
+                fn free(ptr: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.released += 1;
+                }
+            };
+            var points = Points{ .tables = &tables, .ranges = &ranges };
+            const scoped = CatalogSource{ .ptr = &points, .vtable = &.{
+                .admin_snapshot = emptyAdminSnapshot,
+                .free_admin_snapshot = emptyFreeAdminSnapshot,
+                .table_routing_snapshot_with_budget = Points.read,
+                .free_routing_snapshot = Points.free,
+            } };
+            var candidate = live_route;
+            var first = try decisionProjection(a, scoped, "docs", &candidate, .{}, .{});
+            defer first.deinit(a);
+            try std.testing.expectEqual(17, candidate.catalog_revision);
+            var refreshed = try decisionProjection(a, scoped, "docs", &candidate, .{ .refresh = true }, .{});
+            defer refreshed.deinit(a);
+            try std.testing.expectEqual(18, candidate.catalog_revision);
+            try std.testing.expectEqualStrings("{\"old\":{}}", first.indexes_json);
+            try std.testing.expectEqualStrings("{\"new\":{}}", refreshed.indexes_json);
+            try std.testing.expectEqual(1, points.eventual);
+            candidate = live_route;
+            var admitted = try decisionProjection(a, scoped, "docs", &candidate, .{ .admitted_revision = 18 }, .{});
+            defer admitted.deinit(a);
+            try std.testing.expectEqual(18, candidate.catalog_revision);
+            try std.testing.expectEqualStrings(refreshed.indexes_json, admitted.indexes_json);
+            try std.testing.expectEqual(2, points.fresh);
+            try std.testing.expectEqual(4, points.released);
+            try std.testing.expectError(error.CatalogRoutingUnavailable, decisionProjection(a, source, "docs", &candidate, .{ .refresh = true }, .{}));
+
+            // A stale local epoch cannot certify a rejection. Only the
+            // authoritative fallback may decide whether the route changed.
+            const restored = decisionEpochForAuthority(1, @as([32]u8, @splat('b')), live_route.topology_epoch);
+            try std.testing.expectError(error.TopologyChanged, raftDecisionRoute(a, source, "docs", restored, 7001, .{}));
+            _ = try raftDecisionRoute(a, source, "docs", live_route.topology_epoch, 7001, .{});
+            fixture.cached = pending;
+            try std.testing.expectEqualDeep(live_route, try raftDecisionRoute(a, source, "docs", epoch, 7001, .{}));
+            fixture.cached = null;
+            try std.testing.expectEqualDeep(live_route, try raftDecisionRoute(a, source, "docs", epoch, 7001, .{}));
+            try std.testing.expectEqual(4, fixture.loads);
         }
 
         test "authoritative write routing pins keys and identity in one compact snapshot" {
