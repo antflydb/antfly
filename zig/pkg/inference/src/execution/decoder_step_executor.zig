@@ -1973,7 +1973,14 @@ pub const Executor = struct {
         try self.prepareExternalPrefill(claimed);
         if (comptime build_options.enable_cuda) if (prepare_cuda_matmul)
             try @import("../ops/cuda/cuda_compute.zig").CudaCompute.prepareLightOnMatmulFrame(self.context.cb);
-        if (self.packedQwenStepSelected(claimed)) return self.forwardPackedScheduledQwenStep(claimed);
+        if (self.packedQwenStepSelected(claimed)) {
+            // A packed step runs its decode rows eagerly.
+            if (self.planned_batch) |batch| for (claimed) |item| if (item.phase == .decode) {
+                const work: *PendingDecodeBatchWork = @ptrCast(@alignCast(item.work_ptr));
+                try batch.yieldState(work.decode_state);
+            };
+            return self.forwardPackedScheduledQwenStep(claimed);
+        }
         const prepared_decode = self.context.gpt_config.hasQwen35VisionArchitectureContract() and claimed.len <= 64 and
             platform.env.getenvBoolDefault("ANTFLY_LIGHTONOCR3_DECODE_WORKSPACE", self.prepared_lighton_decode or cuda_lighton) and blk: {
             for (claimed) |item| if (item.phase != .decode or item.query_sequence_len != 1) break :blk false;
@@ -2064,8 +2071,10 @@ pub const Executor = struct {
         // A declined verification may have grown or truncated the page tables.
         // Borrow ordinary decode views only after all tentative slots retire.
         if (comptime build_options.enable_cuda) {
-            if (self.verify_greedy_pair and cuda_lighton and max_query_seq_len == 1)
+            if (self.verify_greedy_pair and cuda_lighton and max_query_seq_len == 1) {
+                if (self.planned_batch) |batch| try batch.yieldRows(items);
                 if (try self.tryVerifiedGreedyPair(claimed, items, input_ids)) |result| return result;
+            }
         }
         const metadata_bytes = 64 * (@sizeOf(gpt_arch.DecodeContext.KvBatchView) + @sizeOf(?*gpt_arch.RecurrentStateCache) + 3 * @sizeOf(u32)) + 128;
         var metadata: [metadata_bytes]u8 align(@alignOf(gpt_arch.DecodeContext.KvBatchView)) = undefined;
@@ -2087,27 +2096,37 @@ pub const Executor = struct {
             if (step_traced) metal_runtime_mod.antfly_metal_telemetry_snapshot(&step_gpu_busy_before);
             const step_started_ns = if (step_traced) platform.time.monotonicNs() else 0;
             const gap_since_prev_ns = if (step_traced and last_planned_step_end_ns != 0) step_started_ns -| last_planned_step_end_ns else 0;
-            const logits = try batch.forward(self.context.allocator, self.context.gpt_config, items, input_ids);
-            if (step_traced) {
-                const wall_ns = platform.time.monotonicNs() -| step_started_ns;
-                last_planned_step_end_ns = step_started_ns +| wall_ns;
-                var after: [metal_runtime_mod.metal_telemetry_count]u64 = undefined;
-                metal_runtime_mod.antfly_metal_telemetry_snapshot(&after);
-                const vocab_bytes = items.len * @as(usize, self.context.gpt_config.vocab_size) * @sizeOf(f32);
-                std.debug.print(
-                    "metal_planned_step_gpu_busy: rows={d} wall_us={d} gpu_busy_us={d} command_buffers_completed={d} vocab_bytes={d} gap_since_prev_us={d}\n",
-                    .{
-                        items.len,
-                        @divTrunc(wall_ns, std.time.ns_per_us),
-                        @divTrunc(after[metal_runtime_mod.metal_telemetry_gpu_nanos_index] -| step_gpu_busy_before[metal_runtime_mod.metal_telemetry_gpu_nanos_index], std.time.ns_per_us),
-                        after[metal_runtime_mod.metal_telemetry_command_completed_index] -| step_gpu_busy_before[metal_runtime_mod.metal_telemetry_command_completed_index],
-                        vocab_bytes,
-                        @divTrunc(gap_since_prev_ns, std.time.ns_per_us),
-                    },
-                );
+            // A recurrent model's state the backend cannot copy into planned
+            // slots declines before any step runs; the step runs eagerly.
+            const planned_logits: ?[]f32 = batch.forward(self.context.allocator, self.context.gpt_config, items, input_ids) catch |err| switch (err) {
+                error.UnsupportedOperation, error.UnsupportedPlainKvAttention => null,
+                else => return err,
+            };
+            if (planned_logits) |logits| {
+                if (step_traced) {
+                    const wall_ns = platform.time.monotonicNs() -| step_started_ns;
+                    last_planned_step_end_ns = step_started_ns +| wall_ns;
+                    var after: [metal_runtime_mod.metal_telemetry_count]u64 = undefined;
+                    metal_runtime_mod.antfly_metal_telemetry_snapshot(&after);
+                    const vocab_bytes = items.len * @as(usize, self.context.gpt_config.vocab_size) * @sizeOf(f32);
+                    std.debug.print(
+                        "metal_planned_step_gpu_busy: rows={d} wall_us={d} gpu_busy_us={d} command_buffers_completed={d} vocab_bytes={d} gap_since_prev_us={d}\n",
+                        .{
+                            items.len,
+                            @divTrunc(wall_ns, std.time.ns_per_us),
+                            @divTrunc(after[metal_runtime_mod.metal_telemetry_gpu_nanos_index] -| step_gpu_busy_before[metal_runtime_mod.metal_telemetry_gpu_nanos_index], std.time.ns_per_us),
+                            after[metal_runtime_mod.metal_telemetry_command_completed_index] -| step_gpu_busy_before[metal_runtime_mod.metal_telemetry_command_completed_index],
+                            vocab_bytes,
+                            @divTrunc(gap_since_prev_ns, std.time.ns_per_us),
+                        },
+                    );
+                }
+                return .{ .logits = logits, .max_query_seq_len = 1 };
             }
-            return .{ .logits = logits, .max_query_seq_len = 1 };
         };
+        // The step runs eagerly: sequences the planned steps served read
+        // their recurrent state from its eager cache again.
+        if (self.planned_batch) |batch| try batch.yieldRows(items);
         var owned_ctx = try decode_batch.buildMixed(if (prepared_decode) metadata_allocator.allocator() else self.context.allocator, items);
         try self.context.bindDecoderCleanup(&owned_ctx.context);
         defer owned_ctx.deinit();

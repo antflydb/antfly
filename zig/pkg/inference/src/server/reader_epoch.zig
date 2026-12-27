@@ -1957,6 +1957,14 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 .lighton_cuda_execution_id = ctx.execution_id,
             };
             defer executor.endEpoch();
+            // Decode-only steps as planned steps (`planned_batch.zig`).
+            // `ANTFLY_LIGHTONOCR3_PLANNED_DECODE=1` takes them.
+            const planned_batch: ?*@import("../execution/planned_batch.zig").PlannedBatch = if (platform.env.getenvBool("ANTFLY_LIGHTONOCR3_PLANNED_DECODE"))
+                @import("../execution/planned_batch.zig").PlannedBatch.create(ctx.allocator, ctx.cb.?) catch null
+            else
+                null;
+            defer if (planned_batch) |batch| batch.destroy();
+            executor.planned_batch = planned_batch;
             var storage: [reader_execution_pool.Pool.max_capacity]runtime.scheduler.native_generate.StepItem = undefined;
             var step = std.ArrayListUnmanaged(runtime.scheduler.native_generate.StepItem).empty;
             ctx.configureGraphAdmission(&executor);
