@@ -1019,6 +1019,10 @@ test "ordered artifact inventory completion control verifies independent roots b
     const command = try prepared.command();
     try command.validate(alloc);
     try std.testing.expect(prepared.atEnd());
+    var sibling = command;
+    sibling.completion.?.document_key = "sibling";
+    sibling.publication_digest = sibling.digest();
+    try sibling.validate(alloc);
     {
         var receiver_plan = try target.core.index_manager.acquireWritePlanSnapshot();
         defer receiver_plan.release();
@@ -1050,6 +1054,8 @@ test "ordered artifact inventory completion control verifies independent roots b
         const active = (try publication.authority(&txn)).?;
         const work = (try obligations.lookupWork(alloc, &txn, active, "doc")).?;
         _ = try obligations.mark(alloc, &txn, active, "doc", work.position);
+        // Another document can be deferred before the first receiver recovers.
+        try publication.stageRejection(&txn, sibling, 5, .baseline_pending);
         try txn.commit();
     }
     target.close();
@@ -1074,6 +1080,7 @@ test "ordered artifact inventory completion control verifies independent roots b
         forged.publication_digest = forged.digest();
         try std.testing.expectError(error.EnrichmentSourceChanged, prepareCommand(alloc, &read, target.root_incarnation, forged, receiver_plan.plan()));
         try std.testing.expect(try orderedRetryPending(&read, command));
+        try std.testing.expect(try orderedRetryPending(&read, sibling));
         try std.testing.expect(!try orderedRetryPending(&read, forged));
     }
     {
@@ -1089,10 +1096,24 @@ test "ordered artifact inventory completion control verifies independent roots b
         _ = try target.advanceArtifactProducerWorkPage();
         var read = try target.core.store.beginReadTxn();
         defer read.abort();
+        try std.testing.expect(!try orderedRetryPending(&read, command));
+        try std.testing.expect(try orderedRetryPending(&read, sibling));
         try std.testing.expectEqual(@as(u64, 0), (try obligations.load(&read)).?.pending_documents);
+    }
+    // A successful ordered retry also consumes its exact rejection atomically.
+    {
+        var txn = try source.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        try publication.stageRejection(&txn, command, 3, .baseline_pending);
+        try txn.commit();
     }
     for ([_]*db_mod.DB{ &source, &target }) |db| {
         try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .artifact_publication = command }, .{ .term = 1, .index = 4 });
+        {
+            var read = try db.core.store.beginReadTxn();
+            defer read.abort();
+            try std.testing.expect(!try orderedRetryPending(&read, command));
+        }
         // A lost completion reply must not double-decrement the work counter.
         try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .artifact_publication = command }, .{ .term = 1, .index = 5 });
         var read = try db.core.store.beginReadTxn();

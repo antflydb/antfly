@@ -1079,7 +1079,24 @@ pub fn rejectionKey(command: Command) RejectionKey {
     return rejectionSlotKey(command, .retry);
 }
 
-fn rejectionSlotKey(command: Command, slot: RejectionSlot) [receipt_prefix.len + 33]u8 {
+fn rejectionSlotKey(command: Command, slot: RejectionSlot) RejectionKey {
+    // Completion controls have no sources or producer name. Their receiver
+    // may need to finish many ordered commands after physical adoption. Keep
+    // one retry per document and pass, independent of other control replies.
+    if (slot == .retry and command.mode == .complete_streams and command.completion != null) {
+        const page = command.completion.?;
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly-artifact-completion-retry-v1\x00");
+        hash.update(&command.namespace);
+        number(&hash, command.authority_epoch);
+        number(&hash, @intFromBool(page.group_producers));
+        bytes(&hash, page.document_key);
+        var key: RejectionKey = undefined;
+        @memcpy(key[0..receipt_prefix.len], receipt_prefix);
+        hash.final(key[receipt_prefix.len..][0..32]);
+        key[key.len - 1] = @backingInt(slot);
+        return key;
+    }
     return rejectionKeyForSource(command, responseSource(command), slot);
 }
 
@@ -1182,8 +1199,27 @@ pub fn rejected(txn: anytype, command: Command) !?Rejected {
 }
 
 fn matchingRetryRejection(txn: anytype, command: Command) !?Rejected {
-    const response = (try readRejectionSlot(txn, &rejectionSlotKey(command, .retry), .retry)) orelse return null;
+    const response = (try readRejectionSlot(txn, &rejectionKey(command), .retry)) orelse blk: {
+        // Older stores shared one response slot across all completion pages.
+        // A newer scoped response always wins, even for a different digest.
+        if (command.mode != .complete_streams) return null;
+        break :blk (try readRejectionSlot(txn, &rejectionKeyForSource(command, responseSource(command), .retry), .retry)) orelse return null;
+    };
     return if (std.mem.eql(u8, &command.publication_digest, &response.publication_digest)) response else null;
+}
+
+/// Clear only the accepted command in the same transaction as its effects.
+/// A matching historical receipt must not resurface after scoped deletion.
+pub fn clearRetryRejection(txn: anytype, command: Command) !void {
+    try clearMatchingRetrySlot(txn, rejectionKey(command), command.publication_digest);
+    if (command.mode == .complete_streams) {
+        try clearMatchingRetrySlot(txn, rejectionKeyForSource(command, responseSource(command), .retry), command.publication_digest);
+    }
+}
+
+fn clearMatchingRetrySlot(txn: anytype, key: RejectionKey, digest: Digest) !void {
+    const response = (try readRejectionSlot(txn, &key, .retry)) orelse return;
+    if (std.mem.eql(u8, &digest, &response.publication_digest)) try txn.delete(&key);
 }
 
 pub fn rejectedAt(txn: anytype, key: RejectionKey, publication_digest: Digest) !?Rejected {
@@ -1310,7 +1346,7 @@ pub fn stageSelectedReceipts(txn: anytype, command: Command, input_digest: Diges
     }
     // A successful retry supersedes its temporary rejection, atomically with
     // acceptance. Do not erase another command's response in the shared slot.
-    if (try matchingRetryRejection(txn, command) != null) try txn.delete(&rejectionSlotKey(command, .retry));
+    try clearRetryRejection(txn, command);
 }
 
 pub fn validateRequest(alloc: std.mem.Allocator, request: anytype) !void {
@@ -2387,9 +2423,8 @@ test "ordered artifact inventory final materialization observes activation in it
     try requireLegacyMaterialization(&txn, "private-worker-heartbeat");
 }
 
-test "ordered artifact inventory publication coverage is point bounded idempotent and accounts sibling streams" {
-    const alloc = std.testing.allocator;
-    const Txn = struct {
+fn publicationTestTxn() type {
+    return struct {
         rows: std.StringHashMap([]u8),
         pub fn deinit(self: *@This()) void {
             var iterator = self.rows.iterator();
@@ -2415,7 +2450,65 @@ test "ordered artifact inventory publication coverage is point bounded idempoten
             std.testing.allocator.free(old.value);
         }
     };
-    var txn: Txn = .{ .rows = std.StringHashMap([]u8).init(alloc) };
+}
+
+test "ordered artifact inventory completion retries survive interleaved documents and historical replies" {
+    const alloc = std.testing.allocator;
+    var txn: publicationTestTxn() = .{ .rows = std.StringHashMap([]u8).init(alloc) };
+    defer txn.deinit();
+    const anchor = try @import("group_source_identity.zig").anchor(alloc, 7, @splat(1), @splat(2));
+    defer alloc.free(anchor);
+    var activation: Command = .{ .mode = .activate, .namespace = @splat(1), .authority_epoch = 1, .catalog_digest = @splat(2), .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) };
+    activation.publication_digest = activation.digest();
+    var first = activation;
+    first.mode = .complete_streams;
+    first.completion = .{ .document_key = anchor, .visits = 1, .bytes = 1024, .before = @splat(1), .after = @splat(2) };
+    first.publication_digest = first.digest();
+    var grouped = first;
+    grouped.completion.?.group_producers = true;
+    grouped.publication_digest = grouped.digest();
+    var second = first;
+    second.completion.?.document_key = "";
+    second.publication_digest = second.digest();
+    for ([_]Command{ activation, first, grouped, second }) |command| try command.validate(alloc);
+
+    // Reconstruct the old shared slot without changing the APX1 encoding.
+    const historical = rejectionKeyForSource(first, responseSource(first), .retry);
+    try std.testing.expectEqualDeep(historical, rejectionKey(activation));
+    try stageRejection(&txn, first, 4, .baseline_pending);
+    try txn.put(&historical, try txn.get(&rejectionKey(first)));
+    try txn.delete(&rejectionKey(first));
+    try std.testing.expectEqual(@as(u64, 4), (try rejected(&txn, first)).?.applied_index);
+    try std.testing.expectEqual(null, try rejected(&txn, second));
+    try std.testing.expectEqual(null, try rejected(&txn, grouped));
+
+    var next = first;
+    next.completion.?.after = @splat(3);
+    next.publication_digest = next.digest();
+    try stageRejection(&txn, next, 5, .baseline_pending);
+    try std.testing.expectEqual(null, try rejected(&txn, first));
+    try clearRetryRejection(&txn, first);
+    try std.testing.expectEqual(@as(u64, 5), (try rejected(&txn, next)).?.applied_index);
+    try std.testing.expectError(error.NotFound, txn.get(&historical));
+
+    try stageRejection(&txn, second, 6, .baseline_pending);
+    try stageRejection(&txn, grouped, 7, .baseline_pending);
+    try stageRejection(&txn, activation, 8, .stale_catalog);
+    try stageRejection(&txn, second, 9, .baseline_pending);
+    try std.testing.expectEqual(@as(usize, 4), txn.rows.count());
+    try std.testing.expectEqual(@as(u64, 5), (try rejected(&txn, next)).?.applied_index);
+    try std.testing.expectEqual(@as(u64, 9), (try rejectedAt(&txn, rejectionKey(second), second.publication_digest)).?.applied_index);
+    try clearRetryRejection(&txn, second);
+    try clearRetryRejection(&txn, second);
+    try std.testing.expectEqual(null, try rejected(&txn, second));
+    try std.testing.expectEqual(@as(u64, 7), (try rejected(&txn, grouped)).?.applied_index);
+    try std.testing.expectEqual(@as(u64, 8), (try rejected(&txn, activation)).?.applied_index);
+    try std.testing.expectEqual(@as(u64, 5), (try rejected(&txn, next)).?.applied_index);
+}
+
+test "ordered artifact inventory publication coverage is point bounded idempotent and accounts sibling streams" {
+    const alloc = std.testing.allocator;
+    var txn: publicationTestTxn() = .{ .rows = std.StringHashMap([]u8).init(alloc) };
     defer txn.deinit();
     const first = try keys.embeddingArtifactKeyForDocumentAlloc(alloc, "doc", "a");
     defer alloc.free(first);

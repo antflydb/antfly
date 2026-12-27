@@ -40868,6 +40868,7 @@ pub const DB = struct {
                 const failure: ?anyerror = if (preparation_error) |err| err else blk: {
                     if (prepared_completion) |*value| {
                         _ = value.stageCurrent(&txn, self.root_incarnation) catch |err| break :blk err;
+                        try publication.clearRetryRejection(&txn, command);
                     } else if (prepared_units) |*value| {
                         _ = value.stage(&txn, self.root_incarnation) catch |err| break :blk err;
                     } else if (prepared_inventory) |*value| {
@@ -48362,6 +48363,7 @@ pub const DB = struct {
                 return;
             }
             _ = try action.?.control.completion.stageCurrent(&txn, self.root_incarnation);
+            try @import("artifact_publication.zig").clearRetryRejection(&txn, command);
             try txn.commit();
             self.artifact_producer_scheduler.wake();
             self.independent_maintenance.notify();
