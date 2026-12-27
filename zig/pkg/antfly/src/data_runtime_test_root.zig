@@ -2347,6 +2347,22 @@ test "QuePaxa routed rows survive a linked owner restart" {
                         const WalState = app.raft.storage.WalReplicaState;
                         var layout = try app.raft.storage.ReplicaPathLayout.initForLocalNode(a, target, signed.plan.target_group, node);
                         defer layout.deinit(a);
+                        if (comptime @hasField(host.DataApplyStore, "snapshot_transfer_configured")) {
+                            if (phase == .reject_publication or phase == .stage_image) {
+                                // Test the fresh and guard-only paths. Neither a
+                                // transfer requirement nor a primary-only owner
+                                // permits the signed clear image to resume.
+                                for ([_]bool{ false, true }) |transfer| {
+                                    target_projection.snapshot_transfer_configured = transfer;
+                                    defer target_projection.snapshot_transfer_configured = false;
+                                    target_bound.owner.raft_directory_keys = !transfer;
+                                    defer target_bound.owner.raft_directory_keys = false;
+                                    try std.testing.expectError(error.UnsupportedRaftReturnHost, target_apply.stageNativeRaftReturn(node, shard_binding, signed.plan, approval, seals, signed.image(), signed.receipts));
+                                }
+                                if (phase == .reject_publication)
+                                    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, layout.root_dir, .{}));
+                            }
+                        }
                         if (phase == .reject_publication) {
                             const source_catalog: *Catalog = @ptrCast(@alignCast(catalog_source.ptr));
                             source_catalog.reject_publication.store(true, .release);
@@ -5710,14 +5726,25 @@ const QuePaxaWorkHandoff = struct {
 
     fn verifyReturnQuorum(io: std.Io, root: []const u8, catalog: CatalogSource, voters: *[3]Voter, command: []const u8) !void {
         const source = voters[1].replica;
-        var draft = try source.peer.draftRaftReturn(&source.checkpoint, .{
+        const export_mod = @import("replication/return_export.zig");
+        const destination: export_mod.Destination = .{
             .migration = 77,
             .group = group,
             .incarnation = "22222222222222222222222222222222".*,
             .voters = &target_voters,
             .image_source = members[1].node_id,
             .identified_rows = true,
-        }, .{ .entries = 64, .snapshot_bytes = 4 << 20 });
+        };
+        const limits: export_mod.Limits = .{ .entries = 64, .snapshot_bytes = 4 << 20 };
+        {
+            const policy = &source.checkpoint.results.?.observer.native_policy;
+            const previous = policy.*;
+            defer policy.* = previous;
+            policy.* = .require_protected;
+            try std.testing.expectError(error.InvalidApplicationSnapshot, source.peer.draftRaftReturn(&source.checkpoint, destination, limits));
+            try std.testing.expect(source.peer.log.sealed == null);
+        }
+        var draft = try source.peer.draftRaftReturn(&source.checkpoint, destination, limits);
         defer draft.deinit();
         try std.testing.expect(@import("replication/native_snapshot_delegate.zig").isNative(draft.snapshot));
         const auth: Handoff.Authorization = .{ .plan_digest = try draft.plan.digest(), .verification_root = @splat(41) };
@@ -5853,6 +5880,22 @@ const QuePaxaWorkHandoff = struct {
             defer projection.deinit();
             target.machine.topology_apply_store = &projection;
             if (pass < 2) {
+                if (comptime @hasField(ApplyStore, "snapshot_transfer_configured")) {
+                    // A valid clear source must neither provision a protected
+                    // recipient nor bypass its policy through an existing origin.
+                    projection.snapshot_transfer_configured = true;
+                    defer projection.snapshot_transfer_configured = false;
+                    try std.testing.expectError(error.InvalidApplicationSnapshot, Replica.stageRaftImport(a, io, target.node, &target.machine, bundle));
+                    if (pass == 0) {
+                        var untouched = try app.raft.storage.ReplicaPathLayout.initForLocalNode(a, target.root.?, group, target.node);
+                        defer untouched.deinit(a);
+                        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, untouched.root_dir, .{}));
+                        try std.testing.expect(try projection.latestBatch(group) == null);
+                    } else {
+                        try projection.verifyNativeRaftImport(group, cut, auth.plan_digest);
+                        try target.expectRow("{\"count\":2}");
+                    }
+                }
                 try Replica.stageRaftImport(a, io, target.node, &target.machine, bundle);
                 try target.expectRow("{\"count\":2}");
                 try std.testing.expectError(error.ConflictingHandoff, projection.verifyNativeRaftImport(group, cut, @splat(0x66)));

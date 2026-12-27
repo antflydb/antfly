@@ -1292,6 +1292,13 @@ pub const ApplyStore = struct {
 
     const return_receipts = @import("raft_return_receipts.zig");
 
+    /// The raw return adapter installs a clear projection and rewrites
+    /// replay controls. Refuse a protected owner before opening a guard WAL.
+    pub fn requireRaftReturnStaging(self: *const ApplyStore) !void {
+        if (self.native_source_delegate or self.no_sync) return error.WrongHandoffApplication;
+        if (self.managed_keys != null or self.snapshot_authority != null) return error.UnsupportedRaftReturnHost;
+    }
+
     /// Install the authenticated raw image and original receipts as one
     /// unpublished generation. Raft startup separately guards this import.
     pub fn stageRaftReturn(
@@ -1303,8 +1310,8 @@ pub const ApplyStore = struct {
         snapshot: []const u8,
         receipts: []const consensus_handoff.ReplayReceipt,
     ) ![]u8 {
-        if (self.native_source_delegate or self.no_sync or plan.source_application != handoff_application)
-            return error.WrongHandoffApplication;
+        try self.requireRaftReturnStaging();
+        if (plan.source_application != handoff_application) return error.WrongHandoffApplication;
         try plan.verify(authorization, seals, snapshot, receipts);
         try self.installSnapshotInternal(alloc, plan.target_group, plan.cut, snapshot, null, authorization.plan_digest, receipts);
         const staged = try self.latestBatch(plan.target_group) orelse return error.MissingHandoffOrigin;

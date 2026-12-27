@@ -110,6 +110,12 @@ const LivePlan = struct {
     pub fn raftTransfer(self: LivePlan) bool {
         return self.raftPrimary() and self.data != null;
     }
+
+    /// The offline return rewrites a clear native image and stages an
+    /// unprotected WAL. Check the destination before creating either root.
+    pub fn requireRaftReturnStaging(self: LivePlan) !void {
+        if (self.primary != null or self.data != null) return error.UnsupportedRaftReturnHost;
+    }
 };
 
 /// Recovery discovery, key binding and enrollment must agree on the physical
@@ -959,11 +965,19 @@ test "replica protection validates the live plan before session recovery" {
     };
     const raft = try Backend.raft.live(Env.valid);
     try std.testing.expect(raft.raftTransfer());
+    try std.testing.expectError(error.UnsupportedRaftReturnHost, raft.requireRaftReturnStaging());
+    inline for (std.meta.tags(Backend)) |backend| {
+        var plan: LivePlan = .{ .backend = backend, .primary = null, .data = null };
+        try plan.requireRaftReturnStaging();
+        plan.primary = "primary";
+        try std.testing.expectError(error.UnsupportedRaftReturnHost, plan.requireRaftReturnStaging());
+    }
     try std.testing.expectEqual(@as(u64, 12), raft.checkpoint_entries.?);
     try std.testing.expectError(error.InvalidConfiguration, Backend.raft.live(Env.partial));
     const donor = try Backend.quepaxa.live(Env.quepaxa);
     try std.testing.expectEqualStrings("primary", donor.primary.?);
     try std.testing.expect(!donor.raftPrimary());
     try std.testing.expect(!donor.raftTransfer());
+    try std.testing.expectError(error.UnsupportedRaftReturnHost, donor.requireRaftReturnStaging());
     try std.testing.expectError(error.InvalidConfiguration, Backend.quepaxa.live(Env.wrongCheckpoint));
 }

@@ -240,7 +240,18 @@ pub fn Replica(comptime voters: usize) type {
             if (comptime !linked_storage) return error.StorageKernelSnapshotUnavailable;
             const projection = apply.topology_apply_store orelse return error.MissingHandoffOrigin;
             if (!projection.native_source_delegate or projection.no_sync) return error.WrongHandoffApplication;
-            const config = try bundle.plan.nativeLogConfig(Log, node, bundle.authorization, bundle.seals, bundle.image);
+            var results: TableApply.QuePaxaResults = .{ .table = apply };
+            defer results.deinit();
+            const observer = results.observer();
+            const input: Checkpoint.RaftImport = .{
+                .plan = bundle.plan,
+                .authorization = bundle.authorization,
+                .seals = bundle.seals,
+                .image = bundle.image,
+                .installer = installRaftImage,
+                .ptr = apply,
+            };
+            const config = try input.authorizedConfig(Log, node, observer);
             try verifyImportCatalog(apply, bundle.plan);
 
             var layout = try @import("../raft/storage/mod.zig").ReplicaPathLayout.initForLocalNode(a, apply.write_source.replica_root_dir, config.group, node);
@@ -257,22 +268,13 @@ pub fn Replica(comptime voters: usize) type {
             defer journal.close();
             var log = try genesis.openLog(a, &journal);
             defer log.deinit();
-            var results: TableApply.QuePaxaResults = .{ .table = apply };
-            defer results.deinit();
             var machine: state_machine.DataStateMachine = .{
                 .alloc = a,
                 .applied_sink = state_machine.noopAppliedIndexSink(),
                 .snapshot_builder = @import("../raft/managed_host.zig").dataApplySnapshotBuilderWithHistory(projection, .quepaxa),
                 .delegate = apply.stateMachine(),
             };
-            var checkpoint = try genesis.openRaftImport(&log, machine.stateMachine(), results.observer(), .{
-                .plan = bundle.plan,
-                .authorization = bundle.authorization,
-                .seals = bundle.seals,
-                .image = bundle.image,
-                .installer = installRaftImage,
-                .ptr = apply,
-            });
+            var checkpoint = try genesis.openRaftImport(&log, machine.stateMachine(), observer, input);
             defer checkpoint.deinit();
             const cut = config.snapshot_base.?.index;
             const projected = try projection.latestBatch(config.group) orelse return error.MissingHandoffOrigin;

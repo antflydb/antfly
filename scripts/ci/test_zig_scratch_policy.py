@@ -7323,6 +7323,26 @@ class StorageKeyPolicy(unittest.TestCase):
             ".native_policy=journal.observer.native_policy,",
             function_flow(cursor, "pinNativeSnapshot"),
         )
+        # Offline imports are authenticated separately from ordinary
+        # snapshot packages. Both provisioning and cursor retry must consult
+        # the same projection observer before opening storage.
+        stage = function_flow(replica, "stageRaftImport")
+        self.assertLess(
+            stage.index("input.authorizedConfig(Log,node,observer)"),
+            stage.index("createDirPathPortable("),
+        )
+        self.assertIn("constobserver=results.observer();", stage)
+        self.assertIn("machine.stateMachine(),observer,input)", stage)
+        admit = function_flow(cursor, "authorizedConfig")
+        self.assertIn("self.plan.nativeLogConfig(", admit)
+        self.assertIn("tryobserver.native_policy.check(false);", admit)
+        resume = function_flow(cursor, "openRaftImport")
+        self.assertLess(
+            resume.index(
+                "input.authorizedConfig(@TypeOf(log.*),log.config.node,observer)"
+            ),
+            resume.index("openInternal("),
+        )
         for method, protected, boundary in (
             (
                 "restoreNativeSnapshot",
@@ -7395,6 +7415,36 @@ class StorageKeyPolicy(unittest.TestCase):
                     call.index("returnstd.json.Stringify.valueAlloc("),
                 )
                 self.assertIn(".transfer=report,", call)
+
+    def test_raft_return_checks_protection_before_opening_staging(self):
+        root = ROOT / "antfly/src"
+        runtime = (root / "data/runtime.zig").read_text()
+        run = function_flow(runtime, "runFromIterator")
+        self.assertIn(".stage_native_raft_return=cli.stage_raft_return!=null,", run)
+        host = function_flow(runtime, "initFromMetadataApiUrls")
+        self.assertLess(
+            host.index(
+                "if(cfg.stage_native_raft_return)tryreplica_plan.requireRaftReturnStaging();"
+            ),
+            host.index("if(replica_plan.primary)"),
+        )
+        projection = function_flow(runtime, "nativeRaftReturnProjection")
+        self.assertIn("store.snapshot_transfer_configured", projection)
+        self.assertIn("owner.raft_directory_keys", projection)
+        for name, boundary in (
+            ("stageNativeReturnBundle", "WAL.initReturningImage("),
+            ("stageNativeRaftReturn", "WalReplicaState.stageRaftReturnImage("),
+        ):
+            body = function_flow(runtime, name)
+            self.assertLess(
+                body.index(".nativeRaftReturnProjection()"), body.index(boundary)
+            )
+        wal = (root / "raft/storage/wal_replica_state.zig").read_text()
+        stage = function_flow(wal, "stageRaftReturn")
+        self.assertLess(
+            stage.index("tryapplication.requireRaftReturnStaging();"),
+            stage.index("openReturnStaging("),
+        )
 
     def test_split_vectors_use_the_ordered_owner_for_both_consensus_engines(self):
         codec = ROOT / "antfly-embedded/src/api/batch_internal.zig"

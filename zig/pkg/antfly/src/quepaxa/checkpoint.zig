@@ -48,6 +48,16 @@ pub const CheckpointedApply = struct {
         image: return_image.Image,
         installer: *const fn (*anyopaque, u64, u64, [32]u8, return_image.Image) anyerror!void,
         ptr: *anyopaque,
+
+        /// Validate both the signed source and the destination before
+        /// provisioning a journal or resuming an interrupted installation.
+        pub fn authorizedConfig(self: RaftImport, comptime Log: type, target: u64, observer: Observer) !Log.Config {
+            const config = try self.plan.nativeLogConfig(Log, target, self.authorization, self.seals, self.image);
+            // The native Raft handoff plan accepts only a clear AFDS image.
+            // A local encrypted WAL cannot satisfy transfer protection.
+            try observer.native_policy.check(false);
+            return config;
+        }
     };
     pub const Mode = enum { create, recover };
     const filename = "quepaxa-applied.v1";
@@ -105,7 +115,7 @@ pub const CheckpointedApply = struct {
     /// installer must publish the exact image durably and resume an earlier
     /// attempt for the same origin. The application checkpoint is published last.
     pub fn openRaftImport(io: std.Io, dir: std.Io.Dir, log: anytype, machine: raft.runtime.storage_iface.StateMachine, mode: Mode, observer: Observer, input: RaftImport) !CheckpointedApply {
-        const expected = try input.plan.nativeLogConfig(@TypeOf(log.*), log.config.node, input.authorization, input.seals, input.image);
+        const expected = try input.authorizedConfig(@TypeOf(log.*), log.config.node, observer);
         if (!std.meta.eql(expected, log.config)) return error.WrongApplicationHistory;
         if (mode == .create and (log.store.last_lsn != 1 or log.committed != input.plan.index))
             return error.ExistingApplicationSnapshot;
@@ -756,6 +766,10 @@ pub const CheckpointedApply = struct {
 
     pub fn prepareRaftReturnSnapshot(self: *const CheckpointedApply, group: u64, index: u64) !checkpoint_storage.Pin {
         if (index != try self.appliedIndex(group)) return error.ConflictingHandoff;
+        // Physical returns require a reproducible clear image. Reject an
+        // incompatible draft before pinning or materializing any table data.
+        const journal = self.results orelse return error.ApplicationResultsUnavailable;
+        try journal.observer.native_policy.check(false);
         return (try self.machine.prepareSnapshot(group, index)) orelse error.HandoffSnapshotUnavailable;
     }
 

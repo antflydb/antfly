@@ -1830,6 +1830,19 @@ pub const RaftTableApplyStateMachine = struct {
         _ = self.write_source.withStorageMaintenanceSource(owner_source.maintenanceSource());
     }
 
+    /// Recheck the actual recipient before a direct install or a retry
+    /// opens the guard WAL. An existing return authorization says nothing
+    /// about whether the destination accepts a clear storage image.
+    fn nativeRaftReturnProjection(self: *const RaftTableApplyStateMachine) !*DataRaftApplyStore {
+        if (comptime !linked_storage) return error.StorageKernelSnapshotUnavailable;
+        const store = self.topology_apply_store orelse return error.MissingHandoffOrigin;
+        if (store.no_sync) return error.WrongHandoffApplication;
+        if (!store.native_source_delegate) return error.NativeSnapshotRequired;
+        const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
+        if (store.snapshot_transfer_configured or owner.raft_directory_keys) return error.UnsupportedRaftReturnHost;
+        return store;
+    }
+
     /// Stage a native return against the catalog binding and projection of
     /// this replica owner. The ordinary managed host still requires its
     /// guarded return admission path before it can open the staged WAL.
@@ -1854,9 +1867,7 @@ pub const RaftTableApplyStateMachine = struct {
         const range = @import("../metadata/domain.zig").findAdminRange(&snapshot, plan.target_group) orelse return error.UnknownGroup;
         const table = @import("../metadata/domain.zig").findAdminTable(&snapshot, range.table_id) orelse return error.TableNotFound;
         if (table.table_id != binding.table_id or !std.mem.eql(u8, table.name, binding.table)) return error.WrongHandoffApplication;
-        const store = self.topology_apply_store orelse return error.MissingHandoffOrigin;
-        if (store.no_sync) return error.WrongHandoffApplication;
-        if (!store.native_source_delegate) return error.NativeSnapshotRequired;
+        const store = try self.nativeRaftReturnProjection();
         const Installer = struct {
             table: *RaftTableApplyStateMachine,
             projection: *DataRaftApplyStore,
@@ -9490,6 +9501,7 @@ pub const DataServerConfig = struct {
     quepaxa_compact_after_slots: ?u64 = null,
     quorum_ranked_sql: bool = false,
     native_raft_returns: []const antfly.raft.return_admission.NativeAuthorization = &.{},
+    stage_native_raft_return: bool = false,
     data_raft_state_backend: antfly.raft.ReplicaStateBackend = .wal,
     replica_root_dir: []const u8,
     replica_catalog_path: ?[]const u8 = null,
@@ -43174,7 +43186,7 @@ pub const DataServer = struct {
 
         _ = try self.ensureKernelOwnerSource();
         const apply = self.data_raft_apply orelse return error.StorageKernelSnapshotUnavailable;
-        const projection = apply.topology_apply_store orelse return error.StorageKernelSnapshotUnavailable;
+        const projection = try apply.nativeRaftReturnProjection();
         const WAL = @import("../raft/storage/wal_replica_state.zig").WalReplicaState;
         const application = @import("raft_return_writer.zig").nativeApplication(projection);
         var state = WAL.initReturningImage(self.alloc, self.write_source.replica_root_dir, registration.node_id, .{}, plan, authorization.authorized, application) catch |err| switch (err) {
@@ -48693,6 +48705,7 @@ pub const DataServer = struct {
         const protection_backend: @import("../storage/replica_protection.zig").Backend = if (quepaxa_shards == null) .raft else .quepaxa;
         const settings = @import("../storage/wal_runtime.zig");
         const replica_plan = try protection_backend.live(settings.keyringPath);
+        if (cfg.stage_native_raft_return) try replica_plan.requireRaftReturnStaging();
         if (replica_plan.primary) |keyring| {
             if (!linked_storage or !cfg.enable_data_raft or cfg.store_registration == null)
                 return error.InvalidConfiguration;
@@ -56256,6 +56269,7 @@ pub fn runFromIterator(
         .quepaxa_compact_group = cli.quepaxa_compact_group,
         .quepaxa_compact_after_slots = cli.quepaxa_compact_after_slots,
         .data_raft_listener_external = cli.stage_raft_return != null,
+        .stage_native_raft_return = cli.stage_raft_return != null,
         .native_raft_returns = if (return_authorizations) |owned| owned.entries else &.{},
         .replica_root_dir = resolved.replica_root_dir,
         // Offline staging opens the one approved WAL itself. Restoring the

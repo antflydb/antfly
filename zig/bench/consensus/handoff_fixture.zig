@@ -156,12 +156,30 @@ test "Raft return stages guarded voters and preserves replay receipts after losi
     const seals = [_]handoff.Receipt{try plan.attest(a, &log, source, snapshot, &receipts, handoff.voterKey(auth.verification_root, group, 1))};
 
     const Interrupted = struct {
+        pub fn requireRaftReturnStaging(_: @This()) !void {}
+
         pub fn stageRaftReturn(_: @This(), _: std.mem.Allocator, _: handoff.ReturnPlan, _: handoff.Authorization, _: []const handoff.Receipt, _: []const u8, _: []const handoff.ReplayReceipt) ![]u8 {
             return error.InterruptedInstall;
         }
     };
     var layout = try antfly.raft.storage.ReplicaPathLayout.initForLocalNode(a, root, group, 2);
     defer layout.deinit(a);
+    const io = std.testing.io;
+    try dir.dir.writeFile(io, .{ .sub_path = "return-keys.json", .data =
+        \\{"active":"k","keys":[{"id":"k","key":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]}
+    });
+    const key_path = try dir.dir.realPathFileAlloc(io, "return-keys.json", a);
+    defer a.free(key_path);
+    for ([_]?[]const u8{ null, key_path }) |local_keys| {
+        const recipient_root = try std.fs.path.join(a, &.{ root, if (local_keys == null) "transfer-only" else "protected" });
+        defer a.free(recipient_root);
+        var store = try Store.initNodeWithSnapshot(a, .{ .root_dir = recipient_root, .io = io }, local_keys, .{ .scope = @splat(0x71), .keyring_path = key_path });
+        defer store.deinit();
+        try std.testing.expectError(error.UnsupportedRaftReturnHost, State.stageRaftReturn(a, root, 2, plan, auth, &seals, snapshot, &receipts, &store));
+        try std.testing.expectError(error.UnsupportedRaftReturnHost, store.stageRaftReturn(a, plan, auth, &seals, snapshot, &receipts));
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, layout.root_dir, .{}));
+        try std.testing.expect(try store.latestBatch(group) == null);
+    }
     try std.testing.expectError(error.InterruptedInstall, State.stageRaftReturn(a, root, 2, plan, auth, &seals, snapshot, &receipts, Interrupted{}));
     try std.testing.expectError(error.RaftReplicaSealed, State.init(a, layout, .{}));
     {
@@ -622,6 +640,11 @@ fn exerciseNativeDestination(root: []const u8, plan: handoff.Plan, authorization
         defer wal.close();
         var log = try genesis.openLog(a, &wal);
         defer log.deinit();
+        if (pass < 2) {
+            var protected = observer;
+            protected.native_policy = .require_protected;
+            try std.testing.expectError(error.InvalidApplicationSnapshot, genesis.openRaftImport(&log, machine, protected, input));
+        }
         switch (pass) {
             0 => {
                 try std.testing.expectError(error.InterruptedAfterInstall, genesis.openRaftImport(&log, machine, observer, input));

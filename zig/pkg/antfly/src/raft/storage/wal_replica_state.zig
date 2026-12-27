@@ -250,6 +250,7 @@ pub const WalReplicaState = struct {
         application: anytype,
     ) !void {
         try plan.verify(authorization, seals, snapshot, receipts);
+        try application.requireRaftReturnStaging();
         var self = try openReturnStaging(alloc, base_dir, node, plan, authorization.plan_digest, null);
         defer self.deinit();
 
