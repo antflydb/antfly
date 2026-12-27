@@ -96,6 +96,12 @@ pub fn stats(self: *CudaCompute) Stats {
     return if (self.plan_arena.planner) |planner| planner.stats else .{};
 }
 
+/// Whether a replayed forward places its allocations in the arena now.
+pub fn active(self: *CudaCompute) bool {
+    const planner = if (self.plan_arena.planner) |*planner| planner else return false;
+    return !planner.idle();
+}
+
 /// A place for an allocation of a replayed forward, or null to allocate it
 /// as usual.
 pub fn place(self: *CudaCompute, len: usize) ?buffer_mod.DeviceBuffer {

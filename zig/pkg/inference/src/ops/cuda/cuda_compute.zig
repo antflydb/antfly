@@ -17336,7 +17336,9 @@ pub fn allocOperationScratch(self: *CudaCompute, len: usize) !buffer_mod.DeviceB
 /// dispatch. Prefill keeps its larger transient storage outside the request's
 /// scalar command banks. Tensor results continue to carry their own leases.
 pub fn allocDecoderOperationScratch(self: *CudaCompute, rows: usize, bytes: usize) !buffer_mod.DeviceBuffer {
-    if (rows != 1 or self.execution_scope != null or bytes == 0) return allocOperationScratch(self, bytes);
+    // A planned forward's scratch goes to its arena, so its frame can be
+    // relaunched.
+    if (rows != 1 or self.execution_scope != null or bytes == 0 or plan_arena.active(self)) return allocOperationScratch(self, bytes);
     return allocDeviceBufferWithRole(self, bytes, .required, .scalar_decode_scratch);
 }
 
@@ -28148,6 +28150,9 @@ fn borrowDecoderReplayScratch(self: *CudaCompute, role: DecoderReplayScratch.Rol
 }
 fn borrowDecoderReplayScratchLocked(self: *CudaCompute, role: DecoderReplayScratch.Role, bytes: usize, reserve_bytes: usize) !?buffer_mod.DeviceBuffer {
     if (!decoderCommandWorkspaceEnabled(self) or bytes == 0 or reserve_bytes < bytes) return null;
+    // A planned forward's scratch goes to its arena, which places it the
+    // same way at every step.
+    if (plan_arena.active(self)) return null;
     const storage = &self.decoder_replay_scratch;
     var best: ?usize = null;
     var fits_current: ?usize = null;
