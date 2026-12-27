@@ -448,7 +448,7 @@ fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocat
         var step = if (plan) |p| try inkling2.stepRowsPlanned(cb, p, allocator, model, &seq, tokens[0..take], features) else try inkling2.stepRows(cb, allocator, model, &seq, tokens[0..take], features);
         defer step.deinit();
         try step.commit(@intCast(take));
-        if (draft) |d| try d.stageContext(cb, @intCast(position), @intCast(take));
+        if (draft) |d| try stageDraft(cb, plan, d, @intCast(position), @intCast(take));
         position += take;
         if (position == prompt.len) {
             const values = try cb.toFloat32(step.logits.?, allocator);
@@ -464,10 +464,29 @@ fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocat
         var rows: usize = 1;
         if (draft) |d| if (remaining > 1) {
             const count: u32 = @intCast(@min(k, remaining - 1));
-            const framed = try cb.decoderRuntimeBeginFrame();
-            errdefer if (framed) cb.decoderRuntimeCancelFrame() catch {};
-            try d.propose(cb, pending_token, count);
-            if (framed) try cb.decoderRuntimeSubmitAndWaitFrame();
+            if (plan) |p| {
+                // The drafter's block through the plan: its position is the
+                // step value (rotary start, live keys, cache rows).
+                const at: usize = d.position;
+                var attempt: usize = 0;
+                while (true) : (attempt += 1) {
+                    p.beginStepWithExtra(plan_mod.key("inkling2-dspark-propose", &.{count}), at, at + dspark.block_rows, &.{at -| d.window});
+                    var forward = p.backend();
+                    const failure: anyerror = blk: {
+                        d.propose(&forward, pending_token, count) catch |err| break :blk err;
+                        p.end() catch |err| break :blk err;
+                        break;
+                    };
+                    p.abandon();
+                    if ((p.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) or (failure == error.PlanDiverged and attempt == 0)) continue;
+                    return failure;
+                }
+            } else {
+                const framed = try cb.decoderRuntimeBeginFrame();
+                errdefer if (framed) cb.decoderRuntimeCancelFrame() catch {};
+                try d.propose(cb, pending_token, count);
+                if (framed) try cb.decoderRuntimeSubmitAndWaitFrame();
+            }
             const proposal = try d.readProposal(cb, count);
             @memcpy(tokens[1..][0..count], proposal[0..count]);
             rows += count;
@@ -484,7 +503,7 @@ fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocat
                 const values = try cb.toFloat32(step.logits.?, allocator);
                 defer allocator.free(values);
                 try step.commit(1);
-                if (draft) |d| try d.stageContext(cb, @intCast(seq.position() - 1), 1);
+                if (draft) |d| try stageDraft(cb, plan, d, @intCast(seq.position() - 1), 1);
                 pending_token = greedyRow(values, 0, vocab);
                 kept += 1;
                 if (kept == rows or pending_token != tokens[kept]) break;
@@ -496,7 +515,7 @@ fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocat
             defer allocator.free(values);
             while (kept < rows and greedyRow(values, kept - 1, vocab) == tokens[kept]) kept += 1;
             try step.commit(@intCast(kept));
-            if (draft) |d| try d.stageContext(cb, @intCast(seq.position() - kept), @intCast(kept));
+            if (draft) |d| try stageDraft(cb, plan, d, @intCast(seq.position() - kept), @intCast(kept));
             pending_token = greedyRow(values, kept - 1, vocab);
         }
         result.passes += 1;
@@ -509,4 +528,28 @@ fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocat
     }
     result.decode_s = @as(f64, @floatFromInt(now() - prefilled)) / 1e9;
     return result;
+}
+
+/// The drafter's context for `count` committed rows, through the plan when
+/// there is one.
+fn stageDraft(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, d: *dspark.Draft, start: u32, count: u32) !void {
+    const p = plan orelse return d.stageContext(cb, start, count);
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        // `stageContext` advances the draft's position only on success.
+        const before = d.position;
+        p.beginStepWithExtra(plan_mod.key("inkling2-dspark-context", &.{count}), start, start + count, &.{});
+        var forward = p.backend();
+        const failure: anyerror = blk: {
+            d.stageContext(&forward, start, count) catch |err| break :blk err;
+            p.end() catch |err| {
+                d.position = before;
+                break :blk err;
+            };
+            return;
+        };
+        p.abandon();
+        if ((p.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) or (failure == error.PlanDiverged and attempt == 0)) continue;
+        return failure;
+    }
 }
