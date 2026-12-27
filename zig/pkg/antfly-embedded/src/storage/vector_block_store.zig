@@ -592,6 +592,16 @@ pub const Store = struct {
         return if (self.directory_owner) |*scope| scope else null;
     }
 
+    fn requiresAuthenticatedBlockReads(self: *const Store) bool {
+        return self.directoryScope() != null or self.storage.vtable.authenticated_immutable_ranges;
+    }
+
+    /// The optional metadata image contains plaintext index data. A mapped
+    /// input block says nothing about the destination's storage policy.
+    pub fn canMapPlaintextBlocks(self: *const Store) bool {
+        return !self.requiresAuthenticatedBlockReads() and self.storage.vtable.direct_immutable_mapping;
+    }
+
     fn shareManifest(self: *Store) !void {
         if (self.shared_manifest != null) return;
         const shared = try self.alloc.create(SharedManifest);
@@ -4613,7 +4623,7 @@ pub const Opened = struct {
     fn canBorrowBlock(self: *const Opened, located: LocatedValue) bool {
         const block = located.block;
         const owner = block.owner orelse self;
-        if (owner.store.directoryScope() != null or owner.store.storage.vtable.authenticated_immutable_ranges) return false;
+        if (owner.store.requiresAuthenticatedBlockReads()) return false;
         const reader = owner.readerForLocated(block.reader_index, block.reader_generation, block.reader_shard_id) catch return false;
         return !reader.range_backed;
     }
@@ -6456,7 +6466,7 @@ fn openInternalWithState(
     }
     const readers = try alloc.alloc(vector_block.Reader, blocks.len);
     errdefer alloc.free(readers);
-    if (blocks.len >= 64 and previous == null and validated.len == 0 and store.storage.vtable.direct_immutable_mapping) {
+    if (blocks.len >= 64 and previous == null and validated.len == 0) {
         if (try openColdMappedBlocks(&store, blocks, readers)) block_count = blocks.len;
     }
     var next_validated: usize = 0;
@@ -7122,7 +7132,7 @@ pub const CheckpointSharing = struct {
 };
 
 pub fn cacheCheckpoint(store: *const Store, validated: []const ValidatedBlock, capture: ?*const CheckpointSharing) !void {
-    if (validated.len == 0 or !store.storage.vtable.direct_immutable_mapping) return;
+    if (validated.len == 0 or !store.canMapPlaintextBlocks()) return;
     if (capture) |c| if (c.worthwhile(validated)) {
         writeMetadata(store, validated, true, c) catch |err| switch (err) {
             error.MetadataTooLarge => return writeMetadata(store, validated, false, null),
@@ -7135,7 +7145,7 @@ pub fn cacheCheckpoint(store: *const Store, validated: []const ValidatedBlock, c
 
 // Offline retrofit only. Live checkpoints must never rescan cold payloads.
 pub fn cacheValidatedGeneration(store: *const Store, validated: []const ValidatedBlock) !void {
-    if (validated.len == 0 or !store.storage.vtable.direct_immutable_mapping) return;
+    if (validated.len == 0 or !store.canMapPlaintextBlocks()) return;
     if (sharingEnabled()) {
         writeMetadata(store, validated, true, null) catch |err| switch (err) {
             error.MetadataTooLarge => return writeMetadata(store, validated, false, null),
@@ -7322,7 +7332,7 @@ fn retainDigestMetadata(block: RetainedBlock, reader: *vector_block.Reader, used
 /// Workers own disjoint reader slots and optional private digest images.
 /// A stale descriptor or unavailable mapping takes the normal refresh/read path.
 fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vector_block.Reader) !bool {
-    if (store.directoryScope() != null) return false;
+    if (!store.canMapPlaintextBlocks()) return false;
     var mapped: usize = 0;
     var admitted = false;
     const use_metadata = metadataEnabled();
@@ -7625,6 +7635,27 @@ test "cold mapped vector blocks validate every shard before admission" {
             try std.testing.expectEqual(i, reader.shard_id);
             try std.testing.expectEqual(0, reader.compact.len);
             validated[i] = .{ .reader = reader, .block = opened.blocks[i] };
+        }
+        // A retrofit or checkpoint may borrow an ordinary mapped input.
+        // Neither a directory owner nor an authenticated range provider
+        // permits publishing its plaintext digest and sharing sidecar.
+        {
+            var target = Store{ .alloc = alloc, .storage = storage, .root_dir = store.root_dir };
+            target.directory_owner = lsm_backend.WalProtection.initForDirectory(std.testing.io, &@splat(71), @splat(17));
+            target.directory_owner.?.index_format = .graph;
+            defer target.directory_owner.?.deinit();
+            try cacheValidatedGeneration(&target, &validated);
+            try cacheCheckpoint(&target, &validated, null);
+            try std.testing.expectError(error.FileNotFound, storage.fileSize(cache_path));
+        }
+        {
+            var adapter = storage.vtable.*;
+            adapter.authenticated_immutable_ranges = true;
+            var target = Store{ .alloc = alloc, .storage = storage, .root_dir = store.root_dir };
+            target.storage.vtable = &adapter;
+            try cacheValidatedGeneration(&target, &validated);
+            try cacheCheckpoint(&target, &validated, null);
+            try std.testing.expectError(error.FileNotFound, storage.fileSize(cache_path));
         }
         try cacheValidatedGeneration(&store, &validated);
         // A v1 image has no representatives even when the new reader opts in.

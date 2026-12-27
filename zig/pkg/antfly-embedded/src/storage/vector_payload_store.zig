@@ -2728,7 +2728,7 @@ pub const Store = struct {
         if (rotated) self.reserveSuccessorWal(&input.store, wal_limit);
         // The optional mapped sidecar cannot use protected samples, and its
         // deduplication table would retain additional copies of plaintext.
-        var sharing = if (input.store.directoryScope() == null) native.CheckpointSharing.init(self.alloc) else null;
+        var sharing = if (input.store.canMapPlaintextBlocks()) native.CheckpointSharing.init(self.alloc) else null;
         defer if (sharing) |*c| c.deinit();
         const capture = if (sharing) |*c| c else null;
         var base_build: ?native.StagedBaseBuild = null;

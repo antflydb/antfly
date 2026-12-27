@@ -34,7 +34,18 @@
     ["writeFileAtomicallyDurable", "createFilePortable", "writer"],
     ["checkRestoredNativeGeneration", "writeFile"],
     ["exerciseTextMergeFileProvenance", "writePositionalAll", "writePositionalAll"],
-    ["exerciseSplitMatrix", "NativeStorage", "openFile"]
+    ["exerciseSplitMatrix", "NativeStorage", "openFile"],
+    ["sparseScratchOptions", "scratchDirectory"],
+    ["textBuildSpoolDirectory", "authenticatedScratchDirectory"]
+  ],
+  "antfly-embedded/src/storage/db/native_audit_tree.zig": [
+    ["open", "openImmutableSource"]
+  ],
+  "antfly-embedded/src/storage/db/native_query_remote_storage.zig": [
+    ["view", "open_immutable_source", "open_leased_immutable_source", "write_file_absolute"]
+  ],
+  "antfly-embedded/src/storage/db/protection.zig": [
+    ["scratchDirectory", "privateScratchDirectory"]
   ],
   "antfly-embedded/src/storage/generation_publication.zig": [
     ["replaceImmutable", "beginAtomicWrite"],
@@ -47,6 +58,9 @@
   "antfly-embedded/src/storage/hbc_backend.zig": [
     [null, "NativeStorage"],
     ["openIfAuthoritative", "NativeStorage", "NativeStorage", "NativeStorage"]
+  ],
+  "antfly-embedded/src/storage/host_file_storage.zig": [
+    [null, "append_file_absolute", "write_file_absolute"]
   ],
   "antfly-embedded/src/storage/leann_store.zig": [
     [null, "NativeStorage"],
@@ -74,7 +88,8 @@
     ["openFilePortable", "openFile", "openFile", "openFileAbsolute"],
     ["writeFile", "createFilePortable"],
     ["rewriteOpenFile", "setLength", "writer"],
-    ["appendFile", "createFilePortable", "writer"]
+    ["appendFile", "createFilePortable", "writer"],
+    [null, "append_file_absolute", "begin_atomic_write", "write_file_absolute"]
   ],
   "antfly-embedded/src/storage/lite/crash_sim_io.zig": [
     ["applyPowerLoss", "createFile", "writePositionalAll"]
@@ -86,7 +101,8 @@
     ["writePages", "writePositionalAll"]
   ],
   "antfly-embedded/src/storage/lite/index_storage.zig": [
-    ["checkAtomicWriteCacheAdmission", "writeFileAbsolute", "beginAtomicWrite", "beginAtomicWrite"]
+    ["checkAtomicWriteCacheAdmission", "writeFileAbsolute", "beginAtomicWrite", "beginAtomicWrite"],
+    [null, "append_file_absolute", "begin_atomic_write", "finish_mapped", "finish_mapped", "finish_source", "map_immutable_artifact", "map_immutable_artifact", "open_immutable_source", "open_leased_immutable_source", "write_file_absolute"]
   ],
   "antfly-embedded/src/storage/lite/inode_lock.zig": [
     ["acquireStandalone", "openFile"],
@@ -184,13 +200,17 @@
     ["acquireNativeStorageLease", "NativeStorage"],
     ["transferNativeStorageOwnership", "NativeStorage"],
     ["writeMarkerForTest", "writeFile"],
-    ["writeUnknownTombstoneFixture", "writeFileAbsolute"]
+    ["writeUnknownTombstoneFixture", "writeFileAbsolute"],
+    ["openRunSource", "openLeasedImmutableSource"]
   ],
   "antfly-embedded/src/storage/lsm_backend/compaction.zig": [
     ["checkPersistedBoundsMerge", "writeFileAbsolute", "writeFileAbsolute"]
   ],
   "antfly-embedded/src/storage/lsm_backend/managed_directory.zig": [
     ["publish", "beginAtomicWrite"]
+  ],
+  "antfly-embedded/src/storage/lsm_backend/manifest_checkpoint_cipher.zig": [
+    ["open", "mapFreshImmutableArtifact"]
   ],
   "antfly-embedded/src/storage/lsm_backend/manifest_set.zig": [
     ["replace", "beginAtomicWrite"],
@@ -220,10 +240,14 @@
     ["writeTableFileAtomically", "beginAtomicWrite"],
     ["replaceFileAtomicallyAbsolute", "beginAtomicWrite"],
     ["nowNs", "NativeStorage"],
-    ["initWithProtection", "beginAtomicWrite"]
+    ["initWithProtection", "beginAtomicWrite"],
+    ["openPath", "mapFreshImmutableArtifact", "openLeasedImmutableSource"]
+  ],
+  "antfly-embedded/src/storage/lsm_backend/run_reads.zig": [
+    ["storage", "open_leased_immutable_source", "write_file_absolute"]
   ],
   "antfly-embedded/src/storage/lsm_backend/scratch_storage.zig": [
-    [null, "IoStorage"],
+    [null, "IoStorage", "append_file_absolute", "begin_atomic_write", "write_file_absolute"],
     ["open", "openFile"],
     ["create", "createFile"]
   ],
@@ -231,9 +255,9 @@
     ["openNativePathFile", "openFileAbsolute", "openFile"],
     ["openNativePathLockFileWithCache", "createFilePortable"],
     ["appendFileAbsolute", "appendFileAbsoluteChecked", "createFilePortable", "writePositionalAll"],
-    ["appendFileAbsoluteChecked", "writeFileAbsolute", "writeFileAbsolute"],
+    ["appendFileAbsoluteChecked", "writeFileAbsolute", "writeFileAbsolute", "append_file_absolute", "append_file_absolute_checked"],
     ["reserveWalExtent", "openFileAbsolute", "openFile"],
-    ["writeFileAbsolute", "writeFile"],
+    ["writeFileAbsolute", "writeFile", "write_file_absolute"],
     ["finish", "writeFileAbsolute"],
     ["writeFileAbsoluteWithIo", "writer"],
     ["appendFileAbsoluteWithIo", "writer"],
@@ -243,7 +267,17 @@
     ["readFileRangeWithIoAtMostInto", "openFileAbsolute", "openFile"],
     ["fileSizeWithIo", "openFileAbsolute", "openFile"],
     ["readFileTrailerWithIo", "openFileAbsolute", "openFile"],
-    ["mapFd", "mmap"]
+    ["mapFd", "mmap"],
+    ["beginAtomicWrite", "begin_atomic_write"],
+    ["finishMapped", "finish_mapped"],
+    ["finishSource", "finish_source"],
+    ["mapDirectImmutableArtifact", "mapImmutableArtifact"],
+    ["mapFreshImmutableArtifact", "map_fresh_immutable_artifact"],
+    ["mapImmutableArtifact", "map_immutable_artifact"],
+    ["mapValidatedImmutableArtifact", "mapDirectImmutableArtifact", "mapFreshImmutableArtifact", "mapImmutableArtifact"],
+    ["openImmutableSource", "open_immutable_source"],
+    ["openLeasedImmutableSource", "open_leased_immutable_source"],
+    [null, "append_file_absolute", "append_file_absolute", "append_file_absolute", "append_file_absolute", "append_file_absolute_checked", "begin_atomic_write", "begin_atomic_write", "map_fresh_immutable_artifact", "map_immutable_artifact", "write_file_absolute", "write_file_absolute", "write_file_absolute", "write_file_absolute"]
   ],
   "antfly-embedded/src/storage/lsm_backend/wal.zig": [
     ["appendRecordOnce", "appendFileAbsolute", "appendFileAbsolute", "appendFileAbsolute"],
@@ -256,17 +290,25 @@
     ["appendReplaySegmentEntryIfNeeded", "appendFileAbsolute"],
     ["replaceFileAtomically", "beginAtomicWrite"]
   ],
+  "antfly-embedded/src/storage/native_bundle_storage.zig": [
+    ["storage", "open_immutable_source", "open_leased_immutable_source", "write_file_absolute"]
+  ],
   "antfly-embedded/src/storage/persistent.zig": [
     [null, "NativeStorage", "NativeStorage", "NativeStorage"],
-    ["open", "NativeStorage", "NativeStorage"],
-    ["publishImpl", "beginAtomicWrite", "beginAtomicWrite"],
+    ["open", "NativeStorage", "NativeStorage", "mapFreshImmutableArtifact", "mapImmutableArtifact", "openLeasedImmutableSource", "privateScratchDirectory"],
+    ["publishImpl", "beginAtomicWrite", "beginAtomicWrite", "finishMapped", "finishSource"],
     ["beginWrite", "beginAtomicWrite"],
     ["init", "NativeStorage", "NativeStorage"],
     ["beginAtomicWrite", "beginAtomicWriteWithPermit"],
     ["materializeWithSink", "createFilePortable", "writer"],
-    ["indexSegmentFromSinkBuilder", "beginAtomicWrite"],
-    ["prepareMergedSegmentToFileWithSourceMap", "beginAtomicWrite"],
-    ["mapSegmentFile", "mmap"]
+    ["indexSegmentFromSinkBuilder", "beginAtomicWrite", "finishMapped", "finishSource"],
+    ["prepareMergedSegmentToFileWithSourceMap", "beginAtomicWrite", "finishMapped", "finishSource"],
+    ["mapSegmentFile", "mmap"],
+    ["authenticatedScratchDirectory", "privateScratchDirectory"],
+    ["loadSegmentRange", "openImmutableSource"],
+    ["mergeScratch", "authenticatedScratchDirectory"],
+    ["openPublishedSource", "mapImmutableArtifact", "openLeasedImmutableSource"],
+    ["privateScratchDirectory", "privateScratchDirectory"]
   ],
   "antfly-embedded/src/storage/portable_source_verifier.zig": [
     ["writeLocator", "writePositionalAll", "writePositionalAll"],
@@ -280,19 +322,26 @@
   ],
   "antfly-embedded/src/storage/posting_segment_store.zig": [
     ["appendBatchWithOptions", "appendFileAbsoluteChecked"],
-    ["beginStagedCheckpointSegment", "beginAtomicWrite"]
+    ["beginStagedCheckpointSegment", "beginAtomicWrite"],
+    ["openAtLiteCheckpoint", "write_file_absolute"],
+    ["readSegmentLimit", "mapValidatedImmutableArtifact"]
   ],
   "antfly-embedded/src/storage/protected_text_segment.zig": [
     ["publish", "beginAtomicWrite"],
-    ["finishSource", "beginAtomicWrite"]
+    ["finishSource", "beginAtomicWrite"],
+    ["open", "mapFreshImmutableArtifact"],
+    [null, "finish_source"]
   ],
   "antfly-embedded/src/storage/protected_vector_block.zig": [
-    ["init", "beginAtomicWrite"]
+    ["init", "beginAtomicWrite"],
+    ["open", "mapDirectImmutableArtifact", "openLeasedImmutableSource"],
+    ["openFresh", "mapFreshImmutableArtifact"]
   ],
   "antfly-embedded/src/storage/protected_vector_wal.zig": [
     ["readScoped", "openFile"],
     ["write", "appendFileAbsoluteChecked"],
-    ["replaceScoped", "beginAtomicWrite"]
+    ["replaceScoped", "beginAtomicWrite"],
+    ["readSource", "openLeasedImmutableSource"]
   ],
   "antfly-embedded/src/storage/retained_spool_view.zig": [
     ["open", "openFileAbsolute", "openFile"]
@@ -310,6 +359,9 @@
   "antfly-embedded/src/storage/sim_fixture.zig": [
     ["writeArtifact", "createFileAtomic", "writeStreamingAll"]
   ],
+  "antfly-embedded/src/storage/sim_runtime.zig": [
+    [null, "append_file_absolute", "write_file_absolute"]
+  ],
   "antfly-embedded/src/storage/vector_block_recovery.zig": [
     ["consume", "writePositionalAll"],
     ["scan", "openFile"],
@@ -320,7 +372,12 @@
     ["flush", "appendFileAbsolute"],
     ["appendWriter", "appendFileAbsoluteChecked"],
     ["build", "NativeStorage"],
-    ["buildSplitBenchmarkImages", "openFile", "mmap", "openFile"]
+    ["buildSplitBenchmarkImages", "openFile", "mmap", "openFile"],
+    ["attachGeneration", "mapFreshImmutableArtifact"],
+    ["open", "openLeasedImmutableSource"],
+    ["openColdMappedBlocks", "mapDirectImmutableArtifact", "mapFreshImmutableArtifact"],
+    ["readBlockValidated", "mapValidatedImmutableArtifact"],
+    ["verifyStagedReceipt", "mapFreshImmutableArtifact"]
   ],
   "antfly-embedded/src/storage/vector_payload_store.zig": [
     ["corrupt", "writeFileAbsolute"],
@@ -331,6 +388,12 @@
     ["createNativeSnapshotAttemptMarker", "createFile", "writer"],
     ["reclaimStaleNativeSnapshotAttempts", "openFile"],
     ["exportPortableBackupFileWithSource", "createFilePortable", "writer"]
+  ],
+  "antfly/src/api/lake_index_native_files.zig": [
+    [null, "append_file_absolute", "begin_atomic_write", "write_file_absolute", "write_file_absolute"]
+  ],
+  "antfly/src/api/restore_vector_spool.zig": [
+    [null, "open_leased_immutable_source", "write_file_absolute"]
   ],
   "antfly/src/data/fk_retirement_worker.zig": [
     ["persist", "createFile"],
@@ -522,7 +585,7 @@
     ["publishCopy", "writePositionalAll", "openFile"],
     ["openRetainedWithKeyring", "openFile"],
     ["releaseReferenceWithKeyring", "openFile"],
-    ["writeArtifact", "writeFile"],
+    ["stageArtifact", "writeFile"],
     ["writeClearFile", "writer", "writePositionalAll"],
     ["pin", "openFile"],
     ["readPayload", "openFile"],

@@ -759,7 +759,9 @@ pub const Storage = struct {
     const BoundaryAbi = runtime_callback_abi.Boundary(VTable);
 
     pub fn privateScratchDirectory(self: Storage, fallback: []const u8) ?[]const u8 {
-        if (self.vtable.private_scratch_directory) |directory| return directory(self.ptr);
+        // A failed owner dispatch cannot grant the caller's host path.
+        if (self.vtable.private_scratch_directory) |directory|
+            return BoundaryAbi.call("private_scratch_directory", self.boundary_dispatch, directory, .{self.ptr}) catch null;
         return if (self.vtable.allow_scratch_fallback) fallback else null;
     }
 
@@ -4886,10 +4888,16 @@ test "private scratch requires a staging decision from the storage owner" {
         fn deny(_: *anyopaque) ?[]const u8 {
             return null;
         }
+        fn unavailable(_: *const @import("antfly_runtime_abi").native_abi.CallContract, _: *const anyopaque, _: *const anyopaque, _: ?*anyopaque) callconv(.c) @import("antfly_runtime_abi").error_abi.Status {
+            return @import("antfly_runtime_abi").error_abi.statusFromError(error.InvalidArgument);
+        }
     };
     adapter.private_scratch_directory = Owner.sibling;
     try std.testing.expectEqualStrings("approved", storage.privateScratchDirectory("virtual").?);
     adapter.allow_scratch_fallback = true;
+    var foreign = storage;
+    foreign.boundary_dispatch = Owner.unavailable;
+    try std.testing.expect(foreign.privateScratchDirectory("virtual") == null);
     adapter.private_scratch_directory = Owner.deny;
     try std.testing.expect(storage.privateScratchDirectory("virtual") == null);
 

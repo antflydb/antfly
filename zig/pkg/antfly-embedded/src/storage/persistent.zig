@@ -338,6 +338,7 @@ const SegmentFileStore = struct {
 
     fn mapFile(self: *SegmentFileStore, path: []const u8) ![]align(std.heap.page_size_min) u8 {
         if (comptime builtin.os.tag == .freestanding) return error.Unsupported;
+        if (self.protection != null) return error.LsmProtectionModeMismatch;
         const owner = self.storage_owner orelse return error.Unsupported;
         var permit = try owner.acquireFdPermit();
         defer permit.release();
@@ -395,7 +396,7 @@ const SegmentFileStore = struct {
         };
 
         if (self.storage.vtable.open_leased_immutable_source != null or self.storage.vtable.map_immutable_artifact != null)
-            return self.openPublishedSource(path);
+            return self.openPublishedSource(path, seg_id);
         return .fromOwnedHeap(try self.allocator.dupe(u8, bytes));
     }
 
@@ -404,19 +405,16 @@ const SegmentFileStore = struct {
         return self.storage.beginAtomicWrite(allocator, path);
     }
 
-    fn openPublishedSource(self: *SegmentFileStore, path: []const u8) !index_mod.SegmentData {
-        if (self.storage.vtable.open_leased_immutable_source) |open_source|
-            return .fromNative(try open_source(self.storage.ptr, self.allocator, path));
-        if (self.storage.vtable.map_immutable_artifact) |map|
-            return .fromMappedArtifact(try map(self.storage.ptr, self.allocator, path));
+    // A writer can finish without returning a source. Reopen under the
+    // same segment identity as cold recovery before trying raw storage.
+    fn openPublishedSource(self: *SegmentFileStore, path: []const u8, seg_id: u64) !index_mod.SegmentData {
+        if (self.protection) |*scope|
+            return .fromNative(try protected_text.open(self.allocator, self.storage, path, scope, seg_id));
+        if (self.storage.vtable.open_leased_immutable_source != null)
+            return .fromNative(try self.storage.openLeasedImmutableSource(self.allocator, path));
+        if (self.storage.vtable.map_immutable_artifact != null)
+            return .fromMappedArtifact(try self.storage.mapImmutableArtifact(self.allocator, path));
         return error.Unsupported;
-    }
-
-    fn mapPublished(self: *SegmentFileStore, seg_id: u64) !index_mod.SegmentData {
-        if (self.storage_owner == null) return error.Unsupported;
-        const path = try self.pathAlloc(seg_id);
-        defer self.allocator.free(path);
-        return .fromMapped(try self.mapFile(path));
     }
 
     fn delete(self: *SegmentFileStore, seg_id: u64) void {
@@ -1902,7 +1900,7 @@ pub const PersistentIndex = struct {
                 } else if (segment_files) |*store| blk: {
                     const segment_path = try store.pathAlloc(seg_id);
                     defer store.allocator.free(segment_path);
-                    if (store.protection) |*scope| break :blk .fromNative(try protected_text.open(alloc, store.storage, segment_path, scope, seg_id));
+                    if (store.protection != null) break :blk try store.openPublishedSource(segment_path, seg_id);
                     if (comptime builtin.os.tag != .freestanding) {
                         if (store.storage_owner != null) {
                             break :blk index_mod.SegmentData.fromMapped(store.mapFile(segment_path) catch |err| switch (err) {
@@ -3685,7 +3683,7 @@ pub const PersistentIndex = struct {
         else if (publication_admission) |*admission|
             .fromMapped(try admission.mapFile(path))
         else
-            try store.openPublishedSource(path);
+            try store.openPublishedSource(path, seg_id);
         segment_data.?.madviseAccessPattern();
         if (profile_enabled) map_segment_ns = platform_time.monotonicNs() - map_segment_start_ns;
         errdefer {
@@ -4601,7 +4599,7 @@ pub const PersistentIndex = struct {
             break :blk if (publication_admission) |*admission|
                 .fromMapped(try admission.mapFile(path))
             else
-                try store.openPublishedSource(path);
+                try store.openPublishedSource(path, new_seg_id);
         };
         errdefer if (data) |*segment_data| segment_data.deinit(self.alloc);
 
@@ -11737,6 +11735,13 @@ test "protected directory text index publishes searchable ciphertext and checkpo
         try std.testing.expect(std.mem.indexOf(u8, raw, marker) == null);
         try std.testing.expectEqualSlices(u8, raw, (try protected_text.ciphertext(index.snapshot().segments[0].data.source())).contiguous);
         try std.testing.expectError(error.AuthenticationFailed, protected_text.open(a, store.storage, file, &store.protection.?, 2));
+        {
+            var published = try store.openPublishedSource(file, 1);
+            defer published.deinit(a);
+            try std.testing.expectEqualSlices(u8, raw, (try protected_text.ciphertext(published.source())).contiguous);
+            try std.testing.expectError(error.AuthenticationFailed, store.openPublishedSource(file, 2));
+            try std.testing.expectError(error.LsmProtectionModeMismatch, store.mapFile(file));
+        }
         {
             var pins = try index.pinNativeCheckpoints();
             defer pins.deinit();
