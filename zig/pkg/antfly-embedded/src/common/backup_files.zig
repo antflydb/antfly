@@ -349,9 +349,7 @@ pub fn verifyDirectoryIndexWal(alloc: Allocator, io: std.Io, request: DirectoryI
         },
         .hbc_posting => block: {
             const name = request.index_name orelse return error.InvalidArgument;
-            if (name.len == 0) return error.InvalidArgument;
-            if (artifact.protection.index_format != .graph) return error.LsmDirectoryIndexProtectionRequired;
-            var scope = @import("../storage/protected_posting_segment.zig").Scope.init(&artifact.protection, name).walOwner();
+            var scope = (try @import("../storage/protected_posting_segment.zig").Scope.init(&artifact.protection, name)).walOwner();
             defer scope.deinit();
             break :block try frames.verifyScoped(alloc, &scope, artifact.file, artifact.file_stat.size, request.generation, request.committed_bytes, request.checkpoint_prefix, frames.posting_frame_magic);
         },
@@ -400,7 +398,7 @@ fn postingAuthorityDigest(alloc: Allocator, io: std.Io, request: DirectoryIndexC
     if (initial.kind != .file or initial.size != actual.len) return error.BackupArtifactIntegrityMismatch;
     if (initial.size > remaining) return error.BackupInputLimitExceeded;
     if (try file.readPositionalAll(io, &actual, 0) != actual.len) return error.SourceFileChanged;
-    const expected = posting.authorityReceipt(posting.DirectoryScope.init(&artifact.protection, request.index_name orelse return error.InvalidArgument));
+    const expected = posting.authorityReceipt(try posting.DirectoryScope.init(&artifact.protection, request.index_name orelse return error.InvalidArgument));
     if (expected.length != actual.len or !std.crypto.timing_safe.eql([32]u8, expected.data, actual)) return error.BackupArtifactIntegrityMismatch;
     try verifySourcePath(io, path, initial);
     var digest: [32]u8 = undefined;
@@ -453,9 +451,7 @@ pub fn verifyDirectoryIndexControl(alloc: Allocator, io: std.Io, request: Direct
         },
         .hbc_posting => block: {
             const name = request.index_name orelse return error.InvalidArgument;
-            if (name.len == 0) return error.InvalidArgument;
-            if (artifact.protection.index_format != .graph) return error.LsmDirectoryIndexProtectionRequired;
-            var owner = @import("../storage/protected_posting_segment.zig").Scope.init(&artifact.protection, name).walOwner();
+            var owner = (try @import("../storage/protected_posting_segment.zig").Scope.init(&artifact.protection, name)).walOwner();
             defer owner.deinit();
             var scope = frames.postingControlScope(&owner);
             defer scope.deinit();
@@ -717,15 +713,15 @@ fn indexProtection(request: DirectoryIndexArtifact, parent: *const directory_wal
     return switch (request.kind) {
         .text_segment => block: {
             const text = @import("../storage/protected_text_segment.zig");
-            var scope = text.directoryMainScope(parent, name);
+            var scope = try text.directoryMainScope(parent, name);
             defer scope.deinit();
             break :block text.directorySegmentProtection(&scope);
         },
         .leann_graph => if (request.artifact_id <= 1)
-            @import("../storage/leann_store.zig").directoryGraphProtection(parent, parent.io, name)
+            try @import("../storage/leann_store.zig").directoryGraphProtection(parent, parent.io, name)
         else
             error.InvalidArgument,
-        .hbc_posting_segment => @import("../storage/protected_posting_segment.zig").Scope.init(parent, name).derive(),
+        .hbc_posting_segment => (try @import("../storage/protected_posting_segment.zig").Scope.init(parent, name)).derive(),
         .exact_vector_block, .source_vector_block, .lsm_run, .directory_run, .active_index_root, .index_generation, .index_repair => unreachable,
     };
 }

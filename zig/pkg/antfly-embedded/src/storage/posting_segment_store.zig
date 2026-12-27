@@ -741,7 +741,7 @@ pub const Store = struct {
         mode: OpenMode,
         scope: ?DirectoryScope,
     ) !Store {
-        if (scope) |key| if (key.parent.index_format != .graph) return error.LsmDirectoryIndexProtectionRequired;
+        if (scope) |key| try key.parent.requireIndexMetadata();
         if (scope != null and !storage.supportsHostPathGenerationPublication()) return error.Unsupported;
         const read_only = mode == .read_only or mode == .authoritative_read_only;
         const owned_root = try alloc.dupe(u8, root_dir);
@@ -3124,7 +3124,12 @@ test "enrolled HBC posting segments cold-load the directory and authenticate bor
     const storage = native.storage();
     var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(39), @splat(107));
     defer parent.deinit();
-    const scope = DirectoryScope.init(&parent, "profiles");
+    try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, DirectoryScope.init(&parent, "profiles"));
+    parent.index_format = .graph;
+    try std.testing.expectError(error.InvalidArgument, DirectoryScope.init(&parent, ""));
+    const scope = try DirectoryScope.init(&parent, "profiles");
+    // A borrowed scope still needs a valid mount when the store opens.
+    parent.index_format = .primary;
     try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, Store.openScoped(a, storage, root, false, scope));
     parent.index_format = .graph;
     const marker = "diagnosis-private-patient-posting";
@@ -3160,7 +3165,7 @@ test "enrolled HBC posting segments cold-load the directory and authenticate bor
     const wire = try storage.readFileAlloc(a, path, 8 * 1024 * 1024);
     defer a.free(wire);
     try std.testing.expect(std.mem.indexOf(u8, wire, marker) == null);
-    try std.testing.expectError(error.AuthenticationFailed, Store.openScopedWithSegments(a, storage, root, true, true, DirectoryScope.init(&parent, "other")));
+    try std.testing.expectError(error.AuthenticationFailed, Store.openScopedWithSegments(a, storage, root, true, true, try DirectoryScope.init(&parent, "other")));
     {
         var mounted = try Store.openScopedWithSegments(a, storage, root, true, true, scope);
         defer mounted.deinit();
@@ -3198,7 +3203,7 @@ test "enrolled HBC posting suffix compaction protects retired leases and binds i
     var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(39), @splat(107));
     defer parent.deinit();
     parent.index_format = .graph;
-    const scope = DirectoryScope.init(&parent, "profiles");
+    const scope = try DirectoryScope.init(&parent, "profiles");
     const marker = "private-retained-posting";
     var writer = posting_segment.Writer.init(a);
     defer writer.deinit();
@@ -3270,8 +3275,8 @@ test "enrolled HBC posting WAL authenticates sealed extents, active snapshot cut
     defer parent.deinit();
     parent.index_format = .graph;
     parent.write_suite = .aes256_gcm;
-    const scope = DirectoryScope.init(&parent, "profiles");
-    const wrong = DirectoryScope.init(&parent, "profiles-other");
+    const scope = try DirectoryScope.init(&parent, "profiles");
+    const wrong = try DirectoryScope.init(&parent, "profiles-other");
     var store = try Store.openScoped(a, storage, root, false, scope);
     defer store.deinit();
     var writer = posting_segment.Writer.init(a);
@@ -3447,7 +3452,7 @@ test "enrolled posting vector WAL recovery publishes only the durable replay bou
     var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(39), @splat(107));
     defer parent.deinit();
     parent.index_format = .graph;
-    const scope = DirectoryScope.init(&parent, "profiles");
+    const scope = try DirectoryScope.init(&parent, "profiles");
     var writer = posting_segment.Writer.init(a);
     defer writer.deinit();
     try writer.appendBaseAt(7, 1, "private-posting");

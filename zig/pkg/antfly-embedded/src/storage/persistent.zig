@@ -1756,7 +1756,10 @@ pub const PersistentIndex = struct {
                 opts.main_lsm_options.directory_key != null or opts.wal_lsm_options.directory_key != null)
                 return error.InvalidProtectedSegmentConfiguration;
             const owned = try alloc.create(TextScopes);
-            owned.* = .{ .main = protected_text.directoryMainScope(owner.parent, owner.index_name), .wal = lsm_backend.IndexLsmScope.text_wal.derive(owner.parent, owner.index_name) };
+            errdefer alloc.destroy(owned);
+            owned.main = try protected_text.directoryMainScope(owner.parent, owner.index_name);
+            errdefer owned.main.deinit();
+            owned.wal = try lsm_backend.IndexLsmScope.text_wal.deriveEnrolled(owner.parent, owner.index_name);
             opts.main_lsm_options.wal_protection = &owned.main;
             opts.wal_lsm_options.wal_protection = &owned.wal;
             break :blk owned;
@@ -11710,6 +11713,12 @@ test "protected directory text index publishes searchable ciphertext and checkpo
     var main = lsm_backend.WalProtection.initForDirectory(io, &@as([32]u8, @splat(71)), @splat(42));
     defer main.deinit();
     const opts = PersistentIndexOptions{ .path = path, .io = io, .directory_text = .{ .parent = &main, .index_name = "protected" } };
+    try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, PersistentIndex.open(a, opts));
+    main.index_format = .graph;
+    var unnamed = opts;
+    unnamed.directory_text.?.index_name = "";
+    try std.testing.expectError(error.InvalidArgument, PersistentIndex.open(a, unnamed));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, std.mem.span(path), .{}));
     const marker = "classifieddirectorytext";
     const seg = try buildSimpleSegment(a, "doc:confidential", marker);
     defer a.free(seg);
@@ -11749,6 +11758,9 @@ test "protected directory text index publishes searchable ciphertext and checkpo
             try std.testing.expectError(error.SourceFileChanged, pins.segments.?.seal(a, io, seal_dir, CancellationToken.none));
         }
     }
+    main.index_format = .primary;
+    try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, PersistentIndex.open(a, opts));
+    main.index_format = .graph;
     var reopened = try PersistentIndex.open(a, opts);
     defer reopened.close();
     const results = try reopened.snapshot().search(a, "body", &.{marker}, 10);
@@ -11765,6 +11777,7 @@ test "protected directory text sorted compaction retains encrypted remaps across
     defer cleanupPersistDir(path);
     var parent = lsm_backend.WalProtection.initForDirectory(io, &@as([32]u8, @splat(37)), @splat(8));
     defer parent.deinit();
+    parent.index_format = .graph;
     const opts = PersistentIndexOptions{
         .path = path,
         .io = io,
@@ -11822,6 +11835,7 @@ test "protected directory text compaction retains its read source after the buil
     defer cleanupPersistDir(path);
     var parent = lsm_backend.WalProtection.initForDirectory(io, &@as([32]u8, @splat(17)), @splat(4));
     defer parent.deinit();
+    parent.index_format = .graph;
     const opts = PersistentIndexOptions{
         .path = path,
         .io = io,

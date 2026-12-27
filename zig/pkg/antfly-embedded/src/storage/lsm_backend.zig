@@ -12376,7 +12376,7 @@ fn implementationTests() type {
                         try tmp.dir.writeFile(io, .{ .sub_path = case.name, .data = encoded });
                     },
                     .text_segment => {
-                        var main = text.directoryMainScope(&owner, "profiles");
+                        var main = try text.directoryMainScope(&owner, "profiles");
                         defer main.deinit();
                         var key = text.directorySegmentProtection(&main);
                         defer key.deinit();
@@ -12411,7 +12411,7 @@ fn implementationTests() type {
                         try sink.finish();
                     },
                     .hbc_posting_segment => {
-                        var key = postings.Scope.init(&owner, "profiles").derive();
+                        var key = (try postings.Scope.init(&owner, "profiles")).derive();
                         defer key.deinit();
                         var writer = vectorindex.posting_segment.Writer.init(a);
                         defer writer.deinit();
@@ -12489,14 +12489,21 @@ fn implementationTests() type {
             for (std.enums.values(backups.IndexLsmScope)) |scope_type| {
                 const scope_name = if (scope_type == .change_journal) "change_journal" else "profiles";
                 const wrong_name_error = if (scope_type == .change_journal) error.InvalidArgument else error.AuthenticationFailed;
+                try std.testing.expectError(error.InvalidArgument, scope_type.deriveEnrolled(&parent, ""));
+                parent.index_format = .primary;
+                if (scope_type == .change_journal) {
+                    var journal_scope = try scope_type.deriveEnrolled(&parent, scope_name);
+                    defer journal_scope.deinit();
+                    try std.testing.expectError(error.InvalidArgument, scope_type.deriveEnrolled(&parent, "another-index"));
+                } else {
+                    try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, scope_type.deriveEnrolled(&parent, scope_name));
+                }
+                parent.index_format = .graph;
                 const dir_name = @tagName(scope_type);
                 try tmp.dir.createDir(io, dir_name, .default_dir);
                 const root = try tmp.dir.realPathFileAlloc(io, dir_name, a);
                 defer a.free(root);
-                var scope = if (scope_type == .change_journal)
-                    parent.deriveIndex("change_journal", "antfly/directory/change-journal/v1")
-                else
-                    scope_type.derive(&parent, scope_name);
+                var scope = try scope_type.deriveEnrolled(&parent, scope_name);
                 defer scope.deinit();
                 var db = try Backend.open(a, root, .{ .wal_protection = &scope, .compact_threshold_runs = 32 });
                 defer db.close();
@@ -12607,7 +12614,8 @@ fn implementationTests() type {
                 defer cut.deinit();
                 try std.testing.expectEqual(checkpoint_format.directory_aes_version, cut.artifactVersion());
                 try std.testing.expect(cut.directory_key_envelope == null);
-                var other_scope = scope_type.derive(&parent, "another-index");
+                const other_type = if (scope_type == .change_journal) backups.IndexLsmScope.sparse else scope_type;
+                var other_scope = try other_type.deriveEnrolled(&parent, "another-index");
                 defer other_scope.deinit();
                 try std.testing.expectError(error.AuthenticationFailed, checkpoint_format.open(a, &other_scope, cut.manifest_bytes));
                 try std.testing.expectError(error.LsmProtectionModeMismatch, checkpoint_format.open(a, &parent, cut.manifest_bytes));
@@ -12732,7 +12740,7 @@ fn implementationTests() type {
                 defer a.free(path);
                 var vector_parent = if (kind == .source_vector) parent.deriveSourceVectors().? else parent;
                 defer vector_parent.deinit();
-                var scope = if (is_posting) posting.Scope.init(&parent, "profiles").walOwner() else frames.vectorScope(&vector_parent);
+                var scope = if (is_posting) (try posting.Scope.init(&parent, "profiles")).walOwner() else frames.vectorScope(&vector_parent);
                 defer scope.deinit();
                 var appended = false;
                 try frames.appendScoped(a, storage, path, &scope, generation, 0, first, true, &appended, magic);
@@ -12821,7 +12829,7 @@ fn implementationTests() type {
                 try std.testing.expect(!metadata.value.object.contains("authority_sha256"));
                 if (is_posting) {
                     const store = @import("posting_segment_store.zig");
-                    const receipt = store.authorityReceipt(posting.Scope.init(&parent, "profiles"));
+                    const receipt = store.authorityReceipt(try posting.Scope.init(&parent, "profiles"));
                     try tmp.dir.writeFile(io, .{ .sub_path = "CURRENT", .data = control_wire });
                     try tmp.dir.writeFile(io, .{ .sub_path = store.authority_name, .data = receipt.bytes() });
                     var current = control_request;
@@ -12834,7 +12842,7 @@ fn implementationTests() type {
                     defer decoded.deinit();
                     std.crypto.hash.sha2.Sha256.hash(receipt.bytes(), &digest, .{});
                     try std.testing.expectEqualStrings(&std.fmt.bytesToHex(digest, .lower), decoded.value.object.get("authority_sha256").?.string);
-                    const other = store.authorityReceipt(posting.Scope.init(&parent, "unrelated"));
+                    const other = store.authorityReceipt(try posting.Scope.init(&parent, "unrelated"));
                     try tmp.dir.writeFile(io, .{ .sub_path = store.authority_name, .data = other.bytes() });
                     try std.testing.expectError(error.BackupArtifactIntegrityMismatch, backups.verifyDirectoryIndexControl(a, io, current, 4096));
                 }

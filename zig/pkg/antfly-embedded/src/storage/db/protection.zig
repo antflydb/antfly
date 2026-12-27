@@ -81,7 +81,7 @@ pub const IndexProtection = union(enum) {
                 .protected_scratch = self.protectScratch(),
             },
             .dense_vector => .{
-                .posting = if (self.owner()) |parent| .init(parent, name) else null,
+                .posting = if (self.owner()) |parent| try Posting.init(parent, name) else null,
                 .leann = if (self.owner()) |parent| .{ .parent = parent, .name = name } else null,
             },
             .sparse_vector => .{ .directory = if (self.owner()) |parent| .{ .parent = parent, .index_name = name } else null },

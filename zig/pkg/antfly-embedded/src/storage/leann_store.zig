@@ -188,10 +188,10 @@ pub const LeannStore = struct {
         errdefer self.releaseProtection();
         if (opts.directory_index) |owner| {
             if (opts.storage != null) return error.InvalidArgument;
+            self.graph_protection = try directoryGraphProtection(owner.parent, io, owner.name);
             self.owned_storage = try lsm_backend.NativeStorage.init(alloc, .threaded);
             self.opts.storage = self.owned_storage.?.storage();
             self.opts.directory_index = null;
-            self.graph_protection = directoryGraphProtection(owner.parent, io, owner.name);
             if (try self.loadProtectedGraph(&self.graph_protection.?)) return self;
         }
         const existing = if (self.graph_protection == null) try self.readPersisted() else null;
@@ -1729,7 +1729,8 @@ pub const LeannStore = struct {
     }
 };
 
-pub fn directoryGraphProtection(owner: *const lsm_backend.WalProtection, io: std.Io, name: []const u8) graph_cipher.Protection {
+pub fn directoryGraphProtection(owner: *const lsm_backend.WalProtection, io: std.Io, name: []const u8) !graph_cipher.Protection {
+    try owner.requireNamedIndex(name);
     return .{
         .io = io,
         .key = owner.controlTag("antfly/directory/leann-graph/v1", name),
@@ -2878,6 +2879,12 @@ test "directory LEANN graph authenticates checkpoint bytes and pending vectors o
         .metric = .l2_squared,
         .build_threshold = 32,
     };
+    try testing.expectError(error.LsmDirectoryIndexProtectionRequired, LeannStore.open(a, io, root, opts));
+    parent.index_format = .graph;
+    var unnamed = opts;
+    unnamed.directory_index.?.name = "";
+    try testing.expectError(error.InvalidArgument, LeannStore.open(a, io, root, unnamed));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, file_name, .{}));
     {
         var store = try LeannStore.open(a, io, root, opts);
         defer store.deinit();
@@ -2901,6 +2908,9 @@ test "directory LEANN graph authenticates checkpoint bytes and pending vectors o
         try store.apply(&[_]TestItem{}, &.{7});
         try store.sync();
     }
+    parent.index_format = .primary;
+    try testing.expectError(error.LsmDirectoryIndexProtectionRequired, LeannStore.open(a, io, copy, opts));
+    parent.index_format = .graph;
     var wrong = opts;
     wrong.directory_index.?.name = "visits";
     try testing.expectError(error.AuthenticationFailed, LeannStore.open(a, io, copy, wrong));
@@ -2926,7 +2936,8 @@ test "LEANN sequential graph reads authenticate each page once across nested fra
     const io = testing.io;
     var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(19), @splat(58));
     defer parent.deinit();
-    var scope = directoryGraphProtection(&parent, io, "profiles");
+    parent.index_format = .graph;
+    var scope = try directoryGraphProtection(&parent, io, "profiles");
     defer scope.deinit();
     var clear: [graph_cipher.block_len * 4 + 95]u8 = undefined;
     for (&clear, 0..) |*b, i| b.* = @truncate(i * 13);
@@ -2982,6 +2993,7 @@ test "protected LEANN sync and cold reopen stream both roles within a fixed allo
     defer a.free(root);
     var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(19), @splat(58));
     defer parent.deinit();
+    parent.index_format = .graph;
     const scratch = try a.alloc(u8, 512 * 1024);
     defer a.free(scratch);
     const metadata = try a.alloc(u8, 2 * 1024 * 1024);
@@ -3039,6 +3051,7 @@ test "LEANN released plaintext graphs remain readable only through the plaintext
     const io = testing.io;
     var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(23), @splat(68));
     defer parent.deinit();
+    parent.index_format = .graph;
     for ([_]bool{ false, true }) |replicated| {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -3067,7 +3080,7 @@ test "LEANN released plaintext graphs remain readable only through the plaintext
                 .io = io,
                 .path = empty.path,
                 .opts = opts,
-                .graph_protection = directoryGraphProtection(&parent, io, "profiles"),
+                .graph_protection = try directoryGraphProtection(&parent, io, "profiles"),
             };
             defer protected.releaseProtection();
             var input: std.Io.Reader = .fixed(plain);
@@ -3085,6 +3098,7 @@ test "replicated LEANN shadow retains exact bindings across restart before graph
     defer a.free(root);
     var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(23), @splat(68));
     defer parent.deinit();
+    parent.index_format = .graph;
     const opts = Options{
         .directory_index = .{ .parent = &parent, .name = "profiles" },
         .dims = 8,
@@ -3129,6 +3143,7 @@ test "protected LEANN rejects same-count rollbacks and seals verified empty gene
     const io = testing.io;
     var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(23), @splat(68));
     defer parent.deinit();
+    parent.index_format = .graph;
     for ([_]bool{ false, true }) |replicated| {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -3200,6 +3215,7 @@ test "protected LEANN backup refuses missing or replaced graph publications in b
     const io = testing.io;
     var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(19), @splat(58));
     defer parent.deinit();
+    parent.index_format = .graph;
     for ([_]bool{ false, true }) |replicated| {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();

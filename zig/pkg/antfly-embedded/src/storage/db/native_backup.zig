@@ -1707,7 +1707,7 @@ pub fn inspectProjectionCiphers(tree: AuditTree, snapshot: *const Manifest, pare
         if (std.mem.eql(u8, path.projection.kind, "full_text")) {
             const id = numberedArtifact(path.rest, "segments/", ".seg") orelse continue;
             const text = @import("../protected_text_segment.zig");
-            var scope = text.directoryMainScope(parent, index_name);
+            var scope = try text.directoryMainScope(parent, index_name);
             defer scope.deinit();
             var key = text.directorySegmentProtection(&scope);
             defer key.deinit();
@@ -1715,12 +1715,12 @@ pub fn inspectProjectionCiphers(tree: AuditTree, snapshot: *const Manifest, pare
         } else if (std.mem.eql(u8, path.projection.kind, "dense_vector")) {
             if (std.mem.eql(u8, path.rest, "posting-segments/" ++ @import("../posting_segment_store.zig").authority_name)) {
                 // AUTHORITY authenticates a fixed marker with a MAC.
-                try verifyPostingAuthority(tree, artifact, PostingScope.init(parent, index_name));
+                try verifyPostingAuthority(tree, artifact, try PostingScope.init(parent, index_name));
                 result.cipher_free_controls += 1;
                 continue;
             }
             if (std.mem.eql(u8, path.rest, "posting-segments/CURRENT")) {
-                var scope = PostingScope.init(parent, index_name).walOwner();
+                var scope = (try PostingScope.init(parent, index_name)).walOwner();
                 defer scope.deinit();
                 try wal_audit.verifyPosting(artifact, &scope);
                 continue;
@@ -1729,12 +1729,12 @@ pub fn inspectProjectionCiphers(tree: AuditTree, snapshot: *const Manifest, pare
             // writer even when a retained tree outlives a mode change.
             const replicated = std.mem.eql(u8, path.rest, @import("../leann_replicated.zig").file_name);
             if (replicated or std.mem.eql(u8, path.rest, @import("../leann_store.zig").file_name)) {
-                var key = @import("../leann_store.zig").directoryGraphProtection(parent, io, index_name);
+                var key = try @import("../leann_store.zig").directoryGraphProtection(parent, io, index_name);
                 defer key.deinit();
                 result.addRun(try inspectArtifactRun(tree, artifact, &key, @intFromBool(replicated)));
             } else {
                 const id = numberedArtifact(path.rest, "posting-segments/segment-", ".afps") orelse continue;
-                var key = PostingScope.init(parent, index_name).derive();
+                var key = (try PostingScope.init(parent, index_name)).derive();
                 defer key.deinit();
                 result.addRun(try inspectArtifactRun(tree, artifact, &key, id));
             }
@@ -2830,7 +2830,7 @@ test "backup preflight authenticates archived vector and posting WAL commit boun
     parent.setWriteSuite(.aes256_gcm);
     var source = parent.deriveSourceVectors().?;
     defer source.deinit();
-    var posting = PostingScope.init(&parent, "hbc").walOwner();
+    var posting = (try PostingScope.init(&parent, "hbc")).walOwner();
     defer posting.deinit();
     var posting_control_key = WalFrames.postingControlScope(&posting);
     defer posting_control_key.deinit();
@@ -2878,7 +2878,7 @@ test "backup preflight authenticates archived vector and posting WAL commit boun
     const mixed_posting = posting_first ++ posting_last;
 
     const authority = @import("../posting_segment_store.zig").authorityReceipt(
-        PostingScope.init(&parent, "hbc"),
+        try PostingScope.init(&parent, "hbc"),
     );
     var artifacts = [_]Artifact{
         try Fixture.write(tmp.dir, "indexes/hbc/posting-segments/AUTHORITY", authority.bytes(), .projection, "hbc"),

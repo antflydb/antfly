@@ -10902,11 +10902,12 @@ pub const HBCIndex = struct {
         var options = lsm_options;
         var compatibility_key: ?*lsm_backend.WalProtection = null;
         if (lsm_options.posting_scope) |scope| {
-            if (scope.parent.index_format != .graph) return error.LsmDirectoryIndexProtectionRequired;
+            try scope.parent.requireIndexMetadata();
             if (config.storage_backend == .lsm) {
                 if (options.backend_options.directory_key != null or options.backend_options.wal_protection != null) return error.InvalidArgument;
                 const child = try alloc.create(lsm_backend.WalProtection);
-                child.* = lsm_backend.IndexLsmScope.hbcCompatibility(scope.parent, &scope.name_hash);
+                errdefer alloc.destroy(child);
+                child.* = try lsm_backend.IndexLsmScope.hbcCompatibility(scope.parent, &scope.name_hash);
                 compatibility_key = child;
                 options.backend_options.wal_protection = child;
             }
@@ -50863,7 +50864,7 @@ test "enrolled HBC compatibility LSM replays its own encrypted log after a crash
     var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(109), @splat(41));
     defer parent.deinit();
     parent.index_format = .graph;
-    const scope = posting_segment_store_mod.DirectoryScope.init(&parent, "profiles");
+    const scope = try posting_segment_store_mod.DirectoryScope.init(&parent, "profiles");
     const options: hbc_backend.LsmOptions = .{ .posting_scope = scope, .backend_options = .{ .flush_threshold = 1 << 20 } };
     const cfg: HBCConfig = .{ .dims = 2, .metric = .l2_squared, .storage_backend = .lsm };
     const marker = "secret-patient-vector-measurement";
@@ -50886,7 +50887,7 @@ test "enrolled HBC compatibility LSM replays its own encrypted log after a crash
         try std.testing.expect(std.mem.indexOf(u8, wal, marker) == null);
     }
     try std.testing.expectError(error.LsmWalKeyRequired, HBCIndex.open(a, path.ptr, cfg));
-    const other = posting_segment_store_mod.DirectoryScope.init(&parent, "other");
+    const other = try posting_segment_store_mod.DirectoryScope.init(&parent, "other");
     try std.testing.expectError(error.AuthenticationFailed, HBCIndex.openWithLsmOptions(a, path.ptr, cfg, .{ .posting_scope = other }));
     {
         var cold = try HBCIndex.openWithLsmOptions(a, path.ptr, cfg, options);
@@ -50915,7 +50916,7 @@ test "enrolled large quantized posting directory cold-opens and leases individua
     var owner = lsm_backend.WalProtection.initForDirectory(io, &@splat(82), @splat(24));
     owner.index_format = .graph;
     defer owner.deinit();
-    const scope = posting_segment_store_mod.DirectoryScope.init(&owner, "enrolled-leaves");
+    const scope = try posting_segment_store_mod.DirectoryScope.init(&owner, "enrolled-leaves");
     const leaves = 144;
     const dims = 512;
     const count = 6000;
@@ -51061,7 +51062,7 @@ test "enrolled large vector metadata directory leases selected rows and streams 
     var owner = lsm_backend.WalProtection.initForDirectory(io, &@splat(89), @splat(51));
     owner.index_format = .graph;
     defer owner.deinit();
-    const scope = posting_segment_store_mod.DirectoryScope.init(&owner, "enrolled-vector-metadata");
+    const scope = try posting_segment_store_mod.DirectoryScope.init(&owner, "enrolled-vector-metadata");
     const rows = 36_864;
     const marker = "confidential-vector-metadata-patient";
     var tp: TestPath = .{};

@@ -45,7 +45,7 @@ pub fn openForPrimary(
         if (opts.backend == .lsm and opts.lsm_options.directory_key == null) {
             if (primary) |owner| {
                 if (opts.lsm_options.wal_protection != null) return error.LsmProtectionModeMismatch;
-                journal.inherited_scope = lsm.IndexLsmScope.change_journal.derive(owner, lsm.IndexLsmScope.journal_name);
+                journal.inherited_scope = try lsm.IndexLsmScope.change_journal.deriveEnrolled(owner, lsm.IndexLsmScope.journal_name);
                 errdefer journal.inherited_scope.?.deinit();
                 opts.lsm_options.wal_protection = &journal.inherited_scope.?;
                 journal.wal_impl = try Journal.openWal(path, opts);
