@@ -688,6 +688,12 @@ def test_no_evidence_if_recovery_changes_after_download(
     "section,field,value",
     [
         ("completeness", "scan_complete", False),
+        ("completeness", "counts_complete", False),
+        ("completeness", "counts_complete", 1),
+        ("completeness", "counts_complete", None),
+        ("completeness", "dependency_analysis_complete", False),
+        ("completeness", "dependency_analysis_complete", None),
+        ("completeness", "failure_code", "encrypted_input_invalid"),
         ("inventory", "documents", True),
         ("inventory", "documents", 0),
         ("source", "format", "afe"),
@@ -726,7 +732,12 @@ def test_invalid_lite_inventory_cannot_prove_recovery(tmp_path, section, field, 
             "file_protection": protection,
         },
         "inventory": {"documents": 1},
-        "completeness": {"scan_complete": True},
+        "completeness": {
+            "scan_complete": True,
+            "counts_complete": True,
+            "dependency_analysis_complete": True,
+            "failure_code": None,
+        },
     }
     part = protection if section == "file_protection" else report[section]
 
@@ -735,7 +746,7 @@ def test_invalid_lite_inventory_cannot_prove_recovery(tmp_path, section, field, 
 
     proof = drills.inspect_destination(inspect, tmp_path / "db", tmp_path / "keys")
     assert proof["key_dependency"] == protection["key_dependency"]
-    if field == "key_dependency":
+    if field == "key_dependency" or (section == "completeness" and value is None):
         del part[field]
     else:
         part[field] = value

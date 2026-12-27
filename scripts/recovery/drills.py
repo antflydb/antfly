@@ -315,8 +315,16 @@ def inspect_destination(antfly, destination, file_keyring):
         "wrapping_key_id": protection["wrapping_key_id"],
         "documents": report["inventory"]["documents"],
     }
+    # The native inspector can finish scanning and authenticate the file
+    # while reporting incomplete counts or unresolved dependencies. Do not
+    # attest the projected document inventory in that case.
+    completeness = report.get("completeness")
     if (
-        report["completeness"]["scan_complete"] is not True
+        not isinstance(completeness, dict)
+        or completeness.get("scan_complete") is not True
+        or completeness.get("counts_complete") is not True
+        or completeness.get("dependency_analysis_complete") is not True
+        or completeness.get("failure_code") is not None
         or source["format"] != "lite"
         or not valid_lite_recovery(proof)
     ):

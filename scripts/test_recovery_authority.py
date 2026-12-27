@@ -267,6 +267,7 @@ def test_expired_recovery_stops_before_provider_identity(provider, monkeypatch):
         generation="1746201600000000",
         kms_key="projects/backup/locations/global/keyRings/recovery/cryptoKeys/storage",
         checks=None,
+        object="tenant/backup.afe",
         object_key="tenant/backup.afe",
         version_id="v1",
     )
@@ -950,6 +951,7 @@ def test_retained_restore_rejects_conflicting_grants_before_provider_io(
         managed_operator_secret=tmp_path / "authority",
         checks=checks,
         bucket="backups",
+        object="vault/mixed.afe",
         object_key="vault/mixed.afe",
         version_id="historical+1",
         project_number="123",
