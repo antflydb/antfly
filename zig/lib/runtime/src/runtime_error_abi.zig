@@ -1448,6 +1448,7 @@ pub const Detail = enum(c_int) {
     invalid_primary_key_policy_binding = 1316,
     backend_runtime_unavailable = 1317,
     application_decoder_unavailable = 1318,
+    join_worker_owned_locally = 1319,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2588,6 +2589,9 @@ pub fn statusFromError(err: anyerror) Status {
         error.InvalidPrimaryKeyPolicyBinding => status(.conflict, .invalid_primary_key_policy_binding),
         error.BackendRuntimeUnavailable => status(.retryable, .backend_runtime_unavailable),
         error.ApplicationDecoderUnavailable => status(.unavailable, .application_decoder_unavailable),
+        // A join route resolved to this owner. The coordinator must run
+        // the authorized local partition with the same read fence.
+        error.JoinWorkerOwnedLocally => status(.retryable, .join_worker_owned_locally),
         error.NativePrimaryRetired => status(.conflict, .native_primary_retired),
         error.InvalidManagedApplyIdentity => status(.conflict, .invalid_managed_apply_identity),
         error.ManagedRowOutsideRange => status(.conflict, .managed_row_outside_range),
@@ -4019,6 +4023,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .invalid_primary_key_policy_binding => "InvalidPrimaryKeyPolicyBinding",
         .backend_runtime_unavailable => "BackendRuntimeUnavailable",
         .application_decoder_unavailable => "ApplicationDecoderUnavailable",
+        .join_worker_owned_locally => "JoinWorkerOwnedLocally",
         .native_primary_retired => "NativePrimaryRetired",
         .invalid_managed_apply_identity => "InvalidManagedApplyIdentity",
         .managed_row_outside_range => "ManagedRowOutsideRange",
@@ -4662,6 +4667,14 @@ test "decoder admission errors keep their identity across the runtime boundary" 
     const transported = statusFromError(error.ApplicationDecoderUnavailable);
     try std.testing.expectEqual(@backingInt(Code.unavailable), transported.code);
     try std.testing.expectEqual(error.ApplicationDecoderUnavailable, errorFromStatus(transported));
+}
+
+test "a routed local join worker keeps its exact dispatch detail" {
+    const value = statusFromError(error.JoinWorkerOwnedLocally);
+    try std.testing.expectEqual(@backingInt(Code.retryable), value.code);
+    try std.testing.expectEqual(@as(c_int, 1319), value.detail);
+    try std.testing.expectEqual(error.JoinWorkerOwnedLocally, errorFromStatus(value));
+    try std.testing.expectEqual(error.RuntimeBoundaryFailure, errorFromStatus(.{ .code = @backingInt(Code.internal), .detail = value.detail }));
 }
 
 test "managed point errors preserve conflicts and ambiguous outcomes across callbacks" {

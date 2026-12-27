@@ -368,6 +368,10 @@ test "boundary dispatcher preserves local calls and maps cross-unit calls" {
             return error.DistributedQueryUnavailable;
         }
 
+        fn localJoinWorker(_: *u32) anyerror!void {
+            return error.JoinWorkerOwnedLocally;
+        }
+
         fn malformedGeneratedToolArguments(_: *u32) anyerror!void {
             return error.InvalidGeneratedToolArguments;
         }
@@ -438,6 +442,10 @@ test "boundary dispatcher preserves local calls and maps cross-unit calls" {
     try std.testing.expectError(
         error.ProposalDropped,
         TestBoundary.call("retryable_fail", &callbacks.foreignDispatch, &callbacks.retryableFail, .{&base}),
+    );
+    try std.testing.expectError(
+        error.JoinWorkerOwnedLocally,
+        TestBoundary.call("retryable_fail", &callbacks.foreignDispatch, &callbacks.localJoinWorker, .{&base}),
     );
     try std.testing.expectError(
         error.ReadIndexTimeout,
