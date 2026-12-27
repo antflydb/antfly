@@ -29,14 +29,21 @@ from check_zig_checksum_usage import SKIP_DIRS, Token, delimiter_pairs, tokens
 
 ROOT = Path(__file__).resolve().parents[2] / "zig/pkg"
 WRITERS = {
+    "appendFileAbsolute",
+    "appendFileAbsoluteChecked",
+    "beginAtomicWrite",
+    "beginAtomicWriteWithPermit",
     "copyFile",
     "copyFileAbsolute",
+    "copyFileDurablePortable",
+    "copyDirectoryDurablePortable",
     "updateFile",
     "createMemoryMap",
     "mmap",
     "createFile",
     "createFileAbsolute",
     "createFileAtomic",
+    "createFilePortable",
     "writeFile",
     "writeFileAbsolute",
     "atomicFile",
@@ -52,6 +59,7 @@ WRITERS = {
 OPERATOR_IO = WRITERS | {
     "openFile",
     "openFileAbsolute",
+    "openFilePortable",
     "writeStored",
     "writer",
     "initWithPersistence",
@@ -106,6 +114,9 @@ REVIEWED = [
     (RANGE_CACHE, "persistentObjectRangeWriteFilePartsAtomicallyWithIo", "writer"),
     (RANGE_CACHE, "persistentCachedKeyProtected", "openFile"),
     # Overlay forwards only to encrypted ScratchStorage.
+    ("antfly/src/api/lake_index_native_files.zig", "copy", "beginAtomicWrite"),
+    ("antfly/src/api/lake_index_native_files.zig", "append", "appendFileAbsolute"),
+    ("antfly/src/api/lake_index_native_files.zig", "atomicWrite", "beginAtomicWrite"),
     ("antfly/src/api/lake_index_native_files.zig", "write", "writeFileAbsolute"),
 ]
 
@@ -128,6 +139,7 @@ def operations(
     ts = tokens(source)
     pairs = delimiter_pairs(ts)
     skip_until = -1
+    functions = []
     function = None
     for i, token in enumerate(ts):
         if i <= skip_until:
@@ -138,8 +150,8 @@ def operations(
                 body += 1
             if body < len(ts) and ts[body].value == "{":
                 skip_until = pairs[body]
-        if token.value == "fn" and i + 1 < len(ts) and ts[i + 1].kind == "identifier":
-            function = ts[i + 1].value
+        if token.value == "fn" or (functions and functions[-1][0] < i):
+            function = enclosing_function(ts, pairs, functions, i)
         if token.value in bare and i and ts[i - 1].value != "fn":
             yield function, token.value
             continue
@@ -412,6 +424,26 @@ def shared_proof_sources(zig):
                 yield root / name
 
 
+def enclosing_function(ts, pairs, functions, i):
+    """Track lexical owners through nested functions and module-level aliases."""
+    while functions and functions[-1][0] < i:
+        functions.pop()
+    if ts[i].kind == "identifier" and ts[i].value == "fn" and ts[i + 2].value == "(":
+        body = pairs[i + 2] + 1
+        while body < len(ts) and ts[body].value != ";":
+            # A return type can include error{...}!T or a type expression.
+            if ts[body].value == "{" and ts[body - 1].value not in {
+                "error",
+                "struct",
+                "union",
+                "enum",
+            }:
+                functions.append((pairs[body], ts[i + 1].value))
+                break
+            body = pairs[body] + 1 if ts[body].value in {"(", "[", "{"} else body + 1
+    return functions[-1][1] if functions else None
+
+
 def primitive_proof_operations(source, *, signing=False):
     """Track primitive proof references, including imports renamed in the file."""
     operations = (
@@ -424,6 +456,8 @@ def primitive_proof_operations(source, *, signing=False):
         return
     aliases = {
         "storage_db_root_signing_identity": "root",
+        "root_signing_identity.zig": "root",
+        "mldsa87.zig": "pq_codec",
         "Ed25519": "ed25519",
         "EcdsaP256Sha256": "ecdsa",
         "EcdsaP256Sha3_256": "ecdsa",
@@ -436,29 +470,20 @@ def primitive_proof_operations(source, *, signing=False):
         "MLDSA87": "mldsa87",
         "PqVerifier": "pq_verifier",
     }
-    if (
-        not any(name in source for name in aliases)
-        and "root_signing_identity.zig" not in source
-    ):
+    if not any(name in source for name in aliases):
         return
     ts = policy_tokens(source)
     pairs = delimiter_pairs(ts)
 
     def namespace(index):
-        if (
-            index >= 3
-            and ts[index].value == ")"
-            and ts[index - 3].value == "@import"
-            and (
-                ts[index - 1].value.strip('"').split("/")[-1]
-                == "root_signing_identity.zig"
-            )
-        ):
-            return "storage_db_root_signing_identity"
+        if ts[index].value == ")":
+            opening = pairs[index]
+            if opening and ts[opening - 1].value == "@import":
+                return ts[opening + 1].value.strip('"').split("/")[-1]
         return ts[index].value
 
     skip = -1
-    owner = None
+    functions = []
     references = []
     assignments = []
     for i, token in enumerate(ts):
@@ -471,8 +496,7 @@ def primitive_proof_operations(source, *, signing=False):
             if ts[body].value == "{":
                 skip = pairs[body]
             continue
-        if token.value == "fn":
-            owner = ts[i + 1].value
+        owner = enclosing_function(ts, pairs, functions, i)
         if token.value in operations and i >= 2 and ts[i - 1].value == ".":
             # Size declarations in wire formats do not construct a verifier.
             if (
@@ -494,14 +518,18 @@ def primitive_proof_operations(source, *, signing=False):
                 aliases.setdefault(alias, aliases[target])
         if len(aliases) == before:
             break
-    operations_by_kind = {"root": "verify", "pq_verifier": "init"}
+    operations_by_kind = {
+        "root": {"verify"},
+        "pq_codec": {"verify"},
+        "pq_verifier": {"init", "verify"},
+    }
     for owner, name, operation in references:
         kind = aliases.get(name)
         if signing:
             if kind in {"ed25519", "ecdsa", "mldsa44", "mldsa65", "mldsa87"}:
                 yield owner, kind
         elif kind in operations_by_kind:
-            if operation == operations_by_kind[kind]:
+            if operation in operations_by_kind[kind]:
                 yield owner, kind
         elif kind and operation in {
             "Signature",
@@ -561,13 +589,7 @@ def root_signing_calls(source):
             if ts[body].value == "{":
                 skip = pairs[body]
             continue
-        if token.value == "fn" and ts[i + 2].value == "(":
-            # A nested helper must not own a later callback in its parent.
-            body = pairs[i + 2] + 1
-            while body < len(ts) and ts[body].value not in {"{", ";"}:
-                body += 1
-            if body < len(ts) and ts[body].value == "{":
-                functions.append((pairs[body], ts[i + 1].value))
+        owner = enclosing_function(ts, pairs, functions, i)
         if token.value == "const":
             target = namespace_alias_target(ts, pairs, i)
             if target is not None:
@@ -578,9 +600,6 @@ def root_signing_calls(source):
             or ts[i - 1].value != "."
         ):
             continue
-        while functions and functions[-1][0] < i:
-            functions.pop()
-        owner = functions[-1][1] if functions else None
         # Replacement enrollment signs a different commitment and may
         # receive an explicit HybridProof as the first argument.
         if token.value == "signWithReplacement":
@@ -625,7 +644,7 @@ def raw_proof_operations(source):
     ts = policy_tokens(source)
     pairs = delimiter_pairs(ts)
     skip = -1
-    owner = None
+    functions = []
     for i, token in enumerate(ts):
         if i <= skip:
             continue
@@ -636,11 +655,17 @@ def raw_proof_operations(source):
             if ts[body].value == "{":
                 skip = pairs[body]
             continue
-        if token.value == "fn":
-            owner = ts[i + 1].value
+        owner = enclosing_function(ts, pairs, functions, i)
         if token.kind == "string" and "/mldsa87/" in token.value:
             yield "domain"
-        if token.value not in methods or not i or ts[i - 1].value != ".":
+        # An adapter inside its owning module can reference an unqualified
+        # function, including by storing it in a callback. Declarations
+        # themselves do not issue or accept proofs.
+        if (
+            token.value not in methods
+            or not i
+            or ts[i - 1].value in {"fn", "const", "var"}
+        ):
             continue
         if (
             token.value == "verifyPq"
@@ -1186,7 +1211,11 @@ class HybridProofPolicy(unittest.TestCase):
             meta + "storage/apply_store.zig": [
                 ("exerciseManagedCheckpointArchive", "]", 1, 1),
                 ("exerciseManagedCheckpointArchive", "]", 2, 1),
-                ("exerciseManagedCheckpointArchive", ")", 2, 2),
+                # Archive fixture covers planning, installation and retired
+                # membership tickets, including a separately enrolled root.
+                ("exerciseManagedCheckpointArchive", ")", 2, 7),
+                ("exerciseManagedCheckpointArchive", "ticket", 2, 1),
+                ("exerciseManagedCheckpointArchive", "evidence", 3, 1),
                 ("exerciseManagedCheckpointArchive", "bootstrap", 2, 1),
                 ("runManagedHiddenTableRecovery", "principal_authority", 6, 11),
                 ("seedCheckpointCohortForTest", "proof", 3, 1),
@@ -1332,6 +1361,9 @@ class HybridProofPolicy(unittest.TestCase):
             transport + "managed_snapshot_peer.zig": [
                 ("signCheckpoint", "owner", 6, 1),
             ],
+            server + "data/storage/managed_checkpoint_transfer.zig": [
+                ("issue", "ConsensusProof", 4, 1),
+            ],
             server + "replication/return_readiness.zig": [
                 ("sign", "ConsensusProof", 4, 1),
             ],
@@ -1435,7 +1467,7 @@ class HybridProofPolicy(unittest.TestCase):
                     "testRetainedCancellation",
                 ),
                 ("metadata/storage/apply_store.zig", "runOwnerAcks"),
-                ("metadata/storage/apply_store.zig", "publish"),
+                ("metadata/storage/apply_store.zig", "testInitialFkHiddenPlacement"),
             ],
         )
 
@@ -1515,6 +1547,20 @@ class HybridProofPolicy(unittest.TestCase):
                 ("common/mldsa87.zig", "verify", "mldsa87"),
                 ("common/mldsa87.zig", "verify", "pq_verifier"),
                 ("storage/db/root_signing_identity.zig", "verify", "ed25519"),
+                # The root identity exposes the codec as the pinned verifier's
+                # primitive. Only the two standalone proof formats call it.
+                ("storage/db/root_signing_identity.zig", None, "pq_codec"),
+                ("system_catalog/security_labels.zig", "verify", "pq_codec"),
+                (
+                    "storage/db/relational/schema_change/schema_root_contract.zig",
+                    "verifyCountersignature",
+                    "pq_codec",
+                ),
+                (
+                    "storage/db/relational/schema_change/schema_root_contract.zig",
+                    "decodeFrame",
+                    "pq_codec",
+                ),
                 (
                     "storage/db/relational/schema_change/schema_root_contract.zig",
                     "verifySignature",
@@ -1561,6 +1607,37 @@ class HybridProofPolicy(unittest.TestCase):
             [("accept", "root"), ("accept", "ed25519"), ("accept", "root")],
         )
 
+    def test_pq_verification_adapters_count_static_aliases_and_local_calls(self):
+        source = """
+            const codec: type = @import("../common/mldsa87.zig");
+            const alias = codec;
+            fn accept() error{Rejected}!void {
+                const inner = struct {
+                    fn nested() !void { try alias.PqVerifier.verify(ctx, message, sig); }
+                };
+                const check = @field(alias, "verify");
+                try @import("mldsa87.zig").verify(key, message, domain, sig);
+                try verifyPq(key, message, domain, sig);
+                const legacy = verifyRetainedClassical;
+            }
+            pub const verifyPq = codec.verify;
+            fn verifyRetainedClassical() void {}
+            test "fixture" { try alias.verify(key, message, domain, sig); }
+        """
+        self.assertEqual(
+            list(primitive_proof_operations(source)),
+            [
+                ("nested", "pq_verifier"),
+                ("accept", "pq_codec"),
+                ("accept", "pq_codec"),
+                (None, "pq_codec"),
+            ],
+        )
+        self.assertEqual(
+            list(raw_proof_operations(source)),
+            ["verifyPq", "verifyRetainedClassical:accept"],
+        )
+
     def test_context_free_pq_verifiers_require_review(self):
         source = """
             const pq = keys;
@@ -1604,6 +1681,7 @@ class HybridProofPolicy(unittest.TestCase):
             direct,
             [
                 ("storage/db/root_signing_identity.zig", "signWithPublic"),
+                ("storage/db/root_signing_identity.zig", "verifyPq"),
                 ("storage/db/root_audit_checkpoint_io.zig", "signWithPublic"),
                 ("storage/db/root_audit_checkpoint_io.zig", "verifyPinnedPq"),
                 (
@@ -1750,7 +1828,6 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertIn("}).sign(signing_root);tryboot_claim.countersignBoot(&pq);", boot)
         # TLS authenticates transport certificates independently of durable
         # proofs. Pin its two ephemeral key-exchange fields independently.
-        # The token walker attributes these struct fields to the preceding fn.
         client = "lib/httpx/src/tls/client_compat.zig"
         client_source = (zig / client).read_text()
         for curve, scheme in (
@@ -1770,8 +1847,8 @@ class HybridProofPolicy(unittest.TestCase):
                 (fixture, "exerciseCatalogRuntime", "sign:SignedPage/6"),
                 (tls, "verifyMldsa87", "mldsa87"),
                 (tls, "verifyEd25519", "ed25519"),
-                (client, "clientHello", "sign:ecdsa"),
-                (client, "clientHello", "sign:ecdsa"),
+                (client, None, "sign:ecdsa"),
+                (client, None, "sign:ecdsa"),
                 # Conditional cursors use a scoped HMAC. The tile operation
                 # is the numeric sign function.
                 ("lib/objectstore/src/conditional_root.zig", "observe", "sign:self/1"),
@@ -1785,20 +1862,18 @@ class HybridProofPolicy(unittest.TestCase):
         direct = []
         for path in root.rglob("*.zig"):
             name = path.relative_to(root).as_posix()
-            framework = name == "metadata/detached_proof.zig"
-            for op in raw_proof_operations(path.read_text()):
-                if framework and op in {
-                    "domain",
-                    "verifyPq",
-                    "verifyPinnedPq",
-                    "signWithPublic",
-                }:
-                    continue
-                direct.append((name, op))
+            direct.extend((name, op) for op in raw_proof_operations(path.read_text()))
+        framework = "metadata/detached_proof.zig"
         fk = "metadata/fk_initial_retirement_ack.zig"
         self.assertCountEqual(
             direct,
             [
+                # A new family extends the domain table. New primitive calls
+                # inside the shared codec itself also need review.
+                (framework, "domain"),
+                (framework, "verifyPq"),
+                (framework, "verifyPinnedPq"),
+                (framework, "signWithPublic"),
                 (fk, "verifyRetainedClassical:validate"),
                 (fk, "verifyRetainedClassical:testHybridRetirement"),
             ],
@@ -1937,6 +2012,101 @@ class HybridProofPolicy(unittest.TestCase):
                 offset = flow.index(step, offset) + len(step)
         self.assertNotIn(".systemCatalog(", endpoint)
         self.assertNotIn(".change_managed_checkpoint", endpoint)
+
+    def test_checkpoint_owner_only_accepts_scoped_authenticated_local_actions(self):
+        src = ROOT / "antfly/src"
+        api = (src / "api/httpx_handler.zig").read_text()
+        runtime = (src / "data/runtime.zig").read_text()
+        protocol = (src / "data/managed_checkpoint_owner.zig").read_text()
+        for source, method, sequence in (
+            (
+                api,
+                "managedCheckpointOwner",
+                (
+                    "self.authorizeRequest(",
+                    "http_server_mod.permissionsAllow(admitted.permissions,",
+                    "ctx.body()",
+                    "wire.checkpointOwnerObject(",
+                    "context.setting_admin=true",
+                    "owner.call_fn(",
+                ),
+            ),
+            (
+                runtime,
+                "callManagedCheckpointOwner",
+                (
+                    "if(!context.setting_admin)",
+                    "CheckpointOwner.Request.parse(",
+                    "self.checkpoint_owner_mutex.tryLock()",
+                    "!self.store_registration_confirmed",
+                    "self.runCheckpointOwnerStep(",
+                ),
+            ),
+            (
+                runtime,
+                "checkpointOwnerFor",
+                (
+                    "node.managedRaftBootstrapRequest(",
+                    "self.countersignReplacementTicket(",
+                    "assigned.query(",
+                    "assigned.open(",
+                    "state.floor().require(",
+                    "Chain.loadAssigned(",
+                    ".reserve(",
+                    "self.checkpoint_owners.putNoClobber(",
+                ),
+            ),
+            (
+                runtime,
+                "runCheckpointOwnerStep",
+                (
+                    "self.checkpointOwnerFor(",
+                    "observeManagedReplacement(",
+                    "live.refresh(",
+                    "state.floor().require(",
+                    "state.successorSlot()",
+                    "self.checkpointOwnerReceipts(",
+                    "decision.validate(",
+                    "self.approveManagedSuccessor(",
+                ),
+            ),
+            (
+                runtime,
+                "finishCheckpointOwner",
+                (
+                    ".observed_archive=completed.archive",
+                    "completed.archive.require(",
+                    "decision.requireRetry(",
+                    "ReplacementProof.commitment(",
+                    "signing.loadPublic(",
+                    "signing.loadPqIdentity(",
+                    "member.verifyPq(",
+                    "CheckpointOwner.Snapshot.resolve(",
+                    "self.closeCheckpointOwner(",
+                    "CheckpointDonor.cleanupSources(",
+                    "CheckpointDonor.cleanup(",
+                ),
+            ),
+        ):
+            flow = function_flow(source, method)
+            offset = 0
+            for token in sequence:
+                with self.subTest(method=method, token=token):
+                    self.assertIn(token, flow[offset:])
+                    offset = flow.index(token, offset) + len(token)
+        public = protocol.split("pub const Action =", 1)[1].split(
+            "pub const State =", 1
+        )[0]
+        for private in (
+            "operator_secret",
+            "keyring_path",
+            "projection_path",
+            "primary_path",
+            "change.Command",
+            "successor.Replacement",
+            "activation.Approval",
+        ):
+            self.assertNotIn(private, public)
 
     def test_raft_checkpoint_routes_and_approvals_share_enrollment(self):
         root = ROOT / "antfly/src/raft/transport"
@@ -6661,12 +6831,14 @@ class GuardedVectorMergePolicy(unittest.TestCase):
             "tryproof_batch.revalidateReceiverCandidate(",
             "tryadoption.Receipt.read(&txn,command,active)==null",
             "tryprovenance.stageAdoptedIndexed(&txn,",
+            "trypublication.stageCoverageForSources(preparation_alloc,&txn,active,candidate.adopted.proof.sources,&.{},candidate.coverage);",
             ".term=entry.term,.index=entry.index",
             "}).stage(&txn,command,active);",
             "trytxn.put(marker.key,marker.value);",
             "trytxn.commit();",
         )
         self.assertEqual(adopt.count("txn.commit("), 1)
+        self.assertEqual(adopt.count("publication.stageCoverageForSources("), 1)
         commit = (self.storage / "mutation_commit.zig").read_text()
         self.ordered(
             function_flow(
@@ -6674,6 +6846,27 @@ class GuardedVectorMergePolicy(unittest.TestCase):
             ),
             "if(tail==.finishandtail.finish.adoption_end!=null){",
             'try@import("merge_proof_adoption.zig").validateCompletion(&read,progress.value,tail.finish);',
+        )
+
+    def test_guarded_rollback_retires_only_displaced_outcomes_with_the_checkpoint(self):
+        commit = (self.storage / "mutation_commit.zig").read_text()
+        self.ordered(
+            function_flow(
+                commit.replace("noinline fn ", "fn "), "batchInternalPreparedOwned"
+            ),
+            "plan.applies_checkpointandreq.merge_checkpoint.?.kind==.rollback",
+            'coverage_rollback=try@import("merge_guarded_rollback.zig").prepare(',
+            "if(rollback.next!=null)plan.state.phase=.rolling_back;",
+            "trycommit_participants.append(rollback.participant());",
+        )
+        page = (self.storage / "merge_guarded_rollback.zig").read_text()
+        self.ordered(
+            function_flow(page, "apply"),
+            "constpersisted=trycursorValue(txn);",
+            "if(!merged.contains(document)orstate.receiver_base_range.contains(document))returnerror.MergeRangeStateMismatch;",
+            "if(self.copied)tryself.layout.retire(alloc,txn,document);",
+            "tryobligations.withdrawRetained(alloc,txn,active,document);",
+            "trytxn.put(cursor_key,next);",
         )
 
 
@@ -8058,7 +8251,7 @@ class ScratchPolicy(unittest.TestCase):
         )
         reviewed = [
             # Storage adapter and existing mapped-segment accounting.
-            ("releaseCatalogRead", "NativeStorage"),
+            (None, "NativeStorage"),
             *[("initWithOptions", "NativeStorage")] * 3,
             ("snapshotTextMemoryAttributionWithDetail", "mmap"),
             # Directory marker, repair PID and authenticated root pointer.
@@ -8484,7 +8677,8 @@ class ScratchPolicy(unittest.TestCase):
             "replay",
         }
         self.assertEqual(
-            list(operations(builder, methods)), [("finishSource", "replay")]
+            list(operations(builder, methods)),
+            [("finishSource", "beginAtomicWrite"), ("finishSource", "replay")],
         )
         posting = (storage / "protected_posting_segment.zig").read_text()
         self.assertEqual(list(operations(posting, OPERATOR_IO)), [])
@@ -8600,9 +8794,14 @@ class ScratchPolicy(unittest.TestCase):
                 if directory.is_dir() and directory.name not in owners:
                     paths.update(directory.rglob("*.zig"))
         reviewed = {
-            "inference/managed_embedder.zig": [("expectHeader", "writeFile")] * 2
+            "inference/managed_embedder.zig": [
+                ("testFileBackedApiKeyRotation", "writeFile")
+            ]
+            * 2
             + [("testBedrockCredentialTrafficBypassesModelQuota", "writeFile")],
-            "inference/providers/bedrock.zig": [("serve", "writeFile")],
+            "inference/providers/bedrock.zig": [
+                ("testConverseSignedRequest", "writeFile")
+            ],
             "system_catalog/selinux_linux.zig": [("init", "readFileAlloc")],
             "storage/db/algebraic/ownership_test.zig": [("scanFile", "readFileAlloc")],
             "storage/db/relational/schema_change/rewrite_staging_test.zig": [
@@ -8615,7 +8814,10 @@ class ScratchPolicy(unittest.TestCase):
                 ("loadUnlockedAt", "readFileAlloc")
             ]
             * 2
-            + [("writeUnlockedAt", "createFilePortable")],
+            + [
+                ("writeUnlockedAt", "beginAtomicWrite"),
+                ("writeUnlockedAt", "createFilePortable"),
+            ],
             "storage/db/derived/index_generation_manifest.zig": [
                 ("writeReadyForPhysicalFormatWithStorage", "writeFileAbsolute"),
                 ("writeReadyForPhysicalFormatWithStorage", "createFilePortable"),
@@ -8668,6 +8870,7 @@ class ScratchPolicy(unittest.TestCase):
             [
                 ("create", "inherit"),
                 ("publish", "prepareImport"),
+                *[("checkAtomicWriteCacheAdmission", "beginAtomicWrite")] * 2,
                 ("checkAtomicWriteCacheAdmission", "writeFileAbsolute"),  # test helper
             ],
         )
@@ -8811,6 +9014,219 @@ class ProofActivationReplayPolicy(unittest.TestCase):
 
 
 class DatabaseFilePolicy(unittest.TestCase):
+    def test_guard_follows_storage_adapters_and_durable_copy_helpers(self):
+        source = """
+            fn rebuild() error{Busy}!void {
+                const helper = struct {
+                    fn copy() void {
+                        _ = @field(paths, "copyFileDurablePortable");
+                        _ = paths.copyDirectoryDurablePortable;
+                    }
+                };
+                const write = storage.beginAtomicWrite;
+                _ = storage.beginAtomicWriteWithPermit;
+                try storage.appendFileAbsolute(a, dest, data, true);
+                try storage.appendFileAbsoluteChecked(a, dest, data, true, &maybe);
+            }
+            const create = paths.createFilePortable;
+            test "fixture" { _ = storage.beginAtomicWrite; }
+        """
+        self.assertEqual(
+            list(operations(source)),
+            [
+                ("copy", "@field:copyFileDurablePortable"),
+                ("copy", "copyDirectoryDurablePortable"),
+                ("rebuild", "beginAtomicWrite"),
+                ("rebuild", "beginAtomicWriteWithPermit"),
+                ("rebuild", "appendFileAbsolute"),
+                ("rebuild", "appendFileAbsoluteChecked"),
+                (None, "createFilePortable"),
+            ],
+        )
+
+    def test_encrypted_indexes_route_before_opening_raw_sinks(self):
+        storage = ROOT / "antfly-embedded/src/storage"
+        text = (storage / "persistent.zig").read_text()
+        for name, direct in (("publishImpl", "publish"), ("beginWrite", "begin")):
+            write = function_flow(text, name)
+            self.assertIn("if(self.protection)|*scope|return", write)
+            self.assertLess(
+                write.index("protected_text." + direct + "("),
+                write.index(".beginAtomicWrite("),
+            )
+        for name in (
+            "indexSegmentFromSinkBuilder",
+            "prepareMergedSegmentToFileWithSourceMap",
+        ):
+            write = function_flow(text, name)
+            self.assertIn(
+                "if(store.protection!=null)nullelseif(store.storage_owner)", write
+            )
+            self.assertIn("elsetrystore.beginWrite(", write)
+
+        graph = (storage / "leann_store.zig").read_text()
+        publish = function_flow(graph, "writePublication")
+        self.assertIn(
+            "if(self.graph_protection!=null){varsink=tryself.stageProtectedPublication();returnsink.finish();}",
+            publish,
+        )
+        sealed = function_flow(graph, "stageProtectedPublication")
+        self.assertIn("encoder.init(&sink,scope,", sealed)
+        self.assertLess(
+            sealed.index("self.writeEncoded(&stream.writer)"),
+            sealed.index("tryencoder.finish()"),
+        )
+
+        for file, function, scope, protected in (
+            (
+                "vector_block_store",
+                "appendWriter",
+                "directory_owner",
+                "protected_wal.append",
+            ),
+            (
+                "posting_segment_store",
+                "appendBatchWithOptions",
+                "wal_protection",
+                "frames.appendScoped",
+            ),
+        ):
+            write = function_flow((storage / (file + ".zig")).read_text(), function)
+            self.assertIn(f"if(self.{scope})|*scope|{protected}(", write)
+            self.assertIn("elseself.storage.appendFileAbsoluteChecked(", write)
+        posting = function_flow(
+            (storage / "posting_segment_store.zig").read_text(),
+            "beginStagedCheckpointSegment",
+        )
+        self.assertIn("if(self.protection)|*scope|tryprotected.begin(", posting)
+        self.assertIn("elsetryself.storage.beginAtomicWrite(", posting)
+
+        vectors = (
+            (storage / "vector_block_store.zig")
+            .read_text()
+            .split("const BuildSpools = struct", 1)[1]
+        )
+        create = function_flow(vectors, "init")
+        self.assertIn("if(store.directoryScope())|owner|", create)
+        self.assertIn("scope=.initForDirectory(owner.io,&secret,build_id)", create)
+        flush = function_flow(vectors, "flush")
+        self.assertLess(
+            flush.index("if(self.scope)|*scope|"),
+            flush.index("tryprotected_wal.append("),
+        )
+        self.assertIn("}elsetryself.store.storage.appendFileAbsolute(", flush)
+
+    def test_checkpoint_staging_binds_source_destination_and_scratch(self):
+        storage = ROOT / "antfly/src/data/storage"
+        donor = (storage / "managed_checkpoint_donor.zig").read_text()
+        save = function_flow(donor, "save")
+        before_copy = save.index("trystream(")
+        self.assertLess(save.index("tryslot.authenticate("), before_copy)
+        self.assertLess(save.index("tryrecord.seal("), before_copy)
+        for name in ("Projection", "Primary"):
+            self.assertIn(f".binding=tryauthority.cohort{name}Identity(seal.cut,", save)
+        stream = function_flow(donor, "stream")
+        self.assertLess(
+            stream.index("Opener.initScoped("),
+            stream.index("while(tryopener.nextFrame())"),
+        )
+        self.assertLess(
+            stream.index("while(tryopener.nextFrame())"),
+            stream.index("private.create("),
+        )
+        self.assertIn("file.writePositionalAll(io,bytes,offset)", stream)
+        self.assertIn("expected.sha256", stream)
+
+        converted = function_flow(
+            (storage / "managed_checkpoint_conversion.zig").read_text(),
+            "convertPrimary",
+        )
+        self.assertIn("authority.cohortPrimaryIdentity(binding.source.cut,", converted)
+        self.assertIn("authority.cohortPrimaryIdentity(binding.next,", converted)
+        self.assertLess(
+            converted.index("Opener.initScoped("), converted.index(".createFile(")
+        )
+        self.assertIn("Sealer.initScoped(a,io,authority.provider,next,", converted)
+        self.assertLess(
+            converted.index("trysealer.interface.writeAll(frame)"),
+            converted.index("trysealer.finish()"),
+        )
+
+        # A partial relay is never an installation receipt. Authenticate the
+        # manifest before opening staging and recheck both files on completion.
+        transfer = (storage / "managed_checkpoint_transfer.zig").read_text()
+        receiver = transfer.split("pub const Receiver = struct", 1)[1]
+        opened = function_flow(receiver, "open")
+        self.assertLess(
+            opened.index("trybinding.authenticate("), opened.index("private.create(")
+        )
+        # Even an interrupted receive may leave a durable prefix. Only the
+        # enrolled donor can authorize bytes for this recipient and offset.
+        accept = function_flow(receiver, "accept")
+        write = accept.index("tryfile.writePositionalAll(")
+        self.assertIn(
+            "tryenrollment.message(self.binding,request,chunk.bytes)", accept[:write]
+        )
+        self.assertIn(
+            "trychunk.proof.verifyEnrolled(.raft_checkpoint_relay_frame,"
+            "enrollment.donor.classical_key,enrollment.verifier,digest)",
+            accept[:write],
+        )
+        self.assertLess(
+            accept.index("tryfile.sync("), accept.index("self.offsets[i]+=")
+        )
+        finished = function_flow(receiver, "finish")
+        self.assertIn("self.next()!=null", finished)
+        self.assertIn(
+            "tryverify(self.io,self.files[i],descriptor(&self.manifest,part),context)",
+            finished,
+        )
+        self.assertLess(
+            finished.index("tryunchanged(stamp,named)"),
+            finished.index(".sealed_manifest=self.sealed"),
+        )
+
+    def test_storage_and_replica_writers_require_review(self):
+        # Review every new sink, including a second invocation inside an
+        # existing adapter. Entries are [enclosing function, *operations].
+        # A null function denotes a reference at module or container scope.
+        reviewed = json.loads(
+            Path(__file__).with_name("zig_storage_io.json").read_text()
+        )
+        expected = Counter(
+            (path, function, method)
+            for path, calls in reviewed.items()
+            for function, *methods in calls
+            for method in methods
+        )
+        storage = ROOT / "antfly-embedded/src/storage"
+        server = ROOT / "antfly/src"
+        methods = WRITERS | {
+            "setLength",
+            "writer",
+            "openFile",
+            "openFileAbsolute",
+            "openFilePortable",
+        }
+        # Dedicated checks below also cover db root writers and nested
+        # storage packages that implement derived indexes and query plans.
+        paths = list(storage.glob("*.zig"))
+        for package in ("lite", "lsm", "lsm_backend", "db/catalog"):
+            paths.extend((storage / package).rglob("*.zig"))
+        for package in ("data", "metadata", "raft", "storage"):
+            paths.extend((server / package).rglob("*.zig"))
+        actual = Counter(
+            (path.relative_to(ROOT).as_posix(), function, method)
+            for path in paths
+            for function, method in operations(path.read_text(), methods)
+        )
+        self.assertEqual(
+            actual,
+            expected,
+            "Review inheritance of storage, staging and key dependencies. "
+            f"New I/O {actual - expected}. Removed {expected - actual}",
+        )
+
     def test_database_root_file_access_requires_review(self):
         # The private index guard covers subdirectories. Production index
         # builders and transfer adapters also live directly under storage/db.
@@ -8825,7 +9241,10 @@ class DatabaseFilePolicy(unittest.TestCase):
             "setLength",
         }
         reviewed = {
-            "backfill_state.zig": {("writeStateFile", "createFilePortable"): 1},
+            "backfill_state.zig": {
+                ("writeStateFile", "createFilePortable"): 1,
+                ("publishEncodedWithIo", "beginAtomicWrite"): 1,
+            },
             "core.zig": {
                 ("importStoreSnapshotWithIo", "openFile"): 1,
                 ("writeLogicalSnapshotManifest", "createFilePortable"): 1,
@@ -8834,7 +9253,7 @@ class DatabaseFilePolicy(unittest.TestCase):
             },
             "db.zig": {
                 ("writeRestoreMarkerAtomicWithIo", "createFilePortable"): 1,
-                ("forRow", "NativeStorage"): 1,
+                (None, "NativeStorage"): 1,
                 ("openSourceVectorsObserved", "NativeStorage"): 3,
                 ("exportBackupCohortPortable", "NativeStorage"): 1,
                 ("captureQueryCutInternal", "IoStorage"): 1,
@@ -8892,8 +9311,7 @@ class DatabaseFilePolicy(unittest.TestCase):
                 ("readLeasePath", "createFile"): 1,
                 ("lock", "createFile"): 1,
                 ("discardInvalidCache", "createFile"): 1,
-                ("admitPass", "createFile"): 1,
-                ("less", "createFile"): 1,
+                ("admitPass", "createFile"): 2,
             },
             "native_query_cut_gc.zig": {("step", "createFile"): 2},
             "native_query_remote_storage.zig": {("linkedPageSlice", "openFile"): 1},
