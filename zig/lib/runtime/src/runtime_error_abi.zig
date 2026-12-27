@@ -1448,7 +1448,18 @@ pub const Detail = enum(c_int) {
     invalid_primary_key_policy_binding = 1316,
     backend_runtime_unavailable = 1317,
     application_decoder_unavailable = 1318,
-    join_worker_owned_locally = 1319,
+    shard_work_changed = 1319,
+    missing_agent_placement = 1320,
+    stream_write_failed = 1321,
+    invalid_logical_capture_control = 1322,
+    logical_capture_control_changed = 1323,
+    logical_capture_receipt_pending = 1324,
+    invalid_logical_outbox = 1325,
+    invalid_logical_publisher = 1326,
+    replication_slot_lease_changed = 1327,
+    replication_cutover_authority_lost = 1328,
+    invalid_replication_cutover_intent = 1329,
+    join_worker_owned_locally = 1330,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2011,6 +2022,18 @@ pub fn statusFromError(err: anyerror) Status {
         error.LockEffectExpired => status(.conflict, .lock_effect_expired),
         error.LockEffectOutOfOrder => status(.conflict, .lock_effect_out_of_order),
         error.LockOwnerChanged => status(.conflict, .lock_owner_changed),
+        error.ShardWorkChanged => status(.conflict, .shard_work_changed),
+        error.MissingAgentPlacement => status(.unavailable, .missing_agent_placement),
+        // A failed sink may already have published bytes.
+        error.StreamWriteFailed => status(.internal, .stream_write_failed),
+        error.InvalidLogicalCaptureControl => status(.invalid_argument, .invalid_logical_capture_control),
+        error.LogicalCaptureControlChanged => status(.conflict, .logical_capture_control_changed),
+        error.LogicalCaptureReceiptPending => status(.retryable, .logical_capture_receipt_pending),
+        error.InvalidLogicalOutbox => status(.invalid_argument, .invalid_logical_outbox),
+        error.InvalidLogicalPublisher => status(.invalid_argument, .invalid_logical_publisher),
+        error.ReplicationSlotLeaseChanged => status(.forbidden, .replication_slot_lease_changed),
+        error.ReplicationCutoverAuthorityLost => status(.conflict, .replication_cutover_authority_lost),
+        error.InvalidReplicationCutoverIntent => status(.invalid_argument, .invalid_replication_cutover_intent),
         error.LockOwnerNotRegistered => status(.conflict, .lock_owner_not_registered),
         error.StaleSplitBootstrap => status(.conflict, .stale_split_bootstrap),
         error.TemporalOverlapViolation => status(.conflict, .temporal_overlap_violation),
@@ -3384,6 +3407,17 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .lock_effect_expired => "LockEffectExpired",
         .lock_effect_out_of_order => "LockEffectOutOfOrder",
         .lock_owner_changed => "LockOwnerChanged",
+        .shard_work_changed => "ShardWorkChanged",
+        .missing_agent_placement => "MissingAgentPlacement",
+        .stream_write_failed => "StreamWriteFailed",
+        .invalid_logical_capture_control => "InvalidLogicalCaptureControl",
+        .logical_capture_control_changed => "LogicalCaptureControlChanged",
+        .logical_capture_receipt_pending => "LogicalCaptureReceiptPending",
+        .invalid_logical_outbox => "InvalidLogicalOutbox",
+        .invalid_logical_publisher => "InvalidLogicalPublisher",
+        .replication_slot_lease_changed => "ReplicationSlotLeaseChanged",
+        .replication_cutover_authority_lost => "ReplicationCutoverAuthorityLost",
+        .invalid_replication_cutover_intent => "InvalidReplicationCutoverIntent",
         .lock_owner_not_registered => "LockOwnerNotRegistered",
         .stale_split_bootstrap => "StaleSplitBootstrap",
         .temporal_overlap_violation => "TemporalOverlapViolation",
@@ -4672,7 +4706,7 @@ test "decoder admission errors keep their identity across the runtime boundary" 
 test "a routed local join worker keeps its exact dispatch detail" {
     const value = statusFromError(error.JoinWorkerOwnedLocally);
     try std.testing.expectEqual(@backingInt(Code.retryable), value.code);
-    try std.testing.expectEqual(@as(c_int, 1319), value.detail);
+    try std.testing.expectEqual(@as(c_int, 1330), value.detail);
     try std.testing.expectEqual(error.JoinWorkerOwnedLocally, errorFromStatus(value));
     try std.testing.expectEqual(error.RuntimeBoundaryFailure, errorFromStatus(.{ .code = @backingInt(Code.internal), .detail = value.detail }));
 }
@@ -5316,5 +5350,51 @@ test "storage capacity and resolver namespace errors survive compiled callbacks"
 test "reader deadlines retain their stable runtime identity" {
     inline for (.{ error.ReadRequestTimeout, error.ReadExecutionTimeout, error.ReadModelLoadTimeout }) |err| {
         try std.testing.expectEqual(err, errorFromStatus(statusFromError(err)));
+    }
+}
+
+test "worker fencing and interrupted delivery preserve stable callback identities" {
+    const failures = [_]anyerror{ error.ShardWorkChanged, error.MissingAgentPlacement, error.StreamWriteFailed };
+    const codes = [_]Code{ .conflict, .unavailable, .internal };
+    for (failures, codes, 1319..) |err, code, detail| {
+        const wire = statusFromError(err);
+        try std.testing.expectEqual(@as(c_int, @intCast(detail)), wire.detail);
+        try std.testing.expectEqual(@backingInt(code), wire.code);
+        try std.testing.expectEqual(err, errorFromStatus(wire));
+        try std.testing.expectEqual(err, errorFromStableName(@errorName(err)).?);
+        try std.testing.expectEqual(error.RuntimeBoundaryFailure, errorFromStatus(.{
+            .code = @backingInt(Code.retryable),
+            .detail = wire.detail,
+        }));
+    }
+}
+
+test "publication owner callbacks distinguish stale authority from a pending receipt" {
+    const failures = [_]anyerror{
+        error.InvalidLogicalCaptureControl,
+        error.LogicalCaptureControlChanged,
+        error.LogicalCaptureReceiptPending,
+        error.InvalidLogicalOutbox,
+        error.InvalidLogicalPublisher,
+        error.ReplicationSlotLeaseChanged,
+        error.ReplicationCutoverAuthorityLost,
+        error.InvalidReplicationCutoverIntent,
+    };
+    const codes = [_]Code{
+        .invalid_argument,
+        .conflict,
+        .retryable,
+        .invalid_argument,
+        .invalid_argument,
+        .forbidden,
+        .conflict,
+        .invalid_argument,
+    };
+    for (failures, codes, 1322..) |err, code, detail| {
+        const wire = statusFromError(err);
+        try std.testing.expectEqual(@as(c_int, @intCast(detail)), wire.detail);
+        try std.testing.expectEqual(@backingInt(code), wire.code);
+        try std.testing.expectEqual(err, errorFromStatus(wire));
+        try std.testing.expectEqual(err, errorFromStableName(@errorName(err)).?);
     }
 }

@@ -1111,7 +1111,26 @@ test "pessimistic locks native LSM data savepoint rollback promotion queued canc
         try txn.commit();
     }
     const rollback = try dataControl(admitted, 3, .{ .rollback = .{ .transaction = admitted.transaction, .first_aborted = 2 } });
-    try applyDataControl(&store, rollback);
+    for (0..8) |_| {
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        const receipt = try @import("command_control.zig").apply(a, &txn, receiving, admitted, .{
+            .nonce = rollback.effect.nonce,
+            .control = rollback.effect.action.control,
+        }, authorized);
+        try txn.commit();
+
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var read = try store.beginWriteTxn();
+        defer read.abort();
+        const cut = try @import("control.zig").snapshot(arena.allocator(), &read, receiving, .{ .admission = admitted, .command_control = true });
+        try std.testing.expectEqualDeep(rollback.effect, cut.bound_control.?);
+        try std.testing.expectEqualDeep(receipt, cut.receipt.?);
+        try cut.receipt.?.requireFor(admitted.binding.namespace, rollback.effect);
+        if (receipt.outcome == .completed) break;
+        try std.testing.expectEqual(ledger.Outcome.pending, receipt.outcome);
+    } else return error.UnboundedLockCleanup;
     // Lost control responses observe exactly the retained completion.
     try applyDataControl(&store, rollback);
     {

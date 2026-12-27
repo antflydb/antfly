@@ -278,6 +278,63 @@ def run_readonly_psql_with_retry(command, *, input, timeout=45, **kwargs):
         delay = min(delay * 2, 0.5)
 
 
+def wait_for_schema_validation(client, path, token, logs, *, failure=False):
+    deadline = time.monotonic() + 45
+    last_response = None
+    last_progress = None
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError(
+                (
+                    "Schema publication polling timed out",
+                    token,
+                    last_response,
+                    last_progress,
+                    logs(),
+                )
+            )
+        # Re-read only the original receipt. Never repeat the ALTER on timeout.
+        try:
+            observed = client.get(
+                path + "/schema/publication",
+                headers={"X-Antfly-Schema-Validation-Token": token},
+                timeout=min(10, remaining),
+            )
+        except (requests.ConnectionError, requests.Timeout):
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.1)
+            continue
+        last_response = observed.status_code
+        if observed.status_code in (503, 504) and time.monotonic() < deadline:
+            time.sleep(0.1)
+            continue
+        assert observed.status_code == 200, (
+            observed.status_code,
+            observed.text,
+            logs(),
+        )
+        progress = observed.json()
+        last_progress = progress
+        assert progress["schema_validation_token"] == token
+        if progress["state"] == "succeeded":
+            assert not failure, progress
+            assert (
+                0
+                < progress["owner_count"]
+                == progress["ready"]
+                == progress["installed"]
+                == progress["released"]
+            ), progress
+            return progress
+        if progress["state"] == "failed":
+            assert failure and progress["failure"] == "not_null_violation", progress
+            return progress
+        assert progress["state"] in ("pending", "admission_unknown"), progress
+        time.sleep(0.05)
+
+
 def wait_for_ddl_restore(cluster, session, statement, receipt):
     """Wait on the accepted job identity without resubmitting the statement."""
     job_id = receipt["restore_job_id"]
@@ -370,7 +427,12 @@ def execute_distributed_sql(
     """Retry read restarts, refused DDL and opt-in precommit read failures."""
     label = diagnostic_label or statement
 
+    attempts = 0
+    last_refusal = None
+
     def submit_once():
+        nonlocal attempts, last_refusal
+        attempts += 1
         response = session.post(
             origin + "/sql", json={"statement": statement}, timeout=20
         )
@@ -379,11 +441,17 @@ def execute_distributed_sql(
             # effects. Follow the API's explicit snapshot restart result.
             assert statement.startswith("SELECT ")
             diagnostic = response.json()
+            last_refusal = (
+                response.status_code,
+                diagnostic.get("code"),
+                diagnostic.get("message"),
+            )
             if retryable_snapshot_restart(diagnostic):
                 return None
         if response.status_code == 503:
             diagnostic = response.json()
             message = diagnostic.get("message", "")
+            last_refusal = (response.status_code, diagnostic.get("code"), message)
             if retry_precommit_read and retryable_precommit_read(diagnostic):
                 return None
             unavailable_read = statement.startswith("SELECT ") and message.startswith(
@@ -405,7 +473,11 @@ def execute_distributed_sql(
         return response.json()
 
     result = wait_until(submit_once, timeout_s=timeout_s)
-    assert result, (label, cluster.debug_logs())
+    assert result, (
+        label,
+        {"attempts": attempts, "last_refusal": last_refusal},
+        cluster.debug_logs(),
+    )
     return result
 
 

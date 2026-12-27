@@ -17,6 +17,7 @@
 
 import hashlib
 import os
+import re
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -458,11 +459,29 @@ def test_released_proof_inventory_matches_pytest_collection(module):
     assert cases == sorted(local.expected_cases(matrix))
 
 
+def test_managed_checkpoint_inventory_pairs_both_catalogs():
+    cases = local.expected_cases(local.MANAGED_CHECKPOINTS)
+    enrollment = {
+        case for case in cases if case.startswith("test_managed_enrollment.py::")
+    }
+    raft = {case for case in enrollment if not case.endswith("-quepaxa]")}
+    assert len(raft) == 2
+    assert enrollment - raft == {case.removesuffix("]") + "-quepaxa]" for case in raft}
+    replacement = cases - enrollment
+    raft = {case for case in replacement if case.endswith("[raft]")}
+    assert len(raft) == 2
+    assert replacement - raft == {
+        case.removesuffix("[raft]") + "[quepaxa]" for case in raft
+    }
+    for matrix in (local.SERVER, local.SIGNED_SERVER):
+        assert cases <= local.expected_cases(matrix)
+
+
 def test_exact_inventory(tmp_path):
     path = tmp_path / "report.xml"
     for matrix, size in (
-        (local.SERVER, 70),
-        (local.SIGNED_SERVER, 72),
+        (local.SERVER, 74),
+        (local.SIGNED_SERVER, 76),
         (local.ARCHIVE, 1),
         (local.SDK_RECOVERY, 18),
     ):
@@ -607,7 +626,9 @@ def test_isolated_projects_and_local_identities(tools, monkeypatch):
     report = local.qualify(*tools)
     assert calls == [local.E2E, local.EMBEDDED]
     assert report["scope"] == "local-loopback"
-    assert len(report["passed"]) == 71
+    assert sorted(report["passed"]) == sorted(
+        local.expected_cases(local.SERVER) | local.expected_cases(local.ARCHIVE)
+    )
     assert "signed_recovery" not in report
     assert report["sha256"]["released"] == tools[3]
 
@@ -662,7 +683,9 @@ def test_signed_matrix_requires_both_coordinators_and_stable_libcrypto(
         return
     report = local.qualify(*tools, openssl_library=library)
     assert report["sha256"]["libcrypto"] == hashlib.sha256(b"local library").hexdigest()
-    assert len(report["passed"]) == 73
+    assert sorted(report["passed"]) == sorted(
+        local.expected_cases(local.SIGNED_SERVER) | local.expected_cases(local.ARCHIVE)
+    )
     assert report["signed_recovery"] == TIMINGS
     for coordinator in ("data", "metadata"):
         assert (
@@ -706,7 +729,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
     [
         ("managed-grants", 5, {"antfly"}),
         ("managed-snapshot-tls", 1, {"managed_raft_driver", "haproxy", "openssl"}),
-        ("managed-checkpoints", 4, {"antfly", "haproxy", "openssl"}),
+        ("managed-checkpoints", 8, {"antfly", "haproxy", "openssl"}),
         ("encrypted-peer-recovery", 4, {"antfly", "haproxy", "openssl"}),
         ("consensus-peer-tls", 6, {"antfly", "haproxy", "openssl"}),
         ("encrypted-quepaxa-derived-grants", 33, {"antfly"}),
@@ -729,7 +752,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("encrypted-native-archives", 4, {"antfly"}),
         ("encrypted-managed-rotation", 1, {"antfly"}),
         ("encrypted-standby-recovery", 4, {"antfly"}),
-        ("managed-encrypted-checkpoints", 4, {"antfly", "haproxy", "openssl"}),
+        ("managed-encrypted-checkpoints", 8, {"antfly", "haproxy", "openssl"}),
     ],
 )
 def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
@@ -803,6 +826,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             assert selectors == {
                 name.split("[")[0]
                 if "column_replacement" in name
+                or name.startswith("test_managed_checkpoint_replacement.py::")
                 or "multi_roster_retirement" in name
                 or focus
                 in (
@@ -851,6 +875,8 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                 local.PEER_FOCUS,
                 local.PEER_DISK_FOCUS,
                 local.OWNER_FOCUS,
+                "managed-checkpoints",
+                "managed-encrypted-checkpoints",
                 local.QUEPAXA_DERIVED_FOCUS,
                 local.REMOTE_DOCUMENT_FOCUS,
                 local.TENANT_STORAGE_FOCUS,
@@ -1139,21 +1165,25 @@ def test_managed_rotation_receipts_do_not_qualify_other_voters(tmp_path):
         "test_managed_checkpoint_replacement_cold_reopen",
     ),
 )
-def test_checkpoint_replacement_requires_each_owner_and_volume(tmp_path, test):
+@pytest.mark.parametrize("catalog", ("raft", "quepaxa"))
+def test_checkpoint_replacement_requires_each_owner_and_volume(tmp_path, test, catalog):
     matrix = local.FOCUSED["managed-encrypted-checkpoints"]
     path = tmp_path / "report.xml"
     expected = local.expected_cases(matrix)
+    test = f"{test}[{catalog}]"
     case = f"test_managed_checkpoint_replacement.py::{test}"
     assert case in expected
     results(path, expected - {case}, volume=True)
-    with pytest.raises(ValueError, match=f"missing required tests.*{test}"):
+    with pytest.raises(ValueError, match=f"missing required tests.*{re.escape(test)}"):
         local.verify_results(path, matrix, require_volume=True)
     suite = results(path, expected, volume=True)
     owner = suite.find(f"./testcase[@name='{test}']")
     props, marker = volume_evidence(owner)
     props.remove(marker)
     ET.ElementTree(suite).write(path)
-    with pytest.raises(ValueError, match=f"encrypted volume evidence.*{test}"):
+    with pytest.raises(
+        ValueError, match=f"encrypted volume evidence.*{re.escape(test)}"
+    ):
         local.verify_results(path, matrix, require_volume=True)
 
 

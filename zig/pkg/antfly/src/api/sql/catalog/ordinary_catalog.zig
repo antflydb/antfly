@@ -167,13 +167,26 @@ fn complete(receipt: *common.Receipt, request: native.Observation, outcome: nati
     }
 }
 pub fn observe(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdentity, context: Context, a: A, request: native.Observation) ?native.Outcome {
-    context.ensureActive() catch return null;
-    authorizeInContext(server, identity, context, a, request.target) catch return null;
+    const ddl_read = @import("ddl_read.zig");
     var private = context;
     private.setting_admin = true;
-    const bytes = server.source.systemCatalog(a, private, .{ .sql_catalog_outcome = request }) catch return null;
-    defer a.free(bytes);
-    return decodeOutcome(a, bytes, request);
+    // A lost reply can coincide with an election. Recheck permission
+    // and the original journal identity under the same caller deadline.
+    // Absence, malformed evidence and permanent errors stay unknown.
+    const max_attempts = 3;
+    for (0..max_attempts) |attempt| {
+        context.ensureActive() catch return null;
+        authorizeInContext(server, identity, context, a, request.target) catch return null;
+        const bytes = server.source.systemCatalog(a, private, .{ .sql_catalog_outcome = request }) catch |err| {
+            if (attempt + 1 == max_attempts or !ddl_read.retryable(err)) return null;
+            if (context.remainingTimeoutMs() catch return null) |ms| if (ms <= ddl_read.pause_ms) return null;
+            ddl_read.pause(server, context) catch return null;
+            continue;
+        };
+        defer a.free(bytes);
+        return decodeOutcome(a, bytes, request);
+    }
+    unreachable;
 }
 pub fn recoverIfOrdinary(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdentity, context: Context, a: A, encoded: []const u8) !?common.Receipt {
     if (encoded.len == 0 or encoded.len > common.max_token_bytes) return error.InvalidSqlRecoveryToken;

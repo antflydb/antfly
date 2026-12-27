@@ -59,6 +59,26 @@ fn probeQuota(io: std.Io, path: []const u8, bytes: usize) !void {
     try tmp.file.sync(io);
 }
 
+// Distinguish a malformed replica layout from a missing file or an IO
+// failure. Only the affected voter must stay offline during reconciliation.
+fn openWalDirectory(io: std.Io, parent: std.Io.Dir, path: []const u8) !std.Io.Dir {
+    return parent.openDir(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.NotDir, error.SymLinkLoop => error.InvalidVoterWalGeneration,
+        else => err,
+    };
+}
+
+/// Only an unfinished enrollment may create its initial journal. In
+/// particular, losing the selector and the original WAL must not recreate
+/// a directory that looks like the pre-compaction layout.
+pub fn checkInitialWal(io: std.Io, root: std.Io.Dir, pending: bool) !void {
+    const journal = openWalDirectory(io, root, wal_name) catch |err| switch (err) {
+        error.FileNotFound => if (pending) return else return error.MissingReplicaLog,
+        else => return err,
+    };
+    journal.close(io);
+}
+
 pub const Generation = struct {
     id: [16]u8,
     cut: Anchor,
@@ -74,19 +94,14 @@ pub const Generation = struct {
     }
 
     pub fn read(io: std.Io, root: std.Io.Dir) !?Generation {
-        const file = root.openFile(io, selected_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
-            error.FileNotFound => {
-                // A dangling symlink can also report FileNotFound. It must
-                // never implicitly select a stale WAL.
-                if (root.statFile(io, selected_name, .{ .follow_symlinks = false })) |_| {
-                    return error.InvalidVoterWalGeneration;
-                } else |link_err| switch (link_err) {
-                    error.FileNotFound => return null,
-                    else => return link_err,
-                }
-            },
+        // Under the root lock only an absent entry permits the initial
+        // layout. Reject links, directories and special files before open.
+        const stat = root.statFile(io, selected_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return null,
             else => return err,
         };
+        if (stat.kind != .file) return error.InvalidVoterWalGeneration;
+        const file = try root.openFile(io, selected_name, .{ .follow_symlinks = false });
         defer file.close(io);
         var bytes: [encoded_size]u8 = undefined;
         if (try file.length(io) != bytes.len or try file.readPositionalAll(io, &bytes, 0) != bytes.len)
@@ -144,7 +159,24 @@ pub const Generation = struct {
     }
 
     pub fn openDir(self: Generation, io: std.Io, root: std.Io.Dir) !std.Io.Dir {
-        return root.openDir(io, &self.name(), .{ .follow_symlinks = false });
+        return openWalDirectory(io, root, &self.name());
+    }
+
+    // WAL.open can create a new journal. A selected generation must already
+    // exist in full before opening the backend. The host still authenticates
+    // the snapshot and verifies the replayed prefix.
+    pub fn openForReplay(self: Generation, io: std.Io, root: std.Io.Dir) !std.Io.Dir {
+        const dir = try self.openDir(io, root);
+        errdefer dir.close(io);
+        const journal = try openWalDirectory(io, dir, wal_name);
+        defer journal.close(io);
+        try checkSnapshot(io, dir);
+        return dir;
+    }
+
+    fn checkSnapshot(io: std.Io, dir: std.Io.Dir) !void {
+        const stat = try dir.statFile(io, snapshot_name, .{ .follow_symlinks = false });
+        if (stat.kind != .file or stat.size == 0) return error.InvalidVoterWalGeneration;
     }
 
     pub fn walPath(self: Generation, a: std.mem.Allocator, root: []const u8) ![:0]u8 {
@@ -157,11 +189,21 @@ pub const Generation = struct {
     /// after replacement can be ambiguous. Reopen via read before serving
     /// again and leave the candidate in place.
     pub fn publish(self: Generation, io: std.Io, root: std.Io.Dir) !void {
+        var attempted = false;
+        try self.publishTracked(io, root, &attempted);
+    }
+
+    /// The caller owns a fresh, unselected stage and an initially false latch.
+    /// Before rename it can discard the stage and continue with the old WAL.
+    /// Once rename starts, preserve both generations even on an error.
+    pub fn publishTracked(self: Generation, io: std.Io, root: std.Io.Dir, replacement_attempted: *bool) !void {
+        std.debug.assert(!replacement_attempted.*);
         try self.validate();
         const dir = try self.openDir(io, root);
         defer dir.close(io);
-        const journal = try dir.openDir(io, wal_name, .{ .follow_symlinks = false });
+        const journal = try openWalDirectory(io, dir, wal_name);
         defer journal.close(io);
+        try checkSnapshot(io, dir);
         const snapshot = try dir.openFile(io, snapshot_name, .{ .follow_symlinks = false });
         defer snapshot.close(io);
         try fs.syncDirectoryHandlePortable(io, journal);
@@ -184,6 +226,7 @@ pub const Generation = struct {
         defer atomic.deinit(io);
         try atomic.file.writeStreamingAll(io, &bytes);
         try atomic.file.sync(io);
+        replacement_attempted.* = true;
         try atomic.replace(io);
         try fs.syncDirectoryHandlePortable(io, root);
     }
@@ -193,6 +236,10 @@ pub const Generation = struct {
     /// voter still uses its initial WAL.
     pub fn reclaimSuperseded(active: ?Generation, io: std.Io, root: std.Io.Dir) !void {
         if (!std.meta.eql(try read(io, root), active)) return error.InvalidVoterWalGeneration;
+        if (active) |generation| {
+            const dir = try generation.openForReplay(io, root);
+            dir.close(io);
+        }
         const scan = try root.openDir(io, ".", .{ .iterate = true });
         defer scan.close(io);
         const selected = if (active) |generation| generation.name() else null;
@@ -206,6 +253,7 @@ pub const Generation = struct {
             if (!(active != null and original_wal) and !isGenerationName(entry.name)) continue;
             // Settle the selection before deleting even an unpublished stage.
             if (!settled) {
+                try checkInitialWal(io, root, false);
                 try fs.syncDirectoryHandlePortable(io, root);
                 settled = true;
             }

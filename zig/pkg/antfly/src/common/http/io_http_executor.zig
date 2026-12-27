@@ -30,6 +30,9 @@ pub const IoHttpExecutorConfig = struct {
     read_timeout_ms: u64 = 30_000,
     write_timeout_ms: u64 = 30_000,
     keep_alive: bool = false,
+    tls_key_exchange: @FieldType(httpx.ClientConfig, "tls_key_exchange") = .hybrid_on_tls,
+    /// Borrowed for the lifetime of the transport, like StdHttpExecutorConfig.
+    tls_ca_file: ?[]const u8 = null,
     cache_resolved_addresses: bool = true,
     pool_max_connections: u32 = 20,
     pool_max_per_host: u32 = 5,
@@ -58,6 +61,8 @@ pub const IoHttpExecutor = struct {
             // buffered path applies its ceiling per request below.
             .max_response_size = std.math.maxInt(usize),
             .keep_alive = cfg.keep_alive,
+            .tls_key_exchange = cfg.tls_key_exchange,
+            .tls_ca_file = cfg.tls_ca_file,
             .pool_max_connections = cfg.pool_max_connections,
             .pool_max_per_host = cfg.pool_max_per_host,
             .cache_resolved_addresses = cfg.cache_resolved_addresses,
@@ -164,49 +169,7 @@ pub const IoHttpExecutor = struct {
             return common.canonicalTransportError(err);
         defer response.deinit();
 
-        const content_type = if (response.contentType()) |value|
-            try response_alloc.dupe(u8, value)
-        else
-            null;
-        errdefer if (content_type) |value| response_alloc.free(value);
-
-        var header_count: usize = 0;
-        for (response.headers.iterator()) |header| {
-            if (!std.ascii.eqlIgnoreCase(header.name, "content-type")) header_count += 1;
-        }
-        const headers: []common.Header = if (header_count == 0)
-            @constCast((&[_]common.Header{})[0..])
-        else
-            try response_alloc.alloc(common.Header, header_count);
-        var copied_headers: usize = 0;
-        errdefer {
-            for (headers[0..copied_headers]) |*header| header.deinit(response_alloc);
-            if (header_count > 0) response_alloc.free(headers);
-        }
-        for (response.headers.iterator()) |header| {
-            if (std.ascii.eqlIgnoreCase(header.name, "content-type")) continue;
-            const owned_name = try response_alloc.dupe(u8, header.name);
-            errdefer response_alloc.free(owned_name);
-            headers[copied_headers] = .{
-                .name = owned_name,
-                .value = try response_alloc.dupe(u8, header.value),
-            };
-            copied_headers += 1;
-        }
-
-        const body = if (response.body) |value|
-            if (value.len == 0)
-                @constCast((&[_]u8{})[0..])
-            else
-                try response_alloc.dupe(u8, value)
-        else
-            @constCast((&[_]u8{})[0..]);
-        return .{
-            .status = response.status.code,
-            .content_type = content_type,
-            .headers = headers,
-            .body = body,
-        };
+        return wire.takeResponse(response_alloc, &response);
     }
 };
 

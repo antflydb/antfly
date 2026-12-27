@@ -4514,7 +4514,8 @@ pub const ApiHttpClient = struct {
         var route_deadline_buf: [10]u8 = undefined;
         var id_buf: [32]u8 = undefined;
         var scope_buf: [internal_batch_forwarding.WindowedScope.encoded_size]u8 = undefined;
-        var request_headers: [7]http_common.RequestHeader = undefined;
+        var previous_buf: [20]u8 = undefined;
+        var request_headers: [8]http_common.RequestHeader = undefined;
         var header_count: usize = 0;
         if (forwarding) |context| {
             request_headers[header_count] = .{
@@ -4532,6 +4533,13 @@ pub const ApiHttpClient = struct {
                 .value = if (context.campaign_allowed) "true" else "false",
             };
             header_count += 1;
+            if (context.previous_node_id) |node| {
+                request_headers[header_count] = .{
+                    .name = internal_batch_forwarding.previous_node_header,
+                    .value = try std.fmt.bufPrint(&previous_buf, "{d}", .{node}),
+                };
+                header_count += 1;
+            }
         }
         if (encoded_route_fence) |encoded| {
             request_headers[header_count] = .{
@@ -4594,10 +4602,13 @@ pub const ApiHttpClient = struct {
                 });
                 return error.RaftBatchWriteTransportOutcomeUnknown;
             }
-            // Local executor saturation is a rejected attempt only while the
-            // transport certifies that no request bytes could have been sent.
-            if (forwarding != null and delivery == .not_sent and err == error.ConcurrencyUnavailable)
-                return error.LeaderUnavailable;
+            // A peer may be rotating certificates or have no executor capacity.
+            // Rerouting is safe only with transport proof that the write was
+            // never sent. The next peer must meet the same TLS policy.
+            if (forwarding != null and delivery == .not_sent) switch (err) {
+                error.TlsAlert, error.ConcurrencyUnavailable => return error.LeaderUnavailable,
+                else => {},
+            };
             return err;
         };
         defer resp.deinit(self.alloc);
@@ -4684,6 +4695,10 @@ pub const ApiHttpClient = struct {
                 if (forwarding == null or (outcome != null and
                     std.mem.eql(u8, outcome.?, internal_batch_forwarding.outcome_not_proposed_v1)))
                 {
+                    // A decoder refusal must unwind the backup cohort instead
+                    // of retrying leadership until its deadline expires.
+                    if (forwarding != null and std.mem.eql(u8, resp.body, internal_batch_forwarding.backup_decoder_unavailable_body))
+                        return error.ApplicationDecoderUnavailable;
                     if (forwarding != null and std.mem.eql(u8, std.mem.trim(u8, resp.body, " \t\r\n"), internal_batch_forwarding.admission_unavailable_body))
                         return error.StorageReadTemporarilyUnavailable;
                     return error.LeaderUnavailable;
@@ -7865,6 +7880,7 @@ fn consumerTests() type {
                     try std.testing.expectEqual(@as(u32, 425), forwarding.remaining_ms);
                     try std.testing.expectEqual(@as(u8, 1), forwarding.forwards_remaining);
                     try std.testing.expect(!forwarding.campaign_allowed);
+                    try std.testing.expectEqual(@as(?u64, 101), forwarding.previous_node_id);
                     for (req.headers) |header| {
                         if (std.ascii.eqlIgnoreCase(header.name, "X-Antfly-Trusted-Principal")) {
                             try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, header.value, "."));
@@ -7904,7 +7920,7 @@ fn consumerTests() type {
                 "docs",
                 "{}",
                 500,
-                .{ .remaining_ms = 425, .forwards_remaining = 1, .campaign_allowed = false },
+                .{ .remaining_ms = 425, .forwards_remaining = 1, .campaign_allowed = false, .previous_node_id = 101 },
                 &cancellation,
                 "{\"route\":true}",
             );
@@ -8122,6 +8138,8 @@ fn consumerTests() type {
                 const Mode = enum {
                     unmarked_unavailable,
                     marked_not_proposed,
+                    marked_decoder_unavailable,
+                    unmarked_decoder_unavailable,
                     marked_owner_unavailable,
                     unmarked_owner_unavailable,
                     unmarked_timeout,
@@ -8130,6 +8148,8 @@ fn consumerTests() type {
                     failure_after_send,
                     capacity_before_send,
                     capacity_after_send,
+                    tls_before_send,
+                    tls_after_send,
                     refused_after_send,
                     failure_unknown,
                 };
@@ -8158,10 +8178,11 @@ fn consumerTests() type {
                                 .value = internal_batch_forwarding.outcome_not_proposed_v1,
                             }},
                         ),
-                        .marked_owner_unavailable => try http_route_helpers.textResponseWithHeaders(
+                        .unmarked_decoder_unavailable => try http_route_helpers.textResponse(alloc, 503, internal_batch_forwarding.backup_decoder_unavailable_body),
+                        .marked_owner_unavailable, .marked_decoder_unavailable => try http_route_helpers.textResponseWithHeaders(
                             alloc,
                             503,
-                            internal_batch_forwarding.admission_unavailable_body,
+                            if (self.mode == .marked_owner_unavailable) internal_batch_forwarding.admission_unavailable_body else internal_batch_forwarding.backup_decoder_unavailable_body,
                             &.{.{
                                 .name = internal_batch_forwarding.outcome_header,
                                 .value = internal_batch_forwarding.outcome_not_proposed_v1,
@@ -8194,6 +8215,14 @@ fn consumerTests() type {
                             tracker.markMayHaveBeenSent();
                             return error.ConcurrencyUnavailable;
                         },
+                        .tls_before_send => {
+                            tracker.markNotSent();
+                            return error.TlsAlert;
+                        },
+                        .tls_after_send => {
+                            tracker.markMayHaveBeenSent();
+                            return error.TlsAlert;
+                        },
                         .refused_after_send => {
                             tracker.markMayHaveBeenSent();
                             return error.ConnectionRefused;
@@ -8223,6 +8252,12 @@ fn consumerTests() type {
             executor.mode = .marked_not_proposed;
             try std.testing.expectError(error.LeaderUnavailable, OutcomeExecutor.fetch(&client));
 
+            executor.mode = .marked_decoder_unavailable;
+            try std.testing.expectError(error.ApplicationDecoderUnavailable, OutcomeExecutor.fetch(&client));
+
+            executor.mode = .unmarked_decoder_unavailable;
+            try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, OutcomeExecutor.fetch(&client));
+
             executor.mode = .marked_owner_unavailable;
             try std.testing.expectError(error.StorageReadTemporarilyUnavailable, OutcomeExecutor.fetch(&client));
 
@@ -8245,6 +8280,11 @@ fn consumerTests() type {
             try std.testing.expectError(error.LeaderUnavailable, OutcomeExecutor.fetch(&client));
 
             executor.mode = .capacity_after_send;
+            try std.testing.expectError(error.RaftBatchWriteTransportOutcomeUnknown, OutcomeExecutor.fetch(&client));
+
+            executor.mode = .tls_before_send;
+            try std.testing.expectError(error.LeaderUnavailable, OutcomeExecutor.fetch(&client));
+            executor.mode = .tls_after_send;
             try std.testing.expectError(error.RaftBatchWriteTransportOutcomeUnknown, OutcomeExecutor.fetch(&client));
 
             executor.mode = .refused_after_send;

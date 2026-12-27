@@ -48,6 +48,25 @@ pub const RaftLocalScope = struct {
     quepaxa_prefix: ?@import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier.FrozenProof = null,
 };
 
+/// Evidence expected from a store report, independent of verification of
+/// the signed checkpoint. QuePaxa carries the applied position in its
+/// certified prefix. Its ordinary store report carries the voter roster.
+pub const ReportRequirement = union(enum) {
+    const tables = @import("table_manager.zig");
+
+    raft: struct { term: u64, index: u64 },
+    quepaxa: tables.VoterSetFingerprint,
+
+    pub fn satisfiedBy(self: ReportRequirement, status: tables.GroupStatusReport) bool {
+        return switch (self) {
+            .raft => |minimum| minimum.term != 0 and minimum.index != 0 and
+                status.raft_applied_index >= minimum.index and status.raft_term >= minimum.term,
+            .quepaxa => |expected| status.local_voter and status.voter_set_known and
+                std.mem.eql(u8, &status.voter_set_fingerprint, &expected),
+        };
+    }
+};
+
 /// The shared physical ownership facts. Logical job identity and protocol-
 /// specific signature verification remain the accepting caller's obligation.
 pub const OwnerScope = struct {
@@ -403,4 +422,29 @@ test "store root attestation separates every signature and acceptance transcript
         }
         for (commitments[0..i]) |prior| try std.testing.expect(!std.mem.eql(u8, &prior, &commitments[i]));
     }
+}
+
+test "publication report checks roster for a certified prefix and applied progress for a Raft proof" {
+    const tables = @import("table_manager.zig");
+    const fingerprint = tables.voterSetFingerprint(&.{ 1, 2, 3 }, null);
+    const raft = ReportRequirement{ .raft = .{ .term = 4, .index = 19 } };
+    const quepaxa = ReportRequirement{ .quepaxa = fingerprint };
+    var status: tables.GroupStatusReport = .{ .group_id = 3, .local_voter = true, .voter_set_known = true, .voter_set_fingerprint = fingerprint };
+    try std.testing.expect(quepaxa.satisfiedBy(status));
+    try std.testing.expect(!raft.satisfiedBy(status));
+    status.local_voter = false;
+    try std.testing.expect(!quepaxa.satisfiedBy(status));
+    status.local_voter = true;
+    status.voter_set_known = false;
+    try std.testing.expect(!quepaxa.satisfiedBy(status));
+    status.voter_set_known = true;
+    status.voter_set_fingerprint = tables.voterSetFingerprint(&.{ 1, 2, 4 }, null);
+    status.raft_term = 4;
+    status.raft_applied_index = 18;
+    try std.testing.expect(!raft.satisfiedBy(status));
+    status.raft_applied_index += 1;
+    try std.testing.expect(raft.satisfiedBy(status));
+    try std.testing.expect(!quepaxa.satisfiedBy(status));
+    status.raft_term = 3;
+    try std.testing.expect(!raft.satisfiedBy(status));
 }

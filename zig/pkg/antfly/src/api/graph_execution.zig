@@ -281,7 +281,7 @@ pub const AuthorityChannel = struct {
             if (self.writes) try checks.append(a, .{ .resource_type = .table, .resource = table.name, .permission_type = .write });
         }
         if (!try server_mod.resourcePermissionsCurrentlyAllowed(a, self.identity.*, checks.items)) return error.Forbidden;
-        if (self.server.source.vtable.supports_graph_authority_probe) {
+        if (self.server.source.supports(.graph_authority_probe)) {
             const bytes = try self.server.source.systemCatalog(a, self.context, .{ .graph_authority = .{ .name = self.name, .graph_id = self.record_id } });
             const reply = try std.json.parseFromSliceLeaky(@import("../system_catalog/server_call.zig").GraphAuthorityResult, a, bytes, .{});
             if (!reply.present) return error.CatalogGenerationChanged;

@@ -28,7 +28,7 @@ const A = std.mem.Allocator;
 pub fn snapshot(root: *execution.Adapter, a: A, request: routines.SnapshotRequest) !routines.Snapshot {
     try root.context.ensureActive();
     if (root.server.cfg.auth_enabled and root.identity.* == null) return error.Forbidden;
-    if (!root.server.source.vtable.supports_sql_routines) return error.UnsupportedSqlExecution;
+    if (!root.server.source.supports(.sql_routines)) return error.UnsupportedSqlExecution;
     var context = root.context;
     context.setting_admin = true;
     const bytes = try root.server.source.systemCatalog(a, context, .{ .sql_routine_snapshot = request });
@@ -119,7 +119,7 @@ pub const Owner = struct {
         return (@as(*Owner, @ptrCast(@alignCast(raw)))).lookupCast(source, target, context, true, true);
     }
     fn lookupCast(self: *Owner, source: local.sql_scalar.Type, target: local.sql_scalar.Type, context: catalog.casts.Context, dynamic: bool, execute: bool) !?*const native.bindings.Resolved {
-        if (!self.root.server.source.vtable.supports_sql_casts) return null;
+        if (!self.root.server.source.supports(.sql_casts)) return null;
         const casts = @import("../../../system_catalog/casts.zig");
         const Binding = @import("../session/prepared.zig").Binding;
         try self.root.context.ensureActive();

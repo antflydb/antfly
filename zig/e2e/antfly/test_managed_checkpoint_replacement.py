@@ -34,6 +34,7 @@ from conftest import AUTH_BOOTSTRAP_PASSWORD, DEFAULT_ANTFLY_BIN, resolve_binary
 from e2e_scheduler import e2e_resource
 from helpers import wait_until, write_private_fixture
 from recovery_files import assert_no_cleartext, embedded_markers
+from test_backup_restore import _quepaxa_backend
 from test_managed_enrollment import (
     ManagedEnrollmentCluster,
     _binary_hex,
@@ -122,10 +123,10 @@ def _ready(cluster, group, voters, *, after=0, ballot=None):
     latest = {}
 
     def observe():
-        leader = cluster.metadata_leader_id_once(request_timeout_s=1)
-        if leader is None:
+        worker = cluster.metadata_work_owner_once(request_timeout_s=1)
+        if worker is None:
             return None
-        stores = cluster.metadata_snapshot(leader - 1)["stores"]
+        stores = cluster.metadata_snapshot(worker)["stores"]
         reports = [
             (int(store["store_id"]), status)
             for store in stores
@@ -196,7 +197,7 @@ def _enroll(cluster, psycopg):
     )
     with psycopg.connect(
         host=cluster.host,
-        port=cluster.pgwire_ports[cluster.current_metadata_leader() - 1],
+        port=cluster.pgwire_ports[cluster.wait_for_metadata_work_owner()],
         dbname="default",
         user=_ADMIN[0],
         password=_ADMIN[1],
@@ -492,7 +493,9 @@ def _prepare(cluster, psycopg):
     )
 
 
-@pytest.fixture
+@pytest.fixture(
+    params=[pytest.param({"backend": "raft"}, id="raft"), _quepaxa_backend()]
+)
 @e2e_resource("antfly_process")
 def managed_checkpoint_replacement(request, tmp_path, monkeypatch):
     psycopg = pytest.importorskip("psycopg")
@@ -525,8 +528,9 @@ def managed_checkpoint_replacement(request, tmp_path, monkeypatch):
                 self.enrolled = {}
                 super()._start()
 
-        cluster = Cluster(str(binary), root_parent=tmp_path)
+        cluster = Cluster(str(binary), root_parent=tmp_path, **request.param)
         try:
+            assert cluster.backend == request.param["backend"]
             if os.environ.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") == "1":
                 device = tmp_path.stat().st_dev
                 assert all(
@@ -622,10 +626,11 @@ def test_ballot_waits_for_successor_reports_at_the_measured_term(monkeypatch):
             ]
         )
 
-        def metadata_leader_id_once(self, **kwargs):
-            return 1
+        def metadata_work_owner_once(self, **kwargs):
+            return 0
 
         def metadata_snapshot(self, index):
+            assert index == 0
             return next(self.samples)
 
     def poll(observe, **kwargs):
@@ -676,11 +681,11 @@ class _Operator:
             body["generation"] = previous["generation"]
         listener = None
         if action not in ("enroll", "refresh", "preview"):
-            leader = cluster.current_metadata_leader()
+            worker = cluster.current_metadata_worker_id()
             listener = (
-                leader,
-                cluster.metadata_admin_urls[leader - 1],
-                cluster.meta_control_urls[leader - 1],
+                worker,
+                cluster.metadata_admin_urls[worker - 1],
+                cluster.meta_control_urls[worker - 1],
             )
         result = self.case._cli(
             action,

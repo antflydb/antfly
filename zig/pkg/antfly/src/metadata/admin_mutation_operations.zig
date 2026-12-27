@@ -33,9 +33,7 @@ pub const Source = struct {
         ) anyerror!metadata_api.CatalogGroupRetirementValidation,
         trigger_reallocate: *const fn (*anyopaque) anyerror!void,
         upsert_schema_progress: *const fn (*anyopaque, std.mem.Allocator, metadata_table_manager.SchemaProgressRecord) anyerror!void,
-        upsert_restore_progress: *const fn (*anyopaque, std.mem.Allocator, metadata_table_manager.RestoreProgressRecord) anyerror!void,
-        remove_restore_progress: *const fn (*anyopaque, std.mem.Allocator, metadata_table_manager.RestoreProgressIdentity) anyerror!void,
-        sync_restore_progress: *const fn (*anyopaque, std.mem.Allocator, metadata_table_manager.RestoreProgressSync) anyerror!void,
+        sync_restore_progress: *const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, metadata_table_manager.RestoreProgressSync) anyerror!void,
     };
 };
 
@@ -90,8 +88,7 @@ pub const Operations = struct {
         request: operation.RequestContext,
         record: metadata_table_manager.RestoreProgressRecord,
     ) !void {
-        try request.ensureActive();
-        try self.source.vtable.upsert_restore_progress(self.source.ptr, alloc, record);
+        try self.syncRestoreProgress(alloc, request, .{ .upserts = &.{record} });
     }
 
     pub fn removeRestoreProgress(
@@ -100,8 +97,7 @@ pub const Operations = struct {
         request: operation.RequestContext,
         identity: metadata_table_manager.RestoreProgressIdentity,
     ) !void {
-        try request.ensureActive();
-        try self.source.vtable.remove_restore_progress(self.source.ptr, alloc, identity);
+        try self.syncRestoreProgress(alloc, request, .{ .removals = &.{identity} });
     }
 
     pub fn syncRestoreProgress(
@@ -111,7 +107,7 @@ pub const Operations = struct {
         sync: metadata_table_manager.RestoreProgressSync,
     ) !void {
         try request.ensureActive();
-        try self.source.vtable.sync_restore_progress(self.source.ptr, alloc, sync);
+        try self.source.vtable.sync_restore_progress(self.source.ptr, alloc, request, sync);
     }
 };
 
@@ -150,17 +146,7 @@ test "metadata admin mutations reject canceled work before reaching their source
             self.calls += 1;
         }
 
-        fn upsertRestoreProgress(ptr: *anyopaque, _: std.mem.Allocator, _: metadata_table_manager.RestoreProgressRecord) !void {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            self.calls += 1;
-        }
-
-        fn removeRestoreProgress(ptr: *anyopaque, _: std.mem.Allocator, _: metadata_table_manager.RestoreProgressIdentity) !void {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            self.calls += 1;
-        }
-
-        fn syncRestoreProgress(ptr: *anyopaque, _: std.mem.Allocator, _: metadata_table_manager.RestoreProgressSync) !void {
+        fn syncRestoreProgress(ptr: *anyopaque, _: std.mem.Allocator, _: operation.RequestContext, _: metadata_table_manager.RestoreProgressSync) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.calls += 1;
         }
@@ -175,8 +161,6 @@ test "metadata admin mutations reject canceled work before reaching their source
             .validate_group_retirement = FakeSource.validateGroupRetirement,
             .trigger_reallocate = FakeSource.triggerReallocate,
             .upsert_schema_progress = FakeSource.upsertSchemaProgress,
-            .upsert_restore_progress = FakeSource.upsertRestoreProgress,
-            .remove_restore_progress = FakeSource.removeRestoreProgress,
             .sync_restore_progress = FakeSource.syncRestoreProgress,
         },
     } };

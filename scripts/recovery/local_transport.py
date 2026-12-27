@@ -54,16 +54,22 @@ def managed_cases(*variants, columns=False):
     return {"test_managed_enrollment": tests}
 
 
+# Exercise both catalog engines with Raft data voters. Preserve the original
+# catch-up IDs for Raft. Replacement adds a fourth, independently enrolled root.
 MANAGED_CHECKPOINTS = {
     **managed_cases(
-        "document-field-roles-strict-pq-catchup",
-        "relational-aes-strict-pq-compacted-catchup",
+        *(
+            variant + suffix
+            for variant in (
+                "document-field-roles-strict-pq-catchup",
+                "relational-aes-strict-pq-compacted-catchup",
+            )
+            for suffix in ("", "-quepaxa")
+        )
     ),
-    # The replacement drill uses four enrolled roots to publish, verify the
-    # archive and reopen on a new three-voter membership.
     "test_managed_checkpoint_replacement": {
-        "test_managed_checkpoint_owner_seals_surviving_voter": (None,),
-        "test_managed_checkpoint_replacement_cold_reopen": (None,),
+        "test_managed_checkpoint_owner_seals_surviving_voter": ("raft", "quepaxa"),
+        "test_managed_checkpoint_replacement_cold_reopen": ("raft", "quepaxa"),
     },
 }
 SNAPSHOT_FOCUS = "managed-snapshot-tls"
@@ -1633,7 +1639,7 @@ def qualify_focused(
         env["ANTFLY_TLS_CLIENT_BIN"] = str(tools["antfly_client"])
     if focus == ISSUER_FOCUS:
         env["ANTFLY_ISSUER_PROXY"] = str(tools["proxy"])
-    if focus in (
+    if matrix is MANAGED_CHECKPOINTS or focus in (
         REPLICA_FOCUS,
         SESSION_FOCUS,
         CONTINUITY_FOCUS,

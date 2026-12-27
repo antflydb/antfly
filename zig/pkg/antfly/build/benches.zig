@@ -323,6 +323,9 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     lsm_backend_bench_compare_step.dependOn(&b.addInstallArtifact(lsm_backend_bench_compare, .{}).step);
 
     const wal_bench_wal_mod = makeStorageBenchModule(b, wal_bench_root, optimize, native_bench_options, antfly_imports);
+    // Server fixtures also reach voter_wal through the storage test root.
+    // Keep that file and its types in a single module.
+    wal_bench_wal_mod.addImport("quepaxa", quepaxa_mod);
     const quepaxa_wal_test = b.createModule(.{
         .root_source_file = b.path("bench/consensus/wal_recovery_test.zig"),
         .target = target,
@@ -331,14 +334,6 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     });
     quepaxa_wal_test.addImport("wal", wal_bench_wal_mod);
     quepaxa_wal_test.addImport("quepaxa", quepaxa_mod);
-    const voter_wal_mod = b.createModule(.{
-        .root_source_file = b.path("pkg/antfly/src/quepaxa/voter_wal.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    voter_wal_mod.addImport("antfly_runtime_fs", antfly_imports.runtime_fs);
-    voter_wal_mod.addImport("quepaxa", quepaxa_mod);
-    quepaxa_wal_test.addImport("quepaxa_voter_wal", voter_wal_mod);
     const run_quepaxa_wal_test = b.addRunArtifact(b.addTest(.{
         .root_module = quepaxa_wal_test,
         .filters = &.{"QuePaxa "},

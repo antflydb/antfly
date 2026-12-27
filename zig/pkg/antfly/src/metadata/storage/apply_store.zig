@@ -6687,7 +6687,7 @@ const CheckpointCatalogDispatch = if (builtin.is_test) struct {
 
     pub fn systemCatalog(self: *Self, a: std.mem.Allocator, context: Context, call: Call) anyerror![]u8 {
         if (call != .change_managed_checkpoint) return error.InvalidCatalogMutation;
-        return @import("../service.zig").changeManagedCheckpoint(self, a, context, call.change_managed_checkpoint);
+        return @import("../catalog_store_root.zig").changeManagedCheckpoint(self, a, context, call.change_managed_checkpoint);
     }
 
     const PreviewTransport = struct {
@@ -20356,7 +20356,7 @@ test "relational integrity restore staging cancellation survives snapshots witho
         .members = &.{},
         .restore_reservation = proof,
     };
-    try std.testing.expect((try ApplyStore.successorIdentityTxn(placement_scratch.allocator(), &txn, group_id, @splat('1'), genesis, placed_table, placed_range)) == null);
+    try std.testing.expect((try ApplyStore.successorApplicationTxn(placement_scratch.allocator(), &txn, group_id, @splat('1'), genesis, placed_table, placed_range)) == null);
     try applyRestoreStagingForTest(&restored, &txn, group_id, .{ .id = plan.id, .action = .canceled, .expected_revision = 2, .receipt = .{
         .group_id = 701,
         .range_id = 701,
@@ -22301,6 +22301,48 @@ test "metadata HA proof policy verifies complete replacement chains and forbids 
     try std.testing.expectError(error.InvalidMetadataSnapshot, store.buildMetadataSnapshotTxn(a, &txn, group, null));
 }
 
+test "schema validation publication preserves replacement fences across snapshot and standby recovery" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const path = try std.fmt.allocPrint(scratch, ".zig-cache/tmp/{s}/replacement", .{tmp.sub_path});
+    var store = try ApplyStore.init(a, .{ .root_dir = path });
+    defer store.deinit();
+    const group = group_ids.main_metadata_group_id;
+    const cluster = "0123456789abcdef0123456789abcdef".*;
+    try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = cluster });
+    var txn = try store.store.beginWriteTxn();
+    defer txn.abort();
+    var buf: [192]u8 = undefined;
+    const activation: topology_protocol.Activation = .{ .version = topology_protocol.store_root_replacement_version, .incarnation = cluster, .member_count = 3, .membership_fingerprint = @splat(7) };
+    try txn.put(try ApplyStore.topologyActivationKeyForGroup(&buf, group), try std.json.Stringify.valueAlloc(scratch, activation, .{}));
+    // Root IDs need not sort in generation order.
+    var roots: [3]store_root_enrollment.Identity = undefined;
+    for (&roots, [_]u8{ 5, 2, 9 }) |*root, id| {
+        const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(id));
+        root.* = .{ .metadata_incarnation = cluster, .node_id = 1, .store_id = 1, .root_incarnation = id, .public_key = pair.public_key.toBytes() };
+        try txn.put(try store_root_enrollment.key(&buf, group, 1, id), try std.json.Stringify.valueAlloc(scratch, root.*, .{}));
+    }
+    for (roots, 0..) |root, gen| {
+        const link: store_root_enrollment.Authority = .{ .origin = 5, .generation = gen, .successor = if (gen == 2) null else roots[gen + 1] };
+        try txn.put(try store_root_enrollment.authorityKey(&buf, group, 1, root.root_incarnation), try std.json.Stringify.valueAlloc(scratch, link, .{}));
+    }
+    _ = try store.buildMetadataSnapshotTxn(scratch, &txn, group, null);
+    try std.testing.expect(!try store.validateHotStandbyRootEnrollments(&txn));
+    for ([_]store_root_enrollment.Authority{
+        .{ .origin = 5, .generation = 1 },
+        .{ .origin = 5, .generation = 2, .successor = roots[2] },
+        .{ .origin = 5, .generation = 1, .successor = roots[0] },
+    }) |bad| {
+        try txn.put(try store_root_enrollment.authorityKey(&buf, group, 1, 2), try std.json.Stringify.valueAlloc(scratch, bad, .{}));
+        try std.testing.expectError(error.InvalidMetadataSnapshot, store.buildMetadataSnapshotTxn(scratch, &txn, group, null));
+        try std.testing.expectError(error.InvalidMetadataHACheckpoint, store.validateHotStandbyRootEnrollments(&txn));
+    }
+}
+
 test "schema validation publication rejects foreign classical enrollments in snapshots and standby checkpoints" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -23858,6 +23900,13 @@ pub const ApplyStore = struct {
             };
             _ = try self.requireTopologyActivationTxn(&txn, descriptor.group_id, version);
         }
+        if (authority_changed) {
+            _ = try self.requireTopologyActivationTxn(&txn, descriptor.group_id, topology_protocol.store_root_replacement_version);
+            _ = self.validateHotStandbyRootEnrollments(&txn) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => return err,
+                else => return error.InvalidMetadataHAEffect,
+            };
+        }
         pending_root.verify(self.alloc, &txn, descriptor.group_id) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => return err,
             else => return error.InvalidMetadataHAEffect,
@@ -24032,20 +24081,23 @@ pub const ApplyStore = struct {
         const prefix = try store_root_enrollment.prefix(&buf, group);
         var cursor = try txn.openCursor();
         defer cursor.close();
-        var history: RootHistory = .{};
-        defer history.incoming.deinit(self.alloc);
+        var chains: RootAuthorityChains = .{};
         var has_pin = false;
         var entry = try cursor.seekAtOrAfter(prefix);
         while (entry) |row| : (entry = try cursor.next()) {
             if (!std.mem.startsWith(u8, row.key, prefix)) break;
-            history.observe(self.alloc, group, row, txn) catch |err| switch (err) {
+            if (chains.observe(self.alloc, group, row, txn) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => return err,
+                else => return error.InvalidMetadataHACheckpoint,
+            }) continue;
+            validateSnapshotRootEnrollment(self.alloc, group, row, txn) catch |err| switch (err) {
                 error.OutOfMemory, error.Canceled => return err,
                 else => return error.InvalidMetadataHACheckpoint,
             };
             if (store_root_enrollment.nativeRestorePqRequiredParent(group, row.key) != null) has_pin = true;
         }
-        history.finish() catch return error.InvalidMetadataHACheckpoint;
-        if (history.successors != 0) {
+        if (chains.rows != chains.reached) return error.InvalidMetadataHACheckpoint;
+        if (chains.rows != 0) {
             _ = self.requireTopologyActivationTxn(txn, group, topology_protocol.store_root_replacement_version) catch |err| switch (err) {
                 error.OutOfMemory, error.Canceled => return err,
                 else => return error.InvalidMetadataHACheckpoint,
@@ -30324,9 +30376,18 @@ pub const ApplyStore = struct {
         const shard = try managedRouteShardTxn(a, txn, group, cut, ordinal);
         const replicas = try a.alloc(store_root_enrollment.Identity, shard.cohort.replicas.len);
         for (replicas, shard.cohort.replicas) |*out, member| out.* = member.identity;
+        var preferred: ?u8 = null;
         const urls: []const ?[]const u8 = if (request.include_data_urls) endpoints: {
             const resolved = try a.alloc(?[]const u8, replicas.len);
-            for (replicas, resolved) |identity, *url| url.* = try self.managedDataUrlTxn(a, txn, group, identity);
+            const nodes = try shard.cohort.voterIds(a);
+            const roster = metadata_table_manager.voterSetFingerprint(nodes, null);
+            var leader: managed_cohort.LeaderObservation = .{};
+            for (replicas, resolved) |identity, *url| {
+                url.* = try self.managedDataUrlTxn(a, txn, group, identity);
+                if (url.* != null)
+                    try observeManagedVoterTxn(a, txn, group, shard.authority.binding().group_id, identity, nodes.len, roster, &leader);
+            }
+            preferred = leader.preferredVoter(nodes);
             break :endpoints resolved;
         } else &.{};
         return .{
@@ -30340,6 +30401,7 @@ pub const ApplyStore = struct {
             .scope = cut.scope,
             .replicas = replicas,
             .data_urls = urls,
+            .preferred_voter = preferred,
             .sql_authority = cut.sql_authority,
             .grant_authority = if (request.include_grant_authority) cut.grantAuthority() else null,
         };
@@ -30542,6 +30604,27 @@ pub const ApplyStore = struct {
             .endpoints = endpoints,
             .shards = shards,
         };
+    }
+
+    /// Read just the named range at the same cut as its enrollment and
+    /// endpoint, even on a store hosting many unrelated ranges.
+    fn observeManagedVoterTxn(
+        a: std.mem.Allocator,
+        txn: *docstore.DocStore.Txn,
+        group: u64,
+        data_group: u64,
+        identity: store_root_enrollment.Identity,
+        count: usize,
+        roster: metadata_table_manager.VoterSetFingerprint,
+        observation: *managed_cohort.LeaderObservation,
+    ) !void {
+        const address = try ReportAddress.active(a, txn, group, identity.store_id);
+        const report = (try readStoreGroupReportTxn(a, txn, group, address, data_group, false)) orelse return;
+        // The listing indexes runtime and consensus components together.
+        // A newly mounted file can report its runtime before joining Raft.
+        if (report.group_statuses.len == 0) return;
+        if (report.group_statuses.len != 1) return error.InvalidCatalogRecord;
+        observation.observeReport(identity.node_id, count, roster, report.group_statuses[0]);
     }
 
     fn managedDataUrlTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, identity: store_root_enrollment.Identity) !?[]const u8 {
@@ -33787,18 +33870,11 @@ pub const ApplyStore = struct {
         const revision = (try stagingGet(&txn, try catalogRevisionKeyForGroup(&buf, group))) orelse return error.CheckpointActivationChanged;
         if (revision.len != @sizeOf(u64)) return error.InvalidCatalogRecord;
         const catalog_revision = std.mem.readInt(u64, revision[0..8], .little);
-        var leader: checkpoint_rollout.LeaderObservation = .{};
+        var leader: managed_cohort.LeaderObservation = .{};
         for (retained.members.replicas) |member| {
             const store = try self.requireManagedFileStoreTxn(&txn, group, member.identity);
             defer metadata_table_manager.freeStore(self.alloc, store);
-            const address = try ReportAddress.active(a, &txn, group, store.store_id);
-            const report = (try readStoreGroupReportTxn(a, &txn, group, address, data_group, false)) orelse continue;
-            if (report.group_statuses.len != 1) return error.InvalidCatalogRecord;
-            const status = report.group_statuses[0];
-            const matches_roster = status.local_leader and status.local_voter and status.voter_set_known and
-                status.voter_count == nodes.len and std.meta.eql(roster, status.voter_set_fingerprint) and
-                !status.joint_consensus and !status.transition_pending and status.raft_applied_index != 0;
-            leader.observe(status.raft_term, if (matches_roster) member.identity.node_id else null);
+            try observeManagedVoterTxn(a, &txn, group, data_group, member.identity, nodes.len, roster, &leader);
         }
         const cut: checkpoint_activation.Cut = .{
             .metadata_incarnation = cluster,
@@ -33928,7 +34004,7 @@ pub const ApplyStore = struct {
         const nodes = try next.voterIds(a);
         const roster = metadata_table_manager.voterSetFingerprint(nodes, null);
         const cut = decision.cut;
-        var leader: checkpoint_rollout.LeaderObservation = .{};
+        var leader: managed_cohort.LeaderObservation = .{};
         for (next.replicas) |member| {
             const id = member.identity;
             const address = try ReportAddress.active(a, txn, group, id.store_id);
@@ -37886,17 +37962,19 @@ pub const ApplyStore = struct {
                 if (report.group_statuses.len != 1) return error.IndexOwnerReceiptChanged;
                 const status = report.group_statuses[0];
                 if (quepaxa_voter_fingerprint) |fingerprint| {
-                    if (!status.local_voter or !status.voter_set_known or !std.mem.eql(u8, &status.voter_set_fingerprint, &fingerprint))
-                        return error.IndexOwnerReceiptChanged;
+                    const report_cut: @import("../store_root_attestation.zig").ReportRequirement = .{ .quepaxa = fingerprint };
+                    if (!report_cut.satisfiedBy(status)) return error.IndexOwnerReceiptChanged;
                     return;
                 }
                 // The report and completed-prefix proof have independent
                 // clocks from the last actual data entry. Recheck both in the
                 // accepting metadata transaction, never synthesize an entry.
                 if (options.completed) |completed| {
-                    if (completed.incarnation == 0 or completed.term == 0 or completed.applied_index == 0 or
-                        status.raft_applied_index < completed.applied_index or status.raft_term < completed.term)
-                        return error.IndexOwnerReceiptChanged;
+                    const report_cut: @import("../store_root_attestation.zig").ReportRequirement = .{ .raft = .{
+                        .term = completed.term,
+                        .index = completed.applied_index,
+                    } };
+                    if (completed.incarnation == 0 or !report_cut.satisfiedBy(status)) return error.IndexOwnerReceiptChanged;
                 }
                 if (cut) |position| {
                     if (status.raft_applied_index < position.raft.index or status.raft_term < position.raft.term) return error.IndexOwnerReceiptChanged;
@@ -43434,6 +43512,36 @@ pub const ApplyStore = struct {
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
         return try self.listTablesTxn(alloc, &txn, group_id);
+    }
+
+    /// Borrow each framed value while visiting the table index. A compact
+    /// planning request must not allocate the complete schema for every row.
+    pub fn listPlanningTables(self: *ApplyStore, a: std.mem.Allocator, group: u64) ![]metadata.TableRecord {
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var prefix_buf: [128]u8 = undefined;
+        const prefix = try tablePrefixForGroup(&prefix_buf, group);
+        var cursor = try txn.openCursor();
+        defer cursor.close();
+        var records: std.ArrayListUnmanaged(metadata.TableRecord) = .empty;
+        errdefer {
+            for (records.items) |record| metadata_table_manager.freeTable(a, record);
+            records.deinit(a);
+        }
+        var entry = try cursor.seekAtOrAfter(prefix);
+        while (entry) |kv| : (entry = try cursor.next()) {
+            if (!std.mem.startsWith(u8, kv.key, prefix)) break;
+            const identity = try borrowTableProjection(kv.value, .snapshot_policy);
+            var key_buf: [160]u8 = undefined;
+            if (!std.mem.eql(u8, kv.key, try tableKeyForGroup(&key_buf, group, identity.table_id))) return error.InvalidMetadataRecord;
+            try records.ensureUnusedCapacity(a, 1);
+            records.appendAssumeCapacity(try metadata_table_manager.clonePlanningTable(a, .{
+                .table_id = identity.table_id,
+                .name = identity.name,
+                .sql_persistence = identity.sql_persistence,
+            }));
+        }
+        return records.toOwnedSlice(a);
     }
 
     /// The cursor lends record bytes; only identities survive each cursor step.
@@ -66445,7 +66553,7 @@ pub const ApplyStore = struct {
         const source_raw = (try stagingGet(txn, try rangeKeyForGroup(&key, group, proof.source_group_id))) orelse return null;
         const source = try decodeRangeRecord(a, source_raw);
         if (source_genesis.value.restore_reservation) |restore| {
-            const owner = (try restoreReplicaOwnerTxn(a, txn, group, source_genesis.value, restore, null)) orelse return null;
+            const owner = (try restoreReplicaOwnerTxn(a, txn, group, source_genesis.value, restore, null, null)) orelse return null;
             if (!owner.published) return null;
         }
         if (source_genesis.value.fk_reservation) |fk| {
@@ -66757,6 +66865,21 @@ pub const ApplyStore = struct {
         restore_origin: ?@import("../../replication/quepaxa_table_identity.zig").RestoreOrigin = null,
     };
 
+    // Only validated scopes reconstructed from the published job reach this
+    // check. Backup restores bind an artifact descriptor. SQL population
+    // replacements must bind the current transaction image, never its base.
+    fn supportsRestoreSuccessor(scope: @FieldType(initial_placement.RestoreOwner, "scope")) bool {
+        // CTAS and materialized views seal a query capture. Only SQL
+        // transaction cohorts have a separate frozen and current image.
+        if (scope.population) |capture| return capture.transaction_rows == null or scope.isCatalogCurrentPopulation();
+        // TRUNCATE replaces the old range with an empty generation. Its
+        // scope binds the predecessor namespace instead of an artifact.
+        // Native reset and schema-only restore use separate loss proofs.
+        if (scope.empty_generation) return scope.native_empty_origin == null and
+            scope.source_namespace.shard_id != 0 and scope.source_namespace.range_id != 0;
+        return !std.mem.allEqual(u8, &scope.source_descriptor_digest, 0);
+    }
+
     fn successorApplicationTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, metadata_group: u64, incarnation: [32]u8, genesis: initial_placement.Genesis, table: metadata.TableRecord, range: metadata.RangeRecord) !?SuccessorApplication {
         const identity = @import("../../replication/quepaxa_table_identity.zig");
         if (genesis.split_reservation) |proof| {
@@ -66766,8 +66889,8 @@ pub const ApplyStore = struct {
             return .{ .id = try identity.splitDestination(metadata_group, incarnation, table.table_id, table.name, proof, range.group_id) };
         }
         if (genesis.restore_reservation) |reservation| {
-            const owner = (try restoreReplicaOwnerTxn(a, txn, metadata_group, genesis, reservation, range)) orelse return null;
-            if (!owner.published or !std.mem.eql(u8, owner.table_name, table.name)) return null;
+            const owner = (try restoreReplicaOwnerTxn(a, txn, metadata_group, genesis, reservation, range, incarnation)) orelse return null;
+            if (!owner.published or !supportsRestoreSuccessor(owner.scope) or !std.mem.eql(u8, owner.table_name, table.name)) return null;
             const origin = try identity.RestoreOrigin.fromScope(owner.scope);
             try origin.validateFor(table.table_id, range.group_id);
             return .{
@@ -66870,13 +66993,13 @@ pub const ApplyStore = struct {
                 try relationOptional(txn, try rangeKeyForGroup(&key, metadata_group, genesis.group_id)) != null) return null;
             break :historical (try retainedRestoreTarget(a, txn, metadata_group, genesis.table_id, genesis.group_id, proof)) orelse return null;
         };
-        if (restored.job.state != .published or restored.job.plan.catalog_binding == null or
+        if (restored.job.state != .published or
             !std.meta.eql(restored.job.plan.expected_incarnation, @as(?[32]u8, incarnation)) or
             restored.target.table.sql_persistence != null) return null;
         const original = restored.target.ranges[restored.range_index];
         const scope = try restore_staging.ownerScope(a, restored.job.plan, restored.job.plan_digest, restored.target, original);
         try scope.validate();
-        if (!scope.isCatalogCurrentPopulation() or scope.target_namespace.shard_id != genesis.group_id or
+        if (!supportsRestoreSuccessor(scope) or scope.target_namespace.shard_id != genesis.group_id or
             scope.target_namespace.table_id != genesis.table_id) return null;
         if (live) |current| {
             const range = current.range;
@@ -67688,11 +67811,11 @@ pub const ApplyStore = struct {
             try stagingGet(&txn, try rangeKeyForGroup(&key, metadata_group, request.group_id)) == null)
             return a.dupe(u8, "null");
         const restore_owner = if (genesis.value.restore_reservation) |proof|
-            (try restoreReplicaOwnerTxn(tmp, &txn, metadata_group, genesis.value, proof, retained_range)) orelse return a.dupe(u8, "null")
+            (try restoreReplicaOwnerTxn(tmp, &txn, metadata_group, genesis.value, proof, retained_range, if (successor) |value| value.plan.metadata_incarnation else null)) orelse return a.dupe(u8, "null")
         else
             null;
         if (successor) |current| if (restore_owner) |owner| {
-            if (!owner.published or !owner.scope.isCatalogCurrentPopulation() or
+            if (!owner.published or !supportsRestoreSuccessor(owner.scope) or
                 !std.meta.eql(current.plan.restore_origin, @as(@TypeOf(current.plan.restore_origin), try @import("../../replication/quepaxa_table_identity.zig").RestoreOrigin.fromScope(owner.scope)))) return error.InvalidInitialPlacement;
         };
         const split_owner: ?initial_placement.SplitOwner = if (genesis.value.split_reservation) |proof| owner: {
@@ -67782,8 +67905,11 @@ pub const ApplyStore = struct {
         return donor;
     }
 
-    fn restoreReplicaOwnerTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, genesis: initial_placement.Genesis, proof: initial_placement.RestoreReservation, retained_range: ?metadata.RangeRecord) !?initial_placement.RestoreOwner {
+    fn restoreReplicaOwnerTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, genesis: initial_placement.Genesis, proof: initial_placement.RestoreReservation, retained_range: ?metadata.RangeRecord, successor_incarnation: ?[32]u8) !?initial_placement.RestoreOwner {
         const restored = (try restorePlacementTargetTxn(a, txn, group, genesis.table_id, genesis.group_id, proof)) orelse return null;
+        // A successor must reproduce the incarnation binding checked by
+        // snapshot recovery. Initial owners can still reopen older jobs.
+        if (successor_incarnation != null and !std.meta.eql(restored.job.plan.expected_incarnation, successor_incarnation)) return null;
         switch (restored.job.state) {
             .importing, .validating, .cutover, .activating, .canceling, .published => {},
             .canceled, .preparing_sources => return null,
@@ -71775,6 +71901,72 @@ fn decodePlacementIntent(alloc: std.mem.Allocator, encoded: []const u8) !raft_re
     return try readPlacementIntent(alloc, encoded, &pos);
 }
 
+test "QuePaxa restore successors accept sealed query captures and reject frozen transaction images" {
+    var scope: @FieldType(initial_placement.RestoreOwner, "scope") = .{
+        .plan_id = @splat(1),
+        .plan_digest = @splat(2),
+        .source_artifact_digest = @splat(0),
+        .source_namespace = .{ .table_id = 0, .shard_id = 0, .range_id = 0 },
+        .target_namespace = .{ .table_id = 4, .shard_id = 5, .range_id = 6 },
+        .target_schema_digest = @splat(3),
+        .population = .{
+            .capture_id = @splat(4),
+            .definition = @splat(5),
+            .source_definition = @splat(6),
+            .target_schema = @splat(3),
+            .principal_instance = @splat(7),
+            .catalog_revision = 8,
+            .write_version = 9,
+            .partition = 5,
+        },
+    };
+    scope.source_artifact_digest = try scope.population.?.digest();
+    try scope.validate();
+    try std.testing.expect(ApplyStore.supportsRestoreSuccessor(scope));
+
+    scope.catalog_intent_digest = @splat(10);
+    scope.population.?.transaction_rows = .{
+        .transaction = @splat(11),
+        .generation_nonce = @splat(4),
+        .source_rows = 1,
+        .rows = 1,
+        .content = @splat(12),
+    };
+    scope.source_artifact_digest = try scope.population.?.digest();
+    try scope.validate();
+    try std.testing.expect(ApplyStore.supportsRestoreSuccessor(scope));
+    scope.population.?.transaction_rows.?.image = .frozen;
+    scope.source_artifact_digest = try scope.population.?.digest();
+    try scope.validate();
+    try std.testing.expect(!ApplyStore.supportsRestoreSuccessor(scope));
+}
+
+test "QuePaxa restore successors distinguish TRUNCATE from native empty origins" {
+    var scope: @FieldType(initial_placement.RestoreOwner, "scope") = .{
+        .plan_id = @splat(1),
+        .plan_digest = @splat(2),
+        .source_artifact_digest = @splat(0),
+        .source_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
+        .target_namespace = .{ .table_id = 4, .shard_id = 5, .range_id = 6 },
+        .target_schema_digest = @splat(3),
+        .empty_generation = true,
+    };
+    try scope.validate();
+    try std.testing.expect(ApplyStore.supportsRestoreSuccessor(scope));
+
+    scope.native_empty_origin = .{ .lost_source = .{
+        .checkpoint_digest = @splat(4),
+        .source = .{ .physical_root_incarnation = 7, .table_id = 1, .shard_id = 2, .range_id = 3, .data_generation = 8 },
+    } };
+    try scope.validate();
+    try std.testing.expect(!ApplyStore.supportsRestoreSuccessor(scope));
+
+    scope.source_namespace = .{ .table_id = 0, .shard_id = 0, .range_id = 0 };
+    scope.native_empty_origin = .{ .schema_only_snapshot = .{ .manifest_digest = @splat(5), .schema_digest = @splat(3), .source_table_id = 1 } };
+    try scope.validate();
+    try std.testing.expect(!ApplyStore.supportsRestoreSuccessor(scope));
+}
+
 test "metadata raft apply store QuePaxa repair reaches the last pool on a bounded page" {
     const a = std.testing.allocator;
     const catalog = group_ids.main_metadata_group_id;
@@ -75465,47 +75657,55 @@ fn freeMetadataSnapshotRows(alloc: std.mem.Allocator, rows: []const docstore.Own
     alloc.free(rows);
 }
 
-// Authority records share the enrollment namespace. Each non-origin must
-// have exactly one incoming edge. Strict generation increments rule out
-// cycles, so this check remains linear even after repeated replacements.
-const RootHistory = struct {
-    incoming: std.AutoHashMapUnmanaged(struct { store: u64, root: u128 }, void) = .empty,
-    successors: usize = 0,
+// Authority rows share the enrollment prefix. Walk each replacement chain
+// once from its origin. Counting the rows also rejects detached tails.
+const RootAuthorityChains = struct {
+    rows: usize = 0,
+    reached: usize = 0,
 
-    fn finish(self: *const RootHistory) !void {
-        if (self.incoming.count() != self.successors) return error.InvalidMetadataSnapshot;
-    }
-
-    fn observe(self: *RootHistory, a: std.mem.Allocator, group: u64, row: anytype, values: anytype) !void {
+    fn observe(self: *@This(), a: std.mem.Allocator, group: u64, row: anytype, values: anytype) !bool {
         var buf: [192]u8 = undefined;
         const prefix = try store_root_enrollment.authorityPrefix(&buf, group);
-        if (!std.mem.startsWith(u8, row.key, prefix)) return validateSnapshotRootEnrollment(a, group, row, values);
-        const suffix = row.key[prefix.len..];
-        if (suffix.len != 49 or suffix[16] != ':') return error.InvalidMetadataSnapshot;
-        const store = try std.fmt.parseInt(u64, suffix[0..16], 16);
-        const root = try std.fmt.parseInt(u128, suffix[17..], 16);
+        if (!std.mem.startsWith(u8, row.key, prefix)) return false;
+        self.rows += 1;
+        const address = row.key[prefix.len..];
+        if (address.len != 49 or address[16] != ':') return error.InvalidMetadataSnapshot;
+        const store = try std.fmt.parseInt(u64, address[0..16], 16);
+        const root = try std.fmt.parseInt(u128, address[17..], 16);
         if (!std.mem.eql(u8, row.key, try store_root_enrollment.authorityKey(&buf, group, store, root))) return error.InvalidMetadataSnapshot;
-        const parsed = try std.json.parseFromSlice(store_root_enrollment.Authority, a, row.value, .{});
-        defer parsed.deinit();
-        const link = parsed.value;
-        if (link.origin == 0 or ((link.generation == 0) != (link.origin == root))) return error.InvalidMetadataSnapshot;
-        if (link.generation != 0) self.successors += 1;
-        const current = try store_root_enrollment.Identity.decodeRecord(a, try values.get(try store_root_enrollment.key(&buf, group, store, root)));
-        const next = link.successor orelse {
-            if (link.generation == 0) return error.InvalidMetadataSnapshot;
-            return;
-        };
-        try next.validate();
-        if (!current.sameStore(next) or next.root_incarnation == root) return error.InvalidMetadataSnapshot;
-        const enrolled = try store_root_enrollment.Identity.decodeRecord(a, try values.get(try store_root_enrollment.key(&buf, group, store, next.root_incarnation)));
-        if (!enrolled.matchesClaim(next)) return error.InvalidMetadataSnapshot;
-        const raw = try values.get(try store_root_enrollment.authorityKey(&buf, group, store, next.root_incarnation));
-        const child = try std.json.parseFromSlice(store_root_enrollment.Authority, a, raw, .{});
-        defer child.deinit();
-        if (child.value.origin != link.origin or child.value.generation != try std.math.add(u64, link.generation, 1)) return error.InvalidMetadataSnapshot;
-        if ((try self.incoming.getOrPut(a, .{ .store = store, .root = next.root_incarnation })).found_existing) return error.InvalidMetadataSnapshot;
+        const first = try std.json.parseFromSlice(store_root_enrollment.Authority, a, row.value, .{});
+        defer first.deinit();
+        if (first.value.generation != 0) return true;
+        if (root == 0 or first.value.origin != root or first.value.successor == null) return error.InvalidMetadataSnapshot;
+        const raw = try ApplyStore.relationOptional(values, try store_root_enrollment.key(&buf, group, store, root)) orelse return error.InvalidMetadataSnapshot;
+        const origin = try store_root_enrollment.Identity.decodeRecord(a, raw);
+        if (origin.store_id != store or origin.root_incarnation != root) return error.InvalidMetadataSnapshot;
+        var current = first.value;
+        self.reached += 1;
+        while (current.successor) |next| {
+            try next.validate();
+            if (!origin.sameStore(next)) return error.InvalidMetadataSnapshot;
+            const enrollment = try ApplyStore.relationOptional(values, try store_root_enrollment.key(&buf, group, store, next.root_incarnation)) orelse return error.InvalidMetadataSnapshot;
+            if (!(try store_root_enrollment.Identity.decodeRecord(a, enrollment)).matchesClaim(next)) return error.InvalidMetadataSnapshot;
+            const bytes = try ApplyStore.relationOptional(values, try store_root_enrollment.authorityKey(&buf, group, store, next.root_incarnation)) orelse return error.InvalidMetadataSnapshot;
+            const link = try std.json.parseFromSlice(store_root_enrollment.Authority, a, bytes, .{});
+            defer link.deinit();
+            if (link.value.origin != root or link.value.generation != try std.math.add(u64, current.generation, 1)) return error.InvalidMetadataSnapshot;
+            current = link.value;
+            self.reached += 1;
+        }
+        return true;
     }
 };
+
+fn extendsRootAuthority(a: std.mem.Allocator, previous: []const u8, next: []const u8) !bool {
+    const before = try std.json.parseFromSlice(store_root_enrollment.Authority, a, previous, .{});
+    defer before.deinit();
+    const after = try std.json.parseFromSlice(store_root_enrollment.Authority, a, next, .{});
+    defer after.deinit();
+    return before.value.origin == after.value.origin and before.value.generation == after.value.generation and
+        before.value.successor == null and after.value.successor != null;
+}
 
 fn validateSnapshotRootEnrollment(alloc: std.mem.Allocator, group: u64, row: anytype, values: anytype) !void {
     const suffix: ?[]const u8 = if (std.mem.endsWith(u8, row.key, store_root_enrollment.pq_key_suffix))
@@ -75559,12 +75759,7 @@ fn retainsRootEnrollment(alloc: std.mem.Allocator, key: []const u8, previous: []
     // A terminal record may acquire a successor once. Never rewrite a
     // published edge, change ancestry, or return to a terminal record.
     if (std.mem.indexOf(u8, key, ":store-root-enrollment:authority:") != null) {
-        const old = try std.json.parseFromSlice(store_root_enrollment.Authority, alloc, previous, .{});
-        defer old.deinit();
-        const updated = try std.json.parseFromSlice(store_root_enrollment.Authority, alloc, next, .{});
-        defer updated.deinit();
-        return old.value.successor == null and updated.value.successor != null and
-            old.value.origin == updated.value.origin and old.value.generation == updated.value.generation;
+        return extendsRootAuthority(alloc, previous, next);
     }
     const parent = store_root_enrollment.recordParent(key) orelse return false;
     if (key.len != parent.len) return false;
@@ -75591,6 +75786,8 @@ fn requireSnapshotRetainsEnrollments(alloc: std.mem.Allocator, group: u64, exist
 fn checkSnapshotEnrollmentRows(alloc: std.mem.Allocator, group: u64, existing: []const docstore.OwnedKVPair, incoming: anytype) !void {
     var buf: [256]u8 = undefined;
     const prefix = try store_root_enrollment.prefix(&buf, group);
+    var authority_buf: [96]u8 = undefined;
+    const authority_prefix = try store_root_enrollment.authorityPrefix(&authority_buf, group);
     var file_buf: [96]u8 = undefined;
     const file_prefix = try managed_file.prefix(&file_buf, group);
     var cohort_buf: [128]u8 = undefined;
@@ -75672,6 +75869,10 @@ fn checkSnapshotEnrollmentRows(alloc: std.mem.Allocator, group: u64, existing: [
                 const next = try snapshotSelinuxAuthority(alloc, row.value);
                 if (next.epoch < old.epoch or (next.epoch == old.epoch and !std.meta.eql(next.active, old.active)))
                     return error.InvalidMetadataSnapshot;
+                continue;
+            }
+            if (std.mem.startsWith(u8, row.key, authority_prefix)) {
+                if (!try extendsRootAuthority(alloc, prior.value, row.value)) return error.InvalidMetadataSnapshot;
                 continue;
             }
             if (std.mem.startsWith(u8, row.key, prefix)) {
@@ -75837,8 +76038,7 @@ fn validateMetadataSnapshotRowsAt(alloc: std.mem.Allocator, group_id: u64, rows:
         }
     };
     var reference_reader: ReferenceReader = .{ .values = &seen };
-    var history: RootHistory = .{};
-    defer history.incoming.deinit(alloc);
+    var chains: RootAuthorityChains = .{};
     const root_enrollment_prefix = try store_root_enrollment.prefix(&root_enrollment_buf, group_id);
     for (rows) |row| {
         if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
@@ -75847,12 +76047,16 @@ fn validateMetadataSnapshotRowsAt(alloc: std.mem.Allocator, group_id: u64, rows:
             continue;
         }
         if (!std.mem.startsWith(u8, row.key, root_enrollment_prefix)) continue;
-        history.observe(alloc, group_id, row, &reference_reader) catch |err| switch (err) {
+        if (chains.observe(alloc, group_id, row, &reference_reader) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidMetadataSnapshot,
+        }) continue;
+        validateSnapshotRootEnrollment(alloc, group_id, row, &reference_reader) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidMetadataSnapshot,
         };
     }
-    try history.finish();
+    if (chains.rows != chains.reached) return error.InvalidMetadataSnapshot;
     try validateQuePaxaPlacementSnapshot(alloc, group_id, rows, &seen, cancelled);
     validateSchemaReaderSnapshotCut(alloc, group_id, rows, &seen, cancelled) catch |err| switch (err) {
         error.OutOfMemory, error.SnapshotBuildCancelled => return err,
@@ -106503,7 +106707,7 @@ test "SQL logical replication installation metadata worker discovers the exact c
         }
     };
     const source: Source = .{ .store = &restored };
-    const driver: CaptureWorker.Driver = .{ .ptr = &restored, .execute = Source.noOwner };
+    const driver: CaptureWorker.Driver = .{ .ptr = &restored, .methods = .{ .execute = Source.noOwner } };
     var cursor: ?installation.Address = null;
     try CaptureWorker.step(a, source, driver, &cursor, .{ .setting_admin = true });
     try std.testing.expectEqual(addr, cursor.?);
@@ -108064,8 +108268,8 @@ fn runManagedHiddenTableRecovery() !void {
         slow_uri: []const u8 = "",
         slow_started: std.atomic.Value(bool) = .init(false),
         pause_captured_follower: std.atomic.Value(bool) = .init(false),
+        next_tick_ns: u64 = 0,
         release_slow: std.Io.Event = .unset,
-        progress_rounds: u32 = 0,
         mutex: std.Io.Mutex = .init,
         batch: ?[]u8 = null,
 
@@ -108097,12 +108301,13 @@ fn runManagedHiddenTableRecovery() !void {
             return true;
         }
 
-        fn tick(tap: *@This(), ranges: *[3]DataRuntime.ManagedRaftRanges) !void {
-            // This fixture campaigns voter one explicitly. Allow it to
-            // retransmit while the other two drain the authenticated peer
-            // queue. Poll count on a slow worker is not an election clock.
-            tap.progress_rounds +%= 1;
-            for (ranges, 0..) |*owned, i| try owned.runRound(i == 0 and tap.progress_rounds % 10 == 0);
+        fn tick(tap: *@This(), ranges: []DataRuntime.ManagedRaftRanges) !void {
+            // Drive ready messages promptly. Advancing the election on
+            // every poll turns a delayed disk write into a spurious election.
+            const now = @import("antfly_platform").time.monotonicNs();
+            const advance = now >= tap.next_tick_ns;
+            if (advance) tap.next_tick_ns = now +| @import("../../raft/runtime_loop.zig").RuntimeCadence.default_raft_tick_ms * std.time.ns_per_ms;
+            for (ranges) |*owned| try owned.runRound(advance);
             try tap.io.sleep(.fromMilliseconds(2), .awake);
         }
 
@@ -108461,6 +108666,8 @@ fn runManagedHiddenTableRecovery() !void {
         try std.testing.expectEqual(.ok, server_owner.managedFileRangeNext(cursor, &budget, &check, Checker.consume));
         try std.testing.expectEqual(@as(usize, 2), check.seen);
     }
+    var recovery_step: []const u8 = "cohort election";
+    errdefer std.log.warn("managed recovery fixture failed during {s}", .{recovery_step});
     const first_host = hosts[0].?;
     const follower = second_replicas[1].identity;
     const heartbeat: raft_engine.core.Message = .{ .msg_type = .heartbeat, .from = follower.node_id, .to = voter_ids[0] };
@@ -108474,24 +108681,25 @@ fn runManagedHiddenTableRecovery() !void {
     try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, first_host.stepFromCohort(second_group, follower, forbidden));
     try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, first_host.raft.host.step(second_group, heartbeat));
     try first_host.raft.host.campaignGroup(second_group);
-    for (0..240) |_| {
+    for (0..2400) |_| {
         if (first_host.raft.host.isLocalLeader(second_group) and tap.slow_started.load(.acquire)) break;
         try tap.tick(&mounted_ranges);
     }
     try std.testing.expect(tap.slow_started.load(.acquire));
     try std.testing.expect(first_host.raft.host.isLocalLeader(second_group));
+    recovery_step = "cohort replication";
     const replicated = "put:cohort=encrypted-replicated-projection";
     var accepted: ?u64 = null;
     try first_host.raft.host.proposeWithReceipt(second_group, replicated, &accepted);
     const committed = accepted orelse return error.TestUnexpectedResult;
-    for (0..240) |_| {
+    for (0..2400) |_| {
         if (hosts[2].?.replica.wal.completedAppliedIndex() >= committed) break;
         try tap.tick(&mounted_ranges);
     }
     try std.testing.expectEqual(committed, hosts[2].?.replica.wal.completedAppliedIndex());
     try std.testing.expect(hosts[1].?.replica.wal.completedAppliedIndex() < committed);
     tap.release_slow.set(io);
-    for (0..240) |_| {
+    for (0..2400) |_| {
         if (hosts[1].?.replica.wal.completedAppliedIndex() >= committed) break;
         try tap.tick(&mounted_ranges);
     }
@@ -108526,7 +108734,7 @@ fn runManagedHiddenTableRecovery() !void {
     try std.testing.expectEqual(committed, (try hosts[2].?.replica.projection.latestBatch(second_group)).?.commit_index);
     var after_restart: ?u64 = null;
     try first_host.raft.host.proposeWithReceipt(second_group, "put:cohort=restarted-channel", &after_restart);
-    for (0..240) |_| {
+    for (0..2400) |_| {
         if (hosts[2].?.replica.wal.completedAppliedIndex() >= after_restart.?) break;
         try tap.tick(&mounted_ranges);
     }
@@ -108579,7 +108787,7 @@ fn runManagedHiddenTableRecovery() !void {
 
     var after_reroute: ?u64 = null;
     try first_host.raft.host.proposeWithReceipt(second_group, "put:cohort=shared-listener", &after_reroute);
-    for (0..240) |_| {
+    for (0..2400) |_| {
         if (hosts[2].?.replica.wal.completedAppliedIndex() >= after_reroute.?) break;
         try tap.tick(&mounted_ranges);
     }
@@ -108597,7 +108805,7 @@ fn runManagedHiddenTableRecovery() !void {
     while (first_host.replica.wal.completedAppliedIndex() < 5) {
         var padding: ?u64 = null;
         try first_host.raft.host.proposeWithReceipt(second_group, "put:pad=before-native", &padding);
-        for (0..240) |_| {
+        for (0..2400) |_| {
             if (first_host.replica.wal.completedAppliedIndex() >= padding.?) break;
             try tap.tick(&mounted_ranges);
         }
@@ -108727,7 +108935,7 @@ fn runManagedHiddenTableRecovery() !void {
     try std.testing.expectError(error.ManagedRowOutsideRange, hosts[1].?.replica.requireEntry(.{ .entry_type = .normal, .term = 1, .index = 20, .data = mixed_bytes }));
     try mounted_ranges[0].proposeRows(second_group, author, mutations, &native_index);
     try std.testing.expectError(error.Forbidden, first_host.raft.host.proposeWithReceipt(second_group, row_bytes, &after_reroute));
-    for (0..240) |_| {
+    for (0..2400) |_| {
         if (hosts[1].?.replica.wal.completedAppliedIndex() >= native_index.? and hosts[2].?.replica.wal.completedAppliedIndex() >= native_index.?) break;
         try tap.tick(&mounted_ranges);
     }
@@ -108753,7 +108961,7 @@ fn runManagedHiddenTableRecovery() !void {
     replaced.prefix.replica_epoch += 1;
     try std.testing.expectError(error.NotLeader, mounted_ranges[0].pollRead(a, &replaced, grant, "replicated-row", true));
     try std.testing.expect((try mounted_ranges[0].pollRead(a, &barrier, grant, "replicated-row", true)) == .pending);
-    for (0..240) |_| {
+    for (0..2400) |_| {
         try tap.tick(&mounted_ranges);
         switch (try mounted_ranges[0].pollRead(a, &barrier, grant, "replicated-row", true)) {
             .pending => {},
@@ -108770,7 +108978,7 @@ fn runManagedHiddenTableRecovery() !void {
     {
         var ranged_barrier = try mounted_ranges[0].beginRead(second_group, native_index.?, "replicated-row");
         defer mounted_ranges[0].cancelRead(ranged_barrier);
-        for (0..240) |_| {
+        for (0..2400) |_| {
             try tap.tick(&mounted_ranges);
             if (try mounted_ranges[0].pollRelationalRangeRead(a, &ranged_barrier, grant, .{
                 .lower = .{ .key = "replicated-row" },
@@ -108802,13 +109010,14 @@ fn runManagedHiddenTableRecovery() !void {
         try std.testing.expectEqualStrings(private_value, reopened.private_value.?.bytes);
     }
 
+    recovery_step = "checkpoint transfer";
     const relational_mount = mounted_ranges[0].mounts.get(second_group).?;
     const file = relational_mount.physical_file.?;
     const receipt = (try file.appliedReceipt()) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(native_index.?, receipt.index);
     const archive_path = try std.fs.path.join(scratch, &.{ root_parent, "relational-owner-checkpoint.afe" });
     // Leave the third voter with a known leader but behind the offered cut.
-    for (0..240) |_| {
+    for (0..2400) |_| {
         if (hosts[2].?.raft.host.leaderId(second_group) == voter_ids[0] and
             hosts[2].?.replica.wal.durable_hard_state.current_term == first_host.replica.wal.durable_hard_state.current_term) break;
         try tap.tick(&mounted_ranges);
@@ -108817,14 +109026,9 @@ fn runManagedHiddenTableRecovery() !void {
     defer tap.pause_captured_follower.store(false, .release);
     var checkpoint_marker: ?u64 = null;
     try first_host.raft.host.proposeWithReceipt(second_group, "put:checkpoint-fixture=transferred", &checkpoint_marker);
-    // Deliver and authenticate the surviving pair's append and its reply
-    // between election ticks. Only these two nodes may advance the cut.
-    for (0..2400) |turn| {
+    for (0..2400) |_| {
         if (first_host.replica.wal.completedAppliedIndex() >= checkpoint_marker.?) break;
-        const tick = turn % 10 == 9;
-        try mounted_ranges[0].runRound(tick);
-        try mounted_ranges[1].runRound(tick);
-        try io.sleep(.fromMilliseconds(2), .awake);
+        try tap.tick(mounted_ranges[0..2]);
     } else return error.TestUnexpectedResult;
     try std.testing.expect(hosts[2].?.replica.wal.completedAppliedIndex() < checkpoint_marker.?);
     const checkpoint_index = first_host.replica.wal.completedAppliedIndex();
@@ -109361,9 +109565,10 @@ fn runManagedHiddenTableRecovery() !void {
             try std.testing.expectEqualStrings(private_value, mounted_row.private_value.?.bytes);
         }
     }
+    recovery_step = "checkpoint restart";
     var after_live_checkpoint: ?u64 = null;
     try first_host.raft.host.proposeWithReceipt(second_group, "put:checkpoint-fixture=replicated-after-restart", &after_live_checkpoint);
-    for (0..240) |_| {
+    for (0..2400) |_| {
         if (hosts[2].?.replica.wal.completedAppliedIndex() >= after_live_checkpoint.?) break;
         try tap.tick(&mounted_ranges);
     } else return error.TestUnexpectedResult;
@@ -109466,11 +109671,16 @@ fn runManagedHiddenTableRecovery() !void {
         last_registration = registration;
     }
     const ready = (try store.managedTableReadiness(group, readiness)).?;
+    const reads = @import("../../system_catalog/replicated_reads.zig");
+    const admin: @import("antfly_local_sources").api_operation.RequestContext = .{ .setting_admin = true };
+    const ready_json = try reads.project(&store, scratch, group, null, admin, .{ .managed_table_readiness = readiness });
+    try std.testing.expectEqualDeep(ready, try std.json.parseFromSliceLeaky(managed_birth.Ready, scratch, ready_json, .{}));
     try std.testing.expectEqual(@as(u32, 2), ready.ranges);
     try std.testing.expectEqual(@as(u32, 6), ready.copies);
     try std.testing.expectEqual(second_pending.definition.policy.catalog_epoch, ready.catalog_epoch);
     try std.testing.expect((try store.managedTableReadiness(group, .{ .table_id = readiness.table_id, .policy_id = @splat(99) })) == null);
     const route_key = std.fmt.bytesToHex("replicated-row", .lower);
+    recovery_step = "route publication";
     const point: managed_birth.PointRouteRequest = .{ .target = .{ .table = second_request.logical_name }, .key_hex = &route_key };
     try std.testing.expect((try store.managedTablePointRouteJson(scratch, group, point)) == null);
 
@@ -109533,6 +109743,7 @@ fn runManagedHiddenTableRecovery() !void {
     }
 
     try std.testing.expect(endpoints_route.grant_authority == null);
+    try std.testing.expect(endpoints_route.preferred_voter == null);
     public_point.include_grant_authority = true;
     const coordinator_json = (try store.managedTablePointRouteJson(scratch, group, public_point)).?;
     const coordinator = try std.json.parseFromSliceLeaky(managed_birth.PointRoute, scratch, coordinator_json, .{});
@@ -109573,7 +109784,7 @@ fn runManagedHiddenTableRecovery() !void {
     try mounted_ranges[0].proposePointRows(point_route, author, routed_mutations, &routed_index);
     var routed_read = try mounted_ranges[0].beginPointRead(point_route, routed_index.?, "routed-row");
     defer mounted_ranges[0].cancelRead(routed_read);
-    for (0..240) |_| {
+    for (0..2400) |_| {
         try tap.tick(&mounted_ranges);
         switch (try mounted_ranges[0].pollRead(a, &routed_read, grant, "routed-row", true)) {
             .pending => {},
@@ -109711,6 +109922,9 @@ fn runManagedHiddenTableRecovery() !void {
         try receiver.managedTableSealControl(group, ready, true);
         try std.testing.expectEqualDeep(expected_enrollment, (try receiver.managedTableEnrollmentStatus(group, enrollment_request)).?);
         try std.testing.expectEqualStrings(point_json, (try receiver.managedTablePointRouteJson(scratch, group, point)).?);
+        const status_json = try reads.project(&receiver, scratch, group, null, admin, .{ .managed_table_enrollment_status = enrollment_request });
+        try std.testing.expectEqualDeep(expected_enrollment, try std.json.parseFromSliceLeaky(managed_birth.EnrollmentStatus, scratch, status_json, .{}));
+        try std.testing.expectEqualStrings(point_json, try reads.project(&receiver, scratch, group, null, admin, .{ .managed_table_point_route = point }));
         try std.testing.expect((try receiver.getTable(a, group, second_table.table_id)) == null);
     }
     const revision_update: managed_birth.GrantRevisionUpdate = .{
@@ -110124,6 +110338,7 @@ fn runManagedHiddenTableRecovery() !void {
     const rotation_selection: provisioner.CohortSelection = .{ .cut = stage_input.cut, .manifest_sha256 = rotation_checkpoint_digest };
     const rotation_path = try rotation_reader.cohortRotationPath(scratch, rotation_selection, stage_input.sequence);
     const ordinary_path = try rotation_reader.cohortGenerationPath(scratch, rotation_selection);
+    recovery_step = "cohort rotation";
     const selected_before_rotation = try rotation_reader.readCohortSelection(a, io, rotation.plan);
     var stale_input = candidate_input;
     stale_input.hard_state.commit_index = checkpoint_index + 1;

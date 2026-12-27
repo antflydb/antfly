@@ -1672,7 +1672,7 @@ pub const Adapter = struct {
 
     fn startConnection(raw: *anyopaque, a: std.mem.Allocator, identity: wire.Identity, request: wire.Request) !void {
         const self: *Adapter = @ptrCast(@alignCast(raw));
-        if (!self.server.source.vtable.supports_sql_command_ownership) return;
+        if (!self.server.source.supports(.sql_command_ownership)) return;
         const credential: *Credential = @ptrCast(@alignCast(identity.context));
         if (credential.trusted_identity) |admitted| {
             // A federated principal can administer its publication without
@@ -1681,7 +1681,9 @@ pub const Adapter = struct {
             if (admitted.live_user_manager == null or admitted.user_instance_id == null) return;
         }
         var job: Job = .{ .adapter = self, .alloc = a, .credential = credential, .request = request, .kind = .notification_connect };
-        try self.dispatch(&job);
+        // Notification discovery reads the catalog before ReadyForQuery.
+        // A missing quorum here cannot have run a client statement.
+        self.dispatch(&job) catch |err| return @import("antfly_local_sources").sql_errors.commandAdmissionError(err);
     }
 
     fn hasNotifications(_: *anyopaque, identity: wire.Identity) bool {
@@ -3563,10 +3565,15 @@ const Credential = struct {
     notification_observation: @import("../notifications/hub.zig").Observation = .{},
 
     fn ensureNativeConnection(self: *Credential, server: *http.ApiHttpServer, identity_value: ?http.AuthenticatedIdentity, request: wire.Request) !?[32]u8 {
-        if (!server.source.vtable.supports_sql_command_ownership) return null;
+        // Startup, notifications, DISCARD and ordinary commands all acquire
+        // or renew the same wire identity before executing their own work.
+        // Scope this mapping to connection admission. Later session writes
+        // may already follow an application effect.
+        const admissionError = @import("antfly_local_sources").sql_errors.commandAdmissionError;
+        if (!server.source.supports(.sql_command_ownership)) return null;
         if (self.native_connection) |id| {
             const store = server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
-            try @import("../session/connections.zig").keepWireAlive(store, server.alloc, id, http.transactionPrincipal(identity_value) orelse return error.Unauthorized, server.localSessionNodeId(), try server.sql_connection_admission.executionInstance(server.embedding_provider_runtime.io), @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, server.cfg.session_ttl_ns);
+            @import("../session/connections.zig").keepWireAlive(store, server.alloc, id, http.transactionPrincipal(identity_value) orelse return error.Unauthorized, server.localSessionNodeId(), try server.sql_connection_admission.executionInstance(server.embedding_provider_runtime.io), @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, server.cfg.session_ttl_ns) catch |err| return admissionError(err);
             return id;
         }
         const store = server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
@@ -3576,7 +3583,7 @@ const Credential = struct {
         const id = @import("../execution/resource_routing.zig").encode(server.localSessionNodeId(), random);
         const principal = http.transactionPrincipal(identity_value) orelse return error.Unauthorized;
         const now_ms = @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms;
-        _ = try @import("../session/connections.zig").mutate(store, .{ .create = .{
+        _ = @import("../session/connections.zig").mutate(store, .{ .create = .{
             .id = id,
             .principal = principal,
             .owner_node_id = server.localSessionNodeId(),
@@ -3586,7 +3593,7 @@ const Credential = struct {
             .namespace = request.namespace orelse "public",
             .baseline = request.setting_baseline orelse &.{},
             .principal_instance = try http.sqlPrincipalInstance(server, identity_value),
-        } }, principal, server.localSessionNodeId(), now_ms);
+        } }, principal, server.localSessionNodeId(), now_ms) catch |err| return admissionError(err);
         self.native_connection = id;
         return id;
     }
@@ -4077,7 +4084,7 @@ const Job = struct {
 
     fn runDiscard(self: *Job) !void {
         const server = self.adapter.server;
-        if (!server.source.vtable.supports_sql_command_ownership) return;
+        if (!server.source.supports(.sql_command_ownership)) return;
         var user: ?http.AuthenticatedIdentity = try self.credential.identity(server.alloc);
         defer user.?.deinit(server.alloc);
         const id = (try self.credential.ensureNativeConnection(server, user, self.request)) orelse return;
@@ -4124,6 +4131,15 @@ const Job = struct {
             return;
         }
         const managed_write = try @import("../../../pgwire/session_commands.zig").managedWrite(self.alloc, self.request.statement);
+        self.runStatement(managed_write) catch |err| {
+            if (managed_write) |request| if (request.returnsReceipt())
+                return @import("../execution/managed_relation.zig").receiptReadError(err);
+            return err;
+        };
+    }
+
+    fn runStatement(self: *Job, managed_write: ?@import("../../../pgwire/session_commands.zig").ManagedWrite) !void {
+        const profile = self.adapter.server.tenantProfile();
         if (profile != null and managed_write != null) return error.Forbidden;
         const statement = if (managed_write) |request| request.statement else self.request.statement;
         if (managed_write != null and (self.request.session_id != null or self.request.copy_input or
@@ -4287,7 +4303,10 @@ const Job = struct {
         errdefer if (command_scope.failed(identity, null) catch true) {
             if (self.request.diagnostics) |diagnostic| diagnostic.transaction_status = .failed;
         };
-        const native_connection = if (self.kind == .execute and profile == null) try self.credential.ensureNativeConnection(server, identity, self.request) else null;
+        const native_connection = if (self.kind == .execute and profile == null)
+            try self.credential.ensureNativeConnection(server, identity, self.request)
+        else
+            null;
         if (native_connection) |id| {
             connection_lease = try server.sql_connection_admission.acquire(server.alloc, server.embedding_provider_runtime.io, .init(id, self.credential.sessionPrincipal()));
             if (try command_scope.start(server, context, identity, &connection_lease.?, .{ .statement = self.request.statement, .parameters = self.request.parameters, .database = self.request.database }))
@@ -5905,7 +5924,7 @@ const GuardedCatalog = struct {
     fn catalogTypes(self: *GuardedCatalog, alloc: std.mem.Allocator, conditions: []const catalog.Condition) ![]const system.Type {
         const domain = @import("antfly_local_sources").system_catalog_domain;
         const server = self.authority.server orelse return &system.types;
-        if (!server.source.vtable.supports_sql_types) return &system.types;
+        if (!server.source.supports(.sql_types)) return &system.types;
         // Driver startup frequently probes a known builtin OID.
         for (conditions) |condition| if (condition.op == .eq and std.mem.eql(u8, condition.column, "oid") and condition.value == .integer and condition.value.integer < 16384) return &system.types;
         const context = try self.authority.context();

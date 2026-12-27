@@ -502,7 +502,7 @@ root. The runner launches fresh Raft/Raft and QuePaxa/QuePaxa clusters for
 each scenario. Keep the selected executable unchanged throughout the run.
 
 ```bash
-(cd zig && zig build antfly -Doptimize=ReleaseFast -Dstrip=true)
+(cd zig && python3 tools/run_bounded_zig_build.py -- build antfly -Dstrip=true)
 cd zig/e2e/antfly
 uv run --with PyYAML python replication_matrix.py \
   --binary ../../zig-out/bin/antfly --report ../../.zig-cache/replication-matrix.json
@@ -514,6 +514,10 @@ pairs, or any route without a paired success, except for the eight explicit
 data gateway rejections in [the checker](replication_matrix.py). These require
 a paired assertion of the expected error and must have no successful response.
 Every scenario must contribute a common operation on the same role.
+The catalog lifecycle scenario requires seven metadata operations and four
+data gateway operations on both engines. Exercising a route only through
+one listener cannot satisfy the other listener's check.
+
 The runner atomically replaces the report at startup and after each teardown.
 Only passing cases contribute observations. During the run, `matrix.passed`
 stays false and `matrix.pytest_exit_code` is null. An interruption leaves
@@ -535,7 +539,12 @@ loading, SQL population and lock recovery, collation rename, security
 labels, role grants and revocation, publication capture, schema evolution,
 guarded document views, materialized views, catalog lifecycle, temporary
 table isolation after an owner crash, catalog failover during TEMP close,
-rolling restarts and tenant isolation. The changefeed cases check expiry
+rolling restarts and tenant isolation. The online merge scenarios interrupt
+snapshot transfer with an active graph index or a DAG whose cycle authority
+is on the receiver or a third shard. The foreign-key cases check retained
+references after owner crashes and a lost release reply. Donor-owned DAG
+authority and five-voter recovery run separately in the QuePaxa suite.
+The changefeed cases check expiry
 after losing the catalog worker and distinguish a delayed quota report
 from confirmed storage pressure.
 The enrichment tests hold a provider response across a worker handoff,
@@ -605,6 +614,15 @@ routes with a paired rejection and no paired success in this run. An
 incidental 4xx during a retry contributes to neither count. For example,
 the distributed inference and vector migration scenarios check disabled
 personal connections and single-owner storage operations this way.
+
+The checker also compares explicitly asserted catalog outcomes in
+`matched_outcomes`. The store-root scenario requires a pending status read
+before enrollment and a confirmed receipt after a lost reply. Recovery cases
+require a schema conflict with unknown submission status and distinguish an
+acknowledged DAG cycle rejection from an unconfirmed abort. An unknown write
+can still commit. Neither a setup request nor an incidental 409 or 503 can
+satisfy these checks. Every operation still needs the ordinary paired
+success or its declared rejection.
 
 Use this inventory to find missing workloads. A 2xx response establishes
 route reachability. The scenario assertions establish the promised result,
@@ -778,7 +796,12 @@ with ML-DSA-87, SecP384r1MLKEM1024 and X25519MLKEM768. Set
 The tests check negotiated TLS 1.3, SecP384r1MLKEM1024 and
 TLS_AES_256_GCM_SHA384 on successful requests through local listeners.
 They cover Raft metadata checkpoint upload, hosted agents, data failover
-and QuePaxa cold and rolling issuer changes. HAProxy terminates TLS and
+and QuePaxa cold and rolling issuer changes. Both data profiles open a
+SQL connection on one gateway and send a statement through another.
+The issuing gateway must receive the forwarded request over its advertised
+HTTPS endpoint. Every catalog listener must serve authenticated capability
+and head reads. Discovery can stop at the first suitable coordinator.
+HAProxy terminates TLS and
 forwards HTTP to loopback peers. Deployment checks must cover each actual
 proxy leg and client identity separately.
 
@@ -797,9 +820,9 @@ PYTHONPATH="$PWD/py/packages/embedded/src" uv run --project zig/e2e/antfly pytho
 ```
 
 Set `ANTFLY_PQ_OPENSSL_LIBRARY` to the absolute path of the OpenSSL 3.5+
-libcrypto matching `ANTFLY_PQ_OPENSSL`. The 59 server cases cover 18 OAuth issuer checks,
+libcrypto matching `ANTFLY_PQ_OPENSSL`. The 61 server cases cover 18 OAuth issuer checks,
 10 enrollment and historical verifier checks, 10 ingress and peer checks,
-two managed checkpoint transfers, two standby connections, one S3 restore
+four managed checkpoint transfers, two standby connections, one S3 restore
 and 16 lake cases. The runner also launches the embedded archive test
 separately. Adding `--openssl-library` selects two signed native recovery
 cases. Each signed case runs a cold restore and reconciles the published
@@ -807,8 +830,8 @@ generation with simulated GCS and ZIP copies.
 
 The runner uses fresh local identities and rejects skipped, repeated,
 missing and unexpected cases. Accept the report only when the command
-exits successfully. The JSON lists 62 passed cases with signed recovery
-or 60 without, UTC timestamps, issuer and relay measurements and tool digests.
+exits successfully. The JSON lists 64 passed cases with signed recovery
+or 62 without, UTC timestamps, issuer and relay measurements and tool digests.
 With `--openssl-library`, the JSON includes `signed_recovery`. The
 metadata coordinator reports four elapsed times from a monotonic clock.
 The runner rejects missing, repeated, nonpositive or inconsistent timings.

@@ -898,6 +898,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "relational index publication admission requires its own coordinated decoder floor",
             "source receipt admission preserves",
             "logical collection admission preserves",
+            "catalog receipt activation binds",
+            "catalog root control observes",
             "SQL logical replication capture receipts",
             "SQL logical replication installation waits",
             "relational index publication and other enrolled proof policies",
@@ -1095,22 +1097,24 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     b.step("antfly-rewrite-generated-name-admission-test", "Verify primary-key rewrite naming guard recovery and frozen intent binding")
         .dependOn(&addFilteredTestRunArtifact(b, rewrite_name_admission_tests).step);
-    const relation_command_test_mod = b.createModule(.{
-        .root_source_file = b.path("pkg/antfly/src/metadata/relation_reconciliation_command.zig"),
+    const relation_test_mod = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly/src/metadata_relation_reconciliation_test_root.zig"),
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, relation_command_test_mod, true);
-    const relation_command_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = relation_command_test_mod, .filters = &.{"system catalog relation"} });
+    test_imports.configure(b, relation_test_mod, true);
+    const relation_command_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+        .root_module = relation_test_mod,
+        .filters = &.{"metadata.relation_reconciliation_command.test."},
+    });
     b.step("system-catalog-reconciliation-command-test", "Verify bounded catalog control framing and decoder/activation floors")
         .dependOn(&b.addRunArtifact(relation_command_tests).step);
-    const relation_worker_test_mod = b.createModule(.{
-        .root_source_file = b.path("pkg/antfly/src/metadata/relation_reconciliation_worker.zig"),
-        .target = target,
-        .optimize = optimize,
+    const relation_worker_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+        .root_module = relation_test_mod,
+        .filters = &.{"metadata.relation_reconciliation_worker.test."},
     });
-    test_imports.configure(b, relation_worker_test_mod, true);
-    const relation_worker_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = relation_worker_test_mod, .filters = &.{ "relation reconciliation worker", "relation publication preparation", "relation publication proof pool" } });
     b.step("system-catalog-reconciliation-worker-test", "Verify bounded publication preparation and capability-preserving coordinator scheduling")
         .dependOn(&b.addRunArtifact(relation_worker_tests).step);
     const relation_coordinator_tests = b.addTest(.{
@@ -1282,6 +1286,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "system catalog schema validation reads bind projection and never serialize authority",
         "system catalog schema validation recovery token binds immutable metadata table and plan identity without granting authority",
         "system catalog schema validation admission waits for known nonsends with one prepared identity and never retries uncertainty",
+        "system catalog schema validation observes late admission without replay and rejects foreign receipts",
         "system catalog schema validation administrative observations use the read transport without weakening authority",
         "system catalog read identity avoids diagnostic inventories and fences replacement",
     }) |required| schema_submission_audit.addArgs(&.{ "--filter", required });
@@ -1967,6 +1972,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "restore job store is idempotent and fenced",
             "native encrypted restore jobs retain immutable archive",
             "restore admission recovers generated identity",
+            "restore admission fences queued controls",
             "restore admission missing row",
             "restore expiry preserves durable ownership",
             "restore idempotency keys are scoped by principal and resource",
@@ -4336,9 +4342,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "HTTP published native inventory follows normal public table permissions",
             "HTTP managed table principal issues live document and typed SQL point grants",
             "managed point read requires a service credential",
+            "managed point ambiguous writes",
             "managed relational range stream",
             "managed coordinator retries only definitely unsubmitted writes",
+            "managed point routing requires an unambiguous",
             "managed point write rechecks the admission cut",
+            "managed point progress follows checkpoint replacement",
+            "managed point write budget is shared",
             "managed write recovery requires the original committed decision",
             "managed cohort peer envelopes",
             "managed cohort activation requires a valid response from every voter",
@@ -4394,7 +4404,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         }),
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
-    // This root also runs both testInitialFkHiddenPlacement cases.
+    // Initial FK placement exercises the catalog and storage apply paths
+    // together and exceeds the default 16 MiB main stack in Debug.
     if (optimize == .debug) managed_raft_recovery_tests.stack_size = 32 * 1024 * 1024;
     // The full recovery root links the physical storage and inference
     // libraries. Proof fixtures only need enrollment and transport code.
@@ -5329,6 +5340,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "store-root readiness returns only an exact durable v17 activation",
             "metadata node registration distinguishes definite decoder preflight from unknown rejection",
             "extension lifecycle proposal",
+            "metadata.server.",
         },
         .test_runner = .{
             .path = b.path("pkg/antfly-embedded/src/test_runner.zig"),
@@ -5338,6 +5350,151 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const run_lib_metadata_service_tests = addFilteredTestRunArtifact(b, lib_metadata_service_tests);
     const lib_metadata_service_test_step = b.step("antfly-metadata-service-test", "Run metadata service/control-loop integration tests");
     lib_metadata_service_test_step.dependOn(&run_lib_metadata_service_tests.step);
+
+    const catalog_contract_tests = b.addTest(.{
+        .name = "catalog-contract-tests",
+        .root_module = antfly_test_mod,
+        .filters = &.{
+            "every catalog operation declares",
+            "catalog delegation binds",
+            "SQL scope retirement population forwarding",
+            "SQL pgwire native catalog forwarding",
+            "SQL database defaults read authority",
+            "routed table mutation ",
+
+            "catalog routing preserves",
+            "batch routing admission proves no attempt",
+            "httpx owned response ",
+            "retained read client admission retries",
+            "retained read client preserves canonical",
+            "retained read client never replays",
+            "read admission never downgrades",
+            "metadata mutation topology avoids diagnostics",
+            "data raft ordered history hosted endpoints",
+            "catalog backed router",
+            "managed point write budget",
+            "managed write recovery requires",
+            "managed point read requires a service credential",
+            "managed point ambiguous writes",
+            "managed point route admission",
+            "managed coordinator retries only definitely unsubmitted writes",
+            "catalog admission separates",
+            "catalog admission authenticates internal work",
+            "catalog capabilities intersect",
+            "catalog negotiation ignores",
+            "metadata public api server carries auth",
+            "metadata server joins the admin listener",
+            // Selection is audited per filter. Name the independent checks
+            // so one imported module cannot mask a missing sibling.
+            "catalog maintenance bounds reconciliation",
+            "catalog maintenance schedules every applicable workflow",
+            "catalog maintenance pressure scan",
+            "catalog publication preserves",
+            "metadata service status reflects reconcile lease ownership",
+            "catalog client binds",
+            "logical collection admission preserves",
+            "FK generation proof decoder gates",
+            "catalog receipt activation binds",
+            "catalog root control observes",
+            "store-root enrollment status is a body-bound admin read",
+            "SQL pgwire native metadata system catalog distinguishes preflight",
+            "catalog retirement resolves",
+            "catalog recovery binds",
+            "hosted catalog rejects scheduling hints",
+            "hosted catalog sizes routed and colocated",
+            "hosted catalog propagates peer TLS requirements",
+            "hosted catalog derives SQL peer deadlines",
+            "hosted catalog routes retained credentials",
+            "metadata SQL session routing",
+            "publication receipt admission ",
+            "publication report checks roster",
+            "subscription receipt RPC snapshot attestation requires",
+            "subscription receipt RPC binds internal service",
+            "backup cohort admission waits",
+            "backup cohort ambiguous publication",
+            "api session maintenance fences publication",
+            "api session maintenance skips revoked",
+            "catalog restore dispatch recovers after a failed wake",
+            "catalog restore dispatch proves native authority",
+            "catalog restore progress cannot lose",
+            "catalog restore progress suspends an original assignment",
+            "catalog CDC schedule separates shutdown",
+            "catalog CDC schedule resumes separate scans",
+            "catalog CDC schedule checks assignment and cancellation",
+            "SQL scope retirement population job admission",
+            "restore admission fences queued controls",
+            "catalog restore workers keep",
+            "restore worker authority is fenced",
+            "restore worker authority is forwarded",
+            "restore job observation authorizes",
+            "catalog table callbacks ",
+            "authoritative catalog mutation boundaries",
+            "stamped catalog mutations retain",
+            "direct index deletion rejects extension-owned indexes",
+            "direct index creation rejects extension-owned index names",
+            "direct schema update rejects extension-owned data shapes",
+            "catalog routing disposition is authority scoped",
+            "catalog watch preserves the full cursor",
+            "catalog watch separates readiness from routing",
+            "catalog watch recognizes the three extension projections",
+            "catalog convergence respects the first fence",
+            "catalog convergence blocks restoring ranges",
+            "catalog convergence observes the dropped identity",
+            "catalog convergence recovers transient reads",
+            "catalog convergence observes progress during the read",
+            "api http server dispatches extension lifecycle mutations",
+            "api http server serves extension catalog reads",
+            "extension lifecycle materializes",
+            "extension lifecycle drops",
+            "httpx antfly schema update returns full table status after projection",
+            "httpx schema patch merges at the authority",
+            "httpx schema validation pins authoritative",
+            "schema projection detects",
+            "schema projection expectation uses",
+            "api http server create table with local writes",
+            "catalog creation keeps the same recovery handle",
+            "initial foreign-key create distinguishes unknown admission",
+            "FK publication distinguishes unavailable preflight",
+            "api http server serves table create and drop",
+            "api http server table visibility helper prefers",
+            "api http server drop table observes metadata absence",
+            "api http server retries only pre-admission public table drop failures",
+            "catalog receipt observation ",
+            "catalog journal recovers an exact outcome",
+            "catalog journal recovers SQL DDL before preview",
+            "catalog index drop reads",
+            "metadata lifecycle reconciles hidden generation",
+            "metadata http server maps source split merge doc identity conflicts",
+            "metadata extension operations stop canceled requests",
+        },
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    const run_catalog_contract_tests = addFilteredTestRunArtifact(b, catalog_contract_tests);
+    run_catalog_contract_tests.addArg("--require-no-skips");
+    // RemoteMetadataSource is exercised by the data consumer root. Keep
+    // both roots in the same parity gate with independently audited filters.
+    const catalog_remote_tests = @import("linked_tests.zig").add(b, .{
+        .name = "catalog-remote-contract-tests",
+        .root_module = data_consumer_module,
+        .filters = &.{
+            "remote metadata mutation",
+            "remote metadata status source advertises exact table drop",
+            "remote metadata routing negotiation",
+            "remote metadata source retains mutation authority",
+            "remote metadata source restore staging",
+            "remote metadata changefeed port",
+            "remote policy publication",
+            "remote metadata neutral counter",
+            "remote metadata source pins read affinity",
+            "privacy remote mutation forwarding",
+        },
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    const run_catalog_remote_tests = catalog_remote_tests.run(b);
+    run_catalog_remote_tests.addArg("--require-no-skips");
+    const catalog_contract_step = b.step("antfly-catalog-contract-test", "Verify shared catalog dispatch, admission, capabilities and recovery");
+    catalog_contract_step.dependOn(&run_catalog_contract_tests.step);
+    catalog_contract_step.dependOn(&run_catalog_remote_tests.step);
 
     const metadata_admission_proof_tests = b.addTest(.{
         .name = "metadata-admission-proof-tests",
@@ -11288,7 +11445,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         // enrichment-compute, and inference provider archives onto that whole family.
         // The metadata storage rotation test opens a checkpoint through the
         // kernel ABI. Both lane A and its storage inventory need the providers.
-        .linked_consumer_tests = std.mem.concat(b.allocator, *std.Build.Step.Compile, &.{ api_tests_addTests_result.linked_consumer_tests, data_tests_addTests_result.linked_consumer_tests, &.{ unit_metadata_tests[0], unit_metadata_baseline_tests[8], lib_metadata_logic_tests.executable, managed_raft_recovery_tests, quepaxa_mounted_tests.executable, mounted_batch_tests.executable, lite_cmd_tests, provisioned_query_visibility_tests.consumer.executable, graph_metric_remote_wire_tests.consumer.executable, lib_standalone_runtime_tests, native_schema_submission_tests.executable, standalone_restore_tests, system_catalog_standalone_tests, vopr_cli, vopr_runtime_regression_tests } }) catch @panic("OOM"),
+        .linked_consumer_tests = std.mem.concat(b.allocator, *std.Build.Step.Compile, &.{ api_tests_addTests_result.linked_consumer_tests, data_tests_addTests_result.linked_consumer_tests, &.{ unit_metadata_tests[0], unit_metadata_baseline_tests[8], lib_metadata_logic_tests.executable, catalog_remote_tests.executable, managed_raft_recovery_tests, quepaxa_mounted_tests.executable, mounted_batch_tests.executable, lite_cmd_tests, provisioned_query_visibility_tests.consumer.executable, graph_metric_remote_wire_tests.consumer.executable, lib_standalone_runtime_tests, native_schema_submission_tests.executable, standalone_restore_tests, system_catalog_standalone_tests, vopr_cli, vopr_runtime_regression_tests } }) catch @panic("OOM"),
     };
 }
 

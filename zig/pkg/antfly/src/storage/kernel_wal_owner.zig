@@ -33,7 +33,7 @@ pub fn open(
 ) callconv(.c) abi.Status {
     out_result.* = .{};
     if (request.version != abi.abi_version) return .invalid_abi;
-    if (!validBool(request.no_sync) or !validBool(request.read_only) or
+    if (!validBool(request.no_sync) or !validBool(request.read_only) or !validBool(request.disable_compression) or
         !validBool(request.model_commit_backend_completions) or request.has_directory_keyring > 2 or
         request.path.ptr == null or request.path.len == 0 or request.path.len > std.math.maxInt(usize))
         return .invalid_argument;
@@ -69,6 +69,7 @@ pub fn open(
             .backend = .lsm,
             .directory_keyring = directory_keyring,
             .no_sync = request.no_sync != 0,
+            .disable_compression = request.disable_compression != 0,
             .read_only = request.read_only != 0,
             .artificial_sync_delay_ns = request.artificial_sync_delay_ns,
             .group_commit_window_ns = request.group_commit_window_ns,

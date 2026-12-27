@@ -64,26 +64,7 @@ pub fn planBegin(prior: ?activation.Cut, cut: activation.Cut) !StartPlan {
     return .{ .result = .{ .collecting = cut }, .needs_proposal = true };
 }
 
-/// Store reports are only hints for choosing an intent. The live participants
-/// must prove their actual leader, term and applied frontier before voting.
-pub const LeaderObservation = struct {
-    term: u64 = 0,
-    leader: ?u64 = null,
-    conflicting_leaders: bool = false,
-
-    pub fn observe(self: *LeaderObservation, term: u64, leader: ?u64) void {
-        if (term == 0 or term < self.term) return;
-        if (term > self.term) self.* = .{ .term = term };
-        const node = leader orelse return;
-        if (self.leader) |prior| self.conflicting_leaders = self.conflicting_leaders or node != prior;
-        self.leader = node;
-    }
-
-    pub fn requireLeader(self: LeaderObservation) !u64 {
-        if (self.conflicting_leaders) return error.CheckpointActivationChanged;
-        return self.leader orelse error.ReadUnavailable;
-    }
-};
+const LeaderObservation = @import("managed_replica_cohort.zig").LeaderObservation;
 
 pub const Command = union(enum) {
     begin: activation.Cut,

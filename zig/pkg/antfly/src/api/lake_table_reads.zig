@@ -20,7 +20,7 @@ const Adapter = @import("sql/execution/execution.zig").Adapter;
 const helpers = @import("http_route_helpers.zig");
 
 pub fn query(alloc: std.mem.Allocator, adapter: *Adapter, target: @import("antfly_local_sources").system_catalog_domain.Target, expected_id: u64, request: helpers.OwnedScanKeysRequest) !?[]u8 {
-    if (!adapter.server.source.vtable.supports_query_definitions) return null;
+    if (!adapter.server.source.supports(.query_definitions)) return null;
     var budget: @import("antfly_local_sources").sql_memory_budget = .{ .backing = alloc, .limit = 64 * 1024 * 1024 };
     const scan_alloc = budget.allocator();
     var arena = std.heap.ArenaAllocator.init(scan_alloc);

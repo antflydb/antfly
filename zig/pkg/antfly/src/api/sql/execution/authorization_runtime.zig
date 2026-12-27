@@ -23,7 +23,7 @@ const Adapter = @import("execution.zig").Adapter;
 const A = std.mem.Allocator;
 
 pub fn principal(root: *Adapter) !?sql.Principal {
-    if (!root.server.cfg.auth_enabled or !root.server.source.vtable.supports_sql_authorization) return null;
+    if (!root.server.cfg.auth_enabled or !root.server.source.supports(.sql_authorization)) return null;
     const identity = root.identity.* orelse return null;
     if (identity.is_internal_service) return null;
     const manager = identity.live_user_manager orelse return null;
@@ -218,7 +218,7 @@ pub const TransactionScope = struct {
         };
         if (count == 0) return null;
         const actor = identity orelse return error.Forbidden;
-        if (!server.source.vtable.supports_sql_authorization) return error.UnsupportedSqlExecution;
+        if (!server.source.supports(.sql_authorization)) return error.UnsupportedSqlExecution;
         const instance = actor.user_instance_id orelse return error.Forbidden;
         const principal_value: sql.Principal = .{ .kind = .user, .instance = instance };
         const entries = try a.alloc(Entry, count);
