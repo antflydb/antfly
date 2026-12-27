@@ -314,7 +314,17 @@ pub const QueryRunner = struct {
     ) !void {
         try self.authorization.check();
         const fn_ptr = self.vtable.authorize_query orelse return;
-        return try fn_ptr(self.ptr, table_name, discovers_tree_roots);
+        const result = fn_ptr(self.ptr, table_name, discovers_tree_roots);
+        try self.authorization.check();
+        return result;
+    }
+
+    // A failed provider or owner call can race withdrawal too. Give the
+    // admission check precedence before an optional probe or model fallback
+    // can treat the original error as recoverable.
+    fn failedRead(self: QueryRunner, err: anyerror) anyerror {
+        self.authorization.check() catch |denied| return denied;
+        return err;
     }
 
     pub fn runQuery(
@@ -324,7 +334,7 @@ pub const QueryRunner = struct {
         query_json: []const u8,
     ) !query_api.QueryResponse {
         try self.authorization.check();
-        var response = try self.vtable.run_query(self.ptr, alloc, table_name, query_json);
+        var response = self.vtable.run_query(self.ptr, alloc, table_name, query_json) catch |err| return self.failedRead(err);
         errdefer response.deinit(alloc);
         try self.authorization.check();
         return response;
@@ -333,7 +343,7 @@ pub const QueryRunner = struct {
     pub fn buildQuery(self: QueryRunner, alloc: std.mem.Allocator, request: metadata_openapi.QueryBuilderRequest, generator: query_builder_agent.GenerationRunner) !metadata_openapi.QueryBuilderResult {
         const build = self.vtable.build_query orelse return error.UnsupportedRetrievalAgentRequest;
         try self.authorization.check();
-        const plan = try build(self.ptr, alloc, request, generator);
+        const plan = build(self.ptr, alloc, request, generator);
         try self.authorization.check();
         return plan;
     }
@@ -349,7 +359,7 @@ pub const QueryRunner = struct {
     ) !KeyPage {
         const fn_ptr = self.vtable.scan_key_page orelse return error.UnsupportedRetrievalAgentRequest;
         try self.authorization.check();
-        var page = try fn_ptr(
+        var page = fn_ptr(
             self.ptr,
             alloc,
             table_name,
@@ -357,7 +367,7 @@ pub const QueryRunner = struct {
             limit,
             filter_query_json,
             exclusion_query_json,
-        );
+        ) catch |err| return self.failedRead(err);
         errdefer page.deinit(alloc);
         try self.authorization.check();
         return page;
@@ -373,7 +383,7 @@ pub const QueryRunner = struct {
         const fn_ptr = self.vtable.probe_incoming_edges orelse
             return error.UnsupportedRetrievalAgentRequest;
         try self.authorization.check();
-        const incoming = try fn_ptr(self.ptr, alloc, table_name, index_name, keys);
+        const incoming = fn_ptr(self.ptr, alloc, table_name, index_name, keys) catch |err| return self.failedRead(err);
         errdefer alloc.free(incoming);
         try self.authorization.check();
         return incoming;
@@ -433,7 +443,10 @@ pub const GenerationRunner = struct {
         messages: []const generating.ChatMessage,
     ) !generating.GenerateResult {
         try self.check();
-        var result = try self.vtable.execute_chain(self.ptr, alloc, chain, messages);
+        var result = self.vtable.execute_chain(self.ptr, alloc, chain, messages) catch |err| {
+            try self.check();
+            return err;
+        };
         errdefer result.deinit();
         try self.check();
         return result;
@@ -702,6 +715,28 @@ fn finishAgentResult(
         return .{ .content_type = "text/event-stream", .body = try alloc.dupe(u8, "") };
     }
     return try encodeAgentResult(alloc, format, result);
+}
+
+/// Optional retrieval probes and research retries may discard operational
+/// failures. A denied or unconfirmed read must stop the entire derivation.
+pub fn isReadPolicyError(err: anyerror) bool {
+    return switch (err) {
+        error.Forbidden,
+        error.Unauthorized,
+        error.AuthorizationChanged,
+        error.StaleAuthorization,
+        error.UnsupportedCredentialFilter,
+        error.RowPolicyAuthenticationRequired,
+        error.RowPolicyDenied,
+        error.RowPolicyCatalogChanged,
+        error.RowPolicyAuthorityUnavailable,
+        error.RowPolicyUnsupported,
+        error.RowPolicyTopologyUnsupported,
+        error.RowPolicyInstallationPending,
+        error.RowPolicyReadersActive,
+        => true,
+        else => false,
+    };
 }
 
 pub const RetryableReadFailure = struct {
@@ -1318,7 +1353,9 @@ fn executeLowered(
             return failAgentResult(alloc, format, &live, err, .retrieval);
         defer alloc.free(query_json);
 
-        const query_hits = cachedProbeResults(candidate_scores, retrieval_query_index, query_json) orelse
+        const cached = cachedProbeResults(runner.authorization, candidate_scores, retrieval_query_index, query_json) catch |err|
+            return failAgentResult(alloc, format, &live, err, .retrieval);
+        const query_hits = cached orelse
             (runQueryAndExtractHits(alloc, arena, runner, table_name, query_json, request.query, retrieval_query.tree_search != null, true) catch |err|
                 return failAgentResult(alloc, format, &live, err, .retrieval));
         var evaluation_hits = query_hits;
@@ -2416,8 +2453,9 @@ fn executeModelTools(
                     continue;
                 }
                 const found = runner.searchWeb(arena, config, args.value.query) catch |err| switch (err) {
-                    error.Forbidden, error.OutOfMemory, error.Canceled, error.Cancelled => return err,
+                    error.OutOfMemory, error.Canceled, error.Cancelled => return err,
                     else => {
+                        if (isReadPolicyError(err)) return err;
                         // Never forward provider response bodies or request config.
                         const feedback = try std.json.Stringify.valueAlloc(arena, .{ .error_message = @errorName(err), .provider = @tagName(config.provider) }, .{});
                         try rejectModelToolCall(arena, steps, live, &history, call, feedback);
@@ -2471,8 +2509,9 @@ fn executeModelTools(
                     },
                 };
                 const page_hit = fetchPage(arena, runner, config, admitted.url) catch |err| switch (err) {
-                    error.Forbidden, error.OutOfMemory, error.Canceled, error.Cancelled => return err,
+                    error.OutOfMemory, error.Canceled, error.Cancelled => return err,
                     else => {
+                        if (isReadPolicyError(err)) return err;
                         // Never forward remote response bodies.
                         const feedback = try std.json.Stringify.valueAlloc(arena, .{ .error_message = @errorName(err), .url = admitted.url }, .{});
                         try rejectModelToolCall(arena, steps, live, &history, call, feedback);
@@ -3200,6 +3239,40 @@ const QueryToolResults = struct {
     summaries: []const metadata_openapi.QueryResult,
 };
 
+// A transport-successful batch can still contain a denied constituent.
+// Validate every result before extracting any hits, snippets, graph paths
+// or aggregate summaries, including those used only for candidate ranking.
+fn queryEvidence(arena: std.mem.Allocator, encoded: []const u8) !QueryResponses {
+    const batch = std.json.parseFromSliceLeaky(QueryResponses, arena, encoded, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch return error.InvalidRetrievalAgentRequest;
+    var failed = false;
+    for (batch.responses orelse &.{}) |response| {
+        if (response.status == 401 or response.status == 403) return error.Forbidden;
+        if (response.status < 200 or response.status >= 300 or response.@"error" != null) failed = true;
+    }
+    if (failed) return error.ReadUnavailable;
+    return batch;
+}
+
+fn readQueryEvidence(
+    alloc: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    runner: QueryRunner,
+    table_name: []const u8,
+    query_json: []const u8,
+    normalize: bool,
+) !QueryResponses {
+    var response = try runner.runQuery(alloc, table_name, query_json);
+    defer response.deinit(alloc);
+    const encoded = if (normalize)
+        try normalizeRetrievalQueryResponsesJson(arena, table_name, response.json)
+    else
+        response.json;
+    return queryEvidence(arena, encoded);
+}
+
 fn runQueryWithResults(
     alloc: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -3210,22 +3283,7 @@ fn runQueryWithResults(
     has_tree_search: bool,
     normalize: bool,
 ) !QueryToolResults {
-    var query_response = try runner.runQuery(alloc, table_name, query_json);
-    defer query_response.deinit(alloc);
-
-    const response_json = if (normalize)
-        try normalizeRetrievalQueryResponsesJson(arena, table_name, query_response.json)
-    else
-        query_response.json;
-
-    const parsed = std.json.parseFromSlice(QueryResponses, arena, response_json, .{
-        .ignore_unknown_fields = true,
-        .allocate = .alloc_always,
-    }) catch {
-        return error.InvalidRetrievalAgentRequest;
-    };
-    // Do not deinit parsed — the returned hits reference its memory.
-    // The arena owns the allocation and will free it.
+    const parsed = try readQueryEvidence(alloc, arena, runner, table_name, query_json, normalize);
 
     const tree_root = if (has_tree_search)
         try extractTreeFallbackRootKeyAlloc(arena, query_json)
@@ -3233,10 +3291,10 @@ fn runQueryWithResults(
         null;
 
     const hits = if (has_tree_search)
-        try extractTreeHits(arena, parsed.value, query_text, tree_root)
+        try extractTreeHits(arena, parsed, query_text, tree_root)
     else
-        extractHits(parsed.value);
-    const summaries = try arena.dupe(metadata_openapi.QueryResult, parsed.value.responses orelse &.{});
+        extractHits(parsed);
+    const summaries = try arena.dupe(metadata_openapi.QueryResult, parsed.responses orelse &.{});
     for (summaries) |*result| {
         // Preserve counts, aggregates, analyses and graph results without
         // duplicating hydrated documents or exposing execution profiles.
@@ -5943,20 +6001,17 @@ fn maybeProbeAgenticSelection(
         };
         defer alloc.free(query_json);
 
-        var query_response = runner.runQuery(
+        const parsed_query = readQueryEvidence(
             alloc,
+            arena,
+            runner,
             retrieval_query.table orelse return error.InvalidRetrievalAgentRequest,
             query_json,
-        ) catch |err| switch (err) {
-            error.Forbidden => return err,
-            else => continue,
+            false,
+        ) catch |err| {
+            if (isReadPolicyError(err)) return err;
+            continue;
         };
-        defer query_response.deinit(alloc);
-
-        const parsed_query = std.json.parseFromSliceLeaky(QueryResponses, arena, query_response.json, .{
-            .ignore_unknown_fields = true,
-            .allocate = .alloc_always,
-        }) catch continue;
 
         const fallback_tree_root = if (retrieval_query.tree_search != null)
             try extractTreeFallbackRootKeyAlloc(arena, query_json)
@@ -6112,20 +6167,17 @@ fn probeAgenticFallbackCandidates(
         };
         defer alloc.free(query_json);
 
-        var query_response = runner.runQuery(
+        const parsed_query = readQueryEvidence(
             alloc,
+            arena,
+            runner,
             retrieval_query.table orelse return error.InvalidRetrievalAgentRequest,
             query_json,
-        ) catch |err| switch (err) {
-            error.Forbidden => return err,
-            else => continue,
+            false,
+        ) catch |err| {
+            if (isReadPolicyError(err)) return err;
+            continue;
         };
-        defer query_response.deinit(alloc);
-
-        const parsed_query = std.json.parseFromSliceLeaky(QueryResponses, arena, query_response.json, .{
-            .ignore_unknown_fields = true,
-            .allocate = .alloc_always,
-        }) catch continue;
 
         const fallback_tree_root = if (retrieval_query.tree_search != null)
             try extractTreeFallbackRootKeyAlloc(arena, query_json)
@@ -6151,10 +6203,15 @@ fn probeAgenticFallbackCandidates(
     return scores;
 }
 
-fn cachedProbeResults(candidates: []const AgenticCandidateScore, index: usize, query_json: []const u8) ?[]const QueryHit {
+fn cachedProbeResults(authorization: generating.ChainControl, candidates: []const AgenticCandidateScore, index: usize, query_json: []const u8) !?[]const QueryHit {
     for (candidates) |candidate| {
-        if (candidate.index == index and candidate.probe_query_json != null and
-            std.mem.eql(u8, candidate.probe_query_json.?, query_json)) return candidate.probe_results;
+        if (candidate.index != index) continue;
+        const prior = candidate.probe_query_json orelse continue;
+        if (!std.mem.eql(u8, prior, query_json)) continue;
+        const hits = candidate.probe_results orelse continue;
+        // Cache hits skip QueryRunner.runQuery and its live admission check.
+        try authorization.check();
+        return hits;
     }
     return null;
 }
@@ -8511,6 +8568,76 @@ test "retrieval agent revocation stops remote query, tree and web tools before h
     for (0..2) |_| try t.expectError(error.Forbidden, runner.fetchUrl(t.allocator, .{}, "https://example.com"));
     try t.expectError(error.Forbidden, runner.authorizeQuery("docs", true));
     try t.expectEqual(@as(usize, 6), fixture.calls);
+}
+
+test "retrieval agent revocation takes precedence over failed model and owner calls" {
+    const Fixture = struct {
+        revoke: bool = false,
+        denied: bool = false,
+
+        fn check(ptr: *const anyopaque) !void {
+            const self: *const @This() = @ptrCast(@alignCast(ptr));
+            if (self.denied) return error.Forbidden;
+        }
+        fn checkModel(ptr: *anyopaque) !void {
+            return check(ptr);
+        }
+        fn fail(ptr: *anyopaque) anyerror {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.denied = self.revoke;
+            return error.Timeout;
+        }
+        fn authorize(ptr: *anyopaque, _: []const u8, _: bool) !void {
+            return fail(ptr);
+        }
+        fn query(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8) !query_api.QueryResponse {
+            return fail(ptr);
+        }
+        fn scan(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: u32, _: ?[]const u8, _: ?[]const u8) !QueryRunner.KeyPage {
+            return fail(ptr);
+        }
+        fn probe(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: []const []const u8) ![]bool {
+            return fail(ptr);
+        }
+        fn generate(ptr: *anyopaque, _: std.mem.Allocator, _: []const generating.ChainLink, _: []const generating.ChatMessage) !generating.GenerateResult {
+            return fail(ptr);
+        }
+    };
+    const t = std.testing;
+    for ([_]bool{ false, true }) |revoked| {
+        var fixture: Fixture = .{ .revoke = revoked };
+        const runner: QueryRunner = .{
+            .ptr = &fixture,
+            .authorization = .{ .context = &fixture, .check_fn = Fixture.check },
+            .vtable = &.{ .authorize_query = Fixture.authorize, .run_query = Fixture.query, .scan_key_page = Fixture.scan, .probe_incoming_edges = Fixture.probe },
+        };
+        const generator: GenerationRunner = .{ .ptr = &fixture, .vtable = &.{ .check = Fixture.checkModel, .execute_chain = Fixture.generate } };
+        const expected: anyerror = if (revoked) error.Forbidden else error.Timeout;
+        try t.expectError(expected, runner.authorizeQuery("docs", true));
+        fixture.denied = false;
+        try t.expectError(expected, runner.runQuery(t.allocator, "docs", "{}"));
+        fixture.denied = false;
+        try t.expectError(expected, runner.scanKeyPage(t.allocator, "docs", "", 1, null, null));
+        fixture.denied = false;
+        try t.expectError(expected, runner.probeIncomingEdges(t.allocator, "docs", "links", &.{"doc"}));
+        fixture.denied = false;
+        try t.expectError(expected, generator.executeChain(t.allocator, &.{}, &.{}));
+    }
+}
+
+test "retrieval agent rejects partial query evidence before ranking or generation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectError(error.Forbidden, queryEvidence(a,
+        \\{"responses":[{"status":200,"took":1,"hits":{"hits":[{"_id":"private","_score":1.0}]}},{"status":403,"took":1}]}
+    ));
+    try std.testing.expectError(error.Forbidden, queryEvidence(a,
+        \\{"responses":[{"status":503,"took":1},{"status":401,"took":1}]}
+    ));
+    try std.testing.expectError(error.ReadUnavailable, queryEvidence(a,
+        \\{"responses":[{"status":200,"took":1,"error":"failed owner"}]}
+    ));
 }
 
 test "retrieval agent supports roots tree search" {
@@ -12986,9 +13113,16 @@ test "probe cache requires the same scope and canonical query" {
         .probe_query_json = "canonical query with mandatory predicates",
         .probe_results = &hits,
     }};
-    try std.testing.expectEqualStrings("cached", cachedProbeResults(&candidates, 1, "canonical query with mandatory predicates").?[0]._id);
-    try std.testing.expect(cachedProbeResults(&candidates, 0, "canonical query with mandatory predicates") == null);
-    try std.testing.expect(cachedProbeResults(&candidates, 1, "refined query") == null);
+    const canonical = "canonical query with mandatory predicates";
+    try std.testing.expectEqualStrings("cached", (try cachedProbeResults(.{}, &candidates, 1, canonical)).?[0]._id);
+    try std.testing.expect((try cachedProbeResults(.{}, &candidates, 0, canonical)) == null);
+    try std.testing.expect((try cachedProbeResults(.{}, &candidates, 1, "refined query")) == null);
+    const Denied = struct {
+        fn check(_: *const anyopaque) !void {
+            return error.Forbidden;
+        }
+    };
+    try std.testing.expectError(error.Forbidden, cachedProbeResults(.{ .context = &hits, .check_fn = Denied.check }, &candidates, 1, canonical));
 }
 
 test "retrieval refinement preserves query syntax and only edits native match text" {
@@ -13142,6 +13276,7 @@ test "retrieval agent live pipeline fails with stable retryable read error" {
 test "retrieval agent optional probes tolerate preparation read churn and preserve other failures" {
     const Fixture = struct {
         failure: anyerror,
+        query_failure: ?anyerror = null,
         scan_calls: usize = 0,
         query_calls: usize = 0,
         fn scan(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: u32, _: ?[]const u8, _: ?[]const u8) !QueryRunner.KeyPage {
@@ -13152,6 +13287,7 @@ test "retrieval agent optional probes tolerate preparation read churn and preser
         fn query(ptr: *anyopaque, alloc: std.mem.Allocator, _: []const u8, _: []const u8) !query_api.QueryResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.query_calls += 1;
+            if (self.query_failure) |err| return err;
             return .{ .json = try alloc.dupe(u8, "{\"responses\":[]}") };
         }
     };
@@ -13165,12 +13301,15 @@ test "retrieval agent optional probes tolerate preparation read churn and preser
         .{ .index = 0, .strategy = .tree, .score = 20 },
         .{ .index = 1, .strategy = .metadata, .score = 20 },
     };
-    for ([_]anyerror{ error.IdentityReadGenerationChanged, error.StorageReadTemporarilyUnavailable, error.TopologyChanged, error.OutOfMemory }) |failure| {
+    for ([_]anyerror{ error.IdentityReadGenerationChanged, error.StorageReadTemporarilyUnavailable, error.TopologyChanged, error.OutOfMemory, error.RowPolicyDenied }) |failure| {
         for ([_]bool{ false, true }) |fallback| {
             var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
             defer arena_impl.deinit();
             const arena = arena_impl.allocator();
-            var fixture: Fixture = .{ .failure = failure };
+            var fixture: Fixture = if (failure == error.RowPolicyDenied)
+                .{ .failure = error.TopologyChanged, .query_failure = failure }
+            else
+                .{ .failure = failure };
             const runner: QueryRunner = .{ .ptr = &fixture, .vtable = &.{ .run_query = Fixture.query, .scan_key_page = Fixture.scan } };
             const probed = if (fallback)
                 probeAgenticFallbackCandidates(std.testing.allocator, arena, runner, &raw_queries, &queries, &predicates, null, &scores, &.{ false, false })
@@ -13178,7 +13317,10 @@ test "retrieval agent optional probes tolerate preparation read churn and preser
                 const selected = maybeProbeAgenticSelection(std.testing.allocator, arena, runner, &raw_queries, &queries, &predicates, null, .{ .candidate_scores = &scores }) catch |err| break :blk @as(anyerror![]const AgenticCandidateScore, err);
                 break :blk @as(anyerror![]const AgenticCandidateScore, selected.?.candidate_scores.?);
             };
-            if (failure == error.OutOfMemory) {
+            if (failure == error.RowPolicyDenied) {
+                try std.testing.expectError(error.RowPolicyDenied, probed);
+                try std.testing.expectEqual(@as(usize, 1), fixture.query_calls);
+            } else if (failure == error.OutOfMemory) {
                 try std.testing.expectError(error.OutOfMemory, probed);
                 try std.testing.expectEqual(@as(usize, 0), fixture.query_calls);
             } else {

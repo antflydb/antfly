@@ -932,8 +932,8 @@ const Run = struct {
                 } else |_| .{ 1, retry_tool_cost };
                 merged.llm_calls = failed_attempt.llm_calls + retry_llm;
                 merged.tool_calls = failed_attempt.tool_calls + retry_tools;
-                // A failed retry is a failed finding, never a request error:
-                // the tool-loop attempt already validated the request.
+                // The tool loop already validated the request. runResearchers
+                // propagates policy failures before returning any findings.
                 merged.body = if (outcome.body) |body| body else |err| if (isRequestError(err)) error.ResearcherRetryFailed else err;
                 outcomes[slot] = merged;
                 try self.appendStep(.{ .kind = .tool_call, .name = "research", .action = try std.fmt.allocPrint(self.arena, "retried {s} without tools after a model tool-call failure", .{self.sub_questions.items[funded[slot]].id}), .status = if (outcome.body) |_| .success else |_| .@"error" });
@@ -1540,7 +1540,9 @@ fn runResearchers(
     const concurrent_io = if (max_parallel > 1 and bodies.len > 1) query_runner.io else null;
     var offset: usize = 0;
     while (offset < bodies.len) {
-        const end = @min(bodies.len, offset + max_parallel);
+        try query_runner.authorization.check();
+        const width = if (concurrent_io != null) max_parallel else 1;
+        const end = @min(bodies.len, offset + width);
         const jobs = try arena.alloc(Job, end - offset);
         for (jobs, bodies[offset..end]) |*job, body| job.* = .{
             .query_runner = query_runner,
@@ -1555,6 +1557,14 @@ fn runResearchers(
             for (jobs) |*job| group.concurrent(io, Job.run, .{job}) catch job.run();
             group.await(io) catch {};
         } else for (jobs) |*job| job.run();
+        // Check the whole batch before accepting evidence, retrying a
+        // failed tool loop or dispatching the next group of researchers.
+        try query_runner.authorization.check();
+        for (jobs) |*job| {
+            if (job.result) |_| {} else |err| {
+                if (retrieval_agent.isReadPolicyError(err)) return err;
+            }
+        }
         for (jobs, outcomes[offset..end]) |*job, *outcome| {
             const tables = try arena.alloc(?[]const u8, job.tables.items.len);
             for (job.tables.items, tables) |table, *copy| copy.* = if (table) |name| try arena.dupe(u8, name) else null;
@@ -2205,6 +2215,35 @@ test "research agent retries a researcher without tools after a model tool-call 
     }
     try std.testing.expectEqual(@as(usize, 2), retried);
     try std.testing.expect(parsed.value.report != null);
+}
+
+test "research agent revocation stops report generation on first pass and model fallback" {
+    const Fixture = struct {
+        fake: TestFake,
+        denied: anyerror,
+        reads: usize = 0,
+
+        fn query(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, body: []const u8) !query_api.QueryResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.reads += 1;
+            if (self.reads == 2) return self.denied;
+            return TestFake.query(&self.fake, alloc, table, body);
+        }
+    };
+    // One researcher already holds private snippets when the other loses
+    // access. The writer may not produce a partial report from that evidence.
+    for ([_]bool{ false, true }) |fallback| {
+        var fixture = Fixture{
+            .fake = .{ .fail_tool_calls = fallback },
+            .denied = if (fallback) error.Forbidden else error.RowPolicyDenied,
+        };
+        const query_runner: QueryRunner = .{ .ptr = &fixture, .vtable = &.{ .run_query = Fixture.query } };
+        const generator = fixture.fake.runners(null)[1];
+        try std.testing.expectError(fixture.denied, execute(std.testing.allocator, query_runner, generator, test_request, null, .{}));
+        try std.testing.expectEqual(@as(usize, 2), fixture.reads);
+        try std.testing.expectEqual(@as(usize, 1), fixture.fake.queries.load(.monotonic));
+        try std.testing.expectEqual(@as(i64, 0), fixture.fake.max_tokens_seen.load(.monotonic));
+    }
 }
 
 test "research agent retry searches the sub-question text for a bare table scope" {
