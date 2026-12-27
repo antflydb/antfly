@@ -758,7 +758,8 @@ pub fn lightOnProjectionResidual(cb: *const ops.ComputeBackend, input_ct: CT, we
 pub fn lightOnVisionNormQkv(cb: *const ops.ComputeBackend, input_ct: CT, weights: [4]CT, rows: usize, dim: usize, eps: f32) !?CT {
     if (!cb.isDirect(.cuda)) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    if (!self.lightOnVisionQkvEnabled() or !self.capturesPlannedVision() or
+    if (!self.lightOnVisionQkvEnabled() or
+        self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
         self.resident_training_cache or self.lazy_host_store != null or self.lighton.bf16_projection_outputs or
         (dim != 768 and dim != 1024) or rows < 256 or rows > 65536 or
         !cudaCublasLtEnabled() or self.cublaslt == null or self.cublaslt_bf16_tuning_profile != .off) return null;
@@ -802,7 +803,8 @@ pub fn lightOnVisionMlp(cb: *const ops.ComputeBackend, input_ct: CT, weights: [6
     if (comptime !cuda_enabled) return null;
     if (!cb.isDirect(.cuda)) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    if (!self.lightOnVisionMlpEnabled() or !self.capturesPlannedVision() or rows == 0 or rows > 65536 or
+    if (!self.lightOnVisionMlpEnabled() or
+        self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or rows == 0 or rows > 65536 or
         !((dim == 768 and hidden == 3072) or (dim == 1024 and hidden == 4096)) or
         !cudaCublasLtEnabled() or self.cublaslt == null or self.cublaslt_bf16_tuning_profile != .off) return null;
     if (!std.math.isFinite(eps) or eps <= 0) return error.InvalidTensorShape;

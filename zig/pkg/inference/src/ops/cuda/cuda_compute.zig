@@ -3100,21 +3100,6 @@ pub const CudaCompute = struct {
             @import("encoder_block_bf16.zig").deviceSupported(lightOnDevice(self)) and self.cublaslt != null;
     }
 
-    pub fn lightOnVisionBf16ToF32(cb: *const ops.ComputeBackend, input: CT) !?CT {
-        if (!lightOnBf16VisionEnabled(cb)) return null;
-        const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-        const tensor = tensorFromCt(input);
-        if (tensor.dtype == .f32) return null;
-        if (tensor.dtype != .bf16 or tensor.quant_type != null or tensor.strict_resident_training) return error.UnsupportedTensorType;
-        if (tensor.elem_count == 0 or tensor.buffer.ptr == 0 or tensor.buffer.len < try checkedMul(tensor.elem_count, 2)) return error.InvalidShape;
-        const shape = try dupeShape(self.allocator, tensor.shape);
-        errdefer self.allocator.free(shape);
-        var data = try allocDeviceBuffer(self, try checkedMul(tensor.elem_count, 4));
-        errdefer releaseDeviceBuffer(self, &data);
-        try self.scalar_clamp_kernel.widen16Bit(&self.ctx, tensor.buffer.ptr, data.ptr, tensor.elem_count, true);
-        return createTensor(self, data, shape, tensor.elem_count);
-    }
-
     /// Called by the unpublished model loader after mandatory weights exist.
     /// Every mirror has the same lifetime and ledger entry as an ordinary
     /// model-owned BF16 weight. An unfunded bias is rounded in request scratch.
@@ -3145,26 +3130,6 @@ pub const CudaCompute = struct {
             self.stats.resident_weight_bytes += mirror.len;
         }
         if (pending) try self.ctx.synchronize();
-    }
-
-    /// Fuse only the existing F32 split/RoPE and BF16 cuDNN input boundary.
-    /// QKV GEMM, its bias, attention precision, and output projection are unchanged.
-    pub fn lightOnVisionAttention(cb: *const ops.ComputeBackend, packed_ct: CT, positions: []const u32, batch: usize, rows: usize, heads: usize, dim: usize, theta: f32, projection: ?VisionOutputResidual, residual_fused: *bool) !?CT {
-        if (comptime !cuda_enabled) return null;
-        if (!owns(cb)) return null;
-        const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-        if (!self.lighton.fused_vision_qkv_enabled or self.capability_profile != .lightonocr3 or self.resident_training_cache or
-            self.ctx.info.compute_major < 8 or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
-            !platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_VISION_CUDNN") or dim != 64 or
-            (heads != 12 and heads != 16) or batch == 0 or batch > (if (self.lighton.wide_microbatches) @as(usize, 16) else 8)) return null;
-        if (rows % batch == 0 and rows / batch > cudnn_sdpa_mod.max_ocr_vision_sequence) return null;
-        if (rows == 0 or rows % batch != 0 or positions.len != try checkedMul(rows, 2) or
-            !std.math.isFinite(theta) or theta <= 0) return error.InvalidShape;
-        const input = tensorFromCt(packed_ct);
-        if (input.strict_resident_training) return null;
-        try ensureF32(input);
-        try ensureCount(input, try checkedMul(rows, try checkedMul(heads * dim, 3)));
-        return tryReducedVisionCudnnInput(self, input, input, input, null, .{ .qkv = input, .positions = positions, .theta = theta, .projection = projection, .residual_fused = residual_fused, .execution_control = cb.execution_control }, batch, rows / batch, heads, dim, false);
     }
 
     pub fn boundedFusedHeadAvailable(cb: *const ops.ComputeBackend, head: CT, rows: usize, hidden: usize, vocab: usize) bool {
@@ -4433,7 +4398,7 @@ pub const CudaCompute = struct {
         fn eligible(p: VisionOutputResidual, self: *CudaCompute, rows: usize, hidden: usize) !bool {
             if (self.capability_profile != .lightonocr3 or !self.lighton.fused_vision_qkv_enabled or
                 self.resident_training_cache or self.lazy_host_store != null or self.lighton.precision != .f32 or
-                !self.capturesPlannedVision() or
+                self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
                 !lightOnDevice(self).portableKernels() or
                 !cudaCublasLtEnabled() or self.cublaslt == null or self.cublaslt_bf16_tuning_profile != .off or
                 rows < 256 or rows > 65536 or (hidden != 768 and hidden != 1024)) return false;
@@ -4872,15 +4837,6 @@ pub const CudaCompute = struct {
         errdefer cb.free(output);
         try self.lighton.vision_fused.learnedPositions(&self.ctx, .{ tensorFromCt(output).buffer.ptr, input.buffer.ptr, table.buffer.ptr }, @intCast(grid_x), @intCast(grid_y), @intCast(merge), @intCast(side), @intCast(dim), table.dtype == .bf16);
         return output;
-    }
-
-    /// Whether the fused vision-tower entries may launch now: outside any
-    /// stream capture, or inside a plan segment's capture, which records
-    /// their kernels and library calls like any other entry's (a scratch
-    /// miss there fails the frame, and the plan reruns the segment unframed).
-    pub fn capturesPlannedVision(self: *const CudaCompute) bool {
-        if (self.ctx.debug_graph_capture_active) return false;
-        return !self.debug_cuda_graph_capture_active or self.plan_frame.active;
     }
 
     /// Projectors consume this resolved policy instead of rereading opt-in flags.

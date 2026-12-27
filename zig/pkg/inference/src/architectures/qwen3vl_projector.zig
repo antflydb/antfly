@@ -44,126 +44,6 @@ const gpt_config = @import("../models/gpt.zig");
 const ComputeBackend = ops.ComputeBackend;
 const CT = ops.CT;
 
-/// Own the frame before releasing tensors retained across vision blocks.
-/// The caller keeps the current output; this group owns only predecessors.
-const VisionFrameGroup = struct {
-    cb: *const ComputeBackend,
-    blocks: usize,
-    streamed: bool = false,
-    frame: submission.Scope,
-    completion: submission.Pending,
-    held: [6]?CT = @splat(null),
-    count: usize = 0,
-    pending: [6]?CT = @splat(null),
-    pending_count: usize = 0,
-    submits: usize = 0,
-    waits: usize = 0,
-    overlaps: usize = 0,
-
-    const submission = @import("../execution/submission.zig");
-
-    fn init(cb: *const ComputeBackend, blocks: usize, streamed: bool) VisionFrameGroup {
-        return .{ .cb = cb, .blocks = blocks, .streamed = streamed, .frame = .{ .backend = cb }, .completion = .{ .backend = cb } };
-    }
-
-    fn begin(self: *@This(), enabled: bool) !void {
-        if (self.frame.owns) return;
-        if (self.streamed and !self.completion.active and self.cb.decoderRuntimeHasSubmittedFrame())
-            return error.PreparedVisionUnavailable;
-        self.frame = if (enabled and self.streamed)
-            try submission.Scope.beginPipelined(self.cb)
-        else
-            try submission.Scope.beginIfNeeded(self.cb, enabled);
-        if (self.streamed and !self.frame.owns) return error.PreparedVisionUnavailable;
-        if (self.frame.owns and self.completion.active) self.overlaps += 1;
-    }
-
-    fn release(self: *@This()) void {
-        for (self.held[0..self.count]) |tensor| self.cb.free(tensor.?);
-        self.count = 0;
-    }
-
-    fn releasePending(self: *@This()) void {
-        for (self.pending[0..self.pending_count]) |tensor| self.cb.free(tensor.?);
-        self.pending_count = 0;
-    }
-
-    fn wait(self: *@This()) !void {
-        if (!self.completion.active) return;
-        try self.completion.wait();
-        self.waits += 1;
-        self.releasePending();
-    }
-
-    fn finishBlock(self: *@This(), previous: CT, last: bool) !void {
-        if (!self.frame.owns) {
-            self.cb.free(previous);
-            return;
-        }
-        self.held[self.count] = previous;
-        self.count += 1;
-        if (self.count == self.blocks or last) {
-            if (self.streamed) {
-                // The active group's commands are encoded while its producer
-                // executes. Drain that producer before rotating either bank.
-                try self.wait();
-                try self.frame.submitInto(&self.completion);
-                @memcpy(self.pending[0..self.count], self.held[0..self.count]);
-                self.pending_count = self.count;
-                self.count = 0;
-                self.submits += 1;
-                if (last) try self.wait();
-            } else {
-                try self.frame.finish();
-                self.submits += 1;
-                self.release();
-            }
-        }
-    }
-
-    /// Whether the last block's frame stays open for the commands that follow
-    /// the tower (`ANTFLY_QWEN35_VISION_DISABLE_FRAMED_TAIL=1` closes it at
-    /// the block, and each later command is then submitted and awaited alone).
-    fn keepsTail(self: *const @This()) bool {
-        return self.frame.owns and !platform.env.getenvBool("ANTFLY_QWEN35_VISION_DISABLE_FRAMED_TAIL");
-    }
-
-    /// Keeps a tensor the open frame reads until that frame has completed.
-    fn hold(self: *@This(), tensor: CT) void {
-        self.held[self.count] = tensor;
-        self.count += 1;
-    }
-
-    /// Submits the open frame and waits for it and for any frame before it.
-    fn finishTail(self: *@This()) !void {
-        if (!self.frame.owns) return;
-        if (self.streamed) {
-            try self.wait();
-            try self.frame.submitInto(&self.completion);
-            @memcpy(self.pending[0..self.count], self.held[0..self.count]);
-            self.pending_count = self.count;
-            self.count = 0;
-            self.submits += 1;
-            try self.wait();
-        } else {
-            try self.frame.finish();
-            self.submits += 1;
-            self.release();
-        }
-    }
-
-    fn deinit(self: *@This()) void {
-        self.frame.deinitChecked() catch platform.inference_process_supervisor.restartWorker();
-        // The active group's input can be an output of the submitted group.
-        // Neither set may retire before that producer completes, even on error.
-        self.completion.wait() catch {
-            if (self.completion.active) platform.inference_process_supervisor.restartWorker();
-        };
-        self.releasePending();
-        self.release();
-    }
-};
-
 fn qwen3VlProfileEnabled() bool {
     return platform.env.getenvBool("ANTFLY_QWEN3VL_PROFILE");
 }
@@ -1764,49 +1644,15 @@ fn encodePreparedProjectedImagesResidentBatchedPolicy(
         @memcpy(positions[axis * rows + index * per_image ..][0..per_image], positions_one[axis * per_image ..][0..per_image]);
     };
     const visual_rows = geometry.tokenCount();
-    // The planned tower merges every page's rows at once.
-    const planned_grouped: ?CT = if (plannedTowerServes(cb, cfg))
-        try plannedTower(cb, allocator, &weights, cfg, .{ .hidden = hidden.?, .positions = positions, .rows = rows, .images = prepared_images.len, .merged_rows = try admissionMul(visual_rows, prepared_images.len) })
-    else
-        null;
-    const normalized: ?CT = if (planned_grouped != null) null else eager: {
-        const stream_frames = limits.metal_frame_pipeline and cfg.is_qwen35 and cfg.require_metal_resident_vision and cfg.deepstack_len == 0 and !qwen3VlProfileEnabled() and platform.env.getenv("ANTFLY_QWEN3VL_QUALIFICATION_TRACE_LAYER") == null;
-        var frame_group = VisionFrameGroup.init(cb, limits.metal_frame_blocks, stream_frames);
-        defer frame_group.deinit();
-        const tower_scopes = VisionTowerScopes.begin(cb);
-        defer tower_scopes.end();
-        for (0..cfg.block_count) |layer| {
-            try cb.checkExecutionControl();
-            try frame_group.begin(true);
-            const previous = hidden.?;
-            hidden = try encoderBlock(cb, allocator, &weights, cfg, previous, positions, rows, layer, prepared_images.len);
-            try frame_group.finishBlock(previous, layer + 1 == cfg.block_count);
-        }
-        if ((limits.metal_frame_blocks > 1 or limits.metal_frame_pipeline) and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
-            std.debug.print("LIGHTONOCR3 vision_frame_blocks={d} vision_frame_submits={d} vision_frame_images={d}\n", .{ limits.metal_frame_blocks, frame_group.submits, prepared_images.len });
-        if (stream_frames and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
-            std.debug.print("LIGHTONOCR3 vision_pipeline_enabled=1 vision_pipeline_submits={d} vision_pipeline_waits={d} vision_pipeline_overlaps={d}\n", .{ frame_group.submits, frame_group.waits, frame_group.overlaps });
-        break :eager try layerNormNamed(cb, allocator, &weights, hidden.?, "v.post_ln", cfg.vision_hidden, cfg.layer_norm_eps);
-    };
-    defer if (normalized) |tensor| cb.free(tensor);
-    // Metal's qualified merger projects one page at a time. CUDA's device
-    // schedule merges the packed rows once; both can publish to mixed owners.
-    const grouped: ?CT = if (planned_grouped) |planned| planned else if (device_features and cb.kind() == .cuda)
-        try mergeProjectedRows(cb, allocator, &weights, cfg, normalized.?, rows, try admissionMul(visual_rows, prepared_images.len), "mm.0", "mm.2")
-    else
-        null;
-    defer if (grouped) |tensor| cb.free(tensor);
+    // The tower merges every page's rows at once; each page publishes its
+    // own rows of the result.
+    const grouped = try runTower(cb, allocator, &weights, cfg, .{ .hidden = hidden.?, .positions = positions, .rows = rows, .images = prepared_images.len, .merged_rows = try admissionMul(visual_rows, prepared_images.len) });
+    defer cb.free(grouped);
     var device_count: usize = 0;
     for (output, 0..) |*value, index| {
         try cb.checkExecutionControl();
-        const local: ?CT = if (grouped == null) merged: {
-            const slice = try cb.sliceRows2D(allocator, normalized.?, index * per_image, per_image, cfg.vision_hidden);
-            defer cb.free(slice);
-            break :merged try mergeProjectedNamed(cb, allocator, &weights, cfg, slice, geometry, "mm.0", "mm.2");
-        } else null;
-        defer if (local) |tensor| cb.free(tensor);
-        const source = grouped orelse local.?;
-        const start_row = if (grouped != null) index * visual_rows else 0;
+        const source = grouped;
+        const start_row = index * visual_rows;
         const page = if (admissions) |funded| funded[index] else null;
         const device: ?CT = if (page) |admitted|
             try cb.snapshotRows2DWithAdmission(allocator, source, start_row, visual_rows, cfg.text_hidden, admitted.capability, admitted.cleanup)
@@ -1818,7 +1664,7 @@ fn encodePreparedProjectedImagesResidentBatchedPolicy(
             break :owned tensor;
         } else null;
         errdefer if (device) |tensor| cb.freeWithCleanup(tensor, if (page) |admitted| admitted.cleanup else .{});
-        const embeddings: []f32 = if (device != null) &.{} else if (local != null) try cb.toFloat32(source, allocator) else host: {
+        const embeddings: []f32 = if (device != null) &.{} else host: {
             const slice = try cb.sliceRows2D(allocator, source, start_row, visual_rows, cfg.text_hidden);
             defer cb.free(slice);
             break :host try cb.toFloat32(slice, allocator);
@@ -2718,12 +2564,8 @@ fn encodePreparedSingleImage(
     var next_tap: usize = 0;
     var blocks_ns: u64 = 0;
     var deepstack_ns: u64 = 0;
-    const stream_frames = !collect_preprocess_evidence and limits.metal_frame_pipeline and cfg.is_qwen35 and cfg.require_metal_resident_vision and cfg.deepstack_len == 0 and !qwen3VlProfileEnabled() and platform.env.getenv("ANTFLY_QWEN3VL_QUALIFICATION_TRACE_LAYER") == null;
-    var frame_group = VisionFrameGroup.init(cb, limits.metal_frame_blocks, stream_frames);
-    defer frame_group.deinit();
-    var framed_tail = false;
-    const planned_projected: ?CT = if (!collect_preprocess_evidence and vision_trace_layer == null and weights.source == .resident and plannedTowerServes(cb, cfg))
-        try plannedTower(cb, allocator, weights, cfg, .{ .hidden = hidden, .positions = positions, .rows = geometry.patchCount(), .images = 1, .merged_rows = geometry.tokenCount() })
+    const planned_projected: ?CT = if (!collect_preprocess_evidence and vision_trace_layer == null and weights.source == .resident and towerOpsServes(cb, cfg))
+        try runTower(cb, allocator, weights, cfg, .{ .hidden = hidden, .positions = positions, .rows = geometry.patchCount(), .images = 1, .merged_rows = geometry.tokenCount() })
     else
         null;
     if (planned_projected) |planned| {
@@ -2731,8 +2573,6 @@ fn encodePreparedSingleImage(
         hidden = planned;
         if (timing) blocks_ns = profileLap(true, &stage_started_at);
     }
-    const tower_scopes = VisionTowerScopes.begin(cb);
-    defer tower_scopes.end();
     for (0..if (planned_projected != null) 0 else cfg.block_count) |layer| {
         // GGUF-backed projector weights bypass ComputeBackend.getWeight, so
         // retain explicit bounded checkpoints even when those weights cache.
@@ -2742,22 +2582,13 @@ fn encodePreparedSingleImage(
         });
         failed_stage = "vision_block";
         failed_layer = layer;
-        // Bound retained blocks by the larger admitted frame envelope.
-        try frame_group.begin(cfg.is_qwen35 and cb.kind() == .metal and
-            !platform.env.getenvBool("ANTFLY_METAL_DISABLE_QWEN35_VISION_FRAME"));
         const block_started_at = if (timing) monotonicNowNs() else 0;
         const next = (encoderBlock(cb, allocator, weights, cfg, hidden, positions, geometry.patchCount(), layer, 1) catch |zig017_err| {
             zig017_return_error = zig017_err;
             return zig017_err;
         });
-        const previous = hidden;
+        cb.free(hidden);
         hidden = next;
-        const last_block = layer + 1 == cfg.block_count;
-        // The last block's frame also carries the final norm and the merge.
-        if (last_block and vision_trace_layer == null and cfg.deepstack_len == 0 and frame_group.keepsTail()) {
-            frame_group.hold(previous);
-            framed_tail = true;
-        } else try frame_group.finishBlock(previous, last_block);
         if (timing) blocks_ns +|= monotonicNowNs() -| block_started_at;
         if (vision_trace_layer != null and vision_trace_layer.? == layer) {
             const trace_host = (cb.toFloat32(hidden, allocator) catch |zig017_err| {
@@ -2804,27 +2635,19 @@ fn encodePreparedSingleImage(
         return zig017_err;
     });
     const projected = if (planned_projected) |planned| planned else eager: {
-        if ((limits.metal_frame_blocks > 1 or limits.metal_frame_pipeline) and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
-            std.debug.print("LIGHTONOCR3 vision_frame_blocks={d} vision_frame_submits={d} vision_frame_images=1\n", .{ limits.metal_frame_blocks, frame_group.submits });
-        if (stream_frames and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
-            std.debug.print("LIGHTONOCR3 vision_pipeline_enabled=1 vision_pipeline_submits={d} vision_pipeline_waits={d} vision_pipeline_overlaps={d}\n", .{ frame_group.submits, frame_group.waits, frame_group.overlaps });
         const post_norm = (layerNormNamed(cb, allocator, weights, hidden, "v.post_ln", cfg.vision_hidden, cfg.layer_norm_eps) catch |zig017_err| {
             zig017_return_error = zig017_err;
             return zig017_err;
         });
-        if (framed_tail) frame_group.hold(hidden) else cb.free(hidden);
+        cb.free(hidden);
         hidden = post_norm;
         failed_stage = "final_merge";
         const merged_projection = (mergeProjectedNamed(cb, allocator, weights, cfg, post_norm, geometry, "mm.0", "mm.2") catch |zig017_err| {
             zig017_return_error = zig017_err;
             return zig017_err;
         });
-        if (framed_tail) frame_group.hold(hidden) else cb.free(hidden);
+        cb.free(hidden);
         hidden = merged_projection;
-        if (framed_tail) (frame_group.finishTail() catch |zig017_err| {
-            zig017_return_error = zig017_err;
-            return zig017_err;
-        });
         break :eager merged_projection;
     };
     failed_stage = if (publication == .device) "feature_publication" else "final_download";
@@ -2903,14 +2726,31 @@ fn encodePreparedSingleImage(
     };
 }
 
-/// Whether the Qwen 3.5 tower runs as the planned ops forward
-/// (`qwen3vl_vision_ops.forward`) instead of the block loop with its
-/// hand-built frames. `ANTFLY_QWEN35_VISION_PLAN=0` keeps the block loop.
-fn plannedTowerServes(cb: *const ComputeBackend, cfg: Config) bool {
-    if (!cfg.is_qwen35 or cfg.deepstack_len != 0) return false;
-    if (cb.kind() != .metal and cb.kind() != .cuda) return false;
-    if (!plan_mod.requested()) return false;
-    return platform.env.getenvBoolDefault("ANTFLY_QWEN35_VISION_PLAN", false);
+/// Whether the Qwen 3.5 tower (LightOnOCR-3) runs as the ops forward
+/// (`qwen3vl_vision_ops.forward`): on Metal and CUDA, for every page. The
+/// native backend and Qwen3-VL's DeepStack towers keep the block loop.
+fn towerOpsServes(cb: *const ComputeBackend, cfg: Config) bool {
+    return cfg.is_qwen35 and cfg.deepstack_len == 0 and (cb.kind() == .metal or cb.kind() == .cuda);
+}
+
+/// The ops forward through a plan, unless plans are off
+/// (`ANTFLY_INFERENCE_PLAN=0` or `ANTFLY_QWEN35_VISION_PLAN=0`) or a forward
+/// needed an entry plans cannot represent: then the same forward runs on the
+/// backend directly.
+fn runTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, weights: *WeightCache, cfg: Config, input: vision_ops.Input) !CT {
+    if (plan_mod.requested() and platform.env.getenvBoolDefault("ANTFLY_QWEN35_VISION_PLAN", true)) {
+        if (try plannedTower(cb, allocator, weights, cfg, input)) |projected| return projected;
+    }
+    const previous_resident = if (comptime build_options.enable_metal)
+        (if (cfg.require_metal_resident_vision) metal_compute_mod.MetalCompute.requireQwenVisionResident(cb, true) else null)
+    else
+        null;
+    defer if (comptime build_options.enable_metal) if (previous_resident) |value| {
+        _ = metal_compute_mod.MetalCompute.requireQwenVisionResident(cb, value);
+    };
+    const tower_scopes = VisionTowerScopes.begin(cb);
+    defer tower_scopes.end();
+    return vision_ops.forward(cb, allocator, weights, cfg, input);
 }
 
 /// Plans of the tower, kept between requests (one per page geometry). A
@@ -2932,9 +2772,16 @@ fn plannedTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, weights
     var options = plan_mod.optionsFor(cb);
     options.adopt_foreign = true;
     options.regions = .hidden;
-    // CUDA's fused encoder-block entries, as the block loop calls them.
+    // CUDA's fused encoder-block entries, as the block loop called them.
+    // Their segments run unrecorded: a tower segment is a few dozen long
+    // kernels, so a graph saves no launch time, and the entries' library
+    // workspace and the row-chunked page's buffers cannot be recorded (each
+    // failed recording reran the whole forward).
     if (comptime build_options.enable_cuda) {
-        if (cb.kind() == .cuda) options.rewrites = &@import("../ops/cuda/families/qwen35/lightonocr/plan_rewrites.zig").rules;
+        if (cb.kind() == .cuda) {
+            options.rewrites = &@import("../ops/cuda/families/qwen35/lightonocr/plan_rewrites.zig").rules;
+            options.frames = false;
+        }
     }
     var hasher = std.hash.Wyhash.init(0x71776e76);
     hasher.update(std.mem.asBytes(&[_]usize{ cfg.vision_hidden, cfg.intermediate, cfg.block_count, cfg.head_count, cfg.text_hidden, input.rows, input.images, input.merged_rows }));
@@ -2979,78 +2826,11 @@ pub fn sha256F32LeHex(values: []const f32) [64]u8 {
     return std.fmt.bytesToHex(digest, .lower);
 }
 
-const ResidentVisionScope = struct {
-    cb: *const ComputeBackend,
-    input: CT,
-    owned: bool = false,
-    enabled: bool = false,
-    previous: bool = false,
-
-    fn begin(cb: *const ComputeBackend, cfg: Config, input: CT) !ResidentVisionScope {
-        var scope = ResidentVisionScope{ .cb = cb, .input = input };
-        if (!cfg.require_metal_resident_vision) return scope;
-        if (cb.kind() != .metal) return error.PreparedVisionUnavailable;
-        if (comptime @import("build_options").enable_metal) {
-            const M = metal_compute_mod.MetalCompute;
-            if (!M.debugHasDeviceTensor(cb, input)) {
-                scope.input = (try M.makeDeviceResident(cb, input)) orelse return error.PreparedVisionUnavailable;
-                scope.owned = true;
-            }
-            scope.previous = M.requireQwenVisionResident(cb, true);
-            scope.enabled = true;
-            return scope;
-        }
-        return error.PreparedVisionUnavailable;
-    }
-
-    fn deinit(scope: *ResidentVisionScope) void {
-        if (scope.enabled) _ = metal_compute_mod.MetalCompute.requireQwenVisionResident(scope.cb, scope.previous);
-        if (scope.owned) scope.cb.free(scope.input);
-    }
-};
-
-// Hugging Face uses config.hidden_act in vision blocks. Patch mergers
-// deliberately retain their separate nn.GELU() (exact-erf) operation.
-fn tryLightOnVisionNormQkv(cb: *const ComputeBackend, weights: *WeightCache, cfg: Config, input: CT, rows: usize, layer: usize) !?CT {
-    if (comptime !build_options.enable_cuda) return null;
-    if (!cb.isDirect(.cuda) or !cfg.is_qwen35) return null;
-    const compute: *const @import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    if (!compute.lightOnVisionQkvEnabled()) return null;
-    var name: [128]u8 = undefined;
-    const norm_w = try weights.weight(try std.fmt.bufPrint(&name, "v.blk.{d}.ln1.weight", .{layer}));
-    const norm_b = try weights.weight(try std.fmt.bufPrint(&name, "v.blk.{d}.ln1.bias", .{layer}));
-    const qkv_w = try weights.linear(try std.fmt.bufPrint(&name, "v.blk.{d}.attn_qkv.weight", .{layer}), cfg.vision_hidden, cfg.vision_hidden * 3);
-    const qkv_b = try weights.weight(try std.fmt.bufPrint(&name, "v.blk.{d}.attn_qkv.bias", .{layer}));
-    return @import("../ops/cuda/cuda_compute.zig").CudaCompute.lightOnVisionNormQkv(cb, input, .{ norm_w, norm_b, qkv_w, qkv_b }, rows, cfg.vision_hidden, cfg.layer_norm_eps);
-}
-
-fn tryLightOnVisionMlp(
-    cb: *const ComputeBackend,
-    weights: *WeightCache,
-    cfg: Config,
-    input: CT,
-    rows: usize,
-    layer: usize,
-) !?CT {
-    if (comptime !@import("build_options").enable_cuda) return null;
-    if (!cb.isDirect(.cuda) or !cfg.is_qwen35 or !cfg.block_gelu_tanh) return null;
-    const compute: *const @import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    if (!compute.lightOnVisionMlpEnabled()) return null;
-    var name: [128]u8 = undefined;
-    const norm_w = try weights.weight(try std.fmt.bufPrint(&name, "v.blk.{d}.ln2.weight", .{layer}));
-    const norm_b = try weights.weight(try std.fmt.bufPrint(&name, "v.blk.{d}.ln2.bias", .{layer}));
-    const up_w = try weights.linear(try std.fmt.bufPrint(&name, "v.blk.{d}.ffn_up.weight", .{layer}), cfg.vision_hidden, cfg.intermediate);
-    const up_b = try weights.weight(try std.fmt.bufPrint(&name, "v.blk.{d}.ffn_up.bias", .{layer}));
-    const down_w = try weights.linear(try std.fmt.bufPrint(&name, "v.blk.{d}.ffn_down.weight", .{layer}), cfg.intermediate, cfg.vision_hidden);
-    const down_b = try weights.weight(try std.fmt.bufPrint(&name, "v.blk.{d}.ffn_down.bias", .{layer}));
-    return @import("../ops/cuda/cuda_compute.zig").CudaCompute.lightOnVisionMlp(cb, input, .{ norm_w, norm_b, up_w, up_b, down_w, down_b }, rows, cfg.vision_hidden, cfg.intermediate, cfg.layer_norm_eps);
-}
-
-/// Pages above this many patches run each block's MLP in row chunks of this
-/// size, so the up-projection and its activation hold one chunk's rows rather
-/// than the page's (a 65,536-patch page would otherwise hold two 768 MiB
-/// intermediates on the 0.8B tower). Each row's arithmetic is unchanged.
-pub const vision_mlp_chunk_rows: usize = 16_384;
+/// Pages above this many patches run each block's projections and MLP in row
+/// chunks of this size (`qwen3vl_vision_ops`), so the up-projection and its
+/// activation hold one chunk's rows rather than the page's (a 65,536-patch
+/// page would otherwise hold two 768 MiB intermediates on the 0.8B tower).
+pub const vision_mlp_chunk_rows: usize = vision_ops.chunk_rows;
 
 fn visionMlpChunkBytes(hidden: usize, intermediate: usize) !usize {
     // Per row: F32 norm, down-projection and sum (3 x hidden), F32
@@ -3060,243 +2840,50 @@ fn visionMlpChunkBytes(hidden: usize, intermediate: usize) !usize {
     return admissionMul(vision_mlp_chunk_rows, per_row);
 }
 
-fn visionMlpRowChunked(
-    cb: *const ComputeBackend,
-    allocator: std.mem.Allocator,
-    weights: *WeightCache,
-    cfg: Config,
-    residual: CT,
-    rows: usize,
-    layer: usize,
-) !?CT {
-    if (rows <= vision_mlp_chunk_rows or cb.kind() != .metal or !cb.supportsCopyRows2D()) return null;
-    const output = (try cb.allocUninitF32Shape(&.{ @intCast(rows), @intCast(cfg.vision_hidden) })) orelse return null;
-    errdefer cb.free(output);
-    var ln2_buf: [96]u8 = undefined;
-    var up_buf: [96]u8 = undefined;
-    var down_buf: [96]u8 = undefined;
-    const ln2_prefix = try std.fmt.bufPrint(&ln2_buf, "v.blk.{d}.ln2", .{layer});
-    const up_prefix = try std.fmt.bufPrint(&up_buf, "v.blk.{d}.ffn_up", .{layer});
-    const down_prefix = try std.fmt.bufPrint(&down_buf, "v.blk.{d}.ffn_down", .{layer});
-    var start: usize = 0;
-    while (start < rows) : (start += vision_mlp_chunk_rows) {
-        const count = @min(vision_mlp_chunk_rows, rows - start);
-        const part = try cb.sliceRows2D(allocator, residual, start, count, cfg.vision_hidden);
-        defer cb.free(part);
-        const normed = try layerNormNamed(cb, allocator, weights, part, ln2_prefix, cfg.vision_hidden, cfg.layer_norm_eps);
-        defer cb.free(normed);
-        const up = try linearNamed(cb, allocator, weights, cfg.is_qwen35, normed, up_prefix, count, cfg.vision_hidden, cfg.intermediate);
-        defer cb.free(up);
-        const activated = try visionBlockActivation(cb, cfg, up);
-        defer cb.free(activated);
-        const down = try linearNamed(cb, allocator, weights, cfg.is_qwen35, activated, down_prefix, count, cfg.intermediate, cfg.vision_hidden);
-        defer cb.free(down);
-        const sum = try cb.add(part, down);
-        defer cb.free(sum);
-        if (!try cb.copyRows2D(allocator, output, start, sum, 0, count, cfg.vision_hidden)) return error.UnsupportedResidentQwenVision;
-    }
-    return output;
-}
-
 fn visionBlockActivation(cb: *const ComputeBackend, cfg: Config, input: CT) !CT {
     if (cfg.block_gelu_tanh) return cb.gelu(input);
     return (try cb.geluExact(input)) orelse try cb.gelu(input);
 }
 
-fn tryLightOnBf16VisionBlock(cb: *const ComputeBackend, weights: *WeightCache, cfg: Config, input: CT, positions: []const u32, rows: usize, layer: usize, image_batch: usize) !?CT {
-    if (comptime !build_options.enable_cuda) return null;
-    const Cuda = @import("../ops/cuda/cuda_compute.zig").CudaCompute;
-    if (!cfg.is_qwen35 or cfg.deepstack_len != 0 or !cfg.block_gelu_tanh or !Cuda.lightOnBf16VisionEnabled(cb)) return null;
-    const keys = [_][]const u8{ "ln1.weight", "ln1.bias", "attn_qkv.weight", "attn_qkv.bias", "attn_out.weight", "attn_out.bias", "ln2.weight", "ln2.bias", "ffn_up.weight", "ffn_up.bias", "ffn_down.weight", "ffn_down.bias" };
-    var tensors: [12]CT = undefined;
-    var name: [128]u8 = undefined;
-    for (keys, 0..) |key, index| {
-        const full = try std.fmt.bufPrint(&name, "v.blk.{d}.{s}", .{ layer, key });
-        tensors[index] = switch (index) {
-            2 => try weights.linear(full, cfg.vision_hidden, 3 * cfg.vision_hidden),
-            4 => try weights.linear(full, cfg.vision_hidden, cfg.vision_hidden),
-            8 => try weights.linear(full, cfg.vision_hidden, cfg.intermediate),
-            10 => try weights.linear(full, cfg.intermediate, cfg.vision_hidden),
-            else => try weights.weight(full),
-        };
-    }
-    return Cuda.lightOnBf16VisionBlock(cb, input, tensors, positions, rows, cfg.vision_hidden, cfg.intermediate, image_batch, cfg.layer_norm_eps, cfg.rope_theta);
-}
-
-/// A block frame committed whole reaches the device only after the host has
-/// encoded all of it and the system has made every buffer it names resident
-/// (the first block of a pass allocates its scratch new: about 8 ms at 8,320
-/// patches). Each part of a block now goes to the device as it is encoded, so
-/// only the first part waits for either. The frame, its storage and its wait
-/// are unchanged. `ANTFLY_QWEN35_VISION_DISABLE_BLOCK_STREAM=1` commits each
-/// block whole again.
-fn visionBlockStreamPoint(cb: *const ComputeBackend, cfg: Config) void {
-    if (!cfg.is_qwen35 or cb.kind() != .metal) return;
-    if (platform.env.getenvBool("ANTFLY_QWEN35_VISION_DISABLE_BLOCK_STREAM")) return;
-    cb.decoderRuntimeStreamFrame();
-}
-
+/// One block of the DeepStack towers (Qwen3-VL) and of the native backend's
+/// Qwen 3.5 tower. Metal and CUDA run Qwen 3.5 through
+/// `qwen3vl_vision_ops.forward` (`runTower`).
 fn encoderBlock(
     cb: *const ComputeBackend,
     allocator: std.mem.Allocator,
     weights: *WeightCache,
     cfg: Config,
-    input_ct: CT,
+    input: CT,
     positions: []const u32,
     token_count: usize,
     layer: usize,
     image_batch: usize,
 ) !CT {
-    if (try tryLightOnBf16VisionBlock(cb, weights, cfg, input_ct, positions, token_count, layer, image_batch)) |compact| return compact;
-    // A rejected vendor plan must remain on the bounded portable path even
-    // when an earlier compact block returned BF16. Widen once for both norm
-    // and residual consumers rather than letting them see mixed dtypes.
-    const expanded_input: ?CT = if (comptime build_options.enable_cuda)
-        try @import("../ops/cuda/cuda_compute.zig").CudaCompute.lightOnVisionBf16ToF32(cb, input_ct)
-    else
-        null;
-    defer if (expanded_input) |expanded| cb.free(expanded);
-    var resident_scope = try ResidentVisionScope.begin(cb, cfg, expanded_input orelse input_ct);
-    defer resident_scope.deinit();
-    const input = resident_scope.input;
-    const owns_encoder_scope = if (cfg.is_qwen35)
-        try metal_compute_mod.MetalCompute.beginOcrEncoderScope(cb, .vision)
-    else
-        false;
-    defer if (owns_encoder_scope) cb.decoderRuntimeEndPlannedComputeScope();
-    var zig017_return_error: ?anyerror = null;
-    const profile = qwen3VlProfileEnabled();
-    var stage_started_at = if (profile) monotonicNowNs() else 0;
-    var failed_stage: []const u8 = "ln1";
-    errdefer if (zig017_return_error) |err| if (profile) std.debug.print(
-        "qwen3vl-vision-block-error: layer={d} stage={s} error={s}\n",
-        .{ layer, failed_stage, @errorName(err) },
-    );
     var prefix_buf: [96]u8 = undefined;
-    const ln1_prefix = (std.fmt.bufPrint(&prefix_buf, "v.blk.{d}.ln1", .{layer}) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
-    var projected_qkv = try tryLightOnVisionNormQkv(cb, weights, cfg, input, token_count, layer);
-    defer if (projected_qkv) |projected| cb.free(projected);
-    const normed1: ?CT = if (projected_qkv == null) (layerNormNamed(cb, allocator, weights, input, ln1_prefix, cfg.vision_hidden, cfg.layer_norm_eps) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    }) else null;
-    defer if (normed1) |normalized| cb.free(normalized);
-    const ln1_ns = profileLap(profile, &stage_started_at);
-    failed_stage = "attention";
-    var attention_has_residual = false;
-    const attn = (visionAttention(cb, allocator, weights, cfg, normed1 orelse input, positions, token_count, layer, image_batch, projected_qkv, input, &attention_has_residual) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
-    defer if (!attention_has_residual) cb.free(attn);
-    // Attention has submitted every QKV consumer. Release its borrowed input
-    // before the MLP starts so fusion does not extend the large QKV lifetime.
-    if (projected_qkv) |projected| {
-        cb.free(projected);
-        projected_qkv = null;
-    }
-    const attention_ns = profileLap(profile, &stage_started_at);
-    failed_stage = "attention_residual";
-    const residual1 = if (attention_has_residual) attn else (cb.add(input, attn) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
-    errdefer cb.free(residual1);
-    const attention_residual_ns = profileLap(profile, &stage_started_at);
-    visionBlockStreamPoint(cb, cfg);
-
-    const ln2_prefix = (std.fmt.bufPrint(&prefix_buf, "v.blk.{d}.ln2", .{layer}) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
-    if (try tryLightOnVisionMlp(cb, weights, cfg, residual1, token_count, layer)) |fused| {
-        cb.free(residual1);
-        return fused;
-    }
-    if (try visionMlpRowChunked(cb, allocator, weights, cfg, residual1, token_count, layer)) |chunked| {
-        cb.free(residual1);
-        return chunked;
-    }
-    failed_stage = "ln2";
-    const normed2 = (layerNormNamed(cb, allocator, weights, residual1, ln2_prefix, cfg.vision_hidden, cfg.layer_norm_eps) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
-    defer cb.free(normed2);
-    const ln2_ns = profileLap(profile, &stage_started_at);
-    const fc1_prefix = (std.fmt.bufPrint(&prefix_buf, "v.blk.{d}.ffn_up", .{layer}) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
-    failed_stage = "fc1";
-    var fc1: ?CT = (linearNamed(cb, allocator, weights, cfg.is_qwen35, normed2, fc1_prefix, token_count, cfg.vision_hidden, cfg.intermediate) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
+    const normed1 = try layerNormNamed(cb, allocator, weights, input, try std.fmt.bufPrint(&prefix_buf, "v.blk.{d}.ln1", .{layer}), cfg.vision_hidden, cfg.layer_norm_eps);
+    const attn = attn: {
+        defer cb.free(normed1);
+        break :attn try visionAttention(cb, allocator, weights, cfg, normed1, positions, token_count, layer, image_batch);
+    };
+    const residual1 = residual: {
+        defer cb.free(attn);
+        break :residual try cb.add(input, attn);
+    };
+    defer cb.free(residual1);
+    const normed2 = try layerNormNamed(cb, allocator, weights, residual1, try std.fmt.bufPrint(&prefix_buf, "v.blk.{d}.ln2", .{layer}), cfg.vision_hidden, cfg.layer_norm_eps);
+    var fc1: ?CT = fc1: {
+        defer cb.free(normed2);
+        break :fc1 try linearNamed(cb, allocator, weights, cfg.is_qwen35, normed2, try std.fmt.bufPrint(&prefix_buf, "v.blk.{d}.ffn_up", .{layer}), token_count, cfg.vision_hidden, cfg.intermediate);
+    };
     defer if (fc1) |source| cb.free(source);
-    const fc1_ns = profileLap(profile, &stage_started_at);
-    visionBlockStreamPoint(cb, cfg);
-    failed_stage = "gelu";
     const consumed = if (cfg.block_gelu_tanh and cb.kind() == .native) try cb.unaryConsume(.gelu, fc1.?) else null;
-    const activated = consumed orelse (visionBlockActivation(cb, cfg, fc1.?) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
+    const activated = consumed orelse try visionBlockActivation(cb, cfg, fc1.?);
     if (consumed == fc1 and consumed != null) fc1 = null;
     defer cb.free(activated);
-    const activation_ns = profileLap(profile, &stage_started_at);
-    const fc2_prefix = (std.fmt.bufPrint(&prefix_buf, "v.blk.{d}.ffn_down", .{layer}) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
-    failed_stage = "fc2";
-    const fc2 = (linearNamed(cb, allocator, weights, cfg.is_qwen35, activated, fc2_prefix, token_count, cfg.intermediate, cfg.vision_hidden) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
+    const fc2 = try linearNamed(cb, allocator, weights, cfg.is_qwen35, activated, try std.fmt.bufPrint(&prefix_buf, "v.blk.{d}.ffn_down", .{layer}), token_count, cfg.intermediate, cfg.vision_hidden);
     defer cb.free(fc2);
-    const fc2_ns = profileLap(profile, &stage_started_at);
-    failed_stage = "ffn_residual";
-    const output = (cb.add(residual1, fc2) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
-    cb.free(residual1);
-    const ffn_residual_ns = profileLap(profile, &stage_started_at);
-    if (profile) {
-        std.debug.print(
-            "qwen3vl-vision-block-profile: layer={d} ln1_ms={d:.3} attention_ms={d:.3} attn_add_ms={d:.3} ln2_ms={d:.3} fc1_ms={d:.3} activation_ms={d:.3} fc2_ms={d:.3} ffn_add_ms={d:.3}\n",
-            .{
-                layer,
-                @as(f64, @floatFromInt(ln1_ns)) / std.time.ns_per_ms,
-                @as(f64, @floatFromInt(attention_ns)) / std.time.ns_per_ms,
-                @as(f64, @floatFromInt(attention_residual_ns)) / std.time.ns_per_ms,
-                @as(f64, @floatFromInt(ln2_ns)) / std.time.ns_per_ms,
-                @as(f64, @floatFromInt(fc1_ns)) / std.time.ns_per_ms,
-                @as(f64, @floatFromInt(activation_ns)) / std.time.ns_per_ms,
-                @as(f64, @floatFromInt(fc2_ns)) / std.time.ns_per_ms,
-                @as(f64, @floatFromInt(ffn_residual_ns)) / std.time.ns_per_ms,
-            },
-        );
-    }
-    return output;
+    return cb.add(residual1, fc2);
 }
-
-const VisionOutputWeights = struct {
-    weight: CT,
-    bias: CT,
-
-    fn load(cache: *WeightCache, cfg: Config, layer: usize) !VisionOutputWeights {
-        var name: [96]u8 = undefined;
-        return .{
-            .weight = try cache.linear(try std.fmt.bufPrint(&name, "v.blk.{d}.attn_out.weight", .{layer}), cfg.vision_hidden, cfg.vision_hidden),
-            .bias = try cache.weight(try std.fmt.bufPrint(&name, "v.blk.{d}.attn_out.bias", .{layer})),
-        };
-    }
-};
 
 fn visionAttention(
     cb: *const ComputeBackend,
@@ -3308,69 +2895,27 @@ fn visionAttention(
     token_count: usize,
     layer: usize,
     image_batch: usize,
-    projected_qkv: ?CT,
-    residual: CT,
-    residual_fused: *bool,
 ) !CT {
-    var zig017_return_error: ?anyerror = null;
-    const profile = qwen3VlProfileEnabled();
-    var stage_started_at = if (profile) monotonicNowNs() else 0;
-    var failed_stage: []const u8 = "qkv";
-    errdefer if (zig017_return_error) |err| if (profile) std.debug.print(
-        "qwen3vl-vision-attention-error: layer={d} stage={s} error={s}\n",
-        .{ layer, failed_stage, @errorName(err) },
-    );
     var buf: [96]u8 = undefined;
-    const qkv_prefix = (std.fmt.bufPrint(&buf, "v.blk.{d}.attn_qkv", .{layer}) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
-    const qkv = projected_qkv orelse (linearNamed(cb, allocator, weights, cfg.is_qwen35, input, qkv_prefix, token_count, cfg.vision_hidden, cfg.vision_hidden * 3) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
-    defer if (projected_qkv == null) cb.free(qkv);
-    const qkv_ns = profileLap(profile, &stage_started_at);
-    visionBlockStreamPoint(cb, cfg);
-    var split_rope_ns: u64 = 0;
-    failed_stage = "attention";
-    const fused_weights = if (build_options.enable_cuda and cfg.is_qwen35 and cb.kind() == .cuda) try VisionOutputWeights.load(weights, cfg, layer) else null;
+    const qkv = try linearNamed(cb, allocator, weights, cfg.is_qwen35, input, try std.fmt.bufPrint(&buf, "v.blk.{d}.attn_qkv", .{layer}), token_count, cfg.vision_hidden, cfg.vision_hidden * 3);
+    const planes = prepare: {
+        defer cb.free(qkv);
+        if (try cb.splitRotaryQkv(qkv, token_count, cfg.vision_hidden, cfg.headDim(), cfg.rope_theta, positions)) |rotated| break :prepare rotated;
+        const first = try cb.sliceLastDim(qkv, 0, cfg.vision_hidden);
+        defer cb.free(first);
+        const second = try cb.sliceLastDim(qkv, cfg.vision_hidden, cfg.vision_hidden * 2);
+        defer cb.free(second);
+        const third = try cb.sliceLastDim(qkv, cfg.vision_hidden * 2, cfg.vision_hidden * 3);
+        errdefer cb.free(third);
+        const q = (try cb.visionRope(first, token_count, cfg.headDim(), cfg.rope_theta, positions)) orelse return error.UnsupportedVisionRopeBackend;
+        errdefer cb.free(q);
+        const k = (try cb.visionRope(second, token_count, cfg.headDim(), cfg.rope_theta, positions)) orelse return error.UnsupportedVisionRopeBackend;
+        break :prepare ops.SplitLastDim3Result{ .first = q, .second = k, .third = third };
+    };
     const attended = attended: {
-        if (comptime build_options.enable_cuda) {
-            if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.lightOnVisionAttention(cb, qkv, positions, image_batch, token_count, cfg.head_count, cfg.headDim(), cfg.rope_theta, if (fused_weights) |w| .{ .weight = w.weight, .bias = w.bias, .residual = residual } else null, residual_fused)) |fused| {
-                if (residual_fused.*) return fused;
-                break :attended fused;
-            }
-        }
-        const planes = prepare: {
-            if (try cb.splitRotaryQkv(qkv, token_count, cfg.vision_hidden, cfg.headDim(), cfg.rope_theta, positions)) |rotated| {
-                if (profile or (layer == 0 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))) std.debug.print("qwen3vl-vision-packed-rotary: layer={d} rows={d} heads={d}\n", .{ layer, token_count, cfg.head_count });
-                break :prepare rotated;
-            }
-            const split = if (cb.kind() == .cuda and cb.vtable.splitLastDim3 != null)
-                try cb.splitLastDim3(allocator, qkv, token_count, cfg.vision_hidden)
-            else sliced: {
-                // Preserve resident slices on providers whose generic split can
-                // use host storage. CUDA's three-plane dispatch writes them once.
-                const first = try cb.sliceLastDim(qkv, 0, cfg.vision_hidden);
-                errdefer cb.free(first);
-                const second = try cb.sliceLastDim(qkv, cfg.vision_hidden, cfg.vision_hidden * 2);
-                errdefer cb.free(second);
-                const third = try cb.sliceLastDim(qkv, cfg.vision_hidden * 2, cfg.vision_hidden * 3);
-                break :sliced ops.SplitLastDim3Result{ .first = first, .second = second, .third = third };
-            };
-            defer cb.free(split.first);
-            defer cb.free(split.second);
-            errdefer cb.free(split.third);
-            const q = (try cb.visionRope(split.first, token_count, cfg.headDim(), cfg.rope_theta, positions)) orelse return error.UnsupportedVisionRopeBackend;
-            errdefer cb.free(q);
-            const k = (try cb.visionRope(split.second, token_count, cfg.headDim(), cfg.rope_theta, positions)) orelse return error.UnsupportedVisionRopeBackend;
-            break :prepare ops.SplitLastDim3Result{ .first = q, .second = k, .third = split.third };
-        };
         defer cb.free(planes.first);
         defer cb.free(planes.second);
         defer cb.free(planes.third);
-        split_rope_ns = profileLap(profile, &stage_started_at);
         if (cfg.is_qwen35 and cb.kind() == .native) {
             const native = @import("../ops/native_compute.zig");
             if (try cb.observeBackendEntry(.encoder_attention, &native.tryBf16UnmaskedAttention, .{ cb, planes.first, planes.second, planes.third, image_batch, token_count / image_batch, cfg.head_count, cfg.headDim() })) |result| break :attended result;
@@ -3378,29 +2923,8 @@ fn visionAttention(
         break :attended try cb.scaledDotProductAttentionQwen3VlVision(planes.first, planes.second, planes.third, image_batch, token_count / image_batch, cfg.head_count, cfg.headDim());
     };
     defer cb.free(attended);
-    const sdpa_ns = profileLap(profile, &stage_started_at);
-    failed_stage = "output_projection";
     try cb.checkExecutionControl();
-    const projection = fused_weights orelse try VisionOutputWeights.load(weights, cfg, layer);
-    const output = output: {
-        if (comptime build_options.enable_cuda) {
-            if (cfg.is_qwen35) {
-                if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.lightOnVisionOutputResidual(cb, attended, projection.weight, projection.bias, residual, token_count, cfg.vision_hidden)) |fused| {
-                    residual_fused.* = true;
-                    break :output fused;
-                }
-            }
-        }
-        break :output try visionLinear(cb, cfg.is_qwen35, attended, projection.weight, projection.bias, token_count, cfg.vision_hidden, cfg.vision_hidden);
-    };
-    if (profile) std.debug.print("qwen3vl-vision-attention-profile: layer={d} qkv_ms={d:.3} split_rope_ms={d:.3} sdpa_ms={d:.3} out_ms={d:.3}\n", .{
-        layer,
-        @as(f64, @floatFromInt(qkv_ns)) / std.time.ns_per_ms,
-        @as(f64, @floatFromInt(split_rope_ns)) / std.time.ns_per_ms,
-        @as(f64, @floatFromInt(sdpa_ns)) / std.time.ns_per_ms,
-        @as(f64, @floatFromInt(profileLap(profile, &stage_started_at))) / std.time.ns_per_ms,
-    });
-    return output;
+    return linearNamed(cb, allocator, weights, cfg.is_qwen35, attended, try std.fmt.bufPrint(&buf, "v.blk.{d}.attn_out", .{layer}), token_count, cfg.vision_hidden, cfg.vision_hidden);
 }
 
 fn mergeProjected(
@@ -3460,12 +2984,9 @@ fn mergeProjectedRows(
     fc1_prefix: []const u8,
     fc2_prefix: []const u8,
 ) !CT {
-    var resident_scope = try ResidentVisionScope.begin(cb, cfg, hidden_ct);
-    defer resident_scope.deinit();
-    const hidden = resident_scope.input;
     const merged = try cb.reshape2D(
         allocator,
-        hidden,
+        hidden_ct,
         patch_rows,
         cfg.vision_hidden,
         visual_rows,
@@ -3527,30 +3048,10 @@ fn layerNormNamed(
     defer allocator.free(bias_name);
     const weight = try weights.weight(weight_name);
     const bias = try weights.weight(bias_name);
-    if (comptime build_options.enable_cuda) if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.lightOnVisionBf16ToF32(cb, input)) |expanded| {
-        defer cb.free(expanded);
-        return cb.layerNorm(expanded, weight, bias, dim, eps);
-    };
     return cb.layerNorm(input, weight, bias, dim, eps);
 }
 
 fn visionLinear(cb: *const ComputeBackend, allow_reduced: bool, input: CT, weight: CT, bias: CT, rows: usize, depth: usize, columns: usize) !CT {
-    // Metal's resident vision projections serve up to the qualified page's
-    // 16,384 rows; a larger page projects in chunks of that many rows.
-    if (cb.kind() == .metal and rows > vision_mlp_chunk_rows and cb.supportsCopyRows2D()) {
-        const output = (try cb.allocUninitF32Shape(&.{ @intCast(rows), @intCast(columns) })) orelse return error.UnsupportedResidentQwenVision;
-        errdefer cb.free(output);
-        var start: usize = 0;
-        while (start < rows) : (start += vision_mlp_chunk_rows) {
-            const count = @min(vision_mlp_chunk_rows, rows - start);
-            const part = try cb.sliceRows2D(std.heap.page_allocator, input, start, count, depth);
-            defer cb.free(part);
-            const projected = try cb.linear(part, weight, bias, count, depth, columns);
-            defer cb.free(projected);
-            if (!try cb.copyRows2D(std.heap.page_allocator, output, start, projected, 0, count, columns)) return error.UnsupportedResidentQwenVision;
-        }
-        return output;
-    }
     if (allow_reduced and cb.kind() == .native) {
         if (try @import("../ops/native_compute.zig").tryBf16DenseProjection(cb, input, weight, bias, rows, depth, columns)) |result| return result;
     }
@@ -4707,140 +4208,6 @@ test "LightOnOCR3 Metal and CUDA pages encode up to the checkpoint's 16,384 merg
     // whole-page MLP would charge (5.3 GiB before banks and merge).
     try std.testing.expect(plan.backend_scratch_bytes < 4608 * 1024 * 1024);
     try std.testing.expect(plan.backend_scratch_bytes < 27 * hidden);
-}
-
-test "Qwen3-VL vision pipeline drains both tensor banks on completion cancellation and failures" {
-    const native_compute = @import("../ops/native_compute.zig");
-    const Fake = struct {
-        mode: usize,
-        active: bool = false,
-        submitted: bool = false,
-        active_mask: u16 = 0,
-        submitted_mask: u16 = 0,
-        freed_mask: u16 = 0,
-        premature_frees: u16 = 0,
-        duplicate_frees: usize = 0,
-        invalid_frames: usize = 0,
-        submit_calls: usize = 0,
-        wait_calls: usize = 0,
-        failed_wait: bool = false,
-        fn get(raw: *anyopaque) *@This() {
-            return @ptrCast(@alignCast(raw));
-        }
-        fn begin(raw: *anyopaque) !bool {
-            const f = get(raw);
-            if (f.mode == 4) return false;
-            if (f.active) f.invalid_frames += 1;
-            f.active = true;
-            return true;
-        }
-        fn hasActive(raw: *anyopaque) bool {
-            return get(raw).active;
-        }
-        fn hasSubmitted(raw: *anyopaque) bool {
-            return get(raw).submitted;
-        }
-        fn submit(raw: *anyopaque) !void {
-            const f = get(raw);
-            f.submit_calls += 1;
-            if (f.mode == 2 and f.submit_calls == 2) return error.InjectedSubmitFailure;
-            if (!f.active or f.submitted) f.invalid_frames += 1;
-            f.submitted = true;
-            f.active = false;
-            f.submitted_mask = f.active_mask;
-            f.active_mask = 0;
-            if (f.mode == 6 and f.submit_calls == 2) return error.InjectedSubmitFailure;
-        }
-        fn wait(raw: *anyopaque) !void {
-            const f = get(raw);
-            if (!f.submitted) return;
-            f.wait_calls += 1;
-            if (f.mode == 3 and !f.failed_wait) {
-                f.failed_wait = true;
-                return error.InjectedWaitFailure;
-            }
-            f.submitted = false;
-            f.submitted_mask = 0;
-        }
-        fn submitWait(raw: *anyopaque) !void {
-            try submit(raw);
-            try wait(raw);
-        }
-        fn cancel(raw: *anyopaque) !void {
-            const f = get(raw);
-            f.active = false;
-            f.active_mask = 0;
-        }
-        fn free(raw: *anyopaque, tensor: CT) void {
-            const f = get(raw);
-            const bit = @as(u16, 1) << @as(u4, @intCast(@intFromPtr(tensor)));
-            // The previous group's output is also the active group's input.
-            // Cancel alone cannot make that tensor safe to free.
-            if ((f.active_mask | f.submitted_mask) & bit != 0) f.premature_frees |= bit;
-            if (f.freed_mask & bit != 0) f.duplicate_frees += 1;
-            f.freed_mask |= bit;
-        }
-    };
-    for (0..7) |mode| {
-        var fake = Fake{ .mode = mode };
-        var table = native_compute.vtable_impl;
-        table.freeTensor = Fake.free;
-        table.regions.commands.beginFrame = Fake.begin;
-        table.regions.commands.hasActiveFrame = Fake.hasActive;
-        table.regions.commands.hasSubmittedFrame = Fake.hasSubmitted;
-        table.regions.commands.submitFrame = Fake.submit;
-        table.regions.commands.waitSubmittedFrame = Fake.wait;
-        table.regions.commands.submitAndWaitFrame = Fake.submitWait;
-        table.regions.commands.cancelFrame = Fake.cancel;
-        const cb = ComputeBackend{ .ptr = &fake, .vtable = &table };
-        var group = VisionFrameGroup.init(&cb, 2, mode != 5);
-        var encoded: usize = 0;
-        var failure: ?anyerror = null;
-        for (0..6) |index| {
-            group.begin(true) catch |err| {
-                failure = err;
-                break;
-            };
-            // Track the producer output as well as the input; the next group
-            // borrows that output while the first producer is still in flight.
-            fake.active_mask |= (@as(u16, 1) << @as(u4, @intCast(index + 1))) |
-                (@as(u16, 1) << @as(u4, @intCast(index + 2)));
-            encoded += 1;
-            group.finishBlock(@ptrFromInt(index + 1), index == 5) catch |err| {
-                failure = err;
-                break;
-            };
-            if (mode == 1 and encoded == 3) break;
-        }
-        group.deinit();
-        try std.testing.expect(!fake.active and !fake.submitted);
-        try std.testing.expectEqual(@as(u16, 0), fake.active_mask | fake.submitted_mask);
-        const expected = (@as(u16, 1) << @as(u4, @intCast(encoded + 1))) - 2;
-        try std.testing.expectEqual(expected, fake.freed_mask);
-        // The final/current output remains the caller's property.
-        Fake.free(&fake, @ptrFromInt(encoded + 1));
-        try std.testing.expectEqual(@as(u16, 0), fake.premature_frees);
-        try std.testing.expectEqual(@as(usize, 0), fake.duplicate_frees);
-        try std.testing.expectEqual(@as(usize, 0), fake.invalid_frames);
-        switch (mode) {
-            0 => {
-                try std.testing.expect(failure == null);
-                try std.testing.expectEqual(@as(usize, 3), group.submits);
-                try std.testing.expectEqual(group.submits, group.waits);
-                try std.testing.expectEqual(@as(usize, 2), group.overlaps);
-            },
-            1 => try std.testing.expect(failure == null),
-            2, 6 => try std.testing.expectEqual(error.InjectedSubmitFailure, failure.?),
-            3 => try std.testing.expectEqual(error.InjectedWaitFailure, failure.?),
-            4 => try std.testing.expectEqual(error.PreparedVisionUnavailable, failure.?),
-            5 => {
-                try std.testing.expect(failure == null);
-                try std.testing.expectEqual(@as(usize, 3), group.submits);
-                try std.testing.expectEqual(@as(usize, 0), group.overlaps);
-            },
-            else => unreachable,
-        }
-    }
 }
 
 test "LightOnOCR3 CUDA resident vision batch width preserves other backend ceilings" {
