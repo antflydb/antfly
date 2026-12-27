@@ -5146,6 +5146,24 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const lib_metadata_service_test_step = b.step("antfly-metadata-service-test", "Run metadata service/control-loop integration tests");
     lib_metadata_service_test_step.dependOn(&run_lib_metadata_service_tests.step);
 
+    const catalog_contract_tests = b.addTest(.{
+        .name = "catalog-contract-tests",
+        .root_module = antfly_test_mod,
+        .filters = &.{
+            "every catalog operation declares",
+            "catalog admission separates",
+            "catalog capabilities intersect",
+            "catalog convergence ",
+            "catalog receipt observation ",
+            "metadata lifecycle reconciles hidden generation",
+            "metadata http server maps source split merge doc identity conflicts",
+            "metadata extension operations stop canceled requests",
+        },
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.step("antfly-catalog-contract-test", "Verify shared catalog dispatch, admission, capabilities and recovery")
+        .dependOn(&addFilteredTestRunArtifact(b, catalog_contract_tests).step);
+
     const metadata_admission_proof_tests = b.addTest(.{
         .name = "metadata-admission-proof-tests",
         .root_module = antfly_test_mod,

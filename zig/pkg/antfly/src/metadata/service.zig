@@ -17,6 +17,7 @@ const server_group_metadata = @import("../storage/server_group_metadata.zig");
 const builtin = @import("builtin");
 const GroupFloor = @import("hybrid_proof.zig").GroupFloor;
 const std = @import("std");
+const convergence = @import("catalog_convergence.zig");
 const CatalogSession = @import("catalog_session.zig");
 const ProofPolicy = @import("hybrid_proof.zig").Policy;
 const RestoreReadiness = @import("restore_readiness.zig");
@@ -2628,18 +2629,7 @@ const LifecycleSignal = struct {
     }
 };
 
-pub const LifecycleReconcileHook = struct {
-    ptr: *anyopaque,
-    vtable: *const VTable,
-
-    pub const VTable = struct {
-        run: *const fn (ptr: *anyopaque) anyerror!void,
-    };
-
-    pub fn run(self: LifecycleReconcileHook) !void {
-        try self.vtable.run(self.ptr);
-    }
-};
+pub const LifecycleReconcileHook = convergence.LifecycleReconcileHook;
 
 pub const LocalReplicaRootReconcileHook = struct {
     ptr: *anyopaque,
@@ -9244,6 +9234,10 @@ pub const MetadataService = struct {
         return waitForCatalogRoutingChangeImpl(self, &self.lifecycle_signal, observed_token, deadline_ns, confirm_absence);
     }
 
+    pub fn requestLifecycleReconcile(self: *MetadataService) void {
+        self.lifecycle_reconcile_requested.store(true, .release);
+    }
+
     pub fn setLifecycleReconcileHook(self: *MetadataService, hook: ?LifecycleReconcileHook) void {
         self.lifecycle_reconcile_hook = hook;
         self.lifecycle_reconcile_requested.store(true, .release);
@@ -12057,6 +12051,10 @@ pub const MetadataHttpService = struct {
     ) !metadata_api.CatalogRoutingChangeResult {
         try self.ensureLifecycleListenerRegistered();
         return waitForCatalogRoutingChangeImpl(self, &self.lifecycle_signal, observed_token, deadline_ns, confirm_absence);
+    }
+
+    pub fn requestLifecycleReconcile(self: *MetadataHttpService) void {
+        self.lifecycle_reconcile_requested.store(true, .release);
     }
 
     pub fn setLifecycleReconcileHook(self: *MetadataHttpService, hook: ?LifecycleReconcileHook) void {
@@ -21579,27 +21577,10 @@ fn allocPeerNodeIdsExcludingSelf(alloc: std.mem.Allocator, voters: []const u64, 
     return peer_node_ids;
 }
 
-pub const TableLifecycleExpectation = enum {
-    present,
-    absent,
-};
+pub const TableLifecycleExpectation = convergence.TableLifecycleExpectation;
+pub const TableProjectionExpectation = convergence.TableProjectionExpectation;
 
-pub const TableProjectionExpectation = struct {
-    schema_json: ?[]const u8 = null,
-    indexes_json: ?[]const u8 = null,
-};
-
-fn runRequestedLifecycleReconcile(optional_hook: ?LifecycleReconcileHook, requested: *std.atomic.Value(bool)) !void {
-    const hook = optional_hook orelse return;
-    if (!requested.swap(false, .acq_rel)) return;
-    hook.run() catch |err| {
-        // Consuming a wake is not completing its durable work. Preserve it for
-        // the next scheduled control round without spinning or requiring new
-        // external catalog activity to recover from temporary unavailability.
-        requested.store(true, .release);
-        return err;
-    };
-}
+const runRequestedLifecycleReconcile = convergence.runRequestedLifecycleReconcile;
 
 test "metadata lifecycle reconciles hidden generation after a transient control failure" {
     const Capture = struct {
@@ -21703,151 +21684,8 @@ test "metadata lifecycle reconciles hidden generation phase commits without publ
     try std.testing.expect(!lifecycleKeyMatchesMetadataNamespace(group_id, .{ .metadata_group_id = group_id, .key = progress_key }));
 }
 
-pub fn waitForTableLifecycleConvergence(
-    service: anytype,
-    table_name: []const u8,
-    expected: TableLifecycleExpectation,
-) !void {
-    const timeout_ns = 30 * std.time.ns_per_s;
-    const poll_interval_ns = 10 * std.time.ns_per_ms;
-    const start_ns = platform_time.monotonicNs();
-
-    while (true) {
-        var snapshot = try service.adminSnapshot();
-        defer service.freeAdminSnapshot(&snapshot);
-
-        if (tableLifecycleMatches(&snapshot, table_name, expected)) return;
-        if (platform_time.monotonicNs() -| start_ns >= timeout_ns) return error.TableVisibilityTimeout;
-        const remaining_ns = timeout_ns -| (platform_time.monotonicNs() -| start_ns);
-        try awaitLifecycleProgress(service, table_name, @min(remaining_ns, poll_interval_ns));
-    }
-}
-
-pub fn waitForTableProjectionConvergence(
-    service: anytype,
-    table_name: []const u8,
-    expected: TableProjectionExpectation,
-) !void {
-    const timeout_ns = 30 * std.time.ns_per_s;
-    const poll_interval_ns = 10 * std.time.ns_per_ms;
-    const start_ns = platform_time.monotonicNs();
-
-    while (true) {
-        var snapshot = try service.adminSnapshot();
-        defer service.freeAdminSnapshot(&snapshot);
-
-        if (tableProjectionMatches(&snapshot, table_name, expected)) return;
-        if (platform_time.monotonicNs() -| start_ns >= timeout_ns) return error.TableVisibilityTimeout;
-        const remaining_ns = timeout_ns -| (platform_time.monotonicNs() -| start_ns);
-        try awaitLifecycleProgress(service, table_name, @min(remaining_ns, poll_interval_ns));
-    }
-}
-
-fn awaitLifecycleProgress(service: anytype, table_name: ?[]const u8, wait_ns: u64) !void {
-    const ServiceType = @TypeOf(service);
-    const ServiceDeclType = switch (@typeInfo(ServiceType)) {
-        .pointer => |pointer| pointer.child,
-        else => ServiceType,
-    };
-
-    if (@hasDecl(ServiceDeclType, "captureLifecycleSignal") and @hasDecl(ServiceDeclType, "waitForLifecycleSignal")) {
-        const observed = service.captureLifecycleSignal(table_name);
-        service.waitForLifecycleSignal(observed, wait_ns);
-        const current = service.captureLifecycleSignal(table_name);
-        if (current.global_epoch != observed.global_epoch or current.table_epoch != observed.table_epoch) return;
-    }
-
-    try service.runLifecycleRound();
-    if (!(@hasDecl(ServiceDeclType, "captureLifecycleSignal") and @hasDecl(ServiceDeclType, "waitForLifecycleSignal"))) {
-        platform_clock.Clock.real().sleepMs(@max(@as(u64, 1), @divFloor(wait_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
-    }
-}
-
-fn tableLifecycleMatches(
-    snapshot: *const metadata_api.AdminSnapshot,
-    table_name: []const u8,
-    expected: TableLifecycleExpectation,
-) bool {
-    const table = findProjectedTableByName(snapshot.tables, table_name);
-    return switch (expected) {
-        .present => {
-            const record = table orelse return false;
-            // External object tables commit their definition without native placement.
-            return record.storage.engine == .object or tableRangesReady(snapshot, record.table_id);
-        },
-        .absent => table == null,
-    };
-}
-
-fn tableProjectionMatches(
-    snapshot: *const metadata_api.AdminSnapshot,
-    table_name: []const u8,
-    expected: TableProjectionExpectation,
-) bool {
-    const record = findProjectedTableByName(snapshot.tables, table_name) orelse return false;
-    if (expected.schema_json) |schema_json| {
-        const matches = jsonDocumentsEqual(std.heap.page_allocator, record.schema_json, schema_json) catch return false;
-        if (!matches) return false;
-    }
-    if (expected.indexes_json) |indexes_json| {
-        const matches = jsonDocumentsEqual(std.heap.page_allocator, record.indexes_json, indexes_json) catch return false;
-        if (!matches) return false;
-    }
-    return true;
-}
-
-fn jsonDocumentsEqual(
-    alloc: std.mem.Allocator,
-    lhs_json: []const u8,
-    rhs_json: []const u8,
-) !bool {
-    if (std.mem.eql(u8, lhs_json, rhs_json)) return true;
-
-    var lhs = try std.json.parseFromSlice(std.json.Value, alloc, lhs_json, .{});
-    defer lhs.deinit();
-    var rhs = try std.json.parseFromSlice(std.json.Value, alloc, rhs_json, .{});
-    defer rhs.deinit();
-    return jsonValuesEqual(lhs.value, rhs.value);
-}
-
-fn jsonValuesEqual(lhs: std.json.Value, rhs: std.json.Value) bool {
-    if (std.meta.activeTag(lhs) != std.meta.activeTag(rhs)) return false;
-
-    return switch (lhs) {
-        .null => true,
-        .bool => |lhs_bool| lhs_bool == rhs.bool,
-        .integer => |lhs_int| lhs_int == rhs.integer,
-        .float => |lhs_float| lhs_float == rhs.float,
-        .number_string => |lhs_number| std.mem.eql(u8, lhs_number, rhs.number_string),
-        .string => |lhs_string| std.mem.eql(u8, lhs_string, rhs.string),
-        .array => |lhs_array| blk: {
-            if (lhs_array.items.len != rhs.array.items.len) break :blk false;
-            for (lhs_array.items, rhs.array.items) |lhs_item, rhs_item| {
-                if (!jsonValuesEqual(lhs_item, rhs_item)) break :blk false;
-            }
-            break :blk true;
-        },
-        .object => |lhs_object| blk: {
-            if (lhs_object.count() != rhs.object.count()) break :blk false;
-            var it = lhs_object.iterator();
-            while (it.next()) |entry| {
-                const rhs_value = rhs.object.get(entry.key_ptr.*) orelse break :blk false;
-                if (!jsonValuesEqual(entry.value_ptr.*, rhs_value)) break :blk false;
-            }
-            break :blk true;
-        },
-    };
-}
-
-fn findProjectedTableByName(
-    tables: []const metadata_table_manager.TableRecord,
-    table_name: []const u8,
-) ?metadata_table_manager.TableRecord {
-    for (tables) |table| {
-        if (std.mem.eql(u8, table.name, table_name)) return table;
-    }
-    return null;
-}
+pub const waitForTableLifecycleConvergence = convergence.waitForTableLifecycleConvergence;
+pub const waitForTableProjectionConvergence = convergence.waitForTableProjectionConvergence;
 
 fn findProjectedTableById(
     tables: []const metadata_table_manager.TableRecord,
@@ -21855,36 +21693,6 @@ fn findProjectedTableById(
 ) ?metadata_table_manager.TableRecord {
     for (tables) |table| {
         if (table.table_id == table_id) return table;
-    }
-    return null;
-}
-
-fn tableRangesReady(snapshot: *const metadata_api.AdminSnapshot, table_id: u64) bool {
-    var range_count: usize = 0;
-    for (snapshot.ranges) |range| {
-        if (range.table_id != table_id) continue;
-        range_count += 1;
-        if (!groupReadyForTableLifecycle(snapshot, range.group_id)) return false;
-    }
-    return range_count > 0;
-}
-
-fn groupReadyForTableLifecycle(snapshot: *const metadata_api.AdminSnapshot, group_id: u64) bool {
-    const status = findMergedGroupStatus(snapshot.merged_group_statuses, group_id) orelse return false;
-    if (status.updated_at_millis == 0) return false;
-    if (status.joint_consensus) return false;
-    if (status.transition_pending) return false;
-    if (status.replay_required and !status.replay_caught_up) return false;
-    if (status.restore_pending) return false;
-    return groupHasExpectedHealthyPlacement(snapshot, group_id, status);
-}
-
-fn findMergedGroupStatus(
-    statuses: []const metadata_reconciler.MergedGroupStatus,
-    group_id: u64,
-) ?metadata_reconciler.MergedGroupStatus {
-    for (statuses) |status| {
-        if (status.group_id == group_id) return status;
     }
     return null;
 }
@@ -22071,48 +21879,6 @@ test "metadata service transition readiness fences each member relocation genera
         transition_state.StablePlacementReadiness.status_unavailable,
         stale.get(77) orelse .status_unavailable,
     );
-}
-
-fn groupHasExpectedHealthyPlacement(
-    snapshot: *const metadata_api.AdminSnapshot,
-    group_id: u64,
-    status: metadata_reconciler.MergedGroupStatus,
-) bool {
-    const expected = countPlacementIntentsForGroup(snapshot.placement_intents, group_id);
-    if (status.voter_count_known) {
-        if (expected > 0 and status.voter_count != expected) return false;
-        return status.healthy_voter_reports >= status.voter_count;
-    }
-    if (expected == 0) return true;
-    return countHealthyStoresReportingGroup(snapshot.stores, group_id) >= expected;
-}
-
-fn countPlacementIntentsForGroup(
-    intents: []const raft_reconciler.PlacementIntent,
-    group_id: u64,
-) u16 {
-    var count: u16 = 0;
-    for (intents) |intent| {
-        if (intent.record.group_id == group_id) count +|= 1;
-    }
-    return count;
-}
-
-fn countHealthyStoresReportingGroup(
-    stores: []const metadata_table_manager.StoreRecord,
-    group_id: u64,
-) usize {
-    var count: usize = 0;
-    for (stores) |store| {
-        if (!store.live) continue;
-        if (!std.mem.eql(u8, store.health_class, "healthy")) continue;
-        for (store.group_statuses) |group_status| {
-            if (group_status.group_id != group_id) continue;
-            count += 1;
-            break;
-        }
-    }
-    return count;
 }
 
 fn runServiceRounds(svc: *MetadataService, count: usize) !void {

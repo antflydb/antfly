@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const convergence = @import("../metadata/catalog_convergence.zig");
 const table_mutations = @import("../metadata/table_definition_mutations.zig");
 const inference_validation_errors = @import("inference_validation_errors.zig");
 const index_metadata = @import("antfly_local_sources").api_index_metadata;
@@ -2441,10 +2442,7 @@ pub const SemanticStatusResolver = struct {
     }
 };
 
-pub const TableVisibility = enum {
-    present,
-    absent,
-};
+pub const TableVisibility = convergence.TableLifecycleExpectation;
 
 pub const AuthenticatedIdentity = struct {
     const OAuthPolicy = struct {
@@ -4039,25 +4037,7 @@ const RoutedTableMutationScript = struct {
     };
 };
 
-fn runPostMutationRound(svc: anytype) !void {
-    // The production HTTP service has a dedicated Raft ticker, so this path
-    // must not become a second clock owner. The in-process service used by
-    // embedded callers and tests owns its Raft clock and must run the complete
-    // round to make the accepted proposal observable.
-    if (comptime @hasDecl(@TypeOf(svc.*), "runControlRoundOnly")) {
-        try svc.runControlRoundOnly();
-    } else {
-        try svc.runRound();
-    }
-}
-
-/// The mutation method is the commit boundary. This round only accelerates
-/// projection/reconciliation and therefore cannot revoke an acknowledged
-/// commit or its exact stamp when authority moves immediately afterward.
-fn runPostCommitMutationRound(svc: anytype, operation: []const u8) void {
-    runPostMutationRound(svc) catch |err|
-        std.log.warn("metadata mutation committed; immediate reconciliation deferred operation={s} err={s}", .{ operation, @errorName(err) });
-}
+const runPostCommitMutationRound = convergence.afterCommit;
 
 fn replaceTableDefinitionOnService(
     svc: anytype,
@@ -4104,7 +4084,7 @@ fn dropTableOnServiceExpected(svc: anytype, alloc: std.mem.Allocator, table_name
     var workflow = metadata_table_workflow.TableWorkflow.init(alloc);
     defer workflow.deinit();
     _ = try workflow.dropTable(svc, expected_table_id);
-    try runPostMutationRound(svc);
+    runPostCommitMutationRound(svc, "drop_table_expected");
 }
 
 fn updateSchemaOnService(svc: anytype, alloc: std.mem.Allocator, table_name: []const u8, schema_json: []const u8, expected_version: ?u32) !u32 {
@@ -15341,15 +15321,7 @@ pub const ApiHttpServer = struct {
         const handled = try self.source.waitTableLifecycle(table_name, expected);
         if (handled) return;
 
-        const timeout_ns = 30 * std.time.ns_per_s;
-        const poll_interval_ns = 50 * std.time.ns_per_ms;
-        const start_ns = platform_time.monotonicNs();
-        while (true) {
-            const exists = try self.tableExists(table_name);
-            if ((expected == .present and exists) or (expected == .absent and !exists)) return;
-            if (platform_time.monotonicNs() -| start_ns >= timeout_ns) return error.TableVisibilityTimeout;
-            sleepNs(poll_interval_ns);
-        }
+        return convergence.wait(CatalogFallback{ .server = self }, table_name, .{ .lifecycle = expected }, .{ .interval_ns = 50 * std.time.ns_per_ms });
     }
 
     pub const TableIdentityRetirement = enum {
@@ -15651,47 +15623,37 @@ pub const ApiHttpServer = struct {
         );
     }
 
+    // Sources without a replicated wait hook can only observe table
+    // existence. Keep that contract distinct from routed readiness.
+    const CatalogFallback = struct {
+        server: *ApiHttpServer,
+
+        pub fn nowNs(_: @This()) u64 {
+            return platform_time.monotonicNs();
+        }
+
+        pub fn observe(self: @This(), name: []const u8, demand: convergence.Demand, _: bool) !bool {
+            if (demand == .lifecycle) return (try self.server.tableExists(name)) == (demand.lifecycle == .present);
+            var snapshot = (try self.server.source.adminSnapshot()) orelse return false;
+            defer self.server.source.freeAdminSnapshot(&snapshot);
+            return demand.matches(&snapshot, name, .local);
+        }
+
+        pub fn advance(_: @This(), _: []const u8, delay: u64) !void {
+            sleepNs(delay);
+        }
+    };
+
     fn waitForTableMetadata(
         self: *ApiHttpServer,
         table_name: []const u8,
         expected_schema_json: ?[]const u8,
         expected_indexes_json: ?[]const u8,
     ) !void {
-        const timeout_ns = 10 * std.time.ns_per_s;
-        const poll_interval_ns = 50 * std.time.ns_per_ms;
-        const start_ns = platform_time.monotonicNs();
-        while (true) {
-            var snapshot = (try self.source.adminSnapshot()) orelse {
-                if (platform_time.monotonicNs() -| start_ns >= timeout_ns) return error.TableVisibilityTimeout;
-                sleepNs(poll_interval_ns);
-                continue;
-            };
-            defer self.source.freeAdminSnapshot(&snapshot);
-
-            if (tables_api.findTableByName(&snapshot, table_name)) |table| {
-                const schema_ok = if (expected_schema_json) |schema_json|
-                    jsonDocumentsEqual(self.alloc, table.schema_json, schema_json) catch false
-                else
-                    true;
-                const indexes_ok = if (expected_indexes_json) |indexes_json|
-                    indexes_api.equivalentIndexConfigJson(self.alloc, table.indexes_json, indexes_json) catch false
-                else
-                    true;
-                if (schema_ok and indexes_ok) return;
-
-                if (platform_time.monotonicNs() -| start_ns >= timeout_ns) {
-                    if (expected_indexes_json) |indexes_json| {
-                        std.debug.print(
-                            "waitForTableMetadata timeout table={s} observed_indexes={s} expected_indexes={s}\n",
-                            .{ table_name, table.indexes_json, indexes_json },
-                        );
-                    }
-                }
-            }
-
-            if (platform_time.monotonicNs() -| start_ns >= timeout_ns) return error.TableVisibilityTimeout;
-            sleepNs(poll_interval_ns);
-        }
+        return convergence.wait(CatalogFallback{ .server = self }, table_name, .{ .projection = .{
+            .schema_json = expected_schema_json,
+            .indexes_json = expected_indexes_json,
+        } }, .{ .timeout_ns = 10 * std.time.ns_per_s, .interval_ns = 50 * std.time.ns_per_ms });
     }
 
     fn jsonDocumentsEqual(

@@ -18,6 +18,7 @@ const server_coordinated_ttl = @import("../storage/server_coordinated_ttl.zig");
 const hot_standby_protocol = @import("../replication/hot_standby/mod.zig");
 const hot_standby_publisher_adapter = @import("../storage/hot_standby/db_commit.zig");
 const std = @import("std");
+const convergence = @import("../metadata/catalog_convergence.zig");
 const session_directory = @import("../storage/session_directory.zig");
 const snapshot_retention = @import("../replication/snapshot_retention.zig");
 const store_report_update = @import("../metadata/store_report_update.zig");
@@ -6249,6 +6250,9 @@ test "native primary startup sweep mounts only a locally prepared admitted range
     const key = "account";
     try std.testing.expectError(error.InvalidBatchRequest, ranges.beginNativePointWrite(a, route, cut.table.name, key, .{ .writes = &.{.{ .key = key, .value = "{\"_artifacts\":{}}" }} }, .{}));
     try std.testing.expectError(error.InvalidCatalogMutation, ranges.beginNativePointWrite(a, route, cut.table.name, key, .{ .writes = &.{ .{ .key = key, .value = "{}" }, .{ .key = "z", .value = "{}" } } }, .{}));
+    // Exhaustion after route validation must leave the log untouched.
+    const short_deadline = platform_time.monotonicNs() +| 50 * std.time.ns_per_ms;
+    try std.testing.expectError(error.DeadlineExceeded, ranges.beginNativePointWrite(a, route, cut.table.name, key, .{ .writes = &.{.{ .key = key, .value = "{}" }} }, .{ .deadline_ns = short_deadline }));
     const write = try ranges.beginNativePointWrite(a, route, cut.table.name, key, .{ .writes = &.{.{ .key = key, .value = "{\"balance\":100}" }} }, .{});
     const required = write.receipt.index;
     try std.testing.expect(!try ranges.pollNativePointWrite(write));
@@ -7412,6 +7416,7 @@ pub const ManagedRaftRanges = struct {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         try context.ensureActive();
+        try @import("../api/native_point_operations.zig").requireApplyBudget(context);
         return self.proposeNativeWriteLocked(mount, route.group_id, route.mounted.term, batch);
     }
 
@@ -7553,7 +7558,7 @@ pub const ManagedRaftRanges = struct {
     }
 
     fn waitNativePointWrite(self: *ManagedRaftRanges, pending: PendingNativeWrite, context: antfly.public_api.operation.RequestContext) !@import("../api/native_point_operations.zig").WriteReceipt {
-        return self.waitNativeWrite(pending, context, 1000);
+        return self.waitNativeWrite(pending, context, @import("../api/native_point_operations.zig").write_apply_ms);
     }
 
     fn waitNativeWrite(self: *ManagedRaftRanges, pending: PendingNativeWrite, context: antfly.public_api.operation.RequestContext, timeout_ms: u32) !@import("../api/native_point_operations.zig").WriteReceipt {
@@ -7562,9 +7567,13 @@ pub const ManagedRaftRanges = struct {
         const deadline = std.Io.Clock.awake.now(self.io).nanoseconds + @as(i96, budget) * std.time.ns_per_ms;
         while (std.Io.Clock.awake.now(self.io).nanoseconds < deadline) {
             context.ensureActive() catch return error.RaftBatchWriteOutcomeUnknown;
-            if (self.pollNativePointWrite(pending) catch return error.RaftBatchWriteOutcomeUnknown) return pending.receipt;
+            if (self.pollNativePointWrite(pending) catch |err| {
+                std.log.warn("native apply receipt unavailable group={d} index={d} err={s}", .{ pending.group, pending.receipt.index, @errorName(err) });
+                return error.RaftBatchWriteOutcomeUnknown;
+            }) return pending.receipt;
             self.io.sleep(.fromMilliseconds(2), .awake) catch return error.RaftBatchWriteOutcomeUnknown;
         }
+        std.log.warn("native apply receipt timed out group={d} index={d} budget_ms={d}", .{ pending.group, pending.receipt.index, budget });
         return error.RaftBatchWriteOutcomeUnknown;
     }
 
@@ -48490,7 +48499,7 @@ const RemoteMetadataSource = struct {
     /// The preferred read endpoint can stay unchanged for the lifetime
     /// of a data node. Sample one other endpoint per store-report turn to
     /// observe upgrades while reusing the ordinary routing TTL and probe.
-    fn refreshCatalogCapabilities(self: *RemoteMetadataSource, cancellation: *const antfly.common.http.RequestCancellation) void {
+    fn refreshCatalogCapabilities(self: *RemoteMetadataSource, cancellation: *const antfly.common.http.http_common.RequestCancellation) void {
         if (self.base_uris.len == 0) return;
         const index = self.next_capability_peer.fetchAdd(1, .monotonic) % self.base_uris.len;
         var client = self.metadataClient(self.alloc);
@@ -52409,59 +52418,30 @@ const RemoteMetadataSource = struct {
         self.invalidateCache();
     }
 
-    fn remoteWaitTableLifecycle(
-        ptr: *anyopaque,
-        table_name: []const u8,
-        expected: antfly.public_api.http_server.TableVisibility,
-    ) !void {
-        const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        const timeout_ns = 30 * std.time.ns_per_s;
-        const poll_interval_ms: u64 = 10;
-        const start_ns = self.awakeNs();
-        var needs_authoritative_fence = true;
+    const CatalogObservation = struct {
+        source: *RemoteMetadataSource,
 
-        while (true) {
-            var snapshot = if (needs_authoritative_fence) blk: {
-                needs_authoritative_fence = false;
-                break :blk try self.fetchLifecycleSnapshot();
-            } else try self.fetchSnapshot();
-
-            if (remoteTableLifecycleMatches(&snapshot, table_name, expected)) {
-                freeAdminSnapshotOwned(self.alloc, &snapshot);
-                return;
-            }
-            freeAdminSnapshotOwned(self.alloc, &snapshot);
-            if (self.awakeNs() -| start_ns >= timeout_ns) return error.TableVisibilityTimeout;
-            self.io.sleep(.fromMilliseconds(poll_interval_ms), .awake) catch |err| return err;
+        pub fn nowNs(self: @This()) u64 {
+            return self.source.awakeNs();
         }
+
+        pub fn observe(self: @This(), name: []const u8, demand: convergence.Demand, first: bool) !bool {
+            var snapshot = if (first) try self.source.fetchLifecycleSnapshot() else try self.source.fetchSnapshot();
+            defer freeAdminSnapshotOwned(self.source.alloc, &snapshot);
+            return demand.matches(&snapshot, name, .routed);
+        }
+
+        pub fn advance(self: @This(), _: []const u8, delay: u64) !void {
+            try self.source.io.sleep(.fromNanoseconds(delay), .awake);
+        }
+    };
+
+    fn remoteWaitTableLifecycle(ptr: *anyopaque, name: []const u8, expected: antfly.public_api.http_server.TableVisibility) !void {
+        return convergence.wait(CatalogObservation{ .source = @ptrCast(@alignCast(ptr)) }, name, .{ .lifecycle = expected }, .{});
     }
 
-    fn remoteWaitTableProjection(
-        ptr: *anyopaque,
-        table_name: []const u8,
-        schema_json: ?[]const u8,
-        indexes_json: ?[]const u8,
-    ) !void {
-        const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        const timeout_ns = 30 * std.time.ns_per_s;
-        const poll_interval_ms: u64 = 10;
-        const start_ns = self.awakeNs();
-        var needs_authoritative_fence = true;
-
-        while (true) {
-            var snapshot = if (needs_authoritative_fence) blk: {
-                needs_authoritative_fence = false;
-                break :blk try self.fetchLifecycleSnapshot();
-            } else try self.fetchSnapshot();
-
-            if (remoteTableProjectionMatches(&snapshot, table_name, schema_json, indexes_json)) {
-                freeAdminSnapshotOwned(self.alloc, &snapshot);
-                return;
-            }
-            freeAdminSnapshotOwned(self.alloc, &snapshot);
-            if (self.awakeNs() -| start_ns >= timeout_ns) return error.TableVisibilityTimeout;
-            self.io.sleep(.fromMilliseconds(poll_interval_ms), .awake) catch |err| return err;
-        }
+    fn remoteWaitTableProjection(ptr: *anyopaque, name: []const u8, schema: ?[]const u8, indexes: ?[]const u8) !void {
+        return convergence.wait(CatalogObservation{ .source = @ptrCast(@alignCast(ptr)) }, name, .{ .projection = .{ .schema_json = schema, .indexes_json = indexes } }, .{});
     }
 
     /// Lifecycle barriers guard name reuse and generation publication. An
@@ -52708,118 +52688,6 @@ const RemoteMetadataSource = struct {
 };
 
 const deriveRestoreProgressSync = antfly.metadata.table_manager.deriveRestoreProgressSync;
-
-fn remoteTableLifecycleMatches(
-    snapshot: *const antfly.metadata_api.AdminSnapshot,
-    table_name: []const u8,
-    expected: antfly.public_api.http_server.TableVisibility,
-) bool {
-    const table = remoteFindProjectedTableByName(snapshot.tables, table_name);
-    return switch (expected) {
-        .present => {
-            const record = table orelse return false;
-            // Object tables commit catalog definitions without native placement.
-            return record.storage.engine == .object or remoteTableRangesReady(snapshot, record.table_id);
-        },
-        .absent => table == null,
-    };
-}
-
-fn remoteTableProjectionMatches(
-    snapshot: *const antfly.metadata_api.AdminSnapshot,
-    table_name: []const u8,
-    schema_json: ?[]const u8,
-    indexes_json: ?[]const u8,
-) bool {
-    const record = remoteFindProjectedTableByName(snapshot.tables, table_name) orelse return false;
-    if (schema_json) |expected_schema_json| {
-        if (!remoteJsonDocumentsEqual(record.schema_json, expected_schema_json)) return false;
-    }
-    if (indexes_json) |expected_indexes_json| {
-        if (!remoteIndexesJsonEqual(record.indexes_json, expected_indexes_json)) return false;
-    }
-    return true;
-}
-
-fn remoteJsonDocumentsEqual(lhs_json: []const u8, rhs_json: []const u8) bool {
-    if (std.mem.eql(u8, lhs_json, rhs_json)) return true;
-
-    var lhs = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, lhs_json, .{}) catch return false;
-    defer lhs.deinit();
-    var rhs = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, rhs_json, .{}) catch return false;
-    defer rhs.deinit();
-    return json_helpers.jsonValuesEqual(lhs.value, rhs.value);
-}
-
-fn remoteIndexesJsonEqual(lhs_json: []const u8, rhs_json: []const u8) bool {
-    if (std.mem.eql(u8, lhs_json, rhs_json)) return true;
-    return indexes_api.equivalentIndexConfigJson(std.heap.page_allocator, lhs_json, rhs_json) catch false;
-}
-
-fn remoteFindProjectedTableByName(
-    tables: []const antfly.metadata.table_manager.TableRecord,
-    table_name: []const u8,
-) ?antfly.metadata.table_manager.TableRecord {
-    for (tables) |table| {
-        if (std.mem.eql(u8, table.name, table_name)) return table;
-    }
-    return null;
-}
-
-fn remoteTableRangesReady(
-    snapshot: *const antfly.metadata_api.AdminSnapshot,
-    table_id: u64,
-) bool {
-    var range_count: usize = 0;
-    for (snapshot.ranges) |range| {
-        if (range.table_id != table_id) continue;
-        range_count += 1;
-        if (!remoteGroupReadyForTableLifecycle(snapshot, range.group_id)) return false;
-    }
-    return range_count > 0;
-}
-
-fn remoteGroupReadyForTableLifecycle(
-    snapshot: *const antfly.metadata_api.AdminSnapshot,
-    group_id: u64,
-) bool {
-    const status = blk: {
-        for (snapshot.merged_group_statuses) |candidate| {
-            if (candidate.group_id == group_id) break :blk candidate;
-        }
-        return false;
-    };
-
-    if (status.updated_at_millis == 0) return false;
-    if (!status.leader_known) return false;
-    if (status.joint_consensus) return false;
-    if (status.transition_pending) return false;
-    if (status.replay_required and !status.replay_caught_up) return false;
-
-    var expected: u16 = 0;
-    for (snapshot.placement_intents) |intent| {
-        if (intent.record.group_id == group_id) expected +|= 1;
-    }
-
-    if (status.voter_count_known) {
-        if (expected > 0 and status.voter_count != expected) return false;
-        return status.healthy_voter_reports >= status.voter_count;
-    }
-
-    if (expected == 0) return true;
-
-    var healthy_reporting: usize = 0;
-    for (snapshot.stores) |store| {
-        if (!store.live) continue;
-        if (!std.mem.eql(u8, store.health_class, "healthy")) continue;
-        for (store.group_statuses) |group_status| {
-            if (group_status.group_id != group_id) continue;
-            healthy_reporting += 1;
-            break;
-        }
-    }
-    return healthy_reporting >= expected;
-}
 
 fn cloneAdminSnapshotOwned(alloc: std.mem.Allocator, snapshot: antfly.metadata_api.AdminSnapshot) !antfly.metadata_api.AdminSnapshot {
     var owned: antfly.metadata_api.AdminSnapshot = .{

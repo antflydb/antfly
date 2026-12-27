@@ -34,7 +34,7 @@ pub fn readConsistent(backend: anytype, request: Request) !@TypeOf(backend.proje
 /// After admission a failed wait or observation cannot prove rejection.
 /// Release the admission lock before entering this function.
 pub fn awaitApplied(backend: anytype, request: Request, receipt: anytype) !void {
-    backend.waitForTransitionAppliedWithContext(receipt, request) catch return error.MetadataMutationOutcomeUnknown;
+    try @import("transition_commit.zig").awaitReceipt(backend, request, receipt, .workflow);
     backend.ensureLinearizableReadWithContext(request) catch return error.MetadataMutationOutcomeUnknown;
 }
 

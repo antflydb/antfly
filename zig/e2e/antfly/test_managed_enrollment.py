@@ -946,6 +946,15 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             return None
         if response.status_code in (409, 503, 504):
             return None
+        if response.status_code >= 500:
+            raise AssertionError(
+                (
+                    list(call),
+                    response.status_code,
+                    response.text[:300],
+                    self.debug_logs(),
+                )
+            )
         response.raise_for_status()
         return response.json()
 
@@ -3548,7 +3557,11 @@ def test_native_encrypted_document_lifecycle(
         assert wait_until(
             lambda: not list((repository / "leases").glob("restore-*")),
             timeout_s=15,
-        ), cluster.debug_logs()
+        ), (
+            sorted(path.name for path in restore_leases()),
+            lease_diagnostics(),
+            cluster.debug_logs(),
+        )
         public_document = (
             table.removesuffix(name) + public_restore_name + "/documents/account"
         )

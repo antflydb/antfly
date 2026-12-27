@@ -339,8 +339,9 @@ pub fn invalidatesProjection(a: std.mem.Allocator, call: Call) bool {
 }
 
 test "every catalog operation declares its authority, execution and retry boundary" {
-    inline for (@typeInfo(Call).@"union".fields) |field| {
-        const tag = @field(Tag, field.name);
+    @setEvalBranchQuota(80_000);
+    inline for (@typeInfo(Call).@"union".field_names) |name| {
+        const tag = @field(Tag, name);
         const contract = definition(tag);
         if (contract.protocol != .application) {
             try std.testing.expectEqual(.admin, contract.grant);

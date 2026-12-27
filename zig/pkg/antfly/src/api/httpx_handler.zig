@@ -6037,7 +6037,7 @@ pub const AntflyApiHandler = struct {
         if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
         try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_not_proposed);
         const port = self.api_server.cfg.native_point_write orelse return textResponse(ctx, 503, "native point write unavailable");
-        @import("../request_deadline.zig").tighten(ctx, point.timeout_ms);
+        @import("../request_deadline.zig").tighten(ctx, point.write_timeout_ms);
         try ctx.setHeader("Cache-Control", "no-store");
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "native point write request required");
         if (body.len > point.max_write_request_bytes) return textResponse(ctx, 413, "native point write request exceeds byte limit");
@@ -6052,7 +6052,7 @@ pub const AntflyApiHandler = struct {
             try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_not_proposed);
             return switch (err) {
                 error.UnsupportedOperation => textResponse(ctx, 409, @errorName(err)),
-                error.StorageOwnerAdmissionPending, error.MetadataUnavailable, error.CatalogNotFound => textResponse(ctx, 503, @errorName(err)),
+                error.StorageOwnerAdmissionPending, error.MetadataUnavailable, error.CatalogNotFound, error.MetadataSnapshotHeadMismatch, error.CatalogRoutingSnapshotTimeout, error.MetadataLinearizableReadTimeout, error.MetadataSnapshotUnavailable => textResponse(ctx, 503, @errorName(err)),
                 else => managedPointFailure(ctx, err),
             };
         };
