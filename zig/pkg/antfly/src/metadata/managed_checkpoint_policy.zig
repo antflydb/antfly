@@ -51,6 +51,12 @@ pub const Query = struct {
     include_transfer_binding: ?bool = null,
     include_activation_intent: ?bool = null,
     handoff: ?HandoffRead = null,
+    /// Scope this read to one committed replacement for a current member
+    /// of either roster. A nested handoff is bound to the same operation.
+    assignment: ?[32]u8 = null,
+    /// Pre-reservation read from the activated seal donor. Mutually
+    /// exclusive with a committed assignment or historical read.
+    preview: ?@import("managed_checkpoint_preview.zig").Request = null,
     activation: ?@import("../raft/transport/managed_checkpoint_activation.zig").Cut = null,
 };
 

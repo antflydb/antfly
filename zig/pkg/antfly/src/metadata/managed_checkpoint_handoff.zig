@@ -170,8 +170,35 @@ pub fn open(a: A, input: policy.Query, ticket: files.BootstrapTicket, bytes: []c
     else
         try query(a, ticket, input.ticket);
     if (!std.meta.eql(expected.handoff.?.terminal, request.terminal) or !std.meta.eql(input.cohort, expected.cohort) or
-        input.peer != expected.peer or input.include_transfer_binding != null or input.include_activation_intent != null or input.activation != null)
+        input.peer != expected.peer or input.assignment != null or input.preview != null or
+        input.include_transfer_binding != null or input.include_activation_intent != null or input.activation != null)
         return error.CheckpointActivationChanged;
+    var proof = try openWire(a, input, bytes);
+    errdefer proof.deinit(a);
+    if (request.prior == null) {
+        const slot = ticket.file.entry.plan.replica_id;
+        if (slot == 0 or slot > proof.plan.slots.len) return error.CheckpointActivationChanged;
+        const row = proof.plan.slots[@intCast(slot - 1)].next;
+        const archived = try files.validateStored(a, input.ticket.metadata_group, row.key, row.value);
+        if (!std.meta.eql(ticket.file.entry.plan, archived.plan) or !std.meta.eql(ticket.file.entry.installed, archived.installed))
+            return error.CheckpointActivationChanged;
+    }
+    return proof;
+}
+
+/// The expected terminal comes from an independent assignment. An incoming
+/// voter can verify the history but cannot claim a predecessor file.
+pub fn openAssignment(a: A, input: policy.Query, expected: policy.Query, bytes: []const u8) !archive.Verified {
+    var first = input;
+    if (first.assignment == null or first.handoff == null or
+        !std.meta.eql(first.assignment, first.handoff.?.terminal.operation)) return error.CheckpointActivationChanged;
+    first.handoff.?.prior = null;
+    if (!std.meta.eql(first, expected)) return error.CheckpointActivationChanged;
+    return openWire(a, input, bytes);
+}
+
+fn openWire(a: A, input: policy.Query, bytes: []const u8) !archive.Verified {
+    const request = input.handoff orelse return error.CheckpointActivationChanged;
     if (request.prior) |prior| {
         if (prior.operation != null or prior.published.revision >= request.terminal.published.revision or
             !std.meta.eql(prior.published.scope, request.terminal.published.scope)) return error.CheckpointActivationChanged;
@@ -198,13 +225,5 @@ pub fn open(a: A, input: policy.Query, ticket: files.BootstrapTicket, bytes: []c
     var proof = try verify(a, &replay, input.ticket.metadata_group, request);
     errdefer proof.deinit(a);
     if (replay.consumed != rows.len) return error.InvalidMetadataSnapshot;
-    if (request.prior == null) {
-        const slot = ticket.file.entry.plan.replica_id;
-        if (slot == 0 or slot > proof.plan.slots.len) return error.CheckpointActivationChanged;
-        const row = proof.plan.slots[@intCast(slot - 1)].next;
-        const archived = try files.validateStored(a, input.ticket.metadata_group, row.key, row.value);
-        if (!std.meta.eql(ticket.file.entry.plan, archived.plan) or !std.meta.eql(ticket.file.entry.installed, archived.installed))
-            return error.CheckpointActivationChanged;
-    }
     return proof;
 }

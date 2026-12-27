@@ -37,6 +37,10 @@ fn policy(configured: httpx.tls.KeyExchangePolicy) !httpx.tls.KeyExchangePolicy 
 }
 
 fn endpoint(a: A, origin: []const u8) ![]u8 {
+    return endpointFor(a, origin, route);
+}
+
+fn endpointFor(a: A, origin: []const u8, comptime path: []const u8) ![]u8 {
     const scheme = "https://";
     if (!std.mem.startsWith(u8, origin, scheme) or origin.len > 512) return error.InvalidCheckpointOrigin;
     const uri = httpx.Uri.parse(origin) catch return error.InvalidCheckpointOrigin;
@@ -57,7 +61,7 @@ fn endpoint(a: A, origin: []const u8) ![]u8 {
     const default_port = uri.port == 443 and std.mem.endsWith(u8, raw, ":443");
     if (!std.mem.eql(u8, authority, if (default_port) raw[0 .. raw.len - 4] else raw))
         return error.InvalidCheckpointOrigin;
-    return std.fmt.allocPrint(a, "{s}{s}{s}", .{ scheme, authority, route });
+    return std.fmt.allocPrint(a, "{s}{s}{s}", .{ scheme, authority, path });
 }
 
 fn bearer(a: A, token: ?[]const u8) ![]u8 {
@@ -79,7 +83,11 @@ pub const Source = struct {
 
     /// Local journal changes get no HTTP client or credential.
     pub fn init(a: A, io: std.Io, origin: ?[]const u8, token: ?[]const u8) !Source {
-        const url = try endpoint(a, origin orelse return .{});
+        return initFor(a, io, origin orelse return .{}, token, route, max_response);
+    }
+
+    fn initFor(a: A, io: std.Io, origin: []const u8, token: ?[]const u8, comptime path: []const u8, limit: usize) !Source {
+        const url = try endpointFor(a, origin, path);
         errdefer a.free(url);
         const authorization = try bearer(a, token);
         errdefer release(a, authorization);
@@ -94,8 +102,8 @@ pub const Source = struct {
                 .retry_policy = .noRetry(),
                 .redirect_policy = .noFollow(),
                 .cookies_enabled = false,
-                .max_response_size = max_response,
-                .max_error_response_size = max_response,
+                .max_response_size = limit,
+                .max_error_response_size = limit,
             }),
         };
     }
@@ -119,23 +127,52 @@ fn cancelled(raw: *const anyopaque) bool {
     return context.isCancellationRequested();
 }
 
-fn post(client: anytype, a: A, context: Context, url: []const u8, authorization: []const u8, call: Call) ![]u8 {
-    if (!context.setting_admin or call != .change_managed_checkpoint) return error.Forbidden;
-    const body = call.change_managed_checkpoint;
-    if (body.len == 0 or body.len > change.max_command_bytes) return error.RaftMutationRequestNotSent;
+fn requestOnce(client: anytype, context: Context, url: []const u8, authorization: []const u8, body: []const u8, limit: usize) !httpx.Response {
     context.ensureActive() catch return error.RaftMutationRequestNotSent;
     const timeout = (context.remainingTimeoutMs() catch return error.RaftMutationRequestNotSent) orelse 30_000;
     if (timeout == 0) return error.RaftMutationRequestNotSent;
-    var response = client.request(.POST, url, .{
+    return client.request(.POST, url, .{
         .headers = &.{ .{ "Authorization", authorization }, .{ "Content-Type", "application/json" } },
         .borrowed_body = body,
         .timeout_ms = timeout,
         .cancellation = httpx.CancellationToken.fromCallback(&context, cancelled),
         .cookies_enabled = false,
-        .max_response_size = max_response,
+        .max_response_size = limit,
         .follow_redirects = false,
         .max_retries = 0,
+        .replay_safe = false,
     }) catch return error.MetadataMutationOutcomeUnknown;
+}
+
+pub const owner_limit = wire.checkpoint_owner_max_bytes;
+
+/// One HTTP attempt per local action. This endpoint never enters the
+/// metadata command client's retry and journal state machine.
+pub fn owner(a: A, io: std.Io, origin: []const u8, token: ?[]const u8, raw: []const u8) ![]u8 {
+    if (!wire.checkpointOwnerObject(a, raw)) return error.InvalidCheckpointOwnerRequest;
+    var source = try Source.initFor(a, io, origin, token, wire.checkpoint_owner, owner_limit);
+    defer source.deinit(a);
+    return postOwner(&source.client.?, a, source.url, source.authorization, raw);
+}
+
+fn postOwner(client: anytype, a: A, url: []const u8, authorization: []const u8, raw: []const u8) ![]u8 {
+    var response = requestOnce(client, .{}, url, authorization, raw, owner_limit) catch return error.CheckpointOwnerOutcomeUnknown;
+    defer response.deinit();
+    switch (response.status.code) {
+        200 => {},
+        401, 403 => return error.Forbidden,
+        else => return error.CheckpointOwnerOutcomeUnknown,
+    }
+    const bytes = response.body orelse return error.CheckpointOwnerOutcomeUnknown;
+    if (!wire.checkpointOwnerObject(a, bytes)) return error.CheckpointOwnerOutcomeUnknown;
+    return response.takeBodyAlloc(a) catch return error.CheckpointOwnerOutcomeUnknown;
+}
+
+fn post(client: anytype, a: A, context: Context, url: []const u8, authorization: []const u8, call: Call) ![]u8 {
+    if (!context.setting_admin or call != .change_managed_checkpoint) return error.Forbidden;
+    const body = call.change_managed_checkpoint;
+    if (body.len == 0 or body.len > change.max_command_bytes) return error.RaftMutationRequestNotSent;
+    var response = try requestOnce(client, context, url, authorization, body, max_response);
     defer response.deinit();
 
     // Only an unambiguous server refusal may release a fresh durable pin.
@@ -265,4 +302,57 @@ test "managed checkpoint activation operator binds exact command, retries once a
     stub.outcome = wire.raft_mutation_outcome_committed;
     stub.reply = "{}";
     try t.expectError(error.MetadataMutationOutcomeUnknown, client.submit(&stub, a, context, &command));
+}
+
+test "managed checkpoint activation owner sends exactly one pinned request and bounds both JSON objects" {
+    const t = std.testing;
+    const a = t.allocator;
+    const valid = " {\"inspect\":true}\n";
+    const url = try endpointFor(a, "https://db:443", wire.checkpoint_owner);
+    defer a.free(url);
+    try t.expectEqualStrings("https://db/db/v1/raft/checkpoint-policy/replacement/owner", url);
+    try t.expectError(error.InvalidCheckpointOrigin, owner(a, t.io, "http://db", "sample", valid));
+    try t.expectError(error.MissingApiKey, owner(a, t.io, "https://db", null, valid));
+    const Stub = struct {
+        count: usize = 0,
+        status: u16 = 200,
+        reply: []const u8 = "{\"ok\":true}",
+
+        fn request(self: *@This(), method: httpx.Method, target: []const u8, options: httpx.RequestOptions) !httpx.Response {
+            self.count += 1;
+            try t.expectEqual(.POST, method);
+            try t.expectEqualStrings("https://db" ++ wire.checkpoint_owner, target);
+            try t.expectEqualStrings("Bearer sample", options.headers.?[0][1]);
+            try t.expectEqualStrings("application/json", options.headers.?[1][1]);
+            try t.expectEqualStrings(valid, options.borrowed_body.?);
+            try t.expect(!options.replay_safe and options.max_retries.? == 0);
+            try t.expect(!options.follow_redirects.? and !options.cookies_enabled.?);
+            try t.expectEqual(4 * 1024 * 1024, options.max_response_size.?);
+            if (self.status == 0) return error.ConnectionResetByPeer;
+            var result = httpx.Response.init(t.allocator, self.status);
+            result.body = self.reply;
+            return result;
+        }
+    };
+    var client = Stub{};
+    const accepted = try postOwner(&client, a, url, "Bearer sample", valid);
+    defer a.free(accepted);
+    try t.expectEqualStrings(client.reply, accepted);
+    try t.expectEqual(1, client.count);
+    for ([_]u16{ 0, 202, 301, 307, 308, 409, 503 }) |code| {
+        client = .{ .status = code };
+        try t.expectError(error.CheckpointOwnerOutcomeUnknown, postOwner(&client, a, url, "Bearer sample", valid));
+        try t.expectEqual(1, client.count);
+    }
+    const large = try a.alloc(u8, owner_limit + 1);
+    defer a.free(large);
+    @memset(large, ' ');
+    @memcpy(large[0..2], "{}");
+    try t.expect(wire.checkpointOwnerObject(a, large[0..owner_limit]));
+    for ([_][]const u8{ "[]", "", "{", "{}{}", large }) |invalid| {
+        try t.expectError(error.InvalidCheckpointOwnerRequest, owner(a, t.io, "https://db", null, invalid));
+        client = .{ .reply = invalid };
+        try t.expectError(error.CheckpointOwnerOutcomeUnknown, postOwner(&client, a, url, "Bearer sample", valid));
+        try t.expectEqual(1, client.count);
+    }
 }

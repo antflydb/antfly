@@ -44,9 +44,9 @@ pub const Source = struct {
 pub const Converted = struct {
     selection: selection.CohortSelection,
     manifest: wire.CohortManifest,
-    sealed_manifest: []u8,
-    projection_path: []u8,
-    primary_path: []u8,
+    sealed_manifest: []const u8,
+    projection_path: []const u8,
+    primary_path: []const u8,
 
     /// Reopen immutable staging against an independently approved selection.
     /// A recipient may have its own rotation proof. It must still import and

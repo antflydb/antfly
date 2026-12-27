@@ -21,6 +21,8 @@ test "managed replacement control entry points link with the full storage owner"
 }
 
 test {
+    _ = @import("data/storage/managed_checkpoint_donor.zig");
+    _ = @import("data/managed_checkpoint_owner.zig");
     _ = @import("cmd/managed_checkpoint.zig");
     _ = @import("metadata/online_merge.zig");
     _ = @import("metadata/storage/apply_store.zig");
@@ -60,6 +62,7 @@ test {
     _ = @import("data/managed_learner_transfer.zig");
     _ = @import("data/managed_membership_admission.zig");
     _ = @import("data/storage/managed_checkpoint_conversion.zig");
+    _ = @import("data/storage/managed_checkpoint_transfer.zig");
     _ = @import("data/managed_row_log.zig");
     _ = @import("data/runtime.zig");
     _ = @import("metadata/quepaxa_catalog.zig");

@@ -402,10 +402,18 @@ pub const Operations = struct {
             error.UnknownGroup,
             error.ReadUnavailable,
             => error.GroupLeaderUnavailable,
-            // Cutover can retire the physical owner between route admission
-            // and an edge probe. Let the caller retry the whole read against
-            // a fresh route, without losing this identity at the HTTP hop.
-            error.StorageBusy, error.WriterLocked, error.StorageOwnerAdmissionPending, error.StorageReadTemporarilyUnavailable => error.StorageReadTemporarilyUnavailable,
+            // A cold owner can change after the routing or visibility fence,
+            // including during the descriptor refresh. Retry the whole read
+            // so the next attempt establishes a fresh quorum and index cut.
+            error.StorageBusy,
+            error.WriterLocked,
+            error.LsmRootWriterAlreadyOpen,
+            error.ResidentDbRetryRequired,
+            error.StorageOwnerAdmissionPending,
+            error.StorageKernelOwnerStaleDescriptor,
+            error.ConcurrencyUnavailable,
+            error.StorageReadTemporarilyUnavailable,
+            => error.StorageReadTemporarilyUnavailable,
             // A bounded Raft quorum/apply wait is a retryable availability
             // outcome, independent of the caller's request deadline. Preserve
             // its identity so remote and local reads have the same contract.
@@ -1306,7 +1314,7 @@ pub const Operations = struct {
                         if (fence.route.execution != .replicated) return error.InvalidArgument;
                         const readiness = self.graph_upload_journal_readiness orelse return error.Unsupported;
                         const ready = readiness.check(readiness.ptr, alloc, request, input.table_name, fence, parsed.value.role) catch |err|
-                            return mapCommonReadError(err) orelse mapLookupError(err);
+                            return mapLookupError(err);
                         return .{ .json = std.json.Stringify.valueAlloc(alloc, ready, .{}) catch return error.Internal, .version = 0 };
                     }
                 }
@@ -1344,7 +1352,7 @@ pub const Operations = struct {
                     try request.ensureActive();
                     const mapped = switch (err) {
                         error.IntegrityTopologyBusy, error.TransactionTopologyBusy => error.StorageReadTemporarilyUnavailable,
-                        else => mapCommonReadError(err) orelse mapLookupError(err),
+                        else => mapLookupError(err),
                     };
                     if (mapped == error.Internal) {
                         const now = platform_time.monotonicNs();
@@ -1375,7 +1383,7 @@ pub const Operations = struct {
             if (@import("antfly_local_sources").storage_db_dag_activation_contract.isLookupControl(options.relational_topology_json)) {
                 if (@import("dag_errors.zig").classify(err)) |reason| return reason;
             }
-            return mapCommonReadError(err) orelse mapLookupError(err);
+            return mapLookupError(err);
         };
         if (result) |value| return value;
         try request.ensureActive();
@@ -1485,7 +1493,11 @@ pub const Operations = struct {
                 error.ValueSearchRequiresScan => error.ValueSearchRequiresScan,
                 error.InvalidQueryRequest, error.InvalidArgument, error.IndexNotFound => error.InvalidArgument,
                 error.UnknownGroup, error.TableNotFound => error.NotFound,
-                else => error.Internal,
+                else => {
+                    if (comptime @import("builtin").mode == .debug)
+                        std.log.debug("internal group query failed group={d} err={s}", .{ group_id, @errorName(err) });
+                    return error.Internal;
+                },
             };
         }) orelse error.NotFound;
     }
@@ -1662,26 +1674,8 @@ pub const Operations = struct {
 };
 
 fn mapLookupError(err: anyerror) Error {
-    if (storage_descriptor_errors.isPressure(err)) return error.StorageReadTemporarilyUnavailable;
-    return switch (err) {
-        error.Timeout => error.DeadlineExceeded,
-        error.Cancelled, error.Canceled => error.Canceled,
-        error.TopologyChanged => error.TopologyChanged,
-        error.IdentityReadGenerationChanged => error.IdentityReadGenerationChanged,
-        error.DocIdentityNamespaceMismatch => error.DocIdentityNamespaceMismatch,
-        error.NotLeader,
-        error.LeaderUnavailable,
-        error.GroupLeaderUnavailable,
-        error.UnknownGroup,
-        error.ReadUnavailable,
-        => error.GroupLeaderUnavailable,
-        error.ResourceBudgetExceeded,
-        error.GroupedSourceBaselinePending,
-        error.WriterLocked,
-        error.LsmRootWriterAlreadyOpen,
-        error.ResidentDbRetryRequired,
-        error.StorageReadTemporarilyUnavailable,
-        => error.StorageReadTemporarilyUnavailable,
+    return Operations.mapCommonReadError(err) orelse switch (err) {
+        error.ResourceBudgetExceeded, error.GroupedSourceBaselinePending => error.StorageReadTemporarilyUnavailable,
         error.TableNotFound, error.NotFound => error.NotFound,
         else => error.Internal,
     };
@@ -2751,14 +2745,32 @@ fn consumerTests() type {
             var index_name = "links".*;
             var key = "doc:a".*;
             const edges = distributed_graph.GraphEdgesRequest{ .index_name = &index_name, .key = &key, .direction = .out };
-            for ([_]anyerror{ error.StorageBusy, error.WriterLocked, error.StorageOwnerAdmissionPending }) |failure| {
+            for ([_]anyerror{
+                error.StorageBusy,
+                error.WriterLocked,
+                error.LsmRootWriterAlreadyOpen,
+                error.ResidentDbRetryRequired,
+                error.StorageOwnerAdmissionPending,
+                error.StorageKernelOwnerStaleDescriptor,
+                error.ConcurrencyUnavailable,
+                error.StorageReadTemporarilyUnavailable,
+            }) |failure| {
                 fake.scan_error = failure;
                 try std.testing.expectError(error.StorageReadTemporarilyUnavailable, operations.graphEdges(alloc, .{}, 7, "docs", edges));
                 try std.testing.expectError(error.StorageReadTemporarilyUnavailable, operations.query(alloc, .{}, 7, "docs", .{}));
+                try std.testing.expectError(error.StorageReadTemporarilyUnavailable, operations.queryPreflight(alloc, .{}, 7, "docs", .{}, 0));
+                try std.testing.expectError(error.StorageReadTemporarilyUnavailable, operations.lookup(alloc, .{}, .{ .group_id = 7, .table_name = "docs", .key = "key" }));
+            }
+            for ([_]anyerror{ error.GenerationTransitionActive, error.IndexGenerationMismatch, error.ReadIndexTimeout, error.RestoreStagingInProgress }) |failure| {
+                fake.scan_error = failure;
+                try std.testing.expectError(failure, operations.query(alloc, .{}, 7, "docs", .{}));
+                try std.testing.expectError(failure, operations.lookup(alloc, .{}, .{ .group_id = 7, .table_name = "docs", .key = "key" }));
             }
             fake.scan_error = error.CorruptInput;
+            try std.testing.expectError(error.Internal, operations.query(alloc, .{}, 7, "docs", .{}));
             try std.testing.expectError(error.Internal, operations.graphEdges(alloc, .{}, 7, "docs", edges));
             fake.scan_error = error.InputOutput;
+            try std.testing.expectError(error.Internal, operations.query(alloc, .{}, 7, "docs", .{}));
             try std.testing.expectError(error.Internal, operations.lookup(alloc, .{}, .{ .group_id = 7, .table_name = "docs", .key = "key" }));
             try std.testing.expect(Operations.mapCommonReadError(error.InputOutput) == null);
             const sink = table_reads.ScanStreamSink{ .context = null, .start_fn = FakeReads.unexpectedStart, .write_fn = FakeReads.unexpectedWrite };

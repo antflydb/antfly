@@ -1,0 +1,1161 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Exercise the packaged managed checkpoint owner against a strict TLS cohort."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import secrets
+import struct
+import subprocess
+from contextlib import ExitStack
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+
+import pytest
+import requests
+from conftest import AUTH_BOOTSTRAP_PASSWORD, DEFAULT_ANTFLY_BIN, resolve_binary_path
+from e2e_scheduler import e2e_resource
+from helpers import wait_until, write_private_fixture
+from recovery_files import assert_no_cleartext, embedded_markers
+from test_managed_enrollment import (
+    ManagedEnrollmentCluster,
+    _binary_hex,
+    _reserve_enrollment_through_pgwire,
+    _strict_tls_enrollment_cluster,
+    _write_keyring,
+)
+
+_ADMIN = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+_TABLE = "replacement_records"
+_TARGET = {"database": "default", "namespace": "public", "table": _TABLE}
+_PATH = f"/databases/default/namespaces/public/tables/{_TABLE}"
+_ROLES = ("replacement_read", "replacement_write", "replacement_decrypt")
+_OWNER = b'"POST /db/v1/raft/checkpoint-policy/replacement/owner '
+
+
+def _owner_failure(path, action, offset):
+    # The server reports static tag names only. Never print a manifest,
+    # command body, authorization header or full server log on a failed relay.
+    with path.open("rb") as stream:
+        stream.seek(0, os.SEEK_END)
+        stream.seek(max(offset, stream.tell() - 65536))
+        data = stream.read(65536)
+        failures = re.findall(
+            rb"managed checkpoint owner "
+            + re.escape(action.encode())
+            + rb" failed with ([A-Za-z0-9_]{1,96})\r?$",
+            data,
+            re.MULTILINE,
+        )
+    if not failures:
+        return None
+    stages = (
+        re.findall(
+            rb"managed checkpoint opening ([a-z_]{1,24})\r?$", data, re.MULTILINE
+        )
+        if action == "open"
+        else []
+    )
+    return "/".join(tag.decode() for tag in [*reversed(stages[-4:]), failures[-1]])
+
+
+def test_owner_failure_observes_only_current_action_tags(tmp_path):
+    log = tmp_path / "voter.log"
+    log.write_bytes(b"warning: managed checkpoint owner open failed with Previous\n")
+    offset = log.stat().st_size
+    with log.open("ab") as stream:
+        stream.write(b"warning: managed checkpoint owner seal failed with Other\n")
+        stream.write(b"warning: managed checkpoint owner open failed with Wrong body\n")
+    assert _owner_failure(log, "open", offset) is None
+    with log.open("ab") as stream:
+        stream.write(b"warning: managed checkpoint owner open failed with Changed\n")
+    assert _owner_failure(log, "open", offset) == "Changed"
+    with log.open("ab") as stream:
+        stream.write(b"debug: managed checkpoint opening primary\n")
+        stream.write(b"debug: managed checkpoint opening rejected body\n")
+        stream.write(b"debug: managed checkpoint opening mount\n")
+    assert _owner_failure(log, "open", offset) == "mount/primary/Changed"
+
+
+def _replacement(voters, roots, leader):
+    """Keep the two surviving physical voters in their original Raft slots."""
+    assert len(roots) == 4 and len(set(voters)) == len(voters) == 3
+    assert tuple(sorted(voters)) == voters and leader in voters
+    (incoming,) = set(roots) - set(voters)
+    for outgoing in voters:
+        after = tuple(incoming if node == outgoing else node for node in voters)
+        if after == tuple(sorted(after)):
+            # pinRotationCapture requires a caught-up follower. Never use
+            # the outgoing root as a donor, even if it is the first follower.
+            donor = next(n for n in voters if n not in (outgoing, leader))
+            return donor, outgoing, incoming
+    raise AssertionError("no ordered one-slot replacement")
+
+
+def _ready(cluster, group, voters, *, after=0, ballot=None):
+    """Wait for a stable metadata report from each required voter."""
+    if ballot is not None:
+        assert ballot["data_group"] == group and ballot["leader"] in voters
+        assert _binary_hex(ballot["metadata_incarnation"]) == _binary_hex(
+            cluster.catalog_incarnation
+        )
+    fingerprint = hashlib.sha256(
+        b"antfly-raft-voter-set-v1\0" + struct.pack(">4Q", 3, *voters)
+    ).hexdigest()
+    latest = {}
+
+    def observe():
+        leader = cluster.metadata_leader_id_once(request_timeout_s=1)
+        if leader is None:
+            return None
+        stores = cluster.metadata_snapshot(leader - 1)["stores"]
+        reports = [
+            (int(store["store_id"]), status)
+            for store in stores
+            # The outgoing owner may still report the predecessor. The ballot
+            # checks only the enrolled successors. Ordinary reads remain strict.
+            if ballot is None or int(store["store_id"]) in voters
+            for status in store.get("group_statuses", ())
+            if int(status["group_id"]) == group and status["local_voter"]
+        ]
+        latest.clear()
+        for node, status in reports:
+            latest[node] = {
+                "leader": status["local_leader"],
+                "term": int(status["raft_term"]),
+                "applied": int(status["raft_applied_index"]),
+                "joint": status["joint_consensus"],
+                "transition": status["transition_pending"],
+                "matched": _binary_hex(status["voter_set_fingerprint"]) == fingerprint,
+            }
+        if tuple(sorted(node for node, _ in reports)) != voters:
+            return None
+        if any(
+            not status["voter_set_known"]
+            or int(status["voter_count"]) != 3
+            or status["joint_consensus"]
+            or status["transition_pending"]
+            or _binary_hex(status["voter_set_fingerprint"]) != fingerprint
+            for _, status in reports
+        ):
+            return None
+        cuts = {
+            (int(status["raft_term"]), int(status["raft_applied_index"]))
+            for _, status in reports
+        }
+        leaders = [node for node, status in reports if status["local_leader"]]
+        if len(cuts) != 1 or len(leaders) != 1:
+            return None
+        term, index = cuts.pop()
+        if ballot is not None and (leaders[0], term) != (
+            ballot["leader"],
+            ballot["leader_term"],
+        ):
+            return None
+        if term > 0 and index > after:
+            return leaders[0], index
+        return None
+
+    result = wait_until(observe, timeout_s=60, interval_s=0.25)
+    assert result is not None, (group, voters, after, latest)
+    return result
+
+
+def _enroll(cluster, psycopg):
+    policy, enrollment = secrets.token_hex(16), secrets.token_hex(16)
+    grants = json.dumps(
+        dict(
+            field="notes",
+            read_role=_ROLES[0],
+            write_role=_ROLES[1],
+            decrypt_role=_ROLES[2],
+            file_cipher="aes256-gcm",
+        )
+    )
+    statement = (
+        f"CREATE TABLE {_TABLE} () WITH (antfly.storage_mode='protected_document', "
+        f"antfly.managed_encryption='{grants}', antfly.primary_key_policy='{policy}', "
+        f"antfly.enrollment_id='{enrollment}')"
+    )
+    with psycopg.connect(
+        host=cluster.host,
+        port=cluster.pgwire_ports[cluster.current_metadata_leader() - 1],
+        dbname="default",
+        user=_ADMIN[0],
+        password=_ADMIN[1],
+        autocommit=True,
+        connect_timeout=10,
+    ) as conn:
+        receipt = _reserve_enrollment_through_pgwire(conn, statement, enrollment)
+    # All four data processes, including the future learner, share one
+    # policy-indexed transfer keyring. Publish it before releasing enrollment.
+    _write_keyring(cluster.snapshot_keyrings / f"{policy}.json", "transfer")
+    _write_keyring(cluster.primary_keyrings / f"{policy}.json", "disk")
+    status = {
+        "managed_table_enrollment_status": {
+            "target": {"table": _TABLE},
+            "policy_id": list(bytes.fromhex(enrollment)),
+        }
+    }
+    published = wait_until(
+        lambda: cluster.catalog_read(status),
+        ready_when=lambda result: result is not None and result["state"] == "published",
+        timeout_s=120,
+    )
+    assert published and str(published["table_id"]) == receipt["table_id"]
+    lookup = {
+        "managed_table_point_route": {
+            "target": {"table": _TABLE},
+            "key_hex": b"visit-a".hex(),
+            "require_serving": True,
+        }
+    }
+    route = wait_until(lambda: cluster.catalog_read(lookup), timeout_s=30)
+    assert route and int(route["scope"]["table_id"]) == int(published["table_id"])
+    assert int(route["publication"]["ranges"]) == 1
+    assert int(route["publication"]["copies"]) == 3
+    assert _binary_hex(route["primary_policy"]) == policy
+    for replica in route["replicas"]:
+        identity = cluster.enrolled[int(replica["node_id"])]
+        assert int(replica["store_id"]) == int(identity["store_id"])
+        assert int(replica["root_incarnation"]) == int(identity["root_incarnation"])
+        assert _binary_hex(replica["public_key"]) == identity["public_key"]
+        if replica.get("pq_key_id") is not None:
+            assert _binary_hex(replica["pq_key_id"]) == identity["pq_key_id"]
+    return route
+
+
+def _credentials(cluster):
+    # The data listeners have separate credential stores. Provision the spare
+    # as well, so the same row assertions can run after membership publication.
+    user = "replacement_client"
+    password = secrets.token_hex(20)
+    for origin in cluster.data_urls:
+        url = origin + f"/auth/v1/users/{user}"
+        requests.post(
+            url,
+            auth=_ADMIN,
+            json={
+                "password": password,
+                "initial_policies": [
+                    {"resource_type": "table", "table_target": _TARGET, "type": access}
+                    for access in ("read", "write")
+                ],
+            },
+            timeout=10,
+        ).raise_for_status()
+        for role in _ROLES:
+            requests.post(
+                url + "/roles", auth=_ADMIN, json={"role": role}, timeout=5
+            ).raise_for_status()
+    return user, password
+
+
+@dataclass(repr=False)
+class Replacement:
+    cluster: ManagedEnrollmentCluster
+    route: dict
+    voters: tuple[int, ...]
+    donor: int
+    outgoing: int
+    incoming: int
+    activation: dict
+    policy: dict
+    applied: int
+    auth: tuple[str, str]
+    rows: dict
+    tokens: dict = field(default_factory=dict)
+
+    @property
+    def group(self):
+        return int(self.route["range"]["group_id"])
+
+    def owner(self, node, action):
+        """One action per invocation. Never replay a lost owner response."""
+        index = self.cluster.data_node_ids.index(node)
+        return self._cli(
+            "owner",
+            action,
+            listener=(
+                node,
+                self.cluster.data_urls[index],
+                self.cluster.data_control_urls[index],
+            ),
+        )
+
+    def _cli(self, action, body, *, listener=None, arguments=()):
+        cluster = self.cluster
+        env = os.environ.copy()
+        for name in (
+            "ANTFLY_TOKEN",
+            "ANTFLY_PASSWORD",
+            "ANTFLY_USERNAME",
+            "ANTFLY_API_KEY",
+        ):
+            env.pop(name, None)
+        flags = list(arguments)
+        if listener is not None:
+            node, local, origin = listener
+            if node not in self.tokens:
+                response = requests.post(
+                    local + "/auth/v1/users/admin/api-keys",
+                    auth=_ADMIN,
+                    json={"name": f"checkpoint-owner-{node}"},
+                    timeout=10,
+                    allow_redirects=False,
+                )
+                response.raise_for_status()
+                self.tokens[node] = response.json()["encoded"]
+            env.update(
+                ANTFLY_API_KEY=self.tokens[node],
+                ANTFLY_TLS_KEY_EXCHANGE="require_mlkem1024_mldsa87",
+                ANTFLY_TLS_CA_FILE=str(cluster.owner_tls_ca_file),
+            )
+            flags.extend(("--url", origin))
+        if action == "owner":
+            log = cluster.data_log_paths[cluster.data_node_ids.index(node)]
+            offset = log.stat().st_size
+        path = cluster.root / f"checkpoint-{secrets.token_hex(8)}.json"
+        write_private_fixture(path, body)
+        try:
+            result = subprocess.run(
+                [
+                    cluster.cli_binary,
+                    "storage",
+                    "managed-checkpoint",
+                    action,
+                    "--input",
+                    str(path),
+                    *flags,
+                ],
+                env=env,
+                capture_output=True,
+                timeout=45,
+            )
+        finally:
+            path.unlink(missing_ok=True)
+        if result.returncode:
+            failure = (
+                json.loads(result.stdout)["failure"]
+                if action != "owner" and result.stdout
+                else None
+            )
+            operation = action
+            if action == "owner":
+                name = next(iter(body["step"]["action"] if "step" in body else body))
+                operation = f"{name} on node {node}"
+                failure = _owner_failure(log, name, offset)
+            pytest.fail(
+                f"{operation} failed ({failure}): {result.stderr.decode(errors='replace')}"
+            )
+        return json.loads(result.stdout)
+
+    def check_rows(self, node, *, revoked=False):
+        base = (
+            self.cluster.data_api_urls[self.cluster.data_node_ids.index(node)] + _PATH
+        )
+        for key, row in self.rows.items():
+            for decrypt in (False, True):
+                response = requests.get(
+                    f"{base}/documents/{key}",
+                    params={"decrypt": "true"} if decrypt else {},
+                    auth=self.auth,
+                    timeout=10,
+                )
+                if revoked and decrypt:
+                    assert response.status_code == 403, (node, response.status_code)
+                    assert row["notes"] not in response.text
+                    continue
+                response.raise_for_status()
+                assert response.json() == (
+                    row if decrypt else {"visits": row["visits"]}
+                )
+
+    def seal(self):
+        cluster = self.cluster
+        offset = cluster.cohort_tls_log.stat().st_size
+        result = self.owner(
+            self.donor,
+            {"seal": {"data_group": self.group, "store_id": self.donor}},
+        )
+        assert result.keys() == {"sealed"}
+        envelope = result["sealed"]
+        seal = envelope["seal"]
+        cut = seal["cut"]
+        assert int(cut["group"]) == self.group
+        assert int(cut["donor"]) == self.donor
+        assert int(cut["term"]) > 0 and int(cut["index"]) >= self.applied
+        assert _binary_hex(cut["cohort"]) == _binary_hex(self.route["cohort_digest"])
+        raw = bytes.fromhex(_binary_hex(envelope["manifest"]))
+        assert 0 < len(raw) <= 64 * 1024
+        assert hashlib.sha256(raw).hexdigest() == _binary_hex(seal["manifest_sha256"])
+        # CLI and Raft terminate on separate listeners of the strict proxy.
+        peer = len(cluster.data_raft_ports) + cluster.data_node_ids.index(self.donor)
+        assert wait_until(
+            lambda: _listeners(cluster, _OWNER, offset=offset),
+            timeout_s=10,
+            interval_s=0.1,
+        ) == {f"peer{peer}~".encode()}
+        assert cluster.wait_for_checkpoint_policy(self.activation) == self.policy
+        return envelope
+
+
+def _listeners(cluster, route, *, offset=0, status=b"200"):
+    with cluster.cohort_tls_log.open("rb") as stream:
+        stream.seek(offset)
+        return {
+            line.split()[2]
+            for line in stream
+            if line.endswith(b"\n") and route in line and line.split()[5] == status
+        }
+
+
+def _prepare(cluster, psycopg):
+    assert cluster.data_backend == "raft"
+    assert set(cluster.enrolled) == set(cluster.data_node_ids)
+    assert len(cluster.enrolled) == 4
+    assert all(len(root["pq_key_id"]) == 64 for root in cluster.enrolled.values())
+    assert len({root["pq_key_id"] for root in cluster.enrolled.values()}) == 4
+    assert len({root["root_incarnation"] for root in cluster.enrolled.values()}) == 4
+    route = _enroll(cluster, psycopg)
+    group = int(route["range"]["group_id"])
+    voters = tuple(int(root["node_id"]) for root in route["replicas"])
+    assert len(set(voters)) == len(voters) == 3
+    auth = _credentials(cluster)
+    rows = {
+        f"visit-{key}": {"visits": n, "notes": "protected-" + secrets.token_hex(24)}
+        for n, key in enumerate("abc", start=1)
+    }
+    leader, initial = _ready(cluster, group, voters)
+    base = cluster.data_api_urls[cluster.data_node_ids.index(leader)]
+    response = requests.post(
+        base + _PATH + "/batch", json={"inserts": rows}, auth=auth, timeout=15
+    )
+    assert response.status_code == 201, response.status_code
+    assert response.json()["inserted"] == len(rows)
+    # An idle follower can batch its WAL watermark. Request checkpoint
+    # activation first so its attestation certifies the committed write.
+    # Then require identical durable reports from all three voters.
+    activation = {
+        "metadata_incarnation": cluster.catalog_incarnation,
+        "data_group": str(group),
+        "nonce": secrets.token_hex(32),
+    }
+    policy = cluster.wait_for_checkpoint_policy(activation)
+    assert policy["status"] == "active" and int(policy["data_group"]) == group
+    assert int(policy["policy_revision"]) > 0
+    expected = {f"peer{cluster.data_node_ids.index(n)}~".encode() for n in voters}
+    assert wait_until(
+        lambda: (
+            _listeners(cluster, b'"POST /raft/v2/managed-cohort/open ') == expected
+            and len(
+                _listeners(
+                    cluster, b'"POST /raft/v2/managed-cohort/checkpoint-activation '
+                )
+                & expected
+            )
+            >= 2
+        ),
+        timeout_s=15,
+    ), cluster.debug_logs()
+    leader, applied = _ready(cluster, group, voters, after=initial)
+    donor, outgoing, incoming = _replacement(voters, cluster.enrolled, leader)
+    return Replacement(
+        cluster,
+        route,
+        voters,
+        donor,
+        outgoing,
+        incoming,
+        activation,
+        policy,
+        applied,
+        auth,
+        rows,
+    )
+
+
+@pytest.fixture
+@e2e_resource("antfly_process")
+def managed_checkpoint_replacement(request, tmp_path, monkeypatch):
+    psycopg = pytest.importorskip("psycopg")
+    binary = Path(
+        resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    )
+    if binary.name != "antfly" or not binary.is_file():
+        pytest.skip(
+            f"managed checkpoint replacement requires the antfly binary: {binary}"
+        )
+    monkeypatch.setenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD", AUTH_BOOTSTRAP_PASSWORD)
+    with ExitStack() as resources:
+        if os.environ.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") == "1":
+            from encrypted_volumes import encrypted_image, record_volume_evidence
+
+            tmp_path = resources.enter_context(encrypted_image("managed-replacement"))
+            monkeypatch.setenv("TMPDIR", str(tmp_path))
+
+        class Cluster(_strict_tls_enrollment_cluster(tmp_path, resources)):
+            data_node_count = 4
+
+            def _store_root_proof(self, node_id, incarnation):
+                proof = super()._store_root_proof(node_id, incarnation)
+                identity = proof["identity"]
+                assert int(identity["node_id"]) == int(identity["store_id"]) == node_id
+                self.enrolled[node_id] = identity
+                return proof
+
+            def _start(self):
+                self.enrolled = {}
+                super()._start()
+
+        cluster = Cluster(str(binary), root_parent=tmp_path)
+        try:
+            if os.environ.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") == "1":
+                device = tmp_path.stat().st_dev
+                assert all(
+                    path.stat().st_dev == device
+                    for path in (
+                        *cluster.data_volumes,
+                        cluster.snapshot_keyrings,
+                        cluster.primary_keyrings,
+                    )
+                )
+                record_volume_evidence(request)
+            yield _prepare(cluster, psycopg)
+        finally:
+            report = getattr(request.node, "rep_call", None)
+            cluster.stop(test_failed=bool(report and report.failed))
+
+
+def test_managed_checkpoint_owner_seals_surviving_voter(managed_checkpoint_replacement):
+    case = managed_checkpoint_replacement
+    case.check_rows(case.donor)
+    sealed = case.seal()
+    # Reading the same quiescent cut after a lost response must return the
+    # existing manifest, including its randomized wrapping and receipt.
+    assert case.seal() == sealed
+    cluster = case.cluster
+    root = cluster._data_volume(case.donor) / f"data-{case.donor}-replicas"
+    markers = [
+        raw
+        for row in case.rows.values()
+        for raw in embedded_markers(row["notes"].encode())
+    ]
+    assert_no_cleartext(root / "managed-checkpoint-staging", markers)
+    case.check_rows(case.donor)
+
+
+def test_replacement_preserves_survivor_slots_for_every_spare_and_leader():
+    roots = {4, 5, 6, 7}
+    for spare in roots:
+        voters = tuple(sorted(roots - {spare}))
+        for leader in voters:
+            donor, outgoing, incoming = _replacement(voters, roots, leader)
+            assert donor in voters and donor not in (leader, outgoing)
+            assert incoming == spare and outgoing in voters
+            new = sorted(roots - {outgoing})
+            assert sum(a != b for a, b in zip(voters, new, strict=True)) == 1
+
+
+def test_ballot_waits_for_successor_reports_at_the_measured_term(monkeypatch):
+    group = (1 << 63) + 37
+    voters = (4, 6, 7)
+    fingerprint = list(
+        hashlib.sha256(
+            b"antfly-raft-voter-set-v1\0" + struct.pack(">4Q", 3, *voters)
+        ).digest()
+    )
+
+    def snapshot(term, leader, index, *, joint=False, missing=None):
+        return {
+            "stores": [
+                {
+                    "store_id": str(node),
+                    "group_statuses": [
+                        {
+                            "group_id": str(group),
+                            "local_voter": True,
+                            "local_leader": node == leader,
+                            "raft_term": str(term),
+                            "raft_applied_index": str(index),
+                            "joint_consensus": joint,
+                            "transition_pending": False,
+                            "voter_set_known": True,
+                            "voter_count": 3,
+                            "voter_set_fingerprint": fingerprint,
+                        }
+                    ],
+                }
+                # A stale outgoing report must neither count nor block.
+                for node in (4, 5, 6, 7)
+                if node != missing
+            ]
+        }
+
+    class Reports:
+        catalog_incarnation = "a" * 32
+        samples = iter(
+            [
+                snapshot(8, 6, 42, missing=7),
+                snapshot(8, 6, 42, joint=True),
+                snapshot(7, 6, 42),
+                snapshot(8, 4, 42),
+                snapshot(8, 6, 41),
+                snapshot(8, 6, 42),
+            ]
+        )
+
+        def metadata_leader_id_once(self, **kwargs):
+            return 1
+
+        def metadata_snapshot(self, index):
+            return next(self.samples)
+
+    def poll(observe, **kwargs):
+        for _ in range(5):
+            assert observe() is None
+        return observe()
+
+    monkeypatch.setitem(globals(), "wait_until", poll)
+    ballot = {
+        "data_group": group,
+        "metadata_incarnation": list(Reports.catalog_incarnation.encode()),
+        "leader": 6,
+        "leader_term": 8,
+    }
+    assert _ready(Reports(), group, voters, after=41, ballot=ballot) == (6, 42)
+    with pytest.raises(AssertionError):
+        _ready(Reports(), group + 1, voters, after=41, ballot=ballot)
+
+
+@dataclass
+class _Operator:
+    """Pin the binding, high water mark and envelope outside the CLI's journal."""
+
+    case: Replacement
+    current: dict
+    owner: str = "operator/managed-replacement"
+
+    def __post_init__(self):
+        root = self.case.cluster.root
+        self.journal = root / "checkpoint-journal"
+        self.keyring = root / "operator-keyring.json"
+        self.pin = root / "operator-pin.json"
+        self.archive_file = root / "published-archive.json"
+        _write_keyring(self.keyring, "journal")
+        self.ref = self.run("enroll", "start")["binding"]["ref"]
+
+    def run(self, action, phase, *, slot=None, **extra):
+        cluster = self.case.cluster
+        initial = action == "enroll"
+        previous = None if initial else json.loads(self.pin.read_bytes())
+        observe = action in ("preview", "verify")
+        body = (
+            {"binding": previous["binding"]}
+            if observe
+            else {"current": self.current, **extra}
+        )
+        if previous:
+            body["generation"] = previous["generation"]
+        listener = None
+        if action not in ("enroll", "refresh", "preview"):
+            leader = cluster.current_metadata_leader()
+            listener = (
+                leader,
+                cluster.metadata_admin_urls[leader - 1],
+                cluster.meta_control_urls[leader - 1],
+            )
+        result = self.case._cli(
+            action,
+            body,
+            listener=listener,
+            arguments=(
+                "--journal",
+                str(self.journal),
+                "--keyring",
+                str(self.keyring),
+                "--owner",
+                self.owner,
+            ),
+        )
+        binding, cursor = result["binding"], result["next"]
+        assert result.get("failure") is None
+        assert (
+            binding["voters"] == 3
+            and int(binding["ref"]["data_group"]) == self.case.group
+        )
+        assert cursor["ref"] == binding["ref"] and not cursor["paused"]
+        assert cursor.get("pending_command") is None and cursor.get("slot") == slot
+        assert cursor["phase"] == phase, (action, cursor)
+        assert result["generation"] == cursor["generation"] > 0
+        if previous:
+            assert previous["binding"] == binding
+            assert previous["journal"] == result["journal"]
+            if observe:
+                assert previous["next"] == cursor
+            elif action == "refresh":
+                assert cursor["generation"] >= previous["generation"]
+            else:
+                assert cursor["generation"] > previous["generation"]
+        else:
+            envelope = result["journal"]
+            assert envelope["key_dependency"]["member"] == self.owner
+            assert envelope["wrapping_key_id"] == "journal"
+            assert envelope["required_wal_cipher"] == "aes256-gcm"
+            assert (
+                envelope["sha256"]
+                == hashlib.sha256(
+                    (self.journal / "directory.key").read_bytes()
+                ).hexdigest()
+            )
+        if listener is not None:
+            assert result["confirmed"]["ref"] == binding["ref"]
+        write_private_fixture(
+            self.pin,
+            {key: result[key] for key in ("generation", "binding", "journal", "next")},
+        )
+        return result
+
+    def confirm(self, messages, part, nodes, staged):
+        phase, following = (
+            ("install", "collect") if part == "file" else ("approve", "publish")
+        )
+        for slot, node in enumerate(nodes, start=1):
+            last = slot == len(nodes)
+            result = self.run(
+                "confirm_slot",
+                following if last else phase,
+                slot=None if last else slot + 1,
+            )
+            progress = result["confirmed"]
+            assert progress["observed"]
+            receipt = progress["receipt"]
+            assert receipt["slot"] == {"index": slot, "part": part}
+            assert receipt["recipient"]["node"] == node
+            if node in staged:
+                assert receipt["recipient"] == staged[node]
+            assert receipt["evidence_sha256"] == messages[node]["command_sha256"]
+
+    def verify(self):
+        archived = json.loads(self.archive_file.read_bytes())
+        self.run("preview", "verify")
+        progress = self.run("verify", "verify")["confirmed"]
+        _require_archive(progress, archived)
+        return archived
+
+
+def _require_archive(progress, archive):
+    assert progress["observed"]
+    assert progress["decision"] == archive["decision"]
+    assert progress["installed"] == progress["approvals"] == 3
+    assert progress["published"]["revision"] == archive["archive"]["revision"]
+    assert progress["checksum"] == archive["archive"]["checksum"]
+
+
+class _Change:
+    def __init__(self, case):
+        self.case = case
+        self.source = case.seal()
+        plan = case.owner(
+            case.donor,
+            {
+                "plan": {
+                    "sealed": self.source["seal"],
+                    "outgoing_node": case.outgoing,
+                    "incoming_store": case.incoming,
+                }
+            },
+        )["current"]
+        assert plan["sealed"] == self.source["seal"]
+        assert plan["predecessor"]["revision"] == int(case.policy["policy_revision"])
+        # Placement generation zero belongs to a newly created table.
+        # Membership consumes a separate, strictly later generation.
+        initial = int(plan["previous"]["scope"]["transition_generation"])
+        assert initial == 0
+        assert int(plan["membership"]["generation"]) > initial
+        self.successors = tuple(
+            case.incoming if n == case.outgoing else n for n in case.voters
+        )
+        self.survivors = tuple(n for n in case.voters if n != case.outgoing)
+        for role, expected in (
+            ("previous", case.voters),
+            ("successor", self.successors),
+        ):
+            identities = [r["identity"] for r in plan[role]["replicas"]]
+            assert tuple(int(r["node_id"]) for r in identities) == expected
+            for identity, node in zip(identities, expected, strict=True):
+                assert int(identity["root_incarnation"]) == int(
+                    case.cluster.enrolled[node]["root_incarnation"]
+                )
+        self.operator = _Operator(case, plan)
+        self.ref = self.operator.ref
+
+    def step(self, node, action, value=None):
+        request = {"ref": self.ref, "action": {action: {} if value is None else value}}
+        return self.case.owner(node, {"step": request})
+
+    def rejected(self, node, action, value, status):
+        # Only an explicit owner rejection counts. The CLI groups several
+        # errors and lost responses under the same unknown outcome.
+        cluster = self.case.cluster
+        offset = cluster.cohort_tls_log.stat().st_size
+        peer = len(cluster.data_raft_ports) + cluster.data_node_ids.index(node)
+        with pytest.raises(
+            pytest.fail.Exception, match=f"{action} on node {node} failed"
+        ):
+            self.step(node, action, value)
+        assert wait_until(
+            lambda: _listeners(cluster, _OWNER, offset=offset, status=status),
+            timeout_s=10,
+            interval_s=0.1,
+        ) == {f"peer{peer}~".encode()}
+
+    def status(self, node, action="status", value=None):
+        result = self.step(node, action, value)["status"]
+        assert result["node"] == node
+        role = (
+            "incoming"
+            if node == self.case.incoming
+            else "outgoing"
+            if node == self.case.outgoing
+            else "survivor"
+        )
+        assert result["role"] == role
+        return result
+
+    def converge(self, nodes, index, *, phase=None):
+        """Drive nothing while awaiting a single durable private Raft cut."""
+        last = {}
+
+        def check():
+            nonlocal last
+            last = {node: self.status(node) for node in nodes}
+            assert all(s["mounted"] for s in last.values())
+            positions = {(s["leader"], s["term"], s["applied"]) for s in last.values()}
+            if len(positions) == 1:
+                leader, term, applied = positions.pop()
+                if (
+                    leader in self.successors
+                    and leader in last
+                    and term > 0
+                    and applied >= index
+                    and (phase is None or last[leader]["replicated_phase"] == phase)
+                ):
+                    return leader, term, applied
+            return None
+
+        result = wait_until(check, timeout_s=60, interval_s=0.2)
+        assert result, {
+            n: (s["leader"], s["term"], s["applied"], s["replicated_phase"])
+            for n, s in last.items()
+        }
+        return result
+
+    def copy(self, node, converted=None):
+        phase = "converted" if converted else "source"
+        request = self.step(node, "start_" + phase, converted)["next"]
+        offsets = {"projection": 0, "primary": 0}
+        # A new four-root fixture has no earlier partial. Require both
+        # encrypted components and bound the total bytes in this tiny table.
+        for frame_index in range(64):
+            assert request is not None
+            part = request["component"]
+            assert request["offset"] == offsets[part]
+            frame = self.step(
+                self.case.donor, "fetch", {"phase": phase, "request": request}
+            )["chunk"]
+            assert frame["request"] == request
+            assert request["recipient"] == node
+            if frame_index == 0:
+                # The first bad frame must not move the durable offset.
+                data = frame["data"]
+                changed = ("B" if data[0] == "A" else "A") + data[1:]
+                self.rejected(node, "receive", dict(frame, data=changed), b"403")
+                assert self.step(node, "start_" + phase, converted)["next"] == request
+            size = len(frame["data"]) * 6 // 8  # unpadded base64
+            assert 0 < size <= 1024 * 1024
+            offsets[part] += size
+            request = self.step(node, "receive", frame)["next"]
+            if not converted and frame_index == 0:
+                # Drop the receiver's entire in-memory session after one
+                # synced write. Recover the cursor from disk, without replaying
+                # the frame or erasing the reserved successor generation.
+                assert request is not None
+                assert self.step(node, "close") == {"done": True}
+                reopened = self.status(node)
+                assert not reopened["listening"] and not reopened["mounted"]
+                assert self.step(node, "start_source")["next"] == request
+            if request is None:
+                assert min(offsets.values()) > 0
+                return
+        pytest.fail("managed checkpoint relay exceeded 64 frames")
+
+    def join(self):
+        case = self.case
+        self.operator.run(
+            "start", "install", slot=1, source_manifest=self.source["manifest"]
+        )
+        for node in case.cluster.data_node_ids:
+            initial = self.status(node)
+            assert not initial["mounted"] and not initial["listening"]
+        # A proposed change must have a surviving leader. A majority of
+        # originals can elect one before the outgoing private host opens.
+        for node in self.survivors:
+            assert self.status(node, "open")["mounted"]
+        floor = int(self.source["seal"]["cut"]["index"])
+        self.converge(self.survivors, floor + 1)
+        assert self.status(case.outgoing, "open")["mounted"]
+        leader, term, applied = self.converge(case.voters, floor + 1, phase="learner")
+        learner = self.step(leader, "advance")["advance"]["proposed"]
+        assert learner["term"] == term and learner["index"] > applied
+        self.converge(case.voters, learner["index"])
+        initial_recipient = self.status(case.incoming)["recipient"]
+        self.copy(case.incoming)
+        recipient = self.status(case.incoming)["recipient"]
+        # Reopening can issue a fresh signature over the same reserved plan.
+        for field_name in ("ref", "reporter", "wrapping_sha256"):
+            assert recipient[field_name] == initial_recipient[field_name]
+        assert recipient["catalog_revision"] >= initial_recipient["catalog_revision"]
+        assert recipient["offer"]["plan"] == initial_recipient["offer"]["plan"]
+        # The file relay includes an interrupted receive and can outlast
+        # a term. Sample the current leader before capturing its WAL suffix.
+        leader, term, applied = self.converge(case.voters, learner["index"])
+        cut = self.step(leader, "capture", recipient)["cut"]
+        assert cut["ref"] == self.ref and cut["leader"]["node"] == leader
+        assert cut["leader"]["term"] == term
+        assert cut["plan"] == recipient["offer"]["plan"]
+        assert cut["recipient_reporter"] == recipient["reporter"]
+        assert cut["leader"]["applied_index"] >= applied
+        assert self.status(case.incoming, "listen", cut)["listening"]
+        assert self.step(leader, "send", {"recipient": recipient, "cut": cut}) == {
+            "done": True
+        }
+        imported = self.status(case.incoming, "import_learner")
+        assert imported["mounted"] and not imported["listening"]
+        positions = {}
+        for phase in ("joint", "exit"):
+            leader, term, applied = self.converge(case.cluster.data_node_ids, applied)
+            for voter in self.successors:
+                receipt = self.step(leader, "advance")["advance"]["acknowledged"]
+                assert receipt == {"phase": phase, "node": voter}
+            # Durable follower apply can precede its append response. Wait for
+            # leader-side replication without replaying an advance request.
+            ready = self.converge((leader,), applied, phase=phase)
+            assert ready == (leader, term, applied)
+            position = self.step(leader, "advance")["advance"]["proposed"]
+            assert position["term"] == term and position["index"] > applied
+            positions[phase] = position
+            applied = position["index"]
+        leader, _, _ = self.converge(self.successors, applied)
+        assert self.step(leader, "advance")["advance"] == {"exited": {}}
+        return positions
+
+    def install(self, node, seal):
+        staged = None
+
+        def submit():
+            nonlocal staged
+            result = self.step(node, "install", seal)
+            if "staged" in result:
+                # A successful local open is not a committed receipt. Only
+                # this explicit not-submitted response permits another turn.
+                assert result.keys() == {"staged"}
+                candidate = result["staged"]
+                assert candidate["node"] == node
+                assert candidate["slot"] == self.successors.index(node) + 1
+                if staged is not None:
+                    assert staged == candidate
+                staged = candidate
+                return None
+            progress = result["progress"]
+            assert progress["ref"] == self.ref
+            if staged is not None:
+                self.staged[node] = staged
+            return progress
+
+        committed = wait_until(submit, timeout_s=60, interval_s=0.25)
+        assert committed is not None, ("install awaiting committed file report", node)
+        return committed
+
+    def publish(self):
+        positions = self.join()
+        donor = self.case.donor
+        converted = self.step(donor, "convert")["sealed"]
+        seal = converted["seal"]
+        assert seal["cut"]["donor"] == donor
+        assert seal["cut"]["index"] >= positions["exit"]["index"]
+        assert (
+            _binary_hex(seal["manifest_sha256"])
+            == hashlib.sha256(
+                bytes.fromhex(_binary_hex(converted["manifest"]))
+            ).hexdigest()
+        )
+        for node in self.successors:
+            if node != donor:
+                self.copy(node, converted)
+        self.staged = {}
+        installed = {n: self.install(n, seal) for n in self.successors}
+        leader, term, _ = self.converge(self.successors, seal["cut"]["index"])
+        response = self.step(leader, "ballot")["ballot"]
+        ballot = response["ballot"]
+        decision = ballot["decision"]
+        assert ballot["converted_manifest"] == converted["manifest"]
+        assert decision["sealed"] == self.source["seal"]
+        assert decision["target"]["converted"] == seal
+        cut = decision["cut"]
+        assert (cut["leader"], cut["leader_term"]) == (leader, term)
+        assert cut["cohort"] == seal["cut"]["cohort"]
+        assert cut["catalog_revision"] == response["current"]["catalog_revision"]
+        for phase, position in positions.items():
+            for field_name in ("term", "index"):
+                assert (
+                    decision["membership"][phase + "_" + field_name]
+                    == position[field_name]
+                )
+        op = self.operator
+        op.current = response["current"]
+        op.run("refresh", "install", slot=1)
+        op.confirm(installed, "file", self.successors, self.staged)
+        # File receipts do not guarantee metadata has seen the post-exit
+        # Raft reports required for this exact ballot. Observe before submit.
+        _ready(
+            self.case.cluster,
+            self.case.group,
+            self.successors,
+            after=seal["cut"]["index"] - 1,
+            ballot=cut,
+        )
+        collected = op.run("collect", "approve", slot=1, ballot=ballot)["confirmed"]
+        assert collected["decision"] == decision and collected["installed"] == 3
+        approvals = {n: self.step(n, "approve")["progress"] for n in self.successors}
+        op.confirm(approvals, "approval", self.successors, self.staged)
+        published = op.run("publish", "verify")["confirmed"]
+        floor = published["published"]
+        assert floor["cohort"] == seal["cut"]["cohort"]
+        assert floor["revision"] > decision["predecessor"]["revision"]
+        assert published["decision"] == decision and published["checksum"]
+        write_private_fixture(
+            op.archive_file,
+            {
+                "decision": decision,
+                "archive": {
+                    "revision": floor["revision"],
+                    "checksum": published["checksum"],
+                },
+            },
+        )
+        archive = op.verify()
+        # Both rosters are authenticated but only the successor names the
+        # incoming root. Supplying the predecessor must leave it untouched.
+        self.rejected(
+            self.case.incoming,
+            "finish",
+            dict(archive, roster=op.current["previous"]),
+            b"409",
+        )
+        for node in (self.case.outgoing, *self.successors):
+            role = "successor" if node == self.case.incoming else "previous"
+            finish = dict(archive, roster=op.current[role])
+            progress = self.step(node, "finish", finish)["progress"]
+            assert progress["ref"] == self.ref
+            _require_archive(progress, archive)
+            # A lost final reply can be recovered after private owner close.
+            _require_archive(self.step(node, "finish", finish)["progress"], archive)
+        return floor
+
+
+def test_managed_checkpoint_replacement_cold_reopen(managed_checkpoint_replacement):
+    case = managed_checkpoint_replacement
+    # The operator may have sampled both followers before choosing the
+    # surviving donor. A second, unselected seal has its own local key
+    # dependency even when it describes the same committed log position.
+    leader, _ = _ready(case.cluster, case.group, case.voters)
+    alternate = next(n for n in case.voters if n not in (case.donor, leader))
+    unselected = replace(case, donor=alternate).seal()
+    change = _Change(case)
+    assert int(unselected["seal"]["cut"]["index"]) <= int(
+        change.source["seal"]["cut"]["index"]
+    )
+    floor = change.publish()
+    cluster = case.cluster
+    cluster.cold_restart_metadata_voters()
+
+    def audit_stopped_successors():
+        markers = [r["notes"].encode() for r in case.rows.values()]
+        for node in cluster.data_node_ids:
+            root = cluster._data_volume(node) / f"data-{node}-replicas"
+            assert root.is_dir()
+            staging = root / "managed-checkpoint-staging"
+            if staging.exists():
+                assert staging.is_dir() and not any(staging.iterdir())
+            assert_no_cleartext(root, markers)
+
+    cluster.cold_restart_data_voters(before_start=audit_stopped_successors)
+    assert wait_until(cluster.all_data_nodes_registered, timeout_s=60)
+    change.operator.verify()
+    leader, _ = _ready(cluster, case.group, change.successors, after=case.applied)
+    route = wait_until(
+        lambda: cluster.catalog_read(
+            {
+                "managed_table_point_route": {
+                    "target": {"table": _TABLE},
+                    "key_hex": b"visit-a".hex(),
+                    "require_serving": True,
+                }
+            }
+        ),
+        timeout_s=30,
+    )
+    assert route and route["cohort_digest"] == floor["cohort"]
+    assert tuple(int(m["node_id"]) for m in route["replicas"]) == change.successors
+    assert route["publication"].get("grant_revision", 1) == case.route[
+        "publication"
+    ].get("grant_revision", 1)
+    assert (
+        route["publication"]["installation"]
+        != case.route["publication"]["installation"]
+    )
+    for node in cluster.data_node_ids:
+        root = cluster._data_volume(node) / f"data-{node}-replicas"
+        assert not list((root / "managed-checkpoint-staging").iterdir())
+    # Verify both the transferred prefix and a normal write made through
+    # the published successor. The incoming voter must enforce the same
+    # field grant as the survivors, including after its local revocation.
+    new = {"visits": 4, "notes": "protected-" + secrets.token_hex(24)}
+    response = requests.post(
+        cluster.data_api_urls[cluster.data_node_ids.index(leader)] + _PATH + "/batch",
+        json={"inserts": {"visit-d": new}},
+        auth=case.auth,
+        timeout=15,
+    )
+    assert response.status_code == 201 and response.json()["inserted"] == 1
+    case.rows["visit-d"] = new
+    for node in change.successors:
+        case.check_rows(node)
+    for node in change.successors:
+        origin = cluster.data_urls[cluster.data_node_ids.index(node)]
+        requests.delete(
+            origin + f"/auth/v1/users/{case.auth[0]}/roles",
+            auth=_ADMIN,
+            params={"role": _ROLES[2]},
+            timeout=10,
+        ).raise_for_status()
+    for node in change.successors:
+        case.check_rows(node, revoked=True)

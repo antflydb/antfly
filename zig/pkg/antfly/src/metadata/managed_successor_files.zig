@@ -54,12 +54,19 @@ pub const Installation = struct {
     }
 };
 
+/// A live rotation supersedes the wrapping inherited from the previous
+/// published generation. Never move its signatures onto a different file.
+pub const Wrapping = struct {
+    digest: ?[32]u8 = null,
+    refs: ?files.RotationWrappingKeyRefs = null,
+};
+
 pub const Row = struct {
     key: []const u8,
     value: []const u8,
     file_id: [16]u8,
     installed_digest: [32]u8,
-    selected_wrapping: ?[32]u8 = null,
+    selected_wrapping: ?Wrapping = null,
 
     fn deinit(self: Row, a: A) void {
         a.free(self.key);
@@ -103,8 +110,25 @@ fn verifyReceipt(a: A, reader: anytype, plan: files.Plan, installed: *const file
 }
 
 fn previousRow(a: A, reader: anytype, current: successor.Current, index: usize) !Row {
-    const scope = current.previous.scope;
-    const member = &current.previous.replicas[index];
+    return predecessorRow(a, reader, current.previous, current.predecessor, current.sealed, index);
+}
+
+/// A preview has no incoming signature yet. Check the same predecessor
+/// files, installed receipts, rotation cut and uniqueness required at Start.
+pub fn requirePredecessor(a: A, reader: anytype, previous: cohort.Cohort, floor: policy.Activation, sealed: successor.Seal) !void {
+    var ids: std.AutoHashMapUnmanaged([16]u8, void) = .empty;
+    defer ids.deinit(a);
+    try ids.ensureTotalCapacity(a, @intCast(previous.replicas.len));
+    for (0..previous.replicas.len) |i| {
+        const entry = try predecessorRow(a, reader, previous, floor, sealed, i);
+        defer entry.deinit(a);
+        if (ids.getOrPutAssumeCapacity(entry.file_id).found_existing) return error.StoreRootEnrollmentChanged;
+    }
+}
+
+fn predecessorRow(a: A, reader: anytype, previous: cohort.Cohort, floor: policy.Activation, sealed: successor.Seal, index: usize) !Row {
+    const scope = previous.scope;
+    const member = &previous.replicas[index];
     const group = scope.range.metadata_group_id;
     var buf: [192]u8 = undefined;
     const key = try address(&buf, scope, member.identity);
@@ -113,7 +137,7 @@ fn previousRow(a: A, reader: anytype, current: successor.Current, index: usize) 
     const plan = entry.plan;
     if (!std.meta.eql(plan.group, scope.range) or !std.meta.eql(plan.identity, member.identity) or plan.replica_id != index + 1 or
         !std.meta.eql(plan.primary_policy, scope.primary_policy) or !std.meta.eql(plan.policy_id, scope.field_policy) or
-        !std.meta.eql(plan.policy_digest, scope.definition_digest) or !std.meta.eql(plan.cohort_digest, @as(?[32]u8, current.predecessor.cohort)))
+        !std.meta.eql(plan.policy_digest, scope.definition_digest) or !std.meta.eql(plan.cohort_digest, @as(?[32]u8, floor.cohort)))
         return error.CheckpointActivationChanged;
     const ack = if (entry.installed) |*value| value else return error.CatalogPublicationProofPending;
     // Keep the same exclusion as requireManagedRotationSlot. Live cancellation
@@ -123,7 +147,7 @@ fn previousRow(a: A, reader: anytype, current: successor.Current, index: usize) 
             return error.ReadUnavailable;
     }
     if (entry.committedRotation()) |selected| {
-        const cut = current.sealed.cut;
+        const cut = sealed.cut;
         if (selected.cut_index > cut.index or selected.cut_term > cut.term or
             (selected.cut_index == cut.index and selected.cut_term != cut.term)) return error.CheckpointActivationChanged;
     }
@@ -147,7 +171,7 @@ fn previousRow(a: A, reader: anytype, current: successor.Current, index: usize) 
         .value = value,
         .file_id = ack.file.file_id,
         .installed_digest = ack.file.installedDigest(),
-        .selected_wrapping = if (entry.committedRotation()) |selected| selected.wrapping_sha256 else null,
+        .selected_wrapping = if (entry.committedRotation()) |selected| .{ .digest = selected.wrapping_sha256, .refs = selected.wrapping_key_refs } else null,
     };
 }
 
@@ -211,12 +235,19 @@ pub fn requireCandidate(a: A, reader: anytype, current: successor.Current, insta
 /// missing candidate is legal until voting, but every prior file is still
 /// selected by the serving roster. Prepare the cohort once per range.
 pub fn requirePending(a: A, reader: anytype, current: successor.Current, candidates: []const ?Installation) !void {
-    _ = try pendingOperation(a, reader, current, candidates, null);
+    _ = try pendingOperation(a, reader, current, candidates, &.{});
 }
 
-pub fn pendingOperation(a: A, reader: anytype, current: successor.Current, candidates: []const ?Installation, initial_wrapping: ?[32]u8) ![32]u8 {
+/// When supplied, pins are in predecessor slot order. Update them only
+/// with verified live cutovers. Discard the entire slice on any error.
+pub fn pendingOperation(a: A, reader: anytype, current: successor.Current, candidates: []const ?Installation, pins: []Wrapping) ![32]u8 {
     const prepared = try current.replacement().prepare(a);
-    if (candidates.len != 0 and candidates.len != prepared.count) return error.IncompleteCheckpointActivation;
+    if ((candidates.len != 0 and candidates.len != prepared.count) or
+        (pins.len != 0 and pins.len != prepared.count)) return error.IncompleteCheckpointActivation;
+    if (candidates.len == 0 and pins.len == 0) {
+        try requirePredecessor(a, reader, current.previous, current.predecessor, current.sealed);
+        return prepared.operation;
+    }
     var ids: std.AutoHashMapUnmanaged([16]u8, void) = .empty;
     defer ids.deinit(a);
     try ids.ensureTotalCapacity(a, @intCast(prepared.count * 2));
@@ -224,11 +255,12 @@ pub fn pendingOperation(a: A, reader: anytype, current: successor.Current, candi
         const previous = try previousRow(a, reader, current, i);
         defer previous.deinit(a);
         if (ids.getOrPutAssumeCapacity(previous.file_id).found_existing) return error.StoreRootEnrollmentChanged;
+        const effective = previous.selected_wrapping orelse if (pins.len == 0) Wrapping{} else pins[i];
+        if (pins.len != 0) pins[i] = effective;
         if (candidates.len == 0) continue;
         const candidate = if (candidates[i]) |*value| value else continue;
         if (std.mem.allEqual(u8, &candidate.wrapping_sha256, 0)) return error.InvalidCheckpointActivation;
-        const pin = previous.selected_wrapping orelse initial_wrapping;
-        if (pin) |expected| if (!std.meta.eql(expected, candidate.wrapping_sha256))
+        if (effective.digest) |expected| if (!std.meta.eql(expected, candidate.wrapping_sha256))
             return error.StoreRootEnrollmentChanged;
         const next = try nextRow(a, reader, current, prepared.successor, i, candidate);
         defer next.deinit(a);
@@ -294,6 +326,8 @@ fn collect(a: A, reader: anytype, current: successor.Current, installations: []c
             if (replacement != null) return error.CheckpointActivationChanged;
             replacement = i + 1;
         }
+        if (previous.selected_wrapping) |pin| if (!std.meta.eql(pin.digest.?, installation.wrapping_sha256))
+            return error.CheckpointActivationChanged;
         recipients[i] = installation.recipient();
         slot.* = .{ .previous = previous, .next = next };
         filled += 1;

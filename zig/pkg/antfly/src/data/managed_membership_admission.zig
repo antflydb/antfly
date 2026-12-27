@@ -72,7 +72,8 @@ pub const Admission = struct {
         if (p.count < 2 or p.count > cohort.max_replicas or p.voters.len != p.count or p.keys.len != p.count or
             p.cut.group != owner.group_id or owner.group_id != record.group_id or owner.node != record.local_node_id or
             owner.replica == 0 or owner.replica != record.replica_id or owner.replica > p.count or
-            owner.generation == 0 or owner.generation != p.generation or record.metadata_version == 0 or
+            owner.generation != p.generation or p.generation <= record.metadata_version or
+            record.metadata_version != p.transition_generation or
             approval.authorized_revision == 0 or p.authorized_revision != approval.authorized_revision or
             p.catalog_revision < p.authorized_revision or !std.meta.eql(p.cluster, placement.authority.metadata_incarnation) or
             !std.meta.eql(digest, p.cut.cohort) or !std.mem.eql(u64, previous, p.before[0..p.count]))
@@ -130,7 +131,8 @@ pub const Admission = struct {
     }
 
     pub fn requirePrepared(self: *const Admission, p: *const Prepared) !void {
-        if (p.generation != self.owner.generation or p.count != self.count or p.voters.len != self.count or p.keys.len != self.count or
+        if (p.generation != self.owner.generation or p.transition_generation != self.transition_generation or
+            p.count != self.count or p.voters.len != self.count or p.keys.len != self.count or
             self.authorized_revision != p.authorized_revision or p.catalog_revision < self.authorized_revision or
             !std.meta.eql(self.operation, p.operation) or !std.meta.eql(self.cut, p.cut) or !std.meta.eql(self.successor, p.successor) or
             !std.meta.eql(self.incoming.metadata_incarnation, p.cluster) or
@@ -346,6 +348,7 @@ const Fixture = struct {
         var result: Prepared = .{
             .cut = .{ .group = 37, .term = 8, .index = 1, .donor = 1, .cohort = @splat(5) },
             .generation = 9,
+            .transition_generation = placement.record.metadata_version,
             .successor = @splat(6),
             .authorized_revision = 52,
             .catalog_revision = 55,
@@ -418,6 +421,26 @@ const Fixture = struct {
         }, wal.storage());
     }
 };
+
+test "managed checkpoint activation slot admits the first placement and binds later generations" {
+    const t = std.testing;
+    const a = t.allocator;
+    var p = Fixture.prepared();
+    var placement = Fixture.placement;
+    placement.record.metadata_version = 0;
+    try t.expectError(error.CheckpointActivationChanged, Admission.create(a, Fixture.approval(&p), placement, &Fixture.old, p.cut.cohort));
+    p.transition_generation = 0;
+    p.generation = 1;
+    var approval = Fixture.approval(&p);
+    approval.owner.generation = p.generation;
+    const slot = try Admission.create(a, approval, placement, &Fixture.old, p.cut.cohort);
+    defer slot.destroy();
+    try slot.requirePrepared(&p);
+    p.transition_generation = 1;
+    try t.expectError(error.CheckpointActivationChanged, slot.requirePrepared(&p));
+    placement.record.metadata_version = 1;
+    try t.expectError(error.CheckpointActivationChanged, Admission.create(a, approval, placement, &Fixture.old, p.cut.cohort));
+}
 
 test "managed checkpoint activation slot owns its intent and pins the approved revision" {
     const t = std.testing;

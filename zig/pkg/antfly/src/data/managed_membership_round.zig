@@ -247,6 +247,9 @@ pub const Driver = struct {
     lock: std.Io.Mutex = .init,
     observer: ?Observer = null,
     ref: change.Reference,
+    // Owned, immutable enrollment for opening the donor's private link.
+    // Reporter refreshes update only the separate live voter slice.
+    replacement: successor.Replacement,
     prepared: successor.Prepared,
     local_reporter: u64,
     local_root: []const u8,
@@ -261,9 +264,21 @@ pub const Driver = struct {
         prepared.voters = voters;
         prepared.keys = try a.dupe(keys.PqPublicKey, prepared.keys);
         errdefer a.free(prepared.keys);
+        // No slice may point into the caller's parsed assignment or into
+        // this by-value Driver. Only the immutable verifier array is shared.
+        const Replica = @import("../metadata/managed_replica_cohort.zig").Replica;
+        var owned = replacement;
+        owned.keys = prepared.keys;
+        owned.previous.replicas = try a.dupe(Replica, replacement.previous.replicas);
+        errdefer a.free(owned.previous.replicas);
+        owned.successor.replicas = try a.dupe(Replica, replacement.successor.replicas);
+        errdefer a.free(owned.successor.replicas);
+        owned.voters = try a.dupe(activation.Voter, replacement.voters);
+        errdefer a.free(owned.voters);
         return .{
             .alloc = a,
             .ref = .{ .data_group = prepared.cut.group, .operation = prepared.operation },
+            .replacement = owned,
             .prepared = prepared,
             .voters = voters,
             .local_root = try a.dupe(u8, root),
@@ -272,6 +287,9 @@ pub const Driver = struct {
     }
 
     pub fn deinit(self: *Driver) void {
+        self.alloc.free(self.replacement.previous.replicas);
+        self.alloc.free(self.replacement.successor.replicas);
+        self.alloc.free(self.replacement.voters);
         self.alloc.free(self.prepared.keys);
         self.alloc.free(self.voters);
         self.alloc.free(self.local_root);

@@ -574,6 +574,9 @@ pub fn append(a: A, txn: anytype, commit: Commit) !Publication {
         });
         defer verified.deinit(a);
         try verified.requireCurrentFiles(a, txn);
+        if (verified.plan.recipients.len != plan.slots.len) return error.CheckpointActivationChanged;
+        for (plan.slots, plan.recipients, verified.plan.recipients) |slot, current_file, prior_file|
+            try requireInheritedWrapping(slot, current_file, prior_file.wrapping_sha256);
     } else try absent(txn, try origin.at(&buf, index_part));
     try absent(txn, try prior.at(&buf, edge_part));
     try absent(txn, try where.at(&buf, index_part));
@@ -619,11 +622,17 @@ fn requireSameInstallation(first: table_file.Entry, next: table_file.Entry) !voi
     try next.requireSnapshotRetainsRotation(first);
 }
 
-fn requirePreviousFiles(a: A, reader: anytype, prior: Location, slots: []const files.Slot) !void {
+fn requireInheritedWrapping(slot: files.Slot, recipient: successor.Recipient, inherited: Digest) !void {
+    const selected = if (slot.previous.selected_wrapping) |pin| pin.digest.? else inherited;
+    if (!std.meta.eql(selected, recipient.wrapping_sha256)) return error.CheckpointActivationChanged;
+}
+
+fn requirePreviousFiles(a: A, reader: anytype, prior: Location, plan: files.Plan) !void {
     var buf: [max_key_bytes]u8 = undefined;
-    for (slots, 0..) |slot, i| {
+    for (plan.slots, plan.recipients, 0..) |slot, recipient, i| {
         const pair = try Slot.decode(try reader.get(try prior.at(&buf, first_slot + @as(u16, @intCast(i)))));
         _ = try requireOriginal(a, prior.group, slot.previous.key, pair.next, slot.previous.value);
+        try requireInheritedWrapping(slot, recipient, pair.wrapping);
     }
 }
 
@@ -891,7 +900,7 @@ pub fn read(a: A, reader: anytype, terminal: Terminal) !Verified {
     const voters = try owner.alloc(activation.Voter, index.count);
     const plan = try replayFiles(a, reader, where, index, anchors, witness.previous_bytes, voters, &hash);
     errdefer plan.deinit(a);
-    if (!std.mem.allEqual(u8, &index.previous, 0)) try requirePreviousFiles(a, reader, prior, plan.slots);
+    if (!std.mem.allEqual(u8, &index.previous, 0)) try requirePreviousFiles(a, reader, prior, plan);
     return .{
         .arena = arena,
         .archive = .{ .record = record, .anchors = anchors, .source_manifest = source, .converted_manifest = converted },
@@ -903,6 +912,36 @@ pub fn read(a: A, reader: anytype, terminal: Terminal) !Verified {
         .voters = voters,
         .decision = decision,
     };
+}
+
+/// Resolve the per-slot wrapping at the independently selected floor, before
+/// any later live rotations. A converted file starts without a rotation row,
+/// so its authenticated recipient replaces the original table pins.
+pub fn inheritedWrapping(a: A, reader: anytype, group: u64, floor: policy.Activation, count: usize, initial: files.Wrapping) ![]files.Wrapping {
+    if (count == 0 or count > cohort.max_replicas) return error.InvalidCheckpointActivation;
+    const result = try a.alloc(files.Wrapping, count);
+    errdefer a.free(result);
+    @memset(result, initial);
+    const tip = try handoff(reader, group, floor) orelse return result;
+    var buf: [max_key_bytes]u8 = undefined;
+    var proof = try read(a, reader, .{
+        .metadata_group = group,
+        .published = floor,
+        .roster = try reader.get(try cohort.key(&buf, group, floor.scope.data_group)),
+        .snapshot_index = floor.revision,
+        .checksum = tip.checksum,
+    });
+    defer proof.deinit(a);
+    try proof.requireCurrentFiles(a, reader);
+    if (proof.plan.slots.len != count) return error.CheckpointActivationChanged;
+    for (proof.plan.slots, proof.plan.recipients, result) |slot, recipient, *pin| {
+        if (slot.previous.selected_wrapping) |selected| {
+            pin.* = selected;
+        } else if (initial.digest == null or !std.meta.eql(initial.digest.?, recipient.wrapping_sha256)) {
+            pin.* = .{ .digest = recipient.wrapping_sha256 };
+        }
+    }
+    return result;
 }
 
 /// Validate a complete chain with at most two adjacent generations resident.
@@ -981,19 +1020,34 @@ pub fn requireSnapshotRetains(group: u64, existing: anytype, incoming: anytype) 
     }
 }
 
-/// Reject a stale generation before an incoming learner can be admitted.
-/// Publication repeats this check and verifies the complete prior archive.
-pub fn requireSuccessor(reader: anytype, group: u64, floor: policy.Activation, generation: u64, sealed: successor.Seal) !void {
+/// Obtain the predecessor generation from the authenticated archive, never
+/// from a caller's desired membership or an estimated Raft position.
+fn previousGeneration(reader: anytype, group: u64, floor: policy.Activation, sealed: successor.Seal) !u64 {
     var buf: [max_key_bytes]u8 = undefined;
     const prior = Location{ .group = group, .data = floor.scope.data_group, .revision = floor.revision };
     try absent(reader, try prior.at(&buf, edge_part));
     if (try optional(reader, try prior.at(&buf, index_part))) |raw| {
         const old = try Index.decode(raw, floor);
         const before = old.decision.target.converted;
-        if (generation <= old.decision.membership.generation or sealed.cut.index < before.cut.index or
-            sealed.cut.term < before.cut.term or (sealed.cut.index == before.cut.index and !std.meta.eql(sealed, before)))
+        if (sealed.cut.index < before.cut.index or sealed.cut.term < before.cut.term or
+            (sealed.cut.index == before.cut.index and !std.meta.eql(sealed, before)))
             return error.CheckpointActivationChanged;
-    } else try absent(reader, try prior.prior(0).at(&buf, index_part));
+        try requireEdge(reader, prior, old);
+        return old.decision.membership.generation;
+    }
+    try absent(reader, try prior.prior(0).at(&buf, index_part));
+    return 0;
+}
+
+pub fn nextGeneration(reader: anytype, group: u64, floor: policy.Activation, initial: u64, sealed: successor.Seal) !u64 {
+    const prior = try previousGeneration(reader, group, floor, sealed);
+    return std.math.add(u64, @max(initial, prior), 1) catch error.CheckpointActivationChanged;
+}
+
+/// Reject a stale generation before an incoming learner can be admitted.
+/// Publication repeats this check and verifies the complete prior archive.
+pub fn requireSuccessor(reader: anytype, group: u64, floor: policy.Activation, generation: u64, sealed: successor.Seal) !void {
+    if (generation <= try previousGeneration(reader, group, floor, sealed)) return error.CheckpointActivationChanged;
 }
 
 fn outgoing(reader: anytype, group: u64, floor: policy.Activation) !Index {
@@ -1313,6 +1367,7 @@ pub const testing = if (@import("builtin").is_test) struct {
         changed[Slot.wrap_at] ^= 1;
         try txn.put(slot_key, changed);
         try t.expectError(error.CheckpointActivationChanged, read(a, &txn, terminal));
+        try t.expectError(error.CheckpointActivationChanged, inheritedWrapping(a, &txn, group, commit.published, publication.plan.slots.len, .{}));
         try t.expectError(error.CheckpointProofDowngrade, requireSnapshotRetains(group, rows, &txn));
         try txn.put(slot_key, raw);
         try testSecond(a, &txn, commit, terminal, authority, roots, pq);
@@ -1372,6 +1427,23 @@ pub const testing = if (@import("builtin").is_test) struct {
         for (next, voters, installations, 1..) |*member, voter, *installation, i| {
             const signer: usize = @intCast(voter.node - 1);
             installation.* = try files.testing.install(a, prior.scope, manifest.cut.cohort, member, i, voter.reporter, roots[signer], &pq[signer]);
+        }
+        // The predecessor has a committed rotation in the first archived
+        // slot. A new file cannot revert that slot to the initial table key,
+        // even when its own live rotation state is empty.
+        {
+            const initial: Digest = @splat(37);
+            const pins = try inheritedWrapping(a, txn, earlier.metadata_group, first.published, next.len, .{ .digest = initial });
+            defer a.free(pins);
+            for (first.installations, pins) |*entry, pin| try t.expectEqual(entry.wrapping_sha256, pin.digest.?);
+            const candidates = try a.alloc(?files.Installation, next.len);
+            defer a.free(candidates);
+            @memset(candidates, null);
+            candidates[0] = installations[0];
+            candidates[0].?.wrapping_sha256 = initial;
+            try t.expectError(error.StoreRootEnrollmentChanged, files.pendingOperation(a, txn, current, candidates, pins));
+            candidates[0] = installations[0];
+            _ = try files.pendingOperation(a, txn, current, candidates, pins);
         }
         current.target = try files.resolveTarget(a, txn, current, installations, try successor.Seal.open(a, authority, manifest.cut, converted));
         const decision = try successor.plan(a, current, 1, 10);

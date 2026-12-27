@@ -4693,13 +4693,18 @@ pub fn managedFilePrepare(
     return metadataProjectionJson(a, out_receipt, receipt);
 }
 
-fn openManagedFileHandle(request: *const kernel_owner_abi.ManagedFilePrepareRequest, context: *StorageOwnerContext, open_node: managed_file_replica.Node, grant_secret: ?[]const u8, checkpoint_path: ?[]const u8) !*ManagedFileHandle {
+fn openManagedFileHandle(request: *const kernel_owner_abi.ManagedFilePrepareRequest, context: *StorageOwnerContext, open_node: managed_file_replica.Node, grant_secret: ?[]const u8, checkpoint_path: ?[]const u8, incoming: ?[]const u8) !*ManagedFileHandle {
     context.acquire();
     errdefer context.release();
     const io = context.backend_runtime.ptr().filesystemIo() orelse return error.BackendRuntimeIoUnavailable;
     const a = std.heap.c_allocator;
     const ticket = try std.json.parseFromSlice(managed_file_wire.Ticket, a, request.ticket.slice(), .{});
     defer ticket.deinit();
+    const approval = if (incoming) |bytes|
+        try std.json.parseFromSlice(managed_file_replica.IncomingAuthorization, a, bytes, .{ .duplicate_field_behavior = .@"error" })
+    else
+        null;
+    defer if (approval) |parsed| parsed.deinit();
     const handle = try a.create(ManagedFileHandle);
     errdefer a.destroy(handle);
     var node = open_node;
@@ -4709,6 +4714,7 @@ fn openManagedFileHandle(request: *const kernel_owner_abi.ManagedFilePrepareRequ
         .grant_secret = grant_secret,
         .create_if_missing = checkpoint_path == null,
         .checkpoint_path = checkpoint_path,
+        .incoming = if (approval) |*parsed| &parsed.value else null,
     });
     // The mounted providers retain their selected paths. Subsequent proof
     // requests only reload the enrolled signer from the owned replica root.
@@ -4738,9 +4744,25 @@ fn managedFileOpenImpl(request: *const kernel_owner_abi.ManagedFilePrepareReques
     out_owner.* = null;
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
     if (request.has_selection_generation != 0 or request.selection_generation != 0) return .invalid_argument;
-    const node = managedFileNode(request) orelse return .invalid_argument;
-    const context = asStorageOwnerContext(request.context) orelse return .invalid_argument;
-    out_owner.* = openManagedFileHandle(request, context, node, grant_secret, checkpoint_path) catch |err| return storageOwnerStatusFromError(err);
+    var input = request.*;
+    const Reservation = managed_file_replica.IncomingAuthorization;
+    const limit: usize = if (checkpoint_path != null and grant_secret == null) Reservation.max_reopen_bytes else managed_file_wire.max_ticket_bytes;
+    if (input.ticket.ptr == null or input.ticket.len == 0 or input.ticket.len > limit) return .invalid_argument;
+    const bytes = input.ticket.slice();
+    const incoming: ?[]const u8 = if (std.mem.indexOfScalar(u8, bytes, 0)) |end| auth: {
+        // A private reopen accepts no caller-selected grant. The storage
+        // owner rechecks the complete reservation and the private path.
+        if (checkpoint_path == null or grant_secret != null or end == 0 or end > managed_file_wire.max_ticket_bytes)
+            return .invalid_argument;
+        const approval = bytes[end + 1 ..];
+        if (approval.len == 0 or approval.len > Reservation.max_bytes or std.mem.indexOfScalar(u8, approval, 0) != null)
+            return .invalid_argument;
+        input.ticket = .fromSlice(bytes[0..end]);
+        break :auth approval;
+    } else null;
+    const node = managedFileNode(&input) orelse return .invalid_argument;
+    const context = asStorageOwnerContext(input.context) orelse return .invalid_argument;
+    out_owner.* = openManagedFileHandle(&input, context, node, grant_secret, checkpoint_path, incoming) catch |err| return storageOwnerStatusFromError(err);
     return .ok;
 }
 

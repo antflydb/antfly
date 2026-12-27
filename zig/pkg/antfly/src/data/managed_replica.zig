@@ -79,6 +79,7 @@ pub const IncomingAuthorization = struct {
     offer: managed_file.ReservationOffer,
     /// Resolved from the local destination policy, never from the donor.
     wrapping_sha256: [32]u8,
+    wrapping_key_refs: managed_file.RotationWrappingKeyRefs,
     /// Storage-kernel import only. A post-exit file has a different AAD
     /// and private namespace from the learner's predecessor checkpoint.
     converted: ?replacement_proof.Seal = null,
@@ -92,7 +93,51 @@ pub const IncomingAuthorization = struct {
         return self.requireReservation(a, ticket);
     }
 
-    fn requireReservation(self: *const IncomingAuthorization, a: std.mem.Allocator, ticket: managed_file.Ticket) !replacement_proof.Prepared {
+    /// Two bounded canonical JSON values in one borrowed kernel request.
+    /// Raw NUL cannot appear in either value. An ordinary file ticket never
+    /// carries a reservation and cannot open a private rotated generation.
+    pub const max_reopen_bytes = managed_file.max_ticket_bytes + 1 + max_bytes;
+
+    pub fn encodeReopen(self: *const IncomingAuthorization, a: std.mem.Allocator, ticket: managed_file.Ticket) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(a);
+        errdefer out.deinit();
+        try std.json.Stringify.value(ticket, .{}, &out.writer);
+        const end = out.written().len;
+        if (end > managed_file.max_ticket_bytes) return error.CatalogCommandTooLarge;
+        try out.writer.writeByte(0);
+        try std.json.Stringify.value(self.*, .{}, &out.writer);
+        if (out.written().len - end - 1 > max_bytes) return error.CatalogCommandTooLarge;
+        return out.toOwnedSlice();
+    }
+
+    /// Limit a reservation to the exact private directory used by import.
+    /// An ordinary checkpoint or a published serving path is never eligible.
+    fn requirePrivateRoot(self: *const IncomingAuthorization, a: std.mem.Allocator, io: std.Io, node: Node, plan: managed_file.Plan, root: []const u8, mode: enum { stage, reopen }) !void {
+        const expected = if (self.converted) |seal|
+            try Replica.successorPath(a, node, seal, plan)
+        else
+            try Replica.incomingPath(a, node, plan.group.group_id);
+        defer a.free(expected);
+        const parent = std.fs.path.dirname(expected) orelse return error.InvalidReplicaState;
+        if (!std.fs.path.isAbsolute(root) or !std.mem.eql(u8, std.fs.path.dirname(root) orelse return error.InvalidReplicaState, parent) or
+            !std.mem.startsWith(u8, root, expected)) return error.InvalidReplicaState;
+        const suffix = root[expected.len..];
+        if (suffix.len != 0) {
+            if (!std.mem.startsWith(u8, suffix, ".restore-stage-")) return error.InvalidReplicaState;
+        } else if (mode != .reopen) return error.InvalidReplicaState;
+        if ((try std.Io.Dir.cwd().statFile(io, parent, .{ .follow_symlinks = false })).kind != .directory or
+            (try std.Io.Dir.cwd().statFile(io, root, .{ .follow_symlinks = false })).kind != .directory)
+            return error.InvalidReplicaState;
+    }
+
+    fn resolveWrapping(self: *const IncomingAuthorization, a: std.mem.Allocator, io: std.Io, primary_path: []const u8, field_path: []const u8) !ReplicaCheckpointWrappingIds {
+        var primary: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = primary_path };
+        var fields: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = field_path };
+        const pins: @import("managed_successor_reservation.zig").Pins = .{ .digest = self.wrapping_sha256, .refs = self.wrapping_key_refs };
+        return pins.resolve(a, &primary, &fields);
+    }
+
+    pub fn requireReservation(self: *const IncomingAuthorization, a: std.mem.Allocator, ticket: managed_file.Ticket) !replacement_proof.Prepared {
         try ticket.validate(a);
         const plan = ticket.entry.plan;
         if (ticket.entry.installed != null or ticket.entry.rotation != null or ticket.entry.previous_selection != null or
@@ -601,7 +646,14 @@ pub const Node = struct {
 
         const opened = try a.create(OpenedManagedFile);
         errdefer a.destroy(opened);
-        const initial_keys = if (ticket.entry.installed == null) definition.policy.initial_wrapping_keys else null;
+        const initial_keys: ?ReplicaCheckpointWrappingIds = if (ticket.entry.installed != null)
+            null
+        else if (config.successor_keys) |ids|
+            ids
+        else if (definition.policy.initial_wrapping_keys) |pins|
+            .{ .file = pins.file, .field = pins.field }
+        else
+            null;
         opened.keyring = .{ .alloc = a, .io = io, .path = try self.registry.keyringPath(a, io, .{ .bytes = plan.primary_policy }) };
         errdefer a.free(opened.keyring.path);
         if (initial_keys) |pins| opened.keyring.wrapping_key_id = try a.dupe(u8, pins.file);
@@ -718,20 +770,9 @@ pub const Node = struct {
         const prepared = try approval.requireReservation(a, ticket);
         const seal = approval.converted orelse approval.replacement.sealed;
         if (approval.converted == null and try Replica.hasIncomingGeneration(io, self, prepared.cut.group)) return error.InvalidReplicaState;
-        const parent = try std.fs.path.join(a, &.{ self.replica_root_dir, if (approval.converted == null) incoming_parent else successor_parent });
-        defer a.free(parent);
-        const directory = std.fs.path.dirname(root) orelse return error.InvalidReplicaState;
-        var name_buf: [160]u8 = undefined;
-        const prefix = if (approval.converted != null) name: {
-            const value = try successorName(&name_buf, seal, plan);
-            name_buf[value.len] = '.';
-            break :name name_buf[0 .. value.len + 1];
-        } else try std.fmt.bufPrint(&name_buf, "group-{d}.", .{prepared.cut.group});
-        if (!std.fs.path.isAbsolute(root) or !std.mem.eql(u8, directory, parent) or
-            !std.mem.startsWith(u8, std.fs.path.basename(root), prefix) or
-            (try std.Io.Dir.cwd().statFile(io, parent, .{ .follow_symlinks = false })).kind != .directory or
-            !std.fs.path.isAbsolute(fields) or fields.len >= std.fs.max_path_bytes or
-            std.mem.indexOfScalar(u8, fields, 0) != null) return error.InvalidReplicaState;
+        try approval.requirePrivateRoot(a, io, self, plan, root, .stage);
+        if (!std.fs.path.isAbsolute(fields) or fields.len >= std.fs.max_path_bytes or std.mem.indexOfScalar(u8, fields, 0) != null)
+            return error.InvalidReplicaState;
         const private = try std.Io.Dir.cwd().openDir(io, root, .{ .follow_symlinks = false });
         defer private.close(io);
         const output = try std.fs.path.join(a, &.{ root, "primary.aflite" });
@@ -747,13 +788,18 @@ pub const Node = struct {
         const input = try std.Io.Dir.cwd().openFile(io, primary_path, .{ .follow_symlinks = false, .allow_directory = false });
         defer input.close(io);
         try manifest.primary.requireFile(io, input);
-        var field_keys: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = fields };
-        if (ticket.authority.pending.definition.policy.initial_wrapping_keys) |pins| field_keys.wrapping_key_id = pins.field;
+        const primary_keyring = try self.registry.keyringPath(a, io, .{ .bytes = plan.primary_policy });
+        defer a.free(primary_keyring);
+        const ids = try approval.resolveWrapping(a, io, primary_keyring, fields);
+        defer a.free(ids.file);
+        defer a.free(ids.field);
+        var field_keys: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = fields, .wrapping_key_id = ids.field };
         const revision = std.atomic.Value(u64).init(1);
         const opened = try self.openManagedFile(a, io, ticket, .{
             .operator_secret = secret,
             .auth_revision = &revision,
             .field_keys = field_keys.provider(),
+            .successor_keys = ids,
         }, true, false, output);
         defer opened.deinit();
         try opened.confirm(secret, plan.expected.file_id);
@@ -817,6 +863,7 @@ const OpenedManagedFile = struct {
 
 const ManagedFileKeys = struct {
     operator_secret: []const u8,
+    successor_keys: ?ReplicaCheckpointWrappingIds = null,
     grant_secret: ?[]const u8 = null,
     auth_revision: *const std.atomic.Value(u64),
     sql_catalog_epoch: ?*const std.atomic.Value(u64) = null,
@@ -1102,6 +1149,7 @@ pub const ManagedFileOwner = struct {
         read_only_existing: bool = false,
         grant_secret: ?[]const u8 = null,
         checkpoint_path: ?[]const u8 = null,
+        incoming: ?*const IncomingAuthorization = null,
     };
 
     pub fn open(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.Ticket, operator_secret: []const u8, field_keyring_path: []const u8, options: Options) !*ManagedFileOwner {
@@ -1113,11 +1161,33 @@ pub const ManagedFileOwner = struct {
         }
         if (!std.fs.path.isAbsolute(field_keyring_path) or field_keyring_path.len >= std.fs.max_path_bytes or
             std.mem.indexOfScalar(u8, field_keyring_path, 0) != null) return error.InvalidConfig;
+        var private_grant: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &private_grant);
+        const successor_keys: ?ReplicaCheckpointWrappingIds = if (options.incoming) |approval| ids: {
+            const path = options.checkpoint_path orelse return error.InvalidReplicaState;
+            if (options.grant_secret != null or options.read_only_existing or !std.mem.eql(u8, std.fs.path.basename(path), "primary.aflite"))
+                return error.InvalidReplicaState;
+            _ = try approval.requireReservation(a, ticket);
+            const root = std.fs.path.dirname(path) orelse return error.InvalidReplicaState;
+            try approval.requirePrivateRoot(a, io, node, ticket.entry.plan, root, .reopen);
+            if ((try std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })).kind != .file) return error.InvalidReplicaState;
+            const keyring = try node.registry.keyringPath(a, io, .{ .bytes = ticket.entry.plan.primary_policy });
+            defer a.free(keyring);
+            // The caller cannot supply or recover the private grant key.
+            try io.randomSecure(&private_grant);
+            break :ids try approval.resolveWrapping(a, io, keyring, field_keyring_path);
+        } else null;
+        defer if (successor_keys) |ids| {
+            a.free(ids.file);
+            a.free(ids.field);
+        };
         const mounted = try a.create(ManagedFileOwner);
         errdefer a.destroy(mounted);
         mounted.fields = .{ .alloc = a, .io = io, .path = try a.dupe(u8, field_keyring_path) };
         errdefer a.free(mounted.fields.path);
-        if (ticket.entry.installed == null) {
+        if (successor_keys) |ids| {
+            mounted.fields.wrapping_key_id = try a.dupe(u8, ids.field);
+        } else if (ticket.entry.installed == null) {
             if (ticket.authority.pending.definition.policy.initial_wrapping_keys) |pins|
                 mounted.fields.wrapping_key_id = try a.dupe(u8, pins.field);
         }
@@ -1135,13 +1205,15 @@ pub const ManagedFileOwner = struct {
         mounted.bounds = .{ .start = start, .end = end };
         mounted.selected = try node.openManagedFile(a, io, ticket, .{
             .operator_secret = operator_secret,
-            .grant_secret = options.grant_secret,
+            .grant_secret = if (successor_keys != null) &private_grant else options.grant_secret,
+            .successor_keys = successor_keys,
             .auth_revision = &mounted.auth_revision,
             .sql_catalog_epoch = &mounted.sql_catalog_epoch,
             .field_keys = mounted.fields.provider(),
         }, options.create_if_missing, options.read_only_existing, options.checkpoint_path);
         errdefer mounted.selected.deinit();
         try mounted.selected.confirm(operator_secret, mounted.plan.expected.file_id);
+        if (options.incoming) |approval| try mounted.requireWrappingDigest(operator_secret, approval.wrapping_sha256);
         return mounted;
     }
 
@@ -1483,17 +1555,18 @@ pub const ManagedFileOwnerRef = struct {
     native: if (linked) *anyopaque else *ManagedFileOwner,
 
     pub fn open(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.Ticket, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8) !ManagedFileOwnerRef {
-        return openAt(a, io, node, ticket, secret, fields, grant_secret, null);
+        return openAt(a, io, node, ticket, secret, fields, grant_secret, null, null);
     }
 
-    fn openAt(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.Ticket, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8, checkpoint_path: ?[]const u8) !ManagedFileOwnerRef {
+    fn openAt(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.Ticket, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8, checkpoint_path: ?[]const u8, incoming: ?*const IncomingAuthorization) !ManagedFileOwnerRef {
         if (!linked) return .{ .native = try ManagedFileOwner.open(a, io, node, ticket, secret, fields, .{
             .grant_secret = grant_secret,
             .create_if_missing = checkpoint_path == null,
             .checkpoint_path = checkpoint_path,
+            .incoming = incoming,
         }) };
         const abi = @import("kernel_owner_abi");
-        const bytes = try std.json.Stringify.valueAlloc(a, ticket, .{});
+        const bytes = if (incoming) |approval| try approval.encodeReopen(a, ticket) else try std.json.Stringify.valueAlloc(a, ticket, .{});
         defer a.free(bytes);
         var handle: ?*anyopaque = null;
         const request: abi.ManagedFilePrepareRequest = .{
@@ -2840,14 +2913,18 @@ pub const Replica = struct {
         // A published membership always boots through its checked selector.
         if (ticket.handoff != null) return error.IncompleteCheckpointActivation;
         try requireCommittedRotation(ticket.file.entry, null);
+        var opening: []const u8 = "cohort";
+        errdefer if (comptime @import("builtin").mode == .debug) std.log.debug("managed checkpoint opening {s}", .{opening});
         const admission = try admitBootstrapTicket(a, io, node, ticket, request);
         errdefer admission.deinit();
+        opening = "admission";
         var replica = opened: {
             const slot = if (approval) |approved|
                 try membership.Admission.create(a, approved, admission.placement, admission.cohort.voters, admission.scope.cohort_digest)
             else
                 null;
             errdefer if (slot) |owned| owned.destroy();
+            opening = "placement";
             break :opened try openPhysicalPlacement(a, io, node, admission.placement, admission.cohort.voters, null, slot);
         };
         errdefer replica.deinit();
@@ -2863,6 +2940,29 @@ pub const Replica = struct {
         return replica;
     }
 
+    /// A storage-only identity shared by ordinary tickets and private
+    /// replacement imports. The latter always resume a persisted Raft cut.
+    pub fn bootstrapPlacement(plan: managed_file.Plan, generation: u64, persisted: bool) StoragePlacement {
+        const identity = plan.identity;
+        return .{
+            .authority = .{ .metadata_group_id = plan.group.metadata_group_id, .metadata_incarnation = plan.group.metadata_incarnation },
+            // A bootstrap ticket pins range authority independently of the catalog revision.
+            .metadata_epoch = 0,
+            .store_id = identity.store_id,
+            .root_incarnation = identity.root_incarnation,
+            .record = .{
+                .group_id = plan.group.group_id,
+                .local_node_id = identity.node_id,
+                .replica_id = plan.replica_id,
+                .bootstrap_mode = if (persisted) .persisted else .empty,
+                .metadata_version = generation,
+            },
+            .serving_state = .bootstrapping,
+            .namespace = plan.group.namespace,
+            .policy_id = .{ .bytes = plan.primary_policy },
+        };
+    }
+
     fn admitBootstrapTicket(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.BootstrapTicket, request: managed_file.TicketRequest) !BootstrapAdmission {
         const root = try local.storage_db_root_signing_identity.loadPublic(a, io, node.replica_root_dir);
         const identity = request.identity;
@@ -2876,23 +2976,7 @@ pub const Replica = struct {
         const members = try a.dupe(CohortReplica, verified.value.replicas);
         errdefer a.free(members);
         const plan = ticket.file.entry.plan;
-        const placement: StoragePlacement = .{
-            .authority = .{ .metadata_group_id = plan.group.metadata_group_id, .metadata_incarnation = plan.group.metadata_incarnation },
-            // A bootstrap ticket pins range authority independently of the catalog revision.
-            .metadata_epoch = 0,
-            .store_id = identity.store_id,
-            .root_incarnation = identity.root_incarnation,
-            .record = .{
-                .group_id = plan.group.group_id,
-                .local_node_id = identity.node_id,
-                .replica_id = plan.replica_id,
-                .bootstrap_mode = if (ticket.file.entry.installed == null) .empty else .persisted,
-                .metadata_version = verified.value.scope.transition_generation,
-            },
-            .serving_state = .bootstrapping,
-            .namespace = plan.group.namespace,
-            .policy_id = .{ .bytes = plan.primary_policy },
-        };
+        const placement = bootstrapPlacement(plan, verified.value.scope.transition_generation, ticket.file.entry.installed != null);
         const range = ticket.file.authority.range;
         // A legacy single range has a distinct group ID and covers all keys.
         // A legacy multi-range cohort signed no shard count.
@@ -3677,6 +3761,7 @@ pub const Replica = struct {
         ticket: managed_file.Ticket,
         offer: managed_file.ReservationOffer,
         wrapping_sha256: [32]u8,
+        wrapping_key_refs: managed_file.RotationWrappingKeyRefs,
         operator_secret: []const u8,
         field_keyring_path: []const u8,
 
@@ -3685,6 +3770,7 @@ pub const Replica = struct {
                 .replacement = self.current.replacement(),
                 .offer = self.offer,
                 .wrapping_sha256 = self.wrapping_sha256,
+                .wrapping_key_refs = self.wrapping_key_refs,
                 .converted = self.converted,
             };
         }
@@ -3779,6 +3865,9 @@ pub const Replica = struct {
                 }, stage.path());
                 var keys = try ReplicaKeys.resolve(a, io, node, self.placement);
                 defer keys.deinit(a);
+                const ids = try approval.resolveWrapping(a, io, keys.wal.keyring_path, request.field_keyring_path);
+                defer a.free(ids.file);
+                defer a.free(ids.field);
                 var at_cut = status.hard;
                 at_cut.commit_index = cut.index;
                 // Snapshot membership comes from the witnessed stable exit.
@@ -3790,7 +3879,7 @@ pub const Replica = struct {
                     .hard_state = at_cut,
                     .sealed_manifest = files.sealed_manifest,
                     .transfer = snapshot_keys,
-                }, authority, verified.manifest, previous, null);
+                }, authority, verified.manifest, previous, ids.file);
                 try request.floor.require(approval.replacement);
                 if (try stage.publishNew() != .durable) return error.GenerationDurabilityUncertain;
             }
@@ -3809,7 +3898,7 @@ pub const Replica = struct {
         std.crypto.hash.sha2.Sha256.hash(sealed, &digest, .{});
         if (!std.meta.eql(digest, request.converted.manifest_sha256) or !std.meta.eql(previous.decoder, manifest.decoder) or
             !std.meta.eql(previous.primary_receipt, manifest.primary_receipt)) return error.CheckpointActivationChanged;
-        const primary = try openIncomingPrimary(a, io, node, path, request.ticket, request.operator_secret, request.field_keyring_path, request.wrapping_sha256);
+        const primary = try openIncomingPrimary(a, io, node, path, request.ticket, request.operator_secret, request.field_keyring_path, &approval);
         defer primary.deinit();
         try requireCohortPrimaryReceipt(manifest.primary_receipt, try primary.appliedReceipt());
         var candidate = try reopenCheckpointOwners(a, io, node, self.placement, path, snapshot_keys, null);
@@ -4390,14 +4479,17 @@ pub const Replica = struct {
         var stage = try transition.beginStaging();
         errdefer stage.deinit();
         try stage.validatePath(stage.path());
+        const ids = try input.authorization.resolveWrapping(a, io, keys.wal.keyring_path, input.field_keyring_path);
+        defer a.free(ids.file);
+        defer a.free(ids.field);
         try node.stageIncomingPrimary(a, io, input, stage.path());
         const apply_root = try std.fs.path.join(a, &.{ stage.path(), "managed-apply" });
         defer a.free(apply_root);
         {
             const cfg: apply.RaftApplyStoreConfig = if (linked)
-                .{ .root_dir = apply_root, .context = node.storage_context }
+                .{ .root_dir = apply_root, .context = node.storage_context, .wrapping_key_id = ids.file }
             else
-                .{ .root_dir = apply_root, .io = io };
+                .{ .root_dir = apply_root, .io = io, .wrapping_key_id = ids.file };
             var projection = try apply.RaftApplyStore.initManagedKeyringWithSnapshot(a, cfg, cut.group, keys.apply_scope, keys.wal.keyring_path, snapshot_keys);
             defer projection.deinit();
             try projection.stageCohortProjection(a, cut.group, .{ .term = cut.term, .index = cut.index }, input.projection_path, manifest.projection.bytes, manifest.projection.sha256);
@@ -4415,11 +4507,11 @@ pub const Replica = struct {
             .sealed_manifest = input.sealed_manifest,
             .projection_path = input.projection_path,
             .primary_path = input.primary_path,
-        });
+        }, ids.file);
 
         // Cold open all three owners. No applied cursor may advance until
         // committed-entry replay processes the actual learner change.
-        const primary = try openIncomingPrimary(a, io, node, stage.path(), input.ticket, input.operator_secret, input.field_keyring_path, input.authorization.wrapping_sha256);
+        const primary = try openIncomingPrimary(a, io, node, stage.path(), input.ticket, input.operator_secret, input.field_keyring_path, input.authorization);
         errdefer primary.deinit();
         var candidate = try openOwners(a, io, node, placement, layout, apply_root, &keys, snapshot_keys, .{ .managed_row_log = true });
         errdefer candidate.deinit();
@@ -4488,7 +4580,7 @@ pub const Replica = struct {
         // A crash after rename can leave the namespace visible before its
         // parent barrier completes. Retry the barrier before admitting Raft.
         try fs_paths.syncDirPortable(io, std.fs.path.dirname(root).?);
-        const primary = try openIncomingPrimary(a, io, node, root, ticket, request.operator_secret, request.field_keyring_path, request.authorization.wrapping_sha256);
+        const primary = try openIncomingPrimary(a, io, node, root, ticket, request.operator_secret, request.field_keyring_path, request.authorization);
         errdefer primary.deinit();
         var transfer = try node.snapshot_registry.resolve(a, io, placement.policy_id, ticket.entry.plan.group);
         defer transfer.deinit(a);
@@ -4531,18 +4623,10 @@ pub const Replica = struct {
         return candidate.*;
     }
 
-    fn openIncomingPrimary(a: std.mem.Allocator, io: std.Io, node: Node, root: []const u8, ticket: managed_file.Ticket, secret: []const u8, fields: []const u8, wrapping: [32]u8) !ManagedFileOwnerRef {
+    fn openIncomingPrimary(a: std.mem.Allocator, io: std.Io, node: Node, root: []const u8, ticket: managed_file.Ticket, secret: []const u8, fields: []const u8, authorization: *const IncomingAuthorization) !ManagedFileOwnerRef {
         const path = try std.fs.path.join(a, &.{ root, "primary.aflite" });
         defer a.free(path);
-        // A null grant key would permit operator-secret tokens. No principal
-        // receives the membership mount's ephemeral verification key.
-        var private_grant: [32]u8 = undefined;
-        try io.randomSecure(&private_grant);
-        defer std.crypto.secureZero(u8, &private_grant);
-        const primary = try ManagedFileOwnerRef.openAt(a, io, node, ticket, secret, fields, &private_grant, path);
-        errdefer primary.deinit();
-        try primary.requireWrappingDigest(secret, wrapping);
-        return primary;
+        return ManagedFileOwnerRef.openAt(a, io, node, ticket, secret, fields, null, path, authorization);
     }
 
     fn lockIncomingReplica(a: std.mem.Allocator, io: std.Io, node: Node, layout: storage.ReplicaPathLayout, group: u64) !std.Io.File {
@@ -4628,7 +4712,7 @@ pub const Replica = struct {
             .sealed_manifest = sealed_manifest,
             .projection_path = projection_path,
             .primary_path = primary_path,
-        });
+        }, null);
         var reopened = try storage.WalReplicaState.init(a, layout, .{
             .wal = try keys.walOptions(.recover, null),
             .managed_row_log = true,
@@ -4647,11 +4731,12 @@ pub const Replica = struct {
         placement: StoragePlacement,
         plan: *@import("managed_learner.zig").Plan,
         files: @import("managed_learner.zig").Files,
+        wrapping_key_id: ?[]const u8,
     ) !void {
         if (try hasPath(io, layout.root_dir, "raft-log", .directory) or try hasPath(io, layout.root_dir, "snapshots", .directory))
             return error.InvalidReplicaState;
         var wal = try storage.WalReplicaState.init(a, layout, .{
-            .wal = try keys.walOptions(.provision, null),
+            .wal = try keys.walOptions(.provision, wrapping_key_id),
             .managed_row_log = true,
         });
         defer wal.deinit();
@@ -5074,7 +5159,7 @@ pub const Replica = struct {
         defer lease.deinit();
         const primary_path = try std.fs.path.join(a, &.{ root, "primary.aflite" });
         defer a.free(primary_path);
-        const primary = try ManagedFileOwnerRef.openAt(a, io, node, ticket.file, secret, fields, grant_secret, primary_path);
+        const primary = try ManagedFileOwnerRef.openAt(a, io, node, ticket.file, secret, fields, grant_secret, primary_path, null);
         errdefer primary.deinit();
         if (history.installation) |*installed| {
             if (selection.rotation == null) try primary.requireWrappingDigest(secret, installed.wrapping_sha256);
@@ -5158,7 +5243,7 @@ pub const Replica = struct {
         }
         const primary_path = try std.fs.path.join(a, &.{ root, "primary.aflite" });
         defer a.free(primary_path);
-        const primary = try ManagedFileOwnerRef.openAt(a, io, node, ticket, secret, fields, grant_secret, primary_path);
+        const primary = try ManagedFileOwnerRef.openAt(a, io, node, ticket, secret, fields, grant_secret, primary_path, null);
         errdefer primary.deinit();
         if (!std.meta.eql(opened.receipt, try primary.appliedReceipt())) return error.InvalidManagedApplyIdentity;
         if (selection) |selected| {

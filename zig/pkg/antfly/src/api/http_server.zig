@@ -1898,6 +1898,7 @@ pub const ApiHttpServerConfig = struct {
     /// owns runtime serialization; handlers never access a Raft host directly.
     raft_quarantine_admin: ?RaftQuarantineAdminSource = null,
     managed_rotation_admin: ?ManagedRotationAdminSource = null,
+    managed_checkpoint_owner: ?ManagedCheckpointOwnerSource = null,
     /// Dedicated bearer token for /admin/v1 operations when public API
     /// authentication is disabled. Admin routes fail closed when neither this
     /// token nor normal authenticated admin identity is available.
@@ -2260,6 +2261,45 @@ pub const ManagedRotationAdminSource = struct {
             .begin_fn = adapt(wire.LocalRotationRequest, begin),
             .cancel_fn = adapt(wire.LocalRotationCancellation, cancel),
         };
+    }
+};
+
+/// Only a local owner action is exposed. Resolve errors in the callback's
+/// compilation unit and pass static public diagnostics across the ABI.
+pub const ManagedCheckpointOwnerSource = struct {
+    ptr: *anyopaque,
+    call_fn: *const fn (*anyopaque, std.mem.Allocator, []const u8, api_operation.RequestContext) Result,
+
+    pub const Result = union(enum) {
+        success: []u8,
+        failure: struct { status: u16, name: []const u8 },
+    };
+
+    fn failure(status: u16) Result {
+        return .{ .failure = .{ .status = status, .name = switch (status) {
+            400 => "invalid checkpoint owner request",
+            403 => "forbidden",
+            409 => "checkpoint owner state changed",
+            413 => "checkpoint owner request too large",
+            else => "checkpoint owner action unavailable",
+        } } };
+    }
+
+    pub fn bind(ptr: *anyopaque, comptime callback: anytype) ManagedCheckpointOwnerSource {
+        return .{ .ptr = ptr, .call_fn = struct {
+            fn invoke(raw: *anyopaque, a: std.mem.Allocator, body: []const u8, context: api_operation.RequestContext) Result {
+                if (!context.setting_admin) return failure(403);
+                const bytes = callback(raw, a, body, context) catch |err| return failure(switch (@as(anyerror, err)) {
+                    error.Forbidden => 403,
+                    error.InvalidArgument, error.InvalidArguments, error.InvalidCheckpointActivation => 400,
+                    error.CheckpointActivationChanged, error.StoreRootEnrollmentChanged, error.TopologyChanged => 409,
+                    error.RequestTooLarge => 413,
+                    error.UnsupportedOperation, error.ReadUnavailable, error.GenerationDurabilityUncertain, error.MetadataUnavailable => 503,
+                    else => system_catalog.httpStatus(err),
+                });
+                return .{ .success = bytes };
+            }
+        }.invoke };
     }
 };
 

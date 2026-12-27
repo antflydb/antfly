@@ -6329,6 +6329,10 @@ fn catalogResponseLimit(input: @import("../system_catalog/server_call.zig").Call
         .start_managed_checkpoint_policy => @import("managed_checkpoint_rollout.zig").StartResult.max_wire_bytes,
         .managed_checkpoint_authority => |query| if (query.handoff != null)
             @import("managed_checkpoint_handoff.zig").max_wire_bytes
+        else if (query.assignment != null)
+            @import("managed_checkpoint_assignment.zig").max_wire_bytes
+        else if (query.preview != null)
+            @import("managed_checkpoint_preview.zig").max_wire_bytes
         else if (query.include_transfer_binding == true)
             @import("managed_checkpoint_policy.zig").TransferAuthority.max_wire_bytes
         else
@@ -7303,6 +7307,8 @@ test "managed checkpoint authority retains the ordinary wire shape and rejects f
         discovery: bool = false,
         transfer: bool = false,
         handoff: bool = false,
+        assignment: bool = false,
+        preview: bool = false,
 
         fn execute(raw: *anyopaque, alloc: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -7311,6 +7317,8 @@ test "managed checkpoint authority retains the ordinary wire shape and rejects f
             try std.testing.expectEqual(self.discovery, std.mem.indexOf(u8, request.body, "include_activation_intent") != null);
             try std.testing.expectEqual(self.transfer, std.mem.indexOf(u8, request.body, "include_transfer_binding") != null);
             try std.testing.expectEqual(self.handoff, std.mem.indexOf(u8, request.body, "\"handoff\"") != null);
+            try std.testing.expectEqual(self.assignment, std.mem.indexOf(u8, request.body, "\"assignment\"") != null);
+            try std.testing.expectEqual(self.preview, std.mem.indexOf(u8, request.body, "\"preview\"") != null);
             try std.testing.expect(std.mem.indexOf(u8, request.body, "\"activation\"") == null);
 
             const headers = try alloc.alloc(http_common.Header, 2);
@@ -7357,8 +7365,29 @@ test "managed checkpoint authority retains the ordinary wire shape and rejects f
     try std.testing.expectEqual(@as(?usize, @import("managed_checkpoint_handoff.zig").max_wire_bytes), catalogResponseLimit(input));
     const handoff_reply = try client.readSystemCatalog("http://metadata.invalid", input, 25, null);
     handoff_reply.deinit(a);
+    executor.assignment = true;
+    input.managed_checkpoint_authority.assignment = @splat(8);
+    input.managed_checkpoint_authority.handoff.?.terminal.operation = @splat(8);
+    try std.testing.expectEqual(@as(?usize, @import("managed_checkpoint_handoff.zig").max_wire_bytes), catalogResponseLimit(input));
+    const prior_reply = try client.readSystemCatalog("http://metadata.invalid", input, 25, null);
+    prior_reply.deinit(a);
     executor.handoff = false;
     input.managed_checkpoint_authority.handoff = null;
+    try std.testing.expectEqual(@as(?usize, @import("managed_checkpoint_assignment.zig").max_wire_bytes), catalogResponseLimit(input));
+    const assignment_reply = try client.readSystemCatalog("http://metadata.invalid", input, 25, null);
+    assignment_reply.deinit(a);
+    executor.assignment = false;
+    input.managed_checkpoint_authority.assignment = null;
+    executor.preview = true;
+    input.managed_checkpoint_authority.preview = .{
+        .incoming_store = 12,
+        .sealed = .{ .cut = .{ .group = 401, .term = 2, .index = 3, .cohort = @splat(3), .donor = 7 }, .manifest_sha256 = @splat(4) },
+    };
+    try std.testing.expectEqual(@as(?usize, @import("managed_checkpoint_preview.zig").max_wire_bytes), catalogResponseLimit(input));
+    const preview_reply = try client.readSystemCatalog("http://metadata.invalid", input, 25, null);
+    preview_reply.deinit(a);
+    executor.preview = false;
+    input.managed_checkpoint_authority.preview = null;
     executor.discovery = true;
     input.managed_checkpoint_authority.include_activation_intent = true;
     executor.metadata_group = "22";

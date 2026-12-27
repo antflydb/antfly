@@ -23,6 +23,7 @@ const wire = @import("../raft/transport/managed_cohort.zig");
 const http = @import("../raft/transport/http_common.zig");
 const Wal = @import("../raft/storage/wal_replica_state.zig").WalReplicaState;
 const successor = @import("../metadata/managed_checkpoint_successor.zig");
+const reservation_mod = @import("managed_successor_reservation.zig");
 const prefix = @import("../metadata/managed_membership_prefix.zig");
 const Identity = @import("../metadata/store_root_enrollment.zig").Identity;
 const Placement = @import("../metadata/managed_primary_placement.zig").StoragePlacement;
@@ -404,12 +405,13 @@ fn exerciseReplacement(mode: enum { canonical, selected, live }) !void {
         \\{"storage_mode":"protected_document","managed_encryption":{"field":"notes","read_role":"reader","write_role":"author","decrypt_role":"clinical"}}
         ,
     }, 1, cluster, "app", "public", 41, 8);
-    pending.placement = .{ .transition_generation = 1 };
+    pending.placement = .{ .transition_generation = if (mode == .canonical) 0 else 1 };
     pending.reserve_ranges = true;
+    if (mode == .canonical) pending.definition.policy.initial_wrapping_keys = .{ .file = "k", .field = "field" };
     const range: birth.RangeAuthority = .{
         .pending = pending,
         .ordinal = 0,
-        .range = try @import("../api/tables.zig").deriveInitialRangeForShard(arena.allocator(), try pending.placementTable(), 1, 0),
+        .range = try @import("../api/tables.zig").deriveInitialRangeForShard(arena.allocator(), try pending.placementTable(), pending.placement.?.transition_generation, 0),
     };
     const scope = try cohort.Scope.fromAuthority(a, range);
     try tmp.dir.writeFile(io, .{ .sub_path = "fields.json", .data =
@@ -574,17 +576,6 @@ fn exerciseReplacement(mode: enum { canonical, selected, live }) !void {
     };
     const prepared = try replacement.prepare(a);
     const donor: Wal.PlacementOwner = .{ .group_id = cut.group, .node = 1, .replica = 1, .generation = 9 };
-    const incoming: Wal.PlacementOwner = .{ .group_id = cut.group, .node = 4, .replica = 3, .generation = 9 };
-    const placement: Placement = .{
-        .authority = .{ .metadata_group_id = 1, .metadata_incarnation = cluster },
-        .metadata_epoch = 0,
-        .store_id = 14,
-        .root_incarnation = members[3].identity.root_incarnation,
-        .record = .{ .group_id = cut.group, .replica_id = 3, .local_node_id = 4, .bootstrap_mode = .persisted, .metadata_version = scope.transition_generation },
-        .serving_state = .bootstrapping,
-        .namespace = scope.range.namespace,
-        .policy_id = .{ .bytes = scope.primary_policy },
-    };
     const recipient_path = try tmp.dir.realPathFileAlloc(io, "4", a);
     defer a.free(recipient_path);
     const endpoints = [_]wire.Endpoint{
@@ -601,33 +592,48 @@ fn exerciseReplacement(mode: enum { canonical, selected, live }) !void {
         .registry = .{ .directory = directory },
         .snapshot_registry = .{ .directory = directory },
     };
-    const offer = try (files.OfferRequest{
-        .scope = scope,
-        .cohort_digest = prepared.successor,
-        .slot = .{ .identity = members[3].identity, .replica_id = incoming.replica },
-        .pq_key_id = members[3].activation_key_id,
-    }).offer(a, secret, roots[3], &pq[3]);
-    const ticket: files.Ticket = .{
-        .authority = range,
-        .entry = .{ .plan = offer.plan, .installed = null },
-        .reporter = voters[2].reporter,
-        .installation_pq_key_id = members[3].activation_key_id,
-    };
-    const authorization: managed.IncomingAuthorization = .{
-        .replacement = replacement,
-        .offer = offer,
-        .wrapping_sha256 = try policy.managedReplicaWrappingDigest("k", "field"),
-    };
     var retained: @import("../raft/transport/managed_checkpoint_signer.zig").RetainedFloor = .{};
-    const mount: managed.Replica.IncomingMount = .{
-        .authority = .{ .observed = old, .retained = &retained },
-        .owner = incoming,
-        .authorization = &authorization,
-        .ticket = ticket,
+    const authority_floor: Floor = .{ .observed = old, .retained = &retained };
+    const birth_pin = if (mode == .canonical) try policy.managedReplicaWrappingDigest("k", "field") else null;
+    const local_cfg: reservation_mod.Local = .{
+        .node = node,
+        .reporter = voters[2].reporter,
         .operator_secret = secret,
         .field_keyring_path = fields_path,
-        .applied_floor = .{ .term = 9, .index = if (fresh) 3 else 4 },
+        .wrapping = &.{ birth_pin, birth_pin, birth_pin },
+        .wrapping_refs = &.{ null, null, null },
     };
+    const pending_owner = try reservation_mod.reserve(a, io, local_cfg, authority_floor, replacement, range);
+    const incoming = pending_owner.owner;
+    const placement = pending_owner.placement;
+    const ticket = pending_owner.ticket;
+    const authorization = pending_owner.authorization;
+    var mount = try pending_owner.mount();
+    mount.applied_floor = .{ .term = 9, .index = if (fresh) 3 else 4 };
+    try t.expectEqual(Wal.PlacementOwner{ .group_id = cut.group, .node = 4, .replica = 3, .generation = 9 }, incoming);
+    try t.expectEqual(prepared.operation, pending_owner.operation);
+    try t.expectEqual(try policy.managedReplicaWrappingDigest("k", "field"), authorization.wrapping_sha256);
+    try t.expect(ticket.entry.installed == null and ticket.entry.rotation == null);
+    if (mode == .canonical) {
+        var changed = local_cfg;
+        changed.reporter += 1;
+        try t.expectError(error.StoreRootEnrollmentChanged, reservation_mod.reserve(a, io, changed, authority_floor, replacement, range));
+        changed = local_cfg;
+        changed.node.replica_root_dir = donor_path;
+        try t.expectError(error.StoreRootEnrollmentChanged, reservation_mod.reserve(a, io, changed, authority_floor, replacement, range));
+        changed = local_cfg;
+        changed.node.node_id = 3;
+        try t.expectError(error.PlacementIdentityMismatch, reservation_mod.reserve(a, io, changed, authority_floor, replacement, range));
+        changed = local_cfg;
+        changed.wrapping = &.{ null, null };
+        try t.expectError(error.CheckpointActivationChanged, reservation_mod.reserve(a, io, changed, authority_floor, replacement, range));
+        changed = local_cfg;
+        changed.wrapping = &.{ null, null, try policy.managedReplicaWrappingDigest("k2", "field2") };
+        try t.expectError(error.CheckpointActivationChanged, reservation_mod.reserve(a, io, changed, authority_floor, replacement, range));
+        var wrong_range = range;
+        wrong_range.pending.primary_policy[0] ^= 1;
+        try t.expectError(error.StoreRootEnrollmentChanged, reservation_mod.reserve(a, io, local_cfg, authority_floor, replacement, wrong_range));
+    }
     if (!fresh) {
         var transfer = captured: {
             const wal = &source.wal;
@@ -779,6 +785,26 @@ fn exerciseReplacement(mode: enum { canonical, selected, live }) !void {
         bad_input = input;
         bad_input.primary_path = projection_path;
         try t.expectError(error.InvalidSnapshot, managed.Replica.prepareIncomingGeneration(a, io, node, placement, plan, bad_input));
+        var kernel_authorization = authorization;
+        if (mode == .canonical) {
+            // An authenticated committed rotation selects non-active local
+            // entries. No provider names travel on the learner channel.
+            var rotated = local_cfg;
+            rotated.wrapping = &.{ null, null, try policy.managedReplicaWrappingDigest("k2", "field2") };
+            rotated.wrapping_refs = &.{ null, null, try files.RotationWrappingKeyRefs.init("k", "field2") };
+            try t.expectError(error.Forbidden, reservation_mod.reserve(a, io, rotated, authority_floor, replacement, range));
+            rotated.wrapping_refs = &.{ null, null, try files.RotationWrappingKeyRefs.init("k2", "field2") };
+            const alternate = try reservation_mod.reserve(a, io, rotated, authority_floor, replacement, range);
+            try t.expectEqual(ticket.entry.plan, alternate.ticket.entry.plan);
+            try t.expectEqual(rotated.wrapping[2].?, alternate.authorization.wrapping_sha256);
+            kernel_authorization = alternate.authorization;
+            var private_input = input;
+            private_input.authorization = &alternate.authorization;
+            private_input.ticket = alternate.ticket;
+            var generation = try managed.Replica.prepareIncomingGeneration(a, io, node, placement, plan, private_input);
+            defer generation.deinit();
+            try t.expectEqual(cut.index, (try generation.primary.appliedReceipt()).?.index);
+        }
         const stage_name = checked: {
             var generation = try managed.Replica.prepareIncomingGeneration(a, io, node, placement, plan, input);
             defer generation.deinit();
@@ -851,8 +877,10 @@ fn exerciseReplacement(mode: enum { canonical, selected, live }) !void {
                 .operator_secret = .fromSlice(secret),
                 .ticket = .fromSlice(bytes),
             };
+            const kernel_bytes = try std.json.Stringify.valueAlloc(a, kernel_authorization, .{});
+            defer a.free(kernel_bytes);
             var spec: abi.ManagedFileIncomingRequest = .{
-                .authorization = .fromSlice(serialized),
+                .authorization = .fromSlice(kernel_bytes),
                 .snapshot_registry = .fromSlice(directory),
                 .root = .fromSlice(private_stage.path()),
                 .primary_path = .fromSlice(primary_path),
@@ -862,6 +890,33 @@ fn exerciseReplacement(mode: enum { canonical, selected, live }) !void {
             spec.sealed_manifest = .fromSlice(encrypted);
             try t.expectEqual(.ok, server.managedFileImportLearner(&prepare, &spec));
             try t.expect(server.managedFileImportLearner(&prepare, &spec) != .ok);
+            if (mode == .canonical) {
+                const path = try std.fs.path.join(a, &.{ private_stage.path(), "primary.aflite" });
+                defer a.free(path);
+                var handle: ?*anyopaque = null;
+                defer server.managedFileClose(handle);
+                // The ordinary ticket is still pinned at birth. Neither a
+                // grant nor a different private path can override the fence.
+                try t.expect(server.managedFileOpenCheckpoint(&prepare, .fromSlice(path), .{}, &handle) != .ok);
+                var request = prepare;
+                const wrong_pin = try authorization.encodeReopen(a, ticket);
+                defer a.free(wrong_pin);
+                request.ticket = .fromSlice(wrong_pin);
+                try t.expect(server.managedFileOpenCheckpoint(&request, .fromSlice(path), .{}, &handle) != .ok);
+                const pinned = try kernel_authorization.encodeReopen(a, ticket);
+                defer a.free(pinned);
+                request.ticket = .fromSlice(pinned[0 .. bytes.len + 1]);
+                try t.expectEqual(.invalid_argument, server.managedFileOpenCheckpoint(&request, .fromSlice(path), .{}, &handle));
+                request.ticket = .fromSlice(pinned);
+                try t.expectEqual(.invalid_argument, server.managedFileOpen(&request, &handle));
+                try t.expectEqual(.invalid_argument, server.managedFileOpenCheckpoint(&request, .fromSlice(path), .fromSlice(secret), &handle));
+                try t.expect(server.managedFileOpenCheckpoint(&request, .fromSlice(primary_path), .{}, &handle) != .ok);
+                try t.expectEqual(.ok, server.managedFileOpenCheckpoint(&request, .fromSlice(path), .{}, &handle));
+                try t.expectEqual(.ok, server.managedFileRequireWrappingDigest(handle, &.{
+                    .operator_secret = .fromSlice(secret),
+                    .digest = try policy.managedReplicaWrappingDigest("k2", "field2"),
+                }));
+            }
         }
         // Rebuild a private generation after discard. An unprojected or
         // stale candidate must never get a durable name.
@@ -1084,10 +1139,16 @@ fn exerciseReplacement(mode: enum { canonical, selected, live }) !void {
             const catalog = @import("../metadata/managed_checkpoint_change.zig");
             ref: catalog.Reference,
             observed: catalog.Observation,
+            restart_after_read: bool = false,
             fn read(ptr: *anyopaque, _: A, expected: catalog.Reference) !catalog.Observation {
                 const self: *@This() = @ptrCast(@alignCast(ptr));
                 if (!std.meta.eql(self.ref, expected)) return error.CheckpointActivationChanged;
-                return self.observed;
+                const current = self.observed;
+                if (self.restart_after_read) {
+                    self.restart_after_read = false;
+                    self.observed.reporters[2] += 1;
+                }
+                return current;
             }
         };
         var reports = Live{
@@ -1127,7 +1188,46 @@ fn exerciseReplacement(mode: enum { canonical, selected, live }) !void {
             try successor_fixture.waitApplied(io, &old_hosts, 1, 3);
             const bridge = @import("managed_learner_transfer.zig");
             const target: bridge.Target = .{ .placement = placement, .request = &round };
-            const position = bridge.capture(resumed, target) catch |err| return successor_fixture.failed("capture learner prefix", err);
+            // The donor must be able to outlive the parsed assignment and
+            // refresh reporters without changing its authenticated roster.
+            const owned = &resumed.driver.replacement;
+            try t.expect(owned.previous.replicas.ptr != previous.replicas.ptr);
+            try t.expect(owned.successor.replicas.ptr != next.ptr);
+            try t.expect(owned.voters.ptr != replacement.voters.ptr and owned.voters.ptr != resumed.driver.voters.ptr);
+            try t.expect(owned.keys.ptr != replacement.keys.ptr and owned.keys.ptr == resumed.driver.prepared.keys.ptr);
+
+            var bad_mount = round;
+            bad_mount.owner.generation += 1;
+            try t.expectError(error.PlacementIdentityMismatch, bridge.recipient(.{ .placement = placement, .request = &bad_mount }, a));
+            const transfer_bytes = try std.json.Stringify.valueAlloc(a, try bridge.recipient(target, a), .{});
+            defer a.free(transfer_bytes);
+            try t.expect(transfer_bytes.len <= bridge.Recipient.max_bytes);
+            for ([_][]const u8{ secret, fields_path, recipient_path, "replacement", "base_uri", "operator_secret" }) |sensitive|
+                try t.expect(std.mem.indexOf(u8, transfer_bytes, sensitive) == null);
+            const unpacked = try std.json.parseFromSlice(bridge.Recipient, a, transfer_bytes, .{});
+            defer unpacked.deinit();
+            const destination = &unpacked.value;
+            var wrong_recipient = destination.*;
+            wrong_recipient.ref.operation[0] ^= 1;
+            try t.expectError(error.CheckpointActivationChanged, bridge.captureFor(resumed, &wrong_recipient));
+            wrong_recipient = destination.*;
+            wrong_recipient.catalog_revision += 1;
+            try t.expectError(error.CheckpointActivationChanged, bridge.captureFor(resumed, &wrong_recipient));
+            wrong_recipient = destination.*;
+            wrong_recipient.offer.mldsa87[0] ^= 1;
+            try t.expectError(error.Forbidden, bridge.captureFor(resumed, &wrong_recipient));
+            // Valid signatures from the correct physical owner still cannot
+            // authorize a file bound to an earlier cohort.
+            wrong_recipient.offer = try (files.OfferRequest{
+                .scope = scope,
+                .cohort_digest = old.cohort,
+                .slot = .{ .identity = members[3].identity, .replica_id = 3 },
+                .pq_key_id = members[3].activation_key_id,
+            }).offer(a, secret, roots[3], &pq[3]);
+            try t.expectError(error.StoreRootEnrollmentChanged, bridge.captureFor(resumed, &wrong_recipient));
+
+            const position = bridge.captureFor(resumed, destination) catch |err| return successor_fixture.failed("capture learner prefix", err);
+            try t.expectEqual(position, try bridge.capture(resumed, target));
             try t.expectEqual(round.applied_floor.?.index, position.leader.applied_index);
             try t.expectEqual(round.applied_floor.?.term, position.leader.term);
             const Boundary = struct {
@@ -1146,13 +1246,34 @@ fn exerciseReplacement(mode: enum { canonical, selected, live }) !void {
             };
             const owner: bridge.Owner = .{ .ptr = &boundary, .router = &network.routers[3], .read = Boundary.read, .release = Boundary.release };
             const bundle: bridge.Files = .{ .sealed_manifest = encrypted, .primary_path = detached_primary, .projection_path = detached_projection };
+            var wrong_cut = position;
+            wrong_cut.wrapping_sha256[0] ^= 1;
+            try t.expectError(error.CheckpointActivationChanged, bridge.Receiver.open(owner, a, io, target, &wrong_cut, endpoints[0..3], executor, limit));
+            wrong_cut = position;
+            wrong_cut.plan = wrong_recipient.offer.plan;
+            try t.expectError(error.CheckpointActivationChanged, bridge.Receiver.open(owner, a, io, target, &wrong_cut, endpoints[0..3], executor, limit));
             const receiver = try bridge.Receiver.open(owner, a, io, target, &position, endpoints[0..3], executor, limit);
             defer receiver.deinit();
             try t.expectError(error.MembershipEntryUnavailable, receiver.publish(target, bundle));
             reports.observed.reporters[2] += 1;
             try t.expectError(error.StoreRootEnrollmentChanged, bridge.send(resumed, target, &position));
             reports.observed.reporters[2] -= 1;
-            bridge.send(resumed, target, &position) catch |err| return successor_fixture.failed("send learner prefix", err);
+            reports.observed.reporters[1] += 1;
+            try t.expectError(error.StoreRootEnrollmentChanged, bridge.sendTo(resumed, destination, &position));
+            reports.observed.reporters[1] -= 1;
+            wrong_cut = position;
+            wrong_cut.leader.term += 1;
+            try t.expectError(error.CheckpointActivationChanged, bridge.sendTo(resumed, destination, &wrong_cut));
+            wrong_recipient = destination.*;
+            wrong_recipient.offer.signature[0] ^= 1;
+            try t.expectError(error.Forbidden, bridge.sendTo(resumed, &wrong_recipient, &position));
+            // The learner restarted between prefix capture and signing-link
+            // open. Rechecking after local I/O must prevent delivery.
+            reports.restart_after_read = true;
+            try t.expectError(error.StoreRootEnrollmentChanged, bridge.sendTo(resumed, destination, &position));
+            reports.observed.reporters[2] -= 1;
+            try t.expectError(error.MembershipEntryUnavailable, receiver.publish(target, bundle));
+            bridge.sendTo(resumed, destination, &position) catch |err| return successor_fixture.failed("send learner prefix", err);
             receiver.publish(target, bundle) catch |err| return successor_fixture.failed("publish learner prefix", err);
             try t.expectError(error.InvalidReplicaState, receiver.publish(target, bundle));
         }
@@ -1171,7 +1292,7 @@ fn exerciseReplacement(mode: enum { canonical, selected, live }) !void {
         try t.expectError(error.CheckpointActivationChanged, mounted.driver.bind(mounted, observer));
         try t.expectError(error.NotLeader, mounted.advanceMembership(100));
         try t.expectError(error.NotLeader, collecting.advance(a, mounted, replacement));
-        const result = try successor_fixture.drive(a, durable, io, node, &round, owners, authority, input_checkpoint, &roots, &pq, .{ resumed, second, outgoing, mounted });
+        const result = try successor_fixture.drive(a, durable, io, node, &round, owners, authority, input_checkpoint, original_set, .{ resumed, second, outgoing, mounted });
         try round_floor.observe(56);
         try t.expectError(error.CheckpointProofDowngrade, second.driver.recoverExit(second, replacement));
         try t.expectError(error.CheckpointProofDowngrade, resumed.advanceMembership(100));
@@ -1204,6 +1325,7 @@ fn exerciseReplacement(mode: enum { canonical, selected, live }) !void {
     stale.authority.observed = committed;
     try t.expectError(error.CheckpointActivationChanged, managed.Replica.openIncomingGeneration(a, io, node, placement, &stale));
     try t.expectError(error.CheckpointProofDowngrade, managed.Replica.openIncomingGeneration(a, io, node, placement, &mount));
+    try t.expectError(error.CheckpointProofDowngrade, pending_owner.mount());
     const canonical = try std.fmt.allocPrint(a, "{s}/managed-tables/group-{d}", .{ recipient_path, cut.group });
     defer a.free(canonical);
     try t.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, canonical, .{}));
@@ -1586,15 +1708,12 @@ const successor_fixture = if (@import("builtin").is_test) struct {
         owners: [3]managed.Node,
         authority: checkpoint.Authority,
         input: conversion.Source,
-        roots: []const signing.State,
-        pq: []const signing.PqIdentity,
+        originals: []const Mount.Original,
         hosts: [4]*Mount,
     ) !Evidence {
         @setEvalBranchQuota(4000);
         const replacement = mount.authorization.replacement;
         const prepared = try replacement.prepare(a);
-        const scope = replacement.successor.scope;
-        const members = replacement.successor.replicas;
         const voters = replacement.voters;
         const donor_node = owners[0];
         const donor = &hosts[0].host.replica;
@@ -1623,49 +1742,60 @@ const successor_fixture = if (@import("builtin").is_test) struct {
             var converted = try capture.convert(a, io, authority, input, path, .{});
             defer converted.deinit(a, io);
             const converted_seal = try successor.Seal.open(a, authority, converted.selection.cut, converted.sealed_manifest);
-            const request: managed.Replica.SuccessorInstall = .{
-                .floor = mount.authority,
-                .current = current,
-                .source_manifest = input.sealed_manifest,
-                .converted = converted_seal,
-                .placement = .{
-                    .identity = members[2].identity,
-                    .group = scope.range,
-                    .replica_id = 3,
-                    .reporter_incarnation = voters[2].reporter,
-                    .root_generation = 1,
-                },
-                .ticket = mount.ticket,
-                .offer = mount.authorization.offer,
-                .wrapping_sha256 = mount.authorization.wrapping_sha256,
-                .operator_secret = mount.operator_secret,
-                .field_keyring_path = mount.field_keyring_path,
-            };
-            var requests: [3]managed.Replica.SuccessorInstall = @splat(request);
+            const requests = try scratch.alloc(managed.Replica.SuccessorInstall, 3);
             const targets = [_]*Mount{ hosts[0], hosts[1], hosts[3] };
             const nodes = [_]managed.Node{ owners[0], owners[1], node };
-            for (requests[0..2], 0..) |*surviving, i| {
-                surviving.placement.identity = members[i].identity;
-                surviving.placement.replica_id = i + 1;
-                surviving.placement.reporter_incarnation = voters[i].reporter;
-                surviving.offer = try (files.OfferRequest{
-                    .scope = scope,
-                    .cohort_digest = prepared.successor,
-                    .slot = .{ .identity = members[i].identity, .replica_id = i + 1 },
-                    .pq_key_id = members[i].activation_key_id,
-                }).offer(a, mount.operator_secret, roots[i], &pq[i]);
-                surviving.ticket.entry.plan = surviving.offer.plan;
-                surviving.ticket.reporter = voters[i].reporter;
-                surviving.ticket.installation_pq_key_id = members[i].activation_key_id;
+            const birth_pin = if (mount.ticket.authority.pending.definition.policy.initial_wrapping_keys) |pins|
+                try policy.managedReplicaWrappingDigest(pins.file, pins.field)
+            else
+                null;
+            for (nodes, requests, 0..) |owner, *request, i| {
+                var prior = originals[i].ticket;
+                prior.replacement_pending = true;
+                const owner_cfg: reservation_mod.Local = .{
+                    .node = owner,
+                    .reporter = voters[i].reporter,
+                    .operator_secret = mount.operator_secret,
+                    .field_keyring_path = mount.field_keyring_path,
+                    .predecessor = if (i == 2) null else &prior,
+                    .wrapping = &.{ birth_pin, birth_pin, birth_pin },
+                    .wrapping_refs = &.{ null, null, null },
+                };
+                const reserved = try reservation_mod.reserve(a, io, owner_cfg, mount.authority, replacement, mount.ticket.authority);
+                try t.expectEqual(targets[i].host.replica.membership_slot.?.owner, reserved.owner);
+                if (i == 2) {
+                    try t.expectEqual(mount.ticket.entry.plan, reserved.ticket.entry.plan);
+                    var borrowed = owner_cfg;
+                    borrowed.predecessor = &prior;
+                    try t.expectError(error.PlacementIdentityMismatch, reservation_mod.reserve(a, io, borrowed, mount.authority, replacement, mount.ticket.authority));
+                } else {
+                    try t.expectError(error.PlacementIdentityMismatch, reserved.mount());
+                    try t.expect(!std.meta.eql(prior.file.entry.plan.expected.file_id, reserved.ticket.entry.plan.expected.file_id));
+                    if (i == 0 and birth_pin != null) {
+                        var changed = owner_cfg;
+                        changed.wrapping = &.{ try policy.managedReplicaWrappingDigest("k2", "field2"), birth_pin, birth_pin };
+                        changed.wrapping_refs = &.{ try files.RotationWrappingKeyRefs.init("k2", "field2"), null, null };
+                        try t.expectError(error.CheckpointActivationChanged, reservation_mod.reserve(a, io, changed, mount.authority, replacement, mount.ticket.authority));
+                    }
+                    prior.replacement_pending = false;
+                    try t.expectError(error.CheckpointActivationChanged, reservation_mod.reserve(a, io, owner_cfg, mount.authority, replacement, mount.ticket.authority));
+                }
+                request.* = try reserved.install(a, current, input.sealed_manifest, converted_seal);
+                if (i == 0) {
+                    var other = current;
+                    other.authorized_revision += 1;
+                    try t.expectError(error.CheckpointActivationChanged, reserved.install(a, other, input.sealed_manifest, converted_seal));
+                    try t.expectError(error.CheckpointActivationChanged, reserved.install(a, current, "unrelated manifest", converted_seal));
+                }
             }
             try t.expectError(error.PlacementIdentityMismatch, incoming.installSuccessor(a, io, node, status(hosts[3]), &requests[0], &converted));
-            try t.expectError(error.MembershipEntryUnavailable, incoming.installSuccessor(a, io, node, status(hosts[3]), &request, null));
-            for (targets, nodes, &requests, installations, recipients) |host, owner, *install, *installed, *recipient| {
+            try t.expectError(error.MembershipEntryUnavailable, incoming.installSuccessor(a, io, node, status(hosts[3]), &requests[2], null));
+            for (targets, nodes, requests, installations, recipients) |host, owner, *install, *installed, *recipient| {
                 installed.* = try host.host.replica.installSuccessor(a, io, owner, status(host), install, &converted);
                 recipient.* = installed.recipient();
             }
             current.target = try successor.Target.init(converted_seal, voters, recipients);
-            for (&requests) |*install| install.current = current;
+            for (requests) |*install| install.current = current;
             const prior = try completed.ballot(a, current.target.?);
             // Suspend the old leader after installation. Both remaining
             // voters observe leadership loss, then elect and commit without
@@ -1683,7 +1813,7 @@ const successor_fixture = if (@import("builtin").is_test) struct {
             recipients[0].wrapping_sha256[0] ^= 1;
             try t.expectError(error.CheckpointActivationChanged, incoming.approveSuccessor(a, io, node, status(hosts[3]), &requests[2], ballot, recipients));
             recipients[0].wrapping_sha256[0] ^= 1;
-            for (targets, nodes, &requests, approvals) |host, owner, *install, *approval| {
+            for (targets, nodes, requests, approvals) |host, owner, *install, *approval| {
                 approval.* = host.host.replica.approveSuccessor(a, io, owner, status(host), install, ballot, recipients) catch |err| return failed("approve installed successor", err);
             }
             try t.expect(try node.readCohortSelection(a, io, mount.ticket.entry.plan) == null);

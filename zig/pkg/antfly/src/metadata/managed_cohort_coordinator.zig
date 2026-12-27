@@ -64,7 +64,7 @@ pub const Coordinator = struct {
                     std.mem.sort(cohort.Candidate, batch, request.range_group, preferCandidate);
                     for (batch) |candidate| {
                         if (candidate.conflicts(selected.items)) continue;
-                        const replica = self.attest(a, context, plan.scope, candidate) catch |err| switch (err) {
+                        const replica = self.transport.attestManagedCohort(a, context, plan.scope, candidate) catch |err| switch (err) {
                             error.StoreRootEnrollmentChanged, error.ReadUnavailable => continue,
                             else => return err,
                         };
@@ -103,12 +103,6 @@ pub const Coordinator = struct {
         };
     }
 
-    fn attest(self: Coordinator, a: A, context: Context, scope: cohort.Scope, candidate: cohort.Candidate) !cohort.Replica {
-        const reply = try self.transport.post(a, context, candidate.api_url, routes.managed_cohort_attest, scope, cohort.Replica, cohort.max_attestation_bytes, 1100);
-        try reply.requireCandidate(scope, candidate);
-        return reply;
-    }
-
     fn requireScope(request: cohort.AssemblyRequest, scope: cohort.Scope) !void {
         if (scope.range.group_id != request.range_group or !std.mem.eql(u8, &scope.field_policy, &request.policy_id))
             return error.CatalogGenerationChanged;
@@ -142,6 +136,12 @@ pub const ReplicaTransport = struct {
     executor: http.RequestExecutor,
     secret: ?[]const u8,
     issuer: ?[]const u8,
+
+    pub fn attestManagedCohort(self: ReplicaTransport, a: A, context: Context, scope: cohort.Scope, candidate: cohort.Candidate) !cohort.Replica {
+        const reply = try self.post(a, context, candidate.api_url, routes.managed_cohort_attest, scope, cohort.Replica, cohort.max_attestation_bytes, 1100);
+        try reply.requireCandidate(scope, candidate);
+        return reply;
+    }
 
     pub fn prepareNativePrimary(self: ReplicaTransport, a: A, context: Context, api_url: []const u8, request: @import("native_primary_readiness.zig").PrepareRequest) !@import("native_primary_readiness.zig").Receipt {
         const wire = @import("native_primary_readiness.zig");

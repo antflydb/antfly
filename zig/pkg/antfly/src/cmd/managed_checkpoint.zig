@@ -30,6 +30,8 @@ const A = std.mem.Allocator;
 const usage =
     \\Usage: antfly storage managed-checkpoint <action> --input <json-file>
     \\  --journal <directory> --keyring <file> --owner <stable-owner> [--url https://host[:port]]
+    \\Or: antfly storage managed-checkpoint owner --input <json-file> --url https://host[:port]
+    \\Owner sends one local action with ANTFLY_API_KEY. Verify state before retrying.
     \\
     \\Local actions are enroll, preview, pause, resume and refresh.
     \\Remote actions are start, confirm_slot, collect, publish, verify and retry.
@@ -163,10 +165,60 @@ const Report = struct {
     }
 };
 
+const OwnerOptions = struct {
+    input: []const u8 = "",
+    origin: []const u8 = "",
+
+    fn parse(args: anytype) !OwnerOptions {
+        var opts: OwnerOptions = .{};
+        while (args.next()) |flag| {
+            const value = args.next() orelse return error.InvalidArguments;
+            if (value.len == 0 or std.mem.startsWith(u8, value, "--")) return error.InvalidArguments;
+            if (std.mem.eql(u8, flag, "--input") and opts.input.len == 0)
+                opts.input = value
+            else if (std.mem.eql(u8, flag, "--url") and opts.origin.len == 0)
+                opts.origin = value
+            else
+                return error.InvalidArguments;
+        }
+        if (opts.input.len == 0 or opts.origin.len == 0) return error.InvalidArguments;
+        return opts;
+    }
+};
+
+fn runOwner(init: std.process.Init, args: *std.process.Args.Iterator) !void {
+    const opts = try OwnerOptions.parse(args);
+    const rpc = @import("managed_checkpoint_http.zig");
+    const a = init.gpa;
+    const raw = try local.cmd_cli_io.readFileAlloc(init.io, a, opts.input, rpc.owner_limit + 1);
+    defer a.free(raw);
+    const reply = try rpc.owner(a, init.io, opts.origin, init.environ_map.get("ANTFLY_API_KEY"), raw);
+    defer a.free(reply);
+    var buffer: [4096]u8 = undefined;
+    var out = std.Io.File.stdout().writer(init.io, &buffer);
+    try out.interface.writeAll(reply);
+    try out.interface.writeByte('\n');
+    try out.interface.flush();
+}
+
 pub fn run(init: std.process.Init, args: *std.process.Args.Iterator) !void {
     const name = args.next() orelse "";
     if (std.mem.eql(u8, name, "--help") or std.mem.eql(u8, name, "-h")) {
         std.debug.print("{s}", .{usage});
+        return;
+    }
+    if (std.mem.eql(u8, name, "owner")) {
+        runOwner(init, args) catch |err| {
+            const message = switch (@as(anyerror, err)) {
+                error.InvalidArguments, error.InvalidCheckpointOwnerRequest => "invalid checkpoint owner input",
+                error.Forbidden => "checkpoint owner access denied",
+                error.InvalidCheckpointOrigin, error.InvalidAntflyTlsKeyExchange => "checkpoint owner requires a hybrid HTTPS origin",
+                error.InvalidApiKey, error.MissingApiKey => "checkpoint owner requires ANTFLY_API_KEY",
+                else => "checkpoint owner action failed. Verify owner state before retrying",
+            };
+            std.debug.print("{s}\n", .{message});
+            return error.CliDiagnosticReported;
+        };
         return;
     }
     var report: Report = .{};
@@ -277,6 +329,16 @@ test "managed checkpoint activation operator accepts only typed administrative a
         var args: Args = .{ .values = &remote };
         try t.expectError(error.InvalidArguments, Options.parse(name, &args));
     }
+    var owner_args: Args = .{ .values = &.{ "--url", "https://db", "--input", "owner.json" } };
+    const owner_options = try OwnerOptions.parse(&owner_args);
+    try t.expectEqualStrings("owner.json", owner_options.input);
+    try t.expectEqualStrings("https://db", owner_options.origin);
+    var journal_args: Args = .{ .values = &remote };
+    try t.expectError(error.InvalidArguments, OwnerOptions.parse(&journal_args));
+    var no_origin: Args = .{ .values = &.{ "--input", "owner.json" } };
+    try t.expectError(error.InvalidArguments, OwnerOptions.parse(&no_origin));
+    var duplicate_origin: Args = .{ .values = &.{ "--input", "owner.json", "--url", "https://one", "--url", "https://two" } };
+    try t.expectError(error.InvalidArguments, OwnerOptions.parse(&duplicate_origin));
     var stray: Args = .{ .values = &(remote ++ [_][]const u8{ "--token", "denied" }) };
     try t.expectError(error.InvalidArguments, Options.parse("retry", &stray));
     var duplicate: Args = .{ .values = &(remote ++ [_][]const u8{ "--owner", "other" }) };

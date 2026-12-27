@@ -108,6 +108,7 @@ pub const Family = enum {
     raft_checkpoint_policy_activation,
     raft_membership_barrier_request,
     raft_membership_barrier_response,
+    raft_checkpoint_relay_frame,
 
     pub fn domain(self: Family) []const u8 {
         return switch (self) {
@@ -117,6 +118,7 @@ pub const Family = enum {
             .index_source_consumption => "antfly/index-source-consumption",
             .index_source_batch => "antfly/index-source-batch",
             .index_physical_audit => "antfly/index-physical-audit",
+            .raft_checkpoint_relay_frame => "antfly/raft/checkpoint-relay-frame/v1/ml-dsa-87",
             .raft_membership_barrier_request => "antfly/raft/membership-barrier-request/v1/ml-dsa-87",
             .raft_membership_barrier_response => "antfly/raft/membership-barrier-response/v1/ml-dsa-87",
             .raft_cohort_open => "antfly/raft/cohort/open/v2/ml-dsa-87",
@@ -185,7 +187,7 @@ pub const Family = enum {
 
     pub fn context(self: Family) []const u8 {
         return switch (self) {
-            .raft_membership_barrier_request, .raft_membership_barrier_response => self.domain(),
+            .raft_membership_barrier_request, .raft_membership_barrier_response, .raft_checkpoint_relay_frame => self.domain(),
             .raft_cohort_open, .raft_cohort_accept, .raft_cohort_batch, .raft_checkpoint_offer, .raft_checkpoint_activation_request, .raft_rotation_readiness_request, .raft_rotation_readiness_response, .raft_snapshot_request, .raft_snapshot_grant, .raft_snapshot_upload, .raft_snapshot_publication, .raft_snapshot_receipt, .raft_capability_request, .raft_capability_response, .raft_checkpoint_policy_activation => self.domain(),
             .store_root_enrollment, .native_proof, .native_mount, .native_retirement_support, .native_retirement_applied, .native_restore_completion, .native_canceled_drain, .native_retirement_drain => self.domain(),
             inline else => |family| comptime family.domain() ++ "/mldsa87/v1",
@@ -337,6 +339,24 @@ pub const ConsensusProof = struct {
         var proof: ConsensusProof = .{ .signature = try root.sign(&message), .public = undefined, .mldsa87 = encodeSignature(&raw) };
         _ = base64.Encoder.encode(&proof.public, &public);
         return proof;
+    }
+
+    /// A relay already has the complete enrolled verifier. Only carry the
+    /// signatures over the wire and restore the key from local authority.
+    pub const Detached = struct {
+        signature: [64]u8,
+        mldsa87: EncodedSignature,
+
+        pub fn verifyEnrolled(self: *const Detached, comptime family: Family, classical: [32]u8, enrolled: *const signing.PqPublicKey, digest: [32]u8) !void {
+            var proof: ConsensusProof = .{ .signature = self.signature, .public = undefined, .mldsa87 = self.mldsa87 };
+            _ = base64.Encoder.encode(&proof.public, enrolled);
+            try proof.verify(family, classical, digest);
+        }
+    };
+
+    pub fn detach(self: *const ConsensusProof, enrolled: *const signing.PqPublicKey) !Detached {
+        if (!self.matchesEnrollment(enrolled)) return error.StoreRootEnrollmentChanged;
+        return .{ .signature = self.signature, .mldsa87 = self.mldsa87 };
     }
 
     pub fn keyId(self: *const ConsensusProof) ![32]u8 {

@@ -245,6 +245,7 @@ pub const Replacement = struct {
             .cut = self.sealed.cut,
             .successor = next,
             .generation = self.generation,
+            .transition_generation = self.previous.scope.transition_generation,
             .count = self.previous.replicas.len,
             .cluster = self.predecessor.scope.metadata_incarnation,
             .authorized_revision = self.authorized_revision,
@@ -330,6 +331,9 @@ pub const Prepared = struct {
     cut: checkpoint.CohortCut,
     successor: [32]u8,
     generation: u64,
+    // Bound by the predecessor's signed cohort. Zero is a valid initial
+    // placement, independent of the strictly newer membership generation.
+    transition_generation: u64,
     count: usize,
     cluster: [32]u8,
     authorized_revision: u64,
@@ -451,36 +455,57 @@ pub const Prepared = struct {
         return peer.recent_active and peer.pending_snapshot_attempt == null and peer.match_index >= status.last_index;
     }
 
-    fn proposal(self: *const Prepared, a: A, wal: *WalState, status: Core.Status, owner: WalState.PlacementOwner, peers: []const u64, progress: []const Core.types.Progress, verified: []const activation.Verified) !?Core.ConfChangeV2 {
-        if (status.soft.role != .leader or status.soft.leader_id != status.id or
-            status.last_term != status.hard.current_term or peers.len != progress.len or
-            std.mem.indexOfScalar(u64, self.after[0..self.count], status.id) == null)
-            return error.PlacementNotReady;
-        const prefix = try self.observeCut(a, wal, status, owner) orelse return null;
+    fn canLead(self: *const Prepared, engine: *const Core.raft.Raft, status: Core.Status) bool {
+        return engine.lead_transferee == null and engine.pending_conf_index <= status.applied_index and
+            engine.pending_snapshot == null and !engine.snapshot_in_progress and
+            status.soft.role == .leader and status.soft.leader_id == status.id and
+            status.last_term == status.hard.current_term and engine.peers.len == engine.progress.len and
+            std.mem.indexOfScalar(u64, self.after[0..self.count], status.id) != null;
+    }
+
+    fn replicated(self: *const Prepared, engine: *const Core.raft.Raft, status: Core.Status, phase: Phase) bool {
+        const peers = engine.peers;
+        const progress = engine.progress;
         if (!hasQuorum(status, peers, progress, status.conf_state.voters) or
-            (prefix.phase == .exit and !hasQuorum(status, peers, progress, status.conf_state.voters_outgoing)))
-            return error.PlacementNotReady;
-        if (prefix.phase != .learner) {
-            // The Raft voter counters do not cover a learner. Check every
-            // successor and require a separate signed application barrier.
-            for (self.voters) |voter| if (!caughtUp(status, peers, progress, voter.node))
-                return error.PlacementNotReady;
-            try activation.requireAll(try self.acknowledgmentCut(status, prefix), self.voters, verified);
-        } else if (verified.len != 0) return error.CheckpointActivationChanged;
-        return try self.intent().change(a, prefix.phase);
+            (phase == .exit and !hasQuorum(status, peers, progress, status.conf_state.voters_outgoing)))
+            return false;
+        // The Raft voter counters do not cover a learner.
+        if (phase != .learner) {
+            for (self.voters) |voter| if (!caughtUp(status, peers, progress, voter.node)) return false;
+        }
+        return true;
+    }
+
+    /// A leader's local apply can precede the last required append reply.
+    /// Sample under the owner lock without flushing a watermark, pinning the
+    /// joint witness or signing a barrier. nextChange rechecks at proposal.
+    pub fn replicatedPhase(self: *const Prepared, a: A, wal: *WalState, engine: *const Core.raft.Raft, owner: WalState.PlacementOwner) !?Phase {
+        const status = engine.status();
+        if (!self.canLead(engine, status) or wal.durableCompletedAppliedIndex() < status.applied_index) return null;
+        var prefix = self.readPrefix(a, wal, status, owner) catch |err| switch (err) {
+            error.PlacementNotReady => return null,
+            else => return err,
+        };
+        defer prefix.deinit();
+        const phase = try prefix.next(owner, status.conf_state) orelse return null;
+        return if (self.replicated(engine, status, phase)) phase else null;
     }
 
     /// Under the owner lock, immediately before proposing. Accept only
     /// receipts produced locally by verifyAcknowledgment, never wire claims.
     pub fn nextChange(self: *const Prepared, a: A, wal: *WalState, engine: *const Core.raft.Raft, owner: WalState.PlacementOwner, verified: []const activation.Verified) !?Core.ConfChangeV2 {
         const status = engine.status();
-        if (engine.lead_transferee != null or engine.pending_conf_index > status.applied_index or
-            engine.pending_snapshot != null or engine.snapshot_in_progress) return error.PlacementNotReady;
-        return self.proposal(a, wal, status, owner, engine.peers, engine.progress, verified);
+        if (!self.canLead(engine, status)) return error.PlacementNotReady;
+        const prefix = try self.observeCut(a, wal, status, owner) orelse return null;
+        if (!self.replicated(engine, status, prefix.phase)) return error.PlacementNotReady;
+        if (prefix.phase != .learner) {
+            try activation.requireAll(try self.acknowledgmentCut(status, prefix), self.voters, verified);
+        } else if (verified.len != 0) return error.CheckpointActivationChanged;
+        return try self.intent().change(a, prefix.phase);
     }
 };
 
-fn commitment(a: A, members: cohort.Cohort) ![32]u8 {
+pub fn commitment(a: A, members: cohort.Cohort) ![32]u8 {
     try members.validate(a);
     const bytes = try std.json.Stringify.valueAlloc(a, members, .{});
     defer a.free(bytes);
@@ -962,6 +987,18 @@ test "managed checkpoint activation successor binds the previous floor, sealed c
         defer engine.deinit();
         engine.soft_state = .{ .leader_id = leader.node, .role = .leader };
         for (engine.progress) |*peer| peer.* = .{ .match_index = wal.completedAppliedIndex(), .recent_active = true };
+        // Querying replication progress never advances a joint witness.
+        const pinned = wal.managed_joint != null;
+        try t.expectEqual(@as(?membership_intent.Phase, phase), try prepared.replicatedPhase(a, &wal, &engine, leader));
+        try t.expectEqual(pinned, wal.managed_joint != null);
+        engine.soft_state.role = .follower;
+        try t.expect(try prepared.replicatedPhase(a, &wal, &engine, leader) == null);
+        engine.soft_state.role = .leader;
+        if (phase == .learner) {
+            for (engine.progress) |*peer| peer.recent_active = false;
+            try t.expect(try prepared.replicatedPhase(a, &wal, &engine, leader) == null);
+            for (engine.progress) |*peer| peer.recent_active = true;
+        }
         var votes: [slots.len]activation.Verified = undefined;
         const required: []const activation.Verified = if (phase == .learner) &.{} else &votes;
         if (phase != .learner) {
@@ -1002,11 +1039,16 @@ test "managed checkpoint activation successor binds the previous floor, sealed c
             prior_votes = votes;
             const incoming = std.mem.indexOfScalar(u64, engine.peers, 4).?;
             const saved = engine.progress[incoming];
+            engine.progress[incoming].recent_active = false;
+            try t.expect(try prepared.replicatedPhase(a, &wal, &engine, leader) == null);
+            engine.progress[incoming] = saved;
             engine.progress[incoming].match_index -= 1;
+            try t.expect(try prepared.replicatedPhase(a, &wal, &engine, leader) == null);
             try t.expectError(error.PlacementNotReady, prepared.nextChange(a, &wal, &engine, leader, required));
             engine.progress[incoming] = saved;
         }
         engine.pending_conf_index = wal.completedAppliedIndex() + 1;
+        try t.expect(try prepared.replicatedPhase(a, &wal, &engine, leader) == null);
         try t.expectError(error.PlacementNotReady, prepared.nextChange(a, &wal, &engine, leader, required));
         engine.pending_conf_index = 0;
         var proposal = (try prepared.nextChange(a, &wal, &engine, leader, required)).?;

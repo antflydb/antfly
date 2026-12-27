@@ -25,6 +25,7 @@ const lineage = @import("storage/managed_decoder_lineage.zig");
 const local = @import("antfly_local_sources");
 const Context = local.api_operation.RequestContext;
 const Query = @import("../metadata/managed_checkpoint_policy.zig").Query;
+const Assignment = @import("../metadata/managed_checkpoint_assignment.zig").Assignment;
 const A = std.mem.Allocator;
 
 pub const Chain = struct {
@@ -47,29 +48,47 @@ pub const Chain = struct {
     }
 
     pub fn load(a: A, catalog: managed.ManagedFileCatalog, context: Context, ticket: wire.BootstrapTicket, request: wire.TicketRequest, source: Source) !Chain {
-        return fetch(a, catalog, context, ticket, request, source, null);
+        try context.ensureActive();
+        if (ticket.handoff == null) return error.CheckpointProofDowngrade;
+        return fetch(a, catalog, context, .{ .ticket = &ticket }, try handoff.query(a, ticket, request), source);
     }
 
     pub fn loadOriginal(a: A, catalog: managed.ManagedFileCatalog, context: Context, ticket: wire.BootstrapTicket, request: wire.TicketRequest, source: Source, operation: [32]u8) !Chain {
-        return fetch(a, catalog, context, ticket, request, source, operation);
+        try context.ensureActive();
+        if (ticket.handoff == null) return error.CheckpointProofDowngrade;
+        return fetch(a, catalog, context, .{ .ticket = &ticket }, try handoff.queryOriginal(a, ticket, request, operation), source);
     }
 
-    fn read(a: A, catalog: managed.ManagedFileCatalog, context: Context, ticket: wire.BootstrapTicket, query: Query) !archive.Verified {
+    /// A learner has no file on the predecessor roster. Its own live
+    /// assignment, authenticated by the catalog, grants read access only
+    /// to the history of the operation's pinned predecessor.
+    pub fn loadAssigned(a: A, catalog: managed.ManagedFileCatalog, context: Context, job: *const Assignment, request: wire.TicketRequest, source: Source) !Chain {
+        try context.ensureActive();
+        return fetch(a, catalog, context, .{ .job = job }, try job.history(request), source);
+    }
+
+    const Input = union(enum) { ticket: *const wire.BootstrapTicket, job: *const Assignment };
+
+    fn read(a: A, catalog: managed.ManagedFileCatalog, context: Context, input: Input, query: Query) !archive.Verified {
         try context.ensureActive();
         const bytes = try catalog.call(catalog.ptr, a, context, .{ .managed_checkpoint_authority = query });
         defer a.free(bytes);
         try context.ensureActive();
-        return handoff.open(a, query, ticket, bytes);
+        return switch (input) {
+            .ticket => |ticket| handoff.open(a, query, ticket.*, bytes),
+            .job => |job| job.openHistory(a, query, bytes),
+        };
     }
 
-    fn fetch(a: A, catalog: managed.ManagedFileCatalog, context: Context, ticket: wire.BootstrapTicket, request: wire.TicketRequest, source: Source, operation: ?[32]u8) !Chain {
+    fn fetch(a: A, catalog: managed.ManagedFileCatalog, context: Context, input: Input, first: Query, source: Source) !Chain {
         try context.ensureActive();
-        const pinned = ticket.handoff orelse return error.CheckpointProofDowngrade;
-        var query = if (operation) |op| try handoff.queryOriginal(a, ticket, request, op) else try handoff.query(a, ticket, request);
+        var query = first;
+        const pinned = (query.handoff orelse return error.CheckpointProofDowngrade).terminal;
         const head = try a.create(archive.Verified);
         errdefer a.destroy(head);
-        head.* = try read(a, catalog, context, ticket, query);
+        head.* = try read(a, catalog, context, input, query);
         errdefer head.deinit(a);
+        try context.ensureActive();
         if (!std.meta.eql(head.archive.anchors.published, pinned.published) or !std.meta.eql(head.checksum, pinned.checksum))
             return error.CheckpointActivationChanged;
         head.archive.files = head.plan;
@@ -82,8 +101,8 @@ pub const Chain = struct {
         // publication for install and verify it against the actual cold
         // projection. All older responses can be released as we go.
         try context.ensureActive();
-        const plan = ticket.file.entry.plan;
-        var transfer = try source.registry.resolve(a, source.io, .{ .bytes = plan.primary_policy }, plan.group);
+        const scope = head.archive.anchors.previous.scope;
+        var transfer = try source.registry.resolve(a, source.io, .{ .bytes = scope.primary_policy }, scope.range);
         defer transfer.deinit(a);
         var ring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = source.io, .path = transfer.keyring_path };
         const authority: @import("storage/managed_apply_snapshot.zig").Authority = .{ .scope = transfer.scope, .provider = ring.provider() };
@@ -91,7 +110,7 @@ pub const Chain = struct {
         errdefer a.destroy(prefix);
         prefix.* = .{ .scope = transfer.scope };
         while (true) {
-            var proof = try read(a, catalog, context, ticket, query);
+            var proof = try read(a, catalog, context, input, query);
             defer proof.deinit(a);
             try prefix.prepend(a, authority, &proof.archive);
             try context.ensureActive();

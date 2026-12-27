@@ -2139,6 +2139,9 @@ pub const AntflyApiHandler = struct {
 
         try server.post("/db/v1/raft/checkpoint-policy/activate", httpx.Handler.bind(self, startManagedCheckpointPolicy));
         try server.post(metadata_http_routes.Routes.checkpoint_replacement, httpx.Handler.bind(self, changeManagedCheckpoint));
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit")) {
+            try server.postWithBodyLimit(metadata_http_routes.Routes.checkpoint_owner, metadata_http_routes.Routes.checkpoint_owner_max_bytes, httpx.Handler.bind(self, managedCheckpointOwner));
+        } else try server.post(metadata_http_routes.Routes.checkpoint_owner, httpx.Handler.bind(self, managedCheckpointOwner));
         try server.post("/db/v1/changefeeds", httpx.Handler.bind(self, createChangefeed));
         try server.get("/db/v1/changefeeds/:feed_id", httpx.Handler.bind(self, inspectChangefeed));
         try server.delete("/db/v1/changefeeds/:feed_id", httpx.Handler.bind(self, closeChangefeed));
@@ -12599,6 +12602,38 @@ pub const AntflyApiHandler = struct {
         return jsonResponse(ctx, if (observed.value == .active) 200 else 202, result);
     }
 
+    /// Execute once on this serving data owner. There is no metadata
+    /// forwarding, mutation retry, or fallback to an anonymous credential.
+    fn managedCheckpointOwner(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const wire = metadata_http_routes.Routes;
+        try ctx.setHeader("Cache-Control", "no-store");
+        var identity: ?AuthenticatedIdentity = null;
+        defer if (identity) |*value| value.deinit(self.api_server.alloc);
+        if (try self.authorizeRequest(ctx, &identity)) |response| return response;
+        const admitted = identity orelse return jsonErrorResponse(ctx, 403, "forbidden");
+        if (!http_server_mod.permissionsAllow(admitted.permissions, .@"*", "*", .admin))
+            return jsonErrorResponse(ctx, 403, "forbidden");
+        const owner = self.api_server.cfg.managed_checkpoint_owner orelse
+            return jsonErrorResponse(ctx, 503, "checkpoint owner unavailable");
+        const body = (try ctx.body()) orelse return jsonErrorResponse(ctx, 400, "missing checkpoint owner request");
+        if (body.len > wire.checkpoint_owner_max_bytes) return jsonErrorResponse(ctx, 413, "checkpoint owner request too large");
+        if (!wire.checkpointOwnerObject(ctx.allocator, body)) return jsonErrorResponse(ctx, 400, "invalid checkpoint owner request");
+        var context = operationContext(ctx, identity);
+        context.setting_admin = true;
+        const bytes = switch (owner.call_fn(owner.ptr, ctx.allocator, body, context)) {
+            .success => |value| value,
+            .failure => |err| return jsonErrorResponse(ctx, err.status, err.name),
+        };
+        if (!wire.checkpointOwnerObject(ctx.allocator, bytes)) {
+            ctx.allocator.free(bytes);
+            return jsonErrorResponse(ctx, 503, "invalid checkpoint owner result");
+        }
+        _ = ctx.status(200);
+        _ = ctx.response.bodyOwned(ctx.allocator, bytes);
+        try ctx.setHeader("Content-Type", "application/json");
+        return ctx.response.build();
+    }
+
     /// One canonical operator command. An uncertain publication must be
     /// resolved using the same pinned command or a verified archive.
     pub fn changeManagedCheckpoint(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
@@ -17883,6 +17918,20 @@ test "store-root enrollment requires cluster admin and forwards only valid posse
         replacement_mismatch: bool = false,
         replacement_failure: ?anyerror = null,
         enroll_error: ?anyerror = null,
+        owner_calls: usize = 0,
+
+        fn owner(ptr: *anyopaque, a: std.mem.Allocator, raw: []const u8, context: operation_contract.RequestContext) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.owner_calls += 1;
+            if (!context.setting_admin or context.principal == null or !std.mem.eql(u8, context.principal.?.subject, "root_admin"))
+                return error.Forbidden;
+            if (std.mem.eql(u8, raw, "{\"inspect\":true}")) return a.dupe(u8, "{\"owner\":7}");
+            if (std.mem.eql(u8, raw, "{\"malformed\":true}")) return a.dupe(u8, "[1]");
+            if (std.mem.eql(u8, raw, "{\"stale\":true}")) return error.CheckpointActivationChanged;
+            if (std.mem.eql(u8, raw, "{\"oversized\":true}")) return a.alloc(u8, metadata_http_routes.Routes.checkpoint_owner_max_bytes + 1);
+            return error.PrivateOwnerFailure;
+        }
+
         fn status(_: *anyopaque) !metadata_api.MetadataStatus {
             return .{ .metadata_group_id = 77, .metrics = .{}, .projected_stores = 1 };
         }
@@ -17944,7 +17993,11 @@ test "store-root enrollment requires cluster admin and forwards only valid posse
         }
     };
     var source = Source{};
-    var api_server = ApiHttpServer.init(alloc, .{ .auth_enabled = true, .user_manager = &auth.manager }, source.iface(), null, null);
+    var api_server = ApiHttpServer.init(alloc, .{
+        .auth_enabled = true,
+        .user_manager = &auth.manager,
+        .managed_checkpoint_owner = http_server_mod.ManagedCheckpointOwnerSource.bind(&source, Source.owner),
+    }, source.iface(), null, null);
     defer api_server.deinit();
     var e2e: HttpxE2eServer = undefined;
     try e2e.init(alloc, &api_server);
@@ -18108,6 +18161,40 @@ test "store-root enrollment requires cluster admin and forwards only valid posse
     try std.testing.expectEqual(@as(u16, 503), stale.status.code);
     try std.testing.expectEqualStrings(wire.raft_mutation_outcome_unknown, stale.headers.get(outcome_header).?);
     try std.testing.expectEqual(@as(usize, 3), source.replacement_requests);
+
+    const owner_url = try std.mem.concat(alloc, u8, &.{ base, wire.checkpoint_owner });
+    defer alloc.free(owner_url);
+    const owner_request = "{\"inspect\":true}";
+    const binding = api_server.cfg.managed_checkpoint_owner.?;
+    const no_admin = binding.call_fn(binding.ptr, alloc, owner_request, .{});
+    try std.testing.expectEqual(@as(u16, 403), no_admin.failure.status);
+    var missing_owner_auth = try requestWithRetry(&client, io.io(), .POST, owner_url, owner_request, null, 1);
+    defer missing_owner_auth.deinit();
+    try std.testing.expectEqual(@as(u16, 401), missing_owner_auth.status.code);
+    var denied_owner = try requestWithRetry(&client, io.io(), .POST, owner_url, owner_request, &reader_headers, 1);
+    defer denied_owner.deinit();
+    try std.testing.expectEqual(@as(u16, 403), denied_owner.status.code);
+    for ([_][]const u8{ "[]", "{bad" }) |bad_body| {
+        var malformed = try requestWithRetry(&client, io.io(), .POST, owner_url, bad_body, &admin_headers, 1);
+        defer malformed.deinit();
+        try std.testing.expectEqual(@as(u16, 400), malformed.status.code);
+    }
+    try std.testing.expectEqual(0, source.owner_calls);
+    var owner_reply = try requestWithRetry(&client, io.io(), .POST, owner_url, owner_request, &admin_headers, 1);
+    defer owner_reply.deinit();
+    try std.testing.expectEqual(@as(u16, 200), owner_reply.status.code);
+    try std.testing.expectEqualStrings("{\"owner\":7}", owner_reply.body.?);
+    try std.testing.expectEqualStrings("no-store", owner_reply.headers.get("Cache-Control").?);
+    try std.testing.expect(owner_reply.headers.get(outcome_header) == null);
+    for ([_][]const u8{ "{\"malformed\":true}", "{\"oversized\":true}", "{\"stale\":true}", "{\"private\":\"sample\"}" }, [_]u16{ 503, 503, 409, 500 }) |payload, expected_code| {
+        var failure = try requestWithRetry(&client, io.io(), .POST, owner_url, payload, &admin_headers, 1);
+        defer failure.deinit();
+        try std.testing.expectEqual(expected_code, failure.status.code);
+        try std.testing.expect(std.mem.indexOf(u8, failure.body.?, "PrivateOwnerFailure") == null);
+        try std.testing.expect(std.mem.indexOf(u8, failure.body.?, "sample") == null);
+    }
+    try std.testing.expectEqual(5, source.owner_calls);
+    try std.testing.expectEqual(3, source.replacement_requests);
 }
 
 test "compressed requests authenticate before decompression and reuse the identity" {

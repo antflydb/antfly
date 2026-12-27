@@ -120,7 +120,9 @@ fn load(a: A, owner: A, reader: anytype, bounds: Bounds, data: u64, initial_wrap
     };
     var current = try change.resolve(group, start, authority);
     try archive.requireSuccessor(reader, group, floor, start.generation, start.sealed);
-    const operation = try files.pendingOperation(a, reader, current, candidates, initial_wrapping);
+    const pins = try archive.inheritedWrapping(a, reader, group, floor, n, .{ .digest = initial_wrapping });
+    defer a.free(pins);
+    const operation = try files.pendingOperation(a, reader, current, candidates, pins);
     var count = 1 + installed;
     if (saved) |*record| {
         if (installed != n) return error.IncompleteCheckpointActivation;

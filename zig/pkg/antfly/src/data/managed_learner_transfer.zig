@@ -25,6 +25,8 @@ const change = @import("../metadata/managed_checkpoint_change.zig");
 const successor = @import("../metadata/managed_checkpoint_successor.zig");
 const learner = @import("managed_learner.zig");
 const managed = @import("managed_replica.zig");
+const file = @import("../metadata/managed_table_file.zig");
+const membership = @import("managed_membership_round.zig");
 const Mount = runtime.IncomingLearnerMount;
 const A = std.mem.Allocator;
 
@@ -34,6 +36,52 @@ pub const Target = struct {
     placement: managed.StoragePlacement,
     request: *const managed.Replica.IncomingMount,
 };
+
+/// Public destination description. The donor supplies every voter, verifier
+/// and endpoint from its own authenticated mount. The wrapping digest only
+/// correlates the response; the incoming owner checks its independent pin.
+pub const Recipient = struct {
+    ref: change.Reference,
+    catalog_revision: u64,
+    reporter: u64,
+    offer: file.ReservationOffer,
+    wrapping_sha256: [32]u8,
+
+    pub const max_bytes = file.max_offer_bytes + 1024;
+
+    fn require(self: *const Recipient, a: A, replacement: successor.Replacement, prepared: *const successor.Prepared) !void {
+        const plan = self.offer.plan;
+        if (self.ref.data_group != prepared.cut.group or !std.meta.eql(self.ref.operation, prepared.operation) or
+            self.catalog_revision < prepared.authorized_revision or std.mem.allEqual(u8, &self.wrapping_sha256, 0))
+            return error.CheckpointActivationChanged;
+        if (self.reporter == 0 or plan.replica_id == 0 or plan.replica_id > prepared.count)
+            return error.StoreRootEnrollmentChanged;
+        const i: usize = @intCast(plan.replica_id - 1);
+        if (prepared.before[i] == prepared.after[i]) return error.StoreRootEnrollmentChanged;
+        const next = replacement.successor;
+        const member = &next.replicas[i];
+        try self.offer.verify(a, .{
+            .scope = next.scope,
+            .cohort_digest = prepared.successor,
+            .slot = .{ .identity = member.identity, .replica_id = i + 1 },
+            .pq_key_id = member.activation_key_id,
+        }, &prepared.keys[i]);
+    }
+};
+
+/// Run on the incoming owner. No local configuration, history, callbacks or
+/// signer material are needed to request transfer from another process.
+pub fn recipient(target: Target, a: A) !Recipient {
+    const request = target.request;
+    const prepared = try request.require(a, target.placement);
+    return .{
+        .ref = .{ .data_group = prepared.cut.group, .operation = prepared.operation },
+        .catalog_revision = prepared.catalog_revision,
+        .reporter = request.ticket.reporter,
+        .offer = request.authorization.offer,
+        .wrapping_sha256 = request.authorization.wrapping_sha256,
+    };
+}
 
 pub const Files = struct {
     sealed_manifest: []const u8,
@@ -49,13 +97,14 @@ pub const Cut = struct {
     catalog_revision: u64,
     source_reporter: u64,
     recipient_reporter: u64,
-    plan: @import("../metadata/managed_table_file.zig").Plan,
+    plan: file.Plan,
     wrapping_sha256: [32]u8,
 
     fn check(self: *const Cut, a: A, target: Target, live: *const change.Observation) !successor.Prepared {
         const request = target.request;
         const prepared = try request.require(a, target.placement);
-        if (self.ref.data_group != prepared.cut.group or !std.meta.eql(self.ref.operation, prepared.operation) or
+        if (self.catalog_revision < prepared.authorized_revision or self.ref.data_group != prepared.cut.group or
+            !std.meta.eql(self.ref.operation, prepared.operation) or
             !std.meta.eql(self.plan, request.ticket.entry.plan) or self.recipient_reporter != request.ticket.reporter or
             !std.meta.eql(self.wrapping_sha256, request.authorization.wrapping_sha256))
             return error.CheckpointActivationChanged;
@@ -64,13 +113,13 @@ pub const Cut = struct {
     }
 };
 
-fn requireReporters(live: *const change.Observation, revision: u64, voters: []const u64, source: u64, sender: u64, destination: u64, recipient: u64) !void {
+fn requireReporters(live: *const change.Observation, revision: u64, voters: []const u64, source: u64, sender: u64, destination: u64, destination_reporter: u64) !void {
     try live.validate();
     if (live.catalog_revision < revision or live.count != voters.len or source == destination)
         return error.CheckpointActivationChanged;
     const from = std.mem.indexOfScalar(u64, voters, source) orelse return error.PlacementIdentityMismatch;
     const to = std.mem.indexOfScalar(u64, voters, destination) orelse return error.PlacementIdentityMismatch;
-    if (live.reporters[from] != sender or live.reporters[to] != recipient) return error.StoreRootEnrollmentChanged;
+    if (live.reporters[from] != sender or live.reporters[to] != destination_reporter) return error.StoreRootEnrollmentChanged;
 }
 
 const Capture = struct {
@@ -79,18 +128,44 @@ const Capture = struct {
     prefix: learner.Transfer,
 };
 
-fn capturePrefix(mount: *Mount, target: Target) !Capture {
+fn requireObserver(mount: *Mount) !membership.Observer {
+    const io = mount.link.io;
+    const driver = &mount.driver;
+    try driver.lock.lock(io);
+    defer driver.lock.unlock(io);
+    return driver.observer orelse error.ReadUnavailable;
+}
+
+fn localRecipient(mount: *Mount, target: Target) !Recipient {
+    _ = try requireObserver(mount);
+    try mount.floor.require(target.request.authorization.replacement);
+    return recipient(target, mount.alloc);
+}
+
+/// The owner lock protects the driver's mutable voter reporters. A changed
+/// registration must be refreshed by the membership driver before sending.
+fn requireLive(mount: *Mount, live: *const change.Observation, info: *const Recipient, revision: u64) !void {
+    const driver = &mount.driver;
+    const prepared = &driver.prepared;
+    const floor = @max(revision, info.catalog_revision, prepared.catalog_revision);
+    if (prepared.count > prepared.after.len or prepared.voters.len != prepared.count) return error.CheckpointActivationChanged;
+    try requireReporters(live, floor, prepared.after[0..prepared.count], mount.link.local_node, driver.local_reporter, info.offer.plan.identity.node_id, info.reporter);
+    for (prepared.voters, live.reporters[0..live.count]) |voter, reporter| {
+        if (voter.reporter != reporter) return error.StoreRootEnrollmentChanged;
+    }
+}
+
+fn capturePrefix(mount: *Mount, info: *const Recipient) !Capture {
     const a = mount.alloc;
     const io = mount.link.io;
     const driver = &mount.driver;
-    const observer = get: {
-        try driver.lock.lock(io);
-        defer driver.lock.unlock(io);
-        break :get driver.observer orelse return error.ReadUnavailable;
-    };
-    try mount.floor.require(target.request.authorization.replacement);
+    const observer = try requireObserver(mount);
+    const replacement = driver.replacement;
+    try mount.floor.require(replacement);
+    const prepared = try replacement.prepare(a);
+    try info.require(a, replacement, &prepared);
+    if (!std.meta.eql(info.ref, driver.ref)) return error.CheckpointActivationChanged;
     const live = try observer.read(observer.ptr, a, driver.ref);
-    const prepared = try target.request.require(a, target.placement);
     try driver.lock.lock(io);
     defer driver.lock.unlock(io);
     try mount.requireCurrent();
@@ -104,7 +179,7 @@ fn capturePrefix(mount: *Mount, target: Target) !Capture {
         driver.ref.data_group != prepared.cut.group or !std.meta.eql(driver.ref.operation, prepared.operation) or
         !std.meta.eql(mount.link.commitment, wire.Link.membershipCommitment(&prepared)))
         return error.CheckpointActivationChanged;
-    try requireReporters(&live, @max(driver.prepared.catalog_revision, prepared.catalog_revision), prepared.after[0..prepared.count], slot.owner.node, driver.local_reporter, target.request.owner.node, target.request.ticket.reporter);
+    try requireLive(mount, &live, info, prepared.catalog_revision);
     const group = host.runtime_host.group(prepared.cut.group) orelse return error.UnknownGroup;
     // Every encoded entry costs at least one byte. Reject an impossible
     // prefix before cloning it, leaving the exact frame budget to the link.
@@ -117,9 +192,9 @@ fn capturePrefix(mount: *Mount, target: Target) !Capture {
             .leader = prefix.leader,
             .catalog_revision = live.catalog_revision,
             .source_reporter = driver.local_reporter,
-            .recipient_reporter = target.request.ticket.reporter,
-            .plan = target.request.ticket.entry.plan,
-            .wrapping_sha256 = target.request.authorization.wrapping_sha256,
+            .recipient_reporter = info.reporter,
+            .plan = info.offer.plan,
+            .wrapping_sha256 = info.wrapping_sha256,
         },
         .owner = slot.owner,
         .prefix = prefix,
@@ -129,7 +204,13 @@ fn capturePrefix(mount: *Mount, target: Target) !Capture {
 /// Call after learner admission, before joint entry. A later send must
 /// re-establish the exact same leader and durable applied position.
 pub fn capture(mount: *Mount, target: Target) !Cut {
-    var captured = try capturePrefix(mount, target);
+    const info = try localRecipient(mount, target);
+    return captureFor(mount, &info);
+}
+
+pub fn captureFor(mount: *Mount, recipient_info: *const Recipient) !Cut {
+    const info = recipient_info.*;
+    var captured = try capturePrefix(mount, &info);
     defer captured.prefix.deinit(mount.alloc);
     return captured.cut;
 }
@@ -142,8 +223,23 @@ fn reject(_: *anyopaque, _: @import("../metadata/store_root_enrollment.zig").Ide
 /// endpoints and operation on a send-only synchronous link, so a successful
 /// return requires actual receiver acceptance. Never hold Raft over HTTP.
 pub fn send(mount: *Mount, target: Target, expected: *const Cut) !void {
+    const info = try localRecipient(mount, target);
+    return sendTo(mount, &info, expected);
+}
+
+pub fn sendTo(mount: *Mount, recipient_info: *const Recipient, expected: *const Cut) !void {
     const link = &mount.link;
     const a = mount.alloc;
+    const info = recipient_info.*;
+    var current = try capturePrefix(mount, &info);
+    defer current.prefix.deinit(a);
+    const replacement = mount.driver.replacement;
+    if (expected.catalog_revision < replacement.authorized_revision or current.cut.catalog_revision < expected.catalog_revision)
+        return error.CheckpointActivationChanged;
+    var selected = current.cut;
+    selected.catalog_revision = expected.catalog_revision;
+    if (!std.meta.eql(selected, expected.*)) return error.CheckpointActivationChanged;
+
     const endpoints = try a.alloc(wire.Endpoint, link.voter_ids.len);
     defer a.free(endpoints);
     var count: usize = 0;
@@ -152,24 +248,22 @@ pub fn send(mount: *Mount, target: Target, expected: *const Cut) !void {
         endpoints[count] = .{ .node_id = node, .base_uri = try link.checkpointDonorBase(node) };
         count += 1;
     }
-    var current = try capturePrefix(mount, target);
-    defer current.prefix.deinit(a);
-    if (current.cut.catalog_revision < expected.catalog_revision) return error.CheckpointActivationChanged;
-    current.cut.catalog_revision = expected.catalog_revision;
-    if (!std.meta.eql(current.cut, expected.*)) return error.CheckpointActivationChanged;
-    var sender = try wire.Link.initMembership(a, link.io, mount.driver.local_root, target.request.authorization.replacement, current.owner, endpoints[0..count], link.executor, .{ .ptr = mount, .accept = reject }, link.max_bytes);
+    var sender = try wire.Link.initMembership(a, link.io, mount.driver.local_root, replacement, current.owner, endpoints[0..count], link.executor, .{ .ptr = mount, .accept = reject }, link.max_bytes);
     defer sender.deinit();
-    // Opening the signing channel did local I/O. Do not send through a
-    // former leader if Raft advanced in the meantime.
+    // Opening the signing channel did local I/O. Recheck the authenticated
+    // catalog and reporter set before reacquiring the Raft lock.
+    const observer = try requireObserver(mount);
+    const live = try observer.read(observer.ptr, a, mount.driver.ref);
     {
         try mount.driver.lock.lock(link.io);
         defer mount.driver.lock.unlock(link.io);
-        try mount.requireCurrent();
+        try mount.floor.require(replacement);
+        try requireLive(mount, &live, &info, current.cut.catalog_revision);
         const group = mount.host.raft.host.runtime_host.group(link.group) orelse return error.UnknownGroup;
         const leader = &group.raw_node.raft;
         const status = leader.status();
-        if (status.soft.role != .leader or status.soft.leader_id != expected.leader.node or
-            status.hard.current_term != expected.leader.term or status.applied_index != expected.leader.applied_index or
+        if (status.soft.role != .leader or status.soft.leader_id != selected.leader.node or
+            status.hard.current_term != selected.leader.term or status.applied_index != selected.leader.applied_index or
             status.last_index != status.applied_index or leader.lead_transferee != null or
             leader.pending_snapshot != null or leader.snapshot_in_progress) return error.PlacementNotReady;
     }

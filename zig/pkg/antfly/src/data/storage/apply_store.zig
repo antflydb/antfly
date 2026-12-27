@@ -39,6 +39,7 @@ const consensus_handoff = @import("../../replication/handoff.zig");
 const shard_state_store = @import("shard_state_store.zig");
 const data_raft_batch = @import("../raft_batch.zig");
 const apply_snapshot = @import("managed_apply_snapshot.zig");
+const snapshot_files = @import("../../storage/snapshot_files.zig");
 const shard_work = @import("../quepaxa_work.zig");
 const RaftRequest = @import("../../replication/request_identity.zig").RaftRequest;
 const return_outcome = @import("../../replication/return_outcome.zig");
@@ -2335,7 +2336,7 @@ pub const ApplyStore = struct {
             var manifest: []u8 = &.{};
             errdefer alloc.free(manifest);
             {
-                var file = try std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true });
+                var file = try snapshot_files.create(io, .cwd(), path, .exclusive);
                 defer file.close(io);
                 created = true;
                 var buffer: [64 * 1024]u8 = undefined;
@@ -4274,6 +4275,7 @@ fn testManagedSnapshotTransfer(backend: @import("../../storage/replica_protectio
     const file = try prepared.materializeFile(a);
     defer a.free(file.path);
     defer a.free(file.application_manifest);
+    try std.testing.expect(snapshot_files.canLink(try std.Io.Dir.cwd().statFile(io, file.path, .{ .follow_symlinks = false })));
     const spooled = try std.Io.Dir.cwd().readFileAlloc(io, file.path, a, .limited(1 << 20));
     defer a.free(spooled);
     try std.testing.expectEqual(file.size, spooled.len);
