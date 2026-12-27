@@ -966,7 +966,21 @@ def _enroll_store_root_once(
 ):
     """Retry proven non-application and confirm the exact identity through status."""
     identity = proof["identity"]
-    deadline = time.monotonic() + timeout_s
+    started = time.monotonic()
+    deadline = started + timeout_s
+    history = []
+
+    def record(phase, target, result):
+        # A final status timeout must not obscure the admission response.
+        # Do not include the enrollment proof, credentials or response body.
+        if isinstance(result, requests.Response):
+            outcome = result.headers.get("X-Antfly-Raft-Mutation-Outcome")
+            label = f"{result.status_code}/{outcome}" if outcome else result.status_code
+        else:
+            label = type(result).__name__
+        elapsed = time.monotonic() - started
+        history.append(f"{elapsed:.2f}s {phase}@{urlsplit(target).port}={label}")
+
     auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
 
     def current_url(remaining):
@@ -1002,9 +1016,11 @@ def _enroll_store_root_once(
                 auth=auth,
                 timeout=min(5.0, remaining),
             )
-        except (requests.Timeout, requests.ConnectionError):
+        except (requests.Timeout, requests.ConnectionError) as error:
+            record("enroll", target, error)
             response = None
             break
+        record("enroll", target, response)
         if (
             response.status_code != 503
             or response.headers.get("X-Antfly-Raft-Mutation-Outcome")
@@ -1035,7 +1051,6 @@ def _enroll_store_root_once(
             )
             if response.status_code != 503 or not uncertain:
                 _check_response(response)
-    last = None
     while (remaining := deadline - time.monotonic()) > 0:
         target = current_url(remaining)
         remaining = deadline - time.monotonic()
@@ -1052,9 +1067,9 @@ def _enroll_store_root_once(
                 timeout=min(5.0, remaining),
             )
         except (requests.Timeout, requests.ConnectionError) as error:
-            last = repr(error)
+            record("status", target, error)
         else:
-            last = (status.status_code, status.text)
+            record("status", target, status)
             if status.ok:
                 assert status.json() == identity, status.text
                 assert time.monotonic() <= deadline, (
@@ -1062,9 +1077,12 @@ def _enroll_store_root_once(
                 )
                 return
             # A conflicting identity or authorization error is permanent.
-            assert status.status_code in (404, 503, 504), last
+            assert status.status_code in (404, 503, 504), history
         time.sleep(min(0.1, max(0, deadline - time.monotonic())))
-    raise AssertionError(f"store-root enrollment was not confirmed: {last}")
+    raise AssertionError(
+        f"store-root enrollment was not confirmed for node={identity.get('node_id')}: "
+        + ", ".join(history)
+    )
 
 
 def _backup_entry_public_name(entry: dict) -> str:
