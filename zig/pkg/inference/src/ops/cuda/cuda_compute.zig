@@ -40194,6 +40194,8 @@ pub const vtable: ops.ComputeBackend.VTable = .{
             .applyLinearQkv = &decoderRuntimeApplyLinearQkvOp,
             .applyLinearQkvInto = &reducedLinearQkvInto,
             .applyScaledAddScale = &decoderRuntimeApplyScaledAddScaleOp,
+            .stageToken = &plan_frame_mod.stageToken,
+            .stagedToken = &plan_frame_mod.stagedToken,
         },
     },
     .boundaryUpload = &resident_structured.boundaryUpload,

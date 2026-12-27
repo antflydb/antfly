@@ -1844,6 +1844,10 @@ pub const PlanCompute = struct {
             };
             self.stats.frames += 1;
             if (self.key != null) _ = self.no_frame.remove(place);
+        } else {
+            // An unframed segment (the forward that records the backend's
+            // arena layout) stages where the backend can outside a frame.
+            self.stageSubmittedToken();
         }
     }
 
@@ -2003,6 +2007,7 @@ pub const PlanCompute = struct {
         const launch = self.inner.vtable.regions.plan_segment.relaunch.?;
         if (!try launch(self.inner.ptr, frame, outputs)) return false;
         for (survivors, outputs) |handle, tensor| handle.inner = tensor;
+        self.stageSubmittedToken();
         for (nodes, 0..) |node, index| {
             const early = index + 1 < nodes.len;
             if (!node.done) {
@@ -2076,6 +2081,14 @@ pub const PlanCompute = struct {
         return true;
     }
 
+    /// A backend that launches a segment without waiting for it (a CUDA
+    /// graph) stages the token behind the launch, on the same stream.
+    fn stageSubmittedToken(self: *PlanCompute) void {
+        if (self.token_stage) |stage| if (!self.token_staged) if (stage.handle.inner) |tensor| {
+            self.token_staged = self.inner.decoderRuntimeStageToken(tensor, stage.slot);
+        };
+    }
+
     fn endFrameScope(self: *PlanCompute) void {
         if (!self.frame_scope) return;
         self.frame_scope = false;
@@ -2086,7 +2099,8 @@ pub const PlanCompute = struct {
     fn submitFrame(self: *PlanCompute, outputs: ?[]const CT) !void {
         if (self.segment_submission) {
             self.segment_submission = false;
-            if (self.inner.vtable.regions.plan_segment.submit) |submit| return submit(self.inner.ptr, outputs);
+            if (self.inner.vtable.regions.plan_segment.submit) |submit| try submit(self.inner.ptr, outputs);
+            self.stageSubmittedToken();
             return;
         }
         self.endFrameScope();
@@ -2125,8 +2139,14 @@ pub const PlanCompute = struct {
     /// slot `slot` (`decoderRuntimeStageToken`). `tokenStaged` says whether
     /// it did; the value is read once that frame has finished.
     pub fn stageToken(self: *PlanCompute, tensor: CT, slot: usize) !void {
-        self.token_stage = .{ .handle = try handleOf(tensor), .slot = slot };
+        const handle = try handleOf(tensor);
+        self.token_stage = .{ .handle = handle, .slot = slot };
         self.token_staged = false;
+        // Computed already (an unguided forward runs an optional entry at
+        // once): a backend that stages outside a frame stages it now.
+        if (!handle.pending) if (handle.inner) |inner| {
+            self.token_staged = self.inner.decoderRuntimeStageToken(inner, slot);
+        };
     }
 
     /// Whether the frame took the token staged with `stageToken`, and forget

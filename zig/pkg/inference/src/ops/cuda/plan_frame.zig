@@ -228,6 +228,11 @@ pub const State = struct {
     /// The first written layer's facts at the last settle.
     settled_first: [16]u64 = @splat(0),
     refusals_logged: u8 = 0,
+    /// Pinned host slots a planned greedy step's token lands in
+    /// (`stageToken`), each with the event that marks its copy done.
+    token_host: ?[*]u32 = null,
+    token_events: [token_slots]driver_mod.CUevent = @splat(null),
+    token_integer: [token_slots]bool = @splat(false),
     /// A backend whose every frame under one key makes the same calls by
     /// construction (`resident_plan.Planner`): the first recording gets its
     /// executable, without waiting for a second that agrees.
@@ -979,8 +984,59 @@ fn noteStats(self: *CudaCompute) void {
     std.log.info("cuda plan frames so far: {d} launched, {d} updated ({d} refused, {d} ms), {d} instantiated ({d} ms), {d} verified, {d} relaunched", .{ stats.launched, stats.updated, stats.update_failures, stats.update_ns / std.time.ns_per_ms, stats.instantiated, stats.instantiate_ns / std.time.ns_per_ms, stats.verified, stats.relaunched });
 }
 
+const token_slots = 2;
+
+/// Copy a planned step's chosen token into host slot `slot`, behind the
+/// work already queued on the stream (the step's graph), so the host can
+/// read it while the device runs the next step. A one-value I32 or F32
+/// tensor; false while a stream capture is open or the slot is unusable.
+pub fn stageToken(ctx: *anyopaque, tensor: ops.CT, slot: usize) bool {
+    const self = compute(ctx);
+    if (slot >= token_slots or self.plan_frame.active) return false;
+    const source = cuda_compute.tensorFromCt(tensor);
+    if ((source.dtype != .i32 and source.dtype != .f32) or source.buffer.ptr == 0 or source.buffer.len < @sizeOf(u32)) return false;
+    if (self.ctx.streamCaptureActive() catch true) return false;
+    const state = &self.plan_frame;
+    if (state.token_host == null) {
+        const alloc_host = self.ctx.driver.fns.cuMemAllocHost orelse return false;
+        var raw: ?*anyopaque = null;
+        self.ctx.makeCurrent() catch return false;
+        if (alloc_host(&raw, token_slots * 16) != driver_mod.CUDA_SUCCESS or raw == null) return false;
+        state.token_host = @ptrCast(@alignCast(raw.?));
+    }
+    if (state.token_events[slot] == null) state.token_events[slot] = self.ctx.createStreamEvent() catch return false;
+    const host = state.token_host.? + slot * 4;
+    self.ctx.makeCurrent() catch return false;
+    if (self.ctx.driver.fns.cuMemcpyDtoHAsync(@ptrCast(host), source.buffer.ptr, @sizeOf(u32), self.ctx.stream) != driver_mod.CUDA_SUCCESS) return false;
+    self.ctx.recordEvent(state.token_events[slot]) catch return false;
+    state.token_integer[slot] = source.dtype == .i32;
+    return true;
+}
+
+/// The token `stageToken` copied into `slot`, once its copy has finished.
+pub fn stagedToken(ctx: *anyopaque, slot: usize) ?f32 {
+    const self = compute(ctx);
+    if (slot >= token_slots) return null;
+    const state = &self.plan_frame;
+    const host = state.token_host orelse return null;
+    const event = state.token_events[slot] orelse return null;
+    self.ctx.makeCurrent() catch return null;
+    if (self.ctx.synchronizeEventResult(event) != driver_mod.CUDA_SUCCESS) return null;
+    const word = host[slot * 4];
+    if (state.token_integer[slot]) return @floatFromInt(@as(i32, @bitCast(word)));
+    return @bitCast(word);
+}
+
 pub fn deinit(self: *CudaCompute) void {
     if (self.plan_frame.active) cancelFrame(self) catch {};
+    for (&self.plan_frame.token_events) |*event| if (event.* != null) {
+        self.ctx.destroyEvent(event.*);
+        event.* = null;
+    };
+    if (self.plan_frame.token_host) |host| {
+        if (self.ctx.driver.fns.cuMemFreeHost) |free_host| _ = free_host(@ptrCast(host));
+        self.plan_frame.token_host = null;
+    }
     dropLog(self);
     const stats = self.plan_frame.stats;
     if (stats.launched + stats.relaunched != 0) if (platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS")) |value| if (std.mem.eql(u8, value, "1")) {

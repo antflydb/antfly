@@ -2682,6 +2682,11 @@ const PlainKvDecode = struct {
     /// segment was not framed and could not stage the token; the next
     /// step, guided by it, can.
     pipeline_unguided: bool = false,
+    /// On a backend that relaunches recorded segments (CUDA graphs), the
+    /// one buffer every pipelined step reads its token from: outside the
+    /// plan's arena, so no step's own allocations can alias it, and at one
+    /// address, so the recording relaunches from the first step on.
+    step_token: ?ops.CT = null,
 
     const Pending = struct {
         /// The token after the first `length` ids, on the device.
@@ -2691,17 +2696,28 @@ const PlainKvDecode = struct {
         length: usize,
         /// The id the step was fed, `ids[length - 1]`.
         input: i64,
+        /// False when `token` is the sequence's `step_token`, which the
+        /// pending step does not own.
+        owned: bool = true,
+
+        fn release(self: Pending, cb: *const ComputeBackend) void {
+            if (self.owned) cb.free(self.token);
+        }
     };
 
     /// Pipelined greedy steps: the backend submits frames without waiting
-    /// and stages a chosen token into mapped memory. `ANTFLY_GPT_PLAIN_KV_PIPELINE=0`
-    /// turns them off.
-    fn pipelines(cb: *const ComputeBackend) bool {
+    /// and stages a chosen token into mapped memory. A backend whose plan
+    /// segments are recordings it launches without waiting (CUDA graphs)
+    /// takes them where `segment_steps` (the step's token comes from a
+    /// fused head, so it needs no `argmaxTokenTensor`).
+    /// `ANTFLY_GPT_PLAIN_KV_PIPELINE=0` turns them off.
+    fn pipelines(cb: *const ComputeBackend, segment_steps: bool) bool {
         if (!platform.env.getenvBoolDefault("ANTFLY_GPT_PLAIN_KV_PIPELINE", true)) return false;
         const commands = cb.vtable.regions.commands;
         const decoder = cb.vtable.regions.decoder;
-        return commands.submitFrame != null and commands.waitSubmittedFrame != null and
-            decoder.stageToken != null and decoder.stagedToken != null and cb.vtable.argmaxTokenTensor != null;
+        if (decoder.stageToken == null or decoder.stagedToken == null) return false;
+        if (cb.vtable.regions.plan_segment.begin != null) return segment_steps;
+        return commands.submitFrame != null and commands.waitSubmittedFrame != null and cb.vtable.argmaxTokenTensor != null;
     }
 
     /// Wait for a step in flight and drop its token. Its cache row is
@@ -2710,7 +2726,7 @@ const PlainKvDecode = struct {
         const pending = self.pending orelse return;
         self.pending = null;
         self.plan.waitSubmitted() catch {};
-        cb.free(pending.token);
+        pending.release(cb);
     }
 
     /// Whether a model such a step serves (`gpt.plainKvServes`) decodes with
@@ -2746,6 +2762,8 @@ const PlainKvDecode = struct {
 
     fn deinit(self: *PlainKvDecode, cb: *const ComputeBackend) void {
         self.drain(cb);
+        if (self.step_token) |token| cb.free(token);
+        self.step_token = null;
         self.finishRecurrent(cb);
         self.plan.setPipelined(false) catch {};
         if (plan_mod.stats_requested()) plan_mod.logStats(self.plan);
@@ -2763,6 +2781,9 @@ pub const NativeGenerationPipeline = struct {
     /// Batch-1 planned decode over views of the sequence's paged KV
     /// (`ANTFLY_GPT_PLAIN_KV`), made on the first step.
     plain_kv: ?*PlainKvDecode = null,
+    /// The sequence length a request's last planned step ends at; a
+    /// pipelined step submits no successor past it.
+    plain_kv_stop_length: usize = std.math.maxInt(usize),
     /// The scheduler's decode-only steps as planned forwards, made on the
     /// first step that can take them.
     planned_batch: ?*@import("../execution/planned_batch.zig").PlannedBatch = null,
@@ -5977,6 +5998,7 @@ pub const NativeGenerationPipeline = struct {
                         // back one id rather than the vocabulary's logits.
                         const greedy = isPureGreedyConfig(config) and config.kv_cache_mode != .select_v1 and config.grammar == null and
                             token_table == null and json_grammar.* == null and gbnf_grammar == null;
+                        self.plain_kv_stop_length = seq_len.* + (max_tokens - tokens_generated);
                         switch (try self.plainKvStep(allocator, token_ids[0..seq_len.*], decode_state, greedy)) {
                             .token => |token| break :blk .{ .token = token, .grammar_complete = false },
                             .logits => |logits| {
@@ -6767,7 +6789,7 @@ pub const NativeGenerationPipeline = struct {
         // A recurrent model's pipelined steps run at a tenth of its ordinary
         // planned steps on Metal (LightOnOCR-3: 13 against 157 tok/s), so it
         // takes those.
-        if (greedy and plain.recurrent == null and !plain.pipeline_declined and PlainKvDecode.pipelines(&self.cb)) {
+        if (greedy and plain.recurrent == null and !plain.pipeline_declined and PlainKvDecode.pipelines(&self.cb, self.plannedStepFusedHead())) {
             if (try self.plainKvPipelinedStep(plain, allocator, ids, decode_state)) |token| {
                 if (plain.recurrent) |*state| state.committed = ids.len;
                 return .{ .token = token };
@@ -6841,7 +6863,9 @@ pub const NativeGenerationPipeline = struct {
         const reserved = manager.reservedTokenCapacity(plain.sequence_id) catch 0;
         var next: ?PlainKvDecode.Pending = null;
         debugGenerationStage("plain kv pipeline length={d} reserved={d}", .{ length, reserved });
-        if (reserved > length) {
+        // The step at `length + 1` chooses the token after this one's: none
+        // when this one is the request's last.
+        if (reserved > length and length + 1 < self.plain_kv_stop_length) {
             next = self.plainKvTokenStep(plain, allocator, .{ .tensor = pending.token }, length + 1) catch |err| blk: {
                 if (err == error.PlanDiverged) break :blk null;
                 return err;
@@ -6851,11 +6875,11 @@ pub const NativeGenerationPipeline = struct {
         // without one, wait for it here.
         if (next == null) try plain.plan.waitSubmitted();
         plain.pending = null;
-        defer self.cb.free(pending.token);
+        defer pending.release(&self.cb);
         const value = self.cb.decoderRuntimeStagedToken(pending.slot) orelse {
             if (next) |step| {
                 plain.plan.waitSubmitted() catch {};
-                self.cb.free(step.token);
+                step.release(&self.cb);
             }
             return error.InvalidModelOutput;
         };
@@ -6890,7 +6914,18 @@ pub const NativeGenerationPipeline = struct {
             .tensor => null,
         };
         defer if (uploaded) |tensor| self.cb.free(tensor);
-        const source = uploaded orelse input.tensor;
+        const fed = uploaded orelse input.tensor;
+        const segments = self.cb.vtable.regions.plan_segment.begin != null;
+        if (segments and plain.step_token == null) {
+            const zero: i32 = 0;
+            plain.step_token = (try self.cb.fromConstantBytes(std.mem.asBytes(&zero), .i32, &.{1})) orelse return null;
+        }
+        // A host id goes into the step token; a step's own token is there
+        // already (moved after the step that chose it, below).
+        if (segments and fed != plain.step_token.?) {
+            if (!try self.cb.copyElements(&.{ .dst = plain.step_token.?, .dst_first = 0, .src = fed, .src_first = 0, .count = 1 })) return null;
+        }
+        const source = if (segments) plain.step_token.? else fed;
         var attempt: usize = 0;
         while (true) : (attempt += 1) {
             plan.beginStepShifted(plan_mod.key("gpt-plain-token-step", &.{plain.recurrentParity(length - 1)}), length - 1, length, plain.position_delta);
@@ -6908,25 +6943,40 @@ pub const NativeGenerationPipeline = struct {
                     forward.free(chosen);
                     break :blk err;
                 };
-                const token = plan.detach(chosen) catch |err| {
+                const detached = plan.detach(chosen) catch |err| {
                     forward.free(chosen);
                     break :blk err;
                 };
+                // On a backend that relaunches segments, the token moves into
+                // the step token behind this step and its place is freed
+                // before the forward ends, so it does not outlive the
+                // forward and the arena plans it like every other place.
+                var moved = true;
+                const token = if (segments) step: {
+                    moved = self.cb.copyElements(&.{ .dst = plain.step_token.?, .dst_first = 0, .src = detached, .src_first = 0, .count = 1 }) catch false;
+                    self.cb.free(detached);
+                    break :step plain.step_token.?;
+                } else detached;
                 plan.end() catch |err| {
-                    self.cb.free(token);
+                    if (!segments) self.cb.free(token);
                     break :blk err;
                 };
+                if (!moved) {
+                    plan.waitSubmitted() catch {};
+                    _ = plan.takeTokenStaged();
+                    return null;
+                }
                 if (!plan.takeTokenStaged()) {
                     // The token's frame did not carry the copy (the step ran
                     // unframed); this step cannot be pipelined.
                     plain.pipeline_unguided = plan.stats.guided_forwards == guided_before;
                     debugGenerationStage("plain kv pipeline declined: token not staged at length={d} unguided={}", .{ length, plain.pipeline_unguided });
                     plan.waitSubmitted() catch {};
-                    self.cb.free(token);
+                    if (!segments) self.cb.free(token);
                     return null;
                 }
                 plain.next_slot = (slot + 1) % 2;
-                return .{ .token = token, .slot = slot, .length = length, .input = if (input == .id) input.id else -1 };
+                return .{ .token = token, .slot = slot, .length = length, .input = if (input == .id) input.id else -1, .owned = !segments };
             };
             plan.abandon();
             _ = plan.takeTokenStaged();
