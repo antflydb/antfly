@@ -224,12 +224,7 @@ fn decoderReadinessCall(comptime Service: type, comptime required_version: u16, 
                 .membership_fingerprint = proof.protected_membership_fingerprint,
             })) return error.TableTopologyProtocolUpgradeRequired;
             try svc.validateTableTopologyProtocolReadinessWithContext(request, proof);
-            if (comptime Result == metadata_api.GraphPublicationJournalReadiness) return .{
-                .activated_version = activation.version,
-                .metadata_group_id = svc.metadata_group_id,
-                .metadata_incarnation = incarnation,
-            };
-            return .{ .activated_version = activation.version };
+            return metadata_api.decoderReadinessResult(Result, activation.version, svc.metadata_group_id, incarnation);
         }
     }.call;
 }
@@ -390,8 +385,7 @@ pub const AdminSource = struct {
         restore_staging_authority: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: @import("restore_staging.zig").AuthorityRequest) anyerror!@import("restore_staging.zig").AuthorityResponse = null,
         runtime_topology: ?*const fn (ptr: *anyopaque) anyerror!metadata_api.MetadataRuntimeTopology = null,
         status: *const fn (ptr: *anyopaque) anyerror!metadata_api.MetadataStatus,
-        planning_snapshot: ?*const fn (ptr: *anyopaque) anyerror!metadata_api.AdminSnapshot = null,
-        peer_snapshot: ?*const fn (ptr: *anyopaque) anyerror!metadata_api.AdminSnapshot = null,
+        compact_snapshot: ?*const fn (ptr: *anyopaque, request: operation.RequestContext, view: @import("compact_snapshot.zig").View) anyerror!metadata_api.AdminSnapshot = null,
         control_snapshot: ?*const fn (ptr: *anyopaque) anyerror!metadata_api.AdminSnapshot = null,
         admin_snapshot: *const fn (ptr: *anyopaque) anyerror!metadata_api.AdminSnapshot,
         routing_snapshot: *const fn (ptr: *anyopaque, deadline_ns: ?u64) anyerror!metadata_api.CatalogRoutingSnapshot = unsupportedRoutingSnapshot,
@@ -923,8 +917,7 @@ pub const AdminSource = struct {
                 .runtime_topology = metadataHttpServiceRuntimeTopology,
                 .status = metadataHttpServiceStatus,
                 .control_snapshot = metadataHttpServiceControlSnapshot,
-                .peer_snapshot = metadataHttpServicePeerSnapshot,
-                .planning_snapshot = metadataHttpServicePlanningSnapshot,
+                .compact_snapshot = metadataHttpServiceCompactSnapshot,
                 .admin_snapshot = metadataHttpServiceAdminSnapshot,
                 .provisioning_snapshot = metadataHttpServiceProvisioningSnapshot,
                 .restore_staging_authority = metadataHttpServiceRestoreStagingAuthority,
@@ -1746,14 +1739,15 @@ pub const AdminSource = struct {
         return try svc.runtimeTopology();
     }
 
-    fn metadataHttpServicePlanningSnapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
+    fn metadataHttpServiceCompactSnapshot(ptr: *anyopaque, request: operation.RequestContext, view: @import("compact_snapshot.zig").View) !metadata_api.AdminSnapshot {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        return svc.planningSnapshot();
+        try request.ensureActive();
+        return switch (view) {
+            .peers => svc.peerSnapshot(),
+            .planning => svc.planningSnapshot(),
+        };
     }
-    fn metadataHttpServicePeerSnapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
-        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        return svc.peerSnapshot();
-    }
+
     fn metadataHttpServiceControlSnapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
         return svc.controlSnapshot();
@@ -2241,30 +2235,18 @@ pub const MetadataHttpServer = struct {
         try server.post(routes.Routes.internal_reallocate, httpx.Handler.bind(self, metadataTriggerReallocate));
     }
 
-    pub fn registerRoutes(self: *MetadataHttpServer, server: *httpx.Server) !void {
+    /// Both hosted catalog engines mount this application surface. Keep
+    /// engine-specific endpoints and the registration backend separate.
+    pub fn registerCatalogRoutes(self: *MetadataHttpServer, server: *httpx.Server) !void {
         try self.registerCatalogSnapshotTransfer(server);
-        try server.post(snapshot_transfer.peer_path, httpx.Handler.bind(self, metadataPeerSnapshotPage));
-        try server.post(snapshot_transfer.planning_path, httpx.Handler.bind(self, metadataPlanningSnapshotPage));
-        try server.get(routes.Routes.health, httpx.Handler.bind(self, metadataHealth));
         try self.registerCatalogHeads(server);
-        // POST prevents intermediary GET caches from bypassing the read-index
-        // barrier that gives this endpoint its meaning.
         try self.registerStoreReadiness(server);
         try self.registerLinearizableAdminSnapshot(server);
         try self.registerProvisioningSnapshot(server);
         try self.registerRestoreStagingAuthority(server);
-        try self.registerAuthoritativeRoutingReads(server);
-        try self.registerCatalogCompatibilityReads(server);
-        try server.post(routes.Routes.internal_graph_publication_journal_readiness, httpx.Handler.bind(self, metadataGraphPublicationJournalReadiness));
-        try server.post(routes.Routes.internal_raft_snapshot_policy, httpx.Handler.bind(self, metadataRaftSnapshotPolicy));
-        try self.registerSourceScopeCapture(server);
-        try self.registerPgPublicationState(server);
-        try self.registerChangefeedState(server);
         try server.post(routes.Routes.internal_routing_change, httpx.Handler.bind(self, metadataRoutingChange));
         try server.post(routes.Routes.internal_routing_authority, httpx.Handler.bind(self, metadataRoutingChange));
         try server.post(routes.Routes.internal_await_route, httpx.Handler.bind(self, metadataAwaitRoute));
-        try self.registerRuntimeTopology(server);
-        try self.registerStatus(server);
         try server.get(routes.Routes.active_transitions, httpx.Handler.bind(self, metadataActiveTransitions));
         try server.get(
             routes.Routes.table_ranges_prefix ++ ":table_id" ++ routes.Routes.table_ranges_suffix,
@@ -2274,19 +2256,34 @@ pub const MetadataHttpServer = struct {
             routes.Routes.group_placement_prefix ++ ":group_id" ++ routes.Routes.group_placement_suffix,
             httpx.Handler.bind(self, metadataGroupPlacement),
         );
+        try self.registerAuthoritativeRoutingReads(server);
+        try self.registerCatalogCompatibilityReads(server);
+        try self.registerSourceScopeCapture(server);
+        try self.registerPgPublicationState(server);
+        try self.registerChangefeedState(server);
+        try self.registerRuntimeTopology(server);
+        try self.registerStatus(server);
         try self.registerNodeLifecycle(server);
-        try self.registerNodeRegistration(server);
         try self.registerStoreReporting(server);
-        try server.postWithBodyLimit(@import("secret_store.zig").publication_path, @import("secret_store.zig").max_forward_bytes, httpx.Handler.bind(self, metadataSecretPublish));
         try self.registerSecretRead(server);
         try self.registerSystemCatalog(server);
         try self.registerSchemaValidation(server);
         try self.registerTableRetirement(server);
         try self.registerScopeRetirement(server);
         try self.registerCatalogPublicationChecks(server);
-        try server.post(routes.Routes.internal_catalog_group_retirement_check, httpx.Handler.bind(self, metadataCatalogGroupRetirementCheck));
         try self.registerReallocation(server);
         try self.registerSchemaProgress(server);
+        try self.registerTableLifecycleMutations(server);
+        try self.registerTableDefinitionMutations(server);
+        try self.registerTableTopologyMutations(server);
+    }
+
+    pub fn registerRoutes(self: *MetadataHttpServer, server: *httpx.Server) !void {
+        try self.registerCatalogRoutes(server);
+        try server.get(routes.Routes.health, httpx.Handler.bind(self, metadataHealth));
+        try server.post(routes.Routes.internal_raft_snapshot_policy, httpx.Handler.bind(self, metadataRaftSnapshotPolicy));
+        try self.registerNodeRegistration(server);
+        try server.postWithBodyLimit(@import("secret_store.zig").publication_path, @import("secret_store.zig").max_forward_bytes, httpx.Handler.bind(self, metadataSecretPublish));
         try server.post(routes.Routes.internal_restore_progress, httpx.Handler.bind(self, metadataUpsertRestoreProgress));
         try server.postWithBodyLimit(
             routes.Routes.internal_restore_progress_sync,
@@ -2304,10 +2301,7 @@ pub const MetadataHttpServer = struct {
         try server.put(extension_path ++ routes.Routes.internal_extension_config_suffix, httpx.Handler.bind(self, metadataConfigureExtension));
 
         const table_path = routes.Routes.internal_tables_prefix ++ ":table_name";
-        try self.registerTableLifecycleMutations(server);
-        try self.registerTableDefinitionMutations(server);
         try server.post(table_path ++ routes.Routes.internal_table_restore_suffix, httpx.Handler.bind(self, metadataRestoreTable));
-        try self.registerTableTopologyMutations(server);
     }
 
     pub fn registerTableTopologyMutations(self: *MetadataHttpServer, server: *httpx.Server) !void {
@@ -2933,6 +2927,7 @@ pub const MetadataHttpServer = struct {
     }
 
     pub fn registerCatalogPublicationChecks(self: *MetadataHttpServer, server: *httpx.Server) !void {
+        try server.post(routes.Routes.internal_catalog_group_retirement_check, httpx.Handler.bind(self, metadataCatalogGroupRetirementCheck));
         try server.post(routes.Routes.internal_catalog_publication_check, httpx.Handler.bind(self, metadataCatalogPublicationCheck));
         try server.post(routes.Routes.internal_catalog_table_publication_check, httpx.Handler.bind(self, metadataCatalogTablePublicationCheck));
     }
@@ -2986,6 +2981,9 @@ pub const MetadataHttpServer = struct {
         try server.post(routes.Routes.internal_store_root_readiness, httpx.Handler.bind(self, metadataStoreRootReadiness));
         try server.post(routes.Routes.internal_store_root_signing_readiness, httpx.Handler.bind(self, metadataStoreRootSigningReadiness));
         try server.post(routes.Routes.internal_schema_reader_readiness, httpx.Handler.bind(self, metadataSchemaReaderReadiness));
+        // POST prevents intermediary GET caches from bypassing the quorum read
+        // barrier that gives this endpoint its meaning.
+        try server.post(routes.Routes.internal_graph_publication_journal_readiness, httpx.Handler.bind(self, metadataGraphPublicationJournalReadiness));
     }
 
     pub fn registerNodeRegistration(self: *MetadataHttpServer, server: *httpx.Server) !void {
@@ -2998,6 +2996,8 @@ pub const MetadataHttpServer = struct {
 
     pub fn registerCatalogSnapshotTransfer(self: *MetadataHttpServer, server: *httpx.Server) !void {
         try server.post(snapshot_transfer.path, httpx.Handler.bind(self, metadataSnapshotPage));
+        try server.post(snapshot_transfer.planning_path, httpx.Handler.bind(self, metadataPlanningSnapshotPage));
+        try server.post(snapshot_transfer.peer_path, httpx.Handler.bind(self, metadataPeerSnapshotPage));
     }
 
     pub fn registerProvisioningSnapshot(self: *MetadataHttpServer, server: *httpx.Server) !void {
@@ -3374,7 +3374,7 @@ pub const MetadataHttpServer = struct {
         };
     }
     fn metadataPeerSnapshotPage(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
-        if (self.source.vtable.peer_snapshot == null) return ctx.status(404).text("unsupported peer view");
+        if (self.source.vtable.compact_snapshot == null) return ctx.status(404).text("unsupported peer view");
         return self.metadataSnapshotPageWithView(ctx, .peers) catch |err| switch (err) {
             error.ResourceRequestTooLarge => ctx.status(413).text("peer view exceeds transfer budget"),
             error.ResourceTemporarilyUnavailable => blk: {
@@ -3387,7 +3387,7 @@ pub const MetadataHttpServer = struct {
     }
 
     fn metadataPlanningSnapshotPage(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
-        if (self.source.vtable.planning_snapshot == null) return ctx.status(404).text("unsupported planning view");
+        if (self.source.vtable.compact_snapshot == null) return ctx.status(404).text("unsupported planning view");
         return self.metadataSnapshotPageWithView(ctx, .planning) catch |err| switch (err) {
             error.ResourceRequestTooLarge => ctx.status(413).text("planning view exceeds transfer budget"),
             error.ResourceTemporarilyUnavailable => blk: {
@@ -3415,12 +3415,10 @@ pub const MetadataHttpServer = struct {
             request.token = try transfer.reserve(self.alloc, platform_time.monotonicNs());
             errdefer transfer.cancel(self.alloc, request.token);
             try requestContext(ctx).ensureActive();
-            var snapshot = if (view == .peers) blk: {
-                if (request.linearizable) _ = try self.source.linearizableHead(requestContext(ctx));
-                break :blk try self.source.vtable.peer_snapshot.?(self.source.ptr);
-            } else if (view == .planning) blk: {
-                if (request.linearizable) _ = try self.source.linearizableHead(requestContext(ctx));
-                break :blk try self.source.vtable.planning_snapshot.?(self.source.ptr);
+            var snapshot = if (view != .catalog) blk: {
+                const context = requestContext(ctx);
+                if (request.linearizable) _ = try self.source.linearizableHead(context);
+                break :blk try self.source.vtable.compact_snapshot.?(self.source.ptr, context, if (view == .peers) .peers else .planning);
             } else if (request.control) blk: {
                 if (request.linearizable) _ = try self.source.linearizableHead(requestContext(ctx));
                 break :blk try self.source.vtable.control_snapshot.?(self.source.ptr);

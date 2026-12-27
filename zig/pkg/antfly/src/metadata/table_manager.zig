@@ -2684,6 +2684,12 @@ fn freeOwnedOptional(alloc: std.mem.Allocator, value: ?[]const u8) void {
     if (value) |bytes| alloc.free(bytes);
 }
 
+/// Planning needs SQL persistence to distinguish native relations. The
+/// schema, index payloads and storage policy stay at the catalog.
+pub fn clonePlanningTable(a: std.mem.Allocator, table: TableRecord) !TableRecord {
+    return cloneTable(a, .{ .table_id = table.table_id, .name = table.name, .sql_persistence = table.sql_persistence });
+}
+
 pub const cloneTable = @import("antfly_local_sources").metadata_local_catalog.cloneTable;
 
 pub fn indexSetDeclaresDag(alloc: std.mem.Allocator, indexes_json: []const u8) !bool {

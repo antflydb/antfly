@@ -523,6 +523,7 @@ pub const CatalogProjectionRequest = union(enum) {
     relation_reconciliation_work: void,
     topology_activation: void,
     report_cursor: u64,
+    planning_tables: void,
     read_control_stores: []const u64,
     owner_readiness: @import("../api.zig").OwnerReadinessRequest,
     decision_admission: @import("../api.zig").DecisionAdmissionRequest,

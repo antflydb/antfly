@@ -143,6 +143,7 @@ pub fn Server(comptime voters: usize) type {
         alloc: std.mem.Allocator,
         host: *Host,
         admin: routes.MetadataHttpServer,
+        routing_watch: @import("service.zig").CatalogRoutingWatch = undefined,
         registration: @import("node_operations.zig").RegistrationBackend,
         http_server: httpx.Server,
         admin_listener: httpx.ListenerTask,
@@ -196,44 +197,24 @@ pub fn Server(comptime voters: usize) type {
             };
             errdefer self.admin.deinit();
             errdefer self.http_server.deinit();
+            const catalog = &host.voter.catalog;
+            try self.routing_watch.attach(a, catalog.peer.log.config.group, catalog.store);
+            errdefer self.routing_watch.detach(catalog.store);
+            catalog.routing_watch = &self.routing_watch;
+            errdefer catalog.routing_watch = null;
             try self.http_server.use(httpx.Middleware.bind("catalog-internal-service-auth", &self.service_auth, ServiceAuth.enforce));
             try self.http_server.post("/internal/v1/catalog/recovery-cut", httpx.Handler.bind(self, recoveryCut));
             try self.http_server.get("/internal/v1/catalog/journal-counters", httpx.Handler.bind(self, journalCounters));
             if (gate != null) try self.http_server.post("/internal/v1/catalog/ranked-sql", httpx.Handler.bind(self, rankedControl));
             try self.http_server.get("/healthz", httpx.Handler.bind(self, health));
             try self.http_server.get("/readyz", httpx.Handler.bind(self, readiness));
-            try self.admin.registerAuthoritativeRoutingReads(&self.http_server);
-            try self.admin.registerCatalogCompatibilityReads(&self.http_server);
-            try self.admin.registerSourceScopeCapture(&self.http_server);
-            try self.admin.registerLinearizableAdminSnapshot(&self.http_server);
-            try self.admin.registerProvisioningSnapshot(&self.http_server);
-            try self.admin.registerRestoreStagingAuthority(&self.http_server);
-            try self.admin.registerCatalogSnapshotTransfer(&self.http_server);
             try routes.MetadataHttpServer.registerNodeRegistrationBackend(&self.http_server, &self.registration);
-            try self.admin.registerNodeLifecycle(&self.http_server);
-            try self.admin.registerReallocation(&self.http_server);
-            try self.admin.registerStoreReadiness(&self.http_server);
-            try self.admin.registerStoreReporting(&self.http_server);
-            try self.admin.registerSchemaProgress(&self.http_server);
-            try self.admin.registerSecretRead(&self.http_server);
-            try self.admin.registerSystemCatalog(&self.http_server);
             if (credentials.restore) |restore| {
                 self.admin.native_recovery = restore.native_recovery;
             }
-            try self.admin.registerSchemaValidation(&self.http_server);
-            try self.admin.registerTableRetirement(&self.http_server);
-            try self.admin.registerScopeRetirement(&self.http_server);
-            try self.admin.registerCatalogPublicationChecks(&self.http_server);
             self.admin.pg_publications = catalog_http.pgPublicationPort(&host.voter.catalog);
-            try self.admin.registerPgPublicationState(&self.http_server);
             self.admin.changefeed_scan = catalog_http.changefeedScan(&host.voter.catalog);
-            try self.admin.registerChangefeedState(&self.http_server);
-            try self.admin.registerCatalogHeads(&self.http_server);
-            try self.admin.registerRuntimeTopology(&self.http_server);
-            try self.admin.registerStatus(&self.http_server);
-            try self.admin.registerTableLifecycleMutations(&self.http_server);
-            try self.admin.registerTableDefinitionMutations(&self.http_server);
-            try self.admin.registerTableTopologyMutations(&self.http_server);
+            try self.admin.registerCatalogRoutes(&self.http_server);
             if (credentials.restore) |restore| try restore.register(restore.ptr, &self.http_server);
             self.peer_listener = try PeerListener.startBounded(a, io, host.router.executor(), peer.host, peer.port, host.voter.catalog.peer.config.max_frame_bytes, routes.catalog_handler_stack_size);
             errdefer self.peer_listener.deinitWithTimeout(0) catch {};
@@ -941,6 +922,8 @@ pub fn Server(comptime voters: usize) type {
             self.http_server.deinit();
             self.admin.deinit();
             self.peer_listener.deinitWithTimeout(deadline.remainingMilliseconds()) catch |err| std.log.err("QuePaxa catalog peer listener shutdown err={s}", .{@errorName(err)});
+            self.host.voter.catalog.routing_watch = null;
+            self.routing_watch.detach(self.host.voter.catalog.store);
             self.host.voter.catalog.replica_transport = null;
             self.host.voter.catalog.ranked_sql = null;
             if (self.ranked_gate) |gate| self.alloc.destroy(gate);

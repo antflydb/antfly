@@ -1278,6 +1278,25 @@ verification also require a current read. File offers, enrollment tickets,
 work pages and cohort attestations retain the store signature and purpose
 checks. Checkpoint authority requires an administrator.
 
+### Catalog routing and discovery
+
+Both metadata processes register [the same catalog routes](../../pkg/antfly/src/metadata/http_server.zig).
+The [compact peer and planning views](../../pkg/antfly/src/metadata/compact_snapshot.zig)
+share placement and store evidence. The peer view supplies registered addresses
+and a revision for worker callbacks. The planning view retains table identity,
+SQL persistence, ranges and merged group status while omitting definitions.
+Neither view replaces a complete admin snapshot.
+
+A routing notification wakes waiters to read the durable cursor. A caller
+that needs proof of absence must also pass the backend's read barrier.
+Graph journal admission returns the active decoder version, metadata group
+and incarnation after checking the membership. A cached activation alone
+cannot authorize publication during quorum loss.
+
+The [paired recovery workload](../../e2e/antfly/test_replication_recovery.py)
+checks these views against full inventory, route ownership and retirement
+checks before and after reopening cold metadata and data majorities.
+
 ### Catalog lifecycle
 
 Both catalog adapters select [the same lifecycle handler](../../pkg/antfly/src/metadata/catalog_lifecycle.zig)

@@ -40,6 +40,7 @@ from replication_recovery_workload import (
     establish_recovery_prefix,
     withhold_recovery_batch_reply,
 )
+from test_catalog_resilience import read_pages
 from test_system_catalog import _committed_sql_catalog_receipt
 
 three_by_three_backup_cluster = backups.three_by_three_backup_cluster
@@ -51,11 +52,7 @@ def test_catalog_agent_job_survives_cold_worker_handoff(three_by_three_backup_cl
     jobs = "/db/v1/agents/research/jobs"
     missing = f"{jobs}/rsj_0123456789abcdef0123456789abcdef"
 
-    def current_owner():
-        if cluster.backend == "quepaxa":
-            return cluster.quepaxa_metadata_work_owner_once()
-        leader = cluster.metadata_leader_id_once(request_timeout_s=2)
-        return None if leader is None else leader - 1
+    current_owner = cluster.metadata_work_owner_once
 
     with requests.Session() as session:
         session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
@@ -348,8 +345,68 @@ def test_large_batch_repairs_a_lagging_cold_voter(three_by_three_backup_cluster)
                 rows.update(marker)
 
 
-def _assert_no_managed_route(cluster, table, table_id):
-    """Ordinary tables must never acquire managed grants or destinations."""
+def _assert_routing_authority(cluster, voter, planned, group_id):
+    """A live table and group stay owned, including after a cold restart."""
+    base = cluster.metadata_admin_urls[voter]
+    table_id = int(planned["table_id"])
+
+    def get(path):
+        response = requests.get(
+            base + "/metadata/v1/" + path,
+            headers=backups.internal_service_headers(),
+            timeout=10,
+        )
+        assert response.status_code == 200, (path, response.text)
+        return response.json()
+
+    assert get("transitions/active") == {"split": [], "merge": []}
+    assert [int(r["group_id"]) for r in get(f"tables/{table_id}/ranges")] == [group_id]
+    placement = get(f"groups/{group_id}/placement")
+    assert {int(r["store_id"]) for r in placement} == set(cluster.data_node_ids)
+
+    def post(path, body):
+        response = requests.post(
+            base + "/internal/" + path,
+            headers={
+                **backups.internal_service_headers(),
+                "X-Antfly-Routing-Remaining-Ms": "5000",
+            },
+            json=body,
+            timeout=8,
+        )
+        assert response.status_code == 200, (path, response.text)
+        return response.json()
+
+    token = post("v1/catalog/routing-token", {})
+    assert token["revision"] > 0
+    ready = post("v1/catalog/graph-publication-journal-readiness", {})
+    assert ready["activated_version"] >= 334
+    assert ready["metadata_group_id"] == token["metadata_group_id"]
+    assert ready["metadata_incarnation"] == token["metadata_incarnation"]
+    prior = {**token, "revision": token["revision"] - 1}
+    change = post("v2/catalog/routing-authority", {"observed_token": prior})
+    assert change["disposition"] == "advanced" and change["changed"]
+    found = post(
+        "v2/catalog/await-route",
+        {"query": {"table_name": planned["name"], "selector": "all_ranges"}},
+    )
+    assert found["disposition"] == "found", found
+    assert found["plan"]["table_id"] == table_id
+    assert [r["group_id"] for r in found["plan"]["groups"]] == [group_id]
+    contract = {
+        "metadata_group_id": token["metadata_group_id"],
+        "metadata_incarnation": token["metadata_incarnation"],
+        "table_name": planned["name"],
+        "group_ids": [group_id],
+    }
+    assert post("v1/catalog/group-retirement-check", contract) == {
+        "group_ids_unowned": False,
+        "table_name_absent": False,
+    }
+
+
+def _assert_catalog_views(cluster, table, table_id):
+    """Check the compact routes and reject managed access to ordinary tables."""
     if cluster.backend == "raft":
         leader = cluster.metadata_leader_id(timeout_s=30)
         assert leader is not None, cluster.debug_logs()
@@ -362,6 +419,31 @@ def _assert_no_managed_route(cluster, table, table_id):
         for shard in catalog["ranges"]
         if int(shard["table_id"]) == table_id
     )
+    # Explicitly request the compact endpoints. A warm gateway cache or
+    # administrative snapshot fallback can otherwise hide a missing route.
+    peers, _ = read_pages(cluster, voter, control=True, view="peers")
+    assert peers["peer_view"] and not peers.get("planning_view")
+    assert any(peers["peer_view_revision"])
+    assert not peers["tables"] and not peers["ranges"]
+
+    def addresses(snapshot):
+        return {
+            (store["node_id"], store["store_id"]): store["api_url"]
+            for store in snapshot["stores"]
+            if store["role"] == "data"
+        }
+
+    assert len(addresses(peers)) == len(cluster.data_procs)
+    assert addresses(peers) == addresses(catalog)
+    plan, _ = read_pages(cluster, voter, control=True, view="planning")
+    assert plan["planning_view"] and not plan.get("peer_view")
+    assert not plan["stores"] and not plan["placement_intents"]
+    (planned,) = (t for t in plan["tables"] if int(t["table_id"]) == table_id)
+    assert not planned["schema_json"] and planned["indexes_json"] == "{}"
+    assert [
+        int(r["group_id"]) for r in plan["ranges"] if int(r["table_id"]) == table_id
+    ] == [group_id]
+    _assert_routing_authority(cluster, voter, planned, group_id)
     target = {"table": table}
     policy = [1] * 16
     reclaim = {
@@ -418,7 +500,7 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
             timeout_s=90,
         ), cluster.debug_logs()
         table_id = int(definition["table_id"])
-        _assert_no_managed_route(cluster, table, table_id)
+        _assert_catalog_views(cluster, table, table_id)
         receipt = backups._batch_cluster_docs_when_writable(
             cluster, session, table, inserts=INITIAL_ROWS
         )
@@ -496,7 +578,7 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
 
         cluster.restart_cold_majority(metadata=True, voters=survivors)
         cluster.restart_cold_majority(metadata=False, voters=survivors)
-        _assert_no_managed_route(cluster, table, table_id)
+        _assert_catalog_views(cluster, table, table_id)
         for voter in survivors:
             if identified_reply is not None:
                 _assert_identified_replay(

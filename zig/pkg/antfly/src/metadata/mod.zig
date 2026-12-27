@@ -18,6 +18,7 @@ const std = @import("std");
 pub const storage = @import("storage/mod.zig");
 pub const runtime = @import("runtime.zig");
 pub const api = @import("api.zig");
+pub const CatalogRoutingWatch = @import("service.zig").CatalogRoutingWatch;
 pub const authority = @import("authority.zig");
 pub const agent_placement = @import("agent_placement.zig");
 pub const NodeRegistration = @import("node_operations.zig").Registration;

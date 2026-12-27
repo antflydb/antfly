@@ -3650,6 +3650,13 @@ class ThreeByThreeBackupCluster:
             ready_when=lambda value: value is not None,
         )
 
+    def metadata_work_owner_once(self, *, request_timeout_s: float = 2.0) -> int | None:
+        """Return the current zero-based catalog worker, or None during handoff."""
+        if self.backend == "quepaxa":
+            return self.quepaxa_metadata_work_owner_once()
+        leader = self.metadata_leader_id_once(request_timeout_s=request_timeout_s)
+        return None if leader is None else leader - 1
+
     def wait_for_metadata_work_owner(self, *, timeout_s: float = 30.0) -> int:
         """Return the zero-based catalog worker index, including on a live majority."""
         if self.backend == "quepaxa":
@@ -5765,13 +5772,17 @@ def _exercise_online_document_merge(
     return table_name
 
 
-def _quepaxa_backend(*, test_id="quepaxa", **options):
+def _quepaxa_backend(*values, test_id="quepaxa", marks=(), **options):
     return pytest.param(
         {"backend": "quepaxa", **options},
+        *values,
         id=test_id,
-        marks=pytest.mark.skipif(
-            os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
-            reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+        marks=(
+            pytest.mark.skipif(
+                os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+                reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+            ),
+            *marks,
         ),
     )
 

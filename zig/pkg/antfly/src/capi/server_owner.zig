@@ -3085,6 +3085,10 @@ pub fn metadataApplyStoreProjection(
                     const value = handle.store.ownerReadinessTransitions(a, group_id, input, budget) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
+                .planning_tables => {
+                    const value = handle.store.listPlanningTables(a, group_id) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, value);
+                },
                 .read_control_stores => |groups| {
                     const value = handle.store.readControlStores(a, group_id, groups) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);

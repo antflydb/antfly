@@ -7138,14 +7138,54 @@ fn catalogRoutingChangeResult(
 
 const catalog_routing_confirmation_reserve_ns: u64 = 25 * std.time.ns_per_ms;
 
+/// A hosted catalog without a local reconciliation loop subscribes only
+/// to durable routing changes. The notification is advisory. The cursor
+/// and, when requested, the backend's read barrier establish the result.
+pub const CatalogRoutingWatch = struct {
+    signal: LifecycleSignal,
+    group: u64,
+    registration: metadata_storage.apply_store.LifecycleListenerRegistration,
+
+    pub fn attach(self: *@This(), alloc: std.mem.Allocator, group: u64, store: *metadata_storage.ApplyStore) !void {
+        self.* = .{ .signal = .init(alloc), .group = group, .registration = undefined };
+        errdefer self.signal.deinit();
+        self.registration = try store.addLifecycleListeners(
+            .{ .ptr = self, .vtable = &.{ .on_projection_signal = observe } },
+            .{ .ptr = self, .vtable = &.{ .matches_key = noKeys, .on_committed_key = unusedKey } },
+        );
+    }
+
+    pub fn detach(self: *@This(), store: *metadata_storage.ApplyStore) void {
+        if (!store.removeLifecycleListeners(self.registration)) unreachable;
+        self.signal.deinit();
+    }
+
+    fn observe(ptr: *anyopaque, event: metadata_storage.apply_store.ProjectionSignal) void {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        if (self.group == event.metadata_group_id and projectionSignalChangesCatalog(event.kind))
+            self.signal.notify(null);
+    }
+
+    fn noKeys(_: *anyopaque, _: metadata_storage.apply_store.CommittedKeySignal) bool {
+        return false;
+    }
+
+    fn unusedKey(_: *anyopaque, _: metadata_storage.apply_store.CommittedKeySignal) void {
+        unreachable;
+    }
+
+    pub fn wait(self: *@This(), session: anytype, observed: metadata_api.CatalogRoutingChangeToken, deadline_ns: u64, confirm_absence: bool) !metadata_api.CatalogRoutingChangeResult {
+        return waitForCatalogRoutingChangeImpl(session, &self.signal, observed, deadline_ns, confirm_absence);
+    }
+};
+
 fn waitForCatalogRoutingChangeImpl(
-    comptime Service: type,
-    svc: *Service,
+    svc: anytype,
+    lifecycle_signal: *LifecycleSignal,
     observed_token: metadata_api.CatalogRoutingChangeToken,
     deadline_ns: u64,
     confirm_absence: bool,
 ) !metadata_api.CatalogRoutingChangeResult {
-    try svc.ensureLifecycleListenerRegistered();
     const started_ns = platform_time.monotonicNs();
     if (started_ns >= deadline_ns) return error.CatalogRoutingSnapshotTimeout;
     const watch_deadline_ns = if (confirm_absence) blk: {
@@ -7161,30 +7201,28 @@ fn waitForCatalogRoutingChangeImpl(
         }
         const now_ns = platform_time.monotonicNs();
         if (now_ns >= watch_deadline_ns) break;
-        const signal = svc.lifecycle_signal.snapshot(null);
+        const signal = lifecycle_signal.snapshot(null);
         const after_capture = try svc.catalogRoutingChangeToken();
         if (catalogRoutingDisposition(observed_token, after_capture)) |disposition| {
             return catalogRoutingChangeResult(after_capture, disposition);
         }
         const wait_started_ns = platform_time.monotonicNs();
         if (wait_started_ns >= watch_deadline_ns) break;
-        svc.lifecycle_signal.wait(signal, watch_deadline_ns - wait_started_ns);
+        lifecycle_signal.wait(signal, watch_deadline_ns - wait_started_ns);
     }
 
-    if (!confirm_absence) {
-        return catalogRoutingChangeResult(try svc.catalogRoutingChangeToken(), .unchanged);
+    if (confirm_absence) {
+        svc.ensureLinearizableReadWithContext(.{ .deadline_ns = deadline_ns }) catch |err| switch (err) {
+            error.DeadlineExceeded,
+            error.MetadataLinearizableReadTimeout,
+            => return error.CatalogRoutingSnapshotTimeout,
+            else => return err,
+        };
     }
-    svc.ensureLinearizableReadWithContext(.{ .deadline_ns = deadline_ns }) catch |err| switch (err) {
-        error.DeadlineExceeded,
-        error.MetadataLinearizableReadTimeout,
-        => return error.CatalogRoutingSnapshotTimeout,
-        else => return err,
-    };
-    const authoritative = try svc.catalogRoutingChangeToken();
-    return catalogRoutingChangeResult(
-        authoritative,
-        catalogRoutingDisposition(observed_token, authoritative) orelse .unchanged,
-    );
+    // A publication may race the final timed wait. Classify the actual
+    // token returned to the caller, even on an observational probe.
+    const final = try svc.catalogRoutingChangeToken();
+    return catalogRoutingChangeResult(final, catalogRoutingDisposition(observed_token, final) orelse .unchanged);
 }
 
 fn projectionSignalChangesProjectedCore(kind: metadata_storage.raft_apply_store.ProjectionSignalKind) bool {
@@ -8256,18 +8294,7 @@ const TransitionPlacementKey = struct {
     store_id: u64,
 };
 
-const TransitionReadinessInputs = struct {
-    store_view: StoreReadView,
-    stores: []const metadata_table_manager.StoreRecord,
-    placement_intents: []raft_reconciler.PlacementIntent,
-
-    pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
-        self.store_view.deinit(alloc);
-        for (self.placement_intents) |intent| raft_reconciler.freeIntentOwned(alloc, intent);
-        alloc.free(self.placement_intents);
-        self.* = undefined;
-    }
-};
+const compact_snapshot = @import("compact_snapshot.zig");
 
 const ProjectedCoreSnapshotDiagnostics = struct {
     cached: bool = false,
@@ -8395,7 +8422,6 @@ const LocalTransitionInputs = struct {
 // A read view owns only a small array of descriptors and retained immutable
 // store leaves. Publication/removal cannot invalidate an in-flight consumer.
 const StoreReadView = struct {
-    owned_records: bool = false,
     stores: []metadata_table_manager.StoreRecord,
     leases: []*StoreProjectionLease,
 
@@ -8422,7 +8448,6 @@ const StoreReadView = struct {
     }
 
     pub fn deinit(self: *StoreReadView, alloc: std.mem.Allocator) void {
-        if (self.owned_records) for (self.stores) |record| metadata_table_manager.freeStore(alloc, record);
         for (self.leases) |lease| lease.release(alloc);
         alloc.free(self.leases);
         alloc.free(self.stores);
@@ -9197,7 +9222,8 @@ pub const MetadataService = struct {
         deadline_ns: u64,
         confirm_absence: bool,
     ) !metadata_api.CatalogRoutingChangeResult {
-        return try waitForCatalogRoutingChangeImpl(MetadataService, self, observed_token, deadline_ns, confirm_absence);
+        try self.ensureLifecycleListenerRegistered();
+        return waitForCatalogRoutingChangeImpl(self, &self.lifecycle_signal, observed_token, deadline_ns, confirm_absence);
     }
 
     pub fn setLifecycleReconcileHook(self: *MetadataService, hook: ?LifecycleReconcileHook) void {
@@ -12011,7 +12037,8 @@ pub const MetadataHttpService = struct {
         deadline_ns: u64,
         confirm_absence: bool,
     ) !metadata_api.CatalogRoutingChangeResult {
-        return try waitForCatalogRoutingChangeImpl(MetadataHttpService, self, observed_token, deadline_ns, confirm_absence);
+        try self.ensureLifecycleListenerRegistered();
+        return waitForCatalogRoutingChangeImpl(self, &self.lifecycle_signal, observed_token, deadline_ns, confirm_absence);
     }
 
     pub fn setLifecycleReconcileHook(self: *MetadataHttpService, hook: ?LifecycleReconcileHook) void {
@@ -15709,25 +15736,10 @@ pub const MetadataHttpService = struct {
         };
     }
 
-    /// Planning deliberately omits heavy schema/index payloads, but native
-    /// execution class is part of routing identity, not optional display data.
-    fn clonePlanningTable(a: std.mem.Allocator, table: metadata_table_manager.TableRecord) !metadata_table_manager.TableRecord {
-        return metadata_table_manager.cloneTable(a, .{ .table_id = table.table_id, .name = table.name, .sql_persistence = table.sql_persistence });
-    }
-
     pub fn planningSnapshot(self: *MetadataHttpService) !metadata_api.AdminSnapshot {
         var inputs = try self.captureTransitionReadinessInputs();
         defer inputs.deinit(self.alloc);
-        var snapshot: metadata_api.AdminSnapshot = .{
-            .planning_view = true,
-            .status = try self.metadataStatus(),
-            .tables = &.{},
-            .ranges = &.{},
-            .stores = &.{},
-            .placement_intents = &.{},
-            .split_transitions = &.{},
-            .merge_transitions = &.{},
-        };
+        var snapshot = compact_snapshot.init(.planning, try self.metadataStatus());
         errdefer self.freeAdminSnapshot(&snapshot);
         const lease = lease: {
             self.lockComponents();
@@ -15745,33 +15757,21 @@ pub const MetadataHttpService = struct {
             tables.deinit(self.alloc);
         }
         try tables.ensureTotalCapacity(self.alloc, source.tables.len);
-        for (source.tables) |table| tables.appendAssumeCapacity(try clonePlanningTable(self.alloc, table));
+        for (source.tables) |table| tables.appendAssumeCapacity(try metadata_table_manager.clonePlanningTable(self.alloc, table));
         snapshot.tables = try tables.toOwnedSlice(self.alloc);
         // Ownership transferred; an error later must not free the table array twice.
         tables = .empty;
         snapshot.ranges = try cloneProjectedRangesOwned(self.alloc, source.ranges);
-        snapshot.merged_group_statuses = try metadata_state.mergeHealthyGroupStatuses(self.alloc, snapshot.tables, snapshot.ranges, inputs.placement_intents, &.{}, inputs.stores, &.{}, &.{}, &.{}, &.{});
+        try inputs.finish(self.alloc, &snapshot);
         return snapshot;
     }
 
     pub fn peerSnapshot(self: *MetadataHttpService) !metadata_api.AdminSnapshot {
         var inputs = try self.captureTransitionReadinessInputs();
         defer inputs.deinit(self.alloc);
-        var snapshot: metadata_api.AdminSnapshot = .{
-            .peer_view = true,
-            .status = try self.metadataStatus(),
-            .tables = &.{},
-            .ranges = &.{},
-            .stores = &.{},
-            .placement_intents = &.{},
-            .split_transitions = &.{},
-            .merge_transitions = &.{},
-        };
+        var snapshot = compact_snapshot.init(.peers, try self.metadataStatus());
         errdefer self.freeAdminSnapshot(&snapshot);
-        snapshot.stores = try cloneProjectedStoresOwned(self.alloc, inputs.stores);
-        snapshot.placement_intents = try cloneProjectedPlacementIntentsOwned(self.alloc, inputs.placement_intents);
-        snapshot.merged_group_statuses = try metadata_state.mergeHealthyGroupStatuses(self.alloc, &.{}, &.{}, snapshot.placement_intents, &.{}, snapshot.stores, &.{}, &.{}, &.{}, &.{});
-        snapshot.peer_view_revision = try @import("peer_view.zig").revision(self.alloc, snapshot);
+        try inputs.finish(self.alloc, &snapshot);
         return snapshot;
     }
 
@@ -15906,7 +15906,7 @@ pub const MetadataHttpService = struct {
         return error.MetadataProjectionAdvanced;
     }
 
-    fn captureTransitionReadinessInputs(self: *MetadataHttpService) !TransitionReadinessInputs {
+    fn captureTransitionReadinessInputs(self: *MetadataHttpService) !compact_snapshot.Inputs {
         const intents = blk: {
             self.lockComponents();
             defer self.unlockComponents();
@@ -15914,12 +15914,8 @@ pub const MetadataHttpService = struct {
             break :blk try cloneProjectedPlacementIntentsOwned(self.alloc, core.placement_intents);
         };
         errdefer self.freeProjectedPlacementIntents(self.alloc, intents);
-        const ids = try self.alloc.alloc(u64, intents.len);
-        defer self.alloc.free(ids);
-        for (intents, ids) |intent, *id| id.* = intent.record.group_id;
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
-        const stores = try store.readControlStores(self.alloc, self.metadata_group_id, ids);
-        return .{ .stores = stores, .store_view = .{ .stores = stores, .leases = &.{}, .owned_records = true }, .placement_intents = intents };
+        return compact_snapshot.Inputs.capture(self.alloc, store, self.metadata_group_id, intents);
     }
 
     pub fn validatePublication(self: *MetadataHttpService, contract: metadata_api.CatalogPublicationContract) !bool {
@@ -28054,11 +28050,11 @@ test "SQL relation lifetime compact planning preserves native execution class an
     const a = std.testing.allocator;
     const p: @import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor = .{ .kind = .unlogged, .owner_node_id = 9, .owner_store_id = 11, .generation_instance = @splat(1), .data_generation = 1 };
     const original: metadata_table_manager.TableRecord = .{ .table_id = 7, .name = "native_planning", .schema_json = "heavy", .sql_persistence = p };
-    const native = try MetadataHttpService.clonePlanningTable(a, original);
+    const native = try metadata_table_manager.clonePlanningTable(a, original);
     defer metadata_table_manager.freeTable(a, native);
     try std.testing.expect(native.sql_persistence.?.eql(p));
     try std.testing.expectEqualStrings("", native.schema_json);
-    const ordinary = try MetadataHttpService.clonePlanningTable(a, .{ .table_id = 8, .name = "ordinary" });
+    const ordinary = try metadata_table_manager.clonePlanningTable(a, .{ .table_id = 8, .name = "ordinary" });
     defer metadata_table_manager.freeTable(a, ordinary);
     try std.testing.expect(ordinary.sql_persistence == null);
 }

@@ -19,6 +19,7 @@ const ProofPolicy = @import("hybrid_proof.zig").Policy;
 const GroupFloor = @import("hybrid_proof.zig").GroupFloor;
 const platform_time = @import("antfly_platform").time;
 const api = @import("api.zig");
+const compact_snapshot = @import("compact_snapshot.zig");
 const AdminSnapshotSource = @import("admin_snapshot_source.zig");
 const http = @import("http_server.zig");
 const operation = @import("antfly_local_sources").api_operation;
@@ -264,6 +265,15 @@ fn AdapterFor(comptime Group: type) type {
             return matchesPublication(raw, contract);
         }
 
+        fn validateGroupRetirement(raw: *anyopaque, contract: api.CatalogGroupRetirementContract) !api.CatalogGroupRetirementValidation {
+            const self: *Group = @ptrCast(@alignCast(raw));
+            var view = try snapshot(self, null, .{}, false);
+            defer freeSnapshot(self, &view);
+            var index = try api.CatalogProjectionIndex.init(self.peer.alloc, view.tables, view.ranges);
+            defer index.deinit(self.peer.alloc);
+            return index.validateGroupRetirement(contract, view.metadata_group_id, view.metadata_incarnation);
+        }
+
         fn observedTableSnapshot(raw: *anyopaque, name: []const u8, deadline_ns: ?u64) !api.CatalogRoutingSnapshot {
             return tableSnapshot(raw, name, .{ .deadline_ns = deadline_ns });
         }
@@ -315,6 +325,17 @@ fn AdapterFor(comptime Group: type) type {
         fn token(raw: *anyopaque, request: operation.RequestContext) !api.CatalogRoutingChangeToken {
             const self: *Group = @ptrCast(@alignCast(raw));
             try read(self, request);
+            return localRoutingToken(self);
+        }
+
+        fn waitForRoutingChange(raw: *anyopaque, observed: api.CatalogRoutingChangeToken, deadline_ns: u64, confirm_absence: bool) !api.CatalogRoutingChangeResult {
+            const self: *Group = @ptrCast(@alignCast(raw));
+            const watch = self.routing_watch orelse return error.MetadataSnapshotUnavailable;
+            var session = CatalogMutation.init(self, .{ .deadline_ns = deadline_ns });
+            return watch.wait(&session, observed, deadline_ns, confirm_absence);
+        }
+
+        fn localRoutingToken(self: *Group) !api.CatalogRoutingChangeToken {
             const cfg = self.peer.log.config;
             const point = try self.store.captureCatalogCursor(cfg.group);
             if (!std.meta.eql(point.metadata_incarnation, cfg.incarnation)) return error.MetadataSnapshotUnavailable;
@@ -364,6 +385,10 @@ fn AdapterFor(comptime Group: type) type {
             pub fn acquireCatalogWork(self: *@This(), request: operation.RequestContext) !WorkToken {
                 try request.ensureActive();
                 return self.group.localWork() orelse error.NotLeader;
+            }
+
+            pub fn catalogRoutingChangeToken(self: *@This()) !api.CatalogRoutingChangeToken {
+                return localRoutingToken(self.group);
             }
 
             pub fn catalogReplicaTransport(self: *@This()) !@import("managed_cohort_coordinator.zig").ReplicaTransport {
@@ -599,6 +624,7 @@ fn AdapterFor(comptime Group: type) type {
                 // The voter rechecks the live membership before publishing it.
                 if (!restore_binding and !@import("catalog_lifecycle.zig").supportsDecoder(required_version) and !Catalog.isProofDecoder(required_version) and !source_payload and required_version != topology_protocol.graph_definition_version and
                     required_version != Catalog.graph_topology_version and required_version != Catalog.graph_receipt_topology_version and
+                    required_version != topology_protocol.graph_publication_journal_version and
                     required_version != topology_protocol.graph_unadmitted_abort_version and
                     required_version != topology_protocol.graph_history_completion_version and
                     required_version != topology_protocol.relational_retirement_retry_version and
@@ -2185,12 +2211,18 @@ fn AdapterFor(comptime Group: type) type {
         }
 
         fn storeDecoderReadiness(comptime required_version: u16) *const fn (*anyopaque, operation.RequestContext) anyerror!api.StoreDecoderReadiness {
+            return decoderReadiness(required_version, api.StoreDecoderReadiness);
+        }
+
+        fn decoderReadiness(comptime required_version: u16, comptime Result: type) *const fn (*anyopaque, operation.RequestContext) anyerror!Result {
             return struct {
-                fn call(raw: *anyopaque, request: operation.RequestContext) !api.StoreDecoderReadiness {
+                fn call(raw: *anyopaque, request: operation.RequestContext) !Result {
                     const self: *Group = @ptrCast(@alignCast(raw));
                     var session = CatalogMutation.init(self, request);
                     try session.ensureLinearizableReadWithContext(request);
-                    return .{ .activated_version = try session.ensureDecoderActivation(required_version) };
+                    const activated = try session.ensureDecoderActivation(required_version);
+                    const cfg = self.peer.log.config;
+                    return api.decoderReadinessResult(Result, activated, cfg.group, cfg.incarnation orelse return error.MetadataIncarnationUnavailable);
                 }
             }.call;
         }
@@ -2448,6 +2480,8 @@ fn AdapterFor(comptime Group: type) type {
         const AdminCapture = struct {
             group: *Group,
             budget: RoutingBudget,
+            compact: ?compact_snapshot.View = null,
+            inputs: ?compact_snapshot.Inputs = null,
             result: ?api.AdminSnapshot = null,
 
             pub fn open(self: *@This(), index: u64) !void {
@@ -2458,7 +2492,25 @@ fn AdapterFor(comptime Group: type) type {
                 // cancellation hooks that may acquire other storage locks.
                 var capture_budget = self.budget;
                 capture_budget.cancellation = .none;
-                self.result = try api.captureSnapshotProjection(self.group.peer.alloc, try activatedSnapshotSource(self.group, index), capture_budget);
+                const source = try activatedSnapshotSource(self.group, index);
+                const a = self.group.peer.alloc;
+                const view = self.compact orelse {
+                    self.result = try api.captureSnapshotProjection(a, source, capture_budget);
+                    return;
+                };
+                try capture_budget.checkpoint();
+                self.result = compact_snapshot.init(view, try source.status());
+                const intents = try source.listProjectedPlacementIntents(a);
+                self.inputs = compact_snapshot.Inputs.capture(a, source.store, cfg.group, intents) catch |err| {
+                    source.freeProjectedPlacementIntents(a, intents);
+                    return err;
+                };
+                if (view == .planning) {
+                    try capture_budget.checkpoint();
+                    self.result.?.tables = try source.store.listPlanningTables(a, cfg.group);
+                    try capture_budget.checkpoint();
+                    self.result.?.ranges = try source.listProjectedRanges(a);
+                }
             }
         };
 
@@ -2480,12 +2532,28 @@ fn AdapterFor(comptime Group: type) type {
         }
 
         fn adminSnapshotAtCut(self: *Group, request: operation.RequestContext, cut: ?*?Catalog.ReadCut) !api.AdminSnapshot {
-            var capture: AdminCapture = .{ .group = self, .budget = try budget(request) };
+            return captureSnapshot(self, request, cut, null);
+        }
+
+        fn compactSnapshot(raw: *anyopaque, request: operation.RequestContext, view: compact_snapshot.View) !api.AdminSnapshot {
+            const self: *Group = @ptrCast(@alignCast(raw));
+            return captureSnapshot(self, request, null, view);
+        }
+
+        fn captureSnapshot(self: *Group, request: operation.RequestContext, cut: ?*?Catalog.ReadCut, compact: ?compact_snapshot.View) !api.AdminSnapshot {
+            var capture: AdminCapture = .{ .group = self, .budget = try budget(request), .compact = compact };
+            defer if (capture.inputs) |*inputs| inputs.deinit(self.peer.alloc);
             errdefer if (capture.result) |*owned| freeAdminSnapshot(self, owned);
             const observed = try runRequest(Catalog.ReadCut, self, request, captureCatalog, .{ self, &capture });
             const result = &capture.result.?;
-            self.embedding_activity_cache.overlay(self.peer.alloc, result.stores, platform_time.monotonicNs());
-            try api.finishSnapshot(self.peer.alloc, result, capture.budget);
+            if (capture.inputs) |*inputs| {
+                try capture.budget.checkpoint();
+                try inputs.finish(self.peer.alloc, result);
+                try capture.budget.checkpoint();
+            } else {
+                self.embedding_activity_cache.overlay(self.peer.alloc, result.stores, platform_time.monotonicNs());
+                try api.finishSnapshot(self.peer.alloc, result, capture.budget);
+            }
             if (cut) |out| out.* = observed;
             return result.*;
         }
@@ -2552,11 +2620,13 @@ pub fn adminSource(group: anytype) http.AdminSource {
             .provisioning_snapshot = Adapter.provisioningSnapshot,
             .restore_staging_authority = Adapter.restoreStagingAuthority,
             .admin_snapshot = Adapter.adminSnapshot,
+            .compact_snapshot = Adapter.compactSnapshot,
             .control_snapshot = Adapter.adminSnapshot,
             .linearizable_snapshot = Adapter.linearizableAdminSnapshot,
             .ensure_store_root_readiness = Adapter.storeDecoderReadiness(topology_protocol.privacy_version),
             .ensure_store_root_signing_readiness = Adapter.storeDecoderReadiness(topology_protocol.store_root_signing_decoder_version),
             .ensure_schema_reader_readiness = Adapter.storeDecoderReadiness(topology_protocol.clock_defaults_reader_version),
+            .ensure_graph_publication_journal_readiness = Adapter.decoderReadiness(topology_protocol.graph_publication_journal_version, api.GraphPublicationJournalReadiness),
             .free_admin_snapshot = Adapter.freeAdminSnapshot,
             .table_routing_snapshot = Adapter.observedTableSnapshot,
             .privacy_policy_binding = Adapter.privacyPolicyBinding,
@@ -2565,6 +2635,8 @@ pub fn adminSource(group: anytype) http.AdminSource {
             .linearizable_table_routing_snapshot = Adapter.tableSnapshot,
             .linearizable_table_projection = Adapter.tableProjection,
             .linearizable_routing_token = Adapter.token,
+            .wait_for_routing_change = Adapter.waitForRoutingChange,
+            .validate_group_retirement = Adapter.validateGroupRetirement,
             .free_routing_snapshot = Adapter.freeSnapshot,
             .owner_readiness = Adapter.ownerReadiness,
             .decision_admission = Adapter.decisionAdmission,

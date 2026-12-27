@@ -279,6 +279,23 @@ pub const GraphPublicationJournalReadiness = struct {
     metadata_incarnation: @import("antfly_local_sources").metadata_incarnation.MetadataClusterIncarnation,
 };
 
+/// Derive the wire receipt only after the engine has validated the
+/// activation against the current membership and catalog incarnation.
+pub fn decoderReadinessResult(
+    comptime Result: type,
+    activated: u16,
+    group: u64,
+    incarnation: @FieldType(GraphPublicationJournalReadiness, "metadata_incarnation"),
+) Result {
+    if (Result == GraphPublicationJournalReadiness) return .{
+        .activated_version = activated,
+        .metadata_group_id = group,
+        .metadata_incarnation = incarnation,
+    };
+    if (Result == StoreDecoderReadiness) return .{ .activated_version = activated };
+    @compileError("unsupported decoder readiness result");
+}
+
 pub const AdminSnapshot = struct {
     /// Compact observational peer view. Never substitutes for a catalog view.
     peer_view: bool = false,

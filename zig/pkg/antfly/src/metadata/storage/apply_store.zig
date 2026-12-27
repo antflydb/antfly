@@ -41045,6 +41045,36 @@ pub const ApplyStore = struct {
         return try self.listTablesTxn(alloc, &txn, group_id);
     }
 
+    /// Borrow each framed value while visiting the table index. A compact
+    /// planning request must not allocate the complete schema for every row.
+    pub fn listPlanningTables(self: *ApplyStore, a: std.mem.Allocator, group: u64) ![]metadata.TableRecord {
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var prefix_buf: [128]u8 = undefined;
+        const prefix = try tablePrefixForGroup(&prefix_buf, group);
+        var cursor = try txn.openCursor();
+        defer cursor.close();
+        var records: std.ArrayListUnmanaged(metadata.TableRecord) = .empty;
+        errdefer {
+            for (records.items) |record| metadata_table_manager.freeTable(a, record);
+            records.deinit(a);
+        }
+        var entry = try cursor.seekAtOrAfter(prefix);
+        while (entry) |kv| : (entry = try cursor.next()) {
+            if (!std.mem.startsWith(u8, kv.key, prefix)) break;
+            const identity = try borrowTableProjection(kv.value, .snapshot_policy);
+            var key_buf: [160]u8 = undefined;
+            if (!std.mem.eql(u8, kv.key, try tableKeyForGroup(&key_buf, group, identity.table_id))) return error.InvalidMetadataRecord;
+            try records.ensureUnusedCapacity(a, 1);
+            records.appendAssumeCapacity(try metadata_table_manager.clonePlanningTable(a, .{
+                .table_id = identity.table_id,
+                .name = identity.name,
+                .sql_persistence = identity.sql_persistence,
+            }));
+        }
+        return records.toOwnedSlice(a);
+    }
+
     /// The cursor lends record bytes; only identities survive each cursor step.
     /// Catalog DDL must not copy every table's schema into the apply arena.
     fn listPhysicalTableIdentities(alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn, group_id: u64, mode: TableProjectionMode) ![]system_catalog.PhysicalTable {

@@ -12,7 +12,7 @@ fn metadataApplied(ctx: *anyopaque, id: u64) !u64 {
     return if (try store.latestCheckpoint(id)) |checkpoint| checkpoint.commit_index else 0;
 }
 
-test "journal proposal counters distinguish stale cuts from proposal conflicts" {
+test "QuePaxa HTTP journal proposal counters distinguish stale cuts from proposal conflicts" {
     var counters: antfly.metadata.quepaxa_catalog.JournalCounters = .{};
     const before = counters.snapshot();
     counters.record(.superseded);
@@ -291,6 +291,48 @@ test "QuePaxa HTTP managed publication requires an authorized cut and every vote
     try second_store.managedTableGrantControl(group, next.advance_managed_table_grants, true);
 }
 
+test "QuePaxa HTTP graph journal readiness certifies the current voter set and requires a live quorum" {
+    const fixture = @import("http_cluster.zig");
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const version = antfly.metadata.topology_protocol.graph_publication_journal_version;
+    const group = 41;
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(group, catalog.application_id, true, fixture.members, null, null, @splat('4'));
+    defer cluster.deinit();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/graph-journal", .{cluster.dir.sub_path});
+    defer a.free(path);
+    var store = try MetadataStore.init(a, .{ .root_dir = path });
+    defer store.deinit();
+    var first = try catalog.Group(fixture.Group).open(&cluster.peers[0], &store, .enroll);
+    try first.activate();
+    const source = antfly.metadata.quepaxa_catalog_http.adminSource(&first);
+    for (&cluster.peers, 0..) |*peer, index| {
+        peer.mutex.lockUncancelable(peer.io);
+        defer peer.mutex.unlock(peer.io);
+        peer.config.decoder_version = if (index == 2) version - 1 else version;
+    }
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, source.ensureGraphPublicationJournalReadiness(.{}));
+    try std.testing.expectEqual(null, try store.topologyActivation(group));
+    {
+        const last = &cluster.peers[2];
+        last.mutex.lockUncancelable(last.io);
+        defer last.mutex.unlock(last.io);
+        last.config.decoder_version = version;
+    }
+    const ready = try source.ensureGraphPublicationJournalReadiness(.{});
+    try std.testing.expectEqual(version, ready.activated_version);
+    try std.testing.expectEqual(group, ready.metadata_group_id);
+    try std.testing.expectEqualDeep(first.topologyActivation(version), (try store.topologyActivation(group)).?);
+    try std.testing.expectEqualDeep(first.topologyActivation(version).incarnation, ready.metadata_incarnation);
+    const activated = try first.readCut();
+    try std.testing.expectEqualDeep(ready, try source.ensureGraphPublicationJournalReadiness(.{}));
+    try std.testing.expectEqual(activated.index, (try first.readCut()).index);
+    cluster.stop(1);
+    cluster.stop(2);
+    first.max_rounds = 2;
+    try std.testing.expectError(error.MetadataSnapshotUnavailable, source.ensureGraphPublicationJournalReadiness(.{}));
+}
+
 test "QuePaxa HTTP managed routing and enrollment reads require admin and a live quorum" {
     const fixture = @import("http_cluster.zig");
     const catalog = antfly.metadata.quepaxa_catalog;
@@ -308,6 +350,8 @@ test "QuePaxa HTTP managed routing and enrollment reads require admin and a live
     var first = try catalog.Group(fixture.Group).open(&cluster.peers[0], &store, .enroll);
     try first.activate();
     const source = adapter.adminSource(&first);
+    const compact = source.vtable.compact_snapshot orelse return error.MissingCompactSnapshot;
+    try std.testing.expectError(error.DeadlineExceeded, compact(source.ptr, .{ .deadline_ns = 0 }, .peers));
     const call = source.vtable.system_catalog.?;
     const admin: antfly.public_api.operation.RequestContext = .{ .setting_admin = true };
     const Call = adapter.TestDriver.catalogCall;
@@ -356,10 +400,27 @@ test "QuePaxa HTTP managed routing and enrollment reads require admin and a live
         try std.testing.expectError(error.Forbidden, call(source.ptr, tmp, .{}, query.*));
         try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, call(source.ptr, tmp, admin, query.*));
     }
+    var watch: antfly.metadata.CatalogRoutingWatch = undefined;
+    try watch.attach(a, group, &store);
+    first.routing_watch = &watch;
+    defer {
+        first.routing_watch = null;
+        watch.detach(&store);
+    }
+    const observed = try source.vtable.linearizable_routing_token.?(source.ptr, .{});
     try std.testing.expectEqual(@as(u64, 0), first.system_catalog_proposals.snapshot().committed);
     cluster.stop(1);
     cluster.stop(2);
     first.max_rounds = 2;
+    // An applied cursor can serve an observational probe. It cannot
+    // confirm that a table is absent on the surviving majority.
+    try std.testing.expectEqual(.unchanged, (try source.waitForRoutingChange(observed, antfly.platform_time.monotonicNs() + 5 * std.time.ns_per_ms, false)).disposition.?);
+    if (source.waitForRoutingChange(observed, antfly.platform_time.monotonicNs() + 100 * std.time.ns_per_ms, true)) |_| return error.UnconfirmedRoutingAbsence else |err| switch (err) {
+        error.MetadataSnapshotUnavailable, error.CatalogRoutingSnapshotTimeout => {},
+        else => return err,
+    }
+    try std.testing.expectError(error.MetadataSnapshotUnavailable, compact(source.ptr, .{}, .peers));
+    try std.testing.expectError(error.MetadataSnapshotUnavailable, compact(source.ptr, .{}, .planning));
     try std.testing.expectError(error.Forbidden, call(source.ptr, tmp, .{}, checkpoint));
     try std.testing.expectError(error.MetadataSnapshotUnavailable, call(source.ptr, tmp, admin, attestation));
     for (&signed_reads) |*query| {
@@ -1308,6 +1369,40 @@ test "QuePaxa HTTP metadata recovers the table and range lifecycle on a survivin
         // The surviving quorum serves lake ownership and cleanup reads. A
         // denied or stale write must leave the cut usable for the DROP below.
         const source = antfly.metadata.quepaxa_catalog_http.adminSource(&mounted);
+        const compact = source.vtable.compact_snapshot orelse return error.MissingCompactSnapshot;
+        var peers = try compact(source.ptr, .{}, .peers);
+        defer source.freeAdminSnapshot(&peers);
+        try std.testing.expect(peers.peer_view and !peers.planning_view);
+        try std.testing.expectEqualDeep(incarnation, peers.status.metadata_incarnation.?);
+        try std.testing.expectEqual(cut.index, peers.status.metadata_epoch);
+        try std.testing.expect(!std.mem.allEqual(u8, &peers.peer_view_revision, 0));
+        try std.testing.expect(peers.tables.len == 0 and peers.ranges.len == 0);
+        var plan = try compact(source.ptr, .{}, .planning);
+        defer source.freeAdminSnapshot(&plan);
+        try std.testing.expect(!plan.peer_view and plan.planning_view);
+        try std.testing.expectEqual(cut.index, plan.status.metadata_epoch);
+        try std.testing.expect(plan.stores.len == 0 and plan.placement_intents.len == 0);
+        try std.testing.expectEqual(1, plan.tables.len);
+        try std.testing.expectEqualStrings(table.name, plan.tables[0].name);
+        try std.testing.expectEqualStrings("", plan.tables[0].schema_json);
+        try std.testing.expectEqual(1, plan.ranges.len);
+        try std.testing.expectEqual(range_id, plan.ranges[0].range_id);
+        var watch: antfly.metadata.CatalogRoutingWatch = undefined;
+        try watch.attach(a, group, &store);
+        mounted.routing_watch = &watch;
+        defer {
+            mounted.routing_watch = null;
+            watch.detach(&store);
+        }
+        const observed = try source.vtable.linearizable_routing_token.?(source.ptr, .{});
+        var retirement: antfly.metadata.api.CatalogGroupRetirementContract = .{
+            .metadata_group_id = group,
+            .metadata_incarnation = incarnation,
+            .table_name = table.name,
+            .group_ids = &.{range_id},
+        };
+        const live = try source.validateGroupRetirement(retirement);
+        try std.testing.expect(!live.group_ids_unowned and !live.table_name_absent);
         const call = source.vtable.system_catalog.?;
         try std.testing.expectEqualStrings(try store.getLakeSourceOwner(tmp, group, table.table_id), try call(source.ptr, tmp, .{}, .{ .lake_source_owner_read = table.table_id }));
         try std.testing.expectEqualStrings(try store.getLakeIndexLifecycle(tmp, group, table.table_id), try call(source.ptr, tmp, .{}, .{ .lake_index_lifecycle_read = table.table_id }));
@@ -1336,6 +1431,14 @@ test "QuePaxa HTTP metadata recovers the table and range lifecycle on a survivin
         try std.testing.expectError(error.WrongCatalogCut, mounted.proposeAfter(crossed_cut, 2, drop));
         const receipt = try mounted.proposeAfter(cut, 2, drop);
         try std.testing.expectEqual(3, (try mounted.waitForApplied(receipt)).applied_index);
+        const change = try source.waitForRoutingChange(observed, antfly.platform_time.monotonicNs() + std.time.ns_per_s, false);
+        try std.testing.expectEqual(.advanced, change.disposition.?);
+        try std.testing.expect(change.changed and change.token.revision > observed.revision);
+        const retired = try source.validateGroupRetirement(retirement);
+        try std.testing.expect(retired.group_ids_unowned and retired.table_name_absent);
+        retirement.metadata_incarnation = @splat('2');
+        const crossed = try source.validateGroupRetirement(retirement);
+        try std.testing.expect(!crossed.group_ids_unowned and !crossed.table_name_absent);
         break :blk receipt;
     };
     cluster.stop(1);
@@ -6370,7 +6473,7 @@ test "QuePaxa HTTP metadata enrollment fences writers at genesis and after reope
     }
 }
 
-test "QuePaxa metadata ownership refreshes publication races without reusing a prior token" {
+test "QuePaxa HTTP metadata ownership refreshes publication races without reusing a prior token" {
     const Token = antfly.metadata.job_state.WorkToken;
     const Group = struct {
         peer: struct {
@@ -6378,7 +6481,7 @@ test "QuePaxa metadata ownership refreshes publication races without reusing a p
                 config: struct { node: u64 = 1, members: []const u64 = &.{1} } = .{},
             } = .{},
 
-            pub fn probeVoter(_: @This(), _: u64) !void {
+            pub fn probeVoter(_: @This(), _: u64) anyerror!void {
                 return error.TestUnexpectedResult;
             }
         } = .{},
