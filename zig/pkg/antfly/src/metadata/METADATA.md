@@ -106,8 +106,10 @@ passes the queue's cancellation, deadline and work token to the API kernel.
 The [schema and index scheduler](catalog_publication.zig) and the recovery
 driver discard their scan positions when the assignment changes, including a
 return to the same node. [Restore dispatch](restore_dispatch.zig) opens the
-job store for the current assignment before polling. A deployment-level
-standby promotion requires a separate fence.
+job store for the current assignment before polling. Restore staging carries
+the worker assignment through shared dispatch. The same assignment guards
+the read and the conditional proposal, including after a lost reply.
+A deployment-level standby promotion requires a separate fence.
 
 Both a catalog transition and a prepared transaction can carry a logical
 capture proof. [Decoder admission](service.zig) checks the proof in the

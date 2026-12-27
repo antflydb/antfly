@@ -23,22 +23,48 @@ const service = @import("../metadata/service.zig");
 const topology_protocol = @import("../metadata/topology_protocol.zig");
 const ProofPolicy = @import("../metadata/hybrid_proof.zig").Policy;
 
-pub fn execute(svc: anytype, alloc: std.mem.Allocator, context: Context, input: Call, comptime handler: anytype) anyerror![]u8 {
-    try context.ensureActive();
+const session_contract = @import("../metadata/catalog_session.zig");
+
+/// Restore workers can reach the same handler through local API calls and
+/// signed RPCs. Bind both to the submitted assignment before any read,
+/// decoder activation or retry. The destination checks it again on submit.
+fn assignedRequest(svc: anytype, request: Context, input: Call) !Context {
+    const Session = @TypeOf(svc.*);
+    switch (input.policy().assignment) {
+        .none => {},
+        .publication => {
+            if (@hasDecl(Session, "requirePublicationAssignment")) {
+                try svc.requirePublicationAssignment(request);
+            } else if (@hasDecl(Session, "acquireCatalogWork")) {
+                if (!request.setting_admin or request.metadata_work == null) return error.Forbidden;
+                try session_contract.validateWorkAuthority(svc, request);
+            }
+        },
+        .restore => {
+            if (!request.setting_admin) return error.Forbidden;
+            if (!@hasDecl(Session, "acquireCatalogWork")) return error.UnsupportedOperation;
+            const token = input.restore_worker_apply.owner;
+            if (request.restore_work) |original| {
+                if (!std.meta.eql(token, original)) return error.NotLeader;
+            }
+            const bound = try session_contract.assignedContext(request, token);
+            try session_contract.validateWorkAuthority(svc, bound);
+            if (@hasDecl(Session, "bindCatalogWork")) try svc.bindCatalogWork(token);
+            return bound;
+        },
+    }
+    return request;
+}
+
+pub fn execute(svc: anytype, alloc: std.mem.Allocator, request: Context, input: Call, comptime handler: anytype) anyerror![]u8 {
+    try request.ensureActive();
     const contract = input.policy();
     const Session = @TypeOf(svc.*);
     if (contract.protocol != .application) {
-        if (@hasDecl(Session, "protocolCommand")) return svc.protocolCommand(alloc, context, input);
+        if (@hasDecl(Session, "protocolCommand")) return svc.protocolCommand(alloc, request, input);
         return error.UnsupportedOperation;
     }
-    if (contract.assigned_publication) {
-        if (@hasDecl(Session, "requirePublicationAssignment")) {
-            try svc.requirePublicationAssignment(context);
-        } else if (@hasDecl(Session, "acquireCatalogWork")) {
-            if (!context.setting_admin or context.metadata_work == null) return error.Forbidden;
-            try @import("../metadata/catalog_session.zig").validateWorkAuthority(svc, context);
-        }
-    }
+    const context = try assignedRequest(svc, request, input);
     if (@hasDecl(Session, "retryCatalogMutation")) {
         switch (contract.retry) {
             .never, .coordinator => {},
@@ -174,7 +200,7 @@ pub fn prepare(session: anytype, a: std.mem.Allocator, request: Context, input: 
         },
         .restore_control => {
             if (!request.setting_admin) return error.Forbidden;
-            if (input == .restore_coordinator_apply or input == .restore_coordinator_ack) try session.prepareRestoreChange(request);
+            if (input == .restore_coordinator_apply or input == .restore_coordinator_ack or input == .restore_worker_apply) try session.prepareRestoreChange(request);
             // Mutations condition their proposal on a current catalog prefix.
             try session.ensureCatalogMutationReadWithContext(request);
         },
@@ -203,5 +229,57 @@ pub fn prepareFkPublication(session: anytype, a: std.mem.Allocator, request: Con
         else
             topology_protocol.fk_generation_column_addition_version;
         try session.ensureSubmissionDecoder(request, @max(floor, required));
+    }
+}
+
+test "catalog restore workers keep their assignment from admission through publication" {
+    const Token = @import("antfly_local_sources").api_operation.GroupWorkToken;
+    const Fixture = struct {
+        current: Token,
+        reads: usize = 0,
+        submissions: usize = 0,
+        move_after_read: bool = false,
+
+        pub fn acquireCatalogWork(self: *@This(), _: Context) !Token {
+            return self.current;
+        }
+
+        fn publish(self: *@This(), alloc: std.mem.Allocator, request: Context, input: Call) ![]u8 {
+            self.reads += 1;
+            try std.testing.expectEqualDeep(input.restore_worker_apply.owner, request.metadata_work.?);
+            if (self.move_after_read) {
+                // The assignment returns to the same node after handoff.
+                self.current.generation += 2;
+            }
+            try session_contract.validateWorkAuthority(self, request);
+            self.submissions += 1;
+            return alloc.dupe(u8, input.restore_worker_apply.command_json);
+        }
+    };
+    const a = std.testing.allocator;
+    const admin = Context{ .setting_admin = true };
+    inline for (.{ .raft, .quepaxa }) |engine| {
+        var fixture = Fixture{ .current = .{ .engine = engine, .group = 1, .node = 5, .generation = 3, .incarnation = @splat(1) } };
+        var call: Call = .{ .restore_worker_apply = .{ .owner = fixture.current, .command_json = "progress" } };
+        try std.testing.expectError(error.Forbidden, execute(&fixture, a, .{}, call, Fixture.publish));
+        var conflict = admin;
+        conflict.restore_work = fixture.current;
+        conflict.restore_work.?.group += 1;
+        try std.testing.expectError(error.NotLeader, execute(&fixture, a, conflict, call, Fixture.publish));
+        try std.testing.expectEqual(0, fixture.reads);
+        fixture.move_after_read = true;
+        try std.testing.expectError(error.NotLeader, execute(&fixture, a, admin, call, Fixture.publish));
+        fixture.move_after_read = false;
+        try std.testing.expectError(error.NotLeader, execute(&fixture, a, admin, call, Fixture.publish));
+        fixture.current = call.restore_worker_apply.owner;
+        fixture.current.incarnation = @splat(3);
+        try std.testing.expectError(error.NotLeader, execute(&fixture, a, admin, call, Fixture.publish));
+        try std.testing.expectEqual(1, fixture.reads);
+        try std.testing.expectEqual(0, fixture.submissions);
+        call.restore_worker_apply.owner = fixture.current;
+        const response = try execute(&fixture, a, admin, call, Fixture.publish);
+        defer a.free(response);
+        try std.testing.expectEqualStrings("progress", response);
+        try std.testing.expectEqual(1, fixture.submissions);
     }
 }

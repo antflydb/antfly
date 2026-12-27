@@ -207,16 +207,6 @@ fn State(comptime lane: Lane) type {
     };
 }
 
-fn assignedContext(context: Context, owner: Token) !Context {
-    try context.ensureActive();
-    if (context.metadata_work) |previous| {
-        if (!std.meta.eql(previous, owner)) return error.NotLeader;
-    }
-    var owned = context;
-    owned.metadata_work = owner;
-    return owned;
-}
-
 /// Worker code uses the same operation definitions and decoder admission
 /// as SQL, REST and internal catalog RPCs. The caller cannot replace the
 /// assignment and the backend still verifies it at the commit boundary.
@@ -227,7 +217,7 @@ pub fn callAssigned(svc: anytype, owner: Token, a: std.mem.Allocator, context: C
         .index => if (!context.index_publication_authority) return error.Forbidden,
         .publication => if (!context.setting_admin) return error.Forbidden,
     }
-    const owned = try assignedContext(context, owner);
+    const owned = try session.assignedContext(context, owner);
     try session.validateWorkAuthority(svc, owned);
     return @import("../system_catalog/operations.zig").call(svc, a, owned, input);
 }

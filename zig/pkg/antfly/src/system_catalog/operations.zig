@@ -3311,6 +3311,12 @@ pub fn callLakeIndex(svc: anytype, alloc: std.mem.Allocator, context: operation.
 pub fn callBackupRestore(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
     if (!context.setting_admin) return error.Forbidden;
     return switch (input) {
+        .restore_worker_apply => |write| blk: {
+            // Direct callers of this handler must have passed through the
+            // assignment check as well. Never fall back to ordinary staging.
+            if (!std.meta.eql(context.metadata_work orelse return error.NotLeader, write.owner)) return error.NotLeader;
+            break :blk @import("../metadata/restore_coordinator_control.zig").apply(svc, alloc, write.command_json, context, write.progress_only);
+        },
         .restore_coordinator_read, .restore_coordinator_progress, .restore_coordinator_receipt, .restore_coordinator_apply, .restore_coordinator_ack => blk: {
             const control = @import("../metadata/restore_coordinator_control.zig");
             if (input == .restore_coordinator_apply)
@@ -3792,7 +3798,7 @@ fn dispatchAtCut(svc: anytype, alloc: std.mem.Allocator, context: operation.Requ
     const dispatch = @import("dispatch.zig");
     try dispatch.prepare(svc, alloc, context, input);
     return switch (input) {
-        inline .restore_worker_apply, .transaction_session_read, .transaction_session_compare, .reserve_quepaxa_successor, .quepaxa_replacement_candidate, .quepaxa_successor_plan, .record_quepaxa_successor_readiness, .quepaxa_successor_ready_cut, .activate_quepaxa_successor => |_, tag| {
+        inline .transaction_session_read, .transaction_session_compare, .reserve_quepaxa_successor, .quepaxa_replacement_candidate, .quepaxa_successor_plan, .record_quepaxa_successor_readiness, .quepaxa_successor_ready_cut, .activate_quepaxa_successor => |_, tag| {
             if (comptime @import("operation_policy.zig").definition(tag).protocol == .application) @compileError("missing protocol requirement for " ++ @tagName(tag));
             unreachable;
         },
@@ -3853,6 +3859,7 @@ fn dispatchAtCut(svc: anytype, alloc: std.mem.Allocator, context: operation.Requ
         .restore_coordinator_receipt,
         .restore_coordinator_apply,
         .restore_coordinator_ack,
+        .restore_worker_apply,
         .backup_cohort_read,
         .backup_cohort_first,
         .backup_cohort_write,

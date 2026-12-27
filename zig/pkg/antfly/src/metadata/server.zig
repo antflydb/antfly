@@ -327,6 +327,7 @@ pub const MetadataServer = struct {
             api_server_cfg.restore_execution_guard = .{
                 .ptr = svc,
                 .is_current = metadataRestoreLeadershipIsCurrent,
+                .capture = captureRestoreWork,
             };
 
             const app = try hosted_catalog.Application.create(alloc, api_server_cfg, .{
@@ -983,42 +984,50 @@ const MetadataAdminMux = struct {
     }
 };
 
+fn captureRestoreWork(ptr: *anyopaque, generation: u64) !api_operation.GroupWorkToken {
+    const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
+    const current = try svc.acquireCatalogWork(.{});
+    if (current.generation != generation) return error.NotLeader;
+    return current;
+}
+
 const RaftRestoreSession = struct {
     svc: *service.MetadataHttpService,
     store: *metadata_storage.ApplyStore,
     alloc: std.mem.Allocator,
     group_id: u64,
-    term: u64,
+    owner: api_operation.GroupWorkToken,
     locked: bool,
 
     pub fn begin(ptr: *anyopaque, term: u64, command: metadata_storage.TransitionCommand, admission: restore_persistence.Admission) !@This() {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        if (svc.localMetadataLeadershipTerm() != term) return error.NotLeader;
+        const owner = try captureRestoreWork(ptr, term);
+        const request: api_operation.RequestContext = .{ .metadata_work = owner };
         if (command == .create_restore_job_with_staging)
-            try service.ensureQueryPopulationDecoderWithContext(svc, command.create_restore_job_with_staging.plan_json, .{});
+            try service.ensureQueryPopulationDecoderWithContext(svc, command.create_restore_job_with_staging.plan_json, request);
         const store = svc.projectedStore() orelse return error.MissingMetadataStore;
         if (admission.version) |version| {
-            if (admission.durable) try service.ensureDurableDecoderActivation(svc, .{}, version);
-            const ready = try svc.ensureTableTopologyProtocolReadyWithContext(.{}, version);
+            if (admission.durable) try service.ensureDurableDecoderActivation(svc, request, version);
+            const ready = try svc.ensureTableTopologyProtocolReadyWithContext(request, version);
             svc.lockCatalogMutation();
             errdefer svc.unlockCatalogMutation();
-            try svc.validateTableTopologyProtocolReadinessWithContext(.{}, ready);
-            if (svc.localMetadataLeadershipTerm() != term) return error.NotLeader;
+            try svc.validateTableTopologyProtocolReadinessWithContext(request, ready);
+            try @import("catalog_session.zig").validateWorkAuthority(svc, request);
         }
         return .{
             .svc = svc,
             .store = store,
             .alloc = svc.alloc,
             .group_id = svc.metadata_group_id,
-            .term = term,
+            .owner = owner,
             .locked = admission.version != null,
         };
     }
 
     pub fn commit(self: *@This(), command: metadata_storage.TransitionCommand) !void {
-        const receipt = try self.svc.proposeTransitionCommandWithReceiptInTerm(command, self.term);
-        self.svc.waitForTransitionApplied(receipt) catch |err|
-            return @import("transition_commit.zig").outcomeUnknown(err);
+        const request: api_operation.RequestContext = .{ .metadata_work = self.owner };
+        const receipt = try @import("catalog_session.zig").commitConditional(self.svc, request, command);
+        try @import("transition_commit.zig").awaitReceipt(self.svc, request, receipt, .workflow);
     }
 
     pub fn end(self: *@This()) void {
@@ -2265,6 +2274,13 @@ test "metadata public api server carries auth and restore configuration" {
         std.testing.allocator,
         .{ .job_id = 1, .expected_revision = 3, .value = "{}" },
         paused,
+    ));
+    const restore_guard = server.owned_public_http_server.?.cfg.restore_execution_guard.?;
+    try std.testing.expectError(error.NotLeader, restore_guard.capture.?(restore_guard.ptr, paused.metadata_work.?.generation));
+    try std.testing.expectError(error.NotLeader, server.owned_public_http_server.?.source.applyRestoreStaging(
+        std.testing.allocator,
+        "{\"action\":\"imported\"}",
+        .{ .setting_admin = true, .restore_work = paused.metadata_work },
     ));
     const recovery = server.application.?.recovery();
     inline for (@typeInfo(@import("../api/catalog_recovery.zig").Kind).@"enum".field_names) |name| {

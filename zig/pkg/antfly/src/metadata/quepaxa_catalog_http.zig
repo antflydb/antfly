@@ -371,7 +371,6 @@ fn AdapterFor(comptime Group: type) type {
             cut: ?Catalog.ReadCut = null,
             drop_table_id: ?u64 = null,
             restore_control: bool = false,
-            restore_worker: ?WorkToken = null,
             catalog_worker: ?WorkToken = null,
             pressure_guard: ?PressureGuard = null,
 
@@ -513,7 +512,6 @@ fn AdapterFor(comptime Group: type) type {
                         if (!request.setting_admin or request.metadata_work != null) return error.Forbidden;
                         return retryUnapplied(session, request, compareTransactionSession, .{ a, request, compare });
                     },
-                    .restore_worker_apply => |command| return retryUnapplied(session, request, submitRestoreWorker, .{ a, request, command }),
                     .reserve_quepaxa_successor => |plan| {
                         if (!request.setting_admin) return error.Forbidden;
                         const digest = runRequest([32]u8, self, request, Group.reserveSuccessor, .{ self, plan }) catch |err| switch (err) {
@@ -667,7 +665,7 @@ fn AdapterFor(comptime Group: type) type {
             }
 
             pub fn ensureLinearizableReadWithContext(self: *@This(), request: operation.RequestContext) !void {
-                const read_cut = if (self.catalog_worker orelse self.restore_worker) |owner|
+                const read_cut = if (self.catalog_worker) |owner|
                     runRequest(Catalog.ReadCut, self.group, request, Group.readWorkCut, .{ self.group, owner })
                 else
                     runRequest(Catalog.ReadCut, self.group, request, Group.readCut, .{self.group});
@@ -701,6 +699,17 @@ fn AdapterFor(comptime Group: type) type {
             pub fn ensureCatalogDecoderActivation(self: *@This(), request: operation.RequestContext, required: u16) !void {
                 try self.ensureCatalogMutationReadWithContext(request);
                 _ = try self.ensureDecoderActivation(if (required == topology_protocol.sql_external_completion_version) Catalog.graph_topology_version else required);
+            }
+
+            pub fn bindCatalogWork(self: *@This(), assignment: WorkToken) !void {
+                if (self.catalog_worker) |held| {
+                    if (!std.meta.eql(held, assignment)) return error.NotLeader;
+                    return;
+                }
+                // An ordinary read cannot be retroactively certified as a
+                // read of the worker assignment at that same prefix.
+                if (self.cut != null) return error.NotLeader;
+                self.catalog_worker = assignment;
             }
 
             pub fn requirePublicationAssignment(self: *@This(), request: operation.RequestContext) !void {
@@ -1473,14 +1482,6 @@ fn AdapterFor(comptime Group: type) type {
                 };
             }
             unreachable;
-        }
-
-        fn submitRestoreWorker(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, input: @import("../system_catalog/server_call.zig").RestoreWorkerMutation) ![]u8 {
-            if (!request.setting_admin) return error.Forbidden;
-            session.restore_control = true;
-            session.restore_worker = input.owner;
-            try session.ensureCatalogMutationReadWithContext(request);
-            return @import("restore_coordinator_control.zig").apply(session, a, input.command_json, request, input.progress_only);
         }
 
         fn readPgPublication(raw: *anyopaque, a: std.mem.Allocator, database: changefeed_control.Digest, name: []const u8, request: operation.RequestContext) !?std.json.Parsed(pg_publication.Record) {

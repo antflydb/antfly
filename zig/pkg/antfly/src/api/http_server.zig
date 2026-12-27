@@ -2958,7 +2958,8 @@ pub const StatusSource = struct {
     pub fn applyRestoreStaging(self: StatusSource, alloc: std.mem.Allocator, command_json: []const u8, request: api_operation.RequestContext) ![]u8 {
         if (request.restore_work) |owner| {
             const staging = @import("../metadata/restore_staging.zig");
-            return self.systemCatalog(alloc, request, .{ .restore_worker_apply = .{
+            const assigned = try @import("../metadata/catalog_session.zig").assignedContext(request, owner);
+            return self.systemCatalog(alloc, assigned, .{ .restore_worker_apply = .{
                 .owner = owner,
                 .command_json = command_json,
                 .progress_only = try staging.isProgressCommand(alloc, command_json),
@@ -35187,6 +35188,7 @@ test "restore worker authority is forwarded with a staged mutation" {
             try std.testing.expectEqualStrings(command, mutation.command_json);
             try std.testing.expect(mutation.progress_only);
             try std.testing.expectEqualDeep(token, mutation.owner);
+            try std.testing.expectEqualDeep(token, request.metadata_work.?);
             if (mutation.owner.generation != self.current_generation) return error.NotLeader;
             return a.dupe(u8, "owned");
         }
@@ -35201,6 +35203,10 @@ test "restore worker authority is forwarded with a staged mutation" {
     const request: api_operation.RequestContext = .{ .setting_admin = true, .restore_work = Fixture.token };
     try std.testing.expectError(error.NotLeader, source.applyRestoreStaging(a, Fixture.command, request));
     fixture.current_generation = Fixture.token.generation;
+    var conflicted = request;
+    conflicted.metadata_work = Fixture.token;
+    conflicted.metadata_work.?.incarnation = @splat(22);
+    try std.testing.expectError(error.NotLeader, source.applyRestoreStaging(a, Fixture.command, conflicted));
     const owned = try source.applyRestoreStaging(a, Fixture.command, request);
     defer a.free(owned);
     try std.testing.expectEqualStrings("owned", owned);

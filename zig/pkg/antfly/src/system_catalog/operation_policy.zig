@@ -25,7 +25,6 @@ const Context = @import("antfly_local_sources").api_operation.RequestContext;
 pub const ProtocolRequirement = enum {
     application,
     voter_reconfiguration,
-    assigned_restore_worker,
     replicated_session_journal,
 };
 
@@ -124,7 +123,9 @@ pub const Policy = struct {
     // Internal worker sources are intentionally narrower than a service
     // principal. Keep their permission with the operation it authorizes.
     worker: enum { none, maintenance, index, publication } = .none,
-    assigned_publication: bool = false,
+    // Restore RPCs carry an explicit assignment. Other workers take it
+    // from the internal request context and cannot create an assignment.
+    assignment: enum { none, publication, restore } = .none,
 };
 
 pub fn definition(tag: Tag) Policy {
@@ -156,7 +157,7 @@ pub fn definition(tag: Tag) Policy {
         .restore_coordinator_receipt => .{ .access = .read, .grant = .admin },
         .restore_coordinator_apply => .{ .access = .mutation, .grant = .admin, .submission = .handler, .retry = .conditional, .decoder = .restore_control },
         .restore_coordinator_ack => .{ .access = .mutation, .grant = .admin, .submission = .handler, .retry = .conditional, .decoder = .restore_control, .projection = .independent },
-        .restore_worker_apply => .{ .access = .mutation, .grant = .admin, .submission = .handler, .protocol = .assigned_restore_worker },
+        .restore_worker_apply => .{ .access = .mutation, .grant = .admin, .submission = .handler, .retry = .conditional, .decoder = .restore_control, .assignment = .restore },
         .backup_cohort_read => .{ .access = .read, .grant = .admin },
         .backup_cohort_first => .{ .access = .read, .grant = .admin },
         .backup_cohort_write => .{ .access = .mutation, .grant = .admin, .submission = .handler, .retry = .conditional, .decoder = .restore_control, .projection = .independent },
@@ -305,9 +306,9 @@ pub fn definition(tag: Tag) Policy {
         .sql_cast_outcome => .{ .access = .read, .grant = .admin },
         .sql_routine_snapshot => .{ .access = .read, .grant = .admin, .snapshot_capability = true },
         .sql_publication_capture_work => .{ .access = .read, .grant = .admin, .setting_read = true, .worker = .publication, .authority = .publication },
-        .sql_publication_advance => .{ .access = .mutation, .grant = .admin, .retry = .conditional, .projection = .publication, .assigned_publication = true, .worker = .publication, .authority = .publication },
+        .sql_publication_advance => .{ .access = .mutation, .grant = .admin, .retry = .conditional, .projection = .publication, .assignment = .publication, .worker = .publication, .authority = .publication },
         .sql_publication_slot_control => .{ .access = .mutation, .grant = .admin, .retry = .conditional, .projection = .independent, .authority = .publication },
-        .sql_publication_collection_ack => .{ .access = .mutation, .grant = .admin, .retry = .conditional, .projection = .independent, .assigned_publication = true, .worker = .publication, .authority = .publication },
+        .sql_publication_collection_ack => .{ .access = .mutation, .grant = .admin, .retry = .conditional, .projection = .independent, .assignment = .publication, .worker = .publication, .authority = .publication },
         .sql_catalog_prepare => .{ .access = .read, .grant = .admin, .retry = .conditional },
         .sql_catalog_mutate => .{ .access = .mutation, .grant = .admin, .submission = .handler, .retry = .conditional, .decoder = .sql_catalog },
         .sql_catalog_outcome => .{ .access = .read, .grant = .admin, .consistency = .linearizable_receipt },
@@ -559,8 +560,13 @@ test "every catalog operation declares its authority, execution and retry bounda
             .store_bound => try std.testing.expectEqual(Tag.fk_initial_retirement_page, tag),
         }
         if (contract.worker != .none) try std.testing.expectEqual(.application, contract.protocol);
-        if (contract.assigned_publication) {
-            try std.testing.expectEqual(.publication, contract.worker);
+        if (contract.assignment != .none) {
+            try std.testing.expectEqual(.application, contract.protocol);
+            switch (contract.assignment) {
+                .restore => try std.testing.expectEqual(Tag.restore_worker_apply, tag),
+                .publication => try std.testing.expectEqual(.publication, contract.worker),
+                .none => unreachable,
+            }
             try std.testing.expectEqual(.admin, contract.grant);
             try std.testing.expectEqual(.mutation, contract.access);
         }

@@ -38,6 +38,18 @@ pub fn awaitApplied(backend: anytype, request: Request, receipt: anytype) !void 
     backend.ensureLinearizableReadWithContext(request) catch return error.MetadataMutationOutcomeUnknown;
 }
 
+/// An RPC or queued job may name the original assignment explicitly.
+/// Never substitute a new generation or a different group on a retry.
+pub fn assignedContext(context: Request, owner: @import("antfly_local_sources").api_operation.GroupWorkToken) !Request {
+    try context.ensureActive();
+    if (context.metadata_work) |previous| {
+        if (!@import("std").meta.eql(previous, owner)) return error.NotLeader;
+    }
+    var owned = context;
+    owned.metadata_work = owner;
+    return owned;
+}
+
 /// Reject obsolete queued work before doing any RPC. Each proposal still
 /// carries this original token to the destination for atomic validation.
 pub fn validateWorkAuthority(backend: anytype, request: Request) !void {
