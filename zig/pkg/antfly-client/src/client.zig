@@ -540,6 +540,20 @@ pub const AntflyClient = struct {
         return try self.inner.putArtifactEnrichment(table_name, artifact_name, body);
     }
 
+    pub fn replaceArtifactModel(
+        self: *AntflyClient,
+        table_name: []const u8,
+        artifact_name: []const u8,
+        body: openapi.types.ArtifactModelReplacement,
+    ) !openapi.ApiResponse(openapi.client.ReplaceArtifactModelResponse) {
+        var response = try self.inner.replaceArtifactModel(table_name, artifact_name, body);
+        errdefer response.deinit();
+        if (response.data) |data| {
+            if (data.value == .status_202 and data.value.status_202.job_id == 0) return error.InvalidApiResponse;
+        }
+        return response;
+    }
+
     pub fn deleteArtifactEnrichment(
         self: *AntflyClient,
         table_name: []const u8,

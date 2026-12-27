@@ -420,5 +420,6 @@ pub const User = types.User;
 pub const ValueVerification = types.ValueVerification;
 pub const VectorSourceStorageStatus = types.VectorSourceStorageStatus;
 pub const WebSearchConnection = types.WebSearchConnection;
+pub const OpenApiReplaceArtifactModelResponse200 = types.OpenApiReplaceArtifactModelResponse200;
 pub const OpenApiUpdateSchemaResponse202 = types.OpenApiUpdateSchemaResponse202;
 pub const OpenApiPatchSchemaResponse202 = types.OpenApiPatchSchemaResponse202;

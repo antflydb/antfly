@@ -36,8 +36,12 @@ func TestReplaceArtifactModel(t *testing.T) {
 			t.Errorf("bad replacement payload %v, %v", body, err)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		if _, ok := body["reprocess"]; ok {
+		if reprocess, ok := body["reprocess"].(map[string]any); ok {
 			w.WriteHeader(202)
+			if reprocess["selection"] == "all" {
+				_, _ = w.Write([]byte("{}"))
+				return
+			}
 			_, _ = w.Write([]byte(`{"job_id":23,"selection":"previous_model","phase":"queued"}`))
 			return
 		}
@@ -64,5 +68,9 @@ func TestReplaceArtifactModel(t *testing.T) {
 	job, err = client.ReplaceArtifactModel(ctx, "records", "advice", body)
 	if err != nil || job == nil || job.JobId != 23 || job.Selection != "previous_model" {
 		t.Fatalf("expected a queued replacement job, got %v, %v", job, err)
+	}
+	body.Reprocess.Selection = "all"
+	if job, err := client.ReplaceArtifactModel(ctx, "records", "advice", body); err == nil || job != nil {
+		t.Fatalf("accepted a queued replacement without a job ID: %v, %v", job, err)
 	}
 }

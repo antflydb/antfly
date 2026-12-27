@@ -1272,5 +1272,6 @@ pub const EmbeddingsIndexStatsIndexType = types.EmbeddingsIndexStatsIndexType;
 pub const FullTextIndexStatsIndexType = types.FullTextIndexStatsIndexType;
 pub const GraphIndexStatsIndexType = types.GraphIndexStatsIndexType;
 pub const RelationalIndexStatsIndexType = types.RelationalIndexStatsIndexType;
+pub const OpenApiReplaceArtifactModelResponse200 = types.OpenApiReplaceArtifactModelResponse200;
 pub const OpenApiUpdateSchemaResponse202 = types.OpenApiUpdateSchemaResponse202;
 pub const OpenApiPatchSchemaResponse202 = types.OpenApiPatchSchemaResponse202;

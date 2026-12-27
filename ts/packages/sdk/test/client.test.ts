@@ -101,6 +101,11 @@ describe("AntflyClient", () => {
         reprocess: { selection: "previous_model" },
       })
     ).toEqual(job);
+
+    mockPatch.mockResolvedValueOnce({ data: {}, response: new Response("{}", { status: 202 }) });
+    await expect(client.tables.artifacts.replaceModel("t", "a", change)).rejects.toThrow(
+      "Expected an artifact reprocess job"
+    );
   });
 
   describe("constructor", () => {

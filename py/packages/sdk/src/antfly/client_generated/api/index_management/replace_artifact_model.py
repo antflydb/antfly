@@ -8,6 +8,7 @@ from ... import errors
 from ...client import AuthenticatedClient, Client
 from ...models.artifact_model_replacement import ArtifactModelReplacement
 from ...models.document_artifact_reprocess_job import DocumentArtifactReprocessJob
+from ...models.replace_artifact_model_response_200 import ReplaceArtifactModelResponse200
 from ...types import Response
 
 
@@ -37,9 +38,10 @@ def _get_kwargs(
 
 def _parse_response(
     *, client: AuthenticatedClient | Client, response: httpx.Response
-) -> Any | DocumentArtifactReprocessJob | None:
+) -> Any | DocumentArtifactReprocessJob | ReplaceArtifactModelResponse200 | None:
     if response.status_code == 200:
-        response_200 = cast(Any, None)
+        response_200 = ReplaceArtifactModelResponse200.from_dict(response.json())
+
         return response_200
 
     if response.status_code == 202:
@@ -54,6 +56,10 @@ def _parse_response(
     if response.status_code == 404:
         response_404 = cast(Any, None)
         return response_404
+
+    if response.status_code == 405:
+        response_405 = cast(Any, None)
+        return response_405
 
     if response.status_code == 409:
         response_409 = cast(Any, None)
@@ -71,7 +77,7 @@ def _parse_response(
 
 def _build_response(
     *, client: AuthenticatedClient | Client, response: httpx.Response
-) -> Response[Any | DocumentArtifactReprocessJob]:
+) -> Response[Any | DocumentArtifactReprocessJob | ReplaceArtifactModelResponse200]:
     return Response(
         status_code=HTTPStatus(response.status_code),
         content=response.content,
@@ -86,7 +92,7 @@ def sync_detailed(
     *,
     client: AuthenticatedClient,
     body: ArtifactModelReplacement,
-) -> Response[Any | DocumentArtifactReprocessJob]:
+) -> Response[Any | DocumentArtifactReprocessJob | ReplaceArtifactModelResponse200]:
     """Replace a compatible artifact model
 
      Change the model used for subsequent invocations of an existing
@@ -106,7 +112,7 @@ def sync_detailed(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Response[Any | DocumentArtifactReprocessJob]
+        Response[Any | DocumentArtifactReprocessJob | ReplaceArtifactModelResponse200]
     """
 
     kwargs = _get_kwargs(
@@ -128,7 +134,7 @@ def sync(
     *,
     client: AuthenticatedClient,
     body: ArtifactModelReplacement,
-) -> Any | DocumentArtifactReprocessJob | None:
+) -> Any | DocumentArtifactReprocessJob | ReplaceArtifactModelResponse200 | None:
     """Replace a compatible artifact model
 
      Change the model used for subsequent invocations of an existing
@@ -148,7 +154,7 @@ def sync(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Any | DocumentArtifactReprocessJob
+        Any | DocumentArtifactReprocessJob | ReplaceArtifactModelResponse200
     """
 
     return sync_detailed(
@@ -165,7 +171,7 @@ async def asyncio_detailed(
     *,
     client: AuthenticatedClient,
     body: ArtifactModelReplacement,
-) -> Response[Any | DocumentArtifactReprocessJob]:
+) -> Response[Any | DocumentArtifactReprocessJob | ReplaceArtifactModelResponse200]:
     """Replace a compatible artifact model
 
      Change the model used for subsequent invocations of an existing
@@ -185,7 +191,7 @@ async def asyncio_detailed(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Response[Any | DocumentArtifactReprocessJob]
+        Response[Any | DocumentArtifactReprocessJob | ReplaceArtifactModelResponse200]
     """
 
     kwargs = _get_kwargs(
@@ -205,7 +211,7 @@ async def asyncio(
     *,
     client: AuthenticatedClient,
     body: ArtifactModelReplacement,
-) -> Any | DocumentArtifactReprocessJob | None:
+) -> Any | DocumentArtifactReprocessJob | ReplaceArtifactModelResponse200 | None:
     """Replace a compatible artifact model
 
      Change the model used for subsequent invocations of an existing
@@ -225,7 +231,7 @@ async def asyncio(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Any | DocumentArtifactReprocessJob
+        Any | DocumentArtifactReprocessJob | ReplaceArtifactModelResponse200
     """
 
     return (
