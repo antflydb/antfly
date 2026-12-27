@@ -2270,17 +2270,26 @@ fn decoderStorageRequest(config: GenerationConfig) decoder_storage.Request {
     };
 }
 
-/// Whether a request's speculation will take planned rounds: a Gemma 4
+/// Whether a request's draft belongs to the planned route: a Gemma 4
 /// assistant drafting plain greedy text for a target that decodes through
 /// planned steps on Metal or CUDA (the static half of
-/// `plannedSpeculationServes`).
+/// `plannedSpeculationServes`). On that route speculation is planned rounds
+/// when `plannedSpeculationOptIn`, else planned greedy decode without
+/// drafts; neither reads rejected history.
 pub fn plannedSpeculationRequested(backend: ops.BackendKind, target: gpt_mod.Config, draft: ?gpt_mod.Config, config: GenerationConfig) bool {
     const draft_config = draft orelse return false;
     if (!draft_config.gemma4_mtp_assistant or (backend != .metal and backend != .cuda)) return false;
-    if (!platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PLANNED_SPECULATION", true)) return false;
     if (!isPureGreedyConfig(config) or config.grammar != null or config.kv_cache_mode == .select_v1 or config.prompt_cache_enabled) return false;
     if (draft_config.sliding_window > target.sliding_window) return false;
     return gpt_arch.plainKvServes(&target) and std.mem.eql(u8, platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "", "1");
+}
+
+/// Planned speculative rounds are slower than planned greedy decode at every
+/// measured context (docs/design/inference/plan-execution.md, "Planned
+/// speculative rounds on Metal"), so they run only when asked for
+/// (`ANTFLY_INFERENCE_PLANNED_SPECULATION=1`).
+pub fn plannedSpeculationOptIn() bool {
+    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PLANNED_SPECULATION", false);
 }
 
 const requiresCudaDecodeGraphBeforeEagerFallback = decoder_routes.requiresCudaDecodeGraphBeforeEagerFallback;
@@ -3376,7 +3385,11 @@ pub const NativeGenerationPipeline = struct {
         // target decode serves.
         const target_speculative_verification_unavailable =
             !config.planned_speculation and !supportsSpeculativeTargetVerification(self.cb.kind(), self.gpt_config);
+        // On the planned route a draft runs only as opted-in planned rounds;
+        // otherwise the request decodes as planned greedy steps.
+        const planned_greedy_preferred = config.planned_speculation and !plannedSpeculationOptIn();
         const use_speculative = speculation_policy != .off and
+            !planned_greedy_preferred and
             !mtp_auto_uncalibrated and
             !mtp_auto_too_short and
             !mtp_metal_auto_disabled and
@@ -4091,6 +4104,8 @@ pub const NativeGenerationPipeline = struct {
                 speculative_stats.mtp_disabled_reason = "target_missing_shared_kv_metadata";
             } else if (speculation_policy == .off) {
                 speculative_stats.mtp_disabled_reason = "speculation_policy_off";
+            } else if (planned_greedy_preferred) {
+                speculative_stats.mtp_disabled_reason = "planned_speculation_opt_in";
             } else if (mtp_auto_uncalibrated) {
                 speculative_stats.mtp_disabled_reason = "speculation_calibration_required";
             } else if (mtp_auto_too_short) {
@@ -7795,8 +7810,7 @@ pub const NativeGenerationPipeline = struct {
 
     /// Speculative rounds take planned draft and verify steps where the
     /// target decodes through planned steps (`plainKvEnabled`) and the
-    /// request is plain greedy text. `ANTFLY_INFERENCE_PLANNED_SPECULATION=0`
-    /// keeps the old rounds.
+    /// request is plain greedy text, when `plannedSpeculationOptIn`.
     fn plannedSpeculationServes(
         self: *const NativeGenerationPipeline,
         config: GenerationConfig,
@@ -7805,7 +7819,7 @@ pub const NativeGenerationPipeline = struct {
         json_grammar: *const ?grammar_mod.JsonGrammar,
         gbnf_grammar: ?*const grammar_mod.GbnfGrammar,
     ) bool {
-        if (!platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PLANNED_SPECULATION", true)) return false;
+        if (!plannedSpeculationOptIn()) return false;
         const draft_config = self.draft_gpt_config orelse return false;
         if (!draft_config.gemma4_mtp_assistant) return false;
         if (self.cb.kind() != .metal and self.cb.kind() != .cuda) return false;
