@@ -648,7 +648,7 @@ test "QuePaxa streams and authenticates a native package above the legacy snapsh
     var digest: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(result_bytes[0..result_len], &digest, .{});
     const key: [32]u8 = @splat(4);
-    try Snapshot.writeNativeFile(io, archive, cut, .{
+    try Snapshot.writeNativeFile(.allow_native, io, archive, cut, .{
         .ptr = &native,
         .vtable = &.{ .len = Native.len, .write_to = Native.stream, .read_all = Native.noInline, .deinit = Native.deinit },
     }, .{
@@ -670,11 +670,11 @@ test "QuePaxa streams and authenticates a native package above the legacy snapsh
     var donor: Donor = .{
         .io = io,
         .file = archive,
-        .image = try Snapshot.openNativeFile(io, archive, key, null, Wire.max_handoff_snapshot_bytes),
+        .image = try Snapshot.NativePolicy.allow_native.openFile(io, archive, key, null, Wire.max_handoff_snapshot_bytes),
     };
     try std.testing.expect(donor.image.length > Wire.legacy_max_handoff_snapshot_bytes);
     if (at_limit) try std.testing.expectEqual(Wire.max_handoff_snapshot_bytes, donor.image.length);
-    try std.testing.expectError(error.SnapshotTooLarge, Snapshot.openNativeFile(io, archive, key, null, donor.image.length - 1));
+    try std.testing.expectError(error.SnapshotTooLarge, Snapshot.NativePolicy.allow_native.openFile(io, archive, key, null, donor.image.length - 1));
     const client: Download = .{
         .group = cut.group,
         .epoch = 1,
@@ -704,10 +704,10 @@ test "QuePaxa streams and authenticates a native package above the legacy snapsh
     try std.testing.expectEqual(donor.transferred, (try progress.load(io)).?.offset);
     try std.testing.expectEqual(donor.transferred, try spool.length(io));
     try std.testing.expect(try client.resumeApplicationSnapshot(std.testing.allocator, io, spool, cut.index, progress));
-    try std.testing.expectEqualDeep(donor.image, try Snapshot.openNativeFile(io, spool, key, null, Wire.max_handoff_snapshot_bytes));
+    try std.testing.expectEqualDeep(donor.image, try Snapshot.NativePolicy.allow_native.openFile(io, spool, key, null, Wire.max_handoff_snapshot_bytes));
     if (at_limit) {
         try spool.writePositionalAll(io, "X", donor.image.length - 4096);
-        try std.testing.expectError(error.InvalidApplicationSnapshot, Snapshot.openNativeFile(io, spool, key, null, Wire.max_handoff_snapshot_bytes));
+        try std.testing.expectError(error.InvalidApplicationSnapshot, Snapshot.NativePolicy.allow_native.openFile(io, spool, key, null, Wire.max_handoff_snapshot_bytes));
         std.debug.print("Verified resumed QuePaxa snapshot and corruption rejection at {d} bytes\n", .{donor.image.length});
     }
 }

@@ -2630,6 +2630,15 @@ test "QuePaxa routed rows survive a linked owner restart" {
             try std.testing.expectEqual(seal_cut, (try archive.log.handoffInfo(a)).anchor);
             try std.testing.expectEqual(@as(u64, 4), archive.log.compacted_snapshot.?.index);
             try std.testing.expectError(error.ConfigurationSealed, archive.log.readUpperBound());
+            // This archive contains an authenticated plaintext image.
+            // A protected donor cannot release the original recovery files
+            // on the strength of that package.
+            {
+                const policy = archive.native_policy;
+                defer archive.native_policy = policy;
+                archive.native_policy = .require_protected;
+                try std.testing.expectError(error.InvalidApplicationSnapshot, archive.reclaimOriginalRecoveryFiles(a, options.root));
+            }
             try archive.reclaimOriginalRecoveryFiles(a, options.root);
             try archive.reclaimOriginalRecoveryFiles(a, options.root);
             const replica_dir = try std.Io.Dir.cwd().openDir(io, options.root, .{});
@@ -3223,6 +3232,14 @@ const QuePaxaWorkHandoff = struct {
         lagging.projection.no_sync = true;
         try std.testing.expectError(error.DurableCompactionRequired, Replica.open(lagging.table_host, &network.router, lagging_options));
         lagging.projection.no_sync = false;
+        // A restart with transfer protection cannot install this plaintext
+        // generation even though the donor already completed the download.
+        if (comptime @hasField(ApplyStore, "snapshot_transfer_configured")) {
+            lagging.projection.snapshot_transfer_configured = true;
+            defer lagging.projection.snapshot_transfer_configured = false;
+            try std.testing.expectError(error.InvalidApplicationSnapshot, Replica.open(lagging.table_host, &network.router, lagging_options));
+            try std.testing.expectEqual(old_index, (try lagging.projection.latestBatch(group)).?.commit_index);
+        }
         const Delegate = @import("replication/native_snapshot_delegate.zig").Delegate;
         const Interrupt = struct {
             original: Delegate,

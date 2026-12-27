@@ -68,6 +68,7 @@ pub const CheckpointedApply = struct {
     completion_fault: if (builtin.is_test) ?CompletionFault else void = if (builtin.is_test) null else {},
     completion_failure: if (builtin.is_test) CapacityError else void = if (builtin.is_test) error.NoSpaceLeft else {},
 
+    native_policy: Snapshot.NativePolicy = .allow_native,
     snapshot_state: union(enum) { none, pending: SnapshotClaim, restored: SnapshotClaim } = .none,
 
     const PendingCompletion = struct {
@@ -228,6 +229,7 @@ pub const CheckpointedApply = struct {
     }
 
     pub const NativeSnapshotPin = struct {
+        native_policy: Snapshot.NativePolicy,
         alloc: std.mem.Allocator,
         cut: Snapshot.Cut,
         incarnation: ?[32]u8,
@@ -258,7 +260,7 @@ pub const CheckpointedApply = struct {
             defer image.deinit(self.alloc);
             switch (image) {
                 .bytes => return error.ApplicationSnapshotUnavailable,
-                .artifact => |artifact| try Snapshot.writeNativeFile(io, file, self.cut, artifact, receipts, key, self.incarnation, limit),
+                .artifact => |artifact| try Snapshot.writeNativeFile(self.native_policy, io, file, self.cut, artifact, receipts, key, self.incarnation, limit),
             }
         }
 
@@ -268,7 +270,7 @@ pub const CheckpointedApply = struct {
             defer image.deinit(self.alloc);
             return switch (image) {
                 .bytes => error.ApplicationSnapshotUnavailable,
-                .artifact => |artifact| Snapshot.sealNative(self.alloc, self.cut, artifact, receipts, key, self.incarnation, limit),
+                .artifact => |artifact| Snapshot.sealNative(self.native_policy, self.alloc, self.cut, artifact, receipts, key, self.incarnation, limit),
             };
         }
 
@@ -293,7 +295,7 @@ pub const CheckpointedApply = struct {
         if (!std.mem.eql(u8, &self.hash, &receipts.proof.end.hash)) return error.WrongApplicationHistory;
         const cut: Snapshot.Cut = .{ .group = self.group, .application = self.application, .index = index, .prefix = self.hash };
         const source = (try self.machine.prepareSnapshot(cut.group, index)) orelse return error.ApplicationSnapshotUnavailable;
-        return .{ .alloc = alloc, .cut = cut, .incarnation = self.incarnation, .results = receipts, .source = source };
+        return .{ .native_policy = self.native_policy, .alloc = alloc, .cut = cut, .incarnation = self.incarnation, .results = receipts, .source = source };
     }
 
     pub fn restoredSnapshotIndex(self: *const CheckpointedApply) ?u64 {

@@ -30,6 +30,13 @@ const CatalogIdentity = @import("../metadata/api.zig").CatalogIdentity;
 
 const managed = @import("storage/managed_apply_snapshot.zig");
 
+// Cold donors have no application projection. Resolve the same transfer
+// policy as a live projection before accepting or publishing a package.
+fn retainedPolicy() !Snapshot.NativePolicy {
+    const transfer = try protection.Backend.quepaxa.transfer(@import("../storage/wal_runtime.zig").keyringPath);
+    return Snapshot.NativePolicy.forTransfer(transfer != null);
+}
+
 /// A peer-authenticated checkpoint can still require historical transfer keys.
 /// Only the offline audit opens the nested payload, witness and native stores.
 const TransferAudit = struct {
@@ -216,7 +223,7 @@ pub fn verifyCompaction(a: std.mem.Allocator, io: std.Io, path: []const u8, inca
     defer std.crypto.secureZero(u8, &key);
     try loadPeerKey(&key);
     const Log = @FieldType(replicas.Replica(3), "log");
-    const image = try Snapshot.openNativeFile(io, file, key, incarnation, @intCast(@min(limit, Log.PeerProtocol.max_handoff_snapshot_bytes)));
+    const image = try Snapshot.NativePolicy.require_protected.openFile(io, file, key, incarnation, @intCast(@min(limit, Log.PeerProtocol.max_handoff_snapshot_bytes)));
     if (image.cut.group != group or image.cut.application != application) return error.WrongApplicationHistory;
     if (generation) |g| {
         if (image.cut.index != g.snapshot.index or !std.meta.eql(image.cut.prefix, g.snapshot.hash)) return error.WrongApplicationHistory;
@@ -295,10 +302,27 @@ pub fn Archive(comptime Replica: type) type {
         // A full journal may also retain a transfer for future handoffs.
         // It does not change the base used to replay the journal.
         handoff: ?qp.membership.Anchor = null,
+
+        fn package(self: @This(), io: std.Io, dir: std.Io.Dir) !?qp.membership.Anchor {
+            if (self.snapshot != null and self.handoff != null) return error.InvalidHistoryArchiveManifest;
+            const anchor = self.snapshot orelse self.handoff;
+            if ((anchor != null) != try hasPackage(io, dir)) return error.InvalidHistoryArchiveManifest;
+            return anchor;
+        }
+
+        fn hasPackage(io: std.Io, dir: std.Io.Dir) !bool {
+            const stat = dir.statFile(io, Peer.archive_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => return false,
+                else => return err,
+            };
+            if (stat.kind != .file) return error.InvalidHistoryArchiveManifest;
+            return true;
+        }
     };
     return struct {
         const Self = @This();
         dir: std.Io.Dir,
+        native_policy: Snapshot.NativePolicy,
         journal: Wal,
         log: Log,
         peer: Peer,
@@ -328,7 +352,6 @@ pub fn Archive(comptime Replica: type) type {
             };
             defer genesis.deinit();
             if (genesis.pending) return error.InvalidReplicaEnrollment;
-            Replica.reclaimLearnerSource(io, genesis.dir, config.group);
             const source = try SourceWal.open(io, genesis.dir);
             defer source.deinit(io);
             const dir = source.dir;
@@ -341,10 +364,11 @@ pub fn Archive(comptime Replica: type) type {
             const has_handoff_image = try isRegularFile(io, dir, Peer.archive_name);
             if (!has_original and !has_retired and !has_compaction_image and !has_handoff_image) return;
             const image = if (self.log.compacted_snapshot) |snapshot| verified: {
-                const verified = try verifySnapshot(io, self.dir, &self.log, self.peer.config.key, cut, null);
+                const verified = try verifySnapshot(self.native_policy, io, self.dir, &self.log, self.peer.config.key, cut, null);
                 if (!std.meta.eql(snapshotAnchor(verified), snapshot)) return error.WrongApplicationHistory;
                 break :verified verified;
             } else null;
+            Replica.reclaimLearnerSource(io, genesis.dir, config.group);
             if (has_original) {
                 if (has_retired) return error.ConflictingRetiredWal;
                 const journal_path = try source.path(a, path);
@@ -364,7 +388,7 @@ pub fn Archive(comptime Replica: type) type {
             if (has_compaction_image or has_handoff_image) {
                 // A full-history archive may omit its optional image. Keep the
                 // source package if we cannot verify custody of that image.
-                const verified: ?Snapshot.NativeFile = if (image) |compacted| compacted else verifySnapshot(io, self.dir, &self.log, self.peer.config.key, cut, null) catch |err| switch (err) {
+                const verified: ?Snapshot.NativeFile = if (image) |compacted| compacted else verifySnapshot(self.native_policy, io, self.dir, &self.log, self.peer.config.key, cut, null) catch |err| switch (err) {
                     error.FileNotFound => null,
                     error.Canceled => return err,
                     else => failed: {
@@ -436,7 +460,8 @@ pub fn Archive(comptime Replica: type) type {
             errdefer a.destroy(archive);
             archive.journal = try replica_wal.readRetained(io, journal_path.ptr, manifest.config, .history);
             errdefer archive.journal.close();
-            archive.log = try recoverHistory(a, io, dir, &archive.journal, manifest, peer.key, null, null);
+            archive.native_policy = try retainedPolicy();
+            archive.log = try recoverHistory(a, io, dir, &archive.journal, manifest, peer.key, null, archive.native_policy, null);
             errdefer archive.log.deinit();
             archive.dir = dir;
             archive.peer = .{ .io = io, .alloc = a, .log = &archive.log, .config = peer, .transport = executor, .handoff_archive_dir = dir };
@@ -444,15 +469,17 @@ pub fn Archive(comptime Replica: type) type {
             return archive;
         }
 
-        fn recoverHistory(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, journal: *Wal, manifest: Manifest, key: [32]u8, expected_plan: ?[32]u8, transfer: ?*TransferAudit) !Log {
+        fn recoverHistory(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, journal: *Wal, manifest: Manifest, key: [32]u8, expected_plan: ?[32]u8, policy: Snapshot.NativePolicy, transfer: ?*TransferAudit) !Log {
             var log = if (manifest.snapshot) |snapshot|
                 try Log.recoverCompactedArchive(a, journal, manifest.config, manifest.cut, Peer.archiveCompaction(snapshot, key))
             else
                 try Log.recoverSealedArchive(a, journal, manifest.config, manifest.cut);
             errdefer log.deinit();
-            const package = manifest.snapshot orelse if (transfer != null) manifest.handoff else null;
+            // Even a full journal can serve an optional handoff image.
+            // Protected mounts must verify that package before serving it.
+            const package = if (policy == .require_protected) try manifest.package(io, dir) else manifest.snapshot;
             if (package) |snapshot| {
-                const verified = try verifySnapshot(io, dir, &log, key, manifest.cut, transfer);
+                const verified = try verifySnapshot(policy, io, dir, &log, key, manifest.cut, transfer);
                 if (!std.meta.eql(snapshotAnchor(verified), snapshot)) return error.WrongApplicationHistory;
             }
             const plan = try log.successorPlanDigest(a) orelse return error.WrongSuccessor;
@@ -471,10 +498,7 @@ pub fn Archive(comptime Replica: type) type {
                 return error.WrongPredecessorHistory;
             var key: [32]u8 = @splat(0);
             defer std.crypto.secureZero(u8, &key);
-            if (manifest.snapshot != null and manifest.handoff != null) return error.InvalidHistoryArchiveManifest;
-            const packaged = manifest.snapshot != null or manifest.handoff != null;
-            if (packaged != try hasPackage(io, dir)) return error.InvalidHistoryArchiveManifest;
-            if (packaged) try loadPeerKey(&key);
+            if (try manifest.package(io, dir) != null) try loadPeerKey(&key);
             const wal_dir = try dir.openDir(io, wal_name, .{ .follow_symlinks = false });
             defer wal_dir.close(io);
             const enrolled = try protection.Journal.enrollment(io, wal_dir, .retained) orelse return error.InvalidHistoryArchiveManifest;
@@ -489,7 +513,7 @@ pub fn Archive(comptime Replica: type) type {
             defer journal.close();
             var transfer = TransferAudit{ .alloc = a };
             defer if (transfer.keys) |keys| keys.deinit(a);
-            var log = try recoverHistory(a, io, dir, &journal, manifest, key, ready.plan_digest, &transfer);
+            var log = try recoverHistory(a, io, dir, &journal, manifest, key, ready.plan_digest, .require_protected, &transfer);
             defer log.deinit();
             const envelope_path = try std.fs.path.join(a, &.{ journal_path, "directory.key" });
             defer a.free(envelope_path);
@@ -546,7 +570,7 @@ pub fn Archive(comptime Replica: type) type {
             if (!std.meta.eql(cut, (try original.handoffInfo(a)).anchor) or
                 !std.meta.eql(@as(?[32]u8, plan_digest), try original.successorPlanDigest(a))) return error.WrongPredecessorHistory;
             var peer: Peer = .{ .alloc = a, .io = io, .log = &original, .config = peer_config, .transport = transport };
-            return publishWithSnapshotSource(a, io, root, &peer, catalog, name_buf, journal_source.dir, .{ .pinned = null });
+            return publishWithSnapshotSource(a, io, root, try retainedPolicy(), &peer, catalog, name_buf, journal_source.dir, .{ .pinned = null });
         }
 
         fn recoverSource(a: std.mem.Allocator, journal: *Wal, config: Log.Config, cut: qp.membership.Anchor, key: [32]u8, generation: ?voter_wal.Generation) !Log {
@@ -556,21 +580,12 @@ pub fn Archive(comptime Replica: type) type {
             return Log.recoverSealedCompactedSuccessor(a, journal, config, cut, Peer.archiveCompaction(snapshot, key));
         }
 
-        fn hasPackage(io: std.Io, dir: std.Io.Dir) !bool {
-            const stat = dir.statFile(io, Peer.archive_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
-                error.FileNotFound => return false,
-                else => return err,
-            };
-            if (stat.kind != .file) return error.InvalidHistoryArchiveManifest;
-            return true;
-        }
-
-        fn verifySnapshot(io: std.Io, dir: std.Io.Dir, log: *const Log, key: [32]u8, seal: qp.membership.Anchor, transfer: ?*TransferAudit) !Snapshot.NativeFile {
+        fn verifySnapshot(policy: Snapshot.NativePolicy, io: std.Io, dir: std.Io.Dir, log: *const Log, key: [32]u8, seal: qp.membership.Anchor, transfer: ?*TransferAudit) !Snapshot.NativeFile {
             const limit = Log.PeerProtocol.max_handoff_snapshot_bytes;
             const file = try dir.openFile(io, Peer.archive_name, .{ .follow_symlinks = false });
             defer file.close(io);
             const initial = if (transfer != null) try file.stat(io) else undefined;
-            const image = try Snapshot.openNativeFile(io, file, key, log.config.incarnation, limit);
+            const image = try policy.openFile(io, file, key, log.config.incarnation, limit);
             try Checkpoint.verifySnapshotCut(log, image.cut, seal.index);
             try Results.verifySnapshotFile(log, image.cut.index, io, file, image.results_offset, image.results_len, image.results_encoding, rejection);
             if (transfer) |audit_context| {
@@ -587,10 +602,10 @@ pub fn Archive(comptime Replica: type) type {
         pub fn publish(a: std.mem.Allocator, io: std.Io, root: []const u8, replica: *Replica, catalog: CatalogIdentity, name_buf: []u8, capture: SnapshotSource) !?[]const u8 {
             const source = try SourceWal.open(io, replica.genesis.dir);
             defer source.deinit(io);
-            return publishWithSnapshotSource(a, io, root, &replica.peer, catalog, name_buf, source.dir, capture);
+            return publishWithSnapshotSource(a, io, root, replica.native_policy, &replica.peer, catalog, name_buf, source.dir, capture);
         }
 
-        fn publishWithSnapshotSource(a: std.mem.Allocator, io: std.Io, root: []const u8, peer: *Peer, catalog: CatalogIdentity, name_buf: []u8, source: ?std.Io.Dir, capture: SnapshotSource) !?[]const u8 {
+        fn publishWithSnapshotSource(a: std.mem.Allocator, io: std.Io, root: []const u8, policy: Snapshot.NativePolicy, peer: *Peer, catalog: CatalogIdentity, name_buf: []u8, source: ?std.Io.Dir, capture: SnapshotSource) !?[]const u8 {
             try peer.mutex.lock(io);
             defer peer.mutex.unlock(io);
             if (peer.log.sealed == null or try peer.log.successorPlanDigest(a) == null) return null;
@@ -627,11 +642,11 @@ pub fn Archive(comptime Replica: type) type {
                 // The compacted WAL can only be published with a complete recovery
                 // package. The resident package survives a cold retirement.
                 const copied = if (source) |original|
-                    try linkSnapshot(io, original, Peer.compaction_snapshot_name, dir)
+                    try linkSnapshot(policy, io, original, Peer.compaction_snapshot_name, dir)
                 else
                     false;
-                if (!copied) try preserveSnapshot(a, io, peer, source, dir, capture);
-                manifest.snapshot = snapshotAnchor(try verifySnapshot(io, dir, peer.log, peer.config.key, manifest.cut, null));
+                if (!copied) try preserveSnapshot(a, io, policy, peer, source, dir, capture);
+                manifest.snapshot = snapshotAnchor(try verifySnapshot(policy, io, dir, peer.log, peer.config.key, manifest.cut, null));
             }
             {
                 const journal_path = try std.fmt.allocPrintSentinel(a, "{s}/{s}/{s}", .{ base, staging, wal_name }, 0);
@@ -644,11 +659,11 @@ pub fn Archive(comptime Replica: type) type {
                     try peer.log.writeSealedArchive(a, &journal);
                 }
             }
-            if (manifest.snapshot == null) preserveSnapshot(a, io, peer, source, dir, capture) catch |err| {
+            if (manifest.snapshot == null) preserveSnapshot(a, io, policy, peer, source, dir, capture) catch |err| {
                 std.log.warn("QuePaxa retired snapshot publication failed group_id={d} err={s}", .{ manifest.config.group, @errorName(err) });
             };
-            if (manifest.snapshot == null and try hasPackage(io, dir)) {
-                manifest.handoff = snapshotAnchor(try verifySnapshot(io, dir, peer.log, peer.config.key, manifest.cut, null));
+            if (manifest.snapshot == null and try Manifest.hasPackage(io, dir)) {
+                manifest.handoff = snapshotAnchor(try verifySnapshot(policy, io, dir, peer.log, peer.config.key, manifest.cut, null));
             }
             const encoded = try std.json.Stringify.valueAlloc(a, manifest, .{ .emit_null_optional_fields = false });
             defer a.free(encoded);
@@ -662,7 +677,11 @@ pub fn Archive(comptime Replica: type) type {
             return name;
         }
 
-        fn linkSnapshot(io: std.Io, source: std.Io.Dir, name: []const u8, destination: std.Io.Dir) !bool {
+        fn linkSnapshot(policy: Snapshot.NativePolicy, io: std.Io, source: std.Io.Dir, name: []const u8, destination: std.Io.Dir) !bool {
+            policy.requireSource(io, source, name) catch |err| switch (err) {
+                error.FileNotFound => return false,
+                else => return err,
+            };
             std.Io.Dir.hardLink(source, name, destination, Peer.archive_name, io, .{}) catch |err| switch (err) {
                 error.FileNotFound => return false,
                 else => return err,
@@ -671,8 +690,8 @@ pub fn Archive(comptime Replica: type) type {
         }
 
         /// Hand off custody of the immutable package along with the consensus history.
-        fn preserveSnapshot(a: std.mem.Allocator, io: std.Io, peer: *Peer, source: ?std.Io.Dir, destination: std.Io.Dir, capture: SnapshotSource) !void {
-            if (source) |dir| if (try linkSnapshot(io, dir, Peer.archive_name, destination)) return;
+        fn preserveSnapshot(a: std.mem.Allocator, io: std.Io, policy: Snapshot.NativePolicy, peer: *Peer, source: ?std.Io.Dir, destination: std.Io.Dir, capture: SnapshotSource) !void {
+            if (source) |dir| if (try linkSnapshot(policy, io, dir, Peer.archive_name, destination)) return;
             const limit = Log.PeerProtocol.max_handoff_snapshot_bytes;
             const owned = if (capture == .mounted) try peer.pinSealedApplication(a, limit) else null;
             defer if (owned) |pin| pin.deinit();

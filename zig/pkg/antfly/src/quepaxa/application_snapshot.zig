@@ -68,6 +68,43 @@ pub const Snapshot = struct {
         if (image != expected) return error.InvalidApplicationSnapshot;
     }
 
+    /// Inherit the destination projection's transfer requirement even when
+    /// a saved file is reused without contacting its donor. Package MACs
+    /// authenticate both forms and do not imply that the image is encrypted.
+    pub const NativePolicy = enum {
+        allow_native,
+        require_protected,
+
+        pub fn forTransfer(configured: bool) NativePolicy {
+            return if (configured) .require_protected else .allow_native;
+        }
+
+        fn check(self: NativePolicy, protected: bool) !void {
+            if (self == .require_protected and !protected) return error.InvalidApplicationSnapshot;
+        }
+
+        pub fn requirePrefix(self: NativePolicy, bytes: []const u8) !void {
+            try self.check(std.mem.startsWith(u8, bytes, protected_native_magic));
+        }
+
+        /// Check the immutable source before copying or linking it into
+        /// staging. The published package must still pass openFile.
+        pub fn requireSource(self: NativePolicy, io: std.Io, dir: std.Io.Dir, name: []const u8) !void {
+            if (self == .allow_native) return;
+            const file = try dir.openFile(io, name, .{ .follow_symlinks = false });
+            defer file.close(io);
+            var header: [protected_native_magic.len]u8 = undefined;
+            const length = try file.readPositionalAll(io, &header, 0);
+            try self.requirePrefix(header[0..length]);
+        }
+
+        pub fn openFile(self: NativePolicy, io: std.Io, file: std.Io.File, key: [32]u8, incarnation: ?[32]u8, limit: usize) !NativeFile {
+            const verified = try Snapshot.openNativeFile(io, file, key, incarnation, limit);
+            try self.check(verified.protected_native);
+            return verified;
+        }
+    };
+
     pub const Images = struct {
         index: u64,
         projection: []const u8,
@@ -105,12 +142,13 @@ pub const Snapshot = struct {
         return parts.finish(key, incarnation);
     }
 
-    pub fn sealNative(a: std.mem.Allocator, cut: Cut, image: checkpoint_storage.Artifact, results: ReceiptPrefix, key: [32]u8, incarnation: ?[32]u8, limit: usize) ![]u8 {
+    pub fn sealNative(policy: NativePolicy, a: std.mem.Allocator, cut: Cut, image: checkpoint_storage.Artifact, results: ReceiptPrefix, key: [32]u8, incarnation: ?[32]u8, limit: usize) ![]u8 {
         const manifest = image.applicationManifest();
         if (manifest.len > checkpoint_storage.Artifact.max_application_manifest_bytes)
             return error.InvalidApplicationSnapshot;
         const size = std.math.cast(usize, image.len()) orelse return error.SnapshotTooLarge;
         const format = formatForManifest(manifest);
+        try policy.check(format == .protected_native);
         const parts = try encode(a, format.headerMagic(), cut, manifest, size, results.packed_len, limit);
         errdefer a.free(parts.all);
         var writer = std.Io.Writer.fixed(parts.native);
@@ -123,9 +161,54 @@ pub const Snapshot = struct {
         return parts.finish(key, incarnation);
     }
 
+    // A protected witness alone does not prove the producer returned an
+    // encrypted image. Hold the framing until the actual native prefix
+    // agrees, including when the producer splits it over several writes.
+    const NativeWriter = struct {
+        out: *std.Io.Writer,
+        header: []const u8,
+        manifest: []const u8,
+        format: Format,
+        prefix: [encrypted.cipher_prefix_bytes]u8 = undefined,
+        filled: usize = 0,
+        invalid: bool = false,
+        writer: std.Io.Writer = .{ .buffer = &.{}, .vtable = &.{ .drain = drain } },
+
+        fn append(self: *NativeWriter, bytes: []const u8) std.Io.Writer.Error!void {
+            const needed = self.format.nativePrefixSize();
+            const take = @min(bytes.len, needed - self.filled);
+            if (take != 0) {
+                @memcpy(self.prefix[self.filled..][0..take], bytes[0..take]);
+                self.filled += take;
+                if (self.filled == needed) {
+                    validateNative(self.format, self.manifest, self.prefix[0..needed]) catch {
+                        self.invalid = true;
+                        return error.WriteFailed;
+                    };
+                    try self.out.writeAll(self.header);
+                    try self.out.writeAll(self.manifest);
+                    try self.out.writeAll(self.prefix[0..needed]);
+                }
+            }
+            try self.out.writeAll(bytes[take..]);
+        }
+
+        fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+            const self: *NativeWriter = @fieldParentPtr("writer", w);
+            if (self.invalid) return error.WriteFailed;
+            for (data[0 .. data.len - 1]) |part| try self.append(part);
+            const last = data[data.len - 1];
+            var count = splat;
+            if (last.len != 0) while (self.filled < self.format.nativePrefixSize() and count != 0) : (count -= 1)
+                try self.append(last);
+            if (count != 0 and last.len != 0) try self.out.splatBytesAll(last, count);
+            return std.Io.Writer.countSplat(data, splat);
+        }
+    };
+
     /// Write a byte-identical native package without allocating the physical
     /// image. The caller owns publication and durability of the fresh spool.
-    pub fn writeNativeFile(io: std.Io, file: std.Io.File, cut: Cut, image: checkpoint_storage.Artifact, results: ReceiptPrefix, key: [32]u8, incarnation: ?[32]u8, limit: usize) !void {
+    pub fn writeNativeFile(policy: NativePolicy, io: std.Io, file: std.Io.File, cut: Cut, image: checkpoint_storage.Artifact, results: ReceiptPrefix, key: [32]u8, incarnation: ?[32]u8, limit: usize) !void {
         const manifest = image.applicationManifest();
         if (manifest.len > checkpoint_storage.Artifact.max_application_manifest_bytes)
             return error.InvalidApplicationSnapshot;
@@ -133,25 +216,24 @@ pub const Snapshot = struct {
         const total = try encodedSize(manifest.len, size, results.packed_len);
         if (total > limit) return error.SnapshotTooLarge;
         const format = formatForManifest(manifest);
+        try policy.check(format == .protected_native);
         const header = try encodeHeader(format.headerMagic(), cut, manifest.len, size, results.packed_len);
         var buffer: [64 * 1024]u8 = undefined;
         var writer = file.writer(io, &.{});
         var hashing = std.Io.Writer.Hashed(Mac).initHasher(&writer.interface, snapshotMac(key, incarnation), &buffer);
-        try hashing.writer.writeAll(&header);
-        try hashing.writer.writeAll(manifest);
-        try image.writeTo(&hashing.writer);
+        if (size < format.nativePrefixSize()) return error.InvalidApplicationSnapshot;
+        var native: NativeWriter = .{ .out = &hashing.writer, .header = &header, .manifest = manifest, .format = format };
+        image.writeTo(&native.writer) catch |err| {
+            if (native.invalid) return error.InvalidApplicationSnapshot;
+            return err;
+        };
+        if (native.filled != format.nativePrefixSize() or native.invalid) return error.InvalidApplicationSnapshot;
         try results.writePackedTo(&hashing.writer);
         try hashing.writer.flush();
         try writer.interface.flush();
 
         const payload_size = total - tag_len;
         if (try file.length(io) != payload_size) return error.InvalidApplicationSnapshot;
-        var native_header: [encrypted.cipher_prefix_bytes]u8 = undefined;
-        const prefix = native_header[0..format.nativePrefixSize()];
-        if (size < prefix.len or try file.readPositionalAll(io, prefix, header.len + manifest.len) != prefix.len)
-            return error.InvalidApplicationSnapshot;
-        try validateNative(format, manifest, prefix);
-
         try file.writePositionalAll(io, &hashing.hasher.finalResult(), payload_size);
     }
 
@@ -284,7 +366,7 @@ pub const Snapshot = struct {
 
     /// Authenticate an immutable native package without loading its image.
     /// The caller independently verifies the returned cut against the WAL.
-    pub fn openNativeFile(io: std.Io, file: std.Io.File, key: [32]u8, incarnation: ?[32]u8, limit: usize) !NativeFile {
+    fn openNativeFile(io: std.Io, file: std.Io.File, key: [32]u8, incarnation: ?[32]u8, limit: usize) !NativeFile {
         const length = try file.length(io);
         if (length > limit) return error.SnapshotTooLarge;
         if (length <= header_len + tag_len) return error.InvalidApplicationSnapshot;
@@ -426,7 +508,7 @@ test "QuePaxa packages protected native snapshots without downgrading the image"
         const artifact = try Artifact.createWithApplicationManifest(a, io, image_path, image.len, manifest);
         defer artifact.deinit();
 
-        const bytes = try Snapshot.sealNative(a, cut, artifact, receipts, key, incarnation, limit);
+        const bytes = try Snapshot.sealNative(.allow_native, a, cut, artifact, receipts, key, incarnation, limit);
         defer a.free(bytes);
         try std.testing.expectEqualSlices(u8, if (format == .native) "AFQASNP3" else "AFQASNP4", bytes[0..8]);
         const package = try Snapshot.open(bytes, key, incarnation, limit);
@@ -439,8 +521,39 @@ test "QuePaxa packages protected native snapshots without downgrading the image"
 
         const file = try tmp.dir.createFile(io, "package", .{ .read = true });
         defer file.close(io);
-        try Snapshot.writeNativeFile(io, file, cut, artifact, receipts, key, incarnation, limit);
-        const stored = try Snapshot.openNativeFile(io, file, key, incarnation, limit);
+        const required = Snapshot.NativePolicy.forTransfer(true);
+        const policy = Snapshot.NativePolicy.forTransfer(format == .protected_native);
+        var output: std.Io.Writer.Allocating = .init(a);
+        defer output.deinit();
+        var stream: Snapshot.NativeWriter = .{ .out = &output.writer, .header = "header", .manifest = manifest, .format = format };
+        const split = format.nativePrefixSize() - 1;
+        try stream.writer.writeAll(image[0..split]);
+        try std.testing.expectEqual(0, output.written().len);
+        try stream.writer.writeAll(image[split..]);
+        try std.testing.expectEqualSlices(u8, image, output.written()["header".len + manifest.len ..]);
+        if (format == .native) {
+            try tmp.dir.writeFile(io, .{ .sub_path = "mislabeled", .data = image });
+            const wrong_path = try tmp.dir.realPathFileAlloc(io, "mislabeled", a);
+            defer a.free(wrong_path);
+            const mislabeled = try Artifact.createWithApplicationManifest(a, io, wrong_path, image.len, witness);
+            defer mislabeled.deinit();
+            try std.testing.expectError(error.InvalidApplicationSnapshot, Snapshot.writeNativeFile(required, io, file, cut, mislabeled, receipts, key, incarnation, limit));
+            try std.testing.expectEqual(0, try file.length(io));
+            try std.testing.expectError(error.InvalidApplicationSnapshot, required.requirePrefix(bytes));
+            try std.testing.expectError(error.InvalidApplicationSnapshot, Snapshot.sealNative(required, a, cut, artifact, receipts, key, incarnation, limit));
+            try std.testing.expectError(error.InvalidApplicationSnapshot, Snapshot.writeNativeFile(required, io, file, cut, artifact, receipts, key, incarnation, limit));
+            try std.testing.expectEqual(0, try file.length(io));
+        }
+        try policy.requirePrefix(bytes);
+        try Snapshot.writeNativeFile(policy, io, file, cut, artifact, receipts, key, incarnation, limit);
+        try policy.requireSource(io, tmp.dir, "package");
+        if (format == .native) try std.testing.expectError(error.InvalidApplicationSnapshot, required.requireSource(io, tmp.dir, "package"));
+        const stored = try policy.openFile(io, file, key, incarnation, limit);
+        if (format == .native) {
+            // A byte-identical, authenticated old spool still cannot be
+            // adopted after restarting under a protected transfer policy.
+            try std.testing.expectError(error.InvalidApplicationSnapshot, required.openFile(io, file, key, incarnation, limit));
+        }
         try std.testing.expectEqualDeep(cut, stored.cut);
         try std.testing.expectEqual(package.tag, stored.tag);
         try std.testing.expectEqual(ReceiptEncoding.outcomes, stored.results_encoding);
