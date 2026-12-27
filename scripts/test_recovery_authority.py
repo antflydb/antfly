@@ -1205,3 +1205,88 @@ def test_supplemental_public_only_projection_needs_a_private_read(tmp_path):
         drills.load_managed_recovery_checks(path, [])
     path.write_text(json.dumps(spec))
     assert len(drills.load_managed_recovery_checks(path, [])[0]["probes"]) == 2
+
+
+@pytest.mark.parametrize(
+    "boundary", ["download", "confirm", "worker", "cleanup", "final"]
+)
+def test_archive_retry_discards_only_private_observations(
+    tmp_path, monkeypatch, boundary
+):
+    from contextlib import contextmanager
+
+    for name in ("source", "destination", "antfly", "grant"):
+        (tmp_path / name).touch()
+    recovery = drills.ArchiveRecovery(
+        SimpleNamespace(
+            antfly=tmp_path / "antfly",
+            archive_size=1,
+            timeout_seconds=30,
+            archive_sha256="01" * 32,
+            document_sha256="02" * 32,
+            archive_keyring=tmp_path / "source",
+            file_keyring=tmp_path / "destination",
+            scratch_dir=tmp_path,
+        ),
+        managed=False,
+    )
+    deadline = recovery.args.deadline
+    original = list(recovery.observed)
+    grant = drills.recovery_generation(tmp_path / "grant")
+    attempted = []
+    temporary = drills.tempfile.TemporaryDirectory
+
+    def interrupt(where):
+        if boundary == where and len(attempted) == 1:
+            raise InterruptedError(where)
+
+    @contextmanager
+    def cleanup(**kwargs):
+        with temporary(**kwargs) as directory:
+            yield directory
+        interrupt("cleanup")
+
+    def fetch(path):
+        attempted.append(path)
+        assert not path.exists()
+        path.write_bytes(b"x")
+        interrupt("download")
+        return {"generation": "17"}
+
+    def confirm(report):
+        assert report == {"generation": "17"}
+        interrupt("confirm" if attempted[-1].exists() else "final")
+
+    def restore(args, work, archive, source, target, observed):
+        observed.append(drills.recovery_generation(archive))
+        target = work / "recovered.aflite"
+        target.write_bytes(b"cold")
+        observed.extend((drills.recovery_generation(target), grant))
+        interrupt("worker")
+        return {"verified": True}
+
+    def run():
+        return recovery.restore_download(
+            "retry-", fetch, recovery.provider_request(confirm)
+        )
+
+    monkeypatch.setattr(drills.tempfile, "TemporaryDirectory", cleanup)
+    monkeypatch.setattr(drills, "restore_lite_archive", restore)
+    with pytest.raises(InterruptedError, match=boundary):
+        run()
+    assert not list(tmp_path.glob("retry-*"))
+    assert recovery.observed == (
+        original if boundary in ("download", "confirm") else [*original, grant]
+    )
+    for _ in range(2):
+        assert run() == {"generation": "17", "verified": True}
+        assert recovery.args.deadline == deadline
+        assert recovery.observed == [*original, grant]
+        assert not list(tmp_path.glob("retry-*"))
+    assert len(set(attempted)) == 3
+    (tmp_path / "grant").write_bytes(b"changed")
+    with pytest.raises(
+        drills.VerificationError, match="changed during archive acquisition"
+    ):
+        run()
+    assert len(attempted) == 3

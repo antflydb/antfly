@@ -941,3 +941,62 @@ def test_archive_mount_checked_across_authentication(
     assert len(calls) == 1
     assert not capsys.readouterr().out
     assert not list(tmp_path.glob("antfly-local-*"))
+
+
+def test_local_copy_retry_keeps_authority_and_uses_fresh_work(
+    files, tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+    from recovery import drills
+
+    scope, _, row, _ = files
+    options = SimpleNamespace(
+        plan=tmp_path / "plan.json",
+        scratch_dir=tmp_path,
+        antfly=__file__,
+        timeout_seconds=10,
+    )
+    prepared = local.prepare_copy(
+        options, row, tmp_path / row["path"], scope["probes"]["one"]
+    )
+    late = tmp_path / "extra"
+    late.touch()
+    grant = drills.recovery_generation(late)
+    attempts = []
+
+    def restore(args, work, archive, source, target, observed):
+        attempts.append(work)
+        assert set(prepared.pins) <= set(observed)
+        assert drills.scratch_identity(work, private=True) in observed
+        dest = work / "recovered.aflite"
+        dest.touch()
+        observed.extend(
+            [
+                drills.recovery_generation(archive),
+                drills.recovery_generation(dest),
+                grant,
+            ]
+        )
+        if len(attempts) == 1:
+            raise KeyboardInterrupt
+        return {"lite_restore": valid_restore(prepared)}
+
+    monkeypatch.setattr(drills, "restore_lite_archive", restore)
+    observed = list(prepared.pins)
+    with pytest.raises(KeyboardInterrupt):
+        local.recover_copy(options, prepared, observed)
+    assert observed == list(prepared.pins)
+    for _ in range(2):
+        observed = list(prepared.pins)
+        assert local.recover_copy(options, prepared, observed) == valid_restore(
+            prepared
+        )
+        assert observed == [*prepared.pins, grant]
+        assert not list(tmp_path.glob("antfly-local-*"))
+    assert len(set(attempts)) == 3
+    late.write_bytes(b"rotated")
+    with pytest.raises(
+        local.VerificationError, match="changed during archive acquisition"
+    ):
+        local.recover_copy(options, prepared, observed)
+    assert len(attempts) == 3

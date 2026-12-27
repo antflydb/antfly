@@ -22,6 +22,7 @@ import stat
 import subprocess
 import tempfile
 import time
+from contextlib import contextmanager
 from copy import copy
 from pathlib import Path
 
@@ -643,44 +644,58 @@ class ArchiveRecovery:
 
         return invoke
 
+    @contextmanager
+    def private_stage(self, work_pin, *, inputs=(), download=None):
+        """Keep only external observations when a scratch attempt ends.
+
+        On interruption, retries must recheck the original authority and any
+        newly observed grants without consulting files removed by cleanup.
+        Local copies already own the source and staging pins in their roster.
+        """
+        start = len(self.observed)
+        self.observed.extend(inputs)
+        self.observed.append(work_pin)
+        added = len(self.observed)
+        try:
+            self.check_inputs()
+            yield
+        finally:
+            disposable = (download, Path(work_pin[0]) / "recovered.aflite")
+            retained = dict.fromkeys(
+                pin for pin in self.observed[added:] if pin[0] not in disposable
+            )
+            for pin in self.observed[:added]:
+                retained.pop(pin, None)
+            self.observed[start:] = retained
+
     def restore_download(self, prefix, download, confirm_provider):
         """Bind a private download to provider checks before and after recovery."""
+
+        def confirm():
+            remaining_seconds(self.args.deadline)
+            confirm_provider(report)
+            remaining_seconds(self.args.deadline)
+
         self.check_inputs()
         with tempfile.TemporaryDirectory(
             prefix=prefix, dir=Path(self.args.scratch_dir).resolve(strict=True)
         ) as directory:
             work_pin = scratch_identity(directory, private=True)
-            self.observed.append(work_pin)
             archive = Path(directory) / "retained.afe"
-            self.check_inputs()
-            report = download(archive)
-            self.check_inputs()
-            self.observed.append(private_download(archive, self.args.archive_size))
-
-            def confirm():
-                remaining_seconds(self.args.deadline)
-                confirm_provider(report)
-                remaining_seconds(self.args.deadline)
-
-            confirm()
-            evidence = self._restore_files(archive, archive.parent)
-            # Keep external pins across cleanup while excluding the work
-            # directory itself and its two disposable files.
-            disposable = (archive, archive.parent / "recovered.aflite")
-            external = [
-                pin
-                for pin in self.observed
-                if pin is not work_pin and pin[0] not in disposable
-            ]
-        self.observed = external
+            with self.private_stage(work_pin, download=archive):
+                report = download(archive)
+                self.check_inputs()
+                self.observed.append(private_download(archive, self.args.archive_size))
+                confirm()
+                evidence = self._restore_files(archive, archive.parent)
         remaining_seconds(self.args.deadline)
-        if not current_generations(external):
+        if not current_generations(self.observed):
             raise VerificationError("recovery inputs changed during scratch cleanup")
         # The version, retention window or recovery identity can change
         # while large scratch trees are deleted. Do the final remote read
         # here, then recheck the local pins across that round trip.
         confirm()
-        if not current_generations(external):
+        if not current_generations(self.observed):
             raise VerificationError(
                 "archive or keyrings changed during final provider verification"
             )
