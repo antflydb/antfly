@@ -225,6 +225,44 @@ Phase 2 steps on glowworm, after the other CUDA attention work finishes:
    inventory.
 6. Regenerate PTX and images, and re-bind the Q4 receipts.
 
+## Phase 2 status (CUDA)
+
+Every family below is a description in
+`zig/pkg/inference/src/tile/attention_unmasked.zig`, rendered by tile
+codegen into `inference_cuda_kernels.cu`. Each launches through
+`attention.launch` geometry from `ops/cuda/kernels.zig`. The original
+kernel and its model-named symbol are deleted, and the symbol is listed in
+`regen-cuda-artifacts.sh` `retired_symbols`.
+
+| Family | Generated exports | Replaces | Bit identity vs frozen |
+|---|---|---|---|
+| 1 window rows | `antfly_attention_window_rows_f32` | `antfly_gliner_encoder_attention_f32`, `antfly_laya_attention_warp_f32`, the hand-written `antfly_small_warp_attention_impl` | identical at every case (79edf25 baseline) |
+| 2 window tiles | `antfly_attention_window_tiles_f16_d64`, `_m64_d64` (WMMA fragments) | `antfly_gliner_encoder_attention_tc_f16`, `_tc_f16_m64` | identical (a3a8580 baseline) |
+| 3 register tiles | `antfly_attention_register_tiles_f16_d64` (any head count) | `antfly_gemma4_vision_attention_registers` | identical |
+| 4 dense rows / threads | `antfly_attention_dense_rows_f32_{token,head}_major`, `antfly_attention_dense_threads_f32_{token,head}_major` | `antfly_attention_f32_block`, `antfly_laya_local_attention_f32`, `antfly_attention_f32` (and `block_local_attention.cuh`) | identical without a bias; with a bias the first rendering blocked the original FFMA contraction (fixed, retest pending) |
+| 5 exact encoder rows | `antfly_attention_exact_rows_f32_d64`, `_query_tile8_`, `_query_tile16_` | `antfly_attention_f32_bert_prefill_s256_hd64`, `_q8`, `_q16`, the hand-written `antfly_bert_prefill_hd64_impl`; the opt-in `_mma` and its `tensor_core` mode are dropped | identical |
+| 6 region rows | `antfly_attention_region_rows_f32_head_major{,_key_columns}` | `antfly_head_major_attention_f32` | identical |
+| 7 score softmax | `antfly_attention_score_softmax_f32_t32`, `_t1024` | `antfly_embedding_gemma2_training_softmax_f32` on the inference route (`row_softmax_f32_warp32`); EmbeddingGemma2 training keeps its own symbol | identical |
+| 8 flash rows | `antfly_attention_flash_rows_f16_d64_w4`, `_w8` (`MatrixAccumulate.warp_rows`) | `antfly_flash_attention_unmasked_f16_hd64_w4`, `_w8` (Whisper encoder flash) | identical |
+
+Fast tensor-core tiles (`tiles(width, layout)`, widths 32/64/72/128, both
+layouts, `warp_rows` flash schedule, F16 operands and probabilities,
+optional I64 key padding) are new, reference-validated rather than
+bit-identical, and the default for:
+
+- the `bert_encoder` profile in `sdpaLaunch` (BERT-family embedders,
+  rerankers);
+- 16-head width-72 vision attention in `sdpaUnmaskedAttention` (the
+  Gemma 4 A4B vision tower), in place of the F32 vendor products.
+
+`ANTFLY_INFERENCE_CUDA_ATTENTION_TILES=0` restores the F32 kernels.
+Against F64 they measured 1.7e-4 (width 32), 1.2e-4 (64), 2.5e-4 (128) and
+7.6e-5 (72). End to end, all-MiniLM-L6-v2 at 8 × 510 on the plan path went
+from 283 to 17.4 ms (PyTorch fp32 17.3), and bge-base from 633 to 87.5 ms.
+The A4B image's first token went from 579 to 335 ms (llama.cpp 375).
+Tables are in `plan-execution.md`, "Encoder attention as tile descriptions
+on CUDA".
+
 ## Frozen-original bit-identity harness (glowworm)
 
 The harness answers one question per kernel and shape: given the same
@@ -354,13 +392,13 @@ Each step regenerates PTX and images and re-binds the Q4 receipts.
 
 ## Not done
 
-- No rendered CUDA source has been compiled yet.
-- Nothing is registered with tile codegen yet, so no production kernel
-  changed. A description becomes a production export only together with
-  its launcher switch and the deletion of the original.
-- The Metal sample kernels compile, but they have not run on a GPU. A
-  harness that generates inputs with the F64 and CPU-lowering outputs and
-  dispatches the rendered kernels exists, but it did not run, because the
-  laptop GPU lock was held by another session for the whole window. The
-  Metal encoder attention families
-  (`ANTFLY_MSL_*` in `metal_kernels.m`) are a separate migration.
+- Paired timing of every migrated family against its frozen original
+  (`attention timing: migrated families ...`) after the final regeneration.
+- The WGSL renderer: regenerating the WebGPU attention kernels from these
+  descriptions and moving the hand-written web attention shaders onto them.
+- The Metal encoder attention families (`ANTFLY_MSL_*` in
+  `metal_kernels.m`) are a separate migration. The Metal sample kernels
+  pass the laptop GPU check against F64 (`zig/lib/tile/tools/attention_gpu_check`).
+- EmbeddingGemma2 training still loads its own row softmax
+  (`antfly_embedding_gemma2_training_softmax_f32`), with the rest of that
+  training family.

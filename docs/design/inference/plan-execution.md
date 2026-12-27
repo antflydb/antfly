@@ -15136,6 +15136,168 @@ metadata was not measured.
   activations needs the encoder on the decoder's plan. The encoder runs
   as ComputeBackend ops before the program exists. Not started.
 
+## Encoder attention as tile descriptions on CUDA, 2026-12-27
+
+The hand-written CUDA encoder and unmasked attention kernels are now
+generated from `lib/tile` attention descriptions
+(`zig/pkg/inference/src/tile/attention_unmasked.zig`; design in
+`attention-tile-descriptions.md`). Each original is deleted together with
+its model-named symbol. Two kinds of change are involved:
+
+- replacements that must be bit-identical to the frozen original;
+- new tensor-core tiles that are reference-validated and are the new
+  default where they are faster.
+
+All of these kernels are backend ops, reached the same way by the plan and
+eager paths. The timing rows say which path ran.
+
+### Bit identity against the frozen originals
+
+Debug CUDA, GB10, `src/ops/cuda/attention_bit_identity.zig`. The frozen
+side is the a3a8580 `inference_cuda_kernels.fatbin`, loaded into its own
+module and launched through the historical symbols with the original
+launch geometry. Inputs come from a fixed seed in four classes: uniform;
+saturating (query ×30); repeated key rows; zeros. Masks are none, padded
+or fully masked. Windows are 0, 1, short, and at least the sequence.
+Sequence lengths sit around each tile boundary. Every case also checks the
+candidate against the F64 `reference`.
+
+| Family (generated) | Original | Result |
+|---|---|---|
+| window rows | `antfly_gliner_encoder_attention_f32`, `antfly_laya_attention_warp_f32` | identical at all 10 cases (1 to 7,999 rows, widths 64 and 128) |
+| window tiles M32 / M64 | `antfly_gliner_encoder_attention_tc_f16`, `_tc_f16_m64` | identical at all 7 cases (1 to 7,999 rows) |
+| register tiles | `antfly_gemma4_vision_attention_registers` | identical at all 3 cases (512 to 3,136 rows, batch 1 to 4) |
+| dense rows / threads | `antfly_attention_f32_block`, `antfly_laya_local_attention_f32`, `antfly_attention_f32` | identical without a bias (8 cases). The 4 cases with a bias differed by FMA contraction (see below); fixed, rerun pending |
+| exact rows, query tiles 8/16 | `antfly_attention_f32_bert_prefill_s256_hd64`, `_q8`, `_q16` | identical (batch 1 and 5, 12 and 16 heads) |
+| region rows | `antfly_head_major_attention_f32` | identical at all 4 cases (lane tails, transposed keys, optional bias, 1,024 keys) |
+| score softmax | `antfly_embedding_gemma2_training_softmax_f32` (inference row softmax) | identical at all 4 cases, widths 1,025 to 4,096, 32 and 1,024 threads |
+| flash rows w4 / w8 | `antfly_flash_attention_unmasked_f16_hd64_w4`, `_w8` | identical at all 4 cases (1,500 rows × 20 heads, tails) |
+
+The dense difference with a bias, as far as the source shows (the SASS was
+not checked):
+
+- The original writes `score *= scale; if (bias_mode) score += bias`, which
+  NVCC contracts into one FFMA.
+- The first description wrote `scaled + (present ? bias : 0)`, which
+  blocks that contraction.
+- Both were within 2e-5 of F64. The renderer now emits
+  `present ? (scaled + bias) : scaled`.
+
+The Q4 receipts are re-bound to the regenerated images. The check was
+strict: no instruction or resource change in the qualified Q4 programs on
+any of the seven architectures.
+
+### Tensor-core tiles where the F32 kernels were the gap
+
+The new `tiles(width, layout)` description is the flash warp-row schedule
+(`MatrixAccumulate.warp_rows`):
+
+- widths 32, 64, 72 and 128, token- or head-major;
+- F16 operands and probabilities;
+- F32 scores, softmax state and output;
+- optional I64 key padding.
+
+It is the default for BERT-family encoders (`sdpaLaunch`, `bert_encoder`
+profile) and for 16-head width-72 vision attention (`sdpaUnmaskedAttention`,
+the Gemma 4 A4B tower). `ANTFLY_INFERENCE_CUDA_ATTENTION_TILES=0` restores
+the F32 kernels. Its error against F64 is 1.7e-4 at width 32 (8 × 510,
+masked), 1.2e-4 at 64, 2.5e-4 at 128 and 7.6e-5 at 72 (1,100 rows).
+
+Kernel only, the first tree (the WMMA 32-row variant), medians of 21
+paired runs:
+
+| Shape | F32 kernel | Tiles |
+|---|---|---|
+| 8 × 510, 12 heads, width 32, masked | 104.9 ms (`attention_f32_block`) | 0.56 ms |
+| 8 × 510, 12 heads, width 64, masked | 109.0 ms (`attention_f32_block`) | 1.34 ms |
+| 1 × 2,520, 16 heads, width 72 | 2,815 ms (`attention_f32`) | 14.8 ms |
+
+#### BERT family end to end
+
+glowworm, ReleaseFast build of this branch at 95268c6976 (before the bias
+fix; BERT has no bias). The protocol is the bertgap one: warm medians of
+23 requests per shape, two rounds, PyTorch 2.14 cu132 in the same session.
+Each cell is ms for round 1 / round 2. "plan" is
+`ANTFLY_INFERENCE_PLAN_SAFE_ARCHITECTURES=bert`; "F32" is the same build
+with `ANTFLY_INFERENCE_CUDA_ATTENTION_TILES=0`. The last column is the
+plan output with tiles against PyTorch fp32.
+
+all-MiniLM-L6-v2:
+
+| Request | Plan (tiles) | Plan F32 | Eager (tiles) | Eager F32 | PyTorch fp32 | PyTorch bf16 | PyTorch fp16 | Plan vs PyTorch fp32 |
+|---|---|---|---|---|---|---|---|---|
+| 1 text | 4.02 / 3.72 | 3.79 / 3.79 | 3.86 / 3.79 | 5.77 / 4.24 | 1.04 | 0.98 | 0.98 | cos 1.000000 |
+| 32 texts | 7.05 / 6.86 | 8.03 / 8.15 | 7.37 / 7.04 | 8.27 / 8.12 | 4.75 | 2.57 | 2.33 | cos 1.000000 |
+| 8 × 56 | 6.57 / 6.69 | 9.82 / 9.83 | 6.62 / 6.47 | 10.05 / 9.95 | 4.16 | 2.46 | 2.27 | cos 1.000000 |
+| 1 × 510 | 6.42 / 6.19 | 40.76 / 40.89 | 6.29 / 6.51 | 41.42 / 41.26 | 3.52 | 1.69 | 1.63 | cos 1.000000 |
+| 8 × 510 | **17.43 / 18.10** | 282.82 / 282.90 | 18.01 / 18.11 | 283.86 / 283.62 | 17.25 | 6.81 | 6.89 | cos 1.000000 |
+| 32 mixed | 18.58 / 18.53 | 99.27 / 99.16 | 19.14 / 18.93 | 99.66 / 100.16 | 17.42 | 7.82 | 8.81 | cos 1.000000 |
+| 8 mixed | 17.57 / 17.57 | 282.46 / 282.48 | 18.00 / 18.19 | 282.56 / 283.23 | 18.59 | 8.88 | 8.60 | cos 1.000000 |
+
+BAAI/bge-base-en-v1.5:
+
+| Request | Plan (tiles) | Plan F32 | Eager (tiles) | Eager F32 | PyTorch fp32 | PyTorch bf16 | PyTorch fp16 | Plan vs PyTorch fp32 |
+|---|---|---|---|---|---|---|---|---|
+| 1 text | 6.56 / 6.59 | 6.65 / 6.75 | 6.65 / 6.76 | 6.88 / 6.86 | 2.72 | 1.82 | 1.81 | cos 1.000000 |
+| 32 texts | 20.00 / 19.71 | 22.26 / 22.41 | 20.28 / 20.13 | 22.13 / 22.25 | 12.22 | 7.40 | 6.76 | cos 1.000000 |
+| 8 × 56 | 18.17 / 18.35 | 25.32 / 25.83 | 18.72 / 18.69 | 25.61 / 25.50 | 11.32 | 6.67 | 6.32 | cos 1.000000 |
+| 1 × 510 | 19.31 / 19.18 | 88.56 / 90.08 | 19.35 / 19.62 | 89.96 / 89.50 | 10.84 | 5.94 | 5.45 | cos 1.000000 |
+| 8 × 510 | **87.55 / 87.48** | 632.89 / 633.73 | 89.44 / 89.25 | 634.71 / 634.61 | 76.90 | 19.02 | 19.31 | cos 1.000000 |
+| 32 mixed | 89.78 / 90.19 | 251.60 / 252.83 | 92.54 / 91.62 | 253.98 / 254.14 | 81.75 | 24.05 | 24.25 | cos 1.000000 |
+| 8 mixed | 86.36 / 86.83 | 625.85 / 626.10 | 87.52 / 87.56 | 627.28 / 627.31 | 79.40 | 22.73 | 23.11 | cos 1.000000 |
+
+ms-marco-MiniLM-L-6-v2 (reranker):
+
+| Request | Plan (tiles) | Plan F32 | Eager (tiles) | Eager F32 | PyTorch fp32 | PyTorch bf16 | PyTorch fp16 | Plan vs PyTorch fp32 sigmoid |
+|---|---|---|---|---|---|---|---|---|
+| 1 pair | 2.54 / 2.45 | 2.77 / 3.94 | 2.78 / 3.86 | 3.95 / 2.65 | 1.17 | 1.02 | 1.03 | 4.2e-6 |
+| 32 pairs | 4.65 / 4.95 | 7.57 / 7.71 | 4.84 / 5.01 | 7.48 / 7.69 | 5.07 | 2.86 | 2.91 | 2.7e-5 |
+| 8 × 56 | 4.44 / 4.59 | 9.34 / 9.29 | 4.55 / 4.76 | 9.31 / 9.33 | 4.51 | 2.77 | 2.56 | 5.1e-5 |
+| 1 × 510 | 4.65 / 4.93 | 39.96 / 39.91 | 4.73 / 5.00 | 40.01 / 39.96 | 3.51 | 1.76 | 1.67 | 4.4e-5 |
+| 8 × 510 | **14.56 / 15.14** | 285.34 / 285.30 | 15.36 / 15.55 | 285.56 / 283.11 | 17.29 | 6.90 | 7.13 | 1.3e-4 |
+| 32 mixed | 16.59 / 16.53 | 95.56 / 95.42 | 16.95 / 17.52 | 95.20 / 95.51 | 18.44 | 8.82 | 8.60 | 8.3e-5 |
+| 8 mixed | 15.55 / 15.05 | 290.56 / 290.72 | 16.12 / 15.62 | 290.76 / 290.43 | 17.80 | 8.47 | 8.53 | 2.3e-4 |
+
+The tiles take attention from 88–94% of a long forward down to a small
+part of it. MiniLM at 8 × 510 drops from 283 to 17.4 ms on the plan path,
+level with PyTorch fp32. The reranker at 8 × 510 runs 14.6–15.1 ms against
+PyTorch fp32's 17.3. The remaining gap to PyTorch bf16/fp16 (2.5–4.6× at
+the long shapes) is the F32 projections and their fusions, not attention;
+that work is not done here. Embeddings stay at cosine 1.000000 (six
+digits) against PyTorch fp32.
+
+#### Gemma 4 A4B image, first token
+
+The same build and session. The server runs the image tower on the
+non-plan resident A4B runtime; the attention kernel is the backend op it
+calls. The request is a 1,440 × 432 PNG (291 prompt tokens), warm, after two
+warm-up requests, against llama.cpp 1.2.0 `llama-server --mmproj` (F16
+flash attention). Values are ms per request.
+
+| Case | Ours, tiles | Ours, F32 (`ANTFLY_INFERENCE_CUDA_ATTENTION_TILES=0`) | llama.cpp |
+|---|---|---|---|
+| first token, round 1 | 332 / 334 / 325 / 334 | 580 / 580 / 578 / 578 | 375 / 374 / 376 / 372 |
+| first token, round 2 | 334 / 335 / 335 / 335 | 572 / 579 / 579 / 583 | 373 / 374 / 378 / 379 |
+| 64 tokens, round 1 | 1,250 / 1,246 | 1,494 / 1,490 | 1,222 / 1,218 |
+| 64 tokens, round 2 | 1,254 / 1,255 | 1,505 / 1,501 | 1,195 / 1,198 |
+
+- The image's first token is now 0.89× llama.cpp's (from 1.55×). The F32
+  vendor-product attention took about 245 ms of it.
+- The 64-token request is 1.03–1.05× llama.cpp's. The rest of that gap is
+  decode, not the tower.
+- The text is the same for tiles, F32 and llama.cpp over the compared
+  prefix.
+
+### Not done (this section)
+
+- The dense family with a bias is re-tested after the contraction fix in
+  the next run.
+- Paired timing of every migrated family against its frozen original is
+  queued.
+- The WGSL renderer and the WebGPU attention moves come next (user scope,
+  2026-12-26).
+- The F32 projections behind BERT's remaining gap to PyTorch bf16.
+
 ## Not done
 
 - **Gemma 4 multimodal and short requests on Metal** (see Gemma 4 on
