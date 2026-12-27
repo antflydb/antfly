@@ -1095,6 +1095,7 @@ class HybridProofPolicy(unittest.TestCase):
             ],
             meta + "storage/apply_store.zig": [
                 ("runManagedHiddenTableRecovery", "principal_authority", 6, 11),
+                ("seedCheckpointCohortForTest", "proof", 3, 1),
                 ("testInitialFkHiddenPlacement", "SignedPageRequest", 6, 2),
                 ("testSchemaRootAdoption", "CertifiedPreparation", 4, 1),
                 ("testSchemaRootAdoption", "SignedPreparation", 7, 1),
@@ -3508,6 +3509,9 @@ class HybridProofPolicy(unittest.TestCase):
             "child-enrollment.batch": "923aa798b384f8c7186517c4e3e4b9582406fe09f4ff55b0edd6fa2c49034fad",
             "fk-ack.batch": "944e9e68188e568ae49a4cec4bedf03073c66e4c19c286bbc28b5cbba63884f9",
             "fk-enrollment.batch": "61c2204578d4c3db48d7d8e6e58b2fb89ea922e45d46434b93d7987c012329d6",
+            "fk-committed.batch": "f42461918b8135a19c81e8b8f2b07a7ea713c180d2ad8cc6fcdc851e1ce86b6c",
+            "fk-completed.snapshot": "09546ccab72e4c05bfc467b07c4eabfe1b74b954060e292e33b993d3ef4baa8a",
+            "fk-pending.snapshot": "f179903dfc143c3c3fe4688580c9a188a2db25caf7192c9b2f237b74e1d87744",
         }.items():
             with self.subTest(name=name):
                 self.assertEqual(

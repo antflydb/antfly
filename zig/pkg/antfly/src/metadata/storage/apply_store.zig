@@ -5694,6 +5694,64 @@ fn expectStandbyPolicyEffect(a: std.mem.Allocator, target: *ApplyStore, effect: 
     }
 }
 
+test "store root PQ migration pins authority across a released cancellation and its committed ACK" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/released-fk", .{tmp.sub_path});
+    const group = group_ids.main_metadata_group_id;
+    const pending = @embedFile("../testdata/v0.3.12/fk-pending.snapshot");
+    const committed = @embedFile("../testdata/v0.3.12/fk-committed.batch");
+    const completed = @embedFile("../testdata/v0.3.12/fk-completed.snapshot");
+    const entries = try replication_apply.decodeCommittedEntries(a, committed);
+    try std.testing.expectEqual(@as(usize, 1), entries.len);
+    try std.testing.expectEqual(@as(u64, 2), entries[0].index);
+    const command = (try decodeTransitionCommand(a, entries[0].data)).?;
+    const request = try std.json.parseFromSliceLeaky(fk_initial_retirement_wire.AckRequest, a, command.ack_initial_fk_retirement, .{});
+    try request.validate(group);
+    try std.testing.expect(request.signed.mldsa87 == null);
+    const ticket = request.signed.receipt.ticket;
+    var by_group: [256]u8 = undefined;
+    var by_store: [256]u8 = undefined;
+    const keys = [_][]const u8{
+        try fk_initial_retirement.groupKey(&by_group, group, ticket.replica),
+        try fk_initial_retirement.storeKey(&by_store, group, ticket.replica),
+    };
+    {
+        var store = try ApplyStore.init(alloc, .{ .root_dir = path });
+        defer store.deinit();
+        try std.testing.expect(try store.snapshotBuilder().installSnapshot(a, group, 1, pending));
+        for (keys) |key| {
+            const work = try fk_initial_retirement.Replica.decode(try store.store.get(a, key));
+            try std.testing.expectEqualDeep(ticket.replica, work);
+            try std.testing.expect(work.canceled and !work.acked);
+        }
+        // The current issuer cannot use the released signature to create
+        // a new decision, even for the exact same pending cancellation.
+        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.storeRootControlJson(a, group, .{ .preflight_ack = request }));
+        try std.testing.expectEqual(@as(u64, 1), try store.durableAppliedIndex(group));
+        // v0.3.12 applied the captured batch to the first image. Restore
+        // the committed result and verify the receipt in observation mode.
+        try std.testing.expect(try store.snapshotBuilder().installSnapshot(a, group, 2, completed));
+    }
+    var cold = try ApplyStore.init(alloc, .{ .root_dir = path });
+    defer cold.deinit();
+    try std.testing.expectEqual(@as(u64, 2), try cold.durableAppliedIndex(group));
+    var terminal = ticket.replica;
+    terminal.acked = true;
+    for (keys) |key| try std.testing.expectEqualDeep(terminal, try fk_initial_retirement.Replica.decode(try cold.store.get(a, key)));
+    const response = try cold.storeRootControlJson(a, group, .{ .ack_status = request });
+    const status = try std.json.parseFromSliceLeaky(fk_initial_retirement_wire.AckResponse, a, response, .{});
+    try std.testing.expectEqual(try ticket.digest(), status.ticket_digest);
+    try std.testing.expectEqual(.already_acked, status.disposition);
+    var altered = request;
+    altered.signed.signature[0] ^= 1;
+    try std.testing.expectError(error.InvalidInitialFkRetirementSignature, cold.storeRootControlJson(a, group, .{ .ack_status = altered }));
+}
+
 test "store root PQ migration pins authority for a released FK receipt across committed replay and cold reopen" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
