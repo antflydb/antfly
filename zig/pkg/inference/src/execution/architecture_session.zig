@@ -9133,7 +9133,11 @@ fn runPlannedJoint(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.m
     // A long forward gains nothing from CUDA graphs, and its chunked
     // recurrence and staged projections run outside captures.
     const key = plan_mod.key("decider-joint", &.{ batch, seq_len, rows });
-    if (try plan_mod.runOnceUncaptured(allocator, cb.*, cache, key, .fallback, Forward, forward)) |result| return result;
+    if (try plan_mod.runOnceUncaptured(allocator, cb.*, cache, key, .fallback, Forward, forward)) |result| {
+        if (plan_mod.stats_requested()) std.debug.print("decider plan: forward through a plan ({d} idle plans, {d} hits, {d} misses)\n", .{ cache.idleCount(), cache.stats.hits, cache.stats.misses });
+        return result;
+    }
+    if (plan_mod.stats_requested()) std.debug.print("decider plan: unsupported entry; the forward runs on the backend directly\n", .{});
     self.plans_unsupported.store(true, .monotonic);
     return null;
 }
