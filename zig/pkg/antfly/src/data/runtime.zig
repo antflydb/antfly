@@ -12981,11 +12981,16 @@ pub const DataServer = struct {
             while (true) {
                 try self.cancellation.check();
                 if (platform_time.monotonicNs() >= budget.deadline) return error.ReadUnavailable;
-                return @call(.auto, read_once, args) catch |err| {
+                const observed = @call(.auto, read_once, args) catch |err| {
                     try self.cancellation.check();
                     try self.server.waitForStatementObservation(budget, err);
                     continue;
                 };
+                // Owner observation can finish after the caller stopped
+                // waiting. Do not cache a late proof for replay.
+                try self.cancellation.check();
+                if (platform_time.monotonicNs() >= budget.deadline) return error.ReadUnavailable;
+                return observed;
             }
         }
 
@@ -75569,6 +75574,7 @@ fn consumerTests() type {
             const Reader = struct {
                 calls: usize = 0,
                 failure: anyerror = error.ReadUnavailable,
+                cancel_on_return: ?*std.atomic.Value(bool) = null,
 
                 fn owner(s: *@This()) !DataServer.ParticipantOwner {
                     s.calls += 1;
@@ -75577,6 +75583,7 @@ fn consumerTests() type {
                     result.participant.groups[0] = 11;
                     std.mem.writeInt(u128, &result.participant.logical, 37, .big);
                     try result.participant.validate(11);
+                    if (s.cancel_on_return) |cancel| cancel.store(true, .release);
                     return result;
                 }
             };
@@ -75591,9 +75598,12 @@ fn consumerTests() type {
                 reader = .{ .failure = error.TopologyChanged };
                 try std.testing.expectError(error.TopologyChanged, peers.readWithBudget(&budget, DataServer.ParticipantOwner, Reader.owner, .{&reader}));
                 try std.testing.expectEqual(1, reader.calls);
-                peers.confirmed = confirmed;
-                var stop = std.atomic.Value(bool).init(true);
+                var stop = std.atomic.Value(bool).init(false);
                 peers.cancellation = .fromAtomic(&stop);
+                reader = .{ .cancel_on_return = &stop };
+                try std.testing.expectError(error.Canceled, peers.readWithBudget(&budget, DataServer.ParticipantOwner, Reader.owner, .{&reader}));
+                try std.testing.expectEqual(2, reader.calls);
+                peers.confirmed = confirmed;
                 try std.testing.expectError(error.Canceled, peers.readCurrent(11, @splat(3)));
                 try std.testing.expect(peers.confirmed == null);
             }
