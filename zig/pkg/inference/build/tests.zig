@@ -438,6 +438,22 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
     const run_inkling2 = ctx.addRunArtifact(inkling2_tests);
     run_inkling2.has_side_effects = true;
     ctx.step("test-inkling2-checkpoint", "Validate the Inkling 2 Mini decoder geometry against the released header").dependOn(&run_inkling2.step);
+    if (ctx.backend.enable_cuda or ctx.backend.enable_metal) {
+        const inkling_ops_root = b.createModule(.{ .root_source_file = ctx.path("src/test_inkling2_ops_release.zig"), .target = ctx.target, .optimize = ctx.optimize });
+        var inkling_ops_imports = suite.tests.root_module.import_table.iterator();
+        while (inkling_ops_imports.next()) |entry| inkling_ops_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
+        inkling_ops_root.link_libc = true;
+        const inkling_ops_test = b.addTest(.{
+            .root_module = inkling_ops_root,
+            .filters = &.{"Inkling 2 ops"},
+            .test_runner = .{ .path = ctx.path("src/test_runner_filter.zig"), .mode = .simple },
+        });
+        const run_inkling_ops = ctx.addRunArtifact(inkling_ops_test);
+        run_inkling_ops.has_side_effects = true;
+        ctx.step("test-inkling2-ops-release", "Run the Inkling 2 ops forward with the released weights on the GPU backend").dependOn(&run_inkling_ops.step);
+        const install_inkling_ops = b.addInstallArtifact(inkling_ops_test, .{ .dest_sub_path = "test-inkling2-ops-release" });
+        ctx.step("install-test-inkling2-ops-release", "Install the Inkling 2 ops released-weight test binary").dependOn(&install_inkling_ops.step);
+    }
     if (ctx.backend.enable_cuda) {
         const inkling_attention_root = b.createModule(.{ .root_source_file = ctx.path("src/test_cuda_inkling2_attention.zig"), .target = ctx.target, .optimize = ctx.optimize });
         var inkling_attention_imports = suite.tests.root_module.import_table.iterator();
