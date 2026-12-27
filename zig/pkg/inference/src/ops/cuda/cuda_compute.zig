@@ -32051,6 +32051,13 @@ fn routedExpertsBlockScaled(self: *CudaCompute, request: *const ops.MoeRoutedExp
         // resident decoder's prefill does.
         .use_pipelined_projection = request.total >= @import("paged_relative_attention.zig").wide_query_rows,
     };
+    // Banks in the tile order project BF16 activations below the prefill
+    // width on the GB10, as the resident decoder does: the block-scaled
+    // activation route of fewer rows on tile-order banks failed there with
+    // CUDA_ERROR_INVALID_HANDLE (one-row Inkling 2 ops steps).
+    if (ffn.gate_up.interleaved and ffn.down.interleaved and ffn.rows < @import("paged_relative_attention.zig").wide_query_rows and
+        self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1)
+        ffn.activation_precision = .bf16;
     const scratch_bytes = block.ffnScratchBytes(ffn) catch return null;
     var scratch = try allocDeviceBuffer(self, scratch_bytes);
     defer releaseDeviceBuffer(self, &scratch);

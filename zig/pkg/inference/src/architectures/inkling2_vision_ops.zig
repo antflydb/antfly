@@ -198,7 +198,7 @@ pub fn planKey(x: u32, y: u32) u64 {
 /// backend with command frames or stream capture replays the tower. The
 /// rows come back detached to `cb`; the caller frees them on `cb`.
 pub fn encodePlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, vision: *const Vision, rgb: []const u8, x: u32, y: u32) !CT {
-    const geometry = try Geometry.fromRgb(rgb, x, y);
+    _ = try Geometry.fromRgb(rgb, x, y);
     var attempt: usize = 0;
     while (true) : (attempt += 1) {
         plan.begin(planKey(x, y));
