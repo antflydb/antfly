@@ -80,7 +80,7 @@ const PublicRows = struct {
     verified: ?[32]u8 = null,
     group: ?u64 = null,
     required_version: u16,
-    topology_active: bool = false,
+    active_version: u16 = 0,
     cluster: ?[32]u8 = null,
     // Committed floors sort before rollouts. Retain only the group numbers
     // and merge them with the ordered rollout groups to detect conflicts.
@@ -116,7 +116,7 @@ const PublicRows = struct {
         const floor_prefix = try managed_policy.keyPrefix(&buf, group);
         const floor = std.mem.startsWith(u8, key, floor_prefix);
         if (!floor and !std.mem.startsWith(u8, key, try rollout.prefix(&buf, group))) return null;
-        if (!self.policies.managed_checkpoint or !self.topology_active or row.key_len != key.len or row.value_len > buffer.len or
+        if (!self.policies.managed_checkpoint or self.active_version == 0 or row.key_len != key.len or row.value_len > buffer.len or
             !std.mem.lessThan(u8, self.managed_key[0..self.managed_len], key)) return invalid;
         try self.bindGroup(group);
         const value = buffer[0..@intCast(row.value_len)];
@@ -152,8 +152,8 @@ const PublicRows = struct {
         // The private topology record sorts before the policy rows.
         // Neither public verifiers nor the checkpoint flags can grant
         // authority to activate a decoder that the cluster never adopted.
-        if (self.required_version != 0 and std.mem.startsWith(u8, key, topology.activation_prefix)) {
-            if (self.topology_active or row.key_len != key.len or row.value_len > topology.max_activation_bytes) return invalid;
+        if (std.mem.startsWith(u8, key, topology.activation_prefix)) {
+            if (self.active_version != 0 or row.key_len != key.len or row.value_len > topology.max_activation_bytes) return invalid;
             const group = std.fmt.parseInt(u64, key[topology.activation_prefix.len..], 10) catch return invalid;
             var address: [160]u8 = undefined;
             if (group == 0 or !std.mem.eql(u8, key, try topology.activationKey(&address, group))) return invalid;
@@ -163,14 +163,14 @@ const PublicRows = struct {
             if (active.version < self.required_version) return invalid;
             try self.bindGroup(group);
             try self.bindCluster(active.incarnation);
-            self.topology_active = true;
+            self.active_version = active.version;
             return value;
         }
         if (try self.managedValue(a, input, row, buffer)) |value| return value;
         if (key.len != row.key_len) return null;
         if (std.mem.eql(u8, key, checkpoint.outbox_key)) return invalid;
         if (hybrid.GroupFloor.address(key)) |address| {
-            if (!self.topology_active) return invalid;
+            if (self.active_version == 0) return invalid;
             try self.bindGroup(address.group);
             if (row.value_len > buffer.len) return invalid;
             const value = buffer[0..@intCast(row.value_len)];
@@ -209,6 +209,9 @@ const PublicRows = struct {
             if (!std.mem.eql(u8, parent, try enrollment.key(&buf, group, id.store_id, id.root_incarnation))) return invalid;
             try self.bindGroup(group);
             try self.bindCluster(id.metadata_incarnation);
+            // Historical classical roots need no PQ decoder. Any ML-DSA
+            // enrollment must already be covered by the checkpoint itself.
+            if (id.pq_key_id != null and self.active_version < topology.pq_store_root_version) return invalid;
             self.verified = null;
             self.pending = id.pq_key_id;
             report.enrollments += 1;
@@ -238,9 +241,9 @@ fn transform(a: std.mem.Allocator, input: *std.Io.Reader, archive: ?*std.Io.Read
         try writer.write(magic);
         try writer.write(&expected);
     }
-    // Match the group policy gates used at installation. Preserve
-    // historical enrollment-only archives without a group-wide floor.
+    // Match installation even when the only marker belongs to one root.
     var required: u16 = if (policies.managed_checkpoint) topology.managed_checkpoint_pq_version else 0;
+    if (policies.native_restore) required = @max(required, hybrid.Policy.native_restore.version());
     inline for (comptime std.meta.tags(hybrid.GroupFloor).*) |floor| {
         if (@field(policies, @tagName(floor))) required = @max(required, floor.version());
     }

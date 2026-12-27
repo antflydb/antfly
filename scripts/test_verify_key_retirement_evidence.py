@@ -12672,11 +12672,27 @@ def _packaged_standby_pair(binary, document, checkpoint, archive, *, historical=
         del identity["pq_key_id"]
     rows = [(key, json.dumps(identity).encode())]
     if not historical:
+        activation = dict(
+            version=335,
+            incarnation=identity["metadata_incarnation"],
+            member_count=3,
+            membership_fingerprint=[5] * 32,
+        )
+        rows.insert(
+            0,
+            (
+                b"\0\0__metadata__:topology_activation_v1:21",
+                json.dumps(activation).encode(),
+            ),
+        )
         rows.append((key + b":mldsa87", public))
-    checkpoint.write_bytes(
-        b"AFMCHK01"
-        + b"".join(struct.pack("<IQ", len(k), len(v)) + k + v for k, v in rows)
-    )
+
+    def checkpoint_bytes(entries):
+        return b"AFMCHK01" + b"".join(
+            struct.pack("<IQ", len(k), len(v)) + k + v for k, v in entries
+        )
+
+    checkpoint.write_bytes(checkpoint_bytes(rows))
     digest = hashlib.sha256(checkpoint.read_bytes()).hexdigest()
     archive.unlink()
     subprocess.check_output(
@@ -12696,6 +12712,8 @@ def _packaged_standby_pair(binary, document, checkpoint, archive, *, historical=
         checkpoint_sha256=digest,
         archive_sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
     )
+    # An incomplete seed must retain its private membership activation.
+    return checkpoint_bytes([] if historical else rows[:1])
 
 
 @pytest.mark.skipif(
@@ -12744,7 +12762,7 @@ def test_standby_recovery_checks_hybrid_archive_before_clearance(
     _, document, write, now, checkpoint, archive = standby_plan
     _, report, _, _ = artifact_plan
     binary = Path(os.environ["ANTFLY_BIN"]).resolve()
-    _packaged_standby_pair(binary, document, checkpoint, archive)
+    incomplete = _packaged_standby_pair(binary, document, checkpoint, archive)
 
     # Eliminate the independent artifact blocker to isolate the seed decision.
     for row in report["copies"]:
@@ -12769,7 +12787,7 @@ def test_standby_recovery_checks_hybrid_archive_before_clearance(
     assert recovery["copies"][0]["pq_verifiers"] == 1
 
     # A restorable seed still needs repair before it can authorize retirement.
-    checkpoint.write_bytes(b"AFMCHK01")
+    checkpoint.write_bytes(incomplete)
     blocked = reconcile()
     assert blocked["status"] == evidence.UNVERIFIED
     assert "dependency_manifest" not in blocked
