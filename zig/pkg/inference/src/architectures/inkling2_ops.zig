@@ -344,9 +344,12 @@ fn loadLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *c
     layer.down = try Experts.load(cb, allocator, try source.experts(index, .w2), text.n_routed_experts);
     errdefer layer.down.deinit(cb);
     // The backend's tile order for routed projections of many rows (a
-    // prompt's), as the resident decoder packs them at load.
-    _ = try cb.prepareBlockScaledExperts(&.{ .values = layer.gate_up.values, .scales = layer.gate_up.scales, .format = layer.format, .in_width = text.hidden_size, .out_width = 2 * @as(u32, text.intermediate_size), .experts = text.n_routed_experts });
-    _ = try cb.prepareBlockScaledExperts(&.{ .values = layer.down.values, .scales = layer.down.scales, .format = layer.format, .in_width = text.intermediate_size, .out_width = text.hidden_size, .experts = text.n_routed_experts });
+    // prompt's), as the resident decoder packs them at load. Opt-in
+    // (`ANTFLY_INKLING2_OPS_TILED_EXPERTS=1`) until its CUDA forward stops
+    // failing with CUDA_ERROR_INVALID_HANDLE (plan-execution.md, Inkling 2
+    // images on the ops forward).
+    if (@import("antfly_platform").env.getenvBool("ANTFLY_INKLING2_OPS_TILED_EXPERTS")) _ = try cb.prepareBlockScaledExperts(&.{ .values = layer.gate_up.values, .scales = layer.gate_up.scales, .format = layer.format, .in_width = text.hidden_size, .out_width = 2 * @as(u32, text.intermediate_size), .experts = text.n_routed_experts });
+    if (@import("antfly_platform").env.getenvBool("ANTFLY_INKLING2_OPS_TILED_EXPERTS")) _ = try cb.prepareBlockScaledExperts(&.{ .values = layer.down.values, .scales = layer.down.scales, .format = layer.format, .in_width = text.intermediate_size, .out_width = text.hidden_size, .experts = text.n_routed_experts });
     layer.owned = try owned.toOwnedSlice(allocator);
     return layer;
 }
