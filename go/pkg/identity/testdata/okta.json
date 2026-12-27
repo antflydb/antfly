@@ -1,0 +1,76 @@
+{
+  "user": {
+    "schemas": [
+      "urn:ietf:params:scim:schemas:core:2.0:User"
+    ],
+    "externalId": "00uExamplePersistentId",
+    "userName": "alice@example.org",
+    "name": {
+      "givenName": "Alice",
+      "familyName": "Example"
+    },
+    "active": true,
+    "emails": [
+      {
+        "value": "alice@example.org",
+        "primary": true,
+        "type": "work"
+      }
+    ]
+  },
+  "group": {
+    "schemas": [
+      "urn:ietf:params:scim:schemas:core:2.0:Group"
+    ],
+    "externalId": "engineering",
+    "displayName": "Engineering"
+  },
+  "add": {
+    "schemas": [
+      "urn:ietf:params:scim:api:messages:2.0:PatchOp"
+    ],
+    "Operations": [
+      {
+        "op": "add",
+        "path": "members",
+        "value": [
+          {
+            "value": "$id",
+            "display": "Alice Example"
+          }
+        ]
+      }
+    ]
+  },
+  "remove": {
+    "schemas": [
+      "urn:ietf:params:scim:api:messages:2.0:PatchOp"
+    ],
+    "Operations": [
+      {
+        "op": "remove",
+        "path": "members[value eq \"$id\"]"
+      }
+    ]
+  },
+  "deactivate": {
+    "schemas": [
+      "urn:ietf:params:scim:schemas:core:2.0:User"
+    ],
+    "externalId": "00uExamplePersistentId",
+    "userName": "alice@example.org",
+    "name": {
+      "givenName": "Alice",
+      "familyName": "Example"
+    },
+    "active": false,
+    "emails": [
+      {
+        "value": "alice@example.org",
+        "primary": true,
+        "type": "work"
+      }
+    ]
+  },
+  "method": "PUT"
+}

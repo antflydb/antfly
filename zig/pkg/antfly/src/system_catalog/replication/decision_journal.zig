@@ -344,6 +344,10 @@ pub const CollectionCursor = struct {
 pub const CollectionRead = union(enum) {
     next: ?CollectionCursor,
     authorize: publisher.GcPermission,
+    signing: struct {
+        permission: publisher.GcPermission,
+        identity: @import("../../metadata/store_root_enrollment.zig").Identity,
+    },
 };
 pub const CollectionWork = struct { cursor: CollectionCursor, permission: publisher.GcPermission };
 const CollectionRecord = struct { debt: publisher.GcDebt, purged: ?publisher.GcObservation = null };

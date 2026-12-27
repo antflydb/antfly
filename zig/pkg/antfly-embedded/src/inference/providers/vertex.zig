@@ -1469,9 +1469,9 @@ test "vertex provider cancels and times out a stalled credential exchange" {
         if (cancel) cancelled.store(true, .release);
         try group.await(io);
         try std.testing.expectEqual(if (cancel) error.Cancelled else error.Timeout, job.err.?);
-        try std.testing.expect(source.cached_token == null);
-        try std.testing.expect(source.mutex.tryLock());
-        source.mutex.unlock();
+        try std.testing.expect(source.own.cached == null);
+        try std.testing.expect(source.own.mutex.tryLock());
+        source.own.mutex.unlock();
     }
 }
 

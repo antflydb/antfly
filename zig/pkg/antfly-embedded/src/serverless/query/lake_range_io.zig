@@ -330,6 +330,7 @@ pub const ObjectLocation = struct {
 pub fn objectLocationForUri(uri: []const u8) !ObjectLocation {
     if (std.mem.startsWith(u8, uri, "s3://")) return parseBucketKey(uri["s3://".len..]);
     if (std.mem.startsWith(u8, uri, "gs://")) return parseBucketKey(uri["gs://".len..]);
+    if (@import("../remote_uri.zig").azureLocation(uri)) |location| return parseBucketKey(location);
     if (std.mem.startsWith(u8, uri, "object://")) return parseBucketKey(uri["object://".len..]);
     if (std.mem.startsWith(u8, uri, "file://")) {
         const key = uri["file://".len..];

@@ -88,6 +88,7 @@ pub fn read(a: A, reader: anytype, group: u64, table: u64) !?Entry {
     const entry = parsed.value;
     try entry.validate();
     if (entry.table_id != table or (entry.initialized != null and entry.initialized.?.metadata_group_id != group)) return error.InvalidSqlRelationPersistence;
+    if (entry.initialized) |proof| try proof.verifyRetainedPq(reader, group);
     return entry;
 }
 
@@ -117,7 +118,9 @@ pub fn stageInitialized(a: A, txn: anytype, group: u64, proof: @import("attestat
 pub fn requireAdoption(before: @import("attestation.zig").SignedBinding, after: @import("attestation.zig").SignedBinding) !void {
     try before.verify();
     try after.verify();
-    if (after.kind != .adopted or !before.binding.descriptor.eql(after.binding.descriptor) or
+    // The signed predecessor supplies a local policy floor even when this
+    // chain is checked independently of live store enrollment.
+    if (after.version < before.version or after.kind != .adopted or !before.binding.descriptor.eql(after.binding.descriptor) or
         after.metadata_group_id != before.metadata_group_id or !std.meta.eql(before.creation_scope, after.creation_scope) or
         !std.mem.eql(u8, &try before.identity.digest(), &try after.identity.digest()) or
         after.boot_generation <= before.boot_generation or
@@ -140,6 +143,28 @@ pub fn stageAdopted(a: A, txn: anytype, group: u64, proof: @import("attestation.
     try std.json.Stringify.value(entry, .{}, &writer);
     var buffer: [256]u8 = undefined;
     try txn.put(try tableKey(&buffer, group, entry.table_id), writer.buffered());
+}
+
+fn schemaObservationKey(buffer: []u8, group: u64, table: u64) ![]const u8 {
+    return std.fmt.bufPrint(buffer, "\x00\x00__metadata__:system_catalog:{d}:native_schema_observation:{x:0>16}", .{ group, table });
+}
+
+/// Bind the accepted runtime payload to the exact initialized owner proof.
+/// This internal metadata key is separate from the lifetime paging protocol.
+pub fn stageSchemaObservation(txn: anytype, group: u64, proof: @import("attestation.zig").SignedBinding, digest: [32]u8) !void {
+    var buffer: [160]u8 = undefined;
+    const key = try schemaObservationKey(&buffer, group, proof.binding.table_id);
+    const encoded = (try proof.digest()) ++ digest;
+    if (try optional(txn, key)) |previous| if (std.mem.eql(u8, previous, &encoded)) return;
+    try txn.put(key, &encoded);
+}
+
+pub fn schemaObservation(reader: anytype, group: u64, proof: @import("attestation.zig").SignedBinding) !?[32]u8 {
+    var buffer: [160]u8 = undefined;
+    const encoded = (try optional(reader, try schemaObservationKey(&buffer, group, proof.binding.table_id))) orelse return null;
+    if (encoded.len != 64) return error.InvalidSqlRelationPersistence;
+    if (!std.mem.eql(u8, encoded[0..32], &try proof.digest())) return null;
+    return encoded[32..64].*;
 }
 
 fn requireIndex(reader: anytype, key: []const u8, fingerprint: [32]u8) !void {
@@ -181,6 +206,8 @@ pub fn stageTable(a: A, txn: anytype, group: u64, before: ?Table, after: ?Table)
     var buffer: [256]u8 = undefined;
     var parent: [256]u8 = undefined;
     if (previous) |value| {
+        const observation = try schemaObservationKey(&buffer, group, table);
+        if (try optional(txn, observation) != null) try txn.delete(observation);
         try txn.delete(try indexKey(&buffer, try nodePrefix(&parent, group, value.owner_node_id), table));
         if (value.owner) |owner| {
             try txn.delete(try indexKey(&buffer, try connectionPrefix(&parent, group, owner), table));
@@ -359,6 +386,29 @@ test "SQL relation lifetime clean adoption binds exact prior receipt and immutab
     const adopted = try attestation.SignedBinding.sign(request, root);
     try requireAdoption(before, adopted);
     try std.testing.expect(adopted.binding.descriptor.eql(before.binding.descriptor));
+    // An older signed image can be adopted under the new policy. A fresh
+    // classical signature over the exact hybrid predecessor cannot undo it.
+    const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+    const pq_seed: [32]u8 = @splat(42);
+    var pq_pair = try signing.MLDSA87.KeyPair.generateDeterministic(pq_seed);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&pq_pair.secret_key));
+    const public = pq_pair.public_key.toBytes();
+    const pq: signing.PqIdentity = .{ .root_incarnation = root.root_incarnation, .seed = pq_seed, .key_id = signing.pqKeyId(&public) };
+    var hybrid = adopted;
+    const signature = try hybrid.signHybrid(root, &pq);
+    try hybrid.verifyPq(&public, &signature);
+    try requireAdoption(before, hybrid);
+    var successor = adopted;
+    successor.boot_generation += 1;
+    successor.reporter_incarnation += 1;
+    successor.binding.native_instance = @splat(3);
+    successor.previous_binding_digest = try hybrid.digest();
+    successor = try attestation.SignedBinding.sign(successor, root);
+    try std.testing.expectError(error.SqlRelationOwnerChanged, requireAdoption(hybrid, successor));
+    const next_signature = try successor.signHybrid(root, &pq);
+    try successor.verifyPq(&public, &next_signature);
+    try requireAdoption(hybrid, successor);
+
     var wrong = request;
     wrong.binding.physical_root_incarnation -= 1;
     try std.testing.expectError(error.SqlRelationOwnerChanged, requireAdoption(before, try attestation.SignedBinding.sign(wrong, root)));

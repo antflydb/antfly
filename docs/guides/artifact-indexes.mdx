@@ -657,6 +657,34 @@ source bucket. Self-hosted deployments configure `connections` directly. This
 artifact transport requires a release containing native GCS content fetching;
 GCS external-I/O support in v0.3.0-rc.6 alone is insufficient.
 
+## Private Azure Blob source artifacts
+
+`az://` and `abfss://` sources use the same scoping rules as GCS. Configure an
+`azure_blob` connection with `content.fetch` and name the storage account:
+
+```json
+{
+  "connections": {
+    "source-pdfs": {
+      "kind": "external_io",
+      "capabilities": ["content.fetch"],
+      "external_io": {
+        "protocol": "azure_blob",
+        "account": "privateoriginals",
+        "buckets": ["originals"],
+        "prefix": "objects/sha256",
+        "credentials": {"source": "workload_identity"}
+      }
+    }
+  }
+}
+```
+
+The identity needs the Storage Blob Data Reader role on the container. An
+`abfss://` URL that names another storage account is out of scope. Azure URLs
+cannot carry query parameters, so SAS tokens and version IDs in a URL are
+rejected. Store sources under content-addressed names when they must not change.
+
 ## Raise an OCR budget without regenerating complete files
 
 An output budget belongs under `execution`, not in a replacement OCR recipe.

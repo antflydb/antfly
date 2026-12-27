@@ -38,10 +38,19 @@ import {
  * directory per antfly.h, so this binding always passes an explicit struct
  * defaulting to Storage.Lite, matching the Go binding's restoreCOptions).
  */
-function restoreOpenOptions(native: NativeLibrary, storage: Storage | undefined): object {
+function restoreOpenOptions(native: NativeLibrary, opts: RestoreOptions): object {
+  if (
+    opts.directoryKeyring !== undefined ||
+    opts.directoryOwner !== undefined ||
+    opts.fileKeyring !== undefined
+  ) {
+    throw new InvalidArgumentError(
+      "Open an empty encrypted database and restore using its importBackup or importEncryptedFile method"
+    );
+  }
   const options: Record<string, unknown> = {};
   checkCode(native.openOptionsInit(options));
-  options.storage_kind = storageKind(storage);
+  options.storage_kind = storageKind(opts.storage);
   return options;
 }
 
@@ -96,6 +105,13 @@ export async function copyStableSnapshotFile(
   ) as StableSnapshotReport;
 }
 
+function validateRestorePath(path: string, opts: RestoreOptions): void {
+  if (!path || path.includes("\0")) throw new InvalidArgumentError("Invalid restore path");
+  if ((opts.storage ?? Storage.Lite) === Storage.Lite && !path.endsWith(".aflite")) {
+    throw new InvalidArgumentError("path must end with .aflite for Storage.Lite");
+  }
+}
+
 /**
  * Creates a database at path from a portable Antfly backup archive, of the
  * storage kind opts.storage selects (default Storage.Lite). A backup of
@@ -109,14 +125,12 @@ export async function restore(
   backup: Uint8Array,
   opts: RestoreOptions = {}
 ): Promise<void> {
-  if ((opts.storage ?? Storage.Lite) === Storage.Lite && !path.endsWith(".aflite")) {
-    throw new InvalidArgumentError("path must end with .aflite for Storage.Lite");
-  }
+  validateRestorePath(path, opts);
   if (backup.length === 0) {
     throw new InvalidArgumentError("backup must be non-empty");
   }
   const native = loadNative();
-  const options = restoreOpenOptions(native, opts.storage);
+  const options = restoreOpenOptions(native, opts);
   const out = newBufferOut();
   const code = await callAsync(
     native.restoreBackupJson,
@@ -143,14 +157,13 @@ export async function restoreFile(
   backupPath: string,
   opts: RestoreOptions = {}
 ): Promise<void> {
+  if (backupPath.includes("\0")) throw new InvalidArgumentError("Invalid archive path");
   if (!backupPath.endsWith(".afb")) {
     throw new InvalidArgumentError("backupPath must end with .afb");
   }
-  if ((opts.storage ?? Storage.Lite) === Storage.Lite && !path.endsWith(".aflite")) {
-    throw new InvalidArgumentError("path must end with .aflite for Storage.Lite");
-  }
+  validateRestorePath(path, opts);
   const native = loadNative();
-  const options = restoreOpenOptions(native, opts.storage);
+  const options = restoreOpenOptions(native, opts);
   const out = newBufferOut();
   const code = await callAsync(
     native.restoreBackupFileJson,

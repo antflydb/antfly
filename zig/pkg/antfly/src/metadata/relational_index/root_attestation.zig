@@ -17,7 +17,4 @@
 //! shared signing machinery must not make another control family interchangeable.
 const roots = @import("../store_root_attestation.zig");
 pub const Authority = roots.Authority;
-pub const Proof = roots.ProofFor(
-    "antfly/index-build-owner-receipt/v2",
-    "antfly/index-owner-accepted-root/v1",
-);
+pub const Proof = roots.ProofFor(.index_owner);

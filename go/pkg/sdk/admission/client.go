@@ -24,6 +24,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/antflydb/antfly/go/pkg/sdk/internal/hybridtls"
 )
 
 // DefaultOperationTimeout bounds owned operations across admission, transport
@@ -83,12 +85,12 @@ type Client struct {
 // creates an owned HTTP client with DefaultOperationTimeout; otherwise next is borrowed. An already bounded
 // client with a nil policy is reused, so constructors never stack local queues.
 func New(next Doer, policy *Config) (*Client, error) {
-	return newClient(next, policy, true, http.DefaultTransport)
+	return newClient(next, policy, true, nil)
 }
 
 // Optional keeps the supplied transport unbounded unless its caller opts in.
 func Optional(next Doer, policy *Config) (*Client, error) {
-	return newClient(next, policy, policy != nil, http.DefaultTransport)
+	return newClient(next, policy, policy != nil, nil)
 }
 
 // WithOwnedTransport clones the transport settings and owns the resulting
@@ -97,10 +99,15 @@ func WithOwnedTransport(transport *http.Transport, policy *Config) (*Client, err
 	if transport == nil {
 		return Optional(nil, policy)
 	}
+	// A custom TLS dialer owns the entire handshake and bypasses TLSClientConfig.
+	if transport.DialTLS != nil || transport.DialTLSContext != nil ||
+		(transport.TLSClientConfig != nil && transport.TLSClientConfig.InsecureSkipVerify) {
+		return nil, errors.New("owned transport requires SDK TLS negotiation and certificate verification")
+	}
 	return newClient(nil, policy, policy != nil, transport)
 }
 
-func newClient(next Doer, policy *Config, bounded bool, transport http.RoundTripper) (*Client, error) {
+func newClient(next Doer, policy *Config, bounded bool, transport *http.Transport) (*Client, error) {
 	if existing, ok := next.(*Client); ok && existing != nil {
 		if policy != nil {
 			return nil, errors.New("HTTP client already has request admission")
@@ -117,25 +124,28 @@ func newClient(next Doer, policy *Config, bounded bool, transport http.RoundTrip
 	client := &Client{next: next, policy: config, bounded: bounded}
 	// A typed nil *http.Client can enter through a generated client option.
 	if httpClient, ok := next.(*http.Client); next == nil || (ok && httpClient == nil) {
-		if standard, ok := transport.(*http.Transport); ok {
-			owned := standard.Clone()
-			// Retain a useful admitted burst without accumulating unbounded
-			// idle sockets across targets. Preserve explicitly tighter limits.
-			ceiling := config.MaxConcurrentRequests
-			if bounded && (owned.MaxIdleConns == 0 || owned.MaxIdleConns > ceiling) {
-				owned.MaxIdleConns = ceiling
-			}
-			if bounded && (owned.MaxIdleConnsPerHost == 0 || owned.MaxIdleConnsPerHost > ceiling) {
-				owned.MaxIdleConnsPerHost = ceiling
-			}
-			if bounded && (owned.MaxConnsPerHost <= 0 || owned.MaxConnsPerHost > ceiling) {
-				owned.MaxConnsPerHost = ceiling
-			}
-			transport = owned
-			client.closeIdle = owned.CloseIdleConnections
+		var owned *http.Transport
+		if transport == nil {
+			owned = hybridtls.NewTransport(nil)
+		} else {
+			owned = transport.Clone()
+			hybridtls.Require(owned)
 		}
+		// Retain a useful admitted burst without accumulating unbounded
+		// idle sockets across targets. Preserve explicitly tighter limits.
+		ceiling := config.MaxConcurrentRequests
+		if bounded && (owned.MaxIdleConns == 0 || owned.MaxIdleConns > ceiling) {
+			owned.MaxIdleConns = ceiling
+		}
+		if bounded && (owned.MaxIdleConnsPerHost == 0 || owned.MaxIdleConnsPerHost > ceiling) {
+			owned.MaxIdleConnsPerHost = ceiling
+		}
+		if bounded && (owned.MaxConnsPerHost <= 0 || owned.MaxConnsPerHost > ceiling) {
+			owned.MaxConnsPerHost = ceiling
+		}
+		client.closeIdle = owned.CloseIdleConnections
 		client.next = &http.Client{
-			Transport: transport,
+			Transport: owned,
 			Timeout:   DefaultOperationTimeout,
 			// A redirect is not evidence that the original mutation had no
 			// effect. Owned clients return it instead of replaying requests.

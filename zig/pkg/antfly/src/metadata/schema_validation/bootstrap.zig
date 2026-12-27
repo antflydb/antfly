@@ -24,22 +24,35 @@ const roots = @import("../store_root_attestation.zig");
 const contract = local.storage_db_relational_schema_owner_contract;
 const Digest = [32]u8;
 
-pub const Proof = roots.ProofFor(
-    "antfly/schema-validation-bootstrap-root/v1",
-    "antfly/schema-validation-bootstrap-accepted-root/v1",
-);
+pub const Proof = roots.ProofFor(.schema_bootstrap);
 
 pub const CertifiedPreparation = struct {
     preparation: attestation.SignedPreparation,
     completed: local.storage_read_consistency.ReadSafetyBarrier.FrozenProof,
     proof: Proof,
+    schema_validation_mldsa87: ?@import("../hybrid_proof.zig").detached.EncodedSignature = null,
 
-    pub fn evidenceDigest(self: @This()) !Digest {
+    const Evidence = attestation.ReceiptEvidence(@This(), .schema_bootstrap);
+    pub const nativeJsonSkipField = Evidence.nativeJsonSkipField;
+    pub const jsonStringify = Evidence.jsonStringify;
+
+    pub const countersign = Evidence.countersign;
+    pub const evidenceDigest = Evidence.evidenceDigest;
+
+    pub fn verifyCountersignature(self: @This(), a: std.mem.Allocator, public: ?*const local.storage_db_root_signing_identity.PqPublicKey) !void {
+        try Evidence.verifyCountersignature(self, a, public);
+        try self.preparation.verifyCountersignature(a, public);
+    }
+
+    pub fn payloadDigest(self: @This()) !Digest {
         try self.preparation.value.validate();
         var hash = std.crypto.hash.Blake3.init(.{});
         hash.update("antfly/schema-validation-bootstrap-physical-cut/v1");
         var writer = std.Io.Writer.Hashing(std.crypto.hash.Blake3).initHasher(hash, &.{});
-        try std.json.Stringify.value(.{ self.preparation, self.completed }, .{}, &writer.writer);
+        // Commit to the inner Ed25519 signature, which binds its mode.
+        var preparation = self.preparation;
+        preparation.schema_validation_mldsa87 = null;
+        try std.json.Stringify.value(.{ preparation, self.completed }, .{}, &writer.writer);
         var result: Digest = undefined;
         writer.hasher.final(&result);
         return result;
@@ -71,6 +84,42 @@ pub const CertifiedPreparation = struct {
         try result.require(scope);
         result.proof = try result.proof.sign(key, try result.evidenceDigest());
         return result;
+    }
+
+    pub fn signQuePaxa(preparation: attestation.SignedPreparation, key: local.storage_db_root_signing_identity.State) !@This() {
+        var result: @This() = .{
+            .preparation = preparation,
+            .completed = preparation.completed orelse return error.InvalidControlReceiptPosition,
+            .proof = .{
+                .identity = preparation.proof.identity,
+                .reporter_incarnation = preparation.proof.reporter_incarnation,
+                .authority = preparation.proof.authority,
+                .root_generation = preparation.proof.root_generation,
+                .signature = undefined,
+            },
+        };
+        try result.requireQuePaxa(preparation.value.binding, preparation.proof.identity.metadata_incarnation);
+        result.proof = try result.proof.sign(key, try result.evidenceDigest());
+        return result;
+    }
+
+    fn requireQuePaxa(self: @This(), binding: contract.Binding, incarnation: [32]u8) !void {
+        const prepared = self.preparation;
+        try prepared.verifyFor(binding, prepared.value.physical_root_incarnation);
+        const cut = self.completed.quepaxa orelse return error.InvalidControlReceiptPosition;
+        if (binding.authority != .raft or self.proof.authority != .raft or
+            !std.mem.eql(u8, &cut.incarnation, &incarnation) or
+            !std.mem.eql(u8, &self.proof.identity.metadata_incarnation, &incarnation) or
+            !std.meta.eql(prepared.completed, @as(?@TypeOf(self.completed), self.completed)) or
+            !std.meta.eql(self.proof.identity, prepared.proof.identity) or
+            self.proof.reporter_incarnation != prepared.proof.reporter_incarnation or
+            !std.meta.eql(self.proof.authority, prepared.proof.authority) or
+            self.proof.root_generation != prepared.proof.root_generation) return error.SchemaValidationJobChanged;
+    }
+
+    pub fn verifyQuePaxa(self: @This(), binding: contract.Binding, incarnation: [32]u8) !void {
+        try self.requireQuePaxa(binding, incarnation);
+        try self.proof.verify(try self.evidenceDigest());
     }
 
     /// Cryptographic consistency only. Current enrollment, placement, source

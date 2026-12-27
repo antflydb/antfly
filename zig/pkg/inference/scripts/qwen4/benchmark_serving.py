@@ -102,7 +102,9 @@ def concurrent_long(url, model, engine="native", prompt_seed=None):
     nonces = [prompt_nonce(prompt_seed, f"concurrent-long-{lane}") for lane in range(4)]
     with ThreadPoolExecutor(max_workers=4) as workers:
         start = perf_counter()
-        requests = [workers.submit(long_prompt, url, model, nonce, engine) for nonce in nonces]
+        requests = [
+            workers.submit(long_prompt, url, model, nonce, engine) for nonce in nonces
+        ]
         replies = [request.result() for request in requests]
         elapsed = perf_counter() - start
     for reply in replies:
@@ -120,10 +122,20 @@ def concurrent_long(url, model, engine="native", prompt_seed=None):
 def benchmark(url, model, runs, essay_tokens=512, engine="native", prompt_seed=None):
     stream(url, model, "Say hi.", 16, engine)
     nonces = [prompt_nonce(prompt_seed, i) for i in range(runs)]
-    short = [
-        stream(url, model, f"[{nonce[:8]}] In one sentence, what is unified memory?", 64, engine)
-        for nonce in nonces
-    ] if prompt_seed is not None else []
+    short = (
+        [
+            stream(
+                url,
+                model,
+                f"[{nonce[:8]}] In one sentence, what is unified memory?",
+                64,
+                engine,
+            )
+            for nonce in nonces
+        ]
+        if prompt_seed is not None
+        else []
+    )
     essays = [stream(url, model, ESSAY, essay_tokens, engine) for _ in range(runs)]
     variants = [f"{ESSAY} (Variant {i})" for i in range(4)]
 
@@ -145,9 +157,13 @@ def benchmark(url, model, runs, essay_tokens=512, engine="native", prompt_seed=N
                         raise RuntimeError(
                             f"Concurrent essay {index} differs from serial in {key}"
                         )
-                row["matches_serial_text"] = row["text_sha256"] == reference["text_sha256"]
+                row["matches_serial_text"] = (
+                    row["text_sha256"] == reference["text_sha256"]
+                )
                 if engine == "native" and not row["matches_serial_text"]:
-                    raise RuntimeError(f"Concurrent essay {index} differs from serial in text_sha256")
+                    raise RuntimeError(
+                        f"Concurrent essay {index} differs from serial in text_sha256"
+                    )
             waves.append(
                 {
                     "requests": concurrent,
@@ -167,7 +183,9 @@ def benchmark(url, model, runs, essay_tokens=512, engine="native", prompt_seed=N
         "single_decode_tok_s": mean(row["decode_tok_s"] for row in essays),
         "single_median_decode_tok_s": median(row["decode_tok_s"] for row in essays),
         "short": short,
-        "short_ttft_median_s": median(row["ttft_s"] for row in short) if short else None,
+        "short_ttft_median_s": median(row["ttft_s"] for row in short)
+        if short
+        else None,
         "four_aggregate_tok_s": waves[0]["aggregate_tok_s"],
         "four_median_aggregate_tok_s": median(
             wave["aggregate_tok_s"] for wave in waves
@@ -186,7 +204,10 @@ if __name__ == "__main__":
     parser.add_argument("--url", help="override the engine's local generation endpoint")
     parser.add_argument("--model", default="qwen/Qwen4-35B-A3B-Q4_K_M")
     parser.add_argument("--engine", choices=("native", "vllm"), default="native")
-    parser.add_argument("--prompt-seed", help="replay identical short and 9K prefixes across runs or engines")
+    parser.add_argument(
+        "--prompt-seed",
+        help="replay identical short and 9K prefixes across runs or engines",
+    )
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument(
         "--essay-tokens",
@@ -204,9 +225,16 @@ if __name__ == "__main__":
         parser.error("--runs must be positive")
     if args.essay_tokens < 2:
         parser.error("--essay-tokens must be at least two to measure decode rate")
-    url = args.url or ("http://127.0.0.1:8000/v1/chat/completions" if args.engine == "vllm"
-                       else "http://127.0.0.1:8090/ai/v1/generate")
-    result = benchmark(url, args.model, args.runs, args.essay_tokens, args.engine, args.prompt_seed)
+    url = args.url or (
+        "http://127.0.0.1:8000/v1/chat/completions"
+        if args.engine == "vllm"
+        else "http://127.0.0.1:8090/ai/v1/generate"
+    )
+    result = benchmark(
+        url, args.model, args.runs, args.essay_tokens, args.engine, args.prompt_seed
+    )
     if args.concurrent_long:
-        result["four_long"] = concurrent_long(url, args.model, args.engine, args.prompt_seed)
+        result["four_long"] = concurrent_long(
+            url, args.model, args.engine, args.prompt_seed
+        )
     print(json.dumps(result, indent=2))

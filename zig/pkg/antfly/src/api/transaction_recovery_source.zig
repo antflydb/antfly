@@ -43,6 +43,8 @@ pub const Source = struct {
     pub const ScopePort = struct {
         ptr: *anyopaque,
         open: *const fn (*anyopaque, u64, []const u8) anyerror!?*Scope,
+        /// Called during the storage scan. The deferred job acquires authority.
+        may_schedule: *const fn (*anyopaque, []const u8) bool,
     };
 
     pub const VTable = struct {

@@ -39,6 +39,17 @@ const UserManager = @import("../usermgr/mod.zig").UserManager;
 const Actor = local.system_catalog_logical_replication_catalog.ExecutionActor;
 
 pub const Credential = struct {
+    pub const route = "/internal/v1/subscriptions/credential-v1";
+    pub const max_request_bytes = 8 * 1024;
+    pub const Check = struct {
+        issuer_node: u64,
+        instance: [16]u8,
+        credential: []const u8,
+        resource: []const u8,
+        privileges: u16,
+    };
+
+    server: ?*@import("http_server.zig").ApiHttpServer = null,
     auth_enabled: bool,
     manager: ?*UserManager,
     actor: Actor,
@@ -47,12 +58,22 @@ pub const Credential = struct {
         return self.actor.session_user.kind != .bootstrap or self.actor.current_role != null;
     }
 
-    pub fn require(self: Credential, table: []const u8, privileges: u16) !void {
+    pub fn require(self: Credential, table: []const u8, privileges: u16, context: Context) !void {
         try self.actor.validate();
         if (!self.auth_enabled and self.actor.session_user.kind == .bootstrap) return;
+        if (self.actor.session_user.kind != .user) return error.Forbidden;
+        if (self.actor.credential_issuer_node) |issuer| {
+            const server = self.server orelse return error.Forbidden;
+            return server.verifySubscriptionCredential(.{
+                .issuer_node = issuer,
+                .instance = self.actor.session_user.instance,
+                .credential = self.actor.credential,
+                .resource = table,
+                .privileges = privileges,
+            }, context);
+        }
         const manager = self.manager orelse return error.Forbidden;
-        if (self.actor.session_user.kind != .user or
-            !try manager.sqlRetainedCredentialPermits(self.actor.session_user.instance, self.actor.credential, table, privileges))
+        if (!try manager.sqlRetainedCredentialPermits(self.actor.session_user.instance, self.actor.credential, table, privileges))
             return error.Forbidden;
     }
 };
@@ -66,6 +87,11 @@ pub const CaptureControl = struct {
     context: Context,
     auth_enabled: bool = false,
     user_manager: ?*UserManager = null,
+    server: ?*@import("http_server.zig").ApiHttpServer = null,
+
+    pub fn credential(self: @This(), actor: Actor) Credential {
+        return .{ .server = self.server, .auth_enabled = self.auth_enabled, .manager = self.user_manager, .actor = actor };
+    }
 
     pub fn claim(self: @This(), a: A, item: Work.Item, worker: [16]u8) !Lease {
         if (item.phase != .initialize) return error.ReplicationCutoverAuthorityLost;
@@ -238,7 +264,7 @@ pub const CaptureAuthority = struct {
         const self: *CaptureAuthority = @ptrCast(@alignCast(raw));
         var scratch: std.heap.ArenaAllocator = .init(self.allocator);
         defer scratch.deinit();
-        if (self.credential) |credential| try credential.require("", 0);
+        if (self.credential) |credential| try credential.require("", 0, self.control.context);
         self.lease = try self.control.start(scratch.allocator(), self.lease, identity);
     }
 
@@ -246,7 +272,7 @@ pub const CaptureAuthority = struct {
         const self: *CaptureAuthority = @ptrCast(@alignCast(raw));
         var scratch: std.heap.ArenaAllocator = .init(self.allocator);
         defer scratch.deinit();
-        if (self.credential) |credential| try credential.require("", 0);
+        if (self.credential) |credential| try credential.require("", 0, self.control.context);
         if (self.lease.provider_attempt != null) {
             try self.control.check(scratch.allocator(), self.lease);
         } else {
@@ -282,7 +308,7 @@ pub const CaptureAuthority = struct {
         if (!std.mem.eql(u8, &identity.provider_identity, &provider_identity)) return error.ForeignProviderIdentityMismatch;
         var scratch: std.heap.ArenaAllocator = .init(self.allocator);
         defer scratch.deinit();
-        if (self.credential) |credential| try credential.require("", 0);
+        if (self.credential) |credential| try credential.require("", 0, self.control.context);
         const a = scratch.allocator();
         const realm = self.control.realm;
         const digest = try @import("../metadata/replication_digest.zig").digest("antfly/source-origin/v3", .{ realm.group_id, realm.incarnation, identity }, foreign.SubscriptionOrigin.max_encoded_bytes);
@@ -327,12 +353,8 @@ pub const ProviderCapture = struct {
         const a = self.arena.allocator();
         const lease = try control.claim(a, item, worker);
         const definition = try control.definition(a, lease);
-        const credential: Credential = .{
-            .auth_enabled = control.auth_enabled,
-            .manager = control.user_manager,
-            .actor = definition.actor orelse return error.Forbidden,
-        };
-        try credential.require("", 0);
+        const credential = control.credential(definition.actor orelse return error.Forbidden);
+        try credential.require("", 0, control.context);
         if (!definition.options.connect or !definition.options.create_slot or definition.options.slot_name != .name)
             return error.UnsupportedExactCutover;
         const password_required = credential.requiresProviderPassword();
@@ -715,22 +737,29 @@ test "subscription capture retains provider pages across bounded quanta" {
     const seed: [32]u8 = @splat(10);
     const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
     const root: local.storage_db_root_signing_identity.State = .{ .root_incarnation = 1, .seed = seed, .public_key = pair.public_key.toBytes() };
+    const keys = local.storage_db_root_signing_identity;
+    const pq_seed: [32]u8 = @splat(11);
+    var pq_pair = try keys.MLDSA87.KeyPair.generateDeterministic(pq_seed);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&pq_pair.secret_key));
+    const public = pq_pair.public_key.toBytes();
+    const pq: keys.PqIdentity = .{ .root_incarnation = 1, .seed = pq_seed, .key_id = keys.pqKeyId(&public) };
     const Sign = struct {
         root: local.storage_db_root_signing_identity.State,
+        signer: *const keys.PqIdentity,
 
         fn run(raw: *anyopaque, _: A, expected: Attestation.Expected, ctx: Context) !Attestation.Proof {
             try ctx.ensureActive();
             const self: *@This() = @ptrCast(@alignCast(raw));
-            return Attestation.Proof.sign(expected, .{
+            return Attestation.Proof.signHybrid(expected, .{
                 .metadata_incarnation = expected.metadata_incarnation,
                 .node_id = 1,
                 .store_id = 1,
                 .root_incarnation = self.root.root_incarnation,
                 .public_key = self.root.public_key,
-            }, 1, self.root);
+            }, 1, self.root, self.signer);
         }
     };
-    var signing: Sign = .{ .root = root };
+    var signing: Sign = .{ .root = root, .signer = &pq };
     const lease: Lease = .{
         .item = .{
             .owner = held.owner,
@@ -769,6 +798,7 @@ test "subscription capture retains provider pages across bounded quanta" {
     const attested = bootstrap.initialization.?.snapshot;
     const ready = attested.ready;
     try attested.proof.verify(try Attestation.Snapshot.expected(held, ready, 1, @splat(11), attested.page_chain));
+    try attested.proof.verifyPq(&public);
     var truncated = ready;
     truncated.total_rows -= 1;
     try std.testing.expectError(error.InvalidReplicationPayloadAdmission, attested.proof.verify(try Attestation.Snapshot.expected(held, truncated, 1, @splat(11), attested.page_chain)));
@@ -835,11 +865,12 @@ test "subscription capture retains provider pages across bounded quanta" {
             .relation = snapshot.origin.relations[0],
             .page = item.page.value,
             .proof = item.proof,
-        }, &.{null}, .{ .identity = attested.proof.identity, .reporter = 1, .root = root }, .none);
+        }, &.{null}, .{ .identity = attested.proof.identity, .reporter = 1, .root = root, .pq = &pq }, .none);
         try std.testing.expectEqualDeep(item.proof, sealed.event.snapshot_page.?);
         try std.testing.expect(sealed.intents != null and sealed.permits.len == 1);
         const page_expected = try @import("../metadata/replication_initialization_attestation.zig").expectedPage(held.metadata_group, incarnation, sealed.input.identity.replication_source.?, sealed.input.identity.plan_digest);
         try sealed.page_proof.?.verify(page_expected);
+        try sealed.page_proof.?.verifyPq(&public);
         var substituted_plan = page_expected;
         substituted_plan.retained_digest[0] ^= 1;
         try std.testing.expectError(error.InvalidReplicationPayloadAdmission, sealed.page_proof.?.verify(substituted_plan));
@@ -897,7 +928,7 @@ test "subscription capture retains provider pages across bounded quanta" {
         } });
         try committed.plan.apply(&txn);
         const Verifier = struct {
-            pub fn requireAcknowledgedRoot(_: @This(), _: anytype, _: anytype, _: anytype) !void {
+            pub fn requireAcknowledgedRoot(_: @This(), _: anytype, _: anytype) !void {
                 return error.TestUnexpectedResult;
             }
         };

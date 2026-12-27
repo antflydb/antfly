@@ -239,3 +239,69 @@ test "storage contention benchmark streaming SSTable finish on disk" {
         std.debug.print("sstable_disk entries={d} expected={d} elapsed_us={d} file_bytes={d}\n", .{ count, expected_entries, @divTrunc(elapsed, 1000), result.size_bytes });
     }
 }
+
+test "storage contention benchmark protected sorted runs" {
+    const a = std.heap.smp_allocator;
+    const io = std.testing.io;
+    const repository = src.storage_lsm_backend_repository;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var native = try src.storage_lsm_backend_storage_io.NativeStorage.init(a, .threaded);
+    defer native.deinit();
+    const storage = native.storage();
+    try repository.ensureOpenDirsWithStorage(storage, root);
+    var scope = repository.RunProtection.initForStore(io, &@splat(13), @splat(21));
+    defer scope.deinit();
+    const count = 8192;
+    var value: [2048]u8 = @splat(42);
+    var baseline_size: usize = 0;
+    var baseline_hash: ?u64 = null;
+    for (0..6) |trial| for (0..2) |order| {
+        const protected = (trial + order) % 2 == 1;
+        const id = 1 + trial * 2 + order;
+        const start = std.Io.Clock.awake.now(io);
+        var writer: repository.StreamingRunFileWriter = undefined;
+        try writer.initWithProtection(storage, a, root, id, count, 64 << 20, .{}, .none, .none, null, .cold_sequential, if (protected) &scope else null);
+        defer writer.deinit();
+        for (0..count) |i| {
+            var key: [16]u8 = undefined;
+            const name = try std.fmt.bufPrint(&key, "row-{d:0>6}", .{i});
+            std.mem.writeInt(u64, value[0..8], i, .little);
+            try writer.appendEntry(.{ .namespace_name = "data", .key = name, .value = &value });
+        }
+        var result = try writer.finish();
+        const write_ns = start.durationTo(std.Io.Clock.awake.now(io)).nanoseconds;
+        defer a.free(result.path);
+        defer result.filter.deinit(a);
+        var encrypted = if (protected) try repository.ProtectedRunFile.open(storage, a, root, id, &scope) else null;
+        defer if (encrypted) |*file| file.deinit();
+        var plain = if (!protected) try storage.mapDirectImmutableArtifact(a, result.path) else null;
+        defer if (plain) |*file| file.deinit();
+        const logical: usize = @intCast(if (encrypted) |*file| file.reader.length else plain.?.bytes.len);
+        if (baseline_size == 0) baseline_size = logical;
+        try std.testing.expectEqual(baseline_size, logical);
+        var read_ns: i96 = 0;
+        for (0..2) |_| {
+            var hash = std.hash.Wyhash.init(0);
+            var out: [4096]u8 = undefined;
+            const reading = std.Io.Clock.awake.now(io);
+            for (0..512) |page| {
+                const offset = (104729 * page) % (logical - out.len);
+                if (encrypted) |*file| {
+                    try file.readInto(offset, &out);
+                } else {
+                    @memcpy(&out, plain.?.bytes[offset..][0..out.len]);
+                }
+                hash.update(&out);
+            }
+            read_ns = reading.durationTo(std.Io.Clock.awake.now(io)).nanoseconds;
+            const digest = hash.final();
+            if (baseline_hash) |expected| try std.testing.expectEqual(expected, digest) else baseline_hash = digest;
+        }
+        std.debug.print("sorted_run trial={d} protected={} rows={d} logical={d} physical={d} write_us={d} warm_512x4k_us={d} writer_suite={s}\n", .{
+            trial, protected, count, logical, result.size_bytes, @divTrunc(write_ns, 1000), @divTrunc(read_ns, 1000), if (protected) @tagName(scope.write_suite) else "none",
+        });
+    };
+}

@@ -1,0 +1,1380 @@
+#!/usr/bin/env python3
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Prepare an AFE or measure verified cold SDK restores.
+
+Keep the JSON from prepare --encrypted-source separately from the archive.
+Use its archive_sha256 as compare --source-sha256 to pin both sides of a
+build or allocator comparison. Use --pinned-candidate alone to measure the
+cost of checking the digest. The latter derives the pin from the fixture.
+
+The candidate limits apply independently through close (--max-peak-rss-bytes),
+through the integrity walk (--max-verification-rss-bytes), and to the separate
+reader (--cold-reopen --max-cold-reopen-rss-bytes). These are high-water marks
+within each process. The harness checks them after the workers finish.
+"""
+
+import argparse
+import base64
+import json
+import math
+import multiprocessing
+import os
+import random
+import resource
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import ExitStack, contextmanager
+from itertools import islice
+from pathlib import Path
+
+from directory_primary_encryption import verify_ring_edge, verify_replay, write_keyring
+from vector_fixture import vector_indexes, vector_request, vector_value, verify_vectors
+from lite_backup_encryption import (
+    DEFAULT_TEXT_INDEX,
+    MAX_LATENCY_SAMPLES,
+    index_term,
+    index_probes,
+    measure_index_reads,
+)
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from recovery.authority import open_pinned  # noqa: E402
+from recovery.evidence import file_generation, pin_inventory_file  # noqa: E402
+
+
+def document(index, size):
+    return {"payload": random.Random(index).randbytes(size).hex()}
+
+
+def peak_rss_bytes():
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return peak if sys.platform == "darwin" else peak * 1024
+
+
+def measure_export(source, source_key, archive, archive_key):
+    import antfly_embedded as af
+
+    started = time.monotonic()
+    with af.open_readonly(source, file_keyring=source_key) as db:
+        db.backup_to_file(archive, keyring=archive_key)
+    elapsed = time.monotonic() - started
+    peak = peak_rss_bytes()
+    return {
+        "archive_bytes": archive.stat().st_size,
+        # Capture the pin after sampling export cost, before a later
+        # remount or comparison can observe a different artifact.
+        "archive_sha256": _digest(archive),
+        "export_seconds": elapsed,
+        "archive_export_bytes_per_second": archive.stat().st_size / elapsed,
+        "peak_rss_bytes": peak,
+    }
+
+
+def indexed_rows(
+    rows, size, dimensions=0, *, primary_dense=False, primary_sparse=False, graph=False
+):
+    rng = random.Random(1977)
+    for i in range(rows):
+        doc = {
+            "payload": base64.b64encode(rng.randbytes(size)).decode(),
+            "term": index_term(i),
+        }
+        if dimensions:
+            doc["_embeddings"] = {
+                name: vector_value(name, i, dimensions)
+                for name in vector_indexes(dimensions)
+            }
+            if primary_dense:
+                doc["embedding"] = doc["_embeddings"].pop("profiles")
+            if primary_sparse:
+                doc["sparse_embedding"] = doc["_embeddings"].pop("terms")
+            if not doc["_embeddings"]:
+                del doc["_embeddings"]
+        if graph:
+            doc["_edges"] = {"links": {"next": [{"target": str((i + 1) % rows)}]}}
+        yield str(i), doc
+
+
+def seed_table(table, entries, size, *, indexed, dimensions=0):
+    # Cap the encoded payload of a write before the SDK creates JSON and
+    # native copies. One larger document still has to fit by itself.
+    encoded_size = 4 * ((size + 2) // 3) if indexed else size * 2
+    if dimensions:
+        encoded_size += dimensions * 5 + 256
+    count = min(64 if indexed else 32, max(1, (4 << 20) // encoded_size))
+    entries = iter(entries)
+    while batch := dict(islice(entries, count)):
+        table.batch_json({"inserts": batch})
+        del batch
+
+
+def verify_term_projection(table):
+    indexes = [
+        index for index in table.list_indexes() if index["name"] == DEFAULT_TEXT_INDEX
+    ]
+    if (
+        len(indexes) != 1
+        or indexes[0]["kind"] != "full_text"
+        or json.loads(indexes[0]["config_json"]) != {"field": "term"}
+    ):
+        raise ValueError("missing or changed term-only text projection")
+
+
+def prepare(
+    root,
+    rows,
+    size,
+    *,
+    encrypted_source=False,
+    without_text=False,
+    term_only=False,
+    index_searches=0,
+    vector_dimensions=0,
+    primary_dense=False,
+    primary_sparse=False,
+    graph=False,
+):
+    import antfly_embedded as af
+
+    if graph and not index_searches:
+        raise ValueError("graph verification requires index searches")
+    if term_only and (without_text or not index_searches):
+        raise ValueError("term-only text requires index searches and text indexing")
+    root.mkdir(mode=0o700, parents=True)
+    info = {"rows": rows, "value_bytes": size, "without_text": without_text}
+    if term_only:
+        info["term_only"] = True
+    if graph:
+        info["graph"] = True
+    if primary_dense:
+        info["primary_dense"] = True
+    if primary_sparse:
+        info["primary_sparse"] = True
+    if vector_dimensions:
+        info["vector_dimensions"] = vector_dimensions
+    if index_searches:
+        info["index_searches"] = index_searches
+    archive_key = write_keyring(root / "archive-key.json", "archive")
+    write_keyring(root / "restore-key.json", "destination")
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        source = Path(tmp) / "source.aflite"
+        source_key = (
+            write_keyring(Path(tmp) / "source.json", "source")
+            if encrypted_source
+            else None
+        )
+        with af.create(source, file_keyring=source_key) as db:
+            if index_searches:
+                if (without_text or term_only) and not db.delete_index(
+                    DEFAULT_TEXT_INDEX
+                ):
+                    raise ValueError("expected the default text index")
+                if term_only:
+                    db.add_index(
+                        {
+                            "name": DEFAULT_TEXT_INDEX,
+                            "kind": "full_text",
+                            "config_json": json.dumps({"field": "term"}),
+                        }
+                    )
+                    verify_term_projection(db)
+                if vector_dimensions:
+                    for name, (kind, config) in vector_indexes(
+                        vector_dimensions,
+                        primary_dense=primary_dense,
+                        primary_sparse=primary_sparse,
+                    ).items():
+                        db.add_index(
+                            {
+                                "name": name,
+                                "kind": kind,
+                                "config_json": json.dumps(config),
+                            }
+                        )
+                if graph:
+                    db.add_index(
+                        {"name": "links", "kind": "graph", "config_json": "{}"}
+                    )
+                seed_table(
+                    db,
+                    indexed_rows(
+                        rows,
+                        size,
+                        vector_dimensions,
+                        primary_dense=primary_dense,
+                        primary_sparse=primary_sparse,
+                        graph=graph,
+                    ),
+                    size,
+                    indexed=True,
+                    dimensions=vector_dimensions,
+                )
+                if vector_dimensions or graph:
+                    db.run_until_idle()
+                if graph:
+                    verify_graph(db, rows)
+                if vector_dimensions:
+                    verify_vectors(
+                        db,
+                        rows,
+                        vector_dimensions,
+                        primary_dense=primary_dense,
+                        primary_sparse=primary_sparse,
+                    )
+                    if primary_dense or primary_sparse:
+                        # Indexed vector fields move to artifacts. Check the
+                        # same visible document before backup and after restore.
+                        for key, value in indexed_rows(rows, size):
+                            if db.lookup(key) != value:
+                                raise ValueError(f"source mismatch at row {key}")
+            else:
+                db.create_table("named", {})
+                with db.open_table("named") as named:
+                    for parity, table in enumerate((db, named)):
+                        if without_text and not table.delete_index(
+                            "full_text_index_v0"
+                        ):
+                            raise ValueError(
+                                "expected the default text index on both tables"
+                            )
+                        entries = (
+                            (str(i), document(i, size)) for i in range(parity, rows, 2)
+                        )
+                        seed_table(table, entries, size, indexed=False)
+            if not encrypted_source:
+                db.backup_to_file(root / "backup.afe", keyring=archive_key)
+        if graph and vector_dimensions:
+            with af.open_readonly(source, file_keyring=source_key) as reader:
+                info["source_dense_recall"] = dense_recall(reader, info)
+        if encrypted_source:
+            # Start fresh after closing the writer. The export high-water
+            # mark excludes seeding, and restore never gets the source key.
+            with ProcessPoolExecutor(
+                max_workers=1, mp_context=multiprocessing.get_context("spawn")
+            ) as pool:
+                cost = pool.submit(
+                    measure_export, source, source_key, root / "backup.afe", archive_key
+                ).result()
+            print(json.dumps({**info, **cost}))
+    (root / "fixture.json").write_text(json.dumps(info))
+
+
+def verify_index(table, expected):
+    text = [
+        index
+        for index in table.status()["stats"]["indexes"]
+        if index["name"] == DEFAULT_TEXT_INDEX
+    ]
+    if expected is None and not text:
+        return 0
+    if (
+        len(text) != 1
+        or text[0]["doc_count"] != expected
+        or text[0]["repair_degraded"]
+        or text[0].get("load_error")
+        or text[0].get("index_repair_id")
+    ):
+        raise ValueError(f"unexpected restored text index: {text}")
+    return text[0]["text_active_segments"]
+
+
+def verify_graph(table, rows):
+    import antfly_embedded as af
+
+    verify_replay(table, rows, ("links",))
+    # Cover every cross-batch edge, including the wraparound, without
+    # retaining a per-row result or latency array for the entire graph.
+    for name, direction in (
+        ("outgoing", af.GraphDirection.OUT),
+        ("incoming", af.GraphDirection.IN),
+    ):
+        for i in range(rows):
+            edges = table.edges("links", str(i), "next", direction)
+            verify_ring_edge(edges, str(i), i, rows, name, str)
+    return {"outgoing": rows, "incoming": rows}
+
+
+def dense_recall(db, info):
+    """Compare default approximate self hits separately from exact recovery."""
+    query = vector_request("profiles", info["vector_dimensions"])
+    rows, searches = info["rows"], info["index_searches"]
+    misses = 0
+    examples = []
+    for i in index_probes(rows, searches):
+        (hit,) = db.search(query(i))["responses"][0]["hits"]["hits"]
+        key = hit["_id"]
+        if (
+            not isinstance(key, str)
+            or not key.isascii()
+            or not key.isdecimal()
+            or not 0 <= int(key) < rows
+            or str(int(key)) != key
+        ):
+            raise ValueError("invalid dense result identity")
+        if key != str(i):
+            misses += 1
+            if len(examples) < 8:
+                examples.append([i, int(key)])
+    return {
+        "probes": searches,
+        "self_hits": searches - misses,
+        "miss_examples": examples,
+    }
+
+
+def verify_restored(path, recovery, info):
+    import antfly_embedded as af
+
+    verification = {}
+    if searches := info.get("index_searches"):
+        if not info.get("without_text"):
+            verification["search"] = measure_index_reads(
+                path, info["rows"], searches, recovery
+            )
+        if dimensions := info.get("vector_dimensions"):
+            for name in vector_indexes(dimensions):
+                verification[f"{name}_search"] = measure_index_reads(
+                    path,
+                    info["rows"],
+                    searches,
+                    recovery,
+                    request_for=vector_request(
+                        name, dimensions, exact=info.get("graph", False)
+                    ),
+                )
+        verification["peak_through_search_bytes"] = peak_rss_bytes()
+    with af.open_readonly(path, file_keyring=recovery) as db:
+        if searches:
+            if info.get("term_only"):
+                verify_term_projection(db)
+            if dimensions := info.get("vector_dimensions"):
+                verify_vectors(
+                    db,
+                    info["rows"],
+                    dimensions,
+                    primary_dense=info.get("primary_dense", False),
+                    primary_sparse=info.get("primary_sparse", False),
+                )
+            if info.get("graph"):
+                if dimensions:
+                    verification["dense_search_effort"] = 1.0
+                    verification["default_dense_recall"] = dense_recall(db, info)
+                started = time.monotonic()
+                verification["graph_verified"] = verify_graph(db, info["rows"])
+                verification["graph_verify_seconds"] = time.monotonic() - started
+            verification["segments"] = [
+                verify_index(db, None if info.get("without_text") else info["rows"])
+            ]
+            for key, value in indexed_rows(info["rows"], info["value_bytes"]):
+                if db.lookup(key) != value:
+                    raise ValueError(f"restore mismatch at row {key}")
+        else:
+            with db.open_table("named") as named:
+                if "without_text" in info:
+                    verification["segments"] = [
+                        verify_index(
+                            table,
+                            None
+                            if info["without_text"]
+                            else (info["rows"] + 1 - parity) // 2,
+                        )
+                        for parity, table in enumerate((db, named))
+                    ]
+                for i in range(info["rows"]):
+                    table = named if i % 2 else db
+                    if table.lookup(str(i)) != document(i, info["value_bytes"]):
+                        raise ValueError(f"restore mismatch at row {i}")
+        # Keep the integrity walk out of the timed import and search passes.
+        if not db.check()["valid"]:
+            raise ValueError("restored Lite file failed integrity checks")
+        verification["integrity_verified"] = True
+    verification["peak_through_verification_bytes"] = peak_rss_bytes()
+    return verification
+
+
+@contextmanager
+def restore_directory(root, destination):
+    if destination is None:
+        with tempfile.TemporaryDirectory(dir=root) as tmp:
+            yield Path(tmp)
+    else:
+        # Never overwrite an earlier run. Keep even a failed trial confined
+        # to the new private directory for inspection.
+        destination.mkdir(mode=0o700)
+        yield destination
+
+
+def restore(root, destination=None, file_keyring=None, *, source_sha256=None):
+    import antfly_embedded as af
+
+    info = json.loads((root / "fixture.json").read_text())
+    archive = root / "backup.afe"
+    recovery = file_keyring or root / "restore-key.json"
+    pin = {} if source_sha256 is None else {"source_sha256": source_sha256}
+    with restore_directory(root, destination) as tmp:
+        path = tmp / "target.aflite"
+        usage_start = resource.getrusage(resource.RUSAGE_SELF)
+        cpu_start = time.process_time()
+        start = time.monotonic()
+        with af.create(path, file_keyring=recovery) as db:
+            ready = time.monotonic()
+            db.import_encrypted_file(
+                archive, keyring=root / "archive-key.json", staging_dir=tmp, **pin
+            )
+            imported = time.monotonic()
+            import_peak = peak_rss_bytes()
+        closed = time.monotonic()
+        cpu_seconds = time.process_time() - cpu_start
+        # Sample before verification touches the source documents or indexes.
+        # RSS alone cannot show repeated allocation and release of fresh pages.
+        usage_end = resource.getrusage(resource.RUSAGE_SELF)
+        peak = peak_rss_bytes()
+        generation = file_generation(path.lstat())
+        verification = verify_restored(path, recovery, info)
+        if file_generation(path.lstat()) != generation:
+            raise ValueError("restored database changed during verification")
+        return {
+            **info,
+            **verification,
+            "verified_source_sha256": source_sha256,
+            "archive_bytes": archive.stat().st_size,
+            "restore_seconds": closed - start,
+            "restore_cpu_seconds": cpu_seconds,
+            "restore_user_seconds": usage_end.ru_utime - usage_start.ru_utime,
+            "restore_system_seconds": usage_end.ru_stime - usage_start.ru_stime,
+            "restore_minor_faults": usage_end.ru_minflt - usage_start.ru_minflt,
+            "restore_major_faults": usage_end.ru_majflt - usage_start.ru_majflt,
+            "archive_restore_bytes_per_second": archive.stat().st_size
+            / (closed - start),
+            "create_seconds": ready - start,
+            "import_seconds": imported - ready,
+            "close_seconds": closed - imported,
+            "peak_through_import_bytes": import_peak,
+            "restored_file_bytes": generation[2],
+            "restored_generation": generation,
+            "peak_rss_bytes": peak,
+        }
+
+
+RESERVATIONS = (
+    "reserved",
+    "lite_native_page_cache",
+    "lite_native_link_cache",
+    "lite_docstore_snapshot_cache",
+    "hbc_node_metadata_cache",
+    "dense_apply_working_set",
+    "dense_repair_working_set",
+    "dense_source_payload_state",
+    "dense_vector_block_build_working_set",
+    "sparse_apply_working_set",
+    "full_text_pending_segments",
+    "full_text_build_working_set",
+    "text_merge_buffers",
+)
+
+
+def parse_profile(stderr):
+    """Keep nested index measurements in execution order, including retries."""
+    events = []
+    for line in stderr.splitlines():
+        if not line.startswith("antfly_lite_restore "):
+            print(line, file=sys.stderr)
+            continue
+        fields = dict(item.split("=", 1) for item in line.split()[1:])
+        event = {"phase": fields["phase"]}
+        if "low_memory" in fields:
+            if fields["phase"] != "open_generation" or fields["low_memory"] not in (
+                "0",
+                "1",
+            ):
+                raise ValueError("invalid restore allocator mode")
+            event["low_memory"] = fields["low_memory"] == "1"
+        for key in ("ns", "rss_bytes", "peak_rss_bytes", "file_bytes"):
+            value = fields[key]
+            if value == "null" and key == "file_bytes":
+                continue
+            if not value.isdecimal():
+                raise ValueError(f"invalid restore profile counter {key}")
+            event[key] = int(value)
+        # A snapshot belongs to the shared manager. Its high water marks
+        # span phases and are independent of the resident process peak.
+        if any(key in fields or key + "_peak" in fields for key in RESERVATIONS):
+            snapshot = {}
+            for key in RESERVATIONS:
+                used = fields.get(key, "")
+                peak = fields.get(key + "_peak", "")
+                if (
+                    not used.isdecimal()
+                    or not peak.isdecimal()
+                    or int(used) > int(peak)
+                ):
+                    raise ValueError(f"invalid restore reservation counter {key}")
+                snapshot[key] = {"used_bytes": int(used), "peak_bytes": int(peak)}
+            event["reservations"] = snapshot
+        # Older libraries omit the entire merge sample. A partial sample
+        # cannot establish how much merge work a trial actually performed.
+        counters = (
+            "completed_merges",
+            "failed_merges",
+            "merge_input_bytes",
+            "merge_output_bytes",
+            "merge_peak_task_alloc_bytes",
+        )
+        scheduling = (
+            "skipped_stale_merges",
+            "deferred_for_pressure",
+            "pending_segments",
+        )
+        if any(key in fields for key in scheduling):
+            counters += scheduling
+        if any(key in fields for key in counters):
+            for key in counters:
+                if (
+                    event["phase"] != "runUntilIdle"
+                    or not fields.get(key, "").isdecimal()
+                ):
+                    raise ValueError(f"invalid restore merge counter {key}")
+                event[key] = int(fields[key])
+        events.append(event)
+
+    labels = [event["phase"] for event in events]
+    # The current library splits file adoption from live runtime activation.
+    # Compare their sum with the single publication phase on older builds.
+    tail = ["populate_generation", "close_generation", "publish_generation"]
+    if "adopt_file" in labels:
+        tail.insert(2, "adopt_file")
+    if (
+        labels[:2] != ["prepare_generation", "stage_primary"]
+        or labels[-len(tail) :] != tail
+        or any(labels.count(label) != 1 for label in tail)
+        or "open_generation" not in labels
+        or "activate_image" not in labels
+        or "runUntilIdle" not in labels
+    ):
+        raise ValueError("incomplete native restore profile, check ANTFLY_LIBRARY")
+    if any(
+        "file_bytes" not in events[i] for i in (1, labels.index("close_generation"))
+    ):
+        raise ValueError("missing staged generation file size")
+    return events
+
+
+def native_errors(stderr):
+    """Keep only the phase and error class, never raw log lines in JSON."""
+    previous = None
+    failures = []
+    for line in stderr.splitlines():
+        if line.startswith("antfly_lite_restore phase="):
+            previous = line.split()[1].removeprefix("phase=")
+        elif line.lstrip().startswith(("error:", "error(")):
+            failures.append(
+                {
+                    "after_phase": previous,
+                    "outcome_unknown": "OutcomeUnknown" in line,
+                }
+            )
+    return failures
+
+
+# Nested timings overlap. Aggregate repeated invocations of the same
+# operation within one trial before computing medians across processes.
+RESTORE_TIMINGS = {
+    "populate_generation_ns": "populate_generation",
+    "activate_image_ns": "activate_image",
+    "dense_rebuild_ns": "rebuildDenseIndexesForTargetCoverage",
+    "sparse_rebuild_ns": "rebuildSparseIndexesForTargetCoverage",
+    "drain_ns": "runUntilIdle",
+}
+
+
+def activation_memory(phases):
+    """Measure only the increments sampled at image activation across tables."""
+    peak = 0
+    new_peak = 0
+    rss_change = 0
+    for i, phase in enumerate(phases):
+        if phase["phase"] == "activate_image":
+            if i == 0:
+                raise ValueError("missing memory sample before image activation")
+            # A preceding table's merges or vector rebuilds may have raised
+            # the process high-water mark. Never charge those bytes again.
+            new_peak += max(0, phase["peak_rss_bytes"] - peak)
+            rss_change += phase["rss_bytes"] - phases[i - 1]["rss_bytes"]
+        peak = max(peak, phase["peak_rss_bytes"])
+    return {
+        "activation_new_peak_bytes": new_peak,
+        "activation_rss_change_bytes": rss_change,
+    }
+
+
+def copy_for_cold_reader(source, destination, report):
+    generation = file_generation(source.lstat())
+    if report.get("restored_generation") != list(generation):
+        raise ValueError("restored database changed before cold reopen")
+    with open_pinned(((source, generation),)) as (stream, remaining):
+        with destination.open("xb") as output:
+            while remaining:
+                block = stream.read(min(remaining, 256 * 1024))
+                if not block:
+                    raise ValueError("short restored database")
+                output.write(block)
+                remaining -= len(block)
+            if stream.read(1):
+                raise ValueError("restored database grew")
+
+
+def profiled_restore(
+    root,
+    destination=None,
+    file_keyring=None,
+    *,
+    library=None,
+    timeout=None,
+    cold_reopen=False,
+    low_memory=None,
+    source_sha256=None,
+):
+    # Use a separate process so native diagnostics and RSS belong to one
+    # restore. Its internal timer still excludes startup and verification.
+    command = [sys.executable, __file__, "restore", str(root)]
+    if source_sha256 is not None:
+        command.extend(["--source-sha256", source_sha256])
+    if destination is not None:
+        command.extend(["--destination-dir", str(destination)])
+    if file_keyring is not None:
+        command.extend(["--file-keyring", str(file_keyring)])
+    env = {**os.environ, "ANTFLY_LITE_RESTORE_PROFILE": "1"}
+    if low_memory is not None:
+        env["ANTFLY_LITE_RESTORE_LOW_MEMORY"] = "1" if low_memory else "0"
+    if library is not None:
+        env.update(ANTFLY_LIBRARY=str(library), ANTFLY_LITE_REQUIRE_LIBRARY="1")
+    with ExitStack() as cleanup:
+        if destination is None:
+            # The parent must own cleanup even if a timed-out worker is killed.
+            tmp = cleanup.enter_context(tempfile.TemporaryDirectory(dir=root))
+            destination = Path(tmp) / "restore"
+            command.extend(["--destination-dir", str(destination)])
+        try:
+            result = subprocess.run(
+                command,
+                check=False,
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=timeout,
+            )
+            cold = None
+            if cold_reopen and not result.returncode:
+                # Keep the encrypted copy on the destination volume. No
+                # sidecars, writer process or archive are part of the copy.
+                with tempfile.TemporaryDirectory(dir=destination) as directory:
+                    isolated = Path(directory) / "copy.aflite"
+                    source = destination / "target.aflite"
+                    receipt = json.loads(result.stdout)
+                    copy_for_cold_reader(source, isolated, receipt)
+                    copied = file_generation(isolated.lstat())
+                    cold = subprocess.run(
+                        [
+                            sys.executable,
+                            __file__,
+                            "reopen",
+                            str(isolated),
+                            "--fixture",
+                            str(root / "fixture.json"),
+                            "--file-keyring",
+                            str(file_keyring or root / "restore-key.json"),
+                        ],
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        env=env,
+                        timeout=timeout,
+                    )
+                    if not cold.returncode and (
+                        file_generation(isolated.lstat()) != copied
+                        or list(file_generation(source.lstat()))
+                        != receipt["restored_generation"]
+                    ):
+                        raise ValueError("database changed during cold reopen")
+        except subprocess.TimeoutExpired as exc:
+            if exc.stderr:
+                sys.stderr.buffer.write(exc.stderr[-4096:])
+            raise TimeoutError(f"restore worker exceeded {timeout}s") from exc
+    if result.returncode:
+        print(result.stderr, file=sys.stderr, end="")
+        result.check_returncode()
+    report = json.loads(result.stdout)
+    if report.get("verified_source_sha256") != source_sha256:
+        raise ValueError("restore source digest missing or unexpected")
+    phases = parse_profile(result.stderr)
+    if low_memory is not None:
+        modes = [p.get("low_memory") for p in phases if p["phase"] == "open_generation"]
+        if not modes or any(mode is not low_memory for mode in modes):
+            raise ValueError("restore allocator mode missing or unexpected")
+    report["restore_phases"] = phases
+    report.update(activation_memory(phases))
+    primary = phases[1]  # parse_profile requires stage_primary here.
+    report["stage_primary_ns"] = primary["ns"]
+    for key, label in RESTORE_TIMINGS.items():
+        report[key] = sum(event["ns"] for event in phases if event["phase"] == label)
+    report["peak_through_primary_bytes"] = primary["peak_rss_bytes"]
+    report["staged_primary_file_bytes"] = primary["file_bytes"]
+    publication = phases[-2:] if phases[-2]["phase"] == "adopt_file" else phases[-1:]
+    closed = phases[-1 - len(publication)]
+    report["publication_ns"] = sum(event["ns"] for event in publication)
+    report["publication_rss_change_bytes"] = (
+        phases[-1]["rss_bytes"] - closed["rss_bytes"]
+    )
+    report["publication_new_peak_bytes"] = max(
+        0, phases[-1]["peak_rss_bytes"] - closed["peak_rss_bytes"]
+    )
+    report["native_errors"] = native_errors(result.stderr)
+    if cold is not None:
+        if cold.stderr:
+            print(cold.stderr, file=sys.stderr, end="")
+        cold.check_returncode()
+        report["cold_reopen"] = json.loads(cold.stdout)
+        report["native_errors"].extend(native_errors(cold.stderr))
+    report["worker_retry_warnings"] = result.stderr.count(
+        "derived worker retrying recoverable failure"
+    )
+    return report
+
+
+def _digest(path):
+    return pin_inventory_file(path, file_generation(path.lstat()), {})[1]
+
+
+def recall_hits(recall, searches, stage):
+    if (
+        not isinstance(recall, dict)
+        or type(recall.get("probes")) is not int
+        or recall["probes"] != searches
+        or type(recall.get("self_hits")) is not int
+        or not 0 <= recall["self_hits"] <= searches
+    ):
+        raise ValueError(f"incomplete {stage} dense recall")
+    return recall["self_hits"]
+
+
+def mixed_index_metrics(info, report):
+    """Check both independent readers before including a trial in the medians."""
+    if any(report.get(key) != value for key, value in info.items()):
+        raise ValueError("mixed-index restore differs from prepared fixture")
+    rows, searches = info["rows"], info["index_searches"]
+    source_hits = recall_hits(info.get("source_dense_recall"), searches, "source")
+    metrics = {}
+    for stage, reader in (("restore", report), ("cold", report.get("cold_reopen", {}))):
+        if reader.get("integrity_verified") is not True or reader.get(
+            "graph_verified"
+        ) != {"incoming": rows, "outgoing": rows}:
+            raise ValueError(f"incomplete {stage} integrity or graph verification")
+        segments = reader.get("segments")
+        if (
+            not isinstance(segments, list)
+            or len(segments) != 1
+            or type(segments[0]) is not int
+            or segments[0] < 1
+            or segments != report["segments"]
+        ):
+            raise ValueError(f"inconsistent {stage} text segments")
+        if reader.get("dense_search_effort") != 1.0:
+            raise ValueError(f"missing {stage} exact dense search")
+        recall_hits(reader.get("default_dense_recall"), searches, stage)
+        metrics[f"{stage}_graph_verify_seconds"] = reader.get("graph_verify_seconds")
+        for name in ("search", "profiles_search", "terms_search"):
+            search = reader.get(name, {})
+            if search.get("queries_per_batch") != searches:
+                raise ValueError(f"incomplete {stage} {name} query count")
+            for phase in ("first", "repeat"):
+                sample = search.get(f"{phase}_pass", {})
+                if sample.get("latency_samples") != min(searches, MAX_LATENCY_SAMPLES):
+                    raise ValueError(
+                        f"incomplete {stage} {name} {phase} latency sample"
+                    )
+                prefix = f"{stage}_{name}_{phase}"
+                metrics[f"{prefix}_p95_ms"] = sample.get("p95_ms")
+                metrics[f"{prefix}_seconds"] = search.get(f"{phase}_batch_seconds")
+    metrics["cold_peak_rss_bytes"] = report["cold_reopen"].get("peak_rss_bytes")
+    for key, value in metrics.items():
+        if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+            raise ValueError(f"invalid mixed-index measurement {key}")
+    for stage, reader in (("restore", report), ("cold", report["cold_reopen"])):
+        hits = reader["default_dense_recall"]["self_hits"]
+        metrics[f"{stage}_default_dense_self_hits"] = hits
+        metrics[f"{stage}_default_dense_hit_delta"] = hits - source_hits
+    return metrics
+
+
+def compare(
+    root,
+    baseline,
+    candidate,
+    trials,
+    *,
+    timeout=None,
+    cold_reopen=False,
+    candidate_first=False,
+    low_memory_candidate=False,
+    same_build_control=False,
+    pinned_candidate=False,
+    source_sha256=None,
+    require_mixed_indexes=False,
+):
+    """Alternate fresh processes over the same immutable archive and keyrings."""
+    if trials < 1:
+        raise ValueError("expected a positive trial count")
+    files = [
+        root / name
+        for name in (
+            "backup.afe",
+            "fixture.json",
+            "archive-key.json",
+            "restore-key.json",
+        )
+    ]
+    libraries = {
+        "baseline": baseline.resolve(strict=True),
+        "candidate": candidate.resolve(strict=True),
+    }
+    # Pin the entire comparison before the first potentially slow archive read.
+    # A byte-identical replacement is still a different mounted generation.
+    generations = {
+        path: file_generation(path.lstat()) for path in [*files, *libraries.values()]
+    }
+
+    def check_inputs():
+        for path, generation in generations.items():
+            if file_generation(path.lstat()) != generation:
+                kind = "restore fixture" if path in files else "library"
+                raise ValueError(f"{kind} changed during comparison")
+
+    cache = {}
+    original = [pin_inventory_file(path, generations[path], cache)[1] for path in files]
+    if source_sha256 is not None:
+        if pinned_candidate:
+            raise ValueError("cannot compare pin overhead with both imports pinned")
+        if source_sha256 != original[0]:
+            raise ValueError("fixture differs from trusted archive digest")
+    if require_mixed_indexes:
+        info = json.loads((root / "fixture.json").read_text())
+        if (
+            not cold_reopen
+            or not info.get("source_dense_recall")
+            or info.get("graph") is not True
+            or info.get("without_text")
+            or not info.get("vector_dimensions")
+            or not 0 < info.get("index_searches", 0) <= info["rows"]
+        ):
+            raise ValueError(
+                "mixed indexes require --cold-reopen and a text, vector and graph fixture"
+            )
+    digests = {
+        name: pin_inventory_file(path, generations[path], cache)[1]
+        for name, path in libraries.items()
+    }
+    if pinned_candidate and (low_memory_candidate or same_build_control):
+        raise ValueError(
+            "pin comparison requires identical allocator modes and no control"
+        )
+    if same_build_control:
+        if low_memory_candidate:
+            raise ValueError("control requires identical allocator modes")
+        if libraries["baseline"] != libraries["candidate"]:
+            raise ValueError("control requires the same library path")
+    elif low_memory_candidate or pinned_candidate:
+        if digests["baseline"] != digests["candidate"]:
+            raise ValueError("mode comparison requires the same library build")
+    elif digests["baseline"] == digests["candidate"]:
+        raise ValueError("expected two distinct library builds")
+    mixed_keys = ()
+    runs = {name: [] for name in libraries}
+    order = []
+    pair = ("candidate", "baseline") if candidate_first else ("baseline", "candidate")
+    for trial in range(trials):
+        for name in pair if trial % 2 == 0 else reversed(pair):
+            order.append(name)
+            library = libraries[name]
+            if _digest(library) != digests[name]:
+                raise ValueError("library changed during comparison")
+            check_inputs()
+            report = profiled_restore(
+                root,
+                library=library,
+                timeout=timeout,
+                cold_reopen=cold_reopen,
+                low_memory=(name == "candidate") if low_memory_candidate else None,
+                source_sha256=original[0]
+                if pinned_candidate and name == "candidate"
+                else source_sha256,
+            )
+            check_inputs()
+            if _digest(library) != digests[name]:
+                raise ValueError("library changed during restore")
+            if [_digest(path) for path in files] != original:
+                raise ValueError("restore fixture changed during comparison")
+            check_inputs()
+            if require_mixed_indexes:
+                metrics = mixed_index_metrics(info, report)
+                mixed_keys = metrics.keys()
+                report.update(metrics)
+            runs[name].append(report)
+    return {
+        **(
+            {"source_dense_recall": info["source_dense_recall"]}
+            if require_mixed_indexes
+            else {}
+        ),
+        "archive_sha256": original[0],
+        "trusted_source_sha256": source_sha256,
+        "comparison": (
+            "source_pin"
+            if pinned_candidate
+            else "control"
+            if same_build_control
+            else "allocator"
+            if low_memory_candidate
+            else "build"
+        ),
+        "library_sha256": digests,
+        "run_order": order,
+        "median": {
+            name: {
+                key: statistics.median(row[key] for row in rows)
+                for key in (
+                    "restore_seconds",
+                    "restore_cpu_seconds",
+                    "restore_user_seconds",
+                    "restore_system_seconds",
+                    "restore_minor_faults",
+                    "restore_major_faults",
+                    "peak_through_import_bytes",
+                    "stage_primary_ns",
+                    *RESTORE_TIMINGS,
+                    "peak_through_primary_bytes",
+                    "activation_new_peak_bytes",
+                    "activation_rss_change_bytes",
+                    "staged_primary_file_bytes",
+                    "publication_ns",
+                    "publication_rss_change_bytes",
+                    "publication_new_peak_bytes",
+                    "peak_rss_bytes",
+                    "peak_through_verification_bytes",
+                    "archive_restore_bytes_per_second",
+                    "restored_file_bytes",
+                    *mixed_keys,
+                )
+            }
+            for name, rows in runs.items()
+        },
+        "trials": runs,
+    }
+
+
+def verified_peak(report, *, cold=False, indexed=False):
+    """Validate high-water marks within one process in observation order."""
+    if report.get("integrity_verified") is not True:
+        raise ValueError("incomplete verification for RSS measurement")
+    phases = [] if cold else ["peak_through_import_bytes", "peak_rss_bytes"]
+    if indexed or report.get("index_searches") or "peak_through_search_bytes" in report:
+        phases.append("peak_through_search_bytes")
+    phases.append("peak_through_verification_bytes")
+    if cold:
+        phases.append("peak_rss_bytes")
+    previous = 0
+    for phase in phases:
+        value = report.get(phase)
+        if type(value) is not int or value <= 0 or value < previous:
+            raise ValueError(f"invalid verification RSS measurement {phase}")
+        previous = value
+    return previous
+
+
+def _memory_check(peaks, limit):
+    if not peaks or any(type(v) is not int or v <= 0 for v in peaks):
+        raise ValueError("missing or invalid restore RSS measurement")
+    return {
+        "limit_bytes": limit,
+        "max_peak_rss_bytes": max(peaks),
+        "passed": max(peaks) <= limit,
+    }
+
+
+def merge_sample(row):
+    """Keep each table's drain separate so omitted work cannot lower the peak."""
+    work = []
+    peak = 0
+    for phase in row.get("restore_phases", ()):
+        if phase["phase"] != "runUntilIdle":
+            continue
+        if phase.get("pending_segments") != 0 or phase.get("failed_merges") != 0:
+            raise ValueError("missing or incomplete text merge drain")
+        counts = tuple(
+            phase[key]
+            for key in ("completed_merges", "merge_input_bytes", "merge_output_bytes")
+        )
+        allocated = phase["merge_peak_task_alloc_bytes"]
+        if counts[0] and min(*counts, allocated) <= 0:
+            raise ValueError("missing text merge measurements")
+        work.append(counts)
+        peak = max(peak, allocated)
+    if not any(counts[0] for counts in work):
+        raise ValueError("no completed text merge")
+    return work, peak
+
+
+def emit_report(
+    report,
+    limit,
+    *,
+    paired=False,
+    cold_limit=None,
+    merge_limit=None,
+    verification_limit=None,
+):
+    """Check restore through close and isolated reader processes independently."""
+    trials = report["trials"]["candidate"] if paired else [report]
+    if limit is not None:
+        report["memory_check"] = _memory_check(
+            [trial.get("peak_rss_bytes") for trial in trials], limit
+        )
+    if verification_limit is not None:
+        report["verification_memory_check"] = _memory_check(
+            [verified_peak(trial) for trial in trials], verification_limit
+        )
+    if cold_limit is not None:
+        report["cold_reopen_memory_check"] = _memory_check(
+            [
+                verified_peak(
+                    trial.get("cold_reopen", {}),
+                    cold=True,
+                    indexed=bool(trial.get("index_searches")),
+                )
+                for trial in trials
+            ],
+            cold_limit,
+        )
+    if merge_limit is not None:
+        samples = [merge_sample(row) for row in trials]
+        reference = samples[0][0]
+        if paired:
+            samples_to_check = samples + [
+                merge_sample(row) for row in report["trials"]["baseline"]
+            ]
+            if any(work != reference for work, _ in samples_to_check):
+                raise ValueError("text merge work differs between trials")
+        peak = max(value for _, value in samples)
+        report["merge_memory_check"] = {
+            "limit_bytes": merge_limit,
+            "max_peak_task_alloc_bytes": peak,
+            "passed": peak <= merge_limit,
+        }
+    print(json.dumps(report))
+    measured = (
+        (row for rows in report["trials"].values() for row in rows)
+        if paired
+        else (report,)
+    )
+    for row in measured:
+        if row.get("native_errors"):
+            raise SystemExit("native errors during profiled restore or verification")
+        if any(phase.get("failed_merges") for phase in row.get("restore_phases", ())):
+            raise SystemExit("failed text merges during profiled restore")
+    if merge_limit is not None and not report["merge_memory_check"]["passed"]:
+        raise SystemExit("merge exceeded --max-merge-task-bytes")
+    if limit is not None and not report["memory_check"]["passed"]:
+        raise SystemExit("restore exceeded --max-peak-rss-bytes")
+    if (
+        verification_limit is not None
+        and not report["verification_memory_check"]["passed"]
+    ):
+        raise SystemExit(
+            "restore and verification exceeded --max-verification-rss-bytes"
+        )
+    if cold_limit is not None and not report["cold_reopen_memory_check"]["passed"]:
+        raise SystemExit("reader exceeded --max-cold-reopen-rss-bytes")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    create = commands.add_parser("prepare", help="create a new fixture directory")
+    create.add_argument("directory", type=Path)
+    create.add_argument(
+        "--encrypted-source",
+        action="store_true",
+        help="seed with a temporary file key and measure export in a new process",
+    )
+    create.add_argument(
+        "--without-text",
+        action="store_true",
+        help="drop both default text indexes before seeding to isolate primary restore cost",
+    )
+    create.add_argument(
+        "--term-only",
+        action="store_true",
+        help="index only the term field while preserving the full document payload",
+    )
+    create.add_argument(
+        "--index-searches",
+        type=int,
+        default=0,
+        help="verify this many distinct single-table searches twice and report first and repeat pass latency and throughput",
+    )
+    create.add_argument(
+        "--vector-dimensions",
+        type=int,
+        default=0,
+        help="add external dense and sparse vectors to the --index-searches workload",
+    )
+    create.add_argument(
+        "--primary-dense",
+        action="store_true",
+        help="supply dense vectors through the indexed document field",
+    )
+    create.add_argument(
+        "--primary-sparse",
+        action="store_true",
+        help="supply sparse vectors through the indexed document field",
+    )
+    create.add_argument(
+        "--graph",
+        action="store_true",
+        help="add a graph ring and verify every edge in both directions after restore",
+    )
+    create.add_argument("--rows", type=int, default=512)
+    create.add_argument("--value-bytes", type=int, default=32768)
+    paired = commands.add_parser(
+        "compare", help="compare two stripped SDK builds on one fixture"
+    )
+    paired.add_argument("directory", type=Path)
+    paired.add_argument("--baseline", type=Path, required=True)
+    paired.add_argument("--candidate", type=Path, required=True)
+    paired.add_argument(
+        "--require-mixed-indexes",
+        action="store_true",
+        help="require --cold-reopen and verify graph, text and both vector indexes for each reader",
+    )
+    modes = paired.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--same-build-control",
+        action="store_true",
+        help="estimate run-to-run variation using identical library paths and settings",
+    )
+    modes.add_argument(
+        "--low-memory-candidate",
+        action="store_true",
+        help="use the same library for both modes and require observed allocator selection",
+    )
+    modes.add_argument(
+        "--pinned-candidate",
+        action="store_true",
+        help="use one library and verify the fixture ciphertext digest during candidate imports",
+    )
+    paired.add_argument(
+        "--candidate-first",
+        action="store_true",
+        help="start with the candidate, then reverse order each pair without changing memory gates",
+    )
+    paired.add_argument(
+        "--trials", type=int, default=4, help="fresh processes per build"
+    )
+    read = commands.add_parser("restore", help="measure one restore")
+    read.add_argument("directory", type=Path)
+    read.add_argument(
+        "--file-keyring",
+        type=Path,
+        help="use a separate destination keyring instead of the generated fixture key",
+    )
+    read.add_argument(
+        "--destination-dir",
+        type=Path,
+        help="create a new private staging directory and retain target.aflite there, including partial output on failure",
+    )
+    read.add_argument(
+        "--profile",
+        action="store_true",
+        help="include native phase times, process memory and staged file sizes",
+    )
+    for command in (read, paired):
+        command.add_argument(
+            "--source-sha256",
+            help="require this trusted lowercase SHA-256 during every import, including both sides of a comparison",
+        )
+        command.add_argument(
+            "--max-verification-rss-bytes",
+            type=int,
+            help="cap each candidate process through restore, index probes, row checks and the integrity walk",
+        )
+        command.add_argument(
+            "--cold-reopen",
+            action="store_true",
+            help="copy only the restored Lite file and repeat verification in a fresh process",
+        )
+        command.add_argument(
+            "--timeout-seconds",
+            type=int,
+            help="bound each profiled worker including verification (restore --profile or compare)",
+        )
+        command.add_argument(
+            "--max-peak-rss-bytes",
+            type=int,
+            help="fail after reporting if any candidate process exceeds this RSS through close, excluding verification",
+        )
+        command.add_argument(
+            "--max-merge-task-bytes",
+            type=int,
+            help="require completed, fully drained text merges with equal work across trials and cap candidate peak task allocations",
+        )
+        command.add_argument(
+            "--max-cold-reopen-rss-bytes",
+            type=int,
+            help="require --cold-reopen and bound each candidate reader through verification",
+        )
+    reopen = commands.add_parser(
+        "reopen",
+        help="verify a restored database in a fresh process without the archive",
+    )
+    reopen.add_argument("database", type=Path)
+    reopen.add_argument(
+        "--fixture", required=True, type=Path, help="prepared fixture.json"
+    )
+    reopen.add_argument("--file-keyring", required=True, type=Path)
+    args = parser.parse_args()
+    if args.command == "prepare":
+        if args.rows < 2 or args.value_bytes < 1:
+            parser.error("prepare requires at least two rows and one byte per value")
+        if not 0 <= args.index_searches <= args.rows or (
+            args.index_searches and args.without_text and not args.vector_dimensions
+        ):
+            parser.error(
+                "index searches require text or vector indexing and a count between zero and rows"
+            )
+        if args.term_only and (args.without_text or not args.index_searches):
+            parser.error("--term-only requires --index-searches and text indexing")
+        if args.graph and not args.index_searches:
+            parser.error("--graph requires --index-searches")
+        if args.primary_sparse and not args.vector_dimensions:
+            parser.error("--primary-sparse requires --vector-dimensions")
+        if args.primary_dense and not args.vector_dimensions:
+            parser.error("--primary-dense requires --vector-dimensions")
+        if args.vector_dimensions and (
+            not args.index_searches
+            or not 8 <= args.vector_dimensions <= 65535
+            or args.rows > 0xFFFFFFFF
+        ):
+            parser.error(
+                "vectors require --index-searches, 8 to 65535 dimensions and 32-bit row IDs"
+            )
+        prepare(
+            args.directory,
+            args.rows,
+            args.value_bytes,
+            encrypted_source=args.encrypted_source,
+            without_text=args.without_text,
+            term_only=args.term_only,
+            index_searches=args.index_searches,
+            vector_dimensions=args.vector_dimensions,
+            primary_dense=args.primary_dense,
+            primary_sparse=args.primary_sparse,
+            graph=args.graph,
+        )
+    elif args.command == "reopen":
+        info = json.loads(args.fixture.read_text())
+        result = verify_restored(args.database, args.file_keyring, info)
+        print(json.dumps({**result, "peak_rss_bytes": peak_rss_bytes()}))
+    else:
+        if args.max_peak_rss_bytes is not None and args.max_peak_rss_bytes <= 0:
+            parser.error("--max-peak-rss-bytes must be positive")
+        if args.max_cold_reopen_rss_bytes is not None and (
+            not args.cold_reopen or args.max_cold_reopen_rss_bytes <= 0
+        ):
+            parser.error(
+                "--max-cold-reopen-rss-bytes requires a positive value and --cold-reopen"
+            )
+        paired = args.command == "compare"
+        if args.max_merge_task_bytes is not None and (
+            args.max_merge_task_bytes <= 0 or not (paired or args.profile)
+        ):
+            parser.error(
+                "--max-merge-task-bytes requires a positive value and restore --profile or compare"
+            )
+        worker_options = {}
+        if (
+            args.max_verification_rss_bytes is not None
+            and args.max_verification_rss_bytes <= 0
+        ):
+            parser.error("--max-verification-rss-bytes must be positive")
+        if args.source_sha256 is not None:
+            if paired and args.pinned_candidate:
+                parser.error(
+                    "--source-sha256 cannot be combined with --pinned-candidate"
+                )
+            worker_options["source_sha256"] = args.source_sha256
+        if args.cold_reopen:
+            if not (paired or args.profile):
+                parser.error("--cold-reopen requires restore --profile or compare")
+            worker_options["cold_reopen"] = True
+        if args.timeout_seconds is not None:
+            if args.timeout_seconds < 1 or not (paired or args.profile):
+                parser.error(
+                    "--timeout-seconds requires a positive value and restore --profile or compare"
+                )
+            worker_options["timeout"] = args.timeout_seconds
+        if paired:
+            if args.require_mixed_indexes:
+                worker_options["require_mixed_indexes"] = True
+            if args.pinned_candidate:
+                worker_options["pinned_candidate"] = True
+            if args.same_build_control:
+                worker_options["same_build_control"] = True
+            if args.low_memory_candidate:
+                worker_options["low_memory_candidate"] = True
+            if args.candidate_first:
+                worker_options["candidate_first"] = True
+            report = compare(
+                args.directory,
+                args.baseline,
+                args.candidate,
+                args.trials,
+                **worker_options,
+            )
+        else:
+            run = profiled_restore if args.profile else restore
+            report = run(
+                args.directory,
+                args.destination_dir,
+                args.file_keyring,
+                **worker_options,
+            )
+        emit_report(
+            report,
+            args.max_peak_rss_bytes,
+            paired=paired,
+            cold_limit=args.max_cold_reopen_rss_bytes,
+            merge_limit=args.max_merge_task_bytes,
+            verification_limit=args.max_verification_rss_bytes,
+        )
+
+
+if __name__ == "__main__":
+    main()

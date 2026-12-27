@@ -19,7 +19,11 @@ from __future__ import annotations
 
 import time
 
-from helpers import wait_until
+from helpers import read_committed_document, wait_until
+from test_backup_restore import both_replication_backends
+from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
+
+three_by_three_backup_cluster = _cluster_fixture
 
 
 def _lookup_doc(stateful_api, table_name: str, key: str) -> dict | None:
@@ -38,12 +42,25 @@ def _wait_for_doc(stateful_api, table_name: str, key: str) -> dict | None:
 
 
 def test_linear_merge_is_idempotent_for_unchanged_docs(stateful_api):
+    _assert_linear_merge(stateful_api)
+
+
+@both_replication_backends
+def test_distributed_linear_merge(three_by_three_backup_cluster, replicated_api):
+    _assert_linear_merge(replicated_api, three_by_three_backup_cluster)
+
+
+def _assert_linear_merge(stateful_api, cluster=None):
     table_name = f"linear_merge_{time.time_ns()}"
     created = stateful_api.create_table(
         table_name, num_shards=1, description="linear merge docs"
     )
     assert created["name"] == table_name
 
+    if cluster is not None:
+        read_committed_document(
+            stateful_api, f"/tables/{table_name}/documents/probe", 404
+        )
     records = {
         "docs/configuration.md": {
             "title": "Configuration",
@@ -77,6 +94,19 @@ def test_linear_merge_is_idempotent_for_unchanged_docs(stateful_api):
     )
     assert _wait_for_doc(stateful_api, table_name, "docs/installation.md") is not None
     assert _wait_for_doc(stateful_api, table_name, "docs/configuration.md") is not None
+
+    if cluster is not None:
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+        stateful_api = type(stateful_api)(
+            stateful_api.s, cluster.data_api_urls[1], None
+        )
+        assert (
+            read_committed_document(
+                stateful_api, f"/tables/{table_name}/documents/docs%2Fconfiguration.md"
+            )
+            == records["docs/configuration.md"]
+        )
 
     second = stateful_api.linear_merge(table_name, records=records, sync_level="write")
     assert second["status"] == "success"

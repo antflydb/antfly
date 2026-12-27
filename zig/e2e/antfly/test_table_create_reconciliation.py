@@ -244,6 +244,87 @@ def test_unknown_create_unmodeled_options_fail_closed(monkeypatch):
     )
     with pytest.raises(AssertionError, match="unsupported definition fields"):
         backups._create_cluster_table_when_admitted(
-            cluster, session, "unique", {**_definition(), "tablespace_name": "unknown"}
+            cluster,
+            session,
+            "unique",
+            {**_definition(), "unsupported_option": "unknown"},
         )
+    assert len(writes) == 1
+
+
+@pytest.mark.parametrize("actual", ["archive", "other", None])
+def test_unknown_create_requires_requested_tablespace(monkeypatch, actual):
+    observed = {**_table(), "tablespace_name": actual}
+    cluster, session, _, writes, _ = _harness(
+        monkeypatch, [_response(404, {}), _response(200, observed)]
+    )
+
+    def create():
+        return backups._create_cluster_table_when_admitted(
+            cluster, session, "unique", {**_definition(), "tablespace_name": "archive"}
+        )
+
+    if actual == "archive":
+        assert create() == observed
+    else:
+        with pytest.raises(AssertionError, match="placement mismatch"):
+            create()
+    assert len(writes) == 1
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "extra", "default", "missing", "role", "name", "degree"]
+)
+@pytest.mark.parametrize("committed", [True, False])
+def test_indexed_create_reconciles_exact_config_once(monkeypatch, committed, fault):
+    profile = dict(
+        type="embeddings",
+        external=True,
+        dimension=8,
+        algorithm="leann",
+        leann=dict(max_degree=16),
+    )
+    definition = {**_definition(), "indexes": {"profiles": profile}}
+    indexes = {
+        "full_text_index_v0": dict(name="full_text_index_v0", type="full_text"),
+        "profiles": dict(profile, name="profiles"),
+    }
+    if fault == "extra":
+        indexes["extra"] = dict(type="full_text")
+    elif fault == "default":
+        indexes["full_text_index_v0"]["field"] = "other"
+    elif fault == "missing":
+        del indexes["profiles"]
+    elif fault == "name":
+        indexes["profiles"]["name"] = "other"
+    elif fault == "role":
+        indexes["profiles"]["external"] = 1
+    elif fault == "degree":
+        indexes["profiles"]["leann"] = dict(max_degree=32)
+    observed = {**_table(), "indexes": indexes}
+    receipt = (
+        _response(
+            202,
+            {"status": "committed_repair_required"},
+            {"X-Antfly-Raft-Mutation-Outcome": "committed-repair-required-v1"},
+        )
+        if committed
+        else None
+    )
+    cluster, session, _, writes, _ = _harness(
+        monkeypatch,
+        [_response(404, {}), _response(200, observed)],
+        post_response=receipt,
+    )
+
+    def create():
+        return backups._create_cluster_table_when_admitted(
+            cluster, session, "unique", definition
+        )
+
+    if fault:
+        with pytest.raises(AssertionError, match="mismatch"):
+            create()
+    else:
+        assert create() == observed
     assert len(writes) == 1

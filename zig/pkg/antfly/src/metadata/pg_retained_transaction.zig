@@ -229,7 +229,7 @@ pub fn Producer(comptime Policy: type) type {
             // candidate. If routing changes between that pass and this read,
             // restart the worker so it can stage or reject the new handoff.
             captured.validateInstalledRoutes(state) catch |err| switch (err) {
-                error.ChangefeedResynchronizationRequired => return error.TopologyChanged,
+                error.ChangefeedResynchronizationRequired, error.TopologyChanged => return error.TopologyChanged,
             };
             // An issued cursor pins the first participant even when another
             // root advances between admission and spool verification.

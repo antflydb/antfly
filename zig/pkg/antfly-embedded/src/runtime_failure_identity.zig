@@ -102,6 +102,8 @@ const mappings = [_]Mapping{
     .{ .status = .persistent_descriptor_admission_exhausted, .err = error.PersistentDescriptorAdmissionExhausted },
     .{ .status = .unsupported_node_filter_query, .err = error.UnsupportedNodeFilterQuery },
     .{ .status = .storage_owner_admission_pending, .err = error.StorageOwnerAdmissionPending },
+    .{ .status = .native_primary_retired, .err = error.NativePrimaryRetired },
+    .{ .status = .restore_job_fenced, .err = error.RestoreJobFenced },
     .{ .status = .raft_apply_writer_unavailable, .err = error.RaftApplyWriterUnavailable },
     .{ .status = .read_transient_failure, .err = error.ReadTransientFailure },
     .{ .status = .read_request_timeout, .err = error.ReadRequestTimeout },
@@ -112,6 +114,9 @@ const mappings = [_]Mapping{
     .{ .status = .invalid_gcs_url, .err = error.InvalidGcsUrl },
     .{ .status = .gcs_connection_not_found_or_out_of_scope, .err = error.GcsConnectionNotFoundOrOutOfScope },
     .{ .status = .ambiguous_gcs_connection, .err = error.AmbiguousGcsConnection },
+    .{ .status = .invalid_azure_url, .err = error.InvalidAzureUrl },
+    .{ .status = .azure_connection_not_found_or_out_of_scope, .err = error.AzureConnectionNotFoundOrOutOfScope },
+    .{ .status = .ambiguous_azure_connection, .err = error.AmbiguousAzureConnection },
     .{ .status = .invalid_connection_credentials, .err = error.InvalidConnectionCredentials },
     .{ .status = .hierarchy_cursor_stale, .err = error.HierarchyCursorStale },
     .{ .status = .invalid_document_checkpoint, .err = error.InvalidDocumentCheckpoint },
@@ -186,6 +191,13 @@ const mappings = [_]Mapping{
     .{ .status = .artifact_catalog_scope_changed, .err = error.ArtifactCatalogScopeChanged },
     .{ .status = .online_merge_artifact_catalog_changed, .err = error.OnlineMergeArtifactCatalogChanged },
     .{ .status = .store_root_enrollment_changed, .err = error.StoreRootEnrollmentChanged },
+    .{ .status = .invalid_checkpoint_activation, .err = error.InvalidCheckpointActivation },
+    .{ .status = .invalid_checkpoint_verifier, .err = error.InvalidCheckpointVerifier },
+    .{ .status = .checkpoint_activation_changed, .err = error.CheckpointActivationChanged },
+    .{ .status = .checkpoint_policy_already_activated, .err = error.CheckpointPolicyAlreadyActivated },
+    .{ .status = .incomplete_checkpoint_activation, .err = error.IncompleteCheckpointActivation },
+    .{ .status = .invalid_checkpoint_proof_policy, .err = error.InvalidCheckpointProofPolicy },
+    .{ .status = .checkpoint_proof_downgrade, .err = error.CheckpointProofDowngrade },
     .{ .status = .invalid_store_root_enrollment, .err = error.InvalidStoreRootEnrollment },
     .{ .status = .initial_child_root_receipt_changed, .err = error.InitialChildRootReceiptChanged },
     .{ .status = .invalid_initial_fk_retirement_signature, .err = error.InvalidInitialFkRetirementSignature },
@@ -1039,6 +1051,7 @@ const mappings = [_]Mapping{
     .{ .status = .unknown_sql_column, .err = error.UnknownSqlColumn },
     .{ .status = .duplicate_sql_column, .err = error.DuplicateSqlColumn },
     .{ .status = .unsupported_sql_execution, .err = error.UnsupportedSqlExecution },
+    .{ .status = .unsupported_sql_shape, .err = error.UnsupportedSqlShape },
     .{ .status = .invalid_relation_population, .err = error.InvalidRelationPopulation },
     .{ .status = .relation_population_page_too_large, .err = error.RelationPopulationPageTooLarge },
     .{ .status = .relation_population_changed, .err = error.RelationPopulationChanged },
@@ -1106,6 +1119,10 @@ const mappings = [_]Mapping{
     .{ .status = .extension_owned_object, .err = error.ExtensionOwnedObject },
     .{ .status = .invalid_native_backup_origin, .err = error.InvalidNativeBackupOrigin },
     .{ .status = .native_backup_origin_mismatch, .err = error.NativeBackupOriginMismatch },
+    .{ .status = .native_backup_restore_keyring_unavailable, .err = error.NativeBackupRestoreKeyringUnavailable },
+    .{ .status = .invalid_artifact_key, .err = error.InvalidArtifactKey },
+    .{ .status = .artifact_key_required, .err = error.ArtifactKeyRequired },
+    .{ .status = .artifact_store_read_only, .err = error.ArtifactStoreReadOnly },
     .{ .status = .table_transition_active, .err = error.TableTransitionActive },
     .{ .status = .invalid_external_decision_owner, .err = error.InvalidExternalDecisionOwner },
     .{ .status = .external_transaction_decision_required, .err = error.ExternalTransactionDecisionRequired },
@@ -1146,12 +1163,45 @@ const mappings = [_]Mapping{
     .{ .status = .graph_constraint_not_validated, .err = error.GraphConstraintNotValidated },
     .{ .status = .graph_constraint_already_exists, .err = error.GraphConstraintAlreadyExists },
     .{ .status = .transaction_prepare_aborted_graph_cycle, .err = error.TransactionPrepareAbortedGraphCycle },
+    .{ .status = .lsm_directory_key_required, .err = error.LsmDirectoryKeyRequired },
+    .{ .status = .corrupt_input, .err = error.CorruptInput },
+    .{ .status = .unavailable, .err = error.Unavailable },
+    .{ .status = .invalid_managed_apply_identity, .err = error.InvalidManagedApplyIdentity },
+    .{ .status = .lsm_directory_key_missing, .err = error.LsmDirectoryKeyMissing },
+    .{ .status = .invalid_standalone_native_owner, .err = error.InvalidStandaloneNativeOwner },
+    .{ .status = .invalid_snapshot, .err = error.InvalidSnapshot },
+    .{ .status = .snapshot_range_mismatch, .err = error.SnapshotRangeMismatch },
+    .{ .status = .stored_destination_authorization_missing, .err = error.StoredDestinationAuthorizationMissing },
+    .{ .status = .stored_destination_authorization_invalid, .err = error.StoredDestinationAuthorizationInvalid },
+    .{ .status = .stored_destination_authorization_revoked, .err = error.StoredDestinationAuthorizationRevoked },
+    .{ .status = .stored_destination_credential_unsupported, .err = error.StoredDestinationCredentialUnsupported },
+    .{ .status = .context_budget_exceeded, .err = error.ContextBudgetExceeded },
+    .{ .status = .context_dependency_not_owner, .err = error.ContextDependencyNotOwner },
+    .{ .status = .context_dependent_unavailable, .err = error.ContextDependentUnavailable },
+    .{ .status = .context_search_unavailable, .err = error.ContextSearchUnavailable },
+    .{ .status = .context_source_feedback_cycle, .err = error.ContextSourceFeedbackCycle },
+    .{ .status = .context_source_table_unavailable, .err = error.ContextSourceTableUnavailable },
+    .{ .status = .invalid_context_sources_config, .err = error.InvalidContextSourcesConfig },
+    .{ .status = .invalid_dependency_state, .err = error.InvalidDependencyState },
+    .{ .status = .unknown_context_source_table, .err = error.UnknownContextSourceTable },
+    .{ .status = .unsupported_context_predicate, .err = error.UnsupportedContextPredicate },
+    .{ .status = .managed_apply_snapshot_protection_required, .err = error.ManagedApplySnapshotProtectionRequired },
     .{ .status = .wrong_application_history, .err = error.WrongApplicationHistory },
     .{ .status = .noncontiguous_application, .err = error.NoncontiguousApplication },
     .{ .status = .split_bootstrap_incomplete, .err = error.SplitBootstrapIncomplete },
     .{ .status = .stale_split_bootstrap, .err = error.StaleSplitBootstrap },
     .{ .status = .split_replication_sequence_gap, .err = error.SplitReplicationSequenceGap },
     .{ .status = .conflicting_split_transition, .err = error.ConflictingSplitTransition },
+    .{ .status = .constraint_validation_failed, .err = error.ConstraintValidationFailed },
+    .{ .status = .history_consumer_limit, .err = error.HistoryConsumerLimit },
+    .{ .status = .history_prepared_transactions_present, .err = error.HistoryPreparedTransactionsPresent },
+    .{ .status = .invalid_dag_mutation, .err = error.InvalidDagMutation },
+    .{ .status = .merge_transition_not_ready, .err = error.MergeTransitionNotReady },
+    .{ .status = .private_index_target_validation_required, .err = error.PrivateIndexTargetValidationRequired },
+    .{ .status = .request_conflict, .err = error.RequestConflict },
+    .{ .status = .schema_in_use, .err = error.SchemaInUse },
+    .{ .status = .sql_array_subscript_error, .err = error.SqlArraySubscriptError },
+    .{ .status = .sql_invalid_text_representation, .err = error.SqlInvalidTextRepresentation },
 };
 
 pub fn statusFromError(err: anyerror) abi.Status {
@@ -1450,7 +1500,7 @@ test "seed replica policy mismatch survives compiled runtime boundaries" {
 }
 
 test "registered storage-kernel errors are unique and round trip without losing identity" {
-    for ([_]anyerror{ error.InvalidDocumentCheckpoint, error.TooManyActiveJobs, error.SqlDatabaseInUse, error.ScopeRetirementChanged, error.InvalidScopeRetirement, error.SequenceAdmissionConflict, error.InvalidTableRetirementManifest, error.ExtensionOwnedObject }) |err| {
+    for ([_]anyerror{ error.InvalidDocumentCheckpoint, error.TooManyActiveJobs, error.SqlDatabaseInUse, error.ScopeRetirementChanged, error.InvalidScopeRetirement, error.SequenceAdmissionConflict, error.InvalidTableRetirementManifest, error.ExtensionOwnedObject, error.UnsupportedSqlShape }) |err| {
         const failure = failureFromError(err, .storage_owner, abi.abi_version, 23);
         try validateFailureEnvelope(failure.status, &failure, abi.abi_version);
         try std.testing.expectError(err, statusToError(failure.status));
@@ -1550,6 +1600,10 @@ test "schema owner observation preserves exact conflict and runtime recovery fai
         error.SchemaValidationRuntimeRecoveryRequired,
         error.InvalidNativeBackupOrigin,
         error.NativeBackupOriginMismatch,
+        error.NativeBackupRestoreKeyringUnavailable,
+        error.InvalidArtifactKey,
+        error.ArtifactKeyRequired,
+        error.ArtifactStoreReadOnly,
     }) |err| {
         const failure = failureFromError(err, .storage_owner, abi.abi_version, 1);
         try std.testing.expect(failure.status != .internal);
@@ -1606,7 +1660,7 @@ test "catalog object annotation namespace diagnostics retain exact identity acro
 }
 
 test "reader failures and scoped GCS failures retain exact storage boundary identity" {
-    inline for (.{ error.ReadRequestTimeout, error.ReadExecutionTimeout, error.ReadModelLoadTimeout, error.InferenceCapacityUnavailable, error.ReadTransientFailure, error.ReadRequestFailed, error.InvalidGcsUrl, error.GcsConnectionNotFoundOrOutOfScope, error.AmbiguousGcsConnection, error.InvalidConnectionCredentials }) |expected| {
+    inline for (.{ error.ReadRequestTimeout, error.ReadExecutionTimeout, error.ReadModelLoadTimeout, error.InferenceCapacityUnavailable, error.ReadTransientFailure, error.ReadRequestFailed, error.InvalidGcsUrl, error.GcsConnectionNotFoundOrOutOfScope, error.AmbiguousGcsConnection, error.InvalidConnectionCredentials, error.InvalidAzureUrl, error.AzureConnectionNotFoundOrOutOfScope, error.AmbiguousAzureConnection }) |expected| {
         const failure = failureFromError(expected, .storage_owner, abi.abi_version, 4);
         try std.testing.expect(failure.status != .internal);
         try validateFailureEnvelope(failure.status, &failure, abi.abi_version);
@@ -1683,7 +1737,7 @@ test "SQL extension lifecycle boundary identities retain exact rejections" {
 }
 
 test "document job failures retain distinct semantic identities at the compiled boundary" {
-    try std.testing.expectEqual(@as(u32, 94), abi.abi_version);
+    try std.testing.expectEqual(@as(u32, 96), abi.abi_version);
     try std.testing.expectEqual(@as(u32, 839), @backingInt(statusFromError(error.InvalidDocumentCheckpoint)));
     try std.testing.expectEqual(@as(u32, 840), @backingInt(statusFromError(error.TooManyActiveJobs)));
     try std.testing.expectEqual(@as(u32, 842), @backingInt(statusFromError(error.ReadTransientFailure)));
@@ -1702,6 +1756,48 @@ test "storage owner lease admission retains its independent stable identity" {
     const failure = failureFromError(err, .storage_owner, abi.abi_version, 1);
     try validateFailureEnvelope(value, &failure, abi.abi_version);
     try std.testing.expectEqualStrings(@errorName(err), failure.errorName());
+}
+
+test "encrypted restore cancellation survives the metadata owner boundary" {
+    const err = error.RestoreJobFenced;
+    const value = statusFromError(err);
+    try std.testing.expectEqual(@as(u32, 1184), @backingInt(value));
+    try std.testing.expectError(err, statusToError(value));
+}
+
+test "snapshot rejection identities survive the storage owner boundary" {
+    inline for (.{ error.InvalidSnapshot, error.SnapshotRangeMismatch }, 1196..) |err, code| {
+        const value = statusFromError(err);
+        try std.testing.expectEqual(@as(u32, code), @backingInt(value));
+        try std.testing.expectError(err, statusToError(value));
+        const failure = failureFromError(err, .storage_owner, abi.abi_version, 1);
+        try validateFailureEnvelope(value, &failure, abi.abi_version);
+    }
+}
+
+test "context host grants and source failures survive the storage owner boundary" {
+    inline for (.{
+        error.StoredDestinationAuthorizationMissing,
+        error.StoredDestinationAuthorizationInvalid,
+        error.StoredDestinationAuthorizationRevoked,
+        error.StoredDestinationCredentialUnsupported,
+        error.ContextBudgetExceeded,
+        error.ContextDependencyNotOwner,
+        error.ContextDependentUnavailable,
+        error.ContextSearchUnavailable,
+        error.ContextSourceFeedbackCycle,
+        error.ContextSourceTableUnavailable,
+        error.InvalidContextSourcesConfig,
+        error.InvalidDependencyState,
+        error.UnknownContextSourceTable,
+        error.UnsupportedContextPredicate,
+    }, 1198..) |err, code| {
+        const value = statusFromError(err);
+        try std.testing.expectEqual(@as(u32, code), @backingInt(value));
+        try std.testing.expectError(err, statusToError(value));
+        const failure = failureFromError(err, .storage_owner, abi.abi_version, 1);
+        try validateFailureEnvelope(value, &failure, abi.abi_version);
+    }
 }
 
 test "unsupported graph node filter survives the storage boundary" {
@@ -1740,4 +1836,10 @@ test "invalid manifest survives the storage owner boundary" {
     const failure = failureFromError(error.InvalidManifest, .storage_owner, abi.abi_version, 0);
     try std.testing.expectEqual(@as(u32, 1157), @backingInt(failure.status));
     try std.testing.expectError(error.InvalidManifest, statusToError(failure.status));
+}
+
+test "unsupported SQL shape remains distinct from invalid manifest" {
+    const failure = failureFromError(error.UnsupportedSqlShape, .storage_owner, abi.abi_version, 0);
+    try std.testing.expectEqual(@as(u32, 1162), @backingInt(failure.status));
+    try std.testing.expectError(error.UnsupportedSqlShape, statusToError(failure.status));
 }

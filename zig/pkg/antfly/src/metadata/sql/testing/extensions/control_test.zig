@@ -15,7 +15,7 @@
 
 //! Native package-control custody, independent of callable execution.
 const std = @import("std");
-const Store = @import("../../../storage/raft_apply_store.zig").RaftApplyStore;
+const Store = @import("../../../storage/apply_store.zig").ApplyStore;
 const lifecycle = @import("../../../../system_catalog/sql_extensions.zig");
 const packages = @import("../../../../extensions/mod.zig");
 const sql_package = packages.sql_package;

@@ -29,6 +29,13 @@ pub const PrepareRequest = struct {
     projection_store: ?*anyopaque = null,
     expected_applied_index: u64 = 0,
     import_origin: ?[32]u8 = null,
+    raft_bounds: ?struct { start: []const u8, end: []const u8 } = null,
+    quepaxa_enrollment: ?struct {
+        range_start: []const u8,
+        range_end: []const u8,
+        witness: []const u8,
+        committed_term: u64,
+    } = null,
     path: []const u8,
     table_name: []const u8,
     group_id: u64,

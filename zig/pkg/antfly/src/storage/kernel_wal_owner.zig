@@ -34,8 +34,26 @@ pub fn open(
     out_result.* = .{};
     if (request.version != abi.abi_version) return .invalid_abi;
     if (!validBool(request.no_sync) or !validBool(request.read_only) or
-        !validBool(request.model_commit_backend_completions) or request.path.len == 0)
+        !validBool(request.model_commit_backend_completions) or request.has_directory_keyring > 2 or
+        request.path.ptr == null or request.path.len == 0 or request.path.len > std.math.maxInt(usize))
         return .invalid_argument;
+
+    const directory_keyring: ?wal_mod.DirectoryKeyringOptions = if (request.has_directory_keyring != 0) blk: {
+        if (request.directory_owner.ptr == null or request.directory_owner.len == 0 or
+            request.keyring_path.ptr == null or request.keyring_path.len == 0 or
+            request.directory_owner.len > std.math.maxInt(usize) or request.keyring_path.len > std.math.maxInt(usize)) return .invalid_argument;
+        if (request.wrapping_key_id.len != 0 and
+            (request.wrapping_key_id.ptr == null or request.wrapping_key_id.len > @import("antfly_local_sources").common_secret_contract.max_identity_bytes)) return .invalid_argument;
+        break :blk .{
+            .owner = request.directory_owner.slice(),
+            .keyring_path = request.keyring_path.slice(),
+            .wrapping_key_id = if (request.wrapping_key_id.len == 0) null else request.wrapping_key_id.slice(),
+            .create_if_missing = request.has_directory_keyring == 1,
+        };
+    } else blk: {
+        if (request.directory_owner.len != 0 or request.keyring_path.len != 0 or request.wrapping_key_id.len != 0) return .invalid_argument;
+        break :blk null;
+    };
 
     const path = alloc.dupeSentinel(u8, request.path.slice(), 0) catch return .out_of_memory;
     defer alloc.free(path);
@@ -49,6 +67,7 @@ pub fn open(
     handle.* = .{
         .wal = wal_mod.WAL.open(path.ptr, .{
             .backend = .lsm,
+            .directory_keyring = directory_keyring,
             .no_sync = request.no_sync != 0,
             .read_only = request.read_only != 0,
             .artificial_sync_delay_ns = request.artificial_sync_delay_ns,
@@ -69,6 +88,12 @@ pub fn open(
 pub fn close(raw: ?*anyopaque) callconv(.c) void {
     const handle = asHandle(raw) orelse return;
     handle.wal.close();
+    alloc.destroy(handle);
+}
+
+pub fn abandon(raw: ?*anyopaque) callconv(.c) void {
+    const handle = asHandle(raw) orelse return;
+    handle.wal.abandonAfterCrash();
     alloc.destroy(handle);
 }
 
@@ -110,14 +135,35 @@ pub fn append(
             const second_end = first_end + @as(usize, @intCast(second_len));
             break :triple handle.wal.appendSyncedTriple(data[8..first_end], data[first_end..second_end], data[second_end..]);
         },
+        .synced_entries => entries: {
+            if (request.expected_next_lsn == 0 or request.expected_next_lsn > abi.wal_append_max_entries) return .invalid_argument;
+            const count: usize = @intCast(request.expected_next_lsn);
+            const lengths_len = count * @sizeOf(u64);
+            if (data.len < lengths_len) return .invalid_argument;
+            var entries: [abi.wal_append_max_entries][]const u8 = undefined;
+            var offset = lengths_len;
+            for (entries[0..count], 0..) |*entry, i| {
+                const size = std.mem.readInt(u64, data[i * @sizeOf(u64) ..][0..@sizeOf(u64)], .little);
+                if (size > data.len - offset) return .invalid_argument;
+                entry.* = data[offset..][0..@intCast(size)];
+                offset += @intCast(size);
+            }
+            if (offset != data.len) return .invalid_argument;
+            break :entries handle.wal.appendSyncedEntries(entries[0..count]);
+        },
         _ => return .invalid_argument,
     }) catch |err| {
         if (err == error.WalLsnMismatch) return .wal_lsn_mismatch;
+        // For this mode the control side treats invalid_argument as an old
+        // provider's pre-append rejection. Never report a write-path error
+        // with that status because its durability could be ambiguous.
+        if (request.mode == .synced_entries and err == error.InvalidArgument) return .internal;
         return statusFromError(err);
     };
     const count: u64 = switch (request.mode) {
         .synced_pair => 2,
         .synced_triple => 3,
+        .synced_entries => request.expected_next_lsn,
         else => 1,
     };
     const assigned_next_lsn = std.math.add(u64, assigned_lsn, count) catch return .arithmetic_overflow;

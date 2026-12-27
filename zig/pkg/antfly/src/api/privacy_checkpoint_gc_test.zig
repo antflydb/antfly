@@ -14,7 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
-const Store = @import("../metadata/storage/raft_apply_store.zig").RaftApplyStore;
+const Store = @import("../metadata/storage/apply_store.zig").ApplyStore;
 const checkpoints = @import("antfly_local_sources").privacy_catalog.checkpoints;
 
 test "privacy checkpoint GC page does not copy a large table for each header" {
@@ -104,8 +104,8 @@ test "privacy GC drains many small generations fairly within a shared chunk budg
         }
     };
     const Source = struct {
-        pub fn privacyAuthorityTerm(_: @This()) !?u64 {
-            return 9;
+        pub fn privacyAuthority(_: @This()) !?@import("../metadata/table_manager.zig").PrivacyAuthority {
+            return .{ .standalone = 9 };
         }
     };
     var backend = Backend{ .store = &store, .a = a };

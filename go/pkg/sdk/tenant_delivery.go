@@ -188,8 +188,16 @@ func validateTenantLog(page *TenantLogPage, after *TenantLogCursor) (*TenantLogP
 	return page, nil
 }
 
-func sameTenantCommit(first, next *TenantLogEntry) bool {
-	return first.First == next.First && first.Last == next.Last && first.Generation == next.Generation && first.Epoch == next.Epoch && first.Schema == next.Schema
+// Only the commit identity spans pages during backup and offline replay.
+// Keeping a pointer to the first entry would also keep its documents alive
+// while decoding every subsequent fragment.
+type tenantCommitIdentity struct {
+	first, last, generation, epoch uint64
+	schema                         uint32
+}
+
+func (entry *TenantLogEntry) commitIdentity() tenantCommitIdentity {
+	return tenantCommitIdentity{entry.First, entry.Last, entry.Generation, entry.Epoch, entry.Schema}
 }
 
 // FollowTenantLog groups fragments into one callback per commit. Persist
@@ -220,7 +228,7 @@ func (c *AntflyClient) FollowTenantLog(ctx context.Context, table string, cursor
 			}
 			continue
 		}
-		if len(pending) == 0 && entry.First != entry.Sequence || len(pending) != 0 && !sameTenantCommit(&pending[0], entry) {
+		if len(pending) == 0 && entry.First != entry.Sequence || len(pending) != 0 && pending[0].commitIdentity() != entry.commitIdentity() {
 			return errTenantDelivery
 		}
 		pending = append(pending, *entry)

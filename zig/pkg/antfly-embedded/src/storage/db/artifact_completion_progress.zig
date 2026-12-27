@@ -645,7 +645,7 @@ pub fn refreshProjectionsWithAdoption(alloc: std.mem.Allocator, store: anytype, 
             if (visits != 0 and (visits >= limits.visits or bytes +| cost > limits.bytes)) break;
             visits += 1;
             bytes +|= cost;
-            if (node.kind != .index_projection or node.index_kind != .full_text) continue;
+            if (node.kind != .index_projection or (node.index_kind != .full_text and node.index_kind != .dense_vector)) continue;
             const cached = certificates.load(&read, &certificates.key(node.name)) catch |err| switch (err) {
                 error.ArtifactCatalogCorrupt => null,
                 else => return err,
@@ -676,6 +676,15 @@ pub fn refreshProjectionsWithAdoption(alloc: std.mem.Allocator, store: anytype, 
     for (pending[0..count], 0..) |ordinal, visited| {
         if (visited != 0 and @import("antfly_platform").time.monotonicNs() >= deadline) break;
         const node = &plan.nodes[ordinal];
+        if (node.index_kind == .dense_vector) {
+            if (requires_baseline) continue;
+            var dense = (try manager.tryValidateDenseProjection(alloc, &projection, node.name, node.generation)) orelse continue;
+            defer dense.deinit();
+            var writer = try store.beginWriteTxn();
+            errdefer writer.abort();
+            if (try certificates.stageDense(&writer, &dense, node)) try writer.commit() else writer.abort();
+            continue;
+        }
         var missing_seal = false;
         var guard = (try manager.tryValidateFullTextProjectionWithAdoptionHint(alloc, &projection, node.name, node.generation, &missing_seal)) orelse {
             if (missing_seal) if (adoption) |requests| requests.add(ordinal);
@@ -701,8 +710,18 @@ pub fn prepareCommand(alloc: std.mem.Allocator, txn: anytype, root: u128, comman
     var prepared = (try discover(alloc, txn, root, claim.document_key, snapshot, .{ .group_producers = claim.group_producers, .visits = claim.visits, .bytes = claim.bytes, .time_budget_ns = null })) orelse return error.ArtifactPublicationPending;
     errdefer prepared.deinit();
     const actual = (try prepared.command()).completion.?;
-    if (actual.visits != claim.visits or !std.mem.eql(u8, &actual.before, &claim.before) or !std.mem.eql(u8, &actual.after, &claim.after)) return error.EnrichmentSourceChanged;
+    if (!std.mem.eql(u8, &actual.before, &claim.before)) return error.EnrichmentSourceChanged;
+    if (actual.visits < claim.visits) return error.ArtifactPublicationPending;
+    if (actual.visits != claim.visits or !std.mem.eql(u8, &actual.after, &claim.after)) return error.EnrichmentSourceChanged;
     return prepared;
+}
+
+/// An exact ordered retry receipt lets a replica finish its physical
+/// projection after a receipt-matching prior command found it still pending.
+pub fn orderedRetryPending(txn: anytype, command: publication.Command) !bool {
+    if (command.mode != .complete_streams or command.completion.?.group_producers) return false;
+    const rejection = (try publication.rejected(txn, command)) orelse return false;
+    return rejection.reason == .baseline_pending;
 }
 
 /// A point-checkable receiver-local receipt for grouped producer outputs.
@@ -789,6 +808,15 @@ pub fn collectObsoletePage(alloc: std.mem.Allocator, store: anytype, root: u128)
 }
 
 test "ordered artifact inventory projection completion reconstructs independent receiver evidence" {
+    try checkProjectionCompletion(@import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter, false);
+}
+
+test "ordered artifact inventory dense projection requires independent receiver evidence" {
+    try checkProjectionCompletion(@import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter, true);
+}
+
+fn checkProjectionCompletion(comptime adapter: type, dense: bool) !void {
+    const index_name = if (dense) "vectors" else "text";
     const alloc = std.testing.allocator;
     const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
     const certificates = @import("artifact_projection_certificate.zig");
@@ -808,7 +836,7 @@ test "ordered artifact inventory projection completion reconstructs independent 
         try db.setSchemaJson(alloc, "{}");
         // Replicas share a catalog generation, not independently generated
         // local DDL identities. Their physical root identities still differ.
-        try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}", .coverage_generation = 7 });
+        try db.addIndex(.{ .name = index_name, .kind = if (dense) .dense_vector else .full_text, .config_json = if (dense) "{\"field\":\"embedding\",\"dims\":3}" else "{}", .coverage_generation = 7 });
     }
     var catalog = try source.artifactInventoryCommand(alloc);
     defer catalog.catalogs.deinit(alloc);
@@ -816,9 +844,9 @@ test "ordered artifact inventory projection completion reconstructs independent 
     var activation: publication.Command = .{ .mode = .activate, .namespace = catalog.namespace, .authority_epoch = catalog.binding.epoch, .catalog_digest = catalog.binding.digest, .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) };
     activation.publication_digest = activation.digest();
     for ([_]*db_mod.DB{ &source, &target }) |db| {
-        try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .artifact_catalog = catalog }, .{ .term = 1, .index = 1 });
-        try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .artifact_publication = activation }, .{ .term = 1, .index = 2 });
-        try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .writes = &.{.{ .key = "doc", .value = "{\"body\":\"independent replica\"}" }}, .sync_level = .full_index, .timestamp_ns = 100 }, .{ .term = 1, .index = 3 });
+        try adapter.applyOrdered(&db, .{ .artifact_catalog = catalog }, .{ .term = 1, .index = 1 });
+        try adapter.applyOrdered(&db, .{ .artifact_publication = activation }, .{ .term = 1, .index = 2 });
+        try adapter.applyOrdered(&db, .{ .writes = &.{.{ .key = "doc", .value = "{\"body\":\"independent replica\",\"embedding\":[1,0,0]}" }}, .sync_level = .full_index, .timestamp_ns = 100 }, .{ .term = 1, .index = 3 });
         try db.runUntilIdle();
         var pin = try db.core.index_manager.acquireWritePlanSnapshot();
         defer pin.release();
@@ -833,7 +861,7 @@ test "ordered artifact inventory projection completion reconstructs independent 
     var prepared = blk: {
         var read = try source.core.store.beginReadTxn();
         defer read.abort();
-        break :blk (try discover(alloc, &read, source.root_incarnation, "doc", pin.plan(), .{ .time_budget_ns = null })).?;
+        break :blk (try discover(alloc, &read, source.root_incarnation, "doc", pin.plan(), .{ .time_budget_ns = null })) orelse return error.TestMissingProjectionCompletion;
     };
     defer prepared.deinit();
     try std.testing.expect(prepared.atEnd());
@@ -844,7 +872,7 @@ test "ordered artifact inventory projection completion reconstructs independent 
         defer read.abort();
         var txn = try target.core.store.beginWriteTxn();
         errdefer txn.abort();
-        const selected = certificates.key("text");
+        const selected = certificates.key(index_name);
         try txn.put(&selected, try read.get(&selected));
         var receiver_pin = try target.core.index_manager.acquireWritePlanSnapshot();
         defer receiver_pin.release();
@@ -855,12 +883,12 @@ test "ordered artifact inventory projection completion reconstructs independent 
         try txn.commit();
     }
     const command = try prepared.command();
-    try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&target, .{ .artifact_publication = command }, .{ .term = 1, .index = 4 });
+    try adapter.applyOrdered(&target, .{ .artifact_publication = command }, .{ .term = 1, .index = 4 });
     // Lost replies retry the same ordered entry without reopening obligations.
-    try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&target, .{ .artifact_publication = command }, .{ .term = 1, .index = 4 });
+    try adapter.applyOrdered(&target, .{ .artifact_publication = command }, .{ .term = 1, .index = 4 });
     var read = try target.core.store.beginReadTxn();
     defer read.abort();
-    try std.testing.expectEqual(target.root_incarnation, (try certificates.load(&read, &certificates.key("text"))).?.root);
+    try std.testing.expectEqual(target.root_incarnation, ((try certificates.load(&read, &certificates.key(index_name))) orelse return error.TestMissingProjectionCertificate).root);
     try std.testing.expectEqual(@as(u64, 0), (try obligations.load(&read)).?.pending_documents);
 }
 
@@ -912,6 +940,7 @@ test "ordered artifact inventory completion control verifies independent roots b
         // The sender's proof is not a completion certificate on another root.
         try std.testing.expectError(error.ArtifactPublicationPending, prepareCommand(alloc, &read, target.root_incarnation, command, receiver_plan.plan()));
     }
+    try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&target, .{ .artifact_publication = command }, .{ .term = 1, .index = 4 });
     {
         var txn = try source.core.store.beginWriteTxn();
         defer txn.abort();
@@ -957,6 +986,23 @@ test "ordered artifact inventory completion control verifies independent roots b
         forged.completion.?.after[0] ^= 1;
         forged.publication_digest = forged.digest();
         try std.testing.expectError(error.EnrichmentSourceChanged, prepareCommand(alloc, &read, target.root_incarnation, forged, receiver_plan.plan()));
+        try std.testing.expect(try orderedRetryPending(&read, command));
+        try std.testing.expect(!try orderedRetryPending(&read, forged));
+    }
+    {
+        const ReceiverQueue = struct {
+            fn enqueue(_: *anyopaque, _: publication.Namespace, bytes: []const u8) !void {
+                var decoded = try @import("artifact_publication_transport_codec.zig").decodeBorrowed(std.testing.allocator, bytes);
+                defer decoded.deinit();
+                try std.testing.expect(decoded.command.mode != .complete_streams);
+            }
+        };
+        target.local_execution.artifact_publication_dispatcher = .{ .ptr = &target, .enqueue = ReceiverQueue.enqueue };
+        defer target.local_execution.artifact_publication_dispatcher = null;
+        _ = try target.advanceArtifactProducerWorkPage();
+        var read = try target.core.store.beginReadTxn();
+        defer read.abort();
+        try std.testing.expectEqual(@as(u64, 0), (try obligations.load(&read)).?.pending_documents);
     }
     for ([_]*db_mod.DB{ &source, &target }) |db| {
         try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .artifact_publication = command }, .{ .term = 1, .index = 4 });

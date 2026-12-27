@@ -926,8 +926,15 @@ pub const SelinuxAuthorityState = struct {
     active: ?domain.security_labels.KernelRelabel.Authority = null,
 };
 
+fn validSelinuxVerifier(authority: *const domain.security_labels.KernelRelabel.Authority) bool {
+    if (std.mem.allEqual(u8, &authority.policy.digest, 0) or std.mem.allEqual(u8, &authority.verifier, 0)) return false;
+    _ = domain.security_labels.MLDSA87.PublicKey.fromBytes(authority.verifier) catch return false;
+    return true;
+}
+
 pub const SelinuxAuthorityUpdate = struct {
-    pub const max_bytes = 1024;
+    // A 2,592-byte verifier can take over 10 KiB as a JSON byte array.
+    pub const max_bytes = 16 * 1024;
     incarnation: [16]u8,
     expected_epoch: u64,
     active: ?domain.security_labels.KernelRelabel.Authority,
@@ -935,24 +942,30 @@ pub const SelinuxAuthorityUpdate = struct {
     pub fn validate(self: @This()) !void {
         if (std.mem.allEqual(u8, &self.incarnation, 0) or self.expected_epoch == std.math.maxInt(u64))
             return error.InvalidCatalogMutation;
-        if (self.active) |authority| {
-            const Key = std.crypto.sign.Ed25519.PublicKey;
-            if (authority.epoch != 0 or std.mem.allEqual(u8, &authority.policy.digest, 0) or std.mem.allEqual(u8, &authority.verifier, 0))
-                return error.InvalidCatalogMutation;
-            _ = Key.fromBytes(authority.verifier) catch return error.InvalidCatalogMutation;
+        if (self.active) |*authority| {
+            if (authority.epoch != 0 or !validSelinuxVerifier(authority)) return error.InvalidCatalogMutation;
         }
     }
 };
 
+pub fn selinuxAuthorityKey(buf: []u8, group: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, "\x00\x00__metadata__:system_catalog:{d}:selinux-authority:v1", .{group});
+}
+
 pub fn readSelinuxAuthorityState(a: std.mem.Allocator, txn: anytype, group: u64) !SelinuxAuthorityState {
-    const key = try keyAlloc(a, group, "selinux-authority:v1");
-    defer a.free(key);
-    const bytes = txn.get(key) catch |err| return if (err == error.NotFound) .{} else err;
+    var buf: [96]u8 = undefined;
+    const bytes = txn.get(try selinuxAuthorityKey(&buf, group)) catch |err| return if (err == error.NotFound) .{} else err;
+    return decodeSelinuxAuthorityState(a, bytes);
+}
+
+pub fn decodeSelinuxAuthorityState(a: std.mem.Allocator, bytes: []const u8) !SelinuxAuthorityState {
     if (bytes.len > SelinuxAuthorityUpdate.max_bytes) return error.InvalidCatalogRecord;
     var parsed = try std.json.parseFromSlice(SelinuxAuthorityState, a, bytes, .{});
     defer parsed.deinit();
     if (parsed.value.epoch == 0) return error.InvalidCatalogRecord;
-    if (parsed.value.active) |authority| if (authority.epoch != parsed.value.epoch) return error.InvalidCatalogRecord;
+    if (parsed.value.active) |*authority| {
+        if (authority.epoch != parsed.value.epoch or !validSelinuxVerifier(authority)) return error.InvalidCatalogRecord;
+    }
     return parsed.value;
 }
 
@@ -968,11 +981,11 @@ pub fn applySelinuxAuthority(a: std.mem.Allocator, txn: anytype, group: u64, upd
     if (previous.epoch != update.expected_epoch) return;
     var next: SelinuxAuthorityState = .{ .epoch = previous.epoch + 1, .active = update.active };
     if (next.active) |*authority| authority.epoch = next.epoch;
-    const key = try keyAlloc(a, group, "selinux-authority:v1");
-    defer a.free(key);
+    var buf: [96]u8 = undefined;
     const bytes = try std.json.Stringify.valueAlloc(a, next, .{});
     defer a.free(bytes);
-    try txn.put(key, bytes);
+    if (bytes.len > SelinuxAuthorityUpdate.max_bytes) return error.InvalidCatalogMutation;
+    try txn.put(try selinuxAuthorityKey(&buf, group), bytes);
 }
 
 pub fn readMeta(alloc: std.mem.Allocator, txn: anytype, group_id: u64) !Meta {
@@ -2010,7 +2023,35 @@ fn requireSqlExtensionDelta(backing: std.mem.Allocator, txn: anytype, group: u64
     }
 }
 
+/// The legacy private birth path did not reserve the public namespace.
+/// Apply the shared name fence only after every metadata voter can enforce it.
+pub fn nativePrimaryNameReserved(alloc: std.mem.Allocator, txn: anytype, group: u64, namespace: u64, name: []const u8) !bool {
+    if (namespace != domain.default_namespace_id) return false;
+    const topology = @import("../metadata/topology_protocol.zig");
+    var buf: [512]u8 = undefined;
+    _ = txn.get(try @import("../metadata/native_primary_birth.zig").nameKey(&buf, group, name)) catch |err| switch (err) {
+        error.NotFound => return false,
+        else => return err,
+    };
+    const raw = txn.get(try topology.activationKey(&buf, group)) catch |err| switch (err) {
+        error.NotFound => return false,
+        else => return err,
+    };
+    const parsed = try std.json.parseFromSlice(struct { version: u16 }, alloc, raw, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    return parsed.value.version >= topology.native_primary_public_create_version;
+}
+
+pub fn requireNativePrimaryNamesWritable(alloc: std.mem.Allocator, txn: anytype, group: u64, delta: domain.Delta) !void {
+    for (delta.upserts) |resource| {
+        if (resource.kind != .table and resource.kind != .view and resource.kind != .sequence) continue;
+        if (try nativePrimaryNameReserved(alloc, txn, group, resource.parent_id, resource.name))
+            return error.CatalogAlreadyExists;
+    }
+}
+
 pub fn requireScopeDeltaWritable(alloc: std.mem.Allocator, txn: anytype, group_id: u64, delta: domain.Delta) !void {
+    try requireNativePrimaryNamesWritable(alloc, txn, group_id, delta);
     try requireSqlExtensionDelta(alloc, txn, group_id, delta);
     const meta = try readMeta(alloc, txn, group_id);
     {

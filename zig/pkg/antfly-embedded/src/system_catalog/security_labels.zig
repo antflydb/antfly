@@ -20,6 +20,32 @@ const std = @import("std");
 const A = std.mem.Allocator;
 pub const max_providers = 32;
 pub const max_label_bytes = 64 * 1024;
+const codec = @import("../common/mldsa87.zig");
+pub const MLDSA87 = codec.MLDSA87;
+pub const Verifier = codec.PqPublicKey;
+const approval_context = "antfly/selinux-approval/v2/ml-dsa-87";
+
+/// Apply reconstructs the cut and selects the public key from the catalog.
+/// CREATE and RELABEL each domain-separate their commitment in digest().
+fn ApprovalFor(comptime Cut: type) type {
+    return struct {
+        const Self = @This();
+        cut: Cut,
+        signature: codec.PqSignature,
+
+        pub fn sign(cut: Cut, key: *const MLDSA87.KeyPair) !Self {
+            const digest = try cut.digest();
+            return .{ .cut = cut, .signature = try codec.sign(key, &digest, approval_context) };
+        }
+
+        pub fn verify(self: *const Self, expected: Cut, verifier: Verifier) !void {
+            if (!std.meta.eql(self.cut, expected)) return error.SelinuxAdmissionChanged;
+            const digest = try expected.digest();
+            codec.verify(&verifier, &digest, approval_context, &self.signature) catch return error.InvalidSelinuxApproval;
+        }
+    };
+}
+
 pub const Class = enum { table, namespace, procedure };
 pub const Object = struct {
     incarnation: [16]u8,
@@ -47,8 +73,6 @@ pub const KernelRelabel = struct {
     proposed: ?[32]u8,
 
     pub const Digest = [32]u8;
-    const Signature = std.crypto.sign.Ed25519.Signature;
-    const PublicKey = std.crypto.sign.Ed25519.PublicKey;
 
     pub fn labelDigest(value: ?[]const u8) ?Digest {
         const label = value orelse return null;
@@ -101,7 +125,7 @@ pub const KernelRelabel = struct {
 
         pub const Snapshot = struct { digest: Digest, sequence: u32 };
 
-        pub fn approve(self: Policy, cut: KernelRelabel, peer: []const u8, previous: ?[]const u8, proposed: ?[]const u8, key: std.crypto.sign.Ed25519.KeyPair) !Approval {
+        pub fn approve(self: Policy, cut: KernelRelabel, peer: []const u8, previous: ?[]const u8, proposed: ?[]const u8, key: *const MLDSA87.KeyPair) !Approval {
             if (peer.len == 0 or !std.meta.eql(labelDigest(peer), @as(?Digest, cut.subject)) or
                 !std.meta.eql(labelDigest(previous), cut.previous) or !std.meta.eql(labelDigest(proposed), cut.proposed))
                 return error.SelinuxAdmissionChanged;
@@ -117,7 +141,7 @@ pub const KernelRelabel = struct {
     /// independently of the wire approval. The subject digest is the only
     /// cut field attested exclusively by the trusted socket ingress.
     pub const Authority = struct {
-        verifier: [PublicKey.encoded_length]u8,
+        verifier: Verifier,
         policy: Policy.Snapshot,
         epoch: u64 = 0,
 
@@ -153,20 +177,7 @@ pub const KernelRelabel = struct {
         approve: *const fn (*anyopaque, A, Authority, Authority.CatalogCut) anyerror!Approval,
     };
 
-    pub const Approval = struct {
-        cut: KernelRelabel,
-        signature: [Signature.encoded_length]u8,
-
-        pub fn sign(cut: KernelRelabel, key: std.crypto.sign.Ed25519.KeyPair) !Approval {
-            return .{ .cut = cut, .signature = (try key.sign(&try cut.digest(), null)).toBytes() };
-        }
-
-        pub fn verify(self: Approval, expected: KernelRelabel, verifier: [PublicKey.encoded_length]u8) !void {
-            if (!std.meta.eql(self.cut, expected)) return error.SelinuxAdmissionChanged;
-            const key = PublicKey.fromBytes(verifier) catch return error.InvalidSelinuxApproval;
-            Signature.fromBytes(self.signature).verify(&try expected.digest(), key) catch return error.InvalidSelinuxApproval;
-        }
-    };
+    pub const Approval = ApprovalFor(KernelRelabel);
 };
 
 /// A default label computed at authenticated ingress for one exact CREATE.
@@ -184,9 +195,6 @@ pub const KernelCreate = struct {
     command: [32]u8,
     parent_label: [32]u8,
     child_label: [32]u8,
-
-    const Signature = std.crypto.sign.Ed25519.Signature;
-    const PublicKey = std.crypto.sign.Ed25519.PublicKey;
 
     fn digest(self: KernelCreate) ![32]u8 {
         try self.parent.validate();
@@ -211,24 +219,11 @@ pub const KernelCreate = struct {
         return result;
     }
 
-    pub const Approval = struct {
-        cut: KernelCreate,
-        signature: [Signature.encoded_length]u8,
-
-        pub fn sign(cut: KernelCreate, key: std.crypto.sign.Ed25519.KeyPair) !Approval {
-            return .{ .cut = cut, .signature = (try key.sign(&try cut.digest(), null)).toBytes() };
-        }
-
-        pub fn verify(self: Approval, expected: KernelCreate, verifier: [PublicKey.encoded_length]u8) !void {
-            if (!std.meta.eql(self.cut, expected)) return error.SelinuxAdmissionChanged;
-            const key = PublicKey.fromBytes(verifier) catch return error.InvalidSelinuxApproval;
-            Signature.fromBytes(self.signature).verify(&try expected.digest(), key) catch return error.InvalidSelinuxApproval;
-        }
-    };
+    pub const Approval = ApprovalFor(KernelCreate);
 };
 
 test "SELinux CREATE authorization binds parent, command and both labels" {
-    const key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(1));
+    const key = try MLDSA87.KeyPair.generateDeterministic(@splat(1));
     const cut: KernelCreate = .{
         .parent = .{ .incarnation = @splat(1), .database_id = 1, .class = .namespace, .id = 2 },
         .child_class = .table,
@@ -242,7 +237,7 @@ test "SELinux CREATE authorization binds parent, command and both labels" {
         .parent_label = KernelRelabel.labelDigest("parent").?,
         .child_label = KernelRelabel.labelDigest("child").?,
     };
-    const approval = try KernelCreate.Approval.sign(cut, key);
+    const approval = try KernelCreate.Approval.sign(cut, &key);
     const verifier = key.public_key.toBytes();
     try approval.verify(cut, verifier);
     var changed = cut;
@@ -513,7 +508,7 @@ test "SELinux approval binds issuer principal labels and catalog cut" {
     };
     var fixture: Fixture = .{};
     const policy: KernelRelabel.Policy = .{ .ptr = &fixture, .snapshot = Fixture.snapshot, .authorize = Fixture.authorize };
-    const KeyPair = std.crypto.sign.Ed25519.KeyPair;
+    const KeyPair = MLDSA87.KeyPair;
     const key = try KeyPair.generateDeterministic(@splat(4));
     const other = try KeyPair.generateDeterministic(@splat(5));
     const cut: KernelRelabel = .{
@@ -527,13 +522,13 @@ test "SELinux approval binds issuer principal labels and catalog cut" {
         .previous = KernelRelabel.labelDigest("original"),
         .proposed = KernelRelabel.labelDigest("replacement"),
     };
-    const approval = try policy.approve(cut, "peer", "original", "replacement", key);
-    try std.testing.expectError(error.SelinuxAdmissionChanged, policy.approve(cut, "other-peer", "original", "replacement", key));
+    const approval = try policy.approve(cut, "peer", "original", "replacement", &key);
+    try std.testing.expectError(error.SelinuxAdmissionChanged, policy.approve(cut, "other-peer", "original", "replacement", &key));
     fixture.deny = true;
-    try std.testing.expectError(error.Forbidden, policy.approve(cut, "peer", "original", "replacement", key));
+    try std.testing.expectError(error.Forbidden, policy.approve(cut, "peer", "original", "replacement", &key));
     fixture.deny = false;
     fixture.reload = true;
-    try std.testing.expectError(error.SelinuxAdmissionChanged, policy.approve(cut, "peer", "original", "replacement", key));
+    try std.testing.expectError(error.SelinuxAdmissionChanged, policy.approve(cut, "peer", "original", "replacement", &key));
     try approval.verify(cut, key.public_key.toBytes());
     try std.testing.expectError(error.InvalidSelinuxApproval, approval.verify(cut, other.public_key.toBytes()));
     var stale = cut;
@@ -548,8 +543,8 @@ test "SELinux approval binds issuer principal labels and catalog cut" {
 }
 
 test "SELinux catalog authority reconstructs the approval cut independently" {
-    const key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(61));
-    const other_key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(62));
+    const key = try MLDSA87.KeyPair.generateDeterministic(@splat(61));
+    const other_key = try MLDSA87.KeyPair.generateDeterministic(@splat(62));
     const cut: KernelRelabel = .{
         .object = fixture_object,
         .catalog_revision = 55,
@@ -561,7 +556,19 @@ test "SELinux catalog authority reconstructs the approval cut independently" {
         .previous = KernelRelabel.labelDigest("old"),
         .proposed = null,
     };
-    const approval = try KernelRelabel.Approval.sign(cut, key);
+    const approval = try KernelRelabel.Approval.sign(cut, &key);
+    const public = key.public_key.toBytes();
+    var altered = approval;
+    altered.signature[altered.signature.len - 1] ^= 1;
+    try std.testing.expectError(error.InvalidSelinuxApproval, altered.verify(cut, public));
+    var wrong_context = approval;
+    wrong_context.signature = try codec.sign(&key, &try cut.digest(), "other");
+    try std.testing.expectError(error.InvalidSelinuxApproval, wrong_context.verify(cut, public));
+    const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, approval, .{});
+    defer std.testing.allocator.free(encoded);
+    const parsed = try std.json.parseFromSlice(KernelRelabel.Approval, std.testing.allocator, encoded, .{});
+    defer parsed.deinit();
+    try parsed.value.verify(cut, public);
     const authority: KernelRelabel.Authority = .{
         .verifier = key.public_key.toBytes(),
         .policy = .{ .digest = cut.policy, .sequence = cut.policy_sequence },

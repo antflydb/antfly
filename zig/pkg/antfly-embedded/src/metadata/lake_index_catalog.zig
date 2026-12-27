@@ -37,7 +37,7 @@ pub const max_directory_bytes: usize = 16 * 1024 * 1024;
 /// Credentials are never copied into publication metadata.
 pub const StoreLocator = struct {
     /// Stable type identity across independently analyzed native owners.
-    pub const Protocol = enum { filesystem, s3, gcs };
+    pub const Protocol = enum { filesystem, s3, gcs, azure_blob };
     version: u16 = 1,
     protocol: Protocol,
     connection: ?[]const u8 = null,
@@ -45,10 +45,18 @@ pub const StoreLocator = struct {
     prefix: []const u8,
     root: []const u8,
     tls: bool = true,
+    filesystem_namespace: ?Digest = null,
     pub fn validate(self: StoreLocator) !void {
-        if (self.version != 1 or self.bucket.len == 0 or self.root.len == 0 or self.bucket.len > 1024 or self.prefix.len > 8192 or self.root.len > 8192) return error.InvalidLakeIndexCatalog;
+        if (self.bucket.len == 0 or self.root.len == 0 or self.bucket.len > 1024 or self.prefix.len > 8192 or self.root.len > 8192) return error.InvalidLakeIndexCatalog;
         if (self.connection) |connection| if (connection.len == 0 or connection.len > 1024) return error.InvalidLakeIndexCatalog;
-        if ((self.protocol == .filesystem) != (self.connection == null)) return error.InvalidLakeIndexCatalog;
+        switch (self.version) {
+            1 => if (self.filesystem_namespace != null or (self.protocol == .filesystem) != (self.connection == null)) return error.InvalidLakeIndexCatalog,
+            2 => {
+                if (self.protocol != .filesystem or self.connection == null or self.prefix.len == 0) return error.InvalidLakeIndexCatalog;
+                if (std.mem.allEqual(u8, &(self.filesystem_namespace orelse return error.InvalidLakeIndexCatalog), 0)) return error.InvalidLakeIndexCatalog;
+            },
+            else => return error.InvalidLakeIndexCatalog,
+        }
         if (self.protocol != .filesystem and std.mem.indexOfAny(u8, self.root, "@?#") != null) return error.InvalidLakeIndexCatalog;
     }
 };

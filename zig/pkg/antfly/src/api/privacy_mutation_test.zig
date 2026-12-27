@@ -38,10 +38,11 @@ const Server = struct {
             reply.fail.fail_index = reply.fail.alloc_index + reply.fail_after;
             return try response.cloneMutation(out);
         }
-        pub fn privacyAuthorityTerm(_: *@This()) !?u64 {
-            return 1;
+        pub fn privacyAuthority(_: *@This()) !?metadata.PrivacyAuthority {
+            return .{ .standalone = 1 };
         }
-        pub fn replaceTableDefinition(self: *@This(), _: metadata.TableRecord, replacement: metadata.TableRecord) !void {
+        pub fn replacePrivacyDefinition(self: *@This(), authority: metadata.PrivacyAuthority, _: metadata.TableRecord, replacement: metadata.TableRecord) !void {
+            try std.testing.expectEqual(1, authority.standalone);
             if (self.rejection) |err| return err;
             self.installed = try metadata.cloneTable(self.a, replacement);
             self.committed = true;

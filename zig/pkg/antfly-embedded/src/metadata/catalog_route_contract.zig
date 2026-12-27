@@ -27,14 +27,47 @@ pub const CatalogIdentityNamespace = struct {
 /// Native-local rows retain the cluster catalog realm while their only row
 /// owner is an exact admitted process/store generation, never a Raft leader.
 pub const RouteExecution = union(enum) {
-    raft,
+    replicated,
     native_local: @import("../common/topology_records.zig").RelationPersistence.Descriptor,
 
+    // Older peers and durable catalog records use this tag for replication.
+    const Wire = union(enum) {
+        raft,
+        native_local: @import("../common/topology_records.zig").RelationPersistence.Descriptor,
+    };
+
     pub fn fromPersistence(value: ?@import("../common/topology_records.zig").RelationPersistence.Descriptor) RouteExecution {
-        return if (value) |descriptor| .{ .native_local = descriptor } else .raft;
+        return if (value) |descriptor| .{ .native_local = descriptor } else .replicated;
     }
+
     pub fn validate(self: RouteExecution) !void {
         if (self == .native_local) try self.native_local.validate();
+    }
+
+    pub fn nativeJsonProjection(self: RouteExecution) Wire {
+        return switch (self) {
+            .replicated => .raft,
+            .native_local => |descriptor| .{ .native_local = descriptor },
+        };
+    }
+
+    fn fromWire(wire: Wire) RouteExecution {
+        return switch (wire) {
+            .raft => .replicated,
+            .native_local => |descriptor| .{ .native_local = descriptor },
+        };
+    }
+
+    pub fn jsonStringify(self: RouteExecution, writer: anytype) !void {
+        try writer.write(self.nativeJsonProjection());
+    }
+
+    pub fn jsonParse(alloc: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !RouteExecution {
+        return fromWire(try std.json.innerParse(Wire, alloc, source, options));
+    }
+
+    pub fn jsonParseFromValue(alloc: std.mem.Allocator, value: std.json.Value, options: std.json.ParseOptions) !RouteExecution {
+        return fromWire(try std.json.innerParseFromValue(Wire, alloc, value, options));
     }
 };
 
@@ -42,16 +75,16 @@ pub const CatalogGroupRoute = struct {
     group_id: u64,
     range_id: u64,
     identity_namespace: CatalogIdentityNamespace,
-    execution: RouteExecution = .raft,
+    execution: RouteExecution = .replicated,
 
     pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
-        return (comptime std.mem.eql(u8, field, "execution")) and self.execution == .raft;
+        return (comptime std.mem.eql(u8, field, "execution")) and self.execution == .replicated;
     }
 
     pub fn jsonStringify(self: @This(), writer: anytype) !void {
         try writer.beginObject();
         inline for (@typeInfo(@This()).@"struct".field_names) |field| {
-            const omit = (comptime std.mem.eql(u8, field, "execution")) and self.execution == .raft;
+            const omit = (comptime std.mem.eql(u8, field, "execution")) and self.execution == .replicated;
             if (!omit) {
                 try writer.objectField(field);
                 try writer.write(@field(self, field));

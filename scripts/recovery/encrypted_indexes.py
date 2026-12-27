@@ -1,0 +1,599 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Shared graph recovery probes and physical checks for encrypted indexes."""
+
+import json
+import stat
+import subprocess
+from dataclasses import dataclass
+from functools import partial, wraps
+from pathlib import Path
+
+from .authority import digest_pinned, pin_file
+from .evidence import frozen_checkpoint
+from .generations import current_generations, recovery_generation, root_generation
+from .index_controls import (
+    LEANN_FILES,
+    IndexPayloads,
+    SecondaryWal,
+    checkpoint_members,
+    native_member,
+    posting_authority,
+    posting_index_name,
+    secondary_members,
+)
+from .key_dependency import EnvelopeDependency, valid_cipher_count
+
+
+@dataclass(frozen=True)
+class GraphEdge:
+    """Probe a redirected or cleared edge while former destinations remain readable."""
+
+    source: str
+    target: str | None
+    previous: tuple[str, ...] = ()
+
+    def documents(self):
+        if self.target is None:
+            raise ValueError("a cleared edge cannot supply a destination document")
+        return {
+            self.source: {"_edges": {"links": {"cites": [{"target": self.target}]}}},
+            self.target: {"title": "destination"},
+        }
+
+    def probes(self):
+        if self.target is None:
+            yield "forward", "out", self.source, []
+        else:
+            yield "forward", "out", self.source, [self.target]
+            yield "reverse", "in", self.target, [self.source]
+        for i, old in enumerate(self.previous):
+            yield f"previous{i}", "in", old, []
+
+    def query(self, *, edge_type="cites"):
+        return {
+            "graph_queries": {
+                name: {
+                    "index": "links",
+                    "traverse": {
+                        "start": {"keys": [key]},
+                        "direction": direction,
+                        "edge_types": [edge_type],
+                        "max_depth": 1,
+                    },
+                }
+                for name, direction, key, _ in self.probes()
+            },
+            "limit": 10,
+        }
+
+    def matches(self, body):
+        (response,) = body["responses"]
+        if response.get("error"):
+            raise ValueError("graph recovery query failed")
+        results = response["graph_results"]
+        return all(
+            [node["key"] for node in results[name]["nodes"]] == expected
+            for name, _, _, expected in self.probes()
+        )
+
+
+def file_sha256(path):
+    return bytes.fromhex(digest_pinned(pin_file(path)))
+
+
+def _verify_index_file(binary, primary, owner, ring, name, command, path, *args):
+    envelope = primary / "directory.key"
+    payload_pins = pin_file(path)
+    envelope_pins = pin_file(envelope)
+    report = json.loads(
+        subprocess.check_output(
+            [
+                binary,
+                "storage",
+                "verify-directory-" + command,
+                path,
+                envelope,
+                owner,
+                ring,
+                *args,
+            ],
+            timeout=10,
+        )
+    )
+    expected = "directory_" + command.replace("-", "_")
+    if command == "manifest":
+        expected = "directory_manifest_artifact"
+    if command == "index-wal" and args[2] in ("--frames-only", "--checkpoint-prefix"):
+        expected += "_frames"
+    EnvelopeDependency.index_probe(report, owner=owner, expected_format=expected)
+    if (
+        type(report.get("size_bytes")) is not int
+        or report["size_bytes"] != payload_pins[-1][1][2]
+        or report.get("sha256") != digest_pinned(payload_pins)
+        or report.get("envelope_sha256") != digest_pinned(envelope_pins)
+    ):
+        raise ValueError(
+            f"index receipt differs from physical file or envelope: {path}"
+        )
+    if report.get("index_name") != name:
+        raise ValueError("index name differs from physical owner")
+    return report
+
+
+def _stable_index_scan(scan):
+    """Bind the whole stopped replica, CLI and keyring to one offline audit."""
+
+    @wraps(scan)
+    def checked(binary, primary, owner, ring, *args, **kwargs):
+        sources = [
+            *pin_file(binary),
+            *pin_file(ring),
+            (primary, root_generation(primary, (1 << 63) - 1)),
+        ]
+        result = scan(binary, primary, owner, ring, *args, **kwargs)
+        if not current_generations(sources):
+            raise ValueError("index recovery inputs changed during verification")
+        return result
+
+    return checked
+
+
+@_stable_index_scan
+def verify_index_repair(binary, primary, owner, ring):
+    path = primary / "index_repair.checkpoint"
+    report = _verify_index_file(
+        binary, primary, owner, ring, None, "index-artifact", path, "index_repair", "0"
+    )
+    _require_fields(
+        report, path, kind="index_repair", artifact_id=0, index_cipher="aes256-gcm"
+    )
+
+
+@_stable_index_scan
+def verify_index_lsm(binary, primary, owner, ring, name, scope, subdir=""):
+    _verify_index_lsm(binary, primary, owner, ring, name, scope, subdir)
+
+
+def _index_owner(path, primaries):
+    # A repair shadow inherits its table's envelope. A frozen checkpoint
+    # nested below that table has an independent owner even if the caller
+    # supplied only the live primary for this physical probe.
+    return next(
+        (
+            parent
+            for parent in path.parents
+            if parent in primaries or frozen_checkpoint(parent)
+        ),
+        None,
+    )
+
+
+def _payload_files(lane):
+    # A suffix glob would omit incomplete publications and other unverified
+    # files in retained generations. Only immutable numbered files belong here.
+    if not stat.S_ISDIR(lane.lstat().st_mode):
+        raise ValueError(f"unexpected index payload directory: {lane}")
+    identities = IndexPayloads()
+    for path in lane.iterdir():
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise ValueError(f"unexpected index payload: {path}")
+        identities.claim(path)
+        yield path
+
+
+def _verify_index_lsm(binary, primary, owner, ring, name, scope, subdir):
+    verify = partial(_verify_index_file, binary, primary, owner, ring, name)
+    stores = [
+        path / subdir
+        for path in primary.rglob("indexes/*")
+        if path.name == name
+        and _index_owner(path, {primary}) == primary
+        and ((path / subdir / "wal").is_dir() or (path / subdir / "runs").is_dir())
+    ]
+    if not stores:
+        raise ValueError(f"missing {scope} index store: {primary}")
+    verified = set()
+    # A cold follower may have flushed all WAL segments into immutable runs.
+    for store in stores:
+        if not (store / "wal.protection").is_file():
+            raise ValueError(f"missing WAL protection: {store}")
+        # A physical probe can cover only one index. Classify its WAL with
+        # the same rules and committed extent checks used by fleet retirement.
+        files = [store / "wal.protection"]
+        files.extend(path for path in (store / "wal").rglob("*") if not path.is_dir())
+        generations = dict(recovery_generation(path) for path in files)
+        wal = SecondaryWal()
+        for _, path, identity in secondary_members(generations, {primary}):
+            if identity.get("lsm_scope") != scope or identity.get("index_name") != name:
+                raise ValueError(f"unexpected index WAL scope: {path}")
+            if identity["format"] == "directory_manifest_artifact":
+                kind = identity["kind"]
+                report = verify(
+                    "manifest",
+                    path,
+                    kind,
+                    "0",
+                    "0",
+                    "--lsm-scope",
+                    scope,
+                    "--index-name",
+                    name,
+                )
+                _require_fields(report, path, **identity, aes256_gcm_frames=0)
+                if kind != "wal_protection":
+                    wal.control(kind, path, generations)
+                continue
+            if identity["format"] != "directory_wal_segment":
+                raise ValueError(f"unexpected index WAL member: {path}")
+            report = verify(
+                "wal-segment",
+                path,
+                identity["lane"],
+                str(identity["segment"]),
+                "--lsm-scope",
+                scope,
+                "--index-name",
+                name,
+            )
+            _require_fields(report, path, **identity)
+            records = report.get("aes256_gcm_records")
+            size = generations[path][2]
+            if not valid_cipher_count(records) or bool(size) != bool(records):
+                raise ValueError(f"invalid WAL record count: {path}")
+            wal.segment(identity, size, records)
+            if records:
+                verified.add(store)
+        wal.verify()
+        runs = store / "runs"
+        if not runs.exists():
+            continue
+        for path in _payload_files(runs):
+            report = verify(
+                "index-artifact",
+                path,
+                "lsm_run",
+                str(int(path.stem)),
+                name,
+                "--lsm-scope",
+                scope,
+            )
+            _require_fields(
+                report,
+                path,
+                format="directory_index_artifact",
+                kind="lsm_run",
+                artifact_id=int(path.stem),
+                lsm_scope=scope,
+                index_cipher="aes256-gcm",
+            )
+            verified.add(store)
+    if not verified:
+        raise ValueError(f"no authenticated {scope} index data: {primary}")
+    return verified
+
+
+def _require_fields(report, path, **expected):
+    for field, value in expected.items():
+        if type(report.get(field)) is not type(value) or report[field] != value:
+            raise ValueError(f"index member differs from native {field}: {path}")
+
+
+def partition_vector_files(paths, primaries):
+    """Assign each physical member to its nearest declared primary exactly once."""
+    grouped = {}
+    for path in paths:
+        if posting_authority(path) and not path.with_name("CURRENT").is_file():
+            raise ValueError("posting authority without current checkpoint")
+        identity = native_member(path)
+        if identity is None:
+            continue
+        if not path.is_file():
+            raise ValueError("expected a regular index member")
+        primary = _index_owner(path, primaries)
+        if primary is None:
+            raise ValueError(f"vector outside declared table primary: {path}")
+        if primary not in primaries:
+            raise ValueError("missing frozen vector primary")
+        if identity.get("kind", "").startswith("hbc_posting"):
+            identity["index_name"] = posting_index_name(path.relative_to(primary))
+        grouped.setdefault(primary, {})[path] = identity
+    return grouped
+
+
+def native_vector_files(primary):
+    # Publication can move a generation outside indexes/<name>. Inventory
+    # the whole stopped primary, including repair shadows with no CURRENT.
+    return partition_vector_files(primary.rglob("*"), {primary}).get(primary, {})
+
+
+@_stable_index_scan
+def verify_dense_postings(binary, primary, owner, ring, name, *additional):
+    """Authenticate all stores and require a checkpoint for each requested index."""
+    files = native_vector_files(primary)
+
+    def probe(path, command, *args):
+        identity = files[path]
+        index = identity.get("index_name")
+        report = _verify_index_file(
+            binary, primary, owner, ring, index, command, path, identity["kind"], *args
+        )
+        _require_fields(
+            report,
+            path,
+            **{k: v for k, v in identity.items() if k not in ("format", "index_name")},
+        )
+        return report
+
+    unbound = set()
+    committed = {}
+    active = set()
+    descriptors = {}
+    postings = set()
+    for path, identity in files.items():
+        if identity["format"] != "directory_index_control":
+            continue
+        index = identity.get("index_name")
+        control = probe(
+            path, "index-control", *(("--index-name", index) if index else ())
+        )
+        if control["control_cipher"] != "aes256-gcm":
+            raise ValueError("invalid index control cipher")
+        for member, descriptor in checkpoint_members(path, identity, control):
+            if "committed_bytes" in descriptor:
+                committed[member] = descriptor["committed_bytes"]
+                if descriptor["generation"] == control["active_extent"]["generation"]:
+                    active.add(member)
+            else:
+                descriptors[member] = descriptor
+        if index:
+            postings.add(index)
+    if (
+        not {name, *additional} <= postings
+        or not descriptors.keys() <= files.keys()
+        or not committed.keys() <= files.keys()
+    ):
+        raise ValueError("incomplete vector checkpoint membership")
+
+    for path, identity in files.items():
+        if identity["format"] == "directory_source_control":
+            report = _verify_index_file(
+                binary, primary, owner, ring, None, "source-control", path, path.name
+            )
+            _require_fields(
+                report, path, control_name=path.name, control_cipher="aes256-gcm"
+            )
+            continue
+        index = identity.get("index_name")
+        if identity["format"] == "directory_index_artifact":
+            selector = index or str(identity["shard"])
+            report = probe(
+                path, "index-artifact", str(identity["artifact_id"]), selector
+            )
+            if report["index_cipher"] != "aes256-gcm":
+                raise ValueError("invalid vector segment cipher")
+            descriptor = descriptors.get(path, {})
+            for field in ("logical_bytes", "admission_checksum", "segment_checksum"):
+                if field in descriptor and (
+                    type(report.get(field)) is not int
+                    or report[field] != descriptor[field]
+                ):
+                    raise ValueError(f"index segment differs from CURRENT: {path}")
+        elif identity["format"] == "directory_index_wal":
+            length = committed.get(path)
+            if length is None and path.stat().st_size == 0:
+                continue
+            # An active file may have later complete appends. Authenticate
+            # them through EOF without treating them as committed.
+            prefix = length if path in active else None
+            if prefix is not None:
+                boundary = ("--checkpoint-prefix", str(prefix))
+                length = None
+            elif length is not None:
+                boundary = (str(length),)
+            else:
+                unbound.add(path)
+                boundary = ("--frames-only",)
+            report = probe(
+                path,
+                "index-wal",
+                str(identity["generation"]),
+                *boundary,
+                *(("--index-name", index) if index else ()),
+            )
+            if (
+                (
+                    prefix is not None
+                    and type(report.get("checkpoint_at_eof")) is not bool
+                )
+                or (prefix is None and "checkpoint_at_eof" in report)
+                or type(report.get("checkpoint_prefix")) is not type(prefix)
+                or report.get("checkpoint_prefix") != prefix
+                or type(report.get("committed_bytes")) is not type(length)
+                or report.get("committed_bytes") != length
+                or type(report["aes256_gcm_records"]) is not int
+                or report["aes256_gcm_records"] <= 0
+            ):
+                raise ValueError(f"invalid authenticated WAL coverage: {path}")
+            if prefix is not None and not report["checkpoint_at_eof"]:
+                unbound.add(path)
+    # Physical verification covers all frames. The writer must still
+    # publish the committed cut for an active suffix before retirement.
+    return unbound
+
+
+@_stable_index_scan
+def verify_graph_files(binary, primary, owner, ring, name="links"):
+    roots = []
+    for direction in ("forward", "reverse"):
+        stores = _verify_index_lsm(
+            binary, primary, owner, ring, name, f"graph_{direction}", direction
+        )
+        roots.append({store.parent for store in stores})
+    if roots[0].isdisjoint(roots[1]):
+        raise ValueError("graph directions belong to different generations")
+
+
+def _text_generations(primaries, name):
+    for primary in primaries:
+        if any(p in primaries for p in primary.parents):
+            continue  # The outer walk covers nested roots exactly once.
+        for lane in primary.rglob("indexes/*/segments"):
+            if lane.parent.name == name:
+                for path in _payload_files(lane):
+                    yield _index_owner(path, primaries), path
+
+
+def text_segments(primary, name="full_text_index_v0"):
+    # A single-key probe authenticates only the primary and its repair shadows.
+    return sorted(
+        path for owner, path in _text_generations({primary}, name) if owner == primary
+    )
+
+
+def verify_text_inventory(primaries, copies, name="full_text_index_v0"):
+    """Match every physical text generation to exactly one inventory entry."""
+    expected = {}
+    primaries = set(primaries)
+    found = set()
+    for owner, path in _text_generations(primaries, name):
+        found.add(owner)
+        expected[path] = owner / "directory.key"
+    if missing := primaries - found:
+        raise ValueError(f"missing text segments: {next(iter(missing))}")
+    # A caller checking live primaries may also discover retained copies.
+    # Require the independently inventoried parent for each of them.
+    retained = {owner / "directory.key" for owner in found - primaries}
+    for row in copies:
+        if "disposition" in row:
+            continue
+        if row.get("format") == "directory_key":
+            retained.discard(Path(row["path"]))
+        if row.get("kind") != "text_segment" or row.get("index_name") != name:
+            continue
+        path = Path(row["path"])
+        envelope = expected.pop(path, None)
+        if envelope is None or Path(row["envelope"]) != envelope:
+            raise ValueError(f"unexpected text segment or envelope: {path}")
+        _require_fields(
+            row,
+            path,
+            format="directory_index_artifact",
+            artifact_id=int(path.stem),
+        )
+    if retained:
+        raise ValueError("missing retained text envelope")
+    if expected:
+        raise ValueError(f"missing text segment in inventory: {next(iter(expected))}")
+
+
+def _leann_paths(primary, name, filename):
+    paths = [
+        path
+        for path in primary.rglob("indexes/*/leann.*")
+        if path.name in LEANN_FILES
+        and path.parent.name == name
+        and _index_owner(path, {primary}) == primary
+    ]
+    if primary / "indexes" / name / filename not in paths:
+        raise ValueError(f"missing live LEANN graph: {primary}")
+    for path in paths:
+        if path.name != filename:
+            raise ValueError(f"unexpected LEANN writer role: {path}")
+    return paths
+
+
+def verify_leann_inventory(primaries, copies, name, *, replicated):
+    """Reconcile live and repair graphs against their owning envelopes."""
+    filename = "leann.replica" if replicated else "leann.store"
+    expected = {
+        path: primary / "directory.key"
+        for primary in primaries
+        for path in _leann_paths(primary, name, filename)
+    }
+    if not expected:
+        raise ValueError("no LEANN primary supplied")
+    for row in copies:
+        if "disposition" in row or row.get("index_name") != name:
+            continue
+        if row.get("kind") != "leann_graph":
+            continue
+        path = Path(row["path"])
+        if expected.pop(path, None) != Path(row["envelope"]):
+            raise ValueError(f"unexpected LEANN graph or envelope: {path}")
+        _require_fields(
+            row,
+            path,
+            format="directory_index_artifact",
+            artifact_id=LEANN_FILES[filename],
+        )
+    if expected:
+        raise ValueError(f"missing LEANN graph in inventory: {next(iter(expected))}")
+
+
+@_stable_index_scan
+def verify_leann_files(binary, primary, owner, ring, name, *, replicated):
+    """Authenticate each graph against the selected placement's writer role."""
+    filename = "leann.replica" if replicated else "leann.store"
+    role = LEANN_FILES[filename]
+    for path in _leann_paths(primary, name, filename):
+        report = _verify_index_file(
+            binary,
+            primary,
+            owner,
+            ring,
+            name,
+            "index-artifact",
+            path,
+            "leann_graph",
+            str(role),
+            name,
+        )
+        _require_fields(
+            report,
+            path,
+            kind="leann_graph",
+            artifact_id=role,
+            index_cipher="aes256-gcm",
+        )
+
+
+@_stable_index_scan
+def verify_text_segments(binary, primary, owner, ring, name="full_text_index_v0"):
+    segments = text_segments(primary, name)
+    if not segments:
+        raise ValueError(f"missing text segments: {primary}")
+    for path in segments:
+        segment_id = int(path.stem)
+        report = _verify_index_file(
+            binary,
+            primary,
+            owner,
+            ring,
+            name,
+            "index-artifact",
+            path,
+            "text_segment",
+            str(segment_id),
+            name,
+        )
+        _require_fields(
+            report,
+            path,
+            kind="text_segment",
+            artifact_id=segment_id,
+            index_cipher="aes256-gcm",
+        )

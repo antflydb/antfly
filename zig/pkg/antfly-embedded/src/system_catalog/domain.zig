@@ -228,12 +228,82 @@ pub const ResolvedPartitionFamily = struct {
     }
 };
 
+/// Serving managed relations have a separate owner and immutable policy.
+pub const ManagedRelationalVersion = struct {
+    policy_id: [16]u8,
+    generation: u64,
+    catalog_epoch: u64,
+};
+pub const ManagedRelationalDefinition = struct {
+    version: ManagedRelationalVersion,
+    schema_json: []const u8,
+    protected_column: []const u8,
+    reader: [16]u8,
+    decryptor: ?[16]u8 = null,
+    protected_columns: ?[]const []const u8 = null,
+    column_decryptors: ?[]const [16]u8 = null,
+
+    pub fn clone(self: @This(), a: std.mem.Allocator) !@This() {
+        var owned = self;
+        owned.schema_json = try a.dupe(u8, self.schema_json);
+        errdefer a.free(owned.schema_json);
+        owned.protected_column = try a.dupe(u8, self.protected_column);
+        errdefer a.free(owned.protected_column);
+        if (self.column_decryptors) |roles| owned.column_decryptors = try a.dupe([16]u8, roles);
+        errdefer if (owned.column_decryptors) |roles| a.free(roles);
+        if (self.protected_columns) |columns| {
+            const copies = try a.alloc([]const u8, columns.len);
+            errdefer a.free(copies);
+            var copied: usize = 0;
+            errdefer for (copies[0..copied]) |name| a.free(name);
+            for (copies, columns) |*copy, name| {
+                copy.* = try a.dupe(u8, name);
+                copied += 1;
+            }
+            owned.protected_columns = copies;
+        }
+        return owned;
+    }
+
+    fn deinit(self: @This(), a: std.mem.Allocator) void {
+        a.free(self.schema_json);
+        a.free(self.protected_column);
+        if (self.column_decryptors) |roles| a.free(roles);
+        if (self.protected_columns) |columns| {
+            for (columns) |name| a.free(name);
+            a.free(columns);
+        }
+    }
+
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        if (self.protected_columns != null) {
+            try writer.beginObject();
+            inline for (@typeInfo(@This()).@"struct".field_names) |field| {
+                if (!std.mem.eql(u8, field, "column_decryptors") or self.column_decryptors != null) {
+                    try writer.objectField(field);
+                    try writer.write(@field(self, field));
+                }
+            }
+            return writer.endObject();
+        }
+        try writer.write(.{
+            .version = self.version,
+            .schema_json = self.schema_json,
+            .protected_column = self.protected_column,
+            .reader = self.reader,
+            .decryptor = self.decryptor,
+        });
+    }
+};
+
 pub const ResolvedTable = struct {
     restored_document_version: u64 = 0,
+    managed_relational: ?ManagedRelationalDefinition = null,
     partition_family: ?*const ResolvedPartitionFamily = null,
     logical_relation_id: ?u64 = null,
     sql_incoming_foreign_keys: ?QualifiedIncomingForeignKeys = null,
     sql_trigger_functions_active: bool = false,
+    sql_publication_capture: bool = false,
     sql_persistence: ?RelationPersistence.Descriptor = null,
     native_service: ?ServiceOwner = null,
     table_id: u64,
@@ -258,14 +328,22 @@ pub const ResolvedTable = struct {
         if (self.sql_persistence) |descriptor| try descriptor.requireConnectionOwner(owner);
     }
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        if (self.restored_document_version != 0) {
+        if (self.restored_document_version != 0 or self.sql_publication_capture) {
             try jw.beginObject();
-            inline for (comptime std.meta.fieldNames(@This())) |name| {
-                try jw.objectField(name);
-                try jw.write(@field(self, name));
+            inline for (@typeInfo(@This()).@"struct".field_names) |field| {
+                if (!std.mem.eql(u8, field, "sql_publication_capture") or self.sql_publication_capture) {
+                    try jw.objectField(field);
+                    try jw.write(@field(self, field));
+                }
             }
             return jw.endObject();
         }
+        if (self.managed_relational) |definition| return jw.write(.{
+            .table_id = self.table_id,
+            .name = self.name,
+            .sql_access = self.sql_access,
+            .managed_relational = definition,
+        });
         if (self.partition_family != null) return jw.write(.{ .partition_family = self.partition_family, .table_id = self.table_id, .name = self.name, .native_service = self.native_service, .query_definition = self.query_definition, .sql_access = self.sql_access, .sql_persistence = self.sql_persistence, .sql_incoming_foreign_keys = self.sql_incoming_foreign_keys, .sql_trigger_functions_active = self.sql_trigger_functions_active, .logical_relation_id = self.logical_relation_id });
         if (self.logical_relation_id != null) return jw.write(.{ .table_id = self.table_id, .name = self.name, .native_service = self.native_service, .query_definition = self.query_definition, .sql_access = self.sql_access, .sql_persistence = self.sql_persistence, .sql_incoming_foreign_keys = self.sql_incoming_foreign_keys, .sql_trigger_functions_active = self.sql_trigger_functions_active, .logical_relation_id = self.logical_relation_id });
         if (self.sql_incoming_foreign_keys != null or self.sql_trigger_functions_active) return jw.write(.{ .table_id = self.table_id, .name = self.name, .native_service = self.native_service, .query_definition = self.query_definition, .sql_access = self.sql_access, .sql_persistence = self.sql_persistence, .sql_incoming_foreign_keys = self.sql_incoming_foreign_keys, .sql_trigger_functions_active = self.sql_trigger_functions_active });
@@ -284,11 +362,13 @@ pub const ResolvedTable = struct {
         errdefer alloc.free(name);
         const definition = if (self.query_definition) |value| try value.clone(alloc) else null;
         errdefer if (definition) |value| value.deinit(alloc);
+        const managed = if (self.managed_relational) |value| try value.clone(alloc) else null;
+        errdefer if (managed) |value| value.deinit(alloc);
         const family = if (self.partition_family) |value| family: {
             try value.validate(self);
             break :family try value.clone(alloc);
         } else null;
-        return .{ .restored_document_version = self.restored_document_version, .partition_family = family, .logical_relation_id = self.logical_relation_id, .sql_trigger_functions_active = self.sql_trigger_functions_active, .sql_incoming_foreign_keys = self.sql_incoming_foreign_keys, .sql_persistence = self.sql_persistence, .sql_access = self.sql_access, .native_service = self.native_service, .table_id = self.table_id, .name = name, .query_definition = definition };
+        return .{ .managed_relational = managed, .restored_document_version = self.restored_document_version, .partition_family = family, .logical_relation_id = self.logical_relation_id, .sql_trigger_functions_active = self.sql_trigger_functions_active, .sql_publication_capture = self.sql_publication_capture, .sql_incoming_foreign_keys = self.sql_incoming_foreign_keys, .sql_persistence = self.sql_persistence, .sql_access = self.sql_access, .native_service = self.native_service, .table_id = self.table_id, .name = name, .query_definition = definition };
     }
 
     pub fn deinit(self: @This(), alloc: std.mem.Allocator) void {
@@ -296,6 +376,7 @@ pub const ResolvedTable = struct {
             family.deinit(alloc);
             alloc.destroy(@constCast(family));
         }
+        if (self.managed_relational) |definition| definition.deinit(alloc);
         alloc.free(self.name);
         if (self.query_definition) |definition| definition.deinit(alloc);
     }
@@ -2483,33 +2564,38 @@ pub fn httpStatus(err: anyerror) u16 {
         error.InvalidSuccessorPlan, error.InvalidSuccessorReadiness => 400,
         error.ConflictingSuccessorPlan, error.SuccessorPlanNotApplied, error.IncompleteSuccessorReadiness, error.ConflictingSuccessorReadiness, error.SuccessorPlacementChanged => 409,
         error.SuccessorReadinessNotApplied => 503,
-        error.SqlInvalidParameterValue, error.SqlWrongObjectType, error.SqlAmbiguousFunction => 400,
+        error.SqlInvalidParameterValue, error.SqlWrongObjectType, error.SqlAmbiguousFunction, error.UnsupportedSqlShape => 400,
         error.SqlUndefinedProcedure => 404,
         error.CatalogSourceUntracked => 409,
         error.SqlIndexAlreadyExists, error.SqlConstraintAlreadyExists, error.ScopeRetirementChanged, error.SequenceAdmissionConflict => 409,
         error.CatalogGenerationExhausted, error.ProgramLimitExceeded, error.UndefinedColumn, error.SqlViewColumnRename, error.SqlViewColumnTypeChanged, error.SqlViewColumnDropped, error.SqlViewCycle, error.SqlProgramLimitExceeded => 400,
         error.SqlDependentObjectsExist => 409,
+        error.RestoreJobFenced, error.SqlRelationOwnerChanged => 409,
         error.ForeignKeyValidationRequired, error.ConstraintRetirementRequired, error.TableTransitionActive, error.ForeignKeyReferenced => 409,
         error.CatalogOccupancyNotReady, error.MetadataSnapshotUnavailable => 503,
         error.MetadataReplicationPending => 503,
         error.InvalidSchemaValidationJob, error.InvalidSchemaOwnerControl, error.InvalidScopeRetirement => 400,
         error.SchemaValidationJobChanged, error.SchemaValidationPublicationRequired, error.SchemaValidationJobRequired, error.SchemaValidationRuntimeRecoveryRequired, error.SchemaValidationNotReady, error.SchemaValidationCanceled, error.SchemaValidationCancellationRequired => 409,
         error.SqlIndexNotFound, error.SqlConstraintNotFound, error.DatabaseNotFound, error.NamespaceNotFound, error.TablespaceNotFound, error.CatalogNotFound, error.TableNotFound, error.IndexNotFound => 404,
-        error.CatalogAlreadyExists, error.CatalogGenerationChanged, error.GenerationPublicationChanged, error.GenerationPublicationNotFound, error.ForeignKeyGenerationPublicationRequired, error.RowPolicyCatalogChanged, error.RowPolicyInstallationPending, error.RowPolicyReadersActive, error.TablespaceInUse, error.NamespaceNotEmpty, error.DatabaseNotEmpty, error.ProtectedCatalogResource, error.TableAlreadyExists => 409,
+        error.CatalogAlreadyExists, error.CatalogGenerationChanged, error.GenerationPublicationChanged, error.GenerationPublicationNotFound, error.ForeignKeyGenerationPublicationRequired, error.RowPolicyCatalogChanged, error.RowPolicyInstallationPending, error.RowPolicyReadersActive, error.TablespaceInUse, error.NamespaceNotEmpty, error.DatabaseNotEmpty, error.ProtectedCatalogResource, error.TableAlreadyExists, error.NativePrimaryRetired => 409,
         error.InvalidCatalogName, error.InvalidCatalogMutation, error.InvalidGenerationPublication, error.InvalidInitialFkRetirementPage, error.InvalidRowPolicyPublication, error.InvalidRowPolicyRecord, error.InvalidSettingRecord, error.InvalidSettingValue, error.InvalidTablespaceLocation, error.InvalidTablespacePlacementPolicy, error.InvalidCreateTableRequest => 400,
         error.CatalogCommandTooLarge, error.CreateTableRequestTooLarge, error.RowPolicyLimitExceeded => 413,
         error.TableTopologyProtocolUpgradeRequired, error.TableTopologyUpgradeRequired, error.RowPolicyUnsupported => 426,
         error.ExtensionOwnedObject => 405,
         error.UnsupportedNativeIndexOwner => 501,
-        error.CatalogPublicationProofPending => 503,
+        error.CatalogPublicationProofPending, error.StorageOwnerAdmissionPending => 503,
+        error.InvalidNativePrimaryReadiness => 400,
         error.Forbidden, error.StoredDestinationAuthorizationRevoked => 403,
         error.InvalidInitialFkRetirementSignature, error.InitialFkRetirementSigningKeyUnavailable => 403,
-        error.StoreRootEnrollmentChanged, error.ResolverCurationConflict, error.IndexOwnerReceiptChanged => 409,
+        error.StoreRootEnrollmentChanged, error.StoreRootHasRaftPlacements, error.ResolverCurationConflict, error.IndexOwnerReceiptChanged => 409,
+        error.CheckpointActivationChanged, error.CheckpointPolicyAlreadyActivated, error.IncompleteCheckpointActivation => 409,
+        error.CheckpointLeaderUnavailable => 503,
+        error.InvalidCheckpointActivation, error.InvalidCheckpointVerifier => 400,
         error.InvalidIndexOwnerReceipt => 400,
         error.InvalidStoreRootEnrollment, error.InvalidInitialFkRetirementAck => 400,
         error.InitialChildRootReceiptChanged, error.InitialFkRetirementReporterChanged, error.InitialFkRetirementWorkChanged, error.InitialFkRetirementPublicationChanged, error.InitialFkRetirementReservationChanged => 409,
-        error.UnsupportedOperation, error.MetadataIncarnationUnavailable, error.InvalidMetadataIncarnation, error.MetadataIncarnationMismatch, error.CatalogRoutingUnavailable, error.CatalogProjectionRefreshRequired, error.CatalogRoutingSnapshotTimeout, error.ResourceTemporarilyUnavailable => 503,
-        error.MetadataMutationOutcomeUnknown, error.NotLeader, error.ProposalDropped, error.LeaderTransferInProgress, error.Timeout, error.Cancelled, error.Canceled, error.DeadlineExceeded => 503,
+        error.UnsupportedOperation, error.MetadataIncarnationUnavailable, error.InvalidMetadataIncarnation, error.MetadataIncarnationMismatch, error.CatalogRoutingUnavailable, error.CatalogProjectionRefreshRequired, error.CatalogRoutingSnapshotTimeout, error.MetadataLinearizableReadTimeout, error.ResourceTemporarilyUnavailable => 503,
+        error.MetadataMutationNotApplied, error.MetadataMutationOutcomeUnknown, error.NotLeader, error.ProposalDropped, error.LeaderTransferInProgress, error.Timeout, error.Cancelled, error.Canceled, error.DeadlineExceeded => 503,
         else => 500,
     };
 }
@@ -2518,14 +2604,14 @@ pub fn httpStatus(err: anyerror) u16 {
 /// mutation outcome. Unknown/committed responses must never become retryable
 /// admission failures merely because their bodies resemble these names.
 pub fn definiteNamingError(status: u16, body: []const u8) ?anyerror {
-    inline for (.{ error.CatalogAlreadyExists, error.TableAlreadyExists, error.SqlIndexAlreadyExists, error.SqlConstraintAlreadyExists, error.SqlIndexNotFound, error.SqlConstraintNotFound, error.CatalogGenerationExhausted, error.ProgramLimitExceeded, error.CatalogOccupancyNotReady, error.UndefinedColumn, error.ForeignKeyValidationRequired, error.ConstraintRetirementRequired, error.TableTransitionActive, error.ForeignKeyReferenced, error.DatabaseNotFound, error.NamespaceNotFound, error.TablespaceNotFound, error.SqlViewColumnRename, error.SqlViewColumnTypeChanged, error.SqlViewColumnDropped, error.SqlDependentObjectsExist, error.SqlViewCycle, error.SqlProgramLimitExceeded }) |err| {
+    inline for (.{ error.CatalogAlreadyExists, error.TableAlreadyExists, error.SqlIndexAlreadyExists, error.SqlConstraintAlreadyExists, error.SqlIndexNotFound, error.SqlConstraintNotFound, error.CatalogGenerationExhausted, error.ProgramLimitExceeded, error.CatalogOccupancyNotReady, error.UndefinedColumn, error.ForeignKeyValidationRequired, error.ConstraintRetirementRequired, error.TableTransitionActive, error.ForeignKeyReferenced, error.DatabaseNotFound, error.NamespaceNotFound, error.TablespaceNotFound, error.DatabaseNotEmpty, error.NamespaceNotEmpty, error.TablespaceInUse, error.ProtectedCatalogResource, error.SqlViewColumnRename, error.SqlViewColumnTypeChanged, error.SqlViewColumnDropped, error.SqlDependentObjectsExist, error.SqlViewCycle, error.SqlProgramLimitExceeded }) |err| {
         if (status == httpStatus(err) and std.mem.eql(u8, body, @errorName(err))) return err;
     }
     return null;
 }
 
 test "system catalog definite naming diagnostics require exact status and error identity" {
-    inline for (.{ error.CatalogAlreadyExists, error.TableAlreadyExists, error.SqlIndexAlreadyExists, error.SqlConstraintAlreadyExists, error.SqlIndexNotFound, error.SqlConstraintNotFound, error.CatalogGenerationExhausted, error.ProgramLimitExceeded, error.CatalogOccupancyNotReady, error.UndefinedColumn, error.ForeignKeyValidationRequired, error.ConstraintRetirementRequired, error.TableTransitionActive, error.ForeignKeyReferenced, error.DatabaseNotFound, error.NamespaceNotFound, error.TablespaceNotFound, error.SqlViewColumnRename, error.SqlViewColumnTypeChanged, error.SqlViewColumnDropped, error.SqlDependentObjectsExist, error.SqlViewCycle, error.SqlProgramLimitExceeded }) |err| {
+    inline for (.{ error.CatalogAlreadyExists, error.TableAlreadyExists, error.SqlIndexAlreadyExists, error.SqlConstraintAlreadyExists, error.SqlIndexNotFound, error.SqlConstraintNotFound, error.CatalogGenerationExhausted, error.ProgramLimitExceeded, error.CatalogOccupancyNotReady, error.UndefinedColumn, error.ForeignKeyValidationRequired, error.ConstraintRetirementRequired, error.TableTransitionActive, error.ForeignKeyReferenced, error.DatabaseNotFound, error.NamespaceNotFound, error.TablespaceNotFound, error.DatabaseNotEmpty, error.NamespaceNotEmpty, error.TablespaceInUse, error.ProtectedCatalogResource, error.SqlViewColumnRename, error.SqlViewColumnTypeChanged, error.SqlViewColumnDropped, error.SqlDependentObjectsExist, error.SqlViewCycle, error.SqlProgramLimitExceeded }) |err| {
         try std.testing.expectEqual(err, definiteNamingError(httpStatus(err), @errorName(err)).?);
         try std.testing.expect(definiteNamingError(200, @errorName(err)) == null);
     }

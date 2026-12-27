@@ -58,6 +58,7 @@ comptime {
         _ = @import("hbc_vector_directory.zig");
         _ = @import("hbc_index.zig");
         _ = @import("bulk_identity.zig");
+        _ = @import("bulk_spool.zig");
         _ = @import("posting.zig");
         _ = @import("spfresh_index.zig");
         _ = @import("posting_subgroups.zig");
@@ -74,6 +75,7 @@ pub const hbc_vector_directory = @import("hbc_vector_directory.zig");
 pub const vector_block = @import("vector_block.zig");
 pub const vector_block_wal = @import("vector_block_wal.zig");
 pub const vector_block_manifest = @import("vector_block_manifest.zig");
+pub const hbc_geometry = @import("hbc_geometry.zig");
 pub const hbc_segments = @import("hbc_segments.zig");
 pub const hbc_runtime = @import("hbc_runtime.zig");
 pub const hbc = @import("hbc.zig");

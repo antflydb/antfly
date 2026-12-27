@@ -170,10 +170,17 @@ pub const ServerConfig = struct {
     /// on its existing connection task. Zero rejects on saturation.
     h1_request_admission_wait_ms: u32 = 0,
     connection_execution: ConnectionExecution = .concurrent,
+    /// For dedicated HTTP/1 listeners with bounded handlers. The connection
+    /// task can run an admitted handler itself instead of waiting on a second
+    /// task. The request permit and all HTTP/2 dispatch rules still apply.
+    h1_request_execution: enum { request_task, connection_task } = .request_task,
     /// Optional transport runtime shared by multiple listeners. When absent,
     /// the Server owns a private runtime whose listener, connection, and
     /// request-task lanes are sized to this configuration.
     http_runtime: ?*HttpRuntime = null,
+    /// Only applies to the private native runtime. Shared runtimes size
+    /// their own connection and handler workers.
+    handler_thread_stack_size: usize = std.Thread.SpawnConfig.default_stack_size,
     /// Make that private runtime borrow `Server.io` for all execution lanes.
     /// Deterministic/cooperative callers use this to prevent listener and
     /// request work from escaping into hidden native Threaded executors. Such
@@ -1681,6 +1688,7 @@ pub const Server = struct {
             .body_budget = SharedBodyBudget.init(cfg.request_body_buffer_budget_bytes),
             .owned_http_runtime = HttpRuntime.init(allocator, .{
                 .max_active_h1_requests = cfg.max_connections,
+                .handler_thread_stack_size = cfg.handler_thread_stack_size,
                 .max_active_connections = cfg.max_connections,
                 .max_active_requests = cfg.max_request_tasks,
                 .borrowed_io = if (cfg.borrow_http_runtime_io)
@@ -2194,9 +2202,8 @@ pub const Server = struct {
         suppress_body: bool = false,
     };
 
-    /// Executes transport-independent HTTP/1 application work on the bounded
-    /// request lane. The connection task remains the sole parser and response
-    /// lifecycle owner and waits for this result before reusing the socket.
+    /// Execute one admitted HTTP/1 request. The connection task remains the
+    /// sole parser and response lifecycle owner in either execution mode.
     fn executeH1Application(self: *Self, ctx: *Context, req: *Request) anyerror!H1ApplicationResult {
         for (self.pre_route_hooks.items) |hook| try hook(ctx);
 
@@ -2566,14 +2573,29 @@ pub const Server = struct {
                 }
             }
 
-            var request_future = self.requestIo().concurrent(executeH1Application, .{ self, &ctx, &req }) catch {
-                self.recordRequestDispatchRejection();
-                self.finishRequest();
-                request_active = false;
-                try self.sendH1DispatchUnavailable(&sock);
-                return;
+            const result: anyerror!H1ApplicationResult = switch (self.config.h1_request_execution) {
+                .connection_task => run: {
+                    // As with a separately awaited handler, shutdown signals
+                    // ctx.cancellation and interrupts the socket. Do not let
+                    // cancellation of the connection tear down a handler in
+                    // the middle of a durable mutation.
+                    const io = self.connectionIo();
+                    const previous = io.swapCancelProtection(.blocked);
+                    defer _ = io.swapCancelProtection(previous);
+                    break :run self.executeH1Application(&ctx, &req);
+                },
+                .request_task => run: {
+                    var request_future = self.requestIo().concurrent(executeH1Application, .{ self, &ctx, &req }) catch {
+                        self.recordRequestDispatchRejection();
+                        self.finishRequest();
+                        request_active = false;
+                        try self.sendH1DispatchUnavailable(&sock);
+                        return;
+                    };
+                    break :run request_future.await(self.requestIo());
+                },
             };
-            const application = request_future.await(self.requestIo()) catch |err| {
+            const application = result catch |err| {
                 const status = self.routeErrorResponseStatus(err) orelse return;
                 // The Zig test runner reserves the test artifact's stderr for
                 // its listen protocol. An expected handler failure exercised
@@ -5899,6 +5921,18 @@ test "cross-thread stop wakes an ephemeral listener" {
     try std.testing.expect(!server.running);
 }
 
+test "private HTTP runtime reserves handler stacks for both request paths" {
+    const size = 32 * 1024 * 1024;
+    var server = Server.initWithConfig(std.testing.allocator, std.testing.io, .{
+        .handler_thread_stack_size = size,
+    });
+    defer server.deinit();
+    const runtime = &server.owned_http_runtime;
+    try std.testing.expectEqual(size, runtime.connection_io_impl.?.stack_size);
+    try std.testing.expectEqual(size, runtime.request_io_impl.?.stack_size);
+    try std.testing.expectEqual(std.Thread.SpawnConfig.default_stack_size, runtime.listener_io_impl.?.stack_size);
+}
+
 test "multiple listeners share one HTTP runtime lifecycle" {
     if (builtin.os.tag == .windows or builtin.os.tag == .freestanding) return;
 
@@ -6044,6 +6078,97 @@ test "bind rejects a connection limit larger than shared HTTP runtime capacity" 
     defer server.deinit();
     try std.testing.expectError(error.HttpRuntimeConnectionCapacityExceeded, server.bind());
     try std.testing.expectEqual(@as(usize, 0), server.httpRuntimeStats().active_listener_leases);
+}
+
+test "connection-task HTTP/1 preserves admission without a separate request executor" {
+    if (builtin.os.tag == .windows or builtin.os.tag == .freestanding) return;
+    const alloc = std.testing.allocator;
+    var io = std.Io.Threaded.init(alloc, .{});
+    defer io.deinit();
+    var unavailable = std.Io.Threaded.init(alloc, .{ .concurrent_limit = .nothing });
+    defer unavailable.deinit();
+    var runtime = HttpRuntime.init(alloc, .{
+        .max_active_h1_requests = 0,
+        .max_active_connections = 2,
+        .max_active_requests = 1,
+        .borrowed_io = .{ .listener = io.io(), .request = unavailable.io() },
+    });
+    defer runtime.deinit();
+    var server = Server.initWithConfig(alloc, io.io(), .{
+        .port = 0,
+        .max_connections = 2,
+        .max_request_tasks = 1,
+        .http_runtime = &runtime,
+        .h1_disconnect_cancellation = .disabled,
+        .h1_request_execution = .connection_task,
+    });
+    defer server.deinit();
+    const Fixture = struct {
+        var entered: std.Io.Event = .unset;
+        var finished = std.atomic.Value(bool).init(false);
+
+        fn drain(ctx: *Context) anyerror!Response {
+            entered.set(ctx.io);
+            for (0..5000) |_| {
+                if (ctx.isCancellationRequested()) {
+                    // A shutdown notification still permits the handler to
+                    // finish its own I/O before the listener joins.
+                    try ctx.io.sleep(.fromMilliseconds(5), .awake);
+                    finished.store(true, .release);
+                    return error.Canceled;
+                }
+                try ctx.io.sleep(.fromMilliseconds(1), .awake);
+            }
+            return error.Timeout;
+        }
+
+        fn handle(ctx: *Context) anyerror!Response {
+            return ctx.text("ok");
+        }
+
+        fn check(s: *Server, comptime expected: []const u8) !void {
+            var client = try Socket.connect(s.boundAddress().?, s.io);
+            defer client.close();
+            try client.setRecvTimeout(5_000);
+            try client.sendAll("GET /work HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n");
+            var buf: [expected.len]u8 = undefined;
+            var received: usize = 0;
+            while (received < buf.len) {
+                const n = try client.recv(buf[received..]);
+                if (n == 0) return error.UnexpectedEndOfResponse;
+                received += n;
+            }
+            try std.testing.expectEqualStrings(expected, &buf);
+        }
+    };
+    Fixture.entered = .unset;
+    Fixture.finished.store(false, .release);
+    try server.get("/work", Fixture.handle);
+    try server.get("/drain", Fixture.drain);
+    var listener = Server.ListenerTask.init(&server);
+    try listener.start();
+    defer {
+        listener.requestStop();
+        listener.join() catch {};
+    }
+    {
+        try std.testing.expect(server.tryStartRequest());
+        defer server.finishRequest();
+        try Fixture.check(&server, "HTTP/1.1 503 ");
+    }
+    try Fixture.check(&server, "HTTP/1.1 200 ");
+    for (0..5000) |_| {
+        if (server.runtimeStats().active_requests == 0) break;
+        try io.io().sleep(.fromMilliseconds(1), .awake);
+    } else return error.Timeout;
+    var client = try Socket.connect(server.boundAddress().?, io.io());
+    defer client.close();
+    try client.sendAll("GET /drain HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n");
+    try Fixture.entered.waitTimeout(io.io(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+    listener.requestStop();
+    try listener.join();
+    try std.testing.expect(Fixture.finished.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), server.runtimeStats().active_requests);
 }
 
 test "bounded control listener serves without H1 observer capacity" {

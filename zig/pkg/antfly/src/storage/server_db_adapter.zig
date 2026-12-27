@@ -19,6 +19,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const types = @import("antfly_local_sources").storage_db_types;
 const snapshots = @import("../raft/storage/native_snapshot.zig");
+const range_state = @import("antfly_local_sources").storage_db_range_state;
 
 fn physicalOwner(owner: anytype) if (@typeInfo(@TypeOf(owner.*)) == .pointer) @TypeOf(owner.*) else @TypeOf(owner) {
     return if (@typeInfo(@TypeOf(owner.*)) == .pointer) owner.* else owner;
@@ -30,6 +31,9 @@ const requiresDurableLifecycleReplication = @import("antfly_local_sources").stor
 pub fn normalizeOrderedApplyError(err: anyerror) anyerror {
     return switch (err) {
         error.WriterLocked, error.GraphMaintenanceInProgress, error.StorageOwnerAdmissionPending => error.RaftApplyWriterUnavailable,
+        // A legacy writer without a capture grant cannot make progress by
+        // retrying the committed entry. The owner rejected it before writing.
+        error.LogicalPublicationTransactionRequired => error.InvalidBatchRequest,
         else => err,
     };
 }
@@ -39,7 +43,12 @@ pub fn applyOrdered(
     req: types.BatchRequest,
     identity: types.OrderedApplyReceipt,
 ) anyerror!void {
-    return applyOrderedInternal(owner, req, identity) catch |err| return normalizeOrderedApplyError(err);
+    return applyOrderedInternal(owner, req, identity) catch |err| {
+        // The owner control worker must distinguish a missing publication
+        // plan from ordinary writer contention across the storage ABI.
+        if (err == error.StorageOwnerAdmissionPending and types.appliesArtifactPublication(req)) return err;
+        return normalizeOrderedApplyError(err);
+    };
 }
 
 fn applyOrderedInternal(owner: anytype, req: types.BatchRequest, identity: types.OrderedApplyReceipt) anyerror!void {
@@ -81,6 +90,9 @@ fn applyOrderedInternal(owner: anytype, req: types.BatchRequest, identity: types
             if (current != null and current.?.index == identity.index and current.?.term == identity.term)
                 try db.recoverReplicatedRestoreFinish(command.finish);
         };
+        // Settle a crash after the final page committed but before the
+        // local historical image reached immutable storage.
+        try checkpointFrozenPopulation(db, req, identity);
         return;
     }
     var apply_req = req;
@@ -90,6 +102,28 @@ fn applyOrderedInternal(owner: anytype, req: types.BatchRequest, identity: types
         try db.reconcileReplicatedArtifactAdmission(req, identity);
     };
     try db.applyOrderedCommittedMutation(apply_req, identity, !mirror_scoped_restore);
+    try checkpointFrozenPopulation(db, req, identity);
+}
+
+// Only one replica may handle the subsequent capture request. Every voter
+// must be able to export the sealed historical rows from a read-only open,
+// without relying on that replica's local snapshot or a mutable WAL suffix.
+fn checkpointFrozenPopulation(db: anytype, req: types.BatchRequest, identity: types.OrderedApplyReceipt) !void {
+    const control = req.restore_staging orelse return;
+    if (control != .import_page) return;
+    const delivery = control.import_page.population orelse return;
+    if (delivery != .complete) return;
+    const staging = @import("antfly_local_sources").storage_db_restore_staging_contract;
+    var completed = try staging.Progress.decode(db.alloc, control.import_page.next);
+    defer completed.deinit();
+    const binding = completed.value.scope.population orelse return;
+    const rows = binding.transaction_rows orelse return;
+    if (rows.image != .frozen or db.primary_backend != .lsm) return;
+    const current = (try db.orderedApplyReceipt()) orelse return error.RestoreStagingScopeChanged;
+    if (current.index != identity.index or current.term != identity.term) return;
+    var pin = try db.pinTransferablePrimarySnapshot();
+    pin.primary.deinit();
+    range_state.freeRange(pin.alloc, pin.byte_range);
 }
 
 /// The group and position originate in the committed-entry callback, not in
@@ -226,6 +260,7 @@ pub fn captureSnapshot(owner: anytype, group_id: u64, through_index: u64) !snaps
     if (group_id == 0) return error.InvalidSnapshot;
     var pin = try db.pinTransferablePrimarySnapshot();
     errdefer pin.primary.deinit();
+    errdefer range_state.freeRange(pin.alloc, pin.byte_range);
     if (pin.receipt != null and pin.receipt.?.index > through_index) return error.InvalidSnapshot;
     const archive: ?snapshots.Capture.Frozen = if (pin.frozen_base) |binding| blk: {
         const Archive = struct {
@@ -243,9 +278,10 @@ pub fn captureSnapshot(owner: anytype, group_id: u64, through_index: u64) !snaps
         retained.* = .{ .db = try db.openPublishedFrozenImage(binding, .none), .alloc = pin.alloc };
         errdefer retained.db.close();
         const frozen_pin = try retained.db.pinTransferablePrimarySnapshot();
+        defer range_state.freeRange(frozen_pin.alloc, frozen_pin.byte_range);
         break :blk .{ .primary = frozen_pin.primary, .owner = retained, .release = Archive.release };
     } else null;
-    return .{ .alloc = pin.alloc, .io = pin.io, .primary = pin.primary, .archive = archive, .identity = .{
+    return .{ .alloc = pin.alloc, .io = pin.io, .primary = pin.primary, .byte_range = pin.byte_range, .archive = archive, .identity = .{
         .group_id = group_id,
         .namespace = pin.namespace,
         .through_index = through_index,

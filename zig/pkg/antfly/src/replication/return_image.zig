@@ -15,9 +15,9 @@
 
 //! The snapshot payload and its application provenance form one signed image.
 const std = @import("std");
-const storage = @import("raft_engine").runtime.storage_iface;
+const checkpoint_storage = @import("replication_checkpoint");
 const Sha256 = std.crypto.hash.sha2.Sha256;
-pub const max_manifest_bytes = storage.SnapshotArtifact.max_application_manifest_bytes;
+pub const max_manifest_bytes = checkpoint_storage.Artifact.max_application_manifest_bytes;
 
 pub const Image = struct {
     bytes: []const u8,
@@ -42,7 +42,7 @@ pub const Image = struct {
     }
 };
 
-pub fn digestMaterialization(image: storage.SnapshotMaterialization) ![32]u8 {
+pub fn digestMaterialization(image: checkpoint_storage.Materialization) ![32]u8 {
     return switch (image) {
         .bytes => |bytes| (Image{ .bytes = bytes }).digest(),
         .artifact => |artifact| blk: {

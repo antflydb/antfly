@@ -205,12 +205,7 @@ pub const State = struct {
         }
 
         const decision = try read_gate.evaluateProgress(self.standbyProgress(), request);
-        switch (decision.action) {
-            .serve_standby => {},
-            .wait_for_apply => return error.HAReadWaitForApply,
-            .wait_for_metadata => return error.HAReadWaitForMetadata,
-            .route_to_primary => return error.HAReadRequiresPrimary,
-        }
+        try decision.requireLocalRead();
     }
 
     pub fn checkWrite(self: *const State, expected_generation: ?u64) !void {

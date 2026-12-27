@@ -159,6 +159,10 @@ fn commandTag(statement: ast.Statement) ![]const u8 {
 }
 
 pub fn execute(allocators: catalog.DdlAllocators, backend: catalog.Backend, input: ast.Statement) !Output {
+    if (input == .create_table and input.create_table.managed_encryption != null) {
+        if (!backend.supports_managed_table_enrollment) return error.UnsupportedSqlExecution;
+        try requireManagedCreateForm(input.create_table);
+    }
     if (input == .catalog_ddl and input.catalog_ddl.partition != null and !backend.supports_native_partition_membership) return error.UnsupportedSqlExecution;
     const command_tag = try commandTag(input);
     const alloc = allocators.scratch;
@@ -197,7 +201,7 @@ pub fn execute(allocators: catalog.DdlAllocators, backend: catalog.Backend, inpu
         .create_table => |create| .{ .create_table = if (copies_definition) copied: {
             const provider = backend.prepare_definition_copy orelse return error.UnsupportedSqlExecution;
             break :copied try provider.prepare(provider.ptr, type_region.allocator(), create, preparation);
-        } else .{ .name = create.table, .partition_by = create.partition_by, .partition_of = create.partition_of, .persistence = create.persistence, .on_commit = create.on_commit, .schema_json = if (create.partition_of != null) try alloc.dupe(u8, "{}") else try createSchemaAllocWithLimits(alloc, create, preparation), .if_not_exists = create.if_not_exists, .tablespace = create.tablespace, .generated_constraint_names = generated_names, .column_sequences = column_sequences.items } },
+        } else .{ .name = create.table, .partition_by = create.partition_by, .partition_of = create.partition_of, .managed_enrollment = create.managed_encryption != null, .managed_cluster_enrollment = if (create.managed_encryption) |policy| policy.cluster else null, .persistence = create.persistence, .on_commit = create.on_commit, .schema_json = if (create.partition_of != null) try alloc.dupe(u8, "{}") else try createSchemaAllocWithLimits(alloc, create, preparation), .if_not_exists = create.if_not_exists, .tablespace = create.tablespace, .generated_constraint_names = generated_names, .column_sequences = column_sequences.items } },
         .drop_table => |drop| .{ .drop_table = drop },
         .catalog_ddl => |ddl| .{ .catalog_ddl = ddl },
         .policy_ddl => |ddl| .{ .policy_ddl = ddl },
@@ -210,7 +214,51 @@ pub fn execute(allocators: catalog.DdlAllocators, backend: catalog.Backend, inpu
     };
     try backend.vtable.checkpoint(backend.ptr);
     const outcome = try dispatch(backend.ptr, allocators, request);
+    if (request == .create_table and request.create_table.managed_enrollment) try requireManagedReceipt(request.create_table.name, request.create_table.managed_cluster_enrollment, outcome);
     return .{ .command_tag = if (outcome.mutation_outcome == .committed_pending or (outcome.receipt != null and outcome.receipt.?.state != .ready) or (outcome.catalog_receipt != null and (outcome.catalog_receipt.?.state == .unknown or outcome.catalog_receipt.?.state == .pending))) "DDL PENDING" else command_tag, .mutation_outcome = outcome.mutation_outcome, .receipt = outcome.receipt, .catalog_receipt = outcome.catalog_receipt };
+}
+
+/// A backend can report pending work after durable admission. A successful
+/// managed CREATE must identify the actual physical enrollment, including
+/// after an interrupted DDL. Never tell a client to retry a dispatched write.
+fn requireManagedReceipt(name: ast.Name, cluster: ?ast.ManagedClusterEnrollment, outcome: catalog.DdlOutcome) !void {
+    const receipt = outcome.receipt orelse return error.SqlMutationOutcomeUnknown;
+    if (!std.mem.eql(u8, receipt.table, name.table) or receipt.database.len == 0 or receipt.namespace.len == 0)
+        return error.SqlMutationOutcomeUnknown;
+    if (name.database) |database| if (!std.mem.eql(u8, database, receipt.database)) return error.SqlMutationOutcomeUnknown;
+    if (name.namespace) |ns| if (!std.mem.eql(u8, ns, receipt.namespace)) return error.SqlMutationOutcomeUnknown;
+    if (cluster) |binding| {
+        const enrollment_id = std.fmt.bytesToHex(binding.enrollment_id, .lower);
+        if (!std.mem.eql(u8, receipt.idempotency_key orelse return error.SqlMutationOutcomeUnknown, &enrollment_id))
+            return error.SqlMutationOutcomeUnknown;
+        if (receipt.enrolled_file_id != null) return error.SqlMutationOutcomeUnknown;
+    }
+    if (receipt.state != .ready) return;
+    const table_id = std.fmt.parseUnsigned(u64, receipt.table_id, 10) catch return error.SqlMutationOutcomeUnknown;
+    if (table_id == 0) return error.SqlMutationOutcomeUnknown;
+    const id = (if (cluster != null) receipt.managed_installation_digest else receipt.enrolled_file_id) orelse return error.SqlMutationOutcomeUnknown;
+    if (id.len != (if (cluster != null) @as(usize, 64) else 32)) return error.SqlMutationOutcomeUnknown;
+    for (id) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return error.SqlMutationOutcomeUnknown;
+}
+
+test "protected SQL CREATE requires an authenticated physical completion receipt" {
+    const name: ast.Name = .{ .database = "clinic", .namespace = "public", .table = "reports" };
+    var receipt: catalog.DdlReceipt = .{ .database = "clinic", .namespace = "public", .table = "reports", .table_id = "8", .schema_version = 1, .state = .ready };
+    try std.testing.expectError(error.SqlMutationOutcomeUnknown, requireManagedReceipt(name, null, .{}));
+    try std.testing.expectError(error.SqlMutationOutcomeUnknown, requireManagedReceipt(name, null, .{ .receipt = receipt }));
+    receipt.enrolled_file_id = "00112233445566778899aabbccddeefg";
+    try std.testing.expectError(error.SqlMutationOutcomeUnknown, requireManagedReceipt(name, null, .{ .receipt = receipt }));
+    receipt.enrolled_file_id = "00112233445566778899aabbccddeeff";
+    try requireManagedReceipt(name, null, .{ .receipt = receipt });
+    receipt.table = "other";
+    try std.testing.expectError(error.SqlMutationOutcomeUnknown, requireManagedReceipt(name, null, .{ .receipt = receipt }));
+    receipt.table = "reports";
+    receipt.state = .pending;
+    receipt.enrolled_file_id = null;
+    try requireManagedReceipt(name, null, .{ .mutation_outcome = .committed_pending, .receipt = receipt });
+    const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, receipt, .{});
+    defer std.testing.allocator.free(encoded);
+    try std.testing.expect(std.mem.indexOf(u8, encoded, "enrolled_file_id") == null);
 }
 
 /// Result belongs to the caller; temporary objects are bounded by the caller's
@@ -433,6 +481,79 @@ pub fn createSchemaAllocWithLimits(alloc: std.mem.Allocator, create: ast.CreateT
     return createSchemaFromDefinitionsAlloc(alloc, create, &.{}, limits);
 }
 
+fn requireManagedCreateForm(create: ast.CreateTable) !void {
+    if (create.if_not_exists or create.persistence != .permanent or create.tablespace != null or create.on_commit != null or create.partition_by != null or
+        create.partition_of != null or create.constraints.len != 0 or create.like_tables.len != 0 or create.document != null) return error.UnsupportedSqlShape;
+}
+
+fn managedSchemaAlloc(alloc: std.mem.Allocator, create: ast.CreateTable, policy: ast.ManagedEncryption, limits: @import("immutable_plan.zig").Limits) ![]u8 {
+    try requireManagedCreateForm(create);
+    if (policy.grants_json.len > 8192) return error.SqlInvalidParameterValue;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const grants = std.json.parseFromSliceLeaky(std.json.Value, a, policy.grants_json, .{ .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SqlInvalidParameterValue;
+    if (grants != .object) return error.SqlInvalidParameterValue;
+    if (!policy.relational) {
+        if (create.columns.len != 0) return error.UnsupportedSqlShape;
+        return std.json.Stringify.valueAlloc(alloc, .{ .storage_mode = "protected_document", .managed_encryption = grants }, .{});
+    }
+    if (create.columns.len == 0 or create.columns.len > 64) return error.UnsupportedSqlShape;
+    var properties: std.json.ObjectMap = .empty;
+    var required: std.ArrayList([]const u8) = .empty;
+    for (create.columns) |column| {
+        if (limits.checkpoint) |check| try check(limits.checkpoint_context);
+        if (column.nullable or column.default_expression != null or column.generated_expression != null or column.sequence != null or
+            column.references != null or column.named_type != null or column.enum_view != null or column.domain_view != null or column.numeric_modifier != null) return error.UnsupportedSqlShape;
+        const kind: []const u8 = switch (column.type) {
+            .string => if (column.element_type == .text) "keyword" else return error.UnsupportedSqlShape,
+            .integer => if (column.element_type == .int64) "integer" else return error.UnsupportedSqlShape,
+            .boolean => if (column.element_type == .boolean) "boolean" else return error.UnsupportedSqlShape,
+            .bytea => if (column.element_type == null) "blob" else return error.UnsupportedSqlShape,
+            else => return error.UnsupportedSqlShape,
+        };
+        if (properties.contains(column.name)) return error.DuplicateSqlColumn;
+        var property: std.json.Value = .{ .object = .empty };
+        try property.object.put(a, "type", .{ .string = kind });
+        try properties.put(a, column.name, property);
+        try required.append(a, column.name);
+    }
+    return std.json.Stringify.valueAlloc(alloc, .{
+        .storage_mode = "protected_relational",
+        .version = @as(u32, 1),
+        .default_type = "row",
+        .managed_encryption = grants,
+        .document_schemas = .{ .row = .{ .schema = .{ .type = "object", .properties = std.json.Value{ .object = properties }, .required = required.items, .additionalProperties = false } } },
+    }, .{});
+}
+
+test "SQL managed table creation emits an explicit enrollment only for its native owner" {
+    const a = std.testing.allocator;
+    const grants = "'{\"field\":\"notes\",\"read_role\":\"r\",\"write_role\":\"w\",\"decrypt_role\":\"d\"}'";
+    const options = " WITH (antfly.storage_mode='protected_relational', antfly.managed_encryption=" ++ grants ++ ")";
+    const compiler = @import("compiler.zig");
+    var table = try compiler.compile(a, "CREATE TABLE entries(n BIGINT NOT NULL, label TEXT NOT NULL, active BOOLEAN NOT NULL, notes BYTEA NOT NULL)" ++ options, .{});
+    defer table.deinit();
+    const encoded = try createSchemaAlloc(a, table.statement.create_table);
+    defer a.free(encoded);
+    var schema = try std.json.parseFromSlice(std.json.Value, a, encoded, .{});
+    defer schema.deinit();
+    try std.testing.expectEqualStrings("protected_relational", schema.value.object.get("storage_mode").?.string);
+    try std.testing.expectEqualStrings("notes", schema.value.object.get("managed_encryption").?.object.get("field").?.string);
+    const properties = schema.value.object.get("document_schemas").?.object.get("row").?.object.get("schema").?.object.get("properties").?.object;
+    try std.testing.expectEqualStrings("blob", properties.get("notes").?.object.get("type").?.string);
+    var unused: u8 = 0;
+    const ordinary: catalog.Backend = .{ .ptr = &unused, .vtable = undefined };
+    try std.testing.expectError(error.UnsupportedSqlExecution, execute(.{ .result = a, .scratch = a }, ordinary, table.statement));
+    inline for (.{ "INTEGER NOT NULL", "BIGINT", "TEXT NOT NULL DEFAULT 'x'", "UUID NOT NULL" }) |definition| {
+        var invalid = try compiler.compile(a, "CREATE TABLE invalid(value " ++ definition ++ ", notes BYTEA NOT NULL)" ++ options, .{});
+        defer invalid.deinit();
+        try std.testing.expectError(error.UnsupportedSqlShape, createSchemaAlloc(a, invalid.statement.create_table));
+    }
+    try std.testing.expectError(error.InvalidSqlSyntax, compiler.compile(a, "CREATE TABLE invalid() WITH (antfly.storage_mode='protected_document')", .{}));
+    try std.testing.expectError(error.UnsupportedSqlShape, compiler.compile(a, "CREATE TABLE IF NOT EXISTS entries(notes BYTEA NOT NULL)" ++ options, .{}));
+}
+
 /// Definitions are borrowed from the request's pinned catalog cut in LIKE
 /// order. Only declarations enter the destination; physical layouts, policies,
 /// generation state and counters are owned by ordinary native publication.
@@ -441,6 +562,10 @@ pub fn createSchemaFromDefinitionsAlloc(alloc: std.mem.Allocator, create: ast.Cr
 }
 
 pub fn createSchemaFromDefinitionsAndSequencesAlloc(alloc: std.mem.Allocator, create: ast.CreateTable, definitions: []const std.json.Value, sequences: []const @import("../system_catalog/column_sequences.zig").Creation, limits: @import("immutable_plan.zig").Limits) anyerror![]u8 {
+    if (create.managed_encryption) |policy| {
+        if (definitions.len != 0 or sequences.len != 0) return error.UnsupportedSqlExecution;
+        return managedSchemaAlloc(alloc, create, policy, limits);
+    }
     if (create.partition_of != null) return error.UnsupportedSqlExecution;
     // Physical row layout is independent of relation lifetime. The DDL
     // backend, rather than this schema encoder, owns lifetime admission.
@@ -686,7 +811,8 @@ pub fn columnProperty(alloc: std.mem.Allocator, column: ast.Column, nullable: bo
         try std.json.Stringify.valueAlloc(alloc, .{
             .type = switch (column.type) {
                 .void => return error.SqlInvalidTableDefinition,
-                .enumeration, .bytea => return error.UnsupportedSqlShape,
+                .enumeration => unreachable,
+                .bytea => "blob",
                 .array => "sql_array",
                 .numrange => "numrange",
                 .daterange => "daterange",

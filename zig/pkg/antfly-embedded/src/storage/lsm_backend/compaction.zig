@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const run_reads = @import("run_reads.zig");
 const byte_copy = @import("../../common/byte_copy.zig");
 const work_budget = @import("work_budget.zig");
 const lsm_table_file = @import("../lsm/table_file.zig");
@@ -4886,6 +4887,7 @@ fn buildCompactedRunsFromSnapshots(
     const BuildBackend = struct {
         allocator: std.mem.Allocator,
         storage: @TypeOf(backend.storage),
+        protected_run_reads: ?*run_reads.View,
         root_dir: @TypeOf(backend.root_dir),
         options: @TypeOf(backend.options),
         // Unlocked builders borrow the live owner signal until they rejoin
@@ -4896,6 +4898,7 @@ fn buildCompactedRunsFromSnapshots(
     var build_backend = BuildBackend{
         .allocator = backend.allocator,
         .storage = backend.storage,
+        .protected_run_reads = run_reads.view(backend),
         .root_dir = backend.root_dir,
         .options = backend.options,
         .owner_stop = optionalMergeStop(backend),
@@ -4940,6 +4943,7 @@ pub fn buildRunsFromStateBorrowedWithReservedIds(
     const BuildBackend = struct {
         allocator: std.mem.Allocator,
         storage: @TypeOf(backend.storage),
+        protected_run_reads: ?*run_reads.View,
         root_dir: @TypeOf(backend.root_dir),
         options: @TypeOf(backend.options),
         next_run_id: u64,
@@ -4947,6 +4951,7 @@ pub fn buildRunsFromStateBorrowedWithReservedIds(
     var build_backend = BuildBackend{
         .allocator = backend.allocator,
         .storage = backend.storage,
+        .protected_run_reads = run_reads.view(backend),
         .root_dir = backend.root_dir,
         .options = backend.options,
         .next_run_id = reserved_run_id_start,
@@ -4997,6 +5002,7 @@ pub fn buildRunsFromStatesBorrowedWithReservedIds(
     const BuildBackend = struct {
         allocator: std.mem.Allocator,
         storage: @TypeOf(backend.storage),
+        protected_run_reads: ?*run_reads.View,
         root_dir: @TypeOf(backend.root_dir),
         options: @TypeOf(backend.options),
         next_run_id: u64,
@@ -5004,6 +5010,7 @@ pub fn buildRunsFromStatesBorrowedWithReservedIds(
     var build_backend = BuildBackend{
         .allocator = backend.allocator,
         .storage = backend.storage,
+        .protected_run_reads = run_reads.view(backend),
         .root_dir = backend.root_dir,
         .options = backend.options,
         .next_run_id = reserved_run_id_start,
@@ -6648,6 +6655,67 @@ pub fn makePersistedRunsFromSelectedRuns(comptime BackendType: type, backend: *B
 // newest-first inputs; concatenate each group's disjoint files lazily.
 const persisted_merge_fan_in = 64;
 
+/// A forward merge consumes every block, unlike GC and point reads. Reserve
+/// up to 1 MiB per merge across all inputs without evicting serving data.
+/// If the optional reservation or allocation fails, use ordinary reads.
+const MergeReadBudget = struct {
+    memory: []u8 = &.{},
+    credit: ?resource_manager_mod.Reservation = null,
+
+    const limit = 1024 * 1024;
+    const per_stream = 128 * 1024;
+
+    // Estimate from the already decoded index in O(1) per cursor. At high
+    // fan-in, equal shares can be smaller than even one physical block.
+    // Give fewer streams a usable pair instead of funding no joined reads.
+    fn capacity(cursor: *const PersistedRunCursor, share: usize) usize {
+        const blocks = cursor.index.blocks;
+        const successor = cursor.series_next < cursor.series.len;
+        if (blocks.len < 2) return if (successor) share else 0;
+        const first = blocks[0].window;
+        const pair = first.physicalLen() +| blocks[1].window.physicalLen();
+        const target = if (pair <= per_stream) @max(share, pair) else share;
+        if (successor) return target;
+        if (blocks.len == 2 and pair > per_stream) return 0;
+        const last = blocks[blocks.len - 1].window;
+        const span = (last.physicalRelativeOffset() -| first.physicalRelativeOffset()) +| last.physicalLen();
+        return @min(target, span);
+    }
+
+    fn acquire(backend: anytype, cursors: []PersistedRunCursor) MergeReadBudget {
+        if (comptime !@hasField(@TypeOf(backend.options), "resource_manager")) return .{};
+        const manager = backend.options.resource_manager orelse return .{};
+        if (!manager.lsm_merge_reads or cursors.len == 0) return .{};
+        std.debug.assert(cursors.len <= persisted_merge_fan_in);
+        var sizes: [persisted_merge_fan_in]usize = undefined;
+        var total: usize = 0;
+        for (cursors, 0..) |*cursor, i| {
+            const remaining = limit - total;
+            const share = @min(per_stream, remaining / (cursors.len - i));
+            const wanted = capacity(cursor, share);
+            sizes[i] = if (wanted <= remaining) wanted else 0;
+            total += sizes[i];
+        }
+        if (total == 0) return .{};
+        var credit = manager.tryReserveOptional(.lsm_table_builder_working_set, total) orelse return .{};
+        const memory = backend.allocator.alloc(u8, total) catch {
+            credit.release();
+            return .{};
+        };
+        var offset: usize = 0;
+        for (cursors, sizes[0..cursors.len]) |*cursor, size| {
+            cursor.read_window.buffer = memory[offset..][0..size];
+            offset += size;
+        }
+        return .{ .memory = memory, .credit = credit };
+    }
+
+    fn deinit(self: *MergeReadBudget, allocator: std.mem.Allocator) void {
+        allocator.free(self.memory);
+        if (self.credit) |*credit| credit.release();
+    }
+};
+
 fn persistedMergeIoEstimate(input_bytes: u64, inputs: usize) u64 {
     var streams = inputs;
     var bytes = input_bytes +| input_bytes;
@@ -6764,12 +6832,45 @@ fn makePersistedRunsFromSelectedRunsWithForegroundPolicy(
 ) !std.ArrayListUnmanaged(Run) {
     if (window_runs.len > persisted_merge_fan_in)
         return makeBoundedPersistedRuns(BackendType, backend, window_runs, output_level, drop_tombstones, yield_for_foreground_queries);
+    return mergeRunWindow(BackendType, backend, run_reads.storage(backend).?, window_runs, output_level, drop_tombstones, yield_for_foreground_queries, null);
+}
+
+pub const SplitRange = union(enum) {
+    left: []const u8,
+    right: []const u8,
+
+    fn contains(self: SplitRange, key: []const u8) bool {
+        return switch (self) {
+            .left => |bound| byte_copy.orderBytes(key, bound) == .lt,
+            .right => |bound| byte_copy.orderBytes(key, bound) != .lt,
+        };
+    }
+};
+
+/// Read under the parent's scope and publish directly under the child's.
+pub fn copySplitRun(backend: anytype, input_storage: @import("storage_io.zig").Storage, run: *Run, range: ?SplitRange) !std.ArrayListUnmanaged(Run) {
+    const inputs = [_]*Run{run};
+    return mergeRunWindow(@TypeOf(backend.*), backend, input_storage, &inputs, run.level, false, false, range);
+}
+
+fn mergeRunWindow(
+    comptime BackendType: type,
+    backend: *BackendType,
+    input_storage: @import("storage_io.zig").Storage,
+    window_runs: anytype,
+    output_level: u32,
+    drop_tombstones: bool,
+    yield_for_foreground_queries: bool,
+    range: ?SplitRange,
+) !std.ArrayListUnmanaged(Run) {
     if (comptime @hasField(BackendType, "merge_inputs_observed"))
         backend.merge_inputs_observed = @max(backend.merge_inputs_observed, window_runs.len);
     const allocator = backend.allocator;
     try checkPersistedMergeActive(backend, yield_for_foreground_queries);
     const expected_entries = countRunPtrEntries(window_runs);
 
+    var read_budget: MergeReadBudget = .{};
+    defer read_budget.deinit(allocator);
     var cursors = try allocator.alloc(PersistedRunCursor, window_runs.len);
     var initialized_cursors: usize = 0;
     defer {
@@ -6778,11 +6879,11 @@ fn makePersistedRunsFromSelectedRunsWithForegroundPolicy(
     }
     for (window_runs, 0..) |input, i| {
         cursors[i] = if (@TypeOf(input) == PersistedMergeGroup)
-            try PersistedRunCursor.initSeries(allocator, backend.storage.?, input.pointers)
+            try PersistedRunCursor.initSeries(allocator, input_storage, input.pointers)
         else cursor: {
             const run = inputRun(input);
             const path = run.path orelse return error.RunStateUnavailable;
-            const cursor = try PersistedRunCursor.init(allocator, backend.storage.?, path);
+            const cursor = try PersistedRunCursor.init(allocator, input_storage, path);
             break :cursor cursor;
         };
         initialized_cursors += 1;
@@ -6791,6 +6892,7 @@ fn makePersistedRunsFromSelectedRunsWithForegroundPolicy(
         }
     }
 
+    read_budget = MergeReadBudget.acquire(backend, cursors);
     var runs = std.ArrayListUnmanaged(Run).empty;
     errdefer discardOutputRuns(BackendType, backend, &runs);
     var output: PersistedOutputRunBuilder(BackendType) = undefined;
@@ -6814,7 +6916,7 @@ fn makePersistedRunsFromSelectedRunsWithForegroundPolicy(
             next_check = consumed_entries +| 256;
         }
         const winner = (try cursors[winner_source].currentEntry()) orelse return error.InvalidTableFile;
-        if (drop_tombstones and winner.tombstone) {
+        if ((drop_tombstones and winner.tombstone) or (if (range) |split| !split.contains(winner.key) else false)) {
             consumed_entries += try heap.advanceTopSourcesAtKey(winner);
             continue;
         }
@@ -6873,7 +6975,7 @@ fn makePersistedRunsFromSelectedRunsWithForegroundPolicy(
         output_active = false;
         runs.appendAssumeCapacity(run);
     }
-    if (runs.items.len == 0 and !drop_tombstones) return error.EmptyRun;
+    if (runs.items.len == 0 and !drop_tombstones and range == null) return error.EmptyRun;
     if (consumed_entries != expected_entries) return error.InvalidTableFile;
     if (countRunEntries(runs.items) != emitted_entries) return error.InvalidTableFile;
     normalizeL0Publication(runs.items);
@@ -7002,7 +7104,7 @@ fn PersistedOutputRunBuilder(comptime BackendType: type) type {
                     self.output_ticket = try queue.create(path);
                 }
             }
-            try self.writer.initInPlace(
+            try self.writer.initWithProtection(
                 backend.storage.?,
                 backend.allocator,
                 backend.root_dir.?,
@@ -7014,6 +7116,7 @@ fn PersistedOutputRunBuilder(comptime BackendType: type) type {
                 backend.options.table_prefix_extractor,
                 backend.options.resource_manager,
                 .cold_sequential,
+                run_reads.protection(backend),
             );
             self.writer_active = true;
         }
@@ -7127,6 +7230,7 @@ fn PersistedOutputRunBuilder(comptime BackendType: type) type {
 pub const PendingTombstoneReconcile = struct {
     handle: Directory.Handle,
     account: *@import("memory_account.zig").Account,
+    index_reader: ?repository_mod.RunIndexReader = null,
     footer: ?lsm_table_file.Footer = null,
     cursor: ?PersistedRunCursor = null,
     state_cursor: State.EntryCursor = .{},
@@ -7163,15 +7267,17 @@ pub const PendingTombstoneReconcile = struct {
         if (credits == 0 or !work_budget.before(deadline)) return false;
         if (run.path) |path| {
             if (self.footer == null) {
-                self.footer = try repository_mod.loadRunFooterWithStorage(backend.storage.?, allocator, path);
+                if (self.index_reader == null)
+                    self.index_reader = try repository_mod.RunIndexReader.open(run_reads.storage(backend).?, allocator, path);
+                self.footer = try self.index_reader.?.loadFooter();
                 if (self.footer.?.entry_count != run.entry_count) return error.InvalidTableFile;
                 return false;
             }
             if (self.cursor == null) {
                 const footer = self.footer.?;
-                const metadata = try backend.storage.?.readFileRangeAlloc(allocator, path, footer.metadata_offset, footer.metadata_len);
-                defer allocator.free(metadata);
-                self.cursor = try PersistedRunCursor.initWithIndex(allocator, backend.storage.?, path, try lsm_table_file.decodeSequentialIndexFromFooterAlloc(allocator, footer, metadata));
+                self.cursor = try PersistedRunCursor.initFromFooter(&self.index_reader.?, footer);
+                self.index_reader.?.deinit();
+                self.index_reader = null;
                 if (self.cursor.?.index.entry_count != run.entry_count) return error.InvalidTableFile;
                 return false; // Index admission/I/O owns a separate quantum.
             }
@@ -7213,6 +7319,7 @@ pub const PendingTombstoneReconcile = struct {
         return true;
     }
     fn releaseContents(self: *@This(), backend: anytype) void {
+        if (self.index_reader) |*reader| reader.deinit();
         if (self.cursor) |*cursor| cursor.deinit();
         if (self.budget) |*budget| budget.deinit();
         self.handle.release(backend.allocator);
@@ -7366,6 +7473,7 @@ pub fn reconcileTombstonesStep(backend: anytype) anyerror!bool {
 }
 
 const PersistedRunCursor = struct {
+    read_window: @import("merge_read_window.zig") = .{},
     allocator: std.mem.Allocator,
     reader: @import("storage_io.zig").ColdSequentialReader,
     index: lsm_table_file.SequentialTableIndex,
@@ -7405,21 +7513,22 @@ const PersistedRunCursor = struct {
         storage: @import("storage_io.zig").Storage,
         path: []const u8,
     ) !PersistedRunCursor {
-        return initWithIndex(allocator, storage, path, try repository_mod.loadRunSequentialTableIndexAllocWithStorage(storage, allocator, path));
+        var input = try repository_mod.RunIndexReader.open(storage, allocator, path);
+        defer input.deinit();
+        return initFromFooter(&input, try input.loadFooter());
     }
 
-    /// Consumes the index on both success and failure.
-    fn initWithIndex(allocator: std.mem.Allocator, storage: @import("storage_io.zig").Storage, path: []const u8, owned_index: lsm_table_file.SequentialTableIndex) !PersistedRunCursor {
-        var index = owned_index;
+    fn initFromFooter(input: *repository_mod.RunIndexReader, footer: lsm_table_file.Footer) !PersistedRunCursor {
+        const allocator = input.allocator;
+        var index = try input.loadIndex(lsm_table_file.SequentialTableIndex, footer);
         errdefer index.deinit(allocator);
         // Run snapshots pin immutable paths through output publication. Keep
         // input descriptors window-scoped: per-compaction capacity estimates
         // cannot prevent two jobs from collectively exhausting the node pool
         // while both still need to open another input or output.
-        const reader = try storage.beginWindowedColdRead(allocator, path);
         return .{
             .allocator = allocator,
-            .reader = reader,
+            .reader = try input.takeDataReader(),
             .index = index,
             .position = if (index.entry_count > 0) 0 else null,
         };
@@ -7441,6 +7550,8 @@ const PersistedRunCursor = struct {
             next.series = self.series;
             next.series_next = self.series_next + 1;
             next.series_storage = self.series_storage;
+            // Reuse the scratch, never the cached offsets from another run.
+            next.read_window.buffer = self.read_window.buffer;
             self.deinit();
             self.* = next;
         }
@@ -7494,12 +7605,13 @@ const PersistedRunCursor = struct {
             self.allocator.free(bytes);
             self.loaded_bytes = null;
         }
-        const payload = try self.reader.readRangeAlloc(
+        const borrowed = try self.read_window.read(&self.reader, self.index.entry_data_start, self.index.blocks, self.block_index);
+        const payload = borrowed orelse try self.reader.readRangeAlloc(
             self.allocator,
             @as(u64, @intCast(self.index.entry_data_start)) + window.physicalRelativeOffset(),
             window.physicalLen(),
         );
-        defer self.allocator.free(payload);
+        defer if (borrowed == null) self.allocator.free(payload);
         self.loaded_bytes = try lsm_table_file.decodeBlockPayloadAlloc(
             self.allocator,
             window.compression,
@@ -7791,7 +7903,7 @@ fn estimatedCompactionOutputEntries(window_runs: anytype, target_bytes: usize) u
 
 fn ensureRunStateForBackend(comptime BackendType: type, backend: *BackendType, run: *Run) !*const State {
     if (@hasField(BackendType, "storage")) {
-        if (backend.storage) |storage| return try run.ensureStateWithStorage(backend.allocator, storage);
+        if (run_reads.storage(backend)) |storage| return try run.ensureStateWithStorage(backend.allocator, storage);
     }
     return try run.ensureState(backend.allocator);
 }
@@ -8014,7 +8126,7 @@ pub fn makeRunAtLevel(comptime BackendType: type, backend: *BackendType, state: 
     errdefer if (run.bloom_filter) |*filter| filter.deinit(backend.allocator);
 
     if (backend.root_dir != null) {
-        run.path = try repository_mod.persistRunFileWithStorageAccountedOptions(
+        run.path = try repository_mod.persistRunFileWithProtection(
             backend.storage.?,
             backend.allocator,
             backend.root_dir.?,
@@ -8025,6 +8137,7 @@ pub fn makeRunAtLevel(comptime BackendType: type, backend: *BackendType, state: 
             backend.options.resource_manager,
             .cold_sequential,
             physicalRunFileLimit(BackendType, backend),
+            run_reads.protection(backend),
         );
         if (run.state) |*persisted_state| persisted_state.deinit(backend.allocator);
         run.state = null;
@@ -8068,7 +8181,7 @@ fn makeRunFromSortedTableEntriesAtLevel(comptime BackendType: type, backend: *Ba
     errdefer backend.allocator.free(largest_key);
 
     var writer: repository_mod.StreamingRunFileWriter = undefined;
-    try writer.initInPlace(
+    try writer.initWithProtection(
         backend.storage.?,
         backend.allocator,
         backend.root_dir.?,
@@ -8080,6 +8193,7 @@ fn makeRunFromSortedTableEntriesAtLevel(comptime BackendType: type, backend: *Ba
         backend.options.table_prefix_extractor,
         backend.options.resource_manager,
         .cold_sequential,
+        run_reads.protection(backend),
     );
     var writer_active = true;
     errdefer if (writer_active) writer.deinit();
@@ -8625,6 +8739,94 @@ const PersistedBoundsTestBackend = struct {
         .max_run_file_bytes = 4 * 1024 * 1024,
     },
 };
+
+test "persisted merge verifies prefetched compressed blocks individually" {
+    const a = std.testing.allocator;
+    var memory = @import("storage_io.zig").MemoryStorage.init(a);
+    defer memory.deinit();
+    const storage = memory.storage();
+    const value = try a.alloc(u8, lsm_table_file.default_block_size);
+    defer a.free(value);
+    @memset(value, 'v');
+    const encoded = try lsm_table_file.encodeAlloc(a, &.{
+        .{ .key = "a", .value = value },
+        .{ .key = "b", .value = value },
+    });
+    defer a.free(encoded);
+    const path = "/runs/merge-window.tbl";
+    try storage.writeFileAbsolute(path, encoded);
+    var cursor = try PersistedRunCursor.init(a, storage, path);
+    defer cursor.deinit();
+    var buffer: [128 * 1024]u8 = undefined;
+    cursor.read_window.buffer = &buffer;
+    try std.testing.expectEqual(2, cursor.index.blocks.len);
+    const one = cursor.index.blocks[0].window;
+    const two = cursor.index.blocks[1].window;
+    try std.testing.expect(one.compression != .none);
+    const first = (try cursor.currentEntry()).?;
+    try std.testing.expectEqualSlices(u8, value, first.value);
+    try std.testing.expectEqual(one.physicalLen() + two.physicalLen(), cursor.read_window.loaded);
+    // Corrupt only the read-ahead bytes. The next block must still go
+    // through its own checksum before decoding or exposing a key.
+    buffer[one.physicalLen()] ^= 1;
+    try cursor.advance();
+    try std.testing.expectError(error.TableBlockChecksumMismatch, cursor.currentEntry());
+}
+
+test "persisted merge read budget respects aggregate limits and releases on allocation failure" {
+    var budgets = resource_manager_mod.Options.defaultBudgets();
+    const slice = resource_manager_mod.Slice.lsm_table_builder_working_set;
+    budgets[@backingInt(slice)] = .{ .soft_limit_bytes = 1024 * 1024, .hard_limit_bytes = 2 * 1024 * 1024 };
+    var manager = resource_manager_mod.ResourceManager.init(.{ .budgets = budgets });
+    defer manager.deinit(std.testing.allocator);
+    manager.lsm_merge_reads = true;
+    var backend: PersistedBoundsTestBackend = .{ .allocator = std.testing.allocator, .storage = null };
+    backend.options.resource_manager = &manager;
+    const block_size = lsm_table_file.default_block_size;
+    var blocks: [2]lsm_table_file.SequentialTableIndex.Block = undefined;
+    for (&blocks, 0..) |*block, i| block.* = .{
+        .window = .{ .relative_offset = @intCast(i * block_size), .len = block_size },
+        .entry_count = 1,
+    };
+    const cursor = PersistedRunCursor{
+        .allocator = backend.allocator,
+        .reader = undefined,
+        .index = .{ .entry_data_start = 0, .entry_count = 2, .blocks = &blocks },
+    };
+    var single = [_]PersistedRunCursor{cursor};
+    single[0].index.blocks = blocks[0..1];
+    var unused = MergeReadBudget.acquire(&backend, &single);
+    defer unused.deinit(backend.allocator);
+    try std.testing.expectEqual(0, unused.memory.len);
+    var small = [_]PersistedRunCursor{cursor};
+    {
+        var inputs: [persisted_merge_fan_in]PersistedRunCursor = @splat(cursor);
+        var full = MergeReadBudget.acquire(&backend, &inputs);
+        defer full.deinit(backend.allocator);
+        try std.testing.expectEqual(1024 * 1024, full.memory.len);
+        try std.testing.expectEqual(full.memory.len, manager.sliceStats(slice).used_bytes);
+        var used: usize = 0;
+        for (&inputs) |*input| {
+            const buf = input.read_window.buffer;
+            if (buf.len == 0) continue;
+            try std.testing.expectEqual(2 * block_size, buf.len);
+            try std.testing.expect(buf.ptr == full.memory[used..].ptr);
+            used += buf.len;
+        }
+        try std.testing.expectEqual(full.memory.len, used);
+        var declined = MergeReadBudget.acquire(&backend, &small);
+        defer declined.deinit(backend.allocator);
+        try std.testing.expectEqual(0, declined.memory.len);
+        try std.testing.expectEqual(0, manager.sliceStats(slice).soft_limit_events);
+    }
+    try std.testing.expectEqual(0, manager.sliceStats(slice).used_bytes);
+    var fail = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    backend.allocator = fail.allocator();
+    var declined = MergeReadBudget.acquire(&backend, &small);
+    defer declined.deinit(backend.allocator);
+    try std.testing.expectEqual(0, declined.memory.len);
+    try std.testing.expectEqual(0, manager.sliceStats(slice).used_bytes);
+}
 
 test "persisted merge bounds output reservation by entry limit" {
     const a = std.testing.allocator;

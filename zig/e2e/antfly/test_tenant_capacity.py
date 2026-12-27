@@ -346,9 +346,9 @@ def test_outage_covers_non_coprime_populations(monkeypatch):
 @pytest.fixture
 def controller(tmp_path):
     from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
 
-    key = Ed25519PrivateKey.generate()
+    key = MLDSA87PrivateKey.generate()
     public = tmp_path / "operator.pem"
     public.write_bytes(
         key.public_key().public_bytes(
@@ -361,7 +361,9 @@ def controller(tmp_path):
     def sign(path, obj):
         data = json.dumps(obj).encode()
         path.write_bytes(data)
-        Path(str(path) + ".sig").write_bytes(key.sign(data))
+        Path(str(path) + ".sig").write_bytes(
+            key.sign(data, context=obj["kind"].encode("ascii"))
+        )
 
     sign(
         placement,
@@ -438,7 +440,7 @@ def test_deployment_gate(controller, tmp_path, monkeypatch, capsys):
     from types import SimpleNamespace
 
     from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
     from tenant_qualification import main as check_release
     from tenant_qualification import verify
 
@@ -452,7 +454,7 @@ def test_deployment_gate(controller, tmp_path, monkeypatch, capsys):
             "inventory": pinned_inventory,
         },
     )
-    key = Ed25519PrivateKey.generate()
+    key = MLDSA87PrivateKey.generate()
     private = tmp_path / "measure.pem"
     private.write_bytes(
         key.private_bytes(
@@ -689,7 +691,9 @@ def test_deployment_gate(controller, tmp_path, monkeypatch, capsys):
     def replace_report(obj):
         data = json.dumps(obj).encode()
         report.write_bytes(data)
-        Path(str(report) + ".sig").write_bytes(key.sign(data))
+        Path(str(report) + ".sig").write_bytes(
+            key.sign(data, context=obj["kind"].encode("ascii"))
+        )
 
     for key_name in ("outages", "passes"):
         replace_report({**result, key_name: result[key_name][:-1]})
@@ -737,10 +741,10 @@ def test_deployment_gate(controller, tmp_path, monkeypatch, capsys):
 def test_controller_cli_requires_complete_challenge_bound_log(tmp_path, monkeypatch):
     import tenant_controller
     from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
 
     monkeypatch.chdir(tmp_path)
-    key = Ed25519PrivateKey.generate()
+    key = MLDSA87PrivateKey.generate()
     Path("signer.pem").write_bytes(
         key.private_bytes(
             serialization.Encoding.PEM,
@@ -823,3 +827,23 @@ def test_controller_cli_requires_complete_challenge_bound_log(tmp_path, monkeypa
         for i, host in enumerate("abcde")
     ]
     assert controller.verify_outages(events, observations)["revision"] == "rev1"
+
+
+def test_tenant_evidence_binds_expected_kind(tmp_path):
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
+    import tenant_evidence
+
+    key = MLDSA87PrivateKey.generate()
+    path = tmp_path / "inventory.json"
+    kind = tenant_evidence.kind("placement")
+    tenant_evidence.write_record(path, {"kind": kind}, key)
+    signature = Path(str(path) + ".sig")
+    assert len(signature.read_bytes()) == 4627
+    tenant_evidence.signed_record(key.public_key(), path, kind)
+    signature.write_bytes(
+        key.sign(
+            path.read_bytes(), context=tenant_evidence.kind("outages").encode("ascii")
+        )
+    )
+    with pytest.raises(ValueError, match="signature rejected"):
+        tenant_evidence.signed_record(key.public_key(), path, kind)

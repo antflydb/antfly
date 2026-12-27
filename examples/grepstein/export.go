@@ -257,7 +257,13 @@ func exportRecord(ctx context.Context, client *http.Client, tableURL string, pro
 		// Reuse only intact units. A crash can leave a receipt whose data
 		// was never made durable, and operators can resume after disk loss.
 		units, openErr := os.Open(path + ".jsonl")
-		if openErr == nil {
+		if openErr == nil && p.units == correctedUnits {
+			// Revocations and comparisons can change without a new candidate
+			// generation. Stream the record through the current gate again.
+			if err := units.Close(); err != nil {
+				return err
+			}
+		} else if openErr == nil {
 			hash := sha256.New()
 			_, copyErr := io.Copy(hash, units)
 			closeErr := units.Close()

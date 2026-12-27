@@ -15,7 +15,7 @@
 
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["requests>=2.31", "cryptography>=42"]
+# dependencies = ["requests>=2.31", "cryptography>=51"]
 # ///
 """Reissue current grants on a private recovery target using an issuer-signed list."""
 
@@ -34,7 +34,12 @@ import requests
 TABLE = "tenant_grants"
 FORMAT = "antfly-grant-recovery-v1"
 LIVE_FORMAT = "antfly-grant-recovery-live-v1"
-PROOF_DOMAIN = b"antfly-grant-current-v1\x00"
+MANIFEST_CONTEXT = b"antfly-grant-recovery-v1"
+PROOF_CONTEXT = b"antfly-grant-current-v1"
+SIGNATURE_BYTES = 4627
+DIGEST_BYTES = hashlib.sha256().digest_size
+NONCE_BYTES = 32
+CHALLENGE_BYTES = DIGEST_BYTES + NONCE_BYTES
 
 
 def unique_object(pairs):
@@ -65,18 +70,22 @@ def check_expiry(expiry):
         raise ValueError("expired recovery manifest")
 
 
-def issuer_key(public_key):
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-    from cryptography.hazmat.primitives.serialization import load_pem_public_key
+def require_issuer_key(key):
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PublicKey
 
-    key = load_pem_public_key(public_key)
-    if not isinstance(key, Ed25519PublicKey):
-        raise TypeError("expected an Ed25519 issuer key")
+    if not isinstance(key, MLDSA87PublicKey):
+        raise TypeError("expected an ML-DSA-87 issuer key")
     return key
 
 
+def issuer_key(public_key):
+    from cryptography.hazmat.primitives.serialization import load_pem_public_key
+
+    return require_issuer_key(load_pem_public_key(public_key))
+
+
 def verify_manifest(raw, signature, public_key):
-    issuer_key(public_key).verify(signature, raw)
+    issuer_key(public_key).verify(signature, raw, context=MANIFEST_CONTEXT)
     return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
 
 
@@ -98,6 +107,12 @@ def prepare(
         )
     ):
         raise ValueError("use an HTTPS API root or loopback")
+    # Epoch zero is the default for grants predating an explicit recovery
+    # epoch. A valid issuer signature must never reauthorize that default.
+    if not integer(epoch) or not epoch:
+        raise ValueError("expected a fresh grant epoch")
+    if not integer(table_id) or not table_id:
+        raise ValueError("expected a positive grant table ID")
     if set(manifest) != {
         "format",
         "api_root",
@@ -110,7 +125,6 @@ def prepare(
         or manifest["api_root"] != base
         or not integer(manifest["table_id"])
         or manifest["table_id"] != table_id
-        or not table_id
         or not integer(manifest["grant_epoch"])
         or manifest["grant_epoch"] != epoch
         or not isinstance(manifest["grants"], list)
@@ -208,8 +222,6 @@ def collect(session, manifest, base, table_id, epoch):
 
 def issue(proposal, decisions, base, table_id, epoch):
     """The target supplies only concurrency preconditions, never permissions."""
-    if not epoch:
-        raise ValueError("expected a fresh grant epoch")
     versions = prepare(proposal, base, table_id, epoch, allow_identities=True)
     allowed = prepare(decisions, base, table_id, epoch, collect_versions=True)
     if allowed.keys() - versions.keys():
@@ -230,14 +242,20 @@ def write_private(path, data):
         output.write(data)
 
 
+def require_signing_key(key):
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
+
+    if not isinstance(key, MLDSA87PrivateKey):
+        raise TypeError("expected an ML-DSA-87 signing key")
+    return key
+
+
 def signing_key(key_path):
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
-    key = load_pem_private_key(key_path.read_bytes(), password=None)
-    if not isinstance(key, Ed25519PrivateKey):
-        raise TypeError("expected an Ed25519 signing key")
-    return key
+    return require_signing_key(
+        load_pem_private_key(key_path.read_bytes(), password=None)
+    )
 
 
 def sign_decisions(proposal, decisions, key_path, output, target):
@@ -246,7 +264,7 @@ def sign_decisions(proposal, decisions, key_path, output, target):
 
     manifest = issue(read(proposal), read(decisions), *target)
     raw = json.dumps(manifest, allow_nan=False, indent=2).encode()
-    signature = signing_key(key_path).sign(raw)
+    signature = signing_key(key_path).sign(raw, context=MANIFEST_CONTEXT)
     write_private(output, raw)
     write_private(Path(str(output) + ".sig"), signature)
 
@@ -308,6 +326,9 @@ def reissue(session, manifest, base, table_id, epoch, *, check_current=None):
 
 
 def check_authority(url, key, digest):
+    require_issuer_key(key)
+    if len(digest) != DIGEST_BYTES:
+        raise ValueError("expected a SHA-256 manifest digest")
     # Never forward operator credentials or environment authentication.
     root = urlsplit(url)
     if (
@@ -321,16 +342,22 @@ def check_authority(url, key, digest):
         )
     ):
         raise ValueError("expected an HTTPS issuer URL or loopback")
-    challenge = digest + secrets.token_bytes(32)
+    challenge = digest + secrets.token_bytes(NONCE_BYTES)
     started = time.monotonic()
     with requests.Session() as session:
         session.trust_env = False
         with session.post(
             url, data=challenge, timeout=5, allow_redirects=False, stream=True
         ) as reply:
-            if reply.status_code != 200 or reply.headers.get("Content-Length") != "64":
+            if (
+                reply.status_code != 200
+                or "Transfer-Encoding" in reply.headers
+                or reply.headers.get("Content-Length") != str(SIGNATURE_BYTES)
+            ):
                 raise RuntimeError("issuer has not confirmed the current authorization")
-            key.verify(reply.raw.read(64), PROOF_DOMAIN + challenge)
+            key.verify(
+                reply.raw.read(SIGNATURE_BYTES), challenge, context=PROOF_CONTEXT
+            )
     if time.monotonic() - started > 5:
         raise RuntimeError("issuer response took too long")
 
@@ -350,15 +377,21 @@ def apply_signed(
     digest = hashlib.sha256(raw).digest()
     key = issuer_key(public)
 
-    def current():
+    def check_files():
         if (
             signature_path.read_bytes() != signature
             or manifest_path.read_bytes() != raw
             or key_path.read_bytes() != public
         ):
             raise RuntimeError("issuer records changed, keep the destination closed")
+
+    def current():
+        check_files()
         if live:
             check_authority(authority_url, key, digest)
+            # The issuer round trip can overlap a locally published
+            # withdrawal, even on the last check of an idempotent retry.
+            check_files()
 
     if live:
         # Only this path may consume the live envelope. The offline path

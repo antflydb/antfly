@@ -742,7 +742,7 @@ def main():
     parser.add_argument(
         "--report-signing-key",
         type=Path,
-        help="sign the completed deployment report with the measurement host's Ed25519 key",
+        help="sign the completed deployment report with the measurement host's ML-DSA-87 key",
     )
     parser.add_argument("--min-offline-seconds", type=float, default=5)
     parser.add_argument("--outage-timeout-seconds", type=float, default=300)

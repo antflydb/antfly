@@ -114,6 +114,9 @@ pub const StandaloneCatalogUpdate = struct {
     /// An exact physical-root proof for native schema finalization, or a
     /// binding-only first registration before any FK publication begins.
     native_owner: ?@import("../standalone_native_owner.zig").Binding = null,
+    /// Local physical owner only. Pin the root before the first reporter
+    /// CAS, independently of any signed reporter message.
+    native_root_enrollment: ?[]const u8 = null,
     /// Signed startup-only reporter CAS for the already admitted native root.
     /// Possession cannot enroll a key or authorize a publication ACK.
     native_registration: ?@import("../standalone_native_owner.zig").Registration = null,
@@ -159,6 +162,14 @@ pub const ProjectionSignal = struct {
     store_runtime_changed: bool = true,
     /// Borrowed until the synchronous listener returns; null invalidates all groups.
     store_group_ids: ?[]const u64 = null,
+
+    pub fn wakesRestoreWorker(self: ProjectionSignal) bool {
+        return switch (self.kind) {
+            .store => self.store_reports_changed,
+            .restore_job, .schema_progress, .restore_progress => true,
+            else => false,
+        };
+    }
 };
 
 pub const ProjectionListener = struct {
@@ -294,11 +305,16 @@ pub const SystemCatalogCommand = struct {
     sql_catalog_admission: ?@import("../../system_catalog/catalog_mutations.zig").Admission = null,
     sql_subscription_ddl: ?struct {
         subscription_apply: ?bool = null,
+        subscription_credential_issuer: ?bool = null,
 
         pub fn jsonStringify(self: @This(), writer: anytype) !void {
-            if (self.subscription_apply) |connected|
-                return writer.write(.{ .subscription_apply = connected });
             try writer.beginObject();
+            inline for (@typeInfo(@This()).@"struct".field_names) |field| {
+                if (@field(self, field)) |value| {
+                    try writer.objectField(field);
+                    try writer.write(value);
+                }
+            }
             try writer.endObject();
         }
     } = null,
@@ -396,6 +412,8 @@ pub fn transitionMutatesRelationSource(command: anytype) bool {
         .decide_relational_index_publication,
         .ack_relational_index_publication,
         .apply_fk_initial_create,
+        .reserve_managed_table,
+        .publish_managed_table,
         .upsert_table,
         .compare_and_replace_table,
         .remove_table,
@@ -452,6 +470,7 @@ pub const CatalogProjectionRequest = union(enum) {
     sql_population_lineage: @import("../../system_catalog/server_call.zig").SqlPopulationLineageRequest,
     sql_snapshot_cohort: @import("../../system_catalog/server_call.zig").SqlSnapshotCohortRequest,
     catalog_list_tables: system_catalog.TableList,
+    catalog_list_published_tables: system_catalog.TableList,
     privacy_due_table: i64,
     table_by_name: []const u8,
     catalog_meta: void,
@@ -541,11 +560,14 @@ pub const CatalogProjectionRequest = union(enum) {
     table_retirement_receipt: @import("../retirement/table/receipt.zig").Request,
     scope_retirement_work: u64,
     store_report_basis: u64,
+    native_schema_migration_ready: u64,
     quepaxa_replica_admission: @import("../initial_placement.zig").AdmissionRequest,
     native_return_cutover_digest: u64,
     quepaxa_replacement_candidate: u64,
     quepaxa_pool_candidate: struct { group: u64, query: @import("../quepaxa_successor_plan.zig").RepairQuery },
     quepaxa_pending_successor: ?[]const u8,
+    quepaxa_placement_reserved: u64,
+    quepaxa_table_has_pending_successor: u64,
     quepaxa_has_pending_successor: u64,
     quepaxa_repair_candidate_page: @import("../quepaxa_successor_plan.zig").RepairQuery,
     quepaxa_store_probe_page: ?[]const u8,
@@ -579,15 +601,76 @@ pub const CatalogProjectionRequest = union(enum) {
     pg_publication: struct { database: feed.Digest, name: []const u8 },
     fk_initial_retirement_page: @import("../fk_initial_retirement_wire.zig").PageRequest,
     store_root_control: @import("../fk_initial_retirement_wire.zig").Control,
+    managed_table_file: @import("../managed_table_file.zig").Control,
+    prepare_managed_table_reservation: @import("../managed_table_birth.zig").Request,
+    managed_table_reservation_control: struct { bytes: []const u8, observe: bool },
+    managed_range_authority: u64,
+    managed_table_readiness: @import("../managed_table_birth.zig").ReadyRequest,
+    next_managed_enrollment_work: ?u64,
+    managed_table_setup_page: @import("../managed_table_birth.zig").AdvanceRequest,
+    managed_table_enrollment_status: @import("../managed_table_birth.zig").EnrollmentStatusRequest,
+    managed_table_point_route: @import("../managed_table_birth.zig").PointRouteRequest,
+    managed_table_range_plan: @import("../managed_table_birth.zig").RangePlanRequest,
+    managed_table_publish_control: struct { publish: @import("../managed_table_birth.zig").Publish, observe: bool },
+    managed_table_grant_control: struct { update: @import("../managed_table_birth.zig").GrantRevisionUpdate, observe: bool },
+    managed_table_seal_control: struct { ready: @import("../managed_table_birth.zig").Ready, observe: bool },
+    managed_file_offer_assignment: @import("../managed_table_file.zig").TicketRequest,
+    managed_cohort_file_work: @import("../managed_replica_cohort.zig").AssemblyRequest,
+    managed_cohort_assembly_page: @import("../managed_replica_cohort.zig").CandidateQuery,
+    managed_cohort_attestation_scope: @import("../managed_table_file.zig").TicketRequest,
+    managed_file_provision_ticket: @import("../managed_table_file.zig").TicketRequest,
+    managed_file_work_page: @import("../managed_table_file.zig").WorkRequest,
+    managed_replica_cohort_control: struct { bytes: []const u8, observe: bool },
+    native_primary_readiness_control: struct { bytes: []const u8, observe: bool },
+    native_primary_mount_control: struct { bytes: []const u8, observe: bool },
+    native_primary_mount_readiness: u64,
+    native_primary_publication_plan: u64,
+    native_primary_publication_control: struct { publication: @import("../native_primary_birth.zig").Publication, observe: bool },
+    native_restore_range_control: struct { bytes: []const u8, observe: bool },
+    native_restore_publication_plan: @import("../native_primary_birth.zig").RestorePublicationRequest,
+    native_restore_publication_control: struct { publication: @import("../native_primary_birth.zig").Publication, observe: bool },
+    observe_native_restore_publication: @import("../native_primary_birth.zig").RestorePublicationLookup,
+    native_primary_point_route: @import("../native_primary_birth.zig").PointRouteRequest,
+    native_primary_backup_route: @import("../native_primary_birth.zig").BackupRouteRequest,
+    native_primary_backup_plan: []const u8,
+    native_primary_restore_route: @import("../native_primary_birth.zig").RestoreRouteRequest,
+    native_primary_drop_target: []const u8,
+    native_primary_retirement_control: struct { publication: @import("../native_primary_birth.zig").Publication, observe: bool },
+    native_primary_retirement_route: u64,
+    native_primary_canceled_restore_work: ?@import("../native_primary_birth.zig").CanceledRestoreRange.WorkCursor,
+    native_primary_canceled_restore_range: u64,
+    native_primary_canceled_restore_mount: u64,
+    native_primary_fenced_range: u64,
+    native_primary_drain_endpoints: @import("../native_primary_birth.zig").Publication,
+    native_primary_drained_store_control: struct { bytes: []const u8, observe: bool },
+    native_canceled_restore_drained_control: struct { bytes: []const u8, observe: bool },
+    native_primary_release_control: struct { publication: @import("../native_primary_birth.zig").Publication, observe: bool },
+    native_primary_drain_scope: @import("../native_primary_birth.zig").Retirement.DrainRequest,
+    native_primary_retirement_progress: @import("../native_primary_birth.zig").Publication,
+    native_primary_fenced_range_control: struct { bytes: []const u8, observe: bool },
+    native_primary_verify_retirement_support: @import("../native_primary_readiness.zig").RetirementSupport,
+    native_primary_birth_control: struct { bytes: []const u8, observe: bool },
+    native_primary_preparation_cut: u64,
+    native_primary_writer_cut: u64,
+    native_primary_writer_resume_cut: u64,
+    native_primary_reclaim_cut: @import("../native_primary_birth.zig").Retirement.ReclaimRequest,
+    native_primary_canceled_restore_reclaim_cut: @import("../native_primary_birth.zig").Retirement.ReclaimRequest,
+    native_primary_create_plan: @import("../table_manager.zig").TableRecord,
+    native_primary_restore_plan: @import("../native_primary_birth.zig").RestorePlanRequest,
+    native_primary_table_readiness: u64,
     fk_initial_parent_decision: @import("../fk_generation_publication.zig").DecisionRequest,
     // Additive owned JSON projections; no storage handles cross this boundary.
     schema_reader_floor: void,
     standalone_revision_state: void,
     standalone_native_reporter_observation: @import("../standalone_native_owner.zig").Registration,
     standalone_native_reporter_progress: u64,
+    consensus_member_pin: struct { incarnation: [32]u8, member: @import("../initial_placement.zig").Genesis.Member },
+    consensus_quorum_enrolled: struct { incarnation: [32]u8, members: []const @import("../initial_placement.zig").Genesis.Member },
+    standalone_native_reporter_pq_key_id: @import("../store_root_enrollment.zig").Identity,
     standalone_native_owner_binding: void,
     relational_index_status: @import("../relational_index/publication.zig").StatusRequest,
     relational_index_prepare: @import("../relational_index/publication.zig").PrepareRequest,
+    relational_index_placement_decoder: u64,
     relational_index_admission_status: @import("../relational_index/publication.zig").AdmissionRequest,
     relational_index_begin_preflight: @import("../relational_index/publication.zig").BeginRequest,
     relational_index_publish_preflight: @import("../relational_index/publication.zig").DecidePublish,
@@ -617,6 +700,8 @@ pub const CatalogProjectionRequest = union(enum) {
     sql_trigger_snapshot: @import("../../system_catalog/trigger_snapshot.zig").Request,
     has_index_alias_lifecycle_state: void,
     policy_create_has_capacity: void,
+    native_restore_manifest_required: void,
+    managed_raft_bootstrap_ticket: @import("../managed_table_file.zig").TicketRequest,
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         if (try source.next() != .object_begin) return error.UnexpectedToken;

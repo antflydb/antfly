@@ -220,8 +220,15 @@ pub fn registerLiteIndexEnrichments(handle: *Handle, config_json: []const u8, ro
     var arena_impl = std.heap.ArenaAllocator.init(handle.alloc);
     defer arena_impl.deinit();
     const arena = arena_impl.allocator();
-    var parsed = std.json.parseFromSlice(std.json.Value, arena, config_json, .{}) catch return;
-    if (parsed.value != .object or parsed.value.object.get("enrichments") == null) return;
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, config_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return,
+    };
+    return registerParsedLiteIndexEnrichments(handle, parsed, rollback);
+}
+
+fn registerParsedLiteIndexEnrichments(handle: *Handle, recipe: std.json.Value, rollback: *LiteCatalogRollback) !void {
+    if (recipe != .object or recipe.object.get("enrichments") == null) return;
 
     const alloc = handle.alloc;
     var collected: std.ArrayListUnmanaged(db_mod.types.EnrichmentConfig) = .empty;
@@ -229,26 +236,39 @@ pub fn registerLiteIndexEnrichments(handle: *Handle, config_json: []const u8, ro
         for (collected.items) |*cfg| cfg.deinit(alloc);
         collected.deinit(alloc);
     }
-    try indexes_api.collectArtifactEnrichmentsFromValueWithOptions(
+    const dependencies = @import("context_dependencies.zig");
+    try indexes_api.collectResolvedArtifactEnrichments(
         alloc,
-        parsed.value,
+        recipe,
         .{ .antfly_provider = handle.liteAntflyProvider() },
+        dependencies.resolver(handle),
         &collected,
     );
     if (collected.items.len == 0) return;
-    for (collected.items) |*cfg| try @import("context_dependencies.zig").resolveStored(handle, alloc, cfg);
     try indexes_api.sortArtifactEnrichmentsByDependency(alloc, collected.items);
+    try dependencies.rejectCrossTableCycles(handle, collected.items);
+    var context_changed = false;
     for (collected.items) |cfg| {
         // Record the touch before mutating, so a mid-loop failure still rolls
         // back every enrichment this call may have changed.
         try rollback.willTouchEnrichment(cfg.kind, cfg.name);
-        _ = try handle.database().*.upsertEnrichment(cfg);
+        const result = try handle.database().*.upsertEnrichment(cfg);
+        if (cfg.context_sources_json.len != 0) {
+            context_changed = true;
+        } else if (result == .updated and !context_changed) {
+            // A replacement may remove the last foreign source.
+            for (rollback.prior) |prior| {
+                if (prior.context_sources_json.len != 0 and std.mem.eql(u8, prior.name, cfg.name)) {
+                    context_changed = true;
+                    break;
+                }
+            }
+        }
     }
-    for (collected.items) |cfg| if (cfg.context_sources_json.len != 0) {
-        try @import("tables.zig").ensureDiscovered(@import("context_dependencies.zig").rootOf(handle));
-        try @import("context_dependencies.zig").sync(handle);
-        break;
-    };
+    if (context_changed) {
+        rollback.context_touched = true;
+        try dependencies.sync(handle);
+    }
 }
 
 /// Undo buffer for the catalog mutations an embedded AddIndex performs
@@ -272,6 +292,7 @@ pub const LiteCatalogRollback = struct {
     prior_resolvers: []db_mod.ResolverConfig,
     touched: std.ArrayListUnmanaged(TouchedEnrichment) = .empty,
     touched_resolvers: std.ArrayListUnmanaged([]u8) = .empty,
+    context_touched: bool = false,
 
     pub fn init(handle: *Handle) !LiteCatalogRollback {
         const prior = try handle.database().*.listEnrichments(handle.alloc);
@@ -299,7 +320,8 @@ pub const LiteCatalogRollback = struct {
         for (self.touched.items) |touch| {
             if (touch.kind == kind and std.mem.eql(u8, touch.name, name)) return;
         }
-        try self.touched.append(alloc, .{ .kind = kind, .name = try alloc.dupe(u8, name) });
+        try self.touched.ensureUnusedCapacity(alloc, 1);
+        self.touched.appendAssumeCapacity(.{ .kind = kind, .name = try alloc.dupe(u8, name) });
     }
 
     pub fn willTouchResolver(self: *LiteCatalogRollback, name: []const u8) !void {
@@ -307,7 +329,8 @@ pub const LiteCatalogRollback = struct {
         for (self.touched_resolvers.items) |touched| {
             if (std.mem.eql(u8, touched, name)) return;
         }
-        try self.touched_resolvers.append(alloc, try alloc.dupe(u8, name));
+        try self.touched_resolvers.ensureUnusedCapacity(alloc, 1);
+        self.touched_resolvers.appendAssumeCapacity(try alloc.dupe(u8, name));
     }
 
     /// Best-effort restore of every touched enrichment to its pre-call
@@ -326,10 +349,15 @@ pub const LiteCatalogRollback = struct {
                 std.log.warn("AddIndex rollback failed to restore resolver identity {s}: {s}", .{ name, @errorName(err) });
             };
         }
-        for (self.touched.items) |touch| {
+        // Undo dependents before their producers. Upsert replaces by name,
+        // including when an existing producer changes kind.
+        var i = self.touched.items.len;
+        while (i > 0) {
+            i -= 1;
+            const touch = self.touched.items[i];
             const prior = blk: {
                 for (self.prior) |cfg| {
-                    if (cfg.kind == touch.kind and std.mem.eql(u8, cfg.name, touch.name)) break :blk cfg;
+                    if (std.mem.eql(u8, cfg.name, touch.name)) break :blk cfg;
                 }
                 break :blk null;
             };
@@ -343,6 +371,7 @@ pub const LiteCatalogRollback = struct {
                 };
             }
         }
+        if (self.context_touched) restoreContextTopology(self.handle);
     }
 };
 
@@ -360,8 +389,7 @@ pub const LiteCatalogRollback = struct {
 /// invalid declaration must not race replay started by an earlier registration,
 /// return Busy instead of its config error, or need to undo a partial activation.
 /// The caller owns an arena; parsed strings and normalized configs share it.
-fn parseLiteIndexResolvers(arena: Allocator, config_json: []const u8) ![]db_mod.ResolverConfig {
-    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, config_json, .{});
+fn parseLiteIndexResolvers(arena: Allocator, parsed: std.json.Value) ![]db_mod.ResolverConfig {
     if (parsed != .object) return error.InvalidIndexConfig;
     const declarations = parsed.object.get("resolvers") orelse return &.{};
     if (declarations != .array) return error.InvalidResolverConfig;
@@ -401,7 +429,7 @@ pub fn registerLiteIndexResolvers(handle: *Handle, config_json: []const u8, roll
     var arena_impl = std.heap.ArenaAllocator.init(handle.alloc);
     defer arena_impl.deinit();
     const arena = arena_impl.allocator();
-    const configs = try parseLiteIndexResolvers(arena, config_json);
+    const configs = try parseLiteIndexResolvers(arena, try std.json.parseFromSliceLeaky(std.json.Value, arena, config_json, .{}));
     try registerParsedLiteIndexResolvers(handle, configs, rollback);
 }
 
@@ -1656,7 +1684,8 @@ fn enterCapturedHandleWithDeadline(entry: HandleEntry, access: HandleAccess, int
             guard.entry_error = catalogOwnershipError(err);
             return guard;
         };
-        if (!pinned and guard.entry_error == null) @import("sql_ddl.zig").requireRecovered(root, guard.handle.database(), guard.handle.selected_table_name orelse "default") catch |err| {
+        // Child selection above already ran namespace admission.
+        if (!pinned and handle.parent_id == null) @import("sql_ddl.zig").requireRecovered(root, &root.db, "default") catch |err| {
             guard.entry_error = capi.mapError(err);
         };
         return guard;
@@ -1689,7 +1718,17 @@ fn enterCapturedHandleWithDeadline(entry: HandleEntry, access: HandleAccess, int
             guard.entry_error = capi.mapError(err);
             return guard;
         };
-        @import("sql_ddl.zig").requireRecovered(lock_handle, handle.database(), handle.selected_table_name orelse "default") catch |err| {
+        // Directory recovery above covers the whole catalog. Keep its
+        // cached children off the table map on every operation.
+        if (lock_handle.owned_lite_backend == null) return guard;
+        if (handle.selected_table_name) |name| {
+            // An externally locked Lite child keeps its DB pointer. Still
+            // route recovery through the catalog to update foreign readers.
+            _ = @import("tables.zig").get(lock_handle, name) catch |err| {
+                guard.entry_error = capi.mapError(err);
+                return guard;
+            };
+        } else @import("sql_ddl.zig").requireRecovered(lock_handle, &lock_handle.db, "default") catch |err| {
             guard.entry_error = capi.mapError(err);
             return guard;
         };
@@ -3189,10 +3228,7 @@ pub fn openDefaultDirectoryHandle(path: []const u8) !*Handle {
         handle.lease_snapshot = true;
         handles.closeHandle(handle);
     }
-    @import("entity_sink.zig").attach(handle, &handle.db);
-    try refreshLiteManagedEmbeddingRuntime(handle);
-    try @import("tables.zig").loadCatalog(handle);
-    handle.database().*.startResidentBackgroundWorkersIfNeeded();
+    try activateDirectoryHandle(handle);
     return handle;
 }
 
@@ -3498,6 +3534,11 @@ pub const StorageKind = enum {
 };
 
 pub const LiteResolvedOpenOptions = struct {
+    // The provider is borrowed for initial admission only. Runtime generations
+    // authenticate their own descriptors using the owner's mounted file key.
+    file_key_provider: ?lite_backend.native.FileKeyProvider = null,
+    directory_keys: ?@import("directory_keys.zig").Options = null,
+    mounted_file_key: ?*const lite_backend.native.FileKey = null,
     redo_recovery_base: ?lite_backend.native.RedoRecoveryCursor = null,
     storage_kind: StorageKind = .lite,
     open_mode: db_mod.OpenOptions.OpenMode = .writer,
@@ -3690,7 +3731,13 @@ pub fn openLiteHandle(
     capi.clearLastError();
     const out = out_handle orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": output pointer must not be null");
     out.* = null;
-    const handle = openLiteHandleAlloc(path, resolved, create) catch |err| return capi.mapError(err);
+    const handle = openLiteHandleAlloc(path, resolved, create) catch |err| {
+        if (resolved.file_key_provider != null) switch (err) {
+            error.Unavailable, error.CorruptInput => return capi.mapErrorContext(error.InvalidLiteFileCredentials, "could not authenticate the file and keyring"),
+            else => {},
+        };
+        return capi.mapError(err);
+    };
     out.* = publishHandle(handle) catch |err| return capi.mapError(err);
     return .ok;
 }
@@ -3790,6 +3837,7 @@ fn openLiteHandleOnOpenStack(
     errdefer if (!handle_owns_resources) if (owned_runtime) |*runtime| runtime.deinit();
     var backend = if (create)
         try lite_backend.Handle.createWithOptions(alloc, path, .{
+            .file_key_provider = resolved.file_key_provider,
             .externally_locked = resolved.externally_locked,
             .exclusive = true,
             .no_sync = resolved.no_sync,
@@ -3800,6 +3848,7 @@ fn openLiteHandleOnOpenStack(
         })
     else
         try lite_backend.Handle.open(alloc, path, .{
+            .mounted_file_key = resolved.mounted_file_key,
             .redo_recovery_base = resolved.redo_recovery_base,
             .externally_locked = resolved.externally_locked,
             .read_only = resolved.open_mode == .query_readonly or resolved.open_mode == .status_only,
@@ -3825,32 +3874,13 @@ fn openLiteHandleOnOpenStack(
     backend.native_docstore.?.artifact_reader_fence = resolved.artifact_reader_fence;
     backend.native_docstore.?.file.reader_coordinator = resolved.reader_coordinator;
 
-    var opts = db_mod.OpenOptions{
-        .open_mode = resolved.open_mode,
-        .backend_runtime = if (owned_runtime) |runtime| runtime.runtime else backend_runtime,
-        .online_source_authority = .native,
-    };
-    if (resolved.map_size) |map_size| opts.map_size = map_size;
-    opts.no_sync = resolved.no_sync;
-    if (resolved.ttl_cleanup) |ttl_cleanup| opts.ttl_cleanup = ttl_cleanup;
-    if (resolved.generated_enrichment_replay) {
-        opts.enrichment = .{ .enable_without_producers = true };
-    }
-    if (resolved.profile == .hosted) {
-        opts.executor = .{ .backend = .manual };
-        opts.ttl_cleanup = .{ .enabled = false };
-        opts.transaction_recovery = .{ .enabled = false };
-        opts.text_merge = .{ .enabled = false };
-        opts.sparse_compaction = .{ .enabled = false };
-        opts.graph_metric_maintenance = .{ .start_background_loop = false };
-    }
-    opts.start_resolver_workers = false;
+    var opts = dbOpenOptionsFromResolved(resolved, true);
+    opts.backend_runtime = if (owned_runtime) |runtime| runtime.runtime else backend_runtime;
     if (resolved.externally_locked) {
         // The connection worker captures inputs and publishes under short path leases.
         opts.start_independent_maintenance = false;
         opts.executor = .{ .backend = .manual };
         opts.start_optional_runtime_workers = false;
-        opts.start_resolver_workers = false;
         opts.defer_index_backfill_on_open = true;
         opts.defer_derived_replay_on_open = true;
     }
@@ -3924,17 +3954,17 @@ fn openLiteHandleOnOpenStack(
     // `startLiteEmbeddedInference` so an embedded local provider is already
     // attached to the handle when this reads it.
     if (resolved.inference_connections_json.len > 0) try loadInferenceConnections(handle, resolved.inference_connections_json);
+    try @import("context_dependencies.zig").restoreRoot(handle);
     try refreshLiteManagedEmbeddingRuntime(handle);
     @import("entity_sink.zig").attach(handle, &handle.db);
-    try @import("tables.zig").loadCatalog(handle);
     if (!resolved.externally_locked) handle.database().*.startQuarantineRetryWorkerIfNeeded();
     return handle;
 }
 
 pub fn dbOpenOptionsFromResolved(resolved: LiteResolvedOpenOptions, lite: bool) db_mod.OpenOptions {
-    _ = lite;
     var opts = db_mod.OpenOptions{
         .open_mode = resolved.open_mode,
+        .start_resolver_workers = !lite and resolved.profile == .native,
         .online_source_authority = .native,
     };
     if (resolved.map_size) |map_size| opts.map_size = map_size;
@@ -3944,6 +3974,11 @@ pub fn dbOpenOptionsFromResolved(resolved: LiteResolvedOpenOptions, lite: bool) 
         opts.enrichment = .{ .enable_without_producers = true };
     }
     if (resolved.profile == .hosted) {
+        // Hosted owners drive maintenance through runUntilIdle. In particular,
+        // a directory's filesystem I/O cannot schedule resident workers.
+        // Keep index replay and the optional runtimes available to the caller.
+        opts.start_independent_maintenance = false;
+        opts.start_optional_runtime_workers = false;
         opts.executor = .{ .backend = .manual };
         opts.ttl_cleanup = .{ .enabled = false };
         opts.transaction_recovery = .{ .enabled = false };
@@ -3952,6 +3987,22 @@ pub fn dbOpenOptionsFromResolved(resolved: LiteResolvedOpenOptions, lite: bool) 
         opts.graph_metric_maintenance = .{ .start_background_loop = false };
     }
     return opts;
+}
+
+test "capi hosted opens retain manual replay without scheduling resident maintenance" {
+    inline for (.{ false, true }) |lite| {
+        const hosted = dbOpenOptionsFromResolved(.{ .profile = .hosted }, lite);
+        try std.testing.expect(hosted.executor.backend == .manual);
+        try std.testing.expect(hosted.start_index_workers and hosted.start_optional_runtimes);
+        try std.testing.expect(!hosted.start_optional_runtime_workers);
+        try std.testing.expect(!hosted.start_independent_maintenance);
+        try std.testing.expect(!hosted.start_resolver_workers);
+
+        const native = dbOpenOptionsFromResolved(.{ .profile = .native }, lite);
+        try std.testing.expect(native.start_optional_runtime_workers);
+        try std.testing.expect(native.start_independent_maintenance);
+        try std.testing.expectEqual(!lite, native.start_resolver_workers);
+    }
 }
 
 pub fn openDirectoryHandle(
@@ -3963,7 +4014,13 @@ pub fn openDirectoryHandle(
     const out = out_handle orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": output pointer must not be null");
     out.* = null;
     if (create) return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": directory storage must be opened; this entry point cannot create it");
-    const handle = openDirectoryHandleAlloc(path, resolved) catch |err| return capi.mapError(err);
+    const handle = openDirectoryHandleAlloc(path, resolved) catch |err| {
+        if (resolved.directory_keys != null) switch (err) {
+            error.CorruptInput, error.Unavailable, error.AuthenticationFailed => return capi.mapErrorContext(error.InvalidDirectoryCredentials, "could not authenticate the directory owner and keyring"),
+            else => {},
+        };
+        return capi.mapError(err);
+    };
     out.* = publishHandle(handle) catch |err| return capi.mapError(err);
     return .ok;
 }
@@ -3973,6 +4030,17 @@ pub fn openDirectoryHandleAlloc(path: []const u8, resolved: LiteResolvedOpenOpti
     errdefer @import("io_lifetime.zig").release();
     const alloc = std.heap.c_allocator;
     var options = dbOpenOptionsFromResolved(resolved, false);
+    var handle_owns_db = false;
+    const keys = if (resolved.directory_keys) |args| try @import("directory_keys.zig").Mount.init(alloc, args) else null;
+    errdefer if (!handle_owns_db) {
+        if (keys) |mount| mount.deinit();
+    };
+    if (keys) |mount| {
+        options.primary_backend.lsm.directory_key = mount.root();
+        // The OS caches ciphertext. Reuse authenticated table blocks across
+        // point reads within this mount's bounded cache, including named tables.
+        options.primary_backend.lsm.local_block_cache_enabled = true;
+    }
     options.identity_namespace = .{ .table_id = 1, .shard_id = 1, .range_id = 1 };
     options.prefer_existing_identity_namespace = true;
     // Restore providers before any generated replay can start. Resolution and
@@ -3981,7 +4049,6 @@ pub fn openDirectoryHandleAlloc(path: []const u8, resolved: LiteResolvedOpenOpti
     // On a sized stack, like every other runtime open: Debug frames on this
     // path take megabytes, and the caller's thread is not ours.
     var db = try @import("lite_connection.zig").callOnOpenStack(null, db_mod.DB.open, .{ alloc, path, options });
-    var handle_owns_db = false;
     errdefer if (!handle_owns_db) db.close();
     const handle = alloc.create(Handle) catch return error.OutOfMemory;
     errdefer if (!handle_owns_db) alloc.destroy(handle);
@@ -3993,6 +4060,7 @@ pub fn openDirectoryHandleAlloc(path: []const u8, resolved: LiteResolvedOpenOpti
         .open_mode = resolved.open_mode,
         .embedded_path = try alloc.dupe(u8, path),
         .embedded_open_options = options,
+        .directory_keys = keys,
         .lite_generated_enrichment_replay = resolved.generated_enrichment_replay,
     };
     handle_owns_db = true;
@@ -4001,12 +4069,18 @@ pub fn openDirectoryHandleAlloc(path: []const u8, resolved: LiteResolvedOpenOpti
         handle.lease_snapshot = true;
         handles.closeHandle(handle);
     }
-    @import("entity_sink.zig").attach(handle, &handle.db);
     if (resolved.inference_connections_json.len > 0) try loadInferenceConnections(handle, resolved.inference_connections_json);
-    try refreshLiteManagedEmbeddingRuntime(handle);
-    try @import("tables.zig").loadCatalog(handle);
-    handle.database().*.startResidentBackgroundWorkersIfNeeded();
+    try activateDirectoryHandle(handle);
     return handle;
+}
+
+/// Install callbacks at the DB's final address before replay starts. An
+/// in-place directory restore replaces the DB, including all these bindings.
+fn activateDirectoryHandle(handle: *Handle) !void {
+    @import("entity_sink.zig").attach(handle, &handle.db);
+    try @import("context_dependencies.zig").restoreRoot(handle);
+    try refreshLiteManagedEmbeddingRuntime(handle);
+    handle.db.startResidentBackgroundWorkersIfNeeded();
 }
 
 pub fn openGenericHandle(
@@ -4026,7 +4100,7 @@ pub fn openGenericHandle(
     var backoff_ms: i64 = 1;
     while (true) {
         const remaining_ns = deadline_ns - std.Io.Timestamp.now(io, .awake).toNanoseconds();
-        if (remaining_ns <= 0) return capi.recordError(.busy, @src().fn_name ++ ": timed out waiting for the Lite writer lock");
+        if (remaining_ns <= 0) return capi.recordError(.busy, @src().fn_name ++ ": timed out waiting for the database writer lock");
         const sleep_ns = @min(@as(i96, backoff_ms) * std.time.ns_per_ms, remaining_ns);
         io.sleep(.fromNanoseconds(sleep_ns), .awake) catch |err| return capi.mapErrorContext(err, @src().fn_name);
         const code = openGenericHandleOnce(path, resolved, create, out_handle);
@@ -4063,6 +4137,151 @@ pub fn antfly_db_open_with_options(path: ?[*:0]const u8, options: ?*const capi.O
     return openGenericHandle(path_slice, resolved, false, out);
 }
 
+pub fn antfly_db_open_with_keyring(path: ?[*:0]const u8, owner: ?[*:0]const u8, keyring: ?[*:0]const u8, options: ?*const capi.OpenOptions, out_handle: ?*?*anyopaque) callconv(.c) capi.ErrorCode {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_open_with_keyring), .{ .name = "antfly_db_open_with_keyring" }), .{ path, owner, keyring, options, out_handle });
+    capi.clearLastError();
+    const out = out_handle orelse return capi.mapError(error.InvalidArgument);
+    out.* = null;
+    const db_path = cStringSpan(path) orelse return capi.mapError(error.InvalidArgument);
+    const owner_id = cStringSpan(owner) orelse return capi.mapError(error.InvalidArgument);
+    const ring_path = cStringSpan(keyring) orelse return capi.mapError(error.InvalidArgument);
+    @import("../common/secret_contract.zig").validateName(owner_id) catch |err| return capi.mapError(err);
+    var resolved = resolveOpenOptions(options) catch |err| return capi.mapError(err);
+    if (resolved.storage_kind != .directory or resolved.no_sync or db_path.len == 0 or ring_path.len == 0) return capi.mapError(error.InvalidArgument);
+    resolved.directory_keys = .{ .keyring_path = ring_path, .owner = owner_id, .index_format = @import("../common/directory_key.zig").IndexFormat.current };
+    return openGenericHandle(db_path, resolved, false, out);
+}
+
+test "capi directory keyring admits the root and named tables and keeps imported primaries encrypted" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const parent = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(parent);
+    const source = try std.fmt.allocPrintSentinel(a, "{s}/source", .{parent}, 0);
+    defer a.free(source);
+    const dest = try std.fmt.allocPrintSentinel(a, "{s}/dest", .{parent}, 0);
+    defer a.free(dest);
+    const key_path = try std.fmt.allocPrintSentinel(a, "{s}/ring.json", .{parent}, 0);
+    defer a.free(key_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "ring.json", .data =
+        \\{"active":"test","keys":[{"id":"test","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    var src: ?*anyopaque = null;
+    defer antfly_db_close(src);
+    const readonly = capi.OpenOptions{ .storage_kind = capi.storage_kind_directory, .open_mode = capi.open_mode_readonly };
+    const invalid_options = capi.OpenOptions{ .storage_kind = capi.storage_kind_lite };
+    try std.testing.expectEqual(capi.ErrorCode.invalid_argument, antfly_db_open_with_keyring(source, "source-owner", key_path, &invalid_options, &src));
+    const unsynced = capi.OpenOptions{ .storage_kind = capi.storage_kind_directory, .flags = capi.open_flag_no_sync };
+    try std.testing.expectEqual(capi.ErrorCode.invalid_argument, antfly_db_open_with_keyring(source, "source-owner", key_path, &unsynced, &src));
+    try std.testing.expect(antfly_db_open_with_keyring(source, "source-owner", key_path, &readonly, &src) != .ok);
+    var owner = "source-owner".*;
+    {
+        const caller_key_path = try a.dupeSentinel(u8, key_path, 0);
+        defer a.free(caller_key_path);
+        try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_open_with_keyring(source, &owner, caller_key_path, null, &src));
+        @memset(caller_key_path, 'z');
+        @memset(&owner, 'z');
+    }
+    var second_writer: ?*anyopaque = null;
+    try std.testing.expectEqual(capi.ErrorCode.busy, antfly_db_open_with_keyring(source, "source-owner", key_path, null, &second_writer));
+    try std.testing.expect(second_writer == null);
+    const tables = @import("tables.zig");
+    try std.testing.expectEqual(capi.ErrorCode.ok, tables.antfly_db_create_table_json(src, .fromSlice("authors"), .fromSlice("{}")));
+    var named: ?*anyopaque = null;
+    try std.testing.expectEqual(capi.ErrorCode.ok, tables.antfly_db_open_table(src, .fromSlice("authors"), &named));
+    const writes = [_]capi.WriteIntent{.{ .key = .fromSlice("author"), .value = .fromSlice("{\"name\":\"Alice\"}") }};
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_batch(named, &writes, 1, null, 0, 1, 0));
+    antfly_db_close(named);
+    var backup: capi.Buffer = .{};
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_backup(src, &backup));
+    defer antfly_buffer_free(&backup);
+    antfly_db_close(src);
+    src = null;
+    try std.testing.expectEqual(capi.ErrorCode.invalid_argument, antfly_db_open_with_options(source, &readonly, &src));
+    try std.testing.expectEqual(capi.ErrorCode.invalid_argument, antfly_db_open_with_keyring(source, "different-owner", key_path, &readonly, &src));
+    try std.testing.expect(src == null);
+    const status = capi.OpenOptions{ .storage_kind = capi.storage_kind_directory, .open_mode = capi.open_mode_status_only };
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_open_with_keyring(source, "source-owner", key_path, &status, &src));
+    antfly_db_close(src);
+    src = null;
+
+    var dst: ?*anyopaque = null;
+    defer antfly_db_close(dst);
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_open_with_keyring(dest, "recipient-owner", key_path, null, &dst));
+    const archive = capi.Slice{ .ptr = backup.ptr, .len = backup.len };
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_import_backup(dst, archive));
+    antfly_db_close(dst);
+    dst = null;
+    var report: capi.Buffer = .{};
+    try std.testing.expectEqual(capi.ErrorCode.invalid_argument, antfly_restore_backup_json(dest, null, archive, true, &report));
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_open_with_keyring(dest, "recipient-owner", key_path, &readonly, &dst));
+    try std.testing.expectEqual(capi.ErrorCode.ok, tables.antfly_db_open_table(dst, .fromSlice("authors"), &named));
+    var value: capi.Buffer = .{};
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_lookup_json(named, .fromSlice("author"), &value));
+    defer antfly_buffer_free(&value);
+    try std.testing.expect(std.mem.indexOf(u8, value.ptr.?[0..value.len], "Alice") != null);
+    const hits_before = blk: {
+        const guard = enterHandle(named, .read) orelse return error.TestUnexpectedResult;
+        defer guard.leave();
+        break :blk guard.handle.database().core.primary_store_owner.lsmBackend().?.snapshotReadStats().local_block_cache_hits;
+    };
+    for (0..3) |_| {
+        var again: capi.Buffer = .{};
+        try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_lookup_json(named, .fromSlice("author"), &again));
+        defer antfly_buffer_free(&again);
+        try std.testing.expectEqualSlices(u8, value.ptr.?[0..value.len], again.ptr.?[0..again.len]);
+    }
+    {
+        const guard = enterHandle(named, .read) orelse return error.TestUnexpectedResult;
+        defer guard.leave();
+        const primary = guard.handle.database().core.primary_store_owner.lsmBackend().?;
+        try std.testing.expect(primary.snapshotReadStats().local_block_cache_hits > hits_before);
+        @import("antfly_platform").sync.lockYielding(&primary.mu);
+        defer primary.mu.unlock();
+        try std.testing.expect(primary.run_block_cache_bytes <= primary.options.local_block_cache_bytes);
+        for (primary.run_block_cache.items) |entry| try std.testing.expect(entry.payload.wipe_on_release);
+    }
+    antfly_db_close(named);
+
+    const record = @import("../common/secret_record.zig");
+    for ([_][]const u8{ "source", "dest" }, [_][]const u8{ "source-owner", "recipient-owner" }) |dir, root_owner| {
+        const root_key = try std.fs.path.join(a, &.{ dir, "directory.key" });
+        defer a.free(root_key);
+        const named_key = try std.fs.path.join(a, &.{ dir, "embedded/tables/2/directory.key" });
+        defer a.free(named_key);
+        const limit = @import("../common/directory_key.zig").max_envelope_bytes;
+        const root_envelope = try tmp.dir.readFileAlloc(io, root_key, a, .limited(limit));
+        defer a.free(root_envelope);
+        const table_envelope = try tmp.dir.readFileAlloc(io, named_key, a, .limited(limit));
+        defer a.free(table_envelope);
+        try std.testing.expectEqualStrings(root_owner, (try record.decode(root_envelope)).identity.key);
+        try std.testing.expect(!std.mem.eql(u8, root_owner, (try record.decode(table_envelope)).identity.key));
+
+        // Both the original and the imported generation must bind local
+        // journals to their own primary, including named table directories.
+        const mount = try @import("directory_keys.zig").Mount.init(a, .{ .owner = root_owner, .keyring_path = key_path });
+        defer mount.deinit();
+        var table_owner: [64]u8 = undefined;
+        for ([_]bool{ false, true }) |is_table| {
+            const managed = if (is_table) mount.table(2, &table_owner) else mount.root();
+            var material = try @import("../common/directory_key.zig").open(a, managed, if (is_table) table_envelope else root_envelope);
+            defer material.deinit();
+            var primary_scope = @import("../storage/lsm_backend/mod.zig").WalProtection.initForManaged(io, &material);
+            defer primary_scope.deinit();
+            var journal = primary_scope.deriveIndex("change_journal", "antfly/directory/change-journal/v1");
+            defer journal.deinit();
+            const marker_path = try std.fs.path.join(a, &.{ std.fs.path.dirname(if (is_table) named_key else root_key).?, "change_journal/wal.protection" });
+            defer a.free(marker_path);
+            const marker = try tmp.dir.readFileAlloc(io, marker_path, a, .limited(65));
+            defer a.free(marker);
+            try std.testing.expectEqualSlices(u8, &journal.runMarker(), marker);
+        }
+    }
+}
+
 pub fn antfly_db_create_with_options(path: ?[*:0]const u8, options: ?*const capi.OpenOptions, out_handle: ?*?*anyopaque) callconv(.c) capi.ErrorCode {
     if (comptime @import("../storage/engine_selection.zig").enabled)
         return @call(.auto, @extern(*const @TypeOf(antfly_db_create_with_options), .{ .name = "antfly_db_create_with_options" }), .{ path, options, out_handle });
@@ -4072,6 +4291,39 @@ pub fn antfly_db_create_with_options(path: ?[*:0]const u8, options: ?*const capi
     const path_slice = cStringSpan(path) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": path pointer must not be null");
     const resolved = resolveOpenOptions(options) catch |err| return capi.mapError(err);
     return openGenericHandle(path_slice, resolved, true, out);
+}
+
+fn liteWithKeyring(path: ?[*:0]const u8, file_keyring: ?[*:0]const u8, options: ?*const capi.OpenOptions, create: bool, out_handle: ?*?*anyopaque) capi.ErrorCode {
+    capi.clearLastError();
+    const out = out_handle orelse return capi.mapError(error.InvalidArgument);
+    out.* = null;
+    const db_path = cStringSpan(path) orelse return capi.mapError(error.InvalidArgument);
+    const ring_path = cStringSpan(file_keyring) orelse return capi.mapError(error.InvalidArgument);
+    if (ring_path.len == 0) return capi.mapError(error.InvalidArgument);
+    var resolved: LiteResolvedOpenOptions = if (options != null) resolveOpenOptions(options) catch |err| return capi.mapError(err) else .{};
+    if (resolved.storage_kind != .lite or resolved.no_sync) return capi.mapError(error.InvalidArgument);
+    // Foreign-thread lock I/O cannot run the KMS deadline watchdog. Keep a
+    // network-capable executor alive until this handle has mounted its file key.
+    const lifetime = @import("io_lifetime.zig");
+    lifetime.acquire();
+    defer lifetime.release();
+    var key_io = std.Io.Threaded.init(std.heap.c_allocator, .{});
+    defer key_io.deinit();
+    var ring = @import("../common/secret_keyring.zig").Keyring{ .alloc = std.heap.c_allocator, .io = key_io.io(), .path = ring_path };
+    resolved.file_key_provider = ring.provider();
+    return openGenericHandle(db_path, resolved, create, out);
+}
+
+pub fn antfly_lite_open_with_keyring(path: ?[*:0]const u8, file_keyring: ?[*:0]const u8, options: ?*const capi.OpenOptions, out_handle: ?*?*anyopaque) callconv(.c) capi.ErrorCode {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_lite_open_with_keyring), .{ .name = "antfly_lite_open_with_keyring" }), .{ path, file_keyring, options, out_handle });
+    return liteWithKeyring(path, file_keyring, options, false, out_handle);
+}
+
+pub fn antfly_lite_create_with_keyring(path: ?[*:0]const u8, file_keyring: ?[*:0]const u8, options: ?*const capi.OpenOptions, out_handle: ?*?*anyopaque) callconv(.c) capi.ErrorCode {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_lite_create_with_keyring), .{ .name = "antfly_lite_create_with_keyring" }), .{ path, file_keyring, options, out_handle });
+    return liteWithKeyring(path, file_keyring, options, true, out_handle);
 }
 
 pub fn antfly_lite_open(path: ?[*:0]const u8, out_handle: ?*?*anyopaque) callconv(.c) capi.ErrorCode {
@@ -4282,6 +4534,98 @@ pub fn antfly_db_backup_json(handle_ptr: ?*anyopaque, options: capi.Slice, out_b
     return .ok;
 }
 
+fn encryptedArchiveError(err: anyerror, context: []const u8) capi.ErrorCode {
+    return switch (err) {
+        error.BackupArtifactIntegrityMismatch => capi.recordError(.invalid_argument, "encrypted archive does not match the expected SHA-256"),
+        error.Unavailable => capi.recordError(.invalid_argument, "archive wrapping key unavailable"),
+        error.CorruptInput, error.InvalidEncryptedBackup, error.EndOfStream => capi.recordError(.invalid_argument, "encrypted archive or wrapping key is invalid"),
+        error.BackupInputLimitExceeded, error.BackupExpansionLimitExceeded, error.BackupManifestTooLarge => capi.recordError(.invalid_argument, "archive exceeds the size limit"),
+        error.UnsupportedBackupEncryption => capi.recordError(.unsupported, "unsupported archive encryption version"),
+        error.InvalidBackupWriteCipherPolicy => capi.recordError(.invalid_argument, "invalid archive write cipher policy"),
+        error.BackupWriteCipherPolicyMismatch => capi.recordError(.invalid_argument, "archive cipher does not satisfy the write policy"),
+        else => capi.mapErrorContext(err, context),
+    };
+}
+
+pub fn antfly_db_backup_file(handle_ptr: ?*anyopaque, path: ?[*:0]const u8, options: capi.Slice) callconv(.c) capi.ErrorCode {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_backup_file), .{ .name = "antfly_db_backup_file" }), .{ handle_ptr, path, options });
+    capi.clearLastError();
+    const output = cStringSpan(path) orelse return capi.mapError(error.InvalidArgument);
+    if (!std.mem.endsWith(u8, output, ".afb")) return capi.mapError(error.InvalidArgument);
+    return exportArchiveFile(handle_ptr, output, .plain, options);
+}
+
+pub fn antfly_db_backup_encrypted_file(handle_ptr: ?*anyopaque, path: ?[*:0]const u8, keyring: ?[*:0]const u8, options: capi.Slice) callconv(.c) capi.ErrorCode {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_backup_encrypted_file), .{ .name = "antfly_db_backup_encrypted_file" }), .{ handle_ptr, path, keyring, options });
+    capi.clearLastError();
+    const output = cStringSpan(path) orelse return capi.mapError(error.InvalidArgument);
+    const key_path = cStringSpan(keyring) orelse return capi.mapError(error.InvalidArgument);
+    if (!std.mem.endsWith(u8, output, ".afe") or key_path.len == 0) return capi.mapError(error.InvalidArgument);
+    return exportArchiveFile(handle_ptr, output, .{ .encrypted = key_path }, options);
+}
+
+const ArchiveProtection = union(enum) { plain, encrypted: []const u8 };
+
+fn exportArchiveFile(handle_ptr: ?*anyopaque, output: []const u8, protection: ArchiveProtection, options: capi.Slice) capi.ErrorCode {
+    if (options.len != 0 and options.ptr == null) return capi.mapError(error.InvalidArgument);
+    const guard = enterHandle(handle_ptr, .maintain) orelse return capi.mapError(error.InvalidArgument);
+    defer guard.leave();
+    if (guard.entry_error) |code| return capi.ensureError(code, @src().fn_name);
+    const handle = guard.handle;
+    @import("tables.zig").requireDatabase(handle) catch |err| return capi.mapError(err);
+    const Request = struct { tables: ?[]const []const u8 = null };
+    const request = std.json.parseFromSlice(Request, handle.alloc, if (options.len == 0) "{}" else options.bytes(), .{}) catch |err| return capi.mapError(err);
+    defer request.deinit();
+    const backup = @import("database_backup.zig");
+    switch (protection) {
+        .plain => backup.exportPlainFile(handle, output, request.value.tables) catch |err| return switch (err) {
+            error.IsDir, error.NotDir => capi.recordError(.invalid_argument, "invalid .afb destination"),
+            error.BackupExpansionLimitExceeded => capi.recordError(.invalid_argument, "archive exceeds the size limit"),
+            else => capi.mapErrorContext(err, "antfly_db_backup_file"),
+        },
+        .encrypted => |key_path| backup.exportEncryptedFile(handle, output, key_path, request.value.tables) catch |err| return encryptedArchiveError(err, "antfly_db_backup_encrypted_file"),
+    }
+    return .ok;
+}
+
+// Authenticate the entire archive before applying any mutations to the mounted database.
+pub fn antfly_db_import_encrypted_file(handle_ptr: ?*anyopaque, path: ?[*:0]const u8, keyring: ?[*:0]const u8, staging_dir: ?[*:0]const u8) callconv(.c) capi.ErrorCode {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_import_encrypted_file), .{ .name = "antfly_db_import_encrypted_file" }), .{ handle_ptr, path, keyring, staging_dir });
+    return importEncryptedFile(handle_ptr, path, keyring, null);
+}
+
+pub fn antfly_db_import_encrypted_file_pinned(handle_ptr: ?*anyopaque, path: ?[*:0]const u8, keyring: ?[*:0]const u8, staging_dir: ?[*:0]const u8, source_sha256: capi.Slice) callconv(.c) capi.ErrorCode {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_import_encrypted_file_pinned), .{ .name = "antfly_db_import_encrypted_file_pinned" }), .{ handle_ptr, path, keyring, staging_dir, source_sha256 });
+    capi.clearLastError();
+    if (source_sha256.len != 64 or source_sha256.ptr == null) return capi.mapError(error.InvalidArgument);
+    const digest = @import("../common/backup_files.zig").parseSourceSha256(source_sha256.ptr.?[0..64]) catch return capi.mapError(error.InvalidArgument);
+    return importEncryptedFile(handle_ptr, path, keyring, digest);
+}
+
+fn importEncryptedFile(handle_ptr: ?*anyopaque, path: ?[*:0]const u8, keyring: ?[*:0]const u8, expected: ?[32]u8) capi.ErrorCode {
+    capi.clearLastError();
+    const input = cStringSpan(path) orelse return capi.mapError(error.InvalidArgument);
+    const key_path = cStringSpan(keyring) orelse return capi.mapError(error.InvalidArgument);
+    if (handle_ptr == null or !std.mem.endsWith(u8, input, ".afe") or key_path.len == 0) return capi.mapError(error.InvalidArgument);
+    const guard = enterHandle(handle_ptr, .catalog) orelse return capi.mapError(error.InvalidArgument);
+    defer guard.leave();
+    if (guard.entry_error) |code| return capi.ensureError(code, @src().fn_name);
+    @import("tables.zig").requireDatabase(guard.handle) catch |err| return capi.mapError(err);
+    if (!liteOpenModeCanWrite(guard.handle.open_mode)) return capi.mapError(error.ReadOnly);
+    const a = guard.handle.alloc;
+    var thread_io = std.Io.Threaded.init(a, .{});
+    defer thread_io.deinit();
+    const io = thread_io.io();
+    var archive: @import("database_backup.zig").EncryptedInput = undefined;
+    archive.init(a, io, input, key_path, expected) catch |err| return encryptedArchiveError(err, @src().fn_name);
+    defer archive.deinit(a, io);
+    return importDatabaseImage(guard.handle, &archive.archive);
+}
+
 pub fn antfly_db_import_backup(handle_ptr: ?*anyopaque, backup: capi.Slice) callconv(.c) capi.ErrorCode {
     if (comptime @import("../storage/engine_selection.zig").enabled)
         return @call(.auto, @extern(*const @TypeOf(antfly_db_import_backup), .{ .name = "antfly_db_import_backup" }), .{ handle_ptr, backup });
@@ -4292,11 +4636,15 @@ pub fn antfly_db_import_backup(handle_ptr: ?*anyopaque, backup: capi.Slice) call
         return capi.ensureError(code, @src().fn_name);
     }
     defer guard.leave();
-    const handle = guard.handle;
+    return importDatabaseImage(guard.handle, backup);
+}
+
+fn importDatabaseImage(handle: *Handle, source: anytype) capi.ErrorCode {
+    const in_memory = @TypeOf(source) == capi.Slice;
     @import("tables.zig").requireDatabase(handle) catch |err| return capi.mapError(err);
     if (!liteOpenModeCanWrite(handle.open_mode)) return capi.mapError(error.ReadOnly);
     @import("tables.zig").load(handle) catch |err| return capi.mapError(err);
-    if (backup.len == 0 or backup.ptr == null) return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": backup bytes must be nonempty and have a non-null pointer");
+    if (in_memory and (source.len == 0 or source.ptr == null)) return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": backup bytes must be nonempty and have a non-null pointer");
     if (handle.embedded_tables.count() != 0) return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": backup import requires a database without named tables");
     if (handle.sql_cursors.count() != 0 or handle.sql_sessions.count() != 0) return capi.recordError(.busy, @src().fn_name ++ ": close SQL cursors and sessions before importing a backup");
     for (handle.table_handles.items) |id| {
@@ -4305,11 +4653,22 @@ pub fn antfly_db_import_backup(handle_ptr: ?*anyopaque, backup: capi.Slice) call
         HandleRegistry.leave(slot);
         return capi.recordError(.busy, @src().fn_name ++ ": close table handles before importing a backup");
     }
-    @import("database_backup.zig").validate(handle.alloc, backup.bytes()) catch |err| return capi.mapError(err);
+    var parsed = if (in_memory) @import("database_backup.zig").parse(handle.alloc, source.bytes()) catch |err| return capi.mapError(err) else {};
+    defer if (in_memory) parsed.deinit();
+    const archive = if (in_memory) &parsed else source;
+    if (!in_memory)
+        archive.authorizeProtected(if (handle.owned_lite_backend == null) handle.protected_authority else null) catch |err| return capi.mapError(err);
     @import("sql_ddl.zig").invalidate(handle);
     handle.sql_commit_recovery_needed = true;
     if (handle.owned_lite_backend != null) {
-        @import("database_backup.zig").importLite(handle, backup.bytes()) catch |err| return capi.mapError(err);
+        @import("database_backup.zig").importLite(handle, archive) catch |err| {
+            if (err == error.DurabilityOutcomeUnknown) handle.sql_decision_uncertain = true;
+            return if (in_memory) capi.mapError(err) else encryptedArchiveError(err, @src().fn_name);
+        };
+        handle.embedded_tables_discovered = false;
+        @import("context_dependencies.zig").restoreRoot(handle) catch |err| return importActivationFailure(handle, err);
+        if (handle.db.core.index_manager.hasAssetContextSources())
+            refreshLiteManagedEmbeddingRuntime(handle) catch |err| return importActivationFailure(handle, err);
     } else {
         if (!(handle.db.isPortableImportTargetEmpty(handle.alloc) catch |err| return capi.mapError(err))) return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": backup import requires an empty destination database");
         const path = handle.embedded_path orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": operation requires a file-backed Lite database");
@@ -4320,20 +4679,40 @@ pub fn antfly_db_import_backup(handle_ptr: ?*anyopaque, backup: capi.Slice) call
         // whichever generation the durable publication selected.
         handle.db.close();
         handle.db_live = false;
-        const restored = restorePortableBackupToDirectory(handle.alloc, io_impl.io(), path, backup.bytes(), true);
+        const restored = restoreDatabaseArchiveToDirectory(handle.alloc, io_impl.io(), path, archive, .import_into_empty, handle.directory_keys);
         var opts = handle.embedded_open_options;
         opts.backend_runtime = null;
         opts.identity_namespace = .{ .table_id = 1, .shard_id = 1, .range_id = 1 };
         opts.prefer_existing_identity_namespace = true;
         handle.db = db_mod.DB.open(handle.alloc, path, opts) catch |err| {
             handle.sql_decision_uncertain = true;
-            return capi.mapError(err);
+            restored catch |restore_err| return if (in_memory) capi.mapError(restore_err) else encryptedArchiveError(restore_err, @src().fn_name);
+            return importActivationFailure(handle, err);
         };
         handle.db_live = true;
         handle.embedded_catalog_loaded = false;
-        restored catch |err| return capi.mapError(err);
+        handle.embedded_tables_discovered = false;
+        restored catch |err| {
+            if (err == error.DurabilityOutcomeUnknown) {
+                handle.sql_decision_uncertain = true;
+            } else {
+                // A pre-publication failure reopened the original DB. It
+                // still needs its callbacks before the caller can retry.
+                activateDirectoryHandle(handle) catch {
+                    handle.sql_decision_uncertain = true;
+                };
+            }
+            return if (in_memory) capi.mapError(err) else encryptedArchiveError(err, @src().fn_name);
+        };
+        activateDirectoryHandle(handle) catch |err| return importActivationFailure(handle, err);
     }
     return .ok;
+}
+
+fn importActivationFailure(handle: *Handle, err: anyerror) capi.ErrorCode {
+    handle.sql_decision_uncertain = true;
+    var detail: [192]u8 = undefined;
+    return capi.recordError(.stalled, std.fmt.bufPrint(&detail, "backup published, reopen to restore database services ({s})", .{@errorName(err)}) catch "backup published, reopen to restore database services");
 }
 
 pub const RestoreReport = struct {
@@ -4600,12 +4979,7 @@ pub fn restorePortableBackupToLiteFile(
     if (!lite_backend.isAflitePath(dest_path)) return error.InvalidArgument;
     if (backup.len == 0) return error.InvalidArgument;
 
-    const Populate = struct {
-        pub fn run(context: []const u8, alloc_inner: Allocator, db: *db_mod.DB, backend: *lite_backend.Handle, _: std.Io) !void {
-            try @import("database_backup.zig").populate(alloc_inner, db, backend, db.core.path, context);
-        }
-    };
-    try restorePortableSourceToLiteFile(alloc, io, backend_runtime, dest_path, replace, backup, Populate.run, cancel);
+    try restorePortableSourceToLiteFile(alloc, io, backend_runtime, dest_path, replace, backup, null, cancel);
 }
 
 /// Restores a portable backup into a directory database at `dest_path`.
@@ -4630,6 +5004,17 @@ pub fn restorePortableBackupToDirectory(
     replace: bool,
 ) !void {
     if (backup.len == 0) return error.InvalidArgument;
+    try restoreDatabaseArchiveToDirectory(alloc, io, dest_path, backup, if (replace) .replace else .create, null);
+}
+
+fn restoreDatabaseArchiveToDirectory(
+    alloc: Allocator,
+    io: std.Io,
+    dest_path: []const u8,
+    source: anytype,
+    mode: enum { create, replace, import_into_empty },
+    directory_keys: ?*@import("directory_keys.zig").Mount,
+) !void {
     const live_path = std.mem.trimEnd(u8, dest_path, "/");
     if (live_path.len == 0) return error.InvalidArgument;
     var transition = try db_mod.generation_lifecycle.beginProcessExclusiveWithIo(live_path, io);
@@ -4637,22 +5022,158 @@ pub fn restorePortableBackupToDirectory(
     // Reconcile an interrupted earlier publication before deciding whether
     // the destination exists.
     try transition.reconcilePublished();
-    if (capiPathExists(io, live_path) and !replace) return error.PathAlreadyExists;
+    switch (mode) {
+        .create => if (capiPathExists(io, live_path)) return error.PathAlreadyExists,
+        .replace => {
+            try @import("directory_keys.zig").verifyReplacement(alloc, io, live_path, directory_keys);
+            if (std.Io.Dir.cwd().openDir(io, live_path, .{ .iterate = true })) |opened| {
+                var target = opened;
+                defer target.close(io);
+                var entries = target.iterate();
+                if (try entries.next(io) != null) {
+                    var options = db_mod.OpenOptions{ .open_mode = .query_readonly, .primary_only_readonly = true, .exclusive_generation = &transition, .prefer_existing_identity_namespace = true };
+                    if (directory_keys) |keys| options.primary_backend.lsm.directory_key = keys.root();
+                    var current = try db_mod.DB.open(alloc, live_path, options);
+                    defer current.close();
+                    var read = try current.core.store.beginReadTxn();
+                    defer read.abort();
+                    try @import("../storage/lite/embedded_catalog.zig").requireExportCoverage(alloc, &read, false);
+                }
+            } else |err| if (err != error.FileNotFound) return err;
+        },
+        .import_into_empty => {
+            // The mounted preflight released its read lease. A writer could
+            // have committed and closed before we acquired the exclusive lease.
+            var options: db_mod.OpenOptions = .{ .open_mode = .query_readonly, .exclusive_generation = &transition, .prefer_existing_identity_namespace = true };
+            if (directory_keys) |keys| options.primary_backend.lsm.directory_key = keys.root();
+            var current = try db_mod.DB.open(alloc, live_path, options);
+            defer current.close();
+            if (!try current.isPortableImportTargetEmpty(alloc)) return error.LiteImportTargetNotEmpty;
+        },
+    }
 
+    // In-memory callers can reuse a parsed archive. Streaming callers retain
+    // the same catalog while filling the unpublished generation.
+    const parse_here = @TypeOf(source) == []const u8;
+    var parsed = if (parse_here) try @import("database_backup.zig").parse(alloc, source) else {};
+    defer if (parse_here) parsed.deinit();
+    const archive = if (parse_here) &parsed else source;
     var staged = try transition.beginStaging();
     defer staged.deinit();
     {
-        var db = try db_mod.DB.open(alloc, staged.path(), .{ .staged_generation = &staged, .identity_namespace = try @import("database_backup.zig").rootIdentity(alloc, backup) });
+        var options = db_mod.OpenOptions{ .staged_generation = &staged, .identity_namespace = archive.rootIdentity() };
+        if (directory_keys) |keys| options.primary_backend.lsm.directory_key = keys.root();
+        if (@TypeOf(archive) == *@import("database_backup.zig").StreamArchive)
+            try @import("database_backup.zig").stageStream(archive, alloc, null, staged.path(), options, directory_keys);
+        @import("../storage/lite/portable_restore.zig").configureUnpublishedIndexes(&options, @TypeOf(archive) == *@import("database_backup.zig").StreamArchive);
+        var db = try db_mod.DB.open(alloc, staged.path(), options);
         defer db.close();
-        try @import("database_backup.zig").populate(alloc, &db, null, staged.path(), backup);
+        try @import("database_backup.zig").populate(alloc, &db, null, staged.path(), archive, directory_keys);
     }
-    switch (try staged.publish()) {
+    const outcome = if (mode == .create) try staged.publishNew() else try staged.publish();
+    switch (outcome) {
         .durable => {},
         .durability_uncertain => {
             std.log.err("directory restore published but crash durability could not be confirmed path={s}", .{live_path});
             return error.DurabilityOutcomeUnknown;
         },
     }
+}
+
+test "capi mounted directory import rechecks writer commits under its publication lease" {
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("mounted-restore");
+    defer dir.cleanup();
+    {
+        var before = try db_mod.DB.open(a, dir.path(), .{});
+        defer before.close();
+        try std.testing.expect(try before.isPortableImportTargetEmpty(a));
+    }
+    const invalid_archive: []const u8 = "";
+    try std.testing.expectError(error.InvalidBackupRequest, restoreDatabaseArchiveToDirectory(a, std.testing.io, dir.path(), invalid_archive, .import_into_empty, null));
+    {
+        var writer = try db_mod.DB.open(a, dir.path(), .{});
+        defer writer.close();
+        try writer.batch(.{ .writes = &.{.{ .key = "concurrent", .value = "{}" }}, .sync_level = .write });
+    }
+    try std.testing.expectError(error.LiteImportTargetNotEmpty, restoreDatabaseArchiveToDirectory(a, std.testing.io, dir.path(), invalid_archive, .import_into_empty, null));
+}
+
+pub const EncryptedDirectoryRestore = struct {
+    source_sha256: ?[32]u8 = null,
+    dest_path: []const u8,
+    backup_path: []const u8,
+    archive_keyring: []const u8,
+    owner: []const u8,
+    directory_keyring: []const u8,
+    authority: ?Authority = null,
+
+    pub const Authority = struct {
+        config_json: []const u8,
+        signing_secret: []const u8,
+    };
+};
+
+/// Restore an embedded AFE image into a fresh protected directory.
+pub fn restoreEncryptedDatabasePathToDirectory(
+    alloc: Allocator,
+    io: std.Io,
+    options: EncryptedDirectoryRestore,
+) !void {
+    const engine = @import("../storage/engine_dispatch.zig").implementation;
+    // Keep staging and index activation in the same storage owner. Its
+    // database and index handles cannot be operated on by the CLI consumer.
+    if (comptime engine.enabled) return engine.call("restoreEncryptedDatabasePathToDirectory", .{ alloc, io, options });
+    var input: @import("database_backup.zig").EncryptedInput = undefined;
+    try input.init(alloc, io, options.backup_path, options.archive_keyring, options.source_sha256);
+    defer input.deinit(alloc, io);
+    const authority = if (options.authority) |credentials|
+        try @import("protected_tables.zig").Mount.init(alloc, credentials.config_json, credentials.signing_secret)
+    else
+        null;
+    defer if (authority) |mount| mount.deinit();
+    try input.archive.authorizeProtected(authority);
+
+    const keys = try @import("directory_keys.zig").Mount.init(alloc, .{
+        .owner = options.owner,
+        .keyring_path = options.directory_keyring,
+        .index_format = @import("../common/directory_key.zig").IndexFormat.current,
+    });
+    defer keys.deinit();
+    try restoreDatabaseArchiveToDirectory(alloc, io, options.dest_path, &input.archive, .create, keys);
+}
+
+test "capi directory keyring rejects a primary-only owner without modifying its envelope" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const parent = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(parent);
+    const source = try std.fmt.allocPrintSentinel(a, "{s}/source", .{parent}, 0);
+    defer a.free(source);
+    const keyring = try std.fmt.allocPrintSentinel(a, "{s}/keys.json", .{parent}, 0);
+    defer a.free(keyring);
+    try tmp.dir.writeFile(io, .{ .sub_path = "keys.json", .data =
+        \\{"active":"source","keys":[{"id":"source","key":"1111111111111111111111111111111111111111111111111111111111111111"}]}
+    });
+    var previous = try resolveOpenOptions(null);
+    previous.directory_keys = .{ .keyring_path = keyring, .owner = "original", .index_format = .primary };
+    var handle: ?*anyopaque = null;
+    try std.testing.expectEqual(capi.ErrorCode.ok, openGenericHandle(source, previous, false, &handle));
+    antfly_db_close(handle);
+
+    const manifest = "source/directory.key";
+    const before = try tmp.dir.readFileAlloc(io, manifest, a, .limited(32 * 1024));
+    defer a.free(before);
+    const readonly = capi.OpenOptions{ .storage_kind = capi.storage_kind_directory, .open_mode = capi.open_mode_readonly };
+    handle = null;
+    try std.testing.expectEqual(capi.ErrorCode.invalid_argument, antfly_db_open_with_keyring(source, "original", keyring, &readonly, &handle));
+    try std.testing.expect(handle == null);
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(antfly_last_error_detail()), "LsmDirectoryIndexProtectionRequired") != null);
+    const after = try tmp.dir.readFileAlloc(io, manifest, a, .limited(32 * 1024));
+    defer a.free(after);
+    try std.testing.expectEqualSlices(u8, before, after);
 }
 
 pub fn restorePortableBackupPathToDirectory(
@@ -4663,9 +5184,10 @@ pub fn restorePortableBackupPathToDirectory(
     replace: bool,
 ) !void {
     if (!std.mem.endsWith(u8, backup_path, ".afb")) return error.InvalidArgument;
-    var backup = try @import("database_backup.zig").MappedBackup.open(io, backup_path);
+    var backup: @import("database_backup.zig").PlainInput = undefined;
+    try backup.init(alloc, io, backup_path);
     defer backup.deinit(io);
-    try restorePortableBackupToDirectory(alloc, io, dest_path, backup.bytes, replace);
+    try restoreDatabaseArchiveToDirectory(alloc, io, dest_path, &backup.archive, if (replace) .replace else .create, null);
 }
 
 pub fn restorePortableBackupPathToLiteFile(
@@ -4676,9 +5198,10 @@ pub fn restorePortableBackupPathToLiteFile(
     replace: bool,
 ) !void {
     if (!std.mem.endsWith(u8, backup_path, ".afb")) return error.InvalidArgument;
-    var backup = try @import("database_backup.zig").MappedBackup.open(io, backup_path);
+    var backup: @import("database_backup.zig").PlainInput = undefined;
+    try backup.init(alloc, io, backup_path);
     defer backup.deinit(io);
-    try restorePortableBackupToLiteFile(alloc, io, null, dest_path, backup.bytes, replace, null);
+    try restorePortableSourceToLiteFile(alloc, io, null, dest_path, replace, &backup.archive, null, null);
 }
 
 pub fn restorePortableSourceToLiteFile(
@@ -4701,23 +5224,29 @@ pub fn restorePortableSourceToLiteFile(
     defer dest_lock.close();
 
     if (!dest_exists and !replace and capiPathExists(io, dest_path)) return error.PathAlreadyExists;
+    // Authenticate the destination before writing any portable plaintext to
+    // scratch. A protected database can be restored via its mounted handle.
+    if (replace) _ = try antfly.lite.native.replacementGenerationKey(alloc, io, dest_path, null);
 
-    const tmp_path = try std.fmt.allocPrint(alloc, "{s}.restore-tmp.aflite", .{dest_path});
-    defer alloc.free(tmp_path);
-    try capiDeleteFileIfExists(io, tmp_path);
-    errdefer capiDeleteFilePath(io, tmp_path) catch {};
+    const staged = try lite_restore_staging.PrivateRestoreFile.create(alloc, io, dest_path);
+    defer staged.deinit(alloc, io);
 
     {
-        var backend = try lite_backend.Handle.createWithOptions(alloc, tmp_path, .{
+        var backend = try lite_backend.Handle.createWithOptions(alloc, staged.path, .{
             .exclusive = true,
             .io = io,
         });
         defer backend.deinit();
 
+        const archive_mod = @import("database_backup.zig");
+        const streaming = @TypeOf(context) == *archive_mod.StreamArchive;
+        var parsed = if (streaming) {} else try archive_mod.parse(alloc, context);
+        defer if (!streaming) parsed.deinit();
+        const archive = if (streaming) context else &parsed;
         var opts = db_mod.OpenOptions{
             .open_mode = .writer,
             .backend_runtime = backend_runtime,
-            .identity_namespace = try @import("database_backup.zig").rootIdentity(alloc, context),
+            .identity_namespace = archive.rootIdentity(),
             .prefer_existing_identity_namespace = false,
         };
         // A caller-supplied std.Io runtime may be cooperative (VoprIo) rather
@@ -4726,10 +5255,17 @@ pub fn restorePortableSourceToLiteFile(
         // implementation merely because the runtime exposes an Io interface.
         if (backend_runtime != null) opts.executor = .{ .backend = .manual };
         try backend.configureDbOpenOptions(&opts);
-
-        var db = try db_mod.DB.open(alloc, tmp_path, opts);
-        defer db.close();
-        try populate(context, alloc, &db, &backend, io);
+        if (streaming) {
+            try archive_mod.activateStream(archive, alloc, &backend, staged.path, opts);
+        } else {
+            var db = try db_mod.DB.open(alloc, staged.path, opts);
+            defer db.close();
+            if (comptime @TypeOf(populate) == @TypeOf(null)) {
+                try archive_mod.populate(alloc, &db, &backend, db.core.path, archive, null);
+            } else {
+                try populate(context, alloc, &db, &backend, io);
+            }
+        }
     }
 
     if (cancel) |token| try token.check();
@@ -4738,15 +5274,12 @@ pub fn restorePortableSourceToLiteFile(
         // The populated temporary inode has no remaining borrowers. Bind its
         // epoch authority to the final name before the rename commit point;
         // publishing the temporary namespace would disable reuse after restore.
-        var prepared = try antfly.lite.native.NativeFile.openWithIo(alloc, io, tmp_path, .{ .externally_locked = true });
+        var prepared = try antfly.lite.native.NativeFile.openWithIo(alloc, io, staged.path, .{ .externally_locked = true });
         defer prepared.close();
         try prepared.preparePrivatePublication(dest_path);
     }
 
-    capiRenameFilePath(io, tmp_path, dest_path) catch |err| {
-        capiDeleteFilePath(io, tmp_path) catch {};
-        return err;
-    };
+    try capiRenameFilePath(io, staged.path, dest_path);
     lite_restore_staging.confirmPublishedFileDurability(io, dest_path) catch |err| {
         std.log.err(
             "Lite restore published but crash durability could not be confirmed path={s} class={s}",
@@ -6974,6 +7507,9 @@ pub fn requestLooksLikePublicQueryJson(alloc: Allocator, bytes: []const u8) !boo
 
 pub const LiteSemanticResolver = struct {
     handle: *Handle,
+    /// A context query borrows its provider from the root but binds indexes
+    /// and generates query vectors against the pinned input namespace.
+    input: ?*db_mod.DB = null,
     /// Profiles without managed embedders still bind index names.
     embeds: bool = true,
     /// Candidate names for an ambiguous unnamed index, for the error detail.
@@ -6990,7 +7526,7 @@ pub const LiteSemanticResolver = struct {
         const self: *LiteSemanticResolver = @ptrCast(@alignCast(ptr));
         const selection = @import("../api/index_selection.zig");
         if (!try selection.mentionsAuto(alloc, body)) return null;
-        const merged_json = try liteMergedIndexesJsonAlloc(self.handle);
+        const merged_json = try liteMergedIndexesForDatabaseJsonAlloc(self.handle.alloc, self.input orelse self.handle.database());
         defer self.handle.alloc.free(merged_json);
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
@@ -7022,7 +7558,7 @@ pub const LiteSemanticResolver = struct {
         const self: *LiteSemanticResolver = @ptrCast(@alignCast(ptr));
         if (!self.embeds) return error.UnsupportedQueryRequest;
         const handle = self.handle;
-        const merged_json = try liteMergedIndexesJsonAlloc(handle);
+        const merged_json = try liteMergedIndexesForDatabaseJsonAlloc(handle.alloc, self.input orelse handle.database());
         defer handle.alloc.free(merged_json);
         var managed = try managed_embedder.ManagedEmbedder.initFromIndexesJsonWithOptions(
             handle.alloc,
@@ -9654,7 +10190,7 @@ pub fn antfly_db_curate_entity_json(handle_ptr: ?*anyopaque, entity_table: capi.
         guard.leave();
         return waitResolverCurationResponse(handle_ptr, wait_timeout, out, wait_targets);
     }
-    tables.load(handle) catch |err| return capi.mapError(err);
+    tables.loadOrdinary(handle) catch |err| return capi.mapError(err);
     const Pending = struct { db: *db_mod.DB, source: []const u8, cfg: db_mod.ResolverConfig, request: pure.curation.Request, edit: pure.curation.Plan };
     var pending: std.ArrayListUnmanaged(Pending) = .empty;
     var sources: std.ArrayListUnmanaged(struct { db: *db_mod.DB, name: []const u8 }) = .empty;
@@ -10321,7 +10857,11 @@ fn addIndexJsonRegistered(
         else => return capi.mapError(error.InvalidIndexConfig),
     } else std.json.Stringify.valueAlloc(a, index_value, .{}) catch |err| return capi.mapError(err);
     const policy = @import("../api/coverage_policy.zig");
-    const recipe = if (config_value != null) std.json.parseFromSliceLeaky(std.json.Value, a, normalized_config, .{}) catch |err| return capi.mapError(err) else index_value;
+    const recipe = if (config_value) |config| switch (config) {
+        .string => std.json.parseFromSliceLeaky(std.json.Value, a, config.string, .{}) catch |err| return capi.mapError(err),
+        .object => config,
+        else => unreachable, // rejected while normalizing above
+    } else index_value;
     policy.validateIndexRecipeFields(recipe) catch |err| return capi.mapErrorContext(error.InvalidArgument, policy.recipeFieldErrorMessage(err).?);
     const kind: db_mod.types.IndexKind = if (std.mem.eql(u8, discriminator.string, "embeddings")) blk: {
         const config = recipe;
@@ -10332,7 +10872,7 @@ fn addIndexJsonRegistered(
         }
         break :blk .dense_vector;
     } else std.meta.stringToEnum(db_mod.types.IndexKind, discriminator.string) orelse return capi.mapError(error.InvalidIndexType);
-    const inline_resolvers = if (kind == .graph) parseLiteIndexResolvers(a, normalized_config) catch |err| return capi.mapError(err) else &.{};
+    const inline_resolvers = if (kind == .graph) parseLiteIndexResolvers(a, recipe) catch |err| return capi.mapError(err) else &.{};
     // Validate command targets before registering any inline producers/resolvers.
     if (replacement) |old| {
         if (old != .string or old.string.len == 0 or std.mem.eql(u8, old.string, name.string))
@@ -10368,11 +10908,14 @@ fn addIndexJsonRegistered(
             return .ok;
         }
     }
+    // Ordinary indexes never mutate either inline catalog. Avoid copying
+    // all existing producers and resolvers for that common case.
+    const inline_enrichments = handle.lite_profile == .native and recipe == .object and recipe.object.contains("enrichments");
     var rollback: ?LiteCatalogRollback = null;
     defer if (rollback) |*undo| undo.deinit();
-    {
+    if (inline_enrichments or inline_resolvers.len != 0) {
         rollback = LiteCatalogRollback.init(handle) catch |err| return capi.mapError(err);
-        if (handle.lite_profile == .native) registerLiteIndexEnrichments(handle, parsed.value.config_json, &rollback.?) catch |err| {
+        if (inline_enrichments) registerParsedLiteIndexEnrichments(handle, recipe, &rollback.?) catch |err| {
             rollback.?.restore();
             return capi.mapError(err);
         };
@@ -10382,7 +10925,9 @@ fn addIndexJsonRegistered(
     // (see `litePhysicalIndexConfigJson`). Every other handle keeps calling
     // `db.addIndex` with exactly the config it was given, unchanged.
     const connections = inferenceConnections(handle);
-    const stored_config_json = if (handle.lite_profile == .native or connections != null)
+    const translate = (kind == .dense_vector or kind == .sparse_vector) and
+        (handle.lite_profile == .native or connections != null);
+    const stored_config_json = if (translate)
         litePhysicalIndexConfigJson(handle.alloc, kind, parsed.value.name, parsed.value.config_json, .{
             .antfly_provider = handle.liteAntflyProvider(),
             .inference_connections = connections,
@@ -10395,7 +10940,7 @@ fn addIndexJsonRegistered(
         }
     else
         parsed.value.config_json;
-    defer if (handle.lite_profile == .native) handle.alloc.free(@constCast(stored_config_json));
+    defer if (translate) handle.alloc.free(@constCast(stored_config_json));
     // Embedded clients replay inline configs on every open. Admit an identical
     // existing index idempotently, while retaining duplicate-config conflicts.
     var existing_index = false;
@@ -10424,7 +10969,7 @@ fn addIndexJsonRegistered(
     // resolver is retired, then skip already-current resolutions on replay.
     // The undo buffer restores both active and retired state on failed admission.
     const shadow_replacement = !existing_index and replacement != null and handle.database().core.index_manager.get(replacement.?.string) != null;
-    if (kind == .graph and !shadow_replacement) {
+    if (inline_resolvers.len != 0 and !shadow_replacement) {
         registerParsedLiteIndexResolvers(handle, inline_resolvers, &rollback.?) catch |err| {
             rollback.?.restore();
             if (err == error.ResolverMergeNamespaceChange)
@@ -10453,7 +10998,9 @@ fn addIndexJsonRegistered(
                 // A pre-publication failure must undo inline config changes.
                 // After publication the index is gone and its new identity state
                 // must remain consistent with the committed catalog.
-                if (handle.database().core.index_manager.get(replacement.?.string) != null) rollback.?.restore();
+                if (rollback) |*undo| {
+                    if (handle.database().core.index_manager.get(replacement.?.string) != null) undo.restore();
+                }
                 return capi.mapError(err);
             };
         }
@@ -10523,24 +11070,32 @@ pub fn antfly_db_add_enrichment_json(
     var parsed = std.json.parseFromSlice(std.json.Value, handle.alloc, config_json.bytes(), .{}) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     defer parsed.deinit();
     policy.validateRecipeFields(parsed.value) catch |err| return capi.mapErrorContext(error.InvalidArgument, policy.recipeFieldErrorMessage(err).?);
-    var config = indexes_api.parseArtifactEnrichment(handle.alloc, parsed.value, null) catch |err| return capi.mapErrorContext(err, @src().fn_name);
-    defer config.deinit(handle.alloc);
     const context_dependencies = @import("context_dependencies.zig");
-    context_dependencies.resolveEnrichment(handle, handle.alloc, config_json.bytes(), &config) catch |err| return capi.mapErrorContext(err, @src().fn_name);
-    // A derived enrichment without its own sources can still close a loop
-    // through what its source artifact reads.
-    if (config.context_sources_json.len != 0 or config.source_artifact_name.len != 0) {
-        @import("tables.zig").ensureDiscovered(@import("context_dependencies.zig").rootOf(handle)) catch |err| return capi.mapError(err);
-        context_dependencies.rejectCrossTableCycle(handle, handle.database(), config) catch |err| return capi.mapErrorContext(err, @src().fn_name);
-    }
-    handle.database().*.addEnrichment(config) catch |err| return capi.mapError(err);
-    if (config.context_sources_json.len != 0) {
-        // Every namespace must be open so inbound dependents are complete.
-        @import("tables.zig").ensureDiscovered(@import("context_dependencies.zig").rootOf(handle)) catch |err| return capi.mapError(err);
-    }
-    context_dependencies.sync(handle) catch |err| return capi.mapError(err);
-    refreshLiteManagedEmbeddingRuntime(handle) catch |err| return capi.mapError(err);
+    var config = indexes_api.parseArtifactEnrichmentWithResolver(handle.alloc, parsed.value, null, context_dependencies.resolver(handle)) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+    defer config.deinit(handle.alloc);
+    context_dependencies.rejectCrossTableCycles(handle, &.{config}) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+    addLiteEnrichment(handle, config) catch |err| return capi.mapError(err);
     return .ok;
+}
+
+fn restoreContextTopology(handle: *Handle) void {
+    @import("context_dependencies.zig").sync(handle) catch |err| {
+        std.log.warn("lite enrichment rollback failed to restore context topology: {s}", .{@errorName(err)});
+    };
+}
+
+fn addLiteEnrichment(handle: *Handle, config: db_mod.types.EnrichmentConfig) !void {
+    const db = handle.database();
+    const has_context = config.context_sources_json.len != 0;
+    try db.addEnrichment(config);
+    errdefer {
+        _ = db.deleteEnrichment(config.kind, config.name) catch |err| {
+            std.log.warn("lite enrichment rollback failed to remove {s}: {s}", .{ config.name, @errorName(err) });
+        };
+        if (has_context) restoreContextTopology(handle);
+    }
+    if (has_context) try @import("context_dependencies.zig").sync(handle);
+    try refreshLiteManagedEmbeddingRuntime(handle);
 }
 
 pub fn antfly_db_delete_enrichment(
@@ -10560,10 +11115,26 @@ pub fn antfly_db_delete_enrichment(
     defer guard.leave();
     const out = out_deleted orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": output pointer must not be null");
     out.* = false;
-    const handle = guard.handle;
     const kind = parseEnrichmentKind(kind_slice.bytes()) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": unknown enrichment kind");
-    out.* = handle.database().*.deleteEnrichment(kind, name.bytes()) catch |err| return capi.mapError(err);
+    out.* = deleteLiteEnrichment(guard.handle, kind, name.bytes()) catch |err| return capi.mapError(err);
     return .ok;
+}
+
+fn deleteLiteEnrichment(handle: *Handle, kind: db_mod.types.EnrichmentKind, name: []const u8) !bool {
+    const db = handle.database();
+    if (kind != .asset or !db.core.index_manager.hasAssetContextSources()) return db.deleteEnrichment(kind, name);
+    var prior = (try db.getEnrichment(handle.alloc, kind, name)) orelse return false;
+    defer prior.deinit(handle.alloc);
+    if (!try db.deleteEnrichment(kind, name)) return false;
+    if (prior.context_sources_json.len == 0) return true;
+    errdefer {
+        _ = db.upsertEnrichment(prior) catch |err| {
+            std.log.warn("lite enrichment rollback failed to restore {s}: {s}", .{ name, @errorName(err) });
+        };
+        restoreContextTopology(handle);
+    }
+    try @import("context_dependencies.zig").sync(handle);
+    return true;
 }
 
 pub fn antfly_db_get_edges_json(
@@ -12200,7 +12771,10 @@ comptime {
         "antfly_error_code_description",
         "antfly_open_options_init",
         "antfly_db_open_with_options",
+        "antfly_db_open_with_keyring",
         "antfly_db_create_with_options",
+        "antfly_lite_open_with_keyring",
+        "antfly_lite_create_with_keyring",
         "antfly_lite_open",
         "antfly_lite_create",
         "antfly_lite_open_hosted",
@@ -12211,6 +12785,10 @@ comptime {
         "antfly_db_status_json",
         "antfly_db_backup",
         "antfly_db_backup_json",
+        "antfly_db_backup_file",
+        "antfly_db_backup_encrypted_file",
+        "antfly_db_import_encrypted_file",
+        "antfly_db_import_encrypted_file_pinned",
         "antfly_db_import_backup",
         "antfly_restore_backup_json",
         "antfly_restore_backup_file_json",

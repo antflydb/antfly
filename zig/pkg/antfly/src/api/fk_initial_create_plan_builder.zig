@@ -115,6 +115,70 @@ fn bindReservedSelf(alloc: std.mem.Allocator, schema_json: []const u8, logical_n
     return if (changed) try std.json.Stringify.valueAlloc(alloc, value, .{}) else schema_json;
 }
 
+/// Only the read-only preparation RPC may refresh an unavailable view.
+/// Reuse the requested namespace, candidate and request deadline. Never
+/// restart publication or reinterpret an uncertain mutation as a refusal.
+pub fn transientPreparationRead(err: anyerror) bool {
+    return switch (err) {
+        error.CatalogOccupancyNotReady,
+        error.MetadataSnapshotUnavailable,
+        error.CatalogRoutingSnapshotTimeout,
+        error.CatalogRoutingUnavailable,
+        error.CatalogProjectionRefreshRequired,
+        error.StorageReadTemporarilyUnavailable,
+        error.ReadIndexTimeout,
+        error.ReadUnavailable,
+        => true,
+        else => false,
+    };
+}
+
+fn prepareInitial(source: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: publication.InitialCreatePrepareRequest) ![]u8 {
+    for (0..4) |attempt| {
+        try context.ensureActive();
+        return source.systemCatalog(alloc, context, .{ .fk_initial_create_prepare = input }) catch |err| {
+            if (attempt == 3 or !transientPreparationRead(err)) return err;
+            const delay_ms = @as(u32, 10) << @intCast(attempt);
+            if (try context.remainingTimeoutMs()) |remaining| if (remaining <= delay_ms) return err;
+            platform_time.sleepNs(delay_ms * std.time.ns_per_ms);
+            continue;
+        };
+    }
+    unreachable;
+}
+
+test "FK publication retries only a transient preparation read under its original deadline" {
+    const Fixture = struct {
+        calls: usize = 0,
+        failure: anyerror = error.CatalogOccupancyNotReady,
+        deadline: u64,
+
+        fn systemCatalog(self: *@This(), a: std.mem.Allocator, ctx: operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            try std.testing.expectEqual(self.deadline, ctx.deadline_ns.?);
+            try std.testing.expectEqualStrings("child", call.fk_initial_create_prepare.logical_name);
+            self.calls += 1;
+            if (self.calls == 1) return self.failure;
+            return a.dupe(u8, "prepared");
+        }
+    };
+    const a = std.testing.allocator;
+    var fixture: Fixture = .{ .deadline = platform_time.monotonicNs() +| 5 * std.time.ns_per_s };
+    const context: operation.RequestContext = .{ .deadline_ns = fixture.deadline };
+    const input: publication.InitialCreatePrepareRequest = .{ .namespace_id = 3, .logical_name = "child", .candidate = .{ .name = "", .table_id = 0 } };
+    const result = try prepareInitial(&fixture, a, context, input);
+    defer a.free(result);
+    try std.testing.expectEqualStrings("prepared", result);
+    try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+    for ([_]anyerror{ error.MetadataMutationOutcomeUnknown, error.CatalogGenerationChanged, error.Forbidden }) |err| {
+        fixture.calls = 0;
+        fixture.failure = err;
+        try std.testing.expectError(err, prepareInitial(&fixture, a, context, input));
+        try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+    }
+    try std.testing.expectError(error.DeadlineExceeded, prepareInitial(&fixture, a, .{ .deadline_ns = 0 }, input));
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+}
+
 pub fn build(
     server: *server_mod.ApiHttpServer,
     alloc: std.mem.Allocator,
@@ -226,7 +290,7 @@ pub fn buildWithPartitionAndScratch(
     if (expected_namespace_id) |expected| if (namespace_id != expected) return error.CatalogGenerationChanged;
     var candidate = tables.deriveTableRecord("", request);
     candidate.table_id = 0;
-    const prepare_bytes = try server.source.systemCatalog(alloc, trusted, .{ .fk_initial_create_prepare = .{
+    const prepare_bytes = try prepareInitial(server.source, alloc, trusted, .{
         .namespace_id = namespace_id,
         .logical_name = target.table,
         .tablespace_name = request.tablespace_name,
@@ -237,7 +301,7 @@ pub fn buildWithPartitionAndScratch(
         .partition_by = partition_by,
         .partition_of = partition_of,
         .column_sequences = column_sequences,
-    } });
+    });
     const prepared = try std.json.parseFromSliceLeaky(publication.InitialCreatePrepare, alloc, prepare_bytes, .{ .allocate = .alloc_always });
     try context.checkMetadataIncarnation(prepared.metadata_incarnation);
     var child = prepared.child;

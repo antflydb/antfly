@@ -27,8 +27,9 @@ pub const Scheduler = struct {
     pending: std.atomic.Value(bool) = .init(false),
     retry_after_ns: std.atomic.Value(u64) = .init(0),
     cursor: ?obligations.WorkCursor = null,
+    retry_authority: ?publication.Authority = null,
     producer_retry_after_ns: ?u64 = null,
-    retry_round: ?struct { authority: publication.Authority, number: u64, more: bool = false } = null,
+    retry_round: ?struct { number: u64, more: bool = false } = null,
 
     pub const Port = struct {
         ptr: *anyopaque,
@@ -75,10 +76,13 @@ pub const Scheduler = struct {
         return self.cursor;
     }
     pub fn observeAuthority(self: *Scheduler, authority: publication.Authority) void {
-        if (self.retry_round) |round| if (!std.meta.eql(round.authority, authority)) {
+        // A completed sweep drops retry_round but retains its deadline.
+        // A newly activated catalog must load its own durable retry clock.
+        if (self.retry_authority) |previous| if (!std.meta.eql(previous, authority)) {
             self.retry_round = null;
             self.producer_retry_after_ns = null;
         };
+        self.retry_authority = authority;
     }
     pub fn setRetryDelay(self: *Scheduler, now_ns: u64, delay_ns: u64) void {
         if (self.producer_retry_after_ns == null) self.producer_retry_after_ns = now_ns +| delay_ns;
@@ -90,16 +94,25 @@ pub const Scheduler = struct {
         return self.producer_retry_after_ns == null;
     }
     pub const RetryPage = struct { number: u64, first_template: u32 };
-    pub fn retryPage(self: *const Scheduler, item: obligations.WorkPage.Item, has_templates: bool) ?RetryPage {
-        const round = self.retry_round orelse return null;
-        if (!item.dispatch_complete or !has_templates or (item.retry_round == round.number and item.retry_next_template == 0)) return null;
-        return .{ .number = round.number, .first_template = if (item.retry_round == round.number) item.retry_next_template else 0 };
+    /// Initial dispatch can finish after the sweep passed this document.
+    /// Once replay consumed that dispatch, let the document join the durable
+    /// round exactly once. This also resumes interrupted pages after restart.
+    /// stageRetry checks the round and work revision in the append transaction.
+    pub fn retryPage(self: *const Scheduler, item: obligations.WorkPage.Item, durable_round: ?u64, replayed: u64) ?RetryPage {
+        if (!item.dispatch_complete) return null;
+        const number = if (self.retry_round) |round| round.number else blk: {
+            if (replayed < item.dispatch_sequence) return null;
+            break :blk durable_round orelse return null;
+        };
+        if (item.retry_round == number and item.retry_next_template == 0) return null;
+        return .{ .number = number, .first_template = if (item.retry_round == number) item.retry_next_template else 0 };
     }
     pub fn noteRetryProgress(self: *Scheduler, complete: bool) void {
         if (self.retry_round) |*round| round.more = round.more or !complete;
     }
     pub fn startRound(self: *Scheduler, authority: publication.Authority, number: u64) void {
-        self.retry_round = .{ .authority = authority, .number = number };
+        self.retry_authority = authority;
+        self.retry_round = .{ .number = number };
     }
     pub fn commitCursor(self: *Scheduler, alloc: std.mem.Allocator, authority: publication.Authority, owned_document: []u8) void {
         self.clearCursor(alloc);
@@ -189,6 +202,23 @@ test "producer scheduler wakes an accepted completion through readiness backoff"
     try std.testing.expect(scheduler.active(101));
 }
 
+test "ordered artifact inventory catalog activation drops the completed producer sweep deadline" {
+    var scheduler: Scheduler = .{};
+    defer scheduler.deinit(std.testing.allocator);
+    var authority: publication.Authority = .{ .namespace = @splat(1), .epoch = 1, .catalog_digest = @splat(2) };
+    scheduler.observeAuthority(authority);
+    scheduler.startRound(authority, 1);
+    scheduler.completePage(std.testing.allocator, true, false, 100);
+    scheduler.observeAuthority(authority);
+    try std.testing.expect(!scheduler.needsRetryDelay());
+    try std.testing.expect(!scheduler.needsRetryRound(101, true, true));
+    authority.epoch += 1;
+    scheduler.observeAuthority(authority);
+    try std.testing.expect(scheduler.needsRetryDelay());
+    scheduler.setRetryDelay(101, 0);
+    try std.testing.expect(scheduler.needsRetryRound(101, true, true));
+}
+
 test "producer scheduler resumes partial retry sweeps and invalidates obsolete authority hints" {
     const alloc = std.testing.allocator;
     var scheduler: Scheduler = .{};
@@ -275,4 +305,21 @@ test "producer scheduler coverage makes progress without spinning on unresolved 
     scheduler.retry_round = null;
     scheduler.completeReadinessPage(std.testing.allocator, false, false, 20);
     try std.testing.expect(!scheduler.active(20 + Scheduler.poll_interval_ns));
+}
+
+test "ordered artifact inventory late dispatch joins a completed retry sweep once after replay" {
+    const scheduler: Scheduler = .{};
+    var item: obligations.WorkPage.Item = .{ .document = "late", .position = null, .revision = 2, .dispatch_sequence = 15 };
+    try std.testing.expect(scheduler.retryPage(item, 7, 15) == null);
+    item.dispatch_complete = true;
+    try std.testing.expect(scheduler.retryPage(item, null, 15) == null);
+    try std.testing.expect(scheduler.retryPage(item, 7, 14) == null);
+    const first = scheduler.retryPage(item, 7, 15).?;
+    try std.testing.expectEqual(@as(u64, 7), first.number);
+    try std.testing.expectEqual(@as(u32, 0), first.first_template);
+    item.retry_round = first.number;
+    item.retry_next_template = 5;
+    try std.testing.expectEqual(@as(u32, 5), scheduler.retryPage(item, 7, 15).?.first_template);
+    item.retry_next_template = 0;
+    try std.testing.expect(scheduler.retryPage(item, 7, 16) == null);
 }

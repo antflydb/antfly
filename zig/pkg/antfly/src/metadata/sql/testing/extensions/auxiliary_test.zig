@@ -15,7 +15,7 @@
 
 //! Real standalone auxiliary registry authority; no physical package rows.
 const std = @import("std");
-const native_store = @import("../../../storage/raft_apply_store.zig");
+const native_store = @import("../../../storage/apply_store.zig");
 const Store = native_store.RaftApplyStore;
 const lifecycle = @import("../../../../system_catalog/sql_extensions.zig");
 const packages = @import("../../../../extensions/mod.zig");

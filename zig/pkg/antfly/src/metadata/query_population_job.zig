@@ -177,7 +177,7 @@ pub fn admit(server: anytype, a: A, context: operation.RequestContext, req: jobs
 /// A dropped response or a post-proposal error remains an unknown admission.
 pub fn definiteHttpFailure(status: u16, body: []const u8) ?anyerror {
     const domain = @import("antfly_local_sources").system_catalog_domain;
-    inline for (.{ error.IdempotencyConflict, error.InvalidGenerationPublication, error.Forbidden, error.StoredDestinationAuthorizationRevoked, error.NotFound, error.AsyncRestoreUnavailable, error.NotLeader, error.TableTopologyProtocolUpgradeRequired, error.RelationalTopologyProtocolUpgradeRequired }) |err| {
+    inline for (.{ error.IdempotencyConflict, error.InvalidGenerationPublication, error.SqlRelationOwnerChanged, error.Forbidden, error.StoredDestinationAuthorizationRevoked, error.NotFound, error.AsyncRestoreUnavailable, error.NotLeader, error.TableTopologyProtocolUpgradeRequired, error.RelationalTopologyProtocolUpgradeRequired }) |err| {
         if (status == domain.httpStatus(err) and std.mem.eql(u8, body, @errorName(err))) return err;
     }
     return null;
@@ -275,6 +275,38 @@ test "SQL scope retirement population controls bind exact job custody and keep o
         try std.testing.expect(call.requiresSettingAuthorityReadGrant());
         try std.testing.expectEqual(request != .observe, call.isMutation());
     }
+    const Service = struct {
+        reads: usize = 0,
+        dispatches: usize = 0,
+        unavailable: usize = 1,
+
+        pub fn ensureTableTopologyProtocolReadyWithContext(_: *@This(), _: operation.RequestContext, version: u16) !u16 {
+            return version;
+        }
+
+        pub fn ensureLinearizableReadWithContext(self: *@This(), _: operation.RequestContext) !void {
+            self.reads += 1;
+            if (self.reads <= self.unavailable) return error.MetadataSnapshotUnavailable;
+        }
+
+        fn execute(ptr: *anyopaque, _: A, _: operation.RequestContext, request: Request) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.dispatches += 1;
+            try std.testing.expect(request == .cancel);
+            return error.MetadataSnapshotUnavailable;
+        }
+    };
+    var service: Service = .{};
+    const port: Port = .{ .ptr = &service, .execute = Service.execute };
+    const invoke = @import("../system_catalog/operations.zig").callQueryPopulationJob;
+    try std.testing.expectError(error.MetadataSnapshotUnavailable, invoke(&service, a, .{ .setting_admin = true }, .{ .cancel = ref }, port));
+    try std.testing.expectEqual(@as(usize, 2), service.reads);
+    try std.testing.expectEqual(@as(usize, 1), service.dispatches);
+    service = .{ .unavailable = 4 };
+    try std.testing.expectError(error.MetadataSnapshotUnavailable, invoke(&service, a, .{ .setting_admin = true }, .{ .cancel = ref }, port));
+    try std.testing.expectEqual(@as(usize, 3), service.reads);
+    try std.testing.expectEqual(@as(usize, 0), service.dispatches);
+
     var changed = ref;
     changed.key = "capture-2";
     try std.testing.expectError(error.InvalidGenerationPublication, changed.validate(a));

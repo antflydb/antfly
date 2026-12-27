@@ -27,6 +27,9 @@ pub const Context = struct {
     remaining_ms: u32,
     forwards_remaining: u8,
     campaign_allowed: bool,
+    /// Set by an in-process coordinator. Never encoded in forwarding headers
+    /// or inherited by the context for a remote hop.
+    locally_originated: bool = false,
 
     pub fn child(
         self: Context,
@@ -311,10 +314,12 @@ test "raft mutation child context bounds hops, budget, and campaign ownership" {
         .remaining_ms = 500,
         .forwards_remaining = 2,
         .campaign_allowed = true,
+        .locally_originated = true,
     }).child(75, 25);
     try std.testing.expectEqual(@as(u32, 400), child.remaining_ms);
     try std.testing.expectEqual(@as(u8, 1), child.forwards_remaining);
     try std.testing.expect(!child.campaign_allowed);
+    try std.testing.expect(!child.locally_originated);
 
     try std.testing.expectError(
         error.RaftMutationForwardLimitReached,
@@ -332,6 +337,7 @@ test "raft mutation forwarding headers are all-or-none" {
     try std.testing.expectEqual(@as(u32, 425), parsed.remaining_ms);
     try std.testing.expectEqual(@as(u8, 1), parsed.forwards_remaining);
     try std.testing.expect(!parsed.campaign_allowed);
+    try std.testing.expect(!parsed.locally_originated);
     try std.testing.expect((try parseValues(null, null, null, limits)) == null);
     try std.testing.expectError(
         error.InvalidRaftMutationForwardingHeaders,

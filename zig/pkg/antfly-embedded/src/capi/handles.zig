@@ -101,6 +101,11 @@ pub const Handle = struct {
     maintenance_admission_mutex: std.Io.Mutex = .init,
     embedded_path: ?[]u8 = null,
     embedded_open_options: db_mod.OpenOptions = .{},
+    directory_keys: ?*@import("directory_keys.zig").Mount = null,
+    protected_authority: ?*@import("protected_tables.zig").Mount = null,
+    pending_enrollments: std.StringHashMapUnmanaged(std.json.Parsed(@import("../storage/lite/embedded_catalog.zig").Reservation)) = .empty,
+    protected_records: std.AutoHashMapUnmanaged(u64, std.json.Parsed(@import("../storage/lite/embedded_catalog.zig").Protection)) = .empty,
+    protected_owners: std.AutoHashMapUnmanaged(u64, @import("protected_tables.zig").Owner) = .empty,
     embedded_tables: std.StringHashMapUnmanaged(*@import("tables.zig").Table) = .empty,
     embedding_cache_mutex: std.atomic.Mutex = .unlocked,
     embedding_cache_commit_mutex: std.atomic.Mutex = .unlocked,
@@ -110,9 +115,8 @@ pub const Handle = struct {
     embedded_catalog_loaded: bool = false,
     embedded_tables_discovered: bool = false,
     embedded_table_records: std.StringHashMapUnmanaged(u64) = .empty,
-    /// Context-dependency host readers (see context_dependencies.zig); they
-    /// outlive every table DB's enrichment workers and are freed at close.
-    context_dependency_hosts: std.ArrayListUnmanaged(*anyopaque) = .empty,
+    context_host: @import("context_dependencies.zig").Host = .{},
+    context_directory: @import("context_dependencies.zig").Directory = .{},
     embedded_table_errors: std.StringHashMapUnmanaged([]const u8) = .empty,
     embedded_next_table_id: u64 = 2,
     sql_cursors: std.AutoHashMapUnmanaged(u64, *@import("sql_cursor.zig").Cursor) = .empty,
@@ -144,8 +148,11 @@ pub const Handle = struct {
     /// registry pin must be drained on the control lane before owner close.
     storage_owner_schema_preparing: std.atomic.Value(bool) = .init(false),
     storage_owner_context: ?*anyopaque = null,
+    storage_owner_directory_keys: ?*anyopaque = null,
     storage_owner_transaction_recovery: ?*anyopaque = null,
     storage_owner_runtime_hooks: ?*anyopaque = null,
+    storage_owner_native_primary_keys: ?*anyopaque = null,
+    storage_owner_native_restore_plan: ?[32]u8 = null,
     server_cleanup: ?*const fn (*Handle) void = null,
     server_context_release: ?*const fn (*anyopaque) void = null,
     /// Retained independently of storage/catalog generations. Foreground,
@@ -294,6 +301,9 @@ pub fn closeHandle(handle: *Handle) void {
     const io_lifetime_lease = handle.io_lifetime_lease;
     defer if (io_lifetime_lease) @import("io_lifetime.zig").release();
     if (handle.lite_connection == null and handle.parent_id == null and handle.db_live) {
+        // Stop context statements that can resolve more tables before the
+        // worker-join loop takes its final inventory of open namespaces.
+        handle.context_directory.shutdown();
         handle.db.deactivateResolverReplayRuntimes();
         // Each worker can resolve/open another table while joining. Select
         // under the catalog mutex and restart after every join; never retain
@@ -343,7 +353,7 @@ pub fn closeHandle(handle: *Handle) void {
     if (handle.db_live) {
         if (handle.lease_snapshot) handle.db.closeImmutableSnapshot() else handle.db.close();
     }
-    @import("context_dependencies.zig").deinitHosts(handle);
+    handle.context_directory.deinit(handle.alloc);
     var cached = handle.embedding_cache_pending.valueIterator();
     while (cached.next()) |value| handle.alloc.free(value.*);
     handle.embedding_cache_pending.deinit(handle.alloc);
@@ -370,6 +380,8 @@ pub fn closeHandle(handle: *Handle) void {
         handle.alloc.free(secret);
     }
     if (handle.row_policy_authority_issuer) |issuer| handle.alloc.free(issuer);
+    if (handle.directory_keys) |keys| keys.deinit();
+    if (handle.protected_authority) |authority| authority.deinit();
     if (handle.embedded_path) |path| handle.alloc.free(path);
     handle.alloc.destroy(handle);
     if (storage_owner_context) |context| if (server_context_release) |release| release(context);

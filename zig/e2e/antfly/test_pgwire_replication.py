@@ -15,11 +15,13 @@
 
 """Exercise coordinated SQL writes with stock PostgreSQL logical replication."""
 
+import hashlib
+import json
 import os
 import shutil
 import subprocess
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from urllib.parse import quote
 
@@ -28,8 +30,162 @@ import pytest
 import requests
 from helpers import wait_until
 from port_reservations import find_free_port
-from test_backup_restore import PgwireBackupCluster
+from test_backup_restore import (
+    PgwireBackupCluster,
+    _assert_markers_absent,
+    _assert_table_protection,
+    _enroll_store_root_once,
+    _retained_row_markers,
+    _session_directory,
+    _verify_directory_key,
+    _wait_for_constraints_enforced,
+)
 from test_standalone_trusted_principal import _token
+
+
+def _journal_client(server, psql, port):
+    env = {
+        **os.environ,
+        "PGPASSWORD": harness.AUTH_BOOTSTRAP_PASSWORD,
+        "PGSSLMODE": "disable",
+        "PGGSSENCMODE": "disable",
+        "PGCONNECT_TIMEOUT": "5",
+    }
+
+    def sql(*statements):
+        return subprocess.run(
+            [
+                psql,
+                "-XAt",
+                "--dbname",
+                f"host=127.0.0.1 port={port} user=admin dbname=default",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-v",
+                "VERBOSITY=verbose",
+                *(arg for statement in statements for arg in ("-c", statement)),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+
+    def eventually(statement, *, expect_unenrolled=False):
+        last_error = None
+
+        def ready():
+            nonlocal last_error
+            result = sql(statement)
+            if result.returncode == 0:
+                assert not expect_unenrolled, "owner admitted without its signer"
+                return True
+            if expect_unenrolled and "ERROR:  55000:" in result.stderr:
+                assert "physical store root is not enrolled" in result.stderr, result
+                return True
+            last_error = result.stderr
+            # Roster activation changes the write's catalog cut. Only a
+            # definite pre-commit rejection may retry this fixture write.
+            assert (
+                "ERROR:  53300:" in result.stderr
+                or "ERROR:  40001: The table or policy definition changed"
+                in result.stderr
+            ), result.stderr
+            return False
+
+        assert wait_until(ready, timeout_s=30), (last_error, server.debug_logs())
+
+    return sql, eventually
+
+
+def _enroll_native_owner(binary, server):
+    status = requests.get(f"{server.metadata_admin_url}/metadata/v1/status", timeout=5)
+    status.raise_for_status()
+    proof = subprocess.check_output(
+        [
+            binary,
+            "internal",
+            "store-root",
+            "proof",
+            "--replica-root-dir",
+            str(server.replica_root),
+            "--metadata-incarnation",
+            status.json()["metadata_incarnation"],
+            "--node-id",
+            "2",
+            "--store-id",
+            "2",
+        ],
+        timeout=10,
+    )
+    request = json.loads(proof)
+    assert request["identity"]["pq_key_id"] and request["mldsa87"]["signature"]
+    _enroll_store_root_once(requests, server.api_url, request)
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_schema_validation_enrolled_owner_recovery():
+    binary = harness.resolve_binary_path(
+        os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+    )
+    psql = os.environ.get("ANTFLY_TEST_PSQL_BIN") or shutil.which("psql")
+    if not psql:
+        pytest.skip("requires psql")
+    port = find_free_port()
+    server = harness.StatefulAntflyServer(
+        binary,
+        "127.0.0.1",
+        0,
+        auth_enabled=True,
+        data_config={"pgwire": {"enabled": True, "bind_port": port}},
+    )
+    sql, eventually = _journal_client(server, psql, port)
+    try:
+        eventually("CREATE TABLE schema_probe (id BIGINT PRIMARY KEY, label TEXT)")
+        eventually("INSERT INTO schema_probe VALUES (1, 'preserved')")
+
+        ddl = "ALTER TABLE schema_probe ALTER COLUMN label SET NOT NULL"
+        eventually(ddl, expect_unenrolled=True)
+        _enroll_native_owner(binary, server)
+        eventually(
+            "CREATE TABLE historical_probe (id BIGINT PRIMARY KEY, label TEXT, detail TEXT)"
+        )
+        eventually("INSERT INTO historical_probe VALUES (1, 'historical', 'original')")
+        eventually("ALTER TABLE historical_probe ALTER COLUMN label SET NOT NULL")
+
+        with _withhold_publication_signer(server.replica_root):
+            eventually(ddl, expect_unenrolled=True)
+        eventually("INSERT INTO schema_probe VALUES (2, NULL)")
+        eventually("UPDATE schema_probe SET label = 'fixed' WHERE id = 2")
+        eventually(ddl)
+        server.pause(crash=True)
+        server.resume()
+        expected = "preserved\nfixed"
+
+        def recovered():
+            rows = sql("SELECT label FROM schema_probe ORDER BY id")
+            return rows.returncode == 0 and rows.stdout.strip() == expected
+
+        assert wait_until(recovered, timeout_s=45), server.debug_logs()
+        violation = sql("INSERT INTO schema_probe VALUES (3, NULL)")
+        assert violation.returncode != 0 and "23502" in violation.stderr, violation
+        legacy = sql("SELECT label FROM historical_probe WHERE id = 1")
+        assert legacy.returncode == 0 and legacy.stdout.strip() == "historical", legacy
+        rejected = sql("INSERT INTO historical_probe VALUES (2, NULL, 'detail')")
+        assert rejected.returncode != 0 and "23502" in rejected.stderr, rejected
+
+        # The older constraint survives, but a fresh validation on that
+        # same table must use the newly enrolled signer after recovery.
+        new_ddl = "ALTER TABLE historical_probe ALTER COLUMN detail SET NOT NULL"
+        with _withhold_publication_signer(server.replica_root):
+            eventually(new_ddl, expect_unenrolled=True)
+        eventually("INSERT INTO historical_probe VALUES (3, 'later', NULL)")
+        eventually("UPDATE historical_probe SET detail = 'updated' WHERE id = 3")
+        eventually(new_ddl)
+        violation = sql("INSERT INTO historical_probe VALUES (4, 'later', NULL)")
+        assert violation.returncode != 0 and "23502" in violation.stderr, violation
+    finally:
+        server.stop()
 
 
 @pytest.mark.e2e_resource("antfly_process")
@@ -48,50 +204,7 @@ def test_journal_publication_requires_enrolled_root():
         auth_enabled=True,
         data_config={"pgwire": {"enabled": True, "bind_port": port}},
     )
-    env = {
-        **os.environ,
-        "PGPASSWORD": harness.AUTH_BOOTSTRAP_PASSWORD,
-        "PGSSLMODE": "disable",
-        "PGGSSENCMODE": "disable",
-        "PGCONNECT_TIMEOUT": "5",
-    }
-
-    def sql(statement):
-        return subprocess.run(
-            [
-                psql,
-                "-XAt",
-                "--dbname",
-                f"host=127.0.0.1 port={port} user=admin dbname=default",
-                "-v",
-                "ON_ERROR_STOP=1",
-                "-v",
-                "VERBOSITY=verbose",
-                "-c",
-                statement,
-            ],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
-
-    def eventually(statement):
-        def ready():
-            result = sql(statement)
-            if result.returncode == 0:
-                return True
-            # Roster activation changes the write's catalog cut. Only a
-            # definite pre-commit rejection may retry this fixture write.
-            assert (
-                "ERROR:  53300:" in result.stderr
-                or "ERROR:  40001: The table or policy definition changed"
-                in result.stderr
-            ), result.stderr
-            return False
-
-        wait_until(ready, timeout_s=30)
-
+    sql, eventually = _journal_client(server, psql, port)
     try:
         eventually("CREATE TABLE publication_probe (id BIGINT PRIMARY KEY)")
         eventually("INSERT INTO publication_probe VALUES (1)")
@@ -102,38 +215,31 @@ def test_journal_publication_requires_enrolled_root():
         assert "physical store root is not enrolled" in rejected.stderr
         eventually("INSERT INTO publication_probe VALUES (2)")
 
-        status = requests.get(
-            f"{server.metadata_admin_url}/metadata/v1/status", timeout=5
-        )
-        status.raise_for_status()
-        proof = subprocess.check_output(
-            [
-                binary,
-                "internal",
-                "store-root",
-                "proof",
-                "--replica-root-dir",
-                str(server.replica_root),
-                "--metadata-incarnation",
-                status.json()["metadata_incarnation"],
-                "--node-id",
-                "2",
-                "--store-id",
-                "2",
-            ],
-            timeout=10,
-        )
-        enrollment = requests.post(
-            f"{server.api_url}/store-roots/enroll",
-            data=proof,
-            headers={"content-type": "application/json"},
-            auth=("admin", harness.AUTH_BOOTSTRAP_PASSWORD),
-            timeout=15,
-        )
-        enrollment.raise_for_status()
-        admitted = sql(ddl)
-        if admitted.returncode != 0:
+        _enroll_native_owner(binary, server)
+        # The catalog can create the draft without owner evidence. An
+        # enrolled owner with no signing seed must leave it unbound.
+        with _withhold_publication_signer(server.replica_root):
+            admitted = sql(ddl)
+            assert admitted.returncode != 0, admitted.stdout
             assert "ERROR:  40003:" in admitted.stderr, admitted.stderr
+            draft = _publication_catalog_read(
+                server.metadata_admin_url,
+                {"sql_publication_capture_work": {"after": None}},
+            )
+            assert draft["revision"] == 0 and draft["action"]["observe"], draft
+
+        def restart():
+            server.pause(crash=True)
+            server.resume()
+
+        _check_collection_signer_recovery(
+            server,
+            sql,
+            server.metadata_admin_url,
+            [server.replica_root],
+            "INSERT INTO publication_probe VALUES (73)",
+            restart,
+        )
         eventually("INSERT INTO publication_probe VALUES (3)")
         duplicate = sql(ddl)
         assert duplicate.returncode != 0 and "ERROR:  42710:" in duplicate.stderr
@@ -141,16 +247,581 @@ def test_journal_publication_requires_enrolled_root():
         server.stop()
 
 
+@contextmanager
+def _withhold_publication_signer(root):
+    key = root / "root_signing_identity.v2.checkpoint"
+    saved = key.with_suffix(".withheld")
+    assert not saved.exists()
+    key.rename(saved)
+    try:
+        yield
+    finally:
+        assert not key.exists()
+        saved.rename(key)
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("trusted", [False, True], ids=["ordinary", "trusted"])
+def test_offline_session_encryption(monkeypatch, trusted):
+    from encrypted_volumes import encrypted_image
+
+    binary = harness.resolve_binary_path(
+        os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+    )
+    psql = os.environ.get("ANTFLY_TEST_PSQL_BIN") or shutil.which("psql")
+    if not psql:
+        pytest.skip("requires psql")
+    if trusted:
+        monkeypatch.setenv("ANTFLY_TRUSTED_PRINCIPAL_SECRET", os.urandom(32).hex())
+        monkeypatch.setenv("ANTFLY_TRUSTED_PRINCIPAL_ISSUER", "session-upgrade")
+    with encrypted_image("session-upgrade") as work:
+        monkeypatch.setenv("TMPDIR", str(work))
+        monkeypatch.setenv(
+            "ANTFLY_BOOTSTRAP_ADMIN_PASSWORD", harness.AUTH_BOOTSTRAP_PASSWORD
+        )
+        server = PgwireBackupCluster(binary, {}, backend="raft", root_parent=work)
+        try:
+            ring = server.root / "primary.json"
+            wrong = server.root / "wrong.json"
+            _write_spool_keyring(ring, "sessions")
+            _write_spool_keyring(wrong, "sessions")
+            sql, eventually = _journal_client(server, psql, server.pgwire_ports[0])
+            result = sql("BEGIN", "SELECT 1", "ROLLBACK")
+            assert result.returncode == 0, result.stderr
+
+            def encrypt(root, keyring):
+                return subprocess.run(
+                    [binary, "storage", "encrypt-session-store", root, keyring],
+                    capture_output=True,
+                    timeout=30,
+                )
+
+            def migrate():
+                ids = set()
+                for node, volume in zip(
+                    server.data_node_ids, server.data_volumes, strict=True
+                ):
+                    root = volume / f"data-{node}-replicas"
+                    identity = (root / "root_identity.checkpoint").read_bytes()
+                    path, owner = _session_directory(root, identity)
+                    envelope = path / "directory.key"
+                    assert not envelope.exists()
+                    first = encrypt(root, ring)
+                    assert first.returncode == 0, first.stderr
+                    original = envelope.read_bytes()
+                    receipt = _verify_directory_key(
+                        binary, path, owner, ring, "sessions"
+                    )
+                    assert json.loads(first.stdout) == receipt
+                    assert encrypt(root, wrong).returncode > 0
+                    repeated = encrypt(root, ring)
+                    assert repeated.returncode == 0, repeated.stderr
+                    assert json.loads(repeated.stdout) == receipt
+                    assert envelope.read_bytes() == original
+                    ids.add(receipt["store_id"])
+                assert len(ids) == len(server.data_node_ids)
+
+            live = server.data_volumes[0] / "data-4-replicas"
+            refused = encrypt(live, ring)
+            assert refused.returncode > 0
+            assert b"GenerationTransitionActive" in refused.stderr, refused.stderr
+            server.process_env["ANTFLY_RAFT_PRIMARY_KEYRING"] = str(ring)
+            server.restart_cold_majority(
+                metadata=False, voters=(0, 1, 2), inspect_stopped=migrate
+            )
+
+            # HTTP status can precede pgwire authentication after a cold start.
+            def ready():
+                probe = sql("SELECT 1")
+                return probe.returncode == 0 and probe.stdout.strip() == "1"
+
+            assert wait_until(ready, timeout_s=45), server.debug_logs()
+            eventually("CREATE TABLE session_upgrade (id BIGINT PRIMARY KEY)")
+            eventually("INSERT INTO session_upgrade VALUES (73)")
+            result = sql("SELECT id FROM session_upgrade")
+            assert result.returncode == 0 and result.stdout.strip() == "73", result
+        finally:
+            server.stop()
+
+
+@contextmanager
+def _encrypted_raft_owner_cluster(monkeypatch, name):
+    from encrypted_volumes import encrypted_image
+
+    binary = harness.resolve_binary_path(
+        os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+    )
+    psql = os.environ.get("ANTFLY_TEST_PSQL_BIN") or shutil.which("psql")
+    if not psql:
+        pytest.skip("requires psql")
+    with encrypted_image(name) as work:
+        monkeypatch.setenv("TMPDIR", str(work))
+        monkeypatch.setenv(
+            "ANTFLY_BOOTSTRAP_ADMIN_PASSWORD", harness.AUTH_BOOTSTRAP_PASSWORD
+        )
+        server = PgwireBackupCluster(
+            binary,
+            {},
+            backend="raft",
+            root_parent=work,
+            protect_primary=True,
+            protect_raft_transfer=True,
+            protect_raft_wal=True,
+        )
+        try:
+            yield server, psql
+        except Exception:
+            print(server.debug_logs())
+            raise
+        finally:
+            server.stop()
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_encrypted_raft_schema_validation_recovery(monkeypatch):
+    with _encrypted_raft_owner_cluster(monkeypatch, "raft-schema") as (server, psql):
+        _, eventually = _journal_client(server, psql, server.pgwire_ports[0])
+        eventually("CREATE TABLE schema_probe (id BIGINT PRIMARY KEY, label TEXT)")
+        secret = os.urandom(24).hex()
+        eventually(f"INSERT INTO schema_probe VALUES (1, '{secret}')")
+        leader = server.metadata_stable_leader_id(timeout_s=30)
+        assert leader is not None, server.debug_logs()
+        groups = server.metadata_snapshot(leader - 1)["ranges"]
+        assert len(groups) == 1, groups
+        group = int(groups[0]["group_id"])
+        node = int(server.wait_for_group_leader(group)["leader_store_id"])
+        leader_read, eventually = _journal_client(
+            server, psql, server.pgwire_ports[server.data_node_ids.index(node)]
+        )
+        eventually("ALTER TABLE schema_probe ALTER COLUMN label SET NOT NULL")
+
+        def recovered(read):
+            rows = read("SELECT label FROM schema_probe WHERE id = 1")
+            return rows.returncode == 0 and rows.stdout.strip() == secret
+
+        # Metadata must reopen accepted evidence with public enrollment
+        # alone. Restore the private keys before restarting data owners.
+        with ExitStack() as withheld:
+            for owner, volume in zip(
+                server.data_node_ids, server.data_volumes, strict=True
+            ):
+                root = volume / f"data-{owner}-replicas"
+                withheld.enter_context(_withhold_publication_signer(root))
+            server.restart_cold_majority(metadata=True, voters=(0, 1, 2))
+            assert server.metadata_stable_leader_id(timeout_s=45) is not None, (
+                server.debug_logs()
+            )
+            assert wait_until(lambda: recovered(leader_read), timeout_s=45), (
+                server.debug_logs()
+            )
+        server.restart_cold_majority(
+            metadata=False,
+            voters=(0, 1, 2),
+            inspect_stopped=lambda: _assert_table_protection(
+                server, [group], _retained_row_markers({"label": secret})
+            ),
+        )
+        for port in server.pgwire_ports:
+            read, _ = _journal_client(server, psql, port)
+
+            assert wait_until(lambda read=read: recovered(read), timeout_s=45), (
+                server.debug_logs()
+            )
+            violation = read("INSERT INTO schema_probe VALUES (2, NULL)")
+            assert violation.returncode != 0 and "23502" in violation.stderr, violation
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_encrypted_raft_journal_publication_recovery(monkeypatch):
+    with _encrypted_raft_owner_cluster(monkeypatch, "raft-journal") as (server, psql):
+        sql, eventually = _journal_client(server, psql, server.pgwire_ports[0])
+        eventually(
+            "CREATE TABLE publication_probe (id BIGINT PRIMARY KEY, secret TEXT)"
+        )
+        eventually("INSERT INTO publication_probe VALUES (1, 'seed')")
+        admitted = sql("CREATE PUBLICATION changes FOR TABLE publication_probe")
+        if admitted.returncode:
+            assert "ERROR:  40003:" in admitted.stderr, admitted.stderr
+        roots = [
+            volume / f"data-{node}-replicas"
+            for node, volume in zip(
+                server.data_node_ids, server.data_volumes, strict=True
+            )
+        ]
+        leader = server.metadata_stable_leader_id(timeout_s=30)
+        assert leader is not None, server.debug_logs()
+        groups = server.metadata_snapshot(leader - 1)["ranges"]
+        assert len(groups) == 1, groups
+        status = server.wait_for_group_leader(int(groups[0]["group_id"]))
+        node = int(status["leader_store_id"])
+        sql, eventually = _journal_client(
+            server, psql, server.pgwire_ports[server.data_node_ids.index(node)]
+        )
+        aborted, committed = (os.urandom(24).hex() for _ in range(2))
+        capture = _check_collection_signer_recovery(
+            server,
+            sql,
+            server.metadata_admin_urls[leader - 1],
+            roots,
+            f"INSERT INTO publication_probe VALUES (73, '{aborted}')",
+        )
+        server.assert_processes_alive()
+        eventually(f"INSERT INTO publication_probe VALUES (74, '{committed}')")
+        server.restart_cold_majority(
+            metadata=False,
+            voters=(0, 1, 2),
+            inspect_stopped=lambda: _assert_table_protection(
+                server,
+                [int(capture["group_id"])],
+                _retained_row_markers({"aborted": aborted, "committed": committed}),
+            ),
+        )
+        for port in server.pgwire_ports:
+            read, _ = _journal_client(server, psql, port)
+
+            def recovered():
+                result = read("SELECT id, secret FROM publication_probe ORDER BY id")
+                return (
+                    result.returncode == 0
+                    and result.stdout.strip() == f"1|seed\n74|{committed}"
+                )
+
+            assert wait_until(recovered, timeout_s=45), server.debug_logs()
+
+
+def _publication_catalog_read(url, request):
+    body = json.dumps(request).encode()
+    response = requests.post(
+        url + "/internal/v1/system-catalog",
+        data=body,
+        headers={
+            **harness.internal_service_headers(),
+            **harness.setting_authority_header(body, "admin"),
+            "Content-Type": "application/json",
+            "X-Antfly-Raft-Mutation-Remaining-Ms": "3000",
+            "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
+            "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+        },
+        timeout=5,
+    )
+    assert response.ok, response.text
+    return response.json()
+
+
+def _check_collection_signer_recovery(server, sql, url, roots, insert, restart=None):
+    ready = requests.post(
+        url + "/internal/v1/catalog/store-root-readiness",
+        headers=harness.internal_service_headers(),
+        timeout=5,
+    )
+    ready.raise_for_status()
+    assert ready.json()["activated_version"] >= 351
+
+    def read(request):
+        return _publication_catalog_read(url, request)
+
+    def pending():
+        return read({"sql_publication_capture_work": {"collection": {"next": None}}})
+
+    def record():
+        records = read({"sql_prepared_read": {"gid": "collection_signer_recovery"}})[
+            "records"
+        ]
+        return records[0] if records else None
+
+    assert pending() is None
+    assert wait_until(
+        lambda: read({"sql_publication_capture_work": {"after": None}}) is None,
+        timeout_s=45,
+    ), server.debug_logs()
+    result = sql(
+        "BEGIN",
+        insert,
+        "PREPARE TRANSACTION 'collection_signer_recovery'",
+    )
+    assert result.returncode == 0, (result.stderr, server.debug_logs())
+    prepared = record()
+    assert prepared and prepared.get("publication_captures")
+    # No owner may discharge the debt with only a classical receipt.
+    with ExitStack() as withheld:
+        for root in roots:
+            withheld.enter_context(_withhold_publication_signer(root))
+        result = sql("ROLLBACK PREPARED 'collection_signer_recovery'")
+        # The abort decision is durable, but decoder 351 requires the
+        # terminal proof before metadata can hand off to collection. Never
+        # replay ROLLBACK on the indeterminate pgwire result.
+        assert result.returncode != 0 and "ERROR:  40003:" in result.stderr, result
+
+        def blocked():
+            current = record()
+            assert current and current["decision"]["status"] == "aborted", current
+            assert current["publication_captures"] == prepared["publication_captures"]
+            assert not current.get("publication_terminals")
+            assert not current.get("publication_abort_fences")
+            assert pending() is None
+            return current["phase"] == "resolved"
+
+        assert wait_until(blocked, timeout_s=20), server.debug_logs()
+        if restart:
+            restart()
+        until = time.monotonic() + 5
+        while time.monotonic() < until:
+            assert blocked()
+            time.sleep(0.4)
+    # HTTP health can precede owner replay, and native boot itself can
+    # require the withheld signer. Verify the restarted data path once keys
+    # are back, within the same recovery deadline as collection. Only retry
+    # reads. A successful read with a missing or aborted row is a failure.
+    replayed = restart is None
+    last_read_error = None
+
+    def recovered():
+        nonlocal replayed, last_read_error
+        if not replayed:
+            rows = sql("SELECT id FROM publication_probe ORDER BY id")
+            if rows.returncode:
+                last_read_error = rows.stderr
+                return False
+            assert rows.stdout.splitlines() == ["1", "2"], rows
+            replayed = True
+        return record() is None and pending() is None
+
+    assert wait_until(recovered, timeout_s=60), (
+        replayed,
+        last_read_error,
+        record(),
+        pending(),
+        server.debug_logs(),
+    )
+    return prepared["publication_captures"][0]
+
+
+def _write_spool_keyring(path, key_id):
+    path.write_text(
+        json.dumps(
+            {"active": key_id, "keys": [{"id": key_id, "key": os.urandom(32).hex()}]}
+        )
+    )
+    path.chmod(0o600)
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_protected_spool_provision_and_rewrap(tmp_path):
+    binary = harness.resolve_binary_path(
+        os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+    )
+    spool = tmp_path / "protected"
+    old = tmp_path / "old.json"
+    new = tmp_path / "new.json"
+    _write_spool_keyring(old, "one")
+    _write_spool_keyring(new, "two")
+
+    def storage(*args, succeeds=True):
+        result = subprocess.run(
+            [binary, "storage", *map(str, args)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert (result.returncode == 0) == succeeds, result.stderr
+        return result.stdout.strip()
+
+    namespace = storage("provision-pgwire-spool", spool, "--keyring", old)
+    assert len(bytes.fromhex(namespace)) == 32
+    before = (spool / "artifact.key").read_bytes()
+    storage("provision-pgwire-spool", spool, succeeds=False)
+    storage("provision-pgwire-spool", spool, "--keyring", old, succeeds=False)
+    storage("rewrap-pgwire-spool", spool, "01" * 32, old, new, succeeds=False)
+    assert (spool / "artifact.key").read_bytes() == before
+    storage("rewrap-pgwire-spool", spool, namespace, old, new)
+    after = (spool / "artifact.key").read_bytes()
+    assert before != after
+    storage("rewrap-pgwire-spool", spool, namespace, old, new, succeeds=False)
+    assert (spool / "artifact.key").read_bytes() == after
+    storage("rewrap-pgwire-spool", spool, namespace, new, old)
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_spool_offline_copy_and_rekey(tmp_path):
+    binary = harness.resolve_binary_path(
+        os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+    )
+
+    def storage(*args, reject=False):
+        result = subprocess.run(
+            [binary, "storage", *args], capture_output=True, text=True, timeout=30
+        )
+        assert (result.returncode != 0) == reject, (args, result.stderr)
+        return result.stdout.strip()
+
+    source, first, second = (tmp_path / name for name in ("plain", "first", "second"))
+    old, new = tmp_path / "one.json", tmp_path / "two.json"
+    _write_spool_keyring(old, "one")
+    _write_spool_keyring(new, "two")
+    source.mkdir()
+    logical = storage("provision-pgwire-spool", source)
+    payload = b"private-spool-content-" * 40000
+    digest = hashlib.sha256(payload).hexdigest()
+    relative = Path("sha256") / digest[:2] / digest[2:]
+    path = source / relative
+    path.parent.mkdir(parents=True)
+    path.write_bytes(payload)
+    encrypt = ("encrypt-pgwire-spool", source, logical, first, old)
+    storage("encrypt-pgwire-spool", source, "00" * 32, first, old, reject=True)
+    storage(*encrypt, "--max-input-bytes", str(len(payload) - 1), reject=True)
+    path.write_bytes(payload[:-1])
+    storage(*encrypt, reject=True)
+    assert not first.exists()
+    path.write_bytes(payload)
+    initial = json.loads(storage(*encrypt))
+    assert initial["logical_bytes"] == len(payload)
+    assert initial["object_cipher_counts"] == {"aes256-gcm": 1}
+    assert initial["verified_object_count"] == 1
+    assert initial["namespace"] != logical
+    assert path.read_bytes() == payload
+    ciphertext = (first / relative).read_bytes()
+    assert payload[:64] not in ciphertext
+    storage(*encrypt, reject=True)
+    rekey = ("rekey-pgwire-spool", first, initial["namespace"], old, second, new)
+    (first / relative).write_bytes(bytes([ciphertext[0] ^ 1]) + ciphertext[1:])
+    storage(*rekey, reject=True)
+    assert not second.exists()
+    (first / relative).write_bytes(ciphertext)
+    updated = json.loads(storage(*rekey))
+    assert updated["namespace"] not in (logical, initial["namespace"])
+    assert updated["data_key_id"] != initial["data_key_id"]
+    assert updated["logical_bytes"] == len(payload)
+    assert (second / relative).read_bytes() != ciphertext
+    identity = Path(".upload-inventory/.spool-identity-v1")
+    record = (second / identity).read_bytes()
+    assert record[:4] == b"ASI3" and record[4:36].hex() == logical
+    verify = ("verify-pgwire-spool", second, updated["namespace"], new)
+    storage("verify-pgwire-spool", second, initial["namespace"], new, reject=True)
+    for bad in ((first / identity).read_bytes(), record[:4] + bytes(32) + record[36:]):
+        (second / identity).write_bytes(bad)
+        storage(*verify, reject=True)
+    (second / identity).write_bytes(record)
+    assert json.loads(storage(*verify)) == updated
+    storage("rewrap-pgwire-spool", second, updated["namespace"], new, old)
+    final = json.loads(
+        storage("verify-pgwire-spool", second, updated["namespace"], old)
+    )
+    assert final["data_key_id"] == updated["data_key_id"]
+    assert final["wrapping_key_id"] == "one"
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("rekey", [False, True], ids=["rewrap", "rekey"])
+def test_quepaxa_protected_spool_cold_mount(tmp_path, rekey):
+    binary = harness.resolve_binary_path(
+        os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+    )
+    spool = tmp_path / "protected"
+    current = tmp_path / "current.json"
+    successor = tmp_path / "next.json"
+    _write_spool_keyring(current, "first")
+    _write_spool_keyring(successor, "second")
+    namespace = subprocess.check_output(
+        [binary, "storage", "provision-pgwire-spool", spool, "--keyring", current],
+        text=True,
+        timeout=15,
+    ).strip()
+    server = PgwireBackupCluster(
+        binary,
+        {
+            "replication_publication": "changes",
+            "replication_spool": {
+                "directory": str(spool),
+                "namespace": namespace,
+                "keyring_path": str(current),
+            },
+        },
+        backend="quepaxa",
+        protect_quepaxa_replica=True,
+    )
+    try:
+        for node in server.data_procs:
+            node.kill()
+            node.wait(timeout=15)
+        if rekey:
+            replacement = tmp_path / "replacement"
+            report = json.loads(
+                subprocess.check_output(
+                    [
+                        binary,
+                        "storage",
+                        "rekey-pgwire-spool",
+                        spool,
+                        namespace,
+                        current,
+                        replacement,
+                        successor,
+                    ],
+                    timeout=15,
+                )
+            )
+            assert report["namespace"] != namespace
+            for path in server.data_configs:
+                config = json.loads(path.read_text())
+                config["pgwire"]["replication_spool"].update(
+                    directory=str(replacement), keyring_path=str(successor)
+                )
+                path.write_text(json.dumps(config))
+        else:
+            subprocess.run(
+                [
+                    binary,
+                    "storage",
+                    "rewrap-pgwire-spool",
+                    spool,
+                    namespace,
+                    current,
+                    successor,
+                ],
+                check=True,
+                timeout=15,
+            )
+        # Stale mount pins or keyrings must fail even with no active slot.
+        offset = server.data_log_paths[0].stat().st_size
+        with pytest.raises(AssertionError):
+            server.restart_crashed_node(metadata=False, index=0, startup_timeout_s=8)
+        assert server.data_procs[0].wait(timeout=5) != 0
+        failure = server.data_log_paths[0].read_bytes()[offset:]
+        if rekey:
+            assert b"error.PgSpoolStorageUnsupported" in failure, failure
+            for path in server.data_configs:
+                config = json.loads(path.read_text())
+                config["pgwire"]["replication_spool"]["namespace"] = report["namespace"]
+                path.write_text(json.dumps(config))
+        else:
+            assert b"error.Unavailable" in failure, failure
+            successor.replace(current)
+        server.restart_crashed_node(metadata=False, index=0)
+        server.restart_crashed_nodes(
+            metadata=False, indices=range(1, len(server.data_procs))
+        )
+        server.assert_processes_alive()
+    finally:
+        server.stop()
+
+
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize(
-    "export_snapshot, multi_table, cross_node, topology",
+    "export_snapshot, multi_table, cross_node, topology, protected_spool",
     [
-        (False, False, False, False),
-        (True, False, False, False),
-        (False, True, False, False),
-        (True, True, False, False),
-        (False, False, True, False),
-        (False, False, True, True),
+        (False, False, False, False, False),
+        (True, False, False, False, False),
+        (False, True, False, False, False),
+        (True, True, False, False, False),
+        (False, False, True, False, False),
+        (False, False, True, True, False),
+        (False, False, False, False, True),
+        (False, False, False, False, "encrypt"),
+        (False, False, False, False, "rekey"),
+        (False, False, True, False, True),
+        (False, False, True, True, True),
+        (False, False, True, False, "quepaxa"),
+        (False, False, True, True, "quepaxa"),
     ],
     ids=[
         "stream-only",
@@ -159,10 +830,23 @@ def test_journal_publication_requires_enrolled_root():
         "multi-table-snapshot",
         "cross-node",
         "split-merge",
+        "protected-spool",
+        "encrypt-spool",
+        "rekey-spool",
+        "protected-cross-node",
+        "protected-split-merge",
+        "protected-quepaxa-cross-node",
+        "protected-quepaxa-split",
     ],
 )
 def test_pg_recvlogical_resume_after_restart(
-    tmp_path, monkeypatch, export_snapshot, multi_table, cross_node, topology
+    tmp_path,
+    monkeypatch,
+    export_snapshot,
+    multi_table,
+    cross_node,
+    topology,
+    protected_spool,
 ):
     binary = harness.resolve_binary_path(
         os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
@@ -173,16 +857,25 @@ def test_pg_recvlogical_resume_after_restart(
     )
     psql = os.environ.get("ANTFLY_TEST_PSQL_BIN") or shutil.which("psql")
     if not client or not psql:
-        pytest.skip("requires PostgreSQL 18.6 pg_recvlogical and psql")
+        pytest.skip("requires pg_recvlogical and psql")
     version = subprocess.check_output([client, "--version"], text=True, timeout=10)
-    if version.split()[2] != "18.6":
-        pytest.skip(f"qualified client is pg_recvlogical 18.6, found {version.strip()}")
+    clients = ("18.6", "18.7") if protected_spool else ("18.6",)
+    if version.split()[2] not in clients:
+        pytest.skip(f"requires pg_recvlogical {clients}, found {version.strip()}")
 
     spool = tmp_path / "spool"
-    spool.mkdir()
-    namespace = subprocess.check_output(
-        [binary, "storage", "provision-pgwire-spool", str(spool)], text=True, timeout=10
-    ).strip()
+    provision = [binary, "storage", "provision-pgwire-spool", str(spool)]
+    quepaxa = protected_spool == "quepaxa"
+    split_by_size = quepaxa and topology
+    migrating = protected_spool in ("encrypt", "rekey")
+    starts_encrypted = protected_spool and protected_spool != "encrypt"
+    if starts_encrypted:
+        keyring = tmp_path / "current.json"
+        _write_spool_keyring(keyring, "first")
+        provision.extend(["--keyring", str(keyring)])
+    else:
+        spool.mkdir()
+    namespace = subprocess.check_output(provision, text=True, timeout=10).strip()
     port = find_free_port()
     env = {
         **os.environ,
@@ -225,6 +918,22 @@ def test_pg_recvlogical_resume_after_restart(
                 timeout=40,
             )
             if result.returncode == 0:
+                return
+            if (
+                quepaxa
+                and len(statements) == 1
+                and statements[0].startswith("CREATE TABLE ")
+                and "ERROR:  55000: DDL operation was durably admitted" in result.stderr
+                and "Table creation committed; constraint activation is not yet confirmed"
+                in result.stderr
+            ):
+                # Observe the committed table without replaying CREATE.
+                table = statements[0].split()[2]
+                with requests.Session() as session:
+                    session.auth = ("admin", harness.AUTH_BOOTSTRAP_PASSWORD)
+                    assert _wait_for_constraints_enforced(
+                        session, server.data_api_urls[0], table
+                    ), result.stderr
                 return
             if (
                 wait_for_catalog
@@ -347,6 +1056,8 @@ def test_pg_recvlogical_resume_after_restart(
                 assert reader.returncode == 0, output_log
 
     spool_config = {"directory": str(spool), "namespace": namespace}
+    if starts_encrypted:
+        spool_config["keyring_path"] = str(keyring)
     if cross_node:
         secret = "pgwire-failover-principal-authority-secret-v1"
         issuer = "pgwire-failover"
@@ -358,6 +1069,9 @@ def test_pg_recvlogical_resume_after_restart(
         server = PgwireBackupCluster(
             binary,
             {"replication_publication": "changes", "replication_spool": spool_config},
+            backend="quepaxa" if quepaxa else "raft",
+            protect_quepaxa_replica=quepaxa,
+            automatic_split_bytes=32 * 1024 if split_by_size else None,
         )
         connection[3] = str(server.pgwire_ports[0])
         connection[5] = "__antfly_trusted_principal__"
@@ -368,6 +1082,9 @@ def test_pg_recvlogical_resume_after_restart(
             "127.0.0.1",
             0,
             auth_enabled=True,
+            metadata_config={"pgwire": {"replication_spool": spool_config}}
+            if protected_spool
+            else None,
             data_config={
                 "pgwire": {
                     "enabled": True,
@@ -501,15 +1218,18 @@ def test_pg_recvlogical_resume_after_restart(
     try:
         if not cross_node:
             check_catalog_discovery()
+        # QuePaxa currently splits tables without coordinated constraints.
+        # Keep the primary key in the independent node-loss drill.
+        id_constraint = "NOT NULL" if split_by_size else "PRIMARY KEY"
         sql(
-            "CREATE TABLE smoke (id BIGINT PRIMARY KEY, content TEXT, "
+            f"CREATE TABLE smoke (id BIGINT {id_constraint}, content TEXT, "
             "computed BIGINT GENERATED ALWAYS AS (id + 314159265) STORED)",
             wait_for_catalog=True,
         )
         if multi_table:
             sql("CREATE TABLE smoke_other (id BIGINT PRIMARY KEY, content TEXT)")
-        if export_snapshot:
-            sql("ALTER TABLE smoke REPLICA IDENTITY FULL")
+        if export_snapshot or split_by_size:
+            sql("ALTER TABLE smoke REPLICA IDENTITY FULL", wait_for_catalog=True)
         replica_identity = subprocess.check_output(
             [
                 psql,
@@ -526,7 +1246,9 @@ def test_pg_recvlogical_resume_after_restart(
             text=True,
             timeout=40,
         )
-        assert replica_identity.strip() == ("f" if export_snapshot else "d")
+        assert replica_identity.strip() == (
+            "f" if export_snapshot or split_by_size else "d"
+        )
         names = subprocess.check_output(
             [
                 psql,
@@ -750,11 +1472,12 @@ def test_pg_recvlogical_resume_after_restart(
                 assert catalog_slot() == [created]
         first = tmp_path / "first.bin"
         with stream(first, expect_disconnect=cross_node and not topology) as reader:
-            insert = (
-                "INSERT INTO smoke (id, content) VALUES (7, 'retained-stream-smoke')"
-            )
+            content = "retained-stream-smoke"
+            if quepaxa:
+                content += "-protected-quepaxa-publication"
+            insert = f"INSERT INTO smoke (id, content) VALUES (7, '{content}')"
             # pgoutput text tuple field for the stored generated value of id 7.
-            markers = [b"retained-stream-smoke", b"t\x00\x00\x00\x09314159272"]
+            markers = [content.encode(), b"t\x00\x00\x00\x09314159272"]
             mixed_ingress = not (
                 export_snapshot or multi_table or cross_node or topology
             )
@@ -831,6 +1554,13 @@ def test_pg_recvlogical_resume_after_restart(
                     failed.kill()
                     failed.wait(timeout=25)
                     reader.wait(timeout=10)
+                    if quepaxa:
+                        # Inspect a stopped voter so compaction cannot race the scan.
+                        replica = server.data_volumes[0] / "data-4-replicas"
+                        assert (replica / "root_identity.checkpoint").is_file()
+                        _assert_markers_absent(
+                            replica, _retained_row_markers({"content": content})
+                        )
 
         if cross_node:
             connection[3] = str(server.pgwire_ports[1])
@@ -868,6 +1598,65 @@ def test_pg_recvlogical_resume_after_restart(
             )
             assert b"retained-prepared-after-crash" not in first.read_bytes()
             server.pause(crash=True)
+            if migrating:
+                new_root = tmp_path / "replacement"
+                new_ring = tmp_path / "replacement.json"
+                _write_spool_keyring(new_ring, "replacement")
+                migration = [
+                    binary,
+                    "storage",
+                    f"{protected_spool}-pgwire-spool",
+                    spool,
+                    namespace,
+                ]
+                if starts_encrypted:
+                    migration.append(keyring)
+                report = json.loads(
+                    subprocess.check_output(
+                        [*migration, new_root, new_ring], timeout=30
+                    )
+                )
+                assert report["namespace"] != namespace
+                assert report["wrapping_key_id"] == "replacement"
+                assert report["format"] == "pgwire_spool"
+                for path in (server.metadata_config_path, server.data_config_path):
+                    config = json.loads(path.read_text())
+                    config["pgwire"]["replication_spool"] = {
+                        "directory": str(new_root),
+                        "namespace": report["namespace"],
+                        "keyring_path": str(new_ring),
+                    }
+                    path.write_text(json.dumps(config))
+                spool.rename(tmp_path / "offline")
+                if starts_encrypted:
+                    keyring.unlink()
+            elif protected_spool:
+                from retained_root import check_retained_root
+
+                old = check_retained_root(
+                    binary, spool, namespace, keyring, "first", spool=True
+                )
+                successor = tmp_path / "successor.json"
+                _write_spool_keyring(successor, "second")
+                subprocess.run(
+                    [
+                        binary,
+                        "storage",
+                        "rewrap-pgwire-spool",
+                        str(spool),
+                        namespace,
+                        str(keyring),
+                        str(successor),
+                    ],
+                    check=True,
+                    timeout=15,
+                )
+                successor.replace(keyring)
+                new = check_retained_root(
+                    binary, spool, namespace, keyring, "second", spool=True
+                )
+                assert old["object_cipher_counts"] == new["object_cipher_counts"]
+                assert old["sha256"] != new["sha256"]
             server.resume()
         else:
             server.restart()
@@ -898,14 +1687,17 @@ def test_pg_recvlogical_resume_after_restart(
                 )
                 if result.returncode == 0:
                     return result.stdout.strip() == expected
-                if "A consistent SQL statement read" in result.stderr:
+                # Each probe is a complete autocommit SELECT. Cold voters
+                # may invalidate the snapshot while read service converges.
+                if "A consistent SQL statement read" in result.stderr or (
+                    "The retained read snapshot is no longer available" in result.stderr
+                    and '"retryable":true' in result.stderr
+                ):
                     return False
                 raise AssertionError(result.stderr)
 
             assert wait_until(
-                lambda: row_matches(
-                    "SELECT content FROM smoke", "retained-stream-smoke"
-                ),
+                lambda: row_matches("SELECT content FROM smoke", content),
                 timeout_s=30,
                 interval_s=0.5,
             )
@@ -966,9 +1758,15 @@ def test_pg_recvlogical_resume_after_restart(
                     smoke_table_id = ids[0]
 
                     def topology_snapshot():
-                        leader = server.metadata_stable_leader_id(timeout_s=30)
-                        assert leader is not None
-                        snapshot = server.metadata_snapshot(leader - 1)
+                        if quepaxa:
+                            # Any voter can serve a linearizable catalog cut.
+                            leader = server.quepaxa_metadata_work_owner_once() or 1
+                        else:
+                            leader = server.metadata_stable_leader_id(timeout_s=30)
+                            assert leader is not None
+                        snapshot = server.metadata_snapshot(
+                            leader - 1, request_timeout_s=5
+                        )
                         table = next(
                             table
                             for table in snapshot["tables"]
@@ -1007,19 +1805,35 @@ def test_pg_recvlogical_resume_after_restart(
                         return (int(high, 16) << 32) | int(low, 16)
 
                     def expect_markers(pairs, previous):
-                        assert wait_until(
-                            lambda: (
-                                reader.poll() is None
-                                and all(
-                                    marker in resumed.read_bytes() for marker in pairs
-                                )
-                            ),
-                            timeout_s=60,
-                            interval_s=0.2,
-                        ), resumed.with_suffix(".log").read_text()
-                        assert all(
-                            resumed.read_bytes().count(marker) == 1 for marker in pairs
-                        )
+                        def complete_batch():
+                            data = resumed.read_bytes()
+                            return reader.poll() is None and all(
+                                marker in data for marker in pairs
+                            )
+
+                        if not wait_until(complete_batch, timeout_s=60, interval_s=0.2):
+                            data = resumed.read_bytes()
+                            raise AssertionError(
+                                {
+                                    "reader_exit": reader.poll(),
+                                    "log": resumed.with_suffix(".log").read_text(),
+                                    "stream_bytes": len(data),
+                                    "received": sum(marker in data for marker in pairs),
+                                    "expected": len(pairs),
+                                    "groups": [
+                                        row["group_id"]
+                                        for row in topology_snapshot()[2]
+                                    ],
+                                    "split_phases": [
+                                        row.get("phase")
+                                        for row in server.metadata_snapshot(
+                                            0, request_timeout_s=5
+                                        ).get("split_transitions", [])
+                                    ],
+                                }
+                            )
+                        data = resumed.read_bytes()
+                        assert all(data.count(marker) == 1 for marker in pairs)
                         assert wait_until(
                             lambda: lsn_value(catalog_slot()[0][4]) > previous,
                             timeout_s=30,
@@ -1029,13 +1843,37 @@ def test_pg_recvlogical_resume_after_restart(
 
                     floor = lsn_value(recovered[4])
                     floor = expect_markers([b"after-node-failover"], floor)
-                    # This internal endpoint takes a physical document key.
-                    request_topology("split", {"split_key": "doc:m"})
+                    if quepaxa:
+                        # Drive the size-based planner with one committed batch.
+                        assert has_range_count(1)
+                        seeds = [
+                            f"split-seed-{i:03d}-"
+                            + hashlib.shake_256(str(i).encode()).hexdigest(768)
+                            for i in range(48)
+                        ]
+                        values = ", ".join(
+                            f"('m-{i:03d}', {1000 + i}, '{seed}')"
+                            for i, seed in enumerate(seeds)
+                        )
+                        sql(
+                            "INSERT INTO smoke (_id, id, content) VALUES " + values,
+                            retry_uncommitted=True,
+                        )
+                        floor = expect_markers([seed.encode() for seed in seeds], floor)
+                    else:
+                        # This internal endpoint takes a physical document key.
+                        request_topology("split", {"split_key": "doc:m"})
                     assert wait_until(
                         lambda: has_range_count(2),
                         timeout_s=180,
                         interval_s=0.5,
                     ), server.debug_logs()
+                    if quepaxa:
+                        _, _, (lower, upper) = topology_snapshot()
+                        assert "a-left" < upper["start_key"] <= "z-right", (
+                            lower,
+                            upper,
+                        )
                     sql(
                         "INSERT INTO smoke (_id, id, content) VALUES ('a-left', 102, 'after-split-left')",
                         retry_uncommitted=True,
@@ -1049,25 +1887,40 @@ def test_pg_recvlogical_resume_after_restart(
                     )
                     slot("--create-slot", "--plugin=pgoutput", name="post_split")
                     slot("--drop-slot", name="post_split")
-                    _, _, (left, right) = topology_snapshot()
-                    request_topology(
-                        "merge",
-                        {
-                            "donor_group_id": int(right["group_id"]),
-                            "receiver_group_id": int(left["group_id"]),
-                        },
-                    )
-                    assert wait_until(
-                        lambda: has_range_count(1),
-                        timeout_s=180,
-                        interval_s=0.5,
-                    ), server.debug_logs()
-                    sql(
-                        "INSERT INTO smoke (_id, id, content) VALUES ('z-merged', 104, 'after-merge')",
-                        retry_uncommitted=True,
-                    )
-                    expect_markers([b"after-merge"], floor)
-                    assert all(marker not in resumed.read_bytes() for marker in markers)
+                    # Split siblings share a physical namespace. QuePaxa's
+                    # online merge requires distinct source and target namespaces.
+                    if not quepaxa:
+                        _, _, (left, right) = topology_snapshot()
+                        request_topology(
+                            "merge",
+                            {
+                                "donor_group_id": int(right["group_id"]),
+                                "receiver_group_id": int(left["group_id"]),
+                                "allow_doc_identity_reassignment": False,
+                            },
+                        )
+                        assert wait_until(
+                            lambda: has_range_count(1),
+                            timeout_s=180,
+                            interval_s=0.5,
+                        ), server.debug_logs()
+                        sql(
+                            "INSERT INTO smoke (_id, id, content) VALUES ('z-merged', 104, 'after-merge')",
+                            retry_uncommitted=True,
+                        )
+                        expect_markers([b"after-merge"], floor)
+                    delivered = resumed.read_bytes()
+                    assert all(marker not in delivered for marker in markers)
+                    if split_by_size:
+                        assert all(
+                            delivered.count(seed.encode()) == 1 for seed in seeds
+                        )
+                        for marker in (
+                            b"after-node-failover",
+                            b"after-split-left",
+                            b"after-split-right",
+                        ):
+                            assert delivered.count(marker) == 1
         if not export_snapshot and not multi_table and not cross_node:
             (previous_slot,) = catalog_slot()
             previous_lsn = previous_slot[4]
@@ -1271,6 +2124,27 @@ def test_pg_recvlogical_resume_after_restart(
         assert catalog_slot() == []
         sql("DROP PUBLICATION changes", publication_owner=True)
         assert catalog_publication() == []
+        if split_by_size:
+            # Include both sides of the split boundary in the physical scan.
+            samples = _retained_row_markers(
+                {"first": content, "left": seeds[0], "right": seeds[-1]},
+                prefix_length=48,
+            )
+            samples.extend([b"after-split-left", b"after-split-right"])
+            server.restart_cold_majority(
+                metadata=False,
+                voters=(0, 1, 2),
+                inspect_stopped=lambda: _assert_table_protection(
+                    server,
+                    [int(group["group_id"]) for group in (lower, upper)],
+                    samples,
+                ),
+            )
+            assert wait_until(
+                lambda: row_matches("SELECT count(*) FROM smoke", str(len(seeds) + 4)),
+                timeout_s=30,
+                interval_s=0.5,
+            )
     except Exception:
         print(server.debug_logs())
         raise

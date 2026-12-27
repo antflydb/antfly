@@ -46,6 +46,7 @@ pub const Algorithm = enum {
     md2WithRSAEncryption,
     md5WithRSAEncryption,
     curveEd25519,
+    mldsa87,
 
     pub const map = std.StaticStringMap(Algorithm).initComptime(.{
         .{ &.{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x05 }, .sha1WithRSAEncryption },
@@ -60,6 +61,7 @@ pub const Algorithm = enum {
         .{ &.{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x02 }, .md2WithRSAEncryption },
         .{ &.{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x04 }, .md5WithRSAEncryption },
         .{ &.{ 0x2B, 0x65, 0x70 }, .curveEd25519 },
+        .{ mldsa87_oid, .mldsa87 },
     });
 
     pub fn Hash(comptime algorithm: Algorithm) type {
@@ -69,6 +71,7 @@ pub const Algorithm = enum {
             .ecdsa_with_SHA256, .sha256WithRSAEncryption => crypto.hash.sha2.Sha256,
             .ecdsa_with_SHA384, .sha384WithRSAEncryption => crypto.hash.sha2.Sha384,
             .ecdsa_with_SHA512, .sha512WithRSAEncryption, .curveEd25519 => crypto.hash.sha2.Sha512,
+            .mldsa87 => @compileError("ML-DSA uses its own transcript hashing"),
             .md2WithRSAEncryption => @compileError("unimplemented"),
             .md5WithRSAEncryption => crypto.hash.Md5,
         };
@@ -80,12 +83,14 @@ pub const AlgorithmCategory = enum {
     rsassa_pss,
     X9_62_id_ecPublicKey,
     curveEd25519,
+    mldsa87,
 
     pub const map = std.StaticStringMap(AlgorithmCategory).initComptime(.{
         .{ &.{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01 }, .rsaEncryption },
         .{ &.{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0A }, .rsassa_pss },
         .{ &.{ 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01 }, .X9_62_id_ecPublicKey },
         .{ &.{ 0x2B, 0x65, 0x70 }, .curveEd25519 },
+        .{ mldsa87_oid, .mldsa87 },
     });
 };
 
@@ -212,6 +217,7 @@ pub const Parsed = struct {
     pub_key_slice: Slice,
     message_slice: Slice,
     subject_alt_name_slice: Slice,
+    extensions_slice: Slice,
     validity: Validity,
     version: Version,
 
@@ -220,6 +226,7 @@ pub const Parsed = struct {
         rsassa_pss: void,
         X9_62_id_ecPublicKey: NamedCurve,
         curveEd25519: void,
+        mldsa87: void,
     };
 
     pub const Validity = struct {
@@ -328,6 +335,70 @@ pub const Parsed = struct {
                 parsed_issuer.pub_key_algo,
                 parsed_issuer.pubKey(),
             ),
+            .mldsa87 => {
+                if (parsed_issuer.pub_key_algo != .mldsa87) return error.CertificateSignatureAlgorithmMismatch;
+                return verifyMldsa87(&.{parsed_subject.message()}, parsed_subject.signature(), parsed_issuer.pubKey());
+            },
+        }
+    }
+
+    /// The direct-issuer ML-DSA profile requires a SAN and rejects leaf
+    /// extensions that would restrict server use or require unsupported checks.
+    pub fn requireMldsa87ServerLeaf(p: Parsed) error{ CertificateFieldHasInvalidLength, TlsAuthenticationPolicyMismatch }!void {
+        const mismatch = error.TlsAuthenticationPolicyMismatch;
+        if (p.subjectAltName().len == 0) return mismatch;
+        const extensions = p.slice(p.extensions_slice);
+        var seen: std.EnumSet(ExtensionId) = .empty;
+        var offset: u32 = 0;
+        while (offset < extensions.len) {
+            const ext = try der.Element.parse(extensions, offset);
+            offset = ext.slice.end;
+            const bytes = extensions[ext.slice.start..ext.slice.end];
+            const oid = try der.Element.parse(bytes, 0);
+            const next = try der.Element.parse(bytes, oid.slice.end);
+            const critical = next.identifier.tag == .boolean;
+            if (critical and !mem.eql(u8, bytes[next.slice.start..next.slice.end], &.{0xff}))
+                return mismatch;
+            const value = if (critical) try der.Element.parse(bytes, next.slice.end) else next;
+            if (value.identifier.tag != .octetstring or value.slice.end != bytes.len) return mismatch;
+            const id = parseExtensionId(bytes, oid) catch {
+                if (critical) return mismatch;
+                continue;
+            };
+            if (seen.contains(id)) return mismatch;
+            seen.insert(id);
+
+            const content = bytes[value.slice.start..value.slice.end];
+            switch (id) {
+                .subject_alt_name => {},
+                .key_usage => {
+                    const flags = try der.Element.parse(content, 0);
+                    if (flags.identifier.tag != .bitstring or flags.slice.end != content.len or
+                        flags.slice.end - flags.slice.start < 2 or content[flags.slice.start] > 7 or
+                        content[flags.slice.start + 1] & 0x80 == 0)
+                        return mismatch;
+                },
+                .basic_constraints => {
+                    // In DER the default CA:FALSE is omitted. A TLS server
+                    // leaf cannot declare CA:TRUE or a path length.
+                    if (!mem.eql(u8, content, &.{ 0x30, 0x00 })) return mismatch;
+                },
+                .ext_key_usage => {
+                    const usages = try der.Element.parse(content, 0);
+                    if (usages.identifier.tag != .sequence or usages.slice.end != content.len) return mismatch;
+                    var has_server_auth = false;
+                    var usage_offset = usages.slice.start;
+                    while (usage_offset < usages.slice.end) {
+                        const usage = try der.Element.parse(content, usage_offset);
+                        if (usage.identifier.tag != .object_identifier) return mismatch;
+                        usage_offset = usage.slice.end;
+                        const server_auth = &.{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01 };
+                        has_server_auth = has_server_auth or mem.eql(u8, content[usage.slice.start..usage.slice.end], server_auth);
+                    }
+                    if (!has_server_auth) return mismatch;
+                },
+                else => if (critical) return mismatch,
+            }
         }
     }
 
@@ -497,7 +568,7 @@ test "Parsed.checkIpAddress RFC 5280 4.2.1.6 compliance" {
     try expectEqual(false, Parsed.checkIpAddress("127.0.0.1", ""));
 }
 
-pub const ParseError = der.Element.ParseError || ParseVersionError || ParseTimeError || ParseEnumError || ParseBitStringError;
+pub const ParseError = der.Element.ParseError || ParseVersionError || ParseTimeError || ParseEnumError || ParseBitStringError || error{ CertificateSignatureAlgorithmMismatch, CertificateFieldHasInvalidLength };
 
 pub fn parse(cert: Certificate) ParseError!Parsed {
     const cert_bytes = cert.buffer;
@@ -540,6 +611,12 @@ pub fn parse(cert: Certificate) ParseError!Parsed {
     };
     const pub_key_elem = try der.Element.parse(cert_bytes, pub_key_signature_algorithm.slice.end);
     const pub_key = try parseBitString(cert, pub_key_elem);
+    if (pub_key_algo == .mldsa87) {
+        try requireMldsa87Identifier(pub_key_signature_algorithm, pub_key_algo_elem);
+        if (pub_key_elem.slice.end != pub_key_info.slice.end) return error.CertificateFieldHasInvalidLength;
+        if (pub_key.end - pub_key.start != Mldsa87.PublicKey.encoded_length)
+            return error.CertificateFieldHasInvalidLength;
+    }
 
     var common_name = der.Element.Slice.empty;
     var name_i = subject.slice.start;
@@ -572,9 +649,19 @@ pub fn parse(cert: Certificate) ParseError!Parsed {
     const signature_algorithm = try parseAlgorithm(cert_bytes, algo_elem);
     const sig_elem = try der.Element.parse(cert_bytes, sig_algo.slice.end);
     const signature = try parseBitString(cert, sig_elem);
+    const tbs_algo_elem = try der.Element.parse(cert_bytes, tbs_signature.slice.start);
+    if (signature_algorithm == .mldsa87 or mem.eql(u8, cert.contents(tbs_algo_elem), mldsa87_oid)) {
+        if (signature_algorithm != .mldsa87 or try parseAlgorithm(cert_bytes, tbs_algo_elem) != .mldsa87)
+            return error.CertificateSignatureAlgorithmMismatch;
+        try requireMldsa87Identifier(tbs_signature, tbs_algo_elem);
+        try requireMldsa87Identifier(sig_algo, algo_elem);
+        if (signature.end - signature.start != Mldsa87.Signature.encoded_length)
+            return error.CertificateFieldHasInvalidLength;
+    }
 
     // Extensions
     var subject_alt_name_slice = der.Element.Slice.empty;
+    var extensions_slice = der.Element.Slice.empty;
     ext: {
         if (version == .v1)
             break :ext;
@@ -587,6 +674,12 @@ pub fn parse(cert: Certificate) ParseError!Parsed {
             break :ext;
 
         const extensions = try der.Element.parse(cert_bytes, outer_extensions.slice.start);
+        if (pub_key_algo == .mldsa87) {
+            if (outer_extensions.identifier.class != .context_specific or extensions.identifier.tag != .sequence or
+                extensions.slice.end != outer_extensions.slice.end or outer_extensions.slice.end != tbs_certificate.slice.end)
+                return error.CertificateFieldHasWrongDataType;
+        }
+        extensions_slice = extensions.slice;
 
         var ext_i = extensions.slice.start;
         while (ext_i < extensions.slice.end) {
@@ -624,6 +717,7 @@ pub fn parse(cert: Certificate) ParseError!Parsed {
             .not_after = not_after_utc,
         },
         .subject_alt_name_slice = subject_alt_name_slice,
+        .extensions_slice = extensions_slice,
         .version = version,
     };
 }
@@ -916,6 +1010,33 @@ fn verify_ecdsa(
             };
         },
     }
+}
+
+// RFC 9881 encodes both the signature and public-key identifiers without parameters.
+const mldsa87_oid: []const u8 = &.{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13 };
+const Mldsa87 = crypto.sign.mldsa.MLDSA87;
+
+fn requireMldsa87Identifier(sequence: der.Element, oid: der.Element) !void {
+    if (sequence.identifier.tag != .sequence or sequence.identifier.class != .universal or
+        sequence.identifier.pc != .constructed or oid.identifier.class != .universal or
+        oid.identifier.pc != .primitive or oid.slice.end != sequence.slice.end)
+        return error.CertificateFieldHasWrongDataType;
+}
+
+pub fn verifyMldsa87(
+    message: []const []const u8,
+    encoded_sig: []const u8,
+    encoded_pub_key: []const u8,
+) error{ CertificateSignatureInvalid, CertificateSignatureInvalidLength }!void {
+    if (encoded_sig.len != Mldsa87.Signature.encoded_length or encoded_pub_key.len != Mldsa87.PublicKey.encoded_length)
+        return error.CertificateSignatureInvalidLength;
+    const sig = Mldsa87.Signature.fromBytes(encoded_sig[0..Mldsa87.Signature.encoded_length].*) catch
+        return error.CertificateSignatureInvalid;
+    const pub_key = Mldsa87.PublicKey.fromBytes(encoded_pub_key[0..Mldsa87.PublicKey.encoded_length].*) catch
+        return error.CertificateSignatureInvalid;
+    var verifier = sig.verifierWithContext(pub_key, "") catch unreachable;
+    for (message) |part| verifier.update(part);
+    verifier.verify() catch return error.CertificateSignatureInvalid;
 }
 
 fn verifyEd25519(

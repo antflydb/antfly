@@ -202,15 +202,18 @@ func (m *TenantMigration) commit(ctx context.Context, tx *Transaction, s TenantM
 	// by reading every affected primary and the new checkpoint. Never
 	// resubmit an uncertain write or treat a repair requirement as success.
 	if result.Status == "committed_recovery_pending" || result.Status == "committed_visibility_pending" {
-		confirm, cancel := context.WithTimeout(ctx, 5*time.Second)
+		// A coordinator can still be recovering the other participant when
+		// the first primary becomes readable. Bound observation by the caller
+		// and back off between passes over the complete set of images.
+		confirm, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		for confirm.Err() == nil {
+		for delay := 100 * time.Millisecond; confirm.Err() == nil; delay = min(2*delay, time.Second) {
 			if m.visible(confirm, s, writes) {
 				return s, nil
 			}
 			select {
 			case <-confirm.Done():
-			case <-time.After(100 * time.Millisecond):
+			case <-time.After(delay):
 			}
 		}
 	}
@@ -408,13 +411,26 @@ func (m *TenantMigration) Seal(ctx context.Context) (TenantMigrationProgress, er
 	return m.commit(ctx, tx, s, map[string]BatchRequest{})
 }
 
+var errMigrationFenceUnavailable = errors.New("migration fence unavailable")
+
 // SourceFence returns the verified publication state for a private source.
 // A filtered fence permits migration of visible images only. A missing
 // image in this state stops reconciliation, including any deletion.
 func (m *TenantMigration) SourceFence(ctx context.Context) (string, error) {
 	id, _ := json.Marshal(strconv.FormatUint(m.spec.SourceID, 10))
 	name, _ := json.Marshal(m.spec.Source)
-	res, err := m.client.ExecuteSQL(ctx, SQLRequest{Statement: "SHOW TENANT MIGRATION FENCE $1 ON $2", Parameters: []json.RawMessage{id, name}})
+	req := SQLRequest{Statement: "SHOW TENANT MIGRATION FENCE $1 ON $2", Parameters: []json.RawMessage{id, name}}
+	// Only repeat the read. A successful DDL may precede a temporary
+	// metadata outage, and FenceAndSeal must retain its issuedFrom state.
+	res, err := m.client.ExecuteSQL(ctx, req)
+	for delay := 100 * time.Millisecond; delay <= 800*time.Millisecond && errors.Is(err, errMigrationFenceUnavailable); delay *= 2 {
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(delay):
+		}
+		res, err = m.client.ExecuteSQL(ctx, req)
+	}
 	if err != nil {
 		return "", err
 	}

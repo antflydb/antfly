@@ -22,6 +22,7 @@ def _get_kwargs(
     fields: str | Unset = UNSET,
     artifact_view: ArtifactView | Unset = UNSET,
     consistency: LookupNamespaceTableDocumentConsistency | Unset = UNSET,
+    decrypt: bool | Unset = False,
 ) -> dict[str, Any]:
 
     params: dict[str, Any] = {}
@@ -39,6 +40,8 @@ def _get_kwargs(
         json_consistency = consistency.value
 
     params["consistency"] = json_consistency
+
+    params["decrypt"] = decrypt
 
     params = {k: v for k, v in params.items() if v is not UNSET and v is not None}
 
@@ -68,6 +71,10 @@ def _parse_response(
         response_400 = Error.from_dict(response.json())
 
         return response_400
+
+    if response.status_code == 403:
+        response_403 = cast(Any, None)
+        return response_403
 
     if response.status_code == 404:
         response_404 = Error.from_dict(response.json())
@@ -110,6 +117,7 @@ def sync_detailed(
     fields: str | Unset = UNSET,
     artifact_view: ArtifactView | Unset = UNSET,
     consistency: LookupNamespaceTableDocumentConsistency | Unset = UNSET,
+    decrypt: bool | Unset = False,
 ) -> Response[Any | Error | LookupNamespaceTableDocumentResponse200]:
     """Retrieve a document by key from an explicit namespace table
 
@@ -130,6 +138,7 @@ def sync_detailed(
             text. Outputs without a seed write shape (explicit external vectors,
             unit-scoped extraction children) are omitted.
         consistency (LookupNamespaceTableDocumentConsistency | Unset):
+        decrypt (bool | Unset):  Default: False.
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -147,6 +156,7 @@ def sync_detailed(
         fields=fields,
         artifact_view=artifact_view,
         consistency=consistency,
+        decrypt=decrypt,
     )
 
     response = client.get_httpx_client().request(
@@ -166,6 +176,7 @@ def sync(
     fields: str | Unset = UNSET,
     artifact_view: ArtifactView | Unset = UNSET,
     consistency: LookupNamespaceTableDocumentConsistency | Unset = UNSET,
+    decrypt: bool | Unset = False,
 ) -> Any | Error | LookupNamespaceTableDocumentResponse200 | None:
     """Retrieve a document by key from an explicit namespace table
 
@@ -186,6 +197,7 @@ def sync(
             text. Outputs without a seed write shape (explicit external vectors,
             unit-scoped extraction children) are omitted.
         consistency (LookupNamespaceTableDocumentConsistency | Unset):
+        decrypt (bool | Unset):  Default: False.
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -204,6 +216,7 @@ def sync(
         fields=fields,
         artifact_view=artifact_view,
         consistency=consistency,
+        decrypt=decrypt,
     ).parsed
 
 
@@ -217,6 +230,7 @@ async def asyncio_detailed(
     fields: str | Unset = UNSET,
     artifact_view: ArtifactView | Unset = UNSET,
     consistency: LookupNamespaceTableDocumentConsistency | Unset = UNSET,
+    decrypt: bool | Unset = False,
 ) -> Response[Any | Error | LookupNamespaceTableDocumentResponse200]:
     """Retrieve a document by key from an explicit namespace table
 
@@ -237,6 +251,7 @@ async def asyncio_detailed(
             text. Outputs without a seed write shape (explicit external vectors,
             unit-scoped extraction children) are omitted.
         consistency (LookupNamespaceTableDocumentConsistency | Unset):
+        decrypt (bool | Unset):  Default: False.
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -254,6 +269,7 @@ async def asyncio_detailed(
         fields=fields,
         artifact_view=artifact_view,
         consistency=consistency,
+        decrypt=decrypt,
     )
 
     response = await client.get_async_httpx_client().request(**kwargs)
@@ -271,6 +287,7 @@ async def asyncio(
     fields: str | Unset = UNSET,
     artifact_view: ArtifactView | Unset = UNSET,
     consistency: LookupNamespaceTableDocumentConsistency | Unset = UNSET,
+    decrypt: bool | Unset = False,
 ) -> Any | Error | LookupNamespaceTableDocumentResponse200 | None:
     """Retrieve a document by key from an explicit namespace table
 
@@ -291,6 +308,7 @@ async def asyncio(
             text. Outputs without a seed write shape (explicit external vectors,
             unit-scoped extraction children) are omitted.
         consistency (LookupNamespaceTableDocumentConsistency | Unset):
+        decrypt (bool | Unset):  Default: False.
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -310,5 +328,6 @@ async def asyncio(
             fields=fields,
             artifact_view=artifact_view,
             consistency=consistency,
+            decrypt=decrypt,
         )
     ).parsed

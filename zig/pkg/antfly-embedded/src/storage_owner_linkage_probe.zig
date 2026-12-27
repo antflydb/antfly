@@ -143,12 +143,12 @@ fn exercise(alloc: std.mem.Allocator, root: []const u8, physical: []const u8, io
     if (engine.call("portableExportToWriterWithOptions", .{ alloc, db.core.store, &failing_writer, ExportOptions{} })) |_| {
         return error.SharedStorageErrorIdentityLost;
     } else |err| if (err != error.WriteFailed) return error.SharedStorageErrorIdentityLost;
-    const spool_path = try std.fs.path.join(alloc, &.{ root, "native-export-spool" });
-    defer alloc.free(spool_path);
-    const spool = try std.Io.Dir.cwd().createFile(io, spool_path, .{ .read = true });
-    defer spool.close(io);
     streamed.clearRetainingCapacity();
-    try engine.call("portableExportToWriterWithOptions", .{ alloc, db.core.store, &streamed.writer, ExportOptions{ .spool = .{ .io = io, .file = spool } } });
+    if (engine.call("portableExportToWriterWithOptions", .{ alloc, db.core.store, &streamed.writer, ExportOptions{ .spool = .{ .io = io, .directory = root, .max_bytes = 1 } } })) |_| {
+        return error.SharedStorageLimitLost;
+    } else |err| if (err != error.BackupExpansionLimitExceeded) return err;
+    streamed.clearRetainingCapacity();
+    try engine.call("portableExportToWriterWithOptions", .{ alloc, db.core.store, &streamed.writer, ExportOptions{ .spool = .{ .io = io, .directory = root } } });
     if (!std.mem.eql(u8, portable.items, streamed.written())) return error.SharedStorageReadBackFailed;
     try exerciseForeignPredicate(alloc, db);
     try exerciseForeignHook(db);

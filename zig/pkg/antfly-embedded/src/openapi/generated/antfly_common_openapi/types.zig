@@ -102,6 +102,139 @@ pub const AwsCredentialConfig = struct {
     }
 };
 
+pub const AzureBlobExternalIoConfig = struct {
+    protocol: []const u8,
+    /// Storage account name.
+    account: []const u8,
+    /// Blob service endpoint override for sovereign clouds, private endpoints, and emulators. Defaults to https://<account>.blob.core.windows.net.
+    endpoint: ?[]const u8 = null,
+    bucket_provisioning: ?[]const u8 = null,
+    /// Blob container names, without the storage account.
+    buckets: []const []const u8,
+    prefix: ?[]const u8 = null,
+    credentials: ?AzureCredentialConfig = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "protocol", "protocol", false },
+        .{ "account", "account", false },
+        .{ "endpoint", "endpoint", true },
+        .{ "bucket_provisioning", "bucket_provisioning", true },
+        .{ "buckets", "buckets", false },
+        .{ "prefix", "prefix", true },
+        .{ "credentials", "credentials", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("protocol");
+        try jw.write(self.protocol);
+        try jw.objectField("account");
+        try jw.write(self.account);
+        if (self.endpoint) |value| {
+            try jw.objectField("endpoint");
+            try jw.write(value);
+        }
+        if (self.bucket_provisioning) |value| {
+            try jw.objectField("bucket_provisioning");
+            try jw.write(value);
+        }
+        try jw.objectField("buckets");
+        try jw.write(self.buckets);
+        if (self.prefix) |value| {
+            try jw.objectField("prefix");
+            try jw.write(value);
+        }
+        if (self.credentials) |value| {
+            try jw.objectField("credentials");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+/// Azure Blob Storage credential identity. Omitting credentials is the same as source default, which tries the AZURE_STORAGE_KEY and AZURE_STORAGE_SAS_TOKEN environment credentials for the same account, then a client secret, AKS workload identity, and managed identity.
+pub const AzureCredentialConfig = struct {
+    source: []const u8,
+    /// Base64 storage account key or secret reference.
+    account_key: ?[]const u8 = null,
+    /// Shared access signature query string or secret reference.
+    sas_token: ?[]const u8 = null,
+    /// Microsoft Entra tenant. Workload identity falls back to AZURE_TENANT_ID.
+    tenant_id: ?[]const u8 = null,
+    /// Application or user-assigned managed identity client ID.
+    client_id: ?[]const u8 = null,
+    /// Client secret or secret reference.
+    client_secret: ?[]const u8 = null,
+    /// Projected federated token path. Defaults to AZURE_FEDERATED_TOKEN_FILE.
+    token_file: ?[]const u8 = null,
+    /// Microsoft Entra authority, for example https://login.microsoftonline.us/ for Azure Government.
+    authority_host: ?[]const u8 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "source", "source", true },
+        .{ "account_key", "account_key", true },
+        .{ "sas_token", "sas_token", true },
+        .{ "tenant_id", "tenant_id", true },
+        .{ "client_id", "client_id", true },
+        .{ "client_secret", "client_secret", true },
+        .{ "token_file", "token_file", true },
+        .{ "authority_host", "authority_host", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("source");
+        try jw.write(self.source);
+        if (self.account_key) |value| {
+            try jw.objectField("account_key");
+            try jw.write(value);
+        }
+        if (self.sas_token) |value| {
+            try jw.objectField("sas_token");
+            try jw.write(value);
+        }
+        if (self.tenant_id) |value| {
+            try jw.objectField("tenant_id");
+            try jw.write(value);
+        }
+        if (self.client_id) |value| {
+            try jw.objectField("client_id");
+            try jw.write(value);
+        }
+        if (self.client_secret) |value| {
+            try jw.objectField("client_secret");
+            try jw.write(value);
+        }
+        if (self.token_file) |value| {
+            try jw.objectField("token_file");
+            try jw.write(value);
+        }
+        if (self.authority_host) |value| {
+            try jw.objectField("authority_host");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
 /// Operator-owned limits for backup execution.
 pub const BackupConfig = struct {
     /// End-to-end ceiling for one table or cluster backup. Increase this for exceptionally large datasets; cleanup fencing remains independent.
@@ -933,6 +1066,7 @@ pub const DeciderConfig = struct {
 pub const ExternalIoConnectionConfig = union(enum) {
     s3_external_io_config: S3ExternalIoConfig,
     gcs_external_io_config: GcsExternalIoConfig,
+    azure_blob_external_io_config: AzureBlobExternalIoConfig,
     filesystem_external_io_config: FilesystemExternalIoConfig,
     http_external_io_config: HttpExternalIoConfig,
 
@@ -959,6 +1093,9 @@ pub const ExternalIoConnectionConfig = union(enum) {
         }
         if (std.mem.eql(u8, disc_str, "gcs")) {
             return .{ .gcs_external_io_config = try std.json.parseFromSliceLeaky(GcsExternalIoConfig, allocator, input, options) };
+        }
+        if (std.mem.eql(u8, disc_str, "azure_blob")) {
+            return .{ .azure_blob_external_io_config = try std.json.parseFromSliceLeaky(AzureBlobExternalIoConfig, allocator, input, options) };
         }
         if (std.mem.eql(u8, disc_str, "filesystem")) {
             return .{ .filesystem_external_io_config = try std.json.parseFromSliceLeaky(FilesystemExternalIoConfig, allocator, input, options) };
@@ -989,6 +1126,9 @@ pub const ExternalIoConnectionConfig = union(enum) {
         if (std.mem.eql(u8, disc_str, "gcs")) {
             return .{ .gcs_external_io_config = try std.json.parseFromValueLeaky(GcsExternalIoConfig, allocator, source, options) };
         }
+        if (std.mem.eql(u8, disc_str, "azure_blob")) {
+            return .{ .azure_blob_external_io_config = try std.json.parseFromValueLeaky(AzureBlobExternalIoConfig, allocator, source, options) };
+        }
         if (std.mem.eql(u8, disc_str, "filesystem")) {
             return .{ .filesystem_external_io_config = try std.json.parseFromValueLeaky(FilesystemExternalIoConfig, allocator, source, options) };
         }
@@ -1002,6 +1142,7 @@ pub const ExternalIoConnectionConfig = union(enum) {
         switch (self) {
             .s3_external_io_config => |v| try jw.write(v),
             .gcs_external_io_config => |v| try jw.write(v),
+            .azure_blob_external_io_config => |v| try jw.write(v),
             .filesystem_external_io_config => |v| try jw.write(v),
             .http_external_io_config => |v| try jw.write(v),
         }
@@ -1059,6 +1200,7 @@ pub const ExternalIoConnectionVariant = struct {
 pub const ExternalIoProtocol = enum {
     s3,
     gcs,
+    azure_blob,
     filesystem,
     http,
 
@@ -1066,6 +1208,7 @@ pub const ExternalIoProtocol = enum {
         const s = switch (self) {
             .s3 => "s3",
             .gcs => "gcs",
+            .azure_blob => "azure_blob",
             .filesystem => "filesystem",
             .http => "http",
         };
@@ -1080,6 +1223,7 @@ pub const ExternalIoProtocol = enum {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "s3", .s3 },
             .{ "gcs", .gcs },
+            .{ "azure_blob", .azure_blob },
             .{ "filesystem", .filesystem },
             .{ "http", .http },
         });
@@ -1863,6 +2007,8 @@ pub const LakeCacheConfig = struct {
     enabled: ?bool = null,
     /// Defaults to cache/lake-ranges beneath local storage, or the Lite file directory.
     root: ?[]const u8 = null,
+    /// Absolute path to a dedicated wrapping keyring for encrypted disk entries. Protected nodes without this setting use memory and source reads only.
+    keyring_path: ?[]const u8 = null,
     max_memory_bytes: ?i64 = null,
     max_disk_bytes: ?i64 = null,
     max_entries: ?i64 = null,
@@ -1875,6 +2021,7 @@ pub const LakeCacheConfig = struct {
     pub const openApiFieldMetadata = .{
         .{ "enabled", "enabled", true },
         .{ "root", "root", true },
+        .{ "keyring_path", "keyring_path", true },
         .{ "max_memory_bytes", "max_memory_bytes", true },
         .{ "max_disk_bytes", "max_disk_bytes", true },
         .{ "max_entries", "max_entries", true },
@@ -1899,6 +2046,10 @@ pub const LakeCacheConfig = struct {
         }
         if (self.root) |value| {
             try jw.objectField("root");
+            try jw.write(value);
+        }
+        if (self.keyring_path) |value| {
+            try jw.objectField("keyring_path");
             try jw.write(value);
         }
         if (self.max_memory_bytes) |value| {
@@ -1934,11 +2085,14 @@ pub const LiteStorageConfig = struct {
     path: []const u8,
     /// Synchronize committed Lite state before acknowledging it.
     fsync: ?bool = null,
+    /// Trusted path to the wrapping keyring for the encrypted Lite file.
+    file_keyring: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "path", "path", false },
         .{ "fsync", "fsync", true },
+        .{ "file_keyring", "file_keyring", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -1957,6 +2111,10 @@ pub const LiteStorageConfig = struct {
             try jw.objectField("fsync");
             try jw.write(value);
         }
+        if (self.file_keyring) |value| {
+            try jw.objectField("file_keyring");
+            try jw.write(value);
+        }
         try jw.endObject();
     }
 };
@@ -1964,10 +2122,25 @@ pub const LiteStorageConfig = struct {
 pub const LocalStorageConfig = struct {
     /// Root directory for all antfly data storage. Defaults to 'antflydb'.
     base_dir: ?[]const u8 = null,
+    /// Absolute directory on this node for primary encryption policy keyrings. Each operator-provisioned file is named with its 32-character lowercase hexadecimal policy ID and the .json suffix.
+    primary_keyring_dir: ?[]const u8 = null,
+    /// Absolute directory for portable data-Raft snapshot keyrings shared by authorized replicas. The filename is the 32-character lowercase hexadecimal primary policy ID followed by .json.
+    snapshot_keyring_dir: ?[]const u8 = null,
+    /// Absolute path to this data node's managed-field wrapping keyring. Requires primary_keyring_dir and managed_operator_secret_file.
+    managed_field_keyring: ?[]const u8 = null,
+    /// Absolute path to a local file containing the exact operator-secret bytes for managed range enrollment. Requires managed_field_keyring.
+    managed_operator_secret_file: ?[]const u8 = null,
+    /// Absolute path to the separate managed row-grant secret. Configure the same secret on API servers that issue grants and data nodes that verify them. Metadata-only API servers can load it independently of the field keyring and enrollment operator secret.
+    managed_grant_secret_file: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "base_dir", "base_dir", true },
+        .{ "primary_keyring_dir", "primary_keyring_dir", true },
+        .{ "snapshot_keyring_dir", "snapshot_keyring_dir", true },
+        .{ "managed_field_keyring", "managed_field_keyring", true },
+        .{ "managed_operator_secret_file", "managed_operator_secret_file", true },
+        .{ "managed_grant_secret_file", "managed_grant_secret_file", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -1982,6 +2155,26 @@ pub const LocalStorageConfig = struct {
         try jw.beginObject();
         if (self.base_dir) |value| {
             try jw.objectField("base_dir");
+            try jw.write(value);
+        }
+        if (self.primary_keyring_dir) |value| {
+            try jw.objectField("primary_keyring_dir");
+            try jw.write(value);
+        }
+        if (self.snapshot_keyring_dir) |value| {
+            try jw.objectField("snapshot_keyring_dir");
+            try jw.write(value);
+        }
+        if (self.managed_field_keyring) |value| {
+            try jw.objectField("managed_field_keyring");
+            try jw.write(value);
+        }
+        if (self.managed_operator_secret_file) |value| {
+            try jw.objectField("managed_operator_secret_file");
+            try jw.write(value);
+        }
+        if (self.managed_grant_secret_file) |value| {
+            try jw.objectField("managed_grant_secret_file");
             try jw.write(value);
         }
         try jw.endObject();
@@ -2448,6 +2641,8 @@ pub const S3ExternalIoConfig = struct {
     /// S3-compatible endpoint override.
     endpoint: ?[]const u8 = null,
     region: ?[]const u8 = null,
+    /// KMS key to request for all object writes through this connection. Use HTTPS and a full key ARN for cross-account writes.
+    sse_kms_key_id: ?[]const u8 = null,
     addressing_style: ?[]const u8 = null,
     bucket_provisioning: ?[]const u8 = null,
     buckets: []const []const u8,
@@ -2460,6 +2655,7 @@ pub const S3ExternalIoConfig = struct {
         .{ "protocol", "protocol", false },
         .{ "endpoint", "endpoint", true },
         .{ "region", "region", true },
+        .{ "sse_kms_key_id", "sse_kms_key_id", true },
         .{ "addressing_style", "addressing_style", true },
         .{ "bucket_provisioning", "bucket_provisioning", true },
         .{ "buckets", "buckets", false },
@@ -2486,6 +2682,10 @@ pub const S3ExternalIoConfig = struct {
         }
         if (self.region) |value| {
             try jw.objectField("region");
+            try jw.write(value);
+        }
+        if (self.sse_kms_key_id) |value| {
+            try jw.objectField("sse_kms_key_id");
             try jw.write(value);
         }
         if (self.addressing_style) |value| {
@@ -2565,6 +2765,8 @@ pub const SecretsConfig = struct {
 
 /// Tagged storage-engine configuration. Engine is required and exactly the matching engine member must be present.
 pub const StorageConfig = struct {
+    /// Require authenticated pages for the configured filesystem artifact connection. Provision its root and prefix once before startup.
+    artifact_protection: ?std.json.Value = null,
     /// Shared Antfly-owned artifact storage, independent of the primary storage engine. Native remote-table index generations use this location. Connection and bucket are required when configured; the connection must have storage.primary capability. Distributed serving requires shared storage. Standalone deployments may use the local storage directory when this location is absent.
     artifacts: ?std.json.Value = null,
     engine: StorageEngine,
@@ -2574,6 +2776,7 @@ pub const StorageConfig = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "artifact_protection", "artifact_protection", true },
         .{ "artifacts", "artifacts", true },
         .{ "engine", "engine", true },
         .{ "lite", "lite", true },
@@ -2591,6 +2794,10 @@ pub const StorageConfig = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        if (self.artifact_protection) |value| {
+            try jw.objectField("artifact_protection");
+            try jw.write(value);
+        }
         if (self.artifacts) |value| {
             try jw.objectField("artifacts");
             try jw.write(value);

@@ -236,7 +236,10 @@ pub const ClientConfig = struct {
     user_agent: []const u8 = meta.default_user_agent,
     max_response_size: usize = types.default_max_body_size,
     /// Optional body ceiling for 4xx/5xx responses, independent of the request
-    /// ceiling but still bounded by max_response_size.
+    /// ceiling but still bounded by max_response_size. A longer error body does
+    /// not hide the status: buffered requests drop the body, set
+    /// `Response.body_omitted` and apply the retry policy as usual. Writer
+    /// requests return ResponseTooLarge.
     max_error_response_size: ?usize = null,
     max_response_headers: usize = 256,
     /// Optional separate allocation domain for HTTP/1 body collection,
@@ -250,6 +253,9 @@ pub const ClientConfig = struct {
     verify_ssl: bool = true,
     /// Optional explicit CA bundle file. When set, system roots are not loaded.
     tls_ca_file: ?[]const u8 = null,
+    /// Fixed when the connection pools are created. Initialize a new client to change policy.
+    tls_key_exchange: @FieldType(TlsConfig, "key_exchange_policy") = .hybrid_on_tls,
+    tls_handshake_observer: @FieldType(TlsConfig, "handshake_observer") = null,
     /// Enable HTTP/2 via "prior knowledge" mode (RFC 7540 §3.4).
     /// The client sends the h2 preface directly without ALPN negotiation.
     /// When Zig's stdlib exposes ALPN, this will additionally negotiate h2.
@@ -279,6 +285,10 @@ pub const ClientConfig = struct {
     /// connections and the resolved-address cache are bypassed so every new
     /// connection uses a freshly vetted result.
     address_filter: ?AddressFilter = null,
+    /// Keep HTTP/1 connections alive under `address_filter`. Each connection's
+    /// address is vetted when it is opened and then reused without resolving
+    /// again, so the policy must not change during the client's lifetime.
+    pool_filtered_connections: bool = false,
     /// Send a PING health check after this many ms of no frames received on
     /// an H2 connection. 0 = disabled. Similar to Go's http2.Transport.ReadIdleTimeout.
     h2_read_idle_timeout_ms: u64 = 30_000,
@@ -574,8 +584,74 @@ fn shouldUseHttp2(config: ClientConfig) bool {
 }
 
 fn shouldSendConnectionClose(config: ClientConfig) bool {
-    if (!config.keep_alive) return true;
-    return config.address_filter != null and !shouldUseHttp2(config);
+    return !shouldPoolHttp1(config) and !(config.keep_alive and shouldUseHttp2(config));
+}
+
+fn shouldPoolHttp1(config: ClientConfig) bool {
+    return config.keep_alive and (config.address_filter == null or config.pool_filtered_connections);
+}
+
+test "pooled filtered connections vet each new address and reuse accepted ones" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const Policy = struct {
+        accept: bool,
+        calls: usize = 0,
+        fn accepts(raw: ?*const anyopaque, _: Address) bool {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw.?)));
+            self.calls += 1;
+            return self.accept;
+        }
+    };
+    const Server = struct {
+        fn serve(listener: *std.Io.net.Server, server_io: Io, connections: *usize) !void {
+            const stream = try listener.accept(server_io);
+            defer stream.close(server_io);
+            connections.* += 1;
+            var read_buffer: [1024]u8 = undefined;
+            var write_buffer: [128]u8 = undefined;
+            var reader = stream.reader(server_io, &read_buffer);
+            var writer = stream.writer(server_io, &write_buffer);
+            for (0..2) |_| {
+                while (true) if ((try reader.interface.takeDelimiterInclusive('\n')).len == 2) break;
+                try writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                try writer.interface.flush();
+            }
+        }
+    };
+    var address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+    defer a.free(url);
+
+    var denied: Policy = .{ .accept = false };
+    var rejecting = Client.initWithConfig(a, io, .{
+        .address_filter = .{ .context = &denied, .acceptsFn = Policy.accepts },
+        .pool_filtered_connections = true,
+        .retry_policy = .noRetry(),
+    });
+    defer rejecting.deinit();
+    try std.testing.expectError(error.AddressRejected, rejecting.get(url, .{}));
+    try std.testing.expectEqual(1, denied.calls);
+
+    var connections: usize = 0;
+    var serving = try io.concurrent(Server.serve, .{ &listener, io, &connections });
+    var policy: Policy = .{ .accept = true };
+    var client = Client.initWithConfig(a, io, .{
+        .address_filter = .{ .context = &policy, .acceptsFn = Policy.accepts },
+        .pool_filtered_connections = true,
+    });
+    defer client.deinit();
+    for (0..2) |_| {
+        var response = try client.get(url, .{ .timeout_ms = 5000 });
+        defer response.deinit();
+        try std.testing.expectEqualStrings("ok", response.body.?);
+    }
+    try serving.await(io);
+    try std.testing.expectEqual(1, connections);
+    try std.testing.expectEqual(1, policy.calls);
 }
 
 test "filtered HTTP1 connections advertise close when pools are bypassed" {
@@ -590,6 +666,11 @@ test "filtered HTTP1 connections advertise close when pools are bypassed" {
         .address_filter = .{ .acceptsFn = Policy.acceptAll },
         .http2_enabled = true,
     }));
+    try std.testing.expect(!shouldSendConnectionClose(.{
+        .address_filter = .{ .acceptsFn = Policy.acceptAll },
+        .pool_filtered_connections = true,
+    }));
+    try std.testing.expect(shouldSendConnectionClose(.{ .keep_alive = false, .http2_enabled = true }));
     try std.testing.expect(!shouldSendConnectionClose(.{}));
 }
 
@@ -780,7 +861,7 @@ test "busy H1 pool admission wakes on release without increasing capacity" {
 }
 
 test "busy H1 pool admission uses the original deadline" {
-    var pool = ConnectionPool.initWithConfig(std.testing.allocator, std.testing.io, .{ .max_connections = 0 }, {});
+    var pool = ConnectionPool.initWithConfig(std.testing.allocator, std.testing.io, .{ .max_connections = 0 }, .{});
     defer pool.deinit();
     var interrupt: RequestInterrupt = .{};
     try std.testing.expectError(error.Timeout, acquirePooledConnection(@import("pool.zig").Connection, &pool, null, std.testing.io, "host", 80, common.milliTimestamp(std.testing.io) + 10, &interrupt));
@@ -793,7 +874,7 @@ test "busy H1 pool admission cancels before a socket exists" {
             interrupt.cancelled.store(true, .release);
         }
     };
-    var pool = ConnectionPool.initWithConfig(std.testing.allocator, std.testing.io, .{ .max_connections = 0 }, {});
+    var pool = ConnectionPool.initWithConfig(std.testing.allocator, std.testing.io, .{ .max_connections = 0 }, .{});
     defer pool.deinit();
     var interrupt: RequestInterrupt = .{};
     var cancel = try std.testing.io.concurrent(Cancel.run, .{ &interrupt, std.testing.io });
@@ -1264,10 +1345,13 @@ pub const Client = struct {
             .io = io,
             .config = config,
             .connection_slots = .{ .io = io, .limit = config.pool_max_connections },
-            .pool = ConnectionPool.initWithConfig(allocator, io, pool_cfg, {}),
+            .pool = ConnectionPool.initWithConfig(allocator, io, pool_cfg, .{ .address_filter = config.address_filter }),
             .tls_pool = TlsPool.initWithConfig(allocator, io, pool_cfg, .{
                 .verify_ssl = config.verify_ssl,
                 .ca_file = config.tls_ca_file,
+                .key_exchange_policy = config.tls_key_exchange,
+                .handshake_observer = config.tls_handshake_observer,
+                .address_filter = config.address_filter,
             }),
         };
     }
@@ -1695,155 +1779,60 @@ pub const Client = struct {
 
     /// Executes the actual HTTP request.
     fn executeRequest(self: *Self, req: *Request, timeout_override_ms: ?u64, deadline_ms: ?i64, cancellation: ?CancellationToken) !Response {
-        if (cancellation) |signal| return self.executeRequestCancellable(req, timeout_override_ms, deadline_ms, signal);
-        try ensureRequestDeadline(self.io, deadline_ms);
-        var interrupt: RequestInterrupt = .{};
-        if (deadline_ms == null) return self.executeRequestWithRetries(req, timeout_override_ms, deadline_ms, &interrupt);
-
-        const RequestResult = anyerror!Response;
-        const SelectResult = union(enum) {
-            request: RequestResult,
-            watchdog: anyerror!RequestWatchdogOutcome,
-        };
-        const Task = struct {
-            fn requestTask(client: *Self, request_value: *Request, socket_timeout_ms: ?u64, request_deadline_ms: ?i64, request_interrupt: *RequestInterrupt) RequestResult {
-                return client.executeRequestWithRetries(request_value, socket_timeout_ms, request_deadline_ms, request_interrupt);
-            }
-
-            fn watchdogTask(io: Io, stop: *const std.atomic.Value(u32), deadline: ?i64) anyerror!RequestWatchdogOutcome {
-                return waitForRequestDeadline(io, stop, null, deadline);
-            }
-
-            fn drainLateResult(result: SelectResult) void {
-                switch (result) {
-                    .request => |request_result| {
-                        if (request_result) |response_value| {
-                            var response = response_value;
-                            response.deinit();
-                        } else |_| {}
-                    },
-                    .watchdog => {},
-                }
-            }
-        };
-
-        var select_buffer: [2]SelectResult = undefined;
-        var select = Io.Select(SelectResult).init(self.io, &select_buffer);
-        var watchdog_stop = std.atomic.Value(u32).init(0);
-        // The watchdog must own concurrency. `Io.async` is allowed to run it
-        // eagerly once the async pool is saturated; an eager watchdog cannot
-        // observe request completion because this caller has not reached
-        // `select.await` yet, turning a fast request into a full timeout.
-        // Admit the watchdog first: failure to reserve the network task must
-        // happen before any bytes are sent, not cancel an accepted mutation.
-        var admission = TaskAdmission.init(self.io, deadline_ms, null);
-        try admission.concurrent(&select, .watchdog, Task.watchdogTask, .{ self.io, &watchdog_stop, deadline_ms });
-        admission.concurrent(&select, .request, Task.requestTask, .{ self, req, timeout_override_ms, deadline_ms, &interrupt }) catch |err| {
-            stopRequestWatchdog(self.io, &watchdog_stop, null);
-            while (select.cancel()) |late| Task.drainLateResult(late);
-            return err;
-        };
-        errdefer {
-            interrupt.cancel(self.io);
-            while (select.cancel()) |late| Task.drainLateResult(late);
-        }
-
-        const first = try select.await();
-        switch (first) {
-            .request => |request_result| {
-                stopRequestWatchdog(self.io, &watchdog_stop, null);
-                select.cancelDiscard();
-                return try request_result;
-            },
-            .watchdog => |watchdog_result| {
-                interrupt.cancel(self.io);
-                while (select.cancel()) |late| Task.drainLateResult(late);
-                return switch (try watchdog_result) {
-                    .timed_out => error.Timeout,
-                    .cancelled => unreachable,
-                    .stopped => error.Canceled,
-                };
-            },
-        }
-    }
-
-    fn executeRequestCancellable(
-        self: *Self,
-        req: *Request,
-        timeout_override_ms: ?u64,
-        deadline_ms: ?i64,
-        cancellation: CancellationToken,
-    ) !Response {
-        if (cancellation.isCancelled()) return error.Cancelled;
+        if (cancellation) |signal| if (signal.isCancelled()) return error.Cancelled;
         try ensureRequestDeadline(self.io, deadline_ms);
         var interrupt: RequestInterrupt = .{ .external_cancellation = cancellation };
-        // Own the complete request attempt in a cancellable std.Io task for
-        // every protocol. The socket interrupt handles established HTTP/1 and
-        // HTTP/2 connections; cancelling the task also reaches operations that
-        // precede socket publication, including hostname lookup and connect.
-        const RequestResult = anyerror!Response;
-        const SelectResult = union(enum) {
-            request: RequestResult,
-            watchdog: anyerror!RequestWatchdogOutcome,
-        };
+        if (deadline_ms == null and cancellation == null)
+            return self.executeRequestWithRetries(req, timeout_override_ms, deadline_ms, &interrupt);
+
+        // The caller already waits for the network task. Park it on the
+        // completion word with the original deadline instead of reserving a
+        // second worker for the watchdog. Keep DNS and connect cancellable
+        // even before a socket is available to interrupt.
+        const Result = union(enum) { request: anyerror!Response };
         const Task = struct {
-            fn requestTask(client: *Self, request_value: *Request, socket_timeout_ms: ?u64, request_deadline_ms: ?i64, request_interrupt: *RequestInterrupt) RequestResult {
-                return client.executeRequestWithRetries(request_value, socket_timeout_ms, request_deadline_ms, request_interrupt);
-            }
-
-            fn watchdogTask(io: Io, stop: *const std.atomic.Value(u32), signal: CancellationToken, deadline: ?i64) anyerror!RequestWatchdogOutcome {
-                return waitForRequestDeadline(io, stop, signal, deadline);
-            }
-
-            fn drainLateResult(result: SelectResult) void {
-                switch (result) {
-                    .request => |request_result| if (request_result) |response_value| {
-                        var response = response_value;
-                        response.deinit();
-                    } else |_| {},
-                    .watchdog => {},
-                }
+            fn run(client: *Self, request_value: *Request, socket_timeout: ?u64, deadline: ?i64, control: *RequestInterrupt, done: *std.atomic.Value(u32)) anyerror!Response {
+                defer stopRequestWatchdog(client.io, done, control.external_cancellation);
+                return client.executeRequestWithRetries(request_value, socket_timeout, deadline, control);
             }
         };
-
-        var select_buffer: [2]SelectResult = undefined;
-        var select = Io.Select(SelectResult).init(self.io, &select_buffer);
-        var watchdog_stop = std.atomic.Value(u32).init(0);
+        var done = std.atomic.Value(u32).init(0);
+        var buffer: [1]Result = undefined;
+        var select = Io.Select(Result).init(self.io, &buffer);
         var admission = TaskAdmission.init(self.io, deadline_ms, cancellation);
-        try admission.concurrent(&select, .watchdog, Task.watchdogTask, .{ self.io, &watchdog_stop, cancellation, deadline_ms });
-        admission.concurrent(&select, .request, Task.requestTask, .{ self, req, timeout_override_ms, deadline_ms, &interrupt }) catch |err| {
-            stopRequestWatchdog(self.io, &watchdog_stop, cancellation);
-            while (select.cancel()) |late| Task.drainLateResult(late);
-            return err;
-        };
-        errdefer {
-            interrupt.cancel(self.io);
-            while (select.cancel()) |late| Task.drainLateResult(late);
-        }
-        const first = try select.await();
-        switch (first) {
-            .request => |request_result| {
-                stopRequestWatchdog(self.io, &watchdog_stop, cancellation);
-                select.cancelDiscard();
-                if (cancellation.isCancelled()) {
-                    if (request_result) |response_value| {
-                        var response = response_value;
+        try admission.concurrent(&select, .request, Task.run, .{ self, req, timeout_override_ms, deadline_ms, &interrupt, &done });
+        const result = wait: {
+            errdefer {
+                interrupt.cancel(self.io);
+                while (select.cancel()) |late| {
+                    if (late.request) |value| {
+                        var response = value;
                         response.deinit();
                     } else |_| {}
-                    return error.Cancelled;
                 }
-                return try request_result;
-            },
-            .watchdog => |watchdog_result| {
-                interrupt.cancel(self.io);
-                while (select.cancel()) |late| Task.drainLateResult(late);
-                return switch (try watchdog_result) {
-                    .cancelled => error.Cancelled,
-                    .timed_out => error.Timeout,
-                    .stopped => if (cancellation.isCancelled()) error.Cancelled else error.Canceled,
-                };
-            },
-        }
+            }
+            switch (try waitForRequestDeadline(self.io, &done, cancellation, deadline_ms)) {
+                .timed_out => return error.Timeout,
+                .cancelled => return error.Cancelled,
+                .stopped => {
+                    if (cancellation) |signal| if (signal.isCancelled()) return error.Cancelled;
+                    // Cancellation of the waiting task also stops a futex wait.
+                    if (done.load(.acquire) == 0) return error.Canceled;
+                },
+            }
+            // Completion is signaled just before the task publishes its result.
+            // Join before releasing any request-owned memory.
+            break :wait try select.await();
+        };
+        select.cancelDiscard();
+        if (cancellation) |signal| if (signal.isCancelled()) {
+            if (result.request) |value| {
+                var response = value;
+                response.deinit();
+            } else |_| {}
+            return error.Cancelled;
+        };
+        return result.request;
     }
 
     fn executeRequestWithRetries(self: *Self, req: *Request, timeout_override_ms: ?u64, deadline_ms: ?i64, interrupt: *RequestInterrupt) !Response {
@@ -2346,8 +2335,15 @@ pub const Client = struct {
         };
     }
 
+    fn checkKeyExchangePolicy(self: *const Self, is_tls: bool) !void {
+        const policy = self.tls_pool.context.key_exchange_policy;
+        if (self.config.tls_key_exchange != policy or (policy.requiresTls() and !is_tls))
+            return error.TlsKeyExchangePolicyMismatch;
+    }
+
     fn executeRequestOnceUnobserved(self: *Self, req: *Request, timeout_override_ms: ?u64, deadline_ms: ?i64, interrupt: *RequestInterrupt) !Response {
         try ensureRequestDeadline(self.io, deadline_ms);
+        try self.checkKeyExchangePolicy(req.uri.isTls());
         const host = req.uri.host orelse return error.InvalidUri;
         const port = req.uri.effectivePort();
         // Use request_ms as a fallback ceiling for socket timeouts when the
@@ -2395,7 +2391,7 @@ pub const Client = struct {
         }
 
         if (req.uri.isTls()) {
-            if (self.config.keep_alive and self.config.address_filter == null) {
+            if (shouldPoolHttp1(self.config)) {
                 var tls_conn = try acquirePreparedConnection(TlsConnection, &self.tls_pool, self, self.io, host, port, deadline_ms, interrupt, timeout_ms, write_timeout_ms);
                 var ok = false;
                 defer {
@@ -2420,7 +2416,7 @@ pub const Client = struct {
             return self.executeOnNewTls(&socket, host, req, deadline_ms);
         }
 
-        if (self.config.keep_alive and self.config.address_filter == null) {
+        if (shouldPoolHttp1(self.config)) {
             var conn = try acquirePreparedConnection(@import("pool.zig").Connection, &self.pool, self, self.io, host, port, deadline_ms, interrupt, timeout_ms, write_timeout_ms);
             var ok = false;
             defer {
@@ -2483,6 +2479,7 @@ pub const Client = struct {
         progress_ctx: ?*anyopaque,
         interrupt: *RequestInterrupt,
     ) !Response {
+        try self.checkKeyExchangePolicy(req.uri.isTls());
         const host = req.uri.host orelse return error.InvalidUri;
         const port = req.uri.effectivePort();
         const timeout_ms = timeout_override_ms orelse blk: {
@@ -2505,7 +2502,7 @@ pub const Client = struct {
         try ensureRequestDeadline(self.io, deadline_ms);
 
         if (req.uri.isTls()) {
-            if (self.config.keep_alive and self.config.address_filter == null) {
+            if (shouldPoolHttp1(self.config)) {
                 var tls_conn = try acquirePreparedConnection(TlsConnection, &self.tls_pool, self, self.io, host, port, deadline_ms, interrupt, timeout_ms, write_timeout_ms);
                 var ok = false;
                 defer {
@@ -2529,7 +2526,7 @@ pub const Client = struct {
             return self.executeOnNewTlsToWriter(&socket, host, req, deadline_ms, writer, progress_cb, progress_ctx);
         }
 
-        if (self.config.keep_alive and self.config.address_filter == null) {
+        if (shouldPoolHttp1(self.config)) {
             var conn = try acquirePreparedConnection(@import("pool.zig").Connection, &self.pool, self, self.io, host, port, deadline_ms, interrupt, timeout_ms, write_timeout_ms);
             var ok = false;
             defer {
@@ -2701,6 +2698,8 @@ pub const Client = struct {
     fn executeOnNewTls(self: *Self, socket: *Socket, host: []const u8, req: *Request, deadline_ms: ?i64) !Response {
         var tls_cfg = if (self.config.verify_ssl) TlsConfig.init(self.allocator) else TlsConfig.insecure(self.allocator);
         tls_cfg.ca_file = self.config.tls_ca_file;
+        tls_cfg.key_exchange_policy = self.config.tls_key_exchange;
+        tls_cfg.handshake_observer = self.config.tls_handshake_observer;
         var session = TlsSession.init(tls_cfg, self.io);
         defer session.deinit();
         session.attachSocket(socket);
@@ -2720,6 +2719,8 @@ pub const Client = struct {
     ) !Response {
         var tls_cfg = if (self.config.verify_ssl) TlsConfig.init(self.allocator) else TlsConfig.insecure(self.allocator);
         tls_cfg.ca_file = self.config.tls_ca_file;
+        tls_cfg.key_exchange_policy = self.config.tls_key_exchange;
+        tls_cfg.handshake_observer = self.config.tls_handshake_observer;
         var session = TlsSession.init(tls_cfg, self.io);
         defer session.deinit();
         session.attachSocket(socket);
@@ -2862,6 +2863,8 @@ pub const Client = struct {
         if (is_tls) {
             var tls_cfg = if (self.config.verify_ssl) TlsConfig.init(self.allocator) else TlsConfig.insecure(self.allocator);
             tls_cfg.ca_file = self.config.tls_ca_file;
+            tls_cfg.key_exchange_policy = self.config.tls_key_exchange;
+            tls_cfg.handshake_observer = self.config.tls_handshake_observer;
             tls_cfg.alpn_protocols = &.{ "h2", "http/1.1" };
             entry.session = TlsSession.init(tls_cfg, self.io);
             entry.session.attachSocket(&entry.socket);
@@ -3230,10 +3233,10 @@ pub const Client = struct {
             if (entry.is_tls) {
                 const writer: H2TlsWriter = .{ .session = &entry.session };
                 if (has_body) try writeRequestBodyH2(h2, writer, stream_id, req, pump);
-                try h2.awaitStreamComplete(try entry.session.getReader(), writer, stream_id);
+                h2.awaitStreamComplete(try entry.session.getReader(), writer, stream_id) catch |err| if (!omitsErrorBody(stream, err)) return err;
             } else {
                 if (has_body) try writeRequestBodyH2(h2, &entry.socket, stream_id, req, pump);
-                try h2.awaitStreamComplete(&entry.socket, &entry.socket, stream_id);
+                h2.awaitStreamComplete(&entry.socket, &entry.socket, stream_id) catch |err| if (!omitsErrorBody(stream, err)) return err;
             }
         }
 
@@ -3251,12 +3254,16 @@ pub const Client = struct {
         errdefer response_headers.deinit();
         var response_body: ?[]u8 = null;
         errdefer if (response_body) |body| self.allocator.free(body);
+        var body_omitted = false;
 
         {
             h2.write_mutex.lockUncancelable(self.io);
             defer h2.write_mutex.unlock(self.io);
             const s = h2.stream_manager.getStream(stream_id) orelse return error.InvalidResponse;
-            if (s.stream_error) |err| return err;
+            if (s.stream_error) |err| {
+                if (!omitsErrorBody(s, err)) return err;
+                body_omitted = true;
+            }
 
             // Headers were decoded in deliverToMailbox (receive loop) to
             // avoid concurrent HPACK decode races on the shared hpack_ctx.
@@ -3269,7 +3276,7 @@ pub const Client = struct {
                 }
             }
 
-            if (s.data_buf.items.len > 0) {
+            if (s.data_buf.items.len > 0 and !body_omitted) {
                 const limit = self.responseSizeLimitForStatus(self.responseSizeLimit(req), status_code orelse return error.InvalidResponse);
                 if (s.data_buf.items.len > limit) return error.ResponseTooLarge;
                 response_body = try self.allocator.dupe(u8, s.data_buf.items);
@@ -3281,6 +3288,7 @@ pub const Client = struct {
         res.version = .HTTP_2;
         res.headers.deinit();
         res.headers = response_headers;
+        res.body_omitted = body_omitted;
 
         if (response_body) |body| {
             res.body = body;
@@ -3289,6 +3297,11 @@ pub const Client = struct {
         }
 
         return res;
+    }
+
+    /// Whether `err` only means that the body of an error response was too long.
+    fn omitsErrorBody(stream: *const Stream, err: anyerror) bool {
+        return err == error.StreamDataOverflow and stream.error_limit_selected;
     }
 
     /// Incremental reader for an HTTP/2 response body.
@@ -3448,6 +3461,7 @@ pub const Client = struct {
         // policy-aware streaming API.
         if (self.config.request_origin != null or (self.config.equivalent_route != null and self.config.equivalent_route.?.covers(req.uri.raw))) return error.ScopedRequestRequiresWriter;
         if (req.body_stream != null) return error.StreamingRequestRequiresWriter;
+        try self.checkKeyExchangePolicy(req.uri.isTls());
         const host = req.uri.host orelse return error.InvalidUri;
         const is_tls = req.uri.isTls();
         const port = req.uri.effectivePort();
@@ -3631,9 +3645,11 @@ pub const Client = struct {
         }
 
         const reusable = parsedResponseReusable(&parser, req_method);
+        const response = try self.buildStreamingResponse(&parser, source, buf[0..leftover], req_method, max_response_size);
         return .{
-            .response = try self.buildStreamingResponse(&parser, source, buf[0..leftover], req_method, max_response_size),
-            .reusable = reusable,
+            .response = response,
+            // The rest of an omitted body is still on the connection.
+            .reusable = reusable and !response.body_omitted,
         };
     }
 
@@ -3950,7 +3966,9 @@ pub const Client = struct {
         success_response_size: usize,
     ) !Response {
         const code = parser.status_code orelse return error.InvalidResponse;
-        const max_response_size = if (parser.status_code_is_three_digits)
+        const error_limited = parser.status_code_is_three_digits and code >= 400 and code < 600 and
+            self.config.max_error_response_size != null;
+        const max_response_size = if (error_limited)
             self.responseSizeLimitForStatus(success_response_size, code)
         else
             success_response_size;
@@ -3964,6 +3982,21 @@ pub const Client = struct {
             (parser.chunked or (parser.content_length orelse 1) > 0);
         if (!has_body) return res;
 
+        self.readStreamingBody(&res, parser, source, leftover, max_response_size) catch |err| {
+            if (err != error.ResponseTooLarge or !error_limited) return err;
+            res.body_omitted = true;
+        };
+        return res;
+    }
+
+    fn readStreamingBody(
+        self: *Self,
+        res: *Response,
+        parser: *Parser,
+        source: anytype,
+        leftover: []const u8,
+        max_response_size: usize,
+    ) !void {
         const content_coding = responseContentCoding(&res.headers);
 
         // --- Build the Io.Reader chain (all stack-allocated) ---
@@ -4073,8 +4106,6 @@ pub const Client = struct {
             _ = res.headers.remove(HeaderName.CONTENT_ENCODING);
             _ = res.headers.remove(HeaderName.CONTENT_LENGTH);
         }
-
-        return res;
     }
 
     fn writeStreamingResponse(
@@ -4434,7 +4465,7 @@ pub const Client = struct {
             // Use case-insensitive comparison per RFC 3986 §3.1 (schemes are case-insensitive).
             const has_http = location.len >= 7 and std.ascii.eqlIgnoreCase(location[0..7], "http://");
             const has_https = location.len >= 8 and std.ascii.eqlIgnoreCase(location[0..8], "https://");
-            if (!has_http and !has_https) {
+            if ((base.isTls() and has_http) or (!has_http and !has_https)) {
                 return error.UnsafeRedirect;
             }
             return self.allocator.dupe(u8, location);
@@ -5914,7 +5945,7 @@ test "request task admission bounds handoff retries cancellation and deadlines" 
     try std.testing.expectEqual(@as(usize, 0), fixture.sleeps);
 }
 
-test "request task admission saturation unwinds watchdog without sending" {
+test "request task admission saturation refuses before sending" {
     const allocator = std.testing.allocator;
     var io_impl = Io.Threaded.init(allocator, .{ .async_limit = .nothing, .concurrent_limit = .limited(1) });
     defer io_impl.deinit();
@@ -5936,9 +5967,19 @@ test "request task admission saturation unwinds watchdog without sending" {
         }.send,
     };
     var cancel = std.atomic.Value(bool).init(false);
-    for ([_]?CancellationToken{ null, .fromAtomic(&cancel) }) |signal| {
+    const signals = [_]?CancellationToken{ null, .fromAtomic(&cancel) };
+    {
+        var blocked: Io.Event = .unset;
+        var busy = try io.concurrent(Io.Event.wait, .{ &blocked, io });
+        defer busy.cancel(io) catch {};
+        for (signals) |signal| {
+            const options: RequestOptions = .{ .cancellation = signal, .delivery_observer = observer };
+            try std.testing.expectError(error.ConcurrencyUnavailable, client.get("http://127.0.0.1:1/", options));
+        }
+    }
+    // Streaming still admits a watchdog before its network task.
+    for (signals) |signal| {
         const options: RequestOptions = .{ .cancellation = signal, .delivery_observer = observer };
-        try std.testing.expectError(error.ConcurrencyUnavailable, client.get("http://127.0.0.1:1/", options));
         var bytes: std.ArrayListUnmanaged(u8) = .empty;
         defer bytes.deinit(allocator);
         try std.testing.expectError(error.ConcurrencyUnavailable, client.getToWriter("http://127.0.0.1:1/", options, arrayListWriter(&bytes, allocator), null, null));
@@ -5946,6 +5987,75 @@ test "request task admission saturation unwinds watchdog without sending" {
     }
     try std.testing.expectError(error.ConcurrencyUnavailable, client.connectHost("127.0.0.1", 1, null));
     try std.testing.expectEqual(@as(usize, 0), sends.load(.acquire));
+}
+
+test "request task admission needs only one worker for bounded buffered requests" {
+    const TestServer = @import("../testing.zig").TestServer;
+    const allocator = std.testing.allocator;
+    var pool = Io.Threaded.init(allocator, .{ .async_limit = .nothing, .concurrent_limit = .limited(1) });
+    defer pool.deinit();
+    var client = Client.initWithConfig(allocator, pool.io(), .{
+        .keep_alive = false,
+        .retry_policy = .{ .max_retries = 0 },
+        .timeouts = .{ .connect_ms = 5000, .request_ms = 5000 },
+    });
+    defer client.deinit();
+    var cancelled = std.atomic.Value(bool).init(false);
+    for ([_]?CancellationToken{ null, .fromAtomic(&cancelled) }) |signal| {
+        var server = try TestServer.start(allocator, std.testing.io, &.{.{ .method = .GET, .path = "/", .respond = .{ .body = "ok" } }});
+        defer server.deinit();
+        var serving = try std.testing.io.concurrent(TestServer.handleOne, .{&server});
+        defer serving.cancel(std.testing.io) catch {};
+        var response = try client.get(server.baseUrl(), .{ .cancellation = signal });
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 200), response.status.code);
+        try serving.await(std.testing.io);
+        try std.testing.expectEqual(@as(usize, 1), server.routeHitCount(0));
+    }
+}
+
+test "request task admission drains a dispatched mutation when the waiting caller is cancelled" {
+    const fixture = @import("../testing.zig");
+    const io = std.testing.io;
+    const Task = struct {
+        var received: Io.Event = .unset;
+
+        fn observe(_: fixture.RequestInfo) !void {
+            received.set(std.testing.io);
+        }
+
+        fn send(client: *Client, url: []const u8) !void {
+            var response = try client.request(.POST, url, .{ .borrowed_body = "mutation" });
+            response.deinit();
+        }
+    };
+    Task.received = .unset;
+    var server = try fixture.TestServer.start(std.testing.allocator, io, &.{.{
+        .method = .POST,
+        .path = "/",
+        .assert_request = Task.observe,
+        .respond = .{ .wait_for_disconnect_ms = 5000 },
+    }});
+    defer server.deinit();
+    var serving = try io.concurrent(fixture.TestServer.handleOne, .{&server});
+    defer serving.cancel(io) catch {};
+    var client = Client.initWithConfig(std.testing.allocator, io, .{
+        .keep_alive = true,
+        .timeouts = .{ .request_ms = 30_000 },
+    });
+    defer client.deinit();
+    var caller = try io.concurrent(Task.send, .{ &client, server.baseUrl() });
+    defer caller.cancel(io) catch {};
+    try Task.received.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
+    try std.testing.expectError(error.Canceled, caller.cancel(io));
+    // abortRequest uses zero linger on native sockets. The server can
+    // observe a reset instead of EOF, but must never time out.
+    serving.await(io) catch |err| switch (err) {
+        error.RecvFailed => {},
+        else => return err,
+    };
+    try std.testing.expectEqual(@as(usize, 1), server.routeHitCount(0));
+    try std.testing.expectEqual(@as(usize, 0), client.pool.stats().total);
 }
 
 test "successful H1 requests do not wait for their timeout deadline" {
@@ -6186,6 +6296,188 @@ test "writer H1 timeout evicts an interrupted pooled connection" {
     try std.testing.expectEqual(@as(usize, 0), client.pool.stats().total);
 }
 
+test "TLS defaults require hybrid exchange and forbid redirects to plaintext" {
+    var client = Client.initWithConfig(std.testing.allocator, std.testing.io, .{});
+    defer client.deinit();
+    try std.testing.expectEqual(.hybrid_on_tls, client.config.tls_key_exchange);
+    try client.checkKeyExchangePolicy(false);
+    try client.checkKeyExchangePolicy(true);
+    const origin = try Uri.parse("https://localhost/");
+    try std.testing.expectError(error.UnsafeRedirect, client.resolveRedirectUrl(origin, "http://localhost/"));
+}
+
+test "TLS client refuses policy edits on a running connection pool" {
+    var client = Client.initWithConfig(std.testing.allocator, std.testing.io, .{});
+    defer client.deinit();
+    client.config.tls_key_exchange = .require_hybrid;
+    try std.testing.expectError(error.TlsKeyExchangePolicyMismatch, client.get("https://localhost", .{}));
+}
+
+test "TLS PQ policy enforces the selected group against OpenSSL" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const available = std.process.run(alloc, io, .{ .argv = &.{ "openssl", "list", "-tls1_3", "-tls-groups" } }) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
+    defer alloc.free(available.stdout);
+    defer alloc.free(available.stderr);
+    if (std.mem.indexOf(u8, available.stdout, "SecP384r1MLKEM1024") == null) return error.SkipZigTest;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "cert.pem", .data = test_tls_cert_pem });
+    try tmp.dir.writeFile(io, .{ .sub_path = "key.pem", .data = test_tls_key_pem });
+    const ca_path = try tmp.dir.realPathFileAlloc(io, "cert.pem", alloc);
+    defer alloc.free(ca_path);
+
+    const Case = struct { group: []const u8, policy: @FieldType(ClientConfig, "tls_key_exchange"), accepted: bool, tls12: bool = false };
+    const Event = struct {
+        info: ?@import("../tls/tls.zig").HandshakeInfo = null,
+        fn record(ptr: *anyopaque, _: []const u8, info: @import("../tls/tls.zig").HandshakeInfo) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.info = info;
+        }
+    };
+    for ([_]Case{
+        .{ .group = "SecP384r1MLKEM1024", .policy = .hybrid_on_tls, .accepted = true },
+        .{ .group = "X25519MLKEM768", .policy = .hybrid_on_tls, .accepted = true },
+        .{ .group = "P-256", .policy = .hybrid_on_tls, .accepted = false },
+        .{ .group = "P-256", .policy = .hybrid_on_tls, .accepted = false, .tls12 = true },
+        .{ .group = "X25519MLKEM768:P-256", .policy = .prefer_hybrid, .accepted = true },
+        .{ .group = "P-256", .policy = .prefer_hybrid, .accepted = true },
+        .{ .group = "P-256", .policy = .prefer_hybrid, .accepted = false, .tls12 = true },
+        .{ .group = "SecP384r1MLKEM1024", .policy = .require_mlkem1024, .accepted = true },
+        .{ .group = "X25519MLKEM768", .policy = .require_hybrid, .accepted = true },
+        .{ .group = "X25519MLKEM768", .policy = .require_mlkem1024, .accepted = false },
+        .{ .group = "P-256", .policy = .require_hybrid, .accepted = false },
+        .{ .group = "P-256", .policy = .compatible, .accepted = true },
+        .{ .group = "P-256", .policy = .compatible, .accepted = true, .tls12 = true },
+        .{ .group = "P-256", .policy = .require_hybrid, .accepted = false, .tls12 = true },
+    }) |case| {
+        const port = try reserveEphemeralPort(io);
+        var address_buf: [32]u8 = undefined;
+        const address = try std.fmt.bufPrint(&address_buf, "127.0.0.1:{d}", .{port});
+        var child = try std.process.spawn(io, .{
+            .argv = &.{ "openssl", "s_server", "-accept", address, if (case.tls12) "-tls1_2" else "-tls1_3", "-groups", case.group, "-cert", "cert.pem", "-key", "key.pem", "-www", "-quiet" },
+            .cwd = .{ .dir = tmp.dir },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        defer child.kill(io);
+        var event = Event{};
+        var client = Client.initWithConfig(alloc, io, .{
+            .tls_handshake_observer = .{ .context = &event, .record = Event.record },
+            .tls_key_exchange = case.policy,
+            .tls_ca_file = ca_path,
+            .retry_policy = .{ .max_retries = 0 },
+            .timeouts = .{ .request_ms = 3000 },
+        });
+        defer client.deinit();
+        var url_buf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "https://{s}/", .{address});
+        if (case.accepted) {
+            var response = try getWithRetry(&client, io, url, 20);
+            defer response.deinit();
+            try std.testing.expectEqual(@as(u16, 200), response.status.code);
+        } else {
+            try std.testing.expectError(error.TlsAlert, getWithRetry(&client, io, url, 20));
+            try std.testing.expect(event.info == null);
+        }
+        if (case.accepted) {
+            const negotiated = event.info orelse return error.MissingHandshakeInfo;
+            try std.testing.expectEqual(if (case.tls12) std.crypto.tls.ProtocolVersion.tls_1_2 else .tls_1_3, negotiated.version);
+            try std.testing.expectEqualStrings(if (std.mem.eql(u8, case.group, "P-256")) "secp256r1" else std.mem.sliceTo(case.group, ':'), negotiated.groupName());
+        }
+        if (case.policy.requiresTls()) try std.testing.expectError(error.TlsKeyExchangePolicyMismatch, client.get("http://127.0.0.1/", .{}));
+    }
+}
+
+test "TLS requires ML-DSA-87 authentication and ML-KEM-1024 against OpenSSL" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const available = std.process.run(alloc, io, .{ .argv = &.{ "openssl", "list", "-tls1_3", "-tls-signature-algorithms" } }) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
+    defer alloc.free(available.stdout);
+    defer alloc.free(available.stderr);
+    if (std.mem.indexOf(u8, available.stdout, "mldsa87") == null) return error.SkipZigTest;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "classical.pem", .data = test_tls_cert_pem });
+    try tmp.dir.writeFile(io, .{ .sub_path = "classical.key", .data = test_tls_key_pem });
+    try tmp.dir.writeFile(io, .{ .sub_path = "leaf.ext", .data = "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "client-only.ext", .data = "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\nsubjectAltName=IP:127.0.0.1\n" });
+    const commands: []const []const []const u8 = &.{
+        &.{ "openssl", "req", "-new", "-x509", "-newkey", "ML-DSA-87", "-noenc", "-subj", "/CN=Antfly PQ Test CA", "-days", "2", "-addext", "basicConstraints=critical,CA:TRUE", "-keyout", "pq-ca.key", "-out", "pq-ca.pem" },
+        &.{ "openssl", "req", "-new", "-newkey", "ML-DSA-87", "-noenc", "-subj", "/CN=Antfly Test Server", "-keyout", "leaf.key", "-out", "leaf.csr" },
+        &.{ "openssl", "x509", "-req", "-in", "leaf.csr", "-CA", "pq-ca.pem", "-CAkey", "pq-ca.key", "-set_serial", "1", "-days", "1", "-extfile", "leaf.ext", "-out", "leaf.pem" },
+        &.{ "openssl", "x509", "-req", "-in", "leaf.csr", "-CA", "classical.pem", "-CAkey", "classical.key", "-set_serial", "2", "-days", "1", "-extfile", "leaf.ext", "-out", "classical-issued.pem" },
+        &.{ "openssl", "x509", "-req", "-in", "leaf.csr", "-CA", "pq-ca.pem", "-CAkey", "pq-ca.key", "-set_serial", "3", "-days", "1", "-extfile", "client-only.ext", "-out", "client-only.pem" },
+    };
+    for (commands) |argv| {
+        const result = try std.process.run(alloc, io, .{ .argv = argv, .cwd = .{ .dir = tmp.dir } });
+        defer alloc.free(result.stdout);
+        defer alloc.free(result.stderr);
+        if (result.term != .exited or result.term.exited != 0) {
+            std.debug.print("OpenSSL certificate generation failed: {s}\n", .{result.stderr});
+            return error.CertificateGenerationFailed;
+        }
+    }
+
+    const Case = struct {
+        group: []const u8 = "SecP384r1MLKEM1024",
+        leaf: []const u8 = "leaf.pem",
+        key: []const u8 = "leaf.key",
+        trust: []const u8 = "pq-ca.pem",
+        failure: ?anyerror = null,
+        verify_ssl: bool = true,
+    };
+    for ([_]Case{
+        .{},
+        .{ .group = "X25519MLKEM768", .failure = error.TlsAlert },
+        .{ .leaf = "classical.pem", .key = "classical.key", .trust = "classical.pem", .failure = error.TlsAlert },
+        .{ .leaf = "classical-issued.pem", .trust = "classical.pem", .failure = error.TlsAuthenticationPolicyMismatch },
+        .{ .trust = "classical.pem", .failure = error.TlsCertificateNotVerified },
+        .{ .leaf = "client-only.pem", .failure = error.TlsAuthenticationPolicyMismatch },
+        .{ .verify_ssl = false, .failure = error.TlsAuthenticationPolicyMismatch },
+    }) |case| {
+        const ca_path = try tmp.dir.realPathFileAlloc(io, case.trust, alloc);
+        defer alloc.free(ca_path);
+        const port = try reserveEphemeralPort(io);
+        var address_buf: [32]u8 = undefined;
+        const address = try std.fmt.bufPrint(&address_buf, "127.0.0.1:{d}", .{port});
+        var child = try std.process.spawn(io, .{
+            .argv = &.{ "openssl", "s_server", "-accept", address, "-tls1_3", "-groups", case.group, "-cert", case.leaf, "-key", case.key, "-www", "-quiet" },
+            .cwd = .{ .dir = tmp.dir },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        defer child.kill(io);
+        var client = Client.initWithConfig(alloc, io, .{
+            .tls_key_exchange = .require_mlkem1024_mldsa87,
+            .tls_ca_file = ca_path,
+            .verify_ssl = case.verify_ssl,
+            .retry_policy = .{ .max_retries = 0 },
+            .timeouts = .{ .request_ms = 3000 },
+        });
+        defer client.deinit();
+        var url_buf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "https://{s}/", .{address});
+        if (case.failure) |failure| {
+            try std.testing.expectError(failure, getWithRetry(&client, io, url, 20));
+        } else {
+            var response = try getWithRetry(&client, io, url, 20);
+            defer response.deinit();
+            try std.testing.expectEqual(@as(u16, 200), response.status.code);
+        }
+    }
+}
+
 test "HTTPS verified round trip preserves separate bounded transport and body ownership" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -6235,6 +6527,7 @@ test "HTTPS verified round trip preserves separate bounded transport and body ow
     var client = Client.initWithConfig(quota.allocator(), io, .{
         .http1_response_body_allocator = overall.allocator(),
         .max_response_size = 4096,
+        .tls_key_exchange = .compatible,
         .tls_ca_file = ca_path,
         .keep_alive = false,
         .verify_ssl = true,
@@ -6302,6 +6595,7 @@ fn expectChunkedCompressedResponse(mode: []const u8, to_writer: bool) !void {
     var client = Client.initWithConfig(allocator, io, .{
         .keep_alive = false,
         .verify_ssl = true,
+        .tls_key_exchange = .compatible,
         .tls_ca_file = ca_path,
         .retry_policy = .{ .max_retries = 0 },
         .timeouts = .{ .request_ms = 2_000, .read_ms = 2_000, .write_ms = 2_000 },
@@ -6449,6 +6743,7 @@ test "HTTPS client streams fixed content-length body with keep-alive to writer" 
 
     var client = Client.initWithConfig(allocator, io, .{
         .keep_alive = false,
+        .tls_key_exchange = .compatible,
         .verify_ssl = false,
         .retry_policy = .{ .max_retries = 0 },
         .timeouts = .{ .request_ms = 5_000, .read_ms = 5_000, .write_ms = 5_000 },
@@ -6503,6 +6798,7 @@ test "HTTPS HEAD returns after headers on a keep-alive connection" {
     defer allocator.free(url);
 
     var client = Client.initWithConfig(allocator, io, .{
+        .tls_key_exchange = .compatible,
         .verify_ssl = false,
         .retry_policy = .{ .max_retries = 0 },
         .timeouts = .{ .request_ms = 5_000, .read_ms = 5_000, .write_ms = 5_000 },
@@ -6721,12 +7017,48 @@ test "H1 error envelopes use actual status for buffered and writer responses" {
                 var response = try result;
                 defer response.deinit();
                 try std.testing.expectEqual(case.body_bytes, if (to_writer) output.items.len else response.body.?.len);
+            } else if (!to_writer and case.raw_status == null and case.status == 404 and case.error_limit != null) {
+                var response = try result;
+                defer response.deinit();
+                try std.testing.expectEqual(404, response.status.code);
+                try std.testing.expect(response.body_omitted and response.body == null);
             } else {
                 try std.testing.expectError(error.ResponseTooLarge, result);
                 try std.testing.expectEqual(@as(usize, 0), output.items.len);
             }
         }
     }
+}
+
+test "oversized error bodies keep their status, retry and close the connection" {
+    const TestServer = @import("../testing.zig").TestServer;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const page = @as([20_000]u8, @splat('e'));
+    var server = try TestServer.start(allocator, io, &.{.{ .path = "/", .respond = .{ .status = 503, .body = &page } }});
+    defer server.deinit();
+    const Serve = struct {
+        fn run(target: *TestServer) !void {
+            // Closing with unread data can reset the server's socket.
+            for (0..3) |_| target.handleOne() catch {};
+        }
+    };
+    var serving = try io.concurrent(Serve.run, .{&server});
+    defer serving.cancel(io) catch {};
+    var client = Client.initWithConfig(allocator, io, .{
+        .keep_alive = true,
+        .max_error_response_size = 4096,
+        .retry_policy = .{ .max_retries = 2, .initial_delay_ms = 1 },
+        .timeouts = .{ .connect_ms = 5000, .request_ms = 5000 },
+    });
+    defer client.deinit();
+    var response = try client.get(server.baseUrl(), .{ .max_response_size = 16 });
+    defer response.deinit();
+    try std.testing.expectEqual(503, response.status.code);
+    try std.testing.expect(response.body_omitted and response.body == null);
+    try serving.await(io);
+    try std.testing.expectEqual(3, server.routeHitCount(0));
+    try std.testing.expectEqual(0, client.pool.stats().total);
 }
 
 test "error envelope writer preserves upstream response start ordering" {
@@ -7229,6 +7561,7 @@ test "HTTPS client uploads large immutable packs without truncation" {
     for (0..version_count) |_| {
         var client = Client.initWithConfig(allocator, io, .{
             .keep_alive = true,
+            .tls_key_exchange = .compatible,
             .verify_ssl = false,
             .retry_policy = .{ .max_retries = 0 },
             // This is a multi-MiB integrity campaign, including Debug crypto
@@ -7493,7 +7826,7 @@ test "admitted transport refreshes forwarded budgets after TLS setup for buffere
     var probe: Probe = .{};
     for ([_]bool{ false, true }) |pooled| {
         for ([_]bool{ false, true }) |streaming| {
-            var client = Client.initWithConfig(a, io, .{ .keep_alive = pooled, .verify_ssl = false });
+            var client = Client.initWithConfig(a, io, .{ .keep_alive = pooled, .tls_key_exchange = .compatible, .verify_ssl = false });
             defer client.deinit();
             const options: RequestOptions = .{
                 .body = "{}",
@@ -7516,7 +7849,7 @@ test "admitted transport refreshes forwarded budgets after TLS setup for buffere
         }
     }
     try std.testing.expectEqual(@as(usize, 4), probe.sends);
-    var client = Client.initWithConfig(a, io, .{ .keep_alive = false, .verify_ssl = false });
+    var client = Client.initWithConfig(a, io, .{ .keep_alive = false, .tls_key_exchange = .compatible, .verify_ssl = false });
     defer client.deinit();
     try std.testing.expectError(error.Timeout, client.post(url, .{
         .body = "{}",
@@ -8306,7 +8639,7 @@ test "TLS H2 delivers a small request and drains its accepted stream after GOAWA
     }
     const url = try std.fmt.allocPrint(a, "https://127.0.0.1:{d}/probe", .{port});
     defer a.free(url);
-    var client = Client.initWithConfig(a, io, .{ .verify_ssl = false, .force_http2 = true, .timeouts = .{ .read_ms = 3000 } });
+    var client = Client.initWithConfig(a, io, .{ .tls_key_exchange = .compatible, .verify_ssl = false, .force_http2 = true, .timeouts = .{ .read_ms = 3000 } });
     defer client.deinit();
     var request = try Request.init(a, .GET, url);
     defer request.deinit();
@@ -8369,6 +8702,46 @@ test "H2 ping timeout interrupts but leaves the socket descriptor with its owner
     try std.testing.expect(entry.broken.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), Probe.closes);
     try std.testing.expectEqual(@as(usize, 1), Probe.shutdowns);
+}
+
+test "oversized H2 error bodies keep their status and the shared connection" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var listener = try socket_mod.TcpListener.init(.{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } }, io);
+    defer listener.deinit();
+    var socket = try Socket.connect(listener.getLocalAddress(), io);
+    defer socket.close();
+    var peer = try listener.accept();
+    defer peer.socket.close();
+    var entry: H2PoolEntry = .{ .socket = socket, .is_tls = false, .io = io, .session = undefined, .h2 = H2Connection.initClient(a, io) };
+    defer entry.h2.deinit();
+    var server = H2Connection.initServer(a, io);
+    defer server.deinit();
+    var client = Client.initWithConfig(a, io, .{ .force_http2 = true, .max_error_response_size = 128, .retry_policy = .{ .max_retries = 0 }, .timeouts = .{ .read_ms = 2_000 } });
+    defer client.deinit();
+    try client.h2_conns.put(a, "http:fixture:80", &entry);
+    defer _ = client.h2_conns.remove("http:fixture:80");
+    const body = @as([129]u8, @splat('e'));
+    // A long 404 page, then a long success body, then an ordinary response.
+    for ([_]u8{ 0x8d, 0x88, 0x88 }, [_]usize{ 129, 129, 2 }, [_]u31{ 1, 3, 5 }) |status, length, id| {
+        try server.writeFrame(&peer.socket, .headers, H2Connection.FLAG_END_HEADERS, id, &.{status});
+        try server.writeFrame(&peer.socket, .data, H2Connection.FLAG_END_STREAM, id, body[0..length]);
+        var interrupt: RequestInterrupt = .{};
+        var get = try Request.init(a, .GET, "http://fixture/");
+        defer get.deinit();
+        get.max_response_size = 16;
+        const result = client.executeRequestOnce(&get, null, null, &interrupt);
+        if (id == 3) {
+            try std.testing.expectError(error.ResponseTooLarge, result);
+        } else {
+            var response = try result;
+            defer response.deinit();
+            try std.testing.expectEqual(@as(u16, if (id == 1) 404 else 200), response.status.code);
+            try std.testing.expectEqual(id == 1, response.body_omitted);
+            try std.testing.expectEqual(@as(usize, if (id == 1) 0 else 2), if (response.body) |bytes| bytes.len else 0);
+        }
+        try std.testing.expect(!entry.broken.load(.acquire));
+    }
 }
 
 test "exclusive inline H2 uploads pump peer credit and cancellation retires a silent socket" {

@@ -50,12 +50,17 @@ pub const Cache = struct {
     max_entries: usize = 4096,
     stats: Stats = .{},
     tick: u64 = 0,
+    persistence: Persistence = .memory_only,
+    /// Borrowed from the node until the cache has drained and closed.
+    keyring_path: ?[]const u8 = null,
     persistent: ?parquet.PersistentObjectRangeCache = null,
     persistent_mutex: std.Io.Mutex = .init,
     persistent_retry_after_ns: i96 = 0,
     persistent_ready: std.atomic.Value(bool) = .init(false),
     persistent_startup: std.Io.Group = .init,
     persistent_startup_io: ?std.Io = null,
+
+    pub const Persistence = enum { memory_only, plaintext, encrypted };
 
     const Mapping = struct {
         cache: *Cache,
@@ -85,6 +90,7 @@ pub const Cache = struct {
 
     // Retry optional startup without blocking concurrent RAM/source reads.
     fn ensurePersistentAt(self: *Cache, io: std.Io, root: []const u8, policy: parquet.PersistentObjectRangeCachePolicy, resources: parquet.PersistentObjectRangeCacheResources, now: i96) !void {
+        if (self.persistence == .memory_only) return;
         try policy.validate();
         if (root.len == 0) return error.InvalidPersistentObjectRangeCachePolicy;
         if (self.persistent_ready.load(.acquire)) return;
@@ -98,6 +104,7 @@ pub const Cache = struct {
     /// waiting for filesystem work. Until publication, reads use RAM/source.
     /// The caller's Io and resource manager must outlive this cache.
     pub fn startPersistent(self: *Cache, io: std.Io, root: []const u8, policy: parquet.PersistentObjectRangeCachePolicy, resources: parquet.PersistentObjectRangeCacheResources) !void {
+        if (self.persistence == .memory_only) return;
         try policy.validate();
         if (root.len == 0) return error.InvalidPersistentObjectRangeCachePolicy;
         if (self.persistentReady() or !self.persistent_mutex.tryLock()) return;
@@ -132,7 +139,12 @@ pub const Cache = struct {
         while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
         self.stats.disk_init_attempts +|= 1;
         self.mutex.unlock();
+        if (resources.keyring_path != null or self.persistence == .memory_only or (self.persistence == .encrypted) != (self.keyring_path != null)) {
+            self.recordDiskUnavailable(error.LakeCacheEncryptionRequired);
+            return;
+        }
         var coordinated = resources;
+        coordinated.keyring_path = self.keyring_path;
         coordinated.reclaim_idle = .{ .ptr = self, .reclaim_one = reclaimIdleMapping };
         const disk = parquet.PersistentObjectRangeCache.initWithPolicyAndResources(io, root, policy, coordinated) catch |err| {
             if (err == error.Canceled) return error.Canceled;
@@ -303,6 +315,25 @@ pub const Cache = struct {
     pub fn init(alloc: Allocator) Cache {
         return initWithMemoryLimit(alloc, 64 * 1024 * 1024);
     }
+    /// Resolve the shared disk policy once. A cache root alone never
+    /// authorizes plaintext persistence for an unconfigured or protected node.
+    pub fn initForNode(alloc: Allocator, node: anytype) Cache {
+        const persistence: Persistence = if (node) |config|
+            if (config.lake_cache.keyring_path != null) .encrypted else if (config.allowsPlaintextLakeCache()) .plaintext else .memory_only
+        else
+            .memory_only;
+        var cache = Cache.initWithPersistence(alloc, if (node) |config| config.lake_cache.max_memory_bytes else null, persistence);
+        if (node) |config| cache.keyring_path = config.lake_cache.keyring_path;
+        return cache;
+    }
+
+    pub fn initWithPersistence(alloc: Allocator, maximum: ?usize, persistence: Persistence) Cache {
+        var cache = initWithMemoryLimit(alloc, maximum orelse 64 * 1024 * 1024);
+        cache.persistence = persistence;
+        if (persistence == .memory_only) cache.stats.disk_unavailable = @errorName(error.LakeCacheEncryptionRequired);
+        return cache;
+    }
+
     pub fn initWithMemoryLimit(alloc: Allocator, maximum: usize) Cache {
         return .{ .alloc = alloc, .decoded = .{ .a = alloc }, .text_pages = .{ .a = alloc, .max_bytes = @min(32 * 1024 * 1024, maximum / 2), .max_entries = 512, .max_loading_bytes = 8 * 1024 * 1024 }, .navigation = .{ .a = alloc, .max_bytes = @min(16 * 1024 * 1024, maximum / 4), .max_entries = 256 }, .manifests = .{ .a = alloc }, .inventory_chunks = .{ .a = alloc }, .delete_files = .{ .a = alloc }, .inventory_catalogs = .{ .budget = .{ .backing = alloc, .limit = 128 * 1024 * 1024 } }, .physical = .{ .a = alloc, .max_bytes = 0, .max_entries = 0 }, .max_bytes = maximum };
     }
@@ -415,7 +446,7 @@ pub const Cache = struct {
     /// Large contiguous segment callers retain readImmutableLease's disk-first
     /// policy so they can discard clean mapped pages under memory pressure.
     /// Lookup only: never fetch the provider. A persisted broad pack can serve
-    /// sparse reads after restart through one verified, bounded disk mapping.
+    /// sparse reads after restart through a verified mapping or decrypted lease.
     pub fn pinImmutableBlock(self: *Cache, a: Allocator, scope: [32]u8, identity: []const u8, length: usize, digest: [32]u8, context: Context) !?ImmutableLease {
         try context.ensureActive();
         const key = try immutableKey(a, scope, identity, length, digest);
@@ -432,12 +463,30 @@ pub const Cache = struct {
             if (context.trace) |trace| trace.add("ram_hits", 1);
             return .{ .mapping = mapping };
         }
-        if (comptime @import("builtin").os.tag != .freestanding) if (self.persistentCache()) |disk| if (try disk.readMapped(a, key, length, digest, context)) |mapped| {
-            self.recordRead(true, mapped.bytes.len);
-            if (context.trace) |trace| trace.add("disk_hits", 1);
-            return self.admitMapping(key, mapped);
-        };
-        return null;
+        return self.pinPersistentBlock(a, key, length, digest, context);
+    }
+
+    /// Physical pack planning cannot join a unit flight. Resolve both disk
+    /// formats here without starting a flight or contacting the provider.
+    fn pinPersistentBlock(self: *Cache, a: Allocator, key: []const u8, length: usize, digest: [32]u8, context: Context) !?ImmutableLease {
+        if (comptime @import("builtin").os.tag == .freestanding) return null;
+        const disk = self.persistentCache() orelse return null;
+        var lease: ImmutableLease = if (disk.isEncrypted()) decrypted: {
+            const bytes = try disk.readAllocFor(a, key, length, digest, context) orelse return null;
+            // Charge reusable plaintext to RAM, never to the mapping budget.
+            // A denied admission still leaves this reader a verified lease.
+            self.store(key, bytes) catch {};
+            if (self.pin(key)) |pinned| {
+                a.free(bytes);
+                break :decrypted .{ .shared = pinned };
+            }
+            break :decrypted .{ .heap = .{ .alloc = a, .bytes = bytes } };
+        } else self.admitMapping(key, try disk.readMapped(a, key, length, digest, context) orelse return null);
+        errdefer lease.deinit();
+        try context.ensureActive();
+        self.recordRead(true, length);
+        if (context.trace) |trace| trace.add("disk_hits", 1);
+        return lease;
     }
 
     pub fn readImmutableBlockLease(self: *Cache, a: Allocator, scope: [32]u8, identity: []const u8, length: usize, digest: [32]u8, context: Context, loader: ImmutableLoader) !ImmutableLease {
@@ -483,29 +532,7 @@ pub const Cache = struct {
     /// Look up authenticated unit residency without starting a unit flight.
     /// Pack loaders coordinate misses with their own shared physical flight.
     pub fn lookupImmutableBlockLease(self: *Cache, a: Allocator, scope: [32]u8, identity: []const u8, length: usize, digest: [32]u8, context: Context) !?ImmutableLease {
-        try context.ensureActive();
-        const key = try immutableKey(a, scope, identity, length, digest);
-        defer a.free(key);
-        if (self.pin(key)) |value| {
-            errdefer value.release();
-            try context.ensureActive();
-            if (context.trace) |trace| trace.add("ram_hits", 1);
-            return .{ .shared = value };
-        }
-        if (self.pinMapping(key)) |value| {
-            errdefer value.release();
-            try context.ensureActive();
-            if (context.trace) |trace| trace.add("ram_hits", 1);
-            return .{ .mapping = value };
-        }
-        if (comptime @import("builtin").os.tag != .freestanding) if (self.persistentCache()) |disk| if (try disk.readMapped(a, key, length, digest, context)) |value| {
-            self.recordRead(true, length);
-            var lease = self.admitMapping(key, value);
-            errdefer lease.deinit();
-            try context.ensureActive();
-            return lease;
-        };
-        return null;
+        return self.pinImmutableBlock(a, scope, identity, length, digest, context);
     }
     /// Consume a verified slice lease. Admission copies a unit once into its
     /// independently evictable RAM entry; denied admission returns the original
@@ -543,12 +570,9 @@ pub const Cache = struct {
         const resident = self.entries.contains(key) or self.mappings.contains(key);
         self.mutex.unlock();
         if (resident) return true;
-        if (comptime @import("builtin").os.tag != .freestanding) if (self.persistentCache()) |disk| if (try disk.readMapped(a, key, length, digest, context)) |value| {
-            var lease = self.admitMapping(key, value);
-            lease.deinit();
-            return true;
-        };
-        return false;
+        var lease = try self.pinPersistentBlock(a, key, length, digest, context) orelse return false;
+        lease.deinit();
+        return true;
     }
     fn pinMapping(self: *Cache, key: []const u8) ?*Mapping {
         while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
@@ -1560,7 +1584,7 @@ test "external lake immutable artifact cache survives restart without provider r
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash("authenticated", &digest, .{});
     {
-        var cache = Cache.initWithMemoryLimit(a, 0);
+        var cache = Cache.initWithPersistence(a, 0, .plaintext);
         defer cache.deinit();
         try cache.ensurePersistent(io, root, .{}, .{});
         const bytes = try cache.readImmutableAlloc(a, @splat(1), "root", 13, digest, .{ .io = io }, loader);
@@ -1569,7 +1593,7 @@ test "external lake immutable artifact cache survives restart without provider r
     }
     source.fail = true;
     {
-        var cache = Cache.initWithMemoryLimit(a, 0);
+        var cache = Cache.initWithPersistence(a, 0, .plaintext);
         defer cache.deinit();
         try cache.ensurePersistent(io, root, .{}, .{});
         var checks: usize = 0;
@@ -1645,7 +1669,7 @@ test "external lake immutable native mappings survive eviction and reject cache 
     defer tmp.cleanup();
     const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/native-mappings", .{tmp.sub_path});
     defer a.free(path);
-    var cache = Cache.init(a);
+    var cache = Cache.initWithPersistence(a, null, .plaintext);
     defer cache.deinit();
     try cache.ensurePersistent(io, path, .{ .max_entries = 1, .max_total_bytes = 1024, .protected_bytes = 0 }, .{});
     const Provider = struct {
@@ -1758,7 +1782,7 @@ test "external lake serving persistent tier survives restart and isolates creden
     const base = ObjectReader.init(.{ .allocator = a, .ptr = &provider, .vtable = &provider.vtable });
     const read: ranges.RangeRead = .{ .object = .{ .bucket = "bucket", .key = "data", .byte_len = 8, .version = .{ .etag = put.etag.? } }, .range = .{ .offset = 2, .len = 4 }, .purpose = .parquet_column_chunk };
     {
-        var cache = Cache.init(a);
+        var cache = Cache.initWithPersistence(a, null, .plaintext);
         defer cache.deinit();
         try cache.ensurePersistent(io, root, .{}, .{});
         var reader: Reader = .{ .cache = &cache, .base = base, .scope = @splat(1), .context = .{ .io = io } };
@@ -1770,7 +1794,7 @@ test "external lake serving persistent tier survives restart and isolates creden
     }
     provider.fail = true;
     {
-        var cache = Cache.init(a);
+        var cache = Cache.initWithPersistence(a, null, .plaintext);
         defer cache.deinit();
         try cache.ensurePersistent(io, root, .{}, .{});
         // Exercise disk leases even when RAM admission is disabled.
@@ -1830,7 +1854,7 @@ test "external lake disk cache initialization failure preserves source reads and
     try tmp.dir.writeFile(io, .{ .sub_path = "not-a-directory", .data = "file" });
     const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/not-a-directory/cache", .{tmp.sub_path});
     defer a.free(root);
-    var cache = Cache.init(a);
+    var cache = Cache.initWithPersistence(a, null, .plaintext);
     defer cache.deinit();
     {
         try std.testing.expect(cache.persistent_mutex.tryLock());
@@ -1917,7 +1941,7 @@ test "external lake background inventory does not block reads and retains restar
     var vtable = base.vtable.*;
     vtable.dirStatFile = InventoryGate.stat;
     const io: std.Io = .{ .userdata = base.userdata, .vtable = &vtable };
-    var cache = Cache.initWithMemoryLimit(a, 0);
+    var cache = Cache.initWithPersistence(a, 0, .plaintext);
     defer cache.deinit();
     defer InventoryGate.release.set(base);
     const borrowed = try a.dupe(u8, root);
@@ -1975,7 +1999,7 @@ test "external lake shutdown cancels and joins blocked inventory restoration" {
         var vtable = base.vtable.*;
         if (header_read) vtable.fileReadPositional = InventoryGate.read else vtable.dirStatFile = InventoryGate.stat;
         const io: std.Io = .{ .userdata = base.userdata, .vtable = &vtable };
-        var cache = Cache.init(a);
+        var cache = Cache.initWithPersistence(a, null, .plaintext);
         var closed = false;
         defer if (!closed) cache.deinit();
         try cache.startPersistent(io, root, .{}, .{});
@@ -2024,7 +2048,7 @@ test "external lake disk cache recovers from ownership contention with bounded r
     defer a.free(root);
     const start = 100 * std.time.ns_per_s;
     const retry = start + 30 * std.time.ns_per_s;
-    var cache = Cache.initWithMemoryLimit(a, 0);
+    var cache = Cache.initWithPersistence(a, 0, .plaintext);
     defer cache.deinit();
     try std.testing.expect(!cache.persistentReady());
     {
@@ -2095,7 +2119,7 @@ test "external lake bounded verified mappings reuse owners and pin through press
     defer tmp.cleanup();
     const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/block-mappings", .{tmp.sub_path});
     defer a.free(path);
-    var cache = Cache.initWithMemoryLimit(a, 0);
+    var cache = Cache.initWithPersistence(a, 0, .plaintext);
     defer cache.deinit();
     cache.max_mappings = 1;
     try cache.ensurePersistent(io, path, .{}, .{});
@@ -2145,7 +2169,7 @@ test "external lake disk pressure reclaims idle mappings while preserving active
     defer tmp.cleanup();
     const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/mapping-pressure", .{tmp.sub_path});
     defer a.free(path);
-    var cache = Cache.initWithMemoryLimit(a, 0);
+    var cache = Cache.initWithPersistence(a, 0, .plaintext);
     defer cache.deinit();
     try cache.ensurePersistent(io, path, .{ .max_entries = 2 }, .{});
     const Provider = struct {
@@ -2314,7 +2338,7 @@ test "external lake coalesced prefetch reuses persisted page entries after resta
         .{ .object = object, .range = .{ .offset = 4, .len = 4 }, .purpose = .parquet_column_chunk },
     };
     {
-        var cache = Cache.init(a);
+        var cache = Cache.initWithPersistence(a, null, .plaintext);
         defer cache.deinit();
         try cache.ensurePersistent(io, root, .{}, .{});
         var reader: Reader = .{ .cache = &cache, .base = base, .scope = @splat(1), .context = .{ .io = io } };
@@ -2324,7 +2348,7 @@ test "external lake coalesced prefetch reuses persisted page entries after resta
         try std.testing.expectEqual(@as(usize, 1), provider.calls.load(.acquire));
     }
     {
-        var cache = Cache.init(a);
+        var cache = Cache.initWithPersistence(a, null, .plaintext);
         defer cache.deinit();
         try cache.ensurePersistent(io, root, .{}, .{});
         var reader: Reader = .{ .cache = &cache, .base = base, .scope = @splat(1), .context = .{ .io = io } };
@@ -2476,7 +2500,7 @@ test "external lake source read ahead restores exact legacy and widened disk ent
     const base = ObjectReader.init(.{ .allocator = a, .ptr = &provider, .vtable = &provider.vtable });
     var read: ranges.RangeRead = .{ .object = .{ .bucket = "bucket", .key = "data", .byte_len = bytes.len, .version = .{ .etag = put.etag.? } }, .range = .{ .offset = 1024, .len = 64 * 1024 }, .purpose = .parquet_column_chunk };
     {
-        var cache = Cache.init(a);
+        var cache = Cache.initWithPersistence(a, null, .plaintext);
         defer cache.deinit();
         try cache.ensurePersistent(io, root, .{}, .{});
         var reader: Reader = .{ .cache = &cache, .base = base, .scope = @splat(1), .context = .{ .io = io } };
@@ -2491,7 +2515,7 @@ test "external lake source read ahead restores exact legacy and widened disk ent
     }
     provider.fail = true;
     {
-        var cache = Cache.init(a);
+        var cache = Cache.initWithPersistence(a, null, .plaintext);
         defer cache.deinit();
         try cache.ensurePersistent(io, root, .{}, .{});
         var trace: @import("lake_read_context.zig").IoTrace = .{};

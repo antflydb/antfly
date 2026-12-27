@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const run_reads = @import("run_reads.zig");
 const byte_copy = @import("../../common/byte_copy.zig");
 const platform_sync = @import("antfly_platform").sync;
 const builtin = @import("builtin");
@@ -1186,6 +1187,7 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
         test_seek_sources: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
         current_visible_source: ?usize = null,
         upper_bound: ?[]const u8 = null,
+        forward_positions_stale: bool = false,
         backend_locked: bool = false,
         record_scan_value_stats: bool = true,
         keys_only: bool = false,
@@ -1432,6 +1434,11 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
         }
 
         pub fn setUpperBound(self: *@This(), upper: ?[]const u8) void {
+            // A bounded seek can omit entire runs and blocks. Replacing
+            // that borrowed bound (including clearing it between prefixes)
+            // invalidates the heap's proof that all sources are positioned.
+            // Retain the current key so next() resumes strictly after it.
+            if (self.upper_bound != null) self.forward_positions_stale = true;
             self.upper_bound = upper;
         }
 
@@ -1451,8 +1458,11 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
         }
 
         pub fn next(self: *@This()) !?backend_adapter.Entry {
-            if (self.current_key == null) return null;
-            try self.advanceForwardSources();
+            const key = self.current_key orelse return null;
+            if (self.forward_positions_stale)
+                try self.initForwardPositions(key, false)
+            else
+                try self.advanceForwardSources();
             const entry = try self.selectVisibleForward();
             self.current_key = if (entry) |e| e.key else null;
             return entry;
@@ -1466,7 +1476,7 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
 
         pub fn seekAtOrAfter(self: *@This(), key: []const u8) !?backend_adapter.Entry {
             const restart = if (comptime builtin.is_test) self.test_full_forward_seek else false;
-            if (!restart and self.current_key != null) {
+            if (!restart and !self.forward_positions_stale and self.current_key != null) {
                 const current = self.current_key.?;
                 if (byte_copy.orderBytes(key, current) != .lt) {
                     try self.skipForwardTo(key);
@@ -1524,6 +1534,7 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
                 try self.setSourceAtOrAfter(source_index, stable_target, inclusive);
             }
             self.rebuildForwardHeap();
+            self.forward_positions_stale = false;
         }
 
         fn selectVisibleForward(self: *@This()) !?backend_adapter.Entry {
@@ -3863,6 +3874,26 @@ pub fn BoundReadTxn(comptime BackendType: type) type {
         /// Encode the actual immutable sources, including tombstones and
         /// ordering. Never sample a live revision or retain a source address.
         pub fn snapshotCacheKey(self: *const @This(), dst: []u8) ?[]const u8 {
+            return self.cacheKey(dst, null);
+        }
+
+        /// A projected key proves only inline point values under this prefix.
+        /// LSM deletes are point tombstones in the same ordered entry set.
+        /// Keep the full run version fence, even for unrelated compactions.
+        pub fn snapshotPrefixCacheKey(self: *const @This(), prefix: []const u8, dst: []u8) ?[]const u8 {
+            if (prefix.len == 0 or prefix.len > std.math.maxInt(u16)) return null;
+            return self.cacheKey(dst, prefix);
+        }
+
+        fn coversPrefix(self: *const @This(), table: *const State, prefix: []const u8) bool {
+            const pos = table.lowerBound(self.namespace, prefix);
+            if (pos == table.entryCount()) return false;
+            const first = table.entryAt(pos);
+            return state_mod.compareNamespace(state_mod.namespaceOf(first), self.namespace) == .eq and
+                std.mem.startsWith(u8, first.key, prefix);
+        }
+
+        fn cacheKey(self: *const @This(), dst: []u8, prefix: ?[]const u8) ?[]const u8 {
             const version = self.read_view.version orelse return null;
             if (!self.namespace.retainDataBlocks() or self.owns_mutable_snapshot) return null;
             const name = self.namespace.name orelse "";
@@ -3872,17 +3903,29 @@ pub fn BoundReadTxn(comptime BackendType: type) type {
             std.mem.writeInt(u64, dst[8..16], version.cacheId() orelse return null, .little);
             const mutable = self.mutable_snapshot.snapshot_id;
             if ((mutable == 0 and self.mutable_snapshot.entryCount() != 0) or mutable == std.math.maxInt(u64)) return null;
-            std.mem.writeInt(u64, dst[16..24], mutable, .little);
-            std.mem.writeInt(u64, dst[24..32], count, .little);
+            const keep_mutable = if (prefix) |p| self.coversPrefix(self.mutable_snapshot, p) else true;
+            std.mem.writeInt(u64, dst[16..24], if (keep_mutable) mutable else 0, .little);
             var pos: usize = 32;
             for (self.immutable_memtables) |table| {
                 if (table.snapshot_id == 0 or table.snapshot_id == std.math.maxInt(u64)) return null;
+                if (prefix) |p| if (!self.coversPrefix(table, p)) continue;
                 std.mem.writeInt(u64, dst[pos..][0..8], table.snapshot_id, .little);
                 pos += 8;
             }
+            std.mem.writeInt(u64, dst[24..32], (pos - 32) / 8, .little);
+            // The high flag separates scoped keys from whole-view identities.
             dst[pos] = @intFromBool(self.namespace.name != null);
-            @memcpy(dst[pos + 1 ..][0..name.len], name);
-            return dst[0 .. pos + 1 + name.len];
+            pos += 1;
+            if (prefix) |p| {
+                if (dst.len - pos - name.len < 2 + p.len) return null;
+                dst[pos - 1] |= 2;
+                std.mem.writeInt(u16, dst[pos..][0..2], @intCast(p.len), .little);
+                pos += 2;
+                @memcpy(dst[pos..][0..p.len], p);
+                pos += p.len;
+            }
+            @memcpy(dst[pos..][0..name.len], name);
+            return dst[0 .. pos + name.len];
         }
 
         pub fn open(backend: *BackendType, namespace: backend_types.Namespace) !@This() {
@@ -6943,6 +6986,8 @@ fn prepareAsyncPointBlockRead(
     key: []const u8,
     shared: ?*BatchAsyncBlocks,
 ) !?AsyncPointBlockRead {
+    const saved_origin = @import("../linked_allocation_probe.zig").Probe.enter(.lsm_read);
+    defer saved_origin.leave();
     const cache = backend.options.cache orelse return null;
     var directory_run: Run = undefined;
     const run = if (candidate.directory_run) |source| blk: {
@@ -7041,7 +7086,7 @@ fn prepareAsyncPointBlockRead(
 
     backend.recordSharedBlockCacheMiss();
     @import("../projection_trace.zig").request("async", path, absolute_offset, physical_len);
-    var future = try backend.storage.?.beginReadFileRangeAllocWithRuntime(backend.options.read_runtime, cache.valueAllocator(), path, absolute_offset, physical_len);
+    var future = try run_reads.storage(backend).?.beginReadFileRangeAllocWithRuntime(backend.options.read_runtime, cache.valueAllocator(), path, absolute_offset, physical_len);
     errdefer future.cancel();
     return .{
         .candidate = candidate,
@@ -7065,6 +7110,8 @@ fn payloadForAsyncPointRead(
     backend: anytype,
     read: *AsyncPointBlockRead,
 ) ![]const u8 {
+    const saved_origin = @import("../linked_allocation_probe.zig").Probe.enter(.lsm_read);
+    defer saved_origin.leave();
     if (read.shared_block) |block| return payloadForAsyncPointRead(backend, &block.read);
     if (read.physical_handle) |*handle| return handle.runTablePhysicalBlock();
     const cache = backend.options.cache orelse return error.RunStateUnavailable;
@@ -7896,7 +7943,7 @@ fn decodeRunTableIndexWithStats(backend: anytype, allocator: Allocator, bytes: [
 
 fn loadRunTableIndexWithStats(backend: anytype, allocator: Allocator, path: []const u8) !lsm_table_file.TableIndex {
     const start_ns = backend.readStatsNowNs();
-    const loaded = repository_mod.loadRunTableIndexAllocWithStorage(backend.storage.?, allocator, path);
+    const loaded = repository_mod.loadRunTableIndexAllocWithStorage(run_reads.storage(backend).?, allocator, path);
     backend.recordTableIndexLoad(backend.readStatsElapsedNs(start_ns));
     return try loaded;
 }
@@ -7906,8 +7953,8 @@ fn loadRunTableBlockWithStats(backend: anytype, allocator: Allocator, path: []co
     @import("../projection_trace.zig").request("sync", path, absolute_offset, len);
     const ranges = @import("../projection_ranges.zig");
     const loaded = if (!@hasDecl(@TypeOf(backend.*), "readRunRangeAlloc"))
-        backend.storage.?.readFileRangeAlloc(allocator, path, absolute_offset, len)
-    else if (ranges.supported)
+        run_reads.storage(backend).?.readFileRangeAlloc(allocator, path, absolute_offset, len)
+    else if (ranges.supported and run_reads.view(backend) == null)
         ranges.read(backend, allocator, path, absolute_offset, len)
     else
         backend.readRunRangeAlloc(allocator, path, absolute_offset, len);
@@ -8093,6 +8140,8 @@ fn loadRunTableBlockHandleAtOffset(
     checksum: u32,
     retain_block: bool,
 ) !cache_mod.Handle {
+    const saved_origin = @import("../linked_allocation_probe.zig").Probe.enter(.lsm_read);
+    defer saved_origin.leave();
     const cache = backend.options.cache orelse return error.RunStateUnavailable;
     const path = run.path orelse return error.RunStateUnavailable;
     const generation = backend.root_generation;
@@ -8133,6 +8182,8 @@ fn loadRunTablePhysicalBlockHandleAtOffset(
     checksum: u32,
     retain_block: bool,
 ) !cache_mod.Handle {
+    const saved_origin = @import("../linked_allocation_probe.zig").Probe.enter(.lsm_read);
+    defer saved_origin.leave();
     const cache = backend.options.cache orelse return error.RunStateUnavailable;
     const path = run.path orelse return error.RunStateUnavailable;
     const generation = backend.root_generation;

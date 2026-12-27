@@ -41,6 +41,8 @@ pub fn apply(a: std.mem.Allocator, req: types.SearchRequest, result: *types.Sear
 /// A subsequent rerank stage can reorder and page the evaluated hits while
 /// their expression bindings are still available for page-scoped aggregates.
 pub fn applyWithFinalizer(a: std.mem.Allocator, req: types.SearchRequest, result: *types.SearchResult, meta: anytype, options: anytype, finalizer: anytype) !void {
+    // Pure SQL projections and empty batches may never dispatch a provider.
+    if (req.derived_release) |release| try release.revalidate();
     var budget: @import("../sql/memory_budget.zig") = .{ .backing = a, .limit = 64 * 1024 * 1024 };
     return applyBounded(a, req, result, meta, options, budget.allocator(), finalizer) catch |err| {
         if (budget.exhausted) return error.DecisionLimitExceeded;
@@ -79,6 +81,7 @@ fn applyBounded(a: std.mem.Allocator, req: types.SearchRequest, result: *types.S
     const binding = req.inference_binding;
     var execution: runtime.Runtime = .{
         .profile_allocator = scratch,
+        .derived_release = req.derived_release,
         .registry = registry,
         .provider_runtime = providers,
         .limits = providers.limits,
@@ -197,16 +200,25 @@ fn applyBounded(a: std.mem.Allocator, req: types.SearchRequest, result: *types.S
     if (@TypeOf(finalizer) != void and has_page_aggregations) {
         for (selected, page_indices) |hit, index| try rows_by_payload.put(scratch, @intFromPtr(hit.computed_json.?.ptr), index);
     }
+    // A finalizer may replace or prune the page. Keep the original hits
+    // until their replacement and its aggregate summary can be released.
     const original_hits = result.hits;
-    defer {
-        for (original_hits) |*hit| hit.deinit(a);
-        a.free(original_hits);
+    const original_body_allocator = result.stored_data_allocator;
+    errdefer {
+        for (result.hits) |*hit| hit.deinit(a);
+        a.free(result.hits);
+        result.hits = original_hits;
+        result.stored_data_allocator = original_body_allocator;
+        result.total_hits = source_total;
+        result.total_hits_relation = source_relation;
     }
     result.hits = selected;
+    result.stored_data_allocator = null;
     transferred = true;
     result.total_hits = @intCast(accepted);
     result.total_hits_relation = .exact;
     if (@TypeOf(finalizer) != void) {
+        if (req.derived_release) |release| try release.revalidate();
         try finalizer.apply(result);
         if (has_page_aggregations) {
             page_indices = page_indices[0..result.hits.len];
@@ -230,9 +242,23 @@ fn applyBounded(a: std.mem.Allocator, req: types.SearchRequest, result: *types.S
         .usage = .{ .input_tokens = execution.input_tokens, .output_tokens = execution.output_tokens },
         .aggregations = aggregations,
     }, .{});
+    errdefer a.free(summary);
+    if (req.derived_release) |release| try release.revalidate();
+    for (original_hits) |*hit| {
+        if (original_body_allocator) |body_allocator| {
+            if (hit.stored_data) |body| body_allocator.free(body);
+            hit.stored_data = null;
+        }
+        hit.deinit(a);
+    }
+    a.free(original_hits);
     if (meta.evaluation_json) |bytes| a.free(bytes);
     meta.evaluation_json = summary;
 }
+
+// Keep the recursive evaluator's metadata type independent of the caller.
+const GraphEvaluation = struct { evaluation_json: ?[]u8 = null };
+
 fn applyGraph(a: std.mem.Allocator, scratch: std.mem.Allocator, req: types.SearchRequest, result: *types.SearchResult, meta: anytype, options: anytype, raw: Json, plan: expr.Plan, name: []const u8) !void {
     var selected: ?*types.GraphSearchResult = null;
     for (result.graph_results) |*graph| if (std.mem.eql(u8, graph.name, name)) {
@@ -283,7 +309,9 @@ fn applyGraph(a: std.mem.Allocator, scratch: std.mem.Allocator, req: types.Searc
     for (req.graph_queries) |query| if (std.mem.eql(u8, query.name, name)) {
         if (query.query.evaluation_output_limit) |limit| stage_req.limit = @min(stage_req.limit, limit);
     };
-    try applyBounded(a, stage_req, &relation, meta, options, scratch, {});
+    var staged = GraphEvaluation{};
+    errdefer if (staged.evaluation_json) |bytes| a.free(bytes);
+    try applyBounded(a, stage_req, &relation, &staged, options, scratch, {});
     const matches = try a.alloc(types.GraphPatternMatch, relation.hits.len);
     errdefer a.free(matches);
     const kept = try scratch.alloc(bool, graph.matches.len);
@@ -297,6 +325,9 @@ fn applyGraph(a: std.mem.Allocator, scratch: std.mem.Allocator, req: types.Searc
         kept[ordinal] = true;
         ready += 1;
     }
+    if (req.derived_release) |release| try release.revalidate();
+    if (meta.evaluation_json) |bytes| a.free(bytes);
+    meta.evaluation_json = staged.evaluation_json;
     for (graph.matches, 0..) |*match, i| {
         if (!kept[i]) match.deinit(a) else if (match.computed_json) |bytes| a.free(bytes);
     }
@@ -437,6 +468,24 @@ fn aggregate(scratch: std.mem.Allocator, provider: d.DecisionProvider, compiled:
     return output;
 }
 
+const RevokedGrant = struct {
+    after_dispatch: ?*const std.atomic.Value(usize) = null,
+
+    fn check(ptr: *anyopaque) !void {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        if (self.after_dispatch) |calls| {
+            if (calls.load(.monotonic) == 0) return;
+        }
+        return error.Forbidden;
+    }
+
+    fn attach(self: *@This(), request: types.SearchRequest) types.SearchRequest {
+        var guarded = request;
+        guarded.derived_release = types.SearchRequest.DerivedRelease.init(self, check);
+        return guarded;
+    }
+};
+
 test "decision functions candidate filtering sorting and aggregates reuse a named binding" {
     const a = std.testing.allocator;
     const Fake = struct {
@@ -475,6 +524,15 @@ test "decision functions candidate filtering sorting and aggregates reuse a name
         source_table: []const u8 = "docs",
     }{ .decision_registry = &registry, .antfly_provider = .{ .ptr = &fake, .embed_dense_texts = undefined, .embed_sparse_texts = undefined, .decide_json = Fake.decide } };
     const req: types.SearchRequest = .{ .evaluation_json = definition, .evaluation_limit = 3, .limit = 1 };
+    var revoked = RevokedGrant{};
+    try std.testing.expectError(error.Forbidden, apply(a, revoked.attach(req), &result, &meta, options));
+    try std.testing.expectEqual(@as(usize, 0), fake.calls.load(.monotonic));
+    var during_call = RevokedGrant{ .after_dispatch = &fake.calls };
+    try std.testing.expectError(error.Forbidden, apply(a, during_call.attach(req), &result, &meta, options));
+    try std.testing.expect(fake.calls.load(.monotonic) > 0);
+    try std.testing.expect(meta.evaluation_json == null);
+    for (result.hits) |hit| try std.testing.expect(hit.computed_json == null);
+    fake.calls.store(0, .monotonic);
     try apply(a, req, &result, &meta, options);
     try std.testing.expectEqual(@as(usize, 2), fake.calls.load(.monotonic));
     try std.testing.expectEqual(@as(usize, 1), result.hits.len);
@@ -517,6 +575,30 @@ test "decision functions candidate filtering sorting and aggregates reuse a name
     try std.testing.expect(retrieval.include_all_fields);
     try std.testing.expectEqual(@as(usize, 0), retrieval.fields.len);
     request.req.limit = 1;
+    try std.testing.expectError(error.Forbidden, apply(a, revoked.attach(request.req), &graph_result, &meta, options));
+    try std.testing.expectEqual(@as(usize, 2), fake.calls.load(.monotonic));
+    // Revoke after the inner relation was admitted but before publishing
+    // the graph match documents and their corresponding summary.
+    const GraphGrant = struct {
+        checks: usize = 0,
+
+        fn check(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.checks += 1;
+            if (self.checks >= 3) return error.Forbidden;
+        }
+    };
+    var graph_grant = GraphGrant{};
+    var local_graph = request.req;
+    local_graph.evaluation_json =
+        \\{"graph_query":"customers","scope":"matches","max_rows":2,"compute":{"title":{"field":"customer.document.title"}}}
+    ;
+    local_graph.derived_release = types.SearchRequest.DerivedRelease.init(&graph_grant, GraphGrant.check);
+    const previous_summary = meta.evaluation_json.?;
+    try std.testing.expectError(error.Forbidden, apply(a, local_graph, &graph_result, &meta, options));
+    try std.testing.expect(meta.evaluation_json.?.ptr == previous_summary.ptr);
+    try std.testing.expectEqual(@as(usize, 2), graphs[0].matches.len);
+    for (graphs[0].matches) |match| try std.testing.expect(match.computed_json == null);
     try apply(a, request.req, &graph_result, &meta, options);
     try std.testing.expectEqual(@as(usize, 1), graph_result.hits.len);
     try std.testing.expectEqualStrings("base-offset-row", graph_result.hits[0].id);
@@ -566,6 +648,34 @@ test "decision functions candidate filtering sorting and aggregates reuse a name
     const page_stage =
         \\{"scope":"candidates","candidate_count":4,"compute":{"row":{"field":"ordinal"}},"aggregations":{"page":{"scope":"hits","type":"sum","expression":{"ref":"row"}}}}
     ;
+    // A local-only projection can lose permission while a downstream stage
+    // owns a pruned page, without any provider callback to detect it.
+    const RevokeOnPage = struct {
+        denied: bool = false,
+
+        fn check(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.denied) return error.Forbidden;
+        }
+
+        pub fn apply(self: *@This(), window: *types.SearchResult) !void {
+            try (LastHit{}).apply(window);
+            self.denied = true;
+        }
+    };
+    var guard = RevokeOnPage{};
+    const prior = meta.evaluation_json.?;
+    const prior_hits = direct_result.hits;
+    try std.testing.expectError(error.Forbidden, applyWithFinalizer(a, .{
+        .evaluation_json = page_stage,
+        .evaluation_limit = 4,
+        .limit = 4,
+        .derived_release = types.SearchRequest.DerivedRelease.init(&guard, RevokeOnPage.check),
+    }, &direct_result, &meta, options, &guard));
+    try std.testing.expect(guard.denied);
+    try std.testing.expect(meta.evaluation_json.?.ptr == prior.ptr);
+    try std.testing.expect(direct_result.hits.ptr == prior_hits.ptr);
+    try std.testing.expectEqual(@as(usize, 4), direct_result.hits.len);
     try applyWithFinalizer(a, .{ .evaluation_json = page_stage, .evaluation_limit = 4, .limit = 4 }, &direct_result, &meta, options, LastHit{});
     const page_summary = try std.json.parseFromSlice(Json, a, meta.evaluation_json.?, .{});
     defer page_summary.deinit();
@@ -652,6 +762,11 @@ test "decision functions query evaluations reuse the supplied provider transport
         var meta = struct { evaluation_json: ?[]u8 = null }{};
         defer if (meta.evaluation_json) |bytes| a.free(bytes);
         const request: types.SearchRequest = .{ .evaluation_json = definition, .evaluation_limit = 1, .limit = 1 };
+        if (iteration == 0) {
+            var revoked = RevokedGrant{};
+            try std.testing.expectError(error.Forbidden, apply(a, revoked.attach(request), &result, &meta, options));
+            try std.testing.expect(result.hits[0].computed_json == null);
+        }
         if (iteration == 2) {
             // A per-query ManagedEmbedder with its own pool would ignore this
             // service policy and incorrectly accept the third response.

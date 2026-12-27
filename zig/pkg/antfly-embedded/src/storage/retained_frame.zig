@@ -55,6 +55,7 @@ pub const Source = struct {
 
 pub const Descriptor = struct {
     ttl_sources: bool = false,
+    context_audiences: bool = false,
     sequence: u64,
     total: u32,
     direct_vectors: bool,
@@ -81,7 +82,10 @@ pub const Descriptor = struct {
         std.mem.writeInt(u32, out[12..16], self.total, .little);
         std.mem.writeInt(u32, out[16..20], @intCast(self.effect_offsets.len), .little);
         std.mem.writeInt(u32, out[20..24], count, .little);
-        std.mem.writeInt(u32, out[24..28], @as(u32, @intFromBool(self.direct_vectors)) | (@as(u32, @intFromBool(self.graph_artifacts)) << 1) | (@as(u32, @intFromBool(self.ttl_sources)) << 2), .little);
+        std.mem.writeInt(u32, out[24..28], @as(u32, @intFromBool(self.direct_vectors)) |
+            (@as(u32, @intFromBool(self.graph_artifacts)) << 1) |
+            (@as(u32, @intFromBool(self.ttl_sources)) << 2) |
+            (@as(u32, @intFromBool(self.context_audiences)) << 3), .little);
         @memcpy(out[28..60], &self.logical_digest);
         @memcpy(out[60..92], &self.payload_checksum);
         var pos: usize = header_bytes;
@@ -114,6 +118,7 @@ pub fn descriptorLength(total: u32, effects: u32) !usize {
 
 pub const View = struct {
     ttl_sources: bool = false,
+    context_audiences: bool = false,
     descriptor: []const u8,
     source: Source,
     sequence: u64,
@@ -155,7 +160,7 @@ pub const View = struct {
         const effects = std.mem.readInt(u32, raw[16..20], .little);
         const chunks = std.mem.readInt(u32, raw[20..24], .little);
         const flags = std.mem.readInt(u32, raw[24..28], .little);
-        if (flags > 7 or (flags & 2 != 0 and flags & 1 == 0) or chunks != try chunkCount(total) or raw.len != try encodedLength(chunks, effects))
+        if (flags > 15 or (flags & 2 != 0 and flags & 1 == 0) or chunks != try chunkCount(total) or raw.len != try encodedLength(chunks, effects))
             return error.RetainedEffectsCorrupt;
         const digest = descriptorDigest(raw[0 .. raw.len - 32]);
         if (!std.mem.eql(u8, &digest, raw[raw.len - 32 ..])) return error.RetainedEffectsCorrupt;
@@ -169,6 +174,7 @@ pub const View = struct {
             .direct_vectors = flags & 1 != 0,
             .graph_artifacts = flags & 2 != 0,
             .ttl_sources = flags & 4 != 0,
+            .context_audiences = flags & 8 != 0,
             .logical_digest = raw[28..60].*,
             .descriptor_digest = digest,
             .payload_checksum = raw[60..92].*,
@@ -316,6 +322,21 @@ test "REF5 descriptor authenticates point chunks and exact effect offsets" {
     defer alloc.free(scratch);
     var cache: View.ChunkCache = .{ .bytes = scratch };
     const view = try View.init(descriptor, 7, .{ .context = &holder, .read_chunk = Holder.read }, &cache);
+    try std.testing.expect(!view.context_audiences);
+    const audience_descriptor = try (Descriptor{
+        .sequence = 7,
+        .total = bytes.len,
+        .direct_vectors = false,
+        .context_audiences = true,
+        .logical_digest = logical_digest,
+        .payload_checksum = payload_checksum,
+        .chunk_hashes = &.{chunk_hash},
+        .effect_offsets = &.{16},
+    }).encodeAlloc(alloc);
+    defer alloc.free(audience_descriptor);
+    const audience_view = try View.init(audience_descriptor, 7, .{ .context = &holder, .read_chunk = Holder.read }, &cache);
+    try std.testing.expect(audience_view.context_audiences);
+    try std.testing.expect(!std.mem.eql(u8, &view.descriptor_digest, &audience_view.descriptor_digest));
     const effect = try view.effectAt(0, &cache);
     try std.testing.expectEqual(@as(u32, 34), try view.offsetAt(view.effect_count));
     try std.testing.expectEqual(@as(u32, 1), effect.key_len);

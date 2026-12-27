@@ -141,7 +141,7 @@ pub fn configure(a: A, server: *api.ApiHttpServer, physical: []const u8, bound_i
         error.StoredDestinationCredentialUnsupported => return error.Forbidden,
         else => return err,
     })) return error.Forbidden;
-    const sealed = authorization.sealReplicationSourcesJsonForPrincipalAlloc(a, raw, physical, api.destinationGrantPrincipal(identity), authorizer) catch |err| switch (err) {
+    const sealed = server.sealCatalogReplicationSources(a, raw, physical, api.destinationGrantPrincipal(identity), authorizer, context) catch |err| switch (err) {
         error.StoredDestinationAuthorizationRevoked, error.StoredDestinationCredentialUnsupported => return error.Forbidden,
         else => return err,
     };

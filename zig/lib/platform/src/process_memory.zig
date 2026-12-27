@@ -628,6 +628,136 @@ fn linuxStatusValueBytes(path: []const u8, key: []const u8) ?u64 {
     return parseProcStatusBytes(contents, key);
 }
 
+pub const FileCachePressure = struct {
+    current: u64,
+    limit: u64,
+    major: u64,
+    refault: u64,
+    stalled_us: u64,
+    // A newly created cgroup can legitimately report total=0.
+    io_us: ?u64 = null,
+};
+
+fn pressureNumber(text: []const u8, key: []const u8) ?u64 {
+    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        var words = std.mem.tokenizeAny(u8, line, " \t");
+        const name = words.next() orelse continue;
+        if (!std.mem.eql(u8, name, key)) continue;
+        if (std.mem.eql(u8, key, "some")) {
+            while (words.next()) |field| if (std.mem.startsWith(u8, field, "total="))
+                return std.fmt.parseUnsigned(u64, field[6..], 10) catch null;
+            return null;
+        }
+        return std.fmt.parseUnsigned(u64, words.next() orelse return null, 10) catch null;
+    }
+    return null;
+}
+
+/// Resolve the process's own cgroup only. A parent's counters include
+/// unrelated workloads, even when its limit also applies to this process.
+fn PressureLeaf(comptime readFile: fn ([]const u8, []u8) ?[]const u8) type {
+    return struct {
+        const Self = @This();
+        directory: [4096]u8 = undefined,
+        len: usize = 0,
+        limit: u64 = 0,
+
+        fn read(self: *const Self, name: []const u8, data: []u8) ?[]const u8 {
+            var buf: [4096]u8 = undefined;
+            const path = std.fmt.bufPrint(&buf, "{s}/{s}", .{ self.directory[0..self.len], name }) catch return null;
+            return readFile(path, data);
+        }
+
+        fn open(mount_point: []const u8, root: []const u8, path: []const u8) ?Self {
+            const relative = cgroupPathRelativeToMount(path, root) orelse return null;
+            var leaf = Self{};
+            leaf.len = (cgroupDirectoryPath(&leaf.directory, mount_point, relative) orelse return null).len;
+            var buf: [128]u8 = undefined;
+            const field = std.mem.trim(u8, leaf.read("memory.max", &buf) orelse return null, " \n\r\t");
+            if (!std.mem.eql(u8, field, "max"))
+                leaf.limit = std.fmt.parseUnsigned(u64, field, 10) catch return null;
+            return leaf;
+        }
+
+        fn visit(line: []const u8, paths: CgroupPaths, found: *?Self) void {
+            if (found.* != null) return;
+            var mounts = CgroupMounts{};
+            parseCgroupMountInfoLine(line, &mounts);
+            if (mounts.v2.valid())
+                found.* = open(mounts.v2.mountPoint(), mounts.v2.root(), paths.v2 orelse return);
+        }
+
+        fn sample(self: *const Self, include_io: bool) ?FileCachePressure {
+            var buf: [8192]u8 = undefined;
+            const current = self.read("memory.current", &buf) orelse return null;
+            const usage = std.fmt.parseUnsigned(u64, std.mem.trim(u8, current, " \n\r\t"), 10) catch return null;
+            const stats = self.read("memory.stat", &buf) orelse return null;
+            const major = pressureNumber(stats, "pgmajfault") orelse return null;
+            const refault = pressureNumber(stats, "workingset_refault_file") orelse return null;
+            const stalled = pressureNumber(self.read("memory.pressure", &buf) orelse return null, "some") orelse return null;
+            const io_us = if (include_io) pressureNumber(self.read("io.pressure", &buf) orelse "", "some") else null;
+            return .{ .current = usage, .limit = self.limit, .major = major, .refault = refault, .stalled_us = stalled, .io_us = io_us };
+        }
+    };
+}
+
+/// A container may inherit a VM limit and report "max". In that case
+/// the manager supplies its own anonymous memory threshold.
+pub fn fileCachePressure(include_io: bool) ?FileCachePressure {
+    if (builtin.os.tag != .linux) return null;
+    var member: [4096]u8 = undefined;
+    const paths = parseCgroupPaths(readSmallLinuxFile("/proc/self/cgroup", &member) orelse return null);
+    const path = paths.v2 orelse return null;
+    const Leaf = PressureLeaf(readSmallLinuxFile);
+    // Keep the ordinary path cheap, including when the kernel lacks PSI.
+    const leaf = Leaf.open("/sys/fs/cgroup", "/", path) orelse probeCgroupMounts(Leaf, Leaf.visit, paths) orelse return null;
+    return leaf.sample(include_io);
+}
+
+test "lifetime pressure follows a delegated mount to the process leaf and distinguishes idle IO" {
+    const Leaf = PressureLeaf(struct {
+        fn read(path: []const u8, buf: []u8) ?[]const u8 {
+            const prefix = "/run/antfly cg/worker/";
+            if (!std.mem.startsWith(u8, path, prefix)) return null;
+            const name = path[prefix.len..];
+            inline for (.{
+                .{ "memory.max", "max\n" },
+                .{ "memory.current", "211\n" },
+                .{ "memory.stat", "pgmajfault 12\nworkingset_refault_file 400\n" },
+                .{ "memory.pressure", "some total=31\n" },
+                .{ "io.pressure", "some total=0\n" },
+            }) |entry| {
+                if (std.mem.eql(u8, name, entry[0])) {
+                    @memcpy(buf[0..entry[1].len], entry[1]);
+                    return buf[0..entry[1].len];
+                }
+            }
+            return null;
+        }
+    }.read);
+    const paths = parseCgroupPaths("0::/kubepods.slice/worker\n");
+    var leaf = Leaf.open("/sys/fs/cgroup", "/", paths.v2.?);
+    try std.testing.expect(leaf == null);
+    Leaf.visit("36 29 0:32 /kubepods.slice /run/antfly\\040cg rw - cgroup2 cgroup rw", paths, &leaf);
+    try std.testing.expectEqual(FileCachePressure{
+        .current = 211,
+        .limit = 0,
+        .major = 12,
+        .refault = 400,
+        .stalled_us = 31,
+        .io_us = 0,
+    }, leaf.?.sample(true).?);
+    try std.testing.expect(leaf.?.sample(false).?.io_us == null);
+}
+
+test "lifetime pressure parses file refaults and cumulative stalls only" {
+    try std.testing.expectEqual(6, pressureNumber("workingset_refault_anon 8\nworkingset_refault_file 6\n", "workingset_refault_file").?);
+    try std.testing.expectEqual(81, pressureNumber("some avg10=0.00 total=81\nfull total=4", "some").?);
+    try std.testing.expect(pressureNumber("pgmajfault -1", "pgmajfault") == null);
+    try std.testing.expect(pressureNumber("some avg10=4", "some") == null);
+}
+
 fn readSmallLinuxFile(path: []const u8, buffer: []u8) ?[]const u8 {
     if (builtin.os.tag != .linux or buffer.len == 0) return null;
     const fd = std.posix.openat(

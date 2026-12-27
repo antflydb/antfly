@@ -195,6 +195,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .filters = &.{
             "db repair activation",
             "storage.db.derived.index_repair_state",
+            "db managed directory native checkpoint",
+            "protected directory text native backup",
             "db dense shadow activation rejects surplus candidate coverage",
             "db paused dense repair resumes its durable candidate after restart",
             "db dense repair durably yields and resumes",
@@ -202,6 +204,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "db cooperative text repair",
             "index repair resumes promptly only for runnable material progress",
             "storage owner reports a resumable full text repair page",
+            "storage owner reports targeted text replay",
+            "storage owner preserves transient cancellation",
+            "storage owner restarts a superseded initial text snapshot",
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
@@ -1045,6 +1050,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = antfly_test_mod,
         .filters = &.{
             "storage.db.db.test.db reopens persisted",
+            "storage.db.db.test.db managed primary key policy",
             "storage.db.db.test.db owner open does not downgrade a newer durable schema for Raft catch-up",
             "storage.db.db.test.db split prepare and finalize work with durable lsm primary backend",
             "storage.db.db.test.db delete index persists",

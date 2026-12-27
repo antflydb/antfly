@@ -32,6 +32,7 @@ const TransactionAudit = @import("../../../transactions.zig").TxnManager.Topolog
 const HistoryAudit = history.SnapshotAudit(Read);
 const A = std.mem.Allocator;
 const wire = @import("schema_root_contract.zig");
+const signing = @import("../../root_signing_identity.zig");
 pub const max_encoded = wire.max_encoded;
 pub const Qualification = wire.Qualification;
 pub const Facts = wire.Facts;
@@ -79,16 +80,24 @@ pub fn seal(guard: *const checkpoint.Guard, physical_root_dir: []const u8, audit
     var opened = try checkpoints.open(guard.alloc, guard.io, guard.root_dir, guard.root.root_incarnation, @import("../../online_source_contract.zig").namespaceBytes(facts.rows.header.binding.fence.namespace), ".schema-validation-proofs", guard.context, errors);
     defer checkpoints.close(&opened);
     if (!std.mem.eql(u8, &opened.root.public_key, &guard.root.public_key)) return error.SchemaValidationRuntimeRecoveryRequired;
+    var pq = (try signing.loadPqIdentity(opened.alloc, opened.io, opened.root_dir, opened.root.root_incarnation)) orelse return error.SchemaValidationRuntimeRecoveryRequired;
+    defer std.crypto.secureZero(u8, &pq.seed);
+    if (!std.mem.eql(u8, &pq.key_id, &guard.pq_key_id)) return error.SchemaValidationRuntimeRecoveryRequired;
     if (try checkpoints.read(&opened, max_encoded, errors)) |previous| {
         defer opened.alloc.free(previous);
-        const retained = try Evidence.decode(opened.alloc, previous, opened.root.public_key);
+        // A released image still constrains installation lineage. It may
+        // never satisfy a new audit without a fresh qualified signature.
+        const retained = if (Evidence.isHistorical(previous))
+            try Evidence.decodeHistorical(opened.alloc, previous, opened.root.public_key)
+        else
+            try Evidence.decode(opened.alloc, previous, opened.root.public_key, &try pq.verifier());
         if (retained.value.signing_root != opened.root.root_incarnation or
             !retained.value.rows.header.binding.fence.namespace.eql(facts.rows.header.binding.fence.namespace)) return error.InvalidSchemaValidationJob;
         // A receiver record is immutable for a physical root. Restarting
         // without it must not downgrade previously signed lineage to absence.
         if (retained.value.physical_root == facts.physical_root and
             !std.meta.eql(retained.value.qualification.installation, facts.qualification.installation)) return error.SchemaValidationRuntimeRecoveryRequired;
-        if (std.meta.eql(retained.value, facts)) {
+        if (retained.image_mldsa87 != null and std.meta.eql(retained.value, facts)) {
             // Repeated completion polls reuse verified bytes: no second
             // signature, new temporary file, rename or fsync is needed.
             try checkpoints.requireRoot(guard, errors);
@@ -97,7 +106,7 @@ pub fn seal(guard: *const checkpoint.Guard, physical_root_dir: []const u8, audit
         opened.checkpoint_digest = job.hash(previous);
     }
     var result: Evidence = .{ .value = facts, .signature = undefined };
-    result.signature = try opened.root.sign(&try result.signatureDigest());
+    try result.signQualified(opened.root, &pq);
     const encoded = try result.encode(opened.alloc);
     defer opened.alloc.free(encoded);
     try checkpoints.requireRoot(guard, errors);
@@ -112,7 +121,9 @@ pub fn load(a: A, io: std.Io, root_dir: []const u8, root_incarnation: u128, name
     defer checkpoints.close(&opened);
     const bytes = (try checkpoints.read(&opened, max_encoded, errors)) orelse return null;
     defer a.free(bytes);
-    const result = try Evidence.decode(a, bytes, opened.root.public_key);
+    var pq = (try signing.loadPqIdentity(a, io, root_dir, root_incarnation)) orelse return error.SchemaValidationRuntimeRecoveryRequired;
+    defer std.crypto.secureZero(u8, &pq.seed);
+    const result = try Evidence.decode(a, bytes, opened.root.public_key, &try pq.verifier());
     if (result.value.signing_root != root_incarnation or
         !std.mem.eql(u8, &@import("../../online_source_contract.zig").namespaceBytes(result.value.rows.header.binding.fence.namespace), &namespace)) return error.InvalidSchemaValidationJob;
     try checkpoints.requireRoot(&opened, errors);

@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const store_report_baseline = @import("store_report_baseline.zig");
+const runtime_status_protocol = @import("runtime_status_protocol.zig");
 const snapshot_transfer = @import("snapshot_transfer.zig");
 const store_report_update = @import("store_report_update.zig");
 const system_catalog = @import("antfly_local_sources").system_catalog_domain;
@@ -60,6 +61,13 @@ fn validateForwardedCreateTableBodySize(body_len: usize) !void {
         return error.CreateTableRequestTooLarge;
 }
 
+/// Linux Debug registration can nest a retained catalog apply inside an
+/// HTTP request. Both consensus backends need the same worker stack.
+pub const catalog_handler_stack_size: usize = if (@import("builtin").os.tag == .linux and @import("builtin").mode == .debug)
+    32 * 1024 * 1024
+else
+    std.Thread.SpawnConfig.default_stack_size;
+
 pub const MetadataHttpServerConfig = struct {
     setting_authority_secret: ?[]const u8 = null,
     setting_authority_issuer: ?[]const u8 = null,
@@ -103,9 +111,64 @@ fn systemCatalogServiceCall(comptime Service: type) *const fn (*anyopaque, std.m
             var native = context;
             native.deadline_ns = (api_table_catalog.RoutingBudget{}).deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
             native.deadline_io = null;
+            if (comptime Service == service.MetadataHttpService) {
+                switch (input) {
+                    .transaction_session_read, .transaction_session_compare => return transactionSessionCall(svc, alloc, native, input),
+                    else => {},
+                }
+            }
             return system_catalog_operations.call(svc, alloc, native, input);
         }
     }.call;
+}
+
+fn transactionSessionCall(svc: *service.MetadataHttpService, a: std.mem.Allocator, request: operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+    if (!request.setting_admin) return error.Forbidden;
+    const wire = @import("transaction_session_wire.zig");
+    const catalog = try svc.catalogIdentity();
+    const identity: wire.Identity = .{ .group = catalog.metadata_group_id, .incarnation = catalog.metadata_incarnation };
+    switch (call) {
+        .transaction_session_read => |query| {
+            if (query.cut == null) try svc.ensureSessionLinearizableRead(request);
+            try request.ensureActive();
+            const projected = svc.projectedStore() orelse return error.MissingMetadataStore;
+            var txn = try projected.openSessionRead(a, identity.group);
+            defer txn.abort();
+            return wire.read(a, &txn, identity, query);
+        },
+        .transaction_session_compare => |compare| {
+            if (!std.meta.eql(compare.identity, identity)) return error.CatalogGenerationChanged;
+            const record = @import("transaction_session_record.zig");
+            const frame = try wire.decodeBytes(a, compare.frame, wire.max_compare_bytes);
+            defer a.free(frame);
+            const changes = try record.decode(a, frame);
+            defer a.free(changes.changes);
+            try svc.ensureSessionLinearizableRead(request);
+            {
+                const projected = svc.projectedStore() orelse return error.MissingMetadataStore;
+                var txn = try projected.openSessionRead(a, identity.group);
+                defer txn.abort();
+                if (!try record.matches(&txn, a, identity.group, changes)) return a.dupe(u8, "false");
+            }
+            const command: @import("storage/mod.zig").TransitionCommand = .{ .apply_transaction_sessions = frame };
+            const version = try service.transitionRequiredCoordinatedDecoderVersion(a, command);
+            _ = try svc.ensureTableTopologyProtocolReadyWithContext(request, version);
+            const term = (try svc.localSessionLeadershipTerm(request)) orelse return error.NotLeader;
+            const accepted = try a.dupe(u8, "true");
+            errdefer a.free(accepted);
+            const rejected = try a.dupe(u8, "false");
+            errdefer a.free(rejected);
+            var submitted = false;
+            // The read and decoder enrollment above cannot mutate the session.
+            // Preserve the Raft admission evidence even if result lookup fails.
+            defer if (submitted) request.markSQLSubmission();
+            const applied = svc.proposeSessionCommandObserved(frame, term, &submitted, request) catch |err|
+                return if (submitted) error.MetadataMutationOutcomeUnknown else err;
+            a.free(if (applied) rejected else accepted);
+            return if (applied) accepted else rejected;
+        },
+        else => unreachable,
+    }
 }
 
 fn systemCatalogIdentityCall(comptime Service: type) *const fn (*anyopaque) anyerror!metadata_api.CatalogIdentity {
@@ -142,19 +205,29 @@ fn schemaReaderReadinessCall(comptime Service: type) *const fn (*anyopaque, oper
 }
 
 fn storeDecoderReadinessCall(comptime Service: type, comptime required_version: u16) *const fn (*anyopaque, operation.RequestContext) anyerror!metadata_api.StoreDecoderReadiness {
+    return decoderReadinessCall(Service, required_version, metadata_api.StoreDecoderReadiness);
+}
+
+fn decoderReadinessCall(comptime Service: type, comptime required_version: u16, comptime Result: type) *const fn (*anyopaque, operation.RequestContext) anyerror!Result {
     return struct {
-        fn call(ptr: *anyopaque, request: operation.RequestContext) !metadata_api.StoreDecoderReadiness {
+        fn call(ptr: *anyopaque, request: operation.RequestContext) !Result {
             const svc: *Service = @ptrCast(@alignCast(ptr));
             const proof = try svc.ensureTableTopologyProtocolReadyWithContext(request, required_version);
+            const incarnation = proof.metadata_incarnation orelse return error.MetadataIncarnationUnavailable;
             const store = svc.projectedStore() orelse return error.MissingMetadataStore;
             const activation = (try store.topologyActivation(svc.metadata_group_id)) orelse return error.TableTopologyProtocolUpgradeRequired;
             if (!activation.satisfies(.{
                 .version = required_version,
-                .incarnation = proof.metadata_incarnation orelse return error.MetadataIncarnationUnavailable,
+                .incarnation = incarnation,
                 .member_count = proof.protected_member_count,
                 .membership_fingerprint = proof.protected_membership_fingerprint,
             })) return error.TableTopologyProtocolUpgradeRequired;
             try svc.validateTableTopologyProtocolReadinessWithContext(request, proof);
+            if (comptime Result == metadata_api.GraphPublicationJournalReadiness) return .{
+                .activated_version = activation.version,
+                .metadata_group_id = svc.metadata_group_id,
+                .metadata_incarnation = incarnation,
+            };
             return .{ .activated_version = activation.version };
         }
     }.call;
@@ -221,6 +294,22 @@ test "store-root readiness returns only an exact durable v17 activation" {
     signing_fake.store.activation.?.member_count += 1;
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, signing_call(&signing_fake, .{}));
     try std.testing.expect(!signing_fake.validated);
+
+    var graph_proof = proof;
+    graph_proof.required_version = protocol.graph_publication_journal_version;
+    var graph_fake: Fake = .{ .store = .{ .activation = activation }, .proof = graph_proof };
+    const graph_call = comptime decoderReadinessCall(Fake, protocol.graph_publication_journal_version, metadata_api.GraphPublicationJournalReadiness);
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, graph_call(&graph_fake, .{}));
+    graph_fake.store.activation.?.version = protocol.graph_publication_journal_version;
+    try std.testing.expectEqualDeep(metadata_api.GraphPublicationJournalReadiness{
+        .activated_version = protocol.graph_publication_journal_version,
+        .metadata_group_id = graph_fake.metadata_group_id,
+        .metadata_incarnation = incarnation,
+    }, try graph_call(&graph_fake, .{}));
+    graph_fake.validated = false;
+    graph_fake.store.activation.?.membership_fingerprint[0] ^= 1;
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, graph_call(&graph_fake, .{}));
+    try std.testing.expect(!graph_fake.validated);
 }
 
 test "system catalog schema reader readiness binds exact durable membership after activation" {
@@ -281,6 +370,7 @@ pub const AdminSource = struct {
     ptr: *anyopaque,
     quorum_ranked_sql: bool = false,
     vtable: *const VTable,
+    reconciles_drains: bool = false,
     source_scopes: ?@import("../api/source_scope_metadata.zig").Port = null,
     changefeeds: ?@import("../api/changefeed_metadata.zig").Port = null,
 
@@ -293,6 +383,7 @@ pub const AdminSource = struct {
         ensure_store_root_readiness: ?*const fn (ptr: *anyopaque, request: operation.RequestContext) anyerror!metadata_api.StoreRootReadiness = null,
         ensure_store_root_signing_readiness: ?*const fn (ptr: *anyopaque, request: operation.RequestContext) anyerror!metadata_api.StoreRootReadiness = null,
         ensure_schema_reader_readiness: ?*const fn (ptr: *anyopaque, request: operation.RequestContext) anyerror!metadata_api.StoreDecoderReadiness = null,
+        ensure_graph_publication_journal_readiness: ?*const fn (ptr: *anyopaque, request: operation.RequestContext) anyerror!metadata_api.GraphPublicationJournalReadiness = null,
         linearizable_snapshot: ?*const fn (ptr: *anyopaque, request: operation.RequestContext) anyerror!metadata_api.AdminSnapshot = null,
         provisioning_snapshot: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, node_id: u64) anyerror!@import("restore_staging.zig").ProvisioningSnapshot = null,
         restore_staging_authority: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: @import("restore_staging.zig").AuthorityRequest) anyerror!@import("restore_staging.zig").AuthorityResponse = null,
@@ -310,6 +401,7 @@ pub const AdminSource = struct {
         linearizable_routing_token: ?*const fn (*anyopaque, operation.RequestContext) anyerror!metadata_api.CatalogRoutingChangeToken = null,
         owner_readiness: ?*const fn (*anyopaque, metadata_api.OwnerReadinessRequest, operation.RequestContext) anyerror!metadata_api.OwnerReadiness = null,
         decision_admission: ?*const fn (*anyopaque, metadata_api.DecisionAdmissionRequest, operation.RequestContext) anyerror!metadata_api.DecisionAdmission = null,
+        raft_snapshot_policy: ?*const fn (*anyopaque, u64, operation.RequestContext) anyerror!metadata_api.RaftSnapshotPolicy = null,
         privacy_policy_binding: ?*const fn (*anyopaque, []const u8, operation.RequestContext) anyerror!metadata_api.PrivacyPolicyBinding = null,
         free_routing_snapshot: *const fn (ptr: *anyopaque, snapshot: *metadata_api.CatalogRoutingSnapshot) void = unsupportedFreeRoutingSnapshot,
         wait_for_routing_change: ?*const fn (ptr: *anyopaque, observed_token: metadata_api.CatalogRoutingChangeToken, deadline_ns: u64, confirm_absence: bool) anyerror!metadata_api.CatalogRoutingChangeResult = null,
@@ -408,6 +500,11 @@ pub const AdminSource = struct {
     pub fn ensureStoreRootSigningReadiness(self: AdminSource, request: operation.RequestContext) !metadata_api.StoreRootReadiness {
         const fn_ptr = self.vtable.ensure_store_root_signing_readiness orelse return error.UnsupportedOperation;
         return try fn_ptr(self.ptr, request);
+    }
+
+    pub fn ensureGraphPublicationJournalReadiness(self: AdminSource, request: operation.RequestContext) !metadata_api.GraphPublicationJournalReadiness {
+        const fn_ptr = self.vtable.ensure_graph_publication_journal_readiness orelse return error.UnsupportedOperation;
+        return fn_ptr(self.ptr, request);
     }
 
     pub fn ensureSchemaReaderReadiness(self: AdminSource, request: operation.RequestContext) !metadata_api.StoreDecoderReadiness {
@@ -741,6 +838,7 @@ pub const AdminSource = struct {
                 .ensure_store_root_readiness = comptime storeRootReadinessCall(service.MetadataService),
                 .ensure_store_root_signing_readiness = comptime storeDecoderReadinessCall(service.MetadataService, @import("topology_protocol.zig").store_root_signing_decoder_version),
                 .ensure_schema_reader_readiness = comptime schemaReaderReadinessCall(service.MetadataService),
+                .ensure_graph_publication_journal_readiness = comptime decoderReadinessCall(service.MetadataService, @import("topology_protocol.zig").graph_publication_journal_version, metadata_api.GraphPublicationJournalReadiness),
                 .linearizable_snapshot = metadataServiceLinearizableSnapshot,
                 .runtime_topology = metadataServiceRuntimeTopology,
                 .status = metadataServiceStatus,
@@ -755,6 +853,7 @@ pub const AdminSource = struct {
                 .linearizable_routing_token = metadataServiceRoutingToken,
                 .owner_readiness = metadataServiceOwnerReadiness,
                 .decision_admission = metadataServiceDecisionAdmission,
+                .raft_snapshot_policy = metadataServiceRaftSnapshotPolicy,
                 .privacy_policy_binding = metadataServicePrivacyPolicyBinding,
                 .free_routing_snapshot = metadataServiceFreeRoutingSnapshot,
                 .wait_for_routing_change = metadataServiceWaitForRoutingChange,
@@ -818,6 +917,7 @@ pub const AdminSource = struct {
                 .ensure_store_root_readiness = comptime storeRootReadinessCall(service.MetadataHttpService),
                 .ensure_store_root_signing_readiness = comptime storeDecoderReadinessCall(service.MetadataHttpService, @import("topology_protocol.zig").store_root_signing_decoder_version),
                 .ensure_schema_reader_readiness = comptime schemaReaderReadinessCall(service.MetadataHttpService),
+                .ensure_graph_publication_journal_readiness = comptime decoderReadinessCall(service.MetadataHttpService, @import("topology_protocol.zig").graph_publication_journal_version, metadata_api.GraphPublicationJournalReadiness),
                 .linearizable_snapshot = metadataHttpServiceLinearizableSnapshot,
                 .runtime_topology = metadataHttpServiceRuntimeTopology,
                 .status = metadataHttpServiceStatus,
@@ -835,6 +935,7 @@ pub const AdminSource = struct {
                 .linearizable_routing_token = metadataHttpServiceRoutingToken,
                 .owner_readiness = metadataHttpServiceOwnerReadiness,
                 .decision_admission = metadataHttpServiceDecisionAdmission,
+                .raft_snapshot_policy = metadataHttpServiceRaftSnapshotPolicy,
                 .privacy_policy_binding = metadataHttpServicePrivacyPolicyBinding,
                 .free_routing_snapshot = metadataHttpServiceFreeRoutingSnapshot,
                 .wait_for_routing_change = metadataHttpServiceWaitForRoutingChange,
@@ -995,6 +1096,7 @@ pub const AdminSource = struct {
         comptime captureHead: anytype,
     ) !@import("restore_staging.zig").AuthorityResponse {
         try input.validate();
+        if (input.rewrite_donor != null) return error.RestoreStagingScopeChanged;
         const store = svc.projectedStore() orelse return error.MissingMetadataStore;
         const owner_group = input.owner_group orelse if (input.receipt) |receipt| receipt.owner_group else null;
         for (0..3) |_| {
@@ -1147,6 +1249,14 @@ pub const AdminSource = struct {
         const result = try svc.decisionAdmission(input, .{ .deadline_ns = request.deadline_ns, .io = request.deadline_io, .cancellation = request.cancellation });
         try request.ensureActive();
         return result;
+    }
+
+    fn metadataServiceRaftSnapshotPolicy(ptr: *anyopaque, group_id: u64, request: operation.RequestContext) !metadata_api.RaftSnapshotPolicy {
+        const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
+        try svc.ensureLinearizableReadWithContext(request);
+        try request.ensureActive();
+        const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+        return store.raftSnapshotPolicy(svc.alloc, svc.metadata_group_id, group_id);
     }
 
     fn metadataServicePrivacyPolicyBinding(ptr: *anyopaque, table_name: []const u8, request: operation.RequestContext) !metadata_api.PrivacyPolicyBinding {
@@ -1381,36 +1491,32 @@ pub const AdminSource = struct {
         try flushMetadataServiceMutation(svc);
     }
 
-    fn metadataServicePutArtifactEnrichment(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, enrichment_name: []const u8, enrichment_json: []const u8) !void {
-        const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
+    pub fn mutateArtifactEnrichmentOnService(svc: anytype, alloc: std.mem.Allocator, table_name: []const u8, enrichment_name: []const u8, enrichment_json: ?[]const u8) !void {
         var snapshot = try svc.adminSnapshot();
         defer svc.freeAdminSnapshot(&snapshot);
         const table = findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
         if (extensionOwnsEnrichment(&snapshot, table_name, enrichment_name)) return error.ExtensionOwnedObject;
-
+        const indexes = if (enrichment_json) |definition|
+            try indexes_api.addEnrichmentToTableIndexesJson(alloc, table.indexes_json, enrichment_name, definition)
+        else
+            (try indexes_api.removeEnrichmentFromTableIndexesJson(alloc, table.indexes_json, enrichment_name)) orelse return error.EnrichmentNotFound;
+        defer alloc.free(indexes);
+        try indexes_api.validateArtifactEnrichmentsForTableIndexesJson(alloc, indexes);
+        try managed_embedder.validateEmbeddingProducerOwnershipJson(alloc, indexes);
         var updated = table.*;
-        updated.indexes_json = try indexes_api.addEnrichmentToTableIndexesJson(alloc, table.indexes_json, enrichment_name, enrichment_json);
-        defer alloc.free(updated.indexes_json);
-        try indexes_api.validateArtifactEnrichmentsForTableIndexesJson(alloc, updated.indexes_json);
-        try managed_embedder.validateEmbeddingProducerOwnershipJson(alloc, updated.indexes_json);
+        updated.indexes_json = indexes;
         try svc.replaceTableDefinition(table.*, updated);
+    }
+
+    fn metadataServicePutArtifactEnrichment(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, enrichment_name: []const u8, enrichment_json: []const u8) !void {
+        const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
+        try mutateArtifactEnrichmentOnService(svc, alloc, table_name, enrichment_name, enrichment_json);
         try flushMetadataServiceMutation(svc);
     }
 
     fn metadataServiceDeleteArtifactEnrichment(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, enrichment_name: []const u8) !void {
         const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
-        var snapshot = try svc.adminSnapshot();
-        defer svc.freeAdminSnapshot(&snapshot);
-        const table = findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
-        if (extensionOwnsEnrichment(&snapshot, table_name, enrichment_name)) return error.ExtensionOwnedObject;
-
-        const indexes_json = (try indexes_api.removeEnrichmentFromTableIndexesJson(alloc, table.indexes_json, enrichment_name)) orelse return error.EnrichmentNotFound;
-        defer alloc.free(indexes_json);
-        try indexes_api.validateArtifactEnrichmentsForTableIndexesJson(alloc, indexes_json);
-        try managed_embedder.validateEmbeddingProducerOwnershipJson(alloc, indexes_json);
-        var updated = table.*;
-        updated.indexes_json = indexes_json;
-        try svc.replaceTableDefinition(table.*, updated);
+        try mutateArtifactEnrichmentOnService(svc, alloc, table_name, enrichment_name, null);
         try flushMetadataServiceMutation(svc);
     }
 
@@ -1507,27 +1613,11 @@ pub const AdminSource = struct {
     ) !void {
         var snapshot = try svc.adminSnapshot();
         defer svc.freeAdminSnapshot(&snapshot);
-        const table = findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
-        const source_group_id = req.source_group_id orelse findRangeForKey(snapshot.ranges, table.table_id, req.split_key) orelse return error.RangeNotFound;
-        try group_ids.requireDataGroupId(source_group_id);
-        try validateSplitDocIdentityCompatibility(&snapshot, source_group_id);
-        const destination_group_id = req.destination_group_id orelse deriveGroupId(table_name, req.split_key, 0x53504c47, source_group_id);
-        try group_ids.requireDataGroupId(destination_group_id);
-        const transition_id = req.transition_id orelse deriveTransitionId(table_name, req.split_key, 0x53504c54);
-        if (findActiveSplitForSource(snapshot.split_transitions, source_group_id)) |active| {
-            if (splitRequestMatches(active, transition_id, source_group_id, destination_group_id, req.split_key)) return;
-            return error.SplitInProgress;
-        }
+        const intent = (try prepareSplitIntent(&snapshot, table_name, req)) orelse return;
 
         var workflow = metadata_table_workflow.TableWorkflow.init(alloc);
         defer workflow.deinit();
-        _ = try workflow.requestSplit(svc, .{
-            .transition_id = transition_id,
-            .table_id = table.table_id,
-            .source_group_id = source_group_id,
-            .destination_group_id = destination_group_id,
-            .split_key = req.split_key,
-        });
+        _ = try workflow.requestSplit(svc, intent);
         try finish(svc);
     }
 
@@ -1724,6 +1814,14 @@ pub const AdminSource = struct {
         return result;
     }
 
+    fn metadataHttpServiceRaftSnapshotPolicy(ptr: *anyopaque, group_id: u64, request: operation.RequestContext) !metadata_api.RaftSnapshotPolicy {
+        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
+        try svc.ensureLinearizableReadWithContext(request);
+        try request.ensureActive();
+        const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+        return store.raftSnapshotPolicy(svc.alloc, svc.metadata_group_id, group_id);
+    }
+
     fn metadataHttpServicePrivacyPolicyBinding(ptr: *anyopaque, table_name: []const u8, request: operation.RequestContext) !metadata_api.PrivacyPolicyBinding {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
         try svc.ensureLinearizableReadWithContext(request);
@@ -1879,34 +1977,13 @@ pub const AdminSource = struct {
 
     fn metadataHttpServicePutArtifactEnrichment(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, enrichment_name: []const u8, enrichment_json: []const u8) !void {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        var snapshot = try svc.adminSnapshot();
-        defer svc.freeAdminSnapshot(&snapshot);
-        const table = findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
-        if (extensionOwnsEnrichment(&snapshot, table_name, enrichment_name)) return error.ExtensionOwnedObject;
-
-        var updated = table.*;
-        updated.indexes_json = try indexes_api.addEnrichmentToTableIndexesJson(alloc, table.indexes_json, enrichment_name, enrichment_json);
-        defer alloc.free(updated.indexes_json);
-        try indexes_api.validateArtifactEnrichmentsForTableIndexesJson(alloc, updated.indexes_json);
-        try managed_embedder.validateEmbeddingProducerOwnershipJson(alloc, updated.indexes_json);
-        try svc.replaceTableDefinition(table.*, updated);
+        try mutateArtifactEnrichmentOnService(svc, alloc, table_name, enrichment_name, enrichment_json);
         try flushMetadataHttpServiceMutation(svc);
     }
 
     fn metadataHttpServiceDeleteArtifactEnrichment(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, enrichment_name: []const u8) !void {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        var snapshot = try svc.adminSnapshot();
-        defer svc.freeAdminSnapshot(&snapshot);
-        const table = findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
-        if (extensionOwnsEnrichment(&snapshot, table_name, enrichment_name)) return error.ExtensionOwnedObject;
-
-        const indexes_json = (try indexes_api.removeEnrichmentFromTableIndexesJson(alloc, table.indexes_json, enrichment_name)) orelse return error.EnrichmentNotFound;
-        defer alloc.free(indexes_json);
-        try indexes_api.validateArtifactEnrichmentsForTableIndexesJson(alloc, indexes_json);
-        try managed_embedder.validateEmbeddingProducerOwnershipJson(alloc, indexes_json);
-        var updated = table.*;
-        updated.indexes_json = indexes_json;
-        try svc.replaceTableDefinition(table.*, updated);
+        try mutateArtifactEnrichmentOnService(svc, alloc, table_name, enrichment_name, null);
         try flushMetadataHttpServiceMutation(svc);
     }
 
@@ -2121,6 +2198,7 @@ pub const MetadataHttpServer = struct {
 
     alloc: std.mem.Allocator = std.heap.page_allocator,
     transfers: snapshot_transfer.Transfers = .{},
+    native_recovery: ?@import("query_population_job.zig").Port = null,
     source: AdminSource,
     secret_publication: ?*@import("secret_store.zig").Backend = null,
     changefeed_scan: ?@import("../api/changefeed_metadata.zig").ScanPort = null,
@@ -2158,6 +2236,10 @@ pub const MetadataHttpServer = struct {
         try server.delete(node_path, httpx.Handler.bind(self, metadataFinalizeNodeShutdown));
     }
 
+    pub fn registerReallocation(self: *MetadataHttpServer, server: *httpx.Server) !void {
+        try server.post(routes.Routes.internal_reallocate, httpx.Handler.bind(self, metadataTriggerReallocate));
+    }
+
     pub fn registerRoutes(self: *MetadataHttpServer, server: *httpx.Server) !void {
         try self.registerCatalogSnapshotTransfer(server);
         try server.post(snapshot_transfer.peer_path, httpx.Handler.bind(self, metadataPeerSnapshotPage));
@@ -2172,10 +2254,11 @@ pub const MetadataHttpServer = struct {
         try self.registerRestoreStagingAuthority(server);
         try self.registerAuthoritativeRoutingReads(server);
         try self.registerCatalogCompatibilityReads(server);
-        try server.postWithBodyLimit(@import("../api/source_scope_metadata.zig").path, @import("../api/source_scope_metadata.zig").wire.max_request_bytes, httpx.Handler.bind(self, metadataSourceScopeCapture));
-        const pg_publication = @import("pg_publication.zig");
-        try server.postWithBodyLimit(pg_publication.path, pg_publication.max_transport_bytes, httpx.Handler.bind(self, metadataPgPublication));
-        try server.postWithBodyLimit(@import("../api/changefeed_metadata.zig").path, @import("../api/changefeed_metadata.zig").max_wire_bytes, httpx.Handler.bind(self, metadataChangefeedState));
+        try server.post(routes.Routes.internal_graph_publication_journal_readiness, httpx.Handler.bind(self, metadataGraphPublicationJournalReadiness));
+        try server.post(routes.Routes.internal_raft_snapshot_policy, httpx.Handler.bind(self, metadataRaftSnapshotPolicy));
+        try self.registerSourceScopeCapture(server);
+        try self.registerPgPublicationState(server);
+        try self.registerChangefeedState(server);
         try server.post(routes.Routes.internal_routing_change, httpx.Handler.bind(self, metadataRoutingChange));
         try server.post(routes.Routes.internal_routing_authority, httpx.Handler.bind(self, metadataRoutingChange));
         try server.post(routes.Routes.internal_await_route, httpx.Handler.bind(self, metadataAwaitRoute));
@@ -2194,15 +2277,14 @@ pub const MetadataHttpServer = struct {
         try self.registerNodeRegistration(server);
         try self.registerStoreReporting(server);
         try server.postWithBodyLimit(@import("secret_store.zig").publication_path, @import("secret_store.zig").max_forward_bytes, httpx.Handler.bind(self, metadataSecretPublish));
-        try server.postWithBodyLimit(@import("../common/secret_delivery.zig").path, @import("../common/secret_delivery.zig").max_request_bytes, httpx.Handler.bind(self, metadataSecretRead));
+        try self.registerSecretRead(server);
         try self.registerSystemCatalog(server);
         try self.registerSchemaValidation(server);
         try self.registerTableRetirement(server);
-        try server.postWithBodyLimit(routes.Routes.internal_query_population_job, @import("query_population_job.zig").max_command_bytes, httpx.Handler.bind(self, metadataQueryPopulationJob));
         try self.registerScopeRetirement(server);
         try self.registerCatalogPublicationChecks(server);
         try server.post(routes.Routes.internal_catalog_group_retirement_check, httpx.Handler.bind(self, metadataCatalogGroupRetirementCheck));
-        try server.post(routes.Routes.internal_reallocate, httpx.Handler.bind(self, metadataTriggerReallocate));
+        try self.registerReallocation(server);
         try self.registerSchemaProgress(server);
         try server.post(routes.Routes.internal_restore_progress, httpx.Handler.bind(self, metadataUpsertRestoreProgress));
         try server.postWithBodyLimit(
@@ -2223,18 +2305,19 @@ pub const MetadataHttpServer = struct {
         const table_path = routes.Routes.internal_tables_prefix ++ ":table_name";
         try self.registerTableLifecycleMutations(server);
         try self.registerTableDefinitionMutations(server);
-        const enrichment_path = table_path ++ routes.Routes.internal_table_enrichments_infix ++ ":enrichment_name";
-        try server.put(enrichment_path, httpx.Handler.bind(self, metadataPutTableEnrichment));
-        try server.delete(enrichment_path, httpx.Handler.bind(self, metadataDeleteTableEnrichment));
         try server.post(table_path ++ routes.Routes.internal_table_restore_suffix, httpx.Handler.bind(self, metadataRestoreTable));
-        try server.post(table_path ++ routes.Routes.internal_table_replication_sources_infix ++ ":source_ordinal" ++ routes.Routes.internal_table_reseed_exact_cutover_suffix, httpx.Handler.bind(self, metadataReseedReplicationSourceExactCutover));
-        try server.post(table_path ++ routes.Routes.internal_split_suffix, httpx.Handler.bind(self, metadataRequestTableSplit));
-        try self.registerTableMerge(server);
+        try self.registerTableTopologyMutations(server);
     }
 
-    pub fn registerTableMerge(self: *MetadataHttpServer, server: *httpx.Server) !void {
-        const path = routes.Routes.internal_tables_prefix ++ ":table_name" ++ routes.Routes.internal_merge_suffix;
-        try server.post(path, httpx.Handler.bind(self, metadataRequestTableMerge));
+    pub fn registerTableTopologyMutations(self: *MetadataHttpServer, server: *httpx.Server) !void {
+        const path = routes.Routes.internal_tables_prefix ++ ":table_name";
+        try server.post(path ++ routes.Routes.internal_split_suffix, httpx.Handler.bind(self, metadataRequestTableSplit));
+        try server.post(path ++ routes.Routes.internal_merge_suffix, httpx.Handler.bind(self, metadataRequestTableMerge));
+    }
+
+    pub fn registerSourceScopeCapture(self: *MetadataHttpServer, server: *httpx.Server) !void {
+        const scopes = @import("../api/source_scope_metadata.zig");
+        try server.postWithBodyLimit(scopes.path, scopes.wire.max_request_bytes, httpx.Handler.bind(self, metadataSourceScopeCapture));
     }
 
     fn metadataSecretPublish(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
@@ -2246,6 +2329,10 @@ pub const MetadataHttpServer = struct {
             else => return ctx.status(503).text("secret source unavailable"),
         };
         return ctx.status(204).text("");
+    }
+
+    pub fn registerSecretRead(self: *MetadataHttpServer, server: *httpx.Server) !void {
+        try server.postWithBodyLimit(@import("../common/secret_delivery.zig").path, @import("../common/secret_delivery.zig").max_request_bytes, httpx.Handler.bind(self, metadataSecretRead));
     }
 
     fn metadataSecretRead(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
@@ -2278,6 +2365,10 @@ pub const MetadataHttpServer = struct {
 
     fn metadataScopeRetirement(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
         return self.metadataSystemCatalogImpl(ctx, .scope);
+    }
+
+    pub fn registerQueryPopulationJob(self: *MetadataHttpServer, server: *httpx.Server) !void {
+        try server.postWithBodyLimit(routes.Routes.internal_query_population_job, @import("query_population_job.zig").max_command_bytes, httpx.Handler.bind(self, metadataQueryPopulationJob));
     }
 
     fn metadataQueryPopulationJob(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
@@ -2340,6 +2431,15 @@ pub const MetadataHttpServer = struct {
         // exception. A supplied token is verified by the host middleware even
         // during migration.
         const cursor_read = input == .resolve_many and input.resolve_many.cursor_bindings.len != 0;
+        if ((input == .native_primary_preparation_cut or input == .native_primary_writer_cut or input == .native_primary_writer_resume_cut or input == .native_primary_canceled_restore_mount) and ctx.header(@import("../api/internal_service_auth.zig").header_name) == null)
+            return ctx.status(403).text("native primary preparation requires an authenticated service");
+        if ((input == .native_primary_point_route or input == .native_primary_backup_route or input == .native_primary_backup_plan or input == .native_primary_retirement_route or input == .native_primary_canceled_restore_range or input == .advance_native_canceled_restore_range or input == .confirm_native_canceled_restore_drained_voter or input == .native_primary_drain_scope or input == .native_primary_reclaim_cut or input == .native_primary_canceled_restore_reclaim_cut or input == .verify_native_primary_retirement_support or input == .published_table_listing) and
+            ctx.header(@import("../api/internal_service_auth.zig").header_name) == null)
+            return ctx.status(403).text("native primary metadata requires an authenticated service");
+        if ((input == .managed_table_file or input == .managed_file_work_page or
+            input == .managed_file_provision_ticket or input == .managed_raft_bootstrap_ticket or input == .managed_cohort_attestation_scope or input == .managed_file_offer_assignment) and
+            ctx.header(@import("../api/internal_service_auth.zig").header_name) == null)
+            return ctx.status(403).text("managed table file enrollment requires an authenticated service");
         if (input == .quepaxa_replica_admission and ctx.header(@import("../api/internal_service_auth.zig").header_name) == null)
             return ctx.status(403).text("replica admission requires an authenticated service");
         if ((input == .policy_publication_status or cursor_read) and
@@ -2371,24 +2471,47 @@ pub const MetadataHttpServer = struct {
         context.index_publication_authority = input.isRelationalIndexOwnerCall();
         context.schema_validation_authority = input.isSchemaValidationCall();
         const callback = self.source.vtable.system_catalog orelse return ctx.status(426).text("catalog upgrade required");
-        const identity_reader = if (!input.isMutation())
+        // Existing data servers read the catalog identity headers on resolver
+        // mutations. Keep those headers during rolling data-server upgrades.
+        const identity_reader = if (!input.isMutation() or input == .resolver_authority_mutate)
             self.source.vtable.catalog_identity orelse return ctx.status(426).text("catalog identity upgrade required")
         else
             null;
         const read_identity = if (identity_reader) |read| read(self.source.ptr) catch |err|
             return ctx.status(system_catalog.httpStatus(err)).text(@errorName(err)) else null;
-        self.source.preflightTableMutationAuthority() catch |err| return metadataMutationError(ctx, err);
+        // An exact catalog receipt is read behind the backend's linearizable
+        // read barrier. A follower can serve it without proposal authority.
+        if (input != .sql_catalog_outcome)
+            self.source.preflightTableMutationAuthority() catch |err| return metadataMutationError(ctx, err);
         var submitted = false;
         context.sql_completion_submission = &submitted;
+        var compare_rejected = false;
+        if (input == .resolver_authority_mutate) context.catalog_compare_rejected = &compare_rejected;
         var scope_supersession_ready = false;
         if (input == .sql_prepared_read) context.sql_scope_supersession_ready = &scope_supersession_ready;
         // Default to unknown before invoking an owner. Any later allocation
         // failure must not preserve a stale not-proposed response header.
         try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_unknown);
         if (input.isMutation() and !input.tracksSQLSubmission()) context.markSQLSubmission();
-        const response = callback(self.source.ptr, ctx.allocator, context, input) catch |err| {
+        // A QuePaxa restore worker has its own fenced ownership generation.
+        // Use the same authenticated ingress and outcome tracking as Raft.
+        const response = (if (raw_population and self.native_recovery != null)
+            self.native_recovery.?.execute(self.native_recovery.?.ptr, ctx.allocator, context, input.query_population_job)
+        else
+            callback(self.source.ptr, ctx.allocator, context, input)) catch |err| {
             if (err == error.MetadataMutationNotApplied) return metadataMutationError(ctx, err);
-            if (!submitted) try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_proposed);
+            if (compare_rejected and (err == error.CatalogGenerationChanged or err == error.ResolverCurationConflict)) {
+                try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_applied);
+                return ctx.status(409).text(@errorName(err));
+            }
+            if (!submitted) {
+                try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_proposed);
+                // A stale snapshot is a routing failure only while the
+                // owner can prove this request never reached proposal.
+                if (metadata_authority.isRetryableError(err)) return ctx.status(503).text(@errorName(err));
+            } else if (input == .mutate) {
+                std.log.warn("catalog mutation failed after possible submission kind={s} action={s} err={s}", .{ @tagName(input.mutate.mutation.kind), @tagName(input.mutate.mutation.action), @errorName(err) });
+            }
             return ctx.status(system_catalog.httpStatus(err)).text(@errorName(err));
         };
         defer ctx.allocator.free(response);
@@ -2410,7 +2533,7 @@ pub const MetadataHttpServer = struct {
         }
         try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_committed);
         try ctx.setHeader("content-type", input.responseContentType());
-        if (input.isSchemaValidationCall()) try ctx.setHeader("cache-control", "no-store");
+        if (input.isSchemaValidationCall() or input == .transaction_session_read) try ctx.setHeader("cache-control", "no-store");
         _ = ctx.response.body(response);
         return ctx.response.build();
     }
@@ -2711,6 +2834,15 @@ pub const MetadataHttpServer = struct {
         return self.trackedJson(ctx, result);
     }
 
+    fn metadataGraphPublicationJournalReadiness(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
+        if (ctx.header(@import("../api/internal_service_auth.zig").header_name) == null)
+            return ctx.status(403).text("authenticated service required");
+        const request = requestContext(ctx);
+        const result = self.source.ensureGraphPublicationJournalReadiness(request) catch |err| return metadataMutationError(ctx, err);
+        request.ensureActive() catch |err| return metadataReadError(ctx, err);
+        return self.trackedJson(ctx, result);
+    }
+
     fn metadataSchemaReaderReadiness(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
         if (ctx.header(@import("../api/internal_service_auth.zig").header_name) == null)
             return ctx.status(403).text("authenticated service required");
@@ -2745,7 +2877,7 @@ pub const MetadataHttpServer = struct {
     fn metadataRestoreStagingAuthority(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
         const callback = self.source.vtable.restore_staging_authority orelse return ctx.status(501).text("unsupported");
         const body = (try ctx.body()) orelse return ctx.status(400).text("missing staging owner");
-        if (body.len == 0 or body.len > 1024) return ctx.status(400).text("invalid staging owner");
+        if (body.len == 0 or body.len > 2048) return ctx.status(400).text("invalid staging owner");
         var parsed = std.json.parseFromSlice(@import("restore_staging.zig").AuthorityRequest, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid staging owner");
         defer parsed.deinit();
         parsed.value.validate() catch return ctx.status(400).text("invalid staging owner");
@@ -2817,6 +2949,9 @@ pub const MetadataHttpServer = struct {
 
     pub fn registerSystemCatalog(self: *MetadataHttpServer, server: *httpx.Server) !void {
         try server.post("/internal/v1/system-catalog", httpx.Handler.bind(self, metadataSystemCatalog));
+        // Population plans use the same catalog authority with a larger body
+        // budget than the ordinary catalog envelope.
+        try self.registerQueryPopulationJob(server);
     }
 
     pub fn registerSchemaValidation(self: *MetadataHttpServer, server: *httpx.Server) !void {
@@ -2961,6 +3096,11 @@ pub const MetadataHttpServer = struct {
         return ctx.response.build();
     }
 
+    pub fn registerPgPublicationState(self: *MetadataHttpServer, server: *httpx.Server) !void {
+        const publication = @import("pg_publication.zig");
+        try server.postWithBodyLimit(publication.path, publication.max_transport_bytes, httpx.Handler.bind(self, metadataPgPublication));
+    }
+
     fn metadataPgPublication(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
         const publication = @import("pg_publication.zig");
         const outcome = routes.Routes.raft_mutation_outcome_header;
@@ -3002,6 +3142,11 @@ pub const MetadataHttpServer = struct {
             if (observed) |record| reply.record = record.value;
         }
         return ctx.json(reply);
+    }
+
+    pub fn registerChangefeedState(self: *MetadataHttpServer, server: *httpx.Server) !void {
+        const feeds = @import("../api/changefeed_metadata.zig");
+        try server.postWithBodyLimit(feeds.path, feeds.max_wire_bytes, httpx.Handler.bind(self, metadataChangefeedState));
     }
 
     fn metadataChangefeedState(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
@@ -3064,6 +3209,20 @@ pub const MetadataHttpServer = struct {
         request.ensureActive() catch |err| return metadataReadError(ctx, err);
         const capture = self.source.vtable.decision_admission orelse return ctx.status(503).text("decision admission unavailable");
         const result = capture(self.source.ptr, parsed.value, request) catch |err| return metadataReadError(ctx, err);
+        request.ensureActive() catch |err| return metadataReadError(ctx, err);
+        return ctx.json(result);
+    }
+
+    fn metadataRaftSnapshotPolicy(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
+        applyRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
+        const body = (try ctx.body()) orelse "";
+        var parsed = std.json.parseFromSlice(struct { group_id: u64 }, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid snapshot group");
+        defer parsed.deinit();
+        if (!@import("antfly_local_sources").common_group_ids.isDataGroupId(parsed.value.group_id)) return ctx.status(400).text("invalid snapshot group");
+        const read = self.source.vtable.raft_snapshot_policy orelse return ctx.status(503).text("snapshot policy unavailable");
+        const request = requestContext(ctx);
+        request.ensureActive() catch |err| return metadataReadError(ctx, err);
+        const result = read(self.source.ptr, parsed.value.group_id, request) catch |err| return metadataReadError(ctx, err);
         request.ensureActive() catch |err| return metadataReadError(ctx, err);
         return ctx.json(result);
     }
@@ -3262,6 +3421,8 @@ pub const MetadataHttpServer = struct {
             else
                 try self.source.adminSnapshot();
             defer self.source.freeAdminSnapshot(&snapshot);
+            // Negotiate once, before freezing the bytes for every page of this transfer.
+            runtime_status_protocol.projectSnapshotProfile(&snapshot.status, ctx.header(runtime_status_protocol.snapshot_profile_header));
             const bytes = try snapshot_transfer.encodeAdminBounded(self.alloc, &snapshot, transfer.snapshot_limit);
             errdefer self.alloc.free(bytes);
             try requestContext(ctx).ensureActive();
@@ -3391,6 +3552,10 @@ pub const MetadataHttpServer = struct {
     }
 
     fn metadataMutationError(ctx: *httpx.Context, err: anyerror) !httpx.Response {
+        if (err == error.InvalidTableDefinitionReplacement) {
+            try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_proposed);
+            return ctx.status(400).text("invalid table definition replacement");
+        }
         if (err == error.IndexReferencedByAlias or err == error.IndexAliasGraphConflict or err == error.PrivacyManagedGraph or err == error.PrivacyUnknownArtifactSource) {
             try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_proposed);
             return ctx.status(409).text(@errorName(err));
@@ -3735,6 +3900,7 @@ pub const MetadataHttpServer = struct {
             .supports_upsert_node = self.source.vtable.upsert_node != null,
             .supports_upsert_store = self.source.vtable.upsert_store != null,
             .supports_report_store_status = self.source.vtable.report_store_status != null,
+            .reconciles_drains = self.source.reconciles_drains,
             .supports_request_shutdown = self.source.vtable.request_node_shutdown != null,
             .supports_cancel_shutdown = self.source.vtable.cancel_node_shutdown != null,
             .supports_finalize_shutdown = self.source.vtable.finalize_node_shutdown != null,
@@ -4053,6 +4219,10 @@ pub const MetadataHttpServer = struct {
 
     pub fn registerTableDefinitionMutations(self: *MetadataHttpServer, server: *httpx.Server) !void {
         const path = routes.Routes.internal_tables_prefix ++ ":table_name";
+        try server.post(
+            path ++ routes.Routes.internal_table_replication_sources_infix ++ ":source_ordinal" ++ routes.Routes.internal_table_reseed_exact_cutover_suffix,
+            httpx.Handler.bind(self, metadataReseedReplicationSourceExactCutover),
+        );
         try server.put(path ++ routes.Routes.internal_table_definition_suffix, httpx.Handler.bind(self, metadataReplaceTableDefinition));
         try server.put(path ++ routes.Routes.internal_table_definition_stamped_suffix, httpx.Handler.bind(self, metadataReplaceTableDefinitionStamped));
         try server.put(path ++ routes.Routes.internal_table_schema_suffix, httpx.Handler.bind(self, metadataUpdateTableSchema));
@@ -4064,6 +4234,9 @@ pub const MetadataHttpServer = struct {
         const index_path = path ++ routes.Routes.internal_table_indexes_infix ++ ":index_name";
         try server.put(index_path, httpx.Handler.bind(self, metadataCreateTableIndex));
         try server.delete(index_path, httpx.Handler.bind(self, metadataDropTableIndex));
+        const enrichment_path = path ++ routes.Routes.internal_table_enrichments_infix ++ ":enrichment_name";
+        try server.put(enrichment_path, httpx.Handler.bind(self, metadataPutTableEnrichment));
+        try server.delete(enrichment_path, httpx.Handler.bind(self, metadataDeleteTableEnrichment));
     }
 
     pub fn registerTableLifecycleMutations(self: *MetadataHttpServer, server: *httpx.Server) !void {
@@ -4148,7 +4321,7 @@ pub const MetadataHttpServer = struct {
                 forwarded.value.table_name,
                 create_request.?,
             ),
-            .drop_table => try self.executeMetadataDropTableForwarded(ctx, forwarded_request, forwarded.value.table_name),
+            .drop_table => try self.executeMetadataDropTable(ctx, forwarded_request, forwarded.value.table_name),
         };
         if (response.status.code >= 200 and response.status.code < 300) {
             try response.headers.set(
@@ -4186,6 +4359,7 @@ pub const MetadataHttpServer = struct {
         self.tableOperations().create(ctx.allocator, request_context, table_name, request) catch |err| switch (err) {
             error.TableAlreadyExists => return ctx.status(409).text("table already exists"),
             error.InvalidCreateTableRequest, error.UnsupportedCreateTableRequest, error.InvalidArgument => return ctx.status(400).text("invalid create table request"),
+            error.ManagedPrimaryKeyPolicyUnavailable => return ctx.status(501).text("managed primary key policies are unavailable on this server"),
             error.ObjectTablePlacementUnsupported => return ctx.status(400).text("object tables do not accept num_shards or replication sources"),
             error.ExternalTableReplicationSourcesUnsupported => return ctx.status(400).text(tables_api.external_table_replication_sources_error_message),
             error.InvalidTableStorageSettings, error.VectorStoreRequiresLocalSingleShardTable => return ctx.status(400).text("vector_store requires a fresh local single-shard standalone table without replication"),
@@ -4262,38 +4436,13 @@ pub const MetadataHttpServer = struct {
         ) catch |err| switch (err) {
             error.TableNotFound => return ctx.status(404).text("table not found"),
             error.TableTransitionActive => return ctx.status(409).text("table transition active"),
-            error.ExtensionOwnedObject => {
-                try ctx.setHeader(
-                    routes.Routes.table_mutation_error_header,
-                    routes.Routes.table_mutation_error_extension_owned,
-                );
-                return ctx.status(409).text("table is owned by an extension");
-            },
-            error.UnsupportedOperation => return ctx.status(405).text("unsupported operation"),
-            else => return metadataMutationError(ctx, err),
-        };
-        defer result.deinit(ctx.allocator);
-        return ctx.json(.{
-            .table_id = result.table_id,
-            .expected_transition_generation = result.expected_transition_generation,
-            .cleanup = "replica_catalog_retirement_v1",
-        });
-    }
-
-    fn executeMetadataDropTableForwarded(
-        self: *MetadataHttpServer,
-        ctx: *httpx.Context,
-        request_context: operation.RequestContext,
-        table_name: []const u8,
-    ) !httpx.Response {
-        var result = self.source.dropTableExactWithContext(
-            ctx.allocator,
-            request_context,
-            table_name,
-        ) catch |err| switch (err) {
-            error.TableNotFound => return ctx.status(404).text("table not found"),
-            error.TableTransitionActive => return ctx.status(409).text("table transition active"),
-            error.ExtensionOwnedObject => {
+            // Both checks run in captureTableDropAdmission before submission.
+            error.ConstraintRetirementRequired, error.ExtensionOwnedObject => {
+                try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_proposed);
+                if (err == error.ConstraintRetirementRequired) {
+                    try ctx.setHeader(routes.Routes.table_mutation_error_header, routes.Routes.table_mutation_error_constraint_retirement);
+                    return ctx.status(409).text("constraint retirement required");
+                }
                 try ctx.setHeader(
                     routes.Routes.table_mutation_error_header,
                     routes.Routes.table_mutation_error_extension_owned,
@@ -4352,6 +4501,11 @@ pub const MetadataHttpServer = struct {
         ) catch |err| switch (err) {
             error.TableNotFound => return ctx.status(404).text("table not found"),
             error.SchemaVersionChanged, error.TableGenerationChanged => return ctx.status(409).text("schema version changed"),
+            error.ForeignKeyGenerationPublicationRequired => {
+                try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_proposed);
+                try ctx.setHeader(routes.Routes.table_mutation_error_header, routes.Routes.table_mutation_error_fk_publication);
+                return ctx.status(409).text("foreign key generation publication required");
+            },
             error.SchemaInUse => return ctx.status(409).text("prepared transactions still use the current storage mode; resolve them before changing it"),
             error.TableTransitionActive => return ctx.status(409).text("table transition active"),
             error.ExtensionOwnedObject => return ctx.status(405).text("method not allowed"),
@@ -4562,16 +4716,20 @@ pub const MetadataHttpServer = struct {
     }
 
     fn metadataReseedReplicationSourceExactCutover(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
-        const table_name = requiredParam(ctx, "table_name") catch return ctx.status(400).text("invalid table name");
+        const raw_table = requiredParam(ctx, "table_name") catch return ctx.status(400).text("invalid table name");
+        const table_name = http_route_helpers.decodePercentEncodedPathComponentAlloc(ctx.allocator, raw_table) catch return ctx.status(400).text("invalid table name");
+        defer ctx.allocator.free(table_name);
         const raw_source_ordinal = requiredParam(ctx, "source_ordinal") catch return ctx.status(400).text("invalid replication source");
         const source_ordinal = std.fmt.parseInt(u32, raw_source_ordinal, 10) catch return ctx.status(400).text("invalid replication source");
         var result = self.tableOperations().reseedExactCutover(ctx.allocator, requestContext(ctx), table_name, source_ordinal) catch |err| return switch (err) {
+            error.StoredDestinationAuthorizationRevoked => ctx.status(403).text("replication destination authorization revoked"),
             error.TableNotFound, error.UnknownReplicationSource => ctx.status(404).text("not found"),
             error.InvalidReplicationSourceConfig, error.UnsupportedReplicationSource => ctx.status(400).text("invalid replication source"),
             error.TableGenerationChanged => ctx.status(409).text("table generation changed"),
             error.TableTransitionActive => ctx.status(409).text("table transition active"),
             error.UnsupportedOperation => ctx.status(405).text("unsupported operation"),
-            else => metadataReadError(ctx, err),
+            error.SourcePayloadStorageUnavailable => ctx.status(503).text("source payload storage unavailable"),
+            else => metadataMutationError(ctx, err),
         };
         defer result.deinit(ctx.allocator);
         _ = ctx.status(202);
@@ -5436,23 +5594,12 @@ fn reseedReplicationSourceExactCutoverForService(
     var snapshot = try svc.adminSnapshot();
     defer svc.freeAdminSnapshot(&snapshot);
     const table = findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
-    var updated = try cloneTableWithReseededExactCutoverSource(alloc, table.*, source_ordinal);
-    const unsealed = updated.table.replication_sources_json;
-    defer alloc.free(unsealed);
+    const updated = try prepareReseededTable(alloc, table.*, source_ordinal, svc.destination_authorizer);
+    defer alloc.free(updated.table.replication_sources_json);
     errdefer {
         alloc.free(updated.slot_name);
         alloc.free(updated.publication_name);
     }
-    const authorization = @import("antfly_local_sources").api_stored_destination_authorization;
-    updated.table.replication_sources_json = try authorization.resealReplicationSourceReplacementAlloc(
-        alloc,
-        table.replication_sources_json,
-        unsealed,
-        source_ordinal,
-        table.name,
-        svc.destination_authorizer,
-    );
-    defer alloc.free(updated.table.replication_sources_json);
     // The hosted worker must be able to advance retirement while the
     // request waits. Hold its mutex only for the catalog publication.
     if (comptime ServiceType == service.MetadataHttpService) {
@@ -5472,11 +5619,39 @@ fn reseedReplicationSourceExactCutoverForService(
     };
 }
 
-const ReseededTable = struct {
+pub const ReseededTable = struct {
     table: metadata_table_manager.TableRecord,
     slot_name: []u8,
     publication_name: []u8,
 };
+
+pub fn prepareReseededTable(
+    a: std.mem.Allocator,
+    table: metadata_table_manager.TableRecord,
+    ordinal: u32,
+    authorizer: ?@import("antfly_local_sources").api_stored_destination_authorization.Authorizer,
+) !ReseededTable {
+    // The Iceberg WAL binds a table to one source epoch. Rotating the
+    // provider first would strand its replacement snapshot behind that cut.
+    if (table.storage.engine == .object) return error.UnsupportedOperation;
+    const updated = try cloneTableWithReseededExactCutoverSource(a, table, ordinal);
+    const unsealed = updated.table.replication_sources_json;
+    defer a.free(unsealed);
+    errdefer {
+        a.free(updated.slot_name);
+        a.free(updated.publication_name);
+    }
+    var sealed = updated;
+    sealed.table.replication_sources_json = try @import("antfly_local_sources").api_stored_destination_authorization.resealReplicationSourceReplacementAlloc(
+        a,
+        table.replication_sources_json,
+        unsealed,
+        ordinal,
+        table.name,
+        authorizer,
+    );
+    return sealed;
+}
 
 fn cloneTableWithReseededExactCutoverSource(
     alloc: std.mem.Allocator,
@@ -5751,6 +5926,57 @@ fn findActiveSplitForSource(
         }
     }
     return null;
+}
+
+pub fn prepareSplitIntent(snapshot: *const metadata_api.AdminSnapshot, table_name: []const u8, req: SplitRequest) !?metadata_table_manager.SplitIntent {
+    return prepareSplitIntentWithPolicy(snapshot, table_name, req, .stable);
+}
+
+fn splitDestinationSeed(snapshot: *const metadata_api.AdminSnapshot, table_id: u64, source: u64, active: ?metadata_transition_state.SplitTransitionRecord) !u64 {
+    // Admission increments the source epoch. A retry during an active
+    // attempt must derive the same destination even after that increment.
+    const attempt = if (active) |record| record.attempt_epoch else for (snapshot.ranges) |range| {
+        if (range.group_id == source and range.table_id == table_id)
+            break std.math.add(u64, range.split_attempt_epoch, 1) catch return error.SplitAttemptEpochExhausted;
+    } else return error.RangeNotFound;
+    // A revoked genesis permanently reserves its group ID. Bind the
+    // allocation to the table and source as well as the attempt so that
+    // dropping and recreating a table cannot resurrect its destination.
+    var identity: [24]u8 = undefined;
+    std.mem.writeInt(u64, identity[0..8], table_id, .little);
+    std.mem.writeInt(u64, identity[8..16], source, .little);
+    std.mem.writeInt(u64, identity[16..24], attempt, .little);
+    return std.hash.Wyhash.hash(0x53504c47, &identity);
+}
+
+pub fn prepareSplitIntentWithPolicy(
+    snapshot: *const metadata_api.AdminSnapshot,
+    table_name: []const u8,
+    req: SplitRequest,
+    policy: enum { stable, per_attempt },
+) !?metadata_table_manager.SplitIntent {
+    const table = findTableByName(snapshot, table_name) orelse return error.TableNotFound;
+    const source_group_id = req.source_group_id orelse findRangeForKey(snapshot.ranges, table.table_id, req.split_key) orelse return error.RangeNotFound;
+    try group_ids.requireDataGroupId(source_group_id);
+    try validateSplitDocIdentityCompatibility(snapshot, source_group_id);
+    const active_split = findActiveSplitForSource(snapshot.split_transitions, source_group_id);
+    const destination_group_id = req.destination_group_id orelse deriveGroupId(table_name, req.split_key, switch (policy) {
+        .stable => 0x53504c47,
+        .per_attempt => try splitDestinationSeed(snapshot, table.table_id, source_group_id, active_split),
+    }, source_group_id);
+    try group_ids.requireDataGroupId(destination_group_id);
+    const transition_id = req.transition_id orelse deriveTransitionId(table_name, req.split_key, 0x53504c54);
+    if (active_split) |active| {
+        if (splitRequestMatches(active, transition_id, source_group_id, destination_group_id, req.split_key)) return null;
+        return error.SplitInProgress;
+    }
+    return .{
+        .transition_id = transition_id,
+        .table_id = table.table_id,
+        .source_group_id = source_group_id,
+        .destination_group_id = destination_group_id,
+        .split_key = req.split_key,
+    };
 }
 
 fn splitRequestMatches(
@@ -6139,12 +6365,81 @@ fn expectCatalogAdministrativeGrants(calls: []const @import("../system_catalog/s
     }
 }
 
+test "transaction session catalog access requires a body-bound administrative grant" {
+    try expectCatalogAdministrativeGrants(&.{
+        .{ .transaction_session_read = .{ .selection = .epoch } },
+        .{ .transaction_session_compare = .{
+            .identity = .{ .group = 1, .incarnation = @splat('1') },
+            .frame = "c2Vzc2lvbg",
+        } },
+    });
+}
+
 test "sequence catalog HTTP grants bind exact bodies and keep status reads nonmutating" {
     const Call = @import("../system_catalog/server_call.zig").Call;
     const sequence = @import("../system_catalog/sequence_catalog.zig");
     const request: sequence.Mutation = .{ .admission = .{ .nonce = @splat(1), .head = 0 }, .target = .{ .table = "counter" }, .namespace_id = 2, .incarnation = @splat(7), .operation = .{ .create = .{ .options = .{} } } };
     const counter: sequence.CounterRequest = .{ .target = request.target, .namespace_id = 2, .sequence_id = 41, .incarnation = request.incarnation, .request = .{ .expected = .{ .generation = 1, .revision = 1, .last_value = 1, .is_called = false }, .request_id = @splat(1), .operation = .reserve } };
     try expectCatalogAdministrativeGrants(&[_]Call{ .sql_sequence_prepare, .{ .sql_sequence_snapshot = .{ .targets = &.{request.target} } }, .{ .sql_sequence_admission_head = {} }, .{ .sql_sequence_mutate = request }, .{ .sql_sequence_outcome = request }, .{ .sql_sequence_counter_mutate = counter }, .{ .sql_sequence_counter_outcome = counter } });
+}
+
+test "managed table file reservations require exact administrative HTTP authority" {
+    const wire = @import("managed_table_file.zig");
+    const Call = @import("../system_catalog/server_call.zig").Call;
+    // This fixture tests the transport independently of storage admission.
+    var plan = std.mem.zeroes(wire.Plan);
+    plan.identity.metadata_incarnation = "11111111111111111111111111111111".*;
+    plan.group.metadata_incarnation = plan.identity.metadata_incarnation;
+    const reserve: Call = .{ .managed_table_file = .{ .reserve = plan } };
+    try std.testing.expect(reserve.requiresAdministrativeGrant() and reserve.isMutation());
+    const birth: Call = .{ .reserve_managed_table = std.mem.zeroes(@import("managed_table_birth.zig").Request) };
+    try std.testing.expect(birth.requiresAdministrativeGrant() and birth.isMutation());
+    const cohort: Call = .{ .admit_managed_replica_cohort = std.mem.zeroes(@import("managed_replica_cohort.zig").Cohort) };
+    try std.testing.expect(cohort.requiresAdministrativeGrant() and cohort.isMutation());
+    const assemble: Call = .{ .assemble_managed_replica_cohort = .{ .range_group = 7, .policy_id = @splat(1) } };
+    try std.testing.expect(assemble.requiresAdministrativeGrant() and assemble.isMutation());
+    const reserve_files: Call = .{ .reserve_managed_cohort_files = .{ .range_group = 7, .policy_id = @splat(1) } };
+    try std.testing.expect(reserve_files.requiresAdministrativeGrant() and reserve_files.isMutation());
+    const advance_table: Call = .{ .advance_managed_table = .{ .enrollment = .{ .target = .{ .table = "records" }, .policy_id = @splat(1) } } };
+    try std.testing.expect(advance_table.requiresAdministrativeGrant() and advance_table.isMutation());
+    const readiness: Call = .{ .managed_table_readiness = .{ .table_id = 7, .policy_id = @splat(1) } };
+    try std.testing.expect(readiness.requiresAdministrativeGrant() and !readiness.isMutation());
+    const enrollment: Call = .{ .managed_table_enrollment_status = .{ .target = .{ .table = "records" }, .policy_id = @splat(1) } };
+    try std.testing.expect(enrollment.requiresAdministrativeGrant() and !enrollment.isMutation());
+    const seal: Call = .{ .seal_managed_table = .{ .table_id = 7, .policy_id = @splat(1), .catalog_epoch = 2, .ranges = 1, .copies = 3, .installation = @splat(2), .evidence = @splat(3) } };
+    try std.testing.expect(seal.requiresAdministrativeGrant() and seal.isMutation());
+    const point: Call = .{ .managed_table_point_route = .{ .target = .{ .table = "records" }, .key_hex = "80" } };
+    try std.testing.expect(point.requiresAdministrativeGrant() and !point.isMutation());
+    const range_plan: Call = .{ .managed_table_range_plan = .{
+        .target = .{ .table = "records" },
+        .sql_principal = .{ .kind = .user, .instance = @splat(1) },
+    } };
+    try std.testing.expect(range_plan.requiresAdministrativeGrant() and !range_plan.isMutation());
+    const advance: Call = .{ .advance_managed_table_grants = .{ .table_id = 7, .policy_id = @splat(1), .installation = @splat(2), .expected_revision = 1 } };
+    try std.testing.expect(advance.requiresAdministrativeGrant() and advance.isMutation());
+    const publish: Call = .{ .publish_managed_table = .{ .table_id = 7, .policy_id = @splat(1), .installation = @splat(2) } };
+    try std.testing.expect(publish.requiresAdministrativeGrant() and publish.isMutation());
+    try expectCatalogAdministrativeGrants(&.{ reserve, birth, cohort, assemble, reserve_files, advance_table, readiness, enrollment, seal, point, range_plan, advance, publish });
+    const ack: Call = .{ .managed_table_file = .{ .acknowledge = .{ .plan = plan, .installed = .{ .mldsa87 = @splat(0), .file = .{ .file_id = @splat(1), .tag = @splat(2) }, .root = .{ .identity = plan.identity, .authority = .{ .raft = 1 }, .reporter_incarnation = 1, .root_generation = 1, .signature = @splat(0) } } } } };
+    try std.testing.expect(ack.isMutation() and !ack.requiresAdministrativeGrant());
+    const bootstrap: Call = .{ .managed_raft_bootstrap_ticket = std.mem.zeroes(wire.TicketRequest) };
+    try std.testing.expect(!bootstrap.isMutation() and !bootstrap.requiresAdministrativeGrant());
+}
+
+test "store-root PQ pin lookup requires exact administrative HTTP authority" {
+    const Identity = @import("store_root_enrollment.zig").Identity;
+    const first: Identity = .{
+        .metadata_incarnation = "11111111111111111111111111111111".*,
+        .node_id = 2,
+        .store_id = 3,
+        .root_incarnation = 7,
+        .public_key = @splat(1),
+    };
+    var second = first;
+    second.node_id = 4;
+    second.store_id = 5;
+    second.root_incarnation = 8;
+    try expectCatalogAdministrativeGrants(&.{.{ .store_root_pq_pins = .{ first, second } }});
 }
 
 test "SQL scope retirement population preparation requires exact administrative HTTP authority" {
@@ -6528,9 +6823,14 @@ test "system catalog read identity avoids diagnostic inventories and fences repl
         }
         try std.testing.expectEqual(prior_reads, fixture.reads);
         try std.testing.expectEqual(prior_submits + 1, fixture.schema_submits);
-        for ([_]anyerror{ error.CatalogOccupancyNotReady, error.MetadataMutationOutcomeUnknown }, 0..) |err, index| {
-            fixture.schema_error = err;
-            fixture.schema_effect = index == 1;
+        for ([_]struct { failure: anyerror, submitted: bool }{
+            .{ .failure = error.CatalogOccupancyNotReady, .submitted = false },
+            .{ .failure = error.MetadataMutationOutcomeUnknown, .submitted = true },
+            .{ .failure = error.MetadataSnapshotHeadMismatch, .submitted = false },
+            .{ .failure = error.MetadataSnapshotHeadMismatch, .submitted = true },
+        }) |case| {
+            fixture.schema_error = case.failure;
+            fixture.schema_effect = case.submitted;
             var req = try httpx.Request.init(alloc, .POST, routes.Routes.internal_schema_validation);
             defer req.deinit();
             try req.setBody(command);
@@ -6544,8 +6844,8 @@ test "system catalog read identity avoids diagnostic inventories and fences repl
             defer ctx.deinit();
             var response = try server.metadataSchemaValidation(&ctx);
             defer response.deinit();
-            try std.testing.expectEqual(system_catalog.httpStatus(err), response.status.code);
-            try std.testing.expectEqualStrings(if (index == 0) routes.Routes.raft_mutation_outcome_not_proposed else routes.Routes.raft_mutation_outcome_unknown, response.headers.get(routes.Routes.raft_mutation_outcome_header).?);
+            try std.testing.expectEqual(if (case.submitted) system_catalog.httpStatus(case.failure) else @as(u16, 503), response.status.code);
+            try std.testing.expectEqualStrings(if (!fixture.schema_effect) routes.Routes.raft_mutation_outcome_not_proposed else routes.Routes.raft_mutation_outcome_unknown, response.headers.get(routes.Routes.raft_mutation_outcome_header).?);
         }
         fixture.schema_error = null;
         fixture.schema_effect = false;
@@ -7204,7 +7504,8 @@ test "metadata http server preserves extension-owned table drop conflicts" {
 
         fn freeAdminSnapshot(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
 
-        pub fn dropTable(_: *anyopaque, _: std.mem.Allocator, _: []const u8) !void {
+        pub fn dropTable(_: *anyopaque, _: std.mem.Allocator, name: []const u8) !void {
+            if (std.mem.eql(u8, name, "parent")) return error.ConstraintRetirementRequired;
             return error.ExtensionOwnedObject;
         }
 
@@ -7248,6 +7549,13 @@ test "metadata http server preserves extension-owned table drop conflicts" {
         routes.Routes.table_mutation_error_extension_owned,
         drop_table_resp.headers.get(routes.Routes.table_mutation_error_header).?,
     );
+
+    const parent = [_]httpx.RouteParam{.{ .name = "table_name", .value = "parent" }};
+    var blocked = try server.executeTypedHandlerForTest(.DELETE, "/internal/v1/tables/parent", &parent, MetadataHttpServer.metadataDropTable);
+    defer blocked.deinit();
+    try std.testing.expectEqual(@as(u16, 409), blocked.status.code);
+    try std.testing.expectEqualStrings(routes.Routes.table_mutation_error_constraint_retirement, blocked.headers.get(routes.Routes.table_mutation_error_header).?);
+    try std.testing.expectEqualStrings(routes.Routes.raft_mutation_outcome_not_proposed, blocked.headers.get(routes.Routes.raft_mutation_outcome_header).?);
 }
 
 test "index alias metadata http server replaces a table definition through compare-and-swap" {
@@ -9432,13 +9740,13 @@ test "metadata http server accepts reseed exact cutover route" {
     var source = FakeSource{};
     var server = MetadataHttpServer.init(std.testing.allocator, .{}, source.iface());
     const reseed_params = [_]httpx.RouteParam{
-        .{ .name = "table_name", .value = "docs" },
+        .{ .name = "table_name", .value = "table%3Adocs" },
         .{ .name = "source_ordinal", .value = "1" },
     };
-    var resp = try server.executeTypedHandlerForTest(.POST, "/internal/v1/tables/docs/replication-sources/1/reseed-exact-cutover", &reseed_params, MetadataHttpServer.metadataReseedReplicationSourceExactCutover);
+    var resp = try server.executeTypedHandlerForTest(.POST, "/internal/v1/tables/table%3Adocs/replication-sources/1/reseed-exact-cutover", &reseed_params, MetadataHttpServer.metadataReseedReplicationSourceExactCutover);
     defer resp.deinit();
     try std.testing.expectEqual(@as(u16, 202), resp.status.code);
-    try std.testing.expectEqualStrings("docs", source.reseed_table_name.?);
+    try std.testing.expectEqualStrings("table:docs", source.reseed_table_name.?);
     try std.testing.expectEqual(@as(u32, 1), source.reseed_source_ordinal.?);
     try std.testing.expect(std.mem.indexOf(u8, resp.body.?, "\"slot_name\":\"fresh_slot\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, resp.body.?, "\"publication_name\":\"fresh_pub\"") != null);
@@ -9740,7 +10048,7 @@ test "public execution routing budgets translate the ingress executor clock" {
     try std.testing.expectError(error.DeadlineExceeded, MetadataHttpServer.privacyPolicyRequestContext(&ctx));
 }
 
-test "SQL pgwire native metadata handler distinguishes preflight from accepted failures" {
+test "SQL pgwire native metadata system catalog distinguishes preflight from accepted failures" {
     const a = std.testing.allocator;
     const Fixture = struct {
         mode: enum { preflight, accepted, not_applied } = .preflight,
@@ -9755,33 +10063,75 @@ test "SQL pgwire native metadata handler distinguishes preflight from accepted f
             const fixture: *@This() = @ptrCast(@alignCast(ptr));
             if (fixture.mode != .preflight) context.markSQLSubmission();
             if (fixture.mode == .not_applied) return error.MetadataMutationNotApplied;
+            if (fixture.mode == .preflight) return error.MetadataSnapshotUnavailable;
             return error.DeadlineExceeded;
         }
     };
     var fixture: Fixture = .{};
-    var server = MetadataHttpServer.init(a, .{}, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .admin_snapshot = Fixture.snapshot, .free_admin_snapshot = Fixture.freeSnapshot, .system_catalog = Fixture.catalog } });
-    const body = try std.json.Stringify.valueAlloc(a, @import("../system_catalog/server_call.zig").Call{ .mutate = .{ .mutation = .{ .action = .create, .kind = .database, .name = "submission" } } }, .{});
-    defer a.free(body);
-    for ([_]@FieldType(Fixture, "mode"){ .preflight, .accepted, .not_applied }) |mode| {
-        fixture.mode = mode;
-        var request = try httpx.Request.init(a, .POST, "/internal/v1/system-catalog");
-        defer request.deinit();
-        try request.setBody(body);
-        try request.headers.append(routes.Routes.raft_mutation_remaining_ms_header, "5000");
-        try request.headers.append(routes.Routes.raft_mutation_forwards_remaining_header, "0");
-        try request.headers.append(routes.Routes.raft_mutation_campaign_allowed_header, "false");
-        var context = httpx.Context.init(a, std.testing.io, &request);
-        defer context.deinit();
-        var response = try server.metadataSystemCatalog(&context);
-        defer response.deinit();
-        try std.testing.expect(response.status.code >= 400);
-        if (mode == .not_applied) try std.testing.expectEqual(@as(u16, 503), response.status.code);
-        const outcome = switch (mode) {
-            .preflight => routes.Routes.raft_mutation_outcome_not_proposed,
-            .accepted => routes.Routes.raft_mutation_outcome_unknown,
-            .not_applied => routes.Routes.raft_mutation_outcome_not_applied,
-        };
-        try std.testing.expectEqualStrings(outcome, response.headers.get(routes.Routes.raft_mutation_outcome_header).?);
+    const Call = @import("../system_catalog/server_call.zig").Call;
+    const authority = @import("../system_catalog/setting_authority.zig");
+    const secret = "sql-submission-fixture-secret";
+    const issuer = "sql-submission-fixture";
+    var server = MetadataHttpServer.init(a, .{ .setting_authority_secret = secret, .setting_authority_issuer = issuer }, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .admin_snapshot = Fixture.snapshot, .free_admin_snapshot = Fixture.freeSnapshot, .system_catalog = Fixture.catalog } });
+    const calls = [_]Call{
+        .{ .transaction_session_compare = .{ .identity = .{ .group = 1, .incarnation = @splat('1') }, .frame = "c2Vzc2lvbg" } },
+        .{ .sql_lock_mutate = .{
+            .admission = .{ .nonce = @splat(1), .head = 0 },
+            .incarnation = @splat(2),
+            .standalone = false,
+            .database = 1,
+            .actor = .{ .session_user = .bootstrap, .credential = "" },
+            .backend = .{ .incarnation = @splat(2), .id = @splat(3), .fence = 1 },
+            .operation = .close_step,
+        } },
+        .{ .sql_prepared_mutate = .{
+            .admission = .{ .nonce = @splat(1), .head = 0 },
+            .incarnation = @splat(2),
+            .database_id = 1,
+            .actor = .{ .session_user = .bootstrap, .credential = "" },
+            .operation = .{ .acknowledge_receipt = .{
+                .owner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(3), .admission_digest = @splat(4), .expires_at_unix_ns = 10 },
+                .txn_id = @splat(5),
+            } },
+        } },
+        .{ .mutate = .{ .mutation = .{ .action = .create, .kind = .database, .name = "submission" } } },
+        .{ .sql_type_mutate = .{
+            .admission = .{ .nonce = @splat(1), .head = 0 },
+            .target = .{ .table = "submission_enum" },
+            .namespace_id = 2,
+            .incarnation = @splat(7),
+            .operation = .{ .create_enum = .{ .labels = &.{"open"}, .owner = .auth_disabled } },
+        } },
+    };
+    for (calls) |call| {
+        const body = try std.json.Stringify.valueAlloc(a, call, .{});
+        defer a.free(body);
+        const now: i64 = @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s));
+        const grant = try authority.sign(a, secret, issuer, .admin, body, now);
+        defer a.free(grant);
+        for ([_]@FieldType(Fixture, "mode"){ .preflight, .accepted, .not_applied }) |mode| {
+            fixture.mode = mode;
+            var request = try httpx.Request.init(a, .POST, "/internal/v1/system-catalog");
+            defer request.deinit();
+            try request.setBody(body);
+            try request.headers.append(@import("../api/internal_service_auth.zig").header_name, "host-verified-service-token");
+            try request.headers.append(authority.header_name, grant);
+            try request.headers.append(routes.Routes.raft_mutation_remaining_ms_header, "5000");
+            try request.headers.append(routes.Routes.raft_mutation_forwards_remaining_header, "0");
+            try request.headers.append(routes.Routes.raft_mutation_campaign_allowed_header, "false");
+            var context = httpx.Context.init(a, std.testing.io, &request);
+            defer context.deinit();
+            var response = try server.metadataSystemCatalog(&context);
+            defer response.deinit();
+            try std.testing.expect(response.status.code >= 400);
+            if (mode == .not_applied) try std.testing.expectEqual(@as(u16, 503), response.status.code);
+            const outcome = switch (mode) {
+                .preflight => routes.Routes.raft_mutation_outcome_not_proposed,
+                .accepted => routes.Routes.raft_mutation_outcome_unknown,
+                .not_applied => routes.Routes.raft_mutation_outcome_not_applied,
+            };
+            try std.testing.expectEqualStrings(outcome, response.headers.get(routes.Routes.raft_mutation_outcome_header).?);
+        }
     }
 }
 

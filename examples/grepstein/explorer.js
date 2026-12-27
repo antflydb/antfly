@@ -176,6 +176,14 @@ function pageView(info, url, offset, transcript, version, evidenceMarks) {
           text.textContent = data.text;
           text.className = "quote lines";
         }
+        if (!signal.aborted && admin && data.retained_literal) {
+          const prior = data.retained_literal;
+          more.append(element("strong", "Indexed text retained from " + prior.artifact + " generation " + prior.generation));
+          more.append(element("p", prior.literal_disagreement ?
+            "The readings disagree. Compare both with the original before verifying the full transcript." :
+            "The new reader omitted text. Check the retained transcript against the original."));
+          more.append(element("pre", "New reading · excluded from search\n" + prior.candidate_text));
+        }
         if (!signal.aborted && admin && data.review_evidence) {
           const evidence = data.review_evidence;
           more.append(element("strong", "Unverified OCR suggestions"));
@@ -185,6 +193,11 @@ function pageView(info, url, offset, transcript, version, evidenceMarks) {
             const [x, y, right, bottom] = candidate.box;
             const full = x === 0 && y === 0 && right === evidence.width && bottom === evidence.height;
             more.append(element("small", full ? "Full-page transcription" : "Crop [" + candidate.box.join(", ") + "]"));
+            if (candidate.detail) {
+              const d = candidate.detail;
+              more.append(element("small", "Read at " + d.dpi + " dpi · " + d.width + " × " + d.height + " · " + d.rotation_ccw + "° CCW"));
+              if (d.code128) more.append(element("p", "Code 128 " + d.code128 + (d.corroborated ? " · matches reading" : " · check against original")));
+            }
             more.append(element("pre", candidate.text));
           }
         }

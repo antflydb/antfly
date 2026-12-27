@@ -34,7 +34,7 @@ Topology and persistence are independent choices. A deployment mode answers whic
 | --- | --- |
 | `lite` | One portable `.aflite` file with a single writable owner, on Antfly's native page engine. No Raft; durability is the `fsync` policy. |
 | `local` | A directory per node. Shards use Antfly's native LSM tree: sorted runs (`runs/<id>.tbl`) plus a manifest, with background flush and compaction. |
-| `object` | S3-compatible (including R2) or GCS object storage, with separate lanes for WAL, manifests, artifacts, and catalog. |
+| `object` | S3-compatible (including R2), GCS, or Azure Blob object storage, with separate lanes for WAL, manifests, artifacts, and catalog. |
 
 Switching a running deployment between engines is a migration, never a config toggle. Fresh local, single-shard standalone tables without replication keep source embeddings in a separate vector store instead of the primary LSM. Design: [STORAGE.md](https://github.com/antflydb/antfly/blob/main/zig/STORAGE.md), [LITE.md](https://github.com/antflydb/antfly/blob/main/zig/LITE.md), [VECTOR_STORE.md](https://github.com/antflydb/antfly/blob/main/zig/VECTOR_STORE.md), [SERVERLESS.md](https://github.com/antflydb/antfly/blob/main/zig/SERVERLESS.md). The concept page for the single-file engine is [Antfly Lite](/docs/guides/lite).
 
@@ -151,7 +151,7 @@ Memory is governed per process. `ResourceManager` owns the physical budget share
 | Distributed | Multi-Raft replication for metadata and each shard, with quorum writes and online shard splits. |
 | Serverless (in progress) | Durable state in object storage, with stateless, replaceable compute. |
 
-- **Backups and restore.** Table and cluster backups go to local disk, S3, or GCS as content-addressed manifests and blobs, and incremental capture is supported. There is no point-in-time recovery or WAL archive; restore picks one backup manifest. Design: [BACKUPS.md](https://github.com/antflydb/antfly/blob/main/zig/BACKUPS.md), [HOT_STANDBY.md](https://github.com/antflydb/antfly/blob/main/zig/HOT_STANDBY.md).
+- **Backups and restore.** Table and cluster backups go to local disk, S3, GCS, or Azure Blob Storage as content-addressed manifests and blobs, and incremental capture is supported. There is no point-in-time recovery or WAL archive; restore picks one backup manifest. Design: [BACKUPS.md](https://github.com/antflydb/antfly/blob/main/zig/BACKUPS.md), [HOT_STANDBY.md](https://github.com/antflydb/antfly/blob/main/zig/HOT_STANDBY.md).
 - **Shard split and merge.** Automatic split and merge on `max_shard_size_bytes` (default 64 MiB) is opt-in: set the top-level node config `disable_shard_alloc: false`. Design: [DB.md: Shard Split Contract](https://github.com/antflydb/antfly/blob/main/zig/DB.md#shard-split-contract), [SCALING.md](https://github.com/antflydb/antfly/blob/main/zig/SCALING.md).
 - **Deployment automation.** Antfly exposes runtime and admin APIs for self-hosted automation. Hosted Kubernetes autoscaling and inference-pool orchestration are maintained in Colony.
 

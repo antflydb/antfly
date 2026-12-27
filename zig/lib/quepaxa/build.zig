@@ -22,6 +22,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/root.zig"),
         .target = b.standardTargetOptions(.{}),
         .optimize = b.standardOptimizeOption(.{}),
+        .strip = b.option(bool, "strip", "Strip debug information"),
     });
     b.step("test", "Run QuePaxa protocol contracts").dependOn(
         &b.addRunArtifact(b.addTest(.{ .root_module = module })).step,

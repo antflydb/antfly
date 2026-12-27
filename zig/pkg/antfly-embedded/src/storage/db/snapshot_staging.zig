@@ -18,6 +18,44 @@ const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
+/// A temporary database used while decoding a logical snapshot. Its files
+/// are never published. Closing the backend drains readers before the
+/// ephemeral keys are erased, even if directory cleanup subsequently fails.
+pub const ScratchDatabase = struct {
+    const lsm = @import("../lsm_backend.zig");
+    alloc: Allocator,
+    io: Io,
+    root: []u8,
+    scratch: *lsm.ScratchStorage,
+    backend: lsm.Backend,
+
+    pub fn open(alloc: Allocator, io: Io, parent: []const u8) !ScratchDatabase {
+        const root = try createRoot(alloc, io, parent, "portable-decoder");
+        errdefer alloc.free(root);
+        errdefer cleanup(io, root);
+        const scratch = try lsm.ScratchStorage.init(alloc, io);
+        errdefer scratch.deinit();
+        return .{
+            .alloc = alloc,
+            .io = io,
+            .root = root,
+            .scratch = scratch,
+            .backend = try lsm.Backend.open(alloc, root, .{
+                .storage = scratch.storage(),
+                .read_runtime = @import("../lsm_backend/storage_io.zig").ReadRuntime.init(io),
+            }),
+        };
+    }
+
+    pub fn deinit(self: *ScratchDatabase) void {
+        self.backend.close();
+        self.scratch.deinit();
+        cleanup(self.io, self.root);
+        self.alloc.free(self.root);
+        self.* = undefined;
+    }
+};
+
 /// Discard unpublished snapshot files even if cancellation is pending. Keep
 /// protection scoped to deletion so callers retain their cancellation state.
 pub fn cleanup(io: Io, root: []const u8) void {

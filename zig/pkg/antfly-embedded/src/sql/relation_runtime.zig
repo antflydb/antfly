@@ -1178,6 +1178,9 @@ fn Engine(comptime Context: type) type {
     return struct {
         const Self = @This();
         context: Context,
+        // Only managed inputs require the smaller decoded-page budget and
+        // streaming probe strategy. Ordinary encrypted runs can partition.
+        managed_plaintext: bool = false,
         cursors: []const catalog.Cursor,
         ordered_scan: ?usize = null,
         visited: usize = 0,
@@ -1463,6 +1466,16 @@ fn Engine(comptime Context: type) type {
             const left_ordered = try self.hasOrderedEffects(left);
             const right_ordered = try self.hasOrderedEffects(right);
             if (left_ordered != right_ordered) return right_ordered;
+            // A managed projection can contain a full private frame per row.
+            // Probe with that input so unmatched plaintext is discarded with
+            // its batch instead of being retained in the hash table.
+            if (left.operation == .scan and right.operation == .scan) {
+                if (self.context.binding.relation) |relation| {
+                    const left_private = relation.scans[left.operation.scan.index].table.managed_private_projections.len != 0;
+                    const right_private = relation.scans[right.operation.scan.index].table.managed_private_projections.len != 0;
+                    if (left_private != right_private) return right_private;
+                }
+            }
             // A native exact probe avoids opening source pages altogether.
             // Preserve that access path before comparing scan/build sizes;
             // scan-only estimates do not price index seeks or covering payloads.
@@ -1538,6 +1551,7 @@ fn Engine(comptime Context: type) type {
             query_buffer: []const []const Datum = &.{},
             query_buffer_index: usize = 0,
             unnest_values: ?[]const Datum = null,
+            armor_headers: ?@import("pgcrypto_armor.zig").HeaderIterator = null,
             unnest_index: usize = 0,
             unnest_count: usize = 0,
             set_entries: std.ArrayList(SetEntry) = .empty,
@@ -1783,6 +1797,18 @@ fn Engine(comptime Context: type) type {
             fn nextRowsBatch(self: *Iterator, a: Allocator, maximum: usize, failure: ?*?anyerror) anyerror!@import("execution_batch.zig").Batch {
                 var rows: std.ArrayList([]const Datum) = .empty;
                 var retained: usize = 0;
+                const limits = self.engine.context.limits;
+                var target = limits.retained_bytes / 32;
+                // Hidden comparison keys remain live until projection, even
+                // when the result contains only public IDs.
+                if (self.engine.managed_plaintext) target = @min(target, limits.page_bytes);
+                if (self.node.operation == .scan) {
+                    if (self.engine.context.binding.relation) |relation| {
+                        const scan = relation.scans[self.node.operation.scan.index];
+                        if (scan.table.managed_private_projections.len != 0)
+                            target = @min(target, limits.page_bytes);
+                    }
+                }
                 while (rows.items.len < maximum) {
                     const values = (self.nextDemand(a, maximum - rows.items.len) catch |err| blk: {
                         if (failure) |out| {
@@ -1797,7 +1823,7 @@ fn Engine(comptime Context: type) type {
                         retained +|= try operators.datumBytes(value);
                     }
                     try rows.append(a, owned);
-                    if (retained >= self.engine.context.limits.retained_bytes / 32) break;
+                    if (retained >= target) break;
                 }
                 return .{ .rows = rows.items };
             }
@@ -2063,11 +2089,17 @@ fn Engine(comptime Context: type) type {
                 defer self.batch_demand = previous;
                 return self.next(alloc);
             }
+            fn pollArmor(raw: ?*anyopaque) anyerror!void {
+                const engine: *Self = @ptrCast(@alignCast(raw.?));
+                try engine.checkpoint();
+            }
+
             fn nextUnnest(self: *Iterator, alloc: Allocator, function: @FieldType(@FieldType(binding.Node, "operation"), "unnest")) anyerror!?[]const Datum {
                 while (true) {
                     try self.engine.checkpoint();
                     if (self.unnest_values == null or self.unnest_index == self.unnest_count) {
                         self.unnest_values = null;
+                        self.armor_headers = null;
                         // Retention can consolidate arena blocks and allocate.
                         // Clear borrowed cells first and propagate failure,
                         // including on the final exhaustion pull.
@@ -2078,6 +2110,13 @@ fn Engine(comptime Context: type) type {
                         for (function.arrays, values) |program, *value| {
                             value.* = try self.engine.context.evaluate(self.arena.allocator(), program, input);
                             if (value.sql_null) continue;
+                            if (function.armor_headers) {
+                                if (value.value != .string) return error.InvalidSqlBackendResponse;
+                                var work: @import("numeric/value.zig").Context = .{ .alloc = self.arena.allocator(), .ptr = self.engine, .checkpoint = pollArmor };
+                                self.armor_headers = try @import("pgcrypto_armor.zig").HeaderIterator.init(value.value.string, &work);
+                                self.unnest_count = self.armor_headers.?.remaining;
+                                continue;
+                            }
                             const array = value.array orelse return error.InvalidSqlBackendResponse;
                             self.unnest_count = @max(self.unnest_count, array.cardinality());
                         }
@@ -2089,7 +2128,11 @@ fn Engine(comptime Context: type) type {
                     self.engine.expanded_rows += 1;
                     const row = try alloc.alloc(Datum, self.node.columns.len);
                     @memset(row, .{});
-                    for (self.unnest_values.?, row[0..function.arrays.len]) |value, *out| {
+                    if (self.armor_headers) |*headers| {
+                        const header = headers.next() orelse return error.InvalidSqlBackendResponse;
+                        row[0] = Datum.fromJson(.{ .string = try alloc.dupe(u8, header.key) });
+                        row[1] = Datum.fromJson(.{ .string = try alloc.dupe(u8, header.value) });
+                    } else for (self.unnest_values.?, row[0..function.arrays.len]) |value, *out| {
                         if (value.sql_null) continue;
                         const array = value.array orelse return error.InvalidSqlBackendResponse;
                         if (self.unnest_index < array.cardinality()) out.* = try operators.cloneDatum(alloc, array.flatCell(self.unnest_index));
@@ -3014,12 +3057,22 @@ fn Engine(comptime Context: type) type {
                     return .{ .reader = .{ .ptr = self, .read = cell, .read_json = json, .read_frozen = frozen, .read_identity = identity, .read_decimal_selected = decimal, .read_physical_selected = physical, .count = self.rows.len, .width = self.width } };
                 }
             };
-            fn nextJoinRow(self: *Iterator, join: JoinPlan, may_advance: bool) anyerror!?JoinRow {
-                const kind = if (self.flipped_join) switch (join.kind) {
+            fn physicalJoinKind(self: *const Iterator, join: JoinPlan) @FieldType(JoinPlan, "kind") {
+                return if (self.flipped_join) switch (join.kind) {
                     .right => .left,
                     .left => .right,
                     else => join.kind,
                 } else join.kind;
+            }
+            fn acceptMatch(self: *Iterator, join: JoinPlan, index: usize) !void {
+                self.left_matched = true;
+                // Only unmatched build output consumes the flag. Marking
+                // every inner match rewrites a whole authenticated spill page.
+                const kind = self.physicalJoinKind(join);
+                if (kind == .right or kind == .full) try self.hash_join.?.markMatched(index);
+            }
+            fn nextJoinRow(self: *Iterator, join: JoinPlan, may_advance: bool) anyerror!?JoinRow {
+                const kind = self.physicalJoinKind(join);
                 while (true) {
                     try self.engine.checkpoint();
                     if (self.probe) |*probe| {
@@ -3027,8 +3080,7 @@ fn Engine(comptime Context: type) type {
                             try self.engine.checkpoint();
                             const pair: JoinRow = .{ .probe = self.probe_index - 1, .build = match.index };
                             if (join.condition == null) {
-                                self.left_matched = true;
-                                try self.hash_join.?.markMatched(match.index);
+                                try self.acceptMatch(join, match.index);
                             }
                             return pair;
                         }
@@ -3107,8 +3159,7 @@ fn Engine(comptime Context: type) type {
                                     break;
                                 }
                                 if (!value.value.bool) continue;
-                                self.left_matched = true;
-                                try self.hash_join.?.markMatched(pair.build.?);
+                                try self.acceptMatch(join, pair.build.?);
                             }
                             rows.items[count] = pair;
                             count += 1;
@@ -3131,11 +3182,7 @@ fn Engine(comptime Context: type) type {
             }
             const JoinPlan = @FieldType(@FieldType(binding.Node, "operation"), "join");
             fn prepareJoin(self: *Iterator, join: JoinPlan) anyerror!void {
-                const kind = if (self.flipped_join) switch (join.kind) {
-                    .right => .left,
-                    .left => .right,
-                    else => join.kind,
-                } else join.kind;
+                const kind = self.physicalJoinKind(join);
                 const build = if (self.flipped_join) join.left else join.right;
                 const shared = (self.recursive_id != null or self.apply_mode) and outerMask(build) == 0 and (self.recursive_id == null or !dependsOn(build, self.recursive_id.?)) and kind != .right and kind != .full;
                 if (self.hash_join == null and shared) if (self.engine.static_hashes.get(self.node)) |cached| {
@@ -3149,7 +3196,17 @@ fn Engine(comptime Context: type) type {
                     // until its last retained row has been transferred. Reserve
                     // that lane before admitting build payloads, not after OOM.
                     const retained = self.engine.context.limits.retained_bytes;
-                    const build_bytes = if (!shared and self.engine.context.spill != null) retained - retained / 4 else retained;
+                    // Protected joins also retain decoded private pages and ciphertext
+                    // during transfer. Leave room for both scans under the live
+                    // transport budget, which can be below the statement limit.
+                    const protected = self.engine.managed_plaintext;
+                    const available = if (protected) @import("memory_budget.zig").headroom(self.engine.context.alloc) orelse retained else retained;
+                    const build_bytes = if (protected)
+                        @min(available / 4, retained / 4, 4 * 1024 * 1024)
+                    else if (!shared and self.engine.context.spill != null)
+                        retained - retained / 4
+                    else
+                        retained;
                     self.hash_join = try operators.HashJoin.create(self.engine.context.alloc, .{ .rows = self.engine.context.limits.scan_rows, .bytes = build_bytes, .spill = self.engine.context.spill, .widen_control = .{ .ptr = self.engine.context.backend.ptr, .check = self.engine.context.backend.vtable.checkpoint } });
                     if (!shared and kind != .left and kind != .full) try self.prepareScanFilter(if (self.flipped_join) join.right_keys else join.left_keys);
                     var scratch = std.heap.ArenaAllocator.init(self.engine.context.alloc);
@@ -3161,7 +3218,10 @@ fn Engine(comptime Context: type) type {
                         const batch = try self.right.?.nextBatch(a, count, null);
                         if (batch.len() == 0) break;
                         const keys_ = try self.keyBatch(a, if (self.flipped_join) join.left_keys else join.right_keys, batch, null);
-                        if (!shared and self.engine.context.spill != null) {
+                        // Keep the probe side streaming for managed joins. A
+                        // partitioned join would spool both private inputs and
+                        // split the bounded workspace across multiple workers.
+                        if (!protected and !shared and self.engine.context.spill != null) {
                             if (self.partition_join) |owner| {
                                 try owner.addBatch(true, batch, keys_, 0);
                             } else {
@@ -3171,7 +3231,7 @@ fn Engine(comptime Context: type) type {
                                     // the enclosing operator, and result delivery. Reserve
                                     // a statement lane for those consumers before assigning
                                     // the remaining workspace to serial or parallel builds.
-                                    const workspace = self.engine.context.limits.retained_bytes - self.engine.context.limits.retained_bytes / 4;
+                                    const workspace = build_bytes;
                                     const owner = try @import("partition_join.zig").Join.create(self.engine.context.alloc, self.engine.context.spill.?, workspace, self.engine.context.limits.scan_rows, self.engine.context.limits.retained_bytes / 8, kind == .left or kind == .full, kind == .right or kind == .full);
                                     self.partition_join = owner;
                                     var transfer = std.heap.ArenaAllocator.init(self.engine.context.alloc);
@@ -3243,11 +3303,7 @@ fn Engine(comptime Context: type) type {
                 if (join.membership != null) return self.nextMembership(alloc, join);
                 try self.prepareJoin(join);
                 if (self.partition_join != null) return self.nextPartitionJoin(alloc, join);
-                const kind = if (self.flipped_join) switch (join.kind) {
-                    .right => .left,
-                    .left => .right,
-                    else => join.kind,
-                } else join.kind;
+                const kind = self.physicalJoinKind(join);
                 while (true) {
                     try self.engine.checkpoint();
                     if (self.probe) |*probe| {
@@ -3264,8 +3320,7 @@ fn Engine(comptime Context: type) type {
                                 if (accepted.value != .bool) return error.SqlTypeMismatch;
                                 if (!accepted.value.bool) continue;
                             }
-                            self.left_matched = true;
-                            try self.hash_join.?.markMatched(match.index);
+                            try self.acceptMatch(join, match.index);
                             const owned = try alloc.alloc(Datum, values.len);
                             for (values, owned) |value, *cell| cell.* = try operators.cloneDatum(alloc, value);
                             return owned;
@@ -4082,7 +4137,7 @@ fn Source(comptime Context: type) type {
         fn createProjected(context: Context, complete_query: bool, force_prefix: bool) !*Self {
             const relation = context.binding.relation orelse return error.InvalidSqlBackendResponse;
             const self = try context.alloc.create(Self);
-            self.* = .{ .alloc = context.alloc, .regex_execution = .init(context.alloc, @min(16 * 1024 * 1024, context.limits.retained_bytes)), .engine = .{ .context = context, .cursors = &.{}, .cache_arena = .init(context.alloc) } };
+            self.* = .{ .alloc = context.alloc, .regex_execution = .init(context.alloc, @min(16 * 1024 * 1024, context.limits.retained_bytes)), .engine = .{ .context = context, .managed_plaintext = context.spill != null and context.binding.projectsManagedPlaintext(), .cursors = &.{}, .cache_arena = .init(context.alloc) } };
             errdefer self.close();
             if (self.engine.context.backend.regex_execution == null) self.engine.context.backend.regex_execution = &self.regex_execution;
             var search_arena = std.heap.ArenaAllocator.init(context.alloc);

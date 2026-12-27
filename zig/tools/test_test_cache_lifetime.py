@@ -61,6 +61,7 @@ class CacheLifetime(unittest.TestCase):
                 "tools/release_test_artifact.py",
                 "tools/audit_unit_test_ownership.py",
                 "tools/run_bounded_zig_build.py",
+                "tools/zig_cache_gc.py",
                 "tools/patch_zig_0_16_build_runner_maxrss.py",
                 "tools/prune_completed_test_cache.py",
                 "tools/report_test_cache.py",

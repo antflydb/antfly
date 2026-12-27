@@ -602,9 +602,14 @@ fn expectReplacementCancellation(source: *db_mod.DB, directory: []const u8, name
     // The existing composite audit independently checks rows, transaction
     // debt, transaction snapshots and committed control history at one MVCC cut.
     const signing = try local.storage_db_root_signing_identity.loadOrCreate(a, std.Options.debug_io, path);
+    var audit_signer = try local.storage_db_root_signing_identity.preparePqIdentity(a, std.Options.debug_io, path);
+    const pq_public = blk: {
+        defer std.crypto.secureZero(u8, &audit_signer.seed);
+        break :blk try audit_signer.verifier();
+    };
     for (0..256) |_| {
         const result = try replacement.stepSchemaOwnerRowAudit(binding.fence.owner_group_id, binding, inputs, .{ .rows = 1, .records = 1 }, path, signing.root_incarnation, .{});
-        try result.requireFor(binding, signing.root_incarnation, signing.public_key);
+        try result.requireFor(binding, signing.root_incarnation, signing.public_key, &pq_public);
         if (result == .complete) {
             try std.testing.expectEqual(replacement.root_incarnation, result.complete.value.physical_root);
             try std.testing.expectEqualDeep(canceled, result.complete.value.rows.header);
@@ -934,9 +939,14 @@ test "foreign key validation native snapshot restarts unaccepted coverage on the
     // A released FK is publication history, not a new data-validity grant.
     // Qualify the actual standby root after the transient record was deleted.
     const signing = try local.storage_db_root_signing_identity.loadOrCreate(a, std.Options.debug_io, peer_path);
+    var audit_signer = try local.storage_db_root_signing_identity.preparePqIdentity(a, std.Options.debug_io, peer_path);
+    const pq_public = blk: {
+        defer std.crypto.secureZero(u8, &audit_signer.seed);
+        break :blk try audit_signer.verifier();
+    };
     for (0..256) |_| {
         const audit = try peer.stepSchemaOwnerRowAudit(binding.fence.owner_group_id, binding, candidate.inputs, .{ .rows = 1, .records = 1 }, peer_path, signing.root_incarnation, .{});
-        try audit.requireFor(binding, signing.root_incarnation, signing.public_key);
+        try audit.requireFor(binding, signing.root_incarnation, signing.public_key, &pq_public);
         if (audit == .complete) {
             try std.testing.expectEqual(peer.root_incarnation, audit.complete.value.physical_root);
             try std.testing.expectEqualDeep(released, audit.complete.value.rows.header);

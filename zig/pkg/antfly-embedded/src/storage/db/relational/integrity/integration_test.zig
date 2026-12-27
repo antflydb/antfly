@@ -1541,6 +1541,49 @@ test "relational integrity topology durable backup metadata scaling benchmark" {
     }
 }
 
+test "relational integrity topology durable backup seal pins the catalog across cold owner open" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/seal-cold", .{tmp.sub_path});
+    defer alloc.free(path);
+    var options: db_mod.OpenOptions = .{ .start_optional_runtimes = false, .start_index_workers = false, .identity_namespace = .{ .table_id = 700, .shard_id = 701 }, .primary_backend = .{ .lsm = .{} } };
+    const schema =
+        \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"additionalProperties":false}}}}
+    ;
+    const fence = frozen: {
+        var db = try db_mod.DB.open(alloc, path, options);
+        defer db.close();
+        try db.setSchemaJson(alloc, schema);
+        const identity = try db.relationalTopologyIdentity();
+        const frozen_fence: @import("topology.zig").Fence = .{ .role = .backup_snapshot, .transition_id = 900, .attempt = 1, .peer_group_id = 701, .owner_group_id = 701, .admission_epoch = identity.next_epoch, .namespace = identity.namespace, .catalog_digest = identity.catalog_digest };
+        try db.applyRelationalTopologyControl(.{ .fence = frozen_fence, .action = .begin }, null);
+        break :frozen frozen_fence;
+    };
+    const successor_json = try std.mem.replaceOwned(u8, alloc, schema, "\"version\":1", "\"version\":2");
+    defer alloc.free(successor_json);
+    const public_schema = @import("../../../../schema/mod.zig");
+    var successor = try public_schema.parseValidatedTableSchema(alloc, successor_json);
+    defer successor.deinit(alloc);
+    const successor_runtime = try public_schema.deriveRuntimeTableSchema(alloc, successor);
+    defer @import("../../../schema.zig").freeSchema(alloc, successor_runtime);
+    options.schema_before_index_load = .{ .runtime_schema = successor_runtime, .public_schema_json = successor_json };
+    {
+        var db = try db_mod.DB.open(alloc, path, options);
+        defer db.close();
+        try std.testing.expectEqual(@as(u32, 1), db.core.schema.?.version);
+        try std.testing.expectEqual(.readable, try db.schemaOwnerCatalogPolicy(schema, false));
+        try std.testing.expectEqual(.deferred, try db.schemaOwnerCatalogPolicy(successor_json, false));
+        const handle = try db.sealBackupCohort("cold-seal", fence, .none);
+        try db.applyRelationalTopologyControl(.{ .fence = fence, .action = .release }, null);
+        try db.releaseBackupCohort(handle);
+        try std.testing.expectEqual(.unprotected, try db.schemaOwnerCatalogPolicy(successor_json, false));
+    }
+    var reopened = try db_mod.DB.open(alloc, path, options);
+    defer reopened.close();
+    try std.testing.expectEqual(@as(u32, 2), reopened.core.schema.?.version);
+}
+
 test "relational integrity topology durable backup seal survives restart and later writes" {
     const alloc = std.testing.allocator;
     const seal = @import("../../native_backup_seal.zig");
@@ -1756,7 +1799,10 @@ test "relational integrity portable decoder resumes bounded row pages across LSM
                 try std.testing.expectEqualSlices(f32, &.{ 1, 0, 0 }, try codec.decodeDenseEmbeddingAlloc(a, artifact_value));
             }
             const sparse_value = try store.get(a, sparse_key);
-            try std.testing.expect(!(try codec.decodeHeader(sparse_value)).flags.has_source_hash);
+            // Sparse seeds rely on the original source hash during replay.
+            const sparse_header = try codec.decodeHeader(sparse_value);
+            try std.testing.expect(sparse_header.flags.has_source_hash);
+            try std.testing.expectEqual(@as(u64, 456), sparse_header.source_hash);
             const sparse = try codec.decodeSparseEmbeddingAlloc(a, sparse_value);
             try std.testing.expectEqualSlices(u32, &.{ 3, 7 }, sparse.indices);
             try std.testing.expectEqualSlices(f32, &.{ 0.5, 1 }, sparse.values);
@@ -2049,7 +2095,19 @@ test "relational integrity live two phase HA replay preserves rows and binary cl
     }
     const remove = try db.beginTransactionWithId(@splat(32), 300);
     try db.writeTransaction(remove, .{ .relational_schema_version = 1, .relational_integrity_generation_set = try generationSet(&db), .deletes = &.{"p"}, .integrity_commands = &.{ .{ .address = address, .operation = .{ .detach = reference } }, .{ .address = address, .operation = .{ .release = .{ .parent_table = "parents", .parent_key = "p" } } } } });
+    // A separate participant can already have removed the row. Planning
+    // must not report a uniqueness violation based on the old claim.
+    const claims = try std.json.Stringify.valueAlloc(alloc, .{ .kind = "claims", .schema_version = 1, .generation_set = try generationSet(&db), .addresses = &[_]integrity.Address{address} }, .{});
+    defer alloc.free(claims);
+    const refs = try std.json.Stringify.valueAlloc(alloc, .{ .kind = "references", .address = address }, .{});
+    defer alloc.free(refs);
+    for ([_][]const u8{ claims, refs }) |request| {
+        try std.testing.expectError(error.StorageReadTemporarilyUnavailable, db.lookup(alloc, &address.routing, .{ .relational_integrity_jobs_json = request }));
+    }
     try db.commitTransaction(remove, 400);
+    var released = (try db.lookup(alloc, &address.routing, .{ .relational_integrity_jobs_json = claims })).?;
+    defer released.deinit(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, released.json, "\"claim\":null") != null);
     while (lsn <= primary.lastLsn()) : (lsn += 1) {
         var entry = (try primary.log.entryAt(alloc, lsn)).?;
         defer entry.deinit(alloc);
@@ -2254,6 +2312,66 @@ test "relational integrity topology quiesces new work while old decisions drain 
     // begin. The transition tombstone rejects it even with a newer epoch.
     aborted.admission_epoch += 100;
     try std.testing.expectError(error.IntegrityTopologyCompleted, db.applyRelationalTopologyControl(.{ .fence = aborted, .action = .begin }, null));
+}
+
+test "relational integrity split source abort survives reopen without a destination and fences delayed controls" {
+    const alloc = std.testing.allocator;
+    const topology = @import("topology.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/split-source", .{tmp.sub_path});
+    defer alloc.free(path);
+    const options: db_mod.OpenOptions = .{
+        .identity_namespace = .{ .table_id = 500, .shard_id = 501, .range_id = 502 },
+        .start_optional_runtimes = false,
+        .start_index_workers = false,
+        .primary_backend = .{ .lsm = .{} },
+    };
+    var first: topology.Fence = undefined;
+    const schema =
+        \\{"version":1,"storage_mode":"relational","default_type":"row","unique_constraints":[{"name":"pk","columns":["id"]}],"document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"additionalProperties":false}}}}
+    ;
+    const Probe = struct {
+        fn prepare(db: *db_mod.DB, now: u64) !void {
+            const txn = try db.beginTransaction(now);
+            defer db.abortTransaction(txn, now + 1) catch unreachable;
+            try db.writeTransaction(txn, .{ .predicates = &.{.{ .key = "a", .expected_version = 0 }} });
+        }
+    };
+    {
+        var db = try db_mod.DB.open(alloc, path, options);
+        defer db.close();
+        try db.setSchemaJson(alloc, schema);
+        const identity = try db.relationalTopologyIdentity();
+        first = .{
+            .transition_id = 700,
+            .attempt = 1,
+            .admission_epoch = identity.next_epoch,
+            .owner_group_id = 501,
+            .peer_group_id = 503,
+            .role = .split_source,
+            .namespace = identity.namespace,
+            .catalog_digest = identity.catalog_digest,
+        };
+        try db.batchReplicatedApply(.{ .relational_topology = .{ .action = .begin, .fence = first } });
+        try std.testing.expectError(error.IntegrityTopologyBusy, Probe.prepare(&db, 10));
+        try db.batchReplicatedApply(.{ .relational_topology = .{ .action = .abort_transition, .fence = first } });
+    }
+
+    var reopened = try db_mod.DB.open(alloc, path, options);
+    defer reopened.close();
+    try Probe.prepare(&reopened, 20);
+    try std.testing.expectError(error.IntegrityTopologyCompleted, reopened.batchReplicatedApply(.{ .relational_topology = .{ .action = .begin, .fence = first } }));
+    var next = first;
+    next.attempt += 1;
+    next.peer_group_id += 1;
+    next.admission_epoch = (try reopened.relationalTopologyIdentity()).next_epoch;
+    try reopened.batchReplicatedApply(.{ .relational_topology = .{ .action = .begin, .fence = next } });
+    try reopened.batchReplicatedApply(.{ .relational_topology = .{ .action = .abort_transition, .fence = first } });
+    try std.testing.expect((try reopened.relationalTopologyStatus()).fence.?.eql(next));
+    try std.testing.expectError(error.IntegrityTopologyBusy, Probe.prepare(&reopened, 30));
+    try reopened.batchReplicatedApply(.{ .relational_topology = .{ .action = .abort_transition, .fence = next } });
+    try Probe.prepare(&reopened, 40);
 }
 
 test "relational integrity topology handoff transfers routed companions with restartable page CAS" {

@@ -30,6 +30,7 @@ pub const AddBenchmarksOptions = struct {
     vopr: *std.Build.Module,
     api_bench_standalone: bool,
     optimize: std.lang.Optimize,
+    strip: bool,
     with_tla: bool,
     antfly_imports: AntflyRootImports,
     antfly_mod: *std.Build.Module,
@@ -42,6 +43,23 @@ pub const AddBenchmarksOptions = struct {
 pub const AddBenchmarksResult = struct {
     recall_ci_test_step: *std.Build.Step,
 };
+
+fn addQuePaxaReplica(b: *std.Build, options: AddBenchmarksOptions, voter_count: usize, name: []const u8) *std.Build.Step.Compile {
+    const module = b.createModule(.{
+        .root_source_file = b.path("bench/consensus/replica_process.zig"),
+        .target = options.antfly_imports.platform_target,
+        .optimize = options.optimize,
+        .strip = options.strip,
+    });
+    module.addImport("antfly", options.antfly_mod);
+    module.addImport("raft_engine", options.antfly_imports.raft_engine);
+    module.addImport("quepaxa", options.quepaxa);
+    const fixture_options = b.addOptions();
+    fixture_options.addOption(usize, "voter_count", voter_count);
+    module.addOptions("quepaxa_process_options", fixture_options);
+    options.antfly_imports.build_info.link(module);
+    return b.addExecutable(.{ .name = name, .root_module = module });
+}
 
 pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarksResult {
     const api_bench_standalone = options.api_bench_standalone;
@@ -75,12 +93,26 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     b.step("sql-role-default-bench", "Benchmark maximum-sized role settings validation and no-op comparison").dependOn(&b.addRunArtifact(role_default_bench).step);
     const shard_comparison = b.createModule(.{
         .root_source_file = b.path("bench/consensus/shard_comparison.zig"),
+        .strip = options.strip,
         .target = target,
         .optimize = optimize,
     });
     const quepaxa_mod = options.quepaxa;
     const quepaxa_tests = b.addRunArtifact(b.addTest(.{ .root_module = quepaxa_mod }));
     b.step("quepaxa-test", "Run QuePaxa protocol contracts").dependOn(&quepaxa_tests.step);
+    const receipt_memory = b.createModule(.{
+        .root_source_file = b.path("bench/consensus/compacted_receipt_memory.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = options.strip,
+    });
+    receipt_memory.addImport("quepaxa", quepaxa_mod);
+    const receipt_memory_run = b.addRunArtifact(b.addExecutable(.{
+        .name = "quepaxa-receipt-memory",
+        .root_module = receipt_memory,
+    }));
+    if (b.option(bool, "quepaxa-receipt-churn", "Measure two full windows of command receipts") orelse false) receipt_memory_run.addArg("--churn");
+    b.step("quepaxa-receipt-memory-bench", "Measure heap retained by recovered compacted receipts").dependOn(&receipt_memory_run.step);
     shard_comparison.addImport("quepaxa", quepaxa_mod);
     shard_comparison.addImport("raft_engine", raft_engine_mod);
     shard_comparison.addImport("vopr", options.vopr);
@@ -295,9 +327,18 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         .root_source_file = b.path("bench/consensus/wal_recovery_test.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = options.strip,
     });
     quepaxa_wal_test.addImport("wal", wal_bench_wal_mod);
     quepaxa_wal_test.addImport("quepaxa", quepaxa_mod);
+    const voter_wal_mod = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly/src/quepaxa/voter_wal.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    voter_wal_mod.addImport("antfly_runtime_fs", antfly_imports.runtime_fs);
+    voter_wal_mod.addImport("quepaxa", quepaxa_mod);
+    quepaxa_wal_test.addImport("quepaxa_voter_wal", voter_wal_mod);
     const run_quepaxa_wal_test = b.addRunArtifact(b.addTest(.{
         .root_module = quepaxa_wal_test,
         .filters = &.{"QuePaxa "},
@@ -313,6 +354,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
             .root_source_file = b.path("bench/consensus/" ++ suite[1]),
             .target = target,
             .optimize = optimize,
+            .strip = options.strip,
         });
         module.addImport("antfly", antfly_mod);
         module.addImport("raft_engine", raft_engine_mod);
@@ -323,22 +365,23 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         quepaxa_http.dependOn(&run.step);
     }
 
-    const replica_process = b.createModule(.{
-        .root_source_file = b.path("bench/consensus/replica_process.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    replica_process.addImport("antfly", antfly_mod);
-    replica_process.addImport("raft_engine", raft_engine_mod);
-    replica_process.addImport("quepaxa", quepaxa_mod);
-    options.antfly_imports.build_info.link(replica_process);
-    const replica_exe = b.addExecutable(.{ .name = "quepaxa-test-replica", .root_module = replica_process });
+    const replica_exe = addQuePaxaReplica(b, options, 3, "quepaxa-test-replica");
     const crash_test = b.addSystemCommand(&.{"python3"});
     crash_test.addFileArg(b.path("bench/consensus/process_recovery.py"));
     crash_test.addArtifactArg(replica_exe);
     crash_test.setCwd(b.path("."));
     crash_test.has_side_effects = true;
-    b.step("quepaxa-process-test", "Kill and cold-restart independent QuePaxa voting processes").dependOn(&crash_test.step);
+    const five_voter_exe = addQuePaxaReplica(b, options, 5, "quepaxa-test-replica-five-voter");
+    const five_voter_test = b.addSystemCommand(&.{"python3"});
+    five_voter_test.addFileArg(b.path("bench/consensus/process_recovery.py"));
+    five_voter_test.addArtifactArg(five_voter_exe);
+    five_voter_test.addArg("--five-voters");
+    five_voter_test.setCwd(b.path("."));
+    five_voter_test.has_side_effects = true;
+    b.step("quepaxa-five-voter-process-test", "Verify QuePaxa durability across cold five-voter quorums").dependOn(&five_voter_test.step);
+    const process_test = b.step("quepaxa-process-test", "Kill and cold-restart independent QuePaxa voting processes");
+    process_test.dependOn(&crash_test.step);
+    process_test.dependOn(&five_voter_test.step);
 
     const local_batch_recovery = b.addSystemCommand(&.{"python3"});
     local_batch_recovery.addFileArg(b.path("bench/consensus/local_batch_recovery.py"));
@@ -428,7 +471,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         .root_module = wal_bench_mod,
     });
 
-    const benchmark_io_test_step = b.step("benchmark-io-test", "Check benchmark partial-start cleanup under Io capacity exhaustion");
+    const benchmark_io_test_step = b.step("benchmark-io-test", "Check benchmark I/O accounting and partial-start cleanup");
     const wal_bench_io_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = wal_bench_mod,
@@ -815,6 +858,12 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     segments_mod.addImport("antfly_hbc_isolate_root", hbc_isolate_root_mod);
     const segments = b.addExecutable(.{ .name = "bench_hbc_segments", .root_module = segments_mod });
     b.step("bench-hbc-segments", "Compare disk-backed HBC replay and streamed cosine segments").dependOn(&b.addInstallArtifact(segments, .{}).step);
+    const segments_io_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+        .root_module = segments_mod,
+        .filters = &.{"HBC geometry accepts a fresh cgroup"},
+    });
+    benchmark_io_test_step.dependOn(&b.addRunArtifact(segments_io_tests).step);
 
     const publication_mod = b.createModule(.{ .root_source_file = b.path("tools/bench_hbc_publication.zig"), .target = target, .optimize = optimize });
     publication_mod.addImport("antfly_hbc_isolate_root", hbc_isolate_root_mod);
@@ -1154,6 +1203,7 @@ fn makeStorageBenchModule(
 ) *std.Build.Module {
     const module = makeStorageModule(b, root, imports.platform_target, optimize, options, imports.platform, imports.hash);
     imports.configureRuntimeContracts(module);
+    module.addImport("antfly_credentials", imports.credentials);
     module.addImport("storage_engine_errors", imports.storage_boundary.engine_errors);
     module.addImport("bloom", imports.bloom);
     return module;

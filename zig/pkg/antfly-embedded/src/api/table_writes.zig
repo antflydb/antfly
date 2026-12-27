@@ -631,8 +631,14 @@ pub const BoundTableWriteSource = struct {
 
         switch (plan.manifest.format) {
             .portable => {
-                var staged_open_options = open_options;
+                var staged_open_options = open_options.forSnapshotRepair();
                 staged_open_options.staged_generation = &staged;
+                // Only this restore job may write until the imported catalog
+                // and its rebuilt indexes are ready for publication.
+                staged_open_options.open_mode = .writer_no_replay;
+                staged_open_options.start_index_workers = false;
+                staged_open_options.start_optional_runtimes = false;
+                staged_open_options.start_optional_runtime_workers = false;
                 var restored = try db_mod.DB.open(alloc, staged.path(), staged_open_options);
                 defer restored.close();
                 try importPortableBackupFileWithOptions(alloc, restored.core.store, snapshot_root, restore_io, .{
@@ -641,7 +647,7 @@ pub const BoundTableWriteSource = struct {
                     .progress_context = plan.progress_context,
                     .progress_fn = plan.progress_fn,
                 });
-                try restored.reloadSchemaForInternalRestore();
+                try restored.loadPortableStagingCatalog();
                 try plan.cancellation.check();
                 _ = try restored.rebuildDenseIndexesForTargetCoverage(alloc);
                 try plan.cancellation.check();
@@ -665,7 +671,7 @@ pub const BoundTableWriteSource = struct {
                     // Complete their derived indexes in the restore job without
                     // imposing a foreground deadline or inventing a Raft repair
                     // identity for this process-local database.
-                    var staged_open_options = candidate_open_options;
+                    var staged_open_options = candidate_open_options.forSnapshotRepair();
                     staged_open_options.staged_generation = &staged;
                     var restored = try db_mod.DB.open(alloc, staged.path(), staged_open_options);
                     defer restored.close();
@@ -681,12 +687,9 @@ pub const BoundTableWriteSource = struct {
                     // while creating durable intents for only the damaged or
                     // incompatible ones. Keep the candidate unservable until
                     // every such intent has activated and validated.
-                    var staged_open_options = candidate_open_options;
+                    var staged_open_options = candidate_open_options.forSnapshotRepair();
                     staged_open_options.open_mode = .writer_no_replay;
                     staged_open_options.staged_generation = &staged;
-                    staged_open_options.start_index_workers = false;
-                    staged_open_options.start_optional_runtimes = false;
-                    staged_open_options.start_optional_runtime_workers = false;
                     var restored = try db_mod.DB.open(alloc, staged.path(), staged_open_options);
                     defer restored.close();
                     try repairNativeRestoreProjectionsUntilCompleteWithIo(
@@ -1234,7 +1237,7 @@ pub const BoundTableWriteSource = struct {
         metric_name: []const u8,
         action: []const u8,
     ) !?db_mod.types.GraphMetricStatus {
-        return try graphMetricActionWithCancellation(ptr, alloc, table_name, index_name, metric_name, action, .none);
+        return try graphMetricActionWithCancellation(ptr, alloc, table_name, index_name, metric_name, action, null, .none);
     }
 
     pub fn graphMetricActionWithCancellation(
@@ -1244,11 +1247,13 @@ pub const BoundTableWriteSource = struct {
         index_name: []const u8,
         metric_name: []const u8,
         action: []const u8,
+        control: ?db_mod.types.GraphMetricControl,
         cancellation: db_mod.types.CancellationToken,
     ) !?db_mod.types.GraphMetricStatus {
         const self: *BoundTableWriteSource = @ptrCast(@alignCast(ptr));
         if (!std.mem.eql(u8, self.table_name, table_name)) return null;
         if (cancellation.isCancelled()) return error.Canceled;
+        if (control) |decision| return try (try self.activeDb()).applyGraphMetricControl(alloc, index_name, metric_name, decision);
         return try applyGraphMetricActionToDb(alloc, try self.activeDb(), index_name, metric_name, action);
     }
 
@@ -1581,10 +1586,7 @@ pub fn importPortableBackupFileWithOptions(alloc: std.mem.Allocator, store: *db_
     const stat = try file.stat(io);
     try portable_backup.importPortableFileWithOptions(alloc, store, io, file, stat.size, options);
     try options.cancellation.check();
-    portable_backup.validateCompleteDatabaseImageAlloc(alloc, store) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => return error.InvalidBackupRequest,
-    };
+    try portable_backup.finishDatabaseImport(alloc, store, .{ .portable = null });
     try options.cancellation.check();
 }
 

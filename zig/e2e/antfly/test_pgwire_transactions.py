@@ -497,7 +497,10 @@ def test_pgwire_rejected_bound_read_does_not_pin_transaction_snapshot(storage_en
             read = "SELECT id FROM snapshot_rows ORDER BY id"
             # Warm the named statement before opening the transaction.
             assert client.execute(read, prepare=True).fetchall() == []
-            client.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            client.execute("BEGIN")
+            client.execute(
+                "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ WRITE NOT DEFERRABLE"
+            )
             client.execute("SAVEPOINT before_receipt")
             client.execute(
                 """SET LOCAL antfly.read_requirements = '{"after_write":{"table_id":999999,"object_generation":1,"wal_lsn":1},"wait_ms":0}'"""
