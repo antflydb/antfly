@@ -246,6 +246,7 @@ from recovery.compute_inventory import (
 )
 from recovery.compute_inventory import (
     inventory_copies as compute_inventory,
+    snapshot_coverage_complete,
 )
 from recovery.object_inventory import conflicting_object_versions
 from recovery.retirement_targets import GCS
@@ -1379,19 +1380,15 @@ def cloud_status(mode, report, keys, ciphers, fleet):
         ):
             raise ValueError("incomplete Compute Engine evidence")
         copies = evidence_rows(report["copies"])
-        string_set([copy["resource"] for copy in copies])
+        resources = string_set([copy["resource"] for copy in copies])
+        if not snapshot_coverage_complete(
+            resources, report["completed_snapshot_scopes"]
+        ):
+            raise ValueError("incomplete Compute Engine snapshot scope coverage")
         for copy in copies:
             path = copy["resource"]
             key = copy["kms_key_name"]
-            if (
-                "/instantSnapshots/" in path
-                or (
-                    "/snapshots/" in path
-                    and path.rsplit("/", 2)[0]
-                    not in report["completed_snapshot_scopes"]
-                )
-                or (key is None and report["require_cmek"])
-            ):
+            if "/instantSnapshots/" in path or (key is None and report["require_cmek"]):
                 raise ValueError("unverified Compute Engine resource or key version")
             matched, unresolved = provider(
                 [key],

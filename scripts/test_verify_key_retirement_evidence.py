@@ -8101,6 +8101,42 @@ def test_rolling_compute_snapshot_requires_drill_but_live_disks_do_not(
     assert result["status"] == evidence.CLEAR, result
 
 
+def test_rolling_compute_requires_snapshot_coverage_for_each_regional_disk(
+    voter_plan, compute_plan, tmp_path
+):
+    _, reports, entry, inventory, publish, _ = compute_plan
+    _, _, _, reconcile = make_rolling_plan(voter_plan, "compute")
+    del inventory["copies"][2:], reports["compute"]["copies"][2:]
+    output = tmp_path / "progress"
+
+    def approve(regions):
+        completed = ["global", *regions]
+        entry["scope"]["completed_snapshot_scopes"] = completed
+        reports["compute"]["completed_snapshot_scopes"] = completed
+        publish()
+
+    # Both the approval and the audit lost the disk's region. A different
+    # region's empty listing cannot establish that no snapshots were retained.
+    approve(["regions/us-east1"])
+    result = reconcile(dependency_manifest=True)
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["unverified_scopes"] == ["compute"]
+    assert "dependency_manifest" not in result
+    progress = reconcile(rotation_progress=True, checkpoint_out=output)
+    assert progress["status"] == evidence.UNVERIFIED
+    assert "clusters" not in progress and not output.exists()
+
+    approve(["regions/us-east1", "regions/us-west1"])
+    assert (
+        reconcile(rotation_progress=True, checkpoint_out=output)["status"]
+        == evidence.PROGRESS
+    )
+    assert (
+        reconcile(resume_from=output, dependency_manifest=True)["status"]
+        == evidence.CLEAR
+    )
+
+
 def local_rolling_summary(summary, version):
     summary["version"] = version
     if version == 2:

@@ -2708,12 +2708,18 @@ The audit paginates [zonal and regional disks](https://cloud.google.com/compute/
 [instant snapshots](https://cloud.google.com/compute/docs/reference/rest/v1/instantSnapshots/aggregatedList),
 [global snapshots](https://cloud.google.com/compute/docs/reference/rest/v1/snapshots/list)
 and [regional snapshots](https://cloud.google.com/compute/docs/reference/rest/v1/regionSnapshots/list)
-in each listed region. It reads each disk and standard or archive snapshot
-individually to resolve its current encryption key. Before issuing a
-verified result, the audit repeats the paginated listings, region discovery
-and resource reads under the original deadline. A changed ID, missing
-resource, new snapshot, changed key or failed confirmation makes the result
-unverified. The report preserves known dependencies from the first pass.
+in each listed region. Each pass must cover every region named by the
+aggregate disk and instant snapshot listings, including empty regional
+groups. The fleet verifier also checks regional disk paths against
+`completed_snapshot_scopes`. Keep the independently approved region list
+even if some regions have no retained disks.
+
+The audit reads each disk and standard or archive snapshot individually
+to resolve its current encryption key. Before issuing a verified result,
+the audit repeats the paginated listings, region discovery and resource
+reads under the original deadline. A changed ID, missing resource, new
+snapshot, changed key or failed confirmation makes the result unverified.
+The report preserves known dependencies from the first pass.
 Keep writes and inventory changes on hold through reconciliation. Two
 observations cannot establish an atomic snapshot.
 

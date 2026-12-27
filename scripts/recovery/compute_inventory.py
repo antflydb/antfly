@@ -28,6 +28,24 @@ RESOURCE = re.compile(
 )
 
 
+def snapshot_coverage_complete(resources, completed, *, regional_groups=()):
+    """Check independent evidence of regions against the completed snapshot walk.
+
+    Aggregate groups can identify a region even without a disk. During fleet
+    replay only the explicit regional resource paths are available.
+    """
+    scopes = set(completed)
+    return (
+        "global" in scopes
+        and scopes.issuperset(regional_groups)
+        and all(
+            path.rsplit("/", 2)[0] in scopes
+            for path in resources
+            if path.startswith("regions/") or "/snapshots/" in path
+        )
+    )
+
+
 def inventory_copies(inventory):
     if (
         not isinstance(inventory, dict)
