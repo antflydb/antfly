@@ -23,6 +23,7 @@ from .evidence import VerificationError, unique_fields
 from .key_dependency import evidence_rows
 from .object_inventory import valid_object_text
 from .retirement_targets import KMS_KEY_ARN
+from .snapshots import backup_point_identity
 
 
 S3_KMS_ALGORITHMS = {"aws:kms", "aws:kms:dsse"}
@@ -91,20 +92,23 @@ def validate_backup_vault_report(vault, points):
     validate_backup_points({p["recovery_point_arn"]: p for p in points})
 
 
-def backup_point_bindings(vault):
+def backup_point_bindings(vault, account):
     """Reconcile lifecycle state and both sides of shared parent-child relationships."""
     points = vault["recovery_points"]
+    identities = {}
     children = {}
     for point in points:
+        arn = point["recovery_point_arn"]
+        identities[arn] = backup_point_identity(account, arn)
         parent = point.get("parent_recovery_point_arn")
         if parent is not None:
-            children.setdefault(parent, set()).add(point["recovery_point_arn"])
+            children.setdefault(parent, set()).add(identities[arn])
     for point in points:
         arn = point["recovery_point_arn"]
         yield (
-            ("backup_membership", arn),
+            ("backup_membership", identities[arn]),
             (
-                point.get("parent_recovery_point_arn"),
+                identities.get(point.get("parent_recovery_point_arn")),
                 frozenset(children.get(arn, ())),
                 point.get("encrypted"),
                 point.get("status"),
@@ -158,6 +162,7 @@ def backup_vault_inventory(raw, account, region):
                 "invalid or duplicate backup vault scope or inventory"
             )
         points = {}
+        identities = set()
         for entry in vault["recovery_points"]:
             if not isinstance(entry, dict) or entry.keys() != {
                 "recovery_point_arn",
@@ -173,6 +178,10 @@ def backup_vault_inventory(raw, account, region):
                 raise VerificationError(
                     "invalid or duplicate recovery point ARN or key"
                 )
+            identity = backup_point_identity(account, point)
+            if identity in identities:
+                raise VerificationError("duplicate physical recovery point in vault")
+            identities.add(identity)
             points[point] = entry["kms_key_arn"]
         vaults[arn] = (vault["kms_key_arn"], source, points)
     return vaults

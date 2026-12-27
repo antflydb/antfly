@@ -935,7 +935,7 @@ def retained_bindings(entry, report, scan):
         )
         if entry["audit"] == VAULTS:
             for vault in report["vaults"]:
-                yield from backup_point_bindings(vault)
+                yield from backup_point_bindings(vault, report["account_id"])
         for source in sources:
             for identity in snapshot_identities(report, source):
                 yield identity, source["kms_key_arn"]

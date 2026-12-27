@@ -1254,8 +1254,7 @@ def test_reconcile_recovery_point_keys(inventories, tmp_path, arn, conflicts):
     ],
 )
 def test_reconcile_composite_backup_membership(inventories, tmp_path, fault):
-    plan, reports, write, now = inventories
-    scope = next(s for s in plan["scopes"] if s["id"] == "vaults")
+    _, reports, _, _ = inventories
     report = reports["vaults"]
     vault = report["vaults"][0]
     vault["vault_type"] = "BACKUP_VAULT"
@@ -1302,6 +1301,17 @@ def test_reconcile_composite_backup_membership(inventories, tmp_path, fault):
         # Both trees are independently valid and use exactly the same keys.
         root["recovery_point_arn"] += "-other"
         middle["parent_recovery_point_arn"] = root["recovery_point_arn"]
+    result = reconcile_vault_reports(inventories, tmp_path)
+    expected = evidence.UNVERIFIED if fault else evidence.CLEAR
+    assert result["status"] == expected, result
+    assert all(row["status"] == expected for row in result["fleet"]["keys"])
+    assert ("dependency_manifest" in result) == (fault is None)
+
+
+def reconcile_vault_reports(inventories, tmp_path):
+    plan, reports, write, now = inventories
+    scope = next(s for s in plan["scopes"] if s["id"] == "vaults")
+    report = reports["vaults"]
     path = tmp_path / scope["inventory"]
     inventory = json.loads(path.read_bytes())
     inventory["vaults"] = [
@@ -1320,11 +1330,65 @@ def test_reconcile_composite_backup_membership(inventories, tmp_path, fault):
     scope["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
         raw
     ).hexdigest()
-    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
-    expected = evidence.UNVERIFIED if fault else evidence.CLEAR
+    return evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+
+
+@pytest.mark.parametrize(
+    "case, expected",
+    [
+        ("same", evidence.CLEAR),
+        ("same_parent", evidence.CLEAR),
+        ("expired", evidence.UNVERIFIED),
+        ("changed_parent", evidence.UNVERIFIED),
+        ("duplicate", evidence.UNVERIFIED),
+        ("other_account", evidence.CLEAR),
+        ("other_region", evidence.CLEAR),
+    ],
+)
+def test_fleet_reconciles_vault_point_aliases(inventories, tmp_path, case, expected):
+    _, reports, _, _ = inventories
+    report = reports["vaults"]
+    vault = report["vaults"][0]
+    vault["vault_type"] = "BACKUP_VAULT"
+    point = vault["recovery_points"][0]
+    parent = dict(
+        point,
+        parent_recovery_point_arn=None,
+        is_parent=True,
+        encrypted=True,
+        status="COMPLETED",
+    )
+    point.update(
+        recovery_point_arn="arn:aws:ec2:us-west-2::snapshot/snap-abcd1234",
+        parent_recovery_point_arn=None,
+        is_parent=False,
+        encrypted=True,
+        status="COMPLETED",
+    )
+    mirror = deepcopy(vault)
+    mirror["vault_arn"] += "-mirror"
+    other = mirror["recovery_points"][0]
+    account = "222222222222" if case == "other_account" else report["account_id"]
+    region = "us-east-1" if case == "other_region" else report["region"]
+    other["recovery_point_arn"] = (
+        f"arn:aws:ec2:{region}:{account}:snapshot/snap-abcd1234"
+    )
+    if case in ("expired", "other_account", "other_region"):
+        other["status"] = "EXPIRED"
+    if case in ("same_parent", "changed_parent"):
+        mirror["recovery_points"].append(parent)
+        other["parent_recovery_point_arn"] = parent["recovery_point_arn"]
+        if case == "same_parent":
+            vault["recovery_points"].append(parent)
+            point["parent_recovery_point_arn"] = parent["recovery_point_arn"]
+    if case == "duplicate":
+        vault["recovery_points"].append(other)
+    else:
+        report["vaults"].append(mirror)
+    result = reconcile_vault_reports(inventories, tmp_path)
     assert result["status"] == expected, result
     assert all(row["status"] == expected for row in result["fleet"]["keys"])
-    assert ("dependency_manifest" in result) == (fault is None)
+    assert ("dependency_manifest" in result) == (expected == evidence.CLEAR)
 
 
 @pytest.mark.parametrize("provider", ["s3", "gcs"])

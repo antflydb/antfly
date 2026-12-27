@@ -97,6 +97,16 @@ HISTORY_ROOT = "quepaxa-history-archives"
 HISTORY_MANIFEST = "archive.v1.json"
 
 
+def backup_point_identity(owner, arn):
+    """Use the same physical identity for vault topology, keys and restores."""
+    # EC2 snapshot ARNs can omit the account. In an owning vault the
+    # audit account identifies that snapshot owner.
+    _, _, service, region, account, resource = arn.split(":", 5)
+    if service == "ec2" and resource.startswith("snapshot/"):
+        return EBS, region, account or owner, resource.removeprefix("snapshot/")
+    return VAULTS, arn
+
+
 def snapshot_identities(report, source):
     """Bind immutable provider identities across independent restore audits."""
     if report["audit"] == GCP_DISK:
@@ -105,18 +115,7 @@ def snapshot_identities(report, source):
     if report["audit"] == EBS:
         yield EBS, report["region"], report["account_id"], source["snapshot_id"]
         return
-    arn = source["recovery_point_arn"]
-    yield VAULTS, arn
-    # EC2 snapshot ARNs can omit the account. In an owning vault the
-    # audit account identifies that snapshot owner.
-    _, _, service, region, account, resource = arn.split(":", 5)
-    if service == "ec2" and resource.startswith("snapshot/"):
-        yield (
-            EBS,
-            region,
-            account or report["account_id"],
-            resource.removeprefix("snapshot/"),
-        )
+    yield backup_point_identity(report["account_id"], source["recovery_point_arn"])
 
 
 def snapshot_entries(reports):
