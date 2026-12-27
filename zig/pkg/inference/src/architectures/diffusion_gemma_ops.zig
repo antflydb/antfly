@@ -176,6 +176,12 @@ pub const Planned = struct {
     /// The vision tower's own plan and resident weights (`attachProjector`).
     vision_plan: ?*plan_mod.PlanCompute = null,
     vision_weights: ?*projector_mod.PlannedTowerWeights = null,
+    /// Measurement controls for the BF16 runtimes' rounding (vLLM and
+    /// Transformers keep activations in BF16): `ANTFLY_DIFFUSIONGEMMA_PLANNED_ROUND`
+    /// = `stream` rounds each layer's hidden rows, `kv` each layer's keys and
+    /// values, `both` both. Off by default.
+    round_stream: bool = false,
+    round_kv: bool = false,
 
     pub fn create(allocator: std.mem.Allocator, cb: ComputeBackend, text: *const model.TextModel) !*Planned {
         const self = try allocator.create(Planned);
@@ -211,7 +217,10 @@ pub const Planned = struct {
         // Prompt shapes rarely repeat: a key's first forward records the
         // plan and its planned memory together, so the second replays.
         options.assume_optional_answers = true;
+        const round_mode = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_PLANNED_ROUND") orelse "";
         self.* = .{
+            .round_stream = std.mem.eql(u8, round_mode, "stream") or std.mem.eql(u8, round_mode, "both"),
+            .round_kv = std.mem.eql(u8, round_mode, "kv") or std.mem.eql(u8, round_mode, "both"),
             .streamed = streamed,
             .allocator = allocator,
             .cb = cb,
@@ -545,6 +554,15 @@ pub const Planned = struct {
     /// One decoder-side layer over a canvas outside any plan, for the
     /// `diffusiongemma-ops --bisect-layers` comparison with the resident
     /// layer on the same input rows.
+    /// One encoder-side layer over `rows` prompt rows from an empty prefix,
+    /// outside any plan, for `--bisect-layers`.
+    pub fn debugEncoderLayer(self: *Planned, index: usize, input: CT, rows: usize) !CT {
+        const result = try self.layerForward(&self.cb, self.text.layers[index], index, input, rows, rows, 0, .{}, .encoder, &.{}, true);
+        self.cb.free(result.key);
+        self.cb.free(result.value);
+        return result.hidden;
+    }
+
     pub fn debugDecoderLayer(self: *Planned, index: usize, input: CT, cache: *const Cache) !CT {
         const result = try self.layerForward(&self.cb, self.text.layers[index], index, input, block_diffusion.canvas_length, block_diffusion.canvas_length, cache.positions, cache.layers[index], .decoder, &.{}, true);
         return result.hidden;
@@ -573,14 +591,14 @@ pub const Planned = struct {
         defer if (att.v != null) f.free(v_raw);
         const query = try headNormRope(f, q_raw, att.q_norm, rows, q_width, att, position);
         defer f.free(query);
-        const key = try headNormRope(f, k_raw, att.k_norm, rows, kv_width, att, position);
+        const key = try roundedIf(f, try headNormRope(f, k_raw, att.k_norm, rows, kv_width, att, position), self.round_kv);
         var key_owned = true;
         defer if (key_owned) f.free(key);
         const v_lanes = try f.primReshape(v_raw, &.{ @intCast(rows * att.kv_heads), att.dim });
         defer f.free(v_lanes);
         const v_normed = try need(try f.rmsNormBare(v_lanes, att.dim, att.epsilon), "rmsNormBare");
         defer f.free(v_normed);
-        const value = try f.primReshape(v_normed, &.{ @intCast(rows), @intCast(kv_width) });
+        const value = try roundedIf(f, try f.primReshape(v_normed, &.{ @intCast(rows), @intCast(kv_width) }), self.round_kv);
         var value_owned = true;
         defer if (value_owned) f.free(value);
 
@@ -624,7 +642,7 @@ pub const Planned = struct {
 
         // The last encoder layer's output feeds nothing: only its keys and
         // values are kept.
-        const hidden = if (!need_hidden) try f.primReshape(residual, &.{ @intCast(rows), @intCast(width) }) else try self.feedForward(f, layer, index, residual, rows, side);
+        const hidden = if (!need_hidden) try f.primReshape(residual, &.{ @intCast(rows), @intCast(width) }) else try roundedIf(f, try self.feedForward(f, layer, index, residual, rows, side), self.round_stream);
         if (side != .encoder) return .{ .hidden = hidden, .key = undefined, .value = undefined, .kept = 0 };
         errdefer f.free(hidden);
         return self.retain(f, att, prefix, rows, real, hidden, key, value, &key_owned, &value_owned);
@@ -743,6 +761,14 @@ pub const Planned = struct {
         return f.rmsNorm(mixed, moe.post_norm, width, moe.epsilon);
     }
 };
+
+/// `tensor` rounded to BF16 values when `round` (the measurement controls on
+/// `Planned`), else itself. Takes ownership.
+fn roundedIf(f: *const ComputeBackend, tensor: CT, round: bool) !CT {
+    if (!round) return tensor;
+    defer f.free(tensor);
+    return need(try f.tryRoundBf16F32(tensor), "roundBf16F32");
+}
 
 /// An optional op's result, or `error.UnsupportedBackendOp` naming the op
 /// the backend declined.

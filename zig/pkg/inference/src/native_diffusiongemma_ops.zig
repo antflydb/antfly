@@ -212,6 +212,42 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
 /// planned forward on the same input rows (the resident layer's previous
 /// output) against each forward's own prompt cache, so one layer's
 /// disagreement shows without the layers before it.
+fn relDiff(allocator: std.mem.Allocator, cb: *const ops.ComputeBackend, hand: anytype, other: @TypeOf(hand)) ![2]f64 {
+    try cb.synchronize();
+    const h = try cb.toFloat32(hand, allocator);
+    defer allocator.free(h);
+    const o = try cb.toFloat32(other, allocator);
+    defer allocator.free(o);
+    if (h.len != o.len) return error.InvalidShape;
+    var diff: f64 = 0;
+    var norm: f64 = 0;
+    for (h, o) |x, y| {
+        diff += (@as(f64, x) - y) * (@as(f64, x) - y);
+        norm += @as(f64, x) * x;
+    }
+    return .{ @sqrt(diff / @max(norm, 1e-30)), @sqrt(norm) };
+}
+
+/// The encoder side of `--bisect-layers`: each layer of both forwards on
+/// the same prompt rows from an empty prefix (the resident layer's previous
+/// output), so a layer's own disagreement shows without its cache's.
+fn bisectEncoderLayers(allocator: std.mem.Allocator, cb: *const ops.ComputeBackend, weights: *model.TextModel, planned: *diffusion_ops.Planned, prompt_ids: []const i64) !void {
+    var hidden = try weights.embed(cb, prompt_ids);
+    defer cb.free(hidden);
+    for (weights.layers, 0..) |layer, index| {
+        var scratch: model.EncoderLayerCache = .{};
+        defer scratch.deinit(cb);
+        const hand = try layer.forward(cb, hidden, &scratch, .encoder, null);
+        errdefer cb.free(hand);
+        const planned_out = try planned.debugEncoderLayer(index, hidden, prompt_ids.len);
+        defer cb.free(planned_out);
+        const r = try relDiff(allocator, cb, hand, planned_out);
+        std.debug.print("diffusiongemma-ops: bisect encoder layer={d} sliding={} rel={e:.4} hand_l2={e:.4}\n", .{ index, layer.attention.sliding_window != 0, r[0], r[1] });
+        cb.free(hidden);
+        hidden = hand;
+    }
+}
+
 fn bisectLayers(allocator: std.mem.Allocator, cb: *const ops.ComputeBackend, weights: *model.TextModel, planned: *diffusion_ops.Planned, cache: []model.EncoderLayerCache, planned_cache: *const diffusion_ops.Cache, canvas: []const i64) !void {
     const embeddings = try weights.embed(cb, canvas);
     defer cb.free(embeddings);
@@ -278,7 +314,10 @@ fn runSinglePass(allocator: std.mem.Allocator, cb: *const ops.ComputeBackend, we
     var canvas: [block_diffusion.canvas_length]i64 = undefined;
     var rng = std.Random.DefaultPrng.init(seed);
     for (&canvas) |*id| id.* = rng.random().uintLessThan(u32, weights.cfg.vocab_size);
-    if (bisect) try bisectLayers(allocator, cb, weights, planned, cache, &planned_cache, &canvas);
+    if (bisect) {
+        if (prompt_ids.len <= 8192) try bisectEncoderLayers(allocator, cb, weights, planned, prompt_ids);
+        try bisectLayers(allocator, cb, weights, planned, cache, &planned_cache, &canvas);
+    }
 
     var round: usize = 0;
     while (round <= repeat) : (round += 1) {
