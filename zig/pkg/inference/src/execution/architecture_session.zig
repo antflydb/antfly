@@ -24201,6 +24201,12 @@ pub fn createSessionFromManifestWithCudaOptions(
     }
     if (manifest.isInkling2()) {
         if (jit.qualified_profile_path != null or a4b != null or precision != null) return error.UnsupportedBackend;
+        const ops_session = @import("../architectures/inkling2_ops_session.zig");
+        if (ops_session.requested() and !manifest.usesGgufWeights() and (backend == .metal or backend == .cuda)) {
+            if (backend == .metal and !build_options.enable_metal) return error.MetalNotEnabled;
+            if (backend == .cuda and !build_options.enable_cuda) return error.CudaNotEnabled;
+            return ops_session.Runtime.load(allocator, manifest, if (backend == .metal) .metal else .cuda);
+        }
         if (comptime build_options.enable_metal) {
             if (backend == .metal)
                 return @import("../architectures/inkling2_session_metal.zig").Runtime.load(allocator, manifest);

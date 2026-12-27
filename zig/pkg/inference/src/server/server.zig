@@ -19576,6 +19576,30 @@ pub const Node = struct {
                 return self.finishGenerate(ctx, body, result, config, null, null, null);
             }
         }
+        {
+            const inkling = @import("../architectures/inkling2_ops_session.zig");
+            if (inkling.Runtime.fromSession(model.session)) |planned| {
+                if (body.context_management != null or native_transfer != null or requested_draft_model_name != null or
+                    body.speculation_calibration != null or tool_parser != null or wants_logprobs or
+                    backend_selection.graph_mode_requested or backend_selection.compiled_partition_backend != null)
+                    return generationErrorResponse(ctx, error.UnsupportedInkling2Request);
+                var pipeline = inkling.Pipeline.initChat(ctx.allocator, planned, model.session, model.getTokenizer(), execution_control, messages.items, config, executor_contract.batch.max_input_tokens_per_item, .{
+                    .tools = inkling_tools.items,
+                    .choice = parsed_tool_choice,
+                }) catch |err|
+                    return generationErrorResponse(ctx, err);
+                defer pipeline.deinit();
+                const slot = model.generation_admission.acquire(execution_control, false, runtime.scheduler.generation_admission.Limits.forRequests(self.config.max_concurrent_requests, inkling.max_active_requests)) catch |err| {
+                    if (err == error.GenerationQueueFull) return modelResourceBusyResponse(ctx);
+                    return inferenceFailureResponse(ctx, err);
+                };
+                defer slot.release();
+                if (want_stream) return self.streamGenerate(ctx, body.model, &pipeline, null, messages.items, config, null, include_stream_usage, null, completion);
+                var result = pipeline.generate(messages.items, config) catch |err| return generationErrorResponse(ctx, err);
+                defer result.deinit();
+                return self.finishGenerate(ctx, body, result, config, null, null, null);
+            }
+        }
         if (comptime build_options.enable_metal) {
             const inkling = @import("../architectures/inkling2_session_metal.zig");
             if (inkling.Runtime.fromSession(model.session)) |resident| {
