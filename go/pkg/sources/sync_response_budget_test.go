@@ -99,6 +99,27 @@ func TestPublicationProofRestoreDoesNotSplitUnrelatedFailures(t *testing.T) {
 	}
 }
 
+func TestQueryDiagnosticPreservesOnlyKnownCodes(t *testing.T) {
+	for _, code := range []string{"query_candidate_budget_exceeded", "unsupported_query_request", "private-value"} {
+		t.Run(code, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": code, "message": "private-value", "detail": "private-value"})
+			}))
+			defer server.Close()
+			client := &Publisher{Endpoint: server.URL}
+			_, err := client.Query(t.Context(), "docs", []byte("{}"))
+			var status *PublishHTTPError
+			require.ErrorAs(t, err, &status)
+			require.Equal(t, http.StatusUnprocessableEntity, status.Status)
+			require.NotContains(t, err.Error(), "private-value")
+			if code != "private-value" {
+				require.ErrorContains(t, err, code)
+			}
+		})
+	}
+}
+
 func TestSyncIDPagesSplitOnlyRecognizedCandidateLimits(t *testing.T) {
 	for _, tc := range []struct {
 		name, payload string

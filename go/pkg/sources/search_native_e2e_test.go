@@ -27,9 +27,27 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+// Observe the transport so retries or hidden index inspection cannot turn
+// a spurious availability failure into a passing native qualification.
+type publishedQueryProbe struct {
+	calls      atomic.Int32
+	unexpected atomic.Bool
+	path       string
+}
+
+func (p *publishedQueryProbe) RoundTrip(req *http.Request) (*http.Response, error) {
+	p.calls.Add(1)
+	if req.Method != http.MethodPost || req.URL.EscapedPath() != p.path {
+		p.unexpected.Store(true)
+	}
+	return http.DefaultTransport.RoundTrip(req)
+}
 
 // Deterministic native integration; supplied vectors do not qualify model relevance.
 func TestNativeSourceSearchStreams(t *testing.T) {
@@ -45,6 +63,16 @@ func TestNativeSourceSearchStreams(t *testing.T) {
 	p := &Publisher{Endpoint: endpoint}
 	table := fmt.Sprintf("source_search_contract_%d", time.Now().UnixNano())
 	require.NoError(t, p.EnsureTable(ctx, table))
+	probe := &publishedQueryProbe{path: strings.TrimRight(u.EscapedPath(), "/") + tablePath(table) + "/query"}
+	observed := &Publisher{Endpoint: endpoint, Client: &http.Client{Transport: probe, Timeout: 60 * time.Second}}
+	requireOneQuery := func(t *testing.T) func() {
+		before := probe.calls.Load()
+		return func() {
+			t.Helper()
+			require.False(t, probe.unexpected.Load())
+			require.EqualValues(t, 1, probe.calls.Load()-before)
+		}
+	}
 	plan, text, artifact, err := BuildTextProcessing(TextProcessingPreset{Name: "content", Field: "content.text"})
 	require.NoError(t, err)
 	space := testVectorSpace()
@@ -131,9 +159,11 @@ func TestNativeSourceSearchStreams(t *testing.T) {
 			if !allowed {
 				scoped.Filter = SourceFilter("00000000-0000-4000-8000-000000000099")
 			}
-			target := profile.indexedTarget(NewCatalogRecord(scoped, "google_workspace", "r1", Permissions{}), p, "policy")
+			target := profile.indexedTarget(NewCatalogRecord(scoped, "google_workspace", "r1", Permissions{}), observed, "policy")
+			verify := requireOneQuery(t)
 			result, err := SearchIndexed(ctx, target.Provider.(indexedProvider).client, scoped, req)
 			require.NoError(t, err)
+			verify()
 			page, err := indexedPage(result, req, nil, "")
 			require.NoError(t, err)
 			require.Equal(t, "published", page.Consistency)
@@ -163,7 +193,36 @@ func TestNativeSourceSearchStreams(t *testing.T) {
 	require.NoError(t, json.Unmarshal(raw, &wire))
 	require.Len(t, wire.Responses[0].Hits.Hits, 1)
 	require.Equal(t, "launch at 04:12", wire.Responses[0].Hits.Hits[0].Hierarchy.Matches[0].Source["text"])
-	request := SearchRequest{Stream: original.Name, Mode: "semantic", Vector: []float32{0, 1, 0}, VectorSpace: &space}
+	request := SearchRequest{Stream: original.Name, Mode: "semantic", Limit: 10, Vector: []float32{0, 1, 0}, VectorSpace: &space}
+	checkVector := func(t *testing.T, scope Binding, expectID string) {
+		t.Helper()
+		published := request
+		published.RequirePublished = true
+		verify := requireOneQuery(t)
+		result, err := observed.Search(ctx, scope, published)
+		require.NoError(t, err)
+		verify()
+		page, err := indexedPage(result, published, nil, "")
+		require.NoError(t, err)
+		require.Equal(t, "published", page.Consistency)
+		require.True(t, page.Freshness != nil || len(page.ShardFreshness) > 0)
+		wire.Responses = nil
+		require.NoError(t, json.Unmarshal(result, &wire))
+		require.Len(t, wire.Responses, 1)
+		hits := wire.Responses[0].Hits.Hits
+		if expectID == "" {
+			require.Empty(t, hits)
+		} else {
+			require.Len(t, hits, 1)
+			require.Equal(t, expectID, hits[0].ID)
+		}
+	}
+	t.Run("published vector uses the same source scope", func(t *testing.T) {
+		checkVector(t, binding, "image")
+		excluded := binding
+		excluded.Filter = SourceFilter("00000000-0000-4000-8000-000000000099")
+		checkVector(t, excluded, "")
+	})
 	raw, err = p.Search(ctx, binding, request)
 	require.NoError(t, err)
 	require.NoError(t, json.Unmarshal(raw, &wire))
@@ -202,6 +261,9 @@ func TestNativeSourceSearchStreams(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, json.Unmarshal(raw, &wire))
 	require.Empty(t, wire.Responses[0].Hits.Hits, "new acquisition cannot expose an older external vector")
+	t.Run("published vector rejects a removed recipe receipt", func(t *testing.T) {
+		checkVector(t, binding, "")
+	})
 	media["metadata"] = map[string]any{"embedding_spaces": map[string]any{ext.Name: VectorSpaceIdentity(space)}}
 	err = p.Batch(ctx, table, map[string]any{"image": media}, nil)
 	require.Error(t, err, "a valid receipt without an accompanying vector cannot reauthorize retained bytes")
@@ -220,6 +282,29 @@ func TestNativeSourceSearchStreams(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, json.Unmarshal(raw, &wire))
 	require.Empty(t, wire.Responses[0].Hits.Hits, "a mismatched receipt cannot authorize an omitted retained vector")
+	t.Run("published vector selects top k after resolving the full scope", func(t *testing.T) {
+		checkVector(t, binding, "")
+		rows := map[string]any{}
+		// The best global match belongs to another source. Ranking before
+		// applying the scope would leave the first page empty at limit one.
+		for id, vector := range map[string][]float32{"aa-first": {1, 0, 0}, "bb-other": {0, 1, 0}, "zz-best": {0.2, 1, 0}} {
+			row := map[string]any{}
+			for key, value := range media {
+				row[key] = value
+			}
+			if id == "bb-other" {
+				row["source_id"] = "00000000-0000-4000-8000-000000000099"
+			}
+			row["metadata"] = map[string]any{}
+			doc, err := WithExternalVector(row, ext.Name, space, vector)
+			require.NoError(t, err)
+			rows[id] = doc
+		}
+		_, err := p.call(ctx, "POST", tablePath(table)+"/batch", map[string]any{"inserts": rows, "sync_level": "full_index"})
+		require.NoError(t, err)
+		request.Limit = 1
+		checkVector(t, binding, "zz-best")
+	})
 	// Declared plaintext retains its exact type even when its bytes parse as JSON.
 	plain := parents["text"].(map[string]any)
 	delete(plain, "_embeddings")

@@ -27,6 +27,8 @@ import (
 	"github.com/antflydb/antfly/go/pkg/sources"
 )
 
+const maxVectorFileBytes = 1 << 20
+
 // Search and processing use ordinary native APIs. Neither command installs a
 // second retrieval endpoint or reuses provider credentials as data-plane auth.
 func searchCommand(args []string) error {
@@ -44,7 +46,7 @@ func searchCommandTo(args []string, out io.Writer) error {
 	stream := flags.String("stream", "", "stream name (or unique per-mode default)")
 	mode := flags.String("mode", "semantic", "semantic or full_text")
 	query := flags.String("query", "", "query text")
-	vectorFile := flags.String("vector", "", "JSON object containing vector and vector_space")
+	vectorFile := flags.String("vector", "", "JSON file up to 1 MiB containing vector, vector_space and optional require_snapshot")
 	published := flags.Bool("require-published", false, "require native published read evidence for full-text or external vector search")
 	tokenEnv := flags.String("token-env", "ANTFLY_TOKEN", "data-plane token environment reference")
 	if err := flags.Parse(args); err != nil {
@@ -82,7 +84,7 @@ func searchCommandTo(args []string, out io.Writer) error {
 	if binding == nil {
 		return fmt.Errorf("source not found")
 	}
-	request := sources.SearchRequest{Stream: *stream, Mode: *mode, Text: *query}
+	request := sources.SearchRequest{Stream: *stream, Mode: *mode, Text: *query, RequirePublished: *published}
 	if *allowScan {
 		request.Verification = &sources.SearchVerification{AllowScan: true, MaxDocuments: *maxDocs, MaxBytes: *maxBytes}
 	}
@@ -92,17 +94,30 @@ func searchCommandTo(args []string, out io.Writer) error {
 			return err
 		}
 		defer file.Close()
-		data, err := io.ReadAll(io.LimitReader(file, 1<<20))
+		data, err := io.ReadAll(io.LimitReader(file, maxVectorFileBytes+1))
 		if err != nil {
 			return err
 		}
-		if err = json.Unmarshal(data, &request); err != nil {
+		if len(data) > maxVectorFileBytes {
+			return fmt.Errorf("vector file exceeds 1 MiB")
+		}
+		// Keep the existing snapshot requirement without letting a vector
+		// file change the command's query, scan policy or response budgets.
+		var input struct {
+			Vector          []float32            `json:"vector"`
+			VectorSpace     *sources.VectorSpace `json:"vector_space"`
+			RequireSnapshot bool                 `json:"require_snapshot"`
+		}
+		if err = json.Unmarshal(data, &input); err != nil {
 			return err
 		}
-		request.Stream = *stream
-		request.Mode = *mode
+		if len(input.Vector) == 0 || input.VectorSpace == nil {
+			return fmt.Errorf("vector file requires vector and vector_space")
+		}
+		request.Vector = input.Vector
+		request.VectorSpace = input.VectorSpace
+		request.RequireSnapshot = input.RequireSnapshot
 	}
-	request.RequirePublished = *published
 	if *explain {
 		raw, err := sources.BuildSearchQuery(*binding, request)
 		if err != nil {

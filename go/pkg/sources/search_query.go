@@ -476,6 +476,11 @@ func (o publishedObservation) validate(stream SearchStream, index string, semant
 // A distributed read has independent counters. Never turn these into a
 // scalar revision or let one valid group attest to another group's stream.
 func publishedMetadata(result map[string]json.RawMessage, stream SearchStream, index string, semantic bool, meta map[string]any) error {
+	// The revision can be valid even when execution returned partial hits.
+	var status int
+	if json.Unmarshal(result["status"], &status) != nil || status != 200 {
+		return fmt.Errorf("incomplete published read evidence")
+	}
 	raw, distributed := result["shard_reads"]
 	if !distributed {
 		var o publishedObservation
@@ -489,8 +494,7 @@ func publishedMetadata(result map[string]json.RawMessage, stream SearchStream, i
 		return nil
 	}
 	var observations []publishedObservation
-	var status int
-	if result["consistency"] != nil || result["freshness"] != nil || json.Unmarshal(result["status"], &status) != nil || status != 200 || json.Unmarshal(raw, &observations) != nil || len(observations) == 0 {
+	if result["consistency"] != nil || result["freshness"] != nil || json.Unmarshal(raw, &observations) != nil || len(observations) == 0 {
 		return fmt.Errorf("invalid distributed published read evidence")
 	}
 	seen := make(map[uint64]bool, len(observations))
@@ -530,7 +534,7 @@ func SearchConsistency(raw []byte) (string, error) {
 	if err := json.Unmarshal(raw, &response); err != nil {
 		return "unknown", err
 	}
-	if response.Status >= 400 || len(response.Error) > 0 && string(response.Error) != "null" {
+	if (response.Status != 0 && response.Status != 200) || len(response.Error) > 0 && string(response.Error) != "null" {
 		return "unknown", fmt.Errorf("native query failed")
 	}
 	if len(response.Responses) > 0 {
@@ -538,7 +542,7 @@ func SearchConsistency(raw []byte) (string, error) {
 			return "unknown", fmt.Errorf("unexpected search response count")
 		}
 		r := response.Responses[0]
-		if r.Status >= 400 || len(r.Error) > 0 && string(r.Error) != "null" {
+		if (r.Status != 0 && r.Status != 200) || len(r.Error) > 0 && string(r.Error) != "null" {
 			return "unknown", fmt.Errorf("native query failed")
 		}
 		response.RemoteSnapshot = r.RemoteSnapshot

@@ -33,6 +33,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func writeSearchJSON(t *testing.T, name string, value any) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), name)
+	raw, err := json.Marshal(value)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, raw, 0600))
+	return path
+}
+
 func TestSearchCommandPublishedExternalVectors(t *testing.T) {
 	const id = "11111111-1111-4111-8111-111111111111"
 	t.Setenv("TEST_SOURCE_TOKEN", "native-token")
@@ -47,6 +56,9 @@ func TestSearchCommandPublishedExternalVectors(t *testing.T) {
 		name                            string
 		legacy, managed, snapshot       bool
 		expired, noProof, changedAccess bool
+		override, scan                  bool
+		omit                            string
+		vectorBytes                     int
 		calls                           int32
 		wantError                       string
 	}{
@@ -57,6 +69,13 @@ func TestSearchCommandPublishedExternalVectors(t *testing.T) {
 		{name: "managed stream", managed: true, wantError: "external vector stream"},
 		{name: "snapshot request", snapshot: true, wantError: "require_snapshot"},
 		{name: "expired catalog", expired: true, wantError: "not searchable"},
+		{name: "file cannot enable scans or change the query", override: true, calls: 1},
+		{name: "file cannot change scan budgets", override: true, scan: true, calls: 1},
+		{name: "file cannot enable published reads", override: true, legacy: true, calls: 3},
+		{name: "missing vector", omit: "vector", wantError: "requires vector and vector_space"},
+		{name: "missing vector space", omit: "vector_space", wantError: "requires vector and vector_space"},
+		{name: "vector at size limit", vectorBytes: 1 << 20, calls: 1},
+		{name: "vector exceeds size limit", vectorBytes: 1<<20 + 1, wantError: "vector file exceeds 1 MiB"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls atomic.Int32
@@ -107,17 +126,28 @@ func TestSearchCommandPublishedExternalVectors(t *testing.T) {
 				until = 1
 			}
 			binding := sources.Binding{ID: id, Table: "docs", AccessID: "grant", Status: "searchable", ValidUntil: &until, Filter: sources.SourceFilter(id), SearchVersion: 2, Streams: []sources.SearchStream{stream}}
-			write := func(name string, value any) string {
-				t.Helper()
-				path := filepath.Join(t.TempDir(), name)
-				raw, err := json.Marshal(value)
-				require.NoError(t, err)
-				require.NoError(t, os.WriteFile(path, raw, 0600))
-				return path
+			catalog := writeSearchJSON(t, "catalog.json", sources.Catalog{Version: 2, Endpoint: server.URL, Sources: []sources.Binding{binding}})
+			input := map[string]any{"vector": []float32{1, 0, 0}, "vector_space": space, "require_snapshot": tc.snapshot}
+			if tc.omit != "" {
+				delete(input, tc.omit)
 			}
-			catalog := write("catalog.json", sources.Catalog{Version: 2, Endpoint: server.URL, Sources: []sources.Binding{binding}})
-			vector := write("vector.json", sources.SearchRequest{Vector: []float32{1, 0, 0}, VectorSpace: &space, RequireSnapshot: tc.snapshot})
+			if tc.override {
+				input["stream"], input["mode"], input["text"] = "other", "full_text", "file query"
+				input["require_published"], input["limit"], input["matches"] = tc.legacy, 100, 100
+				input["verification"] = sources.SearchVerification{AllowScan: true, MaxDocuments: 200000, MaxBytes: 128 << 20}
+			}
+			vector := writeSearchJSON(t, "vector.json", input)
+			if tc.vectorBytes > 0 {
+				// A valid JSON prefix followed by whitespace catches silent truncation.
+				raw, err := os.ReadFile(vector)
+				require.NoError(t, err)
+				raw = append(raw, bytes.Repeat([]byte(" "), tc.vectorBytes-len(raw))...)
+				require.NoError(t, os.WriteFile(vector, raw, 0600))
+			}
 			args := []string{"--catalog", catalog, "--source", id, "--token-env", "TEST_SOURCE_TOKEN", "--vector", vector}
+			if tc.scan {
+				args = append(args, "--allow-scan", "--max-verify-documents", "17", "--max-verify-bytes", "2048")
+			}
 			if !tc.legacy {
 				args = append(args, "--require-published")
 			}
@@ -128,6 +158,16 @@ func TestSearchCommandPublishedExternalVectors(t *testing.T) {
 			if tc.calls > 0 {
 				require.NoError(t, searchCommandTo(append(args, "--explain"), &explained))
 				require.Zero(t, calls.Load())
+				if tc.override {
+					var body map[string]json.RawMessage
+					require.NoError(t, json.Unmarshal(explained.Bytes(), &body))
+					require.Equal(t, "10", string(body["limit"]))
+					if tc.scan {
+						require.JSONEq(t, `{"value_verification":{"allow_scan":true,"max_documents":17,"max_bytes":2048}}`, string(body["execution"]))
+					} else {
+						require.NotContains(t, body, "execution")
+					}
+				}
 			}
 			var out bytes.Buffer
 			err := searchCommandTo(args, &out)
@@ -147,6 +187,74 @@ func TestSearchCommandPublishedExternalVectors(t *testing.T) {
 				require.Contains(t, out.String(), `"consistency":"published"`)
 				require.Contains(t, out.String(), `"caught_up":false`)
 			}
+		})
+	}
+}
+
+func TestSearchCommandPublishedFullText(t *testing.T) {
+	const id = "11111111-1111-4111-8111-111111111111"
+	t.Setenv("TEST_SOURCE_TOKEN", "native-token")
+	stream := sources.SearchStream{
+		Name: "body", Field: "content.text",
+		Retrieval: &sources.RetrievalBindings{FullText: &management.FullTextRetrieval{Index: "body_text", Default: true}},
+	}
+	until := time.Now().Add(time.Minute).Unix()
+	binding := sources.Binding{
+		ID: id, Table: "docs", Status: "searchable", ValidUntil: &until,
+		Filter: sources.SourceFilter(id), SearchVersion: 2, Streams: []sources.SearchStream{stream},
+	}
+	for _, tc := range []struct {
+		name  string
+		proof bool
+	}{
+		{name: "published", proof: true},
+		{name: "server ignored consistency"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			var sent atomic.Value
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				assert.Equal(t, http.MethodPost, r.Method)
+				assert.Equal(t, "/tables/docs/query", r.URL.Path)
+				assert.Equal(t, "Bearer native-token", r.Header.Get("Authorization"))
+				assert.Equal(t, id, r.Header.Get("X-Antfly-Source-ID"))
+				body, err := io.ReadAll(r.Body)
+				assert.NoError(t, err)
+				sent.Store(string(body))
+				result := map[string]any{"status": 200, "hits": map[string]any{"hits": []any{map[string]any{"_id": "doc-1"}}}}
+				if tc.proof {
+					result["consistency"] = map[string]any{
+						"mode": "published", "index": "body_text", "read_revision": 7,
+						"config": map[string]any{"type": "full_text", "field": "content.text"},
+					}
+					result["freshness"] = map[string]any{"target_revision": 7, "caught_up": true}
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"responses": []any{result}})
+			}))
+			defer server.Close()
+			catalog := writeSearchJSON(t, "catalog.json", sources.Catalog{Version: 2, Endpoint: server.URL, Sources: []sources.Binding{binding}})
+			args := []string{"--catalog", catalog, "--source", id, "--token-env", "TEST_SOURCE_TOKEN", "--mode", "full_text", "--query", "launch", "--require-published"}
+			var explained, out bytes.Buffer
+			require.NoError(t, searchCommandTo(append(args, "--explain"), &explained))
+			require.Zero(t, calls.Load())
+			var body map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(explained.Bytes(), &body))
+			require.JSONEq(t, `{"mode":"published"}`, string(body["consistency"]))
+			require.JSONEq(t, `{"query":"launch"}`, string(body["full_text_search"]))
+			require.Equal(t, `"body_text"`, string(body["full_text_index"]))
+			require.Contains(t, string(body["filter_query"]), id)
+			err := searchCommandTo(args, &out)
+			require.EqualValues(t, 1, calls.Load())
+			require.Equal(t, string(bytes.TrimSpace(explained.Bytes())), sent.Load())
+			if !tc.proof {
+				require.ErrorContains(t, err, "published read evidence")
+				require.Empty(t, out.String())
+				return
+			}
+			require.NoError(t, err)
+			require.Contains(t, out.String(), `"consistency":"published"`)
+			require.Contains(t, out.String(), `"_id":"doc-1"`)
 		})
 	}
 }

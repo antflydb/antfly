@@ -574,6 +574,44 @@ func TestPublishedExternalVectorRead(t *testing.T) {
 	}
 }
 
+func TestPublishedReadRequiresCompleteResult(t *testing.T) {
+	plan, stream, _, err := BuildTextProcessing(TextProcessingPreset{Name: "content", Field: "content.text"})
+	require.NoError(t, err)
+	until := time.Now().Add(time.Minute).Unix()
+	b := Binding{ID: testSourceID, Alias: "drive", Table: "docs", Filter: SourceFilter(testSourceID), SearchVersion: 2, Streams: []SearchStream{stream}, Status: "searchable", ValidUntil: &until}
+	for _, fault := range []string{"transport", "envelope", "result", "missing status"} {
+		t.Run(fault, func(t *testing.T) {
+			var calls atomic.Int32
+			native := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				result := map[string]any{
+					"status":      200,
+					"consistency": map[string]any{"index": stream.Retrieval.FullText.Index, "config": plan.Indexes[0].Config, "mode": "published", "read_revision": 103},
+					"freshness":   map[string]any{"target_revision": 105, "caught_up": false},
+					"hits":        map[string]any{"hits": []any{map[string]any{"_id": "partial"}}},
+				}
+				env := map[string]any{"responses": []any{result}}
+				switch fault {
+				case "transport":
+					w.WriteHeader(http.StatusPartialContent)
+				case "envelope":
+					env["status"] = http.StatusPartialContent
+				case "result":
+					result["status"] = http.StatusPartialContent
+				case "missing status":
+					delete(result, "status")
+				}
+				_ = json.NewEncoder(w).Encode(env)
+			}))
+			defer native.Close()
+			out, err := SearchIndexed(t.Context(), PublishedTextClient{&Publisher{Endpoint: native.URL}}, b, SearchRequest{Mode: "full_text", Text: "replication", Limit: 1})
+			require.Error(t, err)
+			require.Empty(t, out)
+			require.Equal(t, int32(1), calls.Load())
+		})
+	}
+}
+
 func TestRankedPublishedRead(t *testing.T) {
 	plan, stream, _, err := BuildTextProcessing(TextProcessingPreset{Name: "content", Field: "content.text"})
 	require.NoError(t, err)

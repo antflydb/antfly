@@ -433,8 +433,13 @@ For direct searches on a qualified server, use
 in Go. This works with full-text searches and externally supplied vectors.
 Each shard must prove the external vector space, dimension, metric and
 producer. The query retains the source filter and document embedding receipt.
-An incompatible or missing proof fails the search without a compatibility
+Both HTTP and the individual query must report a complete result. Partial
+responses and incompatible or missing proofs fail without a compatibility
 retry. Managed embeddings and explicit snapshots cannot use this option.
+
+The `--vector` file accepts a JSON object up to 1 MiB containing `vector`,
+`vector_space` and optionally `require_snapshot`. Only command-line options
+control source selection, verification scans and their budgets.
 The federated service takes text input. It does not generate external vectors.
 
 The [management API](../../../specs/openapi/sources/management.yaml) advertises
