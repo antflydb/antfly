@@ -9080,10 +9080,6 @@ fn runGlideReadout(
     const logits = if (head.config.joint) blk: {
         if (self.arch_config != .gpt) return error.UnsupportedGlideBackbone;
         if (try runPlannedJoint(self, cb, allocator, head, input_ids, attention_mask, .{ batch, seq_len, rows }, readout_index)) |planned| break :blk planned;
-        if (comptime build_options.enable_cuda) if (cb.kind() == .cuda)
-            cuda_compute_mod.CudaCompute.beginReadoutRequest(cb);
-        defer if (comptime build_options.enable_cuda) if (cb.kind() == .cuda)
-            cuda_compute_mod.CudaCompute.finishReadoutBatch(cb);
         break :blk try glide_decoder.jointLogits(cb, allocator, self.arch_config.gpt, input_ids, attention_mask, batch, seq_len, readout_index, head.readout);
     } else blk: {
         const hidden_rows = try glideReadoutRows(self, cb, allocator, input_ids, attention_mask, .{ batch, seq_len, real_tokens }, readout_index, images[0..image_count], false);
@@ -9103,12 +9099,12 @@ fn runGlideReadout(
 /// The joint Decider forward through a plan kept between requests (one
 /// per input shape): every call is a backend op, the plan defers them into
 /// segments and replays a shape's device allocations from its arena once
-/// it has seen that shape. Null when plans are off
-/// (`ANTFLY_INFERENCE_PLAN=0`), the hand-built forward is asked for, or the
-/// forward needed an entry plans cannot represent; the caller then runs it
-/// on `cb` directly.
+/// it has seen that shape; its temporaries otherwise stay cached under the
+/// forward's in-use peak (`plan_segment.begin_temporaries`). Null when plans
+/// are off (`ANTFLY_INFERENCE_PLAN=0`) or the forward needed an entry plans
+/// cannot represent; the caller then runs the same forward on `cb`.
 fn runPlannedJoint(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, head: *const glide_mod.Head, input_ids: []const i64, attention_mask: []const i64, shape: [3]usize, readout_index: []const i64) !?[]f32 {
-    if (self.plans_unsupported.load(.monotonic) or !plan_mod.requested() or glide_decoder.handBuilt()) return null;
+    if (self.plans_unsupported.load(.monotonic) or !plan_mod.requested()) return null;
     const batch, const seq_len, const rows = shape;
     const cache = try planCache(self);
     const Forward = struct {

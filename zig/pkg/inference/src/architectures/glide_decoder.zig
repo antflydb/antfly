@@ -87,39 +87,26 @@ pub fn featureRows(
     last_ffn_input: bool,
     midloop: bool,
 ) ![]f32 {
-    return textForward(cb, allocator, config, input_ids, attention_mask, batch, seq_len, readout_index, last_ffn_input, midloop, false);
+    return textForward(cb, allocator, config, input_ids, attention_mask, batch, seq_len, readout_index, last_ffn_input, midloop);
 }
 
 /// For joint decisions keep all marker states resident through the final
-/// projection. The forward is written against backend ops only, so it runs
-/// under a plan (`PlanCompute`) on every backend with the ops; the caller
-/// passes the plan's backend. `ANTFLY_GLIDE_DECODER_HAND_BUILT=1` runs the
-/// earlier CUDA forward, with its direct backend calls, on a direct CUDA
-/// backend (measurement only).
-/// `readout` is the head's `[max_options, hidden]` projection, uploaded
-/// where the backend holds no resident copy.
+/// projection. Every call is a backend op, so the forward runs under a plan
+/// (`PlanCompute`) on every backend that has the ops; the caller passes the
+/// plan's backend, or the backend itself when plans are off. `readout` is
+/// the head's `[max_options, hidden]` projection, uploaded where the
+/// backend holds no resident copy.
 pub fn jointLogits(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, input_ids: []const i64, mask: []const i64, batch: usize, seq_len: usize, markers: []const i64, readout: []const f32) ![]f32 {
-    const hand_built = handBuilt();
-    if (hand_built and !cb.isDirect(.cuda)) return error.UnsupportedGlideBackend;
     if (!config.isQwen35() or !config.qwen35_has_linear_attention) return error.UnsupportedGlideBackbone;
     if (batch == 0 or seq_len == 0 or input_ids.len != batch * seq_len or mask.len != batch * seq_len or
         readout.len != glide.max_options * @as(usize, config.hidden_size)) return error.InvalidInputShape;
     var plan = try Plan.init(allocator, input_ids, mask, batch, seq_len, markers);
     defer plan.deinit(allocator);
-    var forward = Forward{ .cb = cb, .allocator = allocator, .config = config, .plan = &plan, .project = true, .readout = readout, .hand_built = hand_built };
+    var forward = Forward{ .cb = cb, .allocator = allocator, .config = config, .plan = &plan, .project = true, .readout = readout, .hand_built = false };
     return forward.run();
 }
 
-/// The earlier forward with direct CUDA and Metal calls; see `jointLogits`.
-pub fn handBuilt() bool {
-    return platform.env.getenvBool("ANTFLY_GLIDE_DECODER_HAND_BUILT");
-}
-
-fn textForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, input_ids: []const i64, attention_mask: []const i64, batch: usize, seq_len: usize, readout_index: []const i64, last_ffn_input: bool, midloop: bool, project: bool) ![]f32 {
-    return textForwardWith(cb, allocator, config, input_ids, attention_mask, batch, seq_len, readout_index, last_ffn_input, midloop, project, true);
-}
-
-fn textForwardWith(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, input_ids: []const i64, attention_mask: []const i64, batch: usize, seq_len: usize, readout_index: []const i64, last_ffn_input: bool, midloop: bool, project: bool, hand_built: bool) ![]f32 {
+fn textForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, input_ids: []const i64, attention_mask: []const i64, batch: usize, seq_len: usize, readout_index: []const i64, last_ffn_input: bool, midloop: bool) ![]f32 {
     if (!config.isQwen35() or !config.qwen35_has_linear_attention) return error.UnsupportedGlideBackbone;
     if (batch == 0 or seq_len == 0 or (midloop and readout_index.len != batch) or
         input_ids.len != batch * seq_len or attention_mask.len != batch * seq_len) return error.InvalidInputShape;
@@ -127,7 +114,7 @@ fn textForwardWith(cb: *const ComputeBackend, allocator: std.mem.Allocator, conf
     var plan = try Plan.init(allocator, input_ids, attention_mask, batch, seq_len, readout_index);
     defer plan.deinit(allocator);
 
-    var forward = Forward{ .cb = cb, .allocator = allocator, .config = config, .plan = &plan, .last_ffn_input = last_ffn_input, .midloop = midloop, .project = project, .hand_built = hand_built };
+    var forward = Forward{ .cb = cb, .allocator = allocator, .config = config, .plan = &plan, .last_ffn_input = last_ffn_input, .midloop = midloop };
     return forward.run();
 }
 
@@ -438,8 +425,8 @@ const Forward = struct {
     initial_hidden: ?CT = null,
     /// Host copy of the joint readout projection.
     readout: []const f32 = &.{},
-    /// The earlier forward: direct CUDA and Metal calls that only a direct
-    /// backend serves. Off, every call is a backend op.
+    /// GLiDE's forward: direct CUDA and Metal calls that only a direct
+    /// backend serves (not yet on plans). Off, every call is a backend op.
     hand_built: bool = true,
     name_buf: [256]u8 = undefined,
 

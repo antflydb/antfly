@@ -7151,16 +7151,6 @@ pub const CudaCompute = struct {
 
     /// After a readout request: idle temporaries kept under the request's
     /// high water go back to the driver down to the ordinary cache budget.
-    /// A joint Decider forward opens a readout request without the shape
-    /// bookkeeping of `prepareReadoutBatch`.
-    pub fn beginReadoutRequest(cb: *const ops.ComputeBackend) void {
-        if (!acceptsPhysicalImplementation(cb.vtable)) return;
-        const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-        if (!self.glide.cuda or self.resident_training_cache or self.execution_scope != null or
-            self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return;
-        beginHighWaterRequest(self);
-    }
-
     pub fn finishReadoutBatch(cb: *const ops.ComputeBackend) void {
         if (!acceptsPhysicalImplementation(cb.vtable)) return;
         endHighWaterRequest(@ptrCast(@alignCast(cb.ptr)));
