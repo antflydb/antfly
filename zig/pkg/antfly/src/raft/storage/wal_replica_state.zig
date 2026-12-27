@@ -37,6 +37,9 @@ const version: u32 = 5;
 const conditional_row_checkpoint_version: u32 = 6;
 const managed_operation_checkpoint_version: u32 = 8;
 const managed_no_match_checkpoint_version: u32 = 9;
+// Opt-in encrypted handoff checkpoints carry the row decoder floor and
+// a pinned joint observation before the regular checkpoint fields.
+const managed_joint_checkpoint_version: u32 = 10;
 const delta_magic: u32 = 0x4152444c; // ARDL
 // Delta versions 1 and 2 embed snapshot payloads. Version 1 predates the
 // optional ready-level ConfState tail; version 3 externalizes payloads.
@@ -104,6 +107,7 @@ const PersistReason = enum {
 const DeltaRecordKind = enum(u8) {
     ready = 1,
     conf_state = 2,
+    managed_joint = 3,
 };
 
 const SnapshotIdentity = snapshot_payload_store.SnapshotIdentity;
@@ -137,6 +141,17 @@ pub const WalReplicaState = struct {
         joint_term: u64,
         exit_term: u64,
     };
+    const JointObservation = struct {
+        conf: raft_engine.core.ConfState,
+        applied: u64,
+    };
+    const ManagedJoint = struct {
+        owner: PlacementOwner,
+        index: u64,
+        term: u64,
+        observation: JointObservation,
+    };
+
     pub const BootstrapPin = struct { generation: [32]u8, group: u64, from: u64, term: u64 };
     alloc: std.mem.Allocator,
     cfg: WalReplicaStateConfig,
@@ -160,10 +175,10 @@ pub const WalReplicaState = struct {
     // catalog intent, a snapshot, or the stable configuration on reopen.
     placement_owner: ?PlacementOwner = null,
     placement_removed: bool = false,
-    observed_joint: ?struct {
-        conf: raft_engine.core.ConfState,
-        applied: u64,
-    } = null,
+    observed_joint: ?JointObservation = null,
+    // Only pinManagedJoint can persist a live observation. Ordinary placement
+    // reports continue using the transient observation above, even on replay.
+    managed_joint: ?ManagedJoint = null,
     applied_index: raft_engine.core.types.Index = 0,
     durable_applied_index: raft_engine.core.types.Index = 0,
     completed_applied_index: raft_engine.core.types.Index = 0,
@@ -655,6 +670,88 @@ pub const WalReplicaState = struct {
         return self.readPlacement(status, owner, exit_index, true);
     }
 
+    /// Call under the owner lock before proposing the exit. A durable joint
+    /// observation can be recovered by this exact managed owner only while
+    /// the original membership entry remains in the authenticated WAL.
+    pub fn pinManagedJoint(self: *WalReplicaState, status: raft_engine.core.Status, owner: PlacementOwner) !void {
+        if (!self.managed_wal or !self.cfg.managed_row_log) return error.MembershipEntryUnavailable;
+        if (owner.generation == 0 or owner.replica == 0 or owner.group_id != status.group_id or owner.node != status.id or
+            !std.meta.eql(self.placement_owner orelse return error.MembershipEntryUnavailable, owner))
+            return error.PlacementIdentityMismatch;
+        const observed = self.observed_joint orelse return error.MembershipEntryUnavailable;
+        if (status.conf_state.voters_outgoing.len == 0 or !observed.conf.eql(status.conf_state)) return error.MembershipEntryUnavailable;
+        if (self.append_in_progress or self.asynchronous_failure != null or !self.store.hard_state.eql(status.hard) or
+            !self.store.conf_state.eql(status.conf_state) or status.applied_index != status.hard.commit_index or
+            observed.applied != status.applied_index or status.last_index != status.applied_index or
+            self.durable_last_index != status.last_index or
+            !try self.ensureDurablyAppliedThrough(status.hard.current_term, status.applied_index))
+            return error.PlacementNotReady;
+        const placement = try self.committedPlacementAt(status, owner, 0);
+        const entry = try self.jointEntry(placement.membership_index);
+        var pin = ManagedJoint{ .owner = owner, .index = entry.index, .term = entry.term, .observation = observed };
+        try self.validateManagedJoint(pin);
+        if (self.managed_joint) |prior| {
+            if (prior.index > pin.index) return error.MembershipEntryUnavailable;
+            if (prior.index == pin.index) {
+                if (!std.meta.eql(prior.owner, owner)) return error.PlacementIdentityMismatch;
+                if (prior.term != pin.term or !prior.observation.conf.eql(observed.conf) or prior.observation.applied > observed.applied)
+                    return error.MembershipEntryUnavailable;
+                return;
+            }
+        }
+
+        // Finish every fallible allocation before appending. Retrying a
+        // completed pin preserves its original applied watermark.
+        const started = nowNs();
+        var encoded = std.ArrayListUnmanaged(u8).empty;
+        defer encoded.deinit(self.alloc);
+        try appendInt(u32, self.alloc, &encoded, delta_magic);
+        try appendInt(u32, self.alloc, &encoded, self.row_decoder_floor.deltaVersion());
+        try encoded.append(self.alloc, @backingInt(DeltaRecordKind.managed_joint));
+        try self.encodeManagedJoint(&encoded, pin);
+        pin.observation.conf = try observed.conf.clone(self.alloc);
+        errdefer pin.observation.conf.deinit(self.alloc);
+        self.stats.encode_ns += elapsedSince(started);
+        self.stats.encoded_bytes += encoded.items.len;
+        const append_started = nowNs();
+        // The exit may be proposed as soon as this returns, including on
+        // replicas whose ordinary WAL appends use asynchronous durability.
+        _ = try self.wal.appendSynced(encoded.items);
+        self.replaceManagedJoint(pin);
+        wal_mod.recordRaft(encoded.items.len, false);
+        self.stats.wal_append_ns += elapsedSince(append_started);
+        self.stats.persist_ns += elapsedSince(started);
+        self.deltaRecordsPersisted(encoded.items.len);
+    }
+
+    fn replaceManagedJoint(self: *WalReplicaState, pin: ?ManagedJoint) void {
+        if (self.managed_joint) |*prior| prior.observation.conf.deinit(self.alloc);
+        self.managed_joint = pin;
+    }
+
+    fn jointEntry(self: *const WalReplicaState, index: u64) !raft_engine.core.Entry {
+        const base = self.store.compactedIndex();
+        if (index <= base or index <= self.store.snapshot_state.metadata.index or index - base > self.store.entries_state.items.len)
+            return error.MembershipEntryUnavailable;
+        const entry = self.store.entries_state.items[@intCast(index - base - 1)];
+        if (entry.index != index or entry.entry_type != .conf_change_v2) return error.MembershipEntryUnavailable;
+        return entry;
+    }
+
+    fn validateManagedJoint(self: *const WalReplicaState, pin: ManagedJoint) !void {
+        const conf = pin.observation.conf;
+        if (!self.managed_wal or !self.cfg.managed_row_log or pin.owner.group_id == 0 or pin.owner.node == 0 or
+            pin.owner.replica == 0 or pin.owner.generation == 0 or pin.term == 0 or pin.term > self.store.hard_state.current_term or
+            pin.index > pin.observation.applied or pin.observation.applied > self.completed_applied_index or
+            conf.voters.len > max_conf_state_nodes or std.mem.indexOfScalar(u64, conf.voters, pin.owner.node) == null)
+            return error.MembershipEntryUnavailable;
+        const entry = try self.jointEntry(pin.index);
+        if (entry.term != pin.term) return error.MembershipEntryUnavailable;
+        var change = try raft_engine.core.ConfChangeV2.decode(entry.data, self.alloc);
+        defer change.deinit(self.alloc);
+        try requireJointReplacement(conf, change);
+    }
+
     fn readPlacement(self: *const WalReplicaState, status: raft_engine.core.Status, expected: PlacementOwner, prior_to_exit: u64, comptime pair: bool) !(if (pair) MembershipPair else CommittedPlacement) {
         if (status.id == 0 or status.group_id == 0 or expected.node != status.id or expected.group_id != status.group_id)
             return error.PlacementIdentityMismatch;
@@ -674,8 +771,14 @@ pub const WalReplicaState = struct {
                 return error.MembershipEntryUnavailable;
             if (std.mem.indexOfScalar(u64, conf.voters, status.id) == null) return error.PlacementNotVoter;
         }
+        const pin: ?ManagedJoint = if (pair) self.managed_joint else null;
+        const observation = if (pin) |saved| blk: {
+            if (!self.cfg.managed_row_log or owner.generation == 0 or !std.meta.eql(saved.owner, owner))
+                return error.PlacementIdentityMismatch;
+            break :blk saved.observation;
+        } else self.observed_joint;
         const observed = if (prior_to_exit != 0) blk: {
-            const joint = self.observed_joint orelse return error.MembershipEntryUnavailable;
+            const joint = observation orelse return error.MembershipEntryUnavailable;
             if (conf.voters_outgoing.len != 0 or joint.applied >= prior_to_exit or
                 !std.mem.eql(u64, joint.conf.voters, conf.voters)) return error.MembershipEntryUnavailable;
             break :blk joint.conf;
@@ -712,7 +815,9 @@ pub const WalReplicaState = struct {
                 // The automatic single-change form never enters joint
                 // consensus. Only a joint entry can precede the named exit.
                 if (change.changes.len == 0 or (change.transition == .auto and change.changes.len == 1) or
-                    entry.index > self.observed_joint.?.applied)
+                    entry.index > observation.?.applied)
+                    return error.MembershipEntryUnavailable;
+                if (pin) |saved| if (entry.index != saved.index or entry.term != saved.term)
                     return error.MembershipEntryUnavailable;
                 if (pair) try requireJointReplacement(observed, change);
             }
@@ -723,7 +828,7 @@ pub const WalReplicaState = struct {
                 .voters = observed.voters,
                 .outgoing = observed.voters_outgoing,
                 .membership_index = entry.index,
-                .applied_index = if (prior_to_exit == 0) applied else self.observed_joint.?.applied,
+                .applied_index = if (prior_to_exit == 0) applied else observation.?.applied,
             };
             if (!pair) return receipt;
             const term = exit_term orelse return error.MembershipEntryUnavailable;
@@ -793,6 +898,7 @@ pub const WalReplicaState = struct {
 
     pub fn deinit(self: *WalReplicaState) void {
         self.clearJoint();
+        self.replaceManagedJoint(null);
         if (self.snapshot_keyring) |keys| keys.free(self.alloc);
         self.store.deinit();
         self.wal.close();
@@ -1135,6 +1241,9 @@ pub const WalReplicaState = struct {
             if (task.checkpoint) {
                 if (task.compact_index) |index| {
                     try owner.store.compactToSnapshot(metadataOnlySnapshot(task.snapshot.?), index);
+                    if (owner.managed_joint) |pin| {
+                        if (pin.index <= task.snapshot.?.metadata.index) owner.replaceManagedJoint(null);
+                    }
                     owner.last_compacted_index = index;
                     owner.stats.storage_compactions += 1;
                 }
@@ -1722,7 +1831,11 @@ pub const WalReplicaState = struct {
 
         if (self.return_guard) |guard| try buffer.appendSlice(self.alloc, &guard);
         try appendInt(u32, self.alloc, &buffer, magic);
+        const boundary = @max(compact_override orelse self.store.compactedIndex(), if (snapshot_override) |snap| snap.index else self.store.snapshot_state.metadata.index);
+        const pin: ?ManagedJoint = if (self.managed_joint) |saved| (if (saved.index > boundary) saved else null) else null;
+        if (pin != null) try appendInt(u32, self.alloc, &buffer, managed_joint_checkpoint_version);
         try appendInt(u32, self.alloc, &buffer, self.row_decoder_floor.checkpointVersion());
+        if (pin) |saved| try self.encodeManagedJoint(&buffer, saved);
 
         // The owner serializes mutation through encode. Borrow the small
         // header fields and membership lists until their bytes are copied.
@@ -2014,10 +2127,15 @@ pub const WalReplicaState = struct {
     fn decodeIntoStore(self: *WalReplicaState, bytes: []const u8) !void {
         var cursor: usize = 0;
         if (try readInt(u32, bytes, &cursor) != magic) return error.InvalidReplicaState;
-        const file_version = try readInt(u32, bytes, &cursor);
+        const header = try readInt(u32, bytes, &cursor);
+        const has_pin = header == managed_joint_checkpoint_version;
+        const file_version = if (has_pin) try readInt(u32, bytes, &cursor) else header;
         const floor = RowDecoderFloor.fromHeader(magic, file_version);
         if (file_version == 0 or (file_version > version and floor == .ordinary)) return error.UnsupportedReplicaStateVersion;
         if (floor != .ordinary and !self.cfg.managed_row_log) return error.InvalidReplicaState;
+        if (has_pin and file_version != floor.checkpointVersion()) return error.InvalidReplicaState;
+        var pin: ?ManagedJoint = if (has_pin) try self.decodeManagedJoint(bytes, &cursor) else null;
+        errdefer if (pin) |*saved| saved.observation.conf.deinit(self.alloc);
 
         self.store.setHardState(.{
             .current_term = try readInt(u64, bytes, &cursor),
@@ -2065,6 +2183,8 @@ pub const WalReplicaState = struct {
         }
         if (cursor != bytes.len) return error.InvalidReplicaState;
         if (self.requiredDecoderFloor(floor, self.store.entries_state.items) != floor) return error.InvalidReplicaState;
+        if (pin) |saved| try self.validateManagedJoint(saved);
+        self.replaceManagedJoint(pin);
         self.row_decoder_floor = floor;
     }
 
@@ -2190,6 +2310,7 @@ pub const WalReplicaState = struct {
         const kind: DeltaRecordKind = switch (kind_tag) {
             @backingInt(DeltaRecordKind.ready) => .ready,
             @backingInt(DeltaRecordKind.conf_state) => .conf_state,
+            @backingInt(DeltaRecordKind.managed_joint) => .managed_joint,
             else => return error.InvalidReplicaState,
         };
 
@@ -2242,6 +2363,16 @@ pub const WalReplicaState = struct {
                 defer conf_state.deinit(self.alloc);
                 try self.store.setConfState(conf_state);
             },
+            .managed_joint => {
+                if (file_version != self.row_decoder_floor.deltaVersion()) return error.InvalidReplicaState;
+                var pin = try self.decodeManagedJoint(bytes, &cursor);
+                errdefer pin.observation.conf.deinit(self.alloc);
+                if (cursor != bytes.len or pin.observation.applied != self.completed_applied_index or
+                    !pin.observation.conf.eql(self.store.conf_state))
+                    return error.InvalidReplicaState;
+                try self.validateManagedJoint(pin);
+                self.replaceManagedJoint(pin);
+            },
         }
         if (cursor != bytes.len) return error.InvalidReplicaState;
         self.row_decoder_floor = floor;
@@ -2286,6 +2417,30 @@ pub const WalReplicaState = struct {
         if (len > bytes.len - cursor.*) return error.InvalidReplicaState;
         defer cursor.* += len;
         return try alloc.dupe(u8, bytes[cursor.* .. cursor.* + len]);
+    }
+
+    fn encodeManagedJoint(self: *const WalReplicaState, out: *std.ArrayListUnmanaged(u8), pin: ManagedJoint) !void {
+        for ([_]u64{ pin.owner.group_id, pin.owner.node, pin.owner.replica, pin.owner.generation, pin.index, pin.term, pin.observation.applied }) |value|
+            try appendInt(u64, self.alloc, out, value);
+        try encodeConfState(self.alloc, out, pin.observation.conf);
+    }
+
+    fn decodeManagedJoint(self: *const WalReplicaState, bytes: []const u8, cursor: *usize) !ManagedJoint {
+        if (!self.managed_wal or !self.cfg.managed_row_log) return error.InvalidReplicaState;
+        return .{
+            .owner = .{
+                .group_id = try readInt(u64, bytes, cursor),
+                .node = try readInt(u64, bytes, cursor),
+                .replica = try readInt(u64, bytes, cursor),
+                .generation = try readInt(u64, bytes, cursor),
+            },
+            .index = try readInt(u64, bytes, cursor),
+            .term = try readInt(u64, bytes, cursor),
+            .observation = .{
+                .applied = try readInt(u64, bytes, cursor),
+                .conf = try decodeConfState(self.alloc, bytes, cursor),
+            },
+        };
     }
 
     fn encodeNodeList(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), nodes: []const u64) !void {
@@ -2819,6 +2974,14 @@ test "managed replica WAL authenticates consensus entries and applied progress a
 }
 
 test "managed replica WAL pairs a durably applied joint replacement with its exact exit" {
+    try exerciseMembershipPair(false);
+}
+
+test "managed replica WAL pairs resume only from an owner-bound joint pin across cold checkpoint folds" {
+    try exerciseMembershipPair(true);
+}
+
+fn exerciseMembershipPair(recover: bool) !void {
     const t = std.testing;
     const a = t.allocator;
     var tmp = t.tmpDir(.{});
@@ -2848,6 +3011,25 @@ test "managed replica WAL pairs a durably applied joint replacement with its exa
                 .applied_index = wal.completedAppliedIndex(),
             };
         }
+
+        fn enterJoint(wal: *WalReplicaState, old: []u64, next: []u64, enter: []u8) !void {
+            try wal.seedMembershipIfEmpty(old, &.{4});
+            try wal.groupStorage().persistReady(owner.group_id, .{
+                .hard_state = .{ .current_term = 7, .commit_index = 2 },
+                .entries = &.{ .{ .term = 7, .index = 1, .entry_type = .conf_change_v2, .data = enter }, .{ .term = 7, .index = 2 } },
+                .conf_state = .{ .voters = next, .voters_outgoing = old },
+            });
+            try wal.setAppliedIndex(2);
+        }
+
+        fn leaveJoint(wal: *WalReplicaState, next: []u64, leave: []u8) !void {
+            try wal.groupStorage().persistReady(owner.group_id, .{
+                .hard_state = .{ .current_term = 8, .commit_index = 4 },
+                .entries = &.{ .{ .term = 8, .index = 3, .entry_type = .conf_change_v2, .data = leave }, .{ .term = 8, .index = 4 } },
+                .conf_state = .{ .voters = next },
+            });
+            try wal.setAppliedIndex(4);
+        }
     };
     var old = [_]u64{ 1, 2, 3 };
     var next = [_]u64{ 1, 2, 4 };
@@ -2859,6 +3041,78 @@ test "managed replica WAL pairs a durably applied joint replacement with its exa
     defer a.free(enter);
     const leave = try (raft_engine.core.ConfChangeV2{}).encode(a);
     defer a.free(leave);
+    if (recover) {
+        {
+            var wal = try WalReplicaState.init(a, layout, options);
+            defer wal.deinit();
+            wal.bindPlacement(owner);
+            try Fixture.enterJoint(&wal, &old, &next, enter);
+            var unbound = owner;
+            unbound.generation = 0;
+            wal.bindPlacement(unbound);
+            try t.expectError(error.PlacementIdentityMismatch, wal.pinManagedJoint(Fixture.status(&wal), unbound));
+            wal.bindPlacement(owner);
+            try wal.pinManagedJoint(Fixture.status(&wal), owner);
+            const lsn = wal.wal.lastLsn();
+            try wal.pinManagedJoint(Fixture.status(&wal), owner);
+            try t.expectEqual(lsn, wal.wal.lastLsn());
+        }
+        {
+            // Replay just the encrypted deltas, resume while joint, and
+            // leave under the next term without taking a checkpoint.
+            var wal = try WalReplicaState.init(a, layout, options);
+            defer wal.deinit();
+            try t.expect(wal.managed_joint != null);
+            wal.bindPlacement(owner);
+            const lsn = wal.wal.lastLsn();
+            try wal.pinManagedJoint(Fixture.status(&wal), owner);
+            try t.expectEqual(lsn, wal.wal.lastLsn());
+            try Fixture.leaveJoint(&wal, &next, leave);
+            try t.expect(try wal.ensureDurablyAppliedThrough(8, 4));
+            try t.expectError(error.MembershipEntryUnavailable, wal.pinManagedJoint(Fixture.status(&wal), owner));
+        }
+        // The first pass reads the delta. Each following pass reads only
+        // the latest folded image, after older WAL records were truncated.
+        for (0..3) |pass| {
+            var wal = try WalReplicaState.init(a, layout, options);
+            defer wal.deinit();
+            const status = Fixture.status(&wal);
+            var stale = owner;
+            stale.generation += 1;
+            wal.bindPlacement(stale);
+            try t.expectError(error.PlacementIdentityMismatch, wal.committedMembershipPair(status, stale, 3));
+            stale = owner;
+            stale.replica += 1;
+            wal.bindPlacement(stale);
+            try t.expectError(error.PlacementIdentityMismatch, wal.committedMembershipPair(status, stale, 3));
+            wal.bindPlacement(owner);
+            try t.expect(wal.observed_joint == null);
+            try t.expectError(error.MembershipEntryUnavailable, wal.committedPlacementAt(status, owner, 3));
+            try t.expectError(error.MembershipEntryUnavailable, wal.committedMembershipPair(status, owner, 4));
+            const pair = try wal.committedMembershipPair(status, owner, 3);
+            try t.expectEqualSlices(u64, &old, pair.joint.outgoing);
+            try t.expectEqualSlices(u64, &next, pair.stable.voters);
+            try t.expectEqual(@as(u64, 1), pair.joint.membership_index);
+            try t.expectEqual(@as(u64, 2), pair.joint.applied_index);
+            try t.expectEqual(@as(u64, 3), pair.stable.membership_index);
+            try t.expectEqual(@as(u64, 7), pair.joint_term);
+            try t.expectEqual(@as(u64, 8), pair.exit_term);
+            var changed = wal.managed_joint.?;
+            changed.term += 1;
+            try t.expectError(error.MembershipEntryUnavailable, wal.validateManagedJoint(changed));
+            if (pass < 2) {
+                try wal.persistCheckpoint();
+            } else {
+                const image = (try wal.encodeCheckpoint(.{ .index = 4, .term = 8, .conf_state = status.conf_state }, 4, null)).?;
+                defer a.free(image.bytes);
+                try t.expectEqual(wal.row_decoder_floor.checkpointVersion(), std.mem.readInt(u32, image.bytes[4..8], .little));
+            }
+        }
+        var ordinary = options;
+        ordinary.managed_row_log = false;
+        try t.expectError(error.InvalidReplicaState, WalReplicaState.init(a, layout, ordinary));
+        return;
+    }
     {
         // The observed rosters alone can also come from a seed. Even with
         // completed, durable progress they cannot stand in for log entries.
@@ -2876,6 +3130,7 @@ test "managed replica WAL pairs a durably applied joint replacement with its exa
         });
         try wal.setAppliedIndex(1);
         try t.expect(wal.observed_joint != null);
+        try t.expectError(error.MembershipEntryUnavailable, wal.pinManagedJoint(Fixture.status(&wal), owner));
         try wal.groupStorage().persistReady(owner.group_id, .{
             .hard_state = .{ .current_term = 7, .commit_index = 2 },
             .entries = &.{.{ .term = 7, .index = 2 }},
@@ -2889,19 +3144,8 @@ test "managed replica WAL pairs a durably applied joint replacement with its exa
         var wal = try WalReplicaState.init(a, layout, options);
         defer wal.deinit();
         wal.bindPlacement(owner);
-        try wal.seedMembershipIfEmpty(&old, &.{4});
-        try wal.groupStorage().persistReady(owner.group_id, .{
-            .hard_state = .{ .current_term = 7, .commit_index = 2 },
-            .entries = &.{ .{ .term = 7, .index = 1, .entry_type = .conf_change_v2, .data = enter }, .{ .term = 7, .index = 2 } },
-            .conf_state = .{ .voters = &next, .voters_outgoing = &old },
-        });
-        try wal.setAppliedIndex(2);
-        try wal.groupStorage().persistReady(owner.group_id, .{
-            .hard_state = .{ .current_term = 8, .commit_index = 4 },
-            .entries = &.{ .{ .term = 8, .index = 3, .entry_type = .conf_change_v2, .data = leave }, .{ .term = 8, .index = 4 } },
-            .conf_state = .{ .voters = &next },
-        });
-        try wal.setAppliedIndex(4);
+        try Fixture.enterJoint(&wal, &old, &next, enter);
+        try Fixture.leaveJoint(&wal, &next, leave);
         try t.expectError(error.PlacementNotReady, wal.committedMembershipPair(Fixture.status(&wal), owner, 3));
         try t.expect(try wal.ensureDurablyAppliedThrough(8, 4));
         const status = Fixture.status(&wal);

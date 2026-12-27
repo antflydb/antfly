@@ -4389,6 +4389,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         }),
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
+    // This root also runs both testInitialFkHiddenPlacement cases.
+    if (optimize == .debug) managed_raft_recovery_tests.stack_size = 32 * 1024 * 1024;
     // The full recovery root links the physical storage and inference
     // libraries. Proof fixtures only need enrollment and transport code.
     const managed_proof_mod = b.createModule(.{
