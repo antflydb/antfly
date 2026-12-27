@@ -3163,6 +3163,30 @@ def _check_promoted_source_revocation(client, verify, denied, check_revoked):
     check_revoked(client, denied)
 
 
+def _answer_request(generator, query, stream):
+    return {
+        "query": "summarize the results",
+        "stream": stream,
+        "generator": {
+            "provider": "openai",
+            "model": "gpt-4.1",
+            "url": generator.url,
+            "api_key": "fixture-key",
+        },
+        "steps": {"generation": {}},
+        "queries": [{"table": "outputs", **query}],
+    }
+
+
+def _answer_response(answer):
+    return json.dumps(
+        {
+            "choices": [{"message": {"role": "assistant", "content": answer}}],
+            "usage": {"prompt_tokens": 20, "completion_tokens": 10},
+        }
+    ).encode()
+
+
 @pytest.fixture
 def check_retrieval(request):
     """Observe the model boundary independently of the enrichment provider."""
@@ -3175,12 +3199,7 @@ def check_retrieval(request):
 
     def reply(payload):
         prompts.append(json.dumps(payload))
-        return json.dumps(
-            {
-                "choices": [{"message": {"role": "assistant", "content": answer}}],
-                "usage": {"prompt_tokens": 20, "completion_tokens": 10},
-            }
-        ).encode()
+        return _answer_response(answer)
 
     generator.reply = reply
 
@@ -3191,18 +3210,7 @@ def check_retrieval(request):
                 "POST",
                 "/agents/retrieval",
                 timeout=30,
-                json={
-                    "query": "summarize the results",
-                    "stream": stream,
-                    "generator": {
-                        "provider": "openai",
-                        "model": "gpt-4.1",
-                        "url": generator.url,
-                        "api_key": "fixture-key",
-                    },
-                    "steps": {"generation": {}},
-                    "queries": [{"table": "outputs", **query}],
-                },
+                json=_answer_request(generator, query, stream),
             )
             assert not generator.errors
             content = response.text
@@ -3234,6 +3242,92 @@ def check_retrieval(request):
                 assert response.json()["generation"] == answer
 
     return check
+
+
+class _PendingAnswers:
+    """Seed live keys, then withdraw each one while its answer is pending."""
+
+    path = "/auth/v1/users/both_tables/api-keys"
+    answer = "withheld generation after seed"
+
+    def __init__(self, request, api, *, buffered, streaming):
+        from test_context_sources import EchoGenerator
+
+        self.generator = EchoGenerator()
+        request.addfinalizer(self.generator.stop)
+        self.api = api
+        self.queries = {False: buffered, True: streaming}
+        _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+        self.tokens = {
+            stream: api.post(self.path, {"name": f"pending-answer-{stream}"})
+            for stream in self.queries
+        }
+
+    def submit(self, client, stream):
+        # Keep the admin session available for the generator callback.
+        return requests.post(
+            client.url + "/agents/retrieval",
+            headers={"Authorization": f"Bearer {self.tokens[stream]['encoded']}"},
+            json=_answer_request(self.generator, self.queries[stream], stream),
+            timeout=60,
+        )
+
+    def withdraw(self, cluster, ids):
+        _as(self.api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+        for stream in self.queries:
+            before = _primary_lsn(cluster)
+            self.withdraw_one(stream, ids)
+            after = _primary_lsn(cluster)
+            assert after > before
+            _wait_for_standby_applied(cluster, after)
+        self.check_revoked(self.api, ids)
+
+    def withdraw_one(self, stream, ids):
+        changed = Future()
+
+        def reply(payload):
+            try:
+                response = self.api.request_raw(
+                    "DELETE", f"{self.path}/{self.tokens[stream]['key_id']}", timeout=60
+                )
+                assert response.status_code == 204, response.text
+            except Exception as exc:
+                changed.set_exception(exc)
+            else:
+                changed.set_result(json.dumps(payload))
+            return _answer_response(self.answer)
+
+        self.generator.reply = reply
+        blocked = self.submit(self.api, stream)
+        assert changed.done(), (blocked.text, self.generator.errors)
+        prompt = changed.result()
+        assert not self.generator.errors, self.generator.errors
+        for identity in ids:
+            assert "id=" + identity in prompt
+        assert self.answer not in blocked.text
+        if stream:
+            # The hit was authorized before the model call. Only the
+            # terminal error may follow it once the key is withdrawn.
+            assert blocked.status_code == 200, blocked.text
+            assert "event: hit" in blocked.text
+            assert "event: error" in blocked.text and '"Forbidden"' in blocked.text
+            assert "event: generation" not in blocked.text
+            assert "event: done" not in blocked.text
+        else:
+            assert blocked.status_code in (401, 403), blocked.text
+            assert all(identity not in blocked.text for identity in ids)
+
+    def check_revoked(self, client, ids):
+        def unexpected(_payload):
+            raise AssertionError("a withdrawn key reached the generator")
+
+        self.generator.reply = unexpected
+        for stream in self.queries:
+            response = self.submit(client, stream)
+            assert response.status_code == 401, response.text
+            for marker in (*ids, self.answer, "event: hit", "event: generation"):
+                assert marker not in response.text
+        assert not self.generator.errors, self.generator.errors
 
 
 def test_standby_promotion_preserves_context_vectors(
@@ -3413,6 +3507,7 @@ def test_standby_promotion_preserves_context_vectors(
         )
         assert result["aggregations"]["owners"]["buckets"], result
 
+    pending = _PendingAnswers(request, api, buffered=alias, streaming=sparse)
     identity, check_revoked = _seed_context_standby(
         cluster, monkeypatch, api, projection, revoke_during=revoke_while_ranking
     )
@@ -3542,16 +3637,22 @@ def test_standby_promotion_preserves_context_vectors(
         assert inference_reranker_server.requests_received == before
 
     verify(api)
+    pending.withdraw(cluster, expected_ids)
     check_revoked(api, denied)
     lsn = _primary_lsn(cluster)
     _wait_for_standby_applied(cluster, lsn)
-    _check_promoted_source_revocation(
-        _promote_context_standby(cluster, lsn, identity), verify, denied, check_revoked
-    )
+    promoted = _promote_context_standby(cluster, lsn, identity)
+    _check_promoted_source_revocation(promoted, verify, denied, check_revoked)
+    pending.check_revoked(promoted, expected_ids)
 
 
 def test_standby_promotion_preserves_ranked_graph_grants(
-    check_retrieval, ha_cluster, monkeypatch, echo_generator, inference_reranker_server
+    check_retrieval,
+    request,
+    ha_cluster,
+    monkeypatch,
+    echo_generator,
+    inference_reranker_server,
 ):
     """Both the ranked corpus and the graph behind its hits survive promotion."""
     from index_alias_qualification import swap
@@ -3672,6 +3773,15 @@ def test_standby_promotion_preserves_ranked_graph_grants(
     )
     assert api.get(f"{walker}/row-filters") == []
     streamed_key = api.post(credentials, {"name": "withdraw-after-seed"})
+    answer_query = {
+        "full_text_index": "live",
+        "full_text_search": {"field": "statement", "match": "moon"},
+        "fields": ["body"],
+        "limit": 10,
+    }
+    pending = _PendingAnswers(
+        request, api, buffered=answer_query, streaming=answer_query
+    )
     identity, check_revoked = _seed_context_standby(
         cluster, monkeypatch, api, projection, sources=sources
     )
@@ -3686,6 +3796,8 @@ def test_standby_promotion_preserves_ranked_graph_grants(
         f"srv:{api.get('/tables/' + name)['table_id']}" for name in ("inputs", "notes")
     )
     echo_generator.stop()
+
+    answer_ids = ["af1:asset:" + _artifact_identity(key, "brief") for key in keys]
 
     def check(client, *, status):
         for key in keys:
@@ -3714,17 +3826,7 @@ def test_standby_promotion_preserves_ranked_graph_grants(
             assert inference_reranker_server.requests_received == before
             for marker in ("moon", '"_highlights"', '"profile"', '"total"', '"hits"'):
                 assert marker not in ranked.text, ranked.text
-        check_retrieval(
-            client,
-            {
-                "full_text_index": "live",
-                "full_text_search": {"field": "statement", "match": "moon"},
-                "fields": ["body"],
-                "limit": 10,
-            },
-            ["af1:asset:" + _artifact_identity(key, "brief") for key in keys],
-            allowed=status == 200,
-        )
+        check_retrieval(client, answer_query, answer_ids, allowed=status == 200)
         for index in ("lookup", "live"):
             for count in (False, True):
                 query = {
@@ -3852,10 +3954,12 @@ def test_standby_promotion_preserves_ranked_graph_grants(
     )
     assert retry.status_code == 404, retry.text
     check_streamed_withdrawal(api)
+    pending.withdraw(cluster, answer_ids)
     check_revoked(api, denied)
     promoted = _promote_context_standby(cluster, _primary_lsn(cluster), identity)
     _check_promoted_source_revocation(promoted, verify, denied, check_revoked)
     check_streamed_withdrawal(promoted)
+    pending.check_revoked(promoted, answer_ids)
     reject_unreplicated_deletion(promoted)
     _as(promoted, "admin", AUTH_BOOTSTRAP_PASSWORD)
     blocked = promoted.request_raw("DELETE", row_policy)
