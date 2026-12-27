@@ -2833,6 +2833,87 @@ def test_materialized_target_requires_identified_routes():
         client_latencies({"forced/scanner": Counter({5: 1})})
 
 
+def comparison_coverage_fixture():
+    import runpy
+
+    root = Path(__file__).resolve().parents[3]
+    runner = runpy.run_path(str(root / "scripts/ci/zig-statement-compare.py"))
+    order = ("upstream", "fresh", "fresh", "upstream")
+    runs = []
+    for arm in order:
+        # All five observations miss their limits but have complete coverage.
+        bins = {
+            "normal/materialized_temporal": Counter({60_000: 2}),
+            "normal/scan": Counter({90_000: 1}),
+            "forced/scan": Counter({210_000: 1}),
+        }
+        metrics = dict(
+            completed=4,
+            outcomes={"ok": 4},
+            reader_streams=[
+                dict(kind="normal", issued=3),
+                dict(kind="forced", issued=1),
+            ],
+            latency_by_client=client_latencies(bins),
+            latency_by_route={
+                key: dict(count=values.total(), **latency_quantiles(values))
+                for key, values in bins.items()
+            },
+            native_phases=dict(
+                samples=4,
+                complete=4,
+                milliseconds=dict(admission_elapsed=dict(samples=4, p99_ms=21)),
+            ),
+            replacement_sync="full_index",
+            receipts=[dict(status="committed", confirmed_ns=300_000_000)],
+            requested=1,
+            batches=1,
+            write_p99_ms=300,
+        )
+        metrics["p99_observations"] = p99_observations(metrics)
+        runs.append(dict(arm=arm, exit_code=0, compiler_overlap=False, metrics=metrics))
+    return runner, runs, order
+
+
+def test_control_coverage_is_independent_of_limits_and_instrumentation():
+    runner, runs, order = comparison_coverage_fixture()
+    coverage = runner["comparison_coverage"]
+    fresh = runs[1]["metrics"]
+    missing = runner["unmet_targets"](fresh)
+    assert len(missing) == 5
+    assert coverage(runs, order)["upstream"]["comparable_to_fresh"] == sorted(missing)
+    # The legacy control lacks admission. A pending response in the other
+    # repeat invalidates only the indexed write comparison.
+    reads = ["exact", "materialized", "normal"]
+    del runs[0]["metrics"]["native_phases"]
+    assert coverage(runs, order)["upstream"]["covered"] == ["confirmed_commit", *reads]
+    runs[-1]["metrics"]["receipts"][0]["status"] = "committed_pending"
+    assert coverage(runs, order)["upstream"]["covered"] == reads
+    fresh["p99_observations"]["normal"]["samples"] -= 1
+    result = coverage(runs, order)["upstream"]
+    assert result["covered"] == reads
+    assert result["comparable_to_fresh"] == ["exact", "materialized"]
+    assert runner["unmet_targets"](fresh) == missing
+    fresh["p99_observations"]["materialized"]["p99_ms"] = None
+    assert coverage(runs, order)["upstream"]["comparable_to_fresh"] == ["exact"]
+
+
+def test_control_coverage_rejects_missing_failed_and_overlapped_repeats():
+    runner, runs, order = comparison_coverage_fixture()
+    coverage = runner["comparison_coverage"]
+    assert coverage(runs[:-1], order)["upstream"]["comparable_to_fresh"] == []
+    for index in (0, 2):
+        for change in (
+            dict(exit_code=1),
+            dict(compiler_overlap=True),
+            dict(metrics={}),
+        ):
+            original = runs[index]
+            runs[index] = dict(original, **change)
+            assert coverage(runs, order)["upstream"]["comparable_to_fresh"] == []
+            runs[index] = original
+
+
 def cpu_seconds(value):
     # Darwin reports minutes:seconds.fractions. Linux can include days
     # and hours and rounds to whole seconds.

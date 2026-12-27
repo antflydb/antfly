@@ -88,6 +88,84 @@ def unmet_targets(metrics):
     return missing
 
 
+def covered_metrics(run):
+    """Check the sample populations independently of the latency limits."""
+    metrics = run.get("metrics", {})
+    reads = metrics.get("completed")
+    writes = metrics.get("requested")
+    if (
+        run.get("exit_code") != 0
+        or run.get("compiler_overlap") is not False
+        or not reads
+        or metrics.get("outcomes") != {"ok": reads}
+        or not writes
+        or metrics.get("batches") != writes
+    ):
+        return set()
+
+    # An older arm can have complete client timings without native profiles.
+    streams = metrics.get("reader_streams", ())
+    materialized = metrics.get("latency_by_route", {}).get(
+        "normal/materialized_temporal", {}
+    )
+    expected = {
+        "normal": sum(s["issued"] for s in streams if s["kind"] == "normal"),
+        "exact": sum(s["issued"] for s in streams if s["kind"] == "forced"),
+        "materialized": materialized.get("count"),
+    }
+    native = metrics.get("native_phases", {})
+    admission = native.get("milliseconds", {}).get("admission_elapsed", {})
+    if (
+        reads
+        == native.get("samples")
+        == native.get("complete")
+        == admission.get("samples")
+    ):
+        expected["acquisition"] = reads
+    receipts = metrics.get("receipts", ())
+    if (
+        metrics.get("replacement_sync") == "full_index"
+        and len(receipts) == writes
+        and all(
+            r.get("status") == "committed" and r.get("confirmed_ns") is not None
+            for r in receipts
+        )
+    ):
+        expected["confirmed_commit"] = writes
+
+    # The fixture omits the percentile for ambiguous routes or partial proof.
+    observations = metrics.get("p99_observations", {})
+    covered = set()
+    for key, count in expected.items():
+        observation = observations.get(key, {})
+        value = observation.get("p99_ms")
+        if not count or observation.get("samples") != count:
+            continue
+        if type(value) in (int, float) and 0 <= value < float("inf"):
+            covered.add(key)
+    return covered
+
+
+def comparison_coverage(runs, order):
+    """Require support on every repeat of both arms, without pooling runs."""
+    coverage = {}
+    for arm in dict.fromkeys(order):
+        repeats = [covered_metrics(run) for run in runs if run["arm"] == arm]
+        covered = (
+            set.intersection(*repeats) if len(repeats) == order.count(arm) else set()
+        )
+        coverage[arm] = dict(
+            runs=len(repeats), expected_runs=order.count(arm), covered=sorted(covered)
+        )
+    fresh = set(coverage["fresh"]["covered"])
+    for arm, summary in coverage.items():
+        if arm != "fresh":
+            summary["comparable_to_fresh"] = sorted(
+                fresh.intersection(summary["covered"])
+            )
+    return coverage
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("baseline", type=Path, help="clean checkout of origin/main")
@@ -396,6 +474,7 @@ def main():
         if proc.returncode or not report.exists():
             failed = True
         manifest["runs"].append(run)
+        manifest["comparison_coverage"] = comparison_coverage(manifest["runs"], order)
         save()
     if args.size == "release" and manifest["runs"]:
         loads = [run["pre_load"][0] for run in manifest["runs"]]
