@@ -27,7 +27,21 @@ pub fn isDeferredRead(err: anyerror) bool {
     };
 }
 
-test "graph endpoint cleanup defers bounded read pressure without hiding corruption or mutation uncertainty" {
+// The runtime and its linked consumer both import this module.
+const implementation_tests = if (@hasDecl(@import("antfly_source_root"), "consumer_tests_only") and
+    @import("antfly_source_root").consumer_tests_only) struct {} else struct {
+    test "graph endpoint cleanup defers bounded read pressure without hiding corruption or mutation uncertainty" {
+        try checkDeferredReads();
+    }
+    test "graph endpoint cleanup routing retains one capture for ten thousand groups and refreshes topology" {
+        try checkRoutingSweep();
+    }
+};
+comptime {
+    if (@import("builtin").is_test) _ = implementation_tests;
+}
+
+fn checkDeferredReads() !void {
     for ([_]anyerror{ error.StorageBusy, error.StorageReadTemporarilyUnavailable, error.ReadUnavailable, error.NotLeader, error.GroupLeaderUnavailable, error.Timeout, error.DeadlineExceeded, error.ResourceBudgetExceeded }) |err| try std.testing.expect(isDeferredRead(err));
     for ([_]anyerror{ error.InvalidCatalogRecord, error.OutOfMemory, error.MetadataMutationOutcomeUnknown, error.InvalidReplicatedBatch }) |err| try std.testing.expect(!isDeferredRead(err));
 }
@@ -100,7 +114,7 @@ pub const Sweep = struct {
     }
 };
 
-test "graph endpoint cleanup routing retains one capture for ten thousand groups and refreshes topology" {
+fn checkRoutingSweep() !void {
     const alloc = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();

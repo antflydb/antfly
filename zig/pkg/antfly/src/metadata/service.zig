@@ -18192,7 +18192,18 @@ test "metadata runtime status capability probing is local-only or exponentially 
     try std.testing.expectEqual(60 * std.time.ns_per_s, runtimeStatusProtocolProbeBackoffNs(100));
 }
 
-test "metadata runtime repair status downgrade clears state and serviceability proof together" {
+// The runtime and its linked consumer both import this module.
+const repair_status_tests = if (@hasDecl(@import("antfly_source_root"), "implementation_tests_only") and
+    @import("antfly_source_root").implementation_tests_only) struct {} else struct {
+    test "metadata runtime repair status downgrade clears state and serviceability proof together" {
+        try checkRepairStatusDowngrade();
+    }
+};
+comptime {
+    if (@import("builtin").is_test) _ = repair_status_tests;
+}
+
+fn checkRepairStatusDowngrade() !void {
     var indexes = [_]metadata_table_manager.RuntimeIndexStatusReport{.{
         .name = "visual_idx",
         .kind = "dense_vector",

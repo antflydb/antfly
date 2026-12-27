@@ -232,6 +232,8 @@ for required in \
     "data runtime repair backoff allows discovery alongside parked debt" \
     "data runtime repair queue rotates a retained head and resumes only interrupted debt" \
     "graph endpoint cleanup routing retains one capture for ten thousand groups and refreshes topology" \
+    "metadata runtime repair status downgrade clears state and serviceability proof together" \
+    "statement successor protocol preflight requires a dedicated local permit and clean applied prefix" \
     "data runtime background worker capacity attributes completed and interrupted owner visits" \
     "data runtime background worker capacity never defers duplicate retirement without durable recovery" \
     "data runtime background worker capacity is reserved and closes with its owner" \

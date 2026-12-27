@@ -271,7 +271,30 @@ fn acquires(alloc: std.mem.Allocator, payload: []const u8) !bool {
     return false;
 }
 
-test "statement successor protocol preflight requires a dedicated local permit and clean applied prefix" {
+// The runtime and its linked consumer both import this module.
+const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementation_tests_only") and
+    @import("antfly_source_root").implementation_tests_only) struct {} else struct {
+    test "statement successor protocol preflight requires a dedicated local permit and clean applied prefix" {
+        try checkSuccessorPreflight();
+    }
+    test "membership reducer rejects acquire plus configuration in either batch order" {
+        try checkConfigurationOrder();
+    }
+    test "membership reducer fences new transactions through pending and applied statement drain" {
+        try checkStatementDrain();
+    }
+    test "membership reducer never trusts an unapplied terminal release" {
+        try checkTerminalRelease();
+    }
+    test "membership reducer gates donor admission on stable applied configuration" {
+        try checkDonorAdmission();
+    }
+};
+comptime {
+    if (@import("builtin").is_test) _ = consumer_tests;
+}
+
+fn checkSuccessorPreflight() !void {
     const a = std.testing.allocator;
     const bytes = "{\"statement_v1\":\"successor\",\"decoder\":1}";
     const entry = raft.Entry{ .index = 4, .data = @constCast(bytes) };
@@ -326,7 +349,7 @@ test "statement successor protocol preflight requires a dedicated local permit a
     }
 }
 
-test "membership reducer rejects acquire plus configuration in either batch order" {
+fn checkConfigurationOrder() !void {
     const alloc = std.testing.allocator;
     const payload = try batch.encode(alloc, "docs", .{ .merge_checkpoint = .{
         .kind = .accept,
@@ -448,7 +471,7 @@ test "membership reducer rejects acquire plus configuration in either batch orde
     try std.testing.expectError(error.MembershipChangeFenced, check(alloc, installed, context));
 }
 
-test "membership reducer fences new transactions through pending and applied statement drain" {
+fn checkStatementDrain() !void {
     const alloc = std.testing.allocator;
     const plain: Observation = .{ .applied_index = 3 };
     const drained: Observation = .{ .applied_index = 4, .statement_drain = @as([32]u8, @splat(1)) };
@@ -518,7 +541,7 @@ test "membership reducer fences new transactions through pending and applied sta
     try std.testing.expectError(error.MembershipChangeFenced, check(alloc, drained, context));
 }
 
-test "membership reducer never trusts an unapplied terminal release" {
+fn checkTerminalRelease() !void {
     const alloc = std.testing.allocator;
     const acquire = try batch.encode(alloc, "docs", .{ .merge_checkpoint = .{
         .kind = .begin_copy,
@@ -557,7 +580,7 @@ test "membership reducer never trusts an unapplied terminal release" {
     try std.testing.expectError(error.MembershipChangeFenced, check(alloc, .{ .applied_index = 3 }, context));
 }
 
-test "membership reducer gates donor admission on stable applied configuration" {
+fn checkDonorAdmission() !void {
     const alloc = std.testing.allocator;
     const scope: source.Scope = .{
         .fence = .{ .transition_id = 91, .attempt = 1, .admission_epoch = 1, .owner_group_id = 1, .peer_group_id = 2, .role = .merge_source, .namespace = .{ .table_id = 7, .shard_id = 1, .range_id = 700 }, .catalog_digest = @splat(8) },
