@@ -2718,9 +2718,13 @@ The audit paginates [zonal and regional disks](https://cloud.google.com/compute/
 and [regional snapshots](https://cloud.google.com/compute/docs/reference/rest/v1/regionSnapshots/list)
 in each listed region. Each pass must cover every region named by the
 aggregate disk and instant snapshot listings, including empty regional
-groups. The fleet verifier also checks regional disk paths against
-`completed_snapshot_scopes`. Keep the independently approved region list
-even if some regions have no retained disks.
+and zonal groups. Both `zones/us-west4-b` and `zones/us-west4-ai2b`
+require a scan of `regions/us-west4` under the
+[Compute Engine naming rules](https://docs.cloud.google.com/compute/docs/regions-zones).
+The fleet verifier also checks
+both regional and zonal disk paths against `completed_snapshot_scopes`.
+Keep the independently approved region list even if some regions have
+no retained disks.
 
 The audit reads each disk and standard or archive snapshot individually
 to resolve its current encryption key. Before issuing a verified result,

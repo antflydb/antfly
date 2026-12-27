@@ -135,7 +135,7 @@ def list_resources(get, base, collection, snapshot_scopes, regional_groups):
                     or not isinstance(group.get(collection, []), list)
                 ):
                     raise ValueError("invalid Compute Engine scope")
-                if scope.startswith("regions/"):
+                if scope.startswith(("regions/", "zones/")):
                     regional_groups.add(scope)
                 for item in group.get(collection, []):
                     yield scope, item

@@ -296,11 +296,20 @@ def test_regional_disk_requires_its_snapshot_scope_even_with_no_expected_snapsho
 
 
 @pytest.mark.parametrize("collection", ["disks", "instantSnapshots"])
-def test_empty_aggregate_group_still_identifies_a_snapshot_region(provider, collection):
+@pytest.mark.parametrize(
+    "scope", ["regions/us-east1", "zones/us-east1-b", "zones/us-east1-ai2b"]
+)
+def test_empty_aggregate_group_still_identifies_a_snapshot_region(
+    provider, collection, scope
+):
     _, data, _, run = provider
     groups = data["aggregated/" + collection, ""]["items"]
-    groups["regions/us-east1"] = dict(warning=dict(code="NO_RESULTS_ON_PAGE"))
+    groups[scope] = dict(warning=dict(code="NO_RESULTS_ON_PAGE"))
     assert run()["incomplete_reasons"] == ["missing_regional_snapshot_scope"]
+    region = "regions/us-east1"
+    data["regions", "region2"]["items"].append(item(region, 91))
+    data[region + "/snapshots", ""] = dict(kind=disks.LIST_KINDS["snapshots"], items=[])
+    assert run(0)["completed_snapshot_scopes"] == ["global", region, REGION]
 
 
 def test_instant_snapshot_needs_independent_evidence(provider):
@@ -413,6 +422,7 @@ def test_compute_client_get_only_and_rejects_redirects(monkeypatch, status, body
         "duplicate",
         "new_region",
         "unlisted_aggregate_region",
+        "unlisted_aggregate_zone",
         "detail_failure",
         "incomplete_page",
         "deadline",
@@ -451,11 +461,14 @@ def test_compute_rechecks_all_resources_under_original_deadline(
                     )
                 elif change == "duplicate":
                     data["global/snapshots", "snap2"]["items"] *= 2
-                elif change == "unlisted_aggregate_region":
+                elif change in ("unlisted_aggregate_region", "unlisted_aggregate_zone"):
                     groups = data["aggregated/disks", "disk2"]["items"]
-                    groups["regions/us-east1"] = dict(
-                        warning=dict(code="NO_RESULTS_ON_PAGE")
+                    scope = (
+                        "zones/us-east1-b"
+                        if change.endswith("zone")
+                        else "regions/us-east1"
                     )
+                    groups[scope] = dict(warning=dict(code="NO_RESULTS_ON_PAGE"))
                 elif change == "new_region":
                     region = "regions/us-east1"
                     data["regions", "region2"]["items"].append(item(region, 75))

@@ -9042,6 +9042,7 @@ def test_compute_fleet_rejects_partial_or_inconsistent_audit(compute_plan, chang
     "resource",
     [
         "zones/us-west1-a/instantSnapshots/fast",
+        "zones/europe-west1-b/disks/copy",
         "regions/europe-west1/snapshots/copy",
         "global/images/data",
     ],
