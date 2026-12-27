@@ -18,6 +18,7 @@ import unittest
 
 from passage_linked_owner import (
     CLOSE_MILESTONES,
+    OWNER_STAGES,
     SCOPES,
     checked_stop,
     ordered_ids,
@@ -52,6 +53,59 @@ def metrics():
 
 
 class LinkedOwnerTest(unittest.TestCase):
+    def test_shutdown_catches_failures_after_both_databases_close(self):
+        events = [
+            f"antfly_close phase={stage} at_ns=7 close_id={i}"
+            for i in (1, 2)
+            for stage in CLOSE_MILESTONES
+        ]
+        state = {
+            "Status": "exited",
+            "ExitCode": 0,
+            "OOMKilled": False,
+            "StartedAt": "new",
+        }
+
+        def docker(*args, **kwargs):
+            if args[0] == "inspect":
+                return json.dumps(state)
+            if args[0] == "logs":
+                return "\n".join(events + extra)
+
+        def verify(slabs):
+            checked_stop(
+                docker, "subject", "ingestion", profile=True, owner_slabs=slabs
+            )
+
+        def owner(i):
+            return [f"antfly_owner_close stage={s} sequence={i}" for s in OWNER_STAGES]
+
+        extra = []
+        with self.assertRaisesRegex(RuntimeError, "incomplete owner"):
+            verify(False)
+        extra = owner(4)
+        verify(False)
+        with self.assertRaisesRegex(RuntimeError, "incomplete owner"):
+            verify(True)
+        extra.insert(-2, "antfly_owner_slabs remaining_bytes=0 sequence=4")
+        verify(True)
+        with self.assertRaisesRegex(RuntimeError, "incomplete owner"):
+            verify(False)
+        extra[-3] = "antfly_owner_slabs remaining_bytes=131072 sequence=4"
+        with self.assertRaisesRegex(RuntimeError, "131072"):
+            verify(True)
+        extra = owner(4) + owner(5)[:-3]
+        with self.assertRaisesRegex(RuntimeError, "incomplete owner"):
+            verify(False)
+        state["ExitCode"] = 139
+        extra += [
+            "unrelated private output",
+            "antfly_owner_close stage=private sequence=7",
+        ]
+        with self.assertRaisesRegex(RuntimeError, "139.*caches") as err:
+            verify(False)
+        self.assertNotIn("private", str(err.exception))
+
     def test_shutdown_progress_separates_owners_and_redacts_other_events(self):
         def docker(*args, **kwargs):
             if args[0] == "inspect":

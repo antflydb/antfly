@@ -1740,6 +1740,34 @@ cleanup before executor shutdown. Use a binary built with the corresponding
 close markers. A failure reports only the last phase per attempt. These
 markers can narrow a failure to a stage but do not prove its cause.
 
+To isolate the post-ingestion shutdown failure on the same server build,
+use two generated text and vector tables with the five OfficeQA I/O
+settings. Keep the public ordinal policy on both sides of each restart.
+Run the following on an isolated Linux Docker context.
+
+```sh
+for arm in '' --owner-slabs --owner-slabs ''; do
+  python3 scripts/bench/passage_linked_owner.py zig/zig-out/bin/antfly \
+    --context colima --paper-io --verify-restart --restarts 3 \
+    --unprofiled --rows 65536 --timeout 900 $arm
+done
+```
+
+The fixture enables grouped LSM reads, compact vector metadata, retention
+of new table and posting pages, and deferral of optional serving rewrites.
+It checks ordered IDs and filtered projections across restarts. It uses
+generated groups without the paper's tenant policies. Use the separate
+tenant lifecycle test for policy changes and concurrent shutdown.
+
+The close traces cover each DB and the shared storage owner separately.
+The latter includes stores, query resources, the runtime, shared caches,
+the allocator and the final context release. With slabs, the instrumented
+server also has to report zero backing bytes after releasing spare slabs.
+Missing phases, a surviving slab or any nonzero exit fails the check.
+An exit after the final DB close can still fail the owner check.
+The two tracing variables are for diagnostics only. Keep them out of
+qualification timings.
+
 Here are the idle readings from one Linux arm64 smoke comparison using
 the v0.3.x build at `77c4e4dc79`, four CPUs and a 3 GiB container limit.
 

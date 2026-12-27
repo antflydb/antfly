@@ -208,6 +208,12 @@ pub const StorageOwnerContext = struct {
         return if (self.remote_content_security != null or self.remote_content_source != null) &self.remote_content else null;
     }
 
+    // A DB's close marker precedes destruction of these shared resources.
+    // Keep this diagnostic independent of table names, paths and addresses.
+    fn closeStage(id: u64, comptime stage: []const u8) void {
+        if (id != 0) std.log.info("antfly_owner_close stage={s} sequence={d}", .{ stage, id });
+    }
+
     pub fn deinitIfIdle(self: *StorageOwnerContext) bool {
         self.lock();
         if (self.active_owners != 0) {
@@ -215,7 +221,13 @@ pub const StorageOwnerContext = struct {
             return false;
         }
         self.mutex.unlock();
+        const trace_id = if (@import("antfly_platform").env.getenvBool("ANTFLY_BENCH_OWNER_CLOSE"))
+            db_mod.types.write_stall_trace.nextId()
+        else
+            0;
+        closeStage(trace_id, "begin");
         if (self.inference_lifetime) |*lifetime| lifetime.quiesce();
+        closeStage(trace_id, "stores");
         if (self.auth_casbin_store) |*store| store.deinit();
         if (self.auth_users_store) |*store| store.deinit();
         if (self.auth_backend) |*backend| backend.close();
@@ -223,13 +235,17 @@ pub const StorageOwnerContext = struct {
         if (self.remote_content_security) |*parsed| parsed.deinit();
         if (self.remote_content_snapshot) |snapshot| RemoteContentSnapshot.release(snapshot);
         self.clearInferenceDefaults();
+        closeStage(trace_id, "queries");
         if (self.native_queries) |repository| {
             self.backend_runtime.ptr().query_cut_repository = null;
             repository.deinit();
             self.alloc.destroy(repository);
         }
+        closeStage(trace_id, "runtime");
         self.backend_runtime.deinit();
+        closeStage(trace_id, "caches");
         self.resources.deinit();
+        closeStage(trace_id, "allocator");
         // The standard allocator adapter points into this context. Copy its
         // table before poisoning/freeing the object that contains the adapter.
         const bridge = self.allocator_bridge;
@@ -241,10 +257,15 @@ pub const StorageOwnerContext = struct {
         }
         if (self.owner_slabs) |slabs| {
             slabs.deinit();
+            if (trace_id != 0) {
+                std.log.info("antfly_owner_slabs remaining_bytes={d} sequence={d}", .{ slabs.committed.load(.monotonic), trace_id });
+            }
             std.heap.page_allocator.destroy(slabs);
         }
+        closeStage(trace_id, "context");
         self.* = undefined;
         alloc.destroy(self);
+        closeStage(trace_id, "end");
         return true;
     }
 };
