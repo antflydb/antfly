@@ -3507,6 +3507,42 @@ def test_standby_promotion_preserves_context_vectors(
         )
         assert result["aggregations"]["owners"]["buckets"], result
 
+    # Keep two active keys for the same unrestricted owner. Only one
+    # carries a source-row restriction in the portable auth seed.
+    credentials = "/auth/v1/users/both_tables/api-keys"
+    unrestricted = api.post(credentials, {"name": "vector-reader"})
+    restricted = api.post(
+        credentials,
+        {
+            "name": "scoped-vector-reader",
+            "row_filter": {"inputs": {"term": {"org": "public"}}},
+        },
+    )
+
+    def check_key_scope(client, documents, ids=None):
+        def brief(key):
+            return client.get(
+                f"/tables/outputs/documents/{key}?fields=body,_artifacts.brief"
+            )
+
+        client.s.headers["Authorization"] = f"Bearer {unrestricted['encoded']}"
+        assert ready(client, documents, ids, query=alias)
+        assert _wait_until(
+            lambda: all(
+                "_artifacts" in projection(client, key)
+                and "brief" in brief(key).get("_artifacts", {})
+                for key in documents
+            )
+        )
+        client.s.headers["Authorization"] = f"Bearer {restricted['encoded']}"
+        for key in documents:
+            assert projection(client, key) == {"body": key}
+            assert brief(key) == {"body": key}
+        blocked = client.request_raw("POST", path, json=alias)
+        assert blocked.status_code == 403, blocked.text
+        assert '"hits"' not in blocked.text and '"total"' not in blocked.text
+
+    check_key_scope(api, ("seeded",))
     pending = _PendingAnswers(request, api, buffered=alias, streaming=sparse)
     identity, check_revoked = _seed_context_standby(
         cluster, monkeypatch, api, projection, revoke_during=revoke_while_ranking
@@ -3593,6 +3629,12 @@ def test_standby_promotion_preserves_context_vectors(
         assert membership["status"] == 200, membership
         for key in keys:
             assert projection(client, key) == expected[key]
+        # Repeat after replay and promotion. Admission of the sibling
+        # key cannot authorize derived data or calls to a model provider.
+        check_key_scope(client, keys, expected_ids)
+        denied(client)
+        client.s.headers["Authorization"] = f"Bearer {unrestricted['encoded']}"
+        assert ready(client, keys, expected_ids, query=sparse)
         for user in ("filtered", "owner_only"):
             _as(client, user, user)
             denied(client)
