@@ -134,6 +134,64 @@ class _CheckpointDocumentReceipts:
         return tuple(dict.fromkeys((*sample, *sorted(self._unknown))))
 
 
+def test_checkpoint_data_leader_refreshes_owner_after_a_transient_probe():
+    cluster = Mock(spec=ManagedEnrollmentCluster)
+    cluster.metadata_work_owner_once.side_effect = [0, 1, 2, 1]
+    report = {
+        "group_id": 23,
+        "raft_term": 8,
+        "local_leader": True,
+        "local_voter": True,
+        "voter_count": 3,
+        "voter_set_known": True,
+        "voter_set_fingerprint": list(
+            hashlib.sha256(
+                b"antfly-raft-voter-set-v1\0" + struct.pack(">4Q", 3, 4, 5, 6)
+            ).digest()
+        ),
+        "joint_consensus": False,
+        "transition_pending": False,
+        "raft_applied_index": 300,
+    }
+
+    def observed(store, term):
+        response = Mock(status_code=200)
+        response.json.return_value = {
+            "stores": [
+                {"store_id": store, "group_statuses": [{**report, "raft_term": term}]}
+            ]
+        }
+        return response
+
+    cluster.metadata_snapshot_response.side_effect = [
+        requests.ReadTimeout(),
+        Mock(status_code=503),
+        observed(5, 7),
+        observed(4, 8),
+    ]
+    leader = ManagedEnrollmentCluster.checkpoint_data_leader(
+        cluster, 23, offline=6, after_term=7
+    )
+    assert leader == 4
+    assert [c.args[0] for c in cluster.metadata_snapshot_response.call_args_list] == [
+        0,
+        1,
+        2,
+        1,
+    ]
+
+
+def test_checkpoint_data_leader_surfaces_failed_authorization():
+    cluster = Mock(spec=ManagedEnrollmentCluster)
+    cluster.metadata_work_owner_once.return_value = 0
+    denied = requests.Response()
+    denied.status_code = 403
+    cluster.metadata_snapshot_response.return_value = denied
+    with pytest.raises(requests.HTTPError):
+        ManagedEnrollmentCluster.checkpoint_data_leader(cluster, 23)
+    cluster.metadata_snapshot_response.assert_called_once()
+
+
 def test_checkpoint_document_reconciles_only_explicit_unknowns_after_restart():
     receipts = _CheckpointDocumentReceipts()
     ack = requests.Response()
@@ -884,13 +942,34 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             b"antfly-raft-voter-set-v1\0" + struct.pack(">4Q", 3, 4, 5, 6)
         ).hexdigest()
         last_reports = []
+        deadline = time.monotonic() + 45
 
         def observed_leader():
             nonlocal last_reports
-            metadata = self.metadata_work_owner_once(request_timeout_s=1)
-            if metadata is None:
+            # A single timed-out read during cold catch-up cannot tell us
+            # whether the new term has been published. Refresh the owner as
+            # well as its report, keeping both probes within the same wait.
+            try:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                metadata = self.metadata_work_owner_once(
+                    request_timeout_s=min(1, remaining)
+                )
+                remaining = deadline - time.monotonic()
+                if metadata is None or remaining <= 0:
+                    return None
+                response = self.metadata_snapshot_response(
+                    metadata, request_timeout_s=min(1, remaining)
+                )
+            except (requests.Timeout, requests.ConnectionError):
                 return None
-            stores = self.metadata_snapshot(metadata)["stores"]
+            if response.status_code in (503, 504):
+                return None
+            response.raise_for_status()
+            stores = response.json()["stores"]
+            if time.monotonic() >= deadline:
+                return None
             reports = [
                 (int(store["store_id"]), report)
                 for store in stores
@@ -920,7 +999,11 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 return leaders[0]
             return None
 
-        leader = wait_until(observed_leader, timeout_s=45, interval_s=0.5)
+        leader = wait_until(
+            observed_leader,
+            timeout_s=max(0, deadline - time.monotonic()),
+            interval_s=0.5,
+        )
         assert leader in (4, 5, 6), (last_reports, self.debug_logs())
         return leader
 
