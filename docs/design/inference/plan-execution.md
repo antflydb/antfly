@@ -779,18 +779,20 @@ normalization. Against the host front end the largest difference is 5e-5.
   declines, runs again and writes the same cache rows. The switch applies
   only to models `plainKvServes` accepts, since other attention paths
   ignore the cache.
-- **Greedy TDT.** A blank leaves Parakeet's prediction network unchanged,
-  so `tdtGreedyWindowed` evaluates the joint network of a window of frames
-  (default 8) in one call with one readback. It then walks the window with
-  the step loop's rules until a token is emitted. The tokens equal the step
-  loop's exactly; dictionary biasing keeps the step loop. On half a minute
-  of speech (48 tokens, 94 steps), decode goes from 31.3 ms to 29.4–31.0 ms
-  on CUDA and from 97.9 ms to 66–82 ms on the GB10 CPU. Where the backend
-  prefers resident inputs, `tdtGreedyDevice` also keeps the LSTM prediction
-  network and the joint input on the device. Each window's joint input is
-  `e + p` as the bias of an identity linear, exact per element, and a window
-  costs one readback. Its tokens equal the step loop's on native and CUDA;
-  CUDA decode drops to 28.8 ms.
+- **Greedy TDT.** Parakeet's decode runs as planned device iterations
+  (`parakeet.DeviceDecoder`, `lib/tile` `transducer_step`): each LSTM
+  layer is one `lstmStepMasked` program (both gate products, the bias and
+  the cell update, advancing only after an emitted label), the joint input
+  is one `transducerJointInput` program (the output projection, the
+  encoder rows of a window of frames and the relu), the joint head is a
+  linear, and `transducerGreedyAdvance` walks the window with the step
+  loop's rules and gathers the next input. A forward runs `k` iterations
+  and the host reads an eight-float decode state once per forward, so no
+  token needs a host decision. Windows decode in batches of up to eight,
+  reading the weights once per iteration for all of them. Tokens and step
+  counts equal the step loop's (`tdtGreedy`), which remains for dictionary
+  biasing and for backends without the programs (WebGPU). See "Parakeet's
+  TDT decode on the device, 2026-12-26".
 - **Greedy CTC.** `parakeet.rowArgmax` takes each frame's argmax with the
   backend's `argmaxOp` (native, Metal) inside the plan and reads back T
   indices instead of T x V logits. Collapsing repeats and blanks stays a
@@ -895,7 +897,7 @@ with the same transcript.
 |---|---|---|
 | TransNet V2 (`native_transnetv2.zig`) | one per window length; weights adopted from the backend | `ANTFLY_INFERENCE_PLAN`, `ModelOptions.plan` |
 | Nemotron 3 and Sortformer diarization (`native_nemotron3_diarization.zig`, `web/diarization_api.zig`) | `embedPcm` (raw audio) or `embed` per frame count, `stepLogits` per row count | `ANTFLY_INFERENCE_PLAN`, `ANTFLY_DIARIZATION_DEVICE_FRONTEND` |
-| Parakeet (`native_parakeet.zig`, `web/parakeet_api.zig`) | `encodePcm`: front end, subsampling and encoder to host hidden states; decoding stays eager | `ANTFLY_INFERENCE_PLAN`, `ANTFLY_PARAKEET_DEVICE_FRONTEND`, `ANTFLY_PARAKEET_ENCODE_AHEAD` |
+| Parakeet (`native_parakeet.zig`, `web/parakeet_api.zig`) | `encodePcm`: front end, subsampling and encoder to host hidden states; the TDT decode as `k`-iteration forwards per batch width (`DeviceDecoder`) | `ANTFLY_INFERENCE_PLAN`, `ANTFLY_PARAKEET_DEVICE_FRONTEND`, `ANTFLY_PARAKEET_ENCODE_AHEAD`, `ANTFLY_PARAKEET_TDT_PLAN` |
 
 The device front end exists only when plans are on. It then defaults on for
 Metal, CUDA and WebGPU and off for the native CPU backend, where the host
@@ -926,17 +928,21 @@ resident copy, or a second handle to the same one) and is recorded like any
 other operator. A recording forward is then a handful of segments, about
 the cost of a guided one (`ANTFLY_PARAKEET_DEFERRED_RESIDENCY=0`).
 
-Decoding runs on a host backend, so a chunk's decode overlaps the next
-chunk's encoder forward: `transcribePcmWithOptions` starts the decode on a
-second thread and encodes the following chunk meanwhile. Across calls the
-caller names the next window (`TranscribeOptions.next`, set from
-`long_transcription`'s `expectNext` through the session's optional
-`next_pcm` and `ahead_owner` inputs); the forward waits on the model for
-the call that carries the same owner and the same samples. A second caller
-does not replace a waiting forward younger than two seconds, so interleaved
-requests fall back to encoding in turn instead of discarding each other's
-work. Tokens are unchanged: the same forward and the same decode run, in a
-different order. `ANTFLY_PARAKEET_ENCODE_AHEAD=0` runs them in turn.
+Decoding runs as planned device iterations on a backend of its own (on
+Metal a second store and command queue over the decoder weights, the
+decoder lane): every window of a call is encoded in turn and queued for the
+device decoder, and windows of overlapping calls decode together in
+batches, a batch waiting while callers still encoding would fit in it.
+Across calls the caller names the windows it transcribes next
+(`TranscribeOptions.next_windows`, set from `long_transcription`'s
+`expectAhead` through the session's optional `next_pcm`, `ahead_owner` and
+`next_lengths` inputs): a call that holds none of them prepared encodes
+them all and decodes them in one batch with its own, and the calls that
+carry them take their tokens, matched by owner and samples. A caller that
+names one next window (`TranscribeOptions.next`) has its forward run while
+its own window decodes. A second caller does not replace a waiting
+forward younger than two seconds. `ANTFLY_PARAKEET_ENCODE_AHEAD=0`
+prepares nothing.
 
 The server's diarization session (`execution/nemotron3_diarization_session.zig`)
 calls the model's `embed` and `stepLogits`, so served diarization takes the
