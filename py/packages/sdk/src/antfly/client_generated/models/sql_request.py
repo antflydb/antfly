@@ -9,6 +9,7 @@ from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
     from ..models.read_requirements import ReadRequirements
+    from ..models.sql_managed_write_request import SQLManagedWriteRequest
 
 
 T = TypeVar("T", bound="SQLRequest")
@@ -38,6 +39,11 @@ class SQLRequest:
             connection_id (str | Unset): Durable idle HTTP connection. Its scope and settings are inherited; active
                 transaction IDs cannot be bypassed by omitting session_id. DISCARD ALL requires this identity and is rejected
                 while a transaction is active or uncertain.
+            managed_write (SQLManagedWriteRequest | Unset): Optional receipt protocol for a single exact-key autocommit
+                write
+                to an enrolled protected relational table. Use the same statement
+                text, positional scalar values and namespace on every request.
+                Omit session_id, connection_id and read_requirements.
     """
 
     statement: str
@@ -48,6 +54,7 @@ class SQLRequest:
     limit: int | Unset = 128
     session_id: str | Unset = UNSET
     connection_id: str | Unset = UNSET
+    managed_write: SQLManagedWriteRequest | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
         statement = self.statement
@@ -70,6 +77,10 @@ class SQLRequest:
 
         connection_id = self.connection_id
 
+        managed_write: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.managed_write, Unset):
+            managed_write = self.managed_write.to_dict()
+
         field_dict: dict[str, Any] = {}
 
         field_dict.update(
@@ -91,12 +102,15 @@ class SQLRequest:
             field_dict["session_id"] = session_id
         if connection_id is not UNSET:
             field_dict["connection_id"] = connection_id
+        if managed_write is not UNSET:
+            field_dict["managed_write"] = managed_write
 
         return field_dict
 
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
         from ..models.read_requirements import ReadRequirements
+        from ..models.sql_managed_write_request import SQLManagedWriteRequest
 
         d = dict(src_dict)
         statement = d.pop("statement")
@@ -120,6 +134,13 @@ class SQLRequest:
 
         connection_id = d.pop("connection_id", UNSET)
 
+        _managed_write = d.pop("managed_write", UNSET)
+        managed_write: SQLManagedWriteRequest | Unset
+        if isinstance(_managed_write, Unset):
+            managed_write = UNSET
+        else:
+            managed_write = SQLManagedWriteRequest.from_dict(_managed_write)
+
         sql_request = cls(
             statement=statement,
             read_requirements=read_requirements,
@@ -129,6 +150,7 @@ class SQLRequest:
             limit=limit,
             session_id=session_id,
             connection_id=connection_id,
+            managed_write=managed_write,
         )
 
         return sql_request

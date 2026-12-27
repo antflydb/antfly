@@ -38,13 +38,54 @@ fn matchesRowFilter(_: ?*anyopaque, alloc: Allocator, filter: std.json.Value, ke
     return @import("query/graph_exec.zig").jsonDocMatchesPatternFilter(alloc, key, row, filter);
 }
 
-pub fn ownTable(comptime DB: type, db: *DB, own_table_id: []const u8) context_resolution.Reader {
+/// One immutable host installation. The DB and each live enrichment
+/// bundle hold a reference. A topology refresh never invalidates an
+/// in-flight read or accumulates a list of retired routing handles.
+pub const Installed = struct {
+    alloc: Allocator,
+    refs: std.atomic.Value(usize) = .init(1),
+    identities: []u8,
+    table_id: []const u8,
+    reader: context_resolution.Reader,
+    remote: ?RemoteReader = null,
+
+    pub fn create(alloc: Allocator, table_id: []const u8, base: context_resolution.Reader, source: ?ReadSource) !*Installed {
+        const installed = try alloc.create(Installed);
+        errdefer alloc.destroy(installed);
+        // An external reader may be anonymous. Local notice routing still
+        // uses the installed table identity. Pin both for the same lifetime.
+        const shared = std.mem.eql(u8, table_id, base.own_table_id);
+        const storage = if (shared) try alloc.dupe(u8, table_id) else try std.mem.concat(alloc, u8, &.{ table_id, base.own_table_id });
+        const id = storage[0..table_id.len];
+        installed.* = .{ .alloc = alloc, .identities = storage, .table_id = id, .reader = base };
+        installed.reader.own_table_id = if (shared) id else storage[id.len..];
+        if (source) |route| {
+            installed.remote = .{ .source = route, .own_table_id = id };
+            installed.reader = installed.remote.?.reader();
+        }
+        return installed;
+    }
+
+    pub fn retain(self: *Installed) *Installed {
+        _ = self.refs.fetchAdd(1, .monotonic);
+        return self;
+    }
+
+    pub fn release(self: *Installed) void {
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        self.alloc.free(self.identities);
+        self.alloc.destroy(self);
+    }
+};
+
+pub fn ownTable(comptime DB: type, owner: *std.atomic.Value(?*anyopaque), own_table_id: []const u8) context_resolution.Reader {
     const Impl = Adapter(DB);
     return .{
-        .ptr = db,
+        .ptr = owner,
         .own_table_id = own_table_id,
         .lookup_fn = Impl.lookupOwn,
         .query_fn = Impl.queryOwn,
+        .scan_fn = Impl.scanOwn,
         .row_filter = row_filter,
         .frontier_fn = Impl.frontierOwn,
         .edges_fn = Impl.edgesOwn,
@@ -56,32 +97,31 @@ pub fn ownTable(comptime DB: type, db: *DB, own_table_id: []const u8) context_re
 pub fn Adapter(comptime DB: type) type {
     return struct {
         fn lookupOwn(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, key: []const u8) anyerror!?[]u8 {
-            const db: *DB = @ptrCast(@alignCast(ptr));
-            if (!isOwn(db, table_id)) return error.ContextSourceTableUnavailable;
+            const db = try ownDb(ptr, table_id);
             return lookup(db, alloc, key);
         }
 
         fn queryOwn(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, filter: []const u8, offset: u32, limit: u32) anyerror!context_resolution.Page {
-            const db: *DB = @ptrCast(@alignCast(ptr));
-            if (!isOwn(db, table_id)) return error.ContextSourceTableUnavailable;
+            const db = try ownDb(ptr, table_id);
             return query(db, alloc, filter, offset, limit);
         }
 
+        fn scanOwn(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, filter: []const u8, after: []const u8, limit: u32) anyerror!context_resolution.Page {
+            return queryPage(try ownDb(ptr, table_id), alloc, filter, 0, after, limit);
+        }
+
         fn frontierOwn(ptr: *anyopaque, alloc: Allocator, table_id: []const u8) anyerror![]u8 {
-            const db: *DB = @ptrCast(@alignCast(ptr));
-            if (!isOwn(db, table_id)) return error.ContextSourceTableUnavailable;
+            const db = try ownDb(ptr, table_id);
             return frontier(db, alloc);
         }
 
         fn edgesOwn(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, graph_index: []const u8, node: []const u8, types: []const []const u8, direction: context_sources.GraphSpec.Direction, options: context_resolution.EdgeOptions) anyerror![]context_resolution.Edge {
-            const db: *DB = @ptrCast(@alignCast(ptr));
-            if (!isOwn(db, table_id)) return error.ContextSourceTableUnavailable;
+            const db = try ownDb(ptr, table_id);
             return edges(db, alloc, graph_index, node, types, direction, options);
         }
 
         fn artifactsOwn(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) anyerror![]u8 {
-            const db: *DB = @ptrCast(@alignCast(ptr));
-            if (!isOwn(db, table_id)) return error.ContextSourceTableUnavailable;
+            const db = try ownDb(ptr, table_id);
             return artifacts(db, alloc, key, names);
         }
 
@@ -90,8 +130,7 @@ pub fn Adapter(comptime DB: type) type {
         }
 
         fn searchOwn(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, q: context_resolution.SearchQuery) anyerror!context_resolution.Page {
-            const db: *DB = @ptrCast(@alignCast(ptr));
-            if (!isOwn(db, table_id)) return error.ContextSourceTableUnavailable;
+            const db = try ownDb(ptr, table_id);
             return search(db, alloc, q);
         }
 
@@ -108,34 +147,44 @@ pub fn Adapter(comptime DB: type) type {
                 }
                 out.deinit(alloc);
             }
+            var policy = try db.local_execution.row_policy_gate.enterRawRead();
+            defer policy.release();
+            try db.lockApplySharedForGraphRead();
+            defer db.core.unlockApplyShared();
             const entry = db.core.index_manager.graphIndex(graph_index) orelse return error.ContextGraphUnavailable;
             const dir: graph_mod.EdgeDirection = switch (direction) {
                 .out => .out,
                 .in => .in,
                 .both => .both,
             };
+            const now = entry.index.clock.nowRealtimeNs();
+            var read = try entry.index.beginEdgeReadContext(dir);
+            defer read.deinit();
             var cursor: ?graph_mod.EdgeScanCursor = null;
             defer if (cursor) |*c| c.deinit(alloc);
             var scanned: usize = 0;
             while (out.items.len < limit) {
-                var page = try entry.index.getEdgesByTypesPage(alloc, node, types, dir, cursor, .{ .max_edges = 256, .max_owned_bytes = 512 * 1024, .max_scanned_rows = 4096 });
+                var page = try read.getPage(alloc, node, types, cursor, .{ .max_edges = if (options.include_generated) @min(256, limit - out.items.len) else 256, .max_owned_bytes = 512 * 1024, .max_scanned_rows = 4096 }, now, null);
                 defer graph_mod.GraphIndex.freeEdges(alloc, page.edges);
+                defer if (page.next_cursor) |*next| next.deinit(alloc);
                 scanned += page.scanned_rows;
                 for (page.edges) |edge| {
                     if (!options.include_generated and (edge.artifact_derived or edge.field_derived)) continue;
                     if (out.items.len >= limit) break;
                     const outgoing = std.mem.eql(u8, edge.source, node) and direction != .in;
                     const neighbor = if (outgoing) edge.target else edge.source;
+                    try out.ensureUnusedCapacity(alloc, 1);
                     const t = try alloc.dupe(u8, edge.edge_type);
                     errdefer alloc.free(t);
-                    try out.append(alloc, .{ .edge_type = t, .neighbor = try alloc.dupe(u8, neighbor), .outgoing = outgoing });
+                    out.appendAssumeCapacity(.{ .edge_type = t, .neighbor = try alloc.dupe(u8, neighbor), .outgoing = outgoing });
                 }
                 if (cursor) |*c| c.deinit(alloc);
                 cursor = page.next_cursor;
                 page.next_cursor = null;
-                if (cursor == null) break;
-                if (scanned > 64 * 4096) return error.ContextBudgetExceeded;
+                if (cursor == null or out.items.len == limit) break;
+                if (scanned >= 64 * 4096) return error.ContextBudgetExceeded;
             }
+            try policy.checkAt(@intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s)));
             return out.toOwnedSlice(alloc);
         }
 
@@ -146,7 +195,11 @@ pub fn Adapter(comptime DB: type) type {
             else
                 try db.search(alloc, .{ .full_text = .{ .match = .{ .field = q.text_field, .text = q.text } }, .limit = q.k, .include_stored = true, .include_all_fields = true });
             defer result.deinit();
-            var rows = std.ArrayListUnmanaged(context_resolution.Row).empty;
+            return copyHits(db, alloc, result.hits, true);
+        }
+
+        fn copyHits(db: *DB, alloc: Allocator, hits: anytype, exhausted: bool) !context_resolution.Page {
+            var rows = try std.ArrayListUnmanaged(context_resolution.Row).initCapacity(alloc, hits.len);
             errdefer {
                 for (rows.items) |row| {
                     alloc.free(row.key);
@@ -154,17 +207,23 @@ pub fn Adapter(comptime DB: type) type {
                 }
                 rows.deinit(alloc);
             }
-            for (result.hits) |hit| {
+            for (hits) |hit| {
                 const value = if (hit.stored_data) |data| try alloc.dupe(u8, data) else (try db.get(alloc, hit.id)) orelse continue;
                 errdefer alloc.free(value);
-                try rows.append(alloc, .{ .key = try alloc.dupe(u8, hit.id), .value = value });
+                rows.appendAssumeCapacity(.{ .key = try alloc.dupe(u8, hit.id), .value = value });
             }
-            return .{ .rows = try rows.toOwnedSlice(alloc), .exhausted = true };
+            return .{ .rows = try rows.toOwnedSlice(alloc), .exhausted = exhausted };
         }
 
-        fn isOwn(db: *DB, table_id: []const u8) bool {
-            if (table_id.len == 0) return true;
-            return std.mem.eql(u8, table_id, db.contextSourceTableId());
+        fn ownDb(ptr: *anyopaque, table_id: []const u8) !*DB {
+            const owner: *std.atomic.Value(?*anyopaque) = @ptrCast(@alignCast(ptr));
+            const db: *DB = @ptrCast(@alignCast(owner.load(.acquire) orelse return error.ContextSourceTableUnavailable));
+            if (table_id.len != 0) {
+                db.core.lockApplyShared();
+                defer db.core.unlockApplyShared();
+                if (!std.mem.eql(u8, table_id, db.contextSourceTableId())) return error.ContextSourceTableUnavailable;
+            }
+            return db;
         }
 
         pub fn lookup(db: *DB, alloc: Allocator, key: []const u8) !?[]u8 {
@@ -172,28 +231,30 @@ pub fn Adapter(comptime DB: type) type {
         }
 
         pub fn query(db: *DB, alloc: Allocator, envelope: []const u8, offset: u32, limit: u32) !context_resolution.Page {
-            var parsed = std.json.parseFromSlice(std.json.Value, alloc, envelope, .{}) catch return error.InvalidContextBinding;
-            defer parsed.deinit();
-            const search_value = parsed.value.object.get("search") orelse return error.InvalidContextBinding;
-            const scan_value = parsed.value.object.get("scan") orelse .null;
-            const search_filter = try std.json.Stringify.valueAlloc(alloc, search_value, .{});
-            defer alloc.free(search_filter);
-            const scan_filter: []u8 = if (scan_value == .null) try alloc.dupe(u8, "") else try std.json.Stringify.valueAlloc(alloc, scan_value, .{});
-            defer alloc.free(scan_filter);
+            return queryPage(db, alloc, envelope, offset, "", limit);
+        }
+
+        fn queryPage(db: *DB, alloc: Allocator, envelope: []const u8, offset: u32, after: []const u8, limit: u32) !context_resolution.Page {
+            const filters = try context_resolution.queryFilters(alloc, envelope);
+            const search_filter = filters.search orelse return error.InvalidContextBinding;
+            const scan_filter = filters.scan;
+            // Once a table scan starts it stays in primary-key order even
+            // if a text index becomes available between pages.
+            if (after.len != 0) return scanPage(db, alloc, scan_filter, 0, after, limit);
             // Range-only predicates: the storage-evaluated scan filter is the
             // range-aware path (columnar block pruning on relational tables).
             const has_text_pushdown = std.mem.indexOf(u8, search_filter, "\"match\"") != null;
-            if (!has_text_pushdown and scan_filter.len != 0) return scanPage(db, alloc, scan_filter, offset, limit);
+            if (!has_text_pushdown and scan_filter.len != 0) return scanPage(db, alloc, scan_filter, offset, "", limit);
             return queryIndexed(db, alloc, search_filter, offset, limit) catch |err| switch (err) {
                 // No full-text index can serve the prefilter: fall back to a
                 // filtered table scan. Resolution bounds it by the declared
                 // candidate budget and verifies every row exactly.
-                error.UnsupportedQueryRequest => scanPage(db, alloc, scan_filter, offset, limit),
+                error.UnsupportedQueryRequest => scanPage(db, alloc, scan_filter, offset, "", limit),
                 else => err,
             };
         }
 
-        fn scanPage(db: *DB, alloc: Allocator, filter: []const u8, offset: u32, limit: u32) !context_resolution.Page {
+        fn scanPage(db: *DB, alloc: Allocator, filter: []const u8, offset: u32, after: []const u8, limit: u32) !context_resolution.Page {
             const Collect = struct {
                 alloc: Allocator,
                 rows: std.ArrayListUnmanaged(context_resolution.Row) = .empty,
@@ -211,9 +272,10 @@ pub fn Adapter(comptime DB: type) type {
                         c.more = true;
                         return error.Canceled;
                     }
+                    try c.rows.ensureUnusedCapacity(c.alloc, 1);
                     const key = try c.alloc.dupe(u8, entry.id);
                     errdefer c.alloc.free(key);
-                    try c.rows.append(c.alloc, .{ .key = key, .value = try c.alloc.dupe(u8, doc) });
+                    c.rows.appendAssumeCapacity(.{ .key = key, .value = try c.alloc.dupe(u8, doc) });
                 }
             };
             var collect = Collect{ .alloc = alloc, .skip = offset, .limit = limit };
@@ -224,8 +286,8 @@ pub fn Adapter(comptime DB: type) type {
                 }
                 collect.rows.deinit(alloc);
             }
-            db.scanVisit(alloc, "", "", .{ .include_documents = true, .filter_query_json = filter }, .{ .context = &collect, .visit = Collect.visit }) catch |err| switch (err) {
-                error.Canceled => {},
+            db.scanVisit(alloc, after, "", .{ .include_documents = true, .filter_query_json = filter, .resume_from_key = after.len != 0 }, .{ .context = &collect, .visit = Collect.visit }) catch |err| switch (err) {
+                error.Canceled => if (!collect.more) return err,
                 else => return err,
             };
             return .{ .rows = try collect.rows.toOwnedSlice(alloc), .exhausted = !collect.more };
@@ -240,22 +302,11 @@ pub fn Adapter(comptime DB: type) type {
                 .include_all_fields = true,
             });
             defer result.deinit();
-            var rows = std.ArrayListUnmanaged(context_resolution.Row).empty;
-            errdefer {
-                for (rows.items) |row| {
-                    alloc.free(row.key);
-                    alloc.free(row.value);
-                }
-                rows.deinit(alloc);
-            }
-            for (result.hits) |hit| {
-                const value = if (hit.stored_data) |data| try alloc.dupe(u8, data) else (try db.get(alloc, hit.id)) orelse continue;
-                errdefer alloc.free(value);
-                try rows.append(alloc, .{ .key = try alloc.dupe(u8, hit.id), .value = value });
-            }
             const exhausted = result.hits.len < limit or
                 (result.total_hits_relation == .exact and @as(u64, offset) + result.hits.len >= result.total_hits);
-            return .{ .rows = try rows.toOwnedSlice(alloc), .exhausted = exhausted };
+            var page = try copyHits(db, alloc, result.hits, exhausted);
+            page.indexed_rows = @intCast(result.hits.len);
+            return page;
         }
 
         /// The local commit sequence is a position only within one process:
@@ -269,64 +320,95 @@ pub fn Adapter(comptime DB: type) type {
     };
 }
 
-/// Embedded multi-table reader: resolves table identities to resident DBs.
-/// The registry callback must return a DB that stays open for the read; Lite
-/// table handles outlive the enrichment workers of every table they host.
+/// The owning runtime pins its own DB. Foreign targets must stay pinned
+/// for the full operation, including failed and cancelled reads.
 pub fn Registry(comptime DB: type) type {
     return struct {
         ptr: *anyopaque,
         own: *DB,
         own_table_id: []const u8,
-        resolve_fn: *const fn (ptr: *anyopaque, table_id: []const u8) ?*DB,
+        own_name: []const u8,
+        resolve_fn: *const fn (ptr: *anyopaque, table_id: []const u8) ?Target,
         /// Host query engine for snapshot sources declaring a full public
         /// `QueryRequest` (parsing it needs the API layer).
-        request_fn: ?*const fn (ptr: *anyopaque, alloc: Allocator, db: *DB, request_json: []const u8, k: u32) anyerror!context_resolution.Page = null,
+        request_fn: ?*const fn (ptr: *anyopaque, alloc: Allocator, db: *DB, name: []const u8, request_json: []const u8, k: u32) anyerror!context_resolution.Page = null,
+
+        pub const Target = struct {
+            db: *DB,
+            name: []const u8,
+            pin: ?struct { lock: *std.Io.RwLock, io: std.Io } = null,
+
+            pub fn release(self: Target) void {
+                if (self.pin) |pin| pin.lock.unlockShared(pin.io);
+            }
+        };
 
         const Self = @This();
         const Impl = Adapter(DB);
 
         pub fn reader(self: *Self) context_resolution.Reader {
-            return .{ .ptr = self, .own_table_id = self.own_table_id, .lookup_fn = lookupImpl, .query_fn = queryImpl, .row_filter = row_filter, .frontier_fn = frontierImpl, .edges_fn = edgesImpl, .search_fn = searchImpl, .artifacts_fn = artifactsImpl, .request_fn = if (self.request_fn != null) requestImpl else null };
+            return .{ .ptr = self, .own_table_id = self.own_table_id, .lookup_fn = lookupImpl, .query_fn = queryImpl, .scan_fn = scanImpl, .row_filter = row_filter, .frontier_fn = frontierImpl, .edges_fn = edgesImpl, .search_fn = searchImpl, .artifacts_fn = artifactsImpl, .request_fn = if (self.request_fn != null) requestImpl else null };
         }
 
         fn requestImpl(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, request_json: []const u8, k: u32) anyerror!context_resolution.Page {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            return self.request_fn.?(self.ptr, alloc, try self.target(table_id), request_json, k);
+            const lease = try self.target(table_id);
+            defer lease.release();
+            return self.request_fn.?(self.ptr, alloc, lease.db, lease.name, request_json, k);
         }
 
-        fn target(self: *Self, table_id: []const u8) !*DB {
-            if (table_id.len == 0 or std.mem.eql(u8, table_id, self.own_table_id)) return self.own;
+        fn target(self: *Self, table_id: []const u8) !Target {
+            if (table_id.len == 0 or std.mem.eql(u8, table_id, self.own_table_id)) return .{ .db = self.own, .name = self.own_name };
             return self.resolve_fn(self.ptr, table_id) orelse error.ContextSourceTableUnavailable;
         }
 
         fn lookupImpl(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, key: []const u8) anyerror!?[]u8 {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            return Impl.lookup(try self.target(table_id), alloc, key);
+            const lease = try self.target(table_id);
+            defer lease.release();
+            return Impl.lookup(lease.db, alloc, key);
         }
 
         fn queryImpl(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, filter: []const u8, offset: u32, limit: u32) anyerror!context_resolution.Page {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            return Impl.query(try self.target(table_id), alloc, filter, offset, limit);
+            const lease = try self.target(table_id);
+            defer lease.release();
+            return Impl.query(lease.db, alloc, filter, offset, limit);
+        }
+
+        fn scanImpl(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, filter: []const u8, after: []const u8, limit: u32) anyerror!context_resolution.Page {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const lease = try self.target(table_id);
+            defer lease.release();
+            return Impl.queryPage(lease.db, alloc, filter, 0, after, limit);
         }
 
         fn edgesImpl(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, graph_index: []const u8, node: []const u8, types: []const []const u8, direction: context_sources.GraphSpec.Direction, options: context_resolution.EdgeOptions) anyerror![]context_resolution.Edge {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            return Impl.edges(try self.target(table_id), alloc, graph_index, node, types, direction, options);
+            const lease = try self.target(table_id);
+            defer lease.release();
+            return Impl.edges(lease.db, alloc, graph_index, node, types, direction, options);
         }
 
         fn artifactsImpl(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) anyerror![]u8 {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            return Impl.artifacts(try self.target(table_id), alloc, key, names);
+            const lease = try self.target(table_id);
+            defer lease.release();
+            return Impl.artifacts(lease.db, alloc, key, names);
         }
 
         fn searchImpl(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, q: context_resolution.SearchQuery) anyerror!context_resolution.Page {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            return Impl.search(try self.target(table_id), alloc, q);
+            const lease = try self.target(table_id);
+            defer lease.release();
+            return Impl.search(lease.db, alloc, q);
         }
 
         fn frontierImpl(ptr: *anyopaque, alloc: Allocator, table_id: []const u8) anyerror![]u8 {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            return Impl.frontier(try self.target(table_id), alloc);
+            const lease = try self.target(table_id);
+            defer lease.release();
+            return Impl.frontier(lease.db, alloc);
         }
     };
 }
@@ -343,6 +425,11 @@ pub const ReadSource = struct {
         scan: *const fn (ptr: *anyopaque, alloc: Allocator, table_id: []const u8, envelope: []const u8, after: []const u8, limit: u32) anyerror!context_resolution.Page,
         edges: *const fn (ptr: *anyopaque, alloc: Allocator, table_id: []const u8, graph_index: []const u8, node: []const u8, types: []const []const u8, direction: context_sources.GraphSpec.Direction, options: context_resolution.EdgeOptions) anyerror![]context_resolution.Edge,
         artifacts: *const fn (ptr: *anyopaque, alloc: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) anyerror![]u8,
+        artifact_inputs: *const fn (ptr: *anyopaque, alloc: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) anyerror![]u8,
+        artifact_inputs_ready: *const fn (ptr: *anyopaque, alloc: Allocator) anyerror!bool,
+        row_evidence_ready: *const fn (ptr: *anyopaque, alloc: Allocator) anyerror!bool,
+        artifact_input_row_evidence: *const fn (ptr: *anyopaque, alloc: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) anyerror![]u8,
+        inherited_rows_ready: *const fn (ptr: *anyopaque, alloc: Allocator) anyerror!bool,
     };
     const NativeBoundary = @import("../named_callback.zig").Boundary(Methods);
     callback_dispatch: @import("../named_callback.zig").Dispatch = NativeBoundary.local_dispatch,
@@ -353,6 +440,11 @@ pub const ReadSource = struct {
     scan_fn: @FieldType(Methods, "scan"),
     edges_fn: @FieldType(Methods, "edges"),
     artifacts_fn: @FieldType(Methods, "artifacts"),
+    artifact_inputs_fn: ?@FieldType(Methods, "artifact_inputs") = null,
+    artifact_inputs_ready_fn: ?@FieldType(Methods, "artifact_inputs_ready") = null,
+    row_evidence_ready_fn: ?@FieldType(Methods, "row_evidence_ready") = null,
+    artifact_input_row_evidence_fn: ?@FieldType(Methods, "artifact_input_row_evidence") = null,
+    inherited_rows_ready_fn: ?@FieldType(Methods, "inherited_rows_ready") = null,
 
     fn lookup(self: ReadSource, alloc: Allocator, table_id: []const u8, key: []const u8) !?[]u8 {
         return NativeBoundary.call("lookup", self.callback_dispatch, self.lookup_fn, .{ self.ptr, alloc, table_id, key });
@@ -372,6 +464,30 @@ pub const ReadSource = struct {
     fn artifacts(self: ReadSource, alloc: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) ![]u8 {
         return NativeBoundary.call("artifacts", self.callback_dispatch, self.artifacts_fn, .{ self.ptr, alloc, table_id, key, names });
     }
+
+    fn artifactInputs(self: ReadSource, alloc: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) ![]u8 {
+        const capture = self.artifact_inputs_fn orelse return error.ContextArtifactsUnavailable;
+        return NativeBoundary.call("artifact_inputs", self.callback_dispatch, capture, .{ self.ptr, alloc, table_id, key, names });
+    }
+
+    fn artifactInputsReady(self: ReadSource, alloc: Allocator) !bool {
+        const ready = self.artifact_inputs_ready_fn orelse return false;
+        return NativeBoundary.call("artifact_inputs_ready", self.callback_dispatch, ready, .{ self.ptr, alloc });
+    }
+
+    fn rowEvidenceReady(self: ReadSource, alloc: Allocator) !bool {
+        const ready = self.row_evidence_ready_fn orelse return false;
+        return NativeBoundary.call("row_evidence_ready", self.callback_dispatch, ready, .{ self.ptr, alloc });
+    }
+    fn artifactInputRowEvidence(self: ReadSource, alloc: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) ![]u8 {
+        const capture = self.artifact_input_row_evidence_fn orelse return error.ContextArtifactsUnavailable;
+        return NativeBoundary.call("artifact_input_row_evidence", self.callback_dispatch, capture, .{ self.ptr, alloc, table_id, key, names });
+    }
+
+    fn inheritedRowsReady(self: ReadSource, alloc: Allocator) !bool {
+        const ready = self.inherited_rows_ready_fn orelse return false;
+        return NativeBoundary.call("inherited_rows_ready", self.callback_dispatch, ready, .{ self.ptr, alloc });
+    }
 };
 
 /// Resolution reader over a `ReadSource`. Every table, the own one included,
@@ -382,37 +498,53 @@ pub const ReadSource = struct {
 pub const RemoteReader = struct {
     source: ReadSource,
     own_table_id: []const u8,
-    /// Scan continuations: resolution pages by offset; a continuation that
-    /// follows a known page resumes after its last key instead of
-    /// re-scanning (resolutions run concurrently, so keyed and locked).
-    cursor_mutex: std.atomic.Mutex = .unlocked,
-    cursors: std.AutoHashMapUnmanaged(u64, []u8) = .empty,
-    cursor_alloc: Allocator = std.heap.page_allocator,
 
     pub fn reader(self: *RemoteReader) context_resolution.Reader {
-        return .{ .ptr = self, .own_table_id = self.own_table_id, .lookup_fn = lookupImpl, .query_fn = queryImpl, .request_fn = requestImpl, .search_fn = searchImpl, .edges_fn = edgesImpl, .artifacts_fn = artifactsImpl, .row_filter = row_filter };
+        const negotiated = self.source.artifact_inputs_ready_fn != null and self.source.artifact_inputs_fn != null;
+        const rows = negotiated and self.source.artifact_input_row_evidence_fn != null and self.source.inherited_rows_ready_fn != null;
+        return .{
+            .ptr = self,
+            .own_table_id = self.own_table_id,
+            .lookup_fn = lookupImpl,
+            .query_fn = queryImpl,
+            .scan_fn = scanImpl,
+            .request_fn = requestImpl,
+            .search_fn = searchImpl,
+            .edges_fn = edgesImpl,
+            .artifacts_fn = artifactsImpl,
+            .artifact_inputs_fn = if (negotiated) artifactInputsImpl else null,
+            .artifact_inputs_ready_fn = if (negotiated) artifactInputsReady else null,
+            .row_evidence_ready_fn = if (self.source.row_evidence_ready_fn != null) rowEvidenceReady else null,
+            .artifact_input_row_evidence_fn = if (rows) artifactInputRowEvidenceImpl else null,
+            .inherited_rows_ready_fn = if (rows) inheritedRowsReady else null,
+            .row_filter = row_filter,
+        };
     }
 
-    pub fn deinit(self: *RemoteReader) void {
-        var it = self.cursors.valueIterator();
-        while (it.next()) |v| self.cursor_alloc.free(v.*);
-        self.cursors.deinit(self.cursor_alloc);
+    pub fn readerWithArtifactInputs(self: *RemoteReader) context_resolution.Reader {
+        var result = self.reader();
+        result.artifact_inputs_fn = artifactInputsImpl;
+        result.artifact_inputs_ready_fn = null;
+        return result;
+    }
+
+    fn artifactInputsReady(ptr: *anyopaque, alloc: Allocator) anyerror!bool {
+        const self: *RemoteReader = @ptrCast(@alignCast(ptr));
+        return self.source.artifactInputsReady(alloc);
+    }
+
+    fn inheritedRowsReady(ptr: *anyopaque, alloc: Allocator) anyerror!bool {
+        const self: *RemoteReader = @ptrCast(@alignCast(ptr));
+        return self.source.inheritedRowsReady(alloc);
+    }
+
+    fn rowEvidenceReady(ptr: *anyopaque, alloc: Allocator) anyerror!bool {
+        const self: *RemoteReader = @ptrCast(@alignCast(ptr));
+        return self.source.rowEvidenceReady(alloc);
     }
 
     fn target(self: *RemoteReader, table_id: []const u8) []const u8 {
         return if (table_id.len == 0) self.own_table_id else table_id;
-    }
-
-    fn cursorKey(table_id: []const u8, envelope: []const u8, offset: u32) u64 {
-        var h = std.hash.Wyhash.init(offset);
-        h.update(table_id);
-        h.update(&.{0});
-        h.update(envelope);
-        return h.final();
-    }
-
-    fn lockCursors(self: *RemoteReader) void {
-        while (!self.cursor_mutex.tryLock()) std.atomic.spinLoopHint();
     }
 
     fn lookupImpl(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, key: []const u8) anyerror!?[]u8 {
@@ -422,29 +554,12 @@ pub const RemoteReader = struct {
 
     fn queryImpl(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, envelope: []const u8, offset: u32, limit: u32) anyerror!context_resolution.Page {
         const self: *RemoteReader = @ptrCast(@alignCast(ptr));
-        const table = self.target(table_id);
-        var after: ?[]u8 = null;
-        defer if (after) |a| self.cursor_alloc.free(a);
-        if (offset != 0) {
-            self.lockCursors();
-            defer self.cursor_mutex.unlock();
-            if (self.cursors.fetchRemove(cursorKey(table, envelope, offset))) |entry| after = entry.value;
-        }
-        // An unknown continuation (no page before it here) pages by offset.
-        if (offset != 0 and after == null) return self.source.query(alloc, table, envelope, offset, limit);
-        const page = try self.source.scan(alloc, table, envelope, after orelse "", limit);
-        if (!page.exhausted and page.rows.len != 0) {
-            const last = try self.cursor_alloc.dupe(u8, page.rows[page.rows.len - 1].key);
-            self.lockCursors();
-            defer self.cursor_mutex.unlock();
-            const gop = self.cursors.getOrPut(self.cursor_alloc, cursorKey(table, envelope, offset + @as(u32, @intCast(page.rows.len)))) catch {
-                self.cursor_alloc.free(last);
-                return page;
-            };
-            if (gop.found_existing) self.cursor_alloc.free(gop.value_ptr.*);
-            gop.value_ptr.* = last;
-        }
-        return page;
+        return self.source.query(alloc, self.target(table_id), envelope, offset, limit);
+    }
+
+    fn scanImpl(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, envelope: []const u8, after: []const u8, limit: u32) anyerror!context_resolution.Page {
+        const self: *RemoteReader = @ptrCast(@alignCast(ptr));
+        return self.source.scan(alloc, self.target(table_id), envelope, after, limit);
     }
 
     fn requestImpl(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, request_json: []const u8, k: u32) anyerror!context_resolution.Page {
@@ -485,5 +600,33 @@ pub const RemoteReader = struct {
     fn artifactsImpl(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) anyerror![]u8 {
         const self: *RemoteReader = @ptrCast(@alignCast(ptr));
         return self.source.artifacts(alloc, self.target(table_id), key, names);
+    }
+
+    fn artifactInputsImpl(ptr: *anyopaque, a: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) anyerror!context_resolution.CapturedArtifactInputs {
+        const self: *RemoteReader = @ptrCast(@alignCast(ptr));
+        const raw = try self.source.artifactInputs(a, self.target(table_id), key, names);
+        defer a.free(raw);
+        const wire = @import("context_host_wire.zig");
+        const capture = try std.json.parseFromSliceLeaky(wire.CapturedArtifactInputs, a, raw, .{ .allocate = .alloc_always });
+        return capture.resolved();
+    }
+
+    fn artifactInputRowEvidenceImpl(ptr: *anyopaque, a: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) anyerror!context_resolution.CapturedArtifactInputs {
+        const self: *RemoteReader = @ptrCast(@alignCast(ptr));
+        const raw = self.source.artifactInputRowEvidence(a, self.target(table_id), key, names) catch |err| switch (err) {
+            // Older source owners understand the original capture control.
+            error.InvalidArgument, error.InvalidEnumTag, error.UnknownField, error.UnexpectedHttpStatus => return artifactInputsImpl(ptr, a, table_id, key, names),
+            else => return err,
+        };
+        defer a.free(raw);
+        const wire = @import("context_host_wire.zig");
+        const store = @import("enrichment/context_dependency_store.zig");
+        const capture = try std.json.parseFromSliceLeaky(wire.CapturedArtifactRowEvidence, a, raw, .{ .allocate = .alloc_always });
+        var resolved = capture.capture.resolved();
+        if (capture.rows) |rows| {
+            if (!resolved.complete) return error.InvalidDependencyState;
+            resolved.inherited_rows = try store.decodeInheritedRows(a, rows, resolved.inherited_source_table_ids);
+        }
+        return resolved;
     }
 };

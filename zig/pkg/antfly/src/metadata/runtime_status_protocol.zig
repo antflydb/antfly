@@ -83,6 +83,47 @@ pub fn greatestCommonProfile(left_version: u16, right_version: u16) ?Profile {
     return null;
 }
 
+pub const snapshot_profile_header = "X-Antfly-Runtime-Status-Profile";
+
+/// Released v0.3.9 reporters derive their dense-native capability from the
+/// activated profile in a paged snapshot. They interpret an unknown V20 as
+/// no support, which would fence their own reports after the first upgrade.
+/// Project only the snapshot copy. The durable floors and voter decoder
+/// advertisement remain authoritative and admission still checks both.
+pub fn projectSnapshotProfile(status: anytype, header: ?[]const u8) void {
+    const reader = if (header) |value| std.fmt.parseInt(u16, value, 10) catch 0 else media_output_record_version;
+    inline for (.{ "runtime_status_protocol_activated_version", "runtime_status_protocol_ready_version" }) |field| {
+        const common = greatestCommonProfile(@field(status, field), reader);
+        @field(status, field) = if (common) |profile| profile.wireVersion() else 0;
+    }
+}
+
+test "paged snapshot negotiates released reporter activation without raising either floor" {
+    const Status = struct {
+        runtime_status_protocol_activated_version: u16 = source_authority_record_version,
+        runtime_status_protocol_ready_version: u16 = source_authority_record_version,
+    };
+    var released: Status = .{};
+    projectSnapshotProfile(&released, null);
+    try std.testing.expectEqual(media_output_record_version, released.runtime_status_protocol_activated_version);
+    try std.testing.expectEqual(media_output_record_version, released.runtime_status_protocol_ready_version);
+    try std.testing.expect(profileSatisfies(released.runtime_status_protocol_activated_version, dense_native_capability_record_version));
+
+    var current: Status = .{};
+    projectSnapshotProfile(&current, "20");
+    try std.testing.expectEqualDeep(Status{}, current);
+    var mixed: Status = .{ .runtime_status_protocol_activated_version = 0, .runtime_status_protocol_ready_version = framed_index_record_version };
+    projectSnapshotProfile(&mixed, null);
+    try std.testing.expectEqual(@as(u16, 0), mixed.runtime_status_protocol_activated_version);
+    try std.testing.expectEqual(framed_index_record_version, mixed.runtime_status_protocol_ready_version);
+    inline for (.{ "14", "65535", "invalid" }) |unknown| {
+        var unsupported: Status = .{};
+        projectSnapshotProfile(&unsupported, unknown);
+        try std.testing.expectEqual(@as(u16, 0), unsupported.runtime_status_protocol_activated_version);
+        try std.testing.expectEqual(@as(u16, 0), unsupported.runtime_status_protocol_ready_version);
+    }
+}
+
 /// Facts already encoded by the positional V15 profile.
 pub const repair_status_record_version: u16 = positional_record_version;
 pub const native_restore_identity_record_version: u16 = positional_record_version;
@@ -114,9 +155,19 @@ pub fn projectGraphRelationDrops(statuses: anytype, supported: bool, ready_versi
     };
 }
 
+// Strict JSON readers can predate this extension even when they support
+// framed records. Project only the outgoing heartbeat, never local state.
+pub fn projectIndexCapacity(statuses: anytype, supported: bool, ready_version: u16) void {
+    if (supported and profileSatisfies(ready_version, framed_index_status_record_version)) return;
+    for (statuses) |*status| for (status.indexes) |*index| {
+        index.capacity_blocked = false;
+        index.floor_shortfall_bytes = null;
+    };
+}
+
 pub fn requiresFramedIndexStatus(statuses: anytype) bool {
     for (statuses) |status| for (status.indexes) |index| {
-        if (index.graph_counts_pending) return true;
+        if (index.graph_counts_pending or index.capacity_blocked) return true;
         for (index.source_replay) |source| if (source.producer_complete) return true;
     };
     return false;

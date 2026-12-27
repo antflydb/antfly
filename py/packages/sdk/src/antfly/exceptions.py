@@ -111,6 +111,18 @@ class AntflyHTTPError(AntflyException):
         super().__init__(f"Request failed ({status_code}): {message}")
 
 
+class BackupError(AntflyHTTPError):
+    """A backup refusal or uncertain outcome. Inspect both IDs before retrying."""
+
+    def __init__(self, status_code: int, message: str, body: dict[str, object]) -> None:
+        super().__init__(status_code, message)
+        self.body = body
+        self.code = code if isinstance(code := body.get("code"), str) else None
+        self.backup_id = logical if isinstance(logical := body.get("backup_id"), str) else None
+        self.artifact_backup_id = artifact if isinstance(artifact := body.get("artifact_backup_id"), str) else None
+        self.retryable = body.get("retryable") is True and self.code != "backup_outcome_ambiguous"
+
+
 class AntflyNotFoundError(AntflyHTTPError):
     """A requested table, index or record does not exist (HTTP 404)."""
 

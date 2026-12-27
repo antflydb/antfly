@@ -1296,6 +1296,7 @@ pub const PreparedCommitDisposition = struct {
 
 pub const PreparationCapture = struct {
     request_digest: [32]u8 = @splat(0),
+    transaction_vote: bool = false,
     alloc: Allocator,
     json: ?[]u8 = null,
 };
@@ -1339,10 +1340,13 @@ pub const BatchExecutionOptions = struct {
     restore_replication_request: ?types.BatchRequest = null,
     /// Borrowed upload identity. Finalization retires staged bytes in the
     /// same transaction as either accepted effects or a durable rejection.
+    require_inherited_publication: bool = false,
+    journaled_finalize_outcome: ?@import("replicated_mutation.zig").JournaledFinalizeOutcome = null,
     artifact_upload_finalize: ?@import("artifact_publication_transport.zig").Finalization = null,
     dag_publication_resolution: ?struct {
         upload: @import("artifact_publication_transport.zig").DagCustody,
         request: types.ExternalTransactionResolution,
+        replication_payload: ?[]const u8 = null,
     } = null,
     validate_range_ownership: bool = true,
     store_batch_options: backend_types.BatchOptions = .{},
@@ -1373,6 +1377,9 @@ pub const BatchExecutionOptions = struct {
     online_source_applied_index: ?u64 = null,
     ordered_apply_receipt: ?OrderedApplyReceipt = null,
     ordered_history_commit_time_ns: i64 = 0,
+    /// Use the ordered position as the optimistic version of a relational
+    /// row. Its stored write time and TTL instant still use the source clock.
+    ordered_relational_version: bool = false,
     /// Trusted native ingress classification; missing old transport stays unlabelled.
     source_producer: @import("../source_producer_policy.zig").Producer = .unlabelled,
     /// Metadata-authorized native hidden-child receipt identity. Never
@@ -1385,7 +1392,7 @@ pub const BatchExecutionOptions = struct {
     extra_store_writes: []const docstore_mod.KVPair = &.{},
     /// Outcome-receipt marker committed with the primary write. Internal
     /// metadata: unlike `extra_store_writes`, it never forces a replay record.
-    outcome_marker_write: ?docstore_mod.KVPair = null,
+    outcome_marker_writes: []const docstore_mod.KVPair = &.{},
     extra_store_deletes: []const []const u8 = &.{},
     merge_chunk_expected_progress: ?[32]u8 = null,
     transaction_resolution: ?TransactionResolution = null,
@@ -1528,6 +1535,7 @@ pub const LocalExecutionState = struct {
     graph_merge_import_recovery_pending: std.atomic.Value(bool) = .init(false),
     source_vectors: std.atomic.Value(?*vector_payload_store_mod.Store) = .init(null),
     source_checkpoint_owner: std.atomic.Value(?*@import("independent_maintenance.zig").Owner) = .init(null),
+    context_replication: replication_contract.ContextAssetReplication = .{},
     replication_async_effect_mirror: ?ReplicationAsyncEffectMirror = null,
     replication_async_batch_mirror: ?ReplicationAsyncBatchMirror = null,
     replication_async_metadata_mirror: ?ReplicationAsyncMetadataMirror = null,
@@ -1680,26 +1688,218 @@ pub const DocumentExtractionUnitDescriptor = struct {
     fingerprint: []const u8,
 };
 
+/// A first publication has no prior metadata to drive recovery. A
+/// backfill does have a verified parent, whose receipt must stay readable.
+/// Both markers are replaced with the final inventory in the last writer.
+pub const ExtractionPublication = struct {
+    pub const first = "{\"publication_pending\":true}";
+    const prefix = "{\"publishing_chunks\":true,";
+
+    pub fn hasParent(state: ?[]const u8) bool {
+        return !std.mem.eql(u8, state orelse return false, first);
+    }
+
+    pub fn markingChunks(alloc: Allocator, state: []const u8) ![]u8 {
+        const object = std.mem.trimStart(u8, state, " \t\r\n");
+        if (object.len < 2 or object[0] != '{') return error.InvalidDocumentExtractionState;
+        return std.mem.concat(alloc, u8, &.{ prefix, object[1..] });
+    }
+
+    pub fn retainMarker(alloc: Allocator, pending: bool, state: []u8) ![]u8 {
+        if (!pending) return state;
+        defer alloc.free(state);
+        return markingChunks(alloc, state);
+    }
+};
+
 pub const DocumentExtractionPreviousState = struct {
     unit_keys: []const []const u8 = &.{},
     unit_descriptors: []DocumentExtractionUnitDescriptor = &.{},
     chunk_keys: []const []const u8 = &.{},
     navigation_block_count: u32 = 0,
+    navigation_block_keys: []const []const u8 = &.{},
     recovered_from_store_scan: bool = false,
+    publishing_chunks: bool = false,
+    decoded: ?std.heap.ArenaAllocator = null,
+
+    pub fn decode(alloc: Allocator, state: []const u8) !@This() {
+        // Decode the inventory once. Keys can be JSON strings or arrays of
+        // bytes, and old sidecars predate per-unit fingerprints.
+        const Inventory = struct {
+            unit_keys: []const []const u8,
+            unit_descriptors: ?[]DocumentExtractionUnitDescriptor = null,
+            chunk_keys: []const []const u8 = &.{},
+            navigation_block_count: u32 = 0,
+            publishing_chunks: bool = false,
+        };
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        const saved = std.json.parseFromSliceLeaky(Inventory, a, state, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidDocumentExtractionState,
+        };
+        const count = std.math.cast(u32, saved.unit_keys.len) orelse return error.InvalidDocumentExtractionState;
+        if (saved.navigation_block_count != 0 and saved.navigation_block_count != @import("../hierarchy_navigation.zig").blockCount(count))
+            return error.InvalidDocumentExtractionState;
+        const descriptors = saved.unit_descriptors orelse blk: {
+            const fallback = try a.alloc(DocumentExtractionUnitDescriptor, saved.unit_keys.len);
+            for (fallback, saved.unit_keys) |*descriptor, key| descriptor.* = .{ .key = key, .fingerprint = "" };
+            break :blk fallback;
+        };
+        return .{
+            .decoded = arena,
+            .unit_keys = saved.unit_keys,
+            .unit_descriptors = descriptors,
+            .chunk_keys = saved.chunk_keys,
+            .navigation_block_count = saved.navigation_block_count,
+            .publishing_chunks = saved.publishing_chunks,
+        };
+    }
+
+    /// Borrow the encoded producer components, including their terminators.
+    /// One lookup per distinct chunker suffices even for large inventories.
+    pub fn chunkNames(alloc: Allocator, doc_key: []const u8, keys: []const []const u8) !std.StringHashMapUnmanaged(void) {
+        var names = std.StringHashMapUnmanaged(void).empty;
+        errdefer names.deinit(alloc);
+        if (keys.len == 0) return names;
+        const prefix = try internal_keys.artifactTypePrefixAlloc(alloc, doc_key, "chunk");
+        defer alloc.free(prefix);
+        var previous: []const u8 = "";
+        for (keys) |key| {
+            const name = try ownedChunkName(prefix, key);
+            if (std.mem.eql(u8, previous, name)) continue;
+            try names.put(alloc, name, {});
+            previous = name;
+        }
+        return names;
+    }
+
+    pub fn ownedChunkName(prefix: []const u8, key: []const u8) ![]const u8 {
+        if (!std.mem.startsWith(u8, key, prefix) or !internal_keys.isChunkArtifactRecordKey(key)) return error.InvalidDocumentExtractionState;
+        const end = (internal_keys.findComponentTerminator(key, prefix.len) orelse return error.InvalidDocumentExtractionState) + 2;
+        if (end >= key.len or key[end] != internal_keys.document_unit_record_kind) return error.InvalidDocumentExtractionState;
+        return key[prefix.len..end];
+    }
+
+    pub fn checkUnitKey(prefix: []const u8, key: []const u8, descriptor_key: []const u8) !void {
+        if (!std.mem.eql(u8, descriptor_key, key) or !std.mem.startsWith(u8, key, prefix) or !internal_keys.isDocumentUnitArtifactRecordKey(key)) return error.InvalidDocumentExtractionState;
+    }
+
+    /// A damaged sidecar must not direct retirement outside its owner.
+    /// Fall back to the actual rows when a key belongs to another document.
+    pub fn decodeForArtifact(alloc: Allocator, state: []const u8, doc_key: []const u8, artifact: []const u8, manager: *index_manager_mod.IndexManager) !@This() {
+        var saved = try decode(alloc, state);
+        errdefer saved.deinit(alloc);
+        if (saved.unit_keys.len != saved.unit_descriptors.len) return error.InvalidDocumentExtractionState;
+        if (saved.unit_keys.len != 0) {
+            const prefix = try internal_keys.artifactNamedPrefixAlloc(alloc, doc_key, "asset", artifact);
+            defer alloc.free(prefix);
+            for (saved.unit_keys, saved.unit_descriptors) |key, descriptor| try checkUnitKey(prefix, key, descriptor.key);
+        }
+        if (saved.chunk_keys.len != 0) {
+            // Unit chunk keys include the chunker and unit ID but omit the
+            // parent. After reassignment a saved key may name a new owner's
+            // output. Recover only rows that still belong to this parent.
+            var names = try chunkNames(alloc, doc_key, saved.chunk_keys);
+            defer names.deinit(alloc);
+            var pin = try manager.acquireWritePlanSnapshot();
+            defer pin.release();
+            if (pin.plan().completion_plan) |*plan| {
+                var scratch = std.ArrayListUnmanaged(u8).empty;
+                defer scratch.deinit(alloc);
+                var it = names.keyIterator();
+                while (it.next()) |encoded| {
+                    const body = encoded.*[0 .. encoded.len - 2];
+                    const name = (try internal_keys.decodeBodyView(body)) orelse try internal_keys.decodeBodyIntoList(&scratch, alloc, body);
+                    const id = plan.unit_children.get(name) orelse continue;
+                    if (!std.mem.eql(u8, plan.nodes[id].upstream, artifact)) return error.InvalidDocumentExtractionState;
+                }
+            }
+        }
+        return saved;
+    }
+
+    /// A missing or invalid inventory can accompany a published manifest.
+    /// Enumerate only this extraction and its unit chunkers in one snapshot,
+    /// including logical generations that shadow earlier physical records.
+    pub fn recover(alloc: Allocator, txn: anytype, doc_key: []const u8, artifact_name: []const u8, chunks: anytype) !@This() {
+        var out = @This(){ .recovered_from_store_scan = true };
+        errdefer out.deinit(alloc);
+        out.unit_keys = try @import("artifact_extraction_generation.zig").unitKeysAlloc(alloc, txn, doc_key, artifact_name);
+
+        out.chunk_keys = try scanChunkKeys(alloc, txn, doc_key, artifact_name, chunks);
+        out.navigation_block_keys = try scanNavigationBlockKeysFrom(alloc, txn, doc_key, artifact_name, 0);
+        out.unit_descriptors = try alloc.alloc(DocumentExtractionUnitDescriptor, out.unit_keys.len);
+        // Recovered keys already live as long as the inventory.
+        for (out.unit_descriptors, out.unit_keys) |*descriptor, key| descriptor.* = .{ .key = key, .fingerprint = "" };
+        return out;
+    }
+
+    pub fn scanChunkKeys(alloc: Allocator, txn: anytype, doc_key: []const u8, artifact_name: []const u8, chunks: anytype) ![]const []const u8 {
+        var keys = std.ArrayListUnmanaged([]const u8).empty;
+        errdefer {
+            for (keys.items) |key| alloc.free(key);
+            keys.deinit(alloc);
+        }
+        for (chunks) |entry| {
+            if (comptime @hasField(@TypeOf(entry), "source_artifact_name")) {
+                if (!std.mem.eql(u8, entry.source_artifact_name, artifact_name)) continue;
+            }
+            var cursor = try @import("artifact_chunk_cursor.zig").KeyCursor(@TypeOf(txn.*)).openNamed(alloc, txn, doc_key, entry.name);
+            defer cursor.close();
+            while (try cursor.next()) |row| {
+                if (row.key.len <= cursor.legacy_prefix.len or row.key[cursor.legacy_prefix.len] != internal_keys.document_unit_record_kind) continue;
+                try @import("owned_keys.zig").appendOwnedKey(alloc, &keys, row.key);
+            }
+        }
+        return keys.toOwnedSlice(alloc);
+    }
+
+    pub fn scanNavigationBlockKeysFrom(alloc: Allocator, txn: anytype, doc_key: []const u8, artifact_name: []const u8, first: u32) ![]const []const u8 {
+        // Block numbers sort in big-endian order. A healthy reuse needs
+        // only one seek, regardless of the number of retained pages.
+        const lower = try internal_keys.documentUnitNavigationBlockKeyAlloc(alloc, doc_key, artifact_name, first);
+        defer alloc.free(lower);
+        const prefix = lower[0 .. lower.len - @sizeOf(u32)];
+        var cursor = try txn.openPhysicalCursorAdapter();
+        defer cursor.close();
+        var keys = std.ArrayListUnmanaged([]const u8).empty;
+        errdefer {
+            for (keys.items) |key| alloc.free(@constCast(key));
+            keys.deinit(alloc);
+        }
+        cursor.setKeysOnly();
+        var row = try cursor.seekAtOrAfter(lower);
+        while (row) |entry| : (row = try cursor.next()) {
+            if (!std.mem.startsWith(u8, entry.key, prefix)) break;
+            // The prefix ends immediately before the fixed-width block number.
+            // Ignore malformed suffixes rather than broadening a repair deletion.
+            if (entry.key.len != prefix.len + @sizeOf(u32)) continue;
+            try @import("owned_keys.zig").appendOwnedKey(alloc, &keys, entry.key);
+        }
+        return keys.toOwnedSlice(alloc);
+    }
+
+    pub fn navigationBlockIndex(key: []const u8) !u32 {
+        if (key.len < @sizeOf(u32)) return error.InvalidDocumentExtractionState;
+        return std.mem.readInt(u32, key[key.len - @sizeOf(u32) ..][0..@sizeOf(u32)], .big);
+    }
 
     pub fn deinit(self: *@This(), alloc: Allocator) void {
-        freeOwnedConstKeySlice(alloc, self.unit_keys);
-        freeDocumentExtractionUnitDescriptors(alloc, self.unit_descriptors);
-        freeOwnedConstKeySlice(alloc, self.chunk_keys);
+        if (self.decoded) |*arena| {
+            arena.deinit();
+        } else {
+            alloc.free(self.unit_descriptors);
+            freeOwnedConstKeySlice(alloc, self.unit_keys);
+            freeOwnedConstKeySlice(alloc, self.chunk_keys);
+        }
+        freeOwnedConstKeySlice(alloc, self.navigation_block_keys);
         self.* = undefined;
     }
 };
 
-pub const DocumentExtractionRangeRoute = struct {
-    range_id: []const u8,
-    route_status: []const u8 = "local_committed",
-    owner_group_id: u64 = 0,
-};
+pub const DocumentExtractionRangeRoute = @import("enrichment/document_unit_payload.zig").Route;
 
 pub fn freeDocumentExtractionUnitDescriptors(alloc: Allocator, descriptors: []DocumentExtractionUnitDescriptor) void {
     for (descriptors) |descriptor| {
@@ -2043,14 +2243,10 @@ pub const PrecomputedCoverageCandidate = struct {
 
 pub const GeneratedBatchWritePlan = struct {
     alloc: Allocator,
-    // Map buffers and strings borrow the request's pinned plan.
-    seed_catalog: @import("catalog/enrichment_catalog.zig").SeedCatalog = .{},
-    // Borrowed from the request's pinned write-plan lease. Direct preparation
-    // expands only one window, never the full document/producer cross product.
-    catalog: ?index_manager_mod.IndexManager.WritePlanSnapshot = null,
+    // The same lease owns the templates, seed definitions and chunk
+    // inventory routes. It outlives every row and direct request window.
+    catalog: ?*const index_manager_mod.IndexManager.WritePlanSnapshot = null,
     rows: []index_manager_mod.IndexManager.WritePlanSnapshot.BorrowedGeneratedRowPlan,
-    /// Admission capability captured from the same pinned catalog as the rows.
-    direct_gate_supported: bool = true,
     initialized: usize = 0,
 
     pub fn deinit(self: *GeneratedBatchWritePlan) void {
@@ -2272,7 +2468,7 @@ pub const GeneratedEmbeddingMemo = struct {
 
 /// Range retries skip complete manifests. Index repair must republish even a
 /// complete manifest to establish a new consumer completion fence.
-pub const ExtractionSelection = union(enum) { all, incomplete, repair, needs_review: u8 };
+pub const ExtractionSelection = union(enum) { all, incomplete, repair, needs_review: u8, page_digests };
 
 pub const GeneratedPrecomputeMode = enum {
     none,
@@ -2375,6 +2571,10 @@ pub const PreparedEnrichments = struct {
     seed_only_documents: []const []const u8 = &.{},
 
     pub const Mode = enum { direct, seeds };
+
+    pub fn supportedVersion(self: *const PreparedEnrichments) bool {
+        return self.version == 1 or self.version == @import("artifact_seeds.zig").seed_effects_packet_version;
+    }
 
     /// `direct` packets keep their original encoding (older decoders reject
     /// unknown members).
@@ -2627,6 +2827,18 @@ pub fn enrichmentTerminalFailureGenerationForWrite(
     deletes: *std.ArrayListUnmanaged([]const u8),
     owned_delete_keys: *std.ArrayListUnmanaged([]const u8),
 ) !EnrichmentTerminalFailureGenerationSelection {
+    return generationForBatch(alloc, store, repair_issue_key, previous_sequence, deletes, owned_delete_keys, 0);
+}
+
+fn generationForBatch(
+    alloc: Allocator,
+    store: *docstore_mod.DocStore,
+    repair_issue_key: []const u8,
+    previous_sequence: ?u64,
+    deletes: *std.ArrayListUnmanaged([]const u8),
+    owned_delete_keys: *std.ArrayListUnmanaged([]const u8),
+    batch_counter: u64,
+) !EnrichmentTerminalFailureGenerationSelection {
     const current_generation = loadEnrichmentTerminalFailureGeneration(alloc, store, repair_issue_key) catch |err| switch (err) {
         // A new counter token safely supersedes an unreadable live token, and
         // the final atomic write repairs this sidecar. Preserve ordinary
@@ -2636,7 +2848,7 @@ pub fn enrichmentTerminalFailureGenerationForWrite(
         else => return err,
     };
     const persisted_counter = try loadEnrichmentTerminalFailureGenerationCounter(alloc, store);
-    const high_water = @max(current_generation, persisted_counter);
+    const high_water = @max(current_generation, persisted_counter, batch_counter);
     if (previous_sequence) |previous| {
         if (try enrichmentTerminalFailureMarkerPairExists(
             alloc,
@@ -2681,14 +2893,29 @@ pub const EnrichmentTerminalFailureMarkerWrite = struct {
         deletes: *std.ArrayListUnmanaged([]const u8),
         owned_delete_keys: *std.ArrayListUnmanaged([]const u8),
     ) !@This() {
-        const generation = try enrichmentTerminalFailureGenerationForWrite(
+        return initForBatch(alloc, store, repair_issue_key, previous_sequence, sequence, deletes, owned_delete_keys, null);
+    }
+
+    pub fn initForBatch(
+        alloc: Allocator,
+        store: *docstore_mod.DocStore,
+        repair_issue_key: []const u8,
+        previous_sequence: ?u64,
+        sequence: u64,
+        deletes: *std.ArrayListUnmanaged([]const u8),
+        owned_delete_keys: *std.ArrayListUnmanaged([]const u8),
+        batch_counter: ?*u64,
+    ) !@This() {
+        const generation = try generationForBatch(
             alloc,
             store,
             repair_issue_key,
             previous_sequence,
             deletes,
             owned_delete_keys,
+            if (batch_counter) |counter| counter.* else 0,
         );
+        if (batch_counter) |counter| counter.* = generation.counter;
         var marker = try EnrichmentTerminalFailureMarkerPair.init(alloc, repair_issue_key, sequence);
         errdefer marker.deinit(alloc);
         const generation_key = try internal_keys.enrichmentTerminalFailureGenerationKeyAlloc(alloc, repair_issue_key);

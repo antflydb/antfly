@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+const GroupFloor = @import("hybrid_proof.zig").GroupFloor;
 const std = @import("std");
 const httpx = @import("httpx");
 const platform_sync = @import("antfly_platform").sync;
@@ -100,24 +101,10 @@ fn resumeMetadataRaftQuarantineForAdmin(
     try svc.resumeRaftQuarantineForAdmin(group_id, options);
 }
 
-const MetadataSessions = struct {
-    adapter: @import("transaction_session_store.zig").Store,
-    store: @import("antfly_local_sources").storage_backend_erased.Store,
-    durable: @import("../api/transactions.zig").DurableSessionStore,
-
-    fn create(alloc: std.mem.Allocator, svc: *service.MetadataHttpService) !*@This() {
-        const self = try alloc.create(@This());
-        errdefer alloc.destroy(self);
-        self.adapter = .{ .host = .{ .ptr = svc, .read = read, .controlled_read = readControlled, .term = term, .propose = propose }, .group = svc.metadata_group_id };
-        self.store = self.adapter.runtime(alloc);
-        self.durable = @import("../api/transactions.zig").DurableSessionStore.initRuntime(alloc, &self.store);
-        const Adapter = @import("transaction_session_store.zig").Store;
-        self.durable.routing_access = .{ .ptr = &self.adapter, .vtable = &.{ .read = Adapter.readControlled, .write = Adapter.writeControlled } };
-        return self;
-    }
-    fn destroy(self: *@This(), alloc: std.mem.Allocator) void {
-        self.store.deinit();
-        alloc.destroy(self);
+const MetadataSessions = @import("catalog_sessions.zig").Owned;
+const RaftSessions = struct {
+    fn host(svc: *service.MetadataHttpService) @import("transaction_session_store.zig").Host {
+        return .{ .ptr = svc, .read = read, .controlled_read = readControlled, .term = term, .propose = propose };
     }
     fn read(ptr: *anyopaque, alloc: std.mem.Allocator) !@import("antfly_local_sources").storage_backend_erased.ReadTxn {
         return readControlled(ptr, alloc, .{});
@@ -140,7 +127,7 @@ const MetadataSessions = struct {
     }
 };
 
-const CdcPayloadFiles = @import("../serverless/artifacts/fs_store.zig").FsStore;
+const CdcPayloadStore = @import("cdc_payload_store.zig").Binding;
 
 pub const MetadataServer = struct {
     alloc: std.mem.Allocator,
@@ -156,13 +143,17 @@ pub const MetadataServer = struct {
     owned_kernel_owner_source: ?*MetadataKernelOwnerSource = null,
     owned_public_http_server: ?*public_api_kernel.ApiHttpServer = null,
     owned_sessions: ?*MetadataSessions = null,
-    owned_cdc_payload_files: ?*CdcPayloadFiles = null,
+    cdc_payload_store: CdcPayloadStore = .{},
     owned_admin_mux: ?*MetadataAdminMux = null,
     http_observer_lease: ?@import("antfly_local_sources").storage_background_runtime.BackendRuntime.WorkerLease = null,
     owned_http_runtime: ?*httpx.HttpRuntime = null,
     owned_admin_listener: ?*MetadataAdminHttpRuntime = null,
     restore_supervisor_owner_id: u64 = 0,
     restore_supervisor_stop: std.atomic.Value(bool) = .init(false),
+    managed_enrollment_busy: std.atomic.Value(bool) = .init(false),
+    managed_enrollment_sweep: @import("managed_table_coordinator.zig").Sweep = .{},
+    managed_enrollment_term: ?u64 = null,
+    managed_enrollment_error: ?anyerror = null,
     index_reconciliation: index_worker.Coordinator = .{},
     schema_reconciliation: @import("schema_validation/coordinator.zig").Coordinator = .{},
     index_supervisor_owner_id: u64 = 0,
@@ -195,45 +186,17 @@ pub const MetadataServer = struct {
         const svc = try alloc.create(service.MetadataHttpService);
         errdefer alloc.destroy(svc);
         var service_cfg = cfg.service;
-        var owned_cdc_payload_files: ?*CdcPayloadFiles = null;
-        errdefer if (owned_cdc_payload_files) |files| {
-            files.deinit();
-            alloc.destroy(files);
-        };
-        if (service_cfg.cdc_payload_store == null) {
-            const retention = @import("../api/source_payload_retention.zig");
-            for ([_]?retention.Store{ cfg.api_server_cfg.pgwire_spool_store, cfg.api_server_cfg.document_artifact_store }) |candidate| {
-                if (candidate) |store| {
-                    if (retention.supportsRetention(store)) {
-                        service_cfg.cdc_payload_store = store;
-                        break;
-                    }
-                }
-            }
-            if (service_cfg.cdc_payload_store == null) {
-                const wire = if (cfg.api_server_cfg.node_config) |node| node.pgwire else null;
-                if (wire) |pgwire| if (pgwire.replication_spool) |spool| {
-                    const files = try alloc.create(CdcPayloadFiles);
-                    files.* = CdcPayloadFiles.initExisting(alloc, spool.directory) catch |err| {
-                        alloc.destroy(files);
-                        return err;
-                    };
-                    owned_cdc_payload_files = files;
-                    service_cfg.cdc_payload_store = try files.sharedSpoolArtifactStore(spool.namespace, .{});
-                };
-            }
-        }
+        var cdc_payload_store = try CdcPayloadStore.open(alloc, cfg.api_server_cfg, service_cfg.cdc_payload_store);
+        errdefer cdc_payload_store.deinit(alloc);
+        service_cfg.cdc_payload_store = cdc_payload_store.store;
         service_cfg.internal_service_secret = cfg.api_server_cfg.internal_service_secret;
         service_cfg.internal_service_issuer = cfg.api_server_cfg.internal_service_issuer;
         const setting_authority = cfg.api_server_cfg.effectiveSettingAuthority();
         service_cfg.setting_authority_secret = if (setting_authority) |authority| authority.secret else null;
         service_cfg.setting_authority_issuer = if (setting_authority) |authority| authority.issuer else null;
-        service_cfg.destination_authorizer = .{
-            .manager = cfg.api_server_cfg.user_manager,
-            .auth_enabled = cfg.api_server_cfg.auth_enabled,
-        };
+        service_cfg.destination_authorizer = cfg.api_server_cfg.destinationAuthorizer();
         var http_config = cfg.http;
-        http_config.http.executor.max_response_bytes = @max(http_config.http.executor.max_response_bytes, @import("antfly_local_sources").storage_db_relational_index_owner_control.SourceWire.max_wire_bytes + 4096);
+        http_config.http.executor.max_response_bytes = @max(http_config.http.executor.max_response_bytes, @import("../api/relational_index/owner_execution.zig").SourceResponse.max_wire_bytes);
         if (online_capabilities != null) {
             http_config.http.executor.max_response_bytes = @max(http_config.http.executor.max_response_bytes, @import("antfly_local_sources").storage_db_online_merge_io_contract.max_response_bytes);
         }
@@ -432,24 +395,20 @@ pub const MetadataServer = struct {
                 cfg.api_server_cfg.internal_service_issuer,
             );
             _ = public_write_source.withIndexActivationAdapter(owned_hosted_shard_db.?.adapter());
-            _ = public_write_source.withDestinationAuthorization(.{
-                .manager = cfg.api_server_cfg.user_manager,
-                .auth_enabled = cfg.api_server_cfg.auth_enabled,
-            });
+            _ = public_write_source.withDestinationAuthorization(cfg.api_server_cfg.destinationAuthorizer());
             owned_public_write_source = public_write_source;
 
             var api_server_cfg = cfg.api_server_cfg;
+            if (cdc_payload_store.files != null) api_server_cfg.pgwire_spool_store = service_cfg.cdc_payload_store;
             api_server_cfg.session_maintenance_local_only = true;
             api_server_cfg.session_store_path_only = true;
             // Graph request IDs need one durable authority across issuers. The
             // completion store namespaces producer outboxes by issuer; shared
             // session mutations are serialized by the metadata transaction store.
             if (api_server_cfg.session_store == null and api_server_cfg.session_store_path == null and replica_root_dir.len != 0) {
-                owned_sessions = try MetadataSessions.create(alloc, svc);
-                api_server_cfg.session_store = &owned_sessions.?.durable;
-                api_server_cfg.session_store_scope = .cluster_shared;
+                owned_sessions = try MetadataSessions.create(alloc, svc.metadata_group_id, RaftSessions.host(svc));
+                owned_sessions.?.attach(&api_server_cfg);
                 api_server_cfg.sql_catalog_session_authority = true;
-                if (api_server_cfg.session_owner_lease_ttl_ns == null) api_server_cfg.session_owner_lease_ttl_ns = 15 * std.time.ns_per_s;
             }
             api_server_cfg.restore_owner_progress_generation = &svc.restore_owner_progress_generation;
             api_server_cfg.privacy_scan_coordinator = true;
@@ -471,7 +430,13 @@ pub const MetadataServer = struct {
                         const owner: *service.MetadataHttpService = @ptrCast(@alignCast(raw));
                         return group == owner.metadata_group_id and owner.localMetadataLeadershipTerm() != null;
                     }
-                }.owns },
+                }.owns, .capture_metadata = struct {
+                    fn capture(raw: *anyopaque, group: u64, request: api_operation.RequestContext) !api_operation.GroupWorkToken {
+                        const owner: *service.MetadataHttpService = @ptrCast(@alignCast(raw));
+                        if (group != owner.metadata_group_id) return error.NotLeader;
+                        return owner.acquireCatalogWork(request);
+                    }
+                }.capture },
             };
             api_server_cfg.restore_validation = .{ .status = public_api_http_server.StatusSource.fromMetadataHttpService(svc), .factory = @import("../api/restore_catalog.zig").ValidationPort.SourceFactory.hosted(public_read_source, public_write_source) };
             api_server_cfg.shard_ops = if (owned_hosted_shard_ops) |ops| ops.adapter() else null;
@@ -522,6 +487,7 @@ pub const MetadataServer = struct {
             const http_runtime = try alloc.create(httpx.HttpRuntime);
             http_runtime.* = httpx.HttpRuntime.init(alloc, .{
                 .observer_io = http_observer_lease.?.io(),
+                .handler_thread_stack_size = listener_server_config.handler_thread_stack_size,
                 .max_active_h1_requests = listener_server_config.max_connections,
                 .max_active_connections = @as(usize, listener_server_config.max_connections) +| health_server.max_connections,
                 .max_active_requests = @as(usize, listener_server_config.max_request_tasks) +| health_server.max_connections,
@@ -552,7 +518,7 @@ pub const MetadataServer = struct {
             .owned_kernel_owner_source = owned_kernel_owner_source,
             .owned_public_http_server = owned_public_http_server,
             .owned_sessions = owned_sessions,
-            .owned_cdc_payload_files = owned_cdc_payload_files,
+            .cdc_payload_store = cdc_payload_store,
             .owned_admin_mux = owned_admin_mux,
             .http_observer_lease = http_observer_lease,
             .owned_http_runtime = owned_http_runtime,
@@ -575,14 +541,16 @@ pub const MetadataServer = struct {
     }
 
     pub fn deinitWithDeadline(self: *MetadataServer, deadline: runtime_lifecycle.ShutdownDeadline) void {
-        self.stopIndexSupervisor();
+        // Join ingress before detaching its callbacks. After the SQL drain,
+        // maintenance must not keep starting ReadIndex waits on a lost quorum.
+        self.stopIngressAndMaintenance(deadline);
+
         if (self.svc.backend_runtime) |runtime| if (runtime.io()) |io| self.index_reconciliation.deinit(io);
-        self.stopRestoreSupervisor();
         self.svc.drainCdcJobs();
         if (self.transition_ops_registration) |*registration| registration.deinit();
         self.transition_ops_registration = null;
         if (self.owned_admin_listener) |listener| {
-            listener.deinitWithDeadline(deadline);
+            listener.deinitStopped();
         }
         if (self.owned_http_runtime) |http_runtime| {
             http_runtime.deinit();
@@ -621,10 +589,7 @@ pub const MetadataServer = struct {
         self.control_loop.deinit();
         self.svc.deinit();
         self.alloc.destroy(self.svc);
-        if (self.owned_cdc_payload_files) |files| {
-            files.deinit();
-            self.alloc.destroy(files);
-        }
+        self.cdc_payload_store.deinit(self.alloc);
         if (self.owned_hosted_shard_db) |hosted_db| self.alloc.destroy(hosted_db);
         if (self.owned_hosted_shard_ops) |hosted_ops| self.alloc.destroy(hosted_ops);
         self.* = undefined;
@@ -637,14 +602,15 @@ pub const MetadataServer = struct {
             return err;
         };
         errdefer self.svc.stop();
-        errdefer self.stopIndexSupervisor();
         if (self.owned_admin_listener) |listener| {
             listener.start() catch |err| {
                 std.log.err("metadata server start failed step=admin_listener_start err={}", .{err});
                 return err;
             };
-            errdefer listener.stop();
         }
+        // Keep rollback installed through both owner registrations and job
+        // submissions, including a rejected submission after registration.
+        errdefer self.stopIngressAndMaintenance(runtime_lifecycle.ShutdownDeadline.afterMilliseconds(30_000));
         if (self.index_service_secret) |secret| if (secret.len != 0) {
             const runtime = try self.svc.ensureBackendRuntime();
             if (runtime.threaded_jobs != null and runtime.io() != null) {
@@ -660,12 +626,11 @@ pub const MetadataServer = struct {
                 });
             }
         };
-        if (self.owned_admin_mux != null) {
+        if (self.owned_admin_mux != null or self.managedEnrollmentEnabled()) {
             const runtime = try self.svc.ensureBackendRuntime();
             if (runtime.threaded_jobs != null and runtime.io() != null) {
                 self.restore_supervisor_stop.store(false, .release);
                 self.restore_supervisor_owner_id = try runtime.allocOwnerId();
-                errdefer self.restore_supervisor_owner_id = 0;
                 try runtime.durable_jobs.submit(.{
                     .owner_id = self.restore_supervisor_owner_id,
                     .class = .maintenance,
@@ -682,16 +647,28 @@ pub const MetadataServer = struct {
     }
 
     pub fn stopWithDeadline(self: *MetadataServer, deadline: runtime_lifecycle.ShutdownDeadline) void {
-        if (self.owned_admin_listener) |listener| listener.stopWithDeadline(deadline);
-        self.stopIndexSupervisor();
-        self.stopRestoreSupervisor();
+        self.stopIngressAndMaintenance(deadline);
         self.svc.stop();
+    }
+
+    fn stopIngressAndMaintenance(self: *MetadataServer, deadline: runtime_lifecycle.ShutdownDeadline) void {
+        if (self.owned_admin_listener) |listener| listener.stopWithDeadline(deadline);
+        self.restore_supervisor_stop.store(true, .release);
+        self.svc.stopLinearizableReads();
+        self.stopRestoreSupervisor();
+        self.stopIndexSupervisor();
     }
 
     pub fn drainSqlConnections(self: *MetadataServer, deadline: runtime_lifecycle.ShutdownDeadline) void {
         const api = self.owned_public_http_server orelse return;
-        if (api.pgwireStats() == null) return;
+        // HTTP SQL sessions also run recovery. Once peers start exiting,
+        // starting another sequence of ReadIndex calls can consume the
+        // entire shutdown deadline even on a server without pgwire.
         if (self.owned_admin_listener) |listener| listener.stopWithDeadline(deadline);
+        // This supervisor can submit session work. Join it before the API
+        // closes that job owner, keeping read barriers open for the actual
+        // SQL drain while the Raft progress driver is still running.
+        self.stopRestoreSupervisor();
         api.drainSqlConnections(deadline) catch |err| {
             std.log.warn("metadata SQL shutdown incomplete err={s}", .{@errorName(err)});
         };
@@ -854,15 +831,27 @@ pub const MetadataServer = struct {
 
     fn restoreSupervisorRun(ptr: *anyopaque) !void {
         const self: *MetadataServer = @ptrCast(@alignCast(ptr));
-        const io = (try self.svc.ensureBackendRuntime()).io() orelse return error.AsyncRestoreUnavailable;
+        const runtime = try self.svc.ensureBackendRuntime();
+        const io = runtime.io() orelse return error.AsyncRestoreUnavailable;
+        var next_enrollment_ns: u64 = 0;
         var last_unexpected_error: ?anyerror = null;
         while (!self.restore_supervisor_stop.load(.acquire)) {
             const observed_progress = self.svc.restore_owner_progress_generation.load(.acquire);
+            const now = @import("antfly_platform").time.monotonicNs();
+            if (now >= next_enrollment_ns) {
+                next_enrollment_ns = now +| 500 * std.time.ns_per_ms;
+                self.scheduleManagedEnrollment(runtime.durable_jobs) catch |err| {
+                    if (!self.restore_supervisor_stop.load(.acquire) and !metadata_authority.isRetryableError(err))
+                        std.log.warn("metadata enrollment scheduling deferred err={s}", .{@errorName(err)});
+                };
+            }
             if (self.owned_public_http_server) |api| api.scheduleSessionMaintenance() catch |err| {
                 if (!metadata_authority.isRetryableError(err)) std.log.warn("metadata local session maintenance deferred err={s}", .{@errorName(err)});
             };
+            if (self.restore_supervisor_stop.load(.acquire)) return;
             if (self.owned_admin_mux) |mux| {
                 if (mux.ensureRestoreLeadershipIfLocalLeader()) |local_leader| {
+                    if (self.restore_supervisor_stop.load(.acquire)) return;
                     if (local_leader) {
                         // Metadata owns the replicated API session keyspace.
                         // Its independent supervisor must renew leases and
@@ -872,9 +861,11 @@ pub const MetadataServer = struct {
                             if (!metadata_authority.isRetryableError(err))
                                 std.log.warn("metadata session maintenance schedule deferred err={s}", .{@errorName(err)});
                         };
+                        if (self.restore_supervisor_stop.load(.acquire)) return;
                         if (mux.public_api.pollRestoreJobsOnce()) |_| {
                             last_unexpected_error = null;
                         } else |err| {
+                            if (self.restore_supervisor_stop.load(.acquire)) return;
                             if (last_unexpected_error == null or last_unexpected_error.? != err)
                                 std.log.err("metadata restore dispatch retry failed err={s}", .{@errorName(err)});
                             last_unexpected_error = err;
@@ -883,6 +874,7 @@ pub const MetadataServer = struct {
                         last_unexpected_error = null;
                     }
                 } else |err| {
+                    if (self.restore_supervisor_stop.load(.acquire)) return;
                     if (metadata_authority.isRetryableError(err)) {
                         last_unexpected_error = null;
                     } else {
@@ -896,6 +888,7 @@ pub const MetadataServer = struct {
             // reset cannot be lost. Periodic reconciliation covers restarts
             // and notifications that never reached this metadata replica.
             self.svc.restore_owner_progress_event.reset();
+            if (self.restore_supervisor_stop.load(.acquire)) return;
             if (self.svc.restore_owner_progress_generation.load(.acquire) != observed_progress) continue;
             self.svc.restore_owner_progress_event.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(250), .clock = .awake } }) catch |err| switch (err) {
                 error.Timeout => {},
@@ -904,11 +897,89 @@ pub const MetadataServer = struct {
         }
     }
 
+    fn managedEnrollmentEnabled(self: *MetadataServer) bool {
+        const secret = self.svc.internal_service_secret orelse return false;
+        const issuer = self.svc.internal_service_issuer orelse return false;
+        return secret.len != 0 and issuer.len != 0;
+    }
+
+    fn scheduleManagedEnrollment(self: *MetadataServer, jobs: @import("antfly_local_sources").storage_background_runtime.DurableJobLane) !void {
+        if (self.restore_supervisor_stop.load(.acquire) or !self.managedEnrollmentEnabled()) return;
+        if (self.svc.localMetadataLeadershipTerm() == null) return;
+        if (self.managed_enrollment_busy.swap(true, .acq_rel)) return;
+        errdefer self.managed_enrollment_busy.store(false, .release);
+        try jobs.submit(.{
+            .owner_id = self.restore_supervisor_owner_id,
+            .class = .maintenance,
+            .ptr = self,
+            .run = runManagedEnrollment,
+            .deinit = finishManagedEnrollment,
+        });
+    }
+
+    fn runManagedEnrollment(ptr: *anyopaque) !void {
+        const self: *MetadataServer = @ptrCast(@alignCast(ptr));
+        self.managedEnrollmentQuantum() catch |err| {
+            if (metadata_authority.isRetryableError(err) or switch (err) {
+                error.CatalogPublicationProofPending,
+                error.CatalogGenerationChanged,
+                error.MetadataMutationOutcomeUnknown,
+                error.TableTopologyProtocolUpgradeRequired,
+                error.Canceled,
+                error.Cancelled,
+                error.DeadlineExceeded,
+                => true,
+                else => false,
+            }) return;
+            if (self.managed_enrollment_error == null or self.managed_enrollment_error.? != err)
+                std.log.warn("managed table enrollment deferred err={s}", .{@errorName(err)});
+            self.managed_enrollment_error = err;
+            return;
+        };
+        self.managed_enrollment_error = null;
+    }
+
+    fn managedEnrollmentQuantum(self: *MetadataServer) !void {
+        const svc = self.svc;
+        const term = svc.localMetadataLeadershipTerm() orelse return;
+        if (self.managed_enrollment_term == null or self.managed_enrollment_term.? != term) {
+            self.managed_enrollment_term = term;
+            self.managed_enrollment_sweep = .{};
+        }
+        const context: api_operation.RequestContext = .{
+            .setting_admin = true,
+            .deadline_ns = @import("antfly_platform").time.monotonicNs() +| 15 * std.time.ns_per_s,
+            .cancellation = .fromAtomic(&self.restore_supervisor_stop),
+        };
+        const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+        // The local index only selects a candidate. Advance reads the
+        // reservation under ReadIndex before acting, so idle polls need no
+        // quorum round trip and a stale candidate cannot advance enrollment.
+        const bytes = (try store.nextManagedEnrollmentWorkJson(self.alloc, svc.metadata_group_id, self.managed_enrollment_sweep.after_table)) orelse {
+            _ = try self.managed_enrollment_sweep.begin(null);
+            return;
+        };
+        defer self.alloc.free(bytes);
+        const Work = @import("managed_table_birth.zig").EnrollmentWork;
+        if (bytes.len > Work.max_encoded_bytes) return error.InvalidCatalogRecord;
+        const parsed = try std.json.parseFromSlice(Work, self.alloc, bytes, .{});
+        defer parsed.deinit();
+        if (svc.localMetadataLeadershipTerm() != term) return error.NotLeader;
+        const request = (try self.managed_enrollment_sweep.begin(parsed.value)) orelse return;
+        _ = try service.advanceManagedTableProgress(svc, self.alloc, context, request);
+    }
+
+    fn finishManagedEnrollment(ptr: *anyopaque) void {
+        const self: *MetadataServer = @ptrCast(@alignCast(ptr));
+        self.managed_enrollment_busy.store(false, .release);
+    }
+
     fn restoreSupervisorDeinit(_: *anyopaque) void {}
 
     fn stopRestoreSupervisor(self: *MetadataServer) void {
         self.restore_supervisor_stop.store(true, .release);
         if (self.restore_supervisor_owner_id != 0) {
+            self.svc.restore_owner_progress_event.set(self.svc.raft.host.http_host.host.deps.io);
             if (self.svc.backend_runtime) |runtime| runtime.durable_jobs.closeOwner(self.restore_supervisor_owner_id);
         }
         self.restore_supervisor_owner_id = 0;
@@ -1035,6 +1106,7 @@ fn metadataAdminHttpxConfig(
         .accept_error_backoff_max_ms = cfg.accept_error_backoff_max_ms,
         .reuse_address = cfg.reuse_address,
         .http_runtime = http_runtime,
+        .handler_thread_stack_size = metadata_http_server.catalog_handler_stack_size,
     }).normalized();
 }
 
@@ -1043,6 +1115,7 @@ test "metadata listener resolves connection and request capacities once" {
         .max_connection_threads = 0,
         .max_active_requests = 0,
     }, null);
+    try std.testing.expectEqual(metadata_http_server.catalog_handler_stack_size, config.handler_thread_stack_size);
     try std.testing.expectEqual(@as(u32, 256), config.max_connections);
     try std.testing.expectEqual(@as(u32, 32), config.max_request_tasks);
     try std.testing.expectEqual(@as(u32, 32), config.max_h1_inflight_bodies);
@@ -1088,7 +1161,7 @@ const MetadataAdminHttpRuntime = struct {
         // kernel archive, so install its service-principal policy explicitly on
         // the host server before either route set becomes reachable.
         try public_api_kernel.installHostInternalServiceAuth(&runtime.handler, &runtime.server);
-        try runtime.handler.registerGeneratedRoutesWithProbes(&runtime.server);
+        try runtime.handler.registerGeneratedRoutesWithProbes(&runtime.server, runtime.mux.svc.agent_job_mount != null);
         try runtime.mux.admin.registerRoutes(&runtime.server);
         return runtime;
     }
@@ -1109,12 +1182,12 @@ const MetadataAdminHttpRuntime = struct {
     }
 
     pub fn deinit(self: *MetadataAdminHttpRuntime) void {
-        self.deinitWithDeadline(runtime_lifecycle.ShutdownDeadline.afterMilliseconds(30_000));
+        self.stop();
+        self.deinitStopped();
     }
 
-    fn deinitWithDeadline(self: *MetadataAdminHttpRuntime, deadline: runtime_lifecycle.ShutdownDeadline) void {
+    fn deinitStopped(self: *MetadataAdminHttpRuntime) void {
         const alloc = self.alloc;
-        self.stopWithDeadline(deadline);
         self.server.deinit();
         public_api_kernel.deinitHandler(&self.handler);
         self.api_lane_lease.release();
@@ -1139,7 +1212,11 @@ const MetadataAdminHttpRuntime = struct {
         // A present follower row can be arbitrarily stale after leadership
         // handoff. Job detail polls need the same authority as list/mutations.
         if (!local_leader) return self.metadataNotLeader(ctx);
-        return next.call(ctx);
+        return next.call(ctx) catch |err| {
+            if (!metadata_authority.retryRestoreRead(ctx.request.method == .GET, err)) return err;
+            try ctx.setHeader("Retry-After", "1");
+            return ctx.status(503).json(.{ .@"error" = "metadata authority unavailable" });
+        };
     }
 
     fn metadataNotLeader(_: *MetadataAdminHttpRuntime, ctx: *httpx.Context) !httpx.Response {
@@ -1247,25 +1324,45 @@ fn metadataRestoreJobPut(ptr: *anyopaque, key: []const u8, value: []const u8, le
     const committed = (try store.getRestoreJobRecord(svc.alloc, svc.metadata_group_id, key)) orelse
         return error.RestoreJobCommitNotApplied;
     defer svc.alloc.free(committed);
-    if (!std.mem.eql(u8, committed, value)) return error.RestoreJobCommitNotApplied;
+    if (!std.mem.eql(u8, committed, value)) {
+        if (try @import("../api/restore_job_inputs.zig").isCompletedNativeBackup(svc.alloc, committed))
+            return error.RestoreJobFenced;
+        return error.RestoreJobCommitNotApplied;
+    }
 }
 
 fn metadataRestoreJobCreate(ptr: *anyopaque, alloc: std.mem.Allocator, key: []const u8, value: []const u8, leadership_term: u64) ![]u8 {
     const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
     const protocol = @import("topology_protocol.zig");
-    const required_version = if (try restore_jobs.requiresPinnedRestoreWorker(alloc, value)) protocol.pinned_restore_job_version else protocol.restore_job_admission_version;
+    const inputs = @import("../api/restore_job_inputs.zig");
+    const native = try inputs.nativeBackupVersion(alloc, value);
+    const required_version = if (native) |version|
+        if (version == inputs.signed_native_backup_job_version)
+            GroupFloor.signed_manifest.version()
+        else
+            protocol.native_primary_restore_verification_version
+    else if (try restore_jobs.requiresPinnedRestoreWorker(alloc, value))
+        protocol.pinned_restore_job_version
+    else
+        protocol.restore_job_admission_version;
+    if (native != null) try service.ensureDurableDecoderActivation(svc, .{}, required_version);
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(.{}, required_version);
     svc.lockCatalogMutation();
     defer svc.unlockCatalogMutation();
     try svc.validateTableTopologyProtocolReadinessWithContext(.{}, readiness);
+    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+    const unsigned_native = native == inputs.native_backup_job_version;
+    if (unsigned_native and try store.nativeRestoreManifestRequired(svc.metadata_group_id))
+        return (try store.getRestoreJobRecord(alloc, svc.metadata_group_id, key)) orelse error.NativeRestoreManifestRequired;
     // Absence is not an admission proof: an earlier proposal can still apply.
     // Both proposals use the same key and the Raft transaction claims it once.
     _ = try svc.proposeTransitionCommandAndWaitAppliedInTerm(
         .{ .create_restore_job = .{ .key = key, .value = value } },
         leadership_term,
     );
-    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-    return (try store.getRestoreJobRecord(alloc, svc.metadata_group_id, key)) orelse error.RestoreJobCommitNotApplied;
+    if (try store.getRestoreJobRecord(alloc, svc.metadata_group_id, key)) |committed| return committed;
+    if (unsigned_native and try store.nativeRestoreManifestRequired(svc.metadata_group_id)) return error.NativeRestoreManifestRequired;
+    return error.RestoreJobCommitNotApplied;
 }
 
 fn metadataRestoreJobCreateWithStaging(ptr: *anyopaque, alloc: std.mem.Allocator, key: []const u8, value: []const u8, plan_json: []const u8, leadership_term: u64) ![]u8 {
@@ -1351,6 +1448,11 @@ fn metadataStoreGroupRouter(svc: *service.MetadataHttpService) api_table_router.
     };
 }
 
+fn observeReadEndpointFailure(ptr: *anyopaque, uri: []const u8) void {
+    const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
+    svc.read_endpoint_backoff.observe(uri, @import("antfly_platform").time.monotonicNs());
+}
+
 fn metadataDataBearingStoreGroupRouter(svc: *service.MetadataHttpService) api_table_router.HostedGroupRouter {
     return .{
         .ptr = svc,
@@ -1363,6 +1465,7 @@ fn metadataDataBearingStoreGroupRouter(svc: *service.MetadataHttpService) api_ta
             .node_base_uri = metadataStoreRouterNodeBaseUri,
             .node_base_uri_for_group = metadataStoreRouterNodeBaseUriForGroup,
             .resolve_group_routes = metadataDataBearingStoreRouterGroupRoutes,
+            .observe_read_endpoint_failure = observeReadEndpointFailure,
         },
     };
 }
@@ -1572,13 +1675,17 @@ fn metadataDataBearingStoreRouterGroupRoutes(ptr: *anyopaque, alloc: std.mem.All
     var best_by_group = std.AutoHashMapUnmanaged(u64, CandidateState).empty;
     defer best_by_group.deinit(alloc);
     try best_by_group.ensureTotalCapacity(alloc, @intCast(group_ids.len));
+    const now_ns = @import("antfly_platform").time.monotonicNs();
     var candidate_iterator = candidates.iterator();
     var candidate_visits: usize = 0;
     while (candidate_iterator.next()) |entry| {
         if (candidate_visits % 64 == 0) try budget.check();
         candidate_visits += 1;
-        const candidate = entry.value_ptr.*;
+        var candidate = entry.value_ptr.*;
         if (!candidate.has_data and !candidate.candidate.local_leader) continue;
+        // Only rank already readable placements. A stale leader report can
+        // outlive its endpoint, but a sole candidate must still be probed.
+        candidate.candidate.cooling_down = svc.read_endpoint_backoff.coolingDown(candidate.api_url, now_ns);
         const best = best_by_group.getOrPutAssumeCapacity(entry.key_ptr.group_id);
         if (!best.found_existing or dataBearingStoreCandidateLessThan(candidate.candidate, best.value_ptr.candidate))
             best.value_ptr.* = candidate;
@@ -1677,6 +1784,7 @@ fn storeHasGroupData(store: metadata_mod.StoreRecord, group_id: u64) bool {
 }
 
 const DataBearingStoreCandidate = struct {
+    cooling_down: bool = false,
     node_id: u64,
     store_id: u64,
     local_leader: bool = false,
@@ -1741,6 +1849,7 @@ fn dataBearingStoreCandidate(
 }
 
 fn dataBearingStoreCandidateLessThan(a: DataBearingStoreCandidate, b: DataBearingStoreCandidate) bool {
+    if (a.cooling_down != b.cooling_down) return !a.cooling_down;
     if (a.local_leader != b.local_leader) return a.local_leader;
     // A stopped leader can remain healthy in the projected store list
     // until its lease expires. Prefer the new leader's Raft term over
@@ -2048,6 +2157,14 @@ test "metadata server online merge defaults on only for authenticated native dep
 }
 
 test "metadata server can expose admin listener endpoints" {
+    try exerciseMetadataAdminListener(false);
+}
+
+test "metadata server joins the admin listener and retires its owner if supervisor startup fails" {
+    try exerciseMetadataAdminListener(true);
+}
+
+fn exerciseMetadataAdminListener(reject_supervisor: bool) !void {
     const raft_engine = @import("raft_engine");
     const metadata_http_client = @import("http_client.zig");
     const std_http_executor = @import("../raft/transport/std_http_executor.zig");
@@ -2160,6 +2277,22 @@ test "metadata server can expose admin listener endpoints" {
     try std.testing.expect(public_cfg.session_executor.?.ptr == server.svc.raft.host.http_host.request_executor.ptr);
     try std.testing.expect(public_cfg.session_router != null);
     try std.testing.expect(public_cfg.session_router.?.ptr == @as(*anyopaque, @ptrCast(server.svc)));
+    if (reject_supervisor) {
+        // Decline the restore coordinator after both HTTP listeners bound.
+        // Its owner has been registered, but the lane never took the job.
+        server.index_service_secret = null;
+        const runtime = try server.svc.ensureBackendRuntime();
+        const lane = runtime.threaded_jobs.?;
+        lane.accepting.store(false, .release);
+        defer lane.accepting.store(true, .release);
+        const owner_id = runtime.next_owner_id.load(.acquire);
+        try std.testing.expectError(error.BackendRuntimeShuttingDown, server.start());
+        try std.testing.expectEqual(owner_id + 1, runtime.next_owner_id.load(.acquire));
+        try std.testing.expectEqual(.joined, server.owned_admin_listener.?.listener_task.state);
+        try std.testing.expectEqual(0, server.restore_supervisor_owner_id);
+        try std.testing.expectError(error.BackgroundOwnerClosed, runtime.durable_jobs.pauseOwner(owner_id));
+        return;
+    }
     try server.start();
 
     _ = try server.svc.ensureMetadataReplica(.{
@@ -2266,29 +2399,24 @@ test "metadata server can expose admin listener endpoints" {
     // A forged service header must not reach the decoder-activation probe.
     // This exercises the real host authentication middleware, not just the
     // contextual route's additional header-presence check.
-    const readiness_uri = try std.fmt.allocPrint(std.heap.page_allocator, "{s}{s}", .{ admin_base_uri, @import("http_routes.zig").Routes.internal_store_root_readiness });
-    defer std.heap.page_allocator.free(readiness_uri);
-    var rejected_readiness = try executor.executor().execute(std.heap.page_allocator, .{
-        .method = .POST,
-        .uri = readiness_uri,
-        .headers = &.{.{ .name = @import("../api/internal_service_auth.zig").header_name, .value = wrong_service_token }},
-        .body = "",
-        .content_type = "application/json",
-    });
-    defer rejected_readiness.deinit(std.heap.page_allocator);
-    try std.testing.expectEqual(@as(u16, 401), rejected_readiness.status);
-
-    const signing_readiness_uri = try std.fmt.allocPrint(std.heap.page_allocator, "{s}{s}", .{ admin_base_uri, @import("http_routes.zig").Routes.internal_store_root_signing_readiness });
-    defer std.heap.page_allocator.free(signing_readiness_uri);
-    var rejected_signing_readiness = try executor.executor().execute(std.heap.page_allocator, .{
-        .method = .POST,
-        .uri = signing_readiness_uri,
-        .headers = &.{.{ .name = @import("../api/internal_service_auth.zig").header_name, .value = wrong_service_token }},
-        .body = "",
-        .content_type = "application/json",
-    });
-    defer rejected_signing_readiness.deinit(std.heap.page_allocator);
-    try std.testing.expectEqual(@as(u16, 401), rejected_signing_readiness.status);
+    const readiness_routes = @import("http_routes.zig").Routes;
+    for ([_][]const u8{
+        readiness_routes.internal_store_root_readiness,
+        readiness_routes.internal_store_root_signing_readiness,
+        readiness_routes.internal_graph_publication_journal_readiness,
+    }) |route| {
+        const readiness_uri = try std.fmt.allocPrint(std.heap.page_allocator, "{s}{s}", .{ admin_base_uri, route });
+        defer std.heap.page_allocator.free(readiness_uri);
+        var rejected_readiness = try executor.executor().execute(std.heap.page_allocator, .{
+            .method = .POST,
+            .uri = readiness_uri,
+            .headers = &.{.{ .name = @import("../api/internal_service_auth.zig").header_name, .value = wrong_service_token }},
+            .body = "",
+            .content_type = "application/json",
+        });
+        defer rejected_readiness.deinit(std.heap.page_allocator);
+        try std.testing.expectEqual(@as(u16, 401), rejected_readiness.status);
+    }
 
     const healthz_uri = try std.fmt.allocPrint(std.heap.page_allocator, "{s}/healthz", .{admin_base_uri});
     defer std.heap.page_allocator.free(healthz_uri);
@@ -2528,6 +2656,7 @@ const ConfirmedAgentGroup = struct {
         return .{
             .persistence = jobs.Persistence.fromLocal(svc, .{ .get = get, .scan = scan, .cas = cas }),
             .work_methods = jobs.GroupWorkAuthority.adapt(.{ .acquire = acquire, .publish = publish }),
+            .worker_node = jobs.FencedAgentGroup.workerLookup(assignedWorker),
         };
     }
 
@@ -2535,6 +2664,18 @@ const ConfirmedAgentGroup = struct {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(raw));
         return svc.confirmedAgentGroup();
     }
+    fn assignedWorker(raw: *anyopaque) !?u64 {
+        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(raw));
+        const node = (try (try resolve(raw)).assignedWorker()) orelse return null;
+        if (node == metadataSessionLocalNodeId(raw)) return node;
+        // Only the operator-configured API cohort can receive a forwarded
+        // public credential. A data-store registration cannot supply this URL.
+        for (svc.reallocation_protocol_peers) |peer| {
+            if (peer.node_id == node and peer.orchestration_url != null and peer.orchestration_url.?.len != 0) return node;
+        }
+        return error.RestoreJobPersistenceUnavailable;
+    }
+
     fn get(raw: *anyopaque, a: std.mem.Allocator, key: []const u8) !?[]u8 {
         return (try resolve(raw)).persistence.get(a, key);
     }
@@ -2567,7 +2708,7 @@ fn metadataJobStateScan(ptr: *anyopaque, a: std.mem.Allocator, after: ?[]const u
 }
 fn metadataJobStateCas(ptr: *anyopaque, key: []const u8, expected: ?[]const u8, value: []const u8, term: u64) !bool {
     const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-    if (@import("job_state.zig").isAgentStateKey(key)) return error.NotLeader;
+    if (@import("job_state.zig").isAgentStateKey(key) or std.mem.startsWith(u8, key, "privacy/")) return error.NotLeader;
     return metadataJobCas(svc, key, expected, value, term, null);
 }
 
@@ -2597,7 +2738,13 @@ fn metadataJobCas(svc: *service.MetadataHttpService, key: []const u8, expected: 
         .{ .remove_job_state_if_matches = .{ .key = key, .expected_hash = expected.? } }
     else
         .{ .compare_and_set_job_state = .{ .key = key, .expected_hash = expected orelse "", .value = value } };
-    _ = if (token) |grant| try svc.publishJobCommand(command, grant) else try svc.proposeTransitionCommandAndWaitAppliedInTerm(command, term);
+    if (std.mem.startsWith(u8, key, "privacy/")) {
+        // Privacy belongs to the catalog even if agent jobs moved elsewhere.
+        const receipt = try service.proposeCatalogWithContext(svc, .{ .metadata_work = token orelse return error.NotLeader }, command);
+        try svc.waitForTransitionApplied(receipt);
+    } else {
+        _ = if (token) |grant| try svc.publishJobCommand(command, grant) else try svc.proposeTransitionCommandAndWaitAppliedInTerm(command, term);
+    }
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
     const current = (try store.getJobState(svc.alloc, svc.metadata_group_id, key)) orelse return deletion or std.mem.startsWith(u8, key, "privacy/") and std.mem.eql(u8, value, "\x00");
     defer svc.alloc.free(current);
@@ -2619,4 +2766,23 @@ test "metadata SQL session routing uses issuer IDs and orchestration endpoints" 
     const uri = (try session_router.nodeBaseUri(std.testing.allocator, 1)).?;
     defer std.testing.allocator.free(uri);
     try std.testing.expectEqualStrings("http://metadata-0:12377", uri);
+}
+
+test "metadata SQL session routing deprioritizes a failed read origin without replaying an RPC" {
+    var svc: service.MetadataHttpService = undefined;
+    svc.read_endpoint_backoff = .{};
+    const router = metadataDataBearingStoreGroupRouter(&svc);
+    const uri = "https://a:1234/internal/retained";
+    try std.testing.expect(!router.observeReadEndpointFailure(uri, error.Canceled));
+    try std.testing.expect(!router.observeReadEndpointFailure(uri, error.ReadIndexTimeout));
+    try std.testing.expect(!svc.read_endpoint_backoff.coolingDown(uri, 0));
+    try std.testing.expect(router.observeReadEndpointFailure(uri, error.ConnectionRefused));
+    const until = svc.read_endpoint_backoff.latest_until_ns.load(.acquire);
+    var leader: DataBearingStoreCandidate = .{ .node_id = 4, .store_id = 4, .local_leader = true };
+    const follower: DataBearingStoreCandidate = .{ .node_id = 5, .store_id = 5, .doc_count = 2 };
+    leader.cooling_down = svc.read_endpoint_backoff.coolingDown("https://a:1234", until - 1);
+    try std.testing.expect(dataBearingStoreCandidateLessThan(follower, leader));
+    try std.testing.expect(!svc.read_endpoint_backoff.coolingDown("https://a:1235", until - 1));
+    leader.cooling_down = svc.read_endpoint_backoff.coolingDown(uri, until);
+    try std.testing.expect(dataBearingStoreCandidateLessThan(leader, follower));
 }

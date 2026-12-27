@@ -94,8 +94,12 @@ pub fn endsMarkdownTable(line: []const u8) bool {
 pub const Grounding = struct {
     label: []const u8,
     box: [4]u16,
-    pub fn parse(line: []const u8) ?Grounding {
-        if (!std.mem.startsWith(u8, line, "![") or !std.mem.endsWith(u8, line, ")")) return null;
+    content_offset: usize,
+    pub fn parse(input: []const u8) ?Grounding {
+        if (!std.mem.startsWith(u8, input, "![")) return null;
+        const end = (std.mem.indexOfScalar(u8, input, ')') orelse return null) + 1;
+        if (end < input.len and !std.ascii.isWhitespace(input[end])) return null;
+        const line = input[0..end];
         const split = std.mem.indexOf(u8, line, "](") orelse return null;
         const label = line[2..split];
         if (label.len == 0) return null;
@@ -106,6 +110,12 @@ pub const Grounding = struct {
             if (v.* > 1000) return null;
         }
         if (parts.next() != null or box[0] > box[2] or box[1] > box[3]) return null;
-        return .{ .label = label, .box = box };
+        return .{ .label = label, .box = box, .content_offset = input.len - std.mem.trimStart(u8, input[end..], ws).len };
     }
 };
+
+test "inline grounding ends a Markdown table without consuming the footer" {
+    try std.testing.expect(endsMarkdownTable("![footer+](100,900,990,980) A0001"));
+    try std.testing.expect(!endsMarkdownTable("![footer](100,900,990,980)invalid"));
+    try std.testing.expect(!endsMarkdownTable("![image](file.png) caption"));
+}

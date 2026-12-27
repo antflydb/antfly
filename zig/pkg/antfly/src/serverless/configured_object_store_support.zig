@@ -25,6 +25,7 @@ const common_secrets = @import("antfly_local_sources").common_secrets;
 const catalog_binding = @import("antfly_local_sources").serverless_external_source_catalog_binding;
 const object_store_support = @import("antfly_local_sources").serverless_object_store_support;
 const remote_uri = @import("antfly_local_sources").serverless_remote_uri;
+const objectstore = @import("objectstore");
 const lake_catalog = @import("antfly_local_sources").serverless_external_source_mod.lake_catalog;
 
 const Allocator = std.mem.Allocator;
@@ -47,17 +48,21 @@ pub fn openNativeArtifactObjectStoreWithTransportAlloc(alloc: Allocator, node_co
     const connection = node_config.connections.get(connection_id) orelse return error.NativeArtifactStorageRequired;
     if (connection.kind != .external_io or !hasConnectionCapability(connection, "storage.primary")) return error.NativeArtifactStorageUnauthorized;
     const external_io = connection.external_io orelse return error.NativeArtifactStorageUnauthorized;
+    if (node_config.storage.artifact_protection != null and external_io.protocol != .filesystem) return error.NativeArtifactStorageUnauthorized;
     return switch (external_io.protocol) {
         .s3 => try openCredentialedS3PrefixAlloc(alloc, secret_store, external_io, bucket, prefix, read_only, transport),
         .gcs => try openCredentialedGcsPrefixAlloc(alloc, secret_store, external_io, bucket, prefix, read_only, transport),
+        .azure_blob => try openCredentialedAzurePrefixAlloc(alloc, secret_store, external_io, bucket, prefix, read_only, transport),
         .filesystem => blk: {
             const root = external_io.root orelse return error.NativeArtifactStorageUnauthorized;
             try validateFilesystemSourceRelativePath(prefix);
             const path = try resolveFilesystemSourcePathAlloc(alloc, root, prefix);
             defer alloc.free(path);
-            const uri = try std.fmt.allocPrint(alloc, "file://{s}", .{path});
-            defer alloc.free(uri);
-            break :blk try object_store_support.OpenedObjectStore.initFileUriWithOptions(alloc, uri, bucket, .{ .ensure_bucket = !read_only });
+            const policy = node_config.storage.artifact_protection orelse return error.NativeArtifactStorageUnauthorized;
+            const Fs = @import("artifacts/fs_store.zig").FsStore;
+            var mounted = try Fs.openArtifactsWithMount(alloc, path, policy.keyring_path, try policy.identity(), if (transport) |t| t.artifact_kms_mount else null);
+            defer mounted.deinit();
+            break :blk try object_store_support.OpenedObjectStore.initFileRoot(alloc, path, bucket, "", .{ .ensure_bucket = !read_only }, &mounted.mount.?.key);
         },
         else => error.NativeArtifactStorageUnauthorized,
     };
@@ -340,7 +345,7 @@ fn openCredentialedBindingObjectStoreAlloc(
     defer switch (parsed) {
         .file => |value| alloc.free(value),
         .gcs => |*value| value.deinit(alloc),
-        .s3 => |*value| value.deinit(alloc),
+        .s3, .azure => |*value| value.deinit(alloc),
     };
 
     return switch (parsed) {
@@ -359,6 +364,18 @@ fn openCredentialedBindingObjectStoreAlloc(
         .gcs => |value| blk: {
             try ensurePrefixAllowed(value.prefix, credential.scope);
             break :blk try openCredentialedGcsPrefixAlloc(
+                alloc,
+                options.secret_store,
+                external_io,
+                value.bucket,
+                value.prefix,
+                options.read_only,
+                .{ .io = options.io, .requests = options.requests, .query_requests = options.query_requests },
+            );
+        },
+        .azure => |value| blk: {
+            try ensurePrefixAllowed(value.prefix, credential.scope);
+            break :blk try openCredentialedAzurePrefixAlloc(
                 alloc,
                 options.secret_store,
                 external_io,
@@ -417,6 +434,7 @@ fn openCredentialedS3PrefixAlloc(
             .endpoint = endpoint,
             .region = resolved.region,
             .use_ssl = external_io.use_ssl orelse true,
+            .sse_kms_key_id = external_io.sse_kms_key_id,
             .access_key_id = resolved.credentials.access_key_id,
             .secret_access_key = resolved.credentials.secret_access_key,
             .session_token = resolved.credentials.session_token,
@@ -456,6 +474,39 @@ fn openCredentialedGcsPrefixAlloc(
         prefix,
         bearer_token,
         .{ .gcs_endpoint = resolved.endpoint, .gcs_upload_endpoint = resolved.upload_endpoint, .ensure_bucket = !read_only and resolved.bucket_provisioning == .create_if_missing, .io = if (transport) |value| value.io else null, .requests = if (transport) |value| value.requests else null, .query_requests = if (transport) |value| value.query_requests else null, .speculative = if (transport) |value| value.speculative else false, .wait_for_speculative_io = if (transport) |value| value.wait_for_speculative_io else false },
+    );
+}
+
+fn openCredentialedAzurePrefixAlloc(
+    alloc: Allocator,
+    secret_store: ?*common_secrets.FileStore,
+    external_io: common_config.Config.ExternalIoConnectionConfig,
+    bucket: []const u8,
+    prefix: []const u8,
+    read_only: bool,
+    maybe_transport: ?object_store_support.Transport,
+) !object_store_support.OpenedObjectStore {
+    if (external_io.protocol != .azure_blob) return error.UnsupportedExternalLakeCredentialRef;
+    // The client rejects an authority that names another storage account.
+    try ensureBucketAllowed(objectstore.Azure.containerName(bucket), external_io.buckets);
+    if (external_io.prefix) |allowed| try ensurePrefixAllowed(prefix, allowed);
+    var resolved_credentials = try common_config.Config.resolveExternalIoCredentials(alloc, external_io, secret_store);
+    defer resolved_credentials.deinit(alloc);
+    const resolved = resolved_credentials.apply(external_io);
+    const transport = maybe_transport orelse object_store_support.Transport{};
+    return try object_store_support.OpenedObjectStore.initAzureUriWithOptions(
+        alloc,
+        bucket,
+        prefix,
+        .{ .account = resolved.account, .endpoint = resolved.endpoint, .credentials = resolved.azure_credentials },
+        .{
+            .ensure_bucket = !read_only and resolved.bucket_provisioning == .create_if_missing,
+            .io = transport.io,
+            .requests = transport.requests,
+            .query_requests = transport.query_requests,
+            .speculative = transport.speculative,
+            .wait_for_speculative_io = transport.wait_for_speculative_io,
+        },
     );
 }
 

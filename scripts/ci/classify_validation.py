@@ -41,6 +41,7 @@ SDK_PREFIXES = (
     "py/packages/cli/",
     "ts/packages/sdk/",
     "go/pkg/sdk/",
+    "go/pkg/identity/",
     "rs/crates/sdk/",
     "specs/openapi/",
     # Embedded Lite bindings and the conformance cases they all run.
@@ -51,6 +52,17 @@ SDK_PREFIXES = (
     "zig/pkg/antfly-embedded/capi-conformance/",
 )
 SDK_FILES = {
+    "docs/design/enterprise-identity.openapi.yaml",
+    "scripts/ci/check_identity_contract.py",
+    "zig/pkg/antfly/src/api/oauth.zig",
+    "zig/pkg/antfly/src/oauth_limits.zig",
+    "zig/pkg/antfly/src/api/fixtures/oauth.jwks",
+    "zig/pkg/antfly/src/api/fixtures/oauth.jwt",
+    "zig/pkg/antfly/src/usermgr/identity_catalog.zig",
+    "zig/pkg/antfly/src/usermgr/identity_state.zig",
+    "zig/pkg/antfly/src/identity_test.zig",
+    "zig/pkg/antfly/src/usermgr/identity_credentials.zig",
+    "zig/pkg/antfly/src/api/identity_store.zig",
     "scripts/ci/disposable_cargo_target.sh",
     "scripts/ci/test_disposable_cargo_target.py",
     "openapi.yaml",

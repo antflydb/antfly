@@ -53,6 +53,7 @@ const WireCommand = struct {
     integrity: []const pages.IntegrityEffect = &.{},
     artifact_effects: []const WireVector = &.{},
     provenance_effects: []const WireVector = &.{},
+    context_audience_keys: []const []const u8 = &.{},
 };
 
 comptime {
@@ -101,10 +102,10 @@ pub fn write(command: pages.Command, stream: anytype) @TypeOf(stream.*).Error!vo
             }
             continue;
         }
-        if (comptime std.mem.eql(u8, reflected_name, "ttl_sources")) {
-            if (command.ttl_sources.len != 0) {
+        if (comptime std.mem.eql(u8, reflected_name, "ttl_sources") or std.mem.eql(u8, reflected_name, "context_audience_keys")) {
+            if (@field(command, reflected_name).len != 0) {
                 try stream.objectField(reflected_name);
-                try binary.write(command.ttl_sources, stream);
+                try binary.write(@field(command, reflected_name), stream);
             }
             continue;
         }
@@ -187,6 +188,7 @@ fn fromWire(alloc: Allocator, wire: WireCommand) std.json.ParseFromValueError!pa
     // Only native finalization may attach a fully assembled effect to a
     // chunk. A sender cannot smuggle an independent effect beside its spool.
     if (wire.chunk != null and (wire.artifact_effects.len != 0 or wire.provenance_effects.len != 0)) return error.UnexpectedToken;
+    if (wire.context_audience_keys.len > pages.max_rows) return error.LengthMismatch;
     var command: pages.Command = undefined;
     inline for (comptime std.meta.fieldNames(pages.Command)) |reflected_name| {
         if (comptime !std.mem.eql(u8, reflected_name, "chunk") and !std.mem.eql(u8, reflected_name, "artifact_effects") and !std.mem.eql(u8, reflected_name, "provenance_effects")) @field(command, reflected_name) = @field(wire, reflected_name);

@@ -49,7 +49,7 @@ pub const Pool = struct {
         const self = try alloc.create(Pool);
         errdefer alloc.destroy(self);
         self.* = .{ .alloc = alloc, .manager = manager };
-        self.identity = try manager.registerReclaimer(.dense_search_working_set, self, reclaimCallback);
+        self.identity = try manager.registerReclaimerWithOptions(.dense_search_working_set, self, reclaimCallback, .{ .trim = trimIdle });
         return self;
     }
 
@@ -124,22 +124,34 @@ pub const Pool = struct {
         return self.reclaim(target);
     }
 
+    fn trimIdle(ctx: *anyopaque, target: u64) u64 {
+        const self: *Pool = @ptrCast(@alignCast(ctx));
+        if (target == 0 or !self.mutex.tryLock()) return 0;
+        return self.takeAndFreeLocked(target);
+    }
+
     pub fn reclaim(self: *Pool, target: u64) u64 {
+        if (target == 0) return 0;
+        self.lock();
+        return self.takeAndFreeLocked(target);
+    }
+
+    // Consume the lock. Select from one bounded snapshot so concurrently
+    // returned slots cannot prolong this pass or displace active readers.
+    fn takeAndFreeLocked(self: *Pool, target: u64) u64 {
+        var retired: [max_slots]*Slot = undefined;
+        var count: usize = 0;
         var freed: u64 = 0;
-        while (freed < target) {
-            self.lock();
-            if (self.idle_count == 0) {
-                self.mutex.unlock();
-                break;
-            }
+        while (freed < target and self.idle_count != 0) {
             self.idle_count -= 1;
             const slot = self.idle[self.idle_count];
-            const bytes = slot.budget.reservation.bytes;
-            self.idle_bytes -= bytes;
-            self.mutex.unlock();
-            self.destroySlot(slot);
-            freed +|= bytes;
+            retired[count] = slot;
+            count += 1;
+            freed += slot.budget.reservation.bytes;
         }
+        self.idle_bytes -= freed;
+        self.mutex.unlock();
+        for (retired[0..count]) |slot| self.destroySlot(slot);
         return freed;
     }
 };

@@ -1,0 +1,75 @@
+{
+  "user": {
+    "schemas": [
+      "urn:ietf:params:scim:schemas:core:2.0:User"
+    ],
+    "externalId": "6f6a912a-ec1b-4d97-8b08-38b46d1fdddf",
+    "userName": "alice@example.org",
+    "name": {
+      "givenName": "Alice",
+      "familyName": "Example"
+    },
+    "active": true,
+    "emails": [
+      {
+        "value": "alice@example.org",
+        "primary": true,
+        "type": "work"
+      }
+    ]
+  },
+  "group": {
+    "schemas": [
+      "urn:ietf:params:scim:schemas:core:2.0:Group"
+    ],
+    "externalId": "engineering",
+    "displayName": "Engineering"
+  },
+  "add": {
+    "schemas": [
+      "urn:ietf:params:scim:api:messages:2.0:PatchOp"
+    ],
+    "Operations": [
+      {
+        "op": "Add",
+        "path": "members",
+        "value": [
+          {
+            "value": "$id",
+            "display": "Alice Example"
+          }
+        ]
+      }
+    ]
+  },
+  "remove": {
+    "schemas": [
+      "urn:ietf:params:scim:api:messages:2.0:PatchOp"
+    ],
+    "Operations": [
+      {
+        "op": "Remove",
+        "path": "members",
+        "value": [
+          {
+            "value": "$id"
+          }
+        ]
+      }
+    ]
+  },
+  "deactivate": {
+    "schemas": [
+      "urn:ietf:params:scim:api:messages:2.0:PatchOp"
+    ],
+    "Operations": [
+      {
+        "op": "Replace",
+        "value": {
+          "active": "False"
+        }
+      }
+    ]
+  },
+  "method": "PATCH"
+}

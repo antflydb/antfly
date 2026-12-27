@@ -548,6 +548,9 @@ pub const ProviderRuntime = struct {
 };
 
 pub const InitOptions = struct {
+    /// Borrowed by request-scoped entries, including dimension probes.
+    /// The caller must keep it alive until the embedder is destroyed.
+    admission_guard: ?provider_limits.AdmissionGuard = null,
     /// Used only while constructing the provider. Never retained by entries.
     setup_context: ?RequestContext = null,
     antfly_provider: ?AntflyProvider = null,
@@ -731,6 +734,7 @@ pub const ManagedEmbeddingEntry = struct {
     burst: u32 = default_pacing_burst,
     rate_limit: provider_limits.Policy = .{},
     quota: ?provider_limits.Handle = null,
+    guarded_attempt: ?provider_limits.GuardedAttempt = null,
     antfly_provider: ?AntflyProvider = null,
     shared_remote_capability_cache: ?*remote_capabilities.Cache = null,
     remote_capability_cache: ?remote_capabilities.Cache = null,
@@ -854,6 +858,7 @@ fn attachProviderQuota(entry: *ManagedEmbeddingEntry, options: InitOptions) !voi
     }
     const registry = if (options.provider_runtime) |runtime| runtime.limits else &provider_limits.process_registry;
     entry.quota = try registry.acquire(.{ .endpoint = managedEmbeddingEndpointIdentity(entry), .operation = .embedding }, entry.rate_limit);
+    if (entry.guarded_attempt) |*attempt| attempt.quota = entry.quota.?.limiter();
 }
 
 fn managedEmbeddingEndpointIdentity(entry: *const ManagedEmbeddingEntry) provider_limits.EndpointIdentity {
@@ -2429,7 +2434,13 @@ pub const ManagedEmbedder = struct {
         if (entry.antfly_provider) |local| {
             if (entry.discovery_context) |context| {
                 try context.check();
-                const resolve = local.model_capabilities_with_context orelse return error.UncancellableInferenceProvider;
+                const resolve = local.model_capabilities_with_context orelse {
+                    // Background workers also supply request controls. If
+                    // there is no discovery step, keep the serial plan and
+                    // let execution enforce its own cancellation contract.
+                    if (local.model_capabilities != null) return error.UncancellableInferenceProvider;
+                    return serialEmbeddingPlan();
+                };
                 const result = try AntflyProviderBoundary.call("model_capabilities_with_context", local.boundary_dispatch, resolve, .{ local.ptr, alloc, entry.model, inference_work.Task.embed, context });
                 try context.check();
                 try result.validate();
@@ -2505,9 +2516,12 @@ pub const ManagedEmbedder = struct {
                 .output = .embedding,
             } };
         }
-        // Unknown remote capability is deliberately conservative. It remains
-        // usable, but the document planner cannot assume fused batching or a
-        // provider-specific memory ceiling, and media needs declared inputs.
+        return serialEmbeddingPlan();
+    }
+
+    // Without a descriptor the planner cannot assume fused batching or
+    // a provider-specific memory ceiling. Media needs declared inputs.
+    fn serialEmbeddingPlan() inference_work.CapabilityLease {
         return .{ .planning_only = true, .capabilities = .{
             .task = .embed,
             .input_modalities = .{ .text = true },
@@ -2748,7 +2762,66 @@ fn ensureEntryDeadline(entry: *const ManagedEmbeddingEntry) !void {
 }
 
 fn embeddingAttemptObserver(entry: *const ManagedEmbeddingEntry) ?httpx.AttemptObserver {
+    if (entry.guarded_attempt) |*attempt| return attempt.observer();
     return if (entry.quota) |quota| quota.limiter().observer(0) else null;
+}
+
+test "decision functions embedding retry rechecks grants and releases admission" {
+    const Gate = struct {
+        checks: usize = 0,
+        revoked: bool = false,
+        fn check(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.checks += 1;
+            if (self.revoked) return error.Forbidden;
+        }
+        fn no(_: *const anyopaque) bool {
+            return false;
+        }
+    };
+    const a = std.testing.allocator;
+    var registry = provider_limits.Registry.init(a);
+    defer registry.deinit();
+    var quota = try registry.acquire(.{ .operation = .embedding, .endpoint = .{
+        .provider = .openai,
+        .endpoint = "https://example.invalid",
+        .model = "remote",
+        .credentials = .none(),
+    } }, .{ .max_concurrency = 1 });
+    defer quota.release();
+    var gate = Gate{};
+    const entry = ManagedEmbeddingEntry{
+        .alloc = a,
+        .index_name = @constCast("semantic"),
+        .provider = .openai,
+        .model = @constCast("remote"),
+        .base_url = @constCast("https://example.invalid"),
+        .dimensions = 3,
+        .quota = quota,
+        .guarded_attempt = .{ .guard = .{ .ptr = &gate, .check = Gate.check }, .quota = quota.limiter() },
+    };
+    const observer = embeddingAttemptObserver(&entry).?;
+    const context = httpx.AttemptObserver.Context{ .io = std.testing.io, .deadline_ms = null, .cancellation_ptr = &gate, .is_cancelled = Gate.no, .body_bytes = 1, .output_tokens = 0 };
+    try observer.before(observer.ptr, context);
+    try std.testing.expectEqual(@as(u32, 1), quota.limiter().in_flight);
+    observer.after(observer.ptr, null);
+    try std.testing.expectEqual(@as(usize, 2), gate.checks);
+    gate.revoked = true;
+    try std.testing.expectError(error.Forbidden, observer.before(observer.ptr, context));
+    try std.testing.expectEqual(@as(u32, 0), quota.limiter().in_flight);
+    try std.testing.expectEqual(@as(usize, 3), gate.checks);
+
+    var http = httpx.Client.init(a, std.testing.io);
+    defer http.deinit();
+    var cache = remote_capabilities.Cache.init(a, std.testing.io);
+    defer cache.deinit();
+    var scoped = entry;
+    scoped.shared_remote_capability_cache = &cache;
+    scoped.provider = .antfly;
+    scoped.base_url = @constCast("http://127.0.0.1:1");
+    try std.testing.expectError(error.Forbidden, discoverRemoteEmbeddingLease(&scoped, &http, &.{}));
+    try std.testing.expectEqual(@as(usize, 4), gate.checks);
+    try std.testing.expectEqual(@as(u32, 0), quota.limiter().in_flight);
 }
 
 fn embeddingHttpClientConfig(entry: *const ManagedEmbeddingEntry) !httpx.ClientConfig {
@@ -2882,6 +2955,36 @@ fn applyDeclaredInputs(capabilities: *inference_work.InferenceCapabilities, inpu
     } else if (capabilities.input_granularity == .page) {
         capabilities.input_granularity = .chunk;
     }
+}
+
+test "managed embedder plans background text for a local provider without capability discovery" {
+    const Stub = struct {
+        fn dense(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const []const u8) ![][]f32 {
+            return error.TestUnexpectedResult;
+        }
+        fn sparse(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const []const u8) ![]db_embedder.SparseEmbedding {
+            return error.TestUnexpectedResult;
+        }
+        fn capabilities(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: inference_work.Task) !inference_work.InferenceCapabilities {
+            return error.TestUnexpectedResult;
+        }
+    };
+    const a = std.testing.allocator;
+    var stub: Stub = .{};
+    var managed = try ManagedEmbedder.initFromIndexesJsonWithAntflyProvider(a,
+        \\{"semantic_idx":{"type":"embeddings","field":"body","dimension":3,"embedder":{"provider":"antfly","model":"local-model"}}}
+    , .{ .ptr = &stub, .embed_dense_texts = Stub.dense, .embed_sparse_texts = Stub.sparse });
+    defer managed.deinit();
+    const provider = managed.denseInterface();
+    try std.testing.expect(!provider.foreground_bounded);
+    const control = RequestContext{ .io = std.testing.io, .deadline_ns = std.math.maxInt(u64) };
+    const generation = try provider.captureTextGenerationWithContext(a, "semantic_idx", control);
+    try std.testing.expect(generation.revision == null and generation.lease.?.planning_only);
+    try std.testing.expectEqual(@as(usize, 1), try provider.withTextGeneration(generation).partBatchLimit("semantic_idx", 3, 16));
+    try std.testing.expectError(error.Timeout, provider.captureTextGenerationWithContext(a, "semantic_idx", .{ .io = std.testing.io, .deadline_ns = 0 }));
+    // An actual discovery callback must still honor request controls.
+    managed.entries[0].antfly_provider.?.model_capabilities = Stub.capabilities;
+    try std.testing.expectError(error.UncancellableInferenceProvider, provider.captureTextGenerationWithContext(a, "semantic_idx", control));
 }
 
 test "managed embedder declared text-only inputs retain a valid descriptor" {
@@ -3547,7 +3650,13 @@ pub fn translateEmbeddingsIndexConfigJsonWithOptions(
         break :blk try stringifyManagedEmbedderConfigAlloc(alloc, embedder_cfg, embedder, semantic_producer_json, options.inference_api_url, options.inference_api_key);
     } else null;
     defer if (embedder_json) |raw| alloc.free(raw);
-    if (!external and embedder_json == null and chunker_json == null and !artifact_backed) return error.InvalidCreateTableRequest;
+    // A strict, explicitly dimensioned array of primary values needs no
+    // producer. Keep external submissions and generated artifacts on their
+    // original paths. Never synthesize an embedding name for direct fields.
+    const direct = !external and embedder_json == null and chunker_json == null and !artifact_backed;
+    if (direct and (field_name == null or field_name.?.len == 0 or template_value != null or
+        cfg.coverage_policy != .strict or leann_algorithm or root.get("generator") != null or cfg.publication_policy != null))
+        return error.InvalidCreateTableRequest;
 
     const dims = if (embedder_value) |embedder|
         try resolveEmbeddingDimensionsForManagedConfig(alloc, index_name, cfg, embedder, options)
@@ -3575,17 +3684,21 @@ pub fn translateEmbeddingsIndexConfigJsonWithOptions(
         .auto = owns_input,
         .transient = owns_input and text_only_chunks,
     });
-    if (artifact_sources.len > 0) {
+    if (direct) {
+        // SQL preimages, change replay and exact tenant reranking read
+        // the authored array independently of the HBC generation.
+        try out.appendSlice(alloc, ",\"retain_primary_field\":true");
+    } else if (artifact_sources.len > 0) {
         try appendArtifactIndexSources(alloc, &out, artifact_sources);
     } else {
         try out.appendSlice(alloc, ",\"embedding_name\":");
         try appendJsonString(alloc, &out, artifact_embedding_name orelse index_name);
     }
-    if (!external) try appendPublicationPolicy(alloc, &out, publication_policy);
+    if (!external and !direct) try appendPublicationPolicy(alloc, &out, publication_policy);
     try appendCoveragePolicyIfPresent(alloc, &out, cfg.coverage_policy);
 
-    if (artifact_sources.len > 0 or artifact_embedding_name != null) {
-        // Explicit artifact outputs are generated by their matching enrichment definitions.
+    if (direct or artifact_backed) {
+        // Direct fields and explicit artifact outputs have no index-owned producer.
     } else if (!external) {
         try out.appendSlice(alloc, ",\"generator\":{\"kind\":\"dense_embedding\",\"source_field\":");
         try appendJsonString(alloc, &out, source_field);
@@ -5733,6 +5846,7 @@ fn buildManagedEmbeddingEntry(
         .sparse = sparse,
         .declared_inputs = embedder_cfg.inputs,
         .rate_limit = rate_limit,
+        .guarded_attempt = if (options.admission_guard) |guard| .{ .guard = guard, .quota = null } else null,
         .requests_per_minute = requests_per_minute,
         .burst = burst,
         .antfly_provider = antfly_provider,
@@ -6910,7 +7024,9 @@ fn bindRemoteEmbeddingLease(
 // after the lease is ready. Every planner/executor/query lookup shares this path.
 fn discoverRemoteEmbeddingLease(entry: *const ManagedEmbeddingEntry, http: *httpx.Client, headers: []const [2][]const u8) !remote_capabilities.CapabilityLease {
     const cache = entry.capabilityCache() orelse return error.InferenceCapabilitiesUnavailable;
+    var admission = if (entry.guarded_attempt) |*attempt| remote_capabilities.DiscoveryAdmission.fromGuard(&attempt.guard) else null;
     var lease = try cache.getOrDiscoverLeaseWithContext(http, entry.base_url, entry.model, .embed, headers, .{
+        .admission = if (admission) |*guard| guard else null,
         .deadline_ns = entry.deadline_ns,
         .retry_not_before_ns = entry.retry_not_before_ns,
         .cancellation = entry.cancellation orelse .none,
@@ -8510,6 +8626,7 @@ fn embedBatchWithEntryForTaskOnce(
                 try context.check();
                 if ((task_type == .clustering or task_type == .classification) and local.embed_dense_texts_with_context == null) return error.UnsupportedEmbeddingTaskType;
                 if ((context.model_identity != null or context.model_revision != null) and local.embed_dense_texts_with_context == null) return error.InvalidEmbeddingIdentity;
+                if (entry.guarded_attempt) |attempt| try attempt.guard.revalidate();
                 if (trace_batch) provider_started = monotonicNowNs();
                 const vectors = (if (local.embed_dense_texts_with_context) |embed_with_context|
                     AntflyProviderBoundary.call("embed_dense_texts_with_context", local.boundary_dispatch, embed_with_context, .{ local.ptr, alloc, entry.model, texts, context })
@@ -9909,6 +10026,43 @@ test "managed embedder rejects invalid execution batch policy" {
     try std.testing.expectError(error.InvalidCreateTableRequest, translateEmbeddingsIndexConfigJsonWithOptions(std.testing.allocator, "semantic_idx", parsed.value, .{ .antfly_provider = local.provider() }));
 }
 
+test "managed embedder translates explicit strict direct vectors without a producer" {
+    const a = std.testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"type":"embeddings","field":"embedding","dimension":2,"distance_metric":"cosine","coverage_policy":"strict"}
+    , .{});
+    defer parsed.deinit();
+    const raw = try translateEmbeddingsIndexConfigJson(a, "dense", parsed.value);
+    defer a.free(raw);
+    try std.testing.expectEqualStrings(
+        \\{"field":"embedding","dims":2,"metric":"cosine","retain_primary_field":true,"coverage_policy":"strict"}
+    , raw);
+    _ = parsed.value.object.orderedRemove("coverage_policy");
+    try std.testing.expectError(error.InvalidCreateTableRequest, translateEmbeddingsIndexConfigJson(a, "dense", parsed.value));
+}
+
+test "managed embedder preserves direct HBC settings and validates execution options" {
+    const a = std.testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"type":"embeddings","field":"embedding","dimension":8,"coverage_policy":"strict","algorithm":"hbc","quantization_bits":4,"quantization_refine":"all","execution":{"embedding":{"batch_items":8}}}
+    , .{});
+    defer parsed.deinit();
+    const raw = try translateEmbeddingsIndexConfigJson(a, "dense", parsed.value);
+    defer a.free(raw);
+    try ant_json.testing.expectSubsetJsonText(a,
+        \\{"retain_primary_field":true,"quantization_bits":4,"quantization_refine":"all","execution":{"embedding":{"batch_items":8}}}
+    , raw);
+    for ([_][]const u8{
+        \\{"type":"embeddings","field":"embedding","dimension":1,"coverage_policy":"strict","quantization_bits":4}
+        ,
+        \\{"type":"embeddings","field":"embedding","dimension":8,"coverage_policy":"strict","execution":{"indexing":{}}}
+    }) |invalid| {
+        var bad = try std.json.parseFromSlice(std.json.Value, a, invalid, .{});
+        defer bad.deinit();
+        try std.testing.expectError(error.InvalidCreateTableRequest, translateEmbeddingsIndexConfigJson(a, "dense", bad.value));
+    }
+}
+
 test "managed embedder preserves coverage policy in storage config" {
     var local = TestLocalDenseProvider{ .dimensions = 384 };
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
@@ -10326,6 +10480,19 @@ test "managed embedder separates index and artifact lookup namespaces with diffe
         try std.testing.expectEqualStrings("antflydb/other", managed.findArtifactEntry("document_vectors_v2").?.model);
         std.mem.reverse(ManagedEmbeddingEntry, managed.entries);
     }
+}
+
+test "decision functions embedding grant applies before dimension probes" {
+    const Gate = struct {
+        fn deny(_: *anyopaque) !void {
+            return error.Forbidden;
+        }
+    };
+    var local = TestLocalDenseProvider{ .dimensions = 3 };
+    try std.testing.expectError(error.Forbidden, ManagedEmbedder.initFromIndexesJsonWithOptions(std.testing.allocator,
+        \\{"gateway":{"type":"embeddings","field":"text","embedder":{"provider":"antfly","model":"antflydb/clipclap"}}}
+    , .{ .antfly_provider = local.provider(), .admission_guard = .{ .ptr = &local, .check = Gate.deny } }));
+    try std.testing.expectEqual(@as(usize, 0), local.calls);
 }
 
 test "managed embedder translates managed embeddings config with probed dimension" {
@@ -12389,7 +12556,7 @@ pub fn testBedrockCredentialTrafficBypassesModelQuota() !void {
     runtime.limits = &registry;
     defer runtime.deinit();
     var server = try httpx.TestServer.start(alloc, io, &.{
-        .{ .method = .POST, .path = "/sts", .respond = .{ .body = "<Credentials><AccessKeyId>test-access</AccessKeyId><SecretAccessKey>test-secret</SecretAccessKey><SessionToken>test-session</SessionToken></Credentials>" } },
+        .{ .method = .POST, .path = "/sts", .respond = .{ .body = "<Credentials><AccessKeyId>test-access</AccessKeyId><SecretAccessKey>test-secret</SecretAccessKey><SessionToken>test-session</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials>" } },
         .{ .method = .POST, .path = "/model/amazon.titan-embed-text-v2%3A0/invoke", .respond = .{ .body = "{\"embedding\":[0.1,0.2]}" } },
     });
     defer server.deinit();

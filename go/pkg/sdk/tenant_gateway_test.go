@@ -89,10 +89,48 @@ func TestTenantGatewayDiscovery(t *testing.T) {
 	}
 	raw, _ := json.Marshal(TenantGatewayCapabilities{Version: 1, GrantsTableID: math.MaxUint64, GrantEpoch: 42})
 	h.Set(TenantGatewayHeader, string(raw))
+	h.Set(TenantPlacementHeader, strings.Repeat("a", 64))
 	got, err := ParseTenantGatewayCapabilities(h)
-	if err != nil || got.GrantsTableID != math.MaxUint64 || got.GrantEpoch != 42 {
+	if err != nil || got.GrantsTableID != math.MaxUint64 || got.GrantEpoch != 42 || got.PlacementRevision != strings.Repeat("a", 64) {
 		t.Fatal(got, err)
 	}
+	if got.WriterVersion != 0 || got.RankedSQL != TenantRankedSQLUnknown {
+		t.Fatal(got)
+	}
+	for _, want := range []TenantRankedSQLState{TenantRankedSQLPending, TenantRankedSQLReady} {
+		h.Set(TenantRankedSQLHeader, string(want))
+		if got, err := ParseTenantGatewayCapabilities(h); err != nil || got.RankedSQL != want {
+			t.Fatal(got, err)
+		}
+	}
+	for _, values := range [][]string{{""}, {"0"}, {"2"}, {"1, pending"}, {"1", "1"}, {"pending", "1"}} {
+		h.Del(TenantRankedSQLHeader)
+		for _, v := range values {
+			h.Add(TenantRankedSQLHeader, v)
+		}
+		if _, err := ParseTenantGatewayCapabilities(h); err == nil {
+			t.Fatal("accepted invalid ranked SQL state", values)
+		}
+	}
+	h.Del(TenantRankedSQLHeader)
+	h.Set(TenantWriterHeader, "1")
+	if modern, err := ParseTenantGatewayCapabilities(h); err != nil || modern.WriterVersion != 1 {
+		t.Fatal(modern, err)
+	}
+	h.Add(TenantWriterHeader, "1")
+	if _, err := ParseTenantGatewayCapabilities(h); err == nil {
+		t.Fatal("accepted duplicate writer version")
+	}
+	h.Set(TenantWriterHeader, "2")
+	if _, err := ParseTenantGatewayCapabilities(h); err == nil {
+		t.Fatal("accepted unknown writer version")
+	}
+	h.Del(TenantWriterHeader)
+	h.Add(TenantPlacementHeader, strings.Repeat("b", 64))
+	if _, err := ParseTenantGatewayCapabilities(h); err == nil {
+		t.Fatal("accepted ambiguous placement revision")
+	}
+	h.Del(TenantPlacementHeader)
 	h.Add(TenantGatewayHeader, string(raw))
 	if _, err := ParseTenantGatewayCapabilities(h); err == nil {
 		t.Fatal("accepted ambiguous profile")

@@ -77,7 +77,105 @@ for `ANTFLY_STORAGE_KIND_LITE` only. Directory storage should use
 open-or-create behavior until the directory backend exposes an exclusive create
 primitive.
 
+### Encrypted directory primaries
+
+Call `antfly_db_open_with_keyring(path, owner, keyring, options, out_db)` to
+enroll a fresh directory or reopen one. Pass a stable, unique, nonsecret
+owner identifier and the path to a local or AWS KMS keyring. A NULL options
+pointer selects a synchronous directory writer. Read-only and status opens
+require an enrolled directory and the same owner. The handle copies both
+strings and keeps its key provider available for lazy table opens.
+
+Each named table gets a fresh primary data key bound to its numeric catalog ID
+and the root owner. Coverage includes document and relational primary records,
+the primary WAL, runs and manifests. Fresh keyring directories also derive
+independent keys for each full-text index's catalog, WAL and immutable
+segments, each sparse index's WAL, manifests and sorted runs, and every
+LEANN index's graph file. The `graph` enrollment also derives separate keys
+for forward and reverse adjacency stores and protects index rebuild cursors.
+Fresh directory owners also protect the shared
+exact-vector WAL, generation manifest, immutable blocks and build spills.
+Fresh HBC indexes encrypt their immutable posting segments, with a 64 MiB
+aggregate limit for one published base and its deltas. HBC compatibility LSMs,
+posting WALs, their control files and the optional `source-vectors` payload
+store need volume encryption.
+A directory enrolled by a primary-only build keeps its original
+format on reopen and rewrap. Its full-text segments can contain the original
+indexed values. Older primary-only and full-text-only owners can expose row IDs
+and weights in persistent sparse indexes. Import an encrypted logical backup into a fresh enrolled
+directory to migrate. Keep encrypted volumes for other indexes, artifacts,
+history and temporary files. [Directory coverage and migration](ENCRYPTION.md#managed-directory-primaries)
+
+An operator rotating one named primary uses its path
+`embedded/tables/<id>` beneath the database and its derived owner. Compute
+that owner as lowercase hexadecimal SHA-256 over the UTF-8 bytes of
+`antfly/embedded/directory-table-owner/v1`, a zero byte, the root owner's
+UTF-8 bytes, and the catalog table ID as eight little-endian bytes.
+
+To restore a logical AFB or encrypted AFE, open an empty target with its own
+owner and keyring, then import through that handle. The staged database
+encrypts the root and named table primaries before publication. A path-only
+restore cannot replace an enrolled primary. [Keyrings and backup storage](ENCRYPTION.md)
+
+For native SDK opens, select directory storage and pass the following options.
+A writer opening a new directory enrolls the root and its named table primaries.
+
+| SDK | Directory credentials |
+| --- | --- |
+| Go | `OpenOptions{Storage: StorageDirectory, DirectoryKeyring: &DirectoryKeyring{Owner: owner, Path: keyring}}` |
+| Rust | `OpenOptions::new().directory_keyring(owner, keyring)` |
+| Python | `af.open(path, storage=af.Storage.DIRECTORY, directory_owner=owner, directory_keyring=keyring)` |
+| TypeScript | `openWithOptions(path, { storage: Storage.Directory, directoryOwner: owner, directoryKeyring: keyring })` |
+
+### Encrypted Lite connections
+
+Call `antfly_lite_create_with_keyring` to create an encrypted database or
+`antfly_lite_open_with_keyring` to open one. Both take the database path,
+keyring path, options and output handle in that order. Pass NULL options for
+a default writer. Explicit options must select Lite and use synchronous storage.
+Every open authenticates the file header, including read-only and status opens.
+Compatible connections can then share the mounted data key. The process can
+continue reading and writing after the keyring goes offline. Close all handles
+to release the mounted key.
+
+| Client | File keyring option |
+| --- | --- |
+| Go | `OpenOptions.FileKeyring` or the `file_keyring` query parameter in a `database/sql` file URL |
+| Rust | `OpenOptions::file_keyring(path)` or `AntflyConnectOptions::file_keyring(path)` for SQLx |
+| Python | `af.create(path, file_keyring=ring)`, `af.open(path, file_keyring=ring)` or `dbapi.connect(path, file_keyring=ring)` |
+| Node | `createWithOptions(path, { fileKeyring })` or `openWithOptions(path, { fileKeyring })` |
+
+A physical snapshot taken through a handle uses the source file key.
+An embedded portable backup exports plaintext AFB. To import AFB under a
+different file key, create an encrypted destination and import through its
+handle. For a portable archive that stays encrypted in transit and storage,
+use the CLI's authenticated AFE export with an independent archive keyring.
+[Keyring configuration and recovery commands](ENCRYPTION.md#volumes-and-backups-today)
+
 ## Backup and Restore
+
+An in-memory `.afb` contains plaintext even when the database is encrypted.
+Release successful `antfly_db_backup` and `antfly_db_backup_json` outputs with
+`antfly_buffer_free_zero`. The Python, Go, Rust and Node bindings wipe the
+native allocation after copying the result. The caller owns the returned
+plaintext copy. Keep input bytes unchanged
+until an import or restore returns, including until a Node promise settles.
+
+`antfly_db_backup_file(db, path, options_json)` streams plaintext into a
+private temporary file in the existing destination directory. The path
+must end in `.afb`. Empty options select all tables. A selection such as
+`{"tables":["orders"]}` includes the default table and the named tables.
+Any selected managed table requires encrypted export. The writer enforces
+the 16 GiB file restore limit. It syncs the complete file, atomically
+replaces the destination and syncs the parent directory. Failures before
+replacement leave the old file intact. If directory sync fails after
+replacement, inspect the result before retrying (`ANTFLY_OUTCOME_UNKNOWN`).
+
+Python and Node use the buffered file helper with older libraries lacking
+this symbol. Go and Rust link against the updated native library. For a
+copy protected independently of the volume, use
+`antfly_db_backup_encrypted_file` and `antfly_db_import_encrypted_file`
+with a separate archive keyring. Encrypted export requires a new path.
 
 Portable `.afb` backups are storage-neutral:
 
@@ -94,6 +192,12 @@ Portable `.afb` backups are storage-neutral:
   writer lease is held, fails with `ANTFLY_BUSY`; so does opening a directory
   database while a restore publishes it. `ANTFLY_OUTCOME_UNKNOWN` means the
   new database was published but its crash durability could not be confirmed.
+
+File restore reads the locked AFB through a 256 KiB input buffer. It
+checks the archive digest and exact end of input before activating the
+staged tables. The digest detects corruption and does not establish who
+created the file. Managed archives require the encrypted import path.
+Record size, staging batches, and index rebuilding still affect peak memory.
 
 A backup of either kind restores or imports into either kind.
 `antfly_db_status_json` and `antfly_db_capabilities_json` likewise report on
@@ -555,14 +659,212 @@ database's API fence and never own the file runtime. Close them with
 entered calls, invalidates its table handles, and releases all sessions and
 cursors. Database SQL/catalog/session operations require the database handle.
 
-Portable `.afb` archives contain the complete embedded database: its live
-table catalog, schemas, documents, index and enrichment definitions, stored
+Portable `.afb` archives cover ordinary tables, including the live table
+catalog, schemas, documents, index and enrichment definitions, stored
 artifacts, and UNIQUE/FK constraint state. Export and import require the
 database handle. Import requires an empty database without open table handles,
 SQL sessions, or cursors. Restore builds every table in an unpublished
 file or directory generation before atomically publishing the whole database.
 Table IDs and the next-ID counter survive restoration; dropped namespaces
 are excluded. A SHA-256 digest covers the complete database archive.
+
+To encrypt the logical database backup with a separate recovery key, call
+`antfly_db_backup_encrypted_file` on the database handle. The exporter streams
+the primary rows and catalog through the archive cipher while it holds the
+same read fences as a plain export. The destination must be a new `.afe` file.
+An optional `tables` array includes the default table and the named selections.
+
+Import the result with `antfly_db_import_encrypted_file` on an empty mounted
+database. For an inventory-selected generation use
+`antfly_db_import_encrypted_file_pinned` with the same arguments and a
+final `antfly_slice` containing 64 ASCII hex digits. The SHA-256 covers
+the complete AFE ciphertext including the envelope. The reader computes
+it while authenticating the stream. A malformed pin or digest mismatch
+returns an invalid argument and leaves the destination unpublished.
+
+The importer authenticates each AFE frame as it copies records into
+an unpublished destination generation under the destination's own storage
+policy. It validates the table catalog, record ordering, inner digest,
+authenticated end frame and physical EOF before activating restored schemas,
+rebuilding indexes or running enrichments. The complete generation is then
+published atomically. The streaming
+reader holds one 256 KiB frame and one write batch, plus the current record
+and catalog. Pass NULL or an empty staging path for streaming-only restore.
+Older native libraries use the supplied staging directory for
+plaintext scratch. Supply a protected directory when supporting those versions.
+
+For managed named tables, configure the directory handle with
+`antfly_db_set_protected_table_authority` before encrypted export or import.
+Their backup payload carries an encrypted native snapshot for each selected
+managed child. It preserves that child's file identity, scoped field envelope,
+schema, public indexes and access policy. Restore requires the matching signing
+secret, the historical file and field wrapping keys, and current principal
+and catalog revisions. A plaintext backup selecting a managed table fails.
+[Managed named-table backup and recovery](ENCRYPTION.md#named-managed-tables-in-an-embedded-directory)
+
+For a named relational table, `antfly_db_protected_select_json` reads
+only public columns. Use `antfly_db_protected_select_decrypted_json`
+to query private columns with a current signed read and decrypt proof.
+Both functions take the directory handle, table name, proof, read-only SQL,
+a JSON array of positional parameters and an output buffer. The proof's
+column projection applies to expressions and filters as well as output.
+The result uses the SQL JSON envelope, with `bytea` cells represented as
+PostgreSQL hex text. Treat the entire result as plaintext and release it
+with `antfly_buffer_free_zero`. On error the output buffer stays empty.
+Request a new proof after advancing the authorization revision or catalog
+epoch, including on the restored handle.
+
+To check which keys a recovered managed table still needs, call
+`antfly_db_protected_key_dependencies` or the Python method
+`table.key_dependencies(operator_secret=secret)`. The owner reopens the
+active file and field key envelopes with the mounted providers and returns
+`file_wrapping_key_id`, `field_wrapping_key_id`, `file_id`, `policy_id` and
+five cipher requirements for the authenticated generation. The page cipher
+is `file_cipher`.
+
+The native JSON response includes a `key_dependencies` object. In Python
+pass `include_descriptors=True` to require it. The default Python result
+keeps the original nine fields. The object identifies the table kind
+(`document` or `relational`) and `primary_binding`. Its `file` and `field`
+descriptors identify the scoped file key and field key for that file ID.
+The same locked read computes `file_envelope_sha256` and
+`field_envelope_sha256` over the authenticated encoded envelopes.
+Both are lowercase hexadecimal SHA-256 digests inside `key_dependencies`.
+Compare them across maintenance steps to detect a rewrap even if the
+wrapping key IDs return to their original values.
+A native library without this information cannot satisfy the opt-in call.
+
+The Lite key envelope uses `file_envelope_cipher`. Its nested record
+binds the key to the managed table and uses `file_scope_cipher`.
+The field key record uses `field_envelope_cipher`. Rewrapping can
+change the key records independently of the page cipher. The managed
+field format requires AES-256-GCM for values (`field_value_cipher`).
+This is a format dependency, so it applies to
+empty tables too. The call does not scan individual values.
+Keep this evidence with the digest and version of the archive used in the
+recovery drill. A separately retained copy or predecessor file has its own
+key dependencies.
+
+`antfly_db_protected_inventory_files` authenticates the recorded predecessor
+history and compares the writer's catalog with local directory entries for
+one protected table. Use the writable directory root and supply its
+operator secret. The JSON response contains
+`table_id` and `file_generations`. Each entry has a `version` (null for
+the original filename, or the 32-character lowercase hexadecimal suffix),
+a `role` (`active`, `retired`, `pending`, `cancelled` or `untracked`), and a
+`presence` (`file`, `missing` or `unexpected_type`). Release the buffer
+with `antfly_buffer_free`. Python exposes the same report as
+`table.file_inventory(operator_secret=secret)`.
+
+Use `antfly_db_protected_verify_retired_file` with the writer root and
+operator secret to authenticate a recorded predecessor. Pass the inventory
+suffix or an empty slice for the original filename. The owner checks the
+file ID, cipher and both wrapping keys, and compares the authenticated file
+envelope with its cutover digest when present. Python exposes this as
+`table.verify_retired_file(version, operator_secret=secret)`, where
+`version=None` selects the original file.
+
+`antfly_db_protected_retired_key_dependencies` takes the same arguments
+and a final `antfly_buffer *out_json`. It performs those checks and returns
+the same descriptor schema as `antfly_db_protected_key_dependencies` for
+that exact retained file. Free the result with `antfly_buffer_free`. Use
+`table.retired_key_dependencies(version, operator_secret=secret)` in Python.
+Both historical wrapping keys are required. A missing or reclaimed
+generation cannot supply a descriptor. An envelope rewrap can preserve
+the file ID, so keep the inventory suffix with the report.
+
+`antfly_db_protected_reclaim_retired_file` removes one idle, recorded
+predecessor. Supply the same suffix, operator secret and the raw 32-byte
+file envelope digest recorded at cutover. Only a cancelled file rewrap
+accepts an empty digest. That case authenticates the recorded wrappers
+and the reservation fence in the staged file. It returns a JSON boolean.
+`true` means the file was removed. `false` means the recorded path was
+already absent and its directory has been synced. Release the response
+with `antfly_buffer_free`. Python exposes
+`table.reclaim_retired_file(version, envelope_sha256=digest, operator_secret=secret)`.
+
+`antfly_db_protected_rewrap_key` takes a JSON request with `scope` set to
+`file` or `field` and a staged `key_id`. Retry a pending file rewrap with
+the same key ID after reopening the directory. Use optional `cancel: true`
+for file scope before catalog cutover. If a staged successor exists, the
+catalog records it as cancelled for authenticated reclamation. The response
+is a JSON boolean. `true` means the request completed a rotation or
+cancellation. `false` means the wrapping key is already active or there is
+no reservation to cancel. Release the response with `antfly_buffer_free`.
+
+`antfly_db_protected_migrate_plaintext` imports a closed, single-table
+plaintext Lite image or portable `.afb` export into a new protected table
+on a writable directory root. Supply the operator secret, the protected
+create schema, source path and trusted hexadecimal SHA-256 digest of
+the file (64 characters).
+The response contains `rows`, `resumed_rows`, `source_sha256` and `file_id`.
+The resumed count gives the number of rows in the encrypted checkpoint
+used by the successful copy attempt. A fresh copy returns zero. Free it with
+`antfly_buffer_free`. The operation holds the exclusive root guard.
+If the result is uncertain, reopen the root and check the table policy
+and key dependencies before retrying. The original file remains intact.
+
+`antfly_db_protected_stage_plaintext` takes the same arguments and returns
+the same receipt, leaving the candidate hidden. Repeat the stage call
+to recheck the pending copy. Call `antfly_db_protected_migrate_plaintext`
+with the original schema and digest to publish. Once staging has committed,
+recovery needs the digest and both wrapping keys. The source path argument
+must be nonempty but the source file may be offline.
+
+`antfly_db_protected_pending_migrations` takes the operator secret and
+an output buffer. It returns a JSON array of authenticated catalog
+reservations ordered by table ID. Each item contains `state`, `table`, `table_id`,
+`rows`, `source_sha256`, `file_sha256` and `file_id`. While `state` is `copying`,
+`rows` is zero and `file_sha256` is null. Repeat the call with the original
+source available to resume. Only `verified` candidates support publication
+with the source offline. Discovery works without opening the candidates. For each name use
+`antfly_db_protected_inventory_files` and
+`antfly_db_protected_key_dependencies` to check the pending copy and
+its providers. Treat a failed check as an unresolved key dependency.
+Release each response with `antfly_buffer_free`.
+
+To abandon a partial conversion, call `antfly_db_protected_cancel_plaintext_copy`
+on the writable directory root. Pass the reserved table name, operator
+secret and exact 32-character hexadecimal `file_id` from discovery. Only
+`copying` and `cancelling` jobs are eligible. The first call verifies the
+staged enrollment and persists `cancelling` before removing the partial
+file. After interruption, reopen the root and repeat with the same ID
+if the job remains. A successful call releases the name. The call never
+opens the source and cannot cancel a verified or published table.
+[Offline field conversion](ENCRYPTION.md#converting-a-plaintext-lite-table)
+
+`antfly_db_protected_rekey_field` advances a managed field data-key replacement
+for one named table on a writable directory root. Supply the operator secret
+and a JSON object with `operation_id` and `expected_file_id` (32 hexadecimal
+characters each), `file_key_id` and `field_key_id`. Optional `max_rows` is
+1–256 and defaults to 128. The response contains `rows_copied`, `complete`,
+`cancelled` and the currently published `file_id`. Release its buffer with
+`antfly_buffer_free`. Retry the same operation after reopening and configuring
+the authority. Set `cancel` to true to release the source before publication.
+If the request cancels a recorded reservation, the response includes
+`cleanup` with `removed`, `absent` or `deferred`. A deferred cleanup
+leaves the reservation in the authenticated file inventory. Repeat the
+original cancellation request when the keys and file leases are available.
+[Managed field data-key replacement](ENCRYPTION.md#replacing-the-managed-field-data-key)
+
+The embedded database archive and the single-table Lite CLI archive use
+different payload formats. Use the embedded import for a database archive.
+The `antfly backup verify` command authenticates either envelope. An AWS
+KMS keyring requires access to its KMS endpoint for verification.
+[AWS KMS keyring](ENCRYPTION.md#using-an-aws-kms-wrapping-key)
+
+```python
+with af.open("source.aflite", file_keyring="writer.json") as source:
+    source.backup_to_file("all-tables.afe", keyring="archive.json")
+with af.create("recovered.aflite", file_keyring="destination.json") as target:
+    target.import_encrypted_file("all-tables.afe", keyring="archive.json")
+```
+
+| Binding | Export | Import into an empty database |
+| --- | --- | --- |
+| Go | `db.BackupEncryptedFile(path, keyring, optionsJSON)` | `db.ImportEncryptedFile(path, keyring, "")` |
+| Rust | `db.backup_encrypted_file(path, keyring, options_json)` | `db.import_encrypted_file(path, keyring, "")` |
+| Node | `db.backupEncryptedFile(path, keyring, { tables })` | `db.importEncryptedFile(path, keyring)` |
 
 Embedded SQL catalog DDL uses the shared schema translator and native schema
 publication. `CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON table (...)`

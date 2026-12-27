@@ -15,6 +15,58 @@
 
 const std = @import("std");
 
+/// Linux thread accounting for synchronous maintenance. Only the outermost
+/// operation on each thread emits an interval. Child workers on other threads
+/// report independently. These are charged bytes, not device request counts.
+pub const Maintenance = struct {
+    const platform = @import("antfly_platform");
+    const Kind = enum { posting_checkpoint, posting_rebase, vector_checkpoint, text_merge, lsm, source, posting_refresh };
+    const Counters = struct {
+        reads: u64,
+        writes: u64,
+        faults: u64,
+
+        fn capture() Counters {
+            const usage = std.posix.getrusage(std.os.linux.rusage.THREAD);
+            return .{
+                .reads = @as(u64, @intCast(usage.inblock)) * 512,
+                .writes = @as(u64, @intCast(usage.oublock)) * 512,
+                .faults = @intCast(usage.majflt),
+            };
+        }
+    };
+
+    threadlocal var active = false;
+    threadlocal var enabled: ?bool = null;
+    kind: Kind,
+    before: Counters,
+    start_unix_ns: u64,
+
+    pub fn begin(kind: Kind) ?Maintenance {
+        if (comptime @import("builtin").os.tag != .linux) return null;
+        if (enabled == null) enabled = platform.env.getenvBool("ANTFLY_BENCH_MAINTENANCE_IO");
+        if (!enabled.? or active) return null;
+        active = true;
+        return .{ .kind = kind, .start_unix_ns = platform.time.realtimeNs(), .before = Counters.capture() };
+    }
+
+    pub fn finish(self: Maintenance) void {
+        if (comptime @import("builtin").os.tag != .linux) return;
+        defer active = false;
+        const now = Counters.capture();
+        const end = platform.time.realtimeNs();
+        if (std.meta.eql(self.before, now)) return;
+        std.debug.print("maintenance_io {f}\n", .{std.json.fmt(.{
+            .kind = @tagName(self.kind),
+            .start_unix_ns = self.start_unix_ns,
+            .end_unix_ns = end,
+            .thread_read_bytes = now.reads -| self.before.reads,
+            .thread_written_bytes = now.writes -| self.before.writes,
+            .major_faults = now.faults -| self.before.faults,
+        }, .{})});
+    }
+};
+
 /// Consecutive intervals on one thread. Samples are cgroup totals, so
 /// overlapping workers contribute to the same interval. Nested scopes
 /// (e.g. opening an index and reading its manifest) are not additive.
@@ -113,7 +165,16 @@ pub const Device = struct {
         return try sampleFile(std.testing.io, std.mem.span(path), std.mem.span(dev));
     }
 
-    fn sampleFile(io: std.Io, path: []const u8, dev: []const u8) !@This() {
+    /// A fresh cgroup can have no device row until the first charged I/O.
+    /// Only the opening sample may infer zero, including write counters.
+    pub fn baselineFile(io: std.Io, path: []const u8, dev: []const u8) !@This() {
+        return sampleFile(io, path, dev) catch |err| switch (err) {
+            error.MissingBenchmarkDevice, error.UnaccountedBenchmarkDevice => .{ .reads = 0, .bytes = 0, .writes = 0, .written = 0 },
+            else => return err,
+        };
+    }
+
+    pub fn sampleFile(io: std.Io, path: []const u8, dev: []const u8) !@This() {
         const counters = try std.Io.Dir.cwd().openFile(io, path, .{});
         defer counters.close(io);
         var buffer: [4096]u8 = undefined;
@@ -167,6 +228,21 @@ test "recovery sampler reads the selected device from the mounted peer counters"
     defer std.testing.allocator.free(path);
     try std.testing.expectEqual(Device{ .reads = 89, .bytes = 4567 }, try Device.sampleFile(io, path, "253:16"));
     try std.testing.expectError(error.MissingBenchmarkDevice, Device.sampleFile(io, path, "253:17"));
+}
+
+test "cold build accounts for a device appearing after the baseline" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/stat", .{tmp.sub_path});
+    defer std.testing.allocator.free(path);
+    for ([_][]const u8{ "", "253:16\n" }) |empty| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "stat", .data = empty });
+        const baseline = try Device.baselineFile(io, path, "253:16");
+        try tmp.dir.writeFile(io, .{ .sub_path = "stat", .data = "253:16 rios=3 rbytes=4096 wios=1 wbytes=512\n" });
+        const end = try Device.sampleFile(io, path, "253:16");
+        try std.testing.expectEqual(end, try end.difference(baseline));
+    }
 }
 
 test "capped device has an accounting baseline before the first I/O" {

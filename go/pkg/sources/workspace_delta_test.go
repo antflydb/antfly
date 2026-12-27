@@ -221,7 +221,7 @@ func TestAcquisitionResumePinsPagesWithoutCachingBodiesOrDownloadURLs(t *testing
 	require.NotContains(t, string(sanitized), "secret=")
 }
 
-func TestNativeWorkspaceBaselineRequiresMatchingAcquisitionLayout(t *testing.T) {
+func TestWorkspaceBaselineRequiresMatchingAcquisitionLayout(t *testing.T) {
 	full := 0
 	c := &CollaborationConnector{ProviderName: ProviderGoogleWorkspace, NativeAttachments: true, Services: []string{"gmail"}, GmailBase: "https://test/gmail", HTTPClient: fixtureClient(t, func(r *http.Request) (int, any) {
 		switch r.URL.Path {
@@ -236,12 +236,18 @@ func TestNativeWorkspaceBaselineRequiresMatchingAcquisitionLayout(t *testing.T) 
 		}
 	})}
 	r := Request{Mode: ImportModeSource, SourceNamespace: "job/" + testSourceID, Config: SourceConfig(`{"resource":"gmail"}`)}
-	for _, layout := range []string{"old-text-layout", acquisitionKey(c.ProviderName + "\x00" + workspaceSelectionKey(r) + "\x00native-attachments-v3")} {
-		before := full
-		c.Baseline = &Inventory{Authoritative: true, ProviderState: map[string]string{"config": workspaceSelectionKey(r), "hydration": layout, "account": "alice@example.com", "gmail": "10"}}
-		inventory, err := c.Enumerate(t.Context(), r)
-		require.NoError(t, err)
-		require.True(t, inventory.Authoritative)
-		require.Equal(t, before+1, full, "a prior acquisition layout must rediscover canonical parent revisions")
+	for _, native := range []bool{true, false} {
+		c.NativeAttachments = native
+		if !native {
+			r.Config = SourceConfig(`{"resource":"gmail","attachments":true}`)
+		}
+		for _, layout := range []string{acquisitionKey(c.ProviderName + "\x00" + workspaceSelectionKey(r) + "\x00attachment-text-v3"), acquisitionKey(c.ProviderName + "\x00" + workspaceSelectionKey(r) + "\x00native-attachments-v3")} {
+			before := full
+			c.Baseline = &Inventory{Authoritative: true, ProviderState: map[string]string{"config": workspaceSelectionKey(r), "hydration": layout, "account": "alice@example.com", "gmail": "10"}}
+			inventory, err := c.Enumerate(t.Context(), r)
+			require.NoError(t, err)
+			require.True(t, inventory.Authoritative)
+			require.Equal(t, before+1, full, "a prior acquisition layout must rediscover canonical parent revisions")
+		}
 	}
 }

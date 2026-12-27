@@ -490,6 +490,9 @@ test "issue1362 background assessments preserve same-owner page reuse" {
                 var key: [40]u8 = undefined;
                 try self.store.file.putDocument(try std.fmt.bufPrint(&key, "during-assessment-{d}", .{i}), &value);
             }
+            // The redo overlay allocates append-only. Exercise physical page
+            // reuse while the assessment snapshot is still pinned.
+            try self.store.file.checkpointRedoLog();
             try std.testing.expect((try self.store.file.allocatorStats()).?.reused_pages > before);
         }
     };
@@ -510,11 +513,17 @@ test "issue1362 background assessments preserve same-owner page reuse" {
         var key: [32]u8 = undefined;
         try store.file.putDocument(try std.fmt.bufPrint(&key, "pool-{d}", .{i}), &value);
     }
+    // Give the deletes a physical tree to retire, even if every insert
+    // fits in the redo log on this platform.
+    try store.file.checkpointRedoLog();
     for (0..128) |i| {
         var key: [32]u8 = undefined;
         try store.file.deleteDocument(try std.fmt.bufPrint(&key, "pool-{d}", .{i}));
     }
-    _ = try store.file.reclaimPages(8192);
+    for (0..8) |_| {
+        _ = try store.file.reclaimPages(8192);
+        if ((try store.file.allocatorStats()).?.reusable_pages > 64) break;
+    }
     try std.testing.expect((try store.file.allocatorStats()).?.reusable_pages > 64);
     store.maintenance_policy = try reclamation.Policy.init(.{ .minimum_reclaim_bytes = 4096, .assessment_bytes = 4096, .amplification = 1024 });
     var hook: Hook = .{ .store = &store };
@@ -970,18 +979,19 @@ test "lite reclamation worker cancels cold debt replay after vacuum adoption" {
     try std.testing.expectEqualSlices(u8, value, try read.get("large"));
 }
 
-fn reclamationVacuumPreservesCollectorCapacityWithRetainedReadersImpl(a: Allocator, use_redo_log: bool) !void {
+fn reclamationVacuumPreservesCollectorCapacityWithRetainedReadersImpl(a: Allocator, use_redo_log: bool, protected: bool) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try testPath(a, tmp, "vacuum-collector-capacity.aflite");
     defer a.free(path);
-    // `size`/`compact`/`max_storage_bytes` below are all measured after
-    // the writes (self-referential), and the retirement-drain loop
-    // already waits out any redo-overlay debt before measuring, so no
-    // fixed-overhead adjustment is needed here (see
-    // CreateOptions.use_redo_log's doc comment for the fixed reservation
-    // that would otherwise matter).
-    var store = try Store.createWithOptions(a, path, .{ .io = std.testing.io, .no_sync = true, .use_redo_log = use_redo_log, .reclamation = .{ .enabled = false, .assessment_bytes = 4096, .minimum_reclaim_bytes = 4096 } });
+    const key_path = try testPath(a, tmp, "keyring");
+    defer a.free(key_path);
+    const credentials =
+        \\{"active":"owner","keys":[{"id":"owner","key":"abababababababababababababababababababababababababababababababab"}]}
+    ;
+    if (protected) try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "keyring", .data = credentials });
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = std.testing.io, .path = key_path };
+    var store = try Store.createWithOptions(a, path, .{ .io = std.testing.io, .no_sync = !protected, .use_redo_log = use_redo_log, .file_key_provider = if (protected) ring.provider() else null, .reclamation = .{ .enabled = false, .assessment_bytes = 4096, .minimum_reclaim_bytes = 4096 } });
     defer store.close();
     store.maintenance_start_suppressed = true;
     const large = try a.alloc(u8, 400 * 1024);
@@ -989,6 +999,9 @@ fn reclamationVacuumPreservesCollectorCapacityWithRetainedReadersImpl(a: Allocat
     @memset(large, 'v');
     try store.putCatalogRecord("small", large);
     try store.putCatalogRecord("small", "kept");
+    // Encrypted redo uses two durable extents. Their reservation can only
+    // change on replacement, so retire the old chain before pinning.
+    if (protected) try store.checkpointRedoLog();
     for (0..100) |_| {
         if (!try store.file.retirementNeedsService()) break;
         try store.maintainOnce(false);
@@ -1002,83 +1015,31 @@ fn reclamationVacuumPreservesCollectorCapacityWithRetainedReadersImpl(a: Allocat
     const compact = (try store.file.liveStats(null)).compact_size;
     store.maintenance_policy.options.max_storage_bytes = size + compact * 4;
     const initial = try store.reclamationStatus();
-    // perf/lwa-orphan-pages: the orphaned-page-retention leak this
-    // comment originally described (the 400KiB "large" chain's pages
-    // retained forever instead of being retired once "kept" superseded
-    // them) is fixed -- see `redo_overlay.SharedRedoOverlay
-    // .snapshotSupersededChainsAlloc`, and "lite redo fold retires a
-    // superseded catalog value chain" for a deterministic, targeted
-    // regression test covering exactly this shape. This test's own exact
-    // byte-for-byte parity with the legacy path still does not hold under
-    // redo, though: investigation during the orphan-pages fix found
-    // `reusable_pages` lower under redo than legacy for this same
-    // scenario even after the leak fix (fewer of "large"'s own chain
-    // pages become reusable here, not zero) -- a separate, narrower
-    // discrepancy (possibly the same self-referential fixed redo-log
-    // reservation tension "lite reclamation stale quota estimates expire
-    // after roots shrink"'s own comment already documents for this
-    // family) that this investigation did not chase further. Still
-    // skipped under redo for that reason, not the orphaned-page leak.
+    // Redo defers chain retirement until a durable checkpoint.
     if (!use_redo_log) try std.testing.expect(compact * 2 + initial.reusable_pages * 4096 >= try store.file.retirementReserveBytes());
     try std.testing.expectError(error.LiteStorageBudgetExceeded, store.vacuum());
     try std.testing.expectEqualDeep(before, store.file.activeCheckpoint());
     try std.testing.expectEqual(before_handle, store.file.file.handle);
-    // perf/lwa-reclaim-reconcile / §9.7f (redo-log capacity resize):
-    // formerly a KNOWN REDO-MODE GAP here -- `size` above already
-    // included this file's own fixed, un-scaled
-    // `NativeFile.default_redo_log_capacity_bytes` reservation (512
-    // KiB), because `max_storage_bytes` was still 0 (unbounded) at
-    // creation time, so `createWithOptions`'s own §9.7a scaling (which
-    // only ever runs against the budget the caller passes in at
-    // creation) never saw the tight budget assigned here afterward.
-    // That left too little of the `compact * 4` headroom above for the
-    // diverting commit's own conservative admission check (Bug 2,
-    // perf/lwa-budget-tail), even though the vacuum-rejecting budget
-    // above correctly fails either way. `submitScopedMutation`'s own
-    // retry (§9.7f) catches exactly this -- an oversized, stale
-    // reservation is the reason this write was rejected -- folds
-    // (`checkpointRedoLog`'s own `maybeShrinkRedoLogCapacity`, which
-    // re-derives the reservation from whatever budget is current on
-    // *every* fold, not just at creation) and retries once.
-    //
-    // perf/lwa-recent-regress: landing that fix exposed two more things
-    // this test's own 99a522bb98 revert (success in both modes) did not
-    // account for, confirmed by instrumenting both call sites directly:
-    //
-    // 1. The retry's own fold only shrinks the reservation through
-    // `maybeShrinkRedoLogCapacity`'s `!pinned_below` branch
-    // (`checkpointRedoLog`'s own doc comment) -- the same
-    // no-cross-process-reader-pinned-below-the-checkpoint gate that
-    // already decides whether this fold can reset/empty the log at all.
-    // `pinned` (opened above) pins the checkpoint this fold is about to
-    // publish from "below" it for as long as it stays open, so the
-    // shrink -- and therefore the retry -- cannot succeed while it is.
-    // Released here instead of after the write: every assertion that
-    // actually needs it held (the vacuum rejection and the
-    // unchanged-checkpoint/handle checks above) already ran.
-    //
-    // 2. Releasing `pinned` alone was not enough: with the stale 512 KiB
-    // reservation shrunk to the current budget's own ~255 KiB target,
-    // `pageAllocatorForDivertingCommit`'s admission check (this same
-    // 177d142243 pass's own "credit already-free, reusable pages"
-    // addition, native.zig) still came up short by about ten pages --
-    // the fold's own bookkeeping commit (a fresh free-map root, plus
-    // whatever of "small"/"kept"'s own logical heads this was the first
-    // fold ever to materialize into real pages) grows `page_count` by a
-    // few pages too, and `compact * 2`'s margin was sized only for the
-    // simpler, pre-resize gap this comment used to describe. `compact * 4`
-    // leaves enough real headroom for both the fold's own growth and
-    // `allocator_v4.retirementReservePages`'s fixed reserve, confirmed
-    // directly (not inferred): `pageAllocatorForDivertingCommit`'s own
-    // available-pages tally went from 73 (just short of the ~83-page
-    // reserve) to 85 once the budget widened, with every other quantity
-    // in the computation unchanged. `store.vacuum()`'s own rejection
-    // above is unaffected by either change -- still gated on `compact`
-    // itself, not this margin -- so the small write below now succeeds
-    // in both modes without loosening what the vacuum rejection checks.
+    // Releasing the reader permits the retry to fold and shrink an
+    // oversized redo reservation. Keep the original storage limit.
     pinned.abort();
     pin_active = false;
+    if (protected) {
+        // Segmented redo cannot shrink in place. Drive the collector
+        // explicitly under the same quota after the reader releases.
+        try store.refreshAdmissionAssumeLocked();
+        for (0..128) |_| {
+            if (try store.file.hasRedoRetirementReserve(store.file.activeCheckpoint().page_count)) break;
+            _ = try store.file.reclaimPages(store.maintenance_policy.options.retirement_work_pages);
+        }
+        try std.testing.expect(try store.file.hasRedoRetirementReserve(store.file.activeCheckpoint().page_count));
+    }
     try store.putCatalogRecord("next", "value");
+    try std.testing.expect((try store.file.file.stat(std.testing.io)).size <= store.maintenance_policy.options.max_storage_bytes);
+    const kept = (try store.getCatalogRecordAlloc(a, "small")).?;
+    defer a.free(kept);
+    try std.testing.expectEqualStrings("kept", kept);
+    if (protected) try std.testing.expect((try store.checkWithCancel(null)).valid);
     if (!use_redo_log) {
         _ = try store.vacuum();
         try store.putCatalogRecord("after", "still writable");
@@ -1087,11 +1048,15 @@ fn reclamationVacuumPreservesCollectorCapacityWithRetainedReadersImpl(a: Allocat
 }
 
 test "lite reclamation vacuum preserves collector capacity with retained readers" {
-    try reclamationVacuumPreservesCollectorCapacityWithRetainedReadersImpl(std.testing.allocator, false);
+    try reclamationVacuumPreservesCollectorCapacityWithRetainedReadersImpl(std.testing.allocator, false, false);
 }
 
 test "lite reclamation vacuum preserves collector capacity with retained readers (redo)" {
-    try reclamationVacuumPreservesCollectorCapacityWithRetainedReadersImpl(std.testing.allocator, true);
+    try reclamationVacuumPreservesCollectorCapacityWithRetainedReadersImpl(std.testing.allocator, true, false);
+}
+
+test "lite reclamation vacuum preserves collector capacity with retained readers (encrypted redo)" {
+    try reclamationVacuumPreservesCollectorCapacityWithRetainedReadersImpl(std.testing.allocator, true, true);
 }
 
 test "lite reclamation vacuum rechecks disk headroom before adoption" {
@@ -1177,7 +1142,8 @@ fn reclamationRestoreWorkspaceBoundsStagingAndReleasesAdmissionImpl(a: Allocator
     try std.testing.expectError(error.FileBusy, live.reserveGenerationWorkspace());
     try std.testing.expectError(error.FileBusy, live.vacuum());
     var staged = try Store.createWithOptions(a, staged_path, .{ .io = std.testing.io, .no_sync = true, .use_redo_log = use_redo_log, .reclamation = workspace.options });
-    defer staged.close();
+    var staged_live = true;
+    defer if (staged_live) staged.close();
     staged.maintenance_start_suppressed = true;
     const value = try a.alloc(u8, limit);
     defer a.free(value);
@@ -1201,6 +1167,16 @@ fn reclamationRestoreWorkspaceBoundsStagingAndReleasesAdmissionImpl(a: Allocator
     var pinned = try live.beginRead();
     defer pinned.abort();
     _ = try live.replaceWithPreparedGeneration(&staged);
+    staged.close();
+    staged_live = false;
+    workspace.finishStaging();
+    // The caller reopens indexes before releasing the workspace. The old
+    // inode is already charged to the pinned read generation.
+    const activating = try live.reclamationStatus();
+    try std.testing.expectEqual(@as(u64, 0), activating.temporary_bytes);
+    try std.testing.expectEqual(live_baseline_size, activating.retired_file_bytes);
+    try std.testing.expectError(error.FileBusy, live.reserveGenerationWorkspace());
+    try live.putCatalogRecord("activation", "ready");
     workspace.deinit();
     reserved = false;
     const status = try live.reclamationStatus();
@@ -1324,13 +1300,25 @@ test "lite reclamation restore rechecks disk capacity at publication" {
     var workspace = try live.reserveGenerationWorkspace();
     defer workspace.deinit();
     var staged = try Store.createWithOptions(a, staged_path, .{ .io = std.testing.io, .no_sync = true, .reclamation = workspace.options });
-    defer staged.close();
+    var staged_live = true;
+    defer if (staged_live) staged.close();
     staged.maintenance_start_suppressed = true;
     try staged.putCatalogRecord("small", "value");
+    const reservation = (try live.reclamationStatus()).temporary_bytes;
     available = 4095;
     const before = live.file.activeCheckpoint();
     try std.testing.expectError(error.LiteInsufficientDiskSpace, live.replaceWithPreparedGeneration(&staged));
     try std.testing.expectEqualDeep(before, live.file.activeCheckpoint());
+    try std.testing.expectEqual(reservation, (try live.reclamationStatus()).temporary_bytes);
+    available = 1024 * 1024;
+    _ = try live.replaceWithPreparedGeneration(&staged);
+    staged.close();
+    staged_live = false;
+    workspace.finishStaging();
+    const activating = try live.reclamationStatus();
+    try std.testing.expectEqual(@as(u64, 0), activating.temporary_bytes);
+    try std.testing.expectEqual(@as(u64, 0), activating.retired_file_bytes);
+    try live.putCatalogRecord("activation", "ready");
 }
 
 fn reclamationShrinkingObservesDeletionsWithoutGrowthImpl(a: Allocator, use_redo_log: bool) !void {
@@ -2022,8 +2010,15 @@ test "lite vacuum capture abandonment releases the pin and permits a fresh copy"
     defer store.close();
     store.maintenance_start_suppressed = true;
     store.file.retirement_work_pages = 0;
-    for (0..16) |_| try store.putCatalogRecord("meta", "before");
-    try std.testing.expect(try store.file.retirementNeedsService());
+    // The default redo log can coalesce repeated writes to the same key.
+    // Publish distinct physical generations so the watermarks below are
+    // based on retired pages, even when the redo overlay needs service.
+    for (0..16) |_| {
+        try store.putCatalogRecord("meta", "before");
+        try store.checkpointRedoLog();
+    }
+    try std.testing.expect(try store.file.retirementNeedsServiceLedgerOnlyWithCancel(null));
+    try std.testing.expect(store.file.ledger.?.pending.count() > 0);
     var hook: Hook = .{ .store = &store };
     store.test_maintenance_hook = .{ .ptr = &hook, .notify = Hook.notify };
     try std.testing.expectError(error.FileBusy, store.vacuum());
@@ -3147,6 +3142,9 @@ test "lite allocator v4 releasing the last old reader starts idle retirement" {
 }
 
 pub const OpenOptions = struct {
+    file_key_provider: ?native.FileKeyProvider = null,
+    file_cipher: ?native.FileCipherSuite = null,
+    mounted_file_key: ?*const native.FileKey = null,
     redo_recovery_base: ?native.RedoRecoveryCursor = null,
     externally_locked: bool = false,
     require_versioned_text: bool = false,
@@ -3171,6 +3169,10 @@ pub const OpenOptions = struct {
 };
 
 pub const CreateOptions = struct {
+    generation_key: ?*const native.GenerationKey = null,
+    page_size: u32 = native.default_page_size,
+    file_key_provider: ?native.FileKeyProvider = null,
+    file_cipher: ?native.FileCipherSuite = null,
     externally_locked: bool = false,
     require_versioned_text: bool = false,
     reclamation: reclamation.Options = .{},
@@ -3213,6 +3215,7 @@ pub const CreateOptions = struct {
 };
 
 const MutationRequest = struct {
+    large_restore: bool = false,
     context: *anyopaque,
     apply: *const fn (*anyopaque, *native.NativeFile) anyerror!void,
     complete: ?Store.MutationPlan.Completion = null,
@@ -3947,6 +3950,9 @@ pub const Store = struct {
     pub fn openWithOptions(allocator: Allocator, path: []const u8, opts: OpenOptions) !Store {
         const policy = try reclamation.Policy.init(opts.reclamation);
         const native_opts = native.OpenOptions{
+            .file_key_provider = opts.file_key_provider,
+            .file_cipher = opts.file_cipher,
+            .mounted_file_key = opts.mounted_file_key,
             .redo_recovery_base = opts.redo_recovery_base,
             .externally_locked = opts.externally_locked,
             .read_only = opts.read_only,
@@ -3957,7 +3963,7 @@ pub const Store = struct {
             // comment: this top-level open is exactly the "fresh,
             // standalone, read immediately after open" case it exists
             // for, unlike `initializeReadGenerationAssumeLocked`'s own
-            // direct `native.NativeFile.openWithIo` call below, which
+            // generation reader below, which
             // never sets it.
             .pin_read_checkpoint = opts.read_only,
         };
@@ -4018,6 +4024,10 @@ pub const Store = struct {
     pub fn createWithOptions(allocator: Allocator, path: []const u8, opts: CreateOptions) !Store {
         const policy = try reclamation.Policy.init(opts.reclamation);
         const native_opts = native.CreateOptions{
+            .generation_key = opts.generation_key,
+            .page_size = opts.page_size,
+            .file_key_provider = opts.file_key_provider,
+            .file_cipher = opts.file_cipher,
             .versioned_text_required = opts.require_versioned_text,
             .exclusive = opts.exclusive,
             .no_sync = opts.no_sync,
@@ -4060,13 +4070,15 @@ pub const Store = struct {
         // of the budget, floored at 64 KiB so there is still a usable log
         // -- rather than the flat default; an unbounded (`0`) budget, the
         // common/production case, keeps the full default untouched.
-        const redo_log_capacity_bytes = if (opts.no_sync)
+        const page_size = native_opts.effectivePageSize();
+        if (!native.validPageSize(page_size)) return error.InvalidNativePageSize;
+        const redo_log_capacity_bytes = std.mem.alignForward(u64, if (opts.no_sync)
             native.NativeFile.redoLogCapacityForBudget(opts.reclamation.max_storage_bytes)
         else
-            native.NativeFile.segmentedRedoCapacityForBudget(opts.reclamation.max_storage_bytes);
-        const frontier_bytes = if (opts.no_sync) 0 else native.NativeFile.default_redo_frontier_reservation_bytes;
+            native.NativeFile.segmentedRedoCapacityForPageSize(opts.reclamation.max_storage_bytes, page_size), page_size);
+        const frontier_bytes = if (opts.no_sync) 0 else native.NativeFile.redoFrontierReservationForPageSize(page_size);
         const redo_reservation = if (use_redo_log) redo_log_capacity_bytes *| @as(u64, if (opts.no_sync) 1 else 2) +| frontier_bytes else 0;
-        const minimum = native.NativeFile.minimumOwnerStorageBytes(opts.reclamation.page_reuse) +| redo_reservation;
+        const minimum = native.NativeFile.minimumOwnerStorageBytesForPageSize(opts.reclamation.page_reuse, page_size) +| redo_reservation;
         if (opts.reclamation.max_storage_bytes != 0 and minimum > opts.reclamation.max_storage_bytes) return error.LiteStorageBudgetExceeded;
         const available = if (opts.reclamation.capacity_probe) |probe|
             try probe.available(probe.context, path)
@@ -4097,7 +4109,7 @@ pub const Store = struct {
             .read_only = false,
             .resource_manager = opts.resource_manager,
             .maintenance_policy = policy,
-            .maintenance_start_suppressed = opts.externally_locked,
+            .maintenance_start_suppressed = opts.externally_locked or opts.writer_lock_marker.len != 0,
         };
         if (opts.ride_along_idle_ns) |idle_ns| result.ride_along_idle_ns = idle_ns;
         if (opts.redo_idle_checkpoint_ns) |idle_ns| result.redo_idle_checkpoint_ns = idle_ns;
@@ -4492,7 +4504,7 @@ pub const Store = struct {
         if (self.read_generation != null) return;
         const generation = try self.allocator.create(ReadGeneration);
         errdefer self.allocator.destroy(generation);
-        generation.* = .{ .owner_generation = self.assessment_generation, .checkpoint = self.file.servingCheckpoint(), .scoped_reader_lock = self.file.externally_locked, .file = try native.NativeFile.openWithIo(self.allocator, io, self.file.path, .{ .read_only = true, .internal_reader = self.file.header.indexed_reclamation or self.file.externally_locked, .reader_coordinator = self.file.reader_coordinator, .resource_manager = self.resource_manager }) };
+        generation.* = .{ .owner_generation = self.assessment_generation, .checkpoint = self.file.servingCheckpoint(), .scoped_reader_lock = self.file.externally_locked, .file = try self.file.openGenerationReader(self.allocator, io, .{ .read_only = true, .internal_reader = self.file.header.indexed_reclamation or self.file.externally_locked, .reader_coordinator = self.file.reader_coordinator, .resource_manager = self.resource_manager }, null) };
         self.read_generation = generation;
         self.file.secondary_page_cache = &generation.file.page_cache;
         self.file.reader_frontier = &self.reader_frontier;
@@ -5476,9 +5488,17 @@ pub const Store = struct {
     }
 
     pub fn copyStableSnapshot(self: *Store, dest_path: []const u8, replace: bool) !native.StableSnapshotReport {
+        return self.copyStableSnapshotWithProvider(dest_path, replace, null);
+    }
+
+    pub fn copyStableSnapshotWithProvider(self: *Store, dest_path: []const u8, replace: bool, provider: ?native.FileKeyProvider) !native.StableSnapshotReport {
+        return self.copyStableSnapshotWithKeys(dest_path, replace, .{ .existing_file_provider = provider });
+    }
+
+    pub fn copyStableSnapshotWithKeys(self: *Store, dest_path: []const u8, replace: bool, keys: native.SnapshotKeyOptions) !native.StableSnapshotReport {
         lockStoreExclusive(self);
         defer self.mutex.unlock();
-        return self.file.copyStableSnapshotToPath(dest_path, replace);
+        return self.file.copyStableSnapshotWithKeys(dest_path, replace, std.math.maxInt(u64), null, keys);
     }
 
     pub fn copyStableSnapshotBounded(self: *Store, dest_path: []const u8, replace: bool, limit: u64, token: @import("antfly_cancellation").CancellationToken) !native.StableSnapshotReport {
@@ -5495,13 +5515,13 @@ pub const Store = struct {
             try token.check();
             if (self.secret_store_uncertain or self.file.redo_frontier_uncertain or self.file.checkpoint_publication_uncertain) return error.OutcomeUnknown;
             if (!self.read_only and self.file.durable_header != null) try self.file.sync();
-            break :blk try native.NativeFile.openWithIo(self.allocator, self.file.runtime(), self.file.path, .{
+            break :blk try self.file.openGenerationReader(self.allocator, self.file.runtime(), .{
                 .read_only = true,
                 .pin_read_checkpoint = true,
                 .reader_coordinator = self.file.reader_coordinator,
                 .no_sync = self.file.no_sync,
                 .resource_manager = self.resource_manager,
-            });
+            }, null);
         };
         defer reader.close();
         const cancel: maintenance.CancelToken = .{ .parent = token };
@@ -5581,7 +5601,7 @@ pub const Store = struct {
             defer self.mutex.unlock();
             if (self.secret_store_uncertain) return error.OutcomeReconciliationRequired;
             if (self.file.checkpoint_publication_uncertain) try self.file.reconcilePublicationUncertainty();
-            var file = try native.NativeFile.openWithIo(self.allocator, self.file.runtime(), self.file.path, .{ .read_only = true, .resource_manager = self.resource_manager });
+            var file = try self.file.openGenerationReader(self.allocator, self.file.runtime(), .{ .read_only = true, .resource_manager = self.resource_manager }, null);
             errdefer file.close();
             file.page_cache_policy = .metadata_only;
             file.header = self.file.header;
@@ -6033,6 +6053,19 @@ pub const Store = struct {
         owner: *Store,
         options: reclamation.Options,
 
+        /// After adoption and staging-owner close, the new image is live
+        /// and only actual readers can retain the previous generation.
+        /// Allow index activation to allocate while keeping maintenance out
+        /// until the importer releases the workspace.
+        pub fn finishStaging(self: *GenerationWorkspace) void {
+            const owner = self.owner;
+            lockStore(owner);
+            defer owner.mutex.unlock();
+            std.debug.assert(owner.generation_workspace_active);
+            owner.maintenance_policy.status.temporary_bytes = 0;
+            owner.admission_refresh_size = 0;
+        }
+
         pub fn deinit(self: *GenerationWorkspace) void {
             const owner = self.owner;
             lockStore(owner);
@@ -6045,6 +6078,12 @@ pub const Store = struct {
             self.* = undefined;
         }
     };
+
+    pub fn captureGenerationKey(self: *Store, allocator: Allocator) !?native.GenerationKey {
+        lockStore(self);
+        defer self.mutex.unlock();
+        return self.file.captureGenerationKey(allocator);
+    }
 
     pub fn reserveGenerationWorkspace(self: *Store) !GenerationWorkspace {
         if (self.read_only) return error.ReadOnly;
@@ -6169,15 +6208,45 @@ pub const Store = struct {
         if (self.secret_store_uncertain) return error.OutcomeReconciliationRequired;
         if (self.file.checkpoint_publication_uncertain) try self.file.reconcilePublicationUncertainty();
         if (try self.file.hasSecretState()) return error.LiteImportTargetNotEmpty;
-        const old_bytes = (try self.file.file.stat(io)).size;
-        try self.admitPreparedGenerationAssumeLocked(&prepared.file, old_bytes);
+        return self.adoptPreparedFileAssumeLocked(&prepared.file, canonical_destination);
+    }
+
+    fn adoptPreparedFileAssumeLocked(self: *Store, prepared: *native.NativeFile, canonical_destination: ?[]const u8) !native.GenerationPublicationOutcome {
+        const old_bytes = (try self.file.file.stat(self.file.runtime())).size;
+        try self.admitPreparedGenerationAssumeLocked(prepared, old_bytes);
         const old_handle = self.file.file.handle;
         defer if (self.file.file.handle != old_handle) {
             self.retireReadGeneration(old_bytes);
             self.requestReassessment();
             self.maintenance_policy.assessed_retirement_bytes = self.file.retirement_activity_bytes;
         };
-        return self.file.replaceWithPreparedGenerationAt(&prepared.file, canonical_destination);
+        return self.file.replaceWithPreparedGenerationAt(prepared, canonical_destination);
+    }
+
+    /// Grow an unpublished portable restore in place. Existing runtime stores
+    /// still point to this Store, so the stream can resume with its next batch.
+    pub fn widenPortableGeneration(self: *Store, page_size: u32) !void {
+        self.forceDrainDurable();
+        var workspace = try self.reserveGenerationWorkspace();
+        defer workspace.deinit();
+        try self.reserveWriterSlot();
+        defer self.releaseWriterSlot();
+        const io = self.file.runtime();
+        self.generation_lock.lockUncancelable(io);
+        defer self.generation_lock.unlock(io);
+        lockStoreExclusive(self);
+        defer self.mutex.unlock();
+
+        try self.file.sync();
+        const previous_limit = self.file.vacuum_workspace_limit;
+        defer self.file.vacuum_workspace_limit = previous_limit;
+        if (workspace.options.max_storage_bytes != 0)
+            self.file.vacuum_workspace_limit = @min(previous_limit orelse std.math.maxInt(u64), workspace.options.max_storage_bytes);
+        var image = try self.file.prepareWiderPortableGeneration(page_size);
+        defer image.deinit();
+        if (try self.adoptPreparedFileAssumeLocked(&image.prepared, null) == .durability_unknown)
+            return error.DurabilityOutcomeUnknown;
+        self.file.page_payload_overflow.store(false, .release);
     }
 
     /// Refuse a predictably inadmissible rewrite before allocating/copying its
@@ -6227,6 +6296,7 @@ pub const Store = struct {
     /// for the fsync its mutation shares with whichever other group members
     /// are staged by the time its group's turn to apply comes up.
     pub const MutationPlan = struct {
+        large_restore: bool = false,
         context: *anyopaque,
         apply: *const fn (*anyopaque, *native.NativeFile) anyerror!void,
         /// The queue leader calls this once in enqueue order before waking
@@ -6432,6 +6502,9 @@ pub const Store = struct {
     fn enqueueRequest(self: *Store, plan: MutationPlan, ride_along: bool) !Staged {
         if (self.read_only) return error.ReadOnly;
         if (self.forwardedWriter()) |writer| {
+            // Bind all forwarded mutations, including direct catalog writes
+            // that never allocate an artifact staging file, before enqueue.
+            try self.file.requireSameFileKey(&writer.file);
             var staged = try writer.enqueueRequest(plan, ride_along);
             staged.origin = self;
             return staged;
@@ -6448,6 +6521,7 @@ pub const Store = struct {
             .durable = !ride_along and plan.durable,
             .index_only = plan.index_only,
             .artifact_lease = plan.artifact_lease,
+            .large_restore = plan.large_restore,
             .scope_delete_prefix = plan.scope_delete_prefix,
             .scope_delete_exact_key = plan.scope_delete_exact_key,
             .scope_delete_only = plan.scope_delete_only,
@@ -6524,19 +6598,49 @@ pub const Store = struct {
     /// so adopting the header and redo sequences is enough. Never holds both
     /// store locks at once.
     pub fn adoptWriterTip(self: *Store, writer: *Store) void {
-        lockStoreExclusive(writer);
-        const header = writer.file.header;
-        const redo_sequences: ?[2]u64 = if (writer.file.redo) |redo| .{ redo.durable_sequence, redo.checkpoint_sequence } else null;
-        writer.mutex.unlock();
+        _ = self.adoptWriterTipImpl(writer, false);
+    }
+
+    /// The owner holds the writer lease after a generated commit. Reuse
+    /// the published cut only when the two stores share the same file
+    /// and index inputs. Otherwise the owner must run its full comparison.
+    pub fn tryAdoptPublication(self: *Store, writer: *Store) bool {
+        return self.adoptWriterTipImpl(writer, true);
+    }
+
+    fn adoptWriterTipImpl(self: *Store, writer: *Store, comptime check_publication: bool) bool {
+        const tip = capture: {
+            lockStoreExclusive(writer);
+            defer writer.mutex.unlock();
+            const file = &writer.file;
+            if (check_publication and (writer.secret_store_uncertain or file.checkpoint_publication_uncertain or
+                file.transaction_header != null or file.durable_header != null or (file.redo != null and file.redo.?.unsynced_from != null))) return false;
+            break :capture .{
+                .header = file.header,
+                .identity = if (check_publication) file.dataIdentity() orelse return false else {},
+                .verified = check_publication and file.free_pages_verified,
+                .redo_sequences = if (file.redo) |redo| [2]u64{ redo.durable_sequence, redo.checkpoint_sequence } else null,
+            };
+        };
         lockStoreExclusive(self);
         defer self.mutex.unlock();
-        self.file.adoptIndexPublicationHeader(header) catch return;
-        if (redo_sequences) |sequences| if (self.file.redo) |*redo| {
+        if (check_publication) {
+            if (self.secret_store_uncertain or !std.meta.eql(self.file.dataIdentity() orelse return false, tip.identity)) return false;
+            const before = self.file.activeCheckpoint();
+            const after = tip.header.checkpoints[tip.header.active_checkpoint];
+            if (after.commit_sequence < before.commit_sequence or before.index_catalog_root_page != after.index_catalog_root_page or
+                !std.mem.eql(u8, &before.logical.indexes, &after.logical.indexes)) return false;
+        }
+        if (!self.file.tryAdoptIndexPublicationHeader(tip.header)) return false;
+        if (tip.redo_sequences) |sequences| if (self.file.redo) |*redo| {
             redo.durable_sequence = @max(redo.durable_sequence, sequences[0]);
             redo.checkpoint_sequence = @max(redo.checkpoint_sequence, sequences[1]);
         };
+        if (check_publication and tip.verified)
+            self.file.inheritAllocatorProofReceipt(.{ .header = tip.header, .identity = tip.identity }) catch {};
         self.assessment_cache = null;
         self.publishReadCheckpointAssumeLocked();
+        return true;
     }
 
     pub const BackgroundWriteAdmission = struct {
@@ -6887,7 +6991,20 @@ pub const Store = struct {
         const owed = try self.file.redoReservationReleasePending();
         if (!oversized and !owed) return false;
         try self.file.checkpointRedoLog();
-        return self.file.header.redo_log_capacity < before or (owed and !try self.file.redoReservationReleasePending());
+        const shrank = self.file.header.redo_log_capacity < before or (owed and !try self.file.redoReservationReleasePending());
+        if (shrank) try self.collectForRedoReserve();
+        return shrank;
+    }
+
+    // A fold can enqueue superseded chains. One pass can advance the
+    // fallback checkpoint before the next can release those pages.
+    // Keep the original quota and stop as soon as the reserve fits.
+    fn collectForRedoReserve(self: *Store) !void {
+        for (0..2) |_| {
+            if (try self.file.hasRedoRetirementReserve(self.file.activeCheckpoint().page_count)) break;
+            if (!try self.file.retirementNeedsServiceLedgerOnlyWithCancel(null)) break;
+            _ = try self.file.reclaimPages(self.maintenance_policy.options.retirement_work_pages);
+        }
     }
 
     /// `checkpointRedoLog` for a caller already inside this store's writer
@@ -7655,6 +7772,15 @@ pub const Store = struct {
             };
             try self.file.beginTransaction();
         }
+        // The private importer already bounds its batches. Building a
+        // second page overlay for a full batch can force an immediate
+        // redo fold. Use the existing physical transaction path for this
+        // single request only, including its flush and any rollback.
+        const physical_restore = head.large_restore and head.next == null and !head.ride_along;
+        if (physical_restore) self.file.physical_restore_batch = true;
+        defer if (physical_restore) {
+            self.file.physical_restore_batch = false;
+        };
         errdefer self.file.abortTransaction();
         var current: ?*MutationRequest = head;
         // Detached writers release their kernel lease after this group. The
@@ -7739,10 +7865,13 @@ pub const Store = struct {
         if (self.background_write_admission == null and !self.has_writer_admission.load(.acquire)) return false;
         if (self.file.pipelined_seal) return true;
         if (self.pipelined_seal_allowed == null) {
-            self.pipelined_seal_allowed = if (std.c.getenv("ANTFLY_LITE_PIPELINED_SEAL")) |value|
-                !std.mem.eql(u8, std.mem.span(value), "0")
+            const setting: ?[]const u8 = if (std.c.getenv("ANTFLY_LITE_PIPELINED_SEAL")) |v| std.mem.span(v) else null;
+            // Older encrypted writers cannot adopt a published, unsealed
+            // group. Enable sharing only after all writers have upgraded.
+            self.pipelined_seal_allowed = if (self.file.page_cipher != null)
+                std.mem.eql(u8, setting orelse "", "1")
             else
-                true;
+                !std.mem.eql(u8, setting orelse "", "0");
         }
         if (!self.pipelined_seal_allowed.?) return false;
         self.file.enablePipelinedSeal() catch return false;
@@ -8141,12 +8270,16 @@ pub const Store = struct {
     pub fn beginBatchWithOptions(self: *Store, options: backend_types.BatchOptions) !Txn {
         var txn = try self.beginBatch();
         txn.ride_along = options.durability == .ride_along;
+        txn.borrowed_input = options.borrowed_input;
+        txn.unpublished_restore = options.unpublished_restore;
         return txn;
     }
 
     pub fn beginBatchWithOptionsYielding(self: *Store, options: backend_types.BatchOptions) !Txn {
         var txn = try self.beginBatchYielding();
         txn.ride_along = options.durability == .ride_along;
+        txn.borrowed_input = options.borrowed_input;
+        txn.unpublished_restore = options.unpublished_restore;
         return txn;
     }
 
@@ -8327,8 +8460,18 @@ const RuntimeStore = struct {
         const io = store.file.runtime();
         if (!store.generation_lock.tryLockShared(io)) return error.WouldBlock;
         defer store.generation_lock.unlockShared(io);
-        var file = try native.NativeFile.openWithIo(store.allocator, io, store.file.path, .{ .read_only = true });
+        // Recovery treats an unreadable checkpoint slot or manifest as a
+        // reason to try the older slot. Don't let that fallback consume a
+        // cancellation and certify a stale replay cut. Deliver cancellation
+        // at the boundaries of the short, nonblocking reader open instead.
+        try io.checkCancel();
+        var file = open: {
+            const previous = io.swapCancelProtection(.blocked);
+            defer _ = io.swapCancelProtection(previous);
+            break :open try store.file.openGenerationReader(store.allocator, io, .{ .read_only = true }, null);
+        };
         errdefer file.close();
+        try io.checkCancel();
         // An independently restored path can reuse a replay generation. Its
         // checkpoint cannot certify visibility for the retained namespace.
         if (!file.sameDataFile(&store.file)) return error.EnrichmentSourceChanged;
@@ -8347,6 +8490,8 @@ const RuntimeStore = struct {
     pub fn beginBatchWithOptions(self: *RuntimeStore, options: backend_types.BatchOptions) !Txn {
         var txn = try Txn.openWriteYieldingWithPrefix(self.store, self.prefix);
         txn.ride_along = options.durability == .ride_along;
+        txn.borrowed_input = options.borrowed_input;
+        txn.unpublished_restore = options.unpublished_restore;
         return txn;
     }
 
@@ -8444,7 +8589,7 @@ const PendingNode = struct {
 
 const PendingMutation = struct {
     key: []u8,
-    value: ?[]u8 = null,
+    value: ?[]const u8 = null,
     borrowed: bool = false,
 };
 
@@ -8455,7 +8600,9 @@ pub const Txn = struct {
     pending: std.ArrayListUnmanaged(PendingMutation) = .empty,
     pending_tree: PendingTree = .{},
     pending_count: usize = 0,
-    borrowed_versions: std.ArrayListUnmanaged([]u8) = .empty,
+    borrowed_versions: std.ArrayListUnmanaged([]const u8) = .empty,
+    borrowed_input: ?[]const u8 = null,
+    unpublished_restore: bool = false,
     // WS4 phase 2: index-catalog-root mutations staged by
     // `putIndexCatalogBatch`, applied in the SAME native transaction as
     // this `Txn`'s own primary-keyspace `pending` writes (see
@@ -8972,6 +9119,7 @@ pub const Txn = struct {
         const plan = Store.MutationPlan{
             .context = context,
             .apply = PrimaryCommitContext.apply,
+            .large_restore = self.unpublished_restore and estimated_bytes >= 1024 * 1024,
             .complete = if (context.queued != null) PrimaryCommitContext.complete else null,
             .estimated_bytes = estimated_bytes,
             .scope_delete_redo_bytes = if (self.index_catalog_delete_prefix != null) PrimaryCommitContext.scopeDeleteRedoBytes else null,
@@ -9667,9 +9815,17 @@ pub const Txn = struct {
         try consumers.synchronize(a, self, source_prefix, before, after);
     }
 
+    fn isBorrowedInput(self: *const Txn, value: []const u8) bool {
+        const input = self.borrowed_input orelse return false;
+        return input.ptr == value.ptr and input.len == value.len;
+    }
+
     pub fn put(self: *Txn, key: []const u8, value: []const u8) !void {
         if (self.read_only) return error.ReadOnly;
         try self.synchronizeResolverConsumers(key, value);
+        const borrow = self.isBorrowedInput(value);
+        const pending_value = if (borrow) value else try self.allocator.dupe(u8, value);
+        errdefer if (!borrow) self.allocator.free(pending_value);
         // An overwrite of an already-pending key (common in a loop or batch
         // that touches the same key more than once in one transaction) needs
         // no new key allocation at all: look up with the caller's borrowed
@@ -9678,9 +9834,7 @@ pub const Txn = struct {
         // Only safe when there is no prefix to fold in first.
         if (self.prefix.len == 0) {
             if (self.pending_tree.getEntryFor(key).node) |existing| {
-                const owned_value = try self.allocator.dupe(u8, value);
-                errdefer self.allocator.free(owned_value);
-                try self.updatePendingValue(existing, owned_value);
+                try self.updatePendingValue(existing, pending_value);
                 return;
             }
         }
@@ -9689,9 +9843,7 @@ pub const Txn = struct {
         else
             try std.mem.concat(self.allocator, u8, &.{ self.prefix, key });
         errdefer self.allocator.free(owned_key);
-        const owned_value = try self.allocator.dupe(u8, value);
-        errdefer self.allocator.free(owned_value);
-        try self.appendPending(.{ .key = owned_key, .value = owned_value });
+        try self.appendPending(.{ .key = owned_key, .value = pending_value });
     }
 
     pub fn delete(self: *Txn, key: []const u8) !void {
@@ -9715,14 +9867,16 @@ pub const Txn = struct {
     /// borrowed/free rule `appendPending` uses for the value it discards:
     /// a value some borrowed-read API already handed out survives until
     /// `freePending` instead of being freed out from under that borrow.
-    fn updatePendingValue(self: *Txn, node: *PendingTree.Node, owned_value: ?[]u8) !void {
+    fn updatePendingValue(self: *Txn, node: *PendingTree.Node, value: ?[]const u8) !void {
         const current = &self.pending.items[pendingNode(node).ordinal];
         if (current.value) |old| {
-            if (current.borrowed) {
-                try self.borrowed_versions.append(self.allocator, old);
-            } else self.allocator.free(old);
+            if (!self.isBorrowedInput(old)) {
+                if (current.borrowed) {
+                    try self.borrowed_versions.append(self.allocator, old);
+                } else self.allocator.free(old);
+            }
         }
-        current.value = owned_value;
+        current.value = value;
         current.borrowed = false;
     }
 
@@ -9815,8 +9969,8 @@ pub const Txn = struct {
             // before allocating a key, so this is only reached through the
             // prefixed-key path (which must build `mutation.key` before it
             // can look anything up).
-            self.allocator.free(mutation.key);
             try self.updatePendingValue(existing, mutation.value);
+            self.allocator.free(mutation.key);
             return;
         }
         const node = try self.allocator.create(PendingNode);
@@ -9840,7 +9994,7 @@ pub const Txn = struct {
 
     pub fn openKeyCursor(self: *Txn) !KeyCursor {
         var cursor = try self.openCursor();
-        cursor.load_values = false;
+        cursor.setKeysOnly();
         return .{ .inner = cursor };
     }
 
@@ -9853,7 +10007,7 @@ pub const Txn = struct {
         self.pending_count = 0;
         for (self.pending.items) |pending| {
             self.allocator.free(pending.key);
-            if (pending.value) |value| self.allocator.free(value);
+            if (pending.value) |value| if (!self.isBorrowedInput(value)) self.allocator.free(value);
         }
         self.pending.deinit(self.allocator);
         self.pending = .empty;
@@ -9999,10 +10153,10 @@ pub const Cursor = struct {
 
     txn: *Txn,
     records: native.RecordPageReader = .{},
-    load_values: bool = true,
+    value_mode: enum { full, keys, lengths, verified_keys } = .full,
     current_key: ?[]u8 = null,
     upper_bound: ?[]const u8 = null,
-    owned_value: ?[]u8 = null,
+    owned_value: ?[]const u8 = null,
     last_direction: ?Direction = null,
     /// §9.7c (ReadView): the checkpointed-tree-and-redo-overlay merge,
     /// lazily opened on this cursor's first move and cached for its
@@ -10026,24 +10180,22 @@ pub const Cursor = struct {
     /// own position has already advanced past it, so losing track of it
     /// here would silently skip it forever, not just defer it.
     merged_candidate: ?native.MergedCursor.Entry = null,
-    // WS5: a third mode alongside full/keys-only. Set by `setLengthOnly`.
-    // `readValue` then asks the native layer for the document's real
-    // logical size (one bounded page read; never the external value's own
-    // pages, same cost class as `documentIsLive`) and stashes it here for
-    // the caller to read back via `lastValueLen`.
-    length_only: bool = false,
     last_value_len: usize = 0,
 
     pub fn setKeysOnly(self: *Cursor) void {
-        self.load_values = false;
+        self.value_mode = .keys;
+    }
+
+    /// Only the key is returned, but every external page is still read.
+    pub fn setVerifiedKeys(self: *Cursor) void {
+        self.value_mode = .verified_keys;
     }
 
     /// Like `setKeysOnly`, but additionally records each visited entry's
     /// real value length (see `last_value_len`) via a page read that never
     /// touches external value pages. Call before the first move.
     pub fn setLengthOnly(self: *Cursor) void {
-        self.load_values = false;
-        self.length_only = true;
+        self.value_mode = .lengths;
     }
 
     /// The real value length of the entry last returned by this cursor,
@@ -10249,14 +10401,35 @@ pub const Cursor = struct {
                 .merged => switch (merged_entry.?) {
                     .overlay => |overlay| {
                         const entry = overlay.entry;
-                        defer self.txn.allocator.free(entry.value);
-                        merged_entry = null;
-                        const resolved_value = if (entry.external_value_root_page != 0)
-                            try file.readValuePagesAtCheckpointAlloc(self.txn.allocator, entry.external_value_root_page, entry.external_value_len, self.txn.checkpoint)
+                        // MergedCursor owns the resolved inline bytes but borrows
+                        // the key. Copy only the key, and keep merged_entry armed
+                        // for cleanup until every fallible operation has succeeded.
+                        const alloc = self.txn.allocator;
+                        const owned_key = try alloc.dupe(u8, overlay.key);
+                        errdefer alloc.free(owned_key);
+                        const external = entry.external_value_root_page != 0;
+                        // The redo record can reference pages beyond the tree's
+                        // physical checkpoint. Use the same bound as point reads.
+                        const checkpoint = if (external and (self.value_mode == .full or self.value_mode == .verified_keys))
+                            file.overlayValueCheckpoint(self.txn.checkpoint, if (self.merged) |*merged| merged.mark else (try self.txn.readView()).mark, entry)
+                        else
+                            self.txn.checkpoint;
+                        if (external and self.value_mode == .verified_keys)
+                            try file.verifyValuePagesAtCheckpoint(entry.external_value_root_page, entry.external_value_len, checkpoint);
+                        const value = if (self.value_mode != .full)
+                            try alloc.alloc(u8, 0)
+                        else if (external)
+                            try file.readValuePagesAtCheckpointAlloc(alloc, entry.external_value_root_page, entry.external_value_len, checkpoint)
                         else
                             entry.value;
-                        defer if (entry.external_value_root_page != 0) self.txn.allocator.free(resolved_value);
-                        return try self.installPending(overlay.key, resolved_value, null, direction);
+                        if (self.value_mode == .lengths) self.last_value_len = if (external) entry.external_value_len else entry.value.len;
+                        if (self.value_mode != .full or external) alloc.free(entry.value);
+                        merged_entry = null;
+                        self.clearCurrent();
+                        self.current_key = owned_key;
+                        self.owned_value = value;
+                        self.last_direction = direction;
+                        return .{ .key = owned_key[self.txn.prefix.len..], .value = value };
                     },
                     .disk => |indexed| {
                         merged_entry = null;
@@ -10277,14 +10450,18 @@ pub const Cursor = struct {
     }
 
     fn readValue(self: *Cursor, file: *native.NativeFile, indexed: native.DocumentIndexEntry) !?[]u8 {
-        if (self.load_values)
+        if (self.value_mode == .full)
             return try self.records.documentValueAlloc(file, self.txn.allocator, self.txn.checkpoint, indexed);
-        if (self.length_only) {
+        if (self.value_mode == .lengths) {
             const len = (try self.records.documentValueLen(file, self.txn.allocator, self.txn.checkpoint, indexed)) orelse return null;
             self.last_value_len = len;
             return try self.txn.allocator.alloc(u8, 0);
         }
-        if (!try self.records.documentIsLive(file, self.txn.allocator, self.txn.checkpoint, indexed)) return null;
+        const live = if (self.value_mode == .verified_keys)
+            try self.records.verifyDocumentValue(file, self.txn.allocator, self.txn.checkpoint, indexed)
+        else
+            try self.records.documentIsLive(file, self.txn.allocator, self.txn.checkpoint, indexed);
+        if (!live) return null;
         return try self.txn.allocator.alloc(u8, 0);
     }
 
@@ -10338,12 +10515,12 @@ pub const Cursor = struct {
     ) !backend_adapter.Entry {
         var merged_entry = buffered_merged;
         errdefer if (merged_entry) |*entry| entry.deinit(self.txn.allocator);
-        // Overlay values are already in memory: no page read is needed to
+        // Pending values are already in memory: no page read is needed to
         // know their length, unlike the disk path in `readValue`.
-        if (self.length_only) self.last_value_len = value.len;
+        if (self.value_mode == .lengths) self.last_value_len = value.len;
         const owned_key = try self.txn.allocator.dupe(u8, full_key);
         errdefer self.txn.allocator.free(owned_key);
-        const owned_value = try self.txn.allocator.dupe(u8, if (self.load_values) value else "");
+        const owned_value = try self.txn.allocator.dupe(u8, if (self.value_mode == .full) value else "");
         errdefer self.txn.allocator.free(owned_value);
         self.clearCurrent();
         self.current_key = owned_key;
@@ -10415,68 +10592,6 @@ fn encodeReplaySequence(sequence: u64) [8]u8 {
     return raw;
 }
 
-fn isEmbeddingReplayArtifactKey(key: []const u8) bool {
-    return internal_keys.isEmbeddingArtifactKey(key) or internal_keys.isDerivedEmbeddingArtifactKey(key);
-}
-
-fn appendReplayArtifactsForHint(
-    alloc: Allocator,
-    out: *std.ArrayListUnmanaged([]const u8),
-    artifact_keys: []const []const u8,
-    hint: change_journal_mod.TargetHint,
-) !void {
-    for (artifact_keys) |key| {
-        const keep = switch (hint) {
-            .dense_vector, .sparse_vector => isEmbeddingReplayArtifactKey(key),
-            .graph => internal_keys.isGraphEdgeArtifactKey(key) or
-                internal_keys.isAssetArtifactKey(key) or
-                internal_keys.isResolutionArtifactKey(key),
-            .resolution => internal_keys.isAssetArtifactKey(key),
-            .promotion => internal_keys.isResolutionArtifactKey(key),
-            .enrichment, .full_text, .algebraic => false,
-        };
-        if (keep) try out.append(alloc, key);
-    }
-}
-
-fn encodeReplayPayloadForHint(
-    alloc: Allocator,
-    record: change_journal_mod.Record,
-    hint: change_journal_mod.TargetHint,
-) ![]u8 {
-    var target_hints = [_]change_journal_mod.TargetHint{hint};
-    var artifact_keys = std.ArrayListUnmanaged([]const u8).empty;
-    defer artifact_keys.deinit(alloc);
-    try appendReplayArtifactsForHint(alloc, &artifact_keys, record.changed_artifact_keys, hint);
-
-    var filtered = change_journal_mod.Record{
-        .version = record.version,
-        .sequence = record.sequence,
-        .target_hints = target_hints[0..],
-    };
-    switch (hint) {
-        .enrichment => {
-            filtered.changed_doc_keys = record.changed_doc_keys;
-        },
-        .full_text, .algebraic => {
-            filtered.changed_doc_keys = record.changed_doc_keys;
-            filtered.deleted_doc_keys = record.deleted_doc_keys;
-            filtered.overwritten_doc_keys = record.overwritten_doc_keys;
-        },
-        .dense_vector, .sparse_vector => {
-            filtered.changed_doc_keys = record.changed_doc_keys;
-            filtered.deleted_doc_keys = record.deleted_doc_keys;
-            filtered.overwritten_doc_keys = record.overwritten_doc_keys;
-            filtered.changed_artifact_keys = artifact_keys.items;
-        },
-        .graph, .resolution, .promotion => {
-            filtered.deleted_doc_keys = record.deleted_doc_keys;
-            filtered.changed_artifact_keys = artifact_keys.items;
-        },
-    }
-    return try change_journal_mod.encodeRecord(alloc, filtered);
-}
-
 /// Journal sharing: the reverse of `replayHintOrdinal`, used by
 /// `forEachReplayLane` to recover which hint a lane-scan caller asked for
 /// so it can filter/project the single shared "all" lane entry for it.
@@ -10541,7 +10656,7 @@ fn scanReplayJournalLedger(txn: *Txn) !internal_keys.JournalCreditLedger {
 }
 
 fn writeReplayEntries(alloc: Allocator, txn: anytype, sequence: u64, payload: []const u8) !void {
-    _ = alloc;
+    if (sequence == std.math.maxInt(u64)) return error.InvalidBatchRequest;
     // WS5: upgrade a journal the base revision initialized in this append's
     // own transaction (a DocStore open normally already did it), and stamp
     // a fresh journal with the current version so every later append (and
@@ -10553,6 +10668,18 @@ fn writeReplayEntries(alloc: Allocator, txn: anytype, sequence: u64, payload: []
     if (!already_initialized) {
         const version_raw = internal_keys.encodeReplayJournalFormatVersion(internal_keys.replay_journal_format_current);
         try txn.put(internal_keys.replay_journal_format_version_key[0..], version_raw[0..]);
+    } else {
+        // Native batches can append directly, bypassing DocStore's check.
+        // After the upgrade the current key is authoritative, including
+        // any earlier append in this transaction and any imported floor.
+        const next = txn.get(internal_keys.replay_meta_next_sequence_key[0..]) catch |err| switch (err) {
+            error.NotFound => null,
+            else => return err,
+        };
+        if (next) |raw| {
+            if (raw.len != 8) return error.CorruptReplayMetadata;
+            if (sequence < std.mem.readInt(u64, raw[0..8], .little)) return error.InvalidBatchRequest;
+        }
     }
 
     // Journal sharing: one physical entry per commit, under the "all" lane,
@@ -10571,7 +10698,9 @@ fn writeReplayEntries(alloc: Allocator, txn: anytype, sequence: u64, payload: []
     // Each hint the record carries also gets an empty index entry in its
     // lane: "a record for this hint in (a, b]" is then one seek instead of a
     // filtered scan of the shared lane's backlog.
-    const hint_mask = change_journal_mod.encodedRecordHintMask(payload) catch 0;
+    var input = try change_journal_mod.LaneInput.forAppend(alloc, payload, false);
+    defer input.deinit(alloc);
+    const hint_mask = input.mask;
     const hint_entries: u64 = @popCount(hint_mask);
     const charge: u64 = internal_keys.replay_key_len + payload.len + hint_entries * internal_keys.replay_key_len;
     // Loaded once here for the admission check and reused below for the
@@ -10583,7 +10712,7 @@ fn writeReplayEntries(alloc: Allocator, txn: anytype, sequence: u64, payload: []
     if (txn.store) |store| {
         const ledger = try loadJournalCreditLedger(txn);
         const admissible = store.journal_credit_capacity_bytes -| store.journal_credit_progress_reserve_bytes;
-        if (ledger.bytes + charge > admissible) return error.JournalCreditCapacityExceeded;
+        if (charge > admissible -| ledger.bytes) return error.JournalCreditCapacityExceeded;
         reserved_ledger = ledger;
     }
 
@@ -10677,14 +10806,8 @@ fn forEachReplayLaneRaw(
 
 const ReplayLaneFilterStop = error{ReplayLaneFilterStop};
 
-/// Journal sharing: a hint lane no longer carries its own physical copy of
-/// the journal (see `writeReplayEntries`). Every consumer reads the single
-/// "all" lane entry by sequence and, for a hint-specific lane, filters and
-/// re-projects it for its own hint at read time instead -- the exact same
-/// per-hint shape `encodeReplayPayloadForHint` used to produce at write
-/// time, just computed lazily on the entries a catch-up scan actually
-/// visits rather than on every commit regardless of whether anything ever
-/// reads that lane.
+/// Project shared entries lazily using the same lane format as native
+/// stores that maintain a separate copy of each hinted record.
 fn forEachReplayLane(
     store: *Store,
     prefix: []const u8,
@@ -10706,6 +10829,7 @@ fn forEachReplayLane(
         inner_callback: backend_erased.Store.ReplayCallback,
         max_matched: usize,
         max_scanned: usize,
+        output: std.ArrayListUnmanaged(u8) = .empty,
         stats: backend_types.ReplayLaneIterationStats = .{ .scan_batches = 1, .fallback_used = true },
 
         fn handle(ptr: *anyopaque, sequence: u64, payload: []const u8) !void {
@@ -10714,13 +10838,22 @@ fn forEachReplayLane(
             // `last_sequence` only ever names a record this lane has
             // verified, so a worker persisting it never skips a mutation it
             // still needs.
-            const mask = try change_journal_mod.encodedRecordHintMask(payload);
-            if ((mask & change_journal_mod.singleHintMask(self.hint)) != 0) {
-                var decoded = try change_journal_mod.decodeRecord(self.store.allocator, payload);
-                defer decoded.deinit();
-                const filtered = try encodeReplayPayloadForHint(self.store.allocator, decoded.record, self.hint);
-                defer self.store.allocator.free(filtered);
-                try self.inner_callback(self.inner_ctx, sequence, filtered);
+            const alloc = self.store.allocator;
+            const wanted = change_journal_mod.singleHintMask(self.hint);
+            var input = try change_journal_mod.LaneInput.init(alloc, payload, wanted);
+            defer input.deinit(alloc);
+            if (input.mask & wanted != 0) {
+                // The shared journal already holds the exact enrichment
+                // projection for discovery. Borrow it through the callback.
+                if (self.hint == .enrichment and change_journal_mod.isEnrichmentProjection(input.bytes)) {
+                    try self.inner_callback(self.inner_ctx, sequence, input.bytes);
+                } else {
+                    var projection = try change_journal_mod.LaneProjection.init(alloc, input.bytes);
+                    defer projection.deinit(alloc);
+                    const filtered = try projection.encode(alloc, self.hint, &self.output);
+                    try self.inner_callback(self.inner_ctx, sequence, filtered);
+                    if (self.output.capacity > 64 * 1024) self.output.clearAndFree(alloc);
+                }
                 self.stats.matched_entries += 1;
             }
             self.stats.scanned_entries += 1;
@@ -10742,6 +10875,7 @@ fn forEachReplayLane(
         .max_matched = max_entries,
         .max_scanned = replayLaneFilterScanBudget(max_entries),
     };
+    defer filter.output.deinit(store.allocator);
     _ = forEachReplayLaneRaw(store, prefix, internal_keys.replay_all_kind, from_sequence, 0, &filter, Filter.handle) catch |err| switch (err) {
         ReplayLaneFilterStop.ReplayLaneFilterStop => {},
         else => return err,
@@ -11071,6 +11205,11 @@ test "lite native docstore prefixed runtimes isolate keys cursors and replay" {
 
     try runtime_a.appendReplayOpaque(allocator, 7, "a-replay");
     try runtime_b.appendReplayOpaque(allocator, 2, "b-replay");
+    // A stale append must not rewind this namespace's cut or charge the
+    // ledger twice for an overwritten sequence. Gaps remain legal.
+    try std.testing.expectError(error.InvalidBatchRequest, runtime_a.appendReplayOpaque(allocator, 6, "stale"));
+    try std.testing.expectError(error.InvalidBatchRequest, runtime_a.appendReplayOpaque(allocator, 7, "duplicate"));
+    try std.testing.expectError(error.InvalidBatchRequest, runtime_a.appendReplayOpaque(allocator, std.math.maxInt(u64), "overflow"));
     try std.testing.expectEqual(@as(u64, 8), runtime_a.nextReplaySequence(0));
     try std.testing.expectEqual(@as(u64, 3), runtime_b.nextReplaySequence(0));
 }
@@ -11281,12 +11420,24 @@ test "lite native docstore persists replay lanes across reopen and truncation" {
 
     const changed_doc_keys = [_][]const u8{"doc:a"};
     const deleted_doc_keys = [_][]const u8{"doc:gone"};
-    const hints = [_]change_journal_mod.TargetHint{ .full_text, .dense_vector };
+    const root = try internal_keys.artifactNamedPrefixAlloc(allocator, "doc:a", "asset", "units");
+    defer allocator.free(root);
+    const page = try internal_keys.documentUnitArtifactKeyAlloc(allocator, "doc:a", "units", "page:000001");
+    defer allocator.free(page);
+    const chunk = try internal_keys.chunkArtifactKeyAlloc(allocator, "doc:a", "chunks", 42);
+    defer allocator.free(chunk);
+    const vector = try internal_keys.embeddingArtifactKeyForDocumentAlloc(allocator, "doc:a", "dense");
+    defer allocator.free(vector);
+    const resolution = try internal_keys.resolutionArtifactKeyAlloc(allocator, "doc:a", "entities");
+    defer allocator.free(resolution);
+    const receipt = try @import("../db/artifact_reprocess_intent.zig").receiptKeyAlloc(allocator, "doc:a", "units");
+    defer allocator.free(receipt);
     const payload = try change_journal_mod.encodeRecord(allocator, .{
         .sequence = 1,
         .changed_doc_keys = changed_doc_keys[0..],
         .deleted_doc_keys = deleted_doc_keys[0..],
-        .target_hints = hints[0..],
+        .changed_artifact_keys = &.{ root, page, chunk, vector, resolution, receipt },
+        .target_hints = &replay_hints,
     });
     defer allocator.free(payload);
 
@@ -11321,6 +11472,7 @@ test "lite native docstore persists replay lanes across reopen and truncation" {
         const LaneContext = struct {
             allocator: Allocator,
             expected_hint: change_journal_mod.TargetHint,
+            expected_artifacts: []const []const u8,
             count: usize = 0,
 
             fn handle(ctx: *@This(), sequence: u64, lane_payload: []const u8) !void {
@@ -11329,19 +11481,30 @@ test "lite native docstore persists replay lanes across reopen and truncation" {
                 defer decoded.deinit();
                 try std.testing.expectEqual(@as(usize, 1), decoded.record.target_hints.len);
                 try std.testing.expectEqual(ctx.expected_hint, decoded.record.target_hints[0]);
+                try std.testing.expectEqualDeep(ctx.expected_artifacts, decoded.record.changed_artifact_keys);
                 ctx.count += 1;
             }
         };
 
-        var full_text_ctx = LaneContext{ .allocator = allocator, .expected_hint = .full_text };
-        const full_text_stats = try runtime.forEachReplayLaneFrom(replayHintOrdinal(.full_text), 1, 0, &full_text_ctx, LaneContext.handle);
-        try std.testing.expectEqual(@as(usize, 1), full_text_ctx.count);
-        try std.testing.expectEqual(@as(u64, 1), full_text_stats.last_sequence);
-
-        var dense_ctx = LaneContext{ .allocator = allocator, .expected_hint = .dense_vector };
-        const dense_stats = try runtime.forEachReplayLaneFrom(replayHintOrdinal(.dense_vector), 1, 1, &dense_ctx, LaneContext.handle);
-        try std.testing.expectEqual(@as(usize, 1), dense_ctx.count);
-        try std.testing.expectEqual(@as(u64, 1), dense_stats.last_sequence);
+        // Each consumer must see its publication metadata even when no
+        // postings changed. Page payloads stay out of all hint lanes.
+        for (replay_hints) |hint| {
+            var ctx = LaneContext{
+                .allocator = allocator,
+                .expected_hint = hint,
+                .expected_artifacts = switch (hint) {
+                    .full_text, .algebraic => &.{root},
+                    .dense_vector, .sparse_vector => &.{ root, vector },
+                    .graph => &.{ root, chunk, resolution },
+                    .resolution => &.{ root, resolution },
+                    .promotion => &.{resolution},
+                    .enrichment => &.{receipt},
+                },
+            };
+            const stats = try runtime.forEachReplayLaneFrom(replayHintOrdinal(hint), 1, @intFromBool(hint == .dense_vector), &ctx, LaneContext.handle);
+            try std.testing.expectEqual(@as(usize, 1), ctx.count);
+            try std.testing.expectEqual(@as(u64, 1), stats.last_sequence);
+        }
     }
 
     {
@@ -11369,6 +11532,78 @@ test "lite native docstore persists replay lanes across reopen and truncation" {
         const stats = try runtime.forEachReplayLaneFrom(replayHintOrdinal(.full_text), 1, 0, &empty_ctx, EmptyContext.handle);
         try std.testing.expectEqual(@as(u64, 0), stats.matched_entries);
     }
+}
+
+test "lite encrypted document store reads artifacts and exports snapshots with the mounted file key" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "owner.aflite");
+    defer a.free(path);
+    const snapshot = try testPath(a, tmp, "snapshot.aflite");
+    defer a.free(snapshot);
+    const key_path = try testPath(a, tmp, "keyring");
+    defer a.free(key_path);
+    var segment: [16 * 1024]u8 = undefined;
+    for (&segment, 0..) |*byte, i| byte.* = @truncate(i);
+    const offset = 8150;
+    const credentials = "{\"active\":\"owner\",\"keys\":[{\"id\":\"owner\",\"key\":\"abababababababababababababababababababababababababababababababab\"}]}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "keyring", .data = credentials });
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = key_path };
+    {
+        var store = try Store.createWithOptions(a, path, .{ .io = io, .file_key_provider = ring.provider(), .reclamation = .{ .enabled = false } });
+        defer store.close();
+        {
+            const peer_path = try testPath(a, tmp, "other.aflite");
+            defer a.free(peer_path);
+            var peer = try native.NativeFile.createWithIo(a, io, peer_path, .{ .file_key_provider = ring.provider() });
+            defer peer.close();
+            const shared = try native.SharedReadHandle.create(a, io, peer_path);
+            defer shared.release(io);
+            try std.testing.expectError(error.InvalidNativeKeyEnvelope, store.file.openGenerationReader(a, io, .{ .read_only = true, .internal_reader = true }, shared));
+        }
+        try tmp.dir.deleteFile(io, "keyring");
+        {
+            var txn = try store.beginWrite();
+            errdefer txn.abort();
+            try txn.put("doc", "private contents");
+            try txn.commit();
+        }
+        try store.file.putIndexCatalogRecord("index/run", &segment);
+        {
+            var txn = try store.beginRead();
+            defer txn.abort();
+            try std.testing.expectEqualStrings("private contents", try txn.get("doc"));
+        }
+        {
+            var source = try store.openArtifactSource("index/run");
+            defer source.close();
+            var bytes: [128]u8 = undefined;
+            try source.readInto(offset, &bytes);
+            try std.testing.expectEqualStrings(segment[offset..][0..bytes.len], &bytes);
+        }
+        {
+            var runtime = RuntimeStore{ .store = &store };
+            var probe = try runtime.beginAuthorityProbe();
+            defer probe.abort();
+            try std.testing.expectEqualStrings("private contents", try probe.get("doc"));
+        }
+        try std.testing.expect((try store.checkWithCancel(null)).valid);
+        _ = try store.copyStableSnapshot(snapshot, false);
+    }
+    try std.testing.expectError(error.LiteFileKeyRequired, Store.openWithOptions(a, snapshot, .{ .io = io, .read_only = true }));
+    try tmp.dir.writeFile(io, .{ .sub_path = "keyring", .data = credentials });
+    var recovered = try Store.openWithOptions(a, snapshot, .{ .io = io, .read_only = true, .file_key_provider = ring.provider() });
+    defer recovered.close();
+    var txn = try recovered.beginRead();
+    defer txn.abort();
+    try std.testing.expectEqualStrings("private contents", try txn.get("doc"));
+    var source = try recovered.openArtifactSource("index/run");
+    defer source.close();
+    var bytes: [128]u8 = undefined;
+    try source.readInto(offset, &bytes);
+    try std.testing.expectEqualStrings(segment[offset..][0..bytes.len], &bytes);
 }
 
 test "lite externally locked artifact capture publishes under its generation lease" {
@@ -15033,6 +15268,97 @@ test "lite packed document cursors read each physical bundle once per scan" {
 // a delete all land in the overlay (no checkpoint in between for most of
 // them), straddling a checkpoint boundary partway through, scanned both
 // forward and backward.
+test "lite docstore cursor reads encrypted external redo values and reports their logical lengths" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "cursor-encrypted.aflite");
+    defer a.free(path);
+    const key_path = try testPath(a, tmp, "keyring");
+    defer a.free(key_path);
+    const credentials =
+        \\{"active":"owner","keys":[{"id":"owner","key":"abababababababababababababababababababababababababababababababab"}]}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "keyring", .data = credentials });
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = key_path };
+    var store = try Store.createWithOptions(a, path, .{ .use_redo_log = true, .io = io, .file_key_provider = ring.provider(), .reclamation = .{ .enabled = false } });
+    defer store.close();
+    const large = try a.alloc(u8, 256 * 1024 + 31);
+    defer a.free(large);
+    for (large, 0..) |*byte, i| byte.* = @truncate(i);
+    {
+        var write = try store.beginWrite();
+        errdefer write.abort();
+        try write.put("a", "first");
+        try write.put("b", large);
+        try write.commit();
+    }
+    var read = try store.beginRead();
+    defer read.abort();
+    var cursor = try read.openCursor();
+    defer cursor.close();
+    try std.testing.expectEqualSlices(u8, large, (try cursor.last()).value);
+    try std.testing.expectEqualStrings("first", (try cursor.prev()).value);
+    try std.testing.expectEqualSlices(u8, large, (try cursor.next()).value);
+    var lengths = try read.openCursor();
+    defer lengths.close();
+    lengths.setLengthOnly();
+    try std.testing.expectEqualStrings("a", (try lengths.first()).key);
+    try std.testing.expectEqual(@as(usize, 5), lengths.lastValueLen());
+    const row = try lengths.next();
+    try std.testing.expectEqualStrings("b", row.key);
+    try std.testing.expectEqual(@as(usize, 0), row.value.len);
+    try std.testing.expectEqual(large.len, lengths.lastValueLen());
+    var verified = try backend_erased.cursorFrom(a, try read.openCursor());
+    defer verified.close();
+    verified.setVerifiedKeys();
+    const checked = (try verified.seekAtOrAfter("b")).?;
+    try std.testing.expectEqualStrings("b", checked.key);
+    try std.testing.expectEqual(@as(usize, 0), checked.value.len);
+}
+
+test "lite docstore cursor takes inline redo values and skips external payloads for metadata scans" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "cursor-ownership.aflite");
+    defer a.free(path);
+    var store = try Store.createWithOptions(a, path, .{ .use_redo_log = true, .io = std.testing.io });
+    defer store.close();
+    var read = try store.beginRead();
+    defer read.abort();
+    var cursor = try read.openCursor();
+    defer cursor.close();
+
+    const bytes = try a.dupe(u8, "inline bytes");
+    const inline_row = try cursor.resolveMerged(.{ .overlay = .{ .key = "a", .entry = .{ .previous_page = 0, .key = "a", .value = bytes } } }, null, .forward);
+    try std.testing.expectEqual(bytes.ptr, inline_row.value.ptr);
+    try std.testing.expectEqualStrings("inline bytes", inline_row.value);
+
+    // An absent external page proves neither metadata path reads the body.
+    // Full reads must still propagate the page error and free the candidate.
+    const external = native.CatalogEntry{ .previous_page = 0, .key = "b", .value = "", .external_value_root_page = 999999, .external_value_len = 16 * 1024 * 1024 };
+    const candidate = native.MergedCursor.Entry{ .overlay = .{ .key = "b", .entry = external } };
+    if (cursor.resolveMerged(candidate, null, .forward)) |_| return error.ExpectedMissingPage else |err| {
+        if (err == error.OutOfMemory) return err;
+    }
+    try std.testing.expectEqualStrings("inline bytes", cursor.owned_value.?);
+    cursor.setVerifiedKeys();
+    if (cursor.resolveMerged(candidate, null, .forward)) |_| return error.ExpectedMissingPage else |err| {
+        if (err == error.OutOfMemory) return err;
+    }
+    try std.testing.expectEqualStrings("inline bytes", cursor.owned_value.?);
+    cursor.setKeysOnly();
+    const key = try cursor.resolveMerged(candidate, null, .forward);
+    try std.testing.expectEqualStrings("b", key.key);
+    try std.testing.expectEqual(@as(usize, 0), key.value.len);
+    cursor.setLengthOnly();
+    const length = try cursor.resolveMerged(candidate, null, .backward);
+    try std.testing.expectEqual(@as(usize, 0), length.value.len);
+    try std.testing.expectEqual(external.external_value_len, cursor.lastValueLen());
+}
+
 test "lite docstore cursor merges the redo overlay across put, overwrite, delete and a checkpoint boundary" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -15341,7 +15667,7 @@ test "lite replay cleanup commits bounded chunks isolates namespaces and retries
     // The unscoped yielding entry point shares the same exclusive cutoff.
     try store.appendReplayOpaque(a, 0, "zero");
     try store.appendReplayOpaque(a, std.math.maxInt(u64) - 1, "penultimate");
-    // Avoid appendReplayOpaque's next-sequence metadata overflow at u64 max.
+    // A synthetic terminal key can be retired only by a wider cutoff.
     const last = internal_keys.replayEntryKey(kind, std.math.maxInt(u64));
     {
         var write = try store.beginWrite();
@@ -15730,6 +16056,45 @@ test "WS5 credit ledger matches a scan and an explicit drain restores admission 
     try expectLedgerMatchesScanForTest(&store);
 }
 
+test "lite replay preserves legacy hint indexes across admission and projection failures" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "legacy-hints.aflite");
+    defer a.free(path);
+    var store = try Store.createWithOptions(a, path, .{ .no_sync = true, .io = std.testing.io });
+    defer store.close();
+    const raw =
+        \\{"sequence":1,"target_hints":["enrichment","full_text"],"changed_doc_keys":["new"],"deleted_doc_keys":["old"]}
+    ;
+    {
+        var write = try Txn.openWriteWithPrefix(&store, "");
+        defer write.abort();
+        var denied = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        try std.testing.expectError(error.OutOfMemory, writeReplayEntries(denied.allocator(), &write, 1, raw));
+    }
+    store.setJournalCreditPolicy(3 * internal_keys.replay_key_len + raw.len, 0);
+    try store.appendReplayOpaque(a, 1, raw);
+    try expectLedgerMatchesScanForTest(&store);
+    const expected = try change_journal_mod.encodeRecord(a, .{
+        .sequence = 1,
+        .target_hints = &.{.enrichment},
+        .changed_doc_keys = &.{"new"},
+    });
+    defer a.free(expected);
+    const Context = struct {
+        expected: []const u8,
+        fn handle(ptr: *anyopaque, seq: u64, payload: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(1, seq);
+            try std.testing.expectEqualSlices(u8, self.expected, payload);
+        }
+    };
+    var ctx = Context{ .expected = expected };
+    const stats = try store.forEachReplayLaneFrom(replayHintOrdinal(.enrichment), 1, 0, &ctx, Context.handle);
+    try std.testing.expectEqual(1, stats.matched_entries);
+}
+
 test "lite replay readers propagate allocation errors before and after callbacks" {
     const a = std.testing.allocator;
     for ([_][]const u8{ "", "scope\x00" }) |prefix| {
@@ -16006,6 +16371,104 @@ test "lite transaction snapshot cache allocation failures release ownership and 
     try std.testing.expect(exhausted);
 }
 
+test "lite pending restore physical writes clear on failure and success" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "restore-physical.aflite");
+    defer a.free(path);
+    var store = try Store.createWithOptions(a, path, .{ .io = std.testing.io, .no_sync = true, .use_redo_log = true });
+    store.maintenance_start_suppressed = true;
+    defer store.close();
+    const value = try a.alloc(u8, 1024 * 1024);
+    defer a.free(value);
+    @memset(value, 'v');
+    const opts = backend_types.BatchOptions{ .unpublished_restore = true, .borrowed_input = value };
+    const baseline = store.file.test_logical_mutations.load(.monotonic);
+    {
+        var txn = try store.beginBatchWithOptions(opts);
+        errdefer txn.abort();
+        try txn.put("failed", value);
+        store.file.test_page_write_fail_after = 1;
+        defer store.file.test_page_write_fail_after = null;
+        try std.testing.expectError(error.TestPageWriteFailure, txn.commit());
+        txn.abort();
+    }
+    try std.testing.expect(!store.file.physical_restore_batch);
+    {
+        var txn = try store.beginBatchWithOptions(opts);
+        errdefer txn.abort();
+        try txn.put("large", value);
+        try txn.commit();
+    }
+    try std.testing.expect(!store.file.physical_restore_batch);
+    try std.testing.expectEqual(baseline, store.file.test_logical_mutations.load(.monotonic));
+    {
+        var txn = try store.beginWrite();
+        errdefer txn.abort();
+        try txn.put("ordinary", "ok");
+        try txn.commit();
+    }
+    try std.testing.expect(store.file.test_logical_mutations.load(.monotonic) > baseline);
+    var read = try store.beginRead();
+    defer read.abort();
+    try std.testing.expectError(error.NotFound, read.get("failed"));
+    try std.testing.expectEqualSlices(u8, value, try read.get("large"));
+    try std.testing.expectEqualStrings("ok", try read.get("ordinary"));
+}
+
+test "lite pending restore borrows only the admitted input through durable completion" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "borrow-restore.aflite");
+    defer a.free(path);
+    var budget = @import("test_allocator.zig").BudgetAllocator{ .backing = a };
+    var store = try Store.createWithOptions(budget.allocator(), path, .{ .io = std.testing.io, .no_sync = true });
+    store.maintenance_start_suppressed = true;
+    defer store.close();
+    const value = try a.alloc(u8, 1024 * 1024);
+    defer a.free(value);
+    for ([_][]const u8{ "", "\x02db/named\x00" }) |prefix| {
+        var runtime = RuntimeStore{ .store = &store, .prefix = prefix };
+        @memset(value, 'v');
+        {
+            var txn = try runtime.beginWrite();
+            defer txn.abort();
+            try txn.put("key", value);
+            try std.testing.expect((try txn.get("key")).ptr != value.ptr);
+        }
+        {
+            var txn = try runtime.beginBatchWithOptions(.{ .borrowed_input = value });
+            defer txn.abort();
+            try txn.put("key", value);
+        }
+        const staged = blk: {
+            var txn = try runtime.beginBatchWithOptions(.{ .borrowed_input = value });
+            errdefer txn.abort();
+            {
+                budget.limit = budget.live + 64 * 1024;
+                defer budget.limit = std.math.maxInt(usize);
+                try txn.put("key", value);
+                const borrowed = try txn.get("key");
+                try std.testing.expect(borrowed.ptr == value.ptr);
+                try std.testing.expectError(error.OutOfMemory, txn.put("other", value[0 .. value.len - 1]));
+                try txn.put("key", "rewrite");
+                try std.testing.expectEqual(@as(u8, 'v'), borrowed[0]);
+                try txn.put("key", value);
+            }
+            break :blk try txn.commitStaged();
+        };
+        try staged.wait();
+        @memset(value, 0);
+        var read = try runtime.beginRead();
+        defer read.abort();
+        const restored = try read.get("key");
+        try std.testing.expectEqual(value.len, restored.len);
+        try std.testing.expect(std.mem.allEqual(u8, restored, 'v'));
+    }
+}
+
 test "lite pending overwrites retain only borrowed versions" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -16056,29 +16519,34 @@ test "lite pending replacement allocation failures preserve borrowed values" {
     defer a.free(path);
     var store = try Store.createWithOptions(a, path, .{ .no_sync = true, .io = std.testing.io });
     defer store.close();
-    var exhausted = false;
-    for (0..32) |fail_index| {
-        var failing = std.testing.FailingAllocator.init(a, .{});
-        var txn = try store.beginWrite();
-        txn.allocator = failing.allocator();
-        defer txn.abort();
-        try txn.put("key", "old");
-        const borrowed = try txn.get("key");
-        failing.fail_index = failing.alloc_index + fail_index;
-        if (txn.put("key", "new")) |_| {
-            exhausted = !failing.has_induced_failure;
-        } else |err| {
-            try std.testing.expectEqual(error.OutOfMemory, err);
-            failing.fail_index = std.math.maxInt(usize);
-            failing.resize_fail_index = std.math.maxInt(usize);
-            try std.testing.expectEqualStrings("old", try txn.get("key"));
-            try txn.put("key", "new");
+    for ([_][]const u8{ "", "\x02db/named\x00" }) |prefix| {
+        var runtime = RuntimeStore{ .store = &store, .prefix = prefix };
+        var exhausted = false;
+        for (0..32) |fail_index| {
+            var failing = std.testing.FailingAllocator.init(a, .{});
+            var txn = try runtime.beginWrite();
+            txn.allocator = failing.allocator();
+            defer txn.abort();
+            try txn.put("key", "old");
+            const borrowed = try txn.get("key");
+            failing.fail_index = failing.alloc_index + fail_index;
+            if (txn.put("key", "new")) |_| {
+                exhausted = !failing.has_induced_failure;
+                // The subsequent prefixed lookup allocates its own key.
+                failing.fail_index = std.math.maxInt(usize);
+            } else |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                failing.fail_index = std.math.maxInt(usize);
+                failing.resize_fail_index = std.math.maxInt(usize);
+                try std.testing.expectEqualStrings("old", try txn.get("key"));
+                try txn.put("key", "new");
+            }
+            try std.testing.expectEqualStrings("old", borrowed);
+            try std.testing.expectEqualStrings("new", try txn.get("key"));
+            if (exhausted) break;
         }
-        try std.testing.expectEqualStrings("old", borrowed);
-        try std.testing.expectEqualStrings("new", try txn.get("key"));
-        if (exhausted) break;
+        try std.testing.expect(exhausted);
     }
-    try std.testing.expect(exhausted);
 }
 
 test "lite reclamation worker waits while online capture owns publication" {

@@ -410,6 +410,120 @@ pub const CompiledScalar = struct {
     }
 };
 
+/// Operator commands are outside transaction/session SQL. Reuse the SQL
+/// lexer and literal parser, including quoted strings and single-statement
+/// validation, without sending administrative state into the plan cache.
+pub const TenantPlacement = struct {
+    tenant: ast.Value,
+    migration: ?[]const u8 = null,
+    placement_root: ?u64 = null,
+    lookup_key: bool = false,
+    mappings: bool = false,
+    physical_id: ?u64 = null,
+    retention_seconds: ?u64 = null,
+    writer_check: bool = false,
+    maintenance_stats: bool = false,
+    worker: ?[]const u8 = null,
+    mode: ?[]const u8 = null,
+    expected: ?u64 = null,
+
+    pub fn mappingLifecycle(self: TenantPlacement) bool {
+        return self.mappings or self.retention_seconds != null or
+            (self.migration != null and std.mem.eql(u8, self.mode orelse "", "collect"));
+    }
+};
+
+fn tenantNumber(p: *Parser) Error!u64 {
+    if (!p.peek(.number)) return error.InvalidSqlSyntax;
+    const digits = p.tokens[p.pos].text;
+    for (digits) |d| if (!std.ascii.isDigit(d)) return error.InvalidSqlSyntax;
+    p.pos += 1;
+    return std.fmt.parseInt(u64, digits, 10) catch return error.InvalidSqlSyntax;
+}
+
+pub fn tenantPlacement(a: std.mem.Allocator, sql: []const u8) Error!?TenantPlacement {
+    var words = std.mem.tokenizeAny(u8, sql, " \t\r\n");
+    const first = words.next() orelse return null;
+    const alter = std.ascii.eqlIgnoreCase(first, "ALTER");
+    if ((!alter and !std.ascii.eqlIgnoreCase(first, "SHOW")) or !std.ascii.eqlIgnoreCase(words.next() orelse return null, "TENANT")) return null;
+    if (sql.len > 4096) return error.SqlLimitExceeded;
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const lexed = lexer.tokenizeBoundedDiagnosticControlledAlloc(scratch.allocator(), sql, 20, null) catch return error.InvalidSqlSyntax;
+    const tokens = switch (lexed) {
+        .tokens => |list| list.items,
+        .diagnostic => return error.InvalidSqlSyntax,
+    };
+    var diagnostic: Diagnostic = .{};
+    var p: Parser = .{ .alloc = a, .source = sql, .tokens = tokens, .limits = .{ .max_parameters = 2 }, .diagnostic = &diagnostic, .control = null };
+    if (!p.ddlWord(first) or !p.ddlWord("TENANT")) return null;
+    if (!alter and p.ddlWord("MAINTENANCE")) {
+        _ = p.take(.semicolon);
+        if (p.pos != tokens.len) return error.InvalidSqlSyntax;
+        return .{ .tenant = .null, .maintenance_stats = true };
+    }
+    if (!alter and p.ddlWord("WRITER")) {
+        if (!p.ddlWord("ON")) return error.InvalidSqlSyntax;
+        const table = try p.identifier();
+        _ = p.take(.semicolon);
+        if (p.pos != tokens.len) return error.InvalidSqlSyntax;
+        return .{ .tenant = .null, .migration = table, .writer_check = true };
+    }
+    if (!p.peek(.string) and !p.peek(.placeholder)) return null;
+    var result: TenantPlacement = .{ .tenant = try p.value() };
+    if (result.tenant == .parameter and result.tenant.parameter != 1) return error.InvalidSqlParameter;
+    if (alter and !p.keyword(.set)) return error.InvalidSqlSyntax;
+    if (p.ddlWord("MIGRATION")) {
+        if (!p.ddlWord("ON")) return error.InvalidSqlSyntax;
+        result.migration = try p.identifier();
+        if (!alter and (p.ddlWord("KEY") or blk: {
+            result.mappings = p.ddlWord("MAPPINGS");
+            break :blk result.mappings;
+        })) {
+            if (result.tenant != .parameter or !p.peek(.placeholder) or (try p.value()).parameter != 2) return error.InvalidSqlSyntax;
+            result.lookup_key = !result.mappings;
+        }
+    } else {
+        if (!p.ddlWord("PLACEMENT")) return error.InvalidSqlSyntax;
+        if (!alter and p.ddlWord("AT")) {
+            result.placement_root = try tenantNumber(&p);
+            if (result.placement_root.? == 0) return error.InvalidSqlSyntax;
+        }
+    }
+    if (alter) {
+        try p.expect(.eq);
+        if (!p.peek(.string)) return error.InvalidSqlSyntax;
+        result.mode = (try p.value()).string;
+        if (result.migration != null and p.ddlWord("USING")) {
+            if (!p.peek(.string)) return error.InvalidSqlSyntax;
+            result.worker = (try p.value()).string;
+        }
+    }
+    const ack = alter and result.migration != null and std.mem.eql(u8, result.mode.?, "acknowledged");
+    if (ack) {
+        if (!p.ddlWord("RETAIN")) return error.InvalidSqlSyntax;
+        result.retention_seconds = try tenantNumber(&p);
+        if (result.retention_seconds.? == 0) return error.InvalidSqlSyntax;
+    }
+    const lifecycle = result.mappingLifecycle();
+    if (lifecycle and result.worker != null) return error.InvalidSqlSyntax;
+    if ((lifecycle or (alter and result.migration != null)) and p.ddlWord("AT")) {
+        result.physical_id = try tenantNumber(&p);
+        if (result.physical_id.? == 0) return error.InvalidSqlSyntax;
+    } else if (lifecycle) {
+        return error.InvalidSqlSyntax;
+    }
+    if ((alter or lifecycle) and p.ddlWord("IF")) {
+        if (!p.ddlWord("GENERATION")) return error.InvalidSqlSyntax;
+        result.expected = try tenantNumber(&p);
+    } else if (result.physical_id != null) {
+        return error.InvalidSqlSyntax;
+    }
+    _ = p.take(.semicolon);
+    if (p.pos != tokens.len) return error.InvalidSqlSyntax;
+    return result;
+}
+
 pub fn compileScalar(allocator: std.mem.Allocator, sql: []const u8, limits: Limits) Error!CompiledScalar {
     return compileScalarControlled(allocator, sql, limits, null);
 }
@@ -1660,7 +1774,7 @@ const Parser = struct {
             },
             else => return err,
         };
-        if (self.pos < self.tokens.len and self.tokens[self.pos].kind != .semicolon and !self.tokens[self.pos].isKeyword(.order) and !self.tokens[self.pos].isKeyword(.limit) and !self.tokens[self.pos].isKeyword(.offset) and !self.tokens[self.pos].isKeyword(.fetch) and !self.tokens[self.pos].isKeyword(.returning) and !self.tokens[self.pos].isKeyword(.@"for")) {
+        if (self.pos < self.tokens.len and self.tokens[self.pos].kind != .semicolon and !self.tokens[self.pos].isKeyword(.group) and !self.tokens[self.pos].isKeyword(.order) and !self.tokens[self.pos].isKeyword(.limit) and !self.tokens[self.pos].isKeyword(.offset) and !self.tokens[self.pos].isKeyword(.fetch) and !self.tokens[self.pos].isKeyword(.returning) and !self.tokens[self.pos].isKeyword(.@"for")) {
             self.pos = start;
             const expression = try self.scalar(0, 0);
             try self.checkScalarDepth(expression, 0);
@@ -2273,7 +2387,8 @@ const Parser = struct {
             };
             return self.relationNode(.{ .derived = .{ .query = materialized, .alias = alias, .lateral = true } });
         }
-        if (name_value.database == null and (name_value.namespace == null or std.mem.eql(u8, name_value.namespace.?, "pg_catalog")) and std.mem.eql(u8, name_value.table, "unnest") and self.take(.lparen)) {
+        const armor_headers = name_value.namespace == null and std.mem.eql(u8, name_value.table, "pgp_armor_headers");
+        if (name_value.database == null and (name_value.namespace == null or std.mem.eql(u8, name_value.namespace.?, "pg_catalog")) and (armor_headers or std.mem.eql(u8, name_value.table, "unnest")) and self.take(.lparen)) {
             var args: std.ArrayList(*const ast.Scalar) = .empty;
             while (true) {
                 try args.append(self.alloc, try self.scalar(0, 0));
@@ -2293,7 +2408,7 @@ const Parser = struct {
                 }
                 try self.expect(.rparen);
             }
-            return self.relationNode(.{ .unnest = .{ .args = try args.toOwnedSlice(self.alloc), .alias = alias, .columns = try columns.toOwnedSlice(self.alloc), .ordinality = ordinality, .qualified = name_value.namespace != null } });
+            return self.relationNode(.{ .unnest = .{ .armor_headers = armor_headers, .args = try args.toOwnedSlice(self.alloc), .alias = alias orelse if (armor_headers) "pgp_armor_headers" else null, .columns = try columns.toOwnedSlice(self.alloc), .ordinality = ordinality, .qualified = name_value.namespace != null } });
         }
         if (name_value.database == null and (name_value.namespace == null or std.mem.eql(u8, name_value.namespace.?, "pg_catalog")) and std.mem.eql(u8, name_value.table, "generate_series") and self.take(.lparen))
             return self.integerSeries(lateral);
@@ -3259,6 +3374,8 @@ const Parser = struct {
         const document = try self.documentTableOptions(columns.items.len, constraints.items.len);
         const on_commit = try self.onCommitClause();
         const tablespace = if (self.keyword(.tablespace)) try self.identifier() else null;
+        if (document.managed != null and (if_not_exists or like_tables.items.len != 0 or partition_by != null or on_commit != null or tablespace != null))
+            return self.fail(error.UnsupportedSqlShape, "protected table creation requires a fresh permanent table");
         const document_definition = try self.documentTableSchemas(document);
         var has_primary = false;
         for (constraints.items) |constraint| if (constraint == .add_unique and constraint.add_unique.primary) {
@@ -3275,7 +3392,7 @@ const Parser = struct {
         };
         try self.normalizeUniqueConstraints(&constraints);
         try self.disambiguateGeneratedConstraintLabels(constraints.items);
-        return .{ .partition_by = partition_by, .table = table, .columns = try columns.toOwnedSlice(self.alloc), .constraints = try constraints.toOwnedSlice(self.alloc), .like_tables = try like_tables.toOwnedSlice(self.alloc), .if_not_exists = if_not_exists, .tablespace = tablespace, .document = document_definition, .on_commit = on_commit };
+        return .{ .partition_by = partition_by, .table = table, .columns = try columns.toOwnedSlice(self.alloc), .constraints = try constraints.toOwnedSlice(self.alloc), .like_tables = try like_tables.toOwnedSlice(self.alloc), .if_not_exists = if_not_exists, .tablespace = tablespace, .document = document_definition, .managed_encryption = document.managed, .on_commit = on_commit };
     }
 
     fn partitionBound(self: *Parser) Error!ast.PartitionBound {
@@ -3294,19 +3411,24 @@ const Parser = struct {
         return .{ .lower = lower, .upper = try self.partitionBound() };
     }
 
-    const DocumentOptions = struct { enabled: bool = false, default_type: ?[]const u8 = null, enforce_types: bool = false };
+    const DocumentOptions = struct { enabled: bool = false, default_type: ?[]const u8 = null, enforce_types: bool = false, managed: ?ast.ManagedEncryption = null };
 
     fn documentTableOptions(self: *Parser, columns: usize, constraints: usize) Error!DocumentOptions {
         var result: DocumentOptions = .{};
         if (!self.keyword(.with)) return result;
         try self.expect(.lparen);
-        var seen: u3 = 0;
+        const Mode = enum { document, protected_document, protected_relational };
+        var mode: ?Mode = null;
+        var grants: ?[]const u8 = null;
+        var primary_policy: ?[16]u8 = null;
+        var enrollment_id: ?[16]u8 = null;
+        var seen: u6 = 0;
         while (true) {
             try self.node();
             if (!self.ddlWord("antfly")) return self.fail(error.UnsupportedSqlShape, "unknown CREATE TABLE storage option namespace");
             try self.expect(.dot);
             const option = try self.identifier();
-            const bit: u3 = if (std.mem.eql(u8, option, "storage_mode")) 1 else if (std.mem.eql(u8, option, "default_type")) 2 else if (std.mem.eql(u8, option, "enforce_types")) 4 else return self.fail(error.UnsupportedSqlShape, "unknown Antfly table option");
+            const bit: u6 = if (std.mem.eql(u8, option, "storage_mode")) 1 else if (std.mem.eql(u8, option, "default_type")) 2 else if (std.mem.eql(u8, option, "enforce_types")) 4 else if (std.mem.eql(u8, option, "managed_encryption")) 8 else if (std.mem.eql(u8, option, "primary_key_policy")) 16 else if (std.mem.eql(u8, option, "enrollment_id")) 32 else return self.fail(error.UnsupportedSqlShape, "unknown Antfly table option");
             if (seen & bit != 0) return self.fail(error.SqlInvalidParameterValue, "duplicate Antfly table option");
             seen |= bit;
             try self.expect(.eq);
@@ -3316,17 +3438,44 @@ const Parser = struct {
                 if (!self.peek(.string)) return self.fail(error.InvalidSqlSyntax, "Antfly table option requires a string");
                 const value_ = self.tokens[self.pos].text;
                 self.pos += 1;
-                if (bit == 1) {
-                    if (!std.mem.eql(u8, value_, "document")) return self.fail(error.UnsupportedSqlShape, "explicit Antfly storage options require document mode");
-                    result.enabled = true;
-                } else result.default_type = try self.alloc.dupe(u8, value_);
+                switch (bit) {
+                    1 => mode = std.meta.stringToEnum(Mode, value_) orelse return self.fail(error.UnsupportedSqlShape, "unsupported Antfly table storage mode"),
+                    2 => result.default_type = try self.alloc.dupe(u8, value_),
+                    16 => primary_policy = try self.managedTableId(value_),
+                    32 => enrollment_id = try self.managedTableId(value_),
+                    8 => grants = try self.alloc.dupe(u8, value_),
+                    else => unreachable,
+                }
             }
             if (!self.take(.comma)) break;
         }
         try self.expect(.rparen);
-        if (!result.enabled) return self.fail(error.InvalidSqlSyntax, "document options require antfly.storage_mode = 'document'");
+        const selected = mode orelse return self.fail(error.InvalidSqlSyntax, "Antfly table options require an explicit storage mode");
+        if (selected != .document) {
+            if (seen & 6 != 0 or constraints != 0 or (selected == .protected_document and columns != 0)) return self.fail(error.UnsupportedSqlShape, "unsupported protected table definition");
+            if ((primary_policy == null) != (enrollment_id == null))
+                return self.fail(error.SqlInvalidParameterValue, "cluster enrollment requires both antfly.primary_key_policy and antfly.enrollment_id");
+            result.managed = .{
+                .relational = selected == .protected_relational,
+                .grants_json = grants orelse return self.fail(error.InvalidSqlSyntax, "protected tables require antfly.managed_encryption"),
+                .cluster = if (primary_policy) |policy| .{ .primary_policy = policy, .enrollment_id = enrollment_id.? } else null,
+            };
+            return result;
+        }
+        if (grants != null or primary_policy != null or enrollment_id != null) return self.fail(error.UnsupportedSqlShape, "managed encryption requires a protected table owner");
+        result.enabled = true;
         if (columns != 0 or constraints != 0) return self.fail(error.UnsupportedSqlShape, "document tables declare DOCUMENT SCHEMA rather than SQL row columns or constraints");
         return result;
+    }
+
+    fn managedTableId(self: *Parser, encoded: []const u8) Error![16]u8 {
+        var id: [16]u8 = undefined;
+        if (encoded.len != 32) return self.fail(error.SqlInvalidParameterValue, "managed table IDs require 32 lowercase hexadecimal digits");
+        for (encoded) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f'))
+            return self.fail(error.SqlInvalidParameterValue, "managed table IDs require 32 lowercase hexadecimal digits");
+        _ = std.fmt.hexToBytes(&id, encoded) catch return self.fail(error.SqlInvalidParameterValue, "invalid managed table ID");
+        if (std.mem.allEqual(u8, &id, 0)) return self.fail(error.SqlInvalidParameterValue, "managed table IDs must be nonzero");
+        return id;
     }
 
     fn documentTableSchemas(self: *Parser, options: DocumentOptions) Error!?*const ast.DocumentTable {
@@ -5735,6 +5884,7 @@ const Parser = struct {
                 if (self.tableAsAhead()) return .{ .catalog_ddl = (try self.populationDdl(.create_table_as, persistence)).ddl() };
                 var create = try self.createTable();
                 create.persistence = persistence;
+                if (create.managed_encryption != null and persistence != .permanent) return self.fail(error.UnsupportedSqlShape, "protected table creation requires permanent storage");
                 if (create.on_commit != null and persistence != .temporary) return self.fail(error.SqlInvalidTableDefinition, "ON COMMIT can only be used on temporary tables");
                 return .{ .create_table = create };
             }
@@ -5807,6 +5957,33 @@ const Parser = struct {
             if (self.keyword(.table)) {
                 _ = self.keyword(.only);
                 const target = try self.name();
+                const after_target = self.pos;
+                if (self.keyword(.set) and self.ddlWord("TENANT")) {
+                    if (!self.ddlWord("KEY")) return self.fail(error.InvalidSqlSyntax, "SET TENANT requires KEY");
+                    try self.expect(.lparen);
+                    const column = try self.identifier();
+                    try self.expect(.rparen);
+                    if (column.len == 0 or column.len > 63 or std.mem.eql(u8, column, "_id"))
+                        return self.fail(error.InvalidSqlSyntax, "tenant key requires a user column");
+                    for (column, 0..) |c, i| if (c != '_' and !std.ascii.isLower(c) and !(i > 0 and std.ascii.isDigit(c)))
+                        return self.fail(error.InvalidSqlSyntax, "invalid tenant key column");
+                    const claim = try self.scalarNode(.{ .literal = .{ .string = "tenant_id" } });
+                    const tenant = try self.scalarNode(.{ .call = .{ .name = "auth_attribute", .args = try self.alloc.dupe(*const ast.Scalar, &.{claim}) } });
+                    const guard = try self.scalarNode(.{ .binary = .{ .op = .eq, .left = try self.scalarNode(.{ .column = column }), .right = tenant } });
+                    return .{ .policy_ddl = .{
+                        .action = .create,
+                        .tenant_key = column,
+                        .for_migration = if (self.ddlWord("FOR")) if (self.ddlWord("MIGRATION")) true else return self.fail(error.InvalidSqlSyntax, "expected FOR MIGRATION") else false,
+                        .name = "antfly_tenant_key",
+                        .table = target,
+                        .permissive = false,
+                        .using_specified = true,
+                        .using = guard,
+                        .check_specified = true,
+                        .with_check = guard,
+                    } };
+                }
+                self.pos = after_target;
                 const change: ?@FieldType(ast.PolicyDdl, "action") = if (self.ddlWord("ENABLE")) .enable else if (self.ddlWord("DISABLE")) .disable else null;
                 if (change) |action| {
                     if (!self.ddlWord("ROW") or !self.ddlWord("LEVEL") or !self.ddlWord("SECURITY"))
@@ -6194,6 +6371,74 @@ test "constraint name provenance distinguishes explicit identifiers from generat
     var altered = try compile(std.testing.allocator, "ALTER TABLE t ADD CONSTRAINT sql_unique_0 UNIQUE (email)", .{});
     defer altered.deinit();
     try std.testing.expect(altered.statement.catalog_ddl.schema_change.?.generatedConstraintName() == null);
+}
+
+test "tenant SQL declarations lower to one boundary and a bounded control request" {
+    var key = try compile(std.testing.allocator, "ALTER TABLE public.accounts SET TENANT KEY (org)", .{});
+    defer key.deinit();
+    const policy = key.statement.policy_ddl;
+    try std.testing.expect(!policy.for_migration);
+    var barrier = try compile(std.testing.allocator, "ALTER TABLE accounts SET TENANT KEY (org) FOR MIGRATION", .{});
+    defer barrier.deinit();
+    try std.testing.expect(barrier.statement.policy_ddl.for_migration);
+    try std.testing.expectEqualStrings("org", policy.tenant_key.?);
+    try std.testing.expect(!policy.permissive and policy.command == .all and policy.using.? == policy.with_check.?);
+    try std.testing.expectEqualStrings("org", policy.using.?.binary.left.column);
+    try std.testing.expectEqualStrings("auth_attribute", policy.using.?.binary.right.call.name);
+    try std.testing.expectEqualStrings("tenant_id", policy.using.?.binary.right.call.args[0].literal.string);
+    if (compile(std.testing.allocator, "ALTER TABLE accounts SET ENABLE ROW LEVEL SECURITY", .{})) |invalid| {
+        var parsed = invalid;
+        defer parsed.deinit();
+        return error.TestUnexpectedResult;
+    } else |err| try std.testing.expect(err == error.InvalidSqlSyntax or err == error.UnsupportedSqlShape);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const move = (try tenantPlacement(a, "alter tenant 'O''Neill' set placement = 'automatic' IF GENERATION 18446744073709551615;")).?;
+    try std.testing.expectEqualStrings("O'Neill", move.tenant.string);
+    try std.testing.expectEqualStrings("automatic", move.mode.?);
+    try std.testing.expectEqual(std.math.maxInt(u64), move.expected.?);
+    const migrate = (try tenantPlacement(a, "ALTER TENANT $1 SET MIGRATION ON \"docs\" = 'running' USING 'basic:worker' IF GENERATION 3;")).?;
+    try std.testing.expectEqualStrings("docs", migrate.migration.?);
+    const pinned = (try tenantPlacement(a, "ALTER TENANT $1 SET MIGRATION ON docs = 'running_mapped' USING 'basic:worker' AT 18446744073709551615 IF GENERATION 0;")).?;
+    try std.testing.expect(pinned.physical_id == std.math.maxInt(u64) and pinned.expected == 0);
+    try std.testing.expectEqualStrings("basic:worker", pinned.worker.?);
+    const cancel = (try tenantPlacement(a, "ALTER TENANT $1 SET MIGRATION ON docs = 'canceled' AT 72 IF GENERATION 2")).?;
+    try std.testing.expect(cancel.physical_id == 72 and cancel.expected == 2 and cancel.worker == null);
+    const lookup = (try tenantPlacement(a, "SHOW TENANT $1 MIGRATION ON docs KEY $2")).?;
+    try std.testing.expect(lookup.lookup_key);
+    const page = (try tenantPlacement(a, "SHOW TENANT $1 MIGRATION ON docs MAPPINGS $2 AT 72 IF GENERATION 2;")).?;
+    try std.testing.expect(page.mappings and page.expected == 2 and page.physical_id == 72);
+    const ack = (try tenantPlacement(a, "ALTER TENANT $1 SET MIGRATION ON docs = 'acknowledged' RETAIN 3600 AT 72 IF GENERATION 2;")).?;
+    try std.testing.expectEqual(3600, ack.retention_seconds.?);
+    try std.testing.expectError(error.InvalidSqlSyntax, tenantPlacement(a, "ALTER TENANT $1 SET MIGRATION ON docs = 'collect' AT 72"));
+    try std.testing.expectError(error.InvalidSqlSyntax, tenantPlacement(a, "ALTER TENANT $1 SET MIGRATION ON docs = 'acknowledged' RETAIN 0 AT 72 IF GENERATION 1"));
+    try std.testing.expect((try tenantPlacement(a, "SHOW TENANT MAINTENANCE;")).?.maintenance_stats);
+    try std.testing.expectError(error.InvalidSqlSyntax, tenantPlacement(a, "SHOW TENANT MAINTENANCE extra"));
+    try std.testing.expect((try tenantPlacement(a, "SHOW TENANT WRITER ON docs")).?.writer_check);
+    try std.testing.expectError(error.InvalidSqlSyntax, tenantPlacement(a, "SHOW TENANT $1 MIGRATION ON docs KEY $1"));
+    try std.testing.expectEqualStrings("basic:worker", migrate.worker.?);
+    try std.testing.expectEqual(3, migrate.expected.?);
+    const show = (try tenantPlacement(a, "SHOW TENANT $1 PLACEMENT")).?;
+    try std.testing.expect(show.tenant.parameter == 1 and show.mode == null and show.placement_root == null);
+    const scoped = (try tenantPlacement(a, "SHOW TENANT $1 PLACEMENT AT 18446744073709551615;")).?;
+    try std.testing.expectEqual(std.math.maxInt(u64), scoped.placement_root.?);
+    try std.testing.expect(try tenantPlacement(a, "SHOW TENANT MIGRATION FENCE $1 ON $2") == null);
+    for ([_][]const u8{
+        "ALTER TENANT $1 SET PLACEMENT = 'shared'; SELECT 1",
+        "ALTER TENANT $1 SET PLACEMENT = 'shared' IF GENERATION -1",
+        "ALTER TENANT $1 SET PLACEMENT = 'shared' IF GENERATION 18446744073709551616",
+        "SHOW TENANT $1 PLACEMENT extra",
+        "SHOW TENANT $1 PLACEMENT AT 0",
+        "SHOW TENANT $1 PLACEMENT AT 1 IF GENERATION 2",
+        "ALTER TENANT $1 SET PLACEMENT = 'shared' AT 1",
+        "ALTER TENANT $1 SET MIGRATION ON docs = 'canceled' AT 1",
+        "ALTER TENANT $1 SET MIGRATION ON docs = 'running' AT 0 IF GENERATION 0",
+        "ALTER TENANT $1 SET MIGRATION ON docs = 'collect' USING 'basic:copy' AT 1 IF GENERATION 1",
+        "SHOW TENANT $1 MIGRATION ON docs AT 1 IF GENERATION 0",
+        "ALTER TENANT $1 SET PLACEMENT = 'observe' USING 'basic:a'",
+        "SHOW TENANT $1 MIGRATION ON a; DELETE FROM a",
+    }) |bad| try std.testing.expectError(error.InvalidSqlSyntax, tenantPlacement(a, bad));
 }
 
 test "policy DDL parses draft definitions and never accepts publication commands" {
@@ -6585,6 +6830,18 @@ test "compiler bounds resources and validates parameters and numbers" {
         try std.testing.expect(exact.statement.select.columns[0].expression.?.literal == .numeric);
     }
     try std.testing.expectError(error.DuplicateSqlAssignment, compile(std.testing.allocator, "UPDATE t SET x=1,X=2", .{}));
+}
+
+test "compiler preserves simple WHERE filters before GROUP BY" {
+    var simple = try compile(std.testing.allocator, "SELECT count(*) FROM t WHERE visits > 0 AND active IS NOT NULL GROUP BY notes", .{});
+    defer simple.deinit();
+    const query = simple.statement.select;
+    try std.testing.expect(query.predicate.?.* == .conjunction);
+    try std.testing.expectEqualStrings("visits", query.predicate.?.conjunction.left.comparison.field);
+    try std.testing.expectEqualStrings("notes", query.group_by[0].column);
+    var complex = try compile(std.testing.allocator, "SELECT count(*) FROM t WHERE visits + 1 > 0 GROUP BY notes", .{});
+    defer complex.deinit();
+    try std.testing.expect(complex.statement.select.predicate.?.* == .scalar);
 }
 
 test "compiler DDL literal defaults and count" {

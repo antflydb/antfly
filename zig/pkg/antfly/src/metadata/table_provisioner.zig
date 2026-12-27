@@ -22,6 +22,7 @@ const common_config = @import("antfly_local_sources").common_config;
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const metadata_api = @import("api.zig");
 const table_manager = @import("table_manager.zig");
+const RestoreReadiness = @import("restore_readiness.zig");
 const raft_catalog = @import("../raft/storage/catalog.zig");
 const backup_restore = @import("../raft/storage/backup_restore.zig");
 const raft_reconciler = @import("../raft/reconciler.zig");
@@ -158,6 +159,10 @@ pub fn provisioningFingerprint(
         hasher.update(&range.restore_admission_fingerprint);
         hasher.update(std.mem.asBytes(&table.table_id));
         hashBytes(&hasher, table.name);
+        if (table.storage.primary_key_policy_id) |id| {
+            hashBytes(&hasher, "managed-primary-key-policy-v1");
+            hashBytes(&hasher, &id.bytes);
+        }
         if (table.storage.dense_embeddings != .primary_lsm) hashBytes(&hasher, @tagName(table.storage.dense_embeddings));
         hashBytes(&hasher, table.schema_json);
         hashBytes(&hasher, table.read_schema_json);
@@ -199,6 +204,7 @@ pub fn reconcileReplicaRootWithOptions(
         if (group_id == metadata_group_id) continue;
         const range = findRange(ranges, group_id) orelse continue;
         const table = findTable(tables, range.table_id) orelse continue;
+        try table.storage.requireServerPrimaryAvailable();
         summary.groups_considered += 1;
 
         const path = try groupDbPathFromReplicaRoot(alloc, replica_root_dir, group_id);
@@ -319,6 +325,7 @@ pub fn collectLocalSchemaProgressWithOptions(
         const range = findRange(ranges, group_id) orelse continue;
         const table = findTable(tables, range.table_id) orelse continue;
         if (table.read_schema_json.len == 0) continue;
+        try table.storage.requireServerPrimaryAvailable();
 
         const version = try schemaVersion(alloc, table.schema_json);
         const read_version = try schemaVersion(alloc, table.read_schema_json);
@@ -408,10 +415,30 @@ pub fn collectLocalSchemaProgressFromRuntime(
     ranges: []const table_manager.RangeRecord,
     stores: []const table_manager.StoreRecord,
 ) ![]table_manager.SchemaProgressRecord {
+    return (try runtimeSchemaProgressDelta(alloc, local_node_id, hosted_group_ids, tables, ranges, stores, &.{})).records;
+}
+
+pub const RuntimeSchemaProgress = struct {
+    records: []table_manager.SchemaProgressRecord,
+    needs_refresh: bool = false,
+};
+
+/// A missing or opening local range needs another observation even if no
+/// further writes arrive. A replicated acknowledgement for this host and
+/// schema version discharges that obligation until the catalog changes.
+pub fn runtimeSchemaProgressDelta(
+    alloc: std.mem.Allocator,
+    local_node_id: u64,
+    hosted_group_ids: []const u64,
+    tables: []const table_manager.TableRecord,
+    ranges: []const table_manager.RangeRecord,
+    stores: []const table_manager.StoreRecord,
+    acknowledged: []const table_manager.SchemaProgressRecord,
+) !RuntimeSchemaProgress {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    const State = struct { version: u32, read_version: u32, target_full_text: bool, hosted: usize = 0, ready: bool = true };
+    const State = struct { version: u32, read_version: u32, target_full_text: bool, hosted: usize = 0, ready: bool = true, acknowledged: bool = false };
     var states: std.AutoHashMapUnmanaged(u64, State) = .empty;
     for (tables) |table| {
         if (table.read_schema_json.len == 0) continue;
@@ -422,7 +449,12 @@ pub fn collectLocalSchemaProgressFromRuntime(
             .target_full_text = try hasVersionedFullTextIndex(a, table.indexes_json, version),
         });
     }
-    if (states.count() == 0) return alloc.alloc(table_manager.SchemaProgressRecord, 0);
+    if (states.count() == 0) return .{ .records = &.{} };
+    for (acknowledged) |record| {
+        if (record.node_id != local_node_id) continue;
+        const state = states.getPtr(record.table_id) orelse continue;
+        state.acknowledged = record.schema_version == state.version;
+    }
     var ranges_by_group: std.AutoHashMapUnmanaged(u64, table_manager.RangeRecord) = .empty;
     for (ranges) |range| {
         const entry = try ranges_by_group.getOrPut(a, range.group_id);
@@ -449,9 +481,15 @@ pub fn collectLocalSchemaProgressFromRuntime(
     }
     var out: std.ArrayListUnmanaged(table_manager.SchemaProgressRecord) = .empty;
     errdefer out.deinit(alloc);
+    var pending = false;
     var entries = states.iterator();
     while (entries.next()) |entry| {
-        if (entry.value_ptr.hosted != 0 and entry.value_ptr.ready) try out.append(alloc, .{
+        if (entry.value_ptr.hosted == 0 or entry.value_ptr.acknowledged) continue;
+        if (!entry.value_ptr.ready) {
+            pending = true;
+            continue;
+        }
+        try out.append(alloc, .{
             .table_id = entry.key_ptr.*,
             .node_id = local_node_id,
             .schema_version = entry.value_ptr.version,
@@ -462,7 +500,7 @@ pub fn collectLocalSchemaProgressFromRuntime(
             return x.table_id < y.table_id or (x.table_id == y.table_id and x.node_id < y.node_id);
         }
     }.lessThan);
-    return out.toOwnedSlice(alloc);
+    return .{ .records = try out.toOwnedSlice(alloc), .needs_refresh = pending };
 }
 
 // Benchmark oracle for the former repeated-scan collector.
@@ -644,14 +682,17 @@ fn collectLocalRestoreProgressFromSources(
         out.deinit(alloc);
     }
 
+    var restores = try RestoreReadiness.init(alloc, tables, ranges);
+    defer restores.deinit();
+    if (restores.active.count() == 0) return &.{};
     for (hosted_group_ids) |group_id| {
         if (group_id == metadata_group_id) continue;
-        const range = findRange(ranges, group_id) orelse continue;
-        const table = findTable(tables, range.table_id) orelse continue;
-        const restore = resolveRestoreIntent(range, table) orelse continue;
+        const owner = restores.active.getPtr(group_id) orelse continue;
+        const restore = resolveRestoreIntent(owner.range.*) orelse continue;
+        try owner.table.storage.requireServerPrimaryAvailable();
 
         var state: restore_state_contract.State = if (options.shard_db_adapter) |adapter|
-            (try adapter.restoreState(alloc, table.name, group_id)) orelse continue
+            (try adapter.restoreState(alloc, owner.table_name, group_id)) orelse continue
         else state: {
             if (comptime control_only_storage_sources) return error.StorageKernelOwnerUnavailable;
             const io = options.shared_io orelse return error.StorageKernelOwnerUnavailable;
@@ -690,7 +731,7 @@ fn collectLocalRestoreProgressFromSources(
             const progress_location = try alloc.dupe(u8, restore.location);
             errdefer alloc.free(progress_location);
             break :blk .{
-                .table_id = table.table_id,
+                .table_id = owner.range.table_id,
                 .node_id = local_node_id,
                 .group_id = group_id,
                 .backup_id = progress_backup_id,
@@ -766,7 +807,8 @@ pub fn applyRestoreIntentIfNeededWithRuntime(
     open_options: backups_api.OpenOptions,
     backend_runtime: ?*db_mod.background_runtime.BackendRuntime,
 ) !void {
-    const restore = resolveRestoreIntent(range, table) orelse return;
+    try table.storage.requireServerPrimaryAvailable();
+    const restore = resolveRestoreIntent(range) orelse return;
     try backup_restore.applyRestoreSnapshotToPathWithOptions(alloc, path, group_id, .{
         .backup_id = restore.backup_id,
         .artifact_backup_id = restore.artifact_backup_id,
@@ -789,11 +831,8 @@ pub fn applyRestoreIntentIfNeededWithRuntime(
     });
 }
 
-fn resolveRestoreIntent(
-    range: table_manager.RangeRecord,
-    table: table_manager.TableRecord,
-) ?RestoreIntentSource {
-    if (range.restore_backup_id.len > 0 and range.restore_location.len > 0) {
+fn resolveRestoreIntent(range: table_manager.RangeRecord) ?RestoreIntentSource {
+    if (RestoreReadiness.activeRange(&range)) {
         return .{
             .backup_id = range.restore_backup_id,
             .artifact_backup_id = range.restore_artifact_backup_id,
@@ -806,7 +845,6 @@ fn resolveRestoreIntent(
             .native_manifest_sha256 = range.restore_native_manifest_sha256,
         };
     }
-    _ = table;
     return null;
 }
 
@@ -989,6 +1027,13 @@ fn findLocalRuntimeStatus(
         }
     }
     return null;
+}
+
+pub fn runtimeReadyForSchemaMigration(alloc: std.mem.Allocator, table: table_manager.TableRecord, range: table_manager.RangeRecord, runtime: table_manager.RuntimeGroupStatusReport) !bool {
+    const version = try schemaVersion(alloc, table.schema_json);
+    const read_version = try schemaVersion(alloc, table.read_schema_json);
+    return runtime.schema_epoch == version and runtime.target_observation_complete and
+        runtimeHasReadySchemaVersionIndex(runtime, range, version, read_version, try hasVersionedFullTextIndex(alloc, table.indexes_json, version));
 }
 
 fn runtimeHasReadySchemaVersionIndex(
@@ -1479,29 +1524,30 @@ fn implementationTests() type {
                 .runtime_statuses = runtimes[0..1],
             }};
 
-            const partial = try collectLocalSchemaProgressFromRuntime(
-                std.testing.allocator,
-                3,
-                &hosted,
-                &tables,
-                &ranges,
-                &stores,
-            );
-            defer std.testing.allocator.free(partial);
-            try std.testing.expectEqual(@as(usize, 0), partial.len);
+            const stale = [_]table_manager.SchemaProgressRecord{
+                .{ .table_id = 11, .node_id = 3, .schema_version = 0 },
+                .{ .table_id = 11, .node_id = 4, .schema_version = 1 },
+            };
+            const partial = try runtimeSchemaProgressDelta(std.testing.allocator, 3, &hosted, &tables, &ranges, &stores, &stale);
+            defer std.testing.allocator.free(partial.records);
+            try std.testing.expectEqual(@as(usize, 0), partial.records.len);
+            try std.testing.expect(partial.needs_refresh);
+            const remote = try runtimeSchemaProgressDelta(std.testing.allocator, 3, &.{99}, &tables, &ranges, &stores, &.{});
+            defer std.testing.allocator.free(remote.records);
+            try std.testing.expect(!remote.needs_refresh);
 
             stores[0].runtime_statuses = &runtimes;
-            const complete = try collectLocalSchemaProgressFromRuntime(
-                std.testing.allocator,
-                3,
-                &hosted,
-                &tables,
-                &ranges,
-                &stores,
-            );
-            defer std.testing.allocator.free(complete);
-            try std.testing.expectEqual(@as(usize, 1), complete.len);
-            try std.testing.expectEqual(@as(u32, 1), complete[0].schema_version);
+            const complete = try runtimeSchemaProgressDelta(std.testing.allocator, 3, &hosted, &tables, &ranges, &stores, &stale);
+            defer std.testing.allocator.free(complete.records);
+            try std.testing.expect(!complete.needs_refresh);
+            try std.testing.expectEqual(@as(usize, 1), complete.records.len);
+            try std.testing.expectEqual(@as(u32, 1), complete.records[0].schema_version);
+
+            stores[0].runtime_statuses = &.{};
+            const acknowledged = try runtimeSchemaProgressDelta(std.testing.allocator, 3, &hosted, &tables, &ranges, &stores, complete.records);
+            defer std.testing.allocator.free(acknowledged.records);
+            try std.testing.expect(!acknowledged.needs_refresh);
+            try std.testing.expectEqual(@as(usize, 0), acknowledged.records.len);
         }
 
         test "table provisioner reads restore progress through shard owner adapter" {
@@ -1564,12 +1610,12 @@ fn implementationTests() type {
                 "/unused/control-unit-must-not-open-this-path",
                 100,
                 7,
-                &.{ 100, 2001 },
+                &.{ 100, 2002, 2003, 2001 },
                 &.{.{
                     .table_id = 9,
                     .name = "docs",
                 }},
-                &.{.{
+                &.{ .{ .group_id = 2002, .table_id = 9, .start_key = "" }, .{ .group_id = 2003, .table_id = 8, .start_key = "", .restore_backup_id = "backup-1", .restore_location = "s3://backups/backup-1" }, .{
                     .group_id = 2001,
                     .table_id = 9,
                     .start_key = "doc:a",
@@ -1579,7 +1625,7 @@ fn implementationTests() type {
                     .restore_location = "s3://backups/backup-1",
                     .restore_snapshot_path = "backup-1/groups/2001",
                     .restore_artifact_sha256 = "abc123",
-                }},
+                } },
                 .{ .shard_db_adapter = source.adapter() },
             );
             defer {

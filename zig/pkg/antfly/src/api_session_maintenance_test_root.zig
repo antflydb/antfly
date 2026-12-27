@@ -19,6 +19,8 @@ const transactions = @import("api/transactions.zig");
 test {
     _ = http_server;
     _ = transactions;
+    _ = @import("replication/read_admission.zig");
+    _ = @import("replication/write_outcome.zig");
 }
 
 /// Implementation source choices for this compilation root.

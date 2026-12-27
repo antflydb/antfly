@@ -419,3 +419,35 @@ func TestMicrosoftAcquisitionHandlesDownloadRevisionChange(t *testing.T) {
 		})
 	}
 }
+
+func TestMicrosoftPDFOmissionAfterCachedAcquisition(t *testing.T) {
+	requireDriveTextTools(t)
+	for _, direct := range []bool{false, true} {
+		t.Run(fmt.Sprintf("direct-%t", direct), func(t *testing.T) {
+			fixture, _, extractions := microsoftHydrationFixture(t)
+			pdf := pdfWithLastDrawing(t, "50 50 100 100 re f")
+			item := fixture.items["file"]
+			item.Name = "transfer.pdf"
+			item.File.MIME = "application/pdf"
+			item.Size = int64(len(pdf))
+			item.File.Hashes.QuickXorHash = microsoftQuickXor(pdf)
+			fixture.items["file"] = item
+			fixture.contents = map[string]string{"file": string(pdf)}
+			c := fixture.connector
+			c.MicrosoftDirectHydration = direct
+			if direct {
+				c.ContentStore = nil
+			}
+			c.Cache = &FileAcquisitionCache{Directory: t.TempDir()}
+			for i := 0; i < 2; i++ {
+				inv, err := c.Enumerate(t.Context(), fixture.request)
+				require.NoError(t, err)
+				require.Len(t, inv.Objects, 1)
+				require.Equal(t, []int{15}, inv.Objects[0].OmittedPDFPages)
+				require.Empty(t, inv.Diagnostics)
+				require.Empty(t, inv.Coverage.Entries)
+			}
+			require.Equal(t, 1, *extractions, "the second enumeration must use cached acquisition")
+		})
+	}
+}

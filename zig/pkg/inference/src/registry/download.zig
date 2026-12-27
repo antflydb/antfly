@@ -145,9 +145,29 @@ fn downloadConfigForVariant(config: HubConfig, variant_revision: VariantRevision
     return effective;
 }
 
+const DetectorExport = struct {
+    name: []const u8,
+    revision: []const u8,
+    digest: []const u8,
+    threshold: f32,
+    box_threshold: f32,
+    unclip_ratio: f64,
+};
+const detector_exports = [_]DetectorExport{
+    .{ .name = "PP-OCRv5_mobile_det_onnx", .revision = "e6f4fa85f00e168c862bc462aebca69eef9b3d3d", .digest = "a431985659dc921974177a95adcfbb90fd9e51989a5e04d70d0b75f597b6e61d", .threshold = 0.3, .box_threshold = 0.6, .unclip_ratio = 1.5 },
+    .{ .name = "PP-OCRv6_tiny_det_onnx", .revision = "2ba1506c0380b8f0b03dd142459aac66d4421f6c", .digest = "193bab7a04fca699a6c82e6abb5b81bdb28177f0abd4062552b04908dafb19f8", .threshold = 0.2, .box_threshold = 0.4, .unclip_ratio = 1.4 },
+    .{ .name = "PP-OCRv6_small_det_onnx", .revision = "28fe5895c24fd108c19eb3e8479f4ab385fbfc62", .digest = "d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e", .threshold = 0.2, .box_threshold = 0.45, .unclip_ratio = 1.4 },
+};
+fn detectorExport(owner: []const u8, name: []const u8) ?DetectorExport {
+    if (!std.mem.eql(u8, owner, "PaddlePaddle")) return null;
+    for (detector_exports) |item| if (std.mem.eql(u8, name, item.name)) return item;
+    return null;
+}
+
 fn downloadConfigForModel(config: HubConfig, owner: []const u8, name: []const u8, variant_revision: VariantRevision) !HubConfig {
     var effective = try downloadConfigForVariant(config, variant_revision);
     if (variant_revision.revision == null and std.mem.eql(u8, config.revision, "main")) {
+        if (detectorExport(owner, name)) |item| effective.revision = item.revision;
         if (gliner_catalog.defaultRevision(owner, name)) |revision| effective.revision = revision;
     }
     return effective;
@@ -238,6 +258,7 @@ pub const PayloadSupportSummary = struct {
 };
 
 const SyntheticMetadataPlan = union(enum) {
+    detector: DetectorExport,
     none,
     paddleocr: struct {
         detection_model: []const u8,
@@ -1134,6 +1155,19 @@ fn writeSyntheticMetadata(
 ) !?ManagedArtifactReceipt {
     switch (plan) {
         .none => return null,
+        .detector => |item| {
+            const metadata = try std.json.Stringify.valueAlloc(allocator, .{
+                .model_type = "paddleocr",
+                .pipeline_type = "multistage_ocr",
+                .reader_tasks = .{"detect"},
+                .stages = .{ .detection = .{ .model_file = "inference.onnx", .post_processor = "db", .bgr = true, .threshold = item.threshold, .box_threshold = item.box_threshold, .unclip_ratio = item.unclip_ratio } },
+            }, .{});
+            defer allocator.free(metadata);
+            const path = try std.fs.path.join(allocator, &.{ dest_dir, "antfly_metadata.json" });
+            defer allocator.free(path);
+            try writeFileAtomically(allocator, io, path, metadata);
+            return .{ .path = "antfly_metadata.json", .size = metadata.len };
+        },
         .paddleocr => |payload| {
             const metadata =
                 try std.fmt.allocPrint(allocator,
@@ -2297,7 +2331,12 @@ pub fn downloadModel(
             const found_decoder_only_vlm = found_decoder_only_vlm_decoder or found_decoder_only_vlm_embed or found_decoder_only_vlm_vision;
             const found_multistage = try appendMultiStageArtifacts(allocator, &to_download, files);
             if (!found_multistage and synthetic_metadata == .none) {
-                synthetic_metadata = try appendPreexportedPaddleOCRArtifacts(allocator, &to_download, files);
+                if (detectorExport(owner, name)) |item| {
+                    if (!std.mem.eql(u8, snapshot.commit, item.revision)) return error.InvalidMetadata;
+                    _ = try appendMatchingFileIfMissing(allocator, &to_download, files, "inference.onnx");
+                    if (!hasFile(to_download.items, "inference.onnx")) return error.InvalidMetadata;
+                    synthetic_metadata = .{ .detector = item };
+                } else synthetic_metadata = try appendPreexportedPaddleOCRArtifacts(allocator, &to_download, files);
             }
             if (found_primary or found_multimodal or found_seq2seq or found_decoder_only_vlm or found_multistage or synthetic_metadata != .none)
                 found_model_payload = true;
@@ -2386,7 +2425,8 @@ pub fn downloadModel(
             }, progress.context);
         }
 
-        const cached = try downloadFile(allocator, io, owner, name, filename, dest_dir, artifact_config, progress, i, resolved.items.len, total_bytes, file_meta.sha256, file_meta.git_blob_sha1);
+        const digest = if (synthetic_metadata == .detector and std.mem.eql(u8, filename, "inference.onnx")) synthetic_metadata.detector.digest else file_meta.sha256;
+        const cached = try downloadFile(allocator, io, owner, name, filename, dest_dir, artifact_config, progress, i, resolved.items.len, total_bytes, digest, file_meta.git_blob_sha1);
 
         const dest_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dest_dir, filename });
         defer allocator.free(dest_path);
@@ -2398,7 +2438,7 @@ pub fn downloadModel(
         try receipts.append(allocator, .{
             .path = filename,
             .size = artifact_size,
-            .sha256 = file_meta.sha256,
+            .sha256 = digest,
         });
 
         if (progress.callback) |cb| {
@@ -2447,7 +2487,7 @@ pub fn downloadModel(
     // The raw detector/recognizer export has no transformer architecture
     // from which to infer a public task. Preserve its known reader contract
     // when synthesizing metadata, unless the publisher supplied a manifest.
-    if (synthetic_metadata == .paddleocr and !hasFile(to_download.items, "model_manifest.json")) {
+    if (synthetic_metadata != .none and !hasFile(to_download.items, "model_manifest.json")) {
         try writeManagedArtifactAndUpdatePlan(allocator, io, dest_dir, "model_manifest.json",
             \\{"type":"reader","tasks":["read"],"inputs":["image"]}
         );
@@ -6050,4 +6090,85 @@ test "managed model transaction recovers an unmanaged legacy backup" {
     defer a.free(destination);
     try recoverManagedPublication(a, io, destination);
     try tmp.dir.access(io, "legacy/model.gguf", .{});
+}
+
+test "native detector pull installs a pinned detection-only reader" {
+    const a = std.testing.allocator;
+    for (detector_exports) |item| {
+        const config = try downloadConfigForModel(.{}, "PaddlePaddle", item.name, try parseVariantRevision("auto"));
+        try std.testing.expectEqualStrings(item.revision, config.revision);
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try testTmpPath(a, tmp, "");
+        defer a.free(path);
+        _ = try writeSyntheticMetadata(a, std.testing.io, path, .{ .detector = item });
+        const raw = try tmp.dir.readFileAlloc(std.testing.io, "antfly_metadata.json", a, .limited(4096));
+        defer a.free(raw);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("detect", parsed.value.object.get("reader_tasks").?.array.items[0].string);
+        const stages = parsed.value.object.get("stages").?.object;
+        try std.testing.expect(stages.get("recognition") == null);
+        try std.testing.expect(stages.get("detection").?.object.get("bgr").?.bool);
+        try std.testing.expectEqual(item.threshold, @as(f32, @floatCast(stages.get("detection").?.object.get("threshold").?.float)));
+    }
+}
+
+// Optional local replay through the real pull metadata, session manager, PNG
+// decoder, dynamic ONNX execution and typed detection response. Neither model
+// bytes nor private images are bundled with the test.
+test "native detector pinned image replay" {
+    const platform = @import("antfly_platform");
+    const manifest = platform.env.getenv("ANTFLY_TEST_DETECTION_IMAGES") orelse return error.SkipZigTest;
+    const weights_path = platform.env.getenv("ANTFLY_PROFILE_DB_MODEL") orelse return error.MissingModel;
+    const a = platform.allocator.processAllocator(std.heap.smp_allocator);
+    var workers = std.Io.Threaded.init(a, .{});
+    defer workers.deinit();
+    const io = workers.io();
+    const data = try std.Io.Dir.cwd().readFileAlloc(io, manifest, a, .limited(256 * 1024));
+    defer a.free(data);
+    const paths = try std.json.parseFromSlice([]const []const u8, a, data, .{});
+    defer paths.deinit();
+    if (paths.value.len == 0 or paths.value.len > 256) return error.InvalidImageCount;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try testTmpPath(a, tmp, "");
+    defer a.free(root);
+    {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, weights_path, a, .limited(64 * 1024 * 1024));
+        defer a.free(bytes);
+        var hash: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &hash, .{});
+        const hex = std.fmt.bytesToHex(hash, .lower);
+        const item = for (detector_exports) |candidate| {
+            if (std.mem.eql(u8, candidate.digest, &hex)) break candidate;
+        } else return error.UnknownDetector;
+        try tmp.dir.writeFile(io, .{ .sub_path = "inference.onnx", .data = bytes });
+        _ = try writeSyntheticMetadata(a, io, root, .{ .detector = item });
+    }
+    var sessions = @import("../backends/backends.zig").SessionManager.initWithIo(a, io);
+    sessions.preferred_backends = &.{.native};
+    var manager = @import("../server/model_manager.zig").ModelManager.init(a, sessions);
+    defer manager.deinit();
+    var reader = try @import("../readers/multistage_reader.zig").LoadedMultiStageReader.loadFromDir(a, root, &manager.session_manager, &manager);
+    defer reader.deinit();
+    for (paths.value, 0..) |path, index| {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(32 * 1024 * 1024));
+        defer a.free(bytes);
+        const start = std.Io.Clock.awake.now(io);
+        var result = try reader.read(bytes, .{ .task = .detect });
+        defer result.deinit();
+        const ns = start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
+        try std.testing.expectEqual(0, result.text.len);
+        for (result.regions) |region| {
+            try std.testing.expectEqual(.image_pixels_top_left, region.coordinate_space);
+            const score = region.confidence orelse return error.MissingConfidence;
+            try std.testing.expect(score >= 0 and score <= 1);
+            const b = region.bbox;
+            try std.testing.expect(b[0] >= 0 and b[1] >= 0 and b[2] > b[0] and b[3] > b[1]);
+        }
+        const row = try std.json.Stringify.valueAlloc(a, .{ .index = index, .ns = ns, .regions = result.regions }, .{});
+        defer a.free(row);
+        std.debug.print("detector-image {s}\n", .{row});
+    }
 }

@@ -114,6 +114,19 @@ def test_proven_non_admission_permits_replay(monkeypatch):
     assert events == ["GET", "POST", "POST", "GET"]
 
 
+def test_superseded_delete_can_retry_with_explicit_nonapplication(monkeypatch):
+    session, events = harness(
+        monkeypatch,
+        [response(200, {"name": "owned", "database_id": 7}), response(404)],
+        [
+            response(503, headers={"X-Antfly-Raft-Mutation-Outcome": "not-applied-v1"}),
+            response(201),
+        ],
+    )
+    run(session, "DELETE")
+    assert events == ["GET", "DELETE", "DELETE", "GET"]
+
+
 def test_unknown_outcome_overrides_non_admission_header(monkeypatch):
     session, events = harness(
         monkeypatch,
@@ -179,3 +192,25 @@ def test_observed_definition_mismatch_fails(monkeypatch):
     )
     with pytest.raises(AssertionError):
         run(session)
+
+
+def test_create_table_retries_only_proven_refusals(monkeypatch):
+    rejected = response(503, headers={mutations._NOT_ADMITTED: "true"})
+    for terminal in (
+        response(202),
+        response(503),
+        response(
+            503,
+            headers={mutations._NOT_ADMITTED: "true", mutations._OUTCOME: "unknown-v1"},
+        ),
+    ):
+        session, events = harness(monkeypatch, [], [rejected, terminal])
+        assert mutations.create_catalog_table(session, "/tables/t", {}) is terminal
+        assert events == ["POST", "POST"]
+    session, events = harness(monkeypatch, [], [rejected])
+    assert mutations.create_catalog_table(session, "/tables/t", {}, 1) is rejected
+    assert events == ["POST"]
+    session, events = harness(monkeypatch, [], [requests.Timeout()])
+    with pytest.raises(requests.Timeout):
+        mutations.create_catalog_table(session, "/tables/t", {})
+    assert events == ["POST"]

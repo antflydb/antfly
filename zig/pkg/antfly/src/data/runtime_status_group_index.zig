@@ -18,6 +18,7 @@ const std = @import("std");
 pub const Group = struct {
     table_id: u64,
     group_id: u64,
+    replay_target: ?u64 = null,
 
     fn lessThan(_: void, left: Group, right: Group) bool {
         if (left.table_id != right.table_id) return left.table_id < right.table_id;
@@ -30,20 +31,24 @@ groups: []Group,
 /// Each local group uses its first catalog range, matching findRangeByGroupId.
 /// Sorting once preserves ascending group order within each table.
 pub fn init(alloc: std.mem.Allocator, intents: anytype, node_id: u64, single_role_store: bool, ranges: anytype) !@This() {
-    var pending: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    var pending: std.AutoHashMapUnmanaged(u64, ?u64) = .empty;
     defer pending.deinit(alloc);
     for (intents) |intent| {
-        if (intent.record.local_node_id == node_id) try pending.put(alloc, intent.record.group_id, {});
+        if (intent.record.local_node_id != node_id) continue;
+        const replay_target: ?u64 = if (@hasField(@TypeOf(intent), "serving_state") and
+            intent.serving_state == .replaying and intent.relocation_source_store_id != 0 and
+            intent.relocation_target_sequence != 0) intent.relocation_target_sequence else null;
+        try pending.put(alloc, intent.record.group_id, replay_target);
     }
     if (pending.count() == 0 and single_role_store) {
-        for (ranges) |range| try pending.put(alloc, range.group_id, {});
+        for (ranges) |range| try pending.put(alloc, range.group_id, null);
     }
     if (pending.count() == 0) return .{ .groups = &.{} };
     var groups: std.ArrayList(Group) = .empty;
     errdefer groups.deinit(alloc);
     for (ranges) |range| {
-        if (!pending.remove(range.group_id)) continue;
-        try groups.append(alloc, .{ .group_id = range.group_id, .table_id = range.table_id });
+        const entry = pending.fetchRemove(range.group_id) orelse continue;
+        try groups.append(alloc, .{ .group_id = range.group_id, .table_id = range.table_id, .replay_target = entry.value });
         if (pending.count() == 0) break;
     }
     std.mem.sort(Group, groups.items, {}, Group.lessThan);

@@ -31,9 +31,11 @@ class DocumentArtifactTableReprocessRequest:
         selection (DocumentArtifactTableReprocessRequestSelection | Unset): all explicitly regenerates selected source
             records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction
             artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped.
-            needs_review selects compatible completed PDFs with retained OCR pages flagged for review. Other producer kinds
-            reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify
-            inference completion. Default: DocumentArtifactTableReprocessRequestSelection.ALL.
+            needs_review selects compatible completed PDFs with retained OCR pages flagged for review. page_digests
+            republishes completed PDF pages without inference after verifying the original PDF digest and all stored page
+            identities. Use it for legacy pages missing source_sha256. Other producer kinds reject selective repair.
+            Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion. Default:
+            DocumentArtifactTableReprocessRequestSelection.ALL.
         exact_key (str | Unset): Restrict this pass to one nonempty source key. Cannot be combined with range bounds or
             shard cursors. A missing key scans zero rows.
         from_key (str | Unset): Exclusive lower bound source document key. Use the prior response next_key to continue.

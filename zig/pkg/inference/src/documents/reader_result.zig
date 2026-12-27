@@ -116,7 +116,25 @@ pub fn decode(a: A, result: readers.Result, binding: c.Binding, limit: usize, by
     // The ordinary boundary already owns these buffers in the item arena. Do
     // not serialize or deep-copy them again before the executor accepts them.
     if (!root.object.contains("text")) try root.object.put(a, "text", .{ .string = result.text });
-    if (!root.object.contains("regions")) if (result.regions_json) |json| try root.object.put(a, "regions", try parse(a, json));
+    if (!root.object.contains("regions") and result.regions.len != 0) {
+        if (result.regions.len > limit) return error.DocumentRegionLimitExceeded;
+        var regions = std.json.Array.init(a);
+        for (result.regions) |region| {
+            var obj: std.json.ObjectMap = .empty;
+            try obj.put(a, "text", .{ .string = region.text });
+            if (region.id) |id| try obj.put(a, "id", .{ .integer = id });
+            if (region.label) |label| try obj.put(a, "label", .{ .string = label });
+            if (region.coordinate_space) |space| try obj.put(a, "coordinate_space", .{ .string = space });
+            if (region.confidence) |score| try obj.put(a, "confidence", .{ .float = score });
+            if (region.bbox) |box| {
+                var bbox = std.json.Array.init(a);
+                for (box) |v| try bbox.append(.{ .float = v });
+                try obj.put(a, "bbox", .{ .array = bbox });
+            }
+            try regions.append(.{ .object = obj });
+        }
+        try root.object.put(a, "regions", .{ .array = regions });
+    }
     if (!root.object.contains("fields")) if (result.fields_json) |json| try root.object.put(a, "fields", try parse(a, json));
     _ = try output.measure(root, byte_limit);
     try validateStructures(root, limit);
@@ -306,14 +324,14 @@ test "document legacy reader reports accept missing geometry and preserve comple
     defer arena.deinit();
     const a = arena.allocator();
     const binding = c.Binding{ .name = "leaf", .model = "legacy", .operation = .read };
-    const report = try decode(a, .{ .text = "caption", .completion = .length, .regions_json = "[{\"text\":\"caption\",\"bbox\":null},{\"text\":\"caption\"}]" }, binding, 4, 8192, .{}, .{ 0, 0 });
+    const report = try decode(a, .{ .text = "caption", .completion = .length, .regions = &.{ .{ .text = "caption" }, .{ .text = "caption" } } }, binding, 4, 8192, .{}, .{ 0, 0 });
     try std.testing.expect(report.truncated);
     try std.testing.expectEqual(c.Origin.transcription, report.origin);
     try std.testing.expectEqual(@as(usize, 1), report.regions[1].id);
     try std.testing.expect(report.regions[0].bbox == null and report.regions[1].bbox == null);
     const incomplete = try decode(a, .{ .text = "caption", .completion = .unresolved, .document_json = "{\"text\":\"caption\",\"status\":\"complete\"}" }, binding, 4, 8192, .{}, .{ 0, 0 });
     try std.testing.expectEqual(c.Status.unresolved, incomplete.status.?);
-    try std.testing.expectError(error.InvalidDocumentRegion, decode(a, .{ .text = "caption", .regions_json = "[{\"text\":\"caption\",\"bbox\":[0,0,0,1]}]" }, binding, 4, 8192, .{}, .{ 0, 0 }));
+    try std.testing.expectError(error.InvalidDocumentRegion, decode(a, .{ .text = "caption", .regions = &.{.{ .text = "caption", .bbox = .{ 0, 0, 0, 1 } }} }, binding, 4, 8192, .{}, .{ 0, 0 }));
 }
 
 test "document reader reports bound structures before typed allocation" {

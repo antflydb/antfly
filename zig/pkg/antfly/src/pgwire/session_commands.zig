@@ -154,11 +154,26 @@ fn transactionOptions(alloc: std.mem.Allocator, input: []const u8) !?@import("ba
             if (options.mode != null) return error.InvalidSqlSyntax;
             const mode = try p.word();
             options.mode = if (std.ascii.eqlIgnoreCase(mode, "only")) .read_only else if (std.ascii.eqlIgnoreCase(mode, "write")) .read_write else return error.InvalidSqlSyntax;
+        } else if (std.ascii.eqlIgnoreCase(word, "not")) {
+            if (options.deferrable != null or !std.ascii.eqlIgnoreCase(try p.word(), "deferrable")) return error.InvalidSqlSyntax;
+            options.deferrable = false;
         } else return error.UnsupportedSqlShape;
-        if (!try p.take(',')) break;
+        // Commas are optional between modes. A consumed comma still
+        // requires another mode, including before a semicolon.
+        if (try p.take(',')) continue;
+        if (p.pos == input.len or input[p.pos] == ';') break;
     }
     try p.finish();
     return options;
+}
+
+/// HTTP compiles SET TRANSACTION through the native SQL parser, which
+/// also handles DEFERRABLE and transaction snapshot imports.
+pub fn httpSettingCommand(alloc: std.mem.Allocator, input: []const u8) !?Setting {
+    var parser: Parser = .{ .alloc = alloc, .input = input };
+    if (std.ascii.eqlIgnoreCase(parser.word() catch return null, "set") and
+        std.ascii.eqlIgnoreCase(parser.word() catch return null, "transaction")) return null;
+    return settingCommand(alloc, input);
 }
 
 /// The protocol uses one classifier for Describe, Execute, and both streaming
@@ -525,6 +540,71 @@ test "pgwire savepoint control consumes one complete statement" {
     try std.testing.expectError(error.InvalidSqlSyntax, control(alloc, "SAVEPOINT point; SELECT 1"));
     try std.testing.expectError(error.InvalidSqlSyntax, control(alloc, "ROLLBACK TO point; COMMIT"));
     try std.testing.expectError(error.InvalidSqlSyntax, control(alloc, "RELEASE point; COMMIT"));
+}
+
+pub const ManagedWrite = struct {
+    action: enum { prepare, execute, observe },
+    statement: []const u8,
+    ticket: ?[]const u8 = null,
+
+    pub fn returnsReceipt(self: ManagedWrite) bool {
+        return self.action != .execute;
+    }
+};
+
+/// A distinct statement prefix ensures older peers reject the whole command
+/// instead of interpreting the inner mutation as an ordinary SQL write.
+pub fn managedWrite(alloc: std.mem.Allocator, input: []const u8) !?ManagedWrite {
+    var p: Parser = .{ .alloc = alloc, .input = input };
+    if (!std.ascii.eqlIgnoreCase(p.word() catch return null, "managed")) return null;
+    if (!std.ascii.eqlIgnoreCase(try p.word(), "write")) return error.InvalidSqlSyntax;
+    const action = try p.word();
+    var result: ManagedWrite = .{
+        .action = if (std.ascii.eqlIgnoreCase(action, "prepare"))
+            .prepare
+        else if (std.ascii.eqlIgnoreCase(action, "execute"))
+            .execute
+        else if (std.ascii.eqlIgnoreCase(action, "observe"))
+            .observe
+        else
+            return error.InvalidSqlSyntax,
+        .statement = undefined,
+    };
+    if (result.action != .prepare) {
+        if (!try p.take('\'')) return error.InvalidSqlSyntax;
+        const end = std.mem.indexOfScalarPos(u8, input, p.pos, '\'') orelse return error.InvalidSqlSyntax;
+        const token = input[p.pos..end];
+        if (token.len != @import("antfly_local_sources").storage_managed_operation.Ticket.encoded_len)
+            return error.InvalidParameter;
+        for (token) |char| if (!std.ascii.isAlphanumeric(char) and char != '-' and char != '_')
+            return error.InvalidParameter;
+        result.ticket = token;
+        p.pos = end + 1;
+    }
+    try p.space();
+    if (p.pos == input.len) return error.InvalidSqlSyntax;
+    result.statement = input[p.pos..];
+    return result;
+}
+
+test "pgwire managed write commands retain the inner parameterized SQL and require a ticket" {
+    const a = std.testing.allocator;
+    const ticket: [@import("antfly_local_sources").storage_managed_operation.Ticket.encoded_len]u8 = @splat('a');
+    const statement = "DELETE FROM records WHERE _id = $1";
+    const prepare = (try managedWrite(a, "MANAGED WRITE PREPARE " ++ statement)).?;
+    try std.testing.expect(prepare.action == .prepare and prepare.ticket == null and prepare.returnsReceipt());
+    try std.testing.expectEqualStrings(statement, prepare.statement);
+    const observe = (try managedWrite(a, "managed write observe '" ++ ticket ++ "' " ++ statement)).?;
+    try std.testing.expect(observe.action == .observe and observe.returnsReceipt());
+    try std.testing.expectEqualStrings(&ticket, observe.ticket.?);
+    try std.testing.expectEqualStrings(statement, observe.statement);
+    const execute = (try managedWrite(a, "MANAGED WRITE EXECUTE '" ++ ticket ++ "'\n" ++ statement)).?;
+    try std.testing.expect(execute.action == .execute and !execute.returnsReceipt());
+    try std.testing.expectEqualStrings(statement, execute.statement);
+    try std.testing.expect((try managedWrite(a, statement)) == null);
+    try std.testing.expectError(error.InvalidParameter, managedWrite(a, "MANAGED WRITE EXECUTE 'short' " ++ statement));
+    try std.testing.expectError(error.InvalidSqlSyntax, managedWrite(a, "MANAGED WRITE EXECUTE " ++ statement));
+    try std.testing.expectError(error.InvalidSqlSyntax, managedWrite(a, "MANAGED WRITE PREPARE"));
 }
 
 const Parser = struct {
@@ -1108,7 +1188,15 @@ test "pgwire transaction snapshot setting accepts one quoted name and rejects tr
     try std.testing.expectError(error.InvalidSqlSyntax, settingCommand(a, "SET TRANSACTION SNAPSHOT 'abcd-1'; SELECT 1"));
     try std.testing.expectError(error.InvalidSqlSyntax, settingCommand(a, "SET TRANSACTION SNAPSHOT abcd"));
     try std.testing.expectError(error.InvalidParameter, settingCommand(a, "SET TRANSACTION SNAPSHOT ''"));
-    const options = (try settingCommand(a, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;")).?.transaction_options;
+    const adjacent = (try settingCommand(a, "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE /* access */ READ ONLY;")).?.transaction_options;
+    try std.testing.expect(adjacent.isolation == .serializable and adjacent.mode == .read_only);
+    try std.testing.expectError(error.InvalidSqlSyntax, settingCommand(a, "SET TRANSACTION READ ONLY,;"));
+    try std.testing.expectError(error.InvalidSqlSyntax, settingCommand(a, "SET TRANSACTION READ ONLY READ WRITE"));
+    try std.testing.expect(try httpSettingCommand(a, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY, NOT DEFERRABLE") == null);
+    const options = (try settingCommand(a, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY NOT DEFERRABLE;")).?.transaction_options;
+    try std.testing.expect(options.deferrable == false);
+    try std.testing.expectError(error.InvalidSqlSyntax, settingCommand(a, "SET TRANSACTION NOT DEFERRABLE, NOT DEFERRABLE"));
+    try std.testing.expectError(error.UnsupportedSqlShape, settingCommand(a, "SET TRANSACTION DEFERRABLE"));
     try std.testing.expect(options.isolation == .repeatable_read);
     try std.testing.expect(options.mode == .read_only);
     try std.testing.expectError(error.InvalidSqlSyntax, settingCommand(a, "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; SELECT 1"));

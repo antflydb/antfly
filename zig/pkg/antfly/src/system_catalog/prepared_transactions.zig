@@ -26,11 +26,14 @@ pub const max_named = local.storage_transactions.max_external_prepared_transacti
 pub const max_session_commits = 128;
 pub const max_replication_transactions = 128;
 pub const max_active = max_named + max_session_commits + max_replication_transactions;
-pub const Kind = enum { named, session_commit, replication, graph_commit };
+pub const Kind = enum { named, session_commit, replication, graph_commit, relational_activation };
 pub const ReplicationReference = local.api_replication_source_reference.Reference;
 const ReplicationPermit = local.api_replication_source_apply.Permit;
 const ReplicationAck = local.api_replication_source_apply.AckCompletion;
 pub const max_bytes = 256 * 1024;
+const detached = @import("../metadata/hybrid_proof.zig").detached;
+const receipt_signature_bytes = @sizeOf(detached.EncodedSignature) + ",\"source_receipt_mldsa87\":\"\"".len;
+pub const max_mutation_bytes = max_bytes + max_participants * receipt_signature_bytes;
 pub const outcomes = @import("sequence_outcomes.zig");
 pub const Actor = @import("authorization.zig").Actor;
 
@@ -50,6 +53,7 @@ pub const Participant = struct {
         role: enum { source, authority, source_and_authority },
         domains: []const [32]u8 = &.{},
         publication_upload: ?local.storage_db_artifact_publication_transport.DagSeal = null,
+        standby_journal: bool = false,
 
         pub fn jsonStringify(self: DagParticipant, writer: anytype) !void {
             try writer.beginObject();
@@ -60,6 +64,10 @@ pub const Participant = struct {
             if (self.publication_upload) |upload| {
                 try writer.objectField("publication_upload");
                 try writer.write(upload);
+            }
+            if (self.standby_journal) {
+                try writer.objectField("standby_journal");
+                try writer.write(true);
             }
             try writer.endObject();
         }
@@ -102,7 +110,8 @@ pub const Participant = struct {
         if (self.route.route.execution == .native_local and self.route.native_participant == null) return error.InvalidCatalogMutation;
         if (self.dag) |dag| {
             if (self.route.route.execution == .native_local or self.publication_capture != null or
-                dag.domains.len > 64 or dag.votesAsAuthority() != (dag.domains.len != 0))
+                dag.domains.len > 64 or dag.votesAsAuthority() != (dag.domains.len != 0) or
+                (dag.standby_journal and dag.publication_upload == null))
                 return error.InvalidCatalogMutation;
             if (dag.publication_upload) |seal| {
                 const upload = seal.upload;
@@ -235,7 +244,33 @@ pub const CatalogOutcome = enum { pending, published, canceled };
 
 const history = local.api_local_table_writes.table_write_source.history_resolution_wire.completion;
 
+/// The public shard-scoped key names one operation. Its fingerprint is
+/// independent of the routing snapshot and internal transaction plan.
+pub const GraphRequest = struct {
+    shard_group: u64,
+    request_id: u128,
+    fingerprint: [32]u8,
+
+    pub fn operationId(self: GraphRequest) [16]u8 {
+        var key: [24]u8 = undefined;
+        std.mem.writeInt(u64, key[0..8], self.shard_group, .little);
+        std.mem.writeInt(u128, key[8..24], self.request_id, .little);
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly:graph-request:v1");
+        hash.update(&key);
+        var id: [16]u8 = undefined;
+        hash.final(&id);
+        return id;
+    }
+
+    fn validate(self: GraphRequest) !void {
+        if (self.shard_group == 0 or self.request_id == 0 or
+            std.mem.allEqual(u8, &self.fingerprint, 0)) return error.InvalidCatalogMutation;
+    }
+};
+
 pub const Identity = struct {
+    graph_request: ?GraphRequest = null,
     history_completion: ?history.Admission = null,
     catalog_participant: ?CatalogParticipant = null,
     notification_plan: ?local.sql_ast.notifications.Plan = null,
@@ -258,11 +293,24 @@ pub const Identity = struct {
 
     pub fn minimumDecoderVersion(self: Identity) u16 {
         const protocol = @import("../metadata/topology_protocol.zig");
+        if (self.kind == .relational_activation) return protocol.relational_activation_commit_version;
+        if (self.kind == .graph_commit and self.history_completion != null) return protocol.graph_history_completion_version;
+        if (self.graph_request != null) return protocol.graph_request_receipt_version;
         if (self.kind == .graph_commit) return protocol.graph_external_commit_version;
         if (self.history_completion != null) return protocol.sql_external_completion_version;
         if (self.catalog_participant != null) return protocol.sql_catalog_completion_version;
         return decoderFloor(self.requiresConnectionDecoder(), self.lock_scope != null, self.lock_scope != null and self.kind == .named, self.notification_plan != null);
     }
+    pub fn minimumParticipantDecoderVersion(self: Identity, participants: []const Participant) u16 {
+        const protocol = @import("../metadata/topology_protocol.zig");
+        const minimum = self.minimumDecoderVersion();
+        for (participants) |participant| {
+            const dag = participant.dag orelse continue;
+            if (dag.standby_journal) return @max(minimum, protocol.graph_publication_journal_version);
+        }
+        return minimum;
+    }
+
     pub fn preparedLockLease(self: Identity, a: A, group: u64) !local.storage_pessimistic_lock_ledger.Lease {
         if (self.kind != .named or self.lock_scope == null or self.session == null) return error.InvalidCatalogMutation;
         var incarnation: [16]u8 = undefined;
@@ -271,7 +319,7 @@ pub const Identity = struct {
         return local.storage_pessimistic_lock_authority.preparedLease(.{ .home = .metadata, .group = group, .incarnation = incarnation }, self.database_id, self.session.?.owner_node_id, .{ .operation = decision_owner.operation_id, .admission = decision_owner.admission_digest });
     }
     pub fn autoCommit(self: Identity) bool {
-        return self.kind == .session_commit or self.kind == .graph_commit;
+        return self.kind == .session_commit or self.kind == .graph_commit or self.kind == .relational_activation;
     }
 
     pub fn requiresConnectionDecoder(self: Identity) bool {
@@ -279,6 +327,12 @@ pub const Identity = struct {
     }
 
     pub fn validate(self: Identity) !void {
+        if (self.graph_request) |request| {
+            try request.validate();
+            if (self.kind != .graph_commit or self.commit_sync_level != .write or
+                !std.mem.eql(u8, &self.operation_id, &request.operationId()) or
+                !std.mem.eql(u8, &self.txn_id, &self.operation_id)) return error.InvalidCatalogMutation;
+        }
         if (self.history_completion) |admission| {
             if (self.kind == .replication or admission.version < 3 or
                 !std.mem.eql(u8, &admission.transaction_id, &self.txn_id)) return error.InvalidCatalogMutation;
@@ -316,8 +370,10 @@ pub const Identity = struct {
         if (self.session) |session| try session.validate();
         try validateGid(self.gid);
         if (self.kind == .session_commit and (self.gid.len != 0 or self.session == null or self.session.?.connection_id == null)) return error.InvalidCatalogMutation;
-        if (self.kind == .graph_commit and (self.gid.len != 0 or self.session != null or self.lock_scope != null or
-            self.history_completion != null or self.catalog_participant != null))
+        if (self.kind == .relational_activation and (self.history_completion != null or self.principal.kind != .bootstrap or self.native_service != null or
+            self.commit_sync_level != .write or !std.mem.eql(u8, &self.txn_id, &self.operation_id))) return error.InvalidCatalogMutation;
+        if ((self.kind == .graph_commit or self.kind == .relational_activation) and (self.gid.len != 0 or self.session != null or self.lock_scope != null or
+            self.catalog_participant != null))
             return error.InvalidCatalogMutation;
         if (self.autoCommit() and self.commit_sync_level == .propose) return error.InvalidCatalogMutation;
         if (self.kind == .named and self.commit_sync_level != .write) return error.InvalidCatalogMutation;
@@ -331,7 +387,7 @@ pub const Identity = struct {
     pub fn jsonStringify(self: Identity, writer: anytype) !void {
         try writer.beginObject();
         inline for (@typeInfo(Identity).@"struct".field_names) |field| {
-            if (comptime std.mem.eql(u8, field, "catalog_participant") or std.mem.eql(u8, field, "lock_scope") or std.mem.eql(u8, field, "notification_plan") or std.mem.eql(u8, field, "replication_source") or std.mem.eql(u8, field, "history_completion")) {
+            if (comptime std.mem.eql(u8, field, "catalog_participant") or std.mem.eql(u8, field, "lock_scope") or std.mem.eql(u8, field, "notification_plan") or std.mem.eql(u8, field, "replication_source") or std.mem.eql(u8, field, "history_completion") or std.mem.eql(u8, field, "graph_request")) {
                 if (@field(self, field) != null) {
                     try writer.objectField(field);
                     try writer.write(@field(self, field));
@@ -347,6 +403,23 @@ pub const Identity = struct {
             }
         }
         try writer.endObject();
+    }
+
+    // Activation pages have no SQL connection or durable session receipt.
+    // The external registry owns their decision until every participant has
+    // acknowledged it, including retirement of a lost native generation.
+    fn validateActivationCohort(self: Identity, participants: []const Participant) !void {
+        if (self.kind != .relational_activation) return;
+        if (participants.len < 2) return error.InvalidCatalogMutation;
+        var native = false;
+        for (participants) |part| {
+            if (part.schema_version == null or part.sql_locks != null or part.dag != null or part.publication_capture != null) return error.InvalidCatalogMutation;
+            if (part.route.route.execution == .native_local) {
+                if (part.route.route.execution.native_local.kind != .unlogged or part.route.native_participant == null) return error.InvalidCatalogMutation;
+                native = true;
+            }
+        }
+        if (!native) return error.InvalidCatalogMutation;
     }
 
     fn validateHistoryCohort(self: Identity, participants: []const Participant) !void {
@@ -365,7 +438,7 @@ pub const Identity = struct {
                 if (fence.route.group_id != routed.group_id) continue;
                 const ns = fence.route.identity_namespace;
                 const namespace = local.storage_db_online_source_contract.namespaceBytes(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id });
-                if (fence.route.execution != .raft or routed.metadata_group_id != fence.metadata_group_id or
+                if (fence.route.execution != .replicated or routed.metadata_group_id != fence.metadata_group_id or
                     routed.topology_epoch != fence.topology_epoch or !std.mem.eql(u8, &routed.namespace, &namespace) or
                     !std.mem.eql(u8, locator.table_name, participant.table_name)) return error.InvalidCatalogMutation;
                 const bit = @as(u64, 1) << @as(u6, @intCast(index));
@@ -838,6 +911,15 @@ pub const Record = struct {
         return mask_value;
     }
 
+    /// Use the same participant encoding for initial delivery, receipt
+    /// publication and replay. Both the slice and IDs belong to the arena.
+    pub fn replicationParticipantIds(self: Record, arena: A) ![]const []const u8 {
+        if (self.identity.kind != .replication or self.participants.len > max_participants) return error.InvalidCatalogRecord;
+        const ids = try arena.alloc([]const u8, self.participants.len);
+        for (ids, 0..) |*id, member| id.* = try replicationParticipantId(arena, self, member);
+        return ids;
+    }
+
     pub fn mask(self: Record) u64 {
         return if (self.participants.len == 64) std.math.maxInt(u64) else (@as(u64, 1) << @as(u6, @intCast(self.participants.len))) - 1;
     }
@@ -880,7 +962,7 @@ pub const Record = struct {
         const reference = participant.publication_capture orelse return error.ExternalTransactionDecisionChanged;
         const namespace = route.route.identity_namespace;
         if (!value.reference.eql(reference) or reference.realm.database_id != self.identity.database_id or
-            route.route.execution != .raft or value.owner_group_id != route.route.group_id or value.topology_epoch != route.topology_epoch or
+            route.route.execution != .replicated or value.owner_group_id != route.route.group_id or value.topology_epoch != route.topology_epoch or
             value.namespace.table_id != namespace.table_id or value.namespace.range_id != namespace.range_id or value.namespace.shard_id != namespace.shard_id)
             return error.ExternalTransactionDecisionChanged;
     }
@@ -929,6 +1011,15 @@ pub const Record = struct {
         return result;
     }
 
+    pub fn journalsGeneratedDagUpload(self: Record) bool {
+        if (self.identity.kind != .graph_commit) return false;
+        for (self.participants) |participant| {
+            const dag = participant.dag orelse continue;
+            if (dag.standby_journal and dag.publication_upload != null) return true;
+        }
+        return false;
+    }
+
     fn hasGeneratedDagUpload(self: Record) bool {
         if (self.identity.kind != .graph_commit) return false;
         for (self.participants) |participant| {
@@ -938,22 +1029,29 @@ pub const Record = struct {
     }
 
     pub fn validate(self: Record, a: A) !void {
+        if (self.participants.len > max_participants) return error.InvalidCatalogRecord;
         try self.identity.validate();
+        try self.identity.validateActivationCohort(self.participants);
         try self.identity.validateHistoryCohort(self.participants);
         for (self.participants) |part| if (part.dag) |dag| if (dag.publication_upload) |upload| {
             if (self.identity.kind != .graph_commit or
                 !std.mem.eql(u8, &self.identity.txn_id, &upload.upload.transactionId()))
                 return error.InvalidCatalogRecord;
         };
+        if (self.identity.graph_request) |request| {
+            if (self.hasGeneratedDagUpload()) return error.InvalidCatalogRecord;
+            for (self.participants) |part| {
+                if (part.route.route.group_id == request.shard_group) break;
+            } else return error.InvalidCatalogRecord;
+        }
         if (self.identity.kind == .graph_commit) {
-            if (self.participants.len > max_participants) return error.InvalidCatalogRecord;
             const Roles = struct { source: bool = false, authority: bool = false };
             var tables: std.AutoHashMapUnmanaged(u64, Roles) = .empty;
             defer tables.deinit(a);
             var domains: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
             defer domains.deinit(a);
             for (self.participants) |part| {
-                if (part.route.route.execution != .raft or part.publication_capture != null) return error.InvalidCatalogRecord;
+                if (part.route.route.execution != .replicated or part.publication_capture != null) return error.InvalidCatalogRecord;
                 const dag = part.dag orelse continue;
                 if (dag.domains.len > 64) return error.InvalidCatalogRecord;
                 const table = try tables.getOrPut(a, part.route.table_id);
@@ -985,6 +1083,13 @@ pub const Record = struct {
                 if (self.participants.len == 0 or (self.phase != .resolved and self.phase != .retired) or
                     std.mem.allEqual(u8, &grant.participant_ids_digest, 0) or std.mem.allEqual(u8, &grant.terminal_receipts_digest, 0))
                     return error.InvalidCatalogRecord;
+                // Rejoin the grant with the ordered roster before any recovery
+                // worker can reuse it, including a member that missed BEGIN.
+                var scratch = std.heap.ArenaAllocator.init(a);
+                defer scratch.deinit();
+                const ids = try self.replicationParticipantIds(scratch.allocator());
+                const expected = local.api_replication_source_apply.participantIdsDigest(ids) catch return error.InvalidCatalogRecord;
+                if (!std.mem.eql(u8, &expected, &grant.participant_ids_digest)) return error.InvalidCatalogRecord;
             }
         } else if (self.replication_event != null or self.replication_intents != null or self.replication_permits.len != 0 or self.replication_ack != null) return error.InvalidCatalogRecord;
         for (self.participants) |part| if (part.sql_locks) |admission| {
@@ -1071,7 +1176,7 @@ pub const Record = struct {
                 if (decision.version <= self.identity.begin_timestamp) return error.InvalidCatalogRecord;
                 if (decision.status == .committed and (!self.was_prepared or self.votes != all)) return error.InvalidCatalogRecord;
                 if (self.identity.autoCommit() and ((decision.status == .aborted and self.was_prepared) or (decision.status == .committed and decision.sync_level != self.identity.commit_sync_level))) return error.InvalidCatalogRecord;
-                if (decision.graph_cycle and (decision.status != .aborted or !self.hasGeneratedDagUpload())) return error.InvalidCatalogRecord;
+                if (decision.graph_cycle and (decision.status != .aborted or (self.identity.graph_request == null and !self.hasGeneratedDagUpload()))) return error.InvalidCatalogRecord;
                 if (decision.status == .aborted and (self.activations != 0 or self.phase == .active)) return error.InvalidCatalogRecord;
                 if (decision.status == .committed and self.phase != .decided and self.activations != all) return error.InvalidCatalogRecord;
                 if ((self.phase == .resolved or self.phase == .retired) and self.resolutions != all) return error.InvalidCatalogRecord;
@@ -1108,7 +1213,7 @@ fn requireReplicationStage(a: A, group: u64, record: Record, receipt: @import(".
     const permit = receipt.value.permit;
     try record.requireRetainedReplicationPermit(a, group, permit);
     try receipt.require(permit, stage, a);
-    try verifier.requireTerminalRoot(receipt.ownerScope(), receipt.proof, receipt.value.position);
+    try verifier.requireTerminalRoot(a, receipt);
     return @as(u64, 1) << @intCast(permit.member);
 }
 
@@ -1271,7 +1376,8 @@ pub fn advance(a: A, record: Record, expected_revision: u64, owner: Owner, actio
         .abort, .reject_graph_cycle => |version| {
             if ((record.phase != .preparing and record.phase != .locking and record.phase != .prepared) or (record.identity.autoCommit() and record.phase == .prepared) or version <= record.identity.begin_timestamp) return error.InvalidPreparedTransactionPhase;
             const graph_cycle = action == .reject_graph_cycle;
-            if (graph_cycle and (record.phase != .preparing or !record.hasGeneratedDagUpload()))
+            if (graph_cycle and (record.phase != .preparing or
+                (record.identity.graph_request == null and !record.hasGeneratedDagUpload())))
                 return error.InvalidPreparedTransactionPhase;
             next.decision = .{ .status = .aborted, .version = version, .graph_cycle = graph_cycle };
             next.phase = if (all == 0) .resolved else .decided;
@@ -1569,7 +1675,7 @@ pub fn predecessorParticipant(record: Record, old: @import("../metadata/restore_
         if (!std.mem.eql(u8, part.table_name, old.table.name) or part.route.table_id != old.table.table_id or
             namespace.table_id != old.fence.namespace.table_id or namespace.shard_id != old.fence.namespace.shard_id or
             namespace.range_id != old.fence.namespace.range_id or part.sql_locks == null or part.publication_capture != null or
-            part.route.route.execution != .raft) return error.ExternalTransactionDecisionChanged;
+            part.route.route.execution != .replicated) return error.ExternalTransactionDecisionChanged;
         return index;
     }
     return null;
@@ -1657,6 +1763,7 @@ pub const Mutation = struct {
         /// Competes for the original admission nonce and canonical digest.
         /// The first durable representation wins; no new GID is reserved.
         cancel_admission: struct { original_actor: Actor, original: AdmissionInput },
+        reject_unadmitted_graph: struct { graph_request: GraphRequest, table_id: u64, decision_version: u64 },
         advance: struct { owner: Owner, expected_revision: u64, action: Action },
         replication_admit: struct {
             input: AdmissionInput,
@@ -1693,6 +1800,31 @@ pub const Mutation = struct {
         acknowledge_receipt: struct { owner: Owner, txn_id: [16]u8 },
     },
 
+    pub fn requiresReplicatedSubscriptionDecoder(self: Mutation) bool {
+        return switch (self.operation) {
+            .replication_admit => |command| found: {
+                for (command.permits) |permit| if (permit.ordered_image) break :found true;
+                break :found false;
+            },
+            .replication_advance => |command| switch (command.operation) {
+                .vote => |vote| vote.receipt.proof.quepaxa_prefix != null or vote.receipt.value.permit.ordered_image or
+                    (if (vote.publication) |receipt| receipt.proof.quepaxa_prefix != null else false),
+                inline .activate, .resolve => |receipt| receipt.proof.quepaxa_prefix != null or receipt.value.permit.ordered_image,
+                inline .publication_capacity, .publication_terminal, .publication_abort_fence => |receipt| receipt.proof.quepaxa_prefix != null,
+                else => false,
+            },
+            .replication_checkpoint => |command| found: {
+                for (command.receipts) |receipt| if (receipt.proof.quepaxa_prefix != null or receipt.value.completion.permit.ordered_image) break :found true;
+                break :found false;
+            },
+            .replication_ack_publish => |command| found: {
+                for (command.receipts) |receipt| if (receipt.proof.quepaxa_prefix != null or receipt.value.permit.ordered_image) break :found true;
+                break :found false;
+            },
+            else => false,
+        };
+    }
+
     pub fn jsonStringify(self: Mutation, writer: anytype) !void {
         try writer.beginObject();
         inline for (@typeInfo(Mutation).@"struct".field_names) |field| {
@@ -1706,6 +1838,10 @@ pub const Mutation = struct {
 
     pub fn validate(self: Mutation) !void {
         if (self.notification_control) |active| if (!active) return error.InvalidCatalogMutation;
+        _ = try validatedHybridReceiptCount(self);
+        if (captureSignature(self)) |signature| {
+            if (signature.len != @sizeOf(detached.EncodedSignature)) return error.InvalidCatalogMutation;
+        }
         try self.admission.validate();
         try self.actor.validate();
         if (self.native_admin and self.actor.current_role != null) return error.InvalidCatalogMutation;
@@ -1769,6 +1905,12 @@ pub const Mutation = struct {
                 if (self.actor.principal().kind != .bootstrap or std.mem.allEqual(u8, &receipt.txn_id, 0)) return error.Forbidden;
             },
             .admit => |request| try validateAdmission(self, request, self.actor),
+            .reject_unadmitted_graph => |request| {
+                try request.graph_request.validate();
+                if (self.standalone or self.native_admin or self.notification_control != null or
+                    self.actor.principal().kind == .public or request.table_id == 0 or request.decision_version == 0 or
+                    request.decision_version == std.math.maxInt(u64)) return error.InvalidCatalogMutation;
+            },
             .cancel_admission => |cancel| {
                 if (self.actor.principal().kind != .bootstrap or self.native_admin) return error.Forbidden;
                 try validateAdmission(self, cancel.original, cancel.original_actor);
@@ -1788,6 +1930,63 @@ pub const Mutation = struct {
     }
 };
 
+fn countReceiptRoster(receipts: anytype) !usize {
+    if (receipts.len > max_participants) return error.InvalidCatalogMutation;
+    var count: usize = 0;
+    for (receipts) |*receipt| {
+        if (receipt.source_receipt_mldsa87) |signature| {
+            if (signature.len != @sizeOf(detached.EncodedSignature)) return error.InvalidCatalogMutation;
+            count += 1;
+        }
+    }
+    if (count != 0 and count != receipts.len) return error.InvalidCatalogMutation;
+    return count;
+}
+
+fn validatedHybridReceiptCount(request: Mutation) !usize {
+    return switch (request.operation) {
+        .replication_ack_publish => |command| countReceiptRoster(command.receipts),
+        .replication_checkpoint => |command| countReceiptRoster(command.receipts),
+        .replication_advance => |command| switch (command.operation) {
+            .vote => |vote| countReceiptRoster(&[_]@TypeOf(vote.receipt){vote.receipt}),
+            .activate, .resolve => |receipt| countReceiptRoster(&[_]@TypeOf(receipt){receipt}),
+            else => 0,
+        },
+        else => 0,
+    };
+}
+
+/// Unvalidated frames never earn additional space for malformed or mixed rosters.
+pub fn hybridReceiptCount(request: Mutation) usize {
+    return validatedHybridReceiptCount(request) catch 0;
+}
+
+fn captureSignature(request: Mutation) ?[]const u8 {
+    return switch (request.operation) {
+        .advance => |command| switch (command.action) {
+            inline .publication_capacity, .publication_vote, .publication_terminal, .publication_abort_fence => |receipt| receipt.logical_capture_mldsa87,
+            else => null,
+        },
+        .replication_advance => |command| switch (command.operation) {
+            .vote => |vote| if (vote.publication) |receipt| receipt.logical_capture_mldsa87 else null,
+            inline .publication_capacity, .publication_terminal, .publication_abort_fence => |receipt| receipt.logical_capture_mldsa87,
+            else => null,
+        },
+        else => null,
+    };
+}
+
+pub fn hasHybridCaptureReceipt(request: Mutation) bool {
+    return captureSignature(request) != null;
+}
+
+pub fn mutationByteLimit(request: Mutation) usize {
+    const limit = max_bytes + hybridReceiptCount(request) * receipt_signature_bytes;
+    const signature = captureSignature(request) orelse return limit;
+    if (signature.len != @sizeOf(detached.EncodedSignature)) return limit;
+    return limit + signature.len + ",\"logical_capture_mldsa87\":\"\"".len;
+}
+
 fn validateAdmission(self: Mutation, request: AdmissionInput, actor: Actor) !void {
     try actor.validate();
     try request.identity.validate();
@@ -1800,6 +1999,7 @@ fn validateAdmission(self: Mutation, request: AdmissionInput, actor: Actor) !voi
     try (Owner{ .metadata_incarnation = request.identity.metadata_incarnation, .operation_id = request.identity.operation_id, .admission_digest = @splat(1), .expires_at_unix_ns = request.identity.expires_at_unix_ns }).requireFreshVoteAt(request.admitted_at_ns);
     if (request.participants.len > max_participants) return error.CatalogCommandTooLarge;
     for (request.participants) |participant| try participant.validate(request.identity.metadata_incarnation);
+    try request.identity.validateActivationCohort(request.participants);
     try request.identity.validateHistoryCohort(request.participants);
 }
 
@@ -1853,11 +2053,12 @@ pub const Read = union(enum) {
     replication_phase: struct { permit: ReplicationPermit, table_name: []const u8, phase: ReplicationPhase = .prepare },
     work: ?[16]u8,
     receipt: [16]u8,
+    graph_request: [16]u8,
     receipt_work: ReceiptWorkRequest,
     pub fn validate(self: Read) !void {
         switch (self) {
             .gid => |gid| try validateGid(gid),
-            .operation => |id| if (std.mem.allEqual(u8, &id, 0)) return error.InvalidCatalogMutation,
+            .operation, .graph_request => |id| if (std.mem.allEqual(u8, &id, 0)) return error.InvalidCatalogMutation,
             .replication_checkpoint => |probe| {
                 try probe.reference.validate();
                 if (probe.checkpoint == 0) return error.InvalidCatalogMutation;
@@ -1881,13 +2082,16 @@ pub const Snapshot = struct {
     active: u64,
     records: []const Record,
     receipts: []const Receipt = &.{},
+    graph_receipt: ?GraphReceipt = null,
     outstanding_receipts: u64 = 0,
     next_after: ?[16]u8 = null,
 
     pub fn jsonStringify(self: @This(), writer: anytype) !void {
         try writer.beginObject();
         inline for (@typeInfo(@This()).@"struct".field_names) |field| {
-            if (!(comptime std.mem.eql(u8, field, "publication_capture_ready")) or self.publication_capture_ready) {
+            if ((!(comptime std.mem.eql(u8, field, "publication_capture_ready")) or self.publication_capture_ready) and
+                (!(comptime std.mem.eql(u8, field, "graph_receipt")) or self.graph_receipt != null))
+            {
                 try writer.objectField(field);
                 try writer.write(@field(self, field));
             }
@@ -1920,6 +2124,50 @@ pub fn operationKey(a: A, group: u64, id: [16]u8) ![]u8 {
 pub fn workKey(a: A, group: u64, id: [16]u8) ![]u8 {
     return std.fmt.allocPrint(a, "{s}{s}", .{ try prefix(a, group, "work"), &std.fmt.bytesToHex(id, .lower) });
 }
+pub fn graphReceiptPrefix(buffer: []u8, group: u64) ![]const u8 {
+    if (group == 0) return error.InvalidCatalogMutation;
+    return std.fmt.bufPrint(buffer, "\x00\x00__metadata__:sql_prepared:{d}:graph_receipt:", .{group});
+}
+
+fn graphReceiptKey(a: A, group: u64, id: [16]u8) ![]u8 {
+    var buffer: [128]u8 = undefined;
+    return std.fmt.allocPrint(a, "{s}{s}", .{ try graphReceiptPrefix(&buffer, group), &std.fmt.bytesToHex(id, .lower) });
+}
+
+pub const GraphReceipt = struct {
+    owner: Owner,
+    request: GraphRequest,
+    principal: Principal,
+    database_id: u64,
+    decision: Decision,
+    participant_count: u8,
+
+    pub fn validate(self: GraphReceipt) !void {
+        try self.owner.validate();
+        try self.request.validate();
+        try self.principal.validate();
+        if (self.principal.kind == .public or self.database_id == 0 or
+            !std.mem.eql(u8, &self.owner.operation_id, &self.request.operationId()) or
+            self.decision.version == 0 or self.decision.sync_level != .write or
+            self.participant_count > max_participants or
+            (self.participant_count == 0 and (self.decision.status != .aborted or self.decision.graph_cycle)) or
+            (self.decision.status == .committed and self.decision.graph_cycle)) return error.InvalidCatalogRecord;
+    }
+
+    pub fn requireRequest(self: GraphReceipt, request: GraphRequest, principal: Principal, database_id: u64) !void {
+        if (!self.principal.eql(principal) or self.database_id != database_id) return error.Forbidden;
+        if (!std.meta.eql(self.request, request)) return error.ExternalTransactionDecisionChanged;
+    }
+};
+
+pub fn readGraphReceipt(a: A, txn: anytype, group: u64, id: [16]u8) !?GraphReceipt {
+    const bytes = (try optional(txn, try graphReceiptKey(a, group, id))) orelse return null;
+    const receipt = try std.json.parseFromSliceLeaky(GraphReceipt, a, bytes, .{ .allocate = .alloc_always });
+    try receipt.validate();
+    if (!std.mem.eql(u8, &receipt.owner.operation_id, &id)) return error.InvalidCatalogRecord;
+    return receipt;
+}
+
 fn gidKey(a: A, group: u64, gid: []const u8) ![]u8 {
     var bytes: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(gid, &bytes, .{});
@@ -2028,7 +2276,7 @@ fn changeCount(a: A, txn: anytype, writes: *std.ArrayListUnmanaged(Write), delet
 fn kindFamily(kind: Kind) []const u8 {
     return switch (kind) {
         .named => "named_active",
-        .session_commit, .graph_commit => "session_active",
+        .session_commit, .graph_commit, .relational_activation => "session_active",
         .replication => "replication_active",
     };
 }
@@ -2036,7 +2284,7 @@ fn kindFamily(kind: Kind) []const u8 {
 fn kindMaximum(kind: Kind) u64 {
     return switch (kind) {
         .named => max_named,
-        .session_commit, .graph_commit => max_session_commits,
+        .session_commit, .graph_commit, .relational_activation => max_session_commits,
         .replication => max_replication_transactions,
     };
 }
@@ -2214,8 +2462,7 @@ pub fn planReplicationAcknowledgements(a: A, group: u64, revision: u64, referenc
     if (record.publication_capacities.len != record.publication_terminals.len + record.publication_abort_fences.len)
         return error.CatalogPublicationProofPending;
 
-    const ids = try a.alloc([]const u8, record.participants.len);
-    for (ids, 0..) |*id, member| id.* = try replicationParticipantId(a, record, member);
+    const ids = try record.replicationParticipantIds(a);
     const completions = try @import("../api/replication_source_apply_attestation.zig").terminalCompletions(
         a,
         receipts,
@@ -2256,7 +2503,7 @@ pub fn verifyReplicationAcknowledged(a: A, decision: Record, receipts: []const @
         const expected = (try replicationAckForMember(a, decision, member)) orelse return error.ReplicationCutoverAuthorityLost;
         if (!std.meta.eql(receipt.value.completion, expected)) return error.ReplicationCutoverAuthorityLost;
         try receipt.validate(a);
-        try verifier.requireAcknowledgedRoot(receipt.ownerScope(), receipt.proof, receipt.value.position);
+        try verifier.requireAcknowledgedRoot(a, receipt);
         hash.update(&try receipt.proof.commitment(receipt.value.marker_digest));
     }
     var roster_commitment: [32]u8 = undefined;
@@ -2364,7 +2611,10 @@ fn planInternal(a: A, txn: anytype, group: u64, catalog_revision: u64, request: 
         .replication_admit, .replication_advance, .replication_ack_publish, .replication_checkpoint => return error.Forbidden,
         .cancel_admission => |cancel| {
             if (try readOperation(a, txn, group, cancel.original.identity.operation_id) != null or
-                try readReceipt(a, txn, group, cancel.original.identity.operation_id) != null) return error.InvalidPreparedTransactionPhase;
+                try readReceipt(a, txn, group, cancel.original.identity.operation_id) != null or
+                (cancel.original.identity.graph_request != null and
+                    try optional(txn, try graphReceiptKey(a, group, cancel.original.identity.operation_id)) != null))
+                return error.InvalidPreparedTransactionPhase;
             // The caller journals this rejection under the original admission
             // digest in the same transaction. A delayed BEGIN producer can
             // therefore never obtain a successful admission acknowledgement.
@@ -2387,9 +2637,36 @@ fn planInternal(a: A, txn: anytype, group: u64, catalog_revision: u64, request: 
             try deletes.append(a, try receiptNodeKey(a, group, receipt.session.owner_node_id, ack.owner.operation_id));
             return .{ .writes = writes.items, .deletes = deletes.items, .result = .{ .revision = catalog_revision, .identity = null, .removed = 0 } };
         },
+        .reject_unadmitted_graph => |rejection| {
+            const id = rejection.graph_request.operationId();
+            if (try readOperation(a, txn, group, id) != null) return error.ExternalTransactionDecisionChanged;
+            if (try readGraphReceipt(a, txn, group, id)) |prior| {
+                try prior.requireRequest(rejection.graph_request, request.actor.principal(), request.database_id);
+                return .{ .writes = &.{}, .deletes = &.{}, .result = .{ .revision = catalog_revision, .identity = null, .removed = 0, .no_op = true } };
+            }
+            const receipt: GraphReceipt = .{
+                .owner = .{
+                    .metadata_incarnation = std.fmt.bytesToHex(request.incarnation, .lower),
+                    .operation_id = id,
+                    .admission_digest = rejection.graph_request.fingerprint,
+                    .expires_at_unix_ns = rejection.decision_version,
+                },
+                .request = rejection.graph_request,
+                .principal = request.actor.principal(),
+                .database_id = request.database_id,
+                .decision = .{ .status = .aborted, .version = rejection.decision_version },
+                .participant_count = 0,
+            };
+            try receipt.validate();
+            try writes.append(a, .{ .key = try graphReceiptKey(a, group, id), .value = try std.json.Stringify.valueAlloc(a, receipt, .{}) });
+            return .{ .writes = writes.items, .deletes = &.{}, .result = .{ .revision = catalog_revision, .identity = null, .removed = 0 } };
+        },
         .admit => |admission| blk: {
             if (admission.identity.kind == .named and try readGid(a, txn, group, admission.identity.gid) != null) return error.SqlPreparedTransactionAlreadyExists;
             if (try readOperation(a, txn, group, admission.identity.operation_id) != null) return error.ExternalTransactionDecisionChanged;
+            if (admission.identity.graph_request != null and
+                try optional(txn, try graphReceiptKey(a, group, admission.identity.operation_id)) != null)
+                return error.ExternalTransactionDecisionChanged;
             if (try activeCount(a, txn, group) == max_active or try kindCount(a, txn, group, admission.identity.kind) == kindMaximum(admission.identity.kind)) return error.SqlPreparedTransactionCapacityExceeded;
             if (admission.identity.catalog_participant != null and reservation == null) try requireCatalogAdmission(a, txn, group, admission.identity);
             const candidate: Record = .{ .identity = admission.identity, .participants = admission.participants };
@@ -2443,6 +2720,20 @@ fn planInternal(a: A, txn: anytype, group: u64, catalog_revision: u64, request: 
                 try writeReceipt(a, group, receipt, false, &writes);
             }
             if (next.phase == .retired) {
+                if (next.identity.graph_request) |graph_request| {
+                    const key = try graphReceiptKey(a, group, next.identity.operation_id);
+                    if (try optional(txn, key) != null) return error.InvalidCatalogRecord;
+                    const receipt: GraphReceipt = .{
+                        .owner = change.owner,
+                        .request = graph_request,
+                        .principal = next.identity.principal,
+                        .database_id = next.identity.database_id,
+                        .decision = next.decision orelse return error.InvalidCatalogRecord,
+                        .participant_count = @intCast(next.participants.len),
+                    };
+                    try receipt.validate();
+                    try writes.append(a, .{ .key = key, .value = try std.json.Stringify.valueAlloc(a, receipt, .{}) });
+                }
                 try reservations(a, txn, group, next, false, &writes, &deletes);
                 if (next.identity.kind == .named) try deletes.append(a, try gidKey(a, group, next.identity.gid));
                 try deletes.append(a, try operationKey(a, group, next.identity.operation_id));
@@ -2745,11 +3036,47 @@ test "SQL prepared native retirement preserves undecided identity and separates 
     permanent.route.group_id = 10;
     permanent.route.range_id = 11;
     permanent.route.identity_namespace = .{ .table_id = 4, .shard_id = 10, .range_id = 11 };
-    permanent.route.execution = .raft;
+    permanent.route.execution = .replicated;
     permanent.native_participant = null;
     const parts = [_]Participant{ .{ .table_name = "u", .route = route }, .{ .table_name = "p", .route = permanent } };
     const identity: Identity = .{ .gid = "survives_crash", .database_id = 1, .principal = .bootstrap, .txn_id = @splat(2), .operation_id = @splat(3), .metadata_incarnation = epoch, .begin_timestamp = 10, .expires_at_unix_ns = 1000, .plan_digest = try planDigest("[]"), .manifest_digest = try manifestDigest(a, &parts, epoch) };
     var record: Record = .{ .identity = identity, .participants = &parts, .phase = .prepared, .was_prepared = true, .votes = 3 };
+    {
+        var activation_parts = parts;
+        for (&activation_parts) |*part| part.schema_version = 2;
+        var activation_identity = identity;
+        activation_identity.manifest_digest = try manifestDigest(a, &activation_parts, epoch);
+        activation_identity.kind = .relational_activation;
+        activation_identity.gid = "";
+        activation_identity.operation_id = activation_identity.txn_id;
+        try std.testing.expectEqual(@import("../metadata/topology_protocol.zig").relational_activation_commit_version, activation_identity.minimumParticipantDecoderVersion(&activation_parts));
+        const activation_record: Record = .{ .identity = activation_identity, .participants = &activation_parts, .phase = .prepared, .was_prepared = true, .votes = 3 };
+        try activation_record.validate(a);
+        const admission: Mutation = .{
+            .admission = .{ .nonce = activation_identity.operation_id, .head = 0 },
+            .incarnation = @splat(0x11),
+            .actor = .{ .session_user = .bootstrap, .credential = "" },
+            .database_id = 1,
+            .operation = .{ .admit = .{ .identity = activation_identity, .participants = &activation_parts, .admitted_at_ns = 10 } },
+        };
+        try admission.validate();
+        const activation_owner = try activation_identity.owner(a);
+        const checkpoint = try std.json.Stringify.valueAlloc(a, activation_record, .{});
+        var recovered = try std.json.parseFromSliceLeaky(Record, a, checkpoint, .{});
+        try recovered.validate(a);
+        try std.testing.expect(recoveryDecision(recovered, 2000) == .commit);
+        try std.testing.expectError(error.InvalidPreparedTransactionPhase, advance(a, recovered, recovered.revision, activation_owner, .{ .abort = 11 }));
+        recovered = try advance(a, recovered, recovered.revision, activation_owner, .{ .commit = .{ .version = 12, .sync_level = .write } });
+        recovered = try advance(a, recovered, recovered.revision, activation_owner, .{ .activate = 3 });
+        recovered = try advance(a, recovered, recovered.revision, activation_owner, .{ .resolve = 3 });
+        recovered = try advance(a, recovered, recovered.revision, activation_owner, .handoff);
+        try std.testing.expect(recovered.phase == .retired and recovered.decision.?.status == .committed);
+        try std.testing.expectError(error.InvalidCatalogMutation, activation_identity.validateActivationCohort(&.{ activation_parts[1], activation_parts[1] }));
+        try std.testing.expectError(error.InvalidCatalogMutation, activation_identity.validateActivationCohort(activation_parts[0..1]));
+        try std.testing.expectError(error.InvalidCatalogMutation, activation_identity.validateActivationCohort(&parts));
+        activation_identity.gid = "not-a-session";
+        try std.testing.expectError(error.InvalidCatalogMutation, activation_identity.validate());
+    }
     var dag_parts = parts;
     dag_parts[1].dag = .{ .role = .authority, .domains = &.{@splat(9)} };
     const dag_digest = try manifestDigest(a, &dag_parts, epoch);
@@ -2785,6 +3112,11 @@ test "SQL prepared native retirement preserves undecided identity and separates 
     std.mem.writeInt(u64, namespace[8..16], permanent.route.group_id, .big);
     std.mem.writeInt(u64, namespace[16..24], permanent.route.range_id, .big);
     generated_part.dag.?.publication_upload = .{ .upload = .{ .namespace = namespace, .digest = @splat(12), .root = @splat(13), .created_index = 7 }, .source_binding_digest = @splat(14) };
+    const protocol = @import("../metadata/topology_protocol.zig");
+    try std.testing.expectEqual(protocol.graph_external_commit_version, graph.minimumParticipantDecoderVersion(&.{generated_part}));
+    const legacy_generated_bytes = try std.json.Stringify.valueAlloc(a, generated_part, .{});
+    try std.testing.expect(std.mem.indexOf(u8, legacy_generated_bytes, "standby_journal") == null);
+    generated_part.dag.?.standby_journal = true;
     const generated_bytes = try std.json.Stringify.valueAlloc(a, generated_part, .{});
     const generated_decoded = try std.json.parseFromSliceLeaky(Participant, a, generated_bytes, .{});
     try std.testing.expectEqualDeep(generated_part.dag.?.publication_upload, generated_decoded.dag.?.publication_upload);
@@ -2794,6 +3126,16 @@ test "SQL prepared native retirement preserves undecided identity and separates 
     try std.testing.expectError(error.InvalidCatalogRecord, generated_record.validate(a));
     generated_record.identity.txn_id = generated_decoded.dag.?.publication_upload.?.upload.transactionId();
     try generated_record.validate(a);
+    try std.testing.expect(generated_record.journalsGeneratedDagUpload());
+    try std.testing.expectEqual(protocol.graph_publication_journal_version, generated_record.identity.minimumParticipantDecoderVersion(generated_record.participants));
+    var altered_part = generated_decoded;
+    altered_part.dag.?.standby_journal = false;
+    var altered_record = generated_record;
+    altered_record.participants = &.{altered_part};
+    try std.testing.expectError(error.InvalidCatalogRecord, altered_record.validate(a));
+    altered_part.dag.?.standby_journal = true;
+    altered_part.dag.?.publication_upload = null;
+    try std.testing.expectError(error.InvalidCatalogMutation, altered_part.validate(epoch));
     generated_record.phase = .preparing;
     generated_record.was_prepared = false;
     generated_record.votes = 0;
@@ -2827,6 +3169,120 @@ test "SQL prepared native retirement preserves undecided identity and separates 
     record = try advance(a, record, record.revision, owner, .{ .resolve = 3 });
     record = try advance(a, record, record.revision, owner, .handoff);
     try std.testing.expect(record.phase == .retired and record.decision.?.status == .committed and record.nativeRetirementMask() == 1);
+}
+
+test "SQL prepared graph request retains exact committed and aborted outcomes after cold handoff" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/graph-receipts", .{temporary.sub_path}, 0);
+    const incarnation: [16]u8 = @splat(4);
+    const hex = std.fmt.bytesToHex(incarnation, .lower);
+    const group = 1;
+    const participants = [_]Participant{.{
+        .table_name = "docs",
+        .route = .{
+            .metadata_group_id = group,
+            .metadata_incarnation = hex,
+            .catalog_revision = 1,
+            .table_id = 3,
+            .topology_epoch = 1,
+            .route = .{ .group_id = 7, .range_id = 8, .identity_namespace = .{ .table_id = 3, .shard_id = 7, .range_id = 8 } },
+        },
+        .dag = .{ .role = .source_and_authority, .domains = &.{@splat(9)} },
+    }};
+    for ([_]bool{ true, false }, 1..) |committed, request_id| {
+        const request: GraphRequest = .{ .shard_group = 7, .request_id = request_id, .fingerprint = @splat(5) };
+        const id = request.operationId();
+        const identity: Identity = .{
+            .kind = .graph_commit,
+            .graph_request = request,
+            .gid = "",
+            .database_id = 1,
+            .principal = .bootstrap,
+            .txn_id = id,
+            .operation_id = id,
+            .metadata_incarnation = hex,
+            .begin_timestamp = 10,
+            .expires_at_unix_ns = 100,
+            .plan_digest = try planDigest("[]"),
+            .manifest_digest = try manifestDigest(a, &participants, hex),
+        };
+        const owner = try identity.owner(a);
+        var wrong_scope = identity;
+        wrong_scope.graph_request.?.shard_group += 1;
+        try std.testing.expectError(error.InvalidCatalogMutation, wrong_scope.validate());
+        const admission: Mutation = .{
+            .admission = .{ .nonce = id, .head = 0 },
+            .incarnation = incarnation,
+            .actor = .{ .session_user = .bootstrap, .credential = "" },
+            .database_id = 1,
+            .operation = .{ .admit = .{ .identity = identity, .participants = &participants, .admitted_at_ns = 20 } },
+        };
+        {
+            var store = try local.storage_docstore.DocStore.open(std.testing.allocator, path, .{});
+            defer store.close();
+            var txn = try store.beginWriteTxn();
+            errdefer txn.abort();
+            try (try plan(a, &txn, group, 1, admission)).apply(&txn);
+            var rejection = admission;
+            rejection.operation = .{ .reject_unadmitted_graph = .{ .graph_request = request, .table_id = 3, .decision_version = 30 } };
+            try std.testing.expectError(error.ExternalTransactionDecisionChanged, plan(a, &txn, group, 1, rejection));
+            const steps: []const Action = if (committed)
+                &.{ .prepare, .{ .commit = .{ .version = 30 } }, .{ .activate = 1 }, .{ .resolve = 1 } }
+            else
+                &.{ .{ .reject_graph_cycle = 30 }, .{ .resolve = 1 } };
+            var advance_command = admission;
+            for (steps) |action| {
+                const record = (try readOperation(a, &txn, group, id)).?;
+                advance_command.operation = .{ .advance = .{ .owner = owner, .expected_revision = record.revision, .action = action } };
+                try (try plan(a, &txn, group, 1, advance_command)).apply(&txn);
+            }
+            try txn.commit();
+        }
+        var handoff = admission;
+        {
+            var store = try local.storage_docstore.DocStore.open(std.testing.allocator, path, .{});
+            defer store.close();
+            {
+                var txn = try store.beginWriteTxn();
+                defer txn.abort();
+                const record = (try readOperation(a, &txn, group, id)).?;
+                try std.testing.expectEqual(Phase.resolved, record.phase);
+                try std.testing.expectEqualDeep(request, record.identity.graph_request.?);
+                try std.testing.expect((try readGraphReceipt(a, &txn, group, id)) == null);
+                handoff.operation = .{ .advance = .{ .owner = owner, .expected_revision = record.revision, .action = .handoff } };
+                // Losing the writer before the catalog commit preserves the
+                // live job and cannot expose a terminal receipt.
+                try (try plan(a, &txn, group, 1, handoff)).apply(&txn);
+            }
+            var txn = try store.beginWriteTxn();
+            errdefer txn.abort();
+            try std.testing.expect((try readGraphReceipt(a, &txn, group, id)) == null);
+            try (try plan(a, &txn, group, 1, handoff)).apply(&txn);
+            try txn.commit();
+        }
+        var store = try local.storage_docstore.DocStore.open(std.testing.allocator, path, .{});
+        defer store.close();
+        var txn = try store.beginWriteTxn();
+        defer txn.abort();
+        try std.testing.expect((try readOperation(a, &txn, group, id)) == null);
+        const receipt = (try readGraphReceipt(a, &txn, group, id)).?;
+        try receipt.requireRequest(request, identity.principal, identity.database_id);
+        try std.testing.expectEqual(committed, receipt.decision.status == .committed);
+        try std.testing.expectEqual(!committed, receipt.decision.graph_cycle);
+        try std.testing.expectEqual(@as(u64, 30), receipt.decision.version);
+        try std.testing.expectEqual(@as(u8, 1), receipt.participant_count);
+        var changed = request;
+        changed.fingerprint[0] ^= 1;
+        try std.testing.expectEqual(id, changed.operationId());
+        try std.testing.expectError(error.ExternalTransactionDecisionChanged, receipt.requireRequest(changed, identity.principal, identity.database_id));
+        try std.testing.expectError(error.Forbidden, receipt.requireRequest(request, identity.principal, 2));
+        try std.testing.expectError(error.ExternalTransactionDecisionChanged, plan(a, &txn, group, 1, admission));
+        try std.testing.expectError(error.SqlPreparedTransactionNotFound, plan(a, &txn, group, 1, handoff));
+    }
 }
 
 test "subscription native transaction admission has separate recovery custody" {
@@ -2903,7 +3359,7 @@ test "subscription native transaction admission has separate recovery custody" {
     var store = try local.storage_docstore.DocStore.open(std.testing.allocator, path, .{});
     defer store.close();
     const Verifier = struct {
-        pub fn requireAcknowledgedRoot(_: @This(), _: anytype, _: anytype, _: anytype) !void {
+        pub fn requireAcknowledgedRoot(_: @This(), _: A, _: anytype) !void {
             return error.TestUnexpectedResult;
         }
     };
@@ -2982,7 +3438,7 @@ test "subscription native transaction admission rejoins exact participant permit
             .catalog_revision = 2,
             .table_id = 3,
             .topology_epoch = 5,
-            .route = .{ .group_id = 7, .range_id = 8, .identity_namespace = .{ .table_id = namespace.table_id, .shard_id = namespace.shard_id, .range_id = namespace.range_id }, .execution = .raft },
+            .route = .{ .group_id = 7, .range_id = 8, .identity_namespace = .{ .table_id = namespace.table_id, .shard_id = namespace.shard_id, .range_id = namespace.range_id }, .execution = .replicated },
         },
     };
     const event: ReplicationEvent = .{ .kind = .initial_copy, .source_point = 11, .end_point = 11, .changes_digest = @splat(7) };
@@ -3015,6 +3471,9 @@ test "subscription native transaction admission rejoins exact participant permit
     const identity = admission.input.identity;
     const source = identity.replication_source.?;
     const permit = admission.permits[0];
+    try std.testing.expect(permit.ordered_image);
+    const ordered_image = permit.receivingIncarnation(123);
+    try std.testing.expectEqual(ordered_image, permit.receivingIncarnation(124));
     const intents = admission.intents;
     const upload_scope = try payload.uploadScope(source, 1, incarnation, 1, source.txn_id);
     intent.external_decision_owner = permit.decision_owner;
@@ -3119,18 +3578,19 @@ test "subscription native transaction admission rejoins exact participant permit
     const terminal: ReplicationPhase = .{ .resolve = .{ .status = .committed, .version = 30 } };
     try std.testing.expect(!try allowReplicationPhase(a, &txn, 1, incarnation, permit, "records", 21, .activate));
     const attestation = @import("../api/replication_source_apply_attestation.zig");
-    const root = @import("../metadata/store_root_attestation.zig");
     const Verifier = struct {
         allowed: bool,
         pub fn requirePublicationAction(_: @This(), _: A, _: Record, _: Action) !void {
             return error.ReplicationCutoverAuthorityLost;
         }
-        pub fn requireTerminalRoot(self: @This(), scope: root.OwnerScope, proof: attestation.Proof, position: @FieldType(local.api_replication_source_apply.ApplyReceipt, "position")) !void {
-            if (!self.allowed or scope.group_id != 7 or scope.authority != .raft or proof.authority.raft != 3 or position.raft.index != 40)
+        pub fn requireTerminalRoot(self: @This(), _: A, receipt: attestation.Receipt) !void {
+            const scope = receipt.ownerScope();
+            if (!self.allowed or scope.group_id != 7 or scope.authority != .raft or receipt.proof.authority.raft != 3 or receipt.value.position.raft.index != 40)
                 return error.ReplicationCutoverAuthorityLost;
         }
-        pub fn requireAcknowledgedRoot(self: @This(), scope: root.OwnerScope, proof: attestation.AckProof, position: @FieldType(local.api_replication_source_apply.ApplyReceipt, "position")) !void {
-            if (!self.allowed or scope.group_id != 7 or scope.authority != .raft or proof.authority.raft != 3 or position.raft.index != 41)
+        pub fn requireAcknowledgedRoot(self: @This(), _: A, receipt: attestation.Acknowledged) !void {
+            const scope = receipt.ownerScope();
+            if (!self.allowed or scope.group_id != 7 or scope.authority != .raft or receipt.proof.authority.raft != 3 or receipt.value.position.raft.index != 41)
                 return error.ReplicationCutoverAuthorityLost;
         }
     };
@@ -3138,7 +3598,7 @@ test "subscription native transaction admission rejoins exact participant permit
     const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
     const receipt = try (attestation.Receipt{
         .value = .{ .stage = .applied, .permit = permit, .image = .{
-            .physical_root_incarnation = 123,
+            .physical_root_incarnation = ordered_image,
             .target_custody_digest = permit.target_custody_digest,
         }, .position = .{ .raft = .{ .term = 1, .index = 40 } }, .marker_digest = @splat(17) },
         .proof = .{
@@ -3149,6 +3609,15 @@ test "subscription native transaction admission rejoins exact participant permit
             .signature = undefined,
         },
     }).sign(.{ .root_incarnation = 3, .seed = seed, .public_key = pair.public_key.toBytes() }, a);
+    var certified = receipt;
+    certified.proof.quepaxa_prefix = .{ .incarnation = incarnation, .configuration = 1, .index = 40, .hash = @splat(5) };
+    const prefix_signer: local.storage_db_root_signing_identity.State = .{ .root_incarnation = 3, .seed = seed, .public_key = pair.public_key.toBytes() };
+    certified = try certified.sign(prefix_signer, a);
+    try certified.validate(a);
+    certified.proof.quepaxa_prefix.?.index = 39;
+    certified = try certified.sign(prefix_signer, a);
+    try std.testing.expectError(error.InvalidReplicationCutoverIntent, certified.validate(a));
+
     var prepared_receipt = receipt;
     prepared_receipt.value.stage = .prepared;
     prepared_receipt = try prepared_receipt.sign(.{ .root_incarnation = 3, .seed = seed, .public_key = pair.public_key.toBytes() }, a);
@@ -3190,6 +3659,16 @@ test "subscription native transaction admission rejoins exact participant permit
     txn = try store.beginWriteTxn();
     const recovered = (try readReplicationRecovery(a, &txn, 1, source.owner, source.birth, source.source_digest)).?;
     try std.testing.expectEqualDeep(source, recovered.progress.pending.?);
+    const observed_grant = recovered.transaction.?;
+    const retry = try planReplicationAcknowledgements(a, 1, 1, source, owner, observed_grant.revision, observed_grant, &.{receipt}, verifier);
+    try std.testing.expectEqual(@as(usize, 0), retry.plan.writes.len);
+    try std.testing.expectEqualDeep(completion, retry.completions[0]);
+    var stale = observed_grant;
+    stale.replication_ack.?.participant_ids_digest[0] ^= 1;
+    const grant_key = try operationKey(a, 1, identity.operation_id);
+    try txn.put(grant_key, try std.json.Stringify.valueAlloc(a, stale, .{}));
+    try std.testing.expectError(error.InvalidCatalogRecord, readReplicationRecovery(a, &txn, 1, source.owner, source.birth, source.source_digest));
+    try txn.put(grant_key, try std.json.Stringify.valueAlloc(a, observed_grant, .{}));
     try std.testing.expectEqualDeep(completion, (try replicationAckForMember(a, recovered.transaction.?, 0)).?);
     try std.testing.expectError(error.ReplicationCutoverAuthorityLost, readReplicationRecovery(a, &txn, 1, source.owner, source.birth + 1, source.source_digest));
     try std.testing.expectError(error.ReplicationCutoverAuthorityLost, readReplicationRecovery(a, &txn, 1, source.owner, source.birth, @splat(99)));
@@ -3208,13 +3687,13 @@ test "subscription native transaction admission rejoins exact participant permit
     try std.testing.expectError(error.ReplicationCutoverAuthorityLost, batch_codec.encodeBatchRequest(a, ack_command));
     const physical = local.storage_db_replication_source_apply_store;
     const prepared = try physical.stagePrepared(a, &txn, .{ .permit = permit, .physical = .{
-        .physical_root_incarnation = 123,
+        .physical_root_incarnation = ordered_image,
         .namespace = permit.namespace,
         .schema_version = permit.schema_version,
         .schema_digest = permit.schema_digest,
     } }, .{ .raft = .{ .term = 1, .index = 39 } }, source.txn_id, 1, &.{});
-    _ = try physical.stageApplied(a, &txn, permit, 123, prepared.intent_revision, .{ .raft = .{ .term = 1, .index = 40 } });
-    const ack = try physical.stageAcknowledged(a, &txn, completion, 123, .{ .raft = .{ .term = 1, .index = 41 } });
+    _ = try physical.stageApplied(a, &txn, permit, ordered_image, prepared.intent_revision, .{ .raft = .{ .term = 1, .index = 40 } });
+    const ack = try physical.stageAcknowledged(a, &txn, completion, permit.receivingIncarnation(124), .{ .raft = .{ .term = 1, .index = 41 } });
     const signer: local.storage_db_root_signing_identity.State = .{ .root_incarnation = 3, .seed = seed, .public_key = pair.public_key.toBytes() };
     const signed = try (attestation.Acknowledged{ .value = ack, .proof = .{
         .identity = receipt.proof.identity,
@@ -3223,6 +3702,103 @@ test "subscription native transaction admission rejoins exact participant permit
         .authority = .{ .raft = 3 },
         .signature = undefined,
     } }).sign(signer, a);
+    // Signature framing is checked before cryptographic verification. A fixed
+    // Base64 payload isolates size accounting from the signer in this fixture.
+    {
+        const signature: detached.EncodedSignature = @splat('A');
+        var hybrid = receipt;
+        hybrid.source_receipt_mldsa87 = &signature;
+        var hybrid_ack = signed;
+        hybrid_ack.source_receipt_mldsa87 = &signature;
+        var request: Mutation = .{
+            .admission = .{ .nonce = @splat(1), .head = 1 },
+            .incarnation = @splat(2),
+            .actor = .{ .session_user = .bootstrap, .credential = "" },
+            .database_id = 1,
+            .operation = .{ .replication_ack_publish = .{ .owner = owner, .reference = source, .expected_revision = 1, .receipts = &.{receipt} } },
+        };
+        try request.validate();
+        try std.testing.expectEqual(@as(usize, max_bytes), mutationByteLimit(request));
+        const legacy_json = try std.json.Stringify.valueAlloc(a, request, .{});
+        request.operation.replication_ack_publish.receipts = &.{hybrid};
+        try request.validate();
+        const hybrid_json = try std.json.Stringify.valueAlloc(a, request, .{});
+        try std.testing.expectEqual(max_bytes + hybrid_json.len - legacy_json.len, mutationByteLimit(request));
+        const metadata = @import("../metadata/storage/apply_store.zig");
+        const limit = mutationByteLimit(request);
+        const padded = try a.alloc(u8, limit + 1);
+        @memcpy(padded[0..hybrid_json.len], hybrid_json);
+        @memset(padded[hybrid_json.len..], ' ');
+        const wire = try metadata.encodeTransitionCommand(a, .{ .apply_sql_prepared_transaction = padded[0..limit] });
+        const decoded_receipt = (try metadata.decodeTransitionCommand(a, wire)).?;
+        try std.testing.expectEqualSlices(u8, padded[0..limit], decoded_receipt.apply_sql_prepared_transaction);
+        try std.testing.expectError(error.CatalogCommandTooLarge, metadata.encodeTransitionCommand(a, .{ .apply_sql_prepared_transaction = padded }));
+        request.operation.replication_ack_publish.receipts = &.{ receipt, hybrid };
+        try std.testing.expectError(error.InvalidCatalogMutation, request.validate());
+        try std.testing.expectEqual(@as(usize, max_bytes), mutationByteLimit(request));
+        const roster = try a.alloc(attestation.Receipt, max_participants + 1);
+        @memset(roster, hybrid);
+        request.operation.replication_ack_publish.receipts = roster[0..max_participants];
+        try request.validate();
+        try std.testing.expectEqual(@as(usize, max_mutation_bytes), mutationByteLimit(request));
+        request.operation.replication_ack_publish.receipts = roster;
+        try std.testing.expectError(error.InvalidCatalogMutation, request.validate());
+        try std.testing.expectEqual(@as(usize, max_bytes), mutationByteLimit(request));
+        request.operation = .{ .replication_checkpoint = .{ .owner = owner, .reference = source, .expected_revision = 1, .receipts = &.{ hybrid_ack, signed } } };
+        try std.testing.expectError(error.InvalidCatalogMutation, request.validate());
+        request.operation.replication_checkpoint.receipts = &.{hybrid_ack};
+        try request.validate();
+        try std.testing.expectEqual(@as(usize, 1), hybridReceiptCount(request));
+        request.operation = .{ .replication_advance = .{ .owner = owner, .reference = source, .expected_revision = 1, .operation = .{ .vote = .{ .receipt = hybrid } } } };
+        try request.validate();
+        try std.testing.expectEqual(@as(usize, 1), hybridReceiptCount(request));
+        const vote_limit = mutationByteLimit(request);
+        try std.testing.expect(!hasHybridCaptureReceipt(request));
+        // Only the transport fields are examined before owner validation.
+        var outbox: CaptureProofs.OutboxReceipt = undefined;
+        outbox.logical_capture_mldsa87 = &signature;
+        request.operation.replication_advance.operation.vote.publication = outbox;
+        try std.testing.expect(hasHybridCaptureReceipt(request));
+        try std.testing.expectEqual(vote_limit + signature.len + ",\"logical_capture_mldsa87\":\"\"".len, mutationByteLimit(request));
+        request.operation.replication_advance.operation.vote.publication.?.logical_capture_mldsa87 = signature[1..];
+        try std.testing.expectError(error.InvalidCatalogMutation, request.validate());
+        try std.testing.expectEqual(vote_limit, mutationByteLimit(request));
+        hybrid.source_receipt_mldsa87 = signature[1..];
+        request.operation.replication_advance.operation = .{ .resolve = hybrid };
+        try std.testing.expectError(error.InvalidCatalogMutation, request.validate());
+    }
+    {
+        const signing = local.storage_db_root_signing_identity;
+        const pq_seed: [32]u8 = @splat(11);
+        var pq_pair = try signing.MLDSA87.KeyPair.generateDeterministic(pq_seed);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&pq_pair.secret_key));
+        const public = pq_pair.public_key.toBytes();
+        var pq: signing.PqIdentity = .{ .root_incarnation = 3, .seed = pq_seed, .key_id = signing.pqKeyId(&public) };
+        var hybrid = receipt;
+        var hybrid_ack = signed;
+        const request: attestation.Request = .{ .stage = .{ .permit = permit, .stage = .applied } };
+        const legacy = try std.json.Stringify.valueAlloc(a, receipt, .{});
+        try std.testing.expect(std.mem.indexOf(u8, legacy, "source_receipt_mldsa87") == null);
+        try std.testing.expectError(error.Forbidden, hybrid.verifyPq(a, &public));
+        pq.root_incarnation += 1;
+        try std.testing.expectError(error.Forbidden, hybrid.countersign(a, &pq));
+        pq.root_incarnation -= 1;
+        try hybrid.countersign(a, &pq);
+        try hybrid_ack.countersign(a, &pq);
+        try hybrid.verifyPq(a, &public);
+        try hybrid_ack.verifyPq(a, &public);
+        try std.testing.expectEqual(try receipt.digest(a), try hybrid.digest(a));
+        const observed: attestation.Observation = .{ .stage = hybrid };
+        try observed.requireRequest(request);
+        try std.testing.expectError(error.ReplicationCutoverAuthorityLost, (attestation.Observation{ .stage = receipt }).requireRequest(request));
+        const encoded_receipt = try std.json.Stringify.valueAlloc(a, observed, .{});
+        const decoded_receipt = try std.json.parseFromSliceLeaky(attestation.Observation, a, encoded_receipt, .{});
+        try decoded_receipt.stage.verifyPq(a, &public);
+        hybrid_ack.source_receipt_mldsa87 = hybrid.source_receipt_mldsa87;
+        try std.testing.expectError(error.Forbidden, hybrid_ack.verifyPq(a, &public));
+        hybrid.source_receipt_mldsa87 = "invalid";
+        try std.testing.expectError(error.Forbidden, hybrid.verifyPq(a, &public));
+    }
     const acked_record = (try readOperation(a, &txn, 1, identity.operation_id)).?;
     _ = try verifyReplicationAcknowledged(a, acked_record, &.{signed}, Verifier{ .allowed = true });
     try std.testing.expectError(error.ReplicationCutoverAuthorityLost, verifyReplicationAcknowledged(a, acked_record, &.{}, Verifier{ .allowed = true }));
@@ -3283,7 +3859,7 @@ test "SQL prepared transaction catalog participant fences publication resolution
         .catalog_revision = 2,
         .table_id = 3,
         .topology_epoch = 1,
-        .route = .{ .group_id = 7, .range_id = 8, .identity_namespace = .{ .table_id = 3, .shard_id = 7, .range_id = 8 }, .execution = .raft },
+        .route = .{ .group_id = 7, .range_id = 8, .identity_namespace = .{ .table_id = 3, .shard_id = 7, .range_id = 8 }, .execution = .replicated },
     } };
     for ([_][]const Participant{ &.{}, &.{row} }) |participants| {
         var identity: Identity = .{
@@ -3455,7 +4031,7 @@ test "SQL prepared transaction catalog writer rejoins exact durable cohort and r
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/catalog-cohort-terminal", .{tmp.sub_path});
-    const Store = @import("../metadata/storage/raft_apply_store.zig").RaftApplyStore;
+    const Store = @import("../metadata/storage/apply_store.zig").ApplyStore;
     var job_buf: [128]u8 = undefined;
     const job_key = try staging.jobKey(&job_buf, group, cohort.id);
     var progress_buf: [128]u8 = undefined;
@@ -3471,7 +4047,7 @@ test "SQL prepared transaction catalog writer rejoins exact durable cohort and r
         try std.testing.expectError(error.CatalogPublicationProofPending, controller.observeCatalogReservation(&store, a, group, participant));
         const reserve: staging.Command = .{ .id = cohort.id, .action = .reserve, .plan = cohort };
         const body = try std.json.Stringify.valueAlloc(a, reserve, .{});
-        const metadata = @import("../metadata/storage/raft_apply_store.zig");
+        const metadata = @import("../metadata/storage/apply_store.zig");
         const wire = try metadata.encodeTransitionCommand(a, .{ .reserve_sql_catalog_restore = body });
         const decoded = (try metadata.decodeTransitionCommand(a, wire)).?;
         try std.testing.expectEqualStrings(body, decoded.reserve_sql_catalog_restore);

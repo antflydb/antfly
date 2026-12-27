@@ -617,7 +617,11 @@ fn loadNativeLeafScanForProbe(self: anytype, txn: anytype, probe: search_types.F
                 profile.native_adjacent_leaf_hints += 1;
                 profile.native_adjacent_leaf_hint_bytes +|= hint.bytes;
             }
-            return self.loadNativeLeafScanViewFromHandle(txn, probe.posting_id, handle) catch |err| {
+            const loaded = if (comptime @hasDecl(childType(@TypeOf(self)), "loadPlannedLeafScanView"))
+                self.loadPlannedLeafScanView(txn, probe.posting_id, handle, probe.refill_checked)
+            else
+                self.loadNativeLeafScanViewFromHandle(txn, probe.posting_id, handle);
+            return loaded catch |err| {
                 if (err == error.Corrupted) {
                     profile.native_leaf_misses.getPtr(.invalid).* += 1;
                     return null;
@@ -1965,12 +1969,14 @@ pub fn computeNodeSplitRange(self: anytype, txn: anytype, node: *const types.Nod
                 continue;
             }
             if (std.mem.order(u8, metadata, min_key.?) == .lt) {
+                const replacement = try self.alloc.dupe(u8, metadata);
                 self.alloc.free(min_key.?);
-                min_key = try self.alloc.dupe(u8, metadata);
+                min_key = replacement;
             }
             if (std.mem.order(u8, metadata, max_key.?) == .gt) {
+                const replacement = try self.alloc.dupe(u8, metadata);
                 self.alloc.free(max_key.?);
-                max_key = try self.alloc.dupe(u8, metadata);
+                max_key = replacement;
             }
         }
 
@@ -2081,6 +2087,15 @@ fn includeSplitRangeBounds(
 test "internal node split range loads child ranges in one sorted batch" {
     const TestIndex = struct {
         alloc: Allocator,
+        write_profile: hbc_runtime.WriteProfile = .{},
+
+        fn putNamespaced(_: *@This(), _: anytype, _: store.Namespace, _: []const u8, _: []const u8) !void {
+            return error.WriteFailed;
+        }
+
+        fn deleteNamespaced(_: *@This(), _: anytype, _: store.Namespace, _: []const u8) !void {
+            return error.UnexpectedDelete;
+        }
 
         fn getCachedMetadata(_: @This(), _: u64) ?[]const u8 {
             return null;
@@ -2136,14 +2151,17 @@ test "internal node split range loads child ranges in one sorted batch" {
         .children = &children,
         .members = &.{},
     };
-    const index = TestIndex{ .alloc = std.testing.allocator };
+    var index = TestIndex{ .alloc = std.testing.allocator };
     var txn = TestTxn{ .first = first, .second = second };
-    var range = (try computeNodeSplitRange(index, &txn, &node, isNotFoundGeneric)).?;
+    var range = (try computeNodeSplitRange(&index, &txn, &node, isNotFoundGeneric)).?;
     defer range.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(@as(usize, 1), txn.calls);
     try std.testing.expectEqualStrings("a", range.min_key);
     try std.testing.expectEqualStrings("z", range.max_key);
+
+    // The computed bounds still belong to the caller if persistence fails.
+    try std.testing.expectError(error.WriteFailed, saveNodeSplitRange(&index, &txn, &node, isNotFoundGeneric));
 }
 
 test "leaf node split range loads member metadata in one sorted batch" {
@@ -2202,12 +2220,9 @@ test "leaf node split range loads member metadata in one sorted batch" {
 }
 
 pub fn saveNodeSplitRange(self: anytype, txn: anytype, node: *const types.Node, is_not_found: fn (anyerror) bool) !void {
-    const maybe_range = try computeNodeSplitRange(self, txn, node, is_not_found);
+    var maybe_range = try computeNodeSplitRange(self, txn, node, is_not_found);
+    defer if (maybe_range) |*range| range.deinit(self.alloc);
     try putNodeSplitRange(self, txn, node.id, if (maybe_range) |*range| range else null, is_not_found);
-    if (maybe_range) |range| {
-        var owned = range;
-        owned.deinit(self.alloc);
-    }
 }
 
 pub fn putNodeSplitRange(
@@ -4059,6 +4074,14 @@ const SubgroupScoreSink = struct {
 // query on its worker thread. No vector data or document keys are logged.
 pub threadlocal var refinement_trace_ordinal: ?usize = null;
 
+// Test-only sidecar for a frozen HBC fixture. The callback must validate
+// membership order and both generations before returning a selected row.
+pub const TestOrdinalPlane = if (builtin.is_test) struct {
+    ctx: *anyopaque,
+    select: *const fn (*anyopaque, u64, []const u64, []usize) anyerror!usize,
+    pub threadlocal var active: ?@This() = null;
+} else void;
+
 /// Rescores 1-bit candidates with a set's extended (multi-bit) codes:
 /// all of them, or only those whose 1-bit lower bound could still enter the
 /// candidate heap (`types.QuantizationRefine`).
@@ -4750,18 +4773,31 @@ fn scoreLeafMemberIds(
     else
         false;
     if (!direct_native_scoring) {
-        try scratch.ensureVectorFetchCapacity(self.alloc, member_ids.len);
-    } else if (borrow_ids and !direct_no_copy) {
-        // The row lease pins IDs in scoring order. Keep the array kernel
-        // and its whole-leaf refinement pass, but grow only the two score
-        // columns. Neither a position map nor an exact decode is needed.
-        try scratch.ensureScoreCapacity(self.alloc, member_ids.len);
+        // Borrowed IDs have no relationship to the capacity of the last
+        // cached workspace. A pressure trim can drop any oversized plane.
+        try scratch.ensureLeafSelectionCapacity(self.alloc, member_ids.len, req.filter_prefix.len > 0 or req.key_predicate != null);
     }
     // Native unfiltered scoring consumes the leased IDs and identity row
     // order directly. Do not write two scratch arrays for every routed vector
     // only to read them back in the following scoring pass.
     var filtered_count: usize = if (direct_native_scoring) member_ids.len else 0;
-    if (!direct_native_scoring) for (member_ids, 0..) |member_id, original_index| {
+    const ordinal_plane = if (builtin.is_test) TestOrdinalPlane.active else null;
+    if (builtin.is_test and ordinal_plane != null) {
+        if (direct_native_scoring) return error.IncompletePublishedSnapshot;
+        const selected = try ordinal_plane.?.select(ordinal_plane.?.ctx, leaf_id, member_ids, scratch.positions[0..member_ids.len]);
+        profile.filter_candidates += member_ids.len;
+        profile.filter_rejected += member_ids.len - selected;
+        for (scratch.positions[0..selected]) |row| {
+            const id = member_ids[row];
+            if (filter_state.rejects(id)) {
+                profile.filter_rejected += 1;
+                continue;
+            }
+            scratch.member_ids[filtered_count] = id;
+            scratch.positions[filtered_count] = row;
+            filtered_count += 1;
+        }
+    } else if (!direct_native_scoring) for (member_ids, 0..) |member_id, original_index| {
         if (filters_active) profile.filter_candidates += 1;
         if (filter_state.rejects(member_id)) {
             profile.filter_rejected += 1;
@@ -4924,6 +4960,7 @@ fn scoreLeafMemberIds(
                 .cosine => exact_query_measure,
                 .l2_squared => 0,
             };
+            try scratch.ensureScoreCapacity(self.alloc, filtered_count);
             const distances = scratch.distances[0..filtered_count];
             const error_bounds = scratch.error_bounds[0..filtered_count];
             for (original_positions, 0..) |original_position, i| {
@@ -5005,6 +5042,7 @@ fn scoreLeafMemberIds(
         if (quantized) |quantized_set| {
             profile.approx_leaves_scored += 1;
             const count = member_ids.len;
+            try scratch.ensureScoreCapacity(self.alloc, count);
             const distances = scratch.distances[0..count];
             const error_bounds = scratch.error_bounds[0..count];
             const scored_count = blk: {
@@ -5091,6 +5129,8 @@ fn scoreLeafMemberIds(
         }
     }
 
+    // Only an authoritative fetch needs the wide float32 decode buffer.
+    try scratch.ensureVectorFetchCapacity(self.alloc, scoring_member_ids.len);
     const fetch_member_ids = scratch.vector_ids[0..scoring_member_ids.len];
     // Complete coverage still observes every posting and validates its members.
     // A deterministic projection interval can nevertheless prove that a member
@@ -8987,6 +9027,7 @@ fn insertWithMetadataTxnOptionsRouted(
         .centroid_only_routing = centroid_only_routing,
         .allow_quantized_routing = allow_quantized_routing,
         .assume_absent_ids = assume_absent_ids,
+        .exact_split_routing = if (@hasField(Options, "exact_split_routing")) options.exact_split_routing else false,
         .recompute_coalesced_centroids = if (@hasField(Options, "recompute_coalesced_centroids")) options.recompute_coalesced_centroids else false,
         .coalesce_leaf_writes = coalesce_leaf_writes,
         .skip_vector_store = skip_vector_store,
@@ -9564,7 +9605,17 @@ pub fn splitInternalWithOptions(
         .data = vec_data,
     };
 
-    var split = try self.splitVectorSet(&vector_set, node.children);
+    if (node.children.len < 2) return error.TooFewVectors;
+    // Opposing unit vectors can cancel exactly in a replay leaf or a
+    // higher directory. A zero centroid ties all cosine scores. Keep it
+    // neutral during partitioning without admitting zero source vectors.
+    if (self.config.metric == .cosine) {
+        for (0..count) |i| {
+            const n = vec.norm(vector_set.atConst(i));
+            if (n != 0 and (!std.math.isFinite(n) or @abs(n - 1.0) > 1e-3)) return error.NonUnitVector;
+        }
+    }
+    var split = try partitionVectorSet(self, &vector_set, node.children);
     defer {
         if (split.c1.len > 0) self.alloc.free(split.c1);
         if (split.g1.len > 0) self.alloc.free(split.g1);
@@ -9629,11 +9680,11 @@ pub fn splitInternalWithOptions(
             .is_leaf = false,
             .level = node.level + 1,
             .parent = 0,
-            .centroid = try self.alloc.dupe(f32, root_centroid),
-            .children = try self.alloc.dupe(u64, root_children),
+            .centroid = root_centroid,
+            .children = root_children,
             .members = &.{},
         };
-        defer new_root.deinit(self.alloc);
+
         new_root.covering_radius = try computeInternalCoveringRadius(self, txn, &new_root);
         try saveNodeWithOptions(self, txn, &new_root, options, now_fn, elapsed_fn);
         self.metadata.root_node = new_root_id;
@@ -9843,7 +9894,7 @@ fn splitReuseEligible(self: anytype, leaf: *const types.Node, options: hbc_runti
     // A delete/reinsert transaction can promote assume_absent_ids after
     // applying deletes. It is never an append-only source batch.
     return leaf.is_leaf and leaf.parent != 0 and self.config.dims >= 2 and
-        options.assume_absent_ids and !options.recompute_coalesced_centroids and
+        options.assume_absent_ids and !options.recompute_coalesced_centroids and !options.exact_split_routing and
         options.skip_vector_store and !options.suppress_quantized_payload_persist and
         self.config.use_quantization and self.config.quantization_bits == 4 and
         self.config.metric == .cosine and self.config.split_algo == .kmeans and
@@ -10850,6 +10901,198 @@ pub fn batchApplyOptions(
     seedRetainedVectorsAfterCommit(self, writes, insert_options);
 }
 
+/// Build a bounded replay range without splitting unrelated cold postings.
+/// Publish its routing link, metadata, reverse map and codes in the caller's
+/// existing HBC transaction. No independent commit or visibility frontier.
+fn appendReplaySubtree(self: anytype, txn: anytype, items: []const hbc_runtime.BatchInsertItem, options: hbc_runtime.BatchInsertOptions, now_fn: fn () u64, elapsed_fn: fn (u64) u64) !bool {
+    if (!options.assume_absent_ids or !options.skip_vector_store or !options.bulk_ingest or
+        self.config.metric != .cosine or !self.config.use_quantization or self.config.quantization_bits != 4 or
+        self.config.branching_factor < 2 or self.config.leaf_size == 0 or
+        self.metadata.active_count <= self.config.leaf_size or items.len < @as(usize, self.config.leaf_size) * 2) return false;
+    const dims: usize = self.config.dims;
+    if (dims == 0) return false;
+    const max_rows = @min(16 * 1024, 32 * 1024 * 1024 / @sizeOf(f32) / dims);
+    const leaf: usize = self.config.leaf_size;
+    if (max_rows < 2 * leaf) return false;
+    // The full permutation and the transaction span all windows. Only
+    // reduce the three window-local arrays when the manager requests it.
+    const maximum = @min(items.len, max_rows - max_rows % leaf);
+    const fixed = items.len * @sizeOf(usize);
+    const row_bytes = dims * @sizeOf(f32) + @sizeOf(bulk_build.PreparedBulkBuildInput) + @sizeOf(PreparedBatchInsert);
+    const capacity = if (@hasDecl(@TypeOf(self.*), "replayCapacity"))
+        self.replayCapacity(maximum, leaf, fixed + 64, row_bytes)
+    else
+        maximum;
+    try self.bindTxnLike(txn);
+    {
+        var root = try loadNode(self, txn, self.metadata.root_node);
+        defer root.deinit(self.alloc);
+        if (root.is_leaf) return false;
+    }
+    // Only the permutation spans the full transaction. The directory
+    // routing pass needs three temporary row indices and a measure per row.
+    const workspace: u64 = items.len * @sizeOf(usize) + capacity * (dims * @sizeOf(f32) +
+        @sizeOf(bulk_build.PreparedBulkBuildInput) + @sizeOf(PreparedBatchInsert) +
+        3 * @sizeOf(usize) + @sizeOf(f32));
+    // Only these four arrays are local to the replay window. Never pass
+    // their allocator to nodes, transactions or newly published readers.
+    const scoped = @hasDecl(@TypeOf(self.*), "replayRegion");
+    const local_bytes = fixed + capacity * row_bytes;
+    var region = if (scoped) self.replayRegion(local_bytes + 64) else {};
+    defer if (scoped) region.deinit();
+    // The region has already reserved its pages. Continue accounting for
+    // the routing pass and for all bytes when admission falls back.
+    const observed = if (scoped and region.usage != null) workspace - local_bytes else workspace;
+    addApplyWorkspaceBytes(self, observed);
+    defer releaseApplyWorkspaceBytes(self, observed);
+    const start = now_fn();
+    const a = if (scoped) region.allocator() else self.alloc;
+    const order = try a.alloc(usize, items.len);
+    defer a.free(order);
+    for (order, 0..) |*slot, i| slot.* = i;
+    std.mem.sort(usize, order, items, lessBatchInsertItemVectorId);
+    // Preserve the ordinary duplicate/update path, including its ordering.
+    for (order[1..], order[0 .. order.len - 1]) |i, j| if (items[i].vector_id == items[j].vector_id) return false;
+    const inputs = try a.alloc(bulk_build.PreparedBulkBuildInput, capacity);
+    defer a.free(inputs);
+    const matrix = try a.alloc(f32, dims * capacity);
+    defer a.free(matrix);
+    const prepared = try a.alloc(PreparedBatchInsert, capacity);
+    defer a.free(prepared);
+    // Source replay coalesces up to 25k items. Never revert a large,
+    // backlogged window to per-leaf splits solely because it spans more
+    // than one matrix. Keep all pieces inside the same publication fence.
+    var offset: usize = 0;
+    while (offset < order.len) {
+        const left = order.len - offset;
+        const count = if (left > capacity and left - capacity < leaf)
+            ((left + 1) / 2)
+        else
+            @min(left, capacity);
+        try appendReplayWindow(self, txn, items, order[offset..][0..count], inputs[0..count], matrix[0 .. count * dims], prepared[0..count]);
+        offset += count;
+    }
+    self.metadata.active_count = try std.math.add(u64, self.metadata.active_count, items.len);
+    self.write_profile.bulk_build_tree_ns += elapsed_fn(start);
+    return true;
+}
+
+/// The slice of the ID permutation belongs to this window alone. After
+/// transformation reuse it for the depth-first permutation of local rows.
+fn appendReplayWindow(
+    self: anytype,
+    txn: anytype,
+    items: []const hbc_runtime.BatchInsertItem,
+    order: []usize,
+    inputs: []bulk_build.PreparedBulkBuildInput,
+    matrix: []f32,
+    prepared: []PreparedBatchInsert,
+) !void {
+    const dims: usize = self.config.dims;
+    for (order, 0..) |slot, i| {
+        if (i % 256 == 0) try self.checkConstruction();
+        const item = items[slot];
+        if (item.vector.len != dims) return error.InvalidDimensions;
+        const transformed = matrix[i * dims ..][0..dims];
+        if (item.transformed) |existing| {
+            if (existing.len != dims) return error.InvalidDimensions;
+            @memcpy(transformed, existing);
+        } else _ = self.transformVector(item.vector, transformed);
+        // A cancelling directory centroid is valid, but a zero source
+        // row would leave this posting unsplittable on a later insert.
+        // Match the cosine leaf splitter before staging the new members.
+        const norm = vec.norm(transformed);
+        if (!std.math.isFinite(norm)) return error.InvalidEmeansVector;
+        if (@abs(norm - 1.0) > 1e-3) return error.NonUnitVector;
+        inputs[i] = .{ .vector_id = item.vector_id, .metadata = item.metadata, .vector = item.vector, .transformed = transformed };
+    }
+    for (inputs) |input| {
+        self.invalidateVectorCache(input.vector_id);
+        if (input.metadata.len != 0) {
+            var key: [10]u8 = undefined;
+            try self.putNamespaced(txn, .vecs, hbc.encodeVecMetaKey(&key, input.vector_id), input.metadata);
+        }
+    }
+    // Preserve depth-first routing order, including neighbors within
+    // each child. IDs are unrelated to the geometry. Route against
+    // exact centroids so quantization errors do not compound across
+    // successive generations. Historical leaf vectors stay on disk.
+    {
+        var routing = try self.acquireRoutingScratch();
+        defer self.releaseRoutingScratch(&routing);
+        _ = try routeBatchInsertsToLeaves(self, txn, matrix, inputs.len, false, prepared, &routing.scratch);
+    }
+    for (prepared, order) |point, *slot| slot.* = point.item_index;
+    var cursor: usize = 0;
+    while (cursor < prepared.len) {
+        try self.checkConstruction();
+        const n = @min(prepared.len - cursor, self.config.leaf_size);
+        // Avoid a single sparse tail without repacking the rest of the run.
+        const remaining = prepared.len - cursor;
+        const end = cursor + if (remaining > n and remaining - n < n / 2) (remaining + 1) / 2 else n;
+        try attachReplayCluster(self, txn, inputs, order[cursor..end]);
+        cursor = end;
+    }
+}
+
+/// A window can cover many unrelated parts of the tree. Resolve the
+/// nearest live parent per cluster. Previous links can split ancestors,
+/// so a parent captured during initial routing would no longer be valid.
+fn attachReplayCluster(self: anytype, txn: anytype, inputs: []const bulk_build.PreparedBulkBuildInput, indexes: []const usize) !void {
+    const a = self.alloc;
+    const center = try a.alloc(f32, self.config.dims);
+    defer a.free(center);
+    @memset(center, 0);
+    for (indexes) |i| vec.add(center, inputs[i].transformed);
+    normalizeCentroidForMetric(self, center);
+    var parent = try loadNode(self, txn, self.metadata.root_node);
+    defer parent.deinit(a);
+    var depth: usize = 0;
+    const leaf_level = while (true) : (depth += 1) {
+        if (parent.is_leaf or parent.children.len == 0 or depth >= self.metadata.node_count) return error.Corrupted;
+        // Recursive builds can mix leaves and internal children. Only stop
+        // when the closest child is itself a leaf.
+        var nearest: u64 = 0;
+        var level: ?u16 = null;
+        var distance = std.math.inf(f32);
+        for (parent.children) |child_id| {
+            var handle = try loadMutationNodeReadHandle(self, txn, child_id);
+            defer handle.deinit(a);
+            const child = handle.ptr();
+            if (child.centroid.len != center.len) return error.Corrupted;
+            const d = vec.distance(center, child.centroid, self.config.metric);
+            if (d < distance) {
+                distance = d;
+                nearest = child_id;
+                level = if (child.is_leaf) child.level else null;
+            }
+        }
+        if (nearest == 0) return error.Corrupted;
+        if (level) |l| break l;
+        const next = try loadNode(self, txn, nearest);
+        parent.deinit(a);
+        parent = next;
+    };
+    var built = try buildBulkLeafIndexed(self, txn, self.nextNodeId(), inputs, indexes, parent.id, leaf_level);
+    defer built.deinit(a);
+    try parent.ensureUnbacked(a);
+    const children = try a.alloc(u64, parent.children.len + 1);
+    @memcpy(children[0..parent.children.len], parent.children);
+    children[parent.children.len] = built.node_id;
+    a.free(parent.children);
+    parent.children = children;
+    const eager = hbc_runtime.BatchInsertOptions{};
+    if (parent.children.len > self.config.branching_factor) {
+        try splitInternalWithOptions(self, txn, &parent, eager, nowNsI128Fixed, elapsedSinceNsFixed);
+        // The old parent may have disappeared, including all ancestors.
+        try recomputeAncestorCentroidsWithOptions(self, txn, try loadNodeParent(self, txn, built.node_id), eager);
+    } else {
+        try recomputeInternalCentroid(self, txn, &parent);
+        try self.saveNodeWithOptionsMode(txn, &parent, eager, false);
+        try recomputeAncestorCentroidsWithOptions(self, txn, parent.parent, eager);
+    }
+}
+
 pub fn batchInsertWithMetadataOptions(
     self: anytype,
     items: []const hbc_runtime.BatchInsertItem,
@@ -10869,7 +11112,19 @@ pub fn batchInsertWithMetadataOptions(
             try self.beginRuntimeBatchTxn();
         errdefer batch.abort();
         errdefer abortVectorCacheMutationsIfSupported(self);
-        const grouped = if (options.coalesce_leaf_writes)
+        // A bulk session skips per-batch publication, so the normal
+        // publication abort cannot restore a partially split tree. Preserve
+        // earlier committed batches, which may be ahead of the public root.
+        const before = self.metadata;
+        errdefer if (comptime @hasDecl(Index, "crossBatchPublicationActive")) {
+            if (self.crossBatchPublicationActive()) {
+                self.metadata = before;
+                self.clearAllCaches();
+            }
+        };
+        const appended = if (comptime @hasField(Index, "bulk_commit_rotation")) options.append_replay_subtree and
+            self.bulk_commit_rotation.budget == 0 and try appendReplaySubtree(self, &batch, items, options, now_fn, elapsed_fn) else false;
+        const grouped = if (appended) true else if (options.coalesce_leaf_writes)
             try batchInsertAssumeAbsentGroupedTxnOptions(self, &batch, items, options, now_fn, elapsed_fn)
         else
             false;
@@ -10880,6 +11135,12 @@ pub fn batchInsertWithMetadataOptions(
         try batch.commit();
         self.write_profile.insert_commit_ns += elapsed_fn(commit_start);
         try finishPublishSearchStateIfSupported(self, publishing);
+        if (comptime @hasField(Index, "bulk_commit_rotation")) {
+            if (appended) {
+                self.write_profile.appended_run_count += 1;
+                self.write_profile.appended_run_rows += items.len;
+            }
+        }
         seedRetainedVectorsAfterCommit(self, items, options);
     } else {
         const publishing = try beginPublishSearchStateIfSupported(self);
@@ -11902,11 +12163,12 @@ fn buildSpoolSubtree(
     var canonical: ?[]u8 = null;
     defer if (canonical) |bytes| {
         spool.canonical = null;
+        std.crypto.secureZero(u8, bytes);
         self.alloc.free(bytes);
     };
     const encoded_bytes = std.math.add(u64, std.math.mul(u64, partition.count, @as(u64, self.config.dims) * 4 + 14) catch return error.InvalidBulkSpoolCount, partition.metadata_bytes) catch return error.InvalidBulkSpoolCount;
     if (spool.canonical == null and !partition.indirect and encoded_bytes <= options.compact_partition_bytes) {
-        canonical = try spool.dir.readFileAlloc(spool.io, &partition.name, self.alloc, .limited(options.compact_partition_bytes));
+        canonical = try spool.canonicalBytes(self.alloc, partition, @intCast(encoded_bytes));
         if (canonical.?.len != encoded_bytes) return error.InvalidBulkSpoolCount;
         spool.canonical = canonical;
         spool.read_bytes = std.math.add(u64, spool.read_bytes, encoded_bytes) catch return error.InvalidBulkSpoolCount;
@@ -11937,7 +12199,7 @@ fn buildSpoolSubtree(
 }
 
 fn buildSpoolLeaf(self: anytype, txn: anytype, spool: *bulk_spool.Spool, partition: bulk_spool.Spool.Partition, options: SpoolBuildOptions, parent_id: u64) !BuiltBulkNode {
-    var arena = std.heap.ArenaAllocator.init(self.alloc);
+    var arena = @import("antfly_platform").scratch.erasingArena(&self.alloc);
     defer arena.deinit();
     const a = arena.allocator();
     const dims: usize = self.config.dims;
@@ -11946,11 +12208,11 @@ fn buildSpoolLeaf(self: anytype, txn: anytype, spool: *bulk_spool.Spool, partiti
     const ids = try a.alloc(u64, partition.count);
     const key = try a.alloc(u8, spool_max_key);
     var reader = try spool.openInput(partition, try a.alloc(u8, spool_buffer_bytes));
-    defer reader.close(spool.io);
+    defer reader.close();
     for (inputs, ids, 0..) |*input, *id, i| {
         if (i % 256 == 0) try options.checkActive();
         const vector = matrix[i * dims ..][0..dims];
-        const row = try spool.readRow(partition, reader.reader(), key, vector, 0);
+        const row = try spool.readRow(partition, &reader, key, vector, 0);
         id.* = row.id;
         input.* = .{ .vector_id = row.id, .vector = vector, .transformed = vector, .metadata = try a.dupe(u8, row.key) };
     }
@@ -11985,7 +12247,7 @@ fn partitionBulkSpool(
 ) !void {
     const clustering_started = kmeans.monotonicNs();
     defer self.write_profile.bulk_build_leaf_cluster_ns += kmeans.monotonicNs() -| clustering_started;
-    var arena = std.heap.ArenaAllocator.init(self.alloc);
+    var arena = @import("antfly_platform").scratch.erasingArena(&self.alloc);
     defer arena.deinit();
     const a = arena.allocator();
     const dims: usize = self.config.dims;
@@ -11999,17 +12261,17 @@ fn partitionBulkSpool(
     const read_buffer = try a.alloc(u8, spool_buffer_bytes);
     if (partition.sample_count >= sample_count) {
         var reader = try spool.openSample(partition, read_buffer);
-        defer reader.file.close(spool.io);
+        defer reader.close();
         for (points, 0..) |*point, row| {
             const value = sample[row * dims ..][0..dims];
-            point.* = .{ .stable_id = try bulk_spool.readSample(&reader.interface, value), .vector = value, .weight = 1 };
+            point.* = .{ .stable_id = try bulk_spool.readSample(&reader, value), .vector = value, .weight = 1 };
         }
     } else {
         var reader = try spool.openInput(partition, read_buffer);
-        defer reader.close(spool.io);
+        defer reader.close();
         for (0..partition.count) |i| {
             if (i % 256 == 0) try options.checkActive();
-            const row = try spool.readRow(partition, reader.reader(), key, vector, 0);
+            const row = try spool.readRow(partition, &reader, key, vector, 0);
             const slot = if (i < sample_count) i else self.rng.intN(i + 1);
             if (slot >= sample_count) continue;
             const value = sample[slot * dims ..][0..dims];
@@ -12048,7 +12310,7 @@ fn routeBulkSpool(
     balanced: bool,
     options: SpoolBuildOptions,
 ) anyerror!void {
-    var arena = std.heap.ArenaAllocator.init(self.alloc);
+    var arena = @import("antfly_platform").scratch.erasingArena(&self.alloc);
     defer arena.deinit();
     const a = arena.allocator();
     const dims: usize = self.config.dims;
@@ -12062,7 +12324,7 @@ fn routeBulkSpool(
     var closed: usize = 0;
     errdefer {
         for (partitions[0..closed]) |child| spool.remove(child);
-        for (outputs[closed..opened]) |*output| output.abort(spool.*);
+        for (outputs[closed..opened]) |*output| output.abort();
     }
     var leaf_cursor: usize = 0;
     for (0..branches) |branch| {
@@ -12077,11 +12339,11 @@ fn routeBulkSpool(
     }
 
     var reader = try spool.openInput(partition, read_buffer);
-    defer reader.close(spool.io);
+    defer reader.close();
     var physical_offset: u64 = 0;
     for (0..partition.count) |i| {
         if (i % 256 == 0) try options.checkActive();
-        const row = try spool.readRow(partition, reader.reader(), key, vector, physical_offset);
+        const row = try spool.readRow(partition, &reader, key, vector, physical_offset);
         physical_offset += if (partition.indirect) 12 else 14 + row.key.len + dims * 4;
         var best: ?usize = null;
         var best_distance = std.math.inf(f32);
@@ -12098,7 +12360,7 @@ fn routeBulkSpool(
         if (balanced) remaining[branch] -= 1;
     }
     for (outputs[0..opened], partitions) |*output, *child| {
-        child.* = try output.finish(spool.io);
+        child.* = try output.finish();
         closed += 1;
     }
 
@@ -12907,6 +13169,10 @@ pub fn splitVectorSet(
 ) !SplitResult {
     if (ids.len < 2) return error.TooFewVectors;
     if (self.config.metric == .cosine) try vec.validateUnitVectorSet(vectors);
+    return partitionVectorSet(self, vectors, ids);
+}
+
+fn partitionVectorSet(self: anytype, vectors: *const vec.Set, ids: []const u64) !SplitResult {
     return switch (self.config.split_algo) {
         .kmeans => splitVectorSetKmeans(self, vectors, ids),
         .hilbert => splitVectorSetHilbert(self, vectors, ids),
@@ -14439,7 +14705,7 @@ fn splitRepresentatives(alloc: Allocator, vectors: *const vec.Set, slots: []u64,
     for (reps, 0..) |*rep, i| {
         const v = vectors.atConst(i);
         const fingerprint = [4]f32{ v[0], v[v.len / 3], v[v.len / 2], v[v.len - 1] };
-        const slot = &slots[std.hash.Wyhash.hash(0, std.mem.asBytes(&fingerprint)) % count];
+        const slot = &slots[@intCast(std.hash.Wyhash.hash(0, std.mem.asBytes(&fingerprint)) % count)];
         rep.* = @intCast(i);
         if (slot.* != 0) {
             const j: usize = @intCast(slot.* - 1);
@@ -14556,12 +14822,23 @@ fn splitVectorSetKmeansImpl(self: anytype, vectors: *const vec.Set, ids: []const
     for (assignments) |a| {
         if (a == 0) g1_count += 1;
     }
-    const g2_count = count - g1_count;
+    return finishPartition(self.alloc, ids, assignments, g1_count, left_centroid, right_centroid);
+}
 
-    const out_g1 = try self.alloc.alloc(u64, g1_count);
-    errdefer self.alloc.free(out_g1);
-    const out_g2 = try self.alloc.alloc(u64, g2_count);
-    errdefer self.alloc.free(out_g2);
+// Both splitters know the exact sizes. Keep centroid ownership with
+// the caller until both result buffers have been allocated.
+fn finishPartition(
+    alloc: Allocator,
+    ids: []const u64,
+    assignments: []const u64,
+    left_count: usize,
+    left_centroid: []f32,
+    right_centroid: []f32,
+) !SplitResult {
+    const out_g1 = try alloc.alloc(u64, left_count);
+    errdefer alloc.free(out_g1);
+    const out_g2 = try alloc.alloc(u64, ids.len - left_count);
+    errdefer alloc.free(out_g2);
 
     var left_pos: usize = 0;
     var right_pos: usize = 0;
@@ -14581,6 +14858,33 @@ fn splitVectorSetKmeansImpl(self: anytype, vectors: *const vec.Set, ids: []const
         .c2 = right_centroid,
         .g2 = out_g2,
     };
+}
+
+test "Hilbert directory split releases both groups on allocation failure" {
+    const Check = struct {
+        alloc: Allocator,
+        config: struct { dims: u32 = 2, metric: vec.DistanceMetric = .cosine } = .{},
+        hilbert: vec.Hilbert,
+
+        fn getHilbert(self: *@This()) !*vec.Hilbert {
+            return &self.hilbert;
+        }
+
+        fn run(a: Allocator) !void {
+            var index = @This(){ .alloc = a, .hilbert = try vec.Hilbert.init(a, 2) };
+            defer index.hilbert.deinit();
+            var matrix = [_]f32{ 1, 0, 0, 0, -1, 0 };
+            const split = try splitVectorSetHilbert(&index, &.{ .dims = 2, .count = 3, .data = &matrix }, &.{ 1, 2, 3 });
+            defer a.free(split.c1);
+            defer a.free(split.c2);
+            defer a.free(split.g1);
+            defer a.free(split.g2);
+            try std.testing.expectEqual(@as(usize, 1), split.g1.len);
+            try std.testing.expectEqual(@as(usize, 2), split.g2.len);
+            try std.testing.expectEqual(@as(u64, 6), split.g1[0] + split.g2[0] + split.g2[1]);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
 
 fn splitVectorSetHilbert(
@@ -14638,22 +14942,7 @@ fn splitVectorSetHilbert(
         _ = vec.normalize(right_centroid);
     }
 
-    var g1 = std.ArrayListUnmanaged(u64).empty;
-    var g2 = std.ArrayListUnmanaged(u64).empty;
-    for (assignments, 0..) |a, i| {
-        if (a == 0) {
-            try g1.append(self.alloc, ids[i]);
-        } else {
-            try g2.append(self.alloc, ids[i]);
-        }
-    }
-
-    return .{
-        .c1 = left_centroid,
-        .g1 = try g1.toOwnedSlice(self.alloc),
-        .c2 = right_centroid,
-        .g2 = try g2.toOwnedSlice(self.alloc),
-    };
+    return finishPartition(self.alloc, ids, assignments, split_point, left_centroid, right_centroid);
 }
 
 fn assignPartitions(
@@ -15088,6 +15377,10 @@ test "four bit split reuse preserves scoring origin and rejects non-append membe
     try std.testing.expectEqualDeep(exact, reused.rabit);
     try std.testing.expectEqualSlices(f32, data[8..], matrix[8..]);
     try vec.validateUnitVectorSet(&.{ .dims = 4, .count = 3, .data = &matrix });
+    // A valid reusable prefix must not influence stable replay placement.
+    opts.exact_split_routing = true;
+    try std.testing.expect(try prepareSplitReuse(&idx, &node, opts, &matrix) == null);
+    opts.exact_split_routing = false;
     opts.assume_absent_ids = false;
     try std.testing.expect(try prepareSplitReuse(&idx, &node, opts, &matrix) == null);
     opts.assume_absent_ids = true;

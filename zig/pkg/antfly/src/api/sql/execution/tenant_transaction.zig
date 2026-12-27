@@ -42,7 +42,7 @@ const Participant = struct {
 fn authorize(x: docs.Access, name: S) !void {
     if (!x.entry.sql_transactions or !x.grant.sql_transactions or x.caller.gateway_policy != null or x.filter != null or
         x.table.storage_mode != .document or x.table.read_authority != null or x.table.has_triggers or x.table.has_incoming_foreign_keys or
-        !try http.tablePermissionCurrentlyAllowed(x.caller, name, .read) or !try http.tablePermissionCurrentlyAllowed(x.caller, name, .write))
+        !try http.tablePermissionCurrentlyAllowed(x.caller.*, name, .read) or !try http.tablePermissionCurrentlyAllowed(x.caller.*, name, .write))
         return error.Forbidden;
 }
 
@@ -63,16 +63,25 @@ pub fn execute(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
     const plans = try a.alloc(dml.Plan, input.statements.len);
     var parts: std.StringArrayHashMapUnmanaged(Participant) = .empty;
     // Retain only the bound plan, never thousands of compiler arenas.
-    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    var scratch = std.heap.ArenaAllocator.init(x.scratchAllocator());
     defer scratch.deinit();
+    // Keep only the previous template. Every row still binds and validates
+    // its own parameters, tenant key and table against this request.
+    var previous: S = "";
+    var compiled: ?local.sql_compiler.Compiled = null;
+    defer if (compiled) |*sql| sql.deinit();
     for (input.statements, plans, 0..) |statement, *plan, i| {
         try x.context.ensureActive();
         if (statement.statement.len > 16384 or !dml.candidate(statement.statement)) return error.InvalidQueryRequest;
-        defer _ = scratch.reset(.{ .retain_with_limit = 256 << 10 });
-        var compiled = local.sql_compiler.compile(scratch.allocator(), statement.statement, .{}) catch return error.InvalidQueryRequest;
-        defer compiled.deinit();
-        if (compiled.uses_sequences or compiled.uses_advisory) return error.Forbidden;
-        plan.* = try dml.point(a, compiled, statement.parameters);
+        if (compiled == null or !std.mem.eql(u8, previous, statement.statement)) {
+            if (compiled) |*sql| sql.deinit();
+            compiled = null;
+            _ = scratch.reset(.{ .retain_with_limit = 256 << 10 });
+            compiled = local.sql_compiler.compile(scratch.allocator(), statement.statement, .{}) catch return error.InvalidQueryRequest;
+            if (compiled.?.uses_sequences or compiled.?.uses_advisory) return error.Forbidden;
+            previous = statement.statement;
+        }
+        plan.* = try dml.point(a, compiled.?, statement.parameters);
         const name = try @import("../catalog/tenant_policy.zig").identifier(.{ .string = plan.route.table });
         if (i == 0 and !std.mem.eql(u8, name, anchor)) return error.InvalidQueryRequest;
         plan.route.table = try a.dupe(u8, name);
@@ -86,7 +95,7 @@ pub fn execute(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
     // Resolve all targets in one catalog cut before reading any primaries.
     const targets = try a.alloc(local.system_catalog_domain.Target, parts.count());
     for (parts.keys(), targets) |name, *target| {
-        if (!try http.tablePermissionCurrentlyAllowed(x.caller, name, .read) or !try http.tablePermissionCurrentlyAllowed(x.caller, name, .write)) return error.Forbidden;
+        if (!try http.tablePermissionCurrentlyAllowed(x.caller.*, name, .read) or !try http.tablePermissionCurrentlyAllowed(x.caller.*, name, .write)) return error.Forbidden;
         target.* = .{ .database = "default", .namespace = "public", .table = name };
     }
     const tables = try adapter.resolveMany(a, targets, .read);
@@ -98,7 +107,6 @@ pub fn execute(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
         if ((try seen_ids.getOrPut(a, table.id)).found_existing) return error.Forbidden;
         try adapter.verify(a, table);
         part.x.table = table;
-        part.x.caller = caller;
         part.x.entry = try x.server.tenantProfile().?.lookup(table.id);
         part.x.filter = try http.resolveEffectiveRowFilterJson(a, caller, table.physical_name);
         try authorize(part.x, part.name);
@@ -143,7 +151,7 @@ pub fn execute(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
         try @import("tenant_replica.zig").admit(part.x, stream, &tx);
         request.* = try docs.prepareParticipant(part.x, cuts, .{ .table = part.name, .op = .transaction }, part.batch, part.guards.items, stream, &.{}, &tx);
     }
-    requests[parts.count()] = .{ .table_name = control, .writes = tx.writes.items, .predicates = tx.guards.items };
+    requests[parts.count()] = .{ .table_name = control, .writes = tx.writes.items, .deletes = tx.deletes, .predicates = tx.guards.items };
     for (parts.values()) |part| {
         try authorize(part.x, part.name);
         try adapter.verify(a, part.x.table);
@@ -152,7 +160,18 @@ pub fn execute(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
     try x.grant.recheck(try grants.capture(a, x.server, caller, x.context));
     try x.context.ensureActive();
     const writer = x.server.table_writes orelse return error.ReadUnavailable;
-    const result = try writer.commitTransactionWithCancellation(a, requests, .write, x.context.cancellation) orelse return error.SqlMutationOutcomeUnknown;
+    const result = (writer.commitTransactionWithCancellation(a, requests, .write, x.context.cancellation) catch |err| switch (err) {
+        error.CommitDecisionUnknown, error.AbortDecisionNotDurable, error.RaftBatchWriteOutcomeUnknown, error.SqlMutationOutcomeUnknown, error.UnexpectedHttpStatus => null,
+        else => return err,
+    }) orelse {
+        // A lost decision reply can leave the receipt already visible. It
+        // belongs to the same atomic transaction as all rows and log fragments.
+        // Absence or a failed probe proves neither commit nor abort.
+        const prior = (docs.Stream.read(parts.values()[0].x, control, receipt_key) catch return error.SqlMutationOutcomeUnknown) orelse return error.SqlMutationOutcomeUnknown;
+        const saved = std.json.parseFromSliceLeaky(Receipt, a, prior.json, .{}) catch return error.SqlMutationOutcomeUnknown;
+        try saved.validate(receipt);
+        return respond(x, input.id, saved.rows, "recorded");
+    };
     const commit = switch (result) {
         .conflict => return error.VersionConflict,
         .committed => |c| c,

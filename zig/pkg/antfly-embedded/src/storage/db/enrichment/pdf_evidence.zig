@@ -126,6 +126,42 @@ pub fn hasFigure(text: []const u8) bool {
     return nextMarker(text) != null;
 }
 
+/// Only an entire synthetic attachment line from legacy plain OCR can
+/// be excluded during migration. Never discard a description, inline link,
+/// arbitrary file name or literal from the native PDF layer.
+fn attachmentLine(line: []const u8) bool {
+    const prefix = "![image](image_";
+    const suffix = ".png)";
+    if (line.len <= prefix.len + suffix.len or !std.mem.startsWith(u8, line, prefix) or !std.mem.endsWith(u8, line, suffix)) return false;
+    for (line[prefix.len .. line.len - suffix.len]) |ch| if (!std.ascii.isDigit(ch)) return false;
+    return true;
+}
+
+/// Preserve every other byte, including line breaks at the join. Only
+/// allocate if we encounter a placeholder. Callers use the page arena.
+pub fn legacyLiteral(a: Allocator, text: []u8) ![]u8 {
+    if (std.mem.indexOf(u8, text, "![image](image_") == null) return text;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var out: std.ArrayList(u8) = .empty;
+    var start: usize = 0;
+    while (lines.next()) |line| {
+        if (!attachmentLine(std.mem.trim(u8, line, " \t\r"))) continue;
+        const offset = @intFromPtr(line.ptr) - @intFromPtr(text.ptr);
+        try out.appendSlice(a, text[start..offset]);
+        start = offset + line.len;
+    }
+    if (start == 0) return text;
+    try out.appendSlice(a, text[start..]);
+    return out.items;
+}
+
+/// A frozen witness must be safe to publish as literal text. Unlike
+/// ordinary parsing, unknown image syntax makes the whole witness ineligible.
+pub fn hasImageMarkup(text: []const u8) bool {
+    return hasFigure(text) or std.mem.indexOf(u8, text, "![") != null or
+        std.ascii.findIgnoreCase(text, "<img") != null or std.ascii.findIgnoreCase(text, "</img") != null;
+}
+
 /// Only structured PDF OCR is projected. Native PDF text and explicit image
 /// grounding remain verbatim. Never concatenate tokens across removed blocks.
 pub fn project(a: Allocator, native: []const u8, raw: []const u8) !?Projection {
@@ -186,7 +222,7 @@ pub fn project(a: Allocator, native: []const u8, raw: []const u8) !?Projection {
         } else {
             var tokens = std.mem.tokenizeAny(u8, text, &std.ascii.whitespace);
             conflict = true;
-            while (tokens.next()) |token| if (std.mem.eql(u8, token, id)) {
+            while (tokens.next()) |token| if (matchesStampToken(token, id)) {
                 conflict = false;
                 break;
             };
@@ -194,4 +230,37 @@ pub fn project(a: Allocator, native: []const u8, raw: []const u8) !?Projection {
     }
     if (!figure and !conflict) return null;
     return .{ .literal = try a.dupe(u8, text), .repaired = false, .figure = figure, .conflict = conflict, .unchanged_prefix = prefix };
+}
+
+// A reader can place a stamp in its own table cell or emphasize it in
+// Markdown. Require matching wrappers and a complete token. Attributes,
+// adjacent prose and partial identifiers remain ambiguous.
+fn matchesStampToken(token: []const u8, id: []const u8) bool {
+    if (std.mem.eql(u8, token, id)) return true;
+    inline for (.{ "th", "td" }) |cell| {
+        const open = "<" ++ cell ++ ">";
+        const close = "</" ++ cell ++ ">";
+        if (token.len == id.len + open.len + close.len and
+            std.ascii.eqlIgnoreCase(token[0..open.len], open) and
+            std.mem.eql(u8, token[open.len..][0..id.len], id) and
+            std.ascii.eqlIgnoreCase(token[token.len - close.len ..], close)) return true;
+    }
+    for ([_][]const u8{ "*", "**", "_", "__", "`" }) |wrapper| {
+        if (token.len == id.len + 2 * wrapper.len and std.mem.startsWith(u8, token, wrapper) and std.mem.endsWith(u8, token, wrapper) and std.mem.eql(u8, token[wrapper.len..][0..id.len], id)) return true;
+    }
+    return false;
+}
+
+test "content aware OCR preserves exact table cell stamps without accepting partial identifiers" {
+    const a = std.testing.allocator;
+    const id = "TEST00001234";
+    for ([_][]const u8{ "<th>TEST00001234</th>", "<TD>TEST00001234</TD>" }) |valid| {
+        try std.testing.expect(try project(a, id, valid) == null);
+    }
+    for ([_][]const u8{ "<th>TEST00001234</td>", "<td>TEST000012345</td>", "<th>TEST00001235</th>", "<td>TEST00001234!</td>", "<th>TEST00001234" }) |invalid| {
+        const check = (try project(a, id, invalid)).?;
+        defer a.free(check.literal);
+        try std.testing.expect(check.conflict);
+        try std.testing.expectEqualStrings(invalid, check.literal);
+    }
 }

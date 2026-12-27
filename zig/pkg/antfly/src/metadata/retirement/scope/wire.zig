@@ -334,6 +334,7 @@ pub const TemporaryProbe = struct {
     namespace_id: u64,
     nonce: [16]u8,
     include_work: bool = false,
+    rejoin_active: bool = false,
     pub fn validate(self: TemporaryProbe) !void {
         try self.owner.validate();
         if (self.database_id == 0 or self.namespace_id == 0 or std.mem.allEqual(u8, &self.nonce, 0)) return error.InvalidSqlTemporaryNamespace;
@@ -341,6 +342,25 @@ pub const TemporaryProbe = struct {
 };
 pub fn temporaryObservation(reader: anytype, group: u64, probe: TemporaryProbe) !?Observation {
     try probe.validate();
+    if (try exactTemporaryObservation(reader, group, probe)) |exact| return exact;
+    if (!probe.rejoin_active or !probe.include_work) return null;
+
+    // The abandoned-session worker can reserve this namespace before the
+    // connection submits its own nonce. Follow only its live membership in
+    // this same read transaction. The returned outcome retains its own nonce.
+    const lease = (try ledger.member(reader, group, .namespace, probe.namespace_id)) orelse return null;
+    const ref = lease.lookup.reference;
+    if (lease.intent != .retire or ref.kind != .namespace or ref.root != probe.namespace_id or ref.database != probe.database_id) return null;
+    var active = probe;
+    active.nonce = ref.id;
+    const result = (try exactTemporaryObservation(reader, group, active)) orelse return error.InvalidScopeRetirement;
+    const head = result.current orelse return error.InvalidScopeRetirement;
+    if (result.work == null or !std.meta.eql(head.lookup, lease.lookup) or
+        !std.meta.eql(head.metadata_incarnation, lease.metadata_incarnation)) return error.InvalidScopeRetirement;
+    return result;
+}
+
+fn exactTemporaryObservation(reader: anytype, group: u64, probe: TemporaryProbe) !?Observation {
     var buffer: [320]u8 = undefined;
     const bytes = reader.get(try outcomeNonceKey(&buffer, group, probe.nonce)) catch |err| return if (err == error.NotFound) null else err;
     const outcome = try OutcomeRecord.decode(bytes);

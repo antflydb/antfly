@@ -19,10 +19,14 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    const strip = b.option(bool, "strip", "Omit debug information from release artifacts") orelse false;
+    const replication = b.dependency("replication", .{ .target = target, .optimize = optimize });
     const lib_mod = b.addModule("antfly-raft", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
+        .imports = &.{.{ .name = "replication_checkpoint", .module = replication.module("replication_checkpoint") }},
     });
 
     const lib = b.addLibrary(.{

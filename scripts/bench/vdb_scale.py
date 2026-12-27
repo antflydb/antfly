@@ -833,7 +833,13 @@ TIMED_SCAN_FIELDS = BASE_SCAN_FIELDS + (
 
 RESIDENCY_FIELDS = ("hbc_native_leaf_scan_hits", "hbc_native_directory_reuses")
 SCAN_FIELDS = TIMED_SCAN_FIELDS + RESIDENCY_FIELDS
-REFILL_ARMS = {"refill": "shipping", "timed_refill": "timed_rotation"}
+# Retain the positive arms for historical receipts and older binaries.
+REFILL_ARMS = {
+    "refill": "shipping",
+    "timed_refill": "timed_rotation",
+    "no_refill": "shipping",
+    "timed_no_refill": "timed_rotation",
+}
 SCAN_ARMS = ("shipping", "rotation", "timed_rotation")
 PROTECTED_ARMS = {"protected": "shipping", "timed_protected": "timed_rotation"}
 
@@ -1049,7 +1055,7 @@ def arm_args(arm):
     if arm in REFILL_ARMS:
         return arm_args(REFILL_ARMS[arm]) + [
             "-e",
-            "ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS=1",
+            f"ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS={int(not arm.endswith('no_refill'))}",
         ]
     if arm in PROTECTED_ARMS:
         return arm_args(PROTECTED_ARMS[arm]) + [

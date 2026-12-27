@@ -39,6 +39,9 @@ pub const Implementation = struct {
     row_policy_lease: ?Source.row_policy_gate.Gate.Lease = null,
     range_proofs: ?[]const Types.range_protection.Proof = null,
     text: ?*Source.text_rows.Owner = null,
+    vector_keys: ?[]const []const u8 = null,
+    vector_digest: ?[32]u8 = null,
+    vector_position: usize = 0,
     preparation_runtime: ?Source.relational_expression.PreparationRuntime = null,
     alloc: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
@@ -165,7 +168,7 @@ pub const Implementation = struct {
     }
 
     pub fn textFilterDigest(self: *const Implementation) ?[32]u8 {
-        return if (self.text) |text| text.query_digest else null;
+        return if (self.text) |text| text.query_digest else self.vector_digest;
     }
 
     pub fn deinit(self: *Implementation) void {
@@ -255,7 +258,7 @@ pub const Implementation = struct {
         try self.checkpoint();
         if (!self.count_candidate or self.started or self.done or self.from.len != 0 or self.to.len != 0 or
             self.conditions.len != 0 or self.filter != null or self.privacy != null or self.range_proofs != null or
-            self.include_document or self.include_primary_digest or self.text != null) return null;
+            self.include_document or self.include_primary_digest or self.text != null or self.vector_keys != null) return null;
         if (self.schema) |schema| if (schema.visibilityTtlDurationNs() != 0) return null;
         // A late-opened scan may pair newer ownership bounds with a
         // statement's older transaction. Its counter belongs to the range
@@ -390,7 +393,23 @@ pub const Implementation = struct {
             }
         };
         var context = Context{ .session = self, .owned = owned, .scratch = &scratch, .limit = limit, .begin = time.monotonicNs() };
-        if (self.text) |text| {
+        if (self.vector_keys) |keys| {
+            while (self.vector_position < keys.len) : (self.vector_position += 1) {
+                try self.checkpoint();
+                const key = keys[self.vector_position];
+                if (!self.range.contains(key) or (self.from.len != 0 and std.mem.lessThan(u8, key, self.from)) or
+                    (self.to.len != 0 and std.mem.order(u8, key, self.to) != .lt)) continue;
+                const physical = try internal.documentKeyAlloc(owned, key);
+                if (try Context.admit(&context, physical) == .stop) break;
+                const raw = self.txn.get(physical) catch |err| switch (err) {
+                    error.NotFound => return error.IndexRebuilding,
+                    else => return err,
+                };
+                if (raw.len > 16 * 1024 * 1024) return error.RelationalRowResultTooLarge;
+                const bytes = try context.scratch.allocator().dupe(u8, raw);
+                if (try Context.visit(&context, physical, bytes) == .stop) break;
+            }
+        } else if (self.text) |text| {
             var candidates = std.heap.ArenaAllocator.init(alloc);
             defer candidates.deinit();
             while (true) {

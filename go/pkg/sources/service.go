@@ -92,15 +92,16 @@ type SyncJob struct {
 	RequestKey  string `json:"request_key,omitempty"`
 	RequestHash string `json:"request_hash,omitempty"`
 
-	Version           int          `json:"version"`
-	Operation         string       `json:"operation,omitempty"`
-	PurgedSourceCount int          `json:"purged_source_count,omitempty"`
-	ID                string       `json:"id"`
-	State             string       `json:"state"`
-	StartedAt         int64        `json:"started_at"`
-	FinishedAt        int64        `json:"finished_at,omitempty"`
-	Code              string       `json:"code,omitempty"`
-	Failure           *SyncFailure `json:"failure,omitempty"`
+	Version             int          `json:"version"`
+	Operation           string       `json:"operation,omitempty"`
+	OmittedPDFPageCount int          `json:"omitted_pdf_page_count,omitempty"`
+	PurgedSourceCount   int          `json:"purged_source_count,omitempty"`
+	ID                  string       `json:"id"`
+	State               string       `json:"state"`
+	StartedAt           int64        `json:"started_at"`
+	FinishedAt          int64        `json:"finished_at,omitempty"`
+	Code                string       `json:"code,omitempty"`
+	Failure             *SyncFailure `json:"failure,omitempty"`
 }
 
 func NewService(o ServiceOptions) (*Service, error) {
@@ -886,6 +887,8 @@ func (s *Service) run(ctx context.Context, profile Profile, restart, purgeOnly b
 		return ref, err
 	}
 	runner := Runner{KnowledgeDomains: s.knowledgeDomains, KnowledgeAudience: s.knowledgeAudience, SourceID: sourceID, mediaReferenceAuthorizes: true, Profile: profile, StateDir: s.runnerPath(), CatalogPath: filepath.Join(s.runnerPath(), "catalog.json"), Factory: s.providerConnector, Restart: restart, MediaReference: resolver, MediaInventory: s.publishMediaAuthority}
+	omittedPages := 0
+	runner.OnAttachmentDiagnostic = func(string, AttachmentDiagnostic) { omittedPages++ }
 	purged := []string{}
 	err := runner.withStateLock(ctx, func() error {
 		before, err := s.readPurges()
@@ -945,6 +948,7 @@ func (s *Service) run(ctx context.Context, profile Profile, restart, purgeOnly b
 	s.cancel = nil
 	s.job.State, s.job.FinishedAt = "completed", time.Now().Unix()
 	s.job.PurgedSourceCount = len(purged)
+	s.job.OmittedPDFPageCount = omittedPages
 	if cleanupErr != nil {
 		s.job.Code = "media_cleanup_failed"
 	}

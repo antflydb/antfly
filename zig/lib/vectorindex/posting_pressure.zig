@@ -117,7 +117,26 @@ fn sample(io: std.Io) !storage.Device {
     return (try storage.Device.sampleWithIo(io)) orelse error.MissingDevice;
 }
 
-const Mode = enum { mapped, retained, competing, oversized, successor };
+const Mode = enum { mapped, refill, retained, competing, oversized, successor };
+
+fn refillSelected(reader: *Reader, file: std.Io.File, io: std.Io) !Reader.ReadStats {
+    const Source = struct {
+        file: std.Io.File,
+        io: std.Io,
+        pub fn check(_: @This()) !void {}
+        pub fn read(s: @This(), offset: usize, buf: []u8) !void {
+            if (try s.file.readPositionalAll(s.io, buf, offset) != buf.len) return error.ShortRead;
+        }
+    };
+    var selected = try std.DynamicBitSetUnmanaged.initEmpty(alloc, reader.reader.posting_count);
+    defer selected.deinit(alloc);
+    for (0..leaves) |i| {
+        const slot = reader.resolveIndex(i + 1) orelse return error.MissingLeaf;
+        if (reader.needsVerificationAt(slot)) return error.UnverifiedFixture;
+        if (reader.wantsOrderedRead(slot)) selected.set(slot);
+    }
+    return reader.readOrderedBounded(alloc, io, &selected, Source{ .file = file, .io = io }, 1024 * 1024);
+}
 
 // This directory spans multiple metadata pages. A first sparse lookup
 // should not pull the entire index into the page cache for admission.
@@ -203,12 +222,15 @@ pub fn main(init: std.process.Init) !void {
         var reader = try Reader.init(alloc, map);
         defer reader.deinit();
         reader.mapped_checksum_reads = true;
-        if (mode != .mapped) reader.enableHotLeaves(budget);
+        const retain = mode != .mapped and mode != .refill;
+        reader.refill_evicted = mode == .refill;
+        if (reader.refill_evicted) try reader.enableOrderedReads();
+        if (retain) reader.enableHotLeaves(budget);
         for (0..3) |_| {
             const warm = try query(&reader, &vector);
             if (!std.mem.eql(u8, &proof, &warm.digest())) return error.WarmMismatch;
         }
-        for (0..leaves) |i| if (reader.hotSearchReady(i) != (mode != .mapped)) return error.InvalidWarmSet;
+        for (0..leaves) |i| if (reader.hotSearchReady(i) != retain) return error.InvalidWarmSet;
         if (mode == .competing or mode == .oversized) {
             const i = if (mode == .competing) @as(usize, leaves) else leaves + 1;
             for (0..2) |_| {
@@ -245,11 +267,12 @@ pub fn main(init: std.process.Init) !void {
                 }
                 for (0..leaves) |i| _ = active.planAdjacentSpan(&selected, i);
             }
+            const planned = if (mode == .refill) try refillSelected(active, file, io) else Reader.ReadStats{};
             const result = try query(active, &vector);
             const elapsed = now() - start;
             const cost = try (try sample(io)).difference(before);
             if (!std.mem.eql(u8, &proof, &result.digest())) return error.OrderMismatch;
-            std.debug.print("wave mode={s} kept={} round={} pages={} reads={} bytes={} ns={} resident={}\n", .{ @tagName(mode), kept, round, pages, cost.reads, cost.bytes, elapsed, result.resident });
+            std.debug.print("wave mode={s} kept={} round={} pages={} reads={} bytes={} ns={} resident={} planned_calls={} planned_bytes={}\n", .{ @tagName(mode), kept, round, pages, cost.reads, cost.bytes, elapsed, result.resident, planned.calls, planned.bytes });
         }
     }
 }

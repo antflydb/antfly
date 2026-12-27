@@ -31,6 +31,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 	"time"
 )
 
@@ -448,4 +450,28 @@ func TestRunnerUnchangedInventoryGetsNewPublicationFence(t *testing.T) {
 		}
 		previous = revision
 	}
+}
+
+func TestRunnerReportsEveryOmittedPDFPageWithoutDuplicatingStoredDiagnostics(t *testing.T) {
+	runner, connector, _ := runnerFixture(t)
+	item := &connector.inventory.Objects[0]
+	// Exercise more page warnings than an operator-facing sample would hold.
+	for page := 1; page <= 100; page++ {
+		item.OmittedPDFPages = append(item.OmittedPDFPages, page)
+	}
+	var reported []int
+	runner.OnAttachmentDiagnostic = func(_ string, d AttachmentDiagnostic) {
+		require.Equal(t, item.Filename, d.Name)
+		require.Equal(t, "pdf_page_ocr_empty", d.Code)
+		reported = append(reported, d.Page)
+	}
+	require.NoError(t, runner.Sync(t.Context()))
+	require.Equal(t, item.OmittedPDFPages, reported)
+	data, err := os.ReadFile(filepath.Join(runner.StateDir, testSourceID+".json"))
+	require.NoError(t, err)
+	var state runState
+	require.NoError(t, json.Unmarshal(data, &state))
+	require.Equal(t, reported, state.Published.Objects[0].OmittedPDFPages)
+	require.Empty(t, state.Published.Diagnostics)
+	require.NotContains(t, string(data), "pdf_page_ocr_empty")
 }

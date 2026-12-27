@@ -66,7 +66,7 @@ pub const Entry = struct {
         const owner = self.storage_owner;
         if (owner.identity.table_id == 0 or owner.identity.shard_id == 0 or owner.identity.range_id == 0 or owner.schema_json.len > max_catalog_bytes or owner.indexes_json.len > max_catalog_bytes) return error.InvalidReplicatedBatch;
         if (owner.restore != null or owner.restore_bootstrap_json.len != 0 or owner.initial_child_bootstrap_json.len != 0 or owner.restore_cancel_recovery or owner.restore_ha_replay) return error.InvalidReplicatedBatch;
-        if (owner.table_storage) |storage| if (storage.engine != .local) return error.InvalidReplicatedBatch;
+        try owner.requireRaftLocalPrimary();
         if (owner.initial_range) |range| if (range.start.len > max_range_key_bytes or range.end.len > max_range_key_bytes) return error.InvalidReplicatedBatch;
         const namespace = self.history_control.command.namespace();
         if (std.mem.readInt(u64, namespace[0..8], .big) != owner.identity.table_id or std.mem.readInt(u64, namespace[8..16], .big) != owner.identity.shard_id or std.mem.readInt(u64, namespace[16..24], .big) != owner.identity.range_id) return error.HistoryResynchronizationRequired;

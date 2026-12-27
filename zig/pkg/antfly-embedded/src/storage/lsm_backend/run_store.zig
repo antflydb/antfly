@@ -36,21 +36,26 @@ pub fn project(backend: anytype, allocator: std.mem.Allocator) ![]Run {
 }
 /// Stable plan handles address writer records across unrelated rank changes.
 /// Positions remain only for slice-backed planner oracles.
-pub fn planAt(backend: anytype, plan: anytype, i: usize) *Run {
+pub fn planAt(backend: anytype, plan: anytype, i: usize) !*Run {
     if (comptime @TypeOf(backend.runs) == Store) {
         if (plan.input_handles) |handles| {
             const offset = if (i < plan.source_len) plan.source_start + i else plan.target_start + i - plan.source_len;
-            return backend.runs.find(handles[offset].run).?;
+            return backend.runs.find(handles[offset].run) orelse error.CompactionPlanningStale;
         }
     }
-    return at(backend, if (i < plan.source_len) plan.sourceIndex(i) else plan.targetIndex(i - plan.source_len));
+    const rank = if (i < plan.source_len) plan.sourceIndex(i) else plan.targetIndex(i - plan.source_len);
+    if (rank >= count(backend)) return error.CompactionPlanningStale;
+    return at(backend, rank);
 }
 
+/// Read-only planning uses the retained revision, even if a concurrent
+/// publication has already moved the input. Writer access via planAt requires
+/// validation against the live directory first.
 pub fn planGet(runs: anytype, plan: anytype, i: usize) Run {
     if (comptime @TypeOf(runs) == *Store or @TypeOf(runs) == *const Store) {
         if (plan.input_handles) |handles| {
             const offset = if (i < plan.source_len) plan.source_start + i else plan.target_start + i - plan.source_len;
-            return runs.find(handles[offset].run).?.*;
+            return handles[offset].run.*;
         }
     }
     return get(runs, if (i < plan.source_len) plan.sourceIndex(i) else plan.targetIndex(i - plan.source_len));
@@ -335,9 +340,14 @@ pub const Store = struct {
         self.invalidateProjection(allocator);
     }
     pub fn adopt(self: *Store, run: *const Run) void {
-        const payload = Tree.find(self.tree.root, .{ .run = @constCast(run) }).?.entry.payload.?;
+        _ = self.adoptStaged(run);
+    }
+    pub fn adoptStaged(self: *Store, run: *const Run) *Run {
+        const entry = Tree.find(self.tree.root, .{ .run = @constCast(run) }).?.entry;
+        const payload = entry.payload.?;
         std.debug.assert(!payload.owned);
         payload.owned = true;
+        return entry.run;
     }
     pub fn append(self: *Store, allocator: std.mem.Allocator, run: Run) !void {
         try self.stage(allocator, run);

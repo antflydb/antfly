@@ -1235,6 +1235,7 @@ pub const ServingSource = struct {
         defer alloc.free(scope_bytes);
         var scope: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(scope_bytes, &scope, .{});
+        store.bindAzureScope(&scope, .credentials);
         return scope;
     }
     /// Credential identity is available only after opening an authorized source.
@@ -1268,6 +1269,7 @@ pub const ServingSource = struct {
         defer alloc.free(bytes);
         var identity: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(bytes, &identity, .{});
+        store.bindAzureScope(&identity, .location);
         return identity;
     }
     pub fn credentialIdentity(self: *ServingSource, binding: @import("../external_source/catalog_binding.zig").Binding) ![32]u8 {
@@ -1285,7 +1287,7 @@ pub const ServingSource = struct {
         var read_context = self.protectContext(context);
         // Borrowed resolver clients may ignore our construction allocator.
         // Only known owned provider instances establish that synchronization.
-        const owned_provider = self.store.gcs_client != null or self.store.s3_client != null;
+        const owned_provider = self.store.gcs_client != null or self.store.s3_client != null or self.store.azure_client != null;
         read_context.parallel_object_io = self.provider_allocator != null and owned_provider and self.store.client.vtable.supports_concurrent_requests;
         reader.* = .{ .base = self.scanner.object_reader, .cache = cache, .scope = scope, .context = read_context };
         self.scanner.shared_reader = reader;

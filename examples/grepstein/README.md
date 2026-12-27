@@ -242,14 +242,16 @@ the requested limit before retrying.
 Start with one known incomplete document. For a bounded reprocess job, set
 `selection: incomplete` and restrict the key range. The job limit bounds rows
 scanned per shard per pass. A successful job means the work was accepted.
-The selection applies to documents. For a partial PDF with successful OCR,
+The selection applies to documents. For a PDF with failed OCR pages,
 an incomplete-only retry now requires a matching source and extraction recipe
 and verified saved pages. New PDF manifests bind retries to a SHA-256
 digest of the downloaded bytes. Older manifests may rely on declared
 source versions, so verify those versions are immutable. If the required
 evidence is missing, inspect
 `OcrResumeRequiresFullReprocess` before explicitly requesting a full rerun.
-This protects earlier text even if a new classifier would skip OCR. A full
+Even a failed page can carry searchable text. Incomplete-only literal OCR
+keeps other pages and rejects a retry that would remove that evidence with
+`OcrEvidenceRegression`. Compare intentional changes in a separate producer. A full
 rerun can replace every page. Older deployments can also rerun successful
 pages during incomplete-only retries.
 
@@ -369,6 +371,11 @@ Compare the digest to the exact configured string without a trailing newline.
 It does not attest which weights served a request. An absent record gives no
 evidence of an alternate invocation. New units with this metadata use the
 `duf11` fingerprint. Upgrade readers before writing them.
+
+In the private reviewer, expand a page to see proposed crop transcriptions.
+Compare each suggestion with the source at the listed coordinates before entering a correction.
+The reviewer checks the recovery receipt, configured reader digest and raster
+bounds. Suggestions stay out of the correction field and public search.
 
 #### Rolling out OCR recovery diagnostics
 
@@ -1566,6 +1573,91 @@ approval, run `migrate_pdf v2 start --batch-size 25` without key bounds and
 advance the **new** job through the corpus. Accepted complete pages from the
 pilot can be reused. Job success alone does not prove coverage.
 
+To evaluate a new literal pipeline, give it an unused suffix. The `stage`
+command above also accepts `--content-aware`, `--grounding` and
+`--detector-model` with an immutable detector revision. Grounding and
+detection each enable content-aware routing. They require the pinned
+reader and recovery configuration. Omit those flags to retain the
+existing recipe.
+
+For a new grounded stage, freeze both physical producers
+`document_units_v1` and `document_units_v2` and the source window.
+Use `--pipeline v3_preserved --grounding` with pinned readers on a
+runtime supporting PDF comparison protocol 28. This isolates the stage
+from v3 and leaves the serving alias on v1. By default the candidate
+uses its own text and checks both frozen transcripts. V2 has not passed
+corpus qualification. Neither reference is a verified transcript.
+
+Only add `--preserve-from v1` if v1 is authorized to supply fallback
+text to the candidate. V2 can never supply fallback text. Existing
+stages keep their recipes. During qualification, additions as well as
+losses require review. Inspect both readings against the original PDF.
+The private preview highlights changed terms, identifiers and cells
+and flags partial comparisons. Locations are approximate when OCR
+changes tokenization. A suggestion cannot verify a page. Correct errors,
+then verify the published generation before cutover.
+
+The primary uses 150 dpi within 1,600 pixels on
+the longest edge and two megapixels. Eligible review reads use 240 dpi
+within 2,880 pixels and six megapixels. Both share the existing per-page
+call budget. A crop, barcode or generated description is only evidence
+for review.
+
+To find migration blockers before building the candidate indexes, run
+
+```sh
+grepstein qualify --url "$ANTFLY_URL" --table "$TABLE" --state "$STATE" \
+  --pipeline v3_preserved --compare-to v1 --review-queue ./v3-review.jsonl
+```
+
+Use the exact candidate suffix. The queue file must be new and private.
+Each line identifies a record and, when bound, the original PDF page and
+candidate generation. One page can have multiple reasons. Investigate
+`unverified_record` against the source and both manifests. Only an ending
+summary with the publication hash means traversal finished. Outstanding
+issues return a nonzero exit code. This mode cannot write a qualification
+receipt or promote an alias.
+
+A quality issue can also carry a `recovery_interruption` code, even when
+the manifest reports zero failed OCR pages. Check reader readiness and
+pending work first. Preview `selection=needs_review` with the exact key
+and reason before retrying. The hint describes an earlier interruption.
+Only Antfly can decide whether the current page is still eligible.
+Recheck the new generation against both baselines before review.
+
+The preserved stage always compares the candidate to both frozen readings.
+`v2_compared_pages` counts pages checked against v2. A difference can
+be a missing term, a repeated term, a changed cell or a change in reading
+order. Check redaction markers against the original without guessing
+obscured text. Treat a partial queue as diagnostic only.
+
+Qualification rechecks older accepted pages where an alternate reader
+left a private suggestion. A matching stamp and two matching baselines
+can still hide a different reading elsewhere on the page. Review the
+suggestion against the source even when neither baseline lost text.
+This check does not rerun OCR or change the published generation.
+
+Reconcile `literal_disagreement` and uncovered regions against the entire
+original page. A retained transcript preserves prior machine evidence and
+can still be wrong. Keep literal and generated results separate. Repeat
+strict validation against the expected serving index after resolving the
+queue. Keep v1 for rollback.
+
+For an early search comparison, run `migrate_pdf v2 build` once the
+source inventory is sealed and the alias points at the serving index.
+This creates missing physical page and chunk indexes and can be rerun.
+The result reports `qualified: false`. Keep queries on the serving alias
+while comparing the candidate directly. Check page coverage, literal
+identifiers, citations, relevance and latency before promotion.
+
+For a completed legacy PDF with a verified manifest digest and missing
+page digests, save its manifest and page baseline first. POST
+`{"selection":"page_digests","exact_key":"<source key>"}` to
+`/tables/<table>/artifacts/document_units_v2/reprocess`. The server
+checks the original bytes and page bindings without calling a reader.
+Check the new published generation, page digests and unchanged text before
+advancing. Missing manifest evidence needs separate review.
+
 Freeze source writes and catalog changes for the final inventory and cutover.
 Attach discovers the single versioned document index (for example,
 `full_text_index_v1`) and verifies its count and the sealed records before
@@ -1578,11 +1670,39 @@ manual inspection. An interrupted attach can be rerun.
 
 ```bash
 migrate_pdf v2 attach
+migrate_pdf v2 validate --expected-index document_text
 ./grepstein qualify --pipeline v2 --url "$ANTFLY_URL" --table "$PDF_TABLE" --output v2.json
 ./grepstein grep --pipeline v2 --url "$ANTFLY_URL" --table "$PDF_TABLE"
 # Compare grep-v2.json and grep.json, search results, page order and citations.
 migrate_pdf v2 promote --expected-index document_text --idempotency-key promote-v2
 ```
+
+Use `validate --expected-index` to compare each literal page to the producer
+behind the specified index. Promotion repeats this comparison, using v1 for
+first creation. A physical baseline such as `document_text_v2` must match its
+chunk and unit producers. The report includes `compared_pages`,
+`baseline_failed_pages` and `still_failed_pages` when nonzero. Standalone
+`qualify` checks one pipeline.
+
+Even with `--coverage available`, a new failed page, missing stamp, lost or
+reordered words, changed table cells or a moving generation blocks the
+switch. On pages with attempted OCR, the candidate must also show a
+completed OCR task, an eligible whole-page verification, or an explicitly
+retained terminal failure. A completed caption cannot resolve a partial transcript. Older
+readers may report complete OCR alongside a footer-only, garbled or
+fragmentary transcript. These warnings require verification. A
+historical baseline can still supply literal text for comparison.
+The comparison treats repeated words separately and can flag valid
+corrections. Inspect the original, verified transcript and citations before
+resolving a difference. A generated description or a pending reviewer
+suggestion cannot replace literal evidence. The check bounds each page at
+2 MiB. Each worker retains up to 8 MiB of literal data per baseline per
+source window, or 16 MiB for the two frozen baselines of v3_preserved.
+Only legacy v1 and v2 comparison pages may lack a page hash, and only when
+the manifest digest matches the pinned source or the new PDF digest independently
+confirms the same generation-pinned, content-addressed GCS object. Missing
+digests permit comparison only. Never retain unbound legacy text. Repair missing candidate hashes
+before promotion. Keep the old physical indexes for rollback.
 
 The explorer's text alias and unit requests using `index_alias: document_search`
 follow the switch. Update pinned grep bindings separately. Graph reconciliation
@@ -1747,7 +1867,83 @@ The same bearer-authenticated endpoint accepts GET and POST at
 returned `cursor` for up to 50 queued pages. Reload after a conflict.
 A pending commit requires observation before any retry.
 
-Publication uses the same revision-specific `ocr_reviews` field as the
+#### Verify the complete indexed page
+
+Use **Review full v2 transcript** or **Review full v3 transcript** on a
+flagged page. Compare every line, identifier and table cell with the
+original. If the entire published transcript is accurate, choose **I
+verified the entire transcript**. **Revoke verification** retracts that
+decision. Leave omissions unverified. Correct the candidate and review its
+new generation. A caption or a separately published fragment cannot supply
+missing indexed text.
+
+For the private API, append `&pipeline=v3_preserved`, `&pipeline=v3` or `&pipeline=v2` to the review
+URL. GET returns the literal `text` and a `verification` object. Echo the
+object unchanged with `action` set to `verify` or `revoke` and the usual
+source and previous-decision guards. Do not submit fragments. The server
+rechecks the published window, generation and transcript. Verification
+has its own history and never rewrites a PDF row or machine task status.
+A changed source, generation, manifest, transcript or fragment decision
+requires a new verification. The admin service uses `GREPSTEIN_OPERATOR_KEY`
+for raw manifests when configured. Ordinary page queries use read access.
+
+Set `GREPSTEIN_REVIEW_TABLE` to the same private journal on the qualification
+runner. Its existing CLI credential needs read access to that table. Freeze
+review edits and reprocessing during final validation and alias promotion.
+`verified_literal_pages` counts explicit decisions applied to quality flags
+or partial OCR. Machine quality counts remain visible. A missing journal,
+stale or revoked decision cannot clear a flag. The decision never waives
+failed extraction, a broken source binding or invalid structural evidence.
+
+To open a private qualification queue entry, select its generation,
+enter the document ID and original page, then choose **Open review page**.
+This works even for a machine-accepted page that differs from a frozen
+reading. Load the current transcript before acting on an older queue.
+
+For **Review full v3_preserved transcript**, compare the candidate, v1
+and v2 against the original page. The two frozen readings are visible only
+in the private review interface. To correct a mistake, revoke an existing
+verification first, edit the complete page and choose **Publish corrected
+transcript**. Preserve the visible page stamp, published fragments, table
+structure and redactions. Wait for indexing, reload, and verify the entire
+new generation. If it differs from either reading, explicitly confirm the
+differences. Human verification can resolve an incorrect historical
+reading. It never edits the frozen producer.
+
+An `unverified_text_layer` flag means the visible scan may disagree with
+its invisible text. Check dates, identifiers and addresses even if both
+frozen readings agree. Qualification checks older publications using their
+saved native diagnostics. A correction preserves the OCR attempt count,
+including zero. Publish or discard edits before verifying the indexed text.
+
+The private API accepts `action: "correct"` and a complete `transcript`
+with the same preview, row version and previous-event guards. A single
+transaction records the authenticated reviewer and submits a page repair
+through `_artifacts.document_units_v3_preserved`. The seed carries the
+replacement text and an opaque event digest. The source row and its version
+stay unchanged. Keep artifact writes restricted to the reviewer service
+and trusted operators. Do not put reviewer identity or notes in the transcript.
+A pending refresh, a missing event or changed evidence blocks qualification.
+If a newer generation has displaced a correction, the editor shows the
+previous transcript separately. Check it against the original and either
+submit a new correction or explicitly confirm the current reading with
+`acknowledge_displaced: true`. This does not waive the separate check
+against both frozen readings.
+When `verification.change` is present, a verify request must set
+`acknowledge_difference` to true. All verification requests bind the
+published generation and both readings. A new generation requires
+rechecking the other flagged pages in that source window too.
+
+The private admin defaults to the existing v2 publication jobs. To target
+the new candidate, configure `GREPSTEIN_PUBLICATION_PIPELINE=v3_preserved`
+on admin and the dedicated `grepstein-v3-preserved-<action>` Cloud Run
+jobs. Each job needs its matching `GREPSTEIN_JOB` action, sealed state
+and a credential with read access to the private journal. Configure
+`GREPSTEIN_REVIEW_TABLE` on the job too. A mismatched job identity fails
+closed. Promotion expects the v1 index. Restore expects the preserved
+index and returns to v1. Keep v1 indexes available throughout.
+
+Fragment publication uses the same revision-specific `ocr_reviews` field as the
 reviewed grep binding above. It does not replace machine text or add a
 native index. With the journal configured, replacement loads reconcile
 decisions after the load checkpoint. For out-of-band replacements run
@@ -1799,7 +1995,7 @@ migration helper above and inspect the returned counts.
 ~~~bash
 migrate_pdf v2 attach --coverage available
 # After both candidate indexes catch up
-migrate_pdf v2 validate --coverage available
+migrate_pdf v2 validate --coverage available --expected-index document_text
 ~~~
 
 Only repeat the flag on promotion after reviewing the gaps and comparing

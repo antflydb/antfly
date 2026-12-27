@@ -48,6 +48,9 @@ pub const ResponseSpec = struct {
     truncate_body_at: ?usize = null,
     /// Accept and read the request, then close without writing a response.
     disconnect_before_response: bool = false,
+    /// Leave the request unanswered until the client closes its connection.
+    /// The upper bound protects a test with a broken client timeout.
+    wait_for_disconnect_ms: ?u64 = null,
 };
 
 pub const HeaderPair = struct {
@@ -264,6 +267,13 @@ pub const TestServer = struct {
     fn writeResponse(alloc: Allocator, io: Io, sock: *Socket, spec: ResponseSpec) !void {
         if (spec.delay_ns != 0) try io.sleep(.fromNanoseconds(@intCast(spec.delay_ns)), .awake);
         if (spec.disconnect_before_response) return;
+        if (spec.wait_for_disconnect_ms) |limit| {
+            if (limit == 0) return error.InvalidTimeout;
+            try sock.setRecvTimeout(limit);
+            var extra: [1]u8 = undefined;
+            if (try sock.recv(&extra) != 0) return error.UnexpectedRequestData;
+            return;
+        }
 
         // Build headers, then send headers + body in one sendAll call.
         const reason = statusReason(spec.status);
@@ -587,4 +597,55 @@ test "TestServer 404 for unmatched route" {
     try ts.handleOne();
     try group.await(io);
     try outcome.expectSuccess();
+}
+
+/// Exercise an actual provider client through the repository's loopback
+/// TLS proxy. Only the first connection permits both the required group
+/// and server signature. Every other case must fail before sending HTTP.
+pub fn exerciseStrictTlsProxy(proxy: []const u8, routes: []const Route, comptime check: fn (*TestServer, []const u8, []const u8, bool) anyerror!void) !void {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const identity = try std.process.run(alloc, io, .{
+        .argv = &.{ proxy, "--generate-test-identity", "identity" },
+        .cwd = .{ .dir = tmp.dir },
+    });
+    defer alloc.free(identity.stdout);
+    defer alloc.free(identity.stderr);
+    if (identity.term != .exited or identity.term.exited != 0) return error.CertificateGenerationFailed;
+    const ca = try tmp.dir.realPathFileAlloc(io, "identity/ca.pem", alloc);
+    defer alloc.free(ca);
+
+    const controls = [_]struct { flag: ?[]const u8 = null, classical_auth: bool = false }{
+        .{}, .{ .flag = "--classical" }, .{ .flag = "--mlkem768" }, .{ .classical_auth = true },
+    };
+    for (controls) |control| {
+        var server = try TestServer.start(alloc, io, routes);
+        defer server.deinit();
+        const args = [_][]const u8{
+            proxy,
+            "--upstream",
+            server.baseUrl(),
+            "--cert",
+            if (control.classical_auth) "identity/classical-cert.pem" else "identity/cert.pem",
+            "--key",
+            if (control.classical_auth) "identity/classical-key.pem" else "identity/key.pem",
+            control.flag orelse "",
+        };
+        var child = try std.process.spawn(io, .{
+            .argv = args[0..if (control.flag == null) args.len - 1 else args.len],
+            .cwd = .{ .dir = tmp.dir },
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .ignore,
+        });
+        defer child.kill(io);
+        var buffer: [128]u8 = undefined;
+        var reader = child.stdout.?.readerStreaming(io, &buffer);
+        const endpoint = (try reader.interface.takeDelimiter('\n')) orelse return error.TestServerExited;
+        try std.testing.expect(std.mem.startsWith(u8, endpoint, "https://localhost:"));
+
+        try check(&server, endpoint, ca, control.flag != null or control.classical_auth);
+    }
 }

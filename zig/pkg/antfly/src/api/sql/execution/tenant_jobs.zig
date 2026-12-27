@@ -27,6 +27,7 @@ const Server = http.ApiHttpServer;
 const Context = local.api_operation.RequestContext;
 const Row = local.api_table_read_source.LookupResponse;
 const Adapter = @import("execution.zig").Adapter;
+const managed = @import("tenant_managed.zig");
 const Kind = enum { sql, index, wasm, sync, replicate, cutover };
 // Keep SQL parameters in their original decimal representation through
 // submission, status changes, and the worker's reload of a pending record.
@@ -40,12 +41,14 @@ const Marker = struct {
 
     fn parse(a: A, raw: S) !Marker {
         // jq/j1/<table-id>/v1/<encoded tenant>/<principal>/...
-        if (!std.mem.startsWith(u8, raw, "jq/j1/")) return error.InvalidQueryRequest;
+        if (!std.mem.startsWith(u8, raw, "jq/")) return error.InvalidQueryRequest;
+        const controller = managed.managed(raw[3..]);
+        if (!controller and !std.mem.startsWith(u8, raw, "jq/j1/")) return error.InvalidQueryRequest;
         var parts = std.mem.splitScalar(u8, raw[6..], '/');
         _ = try std.fmt.parseInt(u64, parts.next() orelse return error.InvalidQueryRequest, 10);
-        if (!std.mem.eql(u8, parts.next() orelse return error.InvalidQueryRequest, "v1")) return error.InvalidQueryRequest;
+        if (!std.mem.eql(u8, parts.next() orelse return error.InvalidQueryRequest, if (controller) "t" else "v1")) return error.InvalidQueryRequest;
         const tenant = parts.next() orelse return error.InvalidQueryRequest;
-        if (tenant.len == 0 or parts.next() == null) return error.InvalidQueryRequest;
+        if (tenant.len == 0 or (controller and tenant.len > 342) or parts.next() == null) return error.InvalidQueryRequest;
         const codec = std.base64.url_safe_no_pad.Decoder;
         const decoded = try a.alloc(u8, try codec.calcSizeForSlice(tenant));
         try codec.decode(decoded, tenant);
@@ -92,8 +95,47 @@ pub const Attempt = struct {
     id: S,
     row: Row,
     record: Record,
+    task: ?*managed.Task = null,
+    page_rows: u8 = 128,
+
+    pub fn controller(id: S, row: Row, task: *managed.Task, table: S) Attempt {
+        return .{ .id = id, .row = row, .task = task, .record = .{ .table = table, .input = .{ .id = id, .task = .replicate, .source = task.source }, .username = "", .principal = task.worker, .instance = task.instance, .status = .pending, .sources = (&task.root)[0..1] } };
+    }
+
+    // Return the page's entire allocation to the same tenant budget before
+    // attempting a failure CAS. A backing allocator failure remains retryable.
+    pub fn executePage(self: Attempt, budget: *local.sql_memory_budget, server: *Server, identity: *?http.AuthenticatedIdentity, ctx: Context) !void {
+        var page = std.heap.ArenaAllocator.init(budget.allocator());
+        defer page.deinit();
+        self.execute(page.allocator(), server, identity, ctx) catch |err| {
+            if (err == error.OutOfMemory and budget.allocationFailureIsLocal()) return error.SqlProgramLimitExceeded;
+            return err;
+        };
+    }
+
+    fn execute(self: Attempt, a: A, server: *Server, identity: *?http.AuthenticatedIdentity, ctx: Context) !void {
+        const record = self.record;
+        const input = record.input;
+        var program = if (input.task == .sql) try local.sql_compiler.compile(a, input.statement, .{}) else null;
+        defer if (program) |*compiled| compiled.deinit();
+        var route: docs.Route = switch (input.task) {
+            .sql => try record.plan(&program.?),
+            .sync, .replicate => .{ .table = record.table, .op = if (self.task != null and self.task.?.migration) .native_job else .sync_replica },
+            .cutover => .{ .table = record.table, .op = .cutover },
+            .index => .{ .table = record.table, .op = .reindex },
+            .wasm => .{ .table = record.table, .op = .transform },
+        };
+        route.attempt = self;
+        const body = switch (input.task) {
+            .sql, .wasm => "",
+            .index => try std.json.Stringify.valueAlloc(a, .{ .keys = input.keys }, .{}),
+            else => try std.json.Stringify.valueAlloc(a, .{ .source = input.source }, .{}),
+        };
+        _ = try docs.execute(a, server, identity, ctx, route, "", body);
+    }
 
     pub fn check(self: Attempt, x: docs.Access) !void {
+        if (self.task) |task| return task.check(x, self.id);
         if (self.record.status != .pending or !std.mem.eql(u8, self.id, try key(x, self.record.input.id))) return error.Forbidden;
     }
     pub fn source(self: Attempt, name: S, id: ?u64) !void {
@@ -111,18 +153,90 @@ pub const Attempt = struct {
     }
     pub fn advance(self: Attempt, x: docs.Access, tx: *docs.Control, n: usize, finish: bool) !void {
         try self.check(x);
+        if (self.task) |task| {
+            task.rows = try std.math.add(u64, task.rows, n);
+            task.reason = .none;
+            task.stage = .checkpoint;
+            if (finish) task.phase = if (task.preflight) .checked else .ready else if (task.phase == .queued) task.phase = .copying;
+            try tx.observe(x.a, self.id, self.row);
+            var checkpoint = task.*;
+            checkpoint.stage = .none;
+            try checkpoint.store(x.a, tx, self.id, false);
+            task.stage = .publish;
+            return;
+        }
         var record = self.record;
         if (finish) {
             record.status = .completed;
-            if (record.queued) tx.deletes = try clearMarker(x.a, self.id);
+            if (record.queued) tx.deletes = try std.mem.concat(x.a, S, &.{ tx.deletes, try clearMarker(x.a, self.id) });
         }
         record.affected = std.math.add(usize, record.affected, n) catch return error.SqlProgramLimitExceeded;
         try tx.observe(x.a, self.id, self.row);
+        // A checkpoint still loses to cancellation. It must not change
+        // the job version when only the replica state changed.
+        if (!finish and n == 0) return;
         try tx.put(x.a, self.id, record);
     }
 };
 
-fn authorize(x: *docs.Access, adapter: *Adapter, record: *Record) !void {
+test "mounted SQL original joins tenant job progress preserves cancellation predicates" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const user = http.AuthenticatedIdentity{ .username = @constCast("worker"), .user_instance_id = @splat(7) };
+    const x = docs.Access{
+        .a = a,
+        .server = undefined,
+        .caller = &user,
+        .context = .{},
+        .tenant = "a",
+        .bounds = .{ .from = "t/YQ/", .to = "t/YQ0", .inclusive = true },
+        .table = .{ .id = 45, .physical_name = "replica", .schema_version = 1, .columns = &.{}, .storage_mode = .document },
+        .entry = .{ .table_id = 45, .server_jobs = true },
+        .proof = "",
+        .grant = .{ .grant_key = "v1/YQ/dw", .grant_digest = @splat(3), .version = 1, .revision = 1, .audience_id = "" },
+        .filter = null,
+    };
+    const id = try key(x, "balance");
+    const attempt = Attempt{
+        .id = id,
+        .row = .{ .json = &.{}, .version = 78, .expected_content_digest = @splat(5) },
+        .record = .{
+            .input = .{ .id = "balance", .task = .replicate },
+            .status = .pending,
+            .table = "replica",
+            .username = "worker",
+            .principal = "w",
+            .instance = "",
+            .queued = true,
+            .affected = 9,
+        },
+    };
+    for ([_]usize{ 0, 2, 0 }, [_]bool{ false, false, true }) |n, finish| {
+        var tx = try docs.Control.init(x);
+        try attempt.advance(x, &tx, n, finish);
+        try std.testing.expectEqual(2, tx.guards.items.len);
+        const guard = tx.guards.items[1];
+        try std.testing.expectEqualStrings(id, guard.key);
+        try std.testing.expectEqual(attempt.row.version, guard.expected_version);
+        try std.testing.expectEqual(attempt.row.expected_content_digest, guard.expected_content_digest);
+        try std.testing.expectEqual(@intFromBool(finish), tx.deletes.len);
+        if (n == 0 and !finish) {
+            try std.testing.expectEqual(0, tx.writes.items.len);
+        } else {
+            try std.testing.expectEqual(1, tx.writes.items.len);
+            const record = try std.json.parseFromSliceLeaky(Record, a, tx.writes.items[0].value, job_json);
+            try std.testing.expectEqual(9 + n, record.affected);
+            try std.testing.expectEqual(if (finish) Status.completed else Status.pending, record.status);
+        }
+    }
+    var revoked = x;
+    revoked.grant.version += 1;
+    var stale = try docs.Control.init(revoked);
+    try std.testing.expectError(error.Forbidden, attempt.advance(revoked, &stale, 0, false));
+}
+
+fn authorize(x: *const docs.Access, adapter: *Adapter, record: *Record) !void {
     const input = record.input;
     if (input.task != .sql and (input.statement.len != 0 or input.parameters.len != 0 or input.read_tables.len != 0)) return error.InvalidQueryRequest;
     if (input.task != .index and input.task != .wasm and input.keys.len != 0) return error.InvalidQueryRequest;
@@ -137,9 +251,8 @@ fn authorize(x: *docs.Access, adapter: *Adapter, record: *Record) !void {
             const ids = try x.a.alloc(u64, input.read_tables.len);
             for (input.read_tables, 0..) |table, i| {
                 _ = try @import("../catalog/tenant_policy.zig").identifier(.{ .string = table });
-                if (!try http.tablePermissionCurrentlyAllowed(x.caller, table, .read)) return error.Forbidden;
+                if (!try http.tablePermissionCurrentlyAllowed(x.caller.*, table, .read)) return error.Forbidden;
                 const resolved = try adapter.resolveMany(x.a, &.{.{ .database = "default", .namespace = "public", .table = table }}, .read);
-                x.caller = adapter.identity.* orelse return error.Forbidden;
                 if (resolved.len != 1 or resolved[0].storage_mode != .document or resolved[0].id == x.table.id or
                     std.mem.indexOfScalar(u64, ids[0..i], resolved[0].id) != null) return error.Forbidden;
                 const entry = try x.server.tenantProfile().?.lookup(resolved[0].id);
@@ -166,7 +279,9 @@ fn authorize(x: *docs.Access, adapter: *Adapter, record: *Record) !void {
         .sync, .replicate, .cutover => {
             const table = try @import("../catalog/tenant_policy.zig").identifier(.{ .string = input.source });
             const id = x.entry.replica_source orelse return error.Forbidden;
-            _ = try @import("tenant_replica.zig").sourceAccess(x, adapter, table, id);
+            const replica = @import("tenant_replica.zig");
+            try replica.requireDispatch(x, false);
+            _ = try replica.sourceAccess(x, adapter, table, id);
             record.sources = try x.a.dupe(u64, &.{id});
         },
     }
@@ -215,38 +330,55 @@ pub fn applyPatches(x: docs.Access, data: *docs.Batch, patches: []const std.json
     }
 }
 
-pub fn command(access: docs.Access, adapter: *Adapter, req: docs.Route, body: S) !docs.Response {
-    var x = access;
+pub fn command(x: docs.Access, adapter: *Adapter, req: docs.Route, body: S) !docs.Response {
     const input = std.json.parseFromSliceLeaky(Input, x.a, body, job_json) catch return error.InvalidQueryRequest;
     const id = try key(x, input.id);
     const stream = try docs.Stream.open(x);
+    if (req.op != .submit_job) {
+        if (input.task != .sql or input.module.len != 0 or input.read_tables.len != 0 or input.keys.len != 0 or input.source.len != 0 or input.statement.len != 0 or input.parameters.len != 0) return error.InvalidQueryRequest;
+        return existing(x, stream, id, req.op == .cancel_job);
+    }
     const prior = try docs.Stream.read(x, stream.name, id);
     var tx = try docs.Control.init(x);
     try tx.observe(x.a, id, prior);
-    var record: Record = undefined;
-    if (req.op == .submit_job) {
-        if (prior != null) return error.VersionConflict;
-        if (id.len > 4000) return error.SqlProgramLimitExceeded;
-        record = .{ .input = input, .table = req.table, .username = x.caller.username, .principal = x.caller.credential_principal, .instance = try std.fmt.allocPrint(x.a, "{x}", .{&x.caller.user_instance_id.?}), .status = .pending };
-        try authorize(&x, adapter, &record);
-        try adapter.tenant_policies.?.validate(adapter);
-        record.queued = true;
-        try tx.put(x.a, try marker(x.a, id), .{ .pending = true });
-        try tx.put(x.a, id, record);
-        try tx.commit(x, stream);
-    } else {
-        if (input.task != .sql or input.module.len != 0 or input.read_tables.len != 0 or input.keys.len != 0 or input.source.len != 0 or input.statement.len != 0 or input.parameters.len != 0) return error.InvalidQueryRequest;
-        record = try std.json.parseFromSliceLeaky(Record, x.a, (prior orelse return error.Forbidden).json, job_json);
-        if (req.op == .cancel_job and record.status == .pending) {
-            record.status = .canceled;
-            if (record.queued) tx.deletes = try clearMarker(x.a, id);
-            try tx.put(x.a, id, record);
-            try tx.commit(x, stream);
-        }
-    }
+    if (prior != null) return error.VersionConflict;
+    if (id.len > 4000) return error.SqlProgramLimitExceeded;
+    var record: Record = .{ .input = input, .table = req.table, .username = x.caller.username, .principal = x.caller.credential_principal, .instance = try std.fmt.allocPrint(x.a, "{x}", .{&x.caller.user_instance_id.?}), .status = .pending };
+    try authorize(&x, adapter, &record);
+    try adapter.tenant_policies.?.validate(adapter);
+    record.queued = true;
+    try tx.put(x.a, try marker(x.a, id), .{ .pending = true });
+    try tx.put(x.a, id, record);
+    try tx.commit(x, stream);
     var result = try record.response(x.a);
-    if (record.status == .pending) result.pending_job = id;
+    result.pending_job = id;
     return result;
+}
+
+fn existing(x: docs.Access, stream: docs.Stream, id: S, cancel: bool) !docs.Response {
+    // A worker may commit a page between read and cancel. Retry only a
+    // definite predicate conflict, under the original grant, deadline and
+    // memory budget. A completed job wins and keeps its affected row count.
+    for (0..4) |_| {
+        var scratch = std.heap.ArenaAllocator.init(x.scratchAllocator());
+        defer scratch.deinit();
+        var page = x;
+        if (cancel) page.a = scratch.allocator();
+        const prior = (try docs.Stream.read(page, stream.name, id)) orelse return error.Forbidden;
+        var tx = try docs.Control.init(page);
+        try tx.observe(page.a, id, prior);
+        var record = try std.json.parseFromSliceLeaky(Record, page.a, prior.json, job_json);
+        if (cancel and record.status == .pending) {
+            record.status = .canceled;
+            if (record.queued) tx.deletes = try clearMarker(page.a, id);
+            try tx.put(page.a, id, record);
+            if (!try tx.commitIfCurrent(page, stream)) continue;
+        }
+        var result = try record.response(x.a);
+        if (record.status == .pending) result.pending_job = id;
+        return result;
+    }
+    return error.VersionConflict;
 }
 
 pub fn schedule(x: docs.Access, id: S) !void {
@@ -280,6 +412,7 @@ fn dispatch(server: *Server, id: S, tenant_id: S) !void {
 // resumes after its previous page, including when a credential is offline.
 // Different ingresses can race, but at most one attempt can publish.
 pub const Recovery = struct {
+    governor: local.common_config.TenantProfile.placement_types.control.Governor = .{},
     running: std.atomic.Value(bool) = .init(false),
     next_ns: u64 = 0,
     sweep: usize = 0,
@@ -294,9 +427,10 @@ pub const Recovery = struct {
         defer self.running.store(false, .release);
         const now = @import("antfly_platform").time.monotonicNs();
         if (now < self.next_ns) return;
-        self.next_ns = now +| std.time.ns_per_s;
+        const interval: u64 = if (profile.placement.transfers) |b| if (b.target_page_ms != 0) std.math.clamp(b.target_page_ms, 100, 1000) else 1000 else 1000;
+        self.next_ns = now +| interval * std.time.ns_per_ms;
         for (profile.tables) |entry| {
-            if (entry.server_jobs) break;
+            if (entry.server_jobs or entry.online_rekey) break;
         } else return;
         var budget: local.sql_memory_budget = .{ .backing = std.heap.page_allocator, .limit = 4 << 20 };
         var region = std.heap.ArenaAllocator.init(budget.allocator());
@@ -333,10 +467,27 @@ pub const Recovery = struct {
         }
         // Rotate first choice so continuous jobs cannot monopolize the
         // per-tenant worker slots at the front of a stable page.
+        // Give each tenant a first opportunity before filling spare
+        // capacity with more work for the same tenant.
+        var first: [8]S = undefined;
+        var distinct: usize = 0;
+        var repeats: [8]Marker = undefined;
+        var deferred: usize = 0;
         for (0..count) |i| {
             const item = batch[(self.sweep % count + i) % count];
-            try dispatch(server, item.job_id, item.tenant);
+            for (first[0..distinct]) |tenant| {
+                if (std.mem.eql(u8, tenant, item.tenant)) {
+                    repeats[deferred] = item;
+                    deferred += 1;
+                    break;
+                }
+            } else {
+                first[distinct] = item.tenant;
+                distinct += 1;
+                try dispatch(server, item.job_id, item.tenant);
+            }
         }
+        for (repeats[0..deferred]) |item| try dispatch(server, item.job_id, item.tenant);
     }
 };
 
@@ -358,20 +509,23 @@ const Work = struct {
     }
     fn run(ptr: *anyopaque) anyerror!void {
         const self: *Work = @ptrCast(@alignCast(ptr));
-        var budget: local.sql_memory_budget = .{ .backing = std.heap.page_allocator, .limit = 128 << 20 };
+        const profile = self.server.tenantProfile() orelse return;
+        const limit = profile.placement.forTenant(self.tenant).limits.documentMemory();
+        var budget: local.sql_memory_budget = .{ .backing = std.heap.page_allocator, .limit = limit };
         var arena = std.heap.ArenaAllocator.init(budget.allocator());
         defer arena.deinit();
-        self.perform(arena.allocator()) catch |err| {
+        self.perform(arena.allocator(), &budget) catch |err| {
             std.log.warn("tenant job attempt deferred err={s}", .{@errorName(err)});
         };
     }
-    fn perform(self: *Work, a: A) !void {
+    fn perform(self: *Work, a: A, budget: *local.sql_memory_budget) !void {
         const server = self.server;
         const profile = server.tenantProfile() orelse return error.Forbidden;
         const manager = server.cfg.user_manager orelse return error.Forbidden;
         var ctx: Context = .{ .deadline_ns = @import("antfly_platform").time.monotonicNs() +| 30 * std.time.ns_per_s };
         const name = try grants.controlTable(a, server, ctx, profile.grants_table_id orelse return error.Forbidden);
         const row = (try (server.table_reads orelse return error.ReadUnavailable).lookup(a, name, self.id, .{ .include_primary_digest = true, .preserve_json_numbers = true, .retry_remote_read_index = true, .execution_deadline_ns = ctx.deadline_ns }, .read_index)) orelse return error.ReadUnavailable;
+        if (managed.managed(self.id)) return managed.perform(a, server, ctx, name, self.id, self.tenant, row, budget);
         var record = try std.json.parseFromSliceLeaky(Record, a, row.json, job_json);
         if (record.status != .pending) return;
         const revision = manager.authorization_revision.load(.acquire);
@@ -382,23 +536,8 @@ const Work = struct {
         try user.bindTenantSession(server.alloc);
         ctx.row_policy_credential = &identity;
         ctx.principal = .{ .kind = .user, .subject = user.username };
-        const input = record.input;
-        var program = if (input.task == .sql) try local.sql_compiler.compile(a, input.statement, .{}) else null;
-        defer if (program) |*compiled| compiled.deinit();
-        var route: docs.Route = switch (input.task) {
-            .sql => try record.plan(&program.?),
-            .sync, .replicate => .{ .table = record.table, .op = .sync_replica },
-            .cutover => .{ .table = record.table, .op = .cutover },
-            .index => .{ .table = record.table, .op = .reindex },
-            .wasm => .{ .table = record.table, .op = .transform },
-        };
-        route.attempt = .{ .id = self.id, .row = row, .record = record };
-        const body = switch (input.task) {
-            .sql, .wasm => "",
-            .index => try std.json.Stringify.valueAlloc(a, .{ .keys = input.keys }, .{}),
-            else => try std.json.Stringify.valueAlloc(a, .{ .source = input.source }, .{}),
-        };
-        _ = docs.execute(a, server, &identity, ctx, route, "", body) catch |err| switch (err) {
+        const attempt = Attempt{ .id = self.id, .row = row, .record = record };
+        attempt.executePage(budget, server, &identity, ctx) catch |err| switch (err) {
             error.InvalidQueryRequest, error.InvalidSqlParameters, error.SqlTypeMismatch, error.UnsupportedSqlExecution, error.UnsupportedSqlShape, error.UndefinedColumn, error.SqlProgramLimitExceeded, error.Forbidden, error.RowPolicyDenied => {
                 // Only transition the original pending record. A committed attempt
                 // that lost its reply or a concurrent cancellation wins the CAS.

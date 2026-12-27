@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"slices"
 	"sort"
 	"time"
@@ -122,23 +123,74 @@ type tenantVisibility struct {
 
 type tenantPageReader func(context.Context, string, any) error
 
-func (c *AntflyClient) readTenantPage(ctx context.Context, digest string, dst any) error {
-	if !validPublicationDigest(digest) {
-		return errors.New("invalid tenant page digest")
-	}
-	doc, err := c.LookupKey(ctx, "tenant_grants", "p1/"+digest)
+const maxTenantVisibilityBytes = 32 << 10
+
+// Visibility stays with the grant even when its publication moves. Verify
+// the serving reader's separate record limit before approving a move.
+func (c *AntflyClient) readTenantVisibility(ctx context.Context, digest string, dst *tenantVisibility) error {
+	raw, err := c.verifiedIndexPage(ctx, "p1/", digest)
 	if err != nil {
 		return err
 	}
-	raw, ok := doc["index_page"].(string)
-	if !ok || len(raw) > 512<<10 {
-		return errors.New("invalid tenant page")
+	if len(raw) > maxTenantVisibilityBytes {
+		return errors.New("tenant visibility record exceeds limit")
+	}
+	return jsonv2.Unmarshal([]byte(raw), dst, jsonv2.RejectUnknownMembers(true))
+}
+
+func (c *AntflyClient) pageReader(tenant string, pub TenantPublication) tenantPageReader {
+	prefix, err := tenantPagePrefix(tenant, pub.TenantPages)
+	return func(ctx context.Context, digest string, dst any) error {
+		if err != nil {
+			return err
+		}
+		raw, err := c.verifiedIndexPage(ctx, prefix, digest)
+		if err != nil {
+			return err
+		}
+		return jsonv2.Unmarshal([]byte(raw), dst, jsonv2.RejectUnknownMembers(true))
+	}
+}
+
+const maxTenantPageBytes = 512 << 10
+
+// Limit the outer document before decoding it. Each stored byte can
+// occupy up to six bytes in a JSON escape. Allow room for row metadata.
+func (c *AntflyClient) storedTenantPage(ctx context.Context, key string) (string, error) {
+	resp, err := c.client.LookupKey(ctx, "tenant_grants", key, nil)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", readErrorResponse(resp)
+	}
+	body, overflow, err := readLimitedBody(resp.Body, 6*maxTenantPageBytes+4096)
+	if err != nil {
+		return "", err
+	}
+	var doc struct {
+		Page string `json:"index_page"`
+	}
+	if overflow || jsonv2.Unmarshal(body, &doc) != nil || len(doc.Page) == 0 || len(doc.Page) > maxTenantPageBytes {
+		return "", errors.New("invalid tenant page")
+	}
+	return doc.Page, nil
+}
+
+func (c *AntflyClient) verifiedIndexPage(ctx context.Context, prefix, digest string) (string, error) {
+	if !validPublicationDigest(digest) {
+		return "", errors.New("invalid tenant page digest")
+	}
+	raw, err := c.storedTenantPage(ctx, prefix+digest)
+	if err != nil {
+		return "", err
 	}
 	hash := sha256.Sum256([]byte(raw))
 	if hex.EncodeToString(hash[:]) != digest {
-		return errors.New("tenant page digest mismatch")
+		return "", errors.New("tenant page digest mismatch")
 	}
-	return jsonv2.Unmarshal([]byte(raw), dst, jsonv2.RejectUnknownMembers(true))
+	return raw, nil
 }
 
 func (m *tenantManifest) contributionVersionValid() bool {
@@ -158,7 +210,7 @@ func (m *tenantManifest) change(ctx context.Context, read tenantPageReader, bits
 	starts := make([]int, len(m.Pages))
 	total := 0
 	for i, n := range m.PageRows {
-		if n < 1 || n > 2048 || !tenantKeyValid(m.LastIDs[i]) || i > 0 && m.LastIDs[i-1] >= m.LastIDs[i] {
+		if n < 1 || n > m.pageRowLimit() || !tenantKeyValid(m.LastIDs[i]) || i > 0 && m.LastIDs[i-1] >= m.LastIDs[i] {
 			return errors.New("invalid contribution boundary")
 		}
 		starts[i] = total
@@ -186,19 +238,8 @@ func (m *tenantManifest) change(ctx context.Context, read tenantPageReader, bits
 		if err := read(ctx, m.Pages[i], &p); err != nil {
 			return err
 		}
-		if p.TenantID != m.TenantID || p.AudienceID != m.AudienceID || p.Collection != m.Collection || p.Generation != m.Generation ||
-			(m.Version >= 4 && len(p.Owners) != len(p.Rows)) || (m.Version == 3 && len(p.Owners) != 0) || len(p.Rows) != m.PageRows[i] || len(p.Revisions) != len(p.Rows) || p.Rows[len(p.Rows)-1][0] != m.LastIDs[i] {
-			return errors.New("invalid contribution page")
-		}
-		last := ""
-		if i > 0 {
-			last = m.LastIDs[i-1]
-		}
-		for _, r := range p.Rows {
-			if r[0] <= last {
-				return errors.New("unordered contribution directory")
-			}
-			last = r[0]
+		if err := m.validateContributionPage(i, &p); err != nil {
+			return err
 		}
 		for _, id := range selected {
 			j := sort.Search(len(p.Rows), func(j int) bool { return p.Rows[j][0] >= id })
@@ -220,7 +261,7 @@ func (m *tenantManifest) change(ctx context.Context, read tenantPageReader, bits
 func (c *AntflyClient) writeVisibility(ctx context.Context, key string, version uint64, grant TenantGrant, bits []byte) (uint64, error) {
 	encoding, allow := encodeTenantVisibility(ctx, bits)
 	raw, err := json.Marshal(tenantVisibility{Version: encoding, GrantKey: key, Revision: grant.Revision, Expires: grant.AccessExpires, Publication: grant.Publication.Digest, Allow: allow})
-	if err != nil || len(raw) > 32<<10 {
+	if err != nil || len(raw) > maxTenantVisibilityBytes {
 		return 0, errors.New("tenant visibility record exceeds limit")
 	}
 	h := sha256.Sum256(raw)
@@ -234,9 +275,28 @@ func (c *AntflyClient) writeVisibility(ctx context.Context, key string, version 
 	return c.replaceTenantGrant(ctx, key, version, grant)
 }
 
+func (m *tenantManifest) validateContributionPage(i int, p *tenantIndexPage) error {
+	if p.TenantID != m.TenantID || p.AudienceID != m.AudienceID || p.Collection != m.Collection || p.Generation != m.Generation ||
+		(m.Version >= 4 && len(p.Owners) != len(p.Rows)) || (m.Version == 3 && len(p.Owners) != 0) || len(p.Rows) == 0 ||
+		len(p.Rows) != m.PageRows[i] || len(p.Revisions) != len(p.Rows) || p.Rows[len(p.Rows)-1][0] != m.LastIDs[i] {
+		return errors.New("invalid contribution page")
+	}
+	last := ""
+	if i > 0 {
+		last = m.LastIDs[i-1]
+	}
+	for j, r := range p.Rows {
+		if !tenantKeyValid(r[0]) || r[0] <= last || p.Revisions[j] == 0 {
+			return errors.New("invalid contribution directory entry")
+		}
+		last = r[0]
+	}
+	return nil
+}
+
 func (c *AntflyClient) contributionDirectory(ctx context.Context, tenant, audience string, pub TenantPublication) (*tenantManifest, error) {
 	var m tenantManifest
-	if err := c.readTenantPage(ctx, pub.Digest, &m); err != nil {
+	if err := c.pageReader(tenant, pub)(ctx, pub.Digest, &m); err != nil {
 		return nil, err
 	}
 	if !m.contributionVersionValid() || m.Rows < 0 || m.Rows > 65536 || m.TenantID != tenant || m.AudienceID != audience || pub.Collection != m.Collection ||
@@ -277,7 +337,7 @@ func (c *AntflyClient) setContributionAccess(ctx context.Context, access TenantC
 		return 0, err
 	}
 	bits := make([]byte, (m.Rows+7)/8)
-	if err = ordinals.apply(ctx, m, c.readTenantPage, bits, access.Allow); err != nil {
+	if err = ordinals.apply(ctx, m, c.pageReader(access.TenantID, pub), bits, access.Allow); err != nil {
 		return 0, err
 	}
 	grant.Publication = &pub
@@ -297,7 +357,7 @@ func (c *AntflyClient) RevokeTenantContributions(ctx context.Context, tenant, pr
 		for _, id := range ids {
 			remove[id] = 0
 		}
-		return m.change(ctx, c.readTenantPage, bits, remove, false)
+		return m.change(ctx, c.pageReader(tenant, *grant.Publication), bits, remove, false)
 	})
 }
 
@@ -310,11 +370,14 @@ func (c *AntflyClient) restrictTenantContributions(ctx context.Context, tenant, 
 	if err != nil {
 		return 0, err
 	}
-	if !grant.Enabled || grant.Revision == 0 || grant.Publication == nil || *grant.Publication != pub || grant.AccessExpires <= time.Now().Unix() {
+	if !grant.Enabled || grant.Revision == 0 || grant.Publication == nil || !grant.Publication.sameSnapshot(pub) || grant.AccessExpires <= time.Now().Unix() {
 		return 0, errors.New("inactive or superseded contribution grant")
 	}
+	// A watcher may predate a move. Withdraw against the current location
+	// of exactly the same immutable snapshot and preserve that location.
+	pub = *grant.Publication
 	var current tenantVisibility
-	if err = c.readTenantPage(ctx, grant.AccessDigest, &current); err != nil {
+	if err = c.readTenantVisibility(ctx, grant.AccessDigest, &current); err != nil {
 		return 0, err
 	}
 	if current.GrantKey != key || current.Publication != pub.Digest || current.Expires != grant.AccessExpires || current.Revision != grant.Revision {

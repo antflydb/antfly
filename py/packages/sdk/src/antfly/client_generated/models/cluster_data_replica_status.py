@@ -20,6 +20,8 @@ class ClusterDataReplicaStatus:
         node_id (int):
         replica_id (int):
         peer_node_ids (list[int] | Unset):
+        learner_node_ids (list[int] | Unset): Non-voting members still assigned to this group. Separate from the voting
+            peer list.
     """
 
     group_id: int
@@ -27,6 +29,7 @@ class ClusterDataReplicaStatus:
     node_id: int
     replica_id: int
     peer_node_ids: list[int] | Unset = UNSET
+    learner_node_ids: list[int] | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -42,6 +45,10 @@ class ClusterDataReplicaStatus:
         if not isinstance(self.peer_node_ids, Unset):
             peer_node_ids = self.peer_node_ids
 
+        learner_node_ids: list[int] | Unset = UNSET
+        if not isinstance(self.learner_node_ids, Unset):
+            learner_node_ids = self.learner_node_ids
+
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update(
@@ -54,6 +61,8 @@ class ClusterDataReplicaStatus:
         )
         if peer_node_ids is not UNSET:
             field_dict["peer_node_ids"] = peer_node_ids
+        if learner_node_ids is not UNSET:
+            field_dict["learner_node_ids"] = learner_node_ids
 
         return field_dict
 
@@ -70,12 +79,15 @@ class ClusterDataReplicaStatus:
 
         peer_node_ids = cast(list[int], d.pop("peer_node_ids", UNSET))
 
+        learner_node_ids = cast(list[int], d.pop("learner_node_ids", UNSET))
+
         cluster_data_replica_status = cls(
             group_id=group_id,
             data_id=data_id,
             node_id=node_id,
             replica_id=replica_id,
             peer_node_ids=peer_node_ids,
+            learner_node_ids=learner_node_ids,
         )
 
         cluster_data_replica_status.additional_properties = d

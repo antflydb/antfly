@@ -1092,7 +1092,7 @@ fn executeResolvedImpl(server: anytype, ctx: *httpx.Context, task: gateway.Task,
                 .max_tokens = if (request.object.get("max_tokens")) |v| try integer(v) else null,
             });
             defer result.deinit(a);
-            const Item = struct { object: []const u8 = "read", index: usize, text: []const u8, status: []const u8, origin: ?[]const u8, fields: ?Json, regions: ?Json };
+            const Item = struct { object: []const u8 = "read", index: usize, text: []const u8, status: []const u8, origin: ?[]const u8, fields: ?Json, regions: []const @import("antfly_readers").Region };
             const data = try a.alloc(Json, result.items.len);
             for (result.items, data, 0..) |item, *out, i| {
                 // A reading adapter's complete row carries source identity,
@@ -1110,7 +1110,7 @@ fn executeResolvedImpl(server: anytype, ctx: *httpx.Context, task: gateway.Task,
                         },
                         .origin = if (audio != null) "transcription" else null,
                         .fields = if (item.fields_json) |v| try std.json.parseFromSliceLeaky(Json, a, v, .{}) else null,
-                        .regions = if (item.regions_json) |v| try std.json.parseFromSliceLeaky(Json, a, v, .{}) else null,
+                        .regions = item.regions,
                     }, .{}), .{});
                 if (out.* != .object) return error.InvalidInferenceResponse;
                 const completed_report = if (out.object.get("status")) |status| status == .string and std.mem.eql(u8, status.string, "complete") else true;

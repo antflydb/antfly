@@ -22,6 +22,7 @@ class BackupRequest:
             - Scoped filesystem connection: an absolute `file:///path/inside/connection/root`
             - Amazon S3: `s3://bucket-name/path/to/backup`
             - Google Cloud Storage: `gs://bucket-name/path/to/backup`
+            - Azure Blob Storage: `az://container-name/path/to/backup`
 
             The backup includes all table data, indexes, and metadata for the specified table.
              Example: s3://mybucket/antfly-backups/users-table/2025-01-15.

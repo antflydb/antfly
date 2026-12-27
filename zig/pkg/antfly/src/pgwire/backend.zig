@@ -17,6 +17,13 @@
 //! arena for every describe/execute call; returned slices must use that arena.
 //! Parameters remain typed values, never interpolated into SQL text.
 const std = @import("std");
+pub const max_oauth_token_bytes = @import("../oauth_limits.zig").max_token_bytes;
+// The same protected gateway envelope is used at admission and during
+// normal, physical replication and logical replication renewal. PasswordMessage
+// framing adds one trailing NUL byte.
+pub const max_trusted_principal_bytes: usize = 256 * 1024;
+pub const max_renewal_payload = max_trusted_principal_bytes + 1;
+
 pub const replication_commands = @import("replication_commands.zig");
 pub const pgoutput = @import("pgoutput.zig");
 
@@ -25,6 +32,7 @@ const callback_abi = @import("antfly_local_sources").runtime_callback_abi;
 pub const TransactionOptions = struct {
     isolation: ?sql_session.Isolation = null,
     mode: ?sql_session.ReadMode = null,
+    deferrable: ?bool = null,
 };
 
 pub const Type = enum { string, uuid, integer, number, boolean, datetime, json, array, unknown, numrange, daterange, tsrange, tstzrange, enumeration, bytea, void };
@@ -68,6 +76,9 @@ pub const Identity = struct {
     // Borrowed from the authenticated identity until release.
     principal: ?[]const u8 = null,
     renewable: bool = false,
+    // Drop the credential's socket-local transaction state when an error
+    // ends the wire transaction. Never roll back or resolve a durable decision.
+    detach_transaction: ?*const fn (*anyopaque) void = null,
     context: *anyopaque,
     release: *const fn (*anyopaque, std.mem.Allocator) void,
 };
@@ -325,6 +336,8 @@ pub const Result = struct {
     transaction_status: TransactionStatus = .idle,
     mutation_outcome: ?MutationOutcome = null,
     ddl_receipt_json: ?[]const u8 = null,
+    /// A durable managed CREATE can resume by resubmitting its exact identity.
+    resumable_managed_create: bool = false,
     catalog_receipt_json: ?[]const u8 = null,
     transaction_id: ?[32]u8 = null,
     /// Optional zero-copy owner for native result arenas. Released before the
@@ -396,6 +409,7 @@ pub const Cells = struct {
 };
 
 pub const Backend = struct {
+    oauth_issuer: ?[]const u8 = null,
     context: *anyopaque,
     vtable: *const VTable,
     replication_dispatch: ReplicationBoundary.Dispatch = ReplicationBoundary.local_dispatch,

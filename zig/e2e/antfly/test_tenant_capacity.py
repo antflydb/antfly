@@ -35,6 +35,48 @@ INVENTORY = {
 }
 
 
+def test_migration_counters_and_limits():
+    from tenant_migration_capacity import Latencies, MigrationSample, check_limits
+
+    values = iter([(100, 13), (220, 94), (125, 144)])
+    stats = MigrationSample([lambda: next(values)])
+    stats.sample()
+
+    def reply(tenant, recall):
+        return {
+            "index_stats": {"plan": "hbc", "recall_at_k": recall},
+            "responses": [{"hits": {"hits": [{"_source": {"label": tenant}}]}}],
+        }
+
+    for tenant in ("t0", "t3"):
+        stats.record(tenant, reply(tenant, 1), 5)
+    for body in (reply("t3", 1), reply("t0", 0.5)):
+        with pytest.raises(AssertionError):
+            stats.record("t0", body, 4)
+    run = stats.finish(2, {"other_p99_ms": 2.5})
+    assert run["hot_indexed_reads"] == 1
+    assert run["written_bytes"] == 131 and run["rss_growth_bytes"] == 120
+    assert run["other_p99_ratio"] == 2 and run["qps"] == 1
+    report = {"phases": {"copying": run}, "write_amplification": 10.0}
+    check_limits(
+        report, {"min_qps": 1, "max_other_p99_ratio": 2, "max_write_amplification": 10}
+    )
+    for bad in [
+        {"max_write_amplification": 9},
+        {"min_qps": 2},
+        {"max_other_p99_ratio": 1},
+        {"max_peak_rss_bytes": 210},
+    ]:
+        with pytest.raises(AssertionError):
+            check_limits(report, bad)
+    with pytest.raises(ValueError):
+        check_limits(report, {"max_typo": 1})
+    latency = Latencies()
+    for n in range(100000):
+        latency.add(n)
+    assert latency.p99() == 99000 and len(latency.hist) <= 5200
+
+
 def test_only_load_time_counts_towards_duration(monkeypatch):
     from types import SimpleNamespace
 
@@ -210,6 +252,80 @@ def test_outage_counts_only_interior_rounds(monkeypatch):
     assert result["verified_tenants"] == [1, 1, 1]
 
 
+def test_measure_each_maintenance_process_before_aggregation():
+    from tenant_migration_capacity import (
+        COUNTERS,
+        FOLD_COUNTERS,
+        check_limits,
+        counter_delta,
+    )
+
+    start = dict.fromkeys(COUNTERS, 10)
+    end = dict.fromkeys(COUNTERS, 42)
+    delta = counter_delta({"a": start, "b": start}, {"a": end, "b": end})
+    assert delta["lsm_wal_bytes"] == 64
+    old = dict.fromkeys(COUNTERS - FOLD_COUNTERS, 10)
+    legacy = counter_delta({"a": old}, {"a": old}, legacy=True)
+    assert legacy.keys() == old.keys()
+    with pytest.raises(ValueError):
+        counter_delta({"a": old}, {"a": old})
+    with pytest.raises(ValueError):
+        counter_delta({"a": old}, {"a": end}, legacy=True)
+    with pytest.raises(ValueError, match="reset"):
+        counter_delta(
+            {"a": start, "b": start}, {"a": end, "b": dict(end, raft_bytes=0)}
+        )
+    with pytest.raises(ValueError):
+        counter_delta({"a": start}, {"b": end})
+    with pytest.raises(AssertionError):
+        check_limits({"counters": delta}, {"max_lsm_wal_bytes": 63})
+    with pytest.raises(AssertionError):
+        check_limits({"moves_per_second": 3}, {"min_moves_per_second": 4})
+
+
+def test_serial_comparison_keeps_one_workload_and_reverses_order(tmp_path, monkeypatch):
+    import compare_tenant_raft as compare
+
+    old, new = tmp_path / "old", tmp_path / "new"
+    for binary in (old, new):
+        binary.write_text(binary.name)
+    dest = tmp_path / "trial"
+    monkeypatch.setattr(
+        sys, "argv", ["compare", str(old), str(new), str(dest), "--legacy-baseline"]
+    )
+    visits = []
+
+    def trial(command, cwd, env, check):
+        assert check and command[-1].endswith("::test_tenant_migration_capacity")
+        binary = Path(env["ANTFLY_BIN"])
+        assert env["ANTFLY_MIGRATION_LEGACY_COUNTERS"] == (
+            "1" if binary == old else "0"
+        )
+        visits.append(binary)
+        phase = {"reads": 4, "seconds": 2, "other_p99_ms": 10, "min_recall_at_1": 1}
+        report = {
+            "control": env["ANTFLY_MIGRATION_CONTROL"],
+            "tenants": 1000,
+            "rows_per_relation": 512,
+            "minimum_seconds": 10,
+            "transfers": {},
+            "moved": 1024,
+            "source_bytes": 100,
+            "written_bytes": 200,
+            "moves_per_second": len(visits),
+            "counters": {"raft_bytes": 8, "raft_checkpoint_bytes": 5},
+            "phases": {"baseline": phase, "validation": phase},
+        }
+        Path(env["ANTFLY_MIGRATION_REPORT"]).write_text(json.dumps(report))
+
+    monkeypatch.setattr(compare.subprocess, "run", trial)
+    compare.main()
+    assert visits == [old, new, new, old]
+    medians = json.loads((dest / "medians.json").read_text())
+    assert medians["before"]["rows_per_second"] == 2.5
+    assert medians["after"]["foreground_qps"] == 2
+
+
 def test_outage_covers_non_coprime_populations(monkeypatch):
     states = iter(["ok"] + ["offline"] * 20 + ["ok"])
     monkeypatch.setattr(runner, "probe_data_listener", lambda _: next(states))
@@ -230,9 +346,9 @@ def test_outage_covers_non_coprime_populations(monkeypatch):
 @pytest.fixture
 def controller(tmp_path):
     from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
 
-    key = Ed25519PrivateKey.generate()
+    key = MLDSA87PrivateKey.generate()
     public = tmp_path / "operator.pem"
     public.write_bytes(
         key.public_key().public_bytes(
@@ -245,7 +361,9 @@ def controller(tmp_path):
     def sign(path, obj):
         data = json.dumps(obj).encode()
         path.write_bytes(data)
-        Path(str(path) + ".sig").write_bytes(key.sign(data))
+        Path(str(path) + ".sig").write_bytes(
+            key.sign(data, context=obj["kind"].encode("ascii"))
+        )
 
     sign(
         placement,
@@ -322,7 +440,7 @@ def test_deployment_gate(controller, tmp_path, monkeypatch, capsys):
     from types import SimpleNamespace
 
     from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
     from tenant_qualification import main as check_release
     from tenant_qualification import verify
 
@@ -336,7 +454,7 @@ def test_deployment_gate(controller, tmp_path, monkeypatch, capsys):
             "inventory": pinned_inventory,
         },
     )
-    key = Ed25519PrivateKey.generate()
+    key = MLDSA87PrivateKey.generate()
     private = tmp_path / "measure.pem"
     private.write_bytes(
         key.private_bytes(
@@ -573,7 +691,9 @@ def test_deployment_gate(controller, tmp_path, monkeypatch, capsys):
     def replace_report(obj):
         data = json.dumps(obj).encode()
         report.write_bytes(data)
-        Path(str(report) + ".sig").write_bytes(key.sign(data))
+        Path(str(report) + ".sig").write_bytes(
+            key.sign(data, context=obj["kind"].encode("ascii"))
+        )
 
     for key_name in ("outages", "passes"):
         replace_report({**result, key_name: result[key_name][:-1]})
@@ -621,10 +741,10 @@ def test_deployment_gate(controller, tmp_path, monkeypatch, capsys):
 def test_controller_cli_requires_complete_challenge_bound_log(tmp_path, monkeypatch):
     import tenant_controller
     from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
 
     monkeypatch.chdir(tmp_path)
-    key = Ed25519PrivateKey.generate()
+    key = MLDSA87PrivateKey.generate()
     Path("signer.pem").write_bytes(
         key.private_bytes(
             serialization.Encoding.PEM,
@@ -707,3 +827,23 @@ def test_controller_cli_requires_complete_challenge_bound_log(tmp_path, monkeypa
         for i, host in enumerate("abcde")
     ]
     assert controller.verify_outages(events, observations)["revision"] == "rev1"
+
+
+def test_tenant_evidence_binds_expected_kind(tmp_path):
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
+    import tenant_evidence
+
+    key = MLDSA87PrivateKey.generate()
+    path = tmp_path / "inventory.json"
+    kind = tenant_evidence.kind("placement")
+    tenant_evidence.write_record(path, {"kind": kind}, key)
+    signature = Path(str(path) + ".sig")
+    assert len(signature.read_bytes()) == 4627
+    tenant_evidence.signed_record(key.public_key(), path, kind)
+    signature.write_bytes(
+        key.sign(
+            path.read_bytes(), context=tenant_evidence.kind("outages").encode("ascii")
+        )
+    )
+    with pytest.raises(ValueError, match="signature rejected"):
+        tenant_evidence.signed_record(key.public_key(), path, kind)

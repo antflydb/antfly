@@ -58,6 +58,9 @@ const Config = struct {
     bloom_min_bits: usize = 64,
     lsm_io_runtime: antfly.lsm_backend.IoRuntime = .threaded,
     wal_sync_on_commit: bool = false,
+    wal_protected: bool = false,
+    directory_protected: bool = false,
+    io: std.Io = std.Options.debug_io,
     readers: usize = 0,
     storage_mode: StorageSelection = .host,
     mode: ModeSelection = .both,
@@ -67,6 +70,7 @@ const Config = struct {
 const StorageSelection = enum {
     host,
     native,
+    native_direct,
     memory,
     both,
 };
@@ -277,6 +281,16 @@ const StorageHarness = struct {
             return self.backing.deleteTree(path);
         }
 
+        fn listFiles(ptr: *anyopaque, allocator: Allocator, path: []const u8) ![][]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.backing.listFileNamesAlloc(allocator, path);
+        }
+
+        fn listDirs(ptr: *anyopaque, allocator: Allocator, path: []const u8) ![][]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.backing.listDirectoryNamesAlloc(allocator, path);
+        }
+
         fn nowNs(ptr: *anyopaque) u64 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             return self.backing.nowNs();
@@ -285,6 +299,8 @@ const StorageHarness = struct {
 
     const host_vtable: antfly.lsm_backend.Storage.VTable = .{
         .create_dir_path = CountingStorage.createDirPath,
+        .list_file_names_alloc = CountingStorage.listFiles,
+        .list_directory_names_alloc = CountingStorage.listDirs,
         .read_file_alloc = CountingStorage.readFileAlloc,
         .read_file_range_alloc = CountingStorage.readFileRangeAlloc,
         .file_size = CountingStorage.fileSize,
@@ -323,12 +339,13 @@ const StorageHarness = struct {
                     harness.counting_ctx = counting_ctx;
                 }
             },
-            .native => {
+            .native, .native_direct => {
                 const backing = try allocator.create(antfly.lsm_backend.storage_io.NativeStorage);
                 errdefer allocator.destroy(backing);
                 backing.* = try antfly.lsm_backend.storage_io.NativeStorage.init(allocator, .threaded);
                 errdefer backing.deinit();
                 harness.native_backing = backing;
+                if (mode == .native_direct) return harness;
 
                 const counting_ctx = try allocator.create(CountingStorage);
                 errdefer allocator.destroy(counting_ctx);
@@ -356,6 +373,7 @@ const StorageHarness = struct {
     fn storage(self: *StorageHarness) antfly.lsm_backend.Storage {
         return switch (self.mode) {
             .host, .native => antfly.lsm_backend.HostStorage.init(self.counting_ctx.?, &host_vtable).storage(),
+            .native_direct => self.native_backing.?.storage(),
             .memory => self.memory_backing.?.storage(),
             .both => unreachable,
         };
@@ -377,6 +395,7 @@ const Scenario = struct {
     root_dir: []u8,
     storage_harness: StorageHarness,
     backend: antfly.lsm_backend.Backend,
+    wal_key: ?*antfly.lsm_backend.WalProtection,
     read_stats: ReadStats = .{},
     last_finalize_ns: u64 = 0,
 
@@ -398,13 +417,29 @@ const Scenario = struct {
         );
         errdefer allocator.free(label);
 
+        var scope_id: [16]u8 = undefined;
+        try cfg.io.randomSecure(&scope_id);
+        const wal_key = if (cfg.wal_protected or cfg.directory_protected) key: {
+            var table_key: [32]u8 = undefined;
+            defer std.crypto.secureZero(u8, &table_key);
+            try cfg.io.randomSecure(&table_key);
+            const key = try allocator.create(antfly.lsm_backend.WalProtection);
+            key.* = if (cfg.directory_protected) .initForDirectory(cfg.io, &table_key, scope_id) else .initForStore(cfg.io, &table_key, scope_id);
+            break :key key;
+        } else null;
+        errdefer if (wal_key) |key| {
+            key.deinit();
+            allocator.destroy(key);
+        };
+
         const root_dir = try std.fmt.allocPrint(
             allocator,
-            "{s}/lsm-write-bench-{s}-{d}",
+            "{s}/lsm-write-bench-{s}-{d}-{x}",
             .{
-                if (storage_kind == .native) "/tmp" else "",
+                if (storage_kind == .native or storage_kind == .native_direct) "/tmp" else "",
                 label,
                 sample_index,
+                &scope_id,
             },
         );
         errdefer allocator.free(root_dir);
@@ -432,6 +467,7 @@ const Scenario = struct {
             .bloom = bloomConfig(cfg),
             .io_runtime = cfg.lsm_io_runtime,
             .wal_sync_on_commit = cfg.wal_sync_on_commit,
+            .wal_protection = wal_key,
         });
         errdefer {
             var cleanup = backend;
@@ -448,6 +484,7 @@ const Scenario = struct {
             .root_dir = root_dir,
             .storage_harness = storage_harness,
             .backend = backend,
+            .wal_key = wal_key,
             .read_stats = .{},
             .last_finalize_ns = 0,
         };
@@ -455,6 +492,10 @@ const Scenario = struct {
 
     pub fn deinit(self: *Scenario) void {
         self.backend.close();
+        if (self.wal_key) |key| {
+            key.deinit();
+            self.allocator.destroy(key);
+        }
         self.storage_harness.storage().deleteTree(self.root_dir) catch {};
         self.storage_harness.deinit();
         self.allocator.free(self.root_dir);
@@ -503,7 +544,8 @@ fn bucketUpperBoundNs(idx: usize) u64 {
 
 pub fn main(init: std.process.Init) !void {
     const alloc = std.heap.c_allocator;
-    const cfg = try parseArgs(alloc, init.minimal.args);
+    var cfg = try parseArgs(alloc, init.minimal.args);
+    cfg.io = init.io;
 
     const keys = try makeKeys(alloc, "doc", cfg.keys);
     defer keys.deinit(alloc);
@@ -522,7 +564,7 @@ pub fn main(init: std.process.Init) !void {
     const out = &stdout_writer.interface;
 
     try out.print(
-        "lsm write bench samples={d} keys={d} hot_keys={d} overwrite_rounds={d} value_size={d} value_pattern={s} batch_size={d} update_stride={d} delete_stride={d} flush_threshold={d} flush_threshold_bytes={d} compact_threshold_runs={d} l0_soft_limit_runs={d} l0_hard_limit_runs={d} l0_soft_limit_bytes={d} l0_hard_limit_bytes={d} level_target_runs_base={d} level_target_runs_multiplier={d} level_target_bytes_base={d} level_target_bytes_multiplier={d} max_run_file_bytes={d} max_compaction_input_bytes={d} max_compaction_input_allow_oversized_single_job={} background_io_budget_bytes={d} background_io_allow_oversized_single_job={} wal_sync_on_commit={} readers={d} storage={s} mode={s} workload_set={s}\n",
+        "lsm write bench samples={d} keys={d} hot_keys={d} overwrite_rounds={d} value_size={d} value_pattern={s} batch_size={d} update_stride={d} delete_stride={d} flush_threshold={d} flush_threshold_bytes={d} compact_threshold_runs={d} l0_soft_limit_runs={d} l0_hard_limit_runs={d} l0_soft_limit_bytes={d} l0_hard_limit_bytes={d} level_target_runs_base={d} level_target_runs_multiplier={d} level_target_bytes_base={d} level_target_bytes_multiplier={d} max_run_file_bytes={d} max_compaction_input_bytes={d} max_compaction_input_allow_oversized_single_job={} background_io_budget_bytes={d} background_io_allow_oversized_single_job={} wal_sync_on_commit={} wal_protected={} directory_protected={} readers={d} storage={s} mode={s} workload_set={s}\n",
         .{
             cfg.samples,
             cfg.keys,
@@ -550,6 +592,8 @@ pub fn main(init: std.process.Init) !void {
             cfg.background_io_budget_bytes,
             cfg.background_io_allow_oversized_single_job,
             cfg.wal_sync_on_commit,
+            cfg.wal_protected or cfg.directory_protected,
+            cfg.directory_protected,
             cfg.readers,
             @tagName(cfg.storage_mode),
             @tagName(cfg.mode),
@@ -561,6 +605,7 @@ pub fn main(init: std.process.Init) !void {
     const storage_modes: []const StorageSelection = switch (cfg.storage_mode) {
         .host => &[_]StorageSelection{.host},
         .native => &[_]StorageSelection{.native},
+        .native_direct => &[_]StorageSelection{.native_direct},
         .memory => &[_]StorageSelection{.memory},
         .both => &[_]StorageSelection{ .host, .native, .memory },
     };
@@ -1345,6 +1390,10 @@ fn parseArgs(alloc: Allocator, proc_args: std.process.Args) !Config {
         } else if (std.mem.eql(u8, arg, "--lsm-io")) {
             const value = args.next() orelse return error.InvalidArgument;
             cfg.lsm_io_runtime = std.meta.stringToEnum(antfly.lsm_backend.IoRuntime, value) orelse return error.InvalidArgument;
+        } else if (std.mem.eql(u8, arg, "--directory-protected")) {
+            cfg.directory_protected = true;
+        } else if (std.mem.eql(u8, arg, "--wal-protected")) {
+            cfg.wal_protected = true;
         } else if (std.mem.eql(u8, arg, "--wal-sync-on-commit")) {
             cfg.wal_sync_on_commit = true;
         } else if (std.mem.eql(u8, arg, "--readers")) {

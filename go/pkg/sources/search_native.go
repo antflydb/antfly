@@ -606,7 +606,23 @@ func ReconcileSourceSearch(ctx context.Context, client SearchIndexClient, source
 	if err := ReconcileProcessing(ctx, client, source.Table, source.Processing); err != nil {
 		return err
 	}
-	return ValidateInstalledKnowledge(ctx, client, Binding{ID: source.ID, Table: source.Table, Knowledge: source.Knowledge}, audience)
+	// A newly published graph can report readiness before the resolver
+	// diagnostics arrive. Reobserve only missing evidence, within the same
+	// deadline. Never replay DDL or retry a mismatched resolver identity.
+	wait, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	binding := Binding{ID: source.ID, Table: source.Table, Knowledge: source.Knowledge}
+	for attempt := 0; ; attempt++ {
+		err := ValidateInstalledKnowledge(wait, client, binding, audience)
+		if attempt >= 2 || !errors.Is(err, errResolverObservationIncomplete) {
+			return err
+		}
+		select {
+		case <-wait.Done():
+			return wait.Err()
+		case <-time.After(100 * time.Millisecond << attempt):
+		}
+	}
 }
 
 func validateProcessingSecrets(value any) error { return declarations.ValidateProcessingSecrets(value) }

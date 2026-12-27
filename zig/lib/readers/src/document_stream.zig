@@ -117,7 +117,10 @@ pub const Parser = struct {
                 const header = try Header.decode(&self.header);
                 self.payload = try self.a.alloc(u8, @as(usize, header.metadata_len) + header.body_len);
             }
-            const payload = self.payload.?;
+            // A previous feed consumed the header but failed to decode it or
+            // allocate its payload. We cannot tell how much input the caller
+            // discarded on error, so reject further bytes on this stream.
+            const payload = self.payload orelse return error.InvalidDocumentCheckpoint;
             const count = @min(payload.len - self.used, bytes.len);
             @memcpy(payload[self.used..][0..count], bytes[0..count]);
             self.used += count;
@@ -244,7 +247,7 @@ pub const Owner = struct {
         self.status = response.status.code;
         // A refusal has no RPC frames. The duplex client cancels the upload
         // once it has read the response, including when the peer closed early.
-        if (self.status == 503) return;
+        if (self.status == 503 or self.status == 504 or self.status == 408) return;
         if (self.status == 429) @import("mod.zig").recordAdmissionRetryAfter(response, self.io, self.retry_after_ms);
         if (self.status != 200) {
             if (self.status == 400 or self.status == 401 or self.status == 403 or self.status == 404 or self.status == 405 or self.status == 415) return error.DocumentStorageNotConfigured;
@@ -254,7 +257,7 @@ pub const Owner = struct {
         if (!std.mem.eql(u8, mime, content_type)) return error.DocumentStorageNotConfigured;
     }
     pub fn writeAll(self: *Owner, bytes: []const u8) !void {
-        if (self.status == 503) {
+        if (self.status == 503 or self.status == 504 or self.status == 408) {
             if (bytes.len > document_failure.max_envelope_bytes - self.refusal_body.items.len) return error.InferenceTransportUnavailable;
             return self.refusal_body.appendSlice(self.a, bytes);
         }
@@ -438,6 +441,30 @@ test "document duplex framing preserves raw payloads across arbitrary fragmentat
     try std.testing.expectError(error.InvalidDocumentCheckpoint, Header.decode(&corrupt));
     corrupt[4] = 2;
     try std.testing.expectError(error.InvalidDocumentCheckpoint, Header.decode(&corrupt));
+}
+
+test "document duplex parser rejects further input after payload allocation or header failure" {
+    const Capture = struct {
+        fn unexpected(_: void, _: Frame) !void {
+            return error.UnexpectedFrame;
+        }
+    };
+    const header = try (Header{ .kind = .rpc, .body_len = 1 }).encode();
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var parser = Parser{ .a = failing.allocator() };
+    defer parser.deinit();
+    try parser.feed(header[0..31], {}, Capture.unexpected);
+    try std.testing.expectError(error.OutOfMemory, parser.feed(header[31..], {}, Capture.unexpected));
+    try std.testing.expectError(error.InvalidDocumentCheckpoint, parser.feed("x", {}, Capture.unexpected));
+    try std.testing.expect(!parser.complete());
+
+    var invalid = Parser{ .a = std.testing.allocator };
+    defer invalid.deinit();
+    var corrupt = header;
+    corrupt[0] = 0;
+    try std.testing.expectError(error.InvalidDocumentCheckpoint, invalid.feed(&corrupt, {}, Capture.unexpected));
+    try std.testing.expectError(error.InvalidDocumentCheckpoint, invalid.feed(&header, {}, Capture.unexpected));
+    try std.testing.expect(!invalid.complete());
 }
 
 test "document duplex remote persistence calls retain independent response ownership and drain on close" {

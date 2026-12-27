@@ -75,6 +75,7 @@ pub const SlotState = struct {
     reseed_required: bool = false,
     last_error: ?[]const u8 = null,
     restore_job_format: u32 = 0,
+    artifact_journal_format: u32 = 0,
 
     pub fn lagFrom(self: SlotState, primary_lsn: u64) u64 {
         return primary_lsn -| self.applied_lsn;
@@ -179,6 +180,29 @@ pub const SlotStore = struct {
         return true;
     }
 
+    /// Like restore-worker support this reflects a live process, so replay of
+    /// the slot WAL must require a fresh capability report.
+    pub fn observeArtifactJournalFormat(self: *SlotStore, name: []const u8, format: u32) void {
+        const index = self.findIndex(name) orelse return;
+        self.slots.items[index].state.artifact_journal_format = format;
+    }
+
+    /// A fetch may withdraw support before its status acknowledgement. Only
+    /// the validated acknowledgement can advertise new support.
+    pub fn limitArtifactJournalFormat(self: *SlotStore, name: []const u8, format: u32) void {
+        const index = self.findIndex(name) orelse return;
+        const state = &self.slots.items[index].state;
+        state.artifact_journal_format = @min(state.artifact_journal_format, format);
+    }
+
+    pub fn supportsArtifactJournalFormat(self: *const SlotStore, timeline: u64, format: u32) bool {
+        for (self.slots.items) |slot| {
+            if (slot.state.timeline_id != timeline or slot.state.reseed_required) continue;
+            if (slot.state.lifecycle != .streaming or slot.state.artifact_journal_format < format) return false;
+        }
+        return true;
+    }
+
     pub fn count(self: *const SlotStore) usize {
         return self.slots.items.len;
     }
@@ -268,6 +292,7 @@ pub const SlotStore = struct {
         var next = current;
         next.reseed_required = true;
         next.restore_job_format = 0;
+        next.artifact_journal_format = 0;
         try self.createOrUpdate(next);
     }
 
@@ -746,12 +771,22 @@ test "storage.hot_standby slot store persists slot progress across reopen" {
         try std.testing.expect(!store.supportsRestoreJobFormat(1, 5));
         store.observeRestoreJobFormat("standby-a", 5);
         try store.updateProgress("standby-a", 8, 7, 6);
+        try std.testing.expect(!store.supportsArtifactJournalFormat(1, 41));
+        store.observeArtifactJournalFormat("standby-a", 41);
+        try std.testing.expect(store.supportsArtifactJournalFormat(1, 41));
+        store.limitArtifactJournalFormat("standby-a", 40);
+        try std.testing.expect(!store.supportsArtifactJournalFormat(1, 41));
+        try std.testing.expect(store.supportsArtifactJournalFormat(1, 40));
+        store.limitArtifactJournalFormat("standby-a", 41);
+        try std.testing.expect(!store.supportsArtifactJournalFormat(1, 41));
+        store.observeArtifactJournalFormat("standby-a", 41);
     }
 
     {
         var reopened = try SlotStore.open(alloc, path.ptr, .{});
         defer reopened.close();
         try std.testing.expect(!reopened.supportsRestoreJobFormat(1, 5));
+        try std.testing.expect(!reopened.supportsArtifactJournalFormat(1, 41));
         try std.testing.expectEqual(@as(usize, 1), reopened.count());
         const slot = reopened.get("standby-a") orelse return error.TestExpectedEqual;
         try std.testing.expectEqual(@as(u64, 1), slot.timeline_id);

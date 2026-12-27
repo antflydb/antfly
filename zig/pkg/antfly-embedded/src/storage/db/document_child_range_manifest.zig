@@ -17,6 +17,61 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const types = @import("types.zig");
 
+/// Manifests normally number unit ranges followed by chunk ranges, with
+/// hundreds of payloads sharing each route. Keep the current ID inline and
+/// look up dense inventories by ordinal. Older sparse or reordered inventories
+/// still use the first matching (ID, kind, producer).
+pub const Cursor = struct {
+    const Range = types.DocumentArtifactChildRange;
+    const Entry = struct {
+        id: []const u8,
+        previous: ?*const Range,
+    };
+
+    ranges: []const Range,
+    kind: []const u8,
+    producer: []const u8,
+    dense: bool,
+    index: ?usize = null,
+    buffer: [32]u8 = undefined,
+    len: usize = 0,
+    previous: ?*const Range = null,
+
+    fn format(buffer: *[32]u8, index: usize) []const u8 {
+        return std.fmt.bufPrint(buffer, "range:{d:0>6}", .{index}) catch unreachable;
+    }
+
+    pub fn init(ranges: []const Range, kind: []const u8, producer: []const u8) Cursor {
+        var buffer: [32]u8 = undefined;
+        const dense = for (ranges, 0..) |range, i| {
+            if (!std.mem.eql(u8, range.range_id, format(&buffer, i))) break false;
+        } else true;
+        return .{ .ranges = ranges, .kind = kind, .producer = producer, .dense = dense };
+    }
+
+    /// Returned IDs are borrowed until the next change of ordinal.
+    pub fn at(self: *Cursor, index: usize) Entry {
+        if (self.index != index) {
+            self.index = index;
+            const id = format(&self.buffer, index);
+            self.len = id.len;
+            const candidates = if (!self.dense) self.ranges else if (index < self.ranges.len) self.ranges[index..][0..1] else &.{};
+            self.previous = for (candidates) |*candidate| {
+                if ((self.dense or std.mem.eql(u8, candidate.range_id, id)) and
+                    std.mem.eql(u8, candidate.range_kind, self.kind) and
+                    std.mem.eql(u8, candidate.artifact_name, self.producer)) break candidate;
+            } else null;
+        }
+        return .{ .id = self.buffer[0..self.len], .previous = self.previous };
+    }
+
+    pub fn route(self: *Cursor, index: usize) @import("enrichment/document_unit_payload.zig").Route {
+        const entry = self.at(index);
+        const range = entry.previous orelse return .{ .range_id = entry.id };
+        return .{ .range_id = entry.id, .route_status = range.route_status orelse "local_committed", .owner_group_id = range.owner_group_id orelse 0 };
+    }
+};
+
 pub fn jsonObjectStringDup(alloc: Allocator, object: std.json.ObjectMap, field_name: []const u8) ![]u8 {
     const value = object.get(field_name) orelse return "";
     if (value != .string) return "";
@@ -64,7 +119,10 @@ pub fn jsonObjectOptionalBool(object: std.json.ObjectMap, field_name: []const u8
 }
 
 pub fn documentArtifactChildRangesFromJsonAlloc(alloc: Allocator, object: std.json.ObjectMap) ![]types.DocumentArtifactChildRange {
-    const value = object.get("child_ranges") orelse return try alloc.alloc(types.DocumentArtifactChildRange, 0);
+    return decodeRanges(alloc, object.get("child_ranges") orelse .null);
+}
+
+fn decodeRanges(alloc: Allocator, value: std.json.Value) ![]types.DocumentArtifactChildRange {
     if (value != .array) return try alloc.alloc(types.DocumentArtifactChildRange, 0);
 
     const out = try alloc.alloc(types.DocumentArtifactChildRange, value.array.items.len);
@@ -109,10 +167,21 @@ pub fn documentArtifactChildRangesFromJsonAlloc(alloc: Allocator, object: std.js
 }
 
 pub fn documentArtifactChildRangesFromManifestJsonAlloc(alloc: Allocator, manifest_json: []const u8) ![]types.DocumentArtifactChildRange {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, manifest_json, .{});
+    // Routing only consumes child_ranges. Skip potentially much larger
+    // merge operations, provenance and OCR details in the same manifest.
+    const Header = struct { child_ranges: std.json.Value = .null };
+    const parsed = std.json.parseFromSlice(Header, alloc, manifest_json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.UnexpectedToken => {
+            // An arbitrary JSON asset may have a non-object root.
+            var raw = try std.json.parseFromSlice(std.json.Value, alloc, manifest_json, .{});
+            defer raw.deinit();
+            if (raw.value != .object) return &.{};
+            return documentArtifactChildRangesFromJsonAlloc(alloc, raw.value.object);
+        },
+        else => return err,
+    };
     defer parsed.deinit();
-    if (parsed.value != .object) return try alloc.alloc(types.DocumentArtifactChildRange, 0);
-    return try documentArtifactChildRangesFromJsonAlloc(alloc, parsed.value.object);
+    return decodeRanges(alloc, parsed.value.child_ranges);
 }
 
 pub fn freeDocumentArtifactChildRanges(alloc: Allocator, child_ranges: []types.DocumentArtifactChildRange) void {
@@ -130,4 +199,22 @@ test "child range manifest releases partially parsed ranges" {
             try std.testing.expectEqual(@as(usize, 1), ranges.len);
         }
     }.run, .{});
+}
+
+test "producer readiness local receipt migration budgets child ranges independently of merge operations" {
+    const a = std.testing.allocator;
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(a);
+    try body.appendSlice(a, "{\"merge_plan\":{\"operations\":[");
+    for (0..512) |_| try body.appendSlice(a, "{\"op\":\"keep\",\"range_kind\":\"chunk\"},");
+    try body.appendSlice(a,
+        \\{}]},"child_ranges":[{"range_id":"one","range_kind":"unit","child_count":2}]}
+    );
+    var storage: [16384]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    const ranges = try documentArtifactChildRangesFromManifestJsonAlloc(fixed.allocator(), body.items);
+    defer freeDocumentArtifactChildRanges(fixed.allocator(), ranges);
+    try std.testing.expectEqual(@as(usize, 1), ranges.len);
+    try std.testing.expectEqualStrings("one", ranges[0].range_id);
+    try std.testing.expectEqual(@as(usize, 2), ranges[0].child_count);
 }

@@ -37,8 +37,9 @@ pub const Lease = struct {
 
     pub fn acquire(a: A, server: *http.ApiHttpServer, identity: http.AuthenticatedIdentity, context: Context) !?Lease {
         const profile = server.tenantProfile() orelse return null;
-        const quota = profile.cluster_quota orelse return null;
+        if (profile.cluster_quota == null) return null;
         const tenant = try @import("../../../usermgr/mod.zig").row_policy_authority.tenantFromMetadata(a, identity.metadata_json) orelse return error.Forbidden;
+        const quota = profile.clusterQuota(tenant).?;
         return try reserve(a, server, profile.grants_table_id orelse return error.Forbidden, quota, tenant, context);
     }
 
@@ -58,6 +59,17 @@ pub const Lease = struct {
     pub fn release(self: Lease) !void {
         // A disconnect must not cancel cleanup. Missing/expired ownership
         // also blocks a successful result from outliving the lease.
+        if (@import("builtin").is_test) {
+            const gate = &self.server.tenant_release_test;
+            if (gate.cmpxchgStrong(1, 2, .acq_rel, .acquire) == null) {
+                const io = self.server.sharedApiIo() orelse return error.MissingTestIo;
+                const start = time.monotonicNs();
+                while (gate.load(.acquire) == 2) {
+                    if (time.monotonicNs() - start > 15 * std.time.ns_per_s) return error.TestReleaseTimeout;
+                    try io.sleep(.fromMilliseconds(2), .awake);
+                }
+            }
+        }
         try self.change(false, .{});
         if (time.monotonicNs() >= self.deadline) return error.TenantQuotaUnavailable;
     }
@@ -112,7 +124,7 @@ pub const Lease = struct {
             const result = (writer.commitTransactionWithCancellation(a, &.{.{
                 .table_name = name,
                 .writes = &.{.{ .key = self.key, .value = bytes }},
-                .predicates = &.{.{ .key = self.key, .expected_version = version, .expected_content_digest = digest, .unique_absence = current == null }},
+                .predicates = &.{.{ .key = self.key, .expected_version = version, .expected_content_digest = digest }},
             }}, .write, context.cancellation) catch |err| switch (err) {
                 // The coordinator has completed abort handling for these
                 // pre-decision failures. Re-read the ledger before trying

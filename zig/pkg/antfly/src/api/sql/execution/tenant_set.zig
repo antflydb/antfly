@@ -61,7 +61,8 @@ pub const State = struct {
         var limits = transport;
         limits.mutation_rows = docs.sql_mutation_limit;
         limits.result_rows = docs.sql_mutation_limit;
-        limits.scan_rows = 65536;
+        limits.scan_rows = @min(limits.scan_rows, 65536);
+        self.access.rule().limits.tighten(&limits);
         var result = try local.sql_runtime.execute(a, bound, self.route.program.?, self.route.params, limits);
         errdefer result.deinit();
         if ((if (self.committed) |c| c.affected else 0) != result.output.rows_affected) return error.InvalidSqlBackendResponse;
@@ -89,10 +90,9 @@ pub const State = struct {
             if (action != .read) return error.Forbidden;
             if (self.route.attempt) |attempt| try attempt.source(name.table, null);
             const http = @import("../../http_server.zig");
-            if (!try http.tablePermissionCurrentlyAllowed(self.access.caller, name.table, .read)) return error.Forbidden;
+            if (!try http.tablePermissionCurrentlyAllowed(self.access.caller.*, name.table, .read)) return error.Forbidden;
             const a = self.access.a;
             const resolved = try self.adapter.resolveMany(a, &.{.{ .database = "default", .namespace = "public", .table = name.table }}, .read);
-            self.access.caller = self.adapter.identity.* orelse return error.Forbidden;
             if (resolved.len != 1 or resolved[0].storage_mode != .document or resolved[0].read_authority != null or resolved[0].id == self.access.table.id) return error.Forbidden;
             if (self.route.attempt) |attempt| try attempt.source(name.table, resolved[0].id);
             var src = self.access;
@@ -128,7 +128,7 @@ pub const State = struct {
     fn prepare(ptr: *anyopaque, a: A, table: catalog.Table, input: []const catalog.Mutation) ![]const catalog.Mutation {
         const self = from(ptr);
         if (table.id != self.access.table.id) return error.Forbidden;
-        if (!self.access.entry.native_sql_writes or self.access.entry.tenant_keys) {
+        if (!self.access.entry.native_sql_writes or self.access.entry.tenant_keys or (self.access.entry.online_rekey and self.route.op == .insert)) {
             for (input) |item| try self.access.key(item.key);
         }
         return self.adapter.prepareTenantMutations(a, table, input);
@@ -157,7 +157,7 @@ pub const State = struct {
         var data: docs.Batch = .{};
         var deletes: std.ArrayList(S) = .empty;
         for (input, predicates) |item, *guard| {
-            if (!x.entry.native_sql_writes or x.entry.tenant_keys) try x.key(item.key);
+            if (!x.entry.native_sql_writes or x.entry.tenant_keys or (x.entry.online_rekey and self.route.op == .insert)) try x.key(item.key);
             if (item.predicate_only or item.conflict_guard != null or item.trigger_suppressed) return error.Forbidden;
             if (self.route.op == .insert) {
                 if (!item.unique_absence or item.expected_version != 0 or item.row == null) return error.Forbidden;
@@ -176,7 +176,7 @@ pub const State = struct {
         data.deletes = deletes.items;
         self.route.source_streams = self.sources.values();
         const result = if (x.entry.native_sql_writes)
-            try self.publishNative(a, input, data, predicates)
+            try self.publishNative(a, input, data, predicates, null)
         else
             try docs.commitBatch(x, self.cuts, self.adapter, self.route, data, predicates, self.stream.?, input);
         self.committed = result;
@@ -189,7 +189,7 @@ pub const State = struct {
     }
     // Native tables have no managed change stream. Keep the normalized SQL
     // images and their owner predicates together with the live grant predicate.
-    fn publishNative(self: *State, a: A, input: []const catalog.Mutation, data: docs.Batch, predicates: []const local.storage_db_types.TransactionVersionPredicate) !docs.Response {
+    pub fn publishNative(self: *State, a: A, input: []const catalog.Mutation, data: docs.Batch, predicates: []const local.storage_db_types.TransactionVersionPredicate, checkpoint: ?docs.Control) !docs.Response {
         const x = self.access;
         const table = x.table;
         var writes: std.ArrayList(local.storage_db_types.BatchWrite) = .empty;
@@ -201,7 +201,8 @@ pub const State = struct {
         };
         const grants = @import("tenant_grant.zig");
         const control = try grants.controlTable(a, x.server, x.context, x.server.tenantProfile().?.grants_table_id orelse return error.Forbidden);
-        var tx = try docs.Control.init(x);
+        var tx = checkpoint orelse try docs.Control.init(x);
+        try tx.pinOwners(a, self.cuts, control, null);
         for (self.sources.values()) |source| try tx.pin(a, source);
         const Request = local.api_distributed_txn_contract.TableCommitRequest;
         var target: Request = .{ .table_name = table.physical_name, .schema_version = table.schema_version, .writes = writes.items, .deletes = data.deletes, .predicates = predicates };
@@ -217,19 +218,22 @@ pub const State = struct {
                 parts[0].writes.len != writes.items.len or parts[0].deletes.len != data.deletes.len or
                 parts[0].row_policy_principal_proof.len == 0) return error.Forbidden;
             target = parts[0];
-        } else {
-            target.row_policy_principal_proof = try x.server.rowPolicyWriteProofForPurpose(a, x.context, table.id, table.physical_name, "default", table.schema_version, .sql_write) orelse return error.Forbidden;
+        }
+        const cut = self.cuts.cuts.get(table.id) orelse return error.Forbidden;
+        if (table.storage_mode == .document or cut.writer_version == 1) {
+            target.row_policy_principal_proof = try x.server.rowPolicyWriteProofForPurpose(a, x.context, table.id, table.physical_name, "default", table.schema_version, if (cut.writer_version == 1) .tenant_sql_v1 else .sql_write) orelse return error.Forbidden;
             target.row_policy_database = "default";
             target.row_policy_admitted_at_seconds = @intCast(@divFloor(x.server.internalAuthRealtimeNs(), std.time.ns_per_s));
         }
         try authorizeNative(self.adapter, x, self.route.op);
+        if (checkpoint != null) try authorizeNative(self.adapter, x, .delete);
         try self.cuts.validate(self.adapter);
-        try x.grant.recheck(try grants.capture(a, x.server, x.caller, x.context));
+        try x.grant.recheck(try grants.capture(a, x.server, x.caller.*, x.context));
         try x.context.ensureActive();
         const writer = x.server.table_writes orelse return error.ReadUnavailable;
         const receipt = try writer.commitTransactionWithCancellation(a, &.{
             target,
-            .{ .table_name = control, .predicates = tx.guards.items },
+            .{ .table_name = control, .predicates = tx.guards.items, .writes = tx.writes.items, .deletes = tx.deletes },
         }, .write, x.context.cancellation) orelse return error.SqlMutationOutcomeUnknown;
         const commit = switch (receipt) {
             .conflict => return error.VersionConflict,
@@ -238,13 +242,26 @@ pub const State = struct {
         const pending = commit.propagation_pending or commit.visibility_pending or commit.visibility_repair_required;
         return .{ .affected = input.len, .status = if (pending) 202 else 200, .body = "", .outcome = if (commit.visibility_repair_required) .committed_repair_required else if (pending) .committed_pending else .committed };
     }
-    const callbacks: catalog.Backend.VTable = .{ .resolve = resolve, .scan = scan, .open_scan = cursor, .open_statement = statement, .prepare_mutations = prepare, .mutate = publish, .mutate_prepared = publish, .checkpoint = check };
+    // Logical SQL keys are validated by the ordinary unique constraints.
+    // Only the authenticated statement can supply the physical prefix.
+    fn generateRowId(ptr: *anyopaque, a: A) !S {
+        const self = from(ptr);
+        const generate = self.native.vtable.generate_row_id orelse return error.SqlRowIdentityRequired;
+        const suffix = try generate(self.native.ptr, a);
+        if (!self.access.entry.tenant_keys and !self.access.entry.online_rekey) return suffix;
+        defer a.free(suffix);
+        const key = try std.mem.concat(a, u8, &.{ self.access.bounds.from, suffix });
+        try self.access.key(key);
+        return key;
+    }
+
+    const callbacks: catalog.Backend.VTable = .{ .resolve = resolve, .generate_row_id = generateRowId, .scan = scan, .open_scan = cursor, .open_statement = statement, .prepare_mutations = prepare, .mutate = publish, .mutate_prepared = publish, .checkpoint = check };
 };
 
 // Resolved SQL privilege information also exists on tables where the
 // caller holds explicit native permissions. Require both the live native
 // grant and the SQL credential's permission for this exact operation.
-fn authorizeNative(adapter: *Adapter, x: docs.Access, op: docs.Operation) !void {
+pub fn authorizeNative(adapter: *Adapter, x: docs.Access, op: docs.Operation) !void {
     const privileges = local.system_catalog_privileges.Access;
     var table = x.table;
     table.sql_required_privileges = privileges.bit(.select) | switch (op) {
@@ -261,7 +278,7 @@ fn authorizeNative(adapter: *Adapter, x: docs.Access, op: docs.Operation) !void 
 // declarations can enforce uniqueness too. Only a direct binary owner
 // component separates tenants. INCLUDE columns and expressions do not.
 fn checkNativeKeys(x: docs.Access) !void {
-    if (!x.entry.tenant_keys and !x.entry.allow_global_conflicts) return error.Forbidden;
+    if (!x.entry.tenant_keys and !x.entry.online_rekey and !x.entry.allow_global_conflicts) return error.Forbidden;
     if (x.table.storage_mode == .document) return;
     var validator = try x.server.sql_schema_cache.pinValidator(x.server.sqlPlanCacheIo(), x.a, x.table.schema_json);
     defer validator.deinit();
@@ -300,6 +317,7 @@ pub fn execute(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
     if (req.attempt) |attempt| {
         if (state.committed == null) {
             var tx = try docs.Control.init(x);
+            try tx.pinOwners(x.a, cuts, state.stream.?.name, null);
             try tx.pin(x.a, state.stream.?);
             for (state.sources.values()) |src| try tx.pin(x.a, src);
             try attempt.done(state.access, &tx, 0);

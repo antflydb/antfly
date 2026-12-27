@@ -244,6 +244,7 @@ pub const Command = struct {
     generation_handoff_seal: ?GenerationHandoffSeal = null,
     generation_handoff_install: ?GenerationHandoffInstall = null,
     child_generation_reference_coverage_required: bool = false,
+    remote_parent_loss: bool = false,
     child_reference_coverage_ready: bool = false,
     /// Set only by the metadata-authenticated whole-table deletion adapter.
     /// This permits fencing and retire-only control under a stable row policy;
@@ -276,6 +277,7 @@ pub const Command = struct {
         if (comptime std.mem.eql(u8, name, "document_schema_digest")) return self.document_schema_digest == null;
         if (comptime std.mem.eql(u8, name, "sql_drop_control")) return !self.sql_drop_control;
         if (comptime std.mem.eql(u8, name, "child_generation_reference_coverage_required")) return !self.child_generation_reference_coverage_required;
+        if (comptime std.mem.eql(u8, name, "remote_parent_loss")) return !self.remote_parent_loss;
         if (comptime std.mem.eql(u8, name, "child_reference_coverage_ready")) return !self.child_reference_coverage_ready;
         return false;
     }
@@ -287,6 +289,41 @@ pub const Command = struct {
 pub fn validateSqlDropBatch(request: anytype) !void {
     const command = request.relational_topology orelse return error.InvalidBatchRequest;
     if (!command.isSqlDropControl()) return error.InvalidBatchRequest;
+    try validateIsolatedControlBatch(request);
+}
+
+/// Only the predecessor side of an empty-generation SQL publication may
+/// enter this lane. The owner checks the routed namespace and matches the
+/// seal or cancellation against its durable fence under the apply writer.
+pub fn validateSqlPredecessorBatch(request: anytype) !void {
+    const groups = @import("../../../../common/group_ids.zig");
+    const command = request.relational_topology orelse return error.InvalidBatchRequest;
+    const fence = command.fence;
+    if (request.sync_level != .write or fence.role != .rewrite_source or
+        !groups.isDataGroupId(fence.owner_group_id) or !groups.isDataGroupId(fence.peer_group_id) or
+        fence.owner_group_id == fence.peer_group_id or fence.namespace.shard_id == 0 or
+        fence.namespace.range_id == 0 or std.mem.allEqual(u8, &fence.catalog_digest, 0))
+        return error.InvalidBatchRequest;
+    _ = fence.encode() catch return error.InvalidBatchRequest;
+    var expected: Command = .{ .fence = fence, .action = command.action };
+    switch (command.action) {
+        .begin => {
+            const intent = command.generation_handoff orelse return error.InvalidBatchRequest;
+            if (std.mem.readInt(u64, intent.plan_id[0..8], .little) != fence.transition_id or
+                std.mem.readInt(u64, intent.plan_id[8..16], .little) != fence.attempt or
+                std.mem.allEqual(u8, &intent.plan_digest, 0)) return error.InvalidBatchRequest;
+            expected.generation_handoff = intent;
+        },
+        .seal_generation_handoff => {
+            const seal = command.generation_handoff_seal orelse return error.InvalidBatchRequest;
+            if (std.mem.allEqual(u8, &seal.plan_digest, 0) or std.mem.allEqual(u8, &seal.admissions_digest, 0) or
+                std.mem.allEqual(u8, &seal.retired_digest, 0)) return error.InvalidBatchRequest;
+            expected.generation_handoff_seal = seal;
+        },
+        .cancel => {},
+        else => return error.InvalidBatchRequest,
+    }
+    if (!std.meta.eql(command, expected)) return error.InvalidBatchRequest;
     try validateIsolatedControlBatch(request);
 }
 
@@ -319,4 +356,49 @@ fn validateIsolatedControlBatch(request: anytype) !void {
             @import("../../../control_field_defaults.zig").isolatedFieldMatchesDefault(name, value, expected);
         if (!same) return error.InvalidBatchRequest;
     }
+}
+
+test "SQL predecessor controls isolate the exact source fence, intent and seal" {
+    const Batch = @import("../../types.zig").BatchRequest;
+    const fence: Fence = .{
+        .transition_id = 7,
+        .attempt = 9,
+        .owner_group_id = 11,
+        .peer_group_id = 12,
+        .role = .rewrite_source,
+        .namespace = .{ .table_id = 13, .shard_id = 14, .range_id = 15 },
+        .catalog_digest = @splat(1),
+    };
+    var intent: GenerationHandoffIntent = .{ .plan_id = undefined, .plan_digest = @splat(2) };
+    std.mem.writeInt(u64, intent.plan_id[0..8], fence.transition_id, .little);
+    std.mem.writeInt(u64, intent.plan_id[8..16], fence.attempt, .little);
+    const begin: Command = .{ .fence = fence, .action = .begin, .generation_handoff = intent };
+    try validateSqlPredecessorBatch(Batch{ .relational_topology = begin });
+    try std.testing.expectError(error.InvalidBatchRequest, validateSqlPredecessorBatch(Batch{ .relational_topology = begin, .sync_level = .propose }));
+    try std.testing.expectError(error.InvalidBatchRequest, validateSqlPredecessorBatch(Batch{ .relational_topology = begin, .restore_staging_scope = intent.plan_digest }));
+    try std.testing.expectError(error.InvalidBatchRequest, validateSqlPredecessorBatch(Batch{ .relational_topology = begin, .activate_range_tracking = true }));
+
+    var invalid = begin;
+    invalid.fence.attempt += 1;
+    try std.testing.expectError(error.InvalidBatchRequest, validateSqlPredecessorBatch(Batch{ .relational_topology = invalid }));
+    invalid = begin;
+    invalid.fence.peer_group_id = fence.owner_group_id;
+    try std.testing.expectError(error.InvalidBatchRequest, validateSqlPredecessorBatch(Batch{ .relational_topology = invalid }));
+    invalid = begin;
+    invalid.action = .cancel;
+    try std.testing.expectError(error.InvalidBatchRequest, validateSqlPredecessorBatch(Batch{ .relational_topology = invalid }));
+    invalid.generation_handoff = null;
+    try validateSqlPredecessorBatch(Batch{ .relational_topology = invalid });
+    invalid.action = .release;
+    try std.testing.expectError(error.InvalidBatchRequest, validateSqlPredecessorBatch(Batch{ .relational_topology = invalid }));
+
+    var seal: Command = .{ .fence = fence, .action = .seal_generation_handoff, .generation_handoff_seal = .{
+        .plan_digest = intent.plan_digest,
+        .admissions_digest = @splat(3),
+        .retired_digest = @splat(4),
+        .retired_count = 0,
+    } };
+    try validateSqlPredecessorBatch(Batch{ .relational_topology = seal });
+    seal.generation_handoff_seal.?.retired_digest = @splat(0);
+    try std.testing.expectError(error.InvalidBatchRequest, validateSqlPredecessorBatch(Batch{ .relational_topology = seal }));
 }

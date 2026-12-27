@@ -220,7 +220,16 @@ type TenantKnowledgePublication struct {
 }
 
 func (c *AntflyClient) StageTenantKnowledge(ctx context.Context, scope TenantIndexScope, source TenantKnowledgeProjection) (*TenantKnowledgePublication, error) {
-	job := TenantIndexJob{Scope: scope, ContributionACL: true}
+	return c.stageTenantKnowledge(ctx, scope, source, false)
+}
+
+// StagePartitionedTenantKnowledge uses the movable tenant page layout.
+func (c *AntflyClient) StagePartitionedTenantKnowledge(ctx context.Context, scope TenantIndexScope, source TenantKnowledgeProjection) (*TenantKnowledgePublication, error) {
+	return c.stageTenantKnowledge(ctx, scope, source, true)
+}
+
+func (c *AntflyClient) stageTenantKnowledge(ctx context.Context, scope TenantIndexScope, source TenantKnowledgeProjection, partitioned bool) (*TenantKnowledgePublication, error) {
+	job := TenantIndexJob{Scope: scope, ContributionACL: true, TenantPages: partitioned}
 	raw, err := source.TenantEvents(scope.TenantID, scope.AudienceID, scope.Collection)
 	if err != nil {
 		return nil, err
@@ -317,7 +326,7 @@ func (p *TenantKnowledgePublication) Reconcile(ctx context.Context, principal st
 			return nil
 		}
 		grant.AccessExpires = min(grant.AccessExpires, last)
-		if e = p.ordinals.apply(ctx, m, p.client.readTenantPage, bits, allow); e != nil {
+		if e = p.ordinals.apply(ctx, m, p.client.pageReader(s.TenantID, *grant.Publication), bits, allow); e != nil {
 			clear(bits)
 			policyErr = e
 		}

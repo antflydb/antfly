@@ -123,6 +123,15 @@ pub fn matchSuffix(suffix: []const u8) ?Route {
     }
     return null;
 }
+/// Includes administrative reads. A mutation may already have committed
+/// when its response is ready, so never convert its success into a denial.
+pub fn releasesRead(op: Operation) bool {
+    return switch (op) {
+        .list, .get, .render, .resolve, .redirects, .suppressions, .reviews, .entity_redirects, .entity_progress, .proposals, .proposal => true,
+        .merge, .unmerge, .suppress, .unsuppress, .review, .namespace, .drop, .entity_merge, .entity_unmerge, .entity_suppress, .entity_unsuppress, .entity_distinct, .proposal_create, .proposal_accept, .proposal_reject => false,
+    };
+}
+
 pub fn readOnly(op: Operation) bool {
     if (op == .proposals or op == .proposal or op == .entity_progress) return true;
     return op == .render or op == .resolve;
@@ -421,8 +430,8 @@ fn summary(a: std.mem.Allocator, table: anytype, cfg: Config, observation: Sampl
     });
 }
 
-pub fn handle(server: anytype, alloc: std.mem.Allocator, op: Operation, table_name: []const u8, resolver_name: []const u8, key: []const u8, body: []const u8, query: []const u8, request: operation.RequestContext) !@import("public_table_http.zig").OwnedResponse {
-    return executeWithRetry(server, alloc, op, table_name, resolver_name, key, body, query, request) catch |err| switch (err) {
+pub fn handle(server: anytype, alloc: std.mem.Allocator, op: Operation, table_name: []const u8, resolver_name: []const u8, key: []const u8, body: []const u8, query: []const u8, request: operation.RequestContext, admission: local.generating_mod.ChainControl) !@import("public_table_http.zig").OwnedResponse {
+    return executeWithRetry(server, alloc, op, table_name, resolver_name, key, body, query, request, admission) catch |err| switch (err) {
         error.Canceled, error.DeadlineExceeded => return err,
         else => {
             if (err == error.OutOfMemory) return err;
@@ -432,11 +441,11 @@ pub fn handle(server: anytype, alloc: std.mem.Allocator, op: Operation, table_na
     };
 }
 
-fn executeWithRetry(server: anytype, alloc: std.mem.Allocator, op: Operation, table_name: []const u8, resolver_name: []const u8, key: []const u8, body: []const u8, query: []const u8, request: operation.RequestContext) !@import("public_table_http.zig").OwnedResponse {
+fn executeWithRetry(server: anytype, alloc: std.mem.Allocator, op: Operation, table_name: []const u8, resolver_name: []const u8, key: []const u8, body: []const u8, query: []const u8, request: operation.RequestContext, admission: local.generating_mod.ChainControl) !@import("public_table_http.zig").OwnedResponse {
     const retryable_request = op == .merge or op == .unmerge or op == .suppress or op == .unsuppress or op == .proposal_create or op == .proposal_accept or op == .proposal_reject or op == .entity_redirects or op == .entity_merge or op == .entity_unmerge or op == .entity_suppress or op == .entity_unsuppress or op == .entity_distinct;
     var attempts: u8 = 0;
     while (true) {
-        return execute(server, alloc, op, table_name, resolver_name, key, body, query, request) catch |err| {
+        return execute(server, alloc, op, table_name, resolver_name, key, body, query, request, admission) catch |err| {
             // These errors certify that the catalog CAS did not commit. Take
             // a fresh adoption cut, preserving any client expected_revision.
             if (retryable_request and attempts < 2 and (err == error.TableLifecycleConflict or err == error.TableGenerationChanged or err == error.CatalogGenerationChanged)) {
@@ -454,7 +463,7 @@ pub fn failureStatus(err: anyerror) u16 {
         error.Forbidden, error.RowPolicyAuthenticationRequired, error.RowPolicyUnsupported, error.RowPolicyCatalogChanged => 403,
         error.Busy, error.WriterLocked, error.CapacityExhausted, error.ResourceBudgetExceeded => 429,
         error.Conflict, error.ResolverCurationConflict, error.ResolverNamespaceMigrationConflict, error.ResolverNamespaceCurationRequired, error.TableGenerationChanged, error.CatalogGenerationChanged, error.TableLifecycleConflict, error.TableTransitionActive, error.ObjectTableDefinitionConflict => 409,
-        error.GroupLeaderUnavailable, error.HttpExecutorUnavailable, error.MetadataMutationOutcomeUnknown, error.StorageUnavailable, error.UnknownGroup, error.NotLeader, error.LeaderUnavailable, error.ProposalDropped, error.Unavailable => 503,
+        error.ConnectionRefused, error.MetadataSnapshotUnavailable, error.StorageReadTemporarilyUnavailable, error.GroupLeaderUnavailable, error.HttpExecutorUnavailable, error.MetadataMutationOutcomeUnknown, error.StorageUnavailable, error.UnknownGroup, error.NotLeader, error.LeaderUnavailable, error.ProposalDropped, error.Unavailable, error.ResourceTemporarilyUnavailable => 503,
         error.ResolverIdentityActive => 409,
         error.UnsupportedOperation, error.MethodNotAllowed => 405,
         error.InvalidCharacter, error.InvalidPadding, error.InvalidLength, error.InvalidResolverDistinctPair, error.InvalidResolverCurationRequest, error.InvalidResolverSuppression, error.InvalidResolverCurationKey, error.ResolverCurationLimitExceeded, error.ResolverRedirectExists, error.SuppressedResolverRedirectTarget, error.ResolverDistinctPair, error.InvalidResolverAlias, error.InvalidResolverAliasCycle, error.ResolverMergeNamespaceChange, error.InvalidArgument, error.InvalidResolverCurationVersion, error.SyntaxError, error.UnexpectedToken, error.UnknownField, error.MissingField, error.InvalidNumber, error.Overflow, error.InvalidEnumTag => 400,
@@ -471,8 +480,9 @@ fn readResolverCatalog(server: anytype, a: std.mem.Allocator, input: catalog_rea
     return page;
 }
 
-fn execute(server: anytype, alloc: std.mem.Allocator, op: Operation, table_name: []const u8, resolver_name: []const u8, key: []const u8, body: []const u8, query: []const u8, request: operation.RequestContext) !@import("public_table_http.zig").OwnedResponse {
+fn execute(server: anytype, alloc: std.mem.Allocator, op: Operation, table_name: []const u8, resolver_name: []const u8, key: []const u8, body: []const u8, query: []const u8, request: operation.RequestContext, admission: local.generating_mod.ChainControl) !@import("public_table_http.zig").OwnedResponse {
     try request.ensureActive();
+    try admission.check();
     if (body.len > 4 * 1024 * 1024) return error.ResolverCurationLimitExceeded;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -519,7 +529,7 @@ fn execute(server: anytype, alloc: std.mem.Allocator, op: Operation, table_name:
     if (cfg.retired and (op == .render or op == .resolve or op == .reviews or op == .review)) return error.ResolverNotFound;
     switch (op) {
         .reviews, .review => return reviewsOperation(server, alloc, a, &snapshot, table, cfg, op, key, body, query, request),
-        .resolve => return resolveQuery(server, alloc, a, table, all, cfg, body, request, if (query_fence) |*fence| fence else null),
+        .resolve => return resolveQuery(server, alloc, a, table, all, cfg, body, request, if (query_fence) |*fence| fence else null, admission),
         .get => return response(alloc, 200, try summary(a, table, cfg, try sampleDefinitions(server, a, &snapshot, table, request, &.{cfg}))),
         .redirects => {
             const state = try resolver.curation.parseState(a, cfg.curation_json);
@@ -556,7 +566,21 @@ fn execute(server: anytype, alloc: std.mem.Allocator, op: Operation, table_name:
             try server.authorizeIntegrityMutations(request, &.{.{ .table_name = intent.table, .deletes = &.{"resolver_namespace_authorization"} }});
             const plan = try curation.planNamespaceMetadata(a, table.indexes_json, resolver_name, intent);
             const grants = local.api_stored_destination_authorization;
-            const sealed = try grants.sealIndexesJsonForPrincipalAlloc(a, plan.indexes_json, table.name, request.destination_authorization_principal, .{ .manager = server.cfg.user_manager, .auth_enabled = server.cfg.auth_enabled });
+            const http = @import("http_server.zig");
+            var principal = request.destination_authorization_principal;
+            if (request.row_policy_credential) |credential| {
+                const caller: *const ?http.AuthenticatedIdentity = @ptrCast(@alignCast(credential));
+                // A namespace change seals every sibling resolver as well.
+                if (!(http.graphResolverDestinationsAllowedForIdentity(a, caller.*, plan.indexes_json, false) catch |err| switch (err) {
+                    error.StoredDestinationCredentialUnsupported => return error.Forbidden,
+                    else => return err,
+                })) return error.Forbidden;
+                principal = http.destinationGrantPrincipal(caller.*);
+            }
+            const sealed = grants.sealIndexesJsonForPrincipalAlloc(a, plan.indexes_json, table.name, principal, server.cfg.destinationAuthorizer()) catch |err| switch (err) {
+                error.StoredDestinationAuthorizationRevoked, error.StoredDestinationCredentialUnsupported => return error.Forbidden,
+                else => return err,
+            };
             var replacement = table.*;
             replacement.indexes_json = sealed;
             const next = try findConfig(try configs(a, sealed), resolver_name);
@@ -859,7 +883,7 @@ fn scanEntityConsumers(server: anytype, owner: std.mem.Allocator, snapshot: anyt
 /// Both expected and replacement carry the full queue. Reserve terminal growth
 /// on both sides, plus room for the bounded logical relation-owner guard.
 fn validateProposalPublicationCapacity(alloc: std.mem.Allocator, table: @import("../metadata/table_manager.zig").TableRecord, state: resolver.curation.State) !void {
-    const codec = @import("../metadata/storage/raft_apply_store.zig");
+    const codec = @import("../metadata/storage/apply_store.zig");
     const protocol = @import("../metadata/topology_protocol.zig");
     // Index JSON is a length-framed byte string in the codec. Size its two
     // copies arithmetically instead of copying queue evidence into a probe.
@@ -1604,13 +1628,58 @@ fn queryConfig(server: anytype, owner: std.mem.Allocator, a: std.mem.Allocator, 
     return .{ .config = current, .complete_aliases = snapshot.complete_aliases, .complete_suppression = snapshot.configured_suppression != null };
 }
 
-fn resolveQuery(server: anytype, alloc: std.mem.Allocator, a: std.mem.Allocator, table: anytype, all: []const Config, cfg: Config, body: []const u8, request: operation.RequestContext, fence: ?*const QueryFence) !@import("public_table_http.zig").OwnedResponse {
+/// Query mentions can use the managed embedder directly, bypassing the
+/// candidate source. Keep the real provider's batch planning and lifetime
+/// behind the same request admission used by the candidate callbacks.
+const QueryEmbeddings = struct {
+    const Dense = local.storage_db_enrichment_embedder.DenseEmbedder;
+    provider: Dense,
+    admission: local.generating_mod.ChainControl,
+
+    fn interface(self: *@This()) Dense {
+        return .{ .ptr = self, .dense_embed_fn = single, .dense_embed_batch_fn = batch };
+    }
+
+    fn single(raw: *anyopaque, a: std.mem.Allocator, name: []const u8, text: []const u8, dims: u32) ![]f32 {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        try self.admission.check();
+        return self.provider.embedDense(a, name, text, dims);
+    }
+
+    fn batch(raw: *anyopaque, a: std.mem.Allocator, name: []const u8, texts: []const []const u8, dims: u32) ![]const []const f32 {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        try self.admission.check();
+        return self.provider.embedDenseBatch(a, name, texts, dims);
+    }
+};
+
+test "resolver curation HTTP mention embedding rechecks admission before dispatch" {
+    const Fixture = struct {
+        fn deny(_: *const anyopaque) !void {
+            return error.Forbidden;
+        }
+        fn unexpected(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: u32) ![]f32 {
+            return error.UnexpectedDispatch;
+        }
+    };
+    var fixture = Fixture{};
+    var embeddings = QueryEmbeddings{
+        .provider = .{ .ptr = &fixture, .dense_embed_fn = Fixture.unexpected },
+        .admission = .{ .context = &fixture, .check_fn = Fixture.deny },
+    };
+    const guarded = embeddings.interface();
+    try std.testing.expectError(error.Forbidden, guarded.embedDense(std.testing.allocator, "names", "private", 4));
+    try std.testing.expectError(error.Forbidden, guarded.embedDenseBatch(std.testing.allocator, "names", &.{ "private", "other" }, 4));
+}
+
+fn resolveQuery(server: anytype, alloc: std.mem.Allocator, a: std.mem.Allocator, table: anytype, all: []const Config, cfg: Config, body: []const u8, request: operation.RequestContext, fence: ?*const QueryFence, admission: local.generating_mod.ChainControl) !@import("public_table_http.zig").OwnedResponse {
     const Input = struct { text: ?[]const u8 = null, extraction: ?std.json.Value = null };
     const input = try std.json.parseFromSliceLeaky(Input, a, body, .{});
     if ((input.text == null) == (input.extraction == null) or cfg.source_artifact_kind != .asset) return error.InvalidArgument;
     const Server = @typeInfo(@TypeOf(server)).pointer.child;
     const Bridge = struct {
         server: *Server,
+        admission: local.generating_mod.ChainControl,
         request: operation.RequestContext,
         source_table: []const u8,
         arena: std.mem.Allocator,
@@ -1619,8 +1688,14 @@ fn resolveQuery(server: anytype, alloc: std.mem.Allocator, a: std.mem.Allocator,
         filters: std.StringHashMapUnmanaged([]const u8) = .empty,
         fence: ?*const QueryFence,
         bindings: std.StringArrayHashMapUnmanaged([32]u8) = .empty,
+        fn confirm(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try self.request.ensureActive();
+            try self.admission.check();
+        }
         fn prepare(ptr: *anyopaque, policy_cfg: *const Config, allocator: std.mem.Allocator, target: *resolver.Resolver, entities: []const resolver.ExtractedEntity, candidate_lists: ?[]const []const resolver.Candidate) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            try confirm(ptr);
             var seeds: std.StringArrayHashMapUnmanaged(void) = .empty;
             var texts: std.StringArrayHashMapUnmanaged(void) = .empty;
             for (entities) |entity| {
@@ -1638,6 +1713,7 @@ fn resolveQuery(server: anytype, alloc: std.mem.Allocator, a: std.mem.Allocator,
                 if (candidate.resolved_doc_ref) |ref| try seeds.put(allocator, ref.key, {});
             };
             const projected = try queryConfig(self.server, self.owner, allocator, policy_cfg.*, seeds.keys(), texts.keys(), candidate_lists != null, self.request, self.fence);
+            try confirm(ptr);
             const current = projected.config;
             const identity = if (self.fence) |captured| if (captured.profiles.get(policy_cfg.name)) |profile| profile.id else null else null;
             if (self.server.source.vtable.supports_resolver_authority and policy_cfg.namespace_curation_table_id != 0) {
@@ -1646,7 +1722,7 @@ fn resolveQuery(server: anytype, alloc: std.mem.Allocator, a: std.mem.Allocator,
         }
         fn filter(ptr: *anyopaque, _: std.mem.Allocator, physical: []const u8) ![]const u8 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            try self.request.ensureActive();
+            try confirm(ptr);
             return self.filters.get(physical) orelse error.Forbidden;
         }
         fn options(ptr: *anyopaque) local.asset_producer_runtime.Runtime.Options {
@@ -1655,6 +1731,7 @@ fn resolveQuery(server: anytype, alloc: std.mem.Allocator, a: std.mem.Allocator,
         }
         fn bind(ptr: *anyopaque, allocator: std.mem.Allocator, names: []const []const u8) ![][]u8 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            try confirm(ptr);
             const domain = local.system_catalog_domain;
             var scratch = std.heap.ArenaAllocator.init(allocator);
             defer scratch.deinit();
@@ -1696,10 +1773,11 @@ fn resolveQuery(server: anytype, alloc: std.mem.Allocator, a: std.mem.Allocator,
                 }
                 offset = end;
             }
+            try confirm(ptr);
             return out;
         }
     };
-    var bridge: Bridge = .{ .server = server, .request = request, .source_table = table.name, .arena = a, .owner = alloc, .fence = fence };
+    var bridge: Bridge = .{ .server = server, .admission = admission, .request = request, .source_table = table.name, .arena = a, .owner = alloc, .fence = fence };
     // Preflight every destination actually executed, including compositional
     // siblings, before extraction/model work. Redirect survivors bind through
     // the same credential-aware callback and catalog revision on demand.
@@ -1715,7 +1793,7 @@ fn resolveQuery(server: anytype, alloc: std.mem.Allocator, a: std.mem.Allocator,
         .request_context = invocation,
         .producer_options = .{ .ptr = &bridge, .get = Bridge.options },
         .catalog_binding = .{ .ptr = &bridge, .bind_fn = Bridge.bind },
-        .read_filter = .{ .ptr = &bridge, .get = Bridge.filter },
+        .read_filter = .{ .ptr = &bridge, .get = Bridge.filter, .confirm = Bridge.confirm },
     };
     const managed = local.inference_managed_embedder;
     const options: managed.InitOptions = .{
@@ -1741,6 +1819,7 @@ fn resolveQuery(server: anytype, alloc: std.mem.Allocator, a: std.mem.Allocator,
                 runtime.deinit();
                 a.destroy(runtime);
             }
+            try Bridge.confirm(&bridge);
             break :extracted try runtime.producer().withInvocationContext(invocation).produce(a, .{ .producer_type = .extractor, .config_json = producer_config.config_json, .content_type = enrichment.content_type, .source_text = text, .item_id = "query" });
         }
         return error.InvalidArgument;
@@ -1753,12 +1832,14 @@ fn resolveQuery(server: anytype, alloc: std.mem.Allocator, a: std.mem.Allocator,
     }
     var active: std.ArrayListUnmanaged(Config) = .empty;
     for (all) |item| if (!item.retired) try active.append(a, item);
-    const result = try local.storage_db_resolution_runtime.resolveQueryExtractionWithPolicyAlloc(a, active.items, &cfg, extraction, candidates.candidateSource(), if (embedding) |*value| value.denseInterface() else null, if (server.source.vtable.supports_resolver_authority) .{ .ptr = &bridge, .prepare = Bridge.prepare, .replaces_configured_policy = true } else null);
-    try request.ensureActive();
+    try Bridge.confirm(&bridge);
+    var guarded: ?QueryEmbeddings = if (embedding) |*value| .{ .provider = value.denseInterface(), .admission = admission } else null;
+    const result = try local.storage_db_resolution_runtime.resolveQueryExtractionWithPolicyAlloc(a, active.items, &cfg, extraction, candidates.candidateSource(), if (guarded) |*value| value.interface() else null, if (server.source.vtable.supports_resolver_authority) .{ .ptr = &bridge, .prepare = Bridge.prepare, .replaces_configured_policy = true } else null);
     _ = try Bridge.bind(&bridge, a, bridge.bindings.keys());
     if (fence) |pinned| try pinned.verify(server, a, request) else {
         if (!std.mem.eql(u8, try readResolverIndexes(server, a, table.name, request), table.indexes_json)) return error.Busy;
     }
+    try Bridge.confirm(&bridge);
     return response(alloc, 200, .{ .extraction = try std.json.parseFromSliceLeaky(std.json.Value, a, extraction, .{}), .resolution = try std.json.parseFromSliceLeaky(std.json.Value, a, result, .{}) });
 }
 
@@ -1834,6 +1915,13 @@ test "resolver curation HTTP policy pages share immutable profile references and
     try std.testing.expectEqual(@as(usize, 7), server.source.text_pages);
 }
 
+test "resolver curation HTTP exposes unavailable worker routes as temporary" {
+    try std.testing.expectEqual(@as(u16, 503), failureStatus(error.ConnectionRefused));
+    try std.testing.expectEqual(@as(u16, 503), failureStatus(error.MetadataSnapshotUnavailable));
+    try std.testing.expectEqual(@as(u16, 503), failureStatus(error.StorageReadTemporarilyUnavailable));
+    try std.testing.expectEqual(@as(u16, 409), failureStatus(error.ResolverCurationConflict));
+}
+
 test "resolver curation HTTP routes keep encoded keys inside one resource and classify reads" {
     const route = matchTablePath("/tables/notes/resolvers/concepts/redirects/concept%2Fkillall").?;
     try std.testing.expectEqualStrings("notes", route.table_name);
@@ -1844,6 +1932,10 @@ test "resolver curation HTTP routes keep encoded keys inside one resource and cl
     try std.testing.expectEqual(Operation.resolve, matchSuffix("resolvers/concepts:resolve").?.op);
     try std.testing.expect(readOnly(.resolve));
     try std.testing.expect(!readOnly(.unmerge));
+    try std.testing.expect(releasesRead(.resolve));
+    try std.testing.expect(releasesRead(.reviews));
+    try std.testing.expect(!releasesRead(.review));
+    try std.testing.expect(!releasesRead(.namespace));
 }
 
 test "resolver curation HTTP ingress handlers compile against the serving owner" {

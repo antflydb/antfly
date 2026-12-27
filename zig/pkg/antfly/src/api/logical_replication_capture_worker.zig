@@ -25,7 +25,9 @@ pub const suffix = "/publication-capture";
 pub const budget_header = "x-antfly-publication-capture-budget-ms";
 pub const max_budget_ms = 5_000;
 pub const max_request_bytes = 32 * 1024;
-pub const max_response_bytes = 32 * 1024;
+pub const max_response_bytes = 32 * 1024 +
+    @sizeOf(@import("../metadata/detached_proof.zig").EncodedSignature) +
+    ",\"logical_collection_mldsa87\":\"\"".len;
 
 pub fn ownerGroup(request: Capture.Request) !u64 {
     return switch (request) {
@@ -94,6 +96,54 @@ pub const Driver = struct {
     observe_terminal: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, Capacity.Observation, Context) anyerror!?Proofs.TerminalResult = null,
     observe_capacity: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, Capacity.Request, Context) anyerror!Proofs.CapacityReceipt = null,
     execute: *const fn (*anyopaque, std.mem.Allocator, []const u8, Capture.Request, Context) anyerror!Receipt,
+};
+
+pub const OwnerOperation = enum {
+    capture,
+    collection,
+    outbox_page,
+
+    pub fn Result(comptime self: @This()) type {
+        return switch (self) {
+            .capture => Receipt,
+            .collection => Proofs.CollectionReceipt,
+            .outbox_page => []u8,
+        };
+    }
+};
+
+pub const RemoteOwner = struct {
+    const http = @import("../raft/transport/http_common.zig");
+
+    executor: http.RequestExecutor,
+    secret: ?[]const u8,
+    issuer: ?[]const u8,
+
+    pub fn shardOwner(self: @This(), a: std.mem.Allocator, snapshot: *const @import("../metadata/api.zig").AdminSnapshot, table_id: u64, group: u64, context: Context) !?[]const u8 {
+        var client = @import("http_client.zig").ApiHttpClient.init(a, self.executor);
+        _ = client.withInternalServiceAuth(self.secret, self.issuer);
+        const route = try @import("../metadata/quepaxa_shard_work.zig").resolvePublicOwner(a, snapshot, table_id, group, &client, context) orelse return null;
+        return route.uri;
+    }
+
+    pub fn call(self: @This(), a: std.mem.Allocator, uri: []const u8, group: u64, table: []const u8, comptime operation: OwnerOperation, request: anytype, context: Context) !operation.Result() {
+        const Cancellation = struct {
+            fn requested(raw: *const anyopaque) bool {
+                const token: *const local.api_operation.CancellationToken = @ptrCast(@alignCast(raw));
+                return token.isCancelled();
+            }
+        };
+        var client = @import("http_client.zig").ApiHttpClient.init(a, self.executor);
+        _ = client.withInternalServiceAuth(self.secret, self.issuer);
+        var cancellation: http.RequestCancellation = .{ .borrowed_context = &context.cancellation, .borrowed_is_cancelled = Cancellation.requested };
+        const remaining = (try context.remainingTimeoutMs()) orelse max_budget_ms;
+        const timeout = @min(remaining, max_budget_ms);
+        return switch (operation) {
+            .capture => client.fetchGroupPublicationCapture(uri, group, table, request, timeout, &cancellation),
+            .collection => client.fetchGroupControlReceipt(operation.Result(), uri, group, table, collection_suffix, max_collection_request_bytes, request, timeout, &cancellation),
+            .outbox_page => client.fetchGroupControlReceipt(operation.Result(), uri, group, table, outbox_page_suffix, max_collection_request_bytes, request, timeout, &cancellation),
+        };
+    }
 };
 
 /// Each tick advances at most one journal phase or physical control. Cursor

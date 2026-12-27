@@ -187,6 +187,17 @@ pub fn documentHasSeedMember(alloc: Allocator, bytes: []const u8) error{OutOfMem
     };
 }
 
+/// Local transaction preparation and the Raft leader must classify
+/// explicit seed requests identically before resolving source transforms.
+pub fn hasExplicitMembers(alloc: Allocator, req: anytype) !bool {
+    for (req.writes) |write| if (try documentHasSeedMember(alloc, write.value)) return true;
+    for (req.transforms) |transform| for (transform.operations) |operation| {
+        const reserved = (@import("transform.zig").reservedProjectionPath(operation.path) catch null) orelse continue;
+        if (reserved.field == .artifacts or reserved.field == .chunks or reserved.field == .seed_conflict) return true;
+    };
+    return false;
+}
+
 fn scanSeedMembers(alloc: Allocator, json: []const u8) !bool {
     var scanner = std.json.Scanner.initCompleteInput(alloc, json);
     defer scanner.deinit();
@@ -651,6 +662,34 @@ pub fn seedOnlyDocumentsAlloc(alloc: Allocator, req: anytype) ![]const []const u
         }
     }
     return alloc.dupe([]const u8, candidates.keys());
+}
+
+/// Check the primary rows excluded by a prepared seed write against the
+/// original transforms, before substituting their resolved document intents.
+/// The request digest alone does not authenticate this derived list.
+pub fn validateSeedOnlyDocuments(alloc: Allocator, req: anytype, keys: []const []const u8) !void {
+    if (req.transforms.len == 0 and keys.len == 0) return;
+    const expected = try seedOnlyDocumentsAlloc(alloc, req);
+    defer alloc.free(expected);
+    if (keys.len != expected.len) return error.InvalidBatchRequest;
+    for (keys, expected) |key, wanted| {
+        if (!std.mem.eql(u8, key, wanted)) return error.InvalidBatchRequest;
+    }
+}
+
+test "prepared seeds cannot suppress a mixed source write or omit a seed-only key" {
+    const types = @import("types.zig");
+    const operations = [_]types.TransformOp{.{ .op = .set, .path = "_artifacts.notes", .value_json = "{}" }};
+    const req: types.BatchRequest = .{
+        .transforms = &.{
+            .{ .key = "repair", .operations = &operations },
+            .{ .key = "mixed", .operations = &operations },
+        },
+        .writes = &.{.{ .key = "mixed", .value = "{}" }},
+    };
+    try validateSeedOnlyDocuments(std.testing.allocator, req, &.{"repair"});
+    try std.testing.expectError(error.InvalidBatchRequest, validateSeedOnlyDocuments(std.testing.allocator, req, &.{"mixed"}));
+    try std.testing.expectError(error.InvalidBatchRequest, validateSeedOnlyDocuments(std.testing.allocator, req, &.{}));
 }
 
 fn transformOnlySeeds(transform_mod: anytype, transform: anytype) !bool {
@@ -1214,8 +1253,19 @@ pub fn decodeChunkVectorsAlloc(alloc: Allocator, value: std.json.Value, expected
 pub fn decodeChunksAlloc(alloc: Allocator, items: []const std.json.Value, source_len: ?usize) ![]ChunkFields {
     const out = try alloc.alloc(ChunkFields, items.len);
     errdefer alloc.free(out);
+    try readChunks(items, source_len, out);
+    return out;
+}
+
+/// Deferred collections retain their encoded record. Check the same
+/// constraints without materializing a second copy of every chunk.
+pub fn validateChunks(items: []const std.json.Value, source_len: usize) !void {
+    try readChunks(items, source_len, null);
+}
+
+fn readChunks(items: []const std.json.Value, source_len: ?usize, out: ?[]ChunkFields) !void {
     var previous: ?u32 = null;
-    for (items, out) |item, *slot| {
+    for (items, 0..) |item, i| {
         const fields = try parseChunkObject(item);
         // Unit-scoped and diarized chunks belong to a document extraction
         // consumer; a plain chunk producer cannot accept them.
@@ -1223,9 +1273,8 @@ pub fn decodeChunksAlloc(alloc: Allocator, items: []const std.json.Value, source
         if (previous) |prior| if (fields.chunk_id <= prior) return error.InvalidArtifactSeed;
         previous = fields.chunk_id;
         if (source_len) |len| if (fields.end_char) |end| if (end > len) return error.InvalidArtifactSeed;
-        slot.* = fields;
+        if (out) |slots| slots[i] = fields;
     }
-    return out;
 }
 
 /// The seeded chunks of one extraction unit, in order. Every item of a
@@ -1262,6 +1311,7 @@ pub const TranscriptSpan = struct {
 /// Nothing absent is fabricated.
 const page_review = @import("enrichment/pdf_page_review.zig");
 pub const ExtractionUnit = struct {
+    transcript: ?@import("enrichment/pdf_transcript.zig").Edit = null,
     review: ?page_review.Review = null,
     review_generation: u64 = 0,
     reader_model: ?[]const u8 = null,
@@ -1455,14 +1505,16 @@ fn decodeUnits(alloc: Allocator, value: std.json.Value, stored: bool) ![]Extract
     }
     for (units_value.array.items, out) |item, *unit| {
         if (item != .object) return error.InvalidArtifactSeed;
-        if (item.object.get("review")) |review_value| {
+        if (item.object.contains("review") or item.object.contains("transcript")) {
             const guard = repair orelse return error.InvalidArtifactSeed;
             if (item.object.count() != @as(usize, if (stored) 3 else 2)) return error.InvalidArtifactSeed;
             const number = try pageNumber(item);
             const generation = if (stored) try jsonU64(item.object.get("_review_generation") orelse return error.InvalidArtifactSeed) else guard.generation;
             if (number == 0 or generation == 0 or generation > guard.generation) return error.InvalidArtifactSeed;
-            const review = try decodePageReview(alloc, review_value);
-            unit.* = .{ .page_number = number, .text = "", .unit_type = "page", .review = review, .review_generation = generation };
+            unit.* = .{ .page_number = number, .text = "", .unit_type = "page", .review_generation = generation };
+            if (item.object.get("transcript")) |edit| {
+                unit.transcript = try @import("enrichment/pdf_transcript.zig").Edit.decode(edit, number, generation);
+            } else unit.review = try decodePageReview(alloc, item.object.get("review").?);
             initialized += 1;
             continue;
         }
@@ -1579,7 +1631,7 @@ fn decodeUnits(alloc: Allocator, value: std.json.Value, stored: bool) ![]Extract
         defer numbers.deinit(alloc);
         for (out) |unit| {
             const page = unit.page_number orelse return error.InvalidArtifactSeed;
-            if (repair != null and unit.review == null and (unit.reader_model == null or unit.reader_revision == null or std.mem.trim(u8, unit.text, " \r\n\t").len == 0 or unit.spans.len != 0)) return error.InvalidArtifactSeed;
+            if (repair != null and unit.review == null and unit.transcript == null and (unit.reader_model == null or unit.reader_revision == null or std.mem.trim(u8, unit.text, " \r\n\t").len == 0 or unit.spans.len != 0)) return error.InvalidArtifactSeed;
             if (page == 0 or !std.mem.eql(u8, unit.unit_type, "page")) return error.InvalidArtifactSeed;
             if ((try numbers.getOrPut(alloc, page)).found_existing) return error.InvalidArtifactSeed;
         }
@@ -1978,6 +2030,10 @@ test "artifact seed extraction units carry pages and transcript phrases" {
     try std.testing.expectError(error.InvalidArtifactSeed, parseSpeaker(speakers.value.array.items[2]));
     try std.testing.expectError(error.InvalidArtifactSeed, parseSpeaker(speakers.value.array.items[3]));
 }
+
+/// Version 2 preserves mapped seed votes and bound asset origins. It
+/// validates unit chunk records and seed metadata in direct packets.
+pub const seed_effects_packet_version: u16 = 2;
 
 /// Whether a persisted preparation packet is a leader's seed preparation
 /// (`PreparedEnrichments.mode == .seeds`) rather than a direct packet.

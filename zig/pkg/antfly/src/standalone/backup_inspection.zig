@@ -19,7 +19,7 @@ const std = @import("std");
 const local = @import("antfly_local_sources");
 const staging = local.storage_lite_restore_staging;
 const backend_mod = local.storage_lite_backend;
-const metadata = @import("../metadata/storage/raft_apply_store.zig");
+const metadata = @import("../metadata/storage/apply_store.zig");
 
 pub fn inspectInputJsonAlloc(alloc: std.mem.Allocator, input: []const u8, destination: ?[]const u8, options: staging.preflight.Options) ![]u8 {
     return staging.inspectInputJsonAllocWithLiteInspector(alloc, input, destination, options, inspectLite);
@@ -51,6 +51,7 @@ fn inspectStandalone(alloc: std.mem.Allocator, backend: *backend_mod.Handle, sto
         try stores.options.cancellation.check();
         // A mixed-engine table or active physical migration cannot be fully
         // inspected from this file alone. No partial compatible verdicts.
+        try table.storage.requireServerPrimaryAvailable();
         if (table.storage.engine != .local or table.storage_migration != null or table.lake_index_catalog_json.len != 0) return error.UnsupportedLiteInspectionLayout;
         var count: usize = 0;
         for (projection.ranges) |range| {

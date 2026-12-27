@@ -58,7 +58,32 @@ pub const ForeignKeyValidationPage = Types.reader_values.ForeignKeyValidationPag
 pub const ForeignKeyReplayBoundary = Types.reader_values.ForeignKeyReplayBoundary;
 pub const NullabilityReplayBoundary = Types.reader_values.NullabilityReplayBoundary;
 
+// Scoped automatic requests carry the routing equality first. Recognize
+// only complete, half-open tenant spans. This is an access-path hint only.
+fn tenantSpan(request: Request) bool {
+    if (request.row_filter == null or request.conditions.len == 0) return false;
+    const lo = request.primary_lower orelse return false;
+    const hi = request.primary_upper orelse return false;
+    if (!lo.inclusive or hi.inclusive) return false;
+    const first = request.conditions[0];
+    if (first.op != .eq or first.value != .string) return false;
+    const tenant = first.value.string;
+    if (tenant.len == 0 or tenant.len > 256) return false;
+    const encoder = std.base64.url_safe_no_pad.Encoder;
+    var buffer: [encoder.calcSize(256) + 3]u8 = undefined;
+    @memcpy(buffer[0..2], "t/");
+    const n = encoder.encode(buffer[2..], tenant).len + 2;
+    buffer[n] = '/';
+    if (!std.mem.eql(u8, lo.key, buffer[0 .. n + 1])) return false;
+    buffer[n] = '0';
+    return std.mem.eql(u8, hi.key, buffer[0 .. n + 1]);
+}
+
 pub const Reader = struct {
+    pub fn orderedApplyReceipt(self: *Reader) !?Types.types.OrderedApplyReceipt {
+        return Source.apply_receipts.readOrderedApplyReceiptTxn(&self.read);
+    }
+
     cypher_projection: []const Source.cypher.read_fields.Projection = &.{},
     cypher_presence_fields: []const []const u8 = &.{},
     row_policy_lease: ?Source.row_policy_gate.Gate.Lease = null,
@@ -82,6 +107,7 @@ pub const Reader = struct {
     now_ns: u64,
     authenticated: bool,
     include_primary_digest: bool,
+    prefer_stored_relational_version: bool,
     include_cursor: bool,
     reverse: bool,
     cursor_identity: ?[row_cursor_codec.identity_len]u8,
@@ -206,7 +232,12 @@ pub const Reader = struct {
             const requested = if (!bound.inclusive) prefix else (try internal.nextPrefixAlloc(owned, prefix)) orelse return error.InvalidRelationalRowsRequest;
             if (std.mem.order(u8, requested, upper) == .lt) upper = requested;
         }
+        // Secondary bounds address the index. Retain the intersection of
+        // the requested primary span and shard ownership independently.
+        const primary_lower = lower;
+        const primary_upper = upper;
         if (request.index) |name| {
+            if (!request.allowsIndex(name)) return error.Forbidden;
             const pinned = indexes orelse return error.IndexNotFound;
             if (pinned.plan.schemaView().epoch != active_view.epoch) return error.PreparedGenerationChanged;
             const raw_head = try read.get(catalog.head_key);
@@ -257,7 +288,9 @@ pub const Reader = struct {
         // predicates remain residual checks against the selected snapshot.
         var planner_candidates: usize = 0;
         var planner_records: usize = 0;
-        if (request.auto_index and request.primary_lower == null and request.primary_upper == null) {
+        const has_allowed_candidates = if (request.allowed_indexes) |allowed| allowed.len != 0 else true;
+        const scoped = request.auto_index and tenantSpan(request) and !conditions[0].tuple.keys[0].fold_ascii;
+        if (request.auto_index and has_allowed_candidates and (scoped or (request.primary_lower == null and request.primary_upper == null))) {
             if (indexes) |pinned| {
                 if (pinned.plan.schemaView().epoch != active_view.epoch) return error.PreparedGenerationChanged;
                 const raw_head = try read.get(catalog.head_key);
@@ -290,10 +323,15 @@ pub const Reader = struct {
                     }
                 }
                 for (pinned.plan.boundIndexes()) |candidate| {
+                    if (!request.allowsIndex(candidate.name)) continue;
                     // A resumed automatic scan keeps its exact index identity
                     // while reapplying predicate bounds to the remaining range.
                     if (request.index) |name| if (!std.mem.eql(u8, candidate.name, name)) continue;
                     if (candidate.tuple.keys.len == 0) continue;
+                    if (scoped) {
+                        const lead = candidate.tuple.keys[0];
+                        if (lead.expression != null or lead.fold_ascii or lead.ordinal != conditions[0].tuple.keys[0].ordinal) continue;
+                    }
                     var equality_count: usize = 0;
                     var candidate_values: [32]Value = @splat(.null);
                     for (candidate.tuple.keys) |key| {
@@ -314,6 +352,9 @@ pub const Reader = struct {
                         };
                     }
                     if (equality_count == 0 and !has_range) continue;
+                    // A tenant-only prefix does no better than the routed
+                    // primary scan and would add a lookup per visible row.
+                    if (scoped and equality_count < 2 and !has_range) continue;
                     // Reject unusable access paths without touching durable
                     // readiness records or evaluating partial-index proofs.
                     @memset(implication, false);
@@ -437,14 +478,15 @@ pub const Reader = struct {
             .exact_index_tuple = exact_index_tuple,
             .lower = lower,
             .upper = upper,
-            .owned_lower = owned_lower,
-            .owned_upper = owned_upper,
+            .owned_lower = if (scoped and selected_index != null) primary_lower else owned_lower,
+            .owned_upper = if (scoped and selected_index != null) primary_upper else owned_upper,
             .fields = fields,
             .cypher_presence_fields = presence,
             .cypher_projection = projection,
             .now_ns = now_ns,
             .authenticated = authenticated,
             .include_primary_digest = request.include_primary_digest,
+            .prefer_stored_relational_version = request.prefer_stored_relational_version,
             .include_cursor = request.include_cursor and selected_index != null,
             .reverse = request.reverse,
             .cursor_identity = cursor_identity,
@@ -889,8 +931,8 @@ pub const Reader = struct {
             .typed = if (projected) |value| value.value else null,
             .typed_cells = if (cells) |value| .{ .layout = output orelse try cachedSqlLayout(alloc, row, self.selected.?, shared), .values = value.values, .presence = value.presence } else null,
             .sql_nulls = if (projected) |value| value.sql_nulls else null,
-            .version = row.writeTimestampNs(),
             .schema_version = row.table_schema.version,
+            .version = if (self.prefer_stored_relational_version) try ttl.readSnapshotWriteVersion(&self.read, temporary, document) else row.writeTimestampNs(),
             .semantic_hash = row.semanticHash(),
             .expected_content_digest = digest,
         };
@@ -1105,6 +1147,11 @@ pub const Reader = struct {
                 key[end] = internal.relational_row_kind;
                 break :blk key;
             };
+            // Decode a timestamp companion before advancing the primary cursor.
+            const stored_version: ?struct { value: ?u64 } = if (self.prefer_stored_relational_version and self.index == null and internal.isTtlKey(kv.key))
+                .{ .value = ttl.writeVersion(kv.value) }
+            else
+                null;
             // A primary locator may advance the cursor and invalidate kv.key.
             // All record kinds in this family have the same owner successor.
             const continuation_key = if (self.index == null) primary orelse kv.key else kv.key;
@@ -1229,7 +1276,6 @@ pub const Reader = struct {
                             .typed_cells = if (cells) |projected| .{ .layout = native_layout.?, .values = projected.values, .presence = projected.presence } else null,
                             .sql_nulls = if (typed_projection) |projected| projected.sql_nulls else null,
                             .json_null_fields = json_null_fields,
-                            .version = row.writeTimestampNs(),
                             .schema_version = if (self.index_only) try Source.index_cover.Plan.sourceVersion(try records.forwardPayload(kv.key, raw)) else row.table_schema.version,
                             .semantic_hash = row.semanticHash(),
                             .cursor = if (row_cursor) |encoded| try page.dupe(u8, encoded) else null,
@@ -1238,6 +1284,12 @@ pub const Reader = struct {
                                 std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
                                 break :blk digest;
                             } else null,
+                            .version = if (!self.prefer_stored_relational_version)
+                                row.writeTimestampNs()
+                            else if (stored_version) |version|
+                                version.value orelse return error.InvalidTimestamp
+                            else
+                                try ttl.readSnapshotWriteVersion(&self.read, temporary, document),
                         });
                         result.output_bytes += size;
                         if (self.index_only) result.index_only_rows += 1;

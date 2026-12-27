@@ -828,6 +828,22 @@ describe("AntflyClient", () => {
       });
     });
 
+    it("keeps the field projection on decrypted lookups and never retries a denial", async () => {
+      const options = { fields: "patient.*,-patient.notes", decrypt: true };
+      mockGet.mockResolvedValueOnce({
+        error: { error: "denied" },
+        response: new Response(null, { status: 403 }),
+      });
+      await expect(client.tables.lookup("users", "a", options)).rejects.toThrow("denied");
+      expect(mockGet).toHaveBeenCalledWith("/db/v1/tables/{tableName}/documents/{key}", {
+        params: { path: { tableName: "users", key: "a" }, query: options },
+      });
+      await expect(
+        client.tables.lookup("users", "a", { fields: "", decrypt: true })
+      ).rejects.toThrow("nonempty field paths");
+      expect(mockGet).toHaveBeenCalledTimes(1);
+    });
+
     it("should throw error when lookup fails", async () => {
       mockGet.mockResolvedValueOnce({
         data: undefined,

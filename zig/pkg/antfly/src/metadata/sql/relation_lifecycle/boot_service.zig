@@ -15,12 +15,12 @@
 
 const std = @import("std");
 const operation = @import("antfly_local_sources").api_operation;
-const protocol = @import("../../topology_protocol.zig");
+const schema_reader_wire = @import("../../schema_reader_wire.zig");
 const wire = @import("boot_wire.zig");
 
 pub fn submitStandalone(store: anytype, alloc: std.mem.Allocator, group: u64, context: operation.RequestContext, bytes: []const u8) ![]u8 {
     if (!context.setting_admin or context.sql_command_fence != null) return error.Forbidden;
-    var request = try wire.Request.parse(alloc, bytes);
+    var request = try wire.Request.parseSubmission(alloc, bytes);
     defer request.deinit();
     const preview = try store.sqlRelationBootPreflightJson(alloc, group, bytes);
     defer alloc.free(preview);
@@ -36,10 +36,10 @@ pub fn submitStandalone(store: anytype, alloc: std.mem.Allocator, group: u64, co
 
 pub fn submit(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, bytes: []const u8) ![]u8 {
     if (!context.setting_admin or context.sql_command_fence != null) return error.Forbidden;
-    var request = try wire.Request.parse(alloc, bytes);
+    var request = try wire.Request.parseSubmission(alloc, bytes);
     defer request.deinit();
     if (request.value.metadata_group_id != svc.metadata_group_id) return error.SqlRelationOwnerChanged;
-    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.sql_relation_persistence_version);
+    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, schema_reader_wire.sqlRelationBootDecoderVersion(bytes));
     svc.lockCatalogMutation();
     var locked = true;
     defer if (locked) svc.unlockCatalogMutation();

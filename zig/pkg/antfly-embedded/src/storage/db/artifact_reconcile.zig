@@ -31,6 +31,13 @@ pub fn validateDesired(alloc: std.mem.Allocator, command: inventory.Command) !vo
     for (producers) |config| if (command.binding.effect_protocol < 16 and (command.binding.effect_protocol < 15 or !indexes.onlineBaseEmbeddingProducer(config))) return error.OnlineMergeArtifactTailsUnsupported;
     for (desired) |config| {
         if (config.kind == .full_text or command.binding.effect_protocol >= 16) continue;
+        if (config.kind == .graph and command.binding.supportsProducerWitnesses()) {
+            var graph = try indexes.parseGraphConfig(alloc, config.config_json);
+            defer graph.deinit(alloc);
+            for (graph.edge_type_configs) |edge|
+                if (edge.topology == .dag) return error.OnlineMergeArtifactTailsUnsupported;
+            continue;
+        }
         if (@import("online_vector_artifacts.zig").isEnabled() and try indexes.onlineDirectVectorConfig(alloc, config)) continue;
         if (command.binding.effect_protocol >= 15 and try indexes.onlineBaseGeneratedVectorConfig(alloc, config, producers)) continue;
         return error.OnlineMergeArtifactTailsUnsupported;

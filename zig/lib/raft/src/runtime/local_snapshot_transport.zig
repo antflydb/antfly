@@ -90,10 +90,22 @@ pub const LocalSnapshotTransport = struct {
         defer self.alloc.free(data_path);
         const meta_path = try std.fmt.allocPrint(self.alloc, "{s}/{d}-{s}.meta", .{ self.root_dir, req.group_id, req.locator.snapshot_id });
         defer self.alloc.free(meta_path);
-        const data = try std.Io.Dir.cwd().readFileAlloc(io.io(), data_path, self.alloc, .limited(1024 * 1024));
+        const data_file = try std.Io.Dir.cwd().openFile(io.io(), data_path, .{});
+        defer data_file.close(io.io());
+        const data_len = std.math.cast(usize, (try data_file.stat(io.io())).size) orelse return error.StreamTooLong;
+        if (data_len > 1024 * 1024) return error.StreamTooLong;
+        var admitted = try receiver.admitSnapshot(req, data_len);
+        errdefer if (admitted) receiver.cancelSnapshotAdmission(data_len);
         const meta_bytes = try std.Io.Dir.cwd().readFileAlloc(io.io(), meta_path, self.alloc, .limited(64 * 1024));
         defer self.alloc.free(meta_bytes);
-        const metadata = try decodeSnapshotMetadata(self.alloc, meta_bytes);
+        var metadata = try decodeSnapshotMetadata(self.alloc, meta_bytes);
+        const data = materialize: {
+            errdefer metadata.deinit(self.alloc);
+            const bytes = try self.alloc.alloc(u8, data_len);
+            errdefer self.alloc.free(bytes);
+            if (try data_file.readPositionalAll(io.io(), bytes, 0) != bytes.len) return error.EndOfStream;
+            break :materialize bytes;
+        };
         var snapshot: core.types.Snapshot = .{
             .metadata = metadata,
             .data = data,
@@ -103,12 +115,11 @@ pub const LocalSnapshotTransport = struct {
         // SnapshotReceiver takes ownership at the call boundary, including
         // error returns from the Raft admission path.
         snapshot_owned = false;
-        try receiver.receiveSnapshot(.{
-            .group_id = req.group_id,
-            .from = req.from,
-            .term = req.term,
-            .locator = req.locator,
-        }, snapshot);
+        var delivery = req;
+        delivery.admission_reserved = admitted;
+        delivery.admitted_snapshot_bytes = if (admitted) data_len else 0;
+        admitted = false;
+        try receiver.receiveSnapshot(delivery, snapshot);
     }
 
     fn cancelSnapshot(ptr: *anyopaque, group_id: core.types.GroupId, snapshot_id: []const u8) !void {

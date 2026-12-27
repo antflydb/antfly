@@ -161,18 +161,46 @@ ANTFLY_E2E_QUEPAXA=1 uv run --project e2e/antfly pytest \
 ```
 
 The same three-by-three fixture can launch dedicated server executables and
-use the focused CLI to enroll store roots. For example, from the Zig directory:
+use the focused CLI to enroll store roots. From the Zig directory:
 
 ```bash
+zig build runtime-artifact -Dstrip=true -Druntime-artifact-role=metadata
+zig build runtime-artifact -Dstrip=true -Druntime-artifact-role=data
+zig build runtime-artifact -Dstrip=true -Druntime-artifact-role=cli
+
 ANTFLY_E2E_QUEPAXA=1 \
   ANTFLY_E2E_METADATA_BIN=zig-out/bin/antfly-metadata \
   ANTFLY_E2E_DATA_BIN=zig-out/bin/antfly-data \
   ANTFLY_CLI_BIN=zig-out/bin/antfly-cli \
   uv run --project e2e/antfly pytest \
-    e2e/antfly/test_backup_restore.py -k automatically_splits_oversized_shard
+    e2e/antfly/test_backup_restore.py \
+    e2e/antfly/test_online_merge_recovery.py \
+    e2e/antfly/test_relational_integrity_recovery.py \
+    -k 'mixed_relational_restore_survives or cold_donor_after_cutover or row_policy_publishes_to_every_shard'
 ```
 
+The mixed restore tests cover portable and native snapshots after coordinator
+and data-owner crashes. They check partial-index results and row versions, then
+use SQL through each data gateway to verify the full restored row set. The
+online merge test restarts every data process after cutover and drops the first
+successful donor-release reply. The same checks run against both backends.
+The row-policy test uses authenticated document reads and writes across three
+shards. It checks enforcement before and after a cold data restart, then
+disables the policy and verifies that the original rows become visible again.
+
 Roles without overrides use the executable selected by `ANTFLY_BIN`.
+
+`test_replication_recovery.py` runs the same public document workload as
+`test_standby_streams_public_writes_restarts_and_rejects_writes`. The workload
+inserts two rows, confirms both are readable, then updates one row, deletes
+the other, and inserts a third. Raft and QuePaxa verify the changes and the
+original catalog identity on both surviving voters after cold metadata and
+data quorum restarts. The distributed cases also verify the recovered rows
+through SQL and require SQL to reject reads while the data quorum is down.
+Hot standby waits for remote apply and verifies the document state after a
+fenced promotion. A separate force-promotion case verifies that the applied
+prefix survives while a locally committed write awaiting remote
+acknowledgement stays absent.
 
 Approved PR CI dispatches its workflow from the default branch, then checks out
 the PR revision. Changes to the lane matrix or runner-local temporary directory
@@ -199,6 +227,401 @@ reply loss. Do not remove a real-process case until its replacement exercises
 the same invariant and fault boundary. Poll observations, not deterministic
 requests after an explicit visibility barrier; replay mutations only after a
 known pre-commit rejection, never after an unknown transaction outcome.
+
+### Signed storage proofs
+
+Use `@_replication_backends(enroll_store_roots=True)` for a shared scenario
+that requires signed storage proofs, such as schema validation. Registration
+alone tells metadata which voters are running. Enrollment binds each
+physical root and its signing key to the catalog incarnation. The fixture
+enrolls the initial cohort before the test runs. When adding a new voter,
+enroll its root before requesting a proof from it.
+
+### Authenticated SQL population and lock recovery
+
+The population test runs the same SQL workload on a small cluster and on
+three data and three metadata voters. The larger fixture provisions a fresh
+admin instance ID across all six stores so the metadata worker can verify
+the submitting principal. It checks copied rows and refreshed materialized
+views, restarts cold majorities, and verifies prepared row and table locks
+and session advisory locks before resolving them. Run both engines from
+the Zig directory with a current binary.
+
+```bash
+ANTFLY_E2E_QUEPAXA=1 uv run --project e2e/antfly pytest -n0 \
+  e2e/antfly/test_sql_population.py
+```
+
+The repeatable-read case adds a fourth data node and opens a connection
+on the node outside the table's three voters. The fixture supplies a fresh
+SQL preparation issuer and secret to the cluster. A concurrent writer
+changes a row while the connection is idle for longer than a remote
+snapshot lease. The connection must see the old row until rollback and
+the new row afterward. The same test checks that a read-committed query
+prevents a subsequent isolation change in that transaction.
+
+## Rolling restart and upgrade recovery
+
+The rolling test starts three metadata and three data voters. It kills one
+at a time, commits indexed rows and a catalog change with that voter down,
+then reopens the same disk. It finishes with a cold data and metadata
+majority and rechecks the rows and catalog receipts.
+
+By default every restart uses the initial binary. To test two builds, keep
+two distinct stripped executables named `antfly` and set the target explicitly.
+Run from `zig/e2e/antfly` with role-specific binary overrides unset.
+
+```bash
+ANTFLY_BIN="$PWD/../../.zig-cache/initial-release/antfly" \
+ANTFLY_E2E_ROLLING_TARGET_BIN="$PWD/../../.zig-cache/release-candidate/antfly" \
+ANTFLY_E2E_QUEPAXA=1 uv run pytest -n0 test_replication_recovery.py -k rolling_restarts
+```
+
+QuePaxa starts with a build from its first release series. Each cluster
+keeps its original replication mode. The route inventory excludes tests
+that switch binaries during the workload.
+
+### Live ownership transfer during relational TTL
+
+Run from `zig/` on POSIX with a stripped Debug server. The build option
+enables a local test gate after a TTL worker captures authority and before
+it starts planning a deletion. The fixture controls the gate through a
+temporary directory inherited by its own subprocesses.
+
+```bash
+zig build antfly -Dstrip=true -Doptimize=Debug -Dtest-ttl-handoff=true
+ANTFLY_BIN="$PWD/zig-out/bin/antfly" ANTFLY_E2E_QUEPAXA=1 \
+  ANTFLY_E2E_TTL_HANDOFF=1 uv run --project e2e/antfly --locked --with PyYAML \
+  python -m pytest -n0 e2e/antfly/test_relational_integrity_recovery.py::test_coordinated_ttl_rejects_resumed_owner
+```
+
+Both engines run two schedules. One transfers the parent shard to another
+voter. The other returns ownership to the original voter under a later
+term or assignment generation before resuming its old worker. Each holds
+fresh work until the old prepare fails and both parent and child remain
+visible. The current owner must then expire the parent and cascade to the
+child. The ordinary cold-quorum case runs without the build option.
+
+### Lost conditional S3 replies
+
+Use a loopback HTTP S3 endpoint with a pre-created test bucket. Set
+`OBJECTSTORE_S3_INTEGRATION=1`, `OBJECTSTORE_S3_TEST_BUCKET`,
+`AWS_ENDPOINT_URL`, the test credentials and `ANTFLY_BIN`. From
+`zig/e2e/antfly` run `uv run --locked --with PyYAML python -m pytest -n0 -m objectstore_integration test_backup_publication.py`.
+A local proxy drops a successful reply after the conditional reservation
+update or the create-only aggregate write. The public backup must complete,
+a second backup must succeed, and restoring the first must recover its
+original contents.
+
+### Tenant recovery across replication backends
+
+Run the tenant recovery cases from the repository root with `ANTFLY_BIN`
+set to the absolute path of the combined server. Set
+`ANTFLY_TENANT_PREVIOUS_BIN` to a distinct earlier build for rolling
+restarts. Both builds must support the same tenant profile. Use two builds
+from the first QuePaxa release series for that backend.
+
+```bash
+mkdir -p zig/zig-out/bin
+(cd go/pkg/sdk && GOWORK=off GOEXPERIMENT=simd go test -c -o ../../../zig/zig-out/bin/tenant-sdk-probe .)
+cd zig/e2e/antfly
+ANTFLY_TENANT_SDK_PROBE="$PWD/../../zig-out/bin/tenant-sdk-probe" \
+  ANTFLY_E2E_QUEPAXA=1 uv run --locked --with PyYAML python -m pytest -n0 \
+  test_tenant_failover.py -k 'streamed_snapshot or snapshot_and_log or operator_cluster_restore or rolling_upgrade'
+```
+
+The stream check transfers a snapshot and log to a fresh deployment.
+It merges and rekeys the chain, restores the rotated snapshot, restarts
+all six processes and checks the ordered row digest and source denial
+again. The protected Raft and QuePaxa cases use independent source and
+destination keyrings. They scan stopped data voters and archive files for
+known plaintext markers. These cases exercise engine encryption. To test
+filesystem remounts separately, run `test_encrypted_tenant_streamed_snapshot`
+with `ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1` on an encrypted-volume test host.
+
+To produce a JSON report for all four protected restore routes, run the
+following from the repository root after building the probe above.
+
+```bash
+ANTFLY_TENANT_SDK_PROBE="$PWD/zig/zig-out/bin/tenant-sdk-probe" \
+PYTHONPATH="$PWD/scripts" zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
+  --focus protected-tenant-recovery --binary zig/zig-out/bin/antfly
+```
+
+The runner fingerprints the server and probe and requires all four
+source and destination combinations of Raft and QuePaxa. Cross-backend
+cases start by migrating a nine-row in-memory plaintext backup to an
+encrypted stream. They add the same 129-row increment as the direct
+streaming cases and never stage the plaintext archive on disk.
+Each deployment has three metadata and three data voters. Each data
+voter has two shared directory keys and four keys per table for the
+grants, source and destination tables. The
+test authenticates all 42 data stores and six catalog stores on each
+side, moves the source keyrings out of their configured paths before
+restoring and checks that no store ID survives the transfer. The report
+records the cold read count, process restarts, source access denial and
+verified store counts for each route.
+It records zero filesystem remounts.
+
+Run the same command with `--focus tenant-chain-recovery` to verify
+the retained base and increment together. A fresh Go process reopens
+the saved merge with all three ciphertext pins. The controller verifies
+the two source digests and terminal cursor from the SDK admission,
+then independently checks ordered rows before and after restart.
+The standalone cases require one admitted member. Both reports count
+the four retained members across the three backup generations.
+
+If a restore write returns the tenant endpoint’s explicit unknown-outcome
+response, the SDK checks the durable checkpoint without resending the
+page. It continues only with the expected archive, scope, row count,
+last key and log head. The large fixture stops if an uncertain write
+remains unresolved after its observation window. A 409 or a permission
+error stops the attempt immediately.
+
+The SDK keeps the latest changes in memory up to 4,096 keys or 4 MiB
+of charged data, then spills sorted runs to encrypted scratch. It streams
+the final merge and reuses a single output page across input frames.
+To measure SDK merge and restart verification separately from network
+and cluster costs, run this from the repository root.
+
+```sh
+cd go/pkg/sdk
+GOMEMLIMIT=32MiB go test -ldflags="-s -w" -run '^$' -benchmem -benchtime=1x \
+  -bench '^Benchmark(ApplyTenantSnapshotSegment|ReopenTenantSnapshotRestore)$' .
+```
+
+The Go memory limit is soft. The benchmark reports cumulative allocations
+per operation. Measure peak resident memory separately with a compiled
+test binary and include fixture creation in the process measurement.
+
+To reconcile one archive across all three generations, use the same
+command with `--focus tenant-fleet-recovery`. The runner records each
+generation under `tenant_fleet_recovery` and fingerprints both binaries.
+CI retains the resulting JSON alongside the candidate test results.
+The test starts a new
+protected deployment per generation, restarts all six processes on each
+destination and submits three receipts to the fleet recovery verifier.
+Omitting any one receipt must prevent verification. The four original
+key versions remain required while those files are retained.
+
+Each recovery worker must be able to read the destination and must be
+denied access to the source table on the recovery cluster. Pass a
+`probe_source(tenant_id, source_table)` callback to
+`recovery.tenant_backups.drill`. Use the same login as the destination
+read and return the HTTP status and decoded response object. The
+controller supplies the tenant and table from the pinned SDK inventory.
+It requires HTTP 403 with no rows before and after restart, within the
+same process observations as the ordered destination reads. The receipt
+records only `source_status` for this check. Regenerate receipts missing
+either observation before using them for retirement.
+
+The fleet runner also discards a successful source commit reply on each
+protected backend. It requires one begin, one stage and one commit,
+followed by a durable status read for that transaction and a matching
+document read through all three data endpoints.
+
+The large encrypted-volume drill stages each 32-row source batch in its
+own transaction session. If the commit reply is lost, it checks the
+original transaction ID. Only an active session permits resubmitting the
+same commit. Pending decisions stay under observation. An abort,
+mismatched ID or unavailable durable receipt stops setup.
+
+The large encrypted-volume drill records the same denial after the
+interruption, each of three voter restarts, resume and final readback.
+The local qualification runner requires all six measurements. A failed
+login or unavailable endpoint does not establish source isolation.
+
+For real filesystem recovery, use the same probe with the mounted
+runner on macOS with `hdiutil` or on a Linux host with permission to
+create disposable LUKS2 mappings and mount ext4.
+
+```bash
+ANTFLY_TENANT_SDK_PROBE="$PWD/zig/zig-out/bin/tenant-sdk-probe" \
+PYTHONPATH="$PWD/scripts" zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
+  --focus mounted-tenant-recovery --binary zig/zig-out/bin/antfly
+```
+
+Each route uses three separate encrypted filesystems. The source
+stays detached from export completion through destination verification.
+The archive remounts before the merge and again after the destination
+has restarted and served the ordered read with the archive detached.
+The destination remounts after all six processes stop. The test resumes
+an interrupted primary-key rewrap on each stopped data voter, checks
+that the previous key cannot open any of the 21 affected envelopes,
+and restarts with only the successor primary key. After shutdown, the
+audit matches each successor's path, store ID and envelope digest to
+its completion receipt. It also checks every physical envelope against
+the authenticated inventory and rejects missing enrollment dependencies,
+unexpected files named `directory.key` and symlinked directories.
+WAL, projection and
+catalog key rotation have separate drills. The mounted runner counts
+two archive remounts and one destination remount per route. It excludes
+the source reattachment during cleanup.
+
+The operator cases reopen an older image with the same node identities and
+require current grants before serving tenant rows. Both use the original
+replication backend. The rolling case verifies a cursor issued before the
+first process restart against a write made after the final restart.
+
+Run the live peer partition scenario from the same directory with
+`ANTFLY_E2E_QUEPAXA=1 uv run --locked python -m pytest -n0 test_tenant_failover.py::test_tenant_peer_partition`.
+The fixture keeps all six public listeners up. It isolates the catalog work
+owner, waits for a successor, then revokes one tenant while another continues
+reading. Only the isolated metadata listener may report unavailability in
+place of denial. A separate case cuts the data quorum and requires a read
+to return no rows while the gateway cannot validate its grant. Both cases
+check access again after the links heal.
+
+### Source knowledge on distributed owners
+
+Set `ANTFLY_BIN` to the absolute path of the combined server. From the
+repository root, compile the Go source publisher tests once and run them
+against disposable three-voter metadata and data groups with shared document
+artifact storage.
+
+```bash
+mkdir -p zig/zig-out/bin
+(cd go/pkg/sources && go test -c -o ../../../zig/zig-out/bin/source-knowledge.test .)
+cd zig/e2e/antfly
+ANTFLY_SOURCES_TEST_BIN="$PWD/../../zig-out/bin/source-knowledge.test" \
+  ANTFLY_E2E_QUEPAXA=1 uv run --locked --with PyYAML python -m pytest -n0 \
+  test_source_knowledge_recovery.py
+```
+
+The permissions case checks narrowed and withdrawn access to shared evidence
+through all three data gateways.
+The domain and recipe cases restart cold majorities of both groups before
+querying the original data through the public gateway. Each engine runs
+the same Go assertions. The suite skips when the probe is unset.
+
+## Matched public route observations
+
+To check all public database routes on a single candidate, build the combined
+server and run the [paired matrix](replication_matrix.txt) from the repository
+root. The runner launches fresh Raft/Raft and QuePaxa/QuePaxa clusters for
+each scenario. Keep the selected executable unchanged throughout the run.
+
+```bash
+(cd zig && zig build antfly -Doptimize=ReleaseFast -Dstrip=true)
+cd zig/e2e/antfly
+uv run --with PyYAML python replication_matrix.py \
+  --binary ../../zig-out/bin/antfly --report ../../.zig-cache/replication-matrix.json
+```
+
+The runner overrides per-role binary settings and checks the candidate's
+SHA-256 digest against all three roles. It fails on skipped scenarios, missing
+pairs, or any route without a paired success, except for the eight explicit
+data gateway rejections in [the checker](replication_matrix.py). These require
+a paired assertion of the expected error and must have no successful response.
+Every scenario must contribute a common operation on the same role.
+The runner atomically replaces the report at startup and after each teardown.
+Only passing cases contribute observations. During the run, `matrix.passed`
+stays false and `matrix.pytest_exit_code` is null. An interruption leaves
+the last completed observations available for diagnosis. Only the final
+report can pass the checks above.
+Add new scenarios using pytest node IDs with `{engine}` in place of the
+fixture's `raft` or `quepaxa` parameter. A passing inventory still needs the
+separate fault, SQL semantics and durability suites.
+
+For release qualification, set `ANTFLY_WASMTIME_LIB` to the Wasmtime shared
+library and add `--include-recovery` to the same command. This also runs
+[additional paired workflows](replication_recovery_matrix.txt) covering PDF region
+recovery after a cold restart, replay after a terminal PDF failure, three-shard
+chunk search, vector replacement, embedding indexes created before and after
+chunking, grouped sources, foreign keys, row policies,
+credential-filtered document projections after revocation and restart,
+schema publication with a lost reply or coordinator crash, SQL extension
+loading, SQL population and lock recovery, collation rename, security
+labels, role grants and revocation, publication capture, schema evolution,
+guarded document views, materialized views, catalog lifecycle, temporary
+table isolation after an owner crash, catalog failover during TEMP close,
+rolling restarts and tenant isolation. The changefeed cases check expiry
+after losing the catalog worker and distinguish a delayed quota report
+from confirmed storage pressure.
+The enrichment tests hold a provider response across a worker handoff,
+including a return to the original node under a new term or assignment.
+The tenant scenarios use authenticated data gateways on
+both engines. The gateway SDK case requires Go with `GOEXPERIMENT=simd`
+support. It checks the SQL capability probe and uses the Go client to create,
+revoke and reissue a grant, checking stale revisions and scoped SQL reads.
+The route report observes the Python probe, while the Go test verifies the
+SDK requests directly. The tenant tools case uses Node.js to exercise the
+worker adapter. The tenant Wasm job case compiles its fixtures with
+`wasmtime_wat2wasm` from the configured full Wasmtime C library. It checks
+that a permitted patch succeeds and that a rejected patch, a disallowed
+import, a looping module and an invalid result leave the row unchanged.
+The snapshot and log case checks cursor scope across catalog
+failover. During a grants shard outage every surviving gateway must serve
+all 24 default tenants. Other cases cover native and gateway SQL, PostgreSQL wire sessions
+and transactions, document transforms and restores, and transaction admission
+across nine tables by default. The fault cases replay receipts after losing
+the grant shard owner, withdraw access during a simultaneous catalog and
+shard outage, and recover delegated jobs after restarting the submitting
+process. Recovery pairs check online backup admission, whole-cluster recovery
+with offline and live grant issuers, and tenant policy transfer on document
+and relational tables using portable and native backups. The recorder observes
+the source and destination while each cluster is running. A change in engine
+or executable between them invalidates the pair.
+PostgreSQL wire assertions run through psycopg. The route report
+counts only the HTTP requests in those scenarios. The separate Raft metadata
+ingress cases retain their original coverage.
+The same binary and paired-operation checks
+apply to every added case. Check
+`matrix.include_recovery` in the report to distinguish the two runs.
+
+The optional `replication_coverage` pytest plugin lists the database operations
+in the root `openapi.yaml`. It records successful HTTP requests through the
+three-by-three fixture's data gateways and metadata endpoints during passing
+tests. Only public contract paths qualify on either endpoint. From
+`zig/e2e/antfly`, use the dedicated executable variables above with absolute
+paths, or set `ANTFLY_BIN` to a combined server executable.
+
+```bash
+ANTFLY_E2E_QUEPAXA=1 uv run --with PyYAML python -m pytest -n0 \
+  -p replication_coverage --replication-report=replication-report.json \
+  test_context_sources.py test_transactions.py \
+  -k 'hosted_enrichment_rejects or replicated_occ_cross_table_commit'
+```
+
+Each row lists the test IDs observed per metadata/data backend pair. A match
+requires the same server role, scenario, other parameter IDs and executable
+hashes on Raft/Raft and QuePaxa/QuePaxa. Each row separates the qualifying
+cases by serving role in `matched_by_role`. Mixed deployments appear separately. The
+`builds` section maps SHA-256 digests of the metadata, data and CLI binaries
+to passing cases. When an executable differs between the start and end of a
+test call, the report lists that case under `excluded_binary_changes` and
+omits its observations. Keep the executables unchanged from fixture setup
+through teardown for comparisons. The report retains contract templates
+and test IDs, omitting binary paths, actual URLs, headers and payloads.
+Only the selected run contributes observations. An empty row can indicate
+an unselected workload, another client or an untested route.
+
+For a deliberately unavailable operation, use
+`assert_distributed_rejection(response, status, expected)` to check both
+the 4xx status and the complete text or JSON object. The report pairs
+these checks by status under `matched_rejections` with the same scenario,
+role and build requirements as successful requests. `rejected_only` counts
+routes with a paired rejection and no paired success in this run. An
+incidental 4xx during a retry contributes to neither count. For example,
+the distributed inference and vector migration scenarios check disabled
+personal connections and single-owner storage operations this way.
+
+Use this inventory to find missing workloads. A 2xx response establishes
+route reachability. The scenario assertions establish the promised result,
+durability and failure behavior. SQL statements share a route and need
+individual scenario checks. The plugin observes Python `requests` calls
+during test execution and excludes setup, teardown, CLI, pgwire, direct
+internal requests and clients outside the fixture. Additional data frontends
+started by the fixture count toward their cluster’s observations.
+
+Eight public operations have explicit negative checks in the distributed
+fixture. The [named inference scenario](test_shared_inference_credentials.py)
+disables personal ChatGPT connections and checks all five routes for HTTP 403
+and `ChatGPTDisabled`. The [vector storage scenario](test_vector_migration.py)
+checks that starting, observing and advancing a local storage migration on a
+replicated table return HTTP 400 and `VectorStoreRequiresLocalSingleShardTable`.
+Quorum reads verify writes on both sides of the rejected commands. The
+coverage report excludes these responses from its successful route count.
 
 ## Objectstore Integration
 
@@ -232,6 +655,274 @@ export GOOGLE_CLOUD_PROJECT=my-project
 ```
 
 When these envs are absent, the remote backup tests skip cleanly.
+
+### Strict post-quantum S3 recovery
+
+With MinIO and the AWS CLI on PATH, run the self-contained test from
+`zig/`. It uses disposable credentials, a loopback bucket and a fresh
+test CA. Each rejected proxy must receive a ClientHello and no HTTP
+request. The controls cover P-384, X25519MLKEM768 and an ECDSA leaf
+under the same CA. The successful proxy uses SecP384r1MLKEM1024 and
+ML-DSA-87. Its upstream to MinIO is local HTTP.
+
+```sh
+go build -o zig-out/s3-tls-proxy e2e/fixtures/s3_tls_proxy/main.go
+export ANTFLY_S3_TEST_TLS_PROXY="$PWD/zig-out/s3-tls-proxy"
+export ANTFLY_BIN="$PWD/zig-out/bin/antfly"
+uv run --project e2e/antfly pytest -q -rs e2e/antfly/test_local_s3_transport.py
+```
+
+For a manual key exchange check, run the loopback MinIO fixture through
+two instances of the [TLS proxy](../fixtures/s3_tls_proxy/main.go). Build
+it with Go 1.27 or later. Give both instances the same ML-DSA-87 server
+certificate and private key. The certificate must cover `localhost` and
+chain to the test CA. Use a seed-only PKCS#8 ML-DSA private key with Go.
+Run these commands from the repository root.
+
+```sh
+go build -o zig/zig-out/s3-tls-proxy zig/e2e/fixtures/s3_tls_proxy/main.go
+zig/zig-out/s3-tls-proxy --upstream "$MINIO_HTTP_URL" --cert "$CERT" --key "$KEY"
+zig/zig-out/s3-tls-proxy --upstream "$MINIO_HTTP_URL" --cert "$CERT" --key "$KEY" --classical
+```
+
+Start the proxies in separate terminals. Set `AWS_ENDPOINT_URL` and
+`ANTFLY_S3_CLASSICAL_TLS_TEST_ENDPOINT` to the URLs they print. Set
+`ANTFLY_S3_TEST_CONTROL_ENDPOINT` to the direct MinIO URL for AWS CLI
+verification. Start the restore test with
+`ANTFLY_S3_TLS_KEY_EXCHANGE=require_mlkem1024_mldsa87` and
+`ANTFLY_S3_TLS_CA_FILE` pointing to the CA PEM file. Select
+`test_bundle_restore_to_s3[afe]`. The test requires
+the plaintext and classical endpoints to leave the destination
+unpublished before the strict endpoint recovers the table. The proxies
+log the TLS group for each request that reaches HTTP.
+
+### Packaged transport and recovery qualification
+
+For a targeted rerun against an existing CLI, select one scope from the
+repository root. Each command reuses the executable and runs cases serially.
+
+```sh
+uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport --focus managed-grants
+uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport --focus managed-checkpoints
+uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport --focus encrypted-native-archives
+uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport --focus consensus-peer-tls
+```
+
+To check grant changes during query embedding and reranking, use a
+packaged server and the local Go identity fixture.
+
+```sh
+uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport \
+  --focus ranked-grant-revocation --binary zig/zig-out/bin/antfly \
+  > zig/zig-out/ranked-grant.json
+```
+
+The directory case uses a mapped OAuth role. The encrypted Lite case uses
+a native API key. Each test temporarily removes row access during the
+model call and confirms a fresh lookup cannot see the row. Restoring
+access must leave the original response blocked, including highlighted
+text, aggregates, profiles and the graph walk. Revocation during query
+embedding must also prevent a downstream reranker call. The tests separately
+check token expiry or key revocation while reranking, retry with the
+retired credential and verify that an authorized reader still succeeds.
+Both model services run on loopback.
+
+To qualify the OAuth issuer connection separately, build the relay with
+Go 1.27 or newer. The fixture also uses OpenSSL and the Go identity test issuer.
+
+```sh
+go build -o zig/zig-out/s3-tls-proxy zig/e2e/fixtures/s3_tls_proxy/main.go
+uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport \
+  --focus oauth-issuer-tls --binary zig/zig-out/bin/antfly \
+  --proxy zig/zig-out/s3-tls-proxy > zig/zig-out/issuer-tls.json
+```
+
+The 18 cases cover OpenID discovery and a fixed JWKS URL. For each mode,
+the report records the negotiated TLS version, group and cipher for both
+the initial download and key rotation. The tests check concurrent logins,
+rejection of the retired key and expiry of cached keys during an outage.
+The negative controls require a handshake rejection before any HTTP request
+for classical key exchange, a smaller group under the ML-KEM-1024 minimum,
+and an ECDSA leaf under the ML-DSA-87 requirement. The default allows RSA
+server certificates with hybrid key exchange. The fixture issues RS256
+access tokens. The relay forwards to a disposable local HTTP directory.
+
+The five grant cases cover projected HTTP and CLI lookups, revocation during
+remote reads, and SQL column selection across failover. The two checkpoint
+cases require HAProxy and OpenSSL with hybrid TLS support. They write enough
+document and relational rows to trigger compaction, recover a lagging voter
+and cold restart the cluster. Each focused report identifies its scope as
+`local-loopback/<focus>`. Only the combined check produces a `local-loopback`
+report.
+
+The four native archive cases mount separate encrypted source and destination
+filesystems. Run on macOS with `hdiutil` or a Linux host with LUKS2 and mount
+permissions. Each case must detach and remount its destination before cold
+recovery and fleet verification. The runner verifies the filesystem profile
+on every remount. Check `volume_recovery.profile` and
+`volume_recovery.verified_remounts` in the resulting JSON alongside
+`sha256.antfly` and the exact case list. On Linux run the volume fixture
+checks first on a disposable host with loop and device mapper access.
+
+```sh
+ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1 uv run --project zig/e2e/antfly \
+  python -m pytest -q -rs zig/e2e/antfly/test_encrypted_volumes.py
+```
+
+A skipped live mount test indicates missing host prerequisites. See
+[native archive recovery](../../ENCRYPTION.md) for the disk and tool requirements.
+
+The six peer cases require HAProxy with `ssl_fc_curve` logging and OpenSSL
+with ML-DSA-87, SecP384r1MLKEM1024 and X25519MLKEM768. Set
+`ANTFLY_HAPROXY` and `ANTFLY_PQ_OPENSSL` to select specific executables.
+The tests check negotiated TLS 1.3, SecP384r1MLKEM1024 and
+TLS_AES_256_GCM_SHA384 on successful requests through local listeners.
+They cover Raft metadata checkpoint upload, hosted agents, data failover
+and QuePaxa cold and rolling issuer changes. HAProxy terminates TLS and
+forwards HTTP to loopback peers. Deployment checks must cover each actual
+proxy leg and client identity separately.
+
+Run the combined check from the repository root with the Python environment
+for `zig/e2e/antfly`. Build the Go proxy as described above and install the
+tools listed below. Use the extracted released plaintext CLI for this platform
+and its independently verified executable SHA-256, not the package digest.
+The candidate defaults to `zig/zig-out/bin/antfly`. Use `--binary` or
+`--proxy` to select other builds.
+
+```sh
+PYTHONPATH="$PWD/py/packages/embedded/src" uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport \
+  --openssl-library "$ANTFLY_PQ_OPENSSL_LIBRARY" \
+  --released "$RELEASED_CLI" --released-sha256 "$RELEASED_CLI_SHA256" \
+  > zig/zig-out/local-recovery.json
+```
+
+Set `ANTFLY_PQ_OPENSSL_LIBRARY` to the absolute path of the OpenSSL 3.5+
+libcrypto matching `ANTFLY_PQ_OPENSSL`. The 59 server cases cover 18 OAuth issuer checks,
+10 enrollment and historical verifier checks, 10 ingress and peer checks,
+two managed checkpoint transfers, two standby connections, one S3 restore
+and 16 lake cases. The runner also launches the embedded archive test
+separately. Adding `--openssl-library` selects two signed native recovery
+cases. Each signed case runs a cold restore and reconciles the published
+generation with simulated GCS and ZIP copies.
+
+The runner uses fresh local identities and rejects skipped, repeated,
+missing and unexpected cases. Accept the report only when the command
+exits successfully. The JSON lists 62 passed cases with signed recovery
+or 60 without, UTC timestamps, issuer and relay measurements and tool digests.
+With `--openssl-library`, the JSON includes `signed_recovery`. The
+metadata coordinator reports four elapsed times from a monotonic clock.
+The runner rejects missing, repeated, nonpositive or inconsistent timings.
+
+| Field | Interval |
+|---|---|
+| `key_rotation_to_publication_seconds` | Starting key rotation through publishing the signed AES backup |
+| `key_rotation_to_verified_restore_seconds` | Same start through a durable restore and verified read, including the intervening policy and signer checks |
+| `aes_restore_to_verified_read_seconds` | Starting the AES restore request through that verified read, including retries |
+| `detached_restart_to_verified_reads_seconds` | Restarting metadata and data voters with the repository detached through verifying both backup generations and the historical restore on every data endpoint |
+
+The last interval is a separate drill. The first and third intervals are
+part of the second. Use the third to compare restore times across runs.
+The full cutover includes intentional failure and recovery exercises.
+
+Add `--embedded-library "$ANTFLY_LIBRARY"` with the path to the stripped
+native library to require seventeen more SDK cases and record its digest.
+Expect 79 passes with signed recovery or 77 without. The eighteen embedded
+cases, including the CLI archive restore, exercise loopback KMS policies.
+The fixture compares every KMS request with the proxy's negotiated group
+after shutdown. Each downgrade control must reach ClientHello and send
+zero KMS requests to that endpoint.
+
+- Archive recovery retries the same destination after rejecting classical
+  key exchange, ML-KEM-768 and a classical leaf. It deletes the archive
+  and checks the large document on a cold reopen with the recovery key.
+- Directory tests cover truncated archive retry, root and named table
+  keys, rejected replacement endpoints and rewrap through the CLI.
+- Document field and relational column rotation verify that a failed
+  rewrap preserves the enrolled key and a successful rewrap preserves
+  valid grants. After revocation and
+  cold reopen, stale grants and public reads must make no field KMS
+  requests. The relational case also checks stale and renewed public SQL
+  projections. A renewed decrypt grant uses only the new wrapping key.
+- The retained archive test rotates the document and relational field keys
+  separately. It checks that fleet reconciliation finds both pre-rotation
+  tables and the unrotated table in the intermediate backup. Recovery with
+  only the new field key must verify the final backup and fail closed on
+  both earlier generations.
+- Plaintext migration tests resume a staged or renamed file after removing
+  the source. Failed TLS checks and independently denied file and field keys
+  must preserve the pending job and file digest. A separate recovery identity
+  finishes publication and verifies nested field grants after cold reopen.
+  Two additional cases use pinned v0.3.10 document and relational exports
+  and check the extra file key used to encrypt the private import.
+- Managed file tests interrupt rewrap before copying, after staging and
+  after publication, and exercise staged cancellation. A separate writer
+  checks the fence. After rotation the recovery identity can read the
+  live table using only the successor file key. It must fail to verify
+  or reclaim the retained predecessor without its original key. Its
+  presence in the inventory still prevents key retirement.
+
+This is unsigned local test evidence. It cannot satisfy a deployment inventory
+or authenticate the release digest supplied by the caller.
+
+### Combined local transport qualification
+
+From `zig/`, use the stripped CLI and the Go proxy built above. Install
+HAProxy with ML-KEM support, OpenSSL 3.5+, PostgreSQL 17+ psql, MinIO
+and the AWS CLI on PATH. Set `ANTFLY_HAPROXY`, `ANTFLY_PQ_OPENSSL` or
+`ANTFLY_PSQL` to select specific binaries. Leave the KMS certificate
+overrides unset so the fixture generates its own CA and both leaf types.
+Check free space before starting. On large filesystems standalone
+fixtures require at least 16 GiB plus 256 MiB of free space.
+
+```sh
+export ANTFLY_BIN="$PWD/zig-out/bin/antfly"
+export ANTFLY_E2E_QUEPAXA=1
+export ANTFLY_S3_TEST_TLS_PROXY="$PWD/zig-out/s3-tls-proxy"
+export ANTFLY_KMS_TEST_TLS_PROXY="$ANTFLY_S3_TEST_TLS_PROXY"
+uv run --project e2e/antfly pytest -q -rs \
+  e2e/antfly/test_post_quantum_ingress.py \
+  e2e/antfly/test_standby.py::test_standby_requires_hybrid_tls_with_private_ca \
+  e2e/antfly/test_local_s3_transport.py \
+  e2e/antfly/test_lake_sql.py::test_lake_kms_mount_reuses_authenticated_unwrap
+```
+
+Require 15 passes and zero skips. The suite exercises ingress and relay,
+Raft, cold and rolling QuePaxa starts, standby replication, local object
+storage and lake key unwrap. Run the KMS rotation and archive checks
+below for recovery coverage. Keep the embedded Python tests in their
+own pytest invocation so they load the correct fixtures. These loopback
+tests do not establish which groups or certificates hosted hops use.
+
+### Strict post-quantum KMS recovery
+
+Use the same Go 1.27 proxy with the signed loopback KMS fixture. From
+`zig/`, with a stripped CLI installed in `zig-out/bin`, run
+
+```sh
+go build -o zig-out/s3-tls-proxy e2e/fixtures/s3_tls_proxy/main.go
+export ANTFLY_KMS_TEST_TLS_PROXY="$PWD/zig-out/s3-tls-proxy"
+export ANTFLY_BIN="$PWD/zig-out/bin/antfly"
+export ANTFLY_BINARY="$ANTFLY_BIN"
+export ANTFLY_E2E_QUEPAXA=1
+uv run --project e2e/antfly pytest -q -rs \
+  e2e/antfly/test_lake_sql.py::test_lake_cache_kms_rotation \
+  e2e/antfly/test_lake_sql.py::test_lake_kms_mount_reuses_authenticated_unwrap
+uv run --project e2e/antfly pytest -q -rs \
+  ../py/packages/embedded/tests/test_kms_encryption.py::test_packaged_kms_strict_pq_archive_cold_recovery
+```
+
+Expect eight lake cases and one archive case with no skips. Each strict
+test uses a fresh ML-DSA-87 CA and a one-hour localhost certificate.
+The key exchange controls share the server identity. The archive case
+also checks a classical leaf issued by the generated CA. Supplying an
+external identity omits that leaf control. The fixture removes the
+generated files when the proxies stop.
+To supply an existing test identity, set `ANTFLY_KMS_TEST_TLS_CERT`,
+`ANTFLY_KMS_TEST_TLS_KEY` and `ANTFLY_KMS_TEST_TLS_CA` together.
+
+The strict checks cover the connection between Antfly and the TLS proxy.
+The proxy forwards signed requests over loopback HTTP to a synthetic KMS.
+Qualify the production endpoint, permissions and network path separately.
 
 ## Extension Runtime Qualification
 

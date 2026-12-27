@@ -173,10 +173,10 @@ pub const Job = struct {
                     try self.admitNames(names + (if (output.state) |*state| state.estimatedMemoryBytes() else 0));
                     self.wire +|= 192 +| names;
                     try self.store.stage(allocator, output.*);
-                    self.store.adopt(output);
+                    const staged = self.store.adoptStaged(output);
                     // The caller keeps one owner reference, so failure cleanup
                     // can delete unpublished SSTs after candidate retirement.
-                    output.* = self.store.find(output).?.retainOwned();
+                    output.* = staged.retainOwned();
                     try self.directory.put(backend, output.*);
                     self.output_bytes +|= output.size_bytes;
                     if (output.path != null) {
@@ -274,7 +274,7 @@ pub const Job = struct {
             try result;
         }
         if (self.phase != .ready) return false;
-        if ((try backend.planningDirectory()).tree.root != self.base.tree.root or backend.obsolete_paths.tree.root != self.base_obsolete.tree.root) {
+        if (!(try backend.planningDirectory()).samePublication(self.base) or backend.obsolete_paths.tree.root != self.base_obsolete.tree.root) {
             try self.beginRebase(backend);
             return false;
         }
@@ -293,14 +293,12 @@ pub const Job = struct {
 
     pub fn publishLocked(self: *Job, backend: anytype, input_bytes: u64, start_ns: u64) !void {
         std.debug.assert(self.phase == .ready and self.rebase == null);
-        std.debug.assert(self.base.tree.root == backend.run_directory.?.tree.root);
-        std.debug.assert(self.base_obsolete.tree.root == backend.obsolete_paths.tree.root);
+        if (!(try backend.planningDirectory()).samePublication(self.base) or
+            backend.obsolete_paths.tree.root != self.base_obsolete.tree.root) return error.CompactionPlanningStale;
         var credit = try backend.admitCompactionMetadataBytes(self.wire);
         defer credit.release();
-        std.mem.swap(Store, &backend.runs, self.store);
+        try backend.publishRunVersionLocked(self.store, self.directory);
         std.mem.swap(Ledger, &backend.obsolete_paths, &self.obsolete);
-        backend.invalidateReadVersion();
-        backend.publishRunDirectory(self.directory);
         self.published = true;
         credit.commit();
         backend.obsolete_manifest_dirty = true;
@@ -489,6 +487,17 @@ const TestFixture = struct {
             try std.testing.expectError(error.RecoveryRequired, job.publishLocked(&backend, 2048, 0));
             try std.testing.expectEqual(@as(usize, 3), backend.runs.count());
             return;
+        } else if (variant == 6) {
+            // A writer-only replacement with the same count cannot certify
+            // publication of the old candidate.
+            const source = backend.runs.find(handles[0].run).?;
+            var replacement = Store.revision(source, source.*);
+            replacement.level = 2;
+            try backend.runs.replace(allocator, source, replacement);
+            try std.testing.expectError(error.CompactionPlanningStale, job.publishLocked(&backend, 2048, 0));
+            try std.testing.expectEqual(@as(u32, 2), backend.run_directory.?.byId(replacement.id).?.level);
+            try std.testing.expect(!backend.obsolete_paths.contains("publication-1.sst"));
+            return;
         }
         try job.publishLocked(&backend, 2048, 0);
         try std.testing.expectEqual(@as(usize, if (variant == 1) 3 else 2), backend.runs.count());
@@ -507,6 +516,10 @@ const TestFixture = struct {
 
 test "compaction publication stages and rebases all roots and cleans every allocation failure" {
     for (0..6) |variant| try std.testing.checkAllAllocationFailures(std.testing.allocator, TestFixture.check, .{variant});
+}
+
+test "lsm publication snapshot rejects an unpaired writer root" {
+    try TestFixture.check(std.testing.allocator, 6);
 }
 
 test "compaction publication uses the borrowed clock for bounded preparation" {

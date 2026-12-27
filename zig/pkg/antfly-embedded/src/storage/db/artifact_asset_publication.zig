@@ -25,6 +25,10 @@ const manager = @import("catalog/index_manager.zig");
 const keys = @import("../internal_keys.zig");
 
 pub fn authorize(alloc: std.mem.Allocator, txn: anytype, request: requests.GeneratedEnrichmentRequest, plan: *const manager.IndexManager.WritePlanSnapshot) !?producer_input.TemplateAuthority {
+    return authorizeScoped(false, alloc, txn, request, plan);
+}
+
+fn authorizeScoped(allow_extraction: bool, alloc: std.mem.Allocator, txn: anytype, request: requests.GeneratedEnrichmentRequest, plan: *const manager.IndexManager.WritePlanSnapshot) !?producer_input.TemplateAuthority {
     if (try publication.authority(txn) == null) return null;
     // Context sources are fenced by a replicated publish intent that every
     // replica promotes at apply. Neighbor context has no such fence, and
@@ -32,12 +36,15 @@ pub fn authorize(alloc: std.mem.Allocator, txn: anytype, request: requests.Gener
     if ((request.kind != .asset and request.kind != .chunk_text) or request.neighbor_context_json.len != 0 or
         (request.kind != .asset and request.context_sources_json.len != 0)) return error.OnlineMergeArtifactTailsUnsupported;
     const bound = (try producer_input.authorizeTemplate(alloc, txn, request, plan)) orelse return error.ArtifactCatalogDrift;
-    if (request.kind == .asset and bound.requirement.scope != .document) return error.OnlineMergeArtifactTailsUnsupported;
+    if (request.kind == .asset and bound.requirement.scope != .document) {
+        if (!allow_extraction or bound.requirement.scope != .producer_defined or request.context_sources_json.len != 0 or
+            request.upstream_artifact_name.len != 0 or request.prior_context_json.len != 0) return error.OnlineMergeArtifactTailsUnsupported;
+    }
     return bound;
 }
 
 pub fn capture(alloc: std.mem.Allocator, txn: anytype, request: requests.GeneratedEnrichmentRequest, plan: *const manager.IndexManager.WritePlanSnapshot, source_key: []const u8, observed: ?[]const u8, materializer: producer_input.Materializer) !?context.Token {
-    const authorized = (try authorize(alloc, txn, request, plan)) orelse return null;
+    const authorized = (try authorizeScoped(true, alloc, txn, request, plan)) orelse return null;
     const authority = authorized.authority;
     var arena = std.heap.ArenaAllocator.init(alloc);
     var arena_owned = true;
@@ -58,6 +65,12 @@ pub fn capture(alloc: std.mem.Allocator, txn: anytype, request: requests.Generat
         if (!std.mem.eql(u8, expected, logical)) return error.EnrichmentSourceChanged;
     } else if (observed != null) return error.EnrichmentSourceChanged;
     const name = if (request.artifact_name.len != 0) request.artifact_name else request.index_name;
+    if (request.kind == .asset and authorized.requirement.scope == .producer_defined) {
+        if (!source.exists) return error.OnlineMergeArtifactTailsUnsupported;
+        const token = try @import("artifact_extraction_request.zig").capture(alloc, txn, request.doc_key, name);
+        arena.deinit();
+        return token;
+    }
     const owned_name = try owned.dupe(u8, name);
     var token: context.Token = .{
         .arena = arena,

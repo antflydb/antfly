@@ -116,6 +116,12 @@ pub const Range = struct {
     to: []const u8,
     inclusive: bool,
 
+    pub fn accepts(key_prefix: []const u8, id: []const u8) bool {
+        if (!std.mem.startsWith(u8, id, key_prefix) or id.len <= key_prefix.len or id.len > 1024) return false;
+        for (id[key_prefix.len..]) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') return false;
+        return true;
+    }
+
     /// Same leading component as sdk.NewTenantPartition. A narrower
     /// continuation is never replaced by the beginning of the tenant.
     pub fn init(a: Allocator, tenant: []const u8, after: ?[]const u8) !Range {

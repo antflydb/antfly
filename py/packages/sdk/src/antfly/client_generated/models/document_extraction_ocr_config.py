@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from attrs import define as _attrs_define
 from attrs import field as _attrs_field
@@ -51,18 +51,32 @@ class DocumentExtractionOcrConfig:
                 primary endpoint and effective request settings. Part of the extraction recipe.
             recovery_generator (AntflyGeneratorConfig | Unset): Configuration for the Antfly inference generative AI
                 provider.
+            detector (DocumentExtractionReaderConfig | Unset): Reader provider for OCR. Every provider except `apple`
+                requires `model`; Apple uses Vision text recognition and accepts no model, credentials, or prompt.
+            content_aware (bool | Unset): Opt in to conservative PDF text detection before automatic OCR. Skip verified
+                blank or fully covered pages and crop isolated text. Uncertain pages use the full reader. Disabled by default.
+            preserve_from (str | Unset): Frozen PDF producer to preserve verified literal OCR during a grounded migration.
+                Requires a pinned reader. Disagreements require review.
+            compare_with (list[str] | Unset): Frozen PDF producers used only to flag literal disagreements during pinned
+                grounded OCR. No text is copied from these producers. Keep the optional preservation producer separate.
+            recovery_render (DocumentExtractionRenderConfig | Unset): How PDF pages are rasterized for OCR.
     """
 
     reader: DocumentExtractionReaderConfig | Unset = UNSET
     generator: GeneratorConfig | Unset = UNSET
     mode: DocumentExtractionOcrConfigMode | Unset = DocumentExtractionOcrConfigMode.AUTO
-    caption_format: DocumentExtractionOcrConfigCaptionFormat | Unset = UNSET
-    caption_revision: str | Unset = UNSET
+    caption_format: DocumentExtractionOcrConfigCaptionFormat | Unset = _attrs_field(default=UNSET, kw_only=True)
+    caption_revision: str | Unset = _attrs_field(default=UNSET, kw_only=True)
     prompt: str | Unset = UNSET
     render: DocumentExtractionRenderConfig | Unset = UNSET
     quality: DocumentExtractionTextQualityConfig | Unset = UNSET
     recovery_model: str | Unset = UNSET
     recovery_generator: AntflyGeneratorConfig | Unset = UNSET
+    detector: DocumentExtractionReaderConfig | Unset = _attrs_field(default=UNSET, kw_only=True)
+    content_aware: bool | Unset = _attrs_field(default=UNSET, kw_only=True)
+    preserve_from: str | Unset = _attrs_field(default=UNSET, kw_only=True)
+    compare_with: list[str] | Unset = _attrs_field(default=UNSET, kw_only=True)
+    recovery_render: DocumentExtractionRenderConfig | Unset = _attrs_field(default=UNSET, kw_only=True)
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -100,6 +114,22 @@ class DocumentExtractionOcrConfig:
         if not isinstance(self.recovery_generator, Unset):
             recovery_generator = self.recovery_generator.to_dict()
 
+        detector: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.detector, Unset):
+            detector = self.detector.to_dict()
+
+        content_aware = self.content_aware
+
+        preserve_from = self.preserve_from
+
+        compare_with: list[str] | Unset = UNSET
+        if not isinstance(self.compare_with, Unset):
+            compare_with = self.compare_with
+
+        recovery_render: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.recovery_render, Unset):
+            recovery_render = self.recovery_render.to_dict()
+
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update({})
@@ -123,6 +153,16 @@ class DocumentExtractionOcrConfig:
             field_dict["recovery_model"] = recovery_model
         if recovery_generator is not UNSET:
             field_dict["recovery_generator"] = recovery_generator
+        if detector is not UNSET:
+            field_dict["detector"] = detector
+        if content_aware is not UNSET:
+            field_dict["content_aware"] = content_aware
+        if preserve_from is not UNSET:
+            field_dict["preserve_from"] = preserve_from
+        if compare_with is not UNSET:
+            field_dict["compare_with"] = compare_with
+        if recovery_render is not UNSET:
+            field_dict["recovery_render"] = recovery_render
 
         return field_dict
 
@@ -190,6 +230,26 @@ class DocumentExtractionOcrConfig:
         else:
             recovery_generator = AntflyGeneratorConfig.from_dict(_recovery_generator)
 
+        _detector = d.pop("detector", UNSET)
+        detector: DocumentExtractionReaderConfig | Unset
+        if isinstance(_detector, Unset):
+            detector = UNSET
+        else:
+            detector = DocumentExtractionReaderConfig.from_dict(_detector)
+
+        content_aware = d.pop("content_aware", UNSET)
+
+        preserve_from = d.pop("preserve_from", UNSET)
+
+        compare_with = cast(list[str], d.pop("compare_with", UNSET))
+
+        _recovery_render = d.pop("recovery_render", UNSET)
+        recovery_render: DocumentExtractionRenderConfig | Unset
+        if isinstance(_recovery_render, Unset):
+            recovery_render = UNSET
+        else:
+            recovery_render = DocumentExtractionRenderConfig.from_dict(_recovery_render)
+
         document_extraction_ocr_config = cls(
             reader=reader,
             generator=generator,
@@ -201,6 +261,11 @@ class DocumentExtractionOcrConfig:
             quality=quality,
             recovery_model=recovery_model,
             recovery_generator=recovery_generator,
+            detector=detector,
+            content_aware=content_aware,
+            preserve_from=preserve_from,
+            compare_with=compare_with,
+            recovery_render=recovery_render,
         )
 
         document_extraction_ocr_config.additional_properties = d

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const run_reads = @import("run_reads.zig");
 const byte_copy = @import("../../common/byte_copy.zig");
 const platform_sync = @import("antfly_platform").sync;
 const builtin = @import("builtin");
@@ -466,7 +467,107 @@ fn writePublicationAttempts(backend: anytype) u64 {
     return if (@hasField(@TypeOf(backend.*), "write_publication_attempts")) backend.write_publication_attempts else 0;
 }
 
-fn publishMutableWithWal(backend: anytype, allocator: Allocator, incoming: *ActiveMemTable) !void {
+// Both transaction APIs must make the same decision before touching the
+// backend queue. A small or duplicate batch belongs in the mutable overlay.
+fn tryCommitDirectBulkAppends(self: anytype) !bool {
+    const BackendType = @TypeOf(self.backend.*);
+    const entries = self.bulk_appends.entryCount();
+    if (entries == 0) return false;
+    if (self.mutable.entryCount() != 0) {
+        try self.drainBulkAppendsToMutable();
+        return false;
+    }
+    if (@hasDecl(BackendType, "recordBulkAppendAttempt")) self.backend.recordBulkAppendAttempt(entries);
+    if (self.batch_options.mode != .bulk_ingest) {
+        if (@hasDecl(BackendType, "recordBulkAppendFallbackNonBulk")) self.backend.recordBulkAppendFallbackNonBulk(entries);
+        try self.drainBulkAppendsToMutable();
+        return false;
+    }
+    if (!@hasDecl(BackendType, "ingestSortedState") or !@hasDecl(BackendType, "shouldDirectIngestBulkState")) {
+        if (@hasDecl(BackendType, "recordBulkAppendFallbackUnsupported")) self.backend.recordBulkAppendFallbackUnsupported(entries);
+        try self.drainBulkAppendsToMutable();
+        return false;
+    }
+    if (self.bulk_index.entries.count() != entries) {
+        if (@hasDecl(BackendType, "recordBulkAppendFallbackDuplicateKeys")) self.backend.recordBulkAppendFallbackDuplicateKeys(entries, 0);
+        try self.drainBulkAppendsToMutable();
+        return false;
+    }
+    // Check size before sorting or draining the previous tail. Otherwise
+    // each sub-threshold append manufactures a separate SST or immutable.
+    if (@hasDecl(BackendType, "shouldTryDirectBulkAppend") and !self.backend.shouldTryDirectBulkAppend(&self.bulk_appends)) {
+        if (@hasDecl(BackendType, "recordBulkAppendFallbackBelowThreshold")) self.backend.recordBulkAppendFallbackBelowThreshold(entries, 0);
+        try self.drainBulkAppendsToMutable();
+        return false;
+    }
+
+    const can_queue = @hasDecl(BackendType, "canQueueDirectBulkStateWithPendingImmutable") and
+        self.backend.canQueueDirectBulkStateWithPendingImmutable();
+    if (self.backend.mutable.entryCount() != 0 or (self.backend.activeImmutableMemtableCount() != 0 and !can_queue)) {
+        if (!@hasDecl(BackendType, "drainMutableBeforeBulkAppendDirectIngest") or
+            !try self.backend.drainMutableBeforeBulkAppendDirectIngest() or
+            self.backend.mutable.entryCount() != 0 or (self.backend.activeImmutableMemtableCount() != 0 and !can_queue))
+        {
+            if (@hasDecl(BackendType, "recordBulkAppendFallbackBackendPending")) self.backend.recordBulkAppendFallbackBackendPending(entries);
+            try self.drainBulkAppendsToMutable();
+            return false;
+        }
+    }
+
+    const sort_start_ns = platform_time.monotonicNs();
+    state_mod.sortStateEntries(&self.bulk_appends);
+    const sort_ns = elapsedNs(sort_start_ns);
+    std.debug.assert(bulkStateEntriesAreUnique(&self.bulk_appends));
+    if (!@hasDecl(BackendType, "shouldTryDirectBulkAppend") and !self.backend.shouldDirectIngestBulkState(&self.bulk_appends)) {
+        if (@hasDecl(BackendType, "recordBulkAppendFallbackBelowThreshold")) self.backend.recordBulkAppendFallbackBelowThreshold(entries, sort_ns);
+        try self.drainBulkAppendsToMutable();
+        return false;
+    }
+
+    try enforceSortedWriteAdmission(self.backend, &self.bulk_appends);
+    if (!try tryAppendDirectBulkWal(self.backend, &self.bulk_appends)) {
+        if (@hasDecl(BackendType, "recordBulkAppendFallbackBackendPending")) self.backend.recordBulkAppendFallbackBackendPending(entries);
+        try self.drainBulkAppendsToMutable();
+        return false;
+    }
+    errdefer if (@hasDecl(BackendType, "fenceFailedBulkWal")) self.backend.fenceFailedBulkWal();
+    const queued = if (@hasDecl(BackendType, "enqueueOwnedSortedStateForFlush"))
+        try self.backend.enqueueOwnedSortedStateForFlush(&self.bulk_appends)
+    else
+        false;
+    if (!queued and @hasDecl(BackendType, "ingestOwnedSortedState")) {
+        try self.backend.ingestOwnedSortedState(&self.bulk_appends);
+    } else if (!queued) {
+        try self.backend.ingestSortedState(&self.bulk_appends);
+    }
+    if (@hasDecl(BackendType, "recordBulkAppendSuccess")) self.backend.recordBulkAppendSuccess(entries, sort_ns);
+    self.bulk_appends.deinit(self.allocator);
+    self.bulk_appends = .{};
+    return true;
+}
+
+fn bulkStateEntriesAreUnique(state: *const State) bool {
+    if (state.entryCount() <= 1) return true;
+    var cursor: State.EntryCursor = .{};
+    var previous = cursor.at(state, 0);
+    for (1..state.entryCount()) |i| {
+        const entry = cursor.at(state, i);
+        if (compareEntryTo(previous, state_mod.namespaceOf(entry), entry.key) == .eq) return false;
+        previous = entry;
+    }
+    return true;
+}
+
+fn tryAppendDirectBulkWal(backend: anytype, state: anytype) !bool {
+    const BackendType = @TypeOf(backend.*);
+    if (@hasDecl(BackendType, "tryAppendDirectBulkWal")) return backend.tryAppendDirectBulkWal(state);
+    if (comptime @TypeOf(state.*) == State) {
+        if (@hasDecl(BackendType, "appendWalForState")) try backend.appendWalForState(state);
+    } else if (@hasDecl(BackendType, "appendWalForMutable")) try backend.appendWalForMutable(state);
+    return true;
+}
+
+pub fn publishMutableWithWal(backend: anytype, allocator: Allocator, incoming: *ActiveMemTable) !void {
     if (incoming.entryCount() == 0) return;
     if (comptime @TypeOf(backend.mutable) == ActiveMemTable) {
         var candidate = if (@hasDecl(@TypeOf(backend.*), "prepareAndAppendWalForMutable"))
@@ -1086,6 +1187,7 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
         test_seek_sources: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
         current_visible_source: ?usize = null,
         upper_bound: ?[]const u8 = null,
+        forward_positions_stale: bool = false,
         backend_locked: bool = false,
         record_scan_value_stats: bool = true,
         keys_only: bool = false,
@@ -1332,6 +1434,11 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
         }
 
         pub fn setUpperBound(self: *@This(), upper: ?[]const u8) void {
+            // A bounded seek can omit entire runs and blocks. Replacing
+            // that borrowed bound (including clearing it between prefixes)
+            // invalidates the heap's proof that all sources are positioned.
+            // Retain the current key so next() resumes strictly after it.
+            if (self.upper_bound != null) self.forward_positions_stale = true;
             self.upper_bound = upper;
         }
 
@@ -1351,8 +1458,11 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
         }
 
         pub fn next(self: *@This()) !?backend_adapter.Entry {
-            if (self.current_key == null) return null;
-            try self.advanceForwardSources();
+            const key = self.current_key orelse return null;
+            if (self.forward_positions_stale)
+                try self.initForwardPositions(key, false)
+            else
+                try self.advanceForwardSources();
             const entry = try self.selectVisibleForward();
             self.current_key = if (entry) |e| e.key else null;
             return entry;
@@ -1366,7 +1476,7 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
 
         pub fn seekAtOrAfter(self: *@This(), key: []const u8) !?backend_adapter.Entry {
             const restart = if (comptime builtin.is_test) self.test_full_forward_seek else false;
-            if (!restart and self.current_key != null) {
+            if (!restart and !self.forward_positions_stale and self.current_key != null) {
                 const current = self.current_key.?;
                 if (byte_copy.orderBytes(key, current) != .lt) {
                     try self.skipForwardTo(key);
@@ -1424,6 +1534,7 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
                 try self.setSourceAtOrAfter(source_index, stable_target, inclusive);
             }
             self.rebuildForwardHeap();
+            self.forward_positions_stale = false;
         }
 
         fn selectVisibleForward(self: *@This()) !?backend_adapter.Entry {
@@ -1894,8 +2005,8 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
                 self.source_entries[0] = null;
                 return;
             }
-            if (source_index == 0 or self.immutableForSource(source_index) != null) {
-                self.positions[source_index] = try self.nextSourceIndex(source_index, current);
+            if (self.immutableForSource(source_index)) |state| {
+                self.positions[source_index] = nextIndexFrom(state, self.namespace, current);
                 self.source_entries[source_index] = if (self.positions[source_index]) |idx|
                     try self.sourceEntryAt(source_index, idx)
                 else
@@ -1904,8 +2015,8 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
             }
 
             const run = try self.runForSource(source_index);
-            if (run.state != null) {
-                self.positions[source_index] = try self.nextSourceIndex(source_index, current);
+            if (run.state) |*state| {
+                self.positions[source_index] = nextIndexFrom(state, self.namespace, current);
                 self.source_entries[source_index] = if (self.positions[source_index]) |idx|
                     try self.sourceEntryAt(source_index, idx)
                 else
@@ -1913,24 +2024,15 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
                 return;
             }
 
-            if (run.path != null) {
-                self.positions[source_index] = try self.nextSourceIndex(source_index, current);
-                self.source_entries[source_index] = if (self.positions[source_index]) |idx|
-                    try self.sourceEntryAt(source_index, idx)
-                else
-                    null;
-                self.clearSourceKeyCopy(source_index);
-                if (self.positions[source_index] == null) {
-                    self.clearSourceBlock(source_index);
-                    if (self.resident_run_source == source_index) self.resident_run_source = null;
-                } else if (self.bounded_run_block_residency and self.resident_run_source != source_index) {
-                    try self.spillRunSource(source_index);
-                }
-                return;
-            }
-
-            const table = try tableForRunMaybeLocked(self.backend, run, self.backend_locked);
-            if (try table.nextPositionInNamespace(self.namespace.name, current)) |positioned| {
+            // A local namespace probe has already decoded the next entry.
+            // Keep its borrowed view under the same block lease as a seek.
+            const following = if (run.path != null)
+                try self.nextLocalPosition(source_index, run, current)
+            else blk: {
+                const table = try tableForRunMaybeLocked(self.backend, run, self.backend_locked);
+                break :blk try table.nextPositionInNamespace(self.namespace.name, current);
+            };
+            if (following) |positioned| {
                 self.positions[source_index] = positioned.index;
                 self.source_entries[source_index] = .{
                     .namespace_name = positioned.entry.namespace_name,
@@ -1942,28 +2044,15 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
                 self.positions[source_index] = null;
                 self.source_entries[source_index] = null;
             }
-        }
-
-        fn nextSourceIndex(self: *@This(), source_index: usize, current: usize) !?usize {
-            if (source_index == 0) return nextIndexFrom(self.mutable, self.namespace, current);
-            if (self.immutableForSource(source_index)) |state| return nextIndexFrom(state, self.namespace, current);
-
-            const run = try self.runForSource(source_index);
-            if (run.state) |*state| return nextIndexFrom(state, self.namespace, current);
-
             if (run.path != null) {
-                return try self.nextSourceIndexFromLocalIndex(source_index, run, current);
+                self.clearSourceKeyCopy(source_index);
+                if (following == null) {
+                    self.clearSourceBlock(source_index);
+                    if (self.resident_run_source == source_index) self.resident_run_source = null;
+                } else if (self.bounded_run_block_residency and self.resident_run_source != source_index) {
+                    try self.spillRunSource(source_index);
+                }
             }
-
-            const table = try tableForRunMaybeLocked(self.backend, run, self.backend_locked);
-            var idx = current + 1;
-            while (idx < table.entryCount()) : (idx += 1) {
-                const entry = try table.entryAt(idx);
-                const order = compareNamespace(.{ .name = entry.namespace_name }, self.namespace);
-                if (order == .eq) return idx;
-                if (order == .gt) return null;
-            }
-            return null;
         }
 
         fn findAtOrBefore(self: *@This(), target: []const u8, inclusive: bool) !?backend_adapter.Entry {
@@ -2512,12 +2601,12 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
             return null;
         }
 
-        fn nextSourceIndexFromLocalIndex(
+        fn nextLocalPosition(
             self: *@This(),
             source_index: usize,
             run: *Run,
             current: usize,
-        ) !?usize {
+        ) !?lsm_table_file.BorrowedDecoded.PositionedEntry {
             const index = try self.tableIndexForRunSource(source_index, run);
             if (current + 1 >= index.entryCount()) return null;
             const scan_prefix = if (self.source_entries[source_index]) |entry|
@@ -2551,7 +2640,7 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
                     const order = compareNamespace(.{ .name = entry.namespace_name }, self.namespace);
                     if (order == .eq) {
                         if (!self.keyBeforeUpper(entry.key)) return null;
-                        return probe;
+                        return .{ .index = probe, .entry = entry };
                     }
                     if (order == .gt) return null;
                 }
@@ -3364,6 +3453,26 @@ fn lowerBoundRunStart(keys: []const []const u8, namespace: backend_types.Namespa
 /// published LSM version. Mutable cache-index hints in Run are only accessed
 /// under the backend mutex; lazy Bloom ownership is disabled for these runs.
 pub const ReadVersion = struct {
+    const AtomicId = @import("antfly_platform").atomic.Value(u64);
+    var next_id: AtomicId = .init(1);
+
+    // Only a version used for decoded reuse needs an identity. A retired
+    // version can still serve its readers after its successor is published.
+    fn cacheId(self: *ReadVersion) ?u64 {
+        const current = self.cache_id.load(.monotonic);
+        if (current != 0) return current;
+        var fresh = self.serials.load(.monotonic);
+        while (true) {
+            if (fresh == std.math.maxInt(u64)) return null;
+            fresh = self.serials.cmpxchgWeak(fresh, fresh + 1, .monotonic, .monotonic) orelse break;
+        }
+        return self.cache_id.cmpxchgStrong(0, fresh, .monotonic, .monotonic) orelse fresh;
+    }
+
+    // Readers can reside in other linked runtime units. Always allocate
+    // from, and identify, the same process-lifetime serial source.
+    serials: *AtomicId = &next_id,
+    cache_id: AtomicId = .init(0),
     build_mu: std.Io.Mutex = .init,
     build_fallback_mu: std.atomic.Mutex = .unlocked,
     prepared: bool = true,
@@ -3760,6 +3869,63 @@ pub fn BoundReadTxn(comptime BackendType: type) type {
 
         pub fn openReadScope(self: *@This(), allocator: Allocator) !ReadScope {
             return .{ .parent = self, .allocator = allocator };
+        }
+
+        /// Encode the actual immutable sources, including tombstones and
+        /// ordering. Never sample a live revision or retain a source address.
+        pub fn snapshotCacheKey(self: *const @This(), dst: []u8) ?[]const u8 {
+            return self.cacheKey(dst, null);
+        }
+
+        /// A projected key proves only inline point values under this prefix.
+        /// LSM deletes are point tombstones in the same ordered entry set.
+        /// Keep the full run version fence, even for unrelated compactions.
+        pub fn snapshotPrefixCacheKey(self: *const @This(), prefix: []const u8, dst: []u8) ?[]const u8 {
+            if (prefix.len == 0 or prefix.len > std.math.maxInt(u16)) return null;
+            return self.cacheKey(dst, prefix);
+        }
+
+        fn coversPrefix(self: *const @This(), table: *const State, prefix: []const u8) bool {
+            const pos = table.lowerBound(self.namespace, prefix);
+            if (pos == table.entryCount()) return false;
+            const first = table.entryAt(pos);
+            return state_mod.compareNamespace(state_mod.namespaceOf(first), self.namespace) == .eq and
+                std.mem.startsWith(u8, first.key, prefix);
+        }
+
+        fn cacheKey(self: *const @This(), dst: []u8, prefix: ?[]const u8) ?[]const u8 {
+            const version = self.read_view.version orelse return null;
+            if (!self.namespace.retainDataBlocks() or self.owns_mutable_snapshot) return null;
+            const name = self.namespace.name orelse "";
+            const count = self.immutable_memtables.len;
+            if (dst.len < 33 or name.len > dst.len - 33 or count > (dst.len - 33 - name.len) / 8) return null;
+            std.mem.writeInt(u64, dst[0..8], @intFromPtr(version.serials), .little);
+            std.mem.writeInt(u64, dst[8..16], version.cacheId() orelse return null, .little);
+            const mutable = self.mutable_snapshot.snapshot_id;
+            if ((mutable == 0 and self.mutable_snapshot.entryCount() != 0) or mutable == std.math.maxInt(u64)) return null;
+            const keep_mutable = if (prefix) |p| self.coversPrefix(self.mutable_snapshot, p) else true;
+            std.mem.writeInt(u64, dst[16..24], if (keep_mutable) mutable else 0, .little);
+            var pos: usize = 32;
+            for (self.immutable_memtables) |table| {
+                if (table.snapshot_id == 0 or table.snapshot_id == std.math.maxInt(u64)) return null;
+                if (prefix) |p| if (!self.coversPrefix(table, p)) continue;
+                std.mem.writeInt(u64, dst[pos..][0..8], table.snapshot_id, .little);
+                pos += 8;
+            }
+            std.mem.writeInt(u64, dst[24..32], (pos - 32) / 8, .little);
+            // The high flag separates scoped keys from whole-view identities.
+            dst[pos] = @intFromBool(self.namespace.name != null);
+            pos += 1;
+            if (prefix) |p| {
+                if (dst.len - pos - name.len < 2 + p.len) return null;
+                dst[pos - 1] |= 2;
+                std.mem.writeInt(u16, dst[pos..][0..2], @intCast(p.len), .little);
+                pos += 2;
+                @memcpy(dst[pos..][0..p.len], p);
+                pos += p.len;
+            }
+            @memcpy(dst[pos..][0..name.len], name);
+            return dst[0 .. pos + name.len];
         }
 
         pub fn open(backend: *BackendType, namespace: backend_types.Namespace) !@This() {
@@ -4898,7 +5064,7 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
                 }
                 admission.release();
             };
-            const direct_ingested_bulk_appends = try self.tryCommitDirectBulkAppends();
+            const direct_ingested_bulk_appends = try tryCommitDirectBulkAppends(self);
             var committed_write = direct_ingested_bulk_appends;
             const direct_ingested_bulk_state = try self.tryCommitDirectBulkIngest();
             if (!direct_ingested_bulk_state) {
@@ -4958,95 +5124,6 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
             self.bulk_index.clear();
         }
 
-        fn tryCommitDirectBulkAppends(self: *@This()) !bool {
-            const entries = self.bulk_appends.entryCount();
-            if (entries == 0) return false;
-            if (self.batch_options.mode != .bulk_ingest) {
-                if (@hasDecl(BackendType, "recordBulkAppendAttempt")) self.backend.recordBulkAppendAttempt(entries);
-                if (@hasDecl(BackendType, "recordBulkAppendFallbackNonBulk")) self.backend.recordBulkAppendFallbackNonBulk(entries);
-                try self.drainBulkAppendsToMutable();
-                return false;
-            }
-            if (!@hasDecl(BackendType, "ingestSortedState") or !@hasDecl(BackendType, "shouldDirectIngestBulkState")) {
-                if (@hasDecl(BackendType, "recordBulkAppendAttempt")) self.backend.recordBulkAppendAttempt(entries);
-                if (@hasDecl(BackendType, "recordBulkAppendFallbackUnsupported")) self.backend.recordBulkAppendFallbackUnsupported(entries);
-                try self.drainBulkAppendsToMutable();
-                return false;
-            }
-            const can_queue_pending_immutable = @hasDecl(BackendType, "canQueueDirectBulkStateWithPendingImmutable") and
-                self.backend.canQueueDirectBulkStateWithPendingImmutable();
-            if ((self.backend.mutable.entryCount() != 0 or
-                (self.backend.activeImmutableMemtableCount() != 0 and !can_queue_pending_immutable)) and
-                @hasDecl(BackendType, "drainMutableBeforeBulkAppendDirectIngest"))
-            {
-                if (!try self.backend.drainMutableBeforeBulkAppendDirectIngest()) {
-                    if (@hasDecl(BackendType, "recordBulkAppendAttempt")) self.backend.recordBulkAppendAttempt(entries);
-                    if (@hasDecl(BackendType, "recordBulkAppendFallbackBackendPending")) self.backend.recordBulkAppendFallbackBackendPending(entries);
-                    try self.drainBulkAppendsToMutable();
-                    return false;
-                }
-            }
-            if (self.backend.mutable.entryCount() != 0 or
-                (self.backend.activeImmutableMemtableCount() != 0 and !can_queue_pending_immutable))
-            {
-                if (@hasDecl(BackendType, "recordBulkAppendAttempt")) self.backend.recordBulkAppendAttempt(entries);
-                if (@hasDecl(BackendType, "recordBulkAppendFallbackBackendPending")) self.backend.recordBulkAppendFallbackBackendPending(entries);
-                try self.drainBulkAppendsToMutable();
-                return false;
-            }
-            if (self.mutable.entryCount() > 0) {
-                try self.drainBulkAppendsToMutable();
-                return false;
-            }
-            if (@hasDecl(BackendType, "recordBulkAppendAttempt")) self.backend.recordBulkAppendAttempt(entries);
-
-            const duplicate_check_start_ns = platform_time.monotonicNs();
-            if (self.bulk_index.entries.count() != entries) {
-                if (@hasDecl(BackendType, "recordBulkAppendFallbackDuplicateKeys")) self.backend.recordBulkAppendFallbackDuplicateKeys(entries, elapsedNs(duplicate_check_start_ns));
-                try self.drainBulkAppendsToMutable();
-                return false;
-            }
-
-            const sort_start_ns = platform_time.monotonicNs();
-            state_mod.sortStateEntries(&self.bulk_appends);
-            const sort_ns = elapsedNs(sort_start_ns);
-            std.debug.assert(bulkStateEntriesAreUnique(&self.bulk_appends));
-            if (!self.backend.shouldDirectIngestBulkState(&self.bulk_appends)) {
-                if (@hasDecl(BackendType, "recordBulkAppendFallbackBelowThreshold")) self.backend.recordBulkAppendFallbackBelowThreshold(entries, sort_ns);
-                try self.drainBulkAppendsToMutable();
-                return false;
-            }
-
-            try enforceSortedWriteAdmission(self.backend, &self.bulk_appends);
-            if (@hasDecl(BackendType, "appendWalForState")) try self.backend.appendWalForState(&self.bulk_appends);
-            errdefer if (@hasDecl(BackendType, "fenceFailedBulkWal")) self.backend.fenceFailedBulkWal();
-            const queued = if (@hasDecl(BackendType, "enqueueOwnedSortedStateForFlush"))
-                try self.backend.enqueueOwnedSortedStateForFlush(&self.bulk_appends)
-            else
-                false;
-            if (!queued and @hasDecl(BackendType, "ingestOwnedSortedState")) {
-                try self.backend.ingestOwnedSortedState(&self.bulk_appends);
-            } else if (!queued) {
-                try self.backend.ingestSortedState(&self.bulk_appends);
-            }
-            if (@hasDecl(BackendType, "recordBulkAppendSuccess")) self.backend.recordBulkAppendSuccess(entries, sort_ns);
-            self.bulk_appends.deinit(self.allocator);
-            self.bulk_appends = .{};
-            return true;
-        }
-
-        fn bulkStateEntriesAreUnique(state: *const State) bool {
-            if (state.entryCount() <= 1) return true;
-            var cursor: State.EntryCursor = .{};
-            var previous = cursor.at(state, 0);
-            for (1..state.entryCount()) |i| {
-                const entry = cursor.at(state, i);
-                if (compareEntryTo(previous, state_mod.namespaceOf(entry), entry.key) == .eq) return false;
-                previous = entry;
-            }
-            return true;
-        }
-
         fn tryCommitDirectBulkIngest(self: *@This()) !bool {
             if (self.batch_options.mode != .bulk_ingest) return false;
             const entries = self.mutable.entryCount();
@@ -5059,17 +5136,13 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
             if ((self.backend.mutable.entryCount() != 0 or self.backend.activeImmutableMemtableCount() != 0) and
                 @hasDecl(BackendType, "shouldDrainMutableBeforeDirectBulkIngest") and
                 self.backend.shouldDrainMutableBeforeDirectBulkIngest(&self.mutable) and
-                @hasDecl(BackendType, "directIngestCombinedMutable"))
+                @hasDecl(BackendType, "tryCommitCombinedBulkIngest"))
             {
                 try enforceMutableWriteAdmission(self.backend, &self.mutable);
-                if (@hasDecl(BackendType, "appendWalForMutable")) try self.backend.appendWalForMutable(&self.mutable);
-                errdefer if (@hasDecl(BackendType, "fenceFailedBulkWal")) self.backend.fenceFailedBulkWal();
-                const sort_start_ns = platform_time.monotonicNs();
-                if (!try self.backend.directIngestCombinedMutable(&self.mutable)) {
+                if (!try self.backend.tryCommitCombinedBulkIngest(&self.mutable)) {
                     if (@hasDecl(BackendType, "recordDirectBulkIngestFallbackBackendMutable")) self.backend.recordDirectBulkIngestFallbackBackendMutable();
                     return false;
                 }
-                if (@hasDecl(BackendType, "recordDirectBulkIngestSuccess")) self.backend.recordDirectBulkIngestSuccess(entries, elapsedNs(sort_start_ns));
                 notePotentialMaintenanceDebtLocked(self.backend);
                 return true;
             }
@@ -5083,7 +5156,10 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
                     return false;
                 }
                 try enforceMutableWriteAdmission(self.backend, &self.mutable);
-                if (@hasDecl(BackendType, "appendWalForMutable")) try self.backend.appendWalForMutable(&self.mutable);
+                if (!try tryAppendDirectBulkWal(self.backend, &self.mutable)) {
+                    if (@hasDecl(BackendType, "recordDirectBulkIngestFallbackBackendMutable")) self.backend.recordDirectBulkIngestFallbackBackendMutable();
+                    return false;
+                }
                 errdefer if (@hasDecl(BackendType, "fenceFailedBulkWal")) self.backend.fenceFailedBulkWal();
                 const sort_start_ns = platform_time.monotonicNs();
                 var sorted = try self.mutable.toStateMove(self.allocator);
@@ -6910,6 +6986,8 @@ fn prepareAsyncPointBlockRead(
     key: []const u8,
     shared: ?*BatchAsyncBlocks,
 ) !?AsyncPointBlockRead {
+    const saved_origin = @import("../linked_allocation_probe.zig").Probe.enter(.lsm_read);
+    defer saved_origin.leave();
     const cache = backend.options.cache orelse return null;
     var directory_run: Run = undefined;
     const run = if (candidate.directory_run) |source| blk: {
@@ -7008,7 +7086,7 @@ fn prepareAsyncPointBlockRead(
 
     backend.recordSharedBlockCacheMiss();
     @import("../projection_trace.zig").request("async", path, absolute_offset, physical_len);
-    var future = try backend.storage.?.beginReadFileRangeAllocWithRuntime(backend.options.read_runtime, cache.valueAllocator(), path, absolute_offset, physical_len);
+    var future = try run_reads.storage(backend).?.beginReadFileRangeAllocWithRuntime(backend.options.read_runtime, cache.valueAllocator(), path, absolute_offset, physical_len);
     errdefer future.cancel();
     return .{
         .candidate = candidate,
@@ -7032,6 +7110,8 @@ fn payloadForAsyncPointRead(
     backend: anytype,
     read: *AsyncPointBlockRead,
 ) ![]const u8 {
+    const saved_origin = @import("../linked_allocation_probe.zig").Probe.enter(.lsm_read);
+    defer saved_origin.leave();
     if (read.shared_block) |block| return payloadForAsyncPointRead(backend, &block.read);
     if (read.physical_handle) |*handle| return handle.runTablePhysicalBlock();
     const cache = backend.options.cache orelse return error.RunStateUnavailable;
@@ -7863,7 +7943,7 @@ fn decodeRunTableIndexWithStats(backend: anytype, allocator: Allocator, bytes: [
 
 fn loadRunTableIndexWithStats(backend: anytype, allocator: Allocator, path: []const u8) !lsm_table_file.TableIndex {
     const start_ns = backend.readStatsNowNs();
-    const loaded = repository_mod.loadRunTableIndexAllocWithStorage(backend.storage.?, allocator, path);
+    const loaded = repository_mod.loadRunTableIndexAllocWithStorage(run_reads.storage(backend).?, allocator, path);
     backend.recordTableIndexLoad(backend.readStatsElapsedNs(start_ns));
     return try loaded;
 }
@@ -7873,8 +7953,8 @@ fn loadRunTableBlockWithStats(backend: anytype, allocator: Allocator, path: []co
     @import("../projection_trace.zig").request("sync", path, absolute_offset, len);
     const ranges = @import("../projection_ranges.zig");
     const loaded = if (!@hasDecl(@TypeOf(backend.*), "readRunRangeAlloc"))
-        backend.storage.?.readFileRangeAlloc(allocator, path, absolute_offset, len)
-    else if (ranges.supported)
+        run_reads.storage(backend).?.readFileRangeAlloc(allocator, path, absolute_offset, len)
+    else if (ranges.supported and run_reads.view(backend) == null)
         ranges.read(backend, allocator, path, absolute_offset, len)
     else
         backend.readRunRangeAlloc(allocator, path, absolute_offset, len);
@@ -8060,6 +8140,8 @@ fn loadRunTableBlockHandleAtOffset(
     checksum: u32,
     retain_block: bool,
 ) !cache_mod.Handle {
+    const saved_origin = @import("../linked_allocation_probe.zig").Probe.enter(.lsm_read);
+    defer saved_origin.leave();
     const cache = backend.options.cache orelse return error.RunStateUnavailable;
     const path = run.path orelse return error.RunStateUnavailable;
     const generation = backend.root_generation;
@@ -8100,6 +8182,8 @@ fn loadRunTablePhysicalBlockHandleAtOffset(
     checksum: u32,
     retain_block: bool,
 ) !cache_mod.Handle {
+    const saved_origin = @import("../linked_allocation_probe.zig").Probe.enter(.lsm_read);
+    defer saved_origin.leave();
     const cache = backend.options.cache orelse return error.RunStateUnavailable;
     const path = run.path orelse return error.RunStateUnavailable;
     const generation = backend.root_generation;
@@ -9477,7 +9561,7 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
                 }
                 admission.release();
             };
-            const direct_ingested_bulk_appends = try self.tryCommitDirectBulkAppends();
+            const direct_ingested_bulk_appends = try tryCommitDirectBulkAppends(self);
             var committed_write = direct_ingested_bulk_appends;
             const direct_ingested_bulk_state = try self.tryCommitDirectBulkIngest();
             if (!direct_ingested_bulk_state) {
@@ -9538,95 +9622,6 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
             self.bulk_index.clear();
         }
 
-        fn tryCommitDirectBulkAppends(self: *@This()) !bool {
-            const entries = self.bulk_appends.entryCount();
-            if (entries == 0) return false;
-            if (self.batch_options.mode != .bulk_ingest) {
-                if (@hasDecl(BackendType, "recordBulkAppendAttempt")) self.backend.recordBulkAppendAttempt(entries);
-                if (@hasDecl(BackendType, "recordBulkAppendFallbackNonBulk")) self.backend.recordBulkAppendFallbackNonBulk(entries);
-                try self.drainBulkAppendsToMutable();
-                return false;
-            }
-            if (!@hasDecl(BackendType, "ingestSortedState") or !@hasDecl(BackendType, "shouldDirectIngestBulkState")) {
-                if (@hasDecl(BackendType, "recordBulkAppendAttempt")) self.backend.recordBulkAppendAttempt(entries);
-                if (@hasDecl(BackendType, "recordBulkAppendFallbackUnsupported")) self.backend.recordBulkAppendFallbackUnsupported(entries);
-                try self.drainBulkAppendsToMutable();
-                return false;
-            }
-            const can_queue_pending_immutable = @hasDecl(BackendType, "canQueueDirectBulkStateWithPendingImmutable") and
-                self.backend.canQueueDirectBulkStateWithPendingImmutable();
-            if ((self.backend.mutable.entryCount() != 0 or
-                (self.backend.activeImmutableMemtableCount() != 0 and !can_queue_pending_immutable)) and
-                @hasDecl(BackendType, "drainMutableBeforeBulkAppendDirectIngest"))
-            {
-                if (!try self.backend.drainMutableBeforeBulkAppendDirectIngest()) {
-                    if (@hasDecl(BackendType, "recordBulkAppendAttempt")) self.backend.recordBulkAppendAttempt(entries);
-                    if (@hasDecl(BackendType, "recordBulkAppendFallbackBackendPending")) self.backend.recordBulkAppendFallbackBackendPending(entries);
-                    try self.drainBulkAppendsToMutable();
-                    return false;
-                }
-            }
-            if (self.backend.mutable.entryCount() != 0 or
-                (self.backend.activeImmutableMemtableCount() != 0 and !can_queue_pending_immutable))
-            {
-                if (@hasDecl(BackendType, "recordBulkAppendAttempt")) self.backend.recordBulkAppendAttempt(entries);
-                if (@hasDecl(BackendType, "recordBulkAppendFallbackBackendPending")) self.backend.recordBulkAppendFallbackBackendPending(entries);
-                try self.drainBulkAppendsToMutable();
-                return false;
-            }
-            if (self.mutable.entryCount() > 0) {
-                try self.drainBulkAppendsToMutable();
-                return false;
-            }
-            if (@hasDecl(BackendType, "recordBulkAppendAttempt")) self.backend.recordBulkAppendAttempt(entries);
-
-            const duplicate_check_start_ns = platform_time.monotonicNs();
-            if (self.bulk_index.entries.count() != entries) {
-                if (@hasDecl(BackendType, "recordBulkAppendFallbackDuplicateKeys")) self.backend.recordBulkAppendFallbackDuplicateKeys(entries, elapsedNs(duplicate_check_start_ns));
-                try self.drainBulkAppendsToMutable();
-                return false;
-            }
-
-            const sort_start_ns = platform_time.monotonicNs();
-            state_mod.sortStateEntries(&self.bulk_appends);
-            const sort_ns = elapsedNs(sort_start_ns);
-            std.debug.assert(bulkStateEntriesAreUnique(&self.bulk_appends));
-            if (!self.backend.shouldDirectIngestBulkState(&self.bulk_appends)) {
-                if (@hasDecl(BackendType, "recordBulkAppendFallbackBelowThreshold")) self.backend.recordBulkAppendFallbackBelowThreshold(entries, sort_ns);
-                try self.drainBulkAppendsToMutable();
-                return false;
-            }
-
-            try enforceSortedWriteAdmission(self.backend, &self.bulk_appends);
-            if (@hasDecl(BackendType, "appendWalForState")) try self.backend.appendWalForState(&self.bulk_appends);
-            errdefer if (@hasDecl(BackendType, "fenceFailedBulkWal")) self.backend.fenceFailedBulkWal();
-            const queued = if (@hasDecl(BackendType, "enqueueOwnedSortedStateForFlush"))
-                try self.backend.enqueueOwnedSortedStateForFlush(&self.bulk_appends)
-            else
-                false;
-            if (!queued and @hasDecl(BackendType, "ingestOwnedSortedState")) {
-                try self.backend.ingestOwnedSortedState(&self.bulk_appends);
-            } else if (!queued) {
-                try self.backend.ingestSortedState(&self.bulk_appends);
-            }
-            if (@hasDecl(BackendType, "recordBulkAppendSuccess")) self.backend.recordBulkAppendSuccess(entries, sort_ns);
-            self.bulk_appends.deinit(self.allocator);
-            self.bulk_appends = .{};
-            return true;
-        }
-
-        fn bulkStateEntriesAreUnique(state: *const State) bool {
-            if (state.entryCount() <= 1) return true;
-            var cursor: State.EntryCursor = .{};
-            var previous = cursor.at(state, 0);
-            for (1..state.entryCount()) |i| {
-                const entry = cursor.at(state, i);
-                if (compareEntryTo(previous, state_mod.namespaceOf(entry), entry.key) == .eq) return false;
-                previous = entry;
-            }
-            return true;
-        }
-
         fn tryCommitDirectBulkIngest(self: *@This()) !bool {
             if (self.batch_options.mode != .bulk_ingest) return false;
             const entries = self.mutable.entryCount();
@@ -9639,17 +9634,13 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
             if ((self.backend.mutable.entryCount() != 0 or self.backend.activeImmutableMemtableCount() != 0) and
                 @hasDecl(BackendType, "shouldDrainMutableBeforeDirectBulkIngest") and
                 self.backend.shouldDrainMutableBeforeDirectBulkIngest(&self.mutable) and
-                @hasDecl(BackendType, "directIngestCombinedMutable"))
+                @hasDecl(BackendType, "tryCommitCombinedBulkIngest"))
             {
                 try enforceMutableWriteAdmission(self.backend, &self.mutable);
-                if (@hasDecl(BackendType, "appendWalForMutable")) try self.backend.appendWalForMutable(&self.mutable);
-                errdefer if (@hasDecl(BackendType, "fenceFailedBulkWal")) self.backend.fenceFailedBulkWal();
-                const sort_start_ns = platform_time.monotonicNs();
-                if (!try self.backend.directIngestCombinedMutable(&self.mutable)) {
+                if (!try self.backend.tryCommitCombinedBulkIngest(&self.mutable)) {
                     if (@hasDecl(BackendType, "recordDirectBulkIngestFallbackBackendMutable")) self.backend.recordDirectBulkIngestFallbackBackendMutable();
                     return false;
                 }
-                if (@hasDecl(BackendType, "recordDirectBulkIngestSuccess")) self.backend.recordDirectBulkIngestSuccess(entries, elapsedNs(sort_start_ns));
                 notePotentialMaintenanceDebtLocked(self.backend);
                 return true;
             }
@@ -9663,7 +9654,10 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
                     return false;
                 }
                 try enforceMutableWriteAdmission(self.backend, &self.mutable);
-                if (@hasDecl(BackendType, "appendWalForMutable")) try self.backend.appendWalForMutable(&self.mutable);
+                if (!try tryAppendDirectBulkWal(self.backend, &self.mutable)) {
+                    if (@hasDecl(BackendType, "recordDirectBulkIngestFallbackBackendMutable")) self.backend.recordDirectBulkIngestFallbackBackendMutable();
+                    return false;
+                }
                 errdefer if (@hasDecl(BackendType, "fenceFailedBulkWal")) self.backend.fenceFailedBulkWal();
                 const sort_start_ns = platform_time.monotonicNs();
                 var sorted = try self.mutable.toStateMove(self.allocator);

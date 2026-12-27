@@ -24,6 +24,8 @@ test {
     _ = @import("antfly_local_sources").storage_db_query_search_exec;
     _ = @import("antfly_local_sources").search_search;
     _ = @import("antfly_local_sources").sql_document_row;
+    _ = @import("antfly_local_sources").sql_pgcrypto_value;
+    _ = @import("antfly_local_sources").sql_scalar;
     _ = @import("antfly_local_sources").storage_document_mutation_revision;
     _ = @import("antfly_local_sources").storage_conditional_source;
     _ = @import("antfly_local_sources").storage_logical_source;

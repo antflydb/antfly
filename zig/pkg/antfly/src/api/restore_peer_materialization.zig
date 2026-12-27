@@ -62,7 +62,7 @@ fn save(alloc: std.mem.Allocator, io: std.Io, root: []const u8, receipt: Receipt
     try fs.syncDirPortable(io, root);
 }
 
-pub fn step(alloc: std.mem.Allocator, io: std.Io, source: contract.Source, scope: staging.Scope, owner_range: @import("antfly_local_sources").storage_docstore.ByteRange, root: []const u8, chunk: ?transfer.ReadResponse, cancellation: Cancellation, byte_budget: usize) !Result {
+pub fn step(alloc: std.mem.Allocator, io: std.Io, source: contract.Source, scope: staging.Scope, owner_range: @import("antfly_local_sources").storage_docstore.ByteRange, root: []const u8, chunk: ?transfer.ReadResponse, protection: ?@import("antfly_local_sources").common_directory_key.Managed, cancellation: Cancellation, byte_budget: usize) !Result {
     try cancellation.check();
     const descriptor = source.peer_descriptor orelse return error.RestoreSourceProofMissing;
     try contract.validatePeerSource(source, scope, descriptor);
@@ -78,39 +78,44 @@ pub fn step(alloc: std.mem.Allocator, io: std.Io, source: contract.Source, scope
     defer if (raw) |bytes| alloc.free(bytes);
     var receipt: Receipt = .{ .scope = scope.digest(), .certificate = try descriptor.certificate.digest(), .total = descriptor.total_bytes };
     if (raw) |bytes| receipt = try Receipt.decode(bytes, receipt);
-    const artifact_path = try std.fmt.allocPrint(alloc, "{s}/source.afb", .{root});
-    defer alloc.free(artifact_path);
-    const artifact = try fs.createFilePortable(io, artifact_path, .{ .read = true, .truncate = false });
-    defer artifact.close(io);
-    const size = (try artifact.stat(io)).size;
-    if (size < receipt.next or size > receipt.total) return error.InvalidRestoreSourceCheckpoint;
+    var artifact = try @import("restore_spool.zig").Spool.open(alloc, io, root, receipt.total, protection);
+    defer artifact.deinit();
+    const size = (try artifact.file.stat(io)).size;
+    if (size < try artifact.physicalSize(receipt.next) or size > try artifact.physicalSize(receipt.total)) return error.InvalidRestoreSourceCheckpoint;
+    const reader = artifact.reader();
     if (chunk) |incoming| {
         const count = std.base64.standard.Decoder.calcSizeForSlice(incoming.data_base64) catch return error.SourceSnapshotCorrupt;
         if (incoming.offset >= receipt.total or incoming.offset % transfer.max_chunk_bytes != 0 or count != @min(transfer.max_chunk_bytes, receipt.total - incoming.offset) or count > byte_budget) return error.InvalidSourceSnapshot;
         if (incoming.offset > receipt.next) return error.SourceSnapshotIncomplete;
         const data = try alloc.alloc(u8, count);
-        defer alloc.free(data);
+        defer {
+            if (artifact.cipher != null) std.crypto.secureZero(u8, data);
+            alloc.free(data);
+        }
         std.base64.standard.Decoder.decode(data, incoming.data_base64) catch return error.SourceSnapshotCorrupt;
         if (!std.mem.eql(u8, &transfer.checksum(data), &incoming.digest)) return error.SourceSnapshotCorrupt;
         if (incoming.offset < receipt.next) {
             const prior = try alloc.alloc(u8, count);
-            defer alloc.free(prior);
-            if (try artifact.readPositionalAll(io, prior, incoming.offset) != prior.len or !std.mem.eql(u8, prior, data)) return error.SourceSnapshotCorrupt;
+            defer {
+                if (artifact.cipher != null) std.crypto.secureZero(u8, prior);
+                alloc.free(prior);
+            }
+            if (try reader.readAt(prior, incoming.offset) != prior.len or !std.mem.eql(u8, prior, data)) return error.SourceSnapshotCorrupt;
         } else {
-            try artifact.writePositionalAll(io, data, incoming.offset);
+            _ = try artifact.append(incoming.offset, data, &.{});
             receipt.next += count;
             // A failed previous receipt may leave an unacknowledged suffix.
             // Never preallocate the claimed artifact length.
-            try artifact.setLength(io, receipt.next);
-            try artifact.sync(io);
+            try artifact.file.setLength(io, try artifact.physicalSize(receipt.next));
+            try artifact.file.sync(io);
             try cancellation.check();
             try save(alloc, io, root, receipt);
         }
         return .{ .complete = false, .next_offset = receipt.next };
     }
     if (receipt.next != receipt.total) return .{ .complete = false, .next_offset = receipt.next };
-    if (size != receipt.total) return error.InvalidRestoreSourceCheckpoint;
-    const verified = try @import("antfly_local_sources").storage_portable_source_verifier.step(alloc, io, artifact, root, scope.digest(), descriptor.certificate, cancellation, .{ .bytes = @min(byte_budget, transfer.max_chunk_bytes) });
+    if (size != try artifact.physicalSize(receipt.total)) return error.InvalidRestoreSourceCheckpoint;
+    const verified = try @import("antfly_local_sources").storage_portable_source_verifier.stepReader(alloc, &reader, root, scope.digest(), descriptor.certificate, cancellation, .{ .bytes = @min(byte_budget, transfer.max_chunk_bytes) }, if (artifact.cipher) |*cipher| cipher else null);
     if (!verified.complete) return .{ .complete = false, .next_offset = receipt.next };
-    return .{ .complete = try @import("restore_materialization.zig").stepPortableDecoder(alloc, io, artifact, source.artifact, scope, owner_range, root, cancellation), .next_offset = receipt.next };
+    return .{ .complete = try @import("restore_materialization.zig").stepPortableDecoder(alloc, io, reader, source.artifact, scope, owner_range, root, protection, cancellation), .next_offset = receipt.next };
 }

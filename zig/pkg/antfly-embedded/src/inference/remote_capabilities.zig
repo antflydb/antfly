@@ -211,6 +211,7 @@ pub fn generationHasMedia(messages: anytype) bool {
 
 pub const parent_request_id_header = "X-Antfly-Parent-Request-ID";
 pub const model_activation_header = "X-Antfly-Model-Activation";
+const startup_retry_header = "X-Antfly-Inference-Startup-Retry";
 const capability_wait_poll_ns: u64 = 25 * std.time.ns_per_ms;
 const capability_catalog_response_bytes: usize = 4 << 20;
 pub const capability_token_header = "X-Antfly-Capability-Token";
@@ -323,7 +324,44 @@ const CapabilityFlight = struct {
     }
 };
 
+/// Borrowed only during foreground discovery. A refused HTTP attempt belongs
+/// to this caller, never to a cached endpoint result or another waiter.
+pub const DiscoveryAdmission = struct {
+    context: *const anyopaque,
+    check_fn: *const fn (*const anyopaque) anyerror!void,
+    failure: ?anyerror = null,
+
+    /// Borrow the provider admission guard without reserving an inference
+    /// quota for a catalog request. The guard must outlive the lookup.
+    pub fn fromGuard(guard: anytype) DiscoveryAdmission {
+        const Adapter = struct {
+            fn check(ptr: *const anyopaque) !void {
+                const borrowed: @TypeOf(guard) = @ptrCast(@alignCast(ptr));
+                try borrowed.revalidate();
+            }
+        };
+        return .{ .context = guard, .check_fn = Adapter.check };
+    }
+
+    fn before(ptr: *anyopaque, _: httpx.AttemptObserver.Context) !void {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        try self.revalidate();
+    }
+
+    fn revalidate(self: *@This()) !void {
+        if (self.failure) |err| return err;
+        self.check_fn(self.context) catch |err| {
+            self.failure = err;
+            return err;
+        };
+    }
+
+    fn after(_: *anyopaque, _: ?*const httpx.Response) void {}
+};
+
 pub const WaitContext = struct {
+    admission: ?*DiscoveryAdmission = null,
+
     retry_not_before_ns: ?*u64 = null,
     deadline_ns: ?u64 = null,
     cancellation: CancellationToken = .none,
@@ -331,7 +369,13 @@ pub const WaitContext = struct {
     refresh_in_background: bool = false,
     passive_refresh: bool = false,
 
+    fn observer(self: @This()) ?httpx.AttemptObserver {
+        const guard = self.admission orelse return null;
+        return .{ .ptr = guard, .before = DiscoveryAdmission.before, .after = DiscoveryAdmission.after };
+    }
+
     fn check(self: @This(), now_ns: u64) !void {
+        if (self.admission) |guard| if (guard.failure) |err| return err;
         try self.cancellation.check();
         if (self.deadline_ns) |deadline| if (now_ns >= deadline) return error.Timeout;
     }
@@ -433,9 +477,27 @@ pub const Cache = struct {
         headers: []const [2][]const u8,
         supplied_context: WaitContext,
     ) !CapabilityLease {
+        if (supplied_context.admission) |guard| try guard.revalidate();
+        const result = self.lookupLease(http, inference_url, model, operation, headers, supplied_context);
+        // Include cache hits and waiters that did not send a request.
+        if (supplied_context.admission) |guard| try guard.revalidate();
+        return result;
+    }
+
+    fn lookupLease(
+        self: *Cache,
+        http: *httpx.Client,
+        inference_url: []const u8,
+        model: []const u8,
+        operation: work.Operation,
+        headers: []const [2][]const u8,
+        supplied_context: WaitContext,
+    ) !CapabilityLease {
         // A caller without an explicit deadline still owns one bounded cold-start
         // flight. Inference-only timeouts are established after this phase.
         var wait_context = supplied_context;
+        // Background workers cannot borrow the caller's authorization.
+        if (wait_context.admission != null) wait_context.refresh_in_background = false;
         if (wait_context.deadline_ns == null)
             wait_context.deadline_ns = monotonicNowNs(self.io) +| capability_activation_timeout_ns;
         const key = try capabilityCacheKeyAlloc(self.alloc, inference_url, model, operation, headers);
@@ -562,6 +624,17 @@ pub const Cache = struct {
                 key,
                 discovery_context,
             );
+            if (wait_context.admission) |guard| if (guard.failure) |denial| {
+                // Never interpret an authorization error as a response from
+                // the catalog, even if their error names coincide.
+                self.mutex.lockUncancelable(self.io);
+                flight.err = error.CapabilityDiscoveryOwnerAbandoned;
+                flight.done = true;
+                flight.ready.set(self.io);
+                self.releaseFlightLocked(flight);
+                self.mutex.unlock(self.io);
+                return denial;
+            };
             if (discovered) |value| {
                 const owner_context_error: ?anyerror = blk: {
                     wait_context.check(monotonicNowNs(self.io)) catch |err| break :blk err;
@@ -649,7 +722,7 @@ pub const Cache = struct {
                     err,
                 );
                 if (owner_context_error == null and completion.err != null and
-                    (err == error.RemoteCapabilityDiscoveryTransient or err == error.RemoteCapabilitySelectorAbsent or err == error.InferenceDiscoveryRequiresExactGeometry or err == error.InferenceDiscoveryRequiresJsonTransport or err == error.InferenceDiscoveryShapeRejected))
+                    (err == error.InferenceCapacityUnavailable or err == error.RemoteCapabilityDiscoveryTransient or err == error.RemoteCapabilitySelectorAbsent or err == error.InferenceDiscoveryRequiresExactGeometry or err == error.InferenceDiscoveryRequiresJsonTransport or err == error.InferenceDiscoveryShapeRejected))
                 {
                     // A failed cold flight has no lease to defer. Remember its
                     // cooldown in the same bounded cache as positive entries.
@@ -800,6 +873,7 @@ pub const Cache = struct {
             headers,
             context,
         ) catch |err| {
+            if (context.admission) |guard| if (guard.failure) |denial| return denial;
             if (err != error.InferenceCapabilitiesStale) return err;
             // Revoke before retrying. If rediscovery then hits a transient
             // outage, classifyFailedDiscovery must not resurrect the tuple the
@@ -1762,8 +1836,20 @@ fn loadMissingModelInstance(
     };
     const body = try std.json.Stringify.valueAlloc(alloc, .{ .model = model, .task = kind }, .{});
     defer alloc.free(body);
+    // A reader can defer on a cold pool. A warm model load still owns
+    // the full activation deadline. Keep discovery GETs and legacy tasks unchanged.
+    var activation_headers: std.ArrayList([2][]const u8) = .empty;
+    defer activation_headers.deinit(alloc);
+    if (operation.task() == .read) {
+        try activation_headers.ensureTotalCapacity(alloc, headers.len + 1);
+        for (headers) |header| {
+            if (!std.ascii.eqlIgnoreCase(header[0], startup_retry_header)) activation_headers.appendAssumeCapacity(header);
+        }
+        activation_headers.appendAssumeCapacity(.{ startup_retry_header, "true" });
+    }
     var response = http.post(url, .{
-        .headers = headers,
+        .attempt_observer = context.observer(),
+        .headers = if (operation.task() == .read) activation_headers.items else headers,
         .json = body,
         .max_retries = 0,
         .follow_redirects = false,
@@ -1780,7 +1866,7 @@ fn loadMissingModelInstance(
     if (response.ok()) return true;
     if (response.status.code == 404 or response.status.code == 405 or response.status.code == 501) return false;
     const failure = modelInstanceStatusError(alloc, response.status.code, response.body orelse "");
-    if (failure == error.RemoteCapabilityDiscoveryTransient) recordDiscoveryRetryHint(alloc, io, response, context);
+    if (failure == error.RemoteCapabilityDiscoveryTransient or failure == error.InferenceCapacityUnavailable) recordDiscoveryRetryHint(alloc, io, response, context);
     return failure;
 }
 
@@ -1798,6 +1884,8 @@ fn modelInstanceStatusError(alloc: std.mem.Allocator, status: u16, body: []const
     defer parsed.deinit();
     if (parsed.value.retryable) |retryable| {
         if (!retryable) return error.RemoteCapabilityDiscoveryRejected;
+        if (status == 503 and body.len <= 4096 and std.mem.eql(u8, parsed.value.@"error" orelse "", "INFERENCE_STARTING"))
+            return error.InferenceCapacityUnavailable;
         if (status == 409 and std.mem.eql(u8, parsed.value.@"error" orelse "", "INSTANCE_EVICTED"))
             return error.RemoteCapabilityDiscoveryTransient;
     }
@@ -1853,6 +1941,7 @@ fn discoverWithContextOnce(
     defer alloc.free(scoped_url);
     const url = scoped_url;
     var options: httpx.RequestOptions = .{
+        .attempt_observer = context.observer(),
         .follow_redirects = false,
         .headers = headers,
         .timeout_ms = timeout_ms,
@@ -2605,6 +2694,43 @@ test "remote decoded pixel budgets retain wire width independently of pointer si
     try std.testing.expectError(error.InvalidInferenceCapabilities, parseResolvedBatchCapabilities(parsed.value, 2));
 }
 
+test "discovery admission protects cached leases and abandons denied refreshes" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var cache = Cache.init(a, io);
+    defer cache.deinit();
+    var http = httpx.Client.init(a, io);
+    defer http.deinit();
+    const url = "http://127.0.0.1:1";
+    const key = try capabilityCacheKeyAlloc(a, url, "model", .generate, &.{});
+    defer a.free(key);
+    const Gate = struct {
+        checks: usize = 0,
+        fn check(ptr: *const anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+            self.checks += 1;
+            // The initial check succeeds. Refuse either the release of a
+            // cache hit or the first physical request on an expired hit.
+            if (self.checks == 2) return error.Forbidden;
+        }
+    };
+    for ([_]bool{ false, true }) |expired| {
+        try cache.admitLocked(key, null, null, null, monotonicNowNs(io));
+        if (expired) cache.entries.getPtr(key).?.expires_at_ns = 0;
+        var gate = Gate{};
+        var admission = DiscoveryAdmission{ .context = &gate, .check_fn = Gate.check };
+        try std.testing.expectError(error.Forbidden, cache.getOrDiscoverLeaseWithContext(&http, url, "model", .generate, &.{}, .{
+            .admission = &admission,
+            .refresh_in_background = true,
+        }));
+        try std.testing.expectEqual(@as(usize, 2), gate.checks);
+        try std.testing.expectEqual(@as(usize, 0), cache.flights.count());
+        const retained = cache.entries.get(key) orelse return error.MissingCapability;
+        try std.testing.expect(retained.cold_failure == null);
+        try std.testing.expectEqual(@as(u64, 0), retained.refresh_not_before_ns);
+    }
+}
+
 pub fn testExecutionLeaseRevocationIdentity() !void {
     const a = std.testing.allocator;
     var cache = Cache.init(a, std.Options.debug_io);
@@ -2713,6 +2839,9 @@ const activation_test_catalog =
 
 fn expectActivationCredential(request: httpx.testing_mod.RequestInfo) !void {
     try std.testing.expectEqualStrings("Bearer reader-test", request.header("Authorization") orelse return error.MissingHeader);
+    if (request.method == .POST) {
+        try std.testing.expectEqualStrings("true", request.header(startup_retry_header) orelse return error.MissingHeader);
+    } else try std.testing.expect(request.header(startup_retry_header) == null);
     if (request.method == .POST) {
         try std.testing.expectEqualStrings("operation=read", request.query);
         const parsed = try std.json.parseFromSlice(struct { model: []const u8, task: []const u8 }, std.testing.allocator, request.body, .{});
@@ -2905,6 +3034,15 @@ test "remote Antfly discovery never activates without execution opt in and propa
             },
         }
     }
+}
+
+test "reader activation keeps observed startup separate from execution and arbitrary 503s" {
+    const a = std.testing.allocator;
+    const body = "{\"error\":\"INFERENCE_STARTING\",\"phase\":\"waiting_for_gpu_capacity\",\"retryable\":true}";
+    try std.testing.expectEqual(error.InferenceCapacityUnavailable, modelInstanceStatusError(a, 503, body));
+    try std.testing.expectEqual(error.InferenceEndpointAccessDenied, modelInstanceStatusError(a, 403, body));
+    try std.testing.expectEqual(error.RemoteCapabilityDiscoveryTransient, modelInstanceStatusError(a, 503, "{\"error\":\"INFERENCE_STARTING\"}"));
+    try std.testing.expectEqual(error.RemoteCapabilityDiscoveryRejected, modelInstanceStatusError(a, 503, "{\"error\":\"INFERENCE_STARTING\",\"retryable\":false}"));
 }
 
 test "model activation preserves the instance eviction retry contract without weakening rejections" {

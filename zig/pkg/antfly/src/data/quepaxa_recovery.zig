@@ -17,7 +17,7 @@
 //! A pass may block on a participant, so it holds no consensus mutex during
 //! dispatch. Every coordinator mutation must still win the next authorized slot.
 const std = @import("std");
-const writes = @import("../api/table_writes.zig");
+const writes = @import("antfly_source_root").antfly_sources.table_writes;
 const recovery = @import("../storage/server_transaction_recovery.zig");
 const types = @import("antfly_local_sources").storage_db_types;
 const txn = @import("../api/distributed_txn.zig");

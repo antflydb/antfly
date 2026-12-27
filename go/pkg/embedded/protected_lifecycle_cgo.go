@@ -1,0 +1,149 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//go:build cgo
+
+package embedded
+
+/*
+#include "antfly.h"
+*/
+import "C"
+
+import (
+	"strings"
+	"unsafe"
+)
+
+// Borrow the operator credential for one synchronous call. Neither a table
+// nor a request JSON document holds the secret across retries.
+func (t *ProtectedTable) operatorJSON(secret []byte, call func(*C.antfly_db, C.antfly_slice, C.antfly_slice, *C.antfly_buffer) C.antfly_error_code) ([]byte, error) {
+	if t == nil {
+		return nil, InvalidArgument
+	}
+	return t.db.readBuffer(func(handle unsafe.Pointer, out *C.antfly_buffer) C.antfly_error_code {
+		return call((*C.antfly_db)(handle), borrowInput([]byte(t.name)), borrowInput(secret), out)
+	})
+}
+
+// KeyDependenciesJSON reauthenticates the active file and field envelopes
+// and reports their key descriptors. Check retired generations separately.
+func (t *ProtectedTable) KeyDependenciesJSON(operatorSecret []byte) ([]byte, error) {
+	return t.operatorJSON(operatorSecret, func(db *C.antfly_db, name, secret C.antfly_slice, out *C.antfly_buffer) C.antfly_error_code {
+		return C.antfly_db_protected_key_dependencies(db, name, secret, out)
+	})
+}
+
+// RetiredKeyDependenciesJSON authenticates a retained generation and reports
+// its file and field key descriptors in the same format as KeyDependenciesJSON.
+// Pass the generation suffix from FileInventoryJSON, or "" for the original file.
+func (t *ProtectedTable) RetiredKeyDependenciesJSON(operatorSecret []byte, suffix string) ([]byte, error) {
+	return t.operatorJSON(operatorSecret, func(db *C.antfly_db, name, secret C.antfly_slice, out *C.antfly_buffer) C.antfly_error_code {
+		return C.antfly_db_protected_retired_key_dependencies(db, name, secret, borrowInput([]byte(suffix)), out)
+	})
+}
+
+// FileInventoryJSON compares catalog generations to local files on the writer.
+func (t *ProtectedTable) FileInventoryJSON(operatorSecret []byte) ([]byte, error) {
+	return t.operatorJSON(operatorSecret, func(db *C.antfly_db, name, secret C.antfly_slice, out *C.antfly_buffer) C.antfly_error_code {
+		return C.antfly_db_protected_inventory_files(db, name, secret, out)
+	})
+}
+
+// VerifyRetiredFile authenticates a predecessor with its historical keys.
+// An empty suffix selects the original generation.
+func (t *ProtectedTable) VerifyRetiredFile(operatorSecret []byte, suffix string) error {
+	if t == nil {
+		return InvalidArgument
+	}
+	return t.db.withInput(operatorSecret, func(handle unsafe.Pointer, secret C.antfly_slice) C.antfly_error_code {
+		return C.antfly_db_protected_verify_retired_file((*C.antfly_db)(handle), borrowInput([]byte(t.name)), secret, borrowInput([]byte(suffix)))
+	})
+}
+
+// ReclaimRetiredFileJSON removes an idle predecessor using the raw 32-byte
+// envelope digest from cutover. Only cancelled rewraps accept an empty digest.
+// The JSON boolean is false if the file was already absent.
+func (t *ProtectedTable) ReclaimRetiredFileJSON(operatorSecret []byte, suffix string, envelopeSHA256 []byte) ([]byte, error) {
+	return t.operatorJSON(operatorSecret, func(db *C.antfly_db, name, secret C.antfly_slice, out *C.antfly_buffer) C.antfly_error_code {
+		return C.antfly_db_protected_reclaim_retired_file(db, name, secret, borrowInput([]byte(suffix)), borrowInput(envelopeSHA256), out)
+	})
+}
+
+// RewrapKeyJSON changes a wrapping key and returns a JSON boolean indicating
+// whether it changed. Supply scope ("file" or "field") and key_id. Retry a
+// file rewrap with the same key ID or set cancel to true before cutover.
+func (t *ProtectedTable) RewrapKeyJSON(operatorSecret, requestJSON []byte) ([]byte, error) {
+	return t.operatorJSON(operatorSecret, func(db *C.antfly_db, name, secret C.antfly_slice, out *C.antfly_buffer) C.antfly_error_code {
+		return C.antfly_db_protected_rewrap_key(db, name, secret, borrowInput(requestJSON), out)
+	})
+}
+
+// RekeyFieldJSON advances a bounded field data-key replacement. Supply
+// operation_id, expected_file_id, file_key_id and field_key_id. Keep these
+// identities stable across calls. Use max_rows to bound each copy step.
+func (t *ProtectedTable) RekeyFieldJSON(operatorSecret, requestJSON []byte) ([]byte, error) {
+	return t.operatorJSON(operatorSecret, func(db *C.antfly_db, name, secret C.antfly_slice, out *C.antfly_buffer) C.antfly_error_code {
+		return C.antfly_db_protected_rekey_field(db, name, secret, borrowInput(requestJSON), out)
+	})
+}
+
+// StagePlaintextJSON verifies and reserves a new table from a detached
+// plaintext Lite file or .afb archive without publishing it. Pass the trusted
+// 64-digit SHA-256 hex digest. The receipt includes the candidate file_id.
+func (t *ProtectedTable) StagePlaintextJSON(operatorSecret, schemaJSON []byte, sourcePath, sourceSHA256 string) ([]byte, error) {
+	return t.importPlaintextJSON(operatorSecret, schemaJSON, sourcePath, sourceSHA256, true)
+}
+
+// MigratePlaintextJSON imports and publishes a new table, preserving the
+// plaintext source. To resume an interrupted or staged import, supply the
+// same schema, path and trusted SHA-256 hex digest.
+func (t *ProtectedTable) MigratePlaintextJSON(operatorSecret, schemaJSON []byte, sourcePath, sourceSHA256 string) ([]byte, error) {
+	return t.importPlaintextJSON(operatorSecret, schemaJSON, sourcePath, sourceSHA256, false)
+}
+
+func (t *ProtectedTable) importPlaintextJSON(operatorSecret, schemaJSON []byte, sourcePath, sourceSHA256 string, stageOnly bool) ([]byte, error) {
+	if strings.IndexByte(sourcePath, 0) >= 0 {
+		return nil, InvalidArgument
+	}
+	return t.operatorJSON(operatorSecret, func(db *C.antfly_db, name, secret C.antfly_slice, out *C.antfly_buffer) C.antfly_error_code {
+		schema := borrowInput(schemaJSON)
+		path := borrowInput([]byte(sourcePath))
+		digest := borrowInput([]byte(sourceSHA256))
+		if stageOnly {
+			return C.antfly_db_protected_stage_plaintext(db, name, secret, schema, path, digest, out)
+		}
+		return C.antfly_db_protected_migrate_plaintext(db, name, secret, schema, path, digest, out)
+	})
+}
+
+// PendingProtectedMigrationsJSON lists unpublished migration reservations,
+// including those awaiting keys.
+func (db *DB) PendingProtectedMigrationsJSON(operatorSecret []byte) ([]byte, error) {
+	return db.readBuffer(func(handle unsafe.Pointer, out *C.antfly_buffer) C.antfly_error_code {
+		return C.antfly_db_protected_pending_migrations((*C.antfly_db)(handle), borrowInput(operatorSecret), out)
+	})
+}
+
+// CancelPlaintextCopy cancels an incomplete migration by its 32-digit
+// hexadecimal candidate file ID. Verified copies cannot be cancelled.
+func (t *ProtectedTable) CancelPlaintextCopy(operatorSecret []byte, fileID string) error {
+	if t == nil {
+		return InvalidArgument
+	}
+	return t.db.withInput(operatorSecret, func(handle unsafe.Pointer, secret C.antfly_slice) C.antfly_error_code {
+		return C.antfly_db_protected_cancel_plaintext_copy((*C.antfly_db)(handle), borrowInput([]byte(t.name)), secret, borrowInput([]byte(fileID)))
+	})
+}

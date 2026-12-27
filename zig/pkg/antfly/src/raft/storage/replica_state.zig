@@ -20,7 +20,7 @@ const threaded_io_limits = @import("antfly_runtime_fs").threaded_io_limits;
 const raft_engine = @import("raft_engine");
 const storage_mod = @import("mod.zig");
 const snapshot_payload_store = @import("snapshot_payload_store.zig");
-const file_snapshot_artifact = @import("file_snapshot_artifact.zig");
+const file_snapshot_artifact = @import("../../replication/file_snapshot_artifact.zig");
 
 const magic: u32 = 0x41524654; // ARFT
 // Version 6 additionally distinguishes state-machine completion from snapshot
@@ -375,8 +375,6 @@ pub const PersistentReplicaState = struct {
 
         var conf_state = try decodeConfState(self.alloc, body, &cursor);
         defer conf_state.deinit(self.alloc);
-        try self.store.setConfState(conf_state);
-
         const has_snapshot = try readBool(body, &cursor);
         if (has_snapshot) {
             const snapshot = try decodeSnapshot(self.alloc, body, &cursor);
@@ -387,6 +385,9 @@ pub const PersistentReplicaState = struct {
             if (snapshot.data.len != 0) return error.InvalidReplicaState;
             try self.store.applySnapshot(metadataOnlySnapshot(snapshot));
         }
+        // Installing the snapshot also installs its older membership.
+        // Restore the separately persisted live configuration last.
+        if (!has_snapshot or conf_state.voters.len != 0) try self.store.setConfState(conf_state);
 
         const compacted_index = try readInt(u64, body, &cursor);
         const compacted_term = try readInt(u64, body, &cursor);
@@ -456,6 +457,7 @@ pub const PersistentReplicaState = struct {
         }
         try std.Io.Dir.rename(std.Io.Dir.cwd(), tmp_path, std.Io.Dir.cwd(), path, self.io());
         try fs_paths.syncDirPortable(self.io(), self.layout.log_dir);
+        @import("../../storage/wal_runtime.zig").recordRaft(buffer.items.len, true);
         self.durable_snapshot = snapshotIdentity(snapshot.metadata);
         if (self.prepared_snapshot_receipt) |receipt| {
             if (std.meta.eql(receipt.identity, self.durable_snapshot)) self.durable_snapshot_receipt = receipt;
@@ -988,6 +990,7 @@ test "persistent replica state persists snapshots across reopen" {
             },
             .hard_state = .{ .current_term = 6, .commit_index = 9 },
         });
+        try state.setConfState(.{ .voters = @constCast(&[_]u64{ 4, 6 }) });
     }
 
     {
@@ -999,6 +1002,8 @@ test "persistent replica state persists snapshots across reopen" {
             var owned = snapshot;
             owned.deinit(std.testing.allocator);
         }
+        try std.testing.expectEqualSlices(u64, &.{ 4, 5 }, snapshot.metadata.conf_state.voters);
+        try std.testing.expectEqualSlices(u64, &.{ 4, 6 }, reopened.store.conf_state.voters);
         try std.testing.expectEqual(@as(u64, 9), snapshot.metadata.index);
         try std.testing.expectEqual(@as(u64, 6), snapshot.metadata.term);
         try std.testing.expectEqualStrings("snap", snapshot.data);

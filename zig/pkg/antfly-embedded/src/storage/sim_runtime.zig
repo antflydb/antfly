@@ -371,6 +371,7 @@ pub const ModeledDevice = struct {
     fail_next_rename_path_contains: ?[]u8 = null,
     fail_next_delete_path_contains: ?[]u8 = null,
     capacity_bytes: ?usize = null,
+    capacity_failure: CapacityFailure = error.InjectedDeviceFull,
 
     pub fn init(alloc: Allocator) ModeledDevice {
         return .{ .alloc = alloc };
@@ -534,10 +535,17 @@ pub const ModeledDevice = struct {
         return self.dropped_syncs_consumed;
     }
 
+    const CapacityFailure = error{ InjectedDeviceFull, NoSpaceLeft, DiskQuota };
+
     pub fn setCapacityBytes(self: *ModeledDevice, capacity: ?usize) void {
+        self.setCapacityFailure(capacity, error.InjectedDeviceFull);
+    }
+
+    pub fn setCapacityFailure(self: *ModeledDevice, capacity: ?usize, failure: CapacityFailure) void {
         self.mutex.lock();
         defer self.mutex.unlock();
         self.capacity_bytes = capacity;
+        self.capacity_failure = failure;
     }
 
     pub fn usedBytes(self: *ModeledDevice) usize {
@@ -947,7 +955,7 @@ pub const ModeledDevice = struct {
         const proposed = used -| old_len +| new_len;
         if (proposed <= capacity) return;
         self.device_full_faults_consumed +|= 1;
-        return error.InjectedDeviceFull;
+        return self.capacity_failure;
     }
 };
 

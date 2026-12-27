@@ -3100,7 +3100,7 @@ test "audio read Vertex runtime credentials reuse tokens across calls and refres
         }
         if (index == 2) {
             const source = try manager.tokenSource(path, vertex_auth_scope);
-            source.cached_token.?.expires_at_s = 0;
+            source.own.cached.?.expires_at_s = 0;
         }
         var response = try transcribeWithConfig(a, &client, cfg, .{ .url = "antfly:resolved-audio" }, options);
         defer deinitResponse(a, &response);

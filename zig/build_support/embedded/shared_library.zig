@@ -30,12 +30,22 @@ pub fn inferenceCompileMaxRss(os: std.Target.Os.Tag, shared: bool, measured_darw
     return (if (os == .macos and measured_darwin) @as(u64, 8) else 12) * gib;
 }
 
+// The server's symbol link is built separately from the stripped C ABI.
+fn nativeLinuxSymbols(host: std.Target, target: std.Target, optimize: std.lang.Optimize, strip: bool) bool {
+    return !strip and optimize == .fast and host.os.tag == .linux and host.cpu.arch == target.cpu.arch and
+        target.os.tag == .linux and target.abi == .gnu;
+}
+
 pub fn nativeInferenceCompileMaxRss(host: std.Target, target: std.Target, profile: struct {
     optimize: std.lang.Optimize,
     inference_optimize: std.lang.Optimize,
     strip: bool,
     sanitize_thread: bool = false,
 }, fallback: u64) u64 {
+    if (nativeLinuxSymbols(host, target, profile.optimize, profile.strip)) {
+        if (target.cpu.arch == .x86_64) return @max(fallback, 14 * 1024 * 1024 * 1024);
+        // ARM64 keeps the larger native fast reservation below.
+    }
     if (profile.inference_optimize == .fast and !profile.sanitize_thread and
         Arm64GnuRelease.matches(host, target, profile.optimize, profile.strip))
         return @max(fallback, Arm64GnuRelease.inference);
@@ -127,6 +137,14 @@ pub fn linuxBaselineCx16(target: std.Target) bool {
 }
 
 pub fn nativeStorageCompileMaxRss(host: std.Target, target: std.Target, optimize: std.lang.Optimize, strip: bool, fallback: u64) u64 {
+    // The Linux to Darwin release with symbols peaked at 32,173,969,408 bytes.
+    if (!strip and optimize == .fast and host.os.tag == .linux and host.cpu.arch == .x86_64 and
+        target.os.tag == .macos and target.cpu.arch == .aarch64)
+        return @max(fallback, 33 * 1024 * 1024 * 1024);
+    if (nativeLinuxSymbols(host, target, optimize, strip)) {
+        if (target.cpu.arch == .x86_64) return @max(fallback, 19 * 1024 * 1024 * 1024);
+        if (target.cpu.arch == .aarch64) return @max(fallback, 34 * 1024 * 1024 * 1024);
+    }
     // Stripped Apple Silicon to Linux musl storage reached 20,788,314,112 bytes.
     if (strip and optimize == .fast and host.os.tag == .macos and host.cpu.arch == .aarch64 and
         target.os.tag == .linux and target.cpu.arch == .aarch64 and target.abi == .musl)
@@ -175,7 +193,8 @@ test "native Linux Debug provider claims cover archive peaks and fit the heavy r
     try std.testing.expect(inference <= 20 * gib);
     try std.testing.expectEqual(12 * gib, nativeInferenceCompileMaxRss(linux, linux, .{ .optimize = .debug, .inference_optimize = .debug, .strip = true }, 12 * gib));
     try std.testing.expectEqual(18 * gib, nativeStorageCompileMaxRss(linux, linux, .debug, true, 16 * gib));
-    try std.testing.expectEqual(16 * gib, nativeStorageCompileMaxRss(linux, linux, .fast, false, 16 * gib));
+    try std.testing.expectEqual(19 * gib, nativeStorageCompileMaxRss(linux, linux, .fast, false, 16 * gib));
+    try std.testing.expectEqual(16 * gib, nativeStorageCompileMaxRss(linux, linux, .safe, false, 16 * gib));
     try std.testing.expectEqual(24 * gib, nativeStorageCompileMaxRss(linux, linux, .debug, false, 24 * gib));
 }
 

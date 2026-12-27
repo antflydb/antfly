@@ -68,6 +68,48 @@ pub fn requiresTruncatePreparation(bytes: []const u8) bool {
     return requiresMarker(bytes, "truncate_preparation");
 }
 
+pub fn requiresRestoreAudienceBindings(bytes: []const u8) bool {
+    return requiresMarker(bytes, "audience_bindings");
+}
+
+pub fn requiresRestoreSingleAudienceBinding(bytes: []const u8) bool {
+    return requiresMarkerProjection(bytes, "audience_bindings", .single_item_array);
+}
+
+pub fn sqlRelationBootDecoderVersion(bytes: []const u8) u16 {
+    const protocol = @import("topology_protocol.zig");
+    return if (requiresMarker(bytes, "sql_binding_mldsa87") or requiresMarker(bytes, "boot_mldsa87")) @import("hybrid_proof.zig").Policy.sql_binding.version() else protocol.sql_relation_persistence_version;
+}
+
+pub fn indexDeliveryDecoderVersion(bytes: []const u8) u16 {
+    const protocol = @import("topology_protocol.zig");
+    return if (requiresMarker(bytes, "@index-delivery")) @import("hybrid_proof.zig").Policy.index_publication.version() else if (requiresQuePaxaIndexDelivery(bytes)) protocol.quepaxa_index_delivery_version else protocol.index_delivery_version;
+}
+
+pub fn indexOwnerAckDecoderVersion(bytes: []const u8) u16 {
+    const protocol = @import("topology_protocol.zig");
+    return if (requiresMarker(bytes, "@index-owner-ack")) @import("hybrid_proof.zig").Policy.index_publication.version() else if (requiresQuePaxaPrefix(bytes)) protocol.quepaxa_index_receipt_version else protocol.index_publication_head_version;
+}
+
+pub fn requiresNativeRestoreMldsa87(bytes: []const u8) bool {
+    return requiresMarker(bytes, "native_restore_mldsa87");
+}
+
+test "restore staging metadata selector finds singleton audience bindings" {
+    for ([_][]const u8{
+        "{}",
+        "{\"audience_bindings\":null}",
+        "{\"audience_bindings\":[]}",
+        "{\"audience_bindings\":[{},{}]}",
+        "{\"schema_json\":\"audience_bindings\",\"other\":[{}]}",
+    }) |legacy| try std.testing.expect(!requiresRestoreSingleAudienceBinding(legacy));
+    for ([_][]const u8{
+        "{\"plan\":{\"audience_bindings\":[{\"source_table\":7,\"target_table\":17}]}}",
+        "{\"audience_\\u0062indings\":[{}]}",
+        "{\"audience_bindings\":[}",
+    }) |current| try std.testing.expect(requiresRestoreSingleAudienceBinding(current));
+}
+
 pub fn requiresCoupledSchemaPolicy(bytes: []const u8) bool {
     return requiresMarker(bytes, "schema_pair") or requiresMarker(bytes, "policy_pair");
 }
@@ -92,6 +134,18 @@ pub fn requiresSequenceRetirement(bytes: []const u8) bool {
 
 pub fn requiresPartitionMembership(bytes: []const u8) bool {
     return requiresMarker(bytes, "partition_membership") or requiresMarker(bytes, "partition_guards") or requiresMarker(bytes, "partition_parent") or requiresMarker(bytes, "partition_birth") or requiresMarker(bytes, "sql_partition");
+}
+
+pub fn requiresQuePaxaSchemaReplay(bytes: []const u8) bool {
+    return requiresMarker(bytes, "quepaxa_replay");
+}
+
+pub fn requiresQuePaxaIndexDelivery(bytes: []const u8) bool {
+    return requiresMarker(bytes, "quepaxa_prefix");
+}
+
+pub fn requiresQuePaxaPrefix(bytes: []const u8) bool {
+    return requiresMarker(bytes, "quepaxa");
 }
 
 pub fn requiresTypeCohort(bytes: []const u8) bool {
@@ -134,6 +188,33 @@ pub fn requiresSqlSubscriptionDdl(bytes: []const u8) bool {
     return requiresMarker(bytes, "sql_subscription_ddl");
 }
 
+pub fn requiresParentBootLoss(bytes: []const u8) bool {
+    return requiresMarker(bytes, "parent_boot_loss");
+}
+
+pub fn requiresRemoteParentLoss(bytes: []const u8) bool {
+    return requiresMarker(bytes, "remote_parent_loss");
+}
+
+pub fn requiresLostInitialChild(bytes: []const u8) bool {
+    return requiresMarker(bytes, "lost_native_boot");
+}
+
+pub fn requiresNativeInitialChild(bytes: []const u8) bool {
+    // A parent and a child receipt are mutually exclusive in InitialCommand.
+    // A null child field is emitted by older parent commands.
+    return requiresMarker(bytes, "native_child_adoption_mldsa87") or
+        (requiresMarker(bytes, "child_receipt") and (requiresMarker(bytes, "native_position") or requiresMarker(bytes, "sql_binding_mldsa87")));
+}
+
+pub fn requiresFkGenerationMldsa87(bytes: []const u8) bool {
+    return requiresMarker(bytes, "fk_generation_mldsa87");
+}
+
+pub fn requiresReplicationReceiptsMldsa87(bytes: []const u8) bool {
+    return requiresMarker(bytes, "source_receipt_mldsa87");
+}
+
 pub fn requiresSqlPreparedPublicationAbortFence(bytes: []const u8) bool {
     return requiresMarker(bytes, "publication_abort_fence") or requiresMarker(bytes, "publication_abort_fences");
 }
@@ -146,6 +227,30 @@ pub fn requiresSqlPreparedCatalogAtomicAdmission(bytes: []const u8) bool {
     return requiresMarker(bytes, "admit") and requiresMarker(bytes, "catalog_participant");
 }
 
+pub fn requiresGraphUnadmittedAbort(bytes: []const u8) bool {
+    return requiresMarker(bytes, "reject_unadmitted_graph");
+}
+
+pub fn requiresGraphRequestReceipt(bytes: []const u8) bool {
+    return requiresMarker(bytes, "graph_request");
+}
+
+pub fn requiresGraphHistoryCompletion(bytes: []const u8) bool {
+    return requiresMarker(bytes, "@graph-commit-kind") and requiresMarker(bytes, "history_completion");
+}
+
+test "graph history requires a graph transaction and retained history" {
+    try std.testing.expect(requiresGraphHistoryCompletion(
+        \\{"admit":{"identity":{"kind":"graph_commit","history_completion":{}}}}
+    ));
+    try std.testing.expect(!requiresGraphHistoryCompletion(
+        \\{"admit":{"identity":{"kind":"session_commit","history_completion":{}}},"table_name":"graph_commit"}
+    ));
+    try std.testing.expect(!requiresGraphHistoryCompletion(
+        \\{"admit":{"identity":{"kind":"graph_commit","history_completion":null}}}
+    ));
+}
+
 pub fn requiresSqlPreparedCatalogCompletion(bytes: []const u8) bool {
     return requiresMarker(bytes, "catalog_complete") or requiresMarker(bytes, "catalog_participant");
 }
@@ -156,6 +261,45 @@ pub fn requiresSqlPreparedPublicationTerminal(bytes: []const u8) bool {
 
 pub fn requiresSqlPreparedPublicationCapture(bytes: []const u8) bool {
     return requiresMarker(bytes, "publication_capture") or requiresMarker(bytes, "publication_capacity") or requiresMarker(bytes, "publication_vote");
+}
+
+pub fn sqlPreparedPublicationDecoder(bytes: []const u8) ?u16 {
+    const protocol = @import("topology_protocol.zig");
+    const required = if (requiresSqlPreparedPublicationAbortFence(bytes))
+        protocol.sql_publication_abort_fence_version
+    else if (requiresSqlPreparedPublicationDecisionJournal(bytes))
+        protocol.sql_publication_slot_version
+    else if (requiresSqlPreparedPublicationTerminal(bytes))
+        protocol.sql_publication_terminal_version
+    else if (requiresSqlPreparedPublicationCapture(bytes))
+        protocol.sql_publication_capture_version
+    else
+        return null;
+    return if (requiresMarker(bytes, "quepaxa_prefix")) protocol.quepaxa_logical_publication_version else required;
+}
+
+pub fn requiresReplicatedSubscriptionDecoder(bytes: []const u8) bool {
+    if (requiresMarker(bytes, "ordered_image") and requiresMarker(bytes, "replication_admit")) return true;
+    return (requiresMarker(bytes, "ordered_image") or requiresMarker(bytes, "quepaxa_prefix")) and
+        (requiresMarker(bytes, "replication_advance") or requiresMarker(bytes, "replication_ack_publish") or requiresMarker(bytes, "replication_checkpoint"));
+}
+
+pub fn requiresSubscriptionCredentialIssuerState(alloc: std.mem.Allocator, bytes: []const u8) !bool {
+    const SubscriptionRecord = struct { source_json: []const u8 = "null" };
+    const record = try std.json.parseFromSlice(SubscriptionRecord, alloc, bytes, .{ .ignore_unknown_fields = true });
+    defer record.deinit();
+    if (std.mem.eql(u8, record.value.source_json, "null")) return false;
+    return requiresMarker(record.value.source_json, "credential_issuer_node");
+}
+
+test "SQL logical replication native catalog checkpoint gates retained credential issuer" {
+    const a = std.testing.allocator;
+    try std.testing.expect(!try requiresSubscriptionCredentialIssuerState(a,
+        \\{"kind":"subscription","source_json":"{\"actor\":{\"credential\":\"session\"}}"}
+    ));
+    try std.testing.expect(try requiresSubscriptionCredentialIssuerState(a,
+        \\{"kind":"subscription","source_json":"{\"actor\":{\"credential\":\"session\",\"credential_issuer_node\":4}}"}
+    ));
 }
 
 pub fn requiresSqlSubscriptionApplyState(bytes: []const u8) bool {
@@ -178,6 +322,22 @@ pub fn requiresSqlSubscriptionApplyDdl(bytes: []const u8) bool {
     return requiresSqlSubscriptionDdl(bytes) and requiresMarker(bytes, "subscription_apply");
 }
 
+pub fn requiresSchemaCommandFence(bytes: []const u8) bool {
+    return requiresMarker(bytes, "schema_command_fence");
+}
+
+pub fn requiresSchemaValidationMldsa87(bytes: []const u8) bool {
+    return requiresMarker(bytes, "schema_validation_mldsa87");
+}
+
+pub fn requiresLogicalCaptureMldsa87(bytes: []const u8) bool {
+    return requiresMarker(bytes, "logical_capture_mldsa87");
+}
+
+pub fn requiresLogicalCollectionMldsa87(bytes: []const u8) bool {
+    return requiresMarker(bytes, "logical_collection_mldsa87");
+}
+
 pub fn requiresSqlPublicationCollection(bytes: []const u8) bool {
     return requiresMarker(bytes, "sql_publication_collection_ack");
 }
@@ -191,8 +351,10 @@ pub fn requiresSqlCollationDdl(bytes: []const u8) bool {
 }
 
 pub const CatalogMarker = enum {
+    quepaxa_prefix,
     sql_subscription_ddl,
     subscription_apply,
+    subscription_credential_issuer,
     sql_publication_slot_control,
     finish_subscription_disable,
     finish_subscription_drop,
@@ -272,6 +434,34 @@ pub fn requiresSqlCatalogJournal(bytes: []const u8) bool {
 
 pub fn requiresSqlCommandFence(bytes: []const u8) bool {
     return requiresMarker(bytes, "command_fence");
+}
+
+pub fn hasNativeInitialFkAdoption(bytes: []const u8) bool {
+    return requiresMarker(bytes, "native_child_adoption");
+}
+
+pub fn hasStoreRootReplacement(bytes: []const u8) bool {
+    return requiresMarker(bytes, "replaces_root");
+}
+
+pub fn hasNativeInitialFkStoreReplacement(bytes: []const u8) bool {
+    return requiresMarker(bytes, "native_child_store_replaced");
+}
+
+pub fn hasNativeInitialFkReplacement(bytes: []const u8) bool {
+    return requiresMarker(bytes, "native_child_replaced");
+}
+
+pub fn hasNativeInitialFkResumed(bytes: []const u8) bool {
+    return requiresMarker(bytes, "native_child_resumed");
+}
+
+pub fn hasNativeInitialFkCancellation(bytes: []const u8) bool {
+    return requiresMarker(bytes, "native_unpublished_cancellation");
+}
+
+pub fn hasNativeInitialFkBinding(bytes: []const u8) bool {
+    return requiresMarker(bytes, "native_child_binding");
 }
 
 pub fn requiresSqlNativeIndex(bytes: []const u8) bool {
@@ -398,14 +588,22 @@ pub fn requiresInitialCounterEffects(bytes: []const u8) bool {
     return requiresMarker(bytes, "counter_effects");
 }
 
+pub fn requiresRetirementRetry(bytes: []const u8) bool {
+    return bytes.len != 0 and requiresMarker(bytes, "retry_generation");
+}
+
 fn requiresMarker(bytes: []const u8, comptime marker: []const u8) bool {
+    return requiresMarkerProjection(bytes, marker, .marker);
+}
+
+fn requiresMarkerProjection(bytes: []const u8, comptime marker: []const u8, comptime projection: Projection) bool {
     if (bytes.len > 64 * 1024 * 1024) return true;
     var buffer: [4096]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&buffer);
     var scanner = std.json.Scanner.initCompleteInput(fixed.allocator(), bytes);
     defer scanner.deinit();
     if ((scanner.peekNextTokenType() catch return true) != .object_begin) return true;
-    if (walk(void, .marker, marker, &scanner, fixed.allocator(), 0) catch return true) return true;
+    if (walk(void, projection, marker, &scanner, fixed.allocator(), 0) catch return true) return true;
     return (scanner.next() catch return true) != .end_of_document;
 }
 
@@ -426,7 +624,7 @@ pub fn validatePublication(comptime Requirements: type, bytes: []const u8) !void
     };
 }
 
-const Projection = enum { marker, validate, newer_readers, document_view_readers };
+const Projection = enum { marker, single_item_array, validate, newer_readers, document_view_readers };
 
 /// Project only authoritative requirement objects; encoded schemas and row
 /// strings are skipped without allocation. Invalid envelopes stay conservative.
@@ -471,20 +669,36 @@ fn walk(comptime Requirements: type, comptime mode: Projection, comptime marker_
             _ = try scanner.next();
             while (try scanner.peekNextTokenType() != .object_end) {
                 const key = try scanner.nextAllocMax(alloc, .alloc_if_needed, 1024);
-                const Marker = enum { none, present, non_null, empty_database, comment_action };
+                const Marker = enum { none, present, non_null, empty_database, literal };
                 const Match = struct {
                     fn keyKind(name: []const u8) Marker {
                         if (comptime std.mem.eql(u8, marker_name, "@sql-notifications")) {
                             inline for (.{ "notification_plan", "notification_control", "notification_generation", "notification_bind", "notification_offer", "notification_ack", "notification_gc" }) |notification| if (std.mem.eql(u8, name, notification)) return .non_null;
                             return .none;
                         }
-                        if (comptime std.mem.eql(u8, marker_name, "@catalog-resource-comments")) return if (std.mem.eql(u8, name, "action")) .comment_action else .none;
+                        if (comptime std.mem.eql(u8, marker_name, "@catalog-resource-comments")) return if (std.mem.eql(u8, name, "action")) .literal else .none;
+                        if (comptime std.mem.eql(u8, marker_name, "@graph-commit-kind")) return if (std.mem.eql(u8, name, "kind")) .literal else .none;
                         if (comptime std.mem.eql(u8, marker_name, "@sql-role-defaults")) {
                             if (std.mem.eql(u8, name, "principal_instance") or std.mem.eql(u8, name, "role_defaults_only") or std.mem.eql(u8, name, "database_id")) return .present;
                             if (std.mem.eql(u8, name, "database")) return .empty_database;
                             return .none;
                         }
-                        return if (std.mem.eql(u8, name, marker_name)) .non_null else .none;
+                        // Presence, even explicit null, requires a decoder that recognizes the key.
+                        if (comptime std.mem.eql(u8, marker_name, "@index-delivery")) {
+                            const family = @import("hybrid_proof.zig").Family;
+                            inline for (comptime std.meta.tags(family).*) |kind| {
+                                if (kind != .index_owner_ack and std.mem.eql(u8, name, kind.property())) return .present;
+                            }
+                            return .none;
+                        }
+                        if (comptime std.mem.eql(u8, marker_name, "@index-owner-ack")) {
+                            inline for (.{ "mldsa87", @import("hybrid_proof.zig").Family.index_owner_ack.property(), "predecessor_pq" }) |key_name| {
+                                if (std.mem.eql(u8, name, key_name)) return .present;
+                            }
+                            return .none;
+                        }
+                        if (!std.mem.eql(u8, name, marker_name)) return .none;
+                        return if (comptime std.mem.eql(u8, marker_name, "sql_binding_mldsa87") or std.mem.eql(u8, marker_name, "boot_mldsa87") or std.mem.eql(u8, marker_name, "logical_collection_mldsa87") or std.mem.eql(u8, marker_name, "logical_capture_mldsa87") or std.mem.eql(u8, marker_name, "schema_validation_mldsa87")) .present else .non_null;
                     }
                 };
                 const marker = switch (key) {
@@ -497,17 +711,18 @@ fn walk(comptime Requirements: type, comptime mode: Projection, comptime marker_
                     else => return error.InvalidMetadataTransitionEncoding,
                 };
                 if (marker == .present) return true;
-                if (marker == .comment_action and try scanner.peekNextTokenType() == .string) {
+                if (marker == .literal and try scanner.peekNextTokenType() == .string) {
+                    const expected = comptime if (std.mem.eql(u8, marker_name, "@graph-commit-kind")) "graph_commit" else "comment";
                     const value = try scanner.nextAllocMax(alloc, .alloc_if_needed, 1024);
-                    const comment = switch (value) {
-                        .string => |text| std.mem.eql(u8, text, "comment"),
+                    const matches = switch (value) {
+                        .string => |text| std.mem.eql(u8, text, expected),
                         .allocated_string => |text| blk: {
                             defer alloc.free(text);
-                            break :blk std.mem.eql(u8, text, "comment");
+                            break :blk std.mem.eql(u8, text, expected);
                         },
                         else => return error.InvalidMetadataTransitionEncoding,
                     };
-                    if (comment) return true;
+                    if (matches) return true;
                     continue;
                 }
                 if (marker == .empty_database and try scanner.peekNextTokenType() == .string) {
@@ -526,6 +741,18 @@ fn walk(comptime Requirements: type, comptime mode: Projection, comptime marker_
                 }
                 if (marker == .non_null and try scanner.peekNextTokenType() != .null) {
                     if (comptime mode == .marker) return true;
+                    if (comptime mode == .single_item_array) {
+                        if ((try scanner.next()) != .array_begin) return error.InvalidMetadataTransitionEncoding;
+                        if (try scanner.peekNextTokenType() == .array_end) {
+                            _ = try scanner.next();
+                            continue;
+                        }
+                        try scanner.skipValue();
+                        if (try scanner.peekNextTokenType() == .array_end) return true;
+                        while (try scanner.peekNextTokenType() != .array_end) try scanner.skipValue();
+                        _ = try scanner.next();
+                        continue;
+                    }
                     const requirement = std.json.innerParse(Requirements, alloc, scanner, .{ .allocate = .alloc_if_needed, .max_value_len = 1024 }) catch
                         return error.InvalidSchemaReaderRequirements;
                     if (comptime mode == .newer_readers) {

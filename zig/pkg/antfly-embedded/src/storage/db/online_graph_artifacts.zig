@@ -40,7 +40,7 @@ pub fn isKey(key: []const u8) bool {
         keys.isGraphEdgeContenderKey(key) or keys.isGraphGlobalEdgeContenderKey(key);
 }
 
-fn matches(key: []const u8, name: []const u8) bool {
+pub fn matchesIndex(key: []const u8, name: []const u8) bool {
     return keys.matchesGraphEdgeIndexName(key, name) or keys.matchesGraphAssetStateIndexName(key, name) or
         keys.matchesGraphEdgeContenderIndexName(key, name) or keys.matchesGraphGlobalEdgeContenderIndexName(key, name);
 }
@@ -91,14 +91,35 @@ pub const Plan = struct {
         self.* = undefined;
     }
 
-    pub fn rebind(self: *const Plan, alloc: Allocator, key: []const u8, value: ?[]const u8) !Effect {
-        try validate(key, value);
-        const doc_end = (keys.findComponentTerminator(key, 1) orelse unreachable) + 2;
+    fn bindingFor(self: *const Plan, key: []const u8) !Binding {
+        if (!isKey(key)) return error.InvalidGraphTransfer;
+        const doc_end = (keys.findComponentTerminator(key, 1) orelse return error.InvalidGraphTransfer) + 2;
         var index_start = doc_end + 1;
-        if (keys.isGraphEdgeArtifactKey(key)) index_start = (keys.findComponentTerminator(key, index_start) orelse unreachable) + 2;
-        const index_end = (keys.findComponentTerminator(key, index_start) orelse unreachable) + 2;
-        const binding = self.bindings.get(key[index_start..index_end]) orelse return error.ArtifactCatalogDrift;
-        return rebindWithBinding(alloc, key, value, binding);
+        if (keys.isGraphEdgeArtifactKey(key)) index_start = (keys.findComponentTerminator(key, index_start) orelse return error.InvalidGraphTransfer) + 2;
+        const index_end = (keys.findComponentTerminator(key, index_start) orelse return error.InvalidGraphTransfer) + 2;
+        return self.bindings.get(key[index_start..index_end]) orelse error.ArtifactCatalogDrift;
+    }
+
+    pub fn rebind(self: *const Plan, alloc: Allocator, key: []const u8, value: ?[]const u8) !Effect {
+        return rebindWithBinding(alloc, key, value, try self.bindingFor(key));
+    }
+
+    /// Validate the pinned source without allocating a second copy of a value.
+    pub fn validateSource(self: *const Plan, alloc: Allocator, key: []const u8, value: ?[]const u8) !void {
+        const binding = try self.bindingFor(key);
+        if (value) |raw| {
+            _ = try valueGenerationOffsets(alloc, key, raw, binding.name, binding.source);
+        } else if (keys.isGraphGlobalEdgeContenderKey(key)) {
+            _ = try keys.requireGraphGlobalEdgeContenderGeneration(key, binding.source);
+        }
+    }
+
+    /// Compare a receiver postimage to a digest from the immutable donor
+    /// proof. Reversing the same transfer preserves every byte except the
+    /// authenticated generation, including generations inside contenders.
+    pub fn donorPostimage(self: *const Plan, alloc: Allocator, key: []const u8, raw: []const u8) ![]u8 {
+        const binding = try self.bindingFor(key);
+        return rebindValue(alloc, key, raw, binding.name, binding.receiver, binding.source);
     }
 };
 
@@ -170,13 +191,17 @@ fn sameOwner(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a[1..left_end], b[1..right_end]);
 }
 
-fn rebindValue(alloc: Allocator, key: []const u8, raw: []const u8, name: []const u8, source_generation: u64, receiver_generation: u64) ![]u8 {
+const GenerationOffsets = struct {
+    primary: usize,
+    endian: std.builtin.Endian = .big,
+    nested_edge: ?usize = null,
+};
+
+fn valueGenerationOffsets(alloc: Allocator, key: []const u8, raw: []const u8, name: []const u8, source_generation: u64) !GenerationOffsets {
     try validate(key, raw);
     if (keys.isGraphEdgeArtifactKey(key)) {
         if (try edgeGeneration(raw) != source_generation) return error.GraphGenerationMismatch;
-        const result = try alloc.dupe(u8, raw);
-        std.mem.writeInt(u64, result[codec.header_len..][0..8], receiver_generation, .little);
-        return result;
+        return .{ .primary = codec.header_len, .endian = .little };
     }
     if (keys.isGraphAssetStateKey(key)) {
         const segment = !keys.isGraphAssetStateRootKey(key);
@@ -193,9 +218,7 @@ fn rebindValue(alloc: Allocator, key: []const u8, raw: []const u8, name: []const
                 offset += len;
             }
         }
-        const result = try alloc.dupe(u8, raw);
-        std.mem.writeInt(u64, result[4..12], receiver_generation, .big);
-        return result;
+        return .{ .primary = 4 };
     }
     if (std.mem.readInt(u64, raw[4..12], .big) != source_generation) return error.GraphGenerationMismatch;
     if (raw.len == 20 and keys.isGraphEdgeContenderKey(key)) {
@@ -204,9 +227,7 @@ fn rebindValue(alloc: Allocator, key: []const u8, raw: []const u8, name: []const
         const expected = try keys.graphEdgeContenderCountKeyAlloc(alloc, document, name);
         defer alloc.free(expected);
         if (!std.mem.eql(u8, expected, key)) return error.InvalidGraphTransfer;
-        const result = try alloc.dupe(u8, raw);
-        std.mem.writeInt(u64, result[4..12], receiver_generation, .big);
-        return result;
+        return .{ .primary = 4 };
     }
     const entry = (try contenders.decode(raw, source_generation)) orelse return error.GraphGenerationMismatch;
     if (!keys.matchesGraphEdgeIndexName(entry.edge_key, name) or !keys.matchesGraphAssetStateIndexName(entry.state_key, name) or
@@ -219,9 +240,14 @@ fn rebindValue(alloc: Allocator, key: []const u8, raw: []const u8, name: []const
         try keys.graphEdgeContenderKeyAlloc(alloc, document, name, entry.edge_key, entry.state_key);
     defer alloc.free(expected);
     if (!std.mem.eql(u8, expected, key)) return error.InvalidGraphTransfer;
+    return .{ .primary = 4, .nested_edge = if (entry.payload.len != 0) raw.len - entry.payload.len + codec.header_len else null };
+}
+
+fn rebindValue(alloc: Allocator, key: []const u8, raw: []const u8, name: []const u8, source_generation: u64, receiver_generation: u64) ![]u8 {
+    const offsets = try valueGenerationOffsets(alloc, key, raw, name, source_generation);
     const result = try alloc.dupe(u8, raw);
-    std.mem.writeInt(u64, result[4..12], receiver_generation, .big);
-    if (entry.payload.len != 0) std.mem.writeInt(u64, result[result.len - entry.payload.len + codec.header_len ..][0..8], receiver_generation, .little);
+    std.mem.writeInt(u64, result[offsets.primary..][0..8], receiver_generation, offsets.endian);
+    if (offsets.nested_edge) |offset| std.mem.writeInt(u64, result[offset..][0..8], receiver_generation, .little);
     return result;
 }
 
@@ -231,7 +257,7 @@ pub fn rebindAlloc(alloc: Allocator, key: []const u8, value: ?[]const u8, source
     try validate(key, value);
     var source = try view.Iterator.init(source_catalogs.indexes);
     var found: ?view.Entry = null;
-    while (try source.next()) |entry| if (matches(key, entry.name)) {
+    while (try source.next()) |entry| if (matchesIndex(key, entry.name)) {
         if (found != null or entry.kind != 3 or entry.generation == 0) return error.InvalidGraphTransfer;
         found = entry;
     };
@@ -352,6 +378,24 @@ test "online graph transfer pinned plan preserves distinct logical endpoints" {
     defer result.deinit(alloc);
     try std.testing.expectEqualSlices(u8, edge, result.key);
     try std.testing.expectEqual(@as(u64, 9), try edgeGeneration(result.value.?));
+    const restored = try plan.donorPostimage(alloc, result.key, result.value.?);
+    defer alloc.free(restored);
+    try std.testing.expectEqualSlices(u8, raw, restored);
+    try std.testing.expectError(error.GraphGenerationMismatch, plan.donorPostimage(alloc, edge, raw));
+    const prefix = try keys.graphAssetStateIndexPrefixAlloc(alloc, "owner\x00doc", "g");
+    defer alloc.free(prefix);
+    const state = try std.mem.concat(alloc, u8, &.{ prefix, "source\x00\x00" });
+    defer alloc.free(state);
+    const global = try keys.graphGlobalEdgeContenderKeyAlloc(alloc, "g", 7, edge, 2, state);
+    defer alloc.free(global);
+    const witness = try contenders.encodeAlloc(alloc, 7, 2, edge, state, raw);
+    defer alloc.free(witness);
+    const rebound = try plan.rebind(alloc, global, witness);
+    defer rebound.deinit(alloc);
+    const restored_witness = try plan.donorPostimage(alloc, rebound.key, rebound.value.?);
+    defer alloc.free(restored_witness);
+    try std.testing.expectEqualSlices(u8, witness, restored_witness);
+    try std.testing.expectError(error.InvalidGraphTransfer, plan.donorPostimage(alloc, global, rebound.value.?));
     var wrong = source_binding;
     wrong.digest[0] ^= 1;
     try std.testing.expectError(error.ArtifactCatalogDrift, Plan.init(alloc, test_source, wrong, test_receiver, receiver_binding));

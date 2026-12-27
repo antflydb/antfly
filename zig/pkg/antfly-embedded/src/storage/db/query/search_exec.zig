@@ -22,6 +22,7 @@ const index_manager_mod = @import("../catalog/index_manager.zig");
 const artifact_ids = @import("../artifact_ids.zig");
 const runtime_schema_mod = @import("../../schema.zig");
 const docstore_mod = @import("../../docstore.zig");
+const ownership = @import("../../text_ownership.zig");
 const internal_keys = @import("../../internal_keys.zig");
 const doc_set = @import("../doc_set.zig");
 const doc_identity = @import("../doc_identity.zig");
@@ -224,6 +225,7 @@ pub const NativeTieOrder = struct {
 pub const LogicalSourceOpener = *const fn (?*anyopaque, Allocator) anyerror!?LogicalSourceReader;
 
 pub const SearchTextQueryExecutor = struct {
+    owned_range: types.ByteRange = .{ .start = "", .end = "" },
     storage_manager: ?*@import("../../resource_manager.zig").ResourceManager = null,
     storage_io: ?std.Io = null,
     worker_stop: ?*const std.atomic.Value(bool) = null,
@@ -348,6 +350,9 @@ pub const SearchTextQueryExecutor = struct {
 };
 
 pub const SearchTextStatsExecutor = struct {
+    owned_range: types.ByteRange = .{ .start = "", .end = "" },
+    is_member_index: ?@FieldType(SearchTextQueryExecutor, "text_index_is_chunk_backed") = null,
+
     checkpoint: ?struct { ptr: *anyopaque, call: *const fn (*anyopaque) anyerror!void } = null,
     ctx: ?*anyopaque,
     text_index_entry: *const fn (
@@ -359,6 +364,11 @@ pub const SearchTextStatsExecutor = struct {
         alloc: Allocator,
         keys: []const []const u8,
     ) anyerror![]?[]u8 = null,
+    fn scope(self: @This(), alloc: Allocator, name: ?[]const u8) !?ownership.Scope {
+        if (self.owned_range.start.len == 0 and self.owned_range.end.len == 0) return null;
+        return .{ .range = self.owned_range, .members = if (self.is_member_index) |check_member| try check_member(self.ctx, alloc, name) else false };
+    }
+
     fn check(self: @This()) !void {
         if (self.checkpoint) |control| try control.call(control.ptr);
     }
@@ -958,6 +968,13 @@ const TextDocNumSet = union(enum) {
 pub const ResolvedTextDocNumFilter = struct {
     include: TextDocNumSet = .all,
     exclude: TextDocNumSet = .none,
+    // These are physical document numbers. A merge can renumber them while
+    // preserving every logical row and the primary read generation. Retain
+    // one writer snapshot for both predicates and all local scoring arms.
+    source: ?struct {
+        entry: *index_manager_mod.IndexManager.TextIndex,
+        snapshot: *index_mod.IndexSnapshot,
+    } = null,
     /// Internal exact membership witness. It binds the prepared text program,
     /// leased snapshot and precise finite include selection; residual predicates,
     /// visibility, exclusions and winner scoring keep their normal ownership.
@@ -971,6 +988,7 @@ pub const ResolvedTextDocNumFilter = struct {
     pub fn deinit(self: *ResolvedTextDocNumFilter, alloc: Allocator) void {
         self.include.deinit(alloc);
         self.exclude.deinit(alloc);
+        if (self.source) |pin| pin.snapshot.release();
         self.* = undefined;
     }
 };
@@ -2653,20 +2671,23 @@ pub fn resolveStructuredTextDocNumFilterForComposedAlloc(
         false;
     if (!all_visible) return null;
 
-    var out = ResolvedTextDocNumFilter{};
+    active_executor.lockAnalysis(filter_entry);
+    defer filter_entry.unlockAnalysisShared();
+    const snapshot = filter_entry.persistent.acquireSnapshot();
+    var out = ResolvedTextDocNumFilter{ .source = .{ .entry = filter_entry, .snapshot = snapshot } };
     var owns_out = true;
     defer if (owns_out) out.deinit(alloc);
     var changed = false;
 
     if (req.filter_query_json.len > 0) {
-        const include = (try collectStructuredFilterTextDocNumsAlloc(alloc, req, active_executor, req.filter_query_json)) orelse return null;
+        const include = (try collectStructuredFilterTextDocNumsAlloc(alloc, req, filter_entry, snapshot, req.filter_query_json)) orelse return null;
         out.include.deinit(alloc);
         out.include = include;
         changed = true;
     }
 
     if (req.exclusion_query_json.len > 0) {
-        const exclude = (try collectStructuredFilterTextDocNumsAlloc(alloc, req, active_executor, req.exclusion_query_json)) orelse return null;
+        const exclude = (try collectStructuredFilterTextDocNumsAlloc(alloc, req, filter_entry, snapshot, req.exclusion_query_json)) orelse return null;
         out.exclude.deinit(alloc);
         out.exclude = exclude;
         changed = true;
@@ -8165,6 +8186,7 @@ const TextDocValueSortContext = struct {
 const TextDocValueSortPlanContext = struct {
     plan: SortExecutionPlan,
     ctx: TextDocValueSortContext,
+    pin: *index_mod.IndexSnapshot,
 };
 
 fn logNativeDocValueLoadFailure(field: []const u8, detail: []const u8) void {
@@ -13477,13 +13499,10 @@ fn collectSearchQueryResolvedDocSetAlloc(
 fn collectStructuredFilterTextDocNumsAlloc(
     alloc: Allocator,
     req: types.SearchRequest,
-    executor: StructuredFilterResolverExecutor,
+    text_entry: *index_manager_mod.IndexManager.TextIndex,
+    snapshot: *index_mod.IndexSnapshot,
     filter_query_json: []const u8,
 ) !?TextDocNumSet {
-    const text_entry = try resolveFilterTextIndexEntry(executor, req.primary_text_index_name, req.index_name) orelse return null;
-    executor.lockAnalysis(text_entry);
-    defer text_entry.unlockAnalysisShared();
-
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const arena_alloc = arena.allocator();
@@ -13497,8 +13516,6 @@ fn collectStructuredFilterTextDocNumsAlloc(
 
     if (hasStoredStandardRange(search_query) or containsPrimaryIds(search_query)) return null;
 
-    const snapshot = text_entry.persistent.acquireSnapshot();
-    defer snapshot.release();
     if (!(try searchQueryCanUseSnapshotWithControl(
         snapshot,
         search_query,
@@ -15674,9 +15691,11 @@ fn deriveNativeDenseConstraintsAlloc(
     index_name: []const u8,
     apply_live_all_docs: bool,
     member_backed: bool,
+    profile: ?*DenseSearchProfile,
 ) !NativeDenseConstraints {
     const control: QueryExecutionControl = .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns };
     const bench_profile = getenv("ANTFLY_BENCH_QUERY_PROFILE") != null;
+    const measure = bench_profile or profile != null;
     const total_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
     var doc_constraints_ns: u64 = 0;
     var filter_doc_nums_ns: u64 = 0;
@@ -15694,7 +15713,7 @@ fn deriveNativeDenseConstraintsAlloc(
 
     const apply_broad_live_docs = apply_live_all_docs and
         !(try canSkipBroadLiveDenseConstraint(req, executor));
-    const doc_constraints_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
+    const doc_constraints_start_ns = if (measure) platform_time.monotonicNs() else 0;
     var doc_constraints = try deriveNativeDocIdConstraintsAlloc(alloc, req, .{
         .ctx = executor.ctx,
         .text_index_entry = executor.text_index_entry,
@@ -15710,7 +15729,7 @@ fn deriveNativeDenseConstraintsAlloc(
         .retain_legacy_union = executor.lookup_vector_ids_for_ordinals != null,
         .apply_live_all_docs = apply_broad_live_docs,
     });
-    if (bench_profile) doc_constraints_ns = platform_time.monotonicNs() - doc_constraints_start_ns;
+    if (measure) doc_constraints_ns = platform_time.monotonicNs() - doc_constraints_start_ns;
     defer doc_constraints.deinit(alloc);
 
     if (doc_constraints.positive_filter) {
@@ -15718,17 +15737,17 @@ fn deriveNativeDenseConstraintsAlloc(
         var mapped_owned = false;
         errdefer if (mapped_owned) alloc.free(mapped);
         if (doc_constraints.filter_doc_nums.len > 0) {
-            const phase_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
+            const phase_start_ns = if (measure) platform_time.monotonicNs() else 0;
             mapped = try denseVectorIdsForDocNumsAlloc(alloc, doc_constraints.filter_doc_nums, executor, index_name);
             if (!member_backed and doc_constraints.filter_doc_nums_owned and doc_constraints.filter_doc_nums.len <= 65536) {
                 out.ordinal_hint.ordinals = doc_constraints.filter_doc_nums;
                 doc_constraints.filter_doc_nums_owned = false;
             }
-            if (bench_profile) filter_doc_nums_ns += platform_time.monotonicNs() - phase_start_ns;
+            if (measure) filter_doc_nums_ns += platform_time.monotonicNs() - phase_start_ns;
             mapped_owned = true;
         }
         if (doc_constraints.filter_doc_ids.len > 0) {
-            const phase_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
+            const phase_start_ns = if (measure) platform_time.monotonicNs() else 0;
             // Source keys can own several vectors in a member-backed index.
             // Expand those keys even when supplied directly by grouped search.
             const mapped_doc_ids = if (member_backed or doc_constraints.filter_query_json_resolved)
@@ -15736,11 +15755,11 @@ fn deriveNativeDenseConstraintsAlloc(
             else
                 try denseVectorIdsForDocIdsAlloc(alloc, doc_constraints.filter_doc_ids, executor, index_name);
             errdefer alloc.free(mapped_doc_ids);
-            if (bench_profile) filter_doc_ids_ns += platform_time.monotonicNs() - phase_start_ns;
+            if (measure) filter_doc_ids_ns += platform_time.monotonicNs() - phase_start_ns;
             if (mapped_owned) {
-                const intersect_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
+                const intersect_start_ns = if (measure) platform_time.monotonicNs() else 0;
                 const intersected = try intersectVectorIdsAlloc(alloc, mapped, mapped_doc_ids);
-                if (bench_profile) filter_intersect_ns += platform_time.monotonicNs() - intersect_start_ns;
+                if (measure) filter_intersect_ns += platform_time.monotonicNs() - intersect_start_ns;
                 alloc.free(mapped);
                 alloc.free(mapped_doc_ids);
                 mapped = intersected;
@@ -15750,7 +15769,9 @@ fn deriveNativeDenseConstraintsAlloc(
             mapped_owned = true;
         }
         if (doc_constraints.legacy_filter == .doc_keys) {
+            const phase_start_ns = if (measure) platform_time.monotonicNs() else 0;
             const legacy = try denseVectorIdsForResidualKeysAlloc(alloc, doc_constraints.legacy_filter.doc_keys, executor, index_name, control);
+            if (measure) filter_doc_ids_ns += platform_time.monotonicNs() - phase_start_ns;
             defer alloc.free(legacy);
             const merged = try unionVectorIdsAlloc(alloc, mapped, legacy);
             if (mapped_owned) alloc.free(mapped);
@@ -15758,9 +15779,9 @@ fn deriveNativeDenseConstraintsAlloc(
             mapped_owned = true;
         }
         if (out.positive_filter) {
-            const intersect_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
+            const intersect_start_ns = if (measure) platform_time.monotonicNs() else 0;
             const intersected = try intersectVectorIdsAlloc(alloc, out.filter_ids, mapped);
-            if (bench_profile) filter_intersect_ns += platform_time.monotonicNs() - intersect_start_ns;
+            if (measure) filter_intersect_ns += platform_time.monotonicNs() - intersect_start_ns;
             if (mapped_owned) alloc.free(mapped);
             if (out.filter_ids_owned and out.filter_ids.len > 0) alloc.free(@constCast(out.filter_ids));
             out.filter_ids = intersected;
@@ -15773,31 +15794,35 @@ fn deriveNativeDenseConstraintsAlloc(
     }
 
     if (doc_constraints.exclude_doc_nums.len > 0) {
-        const phase_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
+        const phase_start_ns = if (measure) platform_time.monotonicNs() else 0;
         const mapped_excludes = try denseVectorIdsForDocNumsAlloc(alloc, doc_constraints.exclude_doc_nums, executor, index_name);
-        if (bench_profile) exclude_doc_nums_ns += platform_time.monotonicNs() - phase_start_ns;
+        if (measure) exclude_doc_nums_ns += platform_time.monotonicNs() - phase_start_ns;
         try mergeNativeExcludeIds(alloc, &out, mapped_excludes, req.exclude_ids);
     }
     if (doc_constraints.broad_live_exclude_doc_nums.len > 0) {
+        const phase_start_ns = if (measure) platform_time.monotonicNs() else 0;
         out.broad_live_exclude_ids = try denseVectorIdsForDocNumsAlloc(
             alloc,
             doc_constraints.broad_live_exclude_doc_nums,
             executor,
             index_name,
         );
+        if (measure) exclude_doc_nums_ns += platform_time.monotonicNs() - phase_start_ns;
         out.broad_live_exclude_ids_owned = true;
     }
     if (doc_constraints.exclude_doc_ids.len > 0) {
-        const phase_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
+        const phase_start_ns = if (measure) platform_time.monotonicNs() else 0;
         const mapped_excludes = if (member_backed or doc_constraints.exclusion_query_json_resolved)
             try denseVectorIdsForResidualKeysAlloc(alloc, doc_constraints.exclude_doc_ids, executor, index_name, control)
         else
             try denseVectorIdsForDocIdsAlloc(alloc, doc_constraints.exclude_doc_ids, executor, index_name);
-        if (bench_profile) exclude_doc_ids_ns += platform_time.monotonicNs() - phase_start_ns;
+        if (measure) exclude_doc_ids_ns += platform_time.monotonicNs() - phase_start_ns;
         try mergeNativeExcludeIds(alloc, &out, mapped_excludes, req.exclude_ids);
     }
     if (doc_constraints.legacy_exclude == .doc_keys) {
+        const phase_start_ns = if (measure) platform_time.monotonicNs() else 0;
         const legacy = try denseVectorIdsForResidualKeysAlloc(alloc, doc_constraints.legacy_exclude.doc_keys, executor, index_name, control);
+        if (measure) exclude_doc_ids_ns += platform_time.monotonicNs() - phase_start_ns;
         try mergeNativeExcludeIds(alloc, &out, legacy, req.exclude_ids);
     }
     if (out.exclude_ids.len == 0 and req.exclude_ids.len > 0) {
@@ -15806,6 +15831,12 @@ fn deriveNativeDenseConstraintsAlloc(
     out.resolved_stored_filters = doc_constraints.resolved_stored_filters;
     out.filter_query_json_resolved = doc_constraints.filter_query_json_resolved;
     out.exclusion_query_json_resolved = doc_constraints.exclusion_query_json_resolved;
+    if (profile) |timing| {
+        timing.constraint_docs_ns = doc_constraints_ns;
+        timing.constraint_ordinals_ns = filter_doc_nums_ns + exclude_doc_nums_ns;
+        timing.constraint_keys_ns = filter_doc_ids_ns + exclude_doc_ids_ns;
+        timing.constraint_intersect_ns = filter_intersect_ns;
+    }
     if (bench_profile) {
         std.log.info(
             "antfly_bench_dense_constraints total_us={d} doc_constraints_us={d} filter_doc_nums_us={d} filter_doc_ids_us={d} filter_intersect_us={d} exclude_doc_nums_us={d} exclude_doc_ids_us={d} positive_filter={} filter_doc_nums={d} filter_doc_ids={d} out_filter_ids={d} exclude_doc_nums={d} exclude_doc_ids={d} out_exclude_ids={d}",
@@ -17498,13 +17529,23 @@ fn searchTextQueryScoped(
     const collect_score_timing = bench_query_profile or collect_score_profile;
     const total_start_ns = if (bench_query_profile or collect_score_profile) platform_time.monotonicNs() else 0;
     var pinned_analysis: ?*index_manager_mod.IndexManager.TextIndex = null;
+    const filter_source = if (resolvedTextDocNumFilterFromRequest(effective_req)) |filter| filter.source else null;
     var text_source = (if (executor.acquire_text_source) |acquire|
         try acquire(executor.ctx, effective_req.index_name)
     else local_source: {
         const entry = (try executor.text_index_entry(executor.ctx, effective_req.index_name)) orelse break :local_source null;
+        if (filter_source) |pin| if (pin.entry != entry) return error.InvalidQueryRequest;
         entry.lockAnalysisShared();
         pinned_analysis = entry;
-        break :local_source @as(?PinnedTextSource, .{ .snapshot = entry.persistent.acquireSnapshot(), .name = entry.config.name, .text_analysis = entry.text_analysis, .runtime_schema = entry.runtime_schema, .value_projection_scope = entry.valueProjectionScope(), .owner = entry, .release_owner = PinnedTextSource.releaseLocal });
+        break :local_source @as(?PinnedTextSource, .{
+            .snapshot = if (filter_source) |pin| pin.snapshot.retain() else entry.persistent.acquireSnapshot(),
+            .name = entry.config.name,
+            .text_analysis = entry.text_analysis,
+            .runtime_schema = entry.runtime_schema,
+            .value_projection_scope = entry.valueProjectionScope(),
+            .owner = entry,
+            .release_owner = PinnedTextSource.releaseLocal,
+        });
     }) orelse return switch (text_query) {
         .match_all => executor.search_match_all(executor.ctx, alloc, effective_req),
         // Match-none is an index-independent empty relation. Requiring a text
@@ -17514,6 +17555,7 @@ fn searchTextQueryScoped(
         else => error.IndexNotFound,
     };
     defer text_source.deinit();
+    if (filter_source) |pin| if (pin.snapshot != text_source.snapshot) return error.InvalidQueryRequest;
     if (effective_req.index_name == null) effective_req.index_name = text_source.name;
     const chunk_backed = try executor.text_index_is_chunk_backed(executor.ctx, alloc, effective_req.index_name);
     if (returnModeRequiresUnitGrouping(effective_req.return_mode)) {
@@ -17742,19 +17784,39 @@ fn searchTextQueryScoped(
     try convertNativeDocIdsToTextDocNumsAlloc(alloc, effective_req, snapshot, &native_constraints);
     try normalizeNativeDocNumConstraintsAlloc(alloc, &native_constraints);
     const convert_constraints_ns = if (bench_query_profile) platform_time.monotonicNs() - convert_start_ns else 0;
+    // Replicated splits can retain source postings after ownership moves.
+    // Exclude them before scoring and paging, alongside any caller policy.
     const CandidatePredicate = struct {
         snapshot: @TypeOf(snapshot),
-        predicate: types.NativeKeyPredicate,
+        predicate: ?types.NativeKeyPredicate,
+        range: types.ByteRange,
+        members: bool,
+
         fn allows(ptr: *anyopaque, doc: u32) !bool {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-            defer scratch.deinit();
-            const key = (try self.snapshot.storedIdScoped(scratch.allocator(), doc)) orelse return false;
-            return self.predicate.allows(self.predicate.ptr, key);
+            // Collectors may run concurrently. Give each probe its own scratch
+            // and avoid mapping a page per ordinary document ID.
+            var buffer: [512]u8 = undefined;
+            var local = std.heap.FixedBufferAllocator.init(&buffer);
+            var fallback = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer fallback.deinit();
+            const key = (self.snapshot.storedIdScoped(local.allocator(), doc) catch |err| switch (err) {
+                error.OutOfMemory => try self.snapshot.storedIdScoped(fallback.allocator(), doc),
+                else => return err,
+            }) orelse return false;
+            if (self.range.start.len != 0 or self.range.end.len != 0) {
+                const scope: ownership.Scope = .{ .range = self.range, .members = self.members };
+                if (!try scope.contains(fallback.allocator(), key)) return false;
+            }
+            if (self.predicate) |policy| return policy.allows(policy.ptr, key);
+            return true;
         }
     };
-    var candidate_predicate: CandidatePredicate = .{ .snapshot = snapshot, .predicate = effective_req.native_key_predicate orelse undefined };
-    const doc_predicate: ?search_mod.DocNumPredicate = if (effective_req.native_key_predicate != null) .{ .ptr = &candidate_predicate, .allows = CandidatePredicate.allows } else null;
+    var candidate_predicate: CandidatePredicate = .{ .snapshot = snapshot, .predicate = effective_req.native_key_predicate, .range = executor.owned_range, .members = chunk_backed };
+    const doc_predicate: ?search_mod.DocNumPredicate = if (effective_req.native_key_predicate != null or executor.owned_range.start.len != 0 or executor.owned_range.end.len != 0)
+        .{ .ptr = &candidate_predicate, .allows = CandidatePredicate.allows }
+    else
+        null;
     const unresolved_stored_filters =
         (effective_req.filter_query_json.len > 0 and !native_constraints.filter_query_json_resolved) or
         (effective_req.exclusion_query_json.len > 0 and !native_constraints.exclusion_query_json_resolved);
@@ -18696,8 +18758,8 @@ pub fn collectExplicitTextStats(
         const text_entry = (try executor.text_index_entry(executor.ctx, request.index_name)) orelse return error.IndexNotFound;
         const snapshot = text_entry.persistent.acquireSnapshot();
         defer snapshot.release();
-        if (request.resolved_doc_filter) |filter| {
-            out[i] = try collectFilteredExplicitTextStats(alloc, snapshot, request, filter, executor);
+        if (request.resolved_doc_filter != null or executor.owned_range.start.len != 0 or executor.owned_range.end.len != 0) {
+            out[i] = try collectFilteredExplicitTextStats(alloc, snapshot, request, request.resolved_doc_filter, executor);
             initialized += 1;
             continue;
         }
@@ -18722,11 +18784,45 @@ pub fn collectExplicitTextStats(
     return out;
 }
 
+fn segmentOwnership(seg: *const index_mod.SegmentEntry, scope: ownership.Scope, scratch: *segment_mod.SegmentReadScratch, executor: SearchTextStatsExecutor) !*ownership.Projection {
+    const cell = seg.physicalShared();
+    if (cell.text_ownership.get(scope)) |p| return p;
+    const p = try ownership.Projection.create(cell.allocator, scope);
+    errdefer p.release();
+    const count = seg.reader.doc_count;
+    if (!scope.members) {
+        if (try seg.reader.encoded().docKeyRange()) |bounds| {
+            const range = scope.range;
+            const outside = std.mem.lessThan(u8, bounds.max_key, range.start) or
+                (range.end.len != 0 and !std.mem.lessThan(u8, bounds.min_key, range.end));
+            if (outside or (range.contains(bounds.min_key) and range.contains(bounds.max_key))) {
+                p.count = if (outside) 0 else count;
+                cell.text_ownership.publish(p);
+                return p;
+            }
+        }
+    }
+    var mask = try std.DynamicBitSetUnmanaged.initEmpty(cell.allocator, count);
+    errdefer mask.deinit(cell.allocator);
+    for (0..count) |i| {
+        if (i % 256 == 0) try executor.check();
+        scratch.reset();
+        const key = (try seg.reader.storedIdScoped(scratch.allocator(), @intCast(i))) orelse return error.InvalidSegment;
+        if (try scope.contains(scratch.allocator(), key)) {
+            mask.set(i);
+            p.count += 1;
+        }
+    }
+    if (p.count != 0 and p.count != count) p.mixed = mask else mask.deinit(cell.allocator);
+    cell.text_ownership.publish(p);
+    return p;
+}
+
 fn collectFilteredExplicitTextStats(
     alloc: Allocator,
     snapshot: *const index_mod.IndexSnapshot,
     request: ExplicitTextStatRequest,
-    filter: *const doc_set.ResolvedDocFilter,
+    filter: ?*const doc_set.ResolvedDocFilter,
     executor: SearchTextStatsExecutor,
 ) !distributed_stats_mod.TextFieldStats {
     var identity_scratch = segment_mod.SegmentReadScratch.init(alloc, 64 * 1024);
@@ -18750,37 +18846,38 @@ fn collectFilteredExplicitTextStats(
     var selected_doc_keys = std.ArrayListUnmanaged([]const u8).empty;
     defer freeDocIdArrayList(alloc, &selected_doc_keys);
     var doc_offset: u32 = 0;
-    for (snapshot.segments, 0..) |_, segment_index| {
-        var segment_lease = try snapshot.leaseSegment(segment_index);
-        defer segment_lease.deinit();
-        const seg = segment_lease.entry;
-        try executor.check();
-        {
-            seg.shared.lockDeletionShared();
-            defer seg.shared.unlockDeletionShared();
-            for (0..seg.reader.doc_count) |local_doc_usize| {
-                if (local_doc_usize % 256 == 0) try executor.check();
-                const local_doc: u32 = @intCast(local_doc_usize);
-                if (seg.shared.deleted) |deleted| {
-                    if (deleted.contains(local_doc)) continue;
-                }
-                const doc_id = doc_offset + local_doc;
-                identity_scratch.reset();
-                if (!(try docAllowedByResolvedFilter(identity_scratch.allocator(), snapshot, doc_id, filter))) continue;
-                global_doc_count += 1;
-                identity_scratch.reset();
-                const stored = .{ .id = (try snapshot.storedIdScoped(identity_scratch.allocator(), doc_id)) orelse continue };
-                try appendOwnedDocIdUnchecked(alloc, &selected_doc_keys, stored.id);
-            }
-        }
-        doc_offset += seg.reader.doc_count;
-    }
+    const scope = try executor.scope(alloc, request.index_name);
+    try snapshot.checkScoringReadContext();
+    if (filter != null and executor.load_many_stored != null) {
+        const load_many = executor.load_many_stored.?;
+        for (snapshot.segments, 0..) |_, segment_index| {
+            var segment_lease = try snapshot.leaseSegment(segment_index);
+            defer segment_lease.deinit();
+            const seg = segment_lease.entry;
+            try executor.check();
+            {
+                seg.shared.lockDeletionShared();
+                defer seg.shared.unlockDeletionShared();
+                for (0..seg.reader.doc_count) |local_doc_usize| {
+                    if (local_doc_usize % 256 == 0) try executor.check();
+                    const local_doc: u32 = @intCast(local_doc_usize);
+                    if (seg.shared.deleted) |deleted| {
+                        if (deleted.contains(local_doc)) continue;
+                    }
+                    const doc_id = doc_offset + local_doc;
+                    identity_scratch.reset();
+                    if (!(try docAllowedByResolvedFilter(identity_scratch.allocator(), snapshot, doc_id, filter.?))) continue;
 
-    // Product text segments retain document IDs but intentionally omit the
-    // duplicated source JSON. Hydrate only the filtered documents from the
-    // primary store, preserving exact projection without a full-index postings
-    // scan or restoring the duplicate text-segment copy.
-    if (executor.load_many_stored) |load_many| {
+                    identity_scratch.reset();
+                    const stored = .{ .id = (try snapshot.storedIdScoped(identity_scratch.allocator(), doc_id)) orelse continue };
+                    if (scope) |bound| if (!try bound.contains(identity_scratch.allocator(), stored.id)) continue;
+                    global_doc_count += 1;
+                    try appendOwnedDocIdUnchecked(alloc, &selected_doc_keys, stored.id);
+                }
+            }
+            doc_offset += seg.reader.doc_count;
+        }
+
         const loaded = try load_many(executor.ctx, alloc, selected_doc_keys.items);
         defer freeOptionalOwnedBytes(alloc, loaded);
         if (loaded.len != selected_doc_keys.items.len) return error.InvalidData;
@@ -18803,38 +18900,61 @@ fn collectFilteredExplicitTextStats(
             }
         }
     } else {
-        // Index-only adapters have no primary document store. Retain an exact
-        // fallback by summing native term frequencies for allowed documents.
-        doc_offset = 0;
+        // Native scoring counts physical postings, including tombstones
+        // until compaction. Only an explicit live filter masks deletions.
         for (snapshot.segments, 0..) |_, segment_index| {
+            try executor.check();
             var segment_lease = try snapshot.leaseSegment(segment_index);
             defer segment_lease.deinit();
             const seg = segment_lease.entry;
+            const offset = doc_offset;
+            doc_offset += seg.reader.doc_count;
+            const owned = if (scope) |bound| try segmentOwnership(seg, bound, &identity_scratch, executor) else null;
+            defer if (owned) |projection| projection.release();
+            if (owned) |projection| if (projection.count == 0) continue;
             var allowed_local_docs = roaring.RoaringBitmap.init(alloc);
             defer allowed_local_docs.deinit();
-            {
+            if (filter) |resolved| {
                 seg.shared.lockDeletionShared();
                 defer seg.shared.unlockDeletionShared();
                 for (0..seg.reader.doc_count) |local_doc_usize| {
                     if (local_doc_usize % 256 == 0) try executor.check();
                     const local_doc: u32 = @intCast(local_doc_usize);
-                    if (seg.shared.deleted) |deleted| {
-                        if (deleted.contains(local_doc)) continue;
-                    }
+                    if (owned) |projection| if (!projection.contains(local_doc)) continue;
+                    if (seg.shared.deleted) |deleted| if (deleted.contains(local_doc)) continue;
                     identity_scratch.reset();
-                    if (try docAllowedByResolvedFilter(identity_scratch.allocator(), snapshot, doc_offset + local_doc, filter)) {
+                    if (try docAllowedByResolvedFilter(identity_scratch.allocator(), snapshot, offset + local_doc, resolved)) {
                         try allowed_local_docs.add(local_doc);
+                        global_doc_count += 1;
                     }
                 }
+            } else {
+                global_doc_count += owned.?.count;
             }
             if (try seg.reader.invertedIndexScoped(alloc, request.field)) |opened| {
                 var inv_reader = opened;
                 defer inv_reader.deinit();
-                for (0..seg.reader.doc_count) |local_doc_usize| {
-                    if (local_doc_usize % 256 == 0) try executor.check();
-                    const local_doc: u32 = @intCast(local_doc_usize);
-                    if (allowed_local_docs.contains(local_doc)) global_total_field_len +|= try inv_reader.docLength(local_doc);
+                if (filter == null and owned.?.mixed == null) {
+                    const stats = (try seg.reader.invertedFieldStats(request.field)) orelse return error.InvalidSegment;
+                    global_total_field_len +|= stats.total_field_len;
+                    for (term_doc_freqs) |*item| {
+                        try executor.check();
+                        item.doc_freq +|= (try inv_reader.docFrequency(item.term)) orelse 0;
+                    }
+                    continue;
                 }
+                const cached = if (filter == null) owned.?.length(request.field) else null;
+                var field_len: u64 = cached orelse 0;
+                if (cached == null) {
+                    for (0..seg.reader.doc_count) |local_doc_usize| {
+                        if (local_doc_usize % 256 == 0) try executor.check();
+                        const local_doc: u32 = @intCast(local_doc_usize);
+                        if (if (filter != null) allowed_local_docs.contains(local_doc) else owned.?.contains(local_doc))
+                            field_len +|= try inv_reader.docLength(local_doc);
+                    }
+                    if (filter == null) try owned.?.rememberLength(request.field, field_len);
+                }
+                global_total_field_len +|= field_len;
                 for (term_doc_freqs) |*item| {
                     try executor.check();
                     const found = (try inv_reader.lookup(item.term)) orelse continue;
@@ -18845,11 +18965,10 @@ fn collectFilteredExplicitTextStats(
                     while (try postings.next()) |hit| {
                         visited += 1;
                         if (visited % 256 == 0) try executor.check();
-                        if (allowed_local_docs.contains(hit.doc_id)) item.doc_freq +|= 1;
+                        if (if (filter != null) allowed_local_docs.contains(hit.doc_id) else owned.?.contains(hit.doc_id)) item.doc_freq +|= 1;
                     }
                 }
             }
-            doc_offset += seg.reader.doc_count;
         }
     }
 
@@ -18948,7 +19067,13 @@ pub fn collectExplicitBackgroundTextStats(
         }
 
         var background_doc_count: u32 = 0;
+        const scope = try executor.scope(alloc, request.index_name);
         for (background_result.hits) |hit| {
+            if (scope) |bound| {
+                identity_scratch.reset();
+                const key = (try snapshot.storedIdScoped(identity_scratch.allocator(), hit.doc_id)) orelse return error.InvalidSegment;
+                if (!try bound.contains(identity_scratch.allocator(), key)) continue;
+            }
             if (request.resolved_doc_filter) |filter| {
                 identity_scratch.reset();
                 if (!(try docAllowedByResolvedFilter(identity_scratch.allocator(), snapshot, hit.doc_id, filter))) continue;
@@ -18963,7 +19088,7 @@ pub fn collectExplicitBackgroundTextStats(
         out[i] = .{
             .aggregation_name = labels.aggregation_name,
             .field = labels.field,
-            .background_doc_count = if (request.resolved_doc_filter != null) background_doc_count else background_result.total_hits,
+            .background_doc_count = if (scope != null or request.resolved_doc_filter != null) background_doc_count else background_result.total_hits,
             .term_doc_freqs = term_doc_freqs,
         };
         initialized += 1;
@@ -19054,6 +19179,41 @@ test "text stats use postings when segment source is omitted" {
         }
     };
     var harness = Harness{ .entry = &text_entry };
+    // Reuse the same immutable segment across both sides of the split,
+    // a warm lookup, a wholly excluded range and a later merge.
+    for ([_]struct { start: []const u8, end: []const u8, docs: u32, length: u64, beta: u32 }{
+        .{ .start = "", .end = "doc:b", .docs = 1, .length = 1, .beta = 0 },
+        .{ .start = "", .end = "doc:b", .docs = 1, .length = 1, .beta = 0 },
+        .{ .start = "doc:b", .end = "", .docs = 1, .length = 2, .beta = 1 },
+        .{ .start = "doc:c", .end = "", .docs = 0, .length = 0, .beta = 0 },
+        .{ .start = "doc:a", .end = "doc:c", .docs = 2, .length = 3, .beta = 1 },
+    }) |case| {
+        const bound: SearchTextStatsExecutor = .{
+            .ctx = &harness,
+            .text_index_entry = Harness.textIndexEntry,
+            .owned_range = .{ .start = case.start, .end = case.end },
+        };
+        const scoped = try collectExplicitTextStats(alloc, &.{.{
+            .index_name = "ft",
+            .field = "body",
+            .terms = &.{ "alpha", "beta" },
+        }}, bound);
+        defer distributed_stats_mod.deinitTextFieldStats(alloc, scoped);
+        try std.testing.expectEqual(case.docs, scoped[0].global_doc_count);
+        try std.testing.expectEqual(case.length, scoped[0].global_total_field_len);
+        try std.testing.expectEqual(case.docs, scoped[0].term_doc_freqs[0].doc_freq);
+        try std.testing.expectEqual(case.beta, scoped[0].term_doc_freqs[1].doc_freq);
+        const background = try collectExplicitBackgroundTextStats(alloc, &.{.{
+            .aggregation_name = "sig",
+            .index_name = "ft",
+            .field = "body",
+            .terms = &.{"beta"},
+            .background_query = .{ .match_all = {} },
+        }}, bound);
+        defer aggregations_mod.deinitDistributedBackgroundTextStats(alloc, background);
+        try std.testing.expectEqual(case.docs, background[0].background_doc_count);
+        try std.testing.expectEqual(case.beta, background[0].term_doc_freqs[0].doc_freq);
+    }
     const stats = try collectExplicitBackgroundTextStats(alloc, &.{.{
         .aggregation_name = "sig",
         .index_name = "ft",
@@ -19378,6 +19538,8 @@ fn searchDenseInternalScoped(
     profile: *DenseSearchProfile,
     include_hbc_profile: bool,
 ) !types.SearchResult {
+    const saved_origin = @import("../../linked_allocation_probe.zig").Probe.enter(.query);
+    defer saved_origin.leave();
     resetLastSortRejectionDiagnostic();
     try rejectApproximateSortPageOptions(req);
     const total_start = platform_time.monotonicNs();
@@ -19430,8 +19592,20 @@ fn searchDenseInternalScoped(
     const prepared: ?*PassageFilter = if (builtin.is_test) passage_filter else null;
     if (prepared != null and (chunk_backed or multi_source_members or req.native_key_predicate != null or req.filter_ids.len != 0 or req.exclude_ids.len != 0 or req.exclusion_query_json.len != 0)) return error.UnsupportedPreparedFilter;
     const cover_predicate = if (prepared) |sel| try sel.effectivePredicate(req) else req.filter_query_json;
-    var native_constraints = if (prepared != null and !prepared.?.preparing) try prepared.?.read(alloc, entry.index, mapping_revision, cover_predicate) else try deriveNativeDenseConstraintsAlloc(alloc, constraint_req, executor, req.index_name orelse entry.config.name, true, chunk_backed);
-    defer native_constraints.deinit(alloc);
+    const profile_constraints = include_hbc_profile or req.profile;
+    // The constraint and its ordinal hints die before the search result
+    // leaves this function. Preserve caller-owned result/cache allocations.
+    const lifetime = @import("../../resource_manager.zig").Lifetime;
+    // Detached reads have already lowered the predicate into a document
+    // set and cleared both JSON predicates. Ordinal translation still runs.
+    var filter_region = lifetime.Region.forFilter(entry.index.resource_manager, alloc, &constraint_req, resolvedDocFilterFromRequest(constraint_req));
+    defer filter_region.deinit();
+    const filter_alloc = filter_region.allocator();
+    var native_constraints = if (prepared != null and !prepared.?.preparing)
+        try prepared.?.read(filter_alloc, entry.index, mapping_revision, cover_predicate)
+    else
+        try deriveNativeDenseConstraintsAlloc(filter_alloc, constraint_req, executor, req.index_name orelse entry.config.name, true, chunk_backed, if (profile_constraints) profile else null);
+    defer native_constraints.deinit(filter_alloc);
     native_constraints.ordinal_hint.revision = mapping_revision;
     if (prepared) |snapshot| {
         if (snapshot.preparing) {
@@ -19445,19 +19619,25 @@ fn searchDenseInternalScoped(
     }
     var dense_residual = true;
     if (!chunk_backed and !multi_source_members) if (req.native_key_predicate) |predicate| if (predicate.select_dense) |select| {
-        if (try select(predicate.ptr, alloc)) |selection| {
-            defer selection.deinit(alloc);
+        const key_start = if (profile_constraints) platform_time.monotonicNs() else 0;
+        const selected = try select(predicate.ptr, filter_alloc);
+        const key_end = if (profile_constraints) platform_time.monotonicNs() else 0;
+        if (profile_constraints) profile.constraint_keys_ns += key_end - key_start;
+        if (selected) |selection| {
+            defer selection.deinit(filter_alloc);
             if (selection.include) |ids| {
                 const merged = if (native_constraints.positive_filter)
-                    try intersectVectorIdsAlloc(alloc, native_constraints.filter_ids, ids)
+                    try intersectVectorIdsAlloc(filter_alloc, native_constraints.filter_ids, ids)
                 else
-                    try alloc.dupe(u64, ids);
-                if (native_constraints.filter_ids_owned) alloc.free(native_constraints.filter_ids);
+                    try filter_alloc.dupe(u64, ids);
+                if (profile_constraints and native_constraints.positive_filter)
+                    profile.constraint_intersect_ns += platform_time.monotonicNs() - key_end;
+                if (native_constraints.filter_ids_owned) filter_alloc.free(native_constraints.filter_ids);
                 native_constraints.filter_ids = merged;
                 native_constraints.filter_ids_owned = true;
                 native_constraints.positive_filter = true;
             }
-            if (selection.exclude.len != 0) try mergeNativeExcludeIds(alloc, &native_constraints, try alloc.dupe(u64, selection.exclude), req.exclude_ids);
+            if (selection.exclude.len != 0) try mergeNativeExcludeIds(filter_alloc, &native_constraints, try filter_alloc.dupe(u64, selection.exclude), req.exclude_ids);
             dense_residual = selection.residual;
         }
     };
@@ -21402,6 +21582,9 @@ test "one percent native filter routes through integrated dense search exactly" 
     }, .{ .vector = &query, .k = result_count }, executor);
     defer native.result.deinit();
     try std.testing.expectEqualStrings("exact_native_filter", native.profile.search_route);
+    try std.testing.expect(native.profile.constraint_keys_ns > 0);
+    try std.testing.expect(native.profile.constraint_intersect_ns > 0);
+    try std.testing.expect(native.profile.constraint_keys_ns + native.profile.constraint_intersect_ns <= native.profile.constraint_ns);
     try std.testing.expectEqual(@as(u64, candidate_count - 3), native.profile.hbc_exact_vectors_scored);
     try std.testing.expectEqual(result_count, native.result.hits.len);
     harness.include_ids = &.{};
@@ -21414,6 +21597,7 @@ test "one percent native filter routes through integrated dense search exactly" 
     }, .{ .vector = &query, .k = result_count }, executor);
     defer empty.result.deinit();
     try std.testing.expectEqual(@as(usize, 0), empty.result.hits.len);
+    try std.testing.expectEqual(0, empty.profile.constraint_intersect_ns);
 
     var paging_executor = executor;
     paging_executor.exact_dense_search = Harness.exact;
@@ -24167,7 +24351,9 @@ fn planMatchAllSortBeforeCandidatesAlloc(
     };
     text_entry.lockAnalysisShared();
     defer text_entry.unlockAnalysisShared();
-    const plan = try planTextNativeSortFields(effective_req, text_entry.persistent.snapshot(), text_entry.runtime_schema);
+    const snapshot = text_entry.persistent.acquireSnapshot();
+    defer snapshot.release();
+    const plan = try planTextNativeSortFields(effective_req, snapshot, text_entry.runtime_schema);
     if (plan.sorted_segment_executor_available) {
         return .{
             .kind = .sorted_segment_seek,
@@ -24242,7 +24428,11 @@ fn buildMatchAllNativeSortContextAlloc(
     const text_entry = (try executor.text_index_entry(executor.ctx, req.index_name)) orelse return null;
     text_entry.lockAnalysisShared();
     defer text_entry.unlockAnalysisShared();
-    const snapshot = text_entry.persistent.snapshot();
+    // The lazy value loader and the ordinal map share physical row numbers.
+    // Keep their snapshot alive through postprocessing, even across a merge.
+    const snapshot = text_entry.persistent.acquireSnapshot();
+    var transferred = false;
+    defer if (!transferred) snapshot.release();
     const plan = try planTextNativeSortFields(req, snapshot, text_entry.runtime_schema);
     if (plan.kind != .native_doc_values_top_n) return null;
     if (candidates.len > 0 and !(try buildOrdinalTextDocIdMapAlloc(alloc, snapshot, candidates, ordinal_to_text_doc_id))) {
@@ -24253,8 +24443,10 @@ fn buildMatchAllNativeSortContextAlloc(
         );
         return error.UnsupportedQueryRequest;
     }
+    transferred = true;
     return .{
         .plan = plan,
+        .pin = snapshot,
         .ctx = .{
             .snapshot = snapshot,
             .ordinal_to_text_doc_id = ordinal_to_text_doc_id,
@@ -24627,19 +24819,21 @@ pub fn searchMatchAll(
 
     var ordinal_to_text_doc_id = std.AutoHashMapUnmanaged(doc_set.DocOrdinal, u32).empty;
     defer ordinal_to_text_doc_id.deinit(alloc);
-    var native_sort_ctx: TextDocValueSortContext = undefined;
+    var native_sort = try buildMatchAllNativeSortContextAlloc(alloc, postprocess_req, executor, candidates.items, &ordinal_to_text_doc_id);
+    defer if (native_sort) |*planned| {
+        planned.ctx.deinit();
+        planned.pin.release();
+    };
     var native_sort_loader: ?NativeSortValueLoader = null;
-    defer if (native_sort_loader != null) native_sort_ctx.deinit();
     var sort_plan = planned_sort;
-    if (try buildMatchAllNativeSortContextAlloc(alloc, postprocess_req, executor, candidates.items, &ordinal_to_text_doc_id)) |planned| {
+    if (native_sort) |*planned| {
         const preserve_bounded_exact = sortExecutionPlanExactness(sort_plan) == .bounded_exact;
-        native_sort_ctx = planned.ctx;
         sort_plan = planned.plan;
         if (preserve_bounded_exact and sort_plan.kind == .native_doc_values_top_n) {
             sort_plan.exactness = .bounded_exact;
         }
         native_sort_loader = .{
-            .ctx = &native_sort_ctx,
+            .ctx = &planned.ctx,
             .require_native = planned.plan.require_native,
             .load = loadTextDocValueSortValue,
         };
@@ -29249,6 +29443,7 @@ test "sparse score search fetches offset plus limit candidates" {
 
 test "native dense constraints derive safe doc-id filter and exclusion ids" {
     const alloc = std.testing.allocator;
+    var timing = DenseSearchProfile{};
     var constraints = try deriveNativeDenseConstraintsAlloc(alloc, .{
         .filter_doc_ids = &.{ "doc:a", "doc:b", "doc:missing" },
         .filter_doc_ids_positive = true,
@@ -29258,9 +29453,11 @@ test "native dense constraints derive safe doc-id filter and exclusion ids" {
         .filter_query_json =
         \\{"bool":{"must":[{"doc_id":["doc:a","doc:b"]},{"term":{"category":"keep"}}],"must_not":[{"doc_id":["doc:c"]}]}}
         ,
-    }, testDenseConstraintExecutor(), "dv_v1", false, false);
+    }, testDenseConstraintExecutor(), "dv_v1", false, false, &timing);
     defer constraints.deinit(alloc);
 
+    try std.testing.expectEqual(0, timing.constraint_ordinals_ns);
+    try std.testing.expect(timing.constraint_docs_ns + timing.constraint_keys_ns + timing.constraint_intersect_ns > 0);
     try std.testing.expect(constraints.positive_filter);
     try std.testing.expectEqual(@as(usize, 1), constraints.filter_ids.len);
     try std.testing.expectEqual(@as(u64, 22), constraints.filter_ids[0]);
@@ -29274,7 +29471,7 @@ test "native dense constraints preserve empty positive algebraic candidate sets"
     var constraints = try deriveNativeDenseConstraintsAlloc(alloc, .{
         .filter_doc_ids = &.{},
         .filter_doc_ids_positive = true,
-    }, testDenseConstraintExecutor(), "dv_v1", false, false);
+    }, testDenseConstraintExecutor(), "dv_v1", false, false, null);
     defer constraints.deinit(alloc);
 
     try std.testing.expect(constraints.positive_filter);
@@ -29284,7 +29481,7 @@ test "native dense constraints preserve empty positive algebraic candidate sets"
         .filter_doc_ids = &.{},
         .filter_doc_ids_positive = true,
         .filter_ids = &.{ 11, 22 },
-    }, testDenseConstraintExecutor(), "dv_v1", false, false);
+    }, testDenseConstraintExecutor(), "dv_v1", false, false, null);
     defer intersected.deinit(alloc);
 
     try std.testing.expect(intersected.positive_filter);
@@ -29300,7 +29497,7 @@ test "native dense constraints fail closed without ordinal vector mapping" {
 
     try std.testing.expectError(error.UnsupportedQueryRequest, deriveNativeDenseConstraintsAlloc(alloc, .{
         .resolved_doc_filter = &filter,
-    }, testDenseConstraintExecutor(), "dv_v1", false, false));
+    }, testDenseConstraintExecutor(), "dv_v1", false, false, null));
 }
 
 test "native sparse constraints accept algebraic doc id candidate sets" {
@@ -41506,6 +41703,18 @@ test "native text stats fallback supports range-backed segments and filters" {
             return null;
         }
     };
+    const left: SearchTextStatsExecutor = .{ .ctx = null, .text_index_entry = Harness.entry, .owned_range = .{ .start = "", .end = "doc:b" } };
+    const request: ExplicitTextStatRequest = .{ .index_name = "ft", .field = "body", .terms = &.{ "alpha", "beta" } };
+    var scoped = try collectFilteredExplicitTextStats(a, writer.snapshot(), request, null, left);
+    defer scoped.deinit(a);
+    try std.testing.expectEqual(@as(u32, 1), scoped.global_doc_count);
+    try std.testing.expectEqual(@as(u64, 1), scoped.global_total_field_len);
+    try std.testing.expectEqual(@as(u32, 0), scoped.term_doc_freqs[1].doc_freq);
+    var excluded = try collectFilteredExplicitTextStats(a, writer.snapshot(), request, &filter, left);
+    defer excluded.deinit(a);
+    try std.testing.expectEqual(@as(u32, 0), excluded.global_doc_count);
+    try std.testing.expectEqual(@as(u64, 0), excluded.global_total_field_len);
+    try std.testing.expectEqual(@as(u32, 0), excluded.term_doc_freqs[0].doc_freq);
     var stats = try collectFilteredExplicitTextStats(a, writer.snapshot(), .{ .index_name = "ft", .field = "body", .terms = &.{ "alpha", "beta", "missing" } }, &filter, .{ .ctx = null, .text_index_entry = Harness.entry });
     defer stats.deinit(a);
     try std.testing.expectEqual(@as(u32, 1), stats.global_doc_count);

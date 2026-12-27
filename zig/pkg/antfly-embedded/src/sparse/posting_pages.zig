@@ -775,9 +775,9 @@ pub const Builder = struct {
     first: ?u32 = null,
     last: u32 = 0,
     pub fn init(a: A, scratch: ?@import("../spill_sort.zig").Options) !Builder {
-        const run = if (scratch) |options| try Run.createWithResources(a, options.io, options.directory, options.resource_manager) else null;
+        const run = if (scratch) |options| try options.openRun(a) else null;
         errdefer if (run) |owned| owned.deinit();
-        return .{ .a = a, .run = run, .terms = if (scratch) |options| try Run.createWithResources(a, options.io, options.directory, options.resource_manager) else null };
+        return .{ .a = a, .run = run, .terms = if (scratch) |options| try options.openRun(a) else null };
     }
     pub fn deinit(self: *Builder) void {
         if (self.run) |run| run.deinit();

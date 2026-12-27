@@ -33,6 +33,7 @@ const asset_producer_mod = @import("enrichment/asset_producer.zig");
 const backend_types = @import("../backend_types.zig");
 const build_options = @import("build_options");
 const builtin = @import("builtin");
+const dense_counters = @import("dense_artifact_counters.zig");
 const change_journal_mod = @import("derived/change_journal.zig");
 const chunk_artifact_mod = @import("../../chunking/chunk.zig");
 const chunker_mod = if (builtin.os.tag == .freestanding or builtin.is_test or build_options.bench_minimal_deps)
@@ -111,6 +112,158 @@ fn requestContext(writes: anytype) ?@import("antfly_inference_execution_context"
     return if (@hasField(@TypeOf(writes.*), "context")) writes.context else null;
 }
 
+/// Applies the policy to a comparison: identical output is kept as is,
+/// a differing one is kept (`keep`, reported as conflict) or replaced.
+fn seedDecision(existing: ?artifact_seeds.Result, policy: artifact_seeds.ConflictPolicy) artifact_seeds.Result {
+    const found = existing orelse return .{ .outcome = .accepted };
+    if (found.outcome == .conflict and policy == .replace) return .{ .outcome = .replaced, .existing_origin = found.existing_origin };
+    return found;
+}
+
+const VectorSeed = union(enum) {
+    dense: []const f32,
+    sparse: artifact_seeds.SparseVector,
+};
+
+/// Only output for the same input can conflict. Allocation failure during
+/// ordered apply must never turn an identical vector into a replacement.
+fn compareStoredVector(read: anytype, key: []const u8, source_hash: ?u64, seed: VectorSeed) !?artifact_seeds.Result {
+    const codec = enrichment_artifact_codec;
+    const raw = read.getLeased(key) catch |err| if (err == error.NotFound) return null else return err;
+    const header = codec.decodeHeader(raw) catch return null;
+    const kind: codec.Kind = switch (seed) {
+        .dense => .dense_embedding,
+        .sparse => .sparse_embedding,
+    };
+    if (header.kind != kind) return null;
+    if (!header.flags.authored) {
+        const expected = source_hash orelse return null;
+        if (!header.flags.has_source_hash or header.source_hash != expected) return null;
+    }
+    const same = switch (seed) {
+        .dense => |vector| codec.denseEmbeddingEquals(raw, vector),
+        .sparse => |vector| codec.sparseEmbeddingEquals(raw, vector.indices, vector.values),
+    };
+    return .{
+        .outcome = if (same) .unchanged else .conflict,
+        .existing_origin = if (header.flags.authored) .external else if (header.flags.seeded) .seeded else .generated,
+    };
+}
+
+test "db artifact seed comparison borrows unaligned vectors and propagates read errors" {
+    const a = std.testing.allocator;
+    const codec = enrichment_artifact_codec;
+    const Probe = struct {
+        result: error{ OutOfMemory, NotFound }![]const u8,
+        fn getLeased(self: *@This(), _: []const u8) ![]const u8 {
+            return self.result;
+        }
+    };
+    var storage: [128]u8 align(4) = undefined;
+    var probe = Probe{ .result = error.OutOfMemory };
+    var values = [_]f32{ 1, -0.0, 2 };
+    const dense: VectorSeed = .{ .dense = &values };
+    try std.testing.expectError(error.OutOfMemory, compareStoredVector(&probe, "v", 42, dense));
+    probe.result = error.NotFound;
+    try std.testing.expect(try compareStoredVector(&probe, "v", 42, dense) == null);
+
+    const encoded = try codec.encodeProducedDenseEmbeddingAlloc(a, 42, true, &.{ 1, 0, 2 });
+    defer a.free(encoded);
+    @memcpy(storage[1..][0..encoded.len], encoded);
+    probe.result = storage[1..][0..encoded.len];
+    const match = seedDecision(try compareStoredVector(&probe, "v", 42, dense), .replace);
+    try std.testing.expectEqual(.unchanged, match.outcome);
+    try std.testing.expectEqual(.generated, match.existing_origin.?);
+    try std.testing.expect(try compareStoredVector(&probe, "v", 43, dense) == null);
+    values[2] = 4;
+    try std.testing.expectEqual(.replaced, seedDecision(try compareStoredVector(&probe, "v", 42, dense), .replace).outcome);
+    values[2] = 2;
+    const stub = try codec.encodeElidedDenseEmbeddingAlloc(a, try codec.decodeHeader(encoded), 3, 0);
+    defer a.free(stub);
+    probe.result = stub;
+    try std.testing.expectEqual(.conflict, seedDecision(try compareStoredVector(&probe, "v", 42, dense), .keep).outcome);
+
+    var indices = [_]u32{ 1, 3, 9 };
+    const sparse: VectorSeed = .{ .sparse = .{ .indices = &indices, .values = &values } };
+    const authored = try codec.encodeAuthoredSparseEmbeddingAlloc(a, &indices, &values);
+    defer a.free(authored);
+    @memcpy(storage[1..][0..authored.len], authored);
+    probe.result = storage[1..][0..authored.len];
+    const same = seedDecision(try compareStoredVector(&probe, "v", 42, sparse), .replace);
+    try std.testing.expectEqual(.unchanged, same.outcome);
+    try std.testing.expectEqual(.external, same.existing_origin.?);
+    try std.testing.expect(try compareStoredVector(&probe, "v", 42, dense) == null);
+    indices[2] = 10;
+    try std.testing.expectEqual(.conflict, seedDecision(try compareStoredVector(&probe, "v", 42, sparse), .keep).outcome);
+    indices[2] = 9;
+    values[2] = 3;
+    try std.testing.expectEqual(.replaced, seedDecision(try compareStoredVector(&probe, "v", 42, sparse), .replace).outcome);
+}
+
+/// Preparation can race a delete before the document revision is checked.
+/// Copy the output we compared directly into the packet while its probe
+/// lease is valid. A second lookup could return a different value or none.
+fn stageAssetSeed(
+    alloc: std.mem.Allocator,
+    read: anytype,
+    writes: *execution_resources.PreparedArtifactWrites,
+    state: docstore_mod.KVPair,
+    seed: docstore_mod.KVPair,
+    policy: artifact_seeds.ConflictPolicy,
+) !struct { decision: artifact_seeds.Result, value: []const u8 } {
+    const stored: ?[]const u8 = existing: {
+        const current = read.get(state.key) catch |err| if (err == error.NotFound) break :existing null else return err;
+        if (!std.mem.eql(u8, current, state.value)) break :existing null;
+        break :existing read.get(seed.key) catch |err| if (err == error.NotFound) null else return err;
+    };
+    // Asset rows have no origin. A matching state means the producer
+    // or an earlier seed accepted this output for the same input.
+    const decision = seedDecision(if (stored) |value| .{
+        .outcome = if (std.mem.eql(u8, value, seed.value)) .unchanged else .conflict,
+        .existing_origin = .generated,
+    } else null, policy);
+    const selected = if (decision.outcome == .replaced) seed.value else stored orelse seed.value;
+    try result_collectors.appendArtifact(alloc, writes, seed.key, selected);
+    return .{ .decision = decision, .value = writes.list.getLast().value };
+}
+
+test "db artifact seed preparation keeps the compared output when the next probe would miss" {
+    const Probe = struct {
+        value: [3]u8 = "old".*,
+        reads: usize = 0,
+
+        fn get(self: *@This(), key: []const u8) ![]const u8 {
+            if (std.mem.eql(u8, key, "state")) return "current";
+            try std.testing.expectEqualStrings("asset", key);
+            self.reads += 1;
+            if (self.reads > 1) return error.NotFound;
+            return &self.value;
+        }
+    };
+    const a = std.testing.allocator;
+    const Case = struct { policy: artifact_seeds.ConflictPolicy, value: []const u8, outcome: artifact_seeds.Outcome };
+    for ([_]Case{
+        .{ .policy = .keep, .value = "old", .outcome = .unchanged },
+        .{ .policy = .keep, .value = "new", .outcome = .conflict },
+        .{ .policy = .replace, .value = "new", .outcome = .replaced },
+    }) |case| {
+        var probe = Probe{};
+        var writes = execution_resources.PreparedArtifactWrites{};
+        defer writes.deinit(a);
+        defer for (writes.items) |write| {
+            a.free(write.key);
+            a.free(write.value);
+        };
+        const result = try stageAssetSeed(a, &probe, &writes, .{ .key = "state", .value = "current" }, .{ .key = "asset", .value = case.value }, case.policy);
+        @memset(&probe.value, 0);
+        try std.testing.expectEqual(case.outcome, result.decision.outcome);
+        try std.testing.expectEqual(1, probe.reads);
+        try std.testing.expectEqual(1, writes.items.len);
+        try std.testing.expectEqualStrings(if (case.outcome == .replaced) "new" else "old", result.value);
+        try std.testing.expectEqualStrings(result.value, writes.items[0].value);
+    }
+}
+
 pub fn ImplementationFor(comptime S: type, comptime D: type) type {
     return struct {
         const Implementation = S;
@@ -128,10 +281,13 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         const DocumentArtifactChildRangeOutboxDrainResult = execution_resources.DocumentArtifactChildRangeOutboxDrainResult;
         const DocumentExtractionCatalogView = execution_resources.DocumentExtractionCatalogView;
         const DocumentExtractionChunkView = execution_resources.DocumentExtractionChunkView;
+        const extraction_completion = @import("enrichment/document_extraction_completion.zig");
+        const ChunkReceipt = extraction_completion.ChunkReceipt;
         const DocumentExtractionEmbeddingView = execution_resources.DocumentExtractionEmbeddingView;
         const DocumentExtractionPreviousState = execution_resources.DocumentExtractionPreviousState;
-        const DocumentExtractionRangeRoute = execution_resources.DocumentExtractionRangeRoute;
         const DocumentExtractionUnitDescriptor = execution_resources.DocumentExtractionUnitDescriptor;
+        const extraction_merge = @import("document_extraction_merge.zig");
+        const child_ranges_mod = @import("document_child_range_manifest.zig");
         const EmbeddingArtifactOrigin = execution_resources.EmbeddingArtifactOrigin;
         const EnrichmentTerminalFailureMarkerWrite = execution_resources.EnrichmentTerminalFailureMarkerWrite;
         const GeneratedEmbeddingMemo = execution_resources.GeneratedEmbeddingMemo;
@@ -180,7 +336,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         const freeGraphWriteFields = D.freeGraphWriteFields;
         const graphWritesFromArtifactParsedPageAlloc = D.graphWritesFromArtifactParsedPageAlloc;
         const hierarchy_navigation_block_size = D.hierarchy_navigation_block_size;
-        const hierarchy_navigation_unit_fingerprint_field = D.hierarchy_navigation_unit_fingerprint_field;
         const jsonStringField = D.jsonStringField;
         const remoteRenderConfig = D.remoteRenderConfig;
         const replayDocumentStoreKeyAlloc = D.replayDocumentStoreKeyAlloc;
@@ -223,172 +378,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             delta: i64 = 0,
         };
 
-        pub const DenseArtifactCounterCatalog = struct {
-            targets: std.ArrayListUnmanaged(DenseArtifactCounterTarget) = .empty,
-            by_artifact: std.HashMapUnmanaged(DenseArtifactTargetKey, std.ArrayListUnmanaged(usize), DenseArtifactTargetKeyContext, 80) = .empty,
-
-            pub fn deinit(self: *@This(), alloc: Allocator) void {
-                var values = self.by_artifact.valueIterator();
-                while (values.next()) |indices| indices.deinit(alloc);
-                self.by_artifact.deinit(alloc);
-                for (self.targets.items) |*target| target.deinit(alloc);
-                self.targets.deinit(alloc);
-                self.* = .{};
-            }
-
-            fn indexTarget(self: *const @This(), index_name: []const u8) ?usize {
-                for (self.targets.items, 0..) |target, i| {
-                    if (std.mem.eql(u8, target.index_name, index_name)) return i;
-                }
-                return null;
-            }
-
-            fn add(
-                self: *@This(),
-                alloc: Allocator,
-                index_name: []const u8,
-                artifact_name: []const u8,
-                dims: u32,
-            ) !void {
-                if (self.indexTarget(index_name)) |target_idx| {
-                    const target = &self.targets.items[target_idx];
-                    for (target.artifact_names.items) |configured| {
-                        if (std.mem.eql(u8, configured, artifact_name)) return;
-                    }
-                    const owned_name = try alloc.dupe(u8, artifact_name);
-                    errdefer alloc.free(owned_name);
-                    try target.artifact_names.append(alloc, owned_name);
-                    const key: DenseArtifactTargetKey = .{ .artifact_name = owned_name, .dims = dims };
-                    var entry = try self.by_artifact.getOrPut(alloc, key);
-                    if (!entry.found_existing) entry.value_ptr.* = .empty;
-                    try entry.value_ptr.append(alloc, target_idx);
-                    return;
-                }
-                var owned_index_name: ?[]u8 = try alloc.dupe(u8, index_name);
-                errdefer if (owned_index_name) |value| alloc.free(value);
-                var owned_artifact_name: ?[]u8 = try alloc.dupe(u8, artifact_name);
-                errdefer if (owned_artifact_name) |value| alloc.free(value);
-                var artifact_names = std.ArrayListUnmanaged([]u8).empty;
-                errdefer artifact_names.deinit(alloc);
-                try artifact_names.append(alloc, owned_artifact_name.?);
-                try self.targets.append(alloc, .{
-                    .index_name = owned_index_name.?,
-                    .artifact_names = artifact_names,
-                    .dims = dims,
-                });
-                artifact_names = .empty;
-                owned_index_name = null;
-                owned_artifact_name = null;
-                var keep_target = false;
-                errdefer if (!keep_target) {
-                    var removed = self.targets.pop().?;
-                    removed.deinit(alloc);
-                };
-
-                const target_idx = self.targets.items.len - 1;
-                const target = &self.targets.items[target_idx];
-                const key: DenseArtifactTargetKey = .{
-                    .artifact_name = target.artifact_names.items[0],
-                    .dims = target.dims,
-                };
-                var entry = try self.by_artifact.getOrPut(alloc, key);
-                if (!entry.found_existing) entry.value_ptr.* = .empty;
-                errdefer if (!entry.found_existing) {
-                    entry.value_ptr.deinit(alloc);
-                    _ = self.by_artifact.remove(key);
-                };
-                try entry.value_ptr.append(alloc, target_idx);
-                keep_target = true;
-            }
-
-            fn init(
-                alloc: Allocator,
-                index_manager: *const index_manager_mod.IndexManager,
-            ) !DenseArtifactCounterCatalog {
-                var catalog: DenseArtifactCounterCatalog = .{};
-                errdefer catalog.deinit(alloc);
-
-                for (index_manager.dense_indexes.items) |*entry| {
-                    const artifact_backed = entry.external or entry.chunk_name != null or entry.embedding_name != null or entry.embedding_names.len > 0;
-                    if (!artifact_backed) continue;
-                    if (entry.embedding_names.len > 0) {
-                        for (entry.embedding_names) |artifact_name| try catalog.add(alloc, entry.config.name, artifact_name, entry.dims);
-                    } else {
-                        try catalog.add(alloc, entry.config.name, denseArtifactNameForEntry(entry), entry.dims);
-                    }
-                }
-                for (index_manager.status_only_index_configs) |cfg| {
-                    if (cfg.kind != .dense_vector or catalog.indexTarget(cfg.name) != null) continue;
-                    const requires_coverage = index_manager_mod.denseConfigRequiresArtifactCoverage(alloc, cfg) catch |err| switch (err) {
-                        error.OutOfMemory => return err,
-                        // Invalid/unsupported quarantined configs are deliberately
-                        // isolated from healthy indexes. They cannot have a valid
-                        // counter target and must not make unrelated writes fail.
-                        else => continue,
-                    };
-                    if (!requires_coverage) continue;
-                    const artifact_names = index_manager_mod.denseConfigArtifactNamesAlloc(alloc, cfg) catch |err| switch (err) {
-                        error.OutOfMemory => return err,
-                        else => continue,
-                    };
-                    defer {
-                        for (artifact_names) |name| alloc.free(name);
-                        alloc.free(artifact_names);
-                    }
-                    const dims = index_manager_mod.denseConfigDimensions(alloc, cfg) catch |err| switch (err) {
-                        error.OutOfMemory => return err,
-                        else => continue,
-                    };
-                    for (artifact_names) |artifact_name| try catalog.add(alloc, cfg.name, artifact_name, dims);
-                }
-                return catalog;
-            }
-
-            fn targetsFor(
-                self: *const @This(),
-                artifact_name: []const u8,
-                dims: u32,
-            ) []const usize {
-                const indices = self.by_artifact.get(.{
-                    .artifact_name = artifact_name,
-                    .dims = dims,
-                }) orelse return &.{};
-                return indices.items;
-            }
-        };
-
-        pub const DenseArtifactCounterTarget = struct {
-            index_name: []u8,
-            artifact_names: std.ArrayListUnmanaged([]u8) = .empty,
-            dims: u32,
-
-            pub fn deinit(self: *@This(), alloc: Allocator) void {
-                alloc.free(self.index_name);
-                for (self.artifact_names.items) |name| alloc.free(name);
-                self.artifact_names.deinit(alloc);
-                self.* = undefined;
-            }
-        };
-
-        pub const DenseArtifactTargetKey = struct {
-            artifact_name: []const u8,
-            dims: u32,
-        };
-
-        pub const DenseArtifactTargetKeyContext = struct {
-            pub fn hash(_: @This(), key: DenseArtifactTargetKey) u64 {
-                var hasher = std.hash.Wyhash.init(0);
-                const artifact_name_len: u64 = @intCast(key.artifact_name.len);
-                hasher.update(std.mem.asBytes(&artifact_name_len));
-                hasher.update(key.artifact_name);
-                hasher.update(std.mem.asBytes(&key.dims));
-                return hasher.final();
-            }
-
-            pub fn eql(_: @This(), lhs: DenseArtifactTargetKey, rhs: DenseArtifactTargetKey) bool {
-                return lhs.dims == rhs.dims and std.mem.eql(u8, lhs.artifact_name, rhs.artifact_name);
-            }
-        };
+        pub const DenseArtifactCounterCatalog = dense_counters.DenseArtifactCounterCatalog;
+        pub const DenseArtifactCounterTarget = dense_counters.DenseArtifactCounterTarget;
+        pub const DenseArtifactTargetKey = dense_counters.DenseArtifactTargetKey;
+        pub const DenseArtifactTargetKeyContext = dense_counters.DenseArtifactTargetKeyContext;
 
         pub const FinalDenseArtifactMutation = union(enum) {
             deleted,
@@ -423,9 +416,25 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const value = try alloc.alloc(u8, dense_artifact_counter_bootstrap_encoded_len);
             errdefer alloc.free(value);
             encodeDenseArtifactCounterBootstrap(bootstrap, value[0..dense_artifact_counter_bootstrap_encoded_len]);
-            try owned_keys.append(alloc, key);
-            try owned_values.append(alloc, value);
-            try store_writes.append(alloc, .{ .key = key, .value = value });
+            try appendOwnedDenseCounterWrite(alloc, store_writes, owned_keys, owned_values, key, value);
+        }
+
+        // Transfer ownership only once all three lists can grow. On failure
+        // the caller still owns the key and value and can free both.
+        fn appendOwnedDenseCounterWrite(
+            alloc: Allocator,
+            store_writes: *std.ArrayListUnmanaged(docstore_mod.KVPair),
+            owned_keys: *std.ArrayListUnmanaged([]u8),
+            owned_values: *std.ArrayListUnmanaged([]u8),
+            key: []u8,
+            value: []u8,
+        ) !void {
+            try owned_keys.ensureUnusedCapacity(alloc, 1);
+            try owned_values.ensureUnusedCapacity(alloc, 1);
+            try store_writes.ensureUnusedCapacity(alloc, 1);
+            owned_keys.appendAssumeCapacity(key);
+            owned_values.appendAssumeCapacity(value);
+            store_writes.appendAssumeCapacity(.{ .key = key, .value = value });
         }
 
         pub fn appendDenseArtifactCounterMutations(
@@ -459,35 +468,16 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             owned_keys: *std.ArrayListUnmanaged([]u8),
             owned_values: *std.ArrayListUnmanaged([]u8),
         ) !void {
-            var may_mutate_embedding_artifact = false;
-            for (delete_keys) |key| {
-                if (internal_keys.isEmbeddingArtifactKey(key) or internal_keys.isDerivedEmbeddingArtifactKey(key)) {
-                    may_mutate_embedding_artifact = true;
-                    break;
-                }
-            }
-            if (!may_mutate_embedding_artifact) {
-                for (store_writes.items) |write| {
-                    if (internal_keys.isEmbeddingArtifactKey(write.key) or internal_keys.isDerivedEmbeddingArtifactKey(write.key)) {
-                        may_mutate_embedding_artifact = true;
-                        break;
-                    }
-                }
-            }
-            if (!may_mutate_embedding_artifact) {
-                for (promotions) |promotion| {
-                    if (internal_keys.isEmbeddingArtifactKey(promotion.final_key) or
-                        internal_keys.isDerivedEmbeddingArtifactKey(promotion.final_key))
-                    {
-                        may_mutate_embedding_artifact = true;
-                        break;
-                    }
-                }
-            }
-            // Ordinary document-only writes stay allocation-free in counter
-            // routing. Build the catalog lookup only for commits that can actually
-            // change embedding-artifact coverage.
-            if (!may_mutate_embedding_artifact) return;
+            // Ordinary document-only writes stay allocation-free. Classify
+            // each candidate with a single scan of the document prefix.
+            const isEmbedding = internal_keys.isDirectOrDerivedEmbeddingKey;
+            const has_embedding = found: {
+                for (delete_keys) |key| if (isEmbedding(key)) break :found true;
+                for (store_writes.items) |write| if (isEmbedding(write.key)) break :found true;
+                for (promotions) |promotion| if (isEmbedding(promotion.final_key)) break :found true;
+                break :found false;
+            };
+            if (!has_embedding) return;
 
             var catalog = try DenseArtifactCounterCatalog.init(alloc, index_manager);
             defer catalog.deinit(alloc);
@@ -498,17 +488,16 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer final_artifact_mutations.deinit(alloc);
 
             for (delete_keys) |key| {
-                if (!internal_keys.isEmbeddingArtifactKey(key) and !internal_keys.isDerivedEmbeddingArtifactKey(key)) continue;
+                if (!isEmbedding(key)) continue;
                 const gop = try final_artifact_mutations.getOrPut(alloc, key);
                 if (!gop.found_existing) gop.value_ptr.* = .deleted;
             }
             for (store_writes.items, 0..) |write, write_idx| {
-                if (!internal_keys.isEmbeddingArtifactKey(write.key) and !internal_keys.isDerivedEmbeddingArtifactKey(write.key)) continue;
+                if (!isEmbedding(write.key)) continue;
                 try final_artifact_mutations.put(alloc, write.key, .{ .write = write_idx });
             }
             for (promotions, 0..) |promotion, promotion_idx| {
-                if (!internal_keys.isEmbeddingArtifactKey(promotion.final_key) and
-                    !internal_keys.isDerivedEmbeddingArtifactKey(promotion.final_key)) continue;
+                if (!isEmbedding(promotion.final_key)) continue;
                 try final_artifact_mutations.put(alloc, promotion.final_key, .{ .promotion = promotion_idx });
             }
 
@@ -534,16 +523,21 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer artifact_probe.abort();
             try artifact_probe.getManySorted(artifact_keys, old_values);
 
+            // Both sides of a replacement share the same terminal stream.
+            // Borrow it once and route the old and new dimensions separately.
+            var name_scratch = std.ArrayListUnmanaged(u8).empty;
+            defer name_scratch.deinit(alloc);
             for (artifact_keys, old_values) |artifact_key, old_value| {
+                const name = (try internal_keys.decodeEmbeddingArtifactNameScratch(&name_scratch, alloc, artifact_key)) orelse unreachable;
                 const final_mutation = final_artifact_mutations.get(artifact_key).?;
                 if (old_value) |value| {
-                    try applyDenseArtifactCounterDelta(alloc, store, &catalog, &mutations, artifact_key, value, -1);
+                    try applyDenseStreamDelta(alloc, store, &catalog, &mutations, name, value, -1);
                 }
                 switch (final_mutation) {
                     .deleted => {},
                     .write => |write_idx| {
                         const write = store_writes.items[write_idx];
-                        try applyDenseArtifactCounterDelta(alloc, store, &catalog, &mutations, write.key, write.value, 1);
+                        try applyDenseStreamDelta(alloc, store, &catalog, &mutations, name, write.value, 1);
                     },
                     .promotion => |promotion_idx| {
                         const promotion = promotions[promotion_idx];
@@ -552,7 +546,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                             else => return err,
                         };
                         defer alloc.free(staged_value);
-                        try applyDenseArtifactCounterDelta(alloc, store, &catalog, &mutations, promotion.final_key, staged_value, 1);
+                        try applyDenseStreamDelta(alloc, store, &catalog, &mutations, name, staged_value, 1);
                     },
                 }
             }
@@ -595,12 +589,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const value = try alloc.alloc(u8, 8);
             errdefer alloc.free(value);
             std.mem.writeInt(u64, value[0..8], count, .little);
-            try owned_keys.append(alloc, key);
-            try owned_values.append(alloc, value);
-            try store_writes.append(alloc, .{
-                .key = key,
-                .value = value,
-            });
+            try appendOwnedDenseCounterWrite(alloc, store_writes, owned_keys, owned_values, key, value);
         }
 
         pub const appendGraphTransformDelete = @import("mutation_plan.zig").appendGraphTransformDelete;
@@ -617,16 +606,26 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             delta: i64,
         ) !void {
             if (delta == 0) return;
-            var identity = (artifact_ids.decodeEmbeddingArtifactIdentityAlloc(alloc, artifact_key) catch |err| switch (err) {
-                error.InvalidInternalUserKey => return,
-                else => return err,
-            }) orelse return;
-            defer identity.deinit(alloc);
             const value = artifact_value orelse return;
+            var scratch = std.ArrayListUnmanaged(u8).empty;
+            defer scratch.deinit(alloc);
+            const name = (try internal_keys.decodeEmbeddingArtifactNameScratch(&scratch, alloc, artifact_key)) orelse return;
+            try applyDenseStreamDelta(alloc, store, catalog, mutations, name, value, delta);
+        }
+
+        fn applyDenseStreamDelta(
+            alloc: Allocator,
+            store: *docstore_mod.DocStore,
+            catalog: *const DenseArtifactCounterCatalog,
+            mutations: *std.AutoHashMapUnmanaged(usize, PendingDenseArtifactCounterMutation),
+            name: []const u8,
+            value: []const u8,
+            delta: i64,
+        ) !void {
             const dims = enrichment_artifact_codec.decodeDenseEmbeddingDims(value) catch return;
             if (dims == 0) return;
 
-            for (catalog.targetsFor(identity.embedding_name, dims)) |target_idx| {
+            for (catalog.targetsFor(name, dims)) |target_idx| {
                 const target = &catalog.targets.items[target_idx];
                 const gop = try mutations.getOrPut(alloc, target_idx);
                 if (!gop.found_existing) {
@@ -721,13 +720,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             return try std.fmt.allocPrint(alloc, "{s}{s}", .{ dense_artifact_counter_bootstrap_prefix, index_name });
         }
 
-        pub fn denseArtifactNameForEntry(entry: anytype) []const u8 {
-            return entry.embedding_name orelse entry.config.name;
-        }
-
-        pub fn denseArtifactTargetCounterKeyAlloc(alloc: Allocator, index_name: []const u8) ![]u8 {
-            return try std.fmt.allocPrint(alloc, "{s}{s}", .{ dense_artifact_target_counter_prefix, index_name });
-        }
+        pub const denseArtifactNameForEntry = dense_counters.denseArtifactNameForEntry;
+        pub const denseArtifactTargetCounterKeyAlloc = dense_counters.denseArtifactTargetCounterKeyAlloc;
 
         pub fn denseRepairWriteBackpressured(self: anytype) bool {
             if (!S.ownerField(self, "async_context").*.index_repair_replay_pinned.load(.acquire)) return false;
@@ -741,7 +735,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
 
         pub const dense_artifact_counter_bootstrap_prefix = "\x00\x00__metadata__:dense_artifact_counter_bootstrap:";
 
-        pub const dense_artifact_target_counter_prefix = "\x00\x00__metadata__:dense_artifact_target_count:";
+        pub const dense_artifact_target_counter_prefix = dense_counters.dense_artifact_target_counter_prefix;
 
         pub fn derivedCoverageAppliesToIndex(self: anytype, kind: types.IndexKind, index_name: []const u8) bool {
             return switch (kind) {
@@ -1105,10 +1099,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // Only actual source effects may move a consumer's source frontier.
             // Legacy producers supply explicit keys written before this append;
             // promotions name their final (rather than scratch) identities.
-            for (writes.items) |write| try appendArtifactSourceName(alloc, &artifact_names, write.key);
-            for (deleted_keys) |key| try appendArtifactSourceName(alloc, &artifact_names, key);
-            for (promotions) |promotion| try appendArtifactSourceName(alloc, &artifact_names, promotion.destination_key);
-            for (previously_written_keys) |key| try appendArtifactSourceName(alloc, &artifact_names, key);
+            var scratch = std.ArrayListUnmanaged(u8).empty;
+            defer scratch.deinit(alloc);
+            for (writes.items) |write| try appendArtifactSourceName(alloc, &artifact_names, &scratch, write.key);
+            for (deleted_keys) |key| try appendArtifactSourceName(alloc, &artifact_names, &scratch, key);
+            for (promotions) |promotion| try appendArtifactSourceName(alloc, &artifact_names, &scratch, promotion.destination_key);
+            for (previously_written_keys) |key| try appendArtifactSourceName(alloc, &artifact_names, &scratch, key);
             std.mem.sortUnstable([]u8, artifact_names.items, {}, struct {
                 fn lessThan(_: void, lhs: []u8, rhs: []u8) bool {
                     return std.mem.order(u8, lhs, rhs) == .lt;
@@ -1137,11 +1133,14 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
         }
 
-        fn appendArtifactSourceName(alloc: Allocator, names: *std.ArrayListUnmanaged([]u8), key: []const u8) !void {
-            if (try internal_keys.artifactNameView(key)) |name| return appendUniqueOwnedKey(alloc, names, name);
-            var artifact = (try decodeArtifactRefIfKnownAlloc(alloc, key)) orelse return;
-            defer artifact.deinit(alloc);
-            try appendUniqueOwnedKey(alloc, names, artifact.name);
+        fn appendArtifactSourceName(
+            alloc: Allocator,
+            names: *std.ArrayListUnmanaged([]u8),
+            scratch: *std.ArrayListUnmanaged(u8),
+            key: []const u8,
+        ) !void {
+            const name = (try internal_keys.decodeArtifactNameScratch(scratch, alloc, key)) orelse return;
+            try appendUniqueOwnedKey(alloc, names, name);
         }
 
         fn appendSourceRevisionWrite(
@@ -1463,7 +1462,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 else => return err,
             };
             defer if (existing_state) |value| alloc.free(value);
-            if (existing_state != null) {
+            if (existing_state != null or retained: {
+                var probe = try S.ownerField(db, "core").*.store.beginProbeTxn();
+                defer probe.abort();
+                break :retained try probe.contains(manifest_key);
+            }) {
                 var previous_state = try loadDocumentExtractionPreviousState(alloc, db, view, doc_key, artifact_name, existing_state);
                 defer previous_state.deinit(alloc);
                 for (previous_state.unit_keys) |previous_key| {
@@ -1472,10 +1475,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 for (previous_state.chunk_keys) |previous_key| {
                     try appendOwnedKey(alloc, artifact_delete_keys, previous_key);
                 }
-                var block_index: u32 = 0;
-                while (block_index < previous_state.navigation_block_count) : (block_index += 1) {
-                    try appendPreparedOwnedDelete(alloc, artifact_delete_keys, try internal_keys.documentUnitNavigationBlockKeyAlloc(alloc, doc_key, artifact_name, block_index));
-                }
+                try appendObsoleteNavigationDeletes(alloc, doc_key, artifact_name, previous_state, 0, artifact_delete_keys);
             }
             try appendPreparedOwnedDelete(alloc, artifact_delete_keys, try internal_keys.documentUnitNavigationSummaryKeyAlloc(alloc, doc_key, artifact_name));
             try artifact_delete_keys.append(alloc, state_key);
@@ -1501,7 +1501,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         ) !void {
             var previous_state = DocumentExtractionPreviousState{};
             defer previous_state.deinit(alloc);
-            if (existing_state != null) {
+            if (existing_state != null or from_generation != 0) {
                 previous_state = try loadDocumentExtractionPreviousState(alloc, db, view, doc_key, artifact_name, existing_state);
             }
 
@@ -1538,6 +1538,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             units: []const document_extraction_mod.Unit,
             previous_child_ranges: []const types.DocumentArtifactChildRange,
         ) !void {
+            var ranges = child_ranges_mod.Cursor.init(previous_child_ranges, range_kind, artifact_name);
             var start: usize = 0;
             while (start < keys.len) {
                 const end = documentExtractionRangeEnd(keys.len, units, start);
@@ -1548,9 +1549,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 }
                 var first = true;
                 try out.append(alloc, '{');
-                const range_id = try std.fmt.allocPrint(alloc, "range:{d:0>6}", .{range_index.*});
-                defer alloc.free(range_id);
-                const previous_range = findDocumentArtifactChildRange(previous_child_ranges, range_id, range_kind, artifact_name);
+                const entry = ranges.at(range_index.*);
+                const range_id = entry.id;
+                const previous_range = entry.previous;
                 try appendJsonFieldString(alloc, out, &first, "range_id", range_id);
                 try appendJsonFieldString(alloc, out, &first, "range_kind", range_kind);
                 try appendJsonFieldString(alloc, out, &first, "artifact_name", artifact_name);
@@ -1575,42 +1576,24 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
         }
 
-        pub fn appendDocumentExtractionMergeOperation(
+        fn appendObsoleteNavigationDeletes(
             alloc: Allocator,
-            out: *std.ArrayListUnmanaged(u8),
-            first_operation: *bool,
-            op: []const u8,
-            range_kind: []const u8,
+            doc_key: []const u8,
             artifact_name: []const u8,
-            keys: []const []const u8,
-            exclude_keys: []const []const u8,
+            previous: DocumentExtractionPreviousState,
+            keep: u32,
+            deletes: anytype,
         ) !void {
-            const count = countKeysNotIn(keys, exclude_keys);
-            if (count == 0) return;
-
-            var first_key: ?[]const u8 = null;
-            var last_key: ?[]const u8 = null;
-            for (keys) |key| {
-                if (containsDeleteKey(exclude_keys, key)) continue;
-                if (first_key == null) first_key = key;
-                last_key = key;
+            if (previous.navigation_block_keys.len > 0) {
+                for (previous.navigation_block_keys) |key| {
+                    if (try DocumentExtractionPreviousState.navigationBlockIndex(key) >= keep) try appendOwnedKey(alloc, deletes, key);
+                }
+                return;
             }
-
-            if (first_operation.*) {
-                first_operation.* = false;
-            } else {
-                try out.append(alloc, ',');
+            var index = keep;
+            while (index < previous.navigation_block_count) : (index += 1) {
+                try appendPreparedOwnedDelete(alloc, deletes, try internal_keys.documentUnitNavigationBlockKeyAlloc(alloc, doc_key, artifact_name, index));
             }
-
-            var first = true;
-            try out.append(alloc, '{');
-            try appendJsonFieldString(alloc, out, &first, "op", op);
-            try appendJsonFieldString(alloc, out, &first, "range_kind", range_kind);
-            try appendJsonFieldString(alloc, out, &first, "artifact_name", artifact_name);
-            try appendJsonFieldString(alloc, out, &first, "first_key", first_key.?);
-            try appendJsonFieldString(alloc, out, &first, "last_key", last_key.?);
-            try appendJsonFieldUsize(alloc, out, &first, "key_count", count);
-            try out.append(alloc, '}');
         }
 
         pub fn appendDocumentExtractionNavigationBackfill(
@@ -1620,6 +1603,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             artifact_name: []const u8,
             source_fingerprint: []const u8,
             state: []const u8,
+            header: ChunkReceipt.Header,
             generation: u64,
             artifact_writes: anytype,
             artifact_delete_keys: anytype,
@@ -1629,33 +1613,20 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const existing_summary = try S.ownerField(db, "core").*.getStoreValue(alloc, summary_key);
             defer if (existing_summary) |value| alloc.free(value);
             if (existing_summary) |summary| {
-                if (try hierarchy_navigation.indexMetadataMatches(alloc, state, summary, generation)) return;
+                if (try hierarchy_navigation.matchingBlockCount(alloc, header, summary, generation) != null) return;
             }
 
-            const unit_keys = try documentExtractionStateUnitKeysAlloc(alloc, state);
-            defer freeOwnedConstKeySlice(alloc, unit_keys);
-            const chunk_keys = try documentExtractionStateChunkKeysAlloc(alloc, state);
-            defer freeOwnedConstKeySlice(alloc, chunk_keys);
-            const descriptors = try documentExtractionStateUnitDescriptorsAlloc(alloc, state);
-            defer freeDocumentExtractionUnitDescriptors(alloc, descriptors);
-            if (descriptors.len != unit_keys.len) return error.InvalidDocumentExtractionState;
-
-            for (descriptors, unit_keys) |*descriptor, unit_key| {
-                if (!std.mem.eql(u8, descriptor.key, unit_key)) return error.InvalidDocumentExtractionState;
-                var unit_ref = (try artifact_ids.decodeArtifactRefAlloc(alloc, descriptor.key)) orelse
-                    return error.InvalidDocumentExtractionState;
-                defer unit_ref.deinit(alloc);
-                if (unit_ref.kind != .asset or unit_ref.unit_id == null or
-                    !std.mem.eql(u8, unit_ref.document_id, doc_key) or
-                    !std.mem.eql(u8, unit_ref.name, artifact_name))
-                {
-                    return error.InvalidDocumentExtractionState;
-                }
+            var saved = try DocumentExtractionPreviousState.decodeForArtifact(alloc, state, doc_key, artifact_name, S.ownerField(db, "core").*.index_manager);
+            defer saved.deinit(alloc);
+            const unit_keys = saved.unit_keys;
+            const chunk_keys = saved.chunk_keys;
+            const descriptors = saved.unit_descriptors;
+            for (descriptors) |*descriptor| {
                 if (descriptor.fingerprint.len == 0) {
                     const stored = try S.ownerField(db, "core").*.getStoreValue(alloc, descriptor.key) orelse
                         return error.InvalidDocumentExtractionState;
                     defer alloc.free(stored);
-                    descriptor.fingerprint = try documentExtractionStoredUnitFingerprintAlloc(alloc, stored);
+                    descriptor.fingerprint = try documentExtractionStoredUnitFingerprintAlloc(saved.decoded.?.allocator(), stored);
                 }
             }
 
@@ -1663,16 +1634,18 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer alloc.free(digest);
             const unit_count = std.math.cast(u32, descriptors.len) orelse return error.InvalidDocumentExtractionState;
             const block_count = hierarchy_navigation.blockCount(unit_count);
-            const indexed_state = try documentExtractionStateValueAlloc(
+            const indexed_state = try execution_resources.ExtractionPublication.retainMarker(alloc, saved.publishing_chunks, try documentExtractionStateValueForStagesAlloc(
                 alloc,
+                false,
                 source_fingerprint,
                 unit_keys,
                 descriptors,
                 chunk_keys,
+                header.chunk_producers,
                 digest,
                 block_count,
-                documentExtractionStateHasChunkUnitFingerprints(alloc, state),
-            );
+                header.current(null),
+            ));
             defer alloc.free(indexed_state);
             const summary = try hierarchy_navigation.summaryValueAlloc(alloc, generation, digest, unit_count, block_count);
             defer alloc.free(summary);
@@ -1689,15 +1662,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try appendPreparedArtifactCopy(alloc, artifact_writes, block_key, block_value);
             }
 
-            const previous_block_count = try documentExtractionStateNavigationBlockCount(alloc, state);
-            var obsolete_block = block_count;
-            while (obsolete_block < previous_block_count) : (obsolete_block += 1) {
-                try appendPreparedOwnedDelete(
-                    alloc,
-                    artifact_delete_keys,
-                    try internal_keys.documentUnitNavigationBlockKeyAlloc(alloc, doc_key, artifact_name, obsolete_block),
-                );
-            }
+            var txn = try S.ownerField(db, "core").*.store.beginReadTxn();
+            defer txn.abort();
+            const obsolete = try DocumentExtractionPreviousState.scanNavigationBlockKeysFrom(alloc, &txn, doc_key, artifact_name, block_count);
+            defer freeOwnedConstKeySlice(alloc, obsolete);
+            for (obsolete) |key| try appendOwnedKey(alloc, artifact_delete_keys, key);
             const state_key = try assetStateKeyAlloc(alloc, doc_key, artifact_name);
             defer alloc.free(state_key);
             try appendPreparedArtifactCopy(alloc, artifact_writes, state_key, indexed_state);
@@ -1729,46 +1698,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             try out.append(alloc, '}');
         }
 
-        pub fn appendDocumentExtractionUnitMergeOperation(
-            alloc: Allocator,
-            out: *std.ArrayListUnmanaged(u8),
-            first_operation: *bool,
-            op: []const u8,
-            artifact_name: []const u8,
-            descriptors: []const DocumentExtractionUnitDescriptor,
-            comparison: []const DocumentExtractionUnitDescriptor,
-            want_fingerprint_match: bool,
-        ) !void {
-            const count = countUnitDescriptorsByFingerprintMatch(descriptors, comparison, want_fingerprint_match);
-            if (count == 0) return;
-
-            var first_key: ?[]const u8 = null;
-            var last_key: ?[]const u8 = null;
-            for (descriptors) |descriptor| {
-                const matched = unitDescriptorFingerprintMatches(comparison, descriptor.key, descriptor.fingerprint);
-                if (matched != want_fingerprint_match) continue;
-                if (first_key == null) first_key = descriptor.key;
-                last_key = descriptor.key;
-            }
-
-            if (first_operation.*) {
-                first_operation.* = false;
-            } else {
-                try out.append(alloc, ',');
-            }
-
-            var first = true;
-            try out.append(alloc, '{');
-            try appendJsonFieldString(alloc, out, &first, "op", op);
-            try appendJsonFieldString(alloc, out, &first, "range_kind", "unit");
-            try appendJsonFieldString(alloc, out, &first, "artifact_name", artifact_name);
-            try appendJsonFieldString(alloc, out, &first, "first_key", first_key.?);
-            try appendJsonFieldString(alloc, out, &first, "last_key", last_key.?);
-            try appendJsonFieldUsize(alloc, out, &first, "key_count", count);
-            try appendJsonFieldBool(alloc, out, &first, "fingerprint_match", want_fingerprint_match);
-            try out.append(alloc, '}');
-        }
-
         /// The chunks of one extraction unit for one consumer: the accepted
         /// unit-scoped seed when it was accepted for exactly this unit text
         /// and chunker, else the chunker with transcript timing. Every site
@@ -1794,9 +1723,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             unit_key: []const u8,
             unit_fingerprint: []const u8,
             unit: document_extraction_mod.Unit,
-            desired_chunk_keys: []const []const u8,
+            can_reuse: bool,
+            desired_chunk_keys: *std.ArrayListUnmanaged([]const u8),
             chunk_range_base_index: usize,
-            previous_child_ranges: []const types.DocumentArtifactChildRange,
+            chunk_routes: *child_ranges_mod.Cursor,
             artifact_writes: anytype,
             documents: *std.ArrayListUnmanaged(derived_types.DerivedDocument),
             dense_embeddings: *std.ArrayListUnmanaged(derived_types.DerivedDenseEmbeddingWrite),
@@ -1812,6 +1742,33 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 if (chunks.len == 0) continue;
 
                 const text_indexes = entry.text_indexes;
+                var arena_state = std.heap.ArenaAllocator.init(alloc);
+                defer arena_state.deinit();
+                const scratch = arena_state.allocator();
+
+                // Keep just one producer's chunks alive. Verify that producer
+                // before acquiring its embedders, then reuse the same keys for
+                // either stored projections or the replacement batch.
+                const first = desired_chunk_keys.items.len;
+                try desired_chunk_keys.ensureUnusedCapacity(alloc, chunks.len);
+                var current = can_reuse;
+                for (chunks) |chunk| {
+                    if (!chunk.isText()) continue;
+                    const i = desired_chunk_keys.items.len;
+                    const key = try internal_keys.documentUnitChunkArtifactKeyAlloc(alloc, doc_key, entry.name, unit.unit_id, chunk.chunk_id);
+                    desired_chunk_keys.appendAssumeCapacity(key);
+                    if (!current) continue;
+                    defer _ = arena_state.reset(.retain_capacity);
+                    const route = chunk_routes.route(chunk_range_base_index + i / document_extraction_range_target_children);
+                    const expected = try buildDocumentUnitChunkPayloadAlloc(scratch, doc_key, unit_key, unit_fingerprint, entry.name, source_artifact_name, entry.source_field, unit, chunk, true, route);
+                    current = try storedPayloadMatches(scratch, db, key, expected) and try documentUnitChunkEmbeddingArtifactsPresent(alloc, db, &entry, key);
+                }
+                if (current) {
+                    if (text_indexes.len != 0) for (desired_chunk_keys.items[first..]) |key| {
+                        try appendStoredFullTextDocument(alloc, documents, key, text_indexes);
+                    };
+                    continue;
+                }
 
                 // Resolve, once per chunk-producing entry rather than once per chunk,
                 // which embedding enrichments consume these chunks. The per-chunk
@@ -1841,39 +1798,16 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     for (sparse_pending.items) |*pending| pending.revision = @as(?[32]u8, try preparation_memo.sparseRevision(provider, pending.embedding_name));
                 }
 
-                var arena_state = std.heap.ArenaAllocator.init(alloc);
-                defer arena_state.deinit();
-                const scratch = arena_state.allocator();
-
+                var ordinal = first;
                 for (chunks) |chunk| {
                     if (!chunk.isText()) continue;
-                    const chunk_key = try internal_keys.documentUnitChunkArtifactKeyAlloc(alloc, doc_key, entry.name, unit.unit_id, @intCast(chunk.chunk_id));
-                    defer alloc.free(chunk_key);
-                    const chunk_key_index = documentExtractionKeyIndex(desired_chunk_keys, chunk_key) orelse return error.DocumentExtractionChunkRangeMissing;
-                    const chunk_range_id = try documentExtractionRangeIdAlloc(scratch, chunk_range_base_index + (chunk_key_index / document_extraction_range_target_children));
-                    const chunk_route = documentExtractionRangeRoute(previous_child_ranges, chunk_range_id, "chunk", "derived_chunks");
+                    const chunk_key = desired_chunk_keys.items[ordinal];
+                    const chunk_route = chunk_routes.route(chunk_range_base_index + ordinal / document_extraction_range_target_children);
+                    ordinal += 1;
                     const payload = try buildDocumentUnitChunkPayloadAlloc(scratch, doc_key, unit_key, unit_fingerprint, entry.name, source_artifact_name, entry.source_field, unit, chunk, true, chunk_route);
                     try appendPreparedArtifactCopy(alloc, artifact_writes, chunk_key, payload);
 
-                    if (text_indexes.len > 0) {
-                        const targets = try alloc.alloc(derived_types.DerivedTargetRef, text_indexes.len);
-                        errdefer {
-                            for (targets) |target| alloc.free(target.index_name);
-                            alloc.free(targets);
-                        }
-                        for (text_indexes, 0..) |index_name, i| {
-                            targets[i] = .{
-                                .kind = .full_text,
-                                .index_name = try alloc.dupe(u8, index_name),
-                            };
-                        }
-                        try documents.append(alloc, .{
-                            .key = try alloc.dupe(u8, chunk_key),
-                            .action = .upsert,
-                            .cleaned_value = try alloc.dupe(u8, payload),
-                            .targets = targets,
-                        });
-                    }
+                    try appendInlineFullTextDocument(alloc, documents, chunk_key, payload, text_indexes);
 
                     if (chunk.text) |chunk_text| {
                         for (dense_pending.items) |*pending| {
@@ -1897,41 +1831,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     try flushPendingSparseChunkEmbedding(alloc, runtime.?, sparse_embedder.?, pending, artifact_writes, sparse_embeddings);
                 }
             }
-        }
-
-        pub fn appendDocumentUnitStoredChunkFullTextDocuments(
-            alloc: Allocator,
-            view: *const DocumentExtractionCatalogView,
-            doc_key: []const u8,
-            unit: document_extraction_mod.Unit,
-            documents: *std.ArrayListUnmanaged(derived_types.DerivedDocument),
-        ) !void {
-            for (view.chunks) |entry| {
-                if (entry.text_indexes.len == 0) continue;
-
-                const chunks = try documentUnitChunksAlloc(alloc, entry, unit);
-                defer chunker_mod.freeChunks(alloc, chunks);
-
-                for (chunks) |chunk| {
-                    if (!chunk.isText()) continue;
-                    const chunk_key = try internal_keys.documentUnitChunkArtifactKeyAlloc(alloc, doc_key, entry.name, unit.unit_id, @intCast(chunk.chunk_id));
-                    defer alloc.free(chunk_key);
-                    try appendStoredFullTextDocument(alloc, documents, chunk_key, entry.text_indexes);
-                }
-            }
-        }
-
-        pub fn appendDocumentUnitStoredFullTextDocuments(
-            alloc: Allocator,
-            view: *const DocumentExtractionCatalogView,
-            doc_key: []const u8,
-            unit_key: []const u8,
-            unit: document_extraction_mod.Unit,
-            unit_text_indexes: []const []const u8,
-            documents: *std.ArrayListUnmanaged(derived_types.DerivedDocument),
-        ) !void {
-            try appendStoredFullTextDocument(alloc, documents, unit_key, unit_text_indexes);
-            try appendDocumentUnitStoredChunkFullTextDocuments(alloc, view, doc_key, unit, documents);
         }
 
         pub fn appendEmbeddingArtifactWrite(
@@ -1983,17 +1882,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             key: []const u8,
             text_indexes: []const []const u8,
         ) !void {
-            if (text_indexes.len == 0) return;
-            const targets = try fullTextTargetRefsAlloc(alloc, text_indexes);
-            errdefer {
-                for (targets) |target| alloc.free(target.index_name);
-                alloc.free(targets);
-            }
-            try documents.append(alloc, .{
-                .key = try alloc.dupe(u8, key),
-                .action = .delete,
-                .targets = targets,
-            });
+            try derived_types.appendFullTextDocument(alloc, documents, .delete, key, null, text_indexes);
         }
 
         pub fn appendGeneratedEnrichmentRef(
@@ -2312,18 +2201,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             value: []const u8,
             text_indexes: []const []const u8,
         ) !void {
-            if (text_indexes.len == 0) return;
-            const targets = try fullTextTargetRefsAlloc(alloc, text_indexes);
-            errdefer {
-                for (targets) |target| alloc.free(target.index_name);
-                alloc.free(targets);
-            }
-            try documents.append(alloc, .{
-                .key = try alloc.dupe(u8, key),
-                .action = .upsert,
-                .cleaned_value = try alloc.dupe(u8, value),
-                .targets = targets,
-            });
+            try derived_types.appendFullTextDocument(alloc, documents, .upsert, key, value, text_indexes);
         }
 
         pub fn appendJsonFieldBool(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), first: *bool, name: []const u8, value: bool) !void {
@@ -2699,58 +2577,34 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             outcome: DerivedCoverageOutcome,
             children_complete: bool,
         ) !void {
-            // `indexesDependingOnArtifact` and `derivedCoverageAppliesToIndex` both
-            // walk live `enrichments`/`dense_indexes`/`sparse_indexes`/`graph_indexes`/
-            // `text_indexes` arrays on the IndexManager. This runs from the pre-lock
-            // precompute path (no exclusive apply lock held), so take the catalog's
-            // own shared lock for this short, allocation-only scan -- never held
-            // across chunking, rendering, or model inference -- instead of reading
-            // those arrays while a concurrent catalog publish could replace or free
-            // them.
+            // Keep foreground preparation and replay on the same direct
+            // consumer paths. No mutable catalog borrow survives the pin.
             var pinned = try S.ownerField(db, "core").*.index_manager.acquireWritePlanSnapshot();
             defer pinned.release();
-            const requirements = if (pinned.plan().completion_plan) |*value| value else return error.ArtifactCatalogDrift;
-            _ = requirements.providerFor(request) catch return error.EnrichmentSourceChanged;
-            S.ownerField(db, "core").*.index_manager.catalog_mutex.lockShared();
-            defer S.ownerField(db, "core").*.index_manager.catalog_mutex.unlockShared();
-            const consumers = try S.ownerField(db, "core").*.index_manager.indexesDependingOnArtifact(alloc, requestArtifactName(request));
-            defer {
-                for (consumers) |name| alloc.free(name);
-                alloc.free(consumers);
+            const plan = pinned.plan();
+            const targets = try plan.local_coverage.targetsFor(plan, request);
+            const artifact = requestArtifactName(request);
+            var aggregate: ?[]const u8 = null;
+            for (targets) |target| {
+                // Default text indexes are covered by the primary write.
+                const scope = target.scope orelse continue;
+                if (!children_complete and !std.mem.eql(u8, target.source, artifact)) continue;
+                if ((children_complete or !target.multiple_sources) and
+                    (aggregate == null or !std.mem.eql(u8, aggregate.?, target.index)))
+                {
+                    try appendArtifactOutcome(alloc, out, target.index, request.doc_key, outcome);
+                    aggregate = target.index;
+                }
+                try appendArtifactOutcome(alloc, out, scope, request.doc_key, outcome);
             }
-            for (consumers) |index_name| {
-                // A produced artifact says nothing about its dense/sparse
-                // consumers, whose embedding lanes settle their own outcomes; only
-                // graph and full_text consumers are settled by the producer.
-                const applies = db.derivedCoverageAppliesToIndex(.graph, index_name) or
-                    db.derivedCoverageAppliesToIndex(.full_text, index_name);
-                if (!applies) continue;
-                const readiness = @import("artifact_producer_readiness.zig");
-                const sources = try S.ownerField(db, "core").*.index_manager.artifactSourceNamesForIndexAlloc(alloc, index_name);
-                defer {
-                    for (sources) |source| alloc.free(source);
-                    alloc.free(sources);
-                }
-                const all_sources_complete = children_complete or for (sources) |source| {
-                    if (!std.mem.eql(u8, source, requestArtifactName(request))) break false;
-                } else true;
-                if (all_sources_complete) {
-                    const owned_index_name = try alloc.dupe(u8, index_name);
-                    errdefer alloc.free(owned_index_name);
-                    const owned_doc_key = try alloc.dupe(u8, request.doc_key);
-                    errdefer alloc.free(owned_doc_key);
-                    try out.append(alloc, .{ .index_name = owned_index_name, .doc_key = owned_doc_key, .outcome = outcome });
-                }
-                for (sources) |source| {
-                    if (!children_complete and !std.mem.eql(u8, source, requestArtifactName(request))) continue;
-                    if (!readiness.localSourceProduced(pinned.plan(), requestArtifactName(request), source)) continue;
-                    const scope = try readiness.localScopeAlloc(alloc, index_name, source, pinned.plan());
-                    errdefer alloc.free(scope);
-                    const document = try alloc.dupe(u8, request.doc_key);
-                    errdefer alloc.free(document);
-                    try out.append(alloc, .{ .index_name = scope, .doc_key = document, .outcome = outcome });
-                }
-            }
+        }
+
+        fn appendArtifactOutcome(alloc: Allocator, out: *std.ArrayListUnmanaged(PrecomputedCoverageOutcome), index: []const u8, document: []const u8, outcome: DerivedCoverageOutcome) !void {
+            const name = try alloc.dupe(u8, index);
+            errdefer alloc.free(name);
+            const doc = try alloc.dupe(u8, document);
+            errdefer alloc.free(doc);
+            try out.append(alloc, .{ .index_name = name, .doc_key = doc, .outcome = outcome });
         }
 
         pub fn appendPrecomputedCoverageCandidate(
@@ -2770,13 +2624,13 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             store: *docstore_mod.DocStore,
             index_manager: *index_manager_mod.IndexManager,
             outcomes: []const PrecomputedCoverageOutcome,
-            source_sequence: u64,
+            source_revision: *const [8]u8,
             writes: *std.ArrayListUnmanaged(docstore_mod.KVPair),
+            deletes: *std.ArrayListUnmanaged([]const u8),
             owned_keys: *std.ArrayListUnmanaged([]u8),
             owned_values: *std.ArrayListUnmanaged([]u8),
-        ) !void {
-            if (outcomes.len == 0) return;
-            if (try orderedCoverageActive(store)) return;
+        ) !index_manager_mod.IndexManager.LocalCoverageGuard {
+            if (outcomes.len == 0 or try orderedCoverageActive(store)) return .{};
 
             // Group once so commit preparation stays O(number of outcomes), even when
             // one batch feeds many indexes. Keys borrow from `outcomes` for this call.
@@ -2797,93 +2651,125 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 }
             }
 
+            const readiness = @import("artifact_producer_readiness.zig");
+            var arena = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(alloc));
+            defer arena.deinit();
+            var writer = CoverageBuffer{ .alloc = alloc, .writes = writes, .deletes = deletes, .keys = owned_keys, .values = owned_values };
+            // Only the read-modify-write needs serialization. Keep grouping
+            // and ordered-authority checks out of the critical section.
+            var guard = index_manager.lockLocalCoverage();
+            errdefer guard.release();
             var groups = grouped.iterator();
             while (groups.next()) |group| {
                 const index_name = group.key_ptr.*;
-                const generation = index_manager.coverageGenerationForIndex(@import("artifact_producer_readiness.zig").localScopeIndex(index_name)) orelse continue;
-                // Multiple generated requests may feed one index for the same source
-                // document. The strongest exact terminal result wins deterministically.
-                const final_outcomes = group.value_ptr;
-
-                const tags = std.meta.tags(DerivedCoverageOutcome);
-                var counter_counts: [tags.len]u64 = undefined;
-                inline for (tags, 0..) |outcome, i| {
-                    counter_counts[i] = try derivedCoverageOutcomeCounterValueForStore(
-                        alloc,
-                        store,
-                        index_name,
-                        generation,
-                        @tagName(outcome),
-                    );
+                const index = readiness.localScopeIndex(index_name);
+                const source_specific = index.len != index_name.len;
+                const generation = index_manager.coverageGenerationForIndex(index) orelse continue;
+                _ = arena.reset(.retain_capacity);
+                const scratch = arena.allocator();
+                const counters = try readiness.OutcomeCounts.keysAlloc(scratch, index_name, generation);
+                var counts = blk: {
+                    var probe = try store.beginProbeTxnWithBlockCacheAdmission(.transient);
+                    defer probe.abort();
+                    break :blk try readiness.OutcomeCounts.readCounters(&probe, counters);
+                };
+                if (!counts.complete()) {
+                    var read = try store.beginReadTxnWithBlockCacheAdmission(.transient);
+                    defer read.abort();
+                    try counts.fillMissing(scratch, &read, source_specific);
                 }
-
+                const marker_prefix = try internal_keys.derivedCoverageOutcomeMarkerPrefixAlloc(scratch, index_name, generation);
+                const revision_prefix: []const u8 = if (source_specific) readiness.local_receipt_revision_prefix else "";
                 var changed = false;
-                var outcome_it = final_outcomes.iterator();
-                while (outcome_it.next()) |entry| {
-                    const marker_key = try internal_keys.derivedCoverageOutcomeKeyAlloc(
-                        alloc,
-                        index_name,
-                        generation,
-                        entry.key_ptr.*,
-                    );
-                    errdefer alloc.free(marker_key);
-                    if (!std.mem.eql(u8, index_name, @import("artifact_producer_readiness.zig").localScopeIndex(index_name))) {
-                        const revision_key = try @import("artifact_producer_readiness.zig").localReceiptRevisionKeyAlloc(alloc, marker_key);
-                        owned_keys.append(alloc, revision_key) catch |err| {
-                            alloc.free(revision_key);
-                            return err;
-                        };
-                        const revision_value = try alloc.alloc(u8, 8);
-                        std.mem.writeInt(u64, revision_value[0..8], source_sequence, .little);
-                        owned_values.append(alloc, revision_value) catch |err| {
-                            alloc.free(revision_value);
-                            return err;
-                        };
-                        try writes.append(alloc, .{ .key = revision_key, .value = revision_value });
+                var outcome_it = group.value_ptr.iterator();
+                var remaining = group.value_ptr.count();
+                while (remaining != 0) {
+                    // Probe results pin their blocks until abort. Bound the
+                    // retained set independently of the foreground batch.
+                    const page_len = @min(128, remaining);
+                    remaining -= page_len;
+                    const page = try writer.markerPage(outcome_it, page_len, revision_prefix.len + marker_prefix.len);
+                    var available = page;
+                    defer writer.retainUsed(page, page.len - available.len);
+                    var markers = try store.beginProbeTxnWithBlockCacheAdmission(.transient);
+                    defer markers.abort();
+                    for (0..page_len) |_| {
+                        const entry = outcome_it.next().?;
+                        // A source revision key ends with its marker. The
+                        // two immutable writes share the same encoded bytes.
+                        @memcpy(available[0..revision_prefix.len], revision_prefix);
+                        const key = available[revision_prefix.len..];
+                        @memcpy(key[0..marker_prefix.len], marker_prefix);
+                        const len = marker_prefix.len + internal_keys.encodeComponent(key[marker_prefix.len..], entry.key_ptr.*);
+                        const marker_key = key[0..len];
+                        const existing = markers.get(marker_key) catch |err| if (err == error.NotFound) null else return err;
+                        const existing_outcome: ?DerivedCoverageOutcome = if (existing) |value|
+                            std.meta.stringToEnum(DerivedCoverageOutcome, value) orelse return error.InvalidDerivedCoverageOutcome
+                        else
+                            null;
+                        const target = entry.value_ptr.*;
+                        if (source_specific) {
+                            try writes.append(alloc, .{ .key = available[0 .. revision_prefix.len + len], .value = source_revision });
+                        } else if (existing_outcome == target) {
+                            // Reuse this slot for the next aggregate probe.
+                            continue;
+                        }
+                        available = key[len..];
+                        if (existing_outcome == target) continue;
+                        try counts.apply(marker_key, existing_outcome, target);
+                        try writes.append(alloc, .{ .key = marker_key, .value = @tagName(target) });
+                        changed = true;
                     }
-                    const existing = store.get(alloc, marker_key) catch |err| switch (err) {
-                        error.NotFound => null,
-                        else => return err,
-                    };
-                    const existing_outcome: ?DerivedCoverageOutcome = if (existing) |value| blk: {
-                        defer alloc.free(value);
-                        break :blk std.meta.stringToEnum(DerivedCoverageOutcome, value) orelse
-                            return error.InvalidDerivedCoverageOutcome;
-                    } else null;
-                    const target = entry.value_ptr.*;
-                    if (existing_outcome != null and existing_outcome.? == target) {
-                        alloc.free(marker_key);
-                        continue;
-                    }
-                    if (existing_outcome) |previous| {
-                        const previous_index = @backingInt(previous);
-                        if (counter_counts[previous_index] == 0) return error.InvalidDerivedCoverageCounter;
-                        counter_counts[previous_index] -= 1;
-                    }
-                    counter_counts[@backingInt(target)] +|= 1;
-                    try owned_keys.append(alloc, marker_key);
-                    try writes.append(alloc, .{ .key = marker_key, .value = @tagName(target) });
-                    changed = true;
                 }
-                if (!changed) continue;
-
-                inline for (tags, 0..) |outcome, i| {
-                    const counter_key = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(
-                        alloc,
-                        index_name,
-                        generation,
-                        @tagName(outcome),
-                    );
-                    errdefer alloc.free(counter_key);
-                    const counter_value = try alloc.alloc(u8, @sizeOf(u64));
-                    errdefer alloc.free(counter_value);
-                    std.mem.writeInt(u64, counter_value[0..8], counter_counts[i], .little);
-                    try owned_keys.append(alloc, counter_key);
-                    try owned_values.append(alloc, counter_value);
-                    try writes.append(alloc, .{ .key = counter_key, .value = counter_value });
-                }
+                if (changed) try counts.write(&writer);
             }
+            return guard;
         }
+
+        /// The primary commit owns these buffers through backend publication.
+        /// Transfer each key exactly once, even if a later allocation fails.
+        const CoverageBuffer = struct {
+            alloc: Allocator,
+            writes: *std.ArrayListUnmanaged(docstore_mod.KVPair),
+            deletes: *std.ArrayListUnmanaged([]const u8),
+            keys: *std.ArrayListUnmanaged([]u8),
+            values: *std.ArrayListUnmanaged([]u8),
+
+            fn markerPage(self: *const @This(), start: std.StringHashMapUnmanaged(DerivedCoverageOutcome).Iterator, count: usize, prefix_len: usize) ![]u8 {
+                var bytes = try std.math.mul(usize, prefix_len, count);
+                var rows = start;
+                for (0..count) |_| bytes = try std.math.add(usize, bytes, internal_keys.encodedComponentLen(rows.next().?.key_ptr.*));
+                try self.keys.ensureUnusedCapacity(self.alloc, 1);
+                return self.alloc.alloc(u8, bytes);
+            }
+
+            fn retainUsed(self: *const @This(), page: []u8, used: usize) void {
+                if (used == 0) return self.alloc.free(page);
+                // Never move bytes already referenced by a staged write.
+                const shrunk = used < page.len and self.alloc.resize(page, used);
+                self.keys.appendAssumeCapacity(if (shrunk) page[0..used] else page);
+            }
+
+            pub fn put(self: *const @This(), key: []const u8, value: []const u8) !void {
+                const owned = try self.alloc.dupe(u8, key);
+                errdefer self.alloc.free(owned);
+                try self.writes.ensureUnusedCapacity(self.alloc, 1);
+                try self.keys.ensureUnusedCapacity(self.alloc, 1);
+                try self.values.ensureUnusedCapacity(self.alloc, 1);
+                const bytes = try self.alloc.dupe(u8, value);
+                self.keys.appendAssumeCapacity(owned);
+                self.values.appendAssumeCapacity(bytes);
+                self.writes.appendAssumeCapacity(.{ .key = owned, .value = bytes });
+            }
+
+            pub fn delete(self: *const @This(), key: []const u8) !void {
+                try self.deletes.ensureUnusedCapacity(self.alloc, 1);
+                try self.keys.ensureUnusedCapacity(self.alloc, 1);
+                const owned = try self.alloc.dupe(u8, key);
+                self.keys.appendAssumeCapacity(owned);
+                self.deletes.appendAssumeCapacity(owned);
+            }
+        };
 
         pub fn appendPrecomputedEmbeddingCoverageOutcomes(
             db: anytype,
@@ -3079,39 +2965,33 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             db: anytype,
             doc_key: []const u8,
             artifact_name: []const u8,
-            desired_chunk_keys: []const []u8,
+            chunks: []const chunker_mod.Chunk,
+            pending: *execution_resources.PendingChunkDeleteIndex,
             artifact_delete_keys: anytype,
         ) !void {
             const prefix = try internal_keys.artifactNamedPrefixAlloc(alloc, doc_key, "chunk", artifact_name);
             defer alloc.free(prefix);
-            var desired = std.StringHashMapUnmanaged(void).empty;
-            defer desired.deinit(alloc);
-            for (desired_chunk_keys) |key| try desired.put(alloc, key, {});
-            var deleted = std.StringHashMapUnmanaged(void).empty;
-            defer deleted.deinit(alloc);
-            for (artifact_delete_keys.items) |key| try deleted.put(alloc, key, {});
-
-            var cursor: ?[]u8 = null;
-            defer if (cursor) |key| alloc.free(key);
-            while (true) {
-                const existing = try S.ownerField(db, "core").*.store.scanPrefixKeysPage(alloc, prefix, cursor, 256);
-                defer freeOwnedKeySlice(alloc, existing);
-                if (existing.len == 0) break;
-                for (existing) |entry| {
-                    // A chunk producer may finish before a deferred embedding provider.
-                    // Keep derived embeddings until their own consumer has successfully
-                    // prepared the replacement in this commit or a later replay window.
-                    if (internal_keys.isDerivedEmbeddingArtifactKey(entry) or desired.contains(entry) or deleted.contains(entry)) continue;
-                    const key = try alloc.dupe(u8, entry);
-                    errdefer alloc.free(key);
-                    try deleted.put(alloc, key, {});
-                    errdefer _ = deleted.remove(key);
-                    try artifact_delete_keys.append(alloc, key);
-                }
-                const next_cursor = try alloc.dupe(u8, existing[existing.len - 1]);
-                if (cursor) |key| alloc.free(key);
-                cursor = next_cursor;
-                if (existing.len < 256) break;
+            const store = S.ownerField(db, "core").*.store;
+            var read = try store.beginReadTxnWithBlockCacheAdmission(.transient);
+            defer read.abort();
+            var cursor = try read.openPhysicalKeyCursorAdapter();
+            defer cursor.close();
+            cursor.boundPersistedRunBlockResidency();
+            var row = try cursor.seekAtOrAfter(prefix);
+            if (row == null or !std.mem.startsWith(u8, row.?.key, prefix)) return;
+            var members = try @import("artifact_chunk_cursor.zig").DesiredMembers.init(alloc, chunks);
+            defer members.deinit(alloc);
+            const before = artifact_delete_keys.items.len;
+            while (row) |entry| : (row = try cursor.next()) {
+                if (!std.mem.startsWith(u8, entry.key, prefix)) break;
+                // Keep derived embeddings until their own consumer has
+                // successfully prepared a replacement. Only retired chunk
+                // keys outlive the cursor, even for very large vector sets.
+                if (members.contains(entry.key, prefix.len) orelse continue) continue;
+                // One cursor visits each member once. Index earlier batches
+                // only on actual deletion, sharing the embedding lookup.
+                if (pending.indexed_count < before) try pending.extend(alloc, artifact_delete_keys.items[0..before]);
+                if (!pending.keys.contains(entry.key)) try @import("owned_keys.zig").appendOwnedKey(alloc, artifact_delete_keys, entry.key);
             }
         }
 
@@ -3157,17 +3037,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             key: []const u8,
             text_indexes: []const []const u8,
         ) !void {
-            if (text_indexes.len == 0) return;
-            const targets = try fullTextTargetRefsAlloc(alloc, text_indexes);
-            errdefer {
-                for (targets) |target| alloc.free(target.index_name);
-                alloc.free(targets);
-            }
-            try documents.append(alloc, .{
-                .key = try alloc.dupe(u8, key),
-                .action = .upsert,
-                .targets = targets,
-            });
+            try derived_types.appendFullTextDocument(alloc, documents, .upsert, key, null, text_indexes);
         }
 
         pub fn appendUniqueBorrowedKeyWithSet(
@@ -3923,23 +3793,20 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         /// transaction as the primary write, instead of
         /// `setDerivedCoverageOutcomes`'s own separate `store.putBatch`.
         const InlineCoveragePlan = struct {
+            const tags = std.meta.tags(DerivedCoverageOutcome);
+            const Counter = struct {
+                key: []u8,
+                count: u64 = 0,
+                missing: bool = false,
+            };
+
             marker_key: []u8,
-            produced_counter_key: []u8,
-            produced_count_at_prepare: u64,
-            previous_counter: ?struct { outcome: DerivedCoverageOutcome, key: []u8, count_at_prepare: u64 } = null,
+            previous: ?DerivedCoverageOutcome,
+            counters: [tags.len]Counter,
 
             fn deinit(self: *const InlineCoveragePlan, alloc: Allocator) void {
                 alloc.free(self.marker_key);
-                alloc.free(self.produced_counter_key);
-                if (self.previous_counter) |pc| alloc.free(pc.key);
-            }
-
-            fn countAtTip(view: commit_participant.View, key: []const u8, fallback: u64) !u64 {
-                const bytes = view.get(key) catch |err| switch (err) {
-                    error.NotFound => return fallback,
-                    else => return err,
-                };
-                return internal_keys.decodeDerivedCoverageOutcomeCount(bytes);
+                for (self.counters) |counter| alloc.free(counter.key);
             }
 
             fn stage(self: *const InlineCoveragePlan, view: commit_participant.View) !void {
@@ -3947,22 +3814,35 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     error.NotFound => null,
                     else => return err,
                 };
-                if (marker) |value| {
-                    const previous = std.meta.stringToEnum(DerivedCoverageOutcome, value) orelse return error.InvalidDerivedCoverageOutcome;
-                    if (previous == .produced) return;
-                    const counter = self.previous_counter orelse return error.QueuedDependencyRejected;
-                    if (counter.outcome != previous) return error.QueuedDependencyRejected;
-                    const count = try countAtTip(view, counter.key, counter.count_at_prepare);
-                    if (count == 0) return error.InvalidDerivedCoverageCounter;
+                const previous: ?DerivedCoverageOutcome = if (marker) |value|
+                    std.meta.stringToEnum(DerivedCoverageOutcome, value) orelse return error.InvalidDerivedCoverageOutcome
+                else
+                    null;
+                if (previous != null and previous != .produced and previous != self.previous)
+                    return error.QueuedDependencyRejected;
+
+                // The first inline write after a restore may have no outcome
+                // counters. Publish the entire tuple with the marker. A queued
+                // predecessor may already have initialized it at the writer tip.
+                for (tags, self.counters) |outcome, counter| {
+                    const increment = previous != .produced and outcome == .produced;
+                    const decrement = previous != .produced and previous == outcome;
+                    if (!increment and !decrement and !counter.missing) continue;
+                    const raw = view.get(counter.key) catch |err| switch (err) {
+                        error.NotFound => null,
+                        else => return err,
+                    };
+                    if (raw != null and !increment and !decrement) continue;
+                    var count = if (raw) |bytes| try internal_keys.decodeDerivedCoverageOutcomeCount(bytes) else counter.count;
+                    if (decrement) {
+                        if (count == 0) return error.InvalidDerivedCoverageCounter;
+                        count -= 1;
+                    }
+                    if (increment) count +|= 1;
                     var stored: [8]u8 = undefined;
-                    _ = internal_keys.encodeDerivedCoverageOutcomeCount(&stored, count - 1);
-                    try view.putReplay(counter.key, &stored);
+                    try view.putReplay(counter.key, internal_keys.encodeDerivedCoverageOutcomeCount(&stored, count));
                 }
-                const count = try countAtTip(view, self.produced_counter_key, self.produced_count_at_prepare);
-                var stored: [8]u8 = undefined;
-                _ = internal_keys.encodeDerivedCoverageOutcomeCount(&stored, count +| 1);
-                try view.putReplay(self.produced_counter_key, &stored);
-                try view.putReplay(self.marker_key, @tagName(DerivedCoverageOutcome.produced));
+                if (previous != .produced) try view.putReplay(self.marker_key, @tagName(DerivedCoverageOutcome.produced));
             }
         };
 
@@ -3979,9 +3859,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         ///
         /// Returns `null` for nothing to do: coverage tracking inactive
         /// (`orderedCoverageActive`), no coverage generation configured for
-        /// this index, or the doc_key's marker is already `.produced` (an
-        /// idempotent re-publication, e.g. a worker replay racing an
-        /// already-applied inline write).
+        /// this index. The commit view handles idempotent republication.
         fn prepareInlineCoveragePlan(
             alloc: Allocator,
             store: *docstore_mod.DocStore,
@@ -3995,7 +3873,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const marker_key = try internal_keys.derivedCoverageOutcomeKeyAlloc(alloc, index_name, generation, doc_key);
             errdefer alloc.free(marker_key);
 
-            var existing_outcome: ?DerivedCoverageOutcome = null;
+            var plan = InlineCoveragePlan{ .marker_key = marker_key, .previous = null, .counters = undefined };
+            var initialized: usize = 0;
+            errdefer for (plan.counters[0..initialized]) |counter| alloc.free(counter.key);
             {
                 var probe = try store.beginProbeTxnWithBlockCacheAdmission(.transient);
                 defer probe.abort();
@@ -4003,55 +3883,24 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     error.NotFound => null,
                     else => return err,
                 };
-                if (existing) |value| {
-                    existing_outcome = std.meta.stringToEnum(DerivedCoverageOutcome, value) orelse return error.InvalidDerivedCoverageOutcome;
-                }
-            }
-            const produced_key = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(alloc, index_name, generation, @tagName(DerivedCoverageOutcome.produced));
-            errdefer alloc.free(produced_key);
-            var previous_key: ?[]u8 = null;
-            errdefer if (previous_key) |k| alloc.free(k);
-            if (existing_outcome != null and existing_outcome.? != .produced) {
-                const prev = existing_outcome.?;
-                previous_key = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(alloc, index_name, generation, @tagName(prev));
-            }
-
-            var produced_missing = false;
-            var produced_count: u64 = 0;
-            var previous_missing = false;
-            var previous_count: u64 = 0;
-            {
-                var probe = try store.beginProbeTxnWithBlockCacheAdmission(.transient);
-                defer probe.abort();
-                const raw_produced = probe.get(produced_key) catch |err| switch (err) {
-                    error.NotFound => null,
-                    else => return err,
-                };
-                if (raw_produced) |v| produced_count = try internal_keys.decodeDerivedCoverageOutcomeCount(v) else produced_missing = true;
-                if (previous_key) |pk| {
-                    const raw_prev = probe.get(pk) catch |err| switch (err) {
-                        error.NotFound => null,
+                if (existing) |value| plan.previous = std.meta.stringToEnum(DerivedCoverageOutcome, value) orelse return error.InvalidDerivedCoverageOutcome;
+                for (InlineCoveragePlan.tags, &plan.counters) |outcome, *counter| {
+                    counter.* = .{ .key = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(alloc, index_name, generation, @tagName(outcome)) };
+                    initialized += 1;
+                    const value = probe.get(counter.key) catch |err| switch (err) {
+                        error.NotFound => {
+                            counter.missing = true;
+                            continue;
+                        },
                         else => return err,
                     };
-                    if (raw_prev) |v| previous_count = try internal_keys.decodeDerivedCoverageOutcomeCount(v) else previous_missing = true;
+                    counter.count = try internal_keys.decodeDerivedCoverageOutcomeCount(value);
                 }
             }
-            // Mirrors `setDerivedCoverageOutcomes`'s own ordering: the
-            // legacy-migration scan runs only after the point-read probe
-            // transaction above has closed (LMDB does not universally
-            // permit nested read transactions on one thread).
-            if (produced_missing) produced_count = try scanDerivedCoverageOutcomeFromStore(alloc, store, index_name, generation, @tagName(DerivedCoverageOutcome.produced));
-            if (previous_key != null and previous_missing) {
-                previous_count = try scanDerivedCoverageOutcomeFromStore(alloc, store, index_name, generation, @tagName(existing_outcome.?));
-            }
-
-            var plan: InlineCoveragePlan = .{
-                .marker_key = marker_key,
-                .produced_counter_key = produced_key,
-                .produced_count_at_prepare = produced_count,
-            };
-            if (previous_key) |pk| {
-                plan.previous_counter = .{ .outcome = existing_outcome.?, .key = pk, .count_at_prepare = previous_count };
+            // Legacy marker scans must run after closing the probe. Some
+            // backends prohibit nested read transactions on the same thread.
+            for (InlineCoveragePlan.tags, &plan.counters) |outcome, *counter| {
+                if (counter.missing) counter.count = try scanDerivedCoverageOutcomeFromStore(alloc, store, index_name, generation, @tagName(outcome));
             }
             return plan;
         }
@@ -5010,7 +4859,13 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     }
 
                     const dense_embedding_start_ns = monotonicTimeNs();
-                    try ctx.index_manager.applyDenseEmbeddingWritesByNameWithOptions(ctx.store, index_ref.name, dense_embeddings.writes, batch_options);
+                    if (external and admitted_replay != null and batch.sequence != 0 and
+                        (if (ctx.index_manager.resource_manager) |rm| rm.dense_replay_subtrees else false))
+                    {
+                        try ctx.index_manager.applyDenseEmbeddingReplay(ctx.store, index_ref.name, dense_embeddings.writes, batch_options, batch.sequence, ctx.store.lastReplaySequence(0));
+                    } else {
+                        try ctx.index_manager.applyDenseEmbeddingWritesByNameWithOptions(ctx.store, index_ref.name, dense_embeddings.writes, batch_options);
+                    }
                     if (!ctx.projection_only)
                         try accountDenseCoverageWithPlan(ctx, index_ref.name, batch, dense_embeddings.writes, coverage_plan);
                     if (profile) |active_profile| {
@@ -5519,12 +5374,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             chunk: chunker_mod.Chunk,
             include_payload: bool,
         ) ![]u8 {
-            var obj = std.json.ObjectMap.empty;
-            try obj.put(alloc, try alloc.dupe(u8, "_parent_doc_key"), .{ .string = try alloc.dupe(u8, doc_key) });
-            try obj.put(alloc, try alloc.dupe(u8, "_artifact_name"), .{ .string = try alloc.dupe(u8, artifact_name) });
-            try obj.put(alloc, try alloc.dupe(u8, "_source_field"), .{ .string = try alloc.dupe(u8, source_field) });
-            try chunk_artifact_mod.appendArtifactFields(alloc, &obj, source_field, chunk, include_payload);
-            return try std.json.Stringify.valueAlloc(alloc, std.json.Value{ .object = obj }, .{});
+            return @import("artifact_chunk_manifest.zig").encodeRowAlloc(alloc, alloc, doc_key, artifact_name, source_field, chunk, include_payload);
         }
 
         pub noinline fn buildDerivedBatch(
@@ -5828,80 +5678,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
         }
 
-        pub fn buildDocumentUnitChunkPayloadAlloc(
-            alloc: Allocator,
-            doc_key: []const u8,
-            unit_key: []const u8,
-            unit_fingerprint: []const u8,
-            artifact_name: []const u8,
-            source_artifact_name: []const u8,
-            source_field: []const u8,
-            unit: document_extraction_mod.Unit,
-            chunk: chunker_mod.Chunk,
-            include_payload: bool,
-            route: DocumentExtractionRangeRoute,
-        ) ![]u8 {
-            const owner_group_id = std.math.cast(i64, route.owner_group_id) orelse return error.InvalidDocumentExtractionManifest;
-            var obj = std.json.ObjectMap.empty;
-            try obj.put(alloc, try alloc.dupe(u8, "_parent_doc_key"), .{ .string = try alloc.dupe(u8, doc_key) });
-            try obj.put(alloc, try alloc.dupe(u8, "_parent_unit_key"), .{ .string = try alloc.dupe(u8, unit_key) });
-            try obj.put(alloc, try alloc.dupe(u8, hierarchy_navigation_unit_fingerprint_field), .{ .string = try alloc.dupe(u8, unit_fingerprint) });
-            try obj.put(alloc, try alloc.dupe(u8, "_parent_unit_id"), .{ .string = try alloc.dupe(u8, unit.unit_id) });
-            try obj.put(alloc, try alloc.dupe(u8, "_artifact_name"), .{ .string = try alloc.dupe(u8, artifact_name) });
-            try obj.put(alloc, try alloc.dupe(u8, "_source_artifact_name"), .{ .string = try alloc.dupe(u8, source_artifact_name) });
-            try obj.put(alloc, try alloc.dupe(u8, "_source_field"), .{ .string = try alloc.dupe(u8, source_field) });
-            try obj.put(alloc, try alloc.dupe(u8, "_artifact_range_id"), .{ .string = try alloc.dupe(u8, route.range_id) });
-            try obj.put(alloc, try alloc.dupe(u8, "_artifact_range_kind"), .{ .string = try alloc.dupe(u8, "chunk") });
-            try obj.put(alloc, try alloc.dupe(u8, "_artifact_route_status"), .{ .string = try alloc.dupe(u8, route.route_status) });
-            try obj.put(alloc, try alloc.dupe(u8, "_artifact_owner_group_id"), .{ .integer = owner_group_id });
-            try chunk_artifact_mod.appendArtifactFieldsWithProvenance(alloc, &obj, source_field, chunk, include_payload, .{
-                .scope = .unit,
-                .parent_doc_key = doc_key,
-                .parent_unit_key = unit_key,
-                .parent_unit_id = unit.unit_id,
-                .source_artifact_name = source_artifact_name,
-                .document_char_base = unit.char_start,
-                .page_number = unit.page_number,
-                .page_label = unit.page_label,
-                .page_bbox = unit.page_bbox,
-                .page_rotation = unit.page_rotation,
-                .extraction_method = unit.method,
-                .extraction_status = unit.extraction_status,
-                .confidence = documentUnitConfidence(unit),
-                .native_text_quality = if (unit.native_text_quality) |quality| .{
-                    .too_short = quality.too_short,
-                    .garbled = quality.garbled,
-                    .font_corrupted = quality.font_corrupted,
-                    .replacement_corrupted = quality.replacement_corrupted,
-                    .single_char_word_ratio = quality.single_char_word_ratio,
-                    .corrupted_line_ratio = quality.corrupted_line_ratio,
-                    .replacement_char_ratio = quality.replacement_char_ratio,
-                    .trimmed_len = quality.trimmed_len,
-                    .non_whitespace_chars = quality.non_whitespace_chars,
-                } else null,
-                .native_text_diagnostics = chunk_artifact_mod.NativeTextDiagnosticsProvenance.from(unit.native_text_diagnostics),
-                .ocr_used = unit.ocr_used,
-                .ocr_attempted = unit.ocr_attempted,
-                .ocr_render_dpi = unit.ocr_render_dpi,
-                .ocr_render_policy = chunk_artifact_mod.RenderPolicyProvenance.from(unit.ocr_render_policy),
-                .ocr_effective_render_dpi = unit.ocr_effective_render_dpi,
-                .ocr_rendered_width = unit.ocr_rendered_width,
-                .ocr_rendered_height = unit.ocr_rendered_height,
-                .ocr_rendered_bytes = unit.ocr_rendered_bytes,
-                .ocr_failure_stage = unit.ocr_failure_stage,
-                .ocr_failure_retryable = unit.ocr_failure_retryable,
-                .ocr_trigger_reasons = unit.ocr_trigger_reasons,
-                .ocr_embedded_quality = unit.ocr_embedded_quality,
-                .ocr_output_quality = unit.ocr_output_quality,
-                .ocr_confidence = unit.ocr_confidence,
-                .ocr_bbox = unit.ocr_bbox,
-                .transcript_used = unit.transcript_used,
-                .transcript_confidence = unit.transcript_confidence,
-                .extraction_warning = unit.extraction_warning,
-            });
-            try chunk_artifact_mod.appendTranscriptSpans(alloc, &obj, unit.transcript_spans, chunk);
-            return try std.json.Stringify.valueAlloc(alloc, std.json.Value{ .object = obj }, .{});
-        }
+        const buildDocumentUnitChunkPayloadAlloc = @import("enrichment/document_unit_payload.zig").encodeChunkAlloc;
 
         pub fn bytesToHexAlloc(alloc: Allocator, bytes: []const u8) ![]u8 {
             const out = try alloc.alloc(u8, bytes.len * 2);
@@ -5910,25 +5687,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 out[idx * 2 + 1] = std.fmt.digitToChar(byte & 0x0f, .lower);
             }
             return out;
-        }
-
-        pub fn chunkArtifactKeysForChunksAlloc(
-            alloc: Allocator,
-            doc_key: []const u8,
-            artifact_name: []const u8,
-            chunks: []const chunker_mod.Chunk,
-        ) ![][]u8 {
-            const keys = try alloc.alloc([]u8, chunks.len);
-            var initialized: usize = 0;
-            errdefer {
-                for (keys[0..initialized]) |key| alloc.free(key);
-                alloc.free(keys);
-            }
-            for (chunks, 0..) |chunk, i| {
-                keys[i] = try internal_keys.chunkArtifactKeyAlloc(alloc, doc_key, artifact_name, @intCast(chunk.chunk_id));
-                initialized += 1;
-            }
-            return keys;
         }
 
         pub fn chunkCacheTupleKeyAlloc(alloc: Allocator, components: []const []const u8) ![]u8 {
@@ -6340,24 +6098,17 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
 
         pub fn collectDocumentExtractionDesiredKeys(
             alloc: Allocator,
-            view: *const DocumentExtractionCatalogView,
             doc_key: []const u8,
             artifact_name: []const u8,
             units: []const document_extraction_mod.Unit,
             desired_unit_keys: *std.ArrayListUnmanaged([]const u8),
             desired_unit_fingerprints: *std.ArrayListUnmanaged([]const u8),
-            desired_chunk_keys: *std.ArrayListUnmanaged([]const u8),
         ) !void {
+            try desired_unit_keys.ensureUnusedCapacity(alloc, units.len);
+            try desired_unit_fingerprints.ensureUnusedCapacity(alloc, units.len);
             for (units) |unit| {
-                try desired_unit_keys.append(alloc, try internal_keys.documentUnitArtifactKeyAlloc(alloc, doc_key, artifact_name, unit.unit_id));
-                try desired_unit_fingerprints.append(alloc, try documentExtractionUnitFingerprintAlloc(alloc, unit));
-                for (view.chunks) |entry| {
-                    const chunks = try documentUnitChunksAlloc(alloc, entry, unit);
-                    defer chunker_mod.freeChunks(alloc, chunks);
-                    for (chunks) |chunk| {
-                        try desired_chunk_keys.append(alloc, try internal_keys.documentUnitChunkArtifactKeyAlloc(alloc, doc_key, entry.name, unit.unit_id, @intCast(chunk.chunk_id)));
-                    }
-                }
+                desired_unit_keys.appendAssumeCapacity(try internal_keys.documentUnitArtifactKeyAlloc(alloc, doc_key, artifact_name, unit.unit_id));
+                desired_unit_fingerprints.appendAssumeCapacity(try documentExtractionUnitFingerprintAlloc(alloc, unit));
             }
         }
 
@@ -6402,7 +6153,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 selected_artifacts: *std.StringHashMapUnmanaged(void),
 
                 fn visit(raw: ?*anyopaque, key: []const u8, value: []const u8) anyerror!docstore_mod.DocStore.ScanAction {
-                    _ = value;
                     const ctx: *@This() = @ptrCast(@alignCast(raw orelse return error.InvalidArgument));
                     const is_artifact = std.mem.startsWith(u8, key, ctx.artifact_prefix);
                     // Fulfilled rerun targets remain document-owned metadata.
@@ -6410,8 +6160,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     // a fresh generation and tombstone completion can settle.
                     const is_reprocess_intent = key.len > ctx.document_prefix_len and
                         (key[ctx.document_prefix_len] == internal_keys.asset_reprocess_intent_kind or
+                            @import("artifact_reprocess_intent.zig").isDocumentReceipt(key, value) or
                             key[ctx.document_prefix_len] == internal_keys.embedding_reprocess_intent_kind);
-                    if (!is_artifact and !is_reprocess_intent and
+                    // Graph retirements share a historical kind byte with the
+                    // reverse index of an extraction. Only the generation
+                    // collector can delete that index alongside its state.
+                    if (!is_artifact and !is_reprocess_intent and !internal_keys.isGraphRetirementKey(key) and
                         !std.mem.startsWith(u8, key, ctx.asset_state_prefix) and
                         !std.mem.startsWith(u8, key, ctx.graph_asset_state_prefix) and
                         !std.mem.startsWith(u8, key, ctx.graph_edge_contender_prefix) and
@@ -6444,9 +6198,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 .selected_artifacts = selected_artifacts,
             };
             try store.scanWithContext(document_prefix, upper orelse "", .{}, &scan_context, ScanContext.visit);
-            const retired_prefix = try internal_keys.graphRetirementPrefixAlloc(alloc, doc_key);
-            defer alloc.free(retired_prefix);
-            try collectDeleteKeysForPrefix(alloc, store, retired_prefix, delete_keys, owned_delete_keys, null);
 
             // Standalone witnesses retain a per-document prefix, using a digest
             // for oversized IDs. Retire every policy generation beside the
@@ -6942,7 +6693,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer routing_arena.deinit();
             var changed_embedding_names = std.StringHashMapUnmanaged(void).empty;
             defer changed_embedding_names.deinit(alloc);
-            for (batch.changed_artifact_keys) |artifact_key| {
+            // A standalone chunk publication only changes members of one
+            // chunk collection. Neither embeddings nor asset manifests
+            // can occur in this list, including on full retirement.
+            const routing_keys = if (batch.local_chunks == null) batch.changed_artifact_keys else &.{};
+            for (routing_keys) |artifact_key| {
                 var identity = (artifact_ids.decodeEmbeddingArtifactIdentityAlloc(alloc, artifact_key) catch continue) orelse continue;
                 defer identity.deinit(alloc);
                 if (changed_embedding_names.contains(identity.embedding_name)) continue;
@@ -6952,7 +6707,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // Publication metadata needs the same durable target as projection
             // rows. Otherwise the executor may consider this lane caught up
             // before the manifest's repair-ledger effect has been applied.
-            const has_asset_publication = for (batch.changed_artifact_keys) |key| {
+            const has_asset_publication = for (routing_keys) |key| {
                 if (internal_keys.isAssetArtifactKey(key)) break true;
             } else false;
             const source_upsert = journal_enrichment_hint == null and batchContainsSourceUpsert(batch);
@@ -7259,14 +7014,27 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // neither may read the live catalog arrays themselves afterward.
             var document_extraction_view: DocumentExtractionCatalogView = .{};
             defer document_extraction_view.deinit(alloc);
+            var child_receipts: []ChunkReceipt = &.{};
+            defer alloc.free(child_receipts);
             if (producer_cfg.type == .document_extraction) {
+                const manager = S.ownerField(db, "core").*.index_manager;
+                var pinned = try manager.acquireWritePlanSnapshot();
+                defer pinned.release();
                 if (precompute_mode != .direct) {
                     document_extraction_view = try buildDocumentExtractionCatalogView(alloc, db, artifact_name);
+                    if (pinned.generation() != manager.writePlanGeneration()) return error.EnrichmentSourceChanged;
+                    child_receipts = try alloc.alloc(ChunkReceipt, document_extraction_view.chunks.len);
+                    for (document_extraction_view.chunks, child_receipts) |entry, *receipt| {
+                        const plan = if (pinned.plan().completion_plan) |*value| value else return error.ArtifactCatalogDrift;
+                        receipt.* = try ChunkReceipt.init(plan, entry.name);
+                    }
                 } else {
-                    var pinned = try S.ownerField(db, "core").*.index_manager.acquireWritePlanSnapshot();
-                    defer pinned.release();
                     if (pinned.plan().completion_plan) |*plan| for (plan.nodes) |node| {
                         if (node.kind == .unit_children and std.mem.eql(u8, node.upstream, artifact_name)) {
+                            // Direct preparation excludes the children. Replay
+                            // may fetch the source again, so it cannot preserve
+                            // a supplied extraction or its unit-scoped seeds.
+                            if (extraction_seed != null) return error.CommitRequirementFailed;
                             document_extraction_view.children_pending = true;
                             pending_child_work.* = true;
                             break;
@@ -7335,6 +7103,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     alloc,
                     db,
                     &document_extraction_view,
+                    .{ .receipts = child_receipts, .pending = &document_extraction_view.children_pending },
                     doc_value,
                     source_text.?,
                     request,
@@ -7353,6 +7122,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 // Replay owns the new generation and its coverage. Crediting
                 // the previous manifest here would misreport the repair.
                 if (extraction_seed) |seed| if (seed.deferred) |deferred| if (deferred.*) return;
+                if (document_extraction_view.children_pending) pending_child_work.* = true;
                 var selected_manifest: ?[]const u8 = null;
                 var i = artifact_writes.items.len;
                 while (i > 0) {
@@ -7365,8 +7135,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 const retained_manifest = if (selected_manifest == null) try S.ownerField(db, "core").*.getStoreValue(alloc, key) else null;
                 defer if (retained_manifest) |value| alloc.free(value);
                 if (selected_manifest orelse retained_manifest) |manifest| {
-                    const failed = try documentExtractionManifestHasLastError(alloc, manifest) or
-                        try enrichment_runtime_mod.documentExtractionEmptyCoverageIsTerminalFailure(alloc, manifest);
+                    const failed = try enrichment_runtime_mod.documentExtractionEmptyCoverageIsTerminalFailure(alloc, manifest);
                     if (failed and precompute_mode == .direct) return error.CommitRequirementFailed;
                     try appendPrecomputedArtifactCoverageOutcomesForStages(db, alloc, coverage_outcomes, request, if (failed) .terminal_failed else .produced, !document_extraction_view.children_pending);
                 }
@@ -7480,6 +7249,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             db: anytype,
             doc_value: []const u8,
             request: enrichment_types.GeneratedEnrichmentRequest,
+            needs_inventory: bool,
+            pending: *execution_resources.PendingChunkDeleteIndex,
             artifact_writes: anytype,
             artifact_delete_keys: anytype,
             documents: *std.ArrayListUnmanaged(derived_types.DerivedDocument),
@@ -7503,57 +7274,41 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     try artifact_delete_keys.append(alloc, copy);
                 }
             }
-            const desired_chunk_keys = try chunkArtifactKeysForChunksAlloc(alloc, request.doc_key, artifact_name, chunks);
-            defer freeChunkArtifactKeys(alloc, desired_chunk_keys);
-
-            const persist_chunks = try shouldStoreChunkArtifacts(alloc, request);
-            if (persist_chunks) {
-                try appendChunkArtifactWrites(alloc, request.doc_key, request.source_field, artifact_name, chunks, artifact_writes, true);
+            const persist_chunks = needs_inventory or try shouldStoreChunkArtifacts(alloc, request);
+            const text_indexes = request.consumer_indexes;
+            const inventory = @import("artifact_chunk_manifest.zig");
+            var builder = if (needs_inventory) inventory.Builder.init() else null;
+            if (chunks.len != 0 and (persist_chunks or text_indexes.len != 0)) {
+                const payload_required = !needs_inventory or try enrichment_runtime_mod.retainChunkPayload(alloc, request, text_indexes.len != 0);
+                var arena = std.heap.ArenaAllocator.init(alloc);
+                defer arena.deinit();
+                for (chunks) |chunk| {
+                    const project = text_indexes.len != 0 and chunk.isText();
+                    if (!persist_chunks and !project) continue;
+                    // Serialize once. The receipt, stored value and text
+                    // projection must all describe the same chunk bytes.
+                    const key = try internal_keys.chunkArtifactKeyAlloc(arena.allocator(), request.doc_key, artifact_name, chunk.chunk_id);
+                    const payload = try buildChunkArtifactPayloadAlloc(arena.allocator(), request.doc_key, artifact_name, request.source_field, chunk, payload_required);
+                    if (builder) |*set| try set.append(chunk.chunk_id, payload);
+                    if (persist_chunks) try result_collectors.appendArtifact(alloc, artifact_writes, key, payload);
+                    if (project) try derived_types.appendFullTextDocument(alloc, documents, .upsert, key, payload, text_indexes);
+                    _ = arena.reset(.retain_capacity);
+                }
+            }
+            if (builder) |set| {
+                const key = try inventory.keyAlloc(alloc, request.doc_key, artifact_name);
+                defer alloc.free(key);
+                try result_collectors.appendArtifact(alloc, artifact_writes, key, &set.finish().encode());
             }
             try appendStaleChunkArtifactDeleteKeys(
                 alloc,
                 db,
                 request.doc_key,
                 artifact_name,
-                desired_chunk_keys,
+                chunks,
+                pending,
                 artifact_delete_keys,
             );
-            if (chunks.len == 0) return;
-
-            const text_indexes: []const []const u8 = request.consumer_indexes;
-            if (text_indexes.len == 0) return;
-
-            var arena_state = std.heap.ArenaAllocator.init(alloc);
-            defer arena_state.deinit();
-            const scratch = arena_state.allocator();
-
-            for (chunks) |chunk| {
-                if (!chunk.isText()) continue;
-                const key = try internal_keys.chunkArtifactKeyAlloc(alloc, request.doc_key, artifact_name, @intCast(chunk.chunk_id));
-                defer alloc.free(key);
-
-                const targets = try alloc.alloc(derived_types.DerivedTargetRef, text_indexes.len);
-                errdefer {
-                    for (targets) |target| alloc.free(target.index_name);
-                    alloc.free(targets);
-                }
-                for (text_indexes, 0..) |index_name, i| {
-                    targets[i] = .{
-                        .kind = .full_text,
-                        .index_name = try alloc.dupe(u8, index_name),
-                    };
-                }
-                const payload = try buildChunkArtifactPayloadAlloc(scratch, request.doc_key, artifact_name, request.source_field, chunk, true);
-
-                try documents.append(alloc, .{
-                    .key = try alloc.dupe(u8, key),
-                    .action = .upsert,
-                    .cleaned_value = try alloc.dupe(u8, payload),
-                    .targets = targets,
-                });
-
-                _ = arena_state.reset(.retain_capacity);
-            }
         }
 
         pub fn computeDenseMaterializedChunkRequestImpl(
@@ -7927,7 +7682,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             try artifact_seeds.requireSourceHash(binding, source_hash);
             const existing_key = try embeddingArtifactKeyForBaseAlloc(alloc, request.doc_key, embedding_name);
             defer alloc.free(existing_key);
-            const decision = seedDecision(try seededDenseExisting(alloc, db, existing_key, source_hash, vector), policy);
+            const decision = seedDecision(try seededVectorExisting(db, existing_key, source_hash, .{ .dense = vector }), policy);
             if (decision.outcome == .unchanged or decision.outcome == .conflict) {
                 // Existing accepted output stays; consumers attach to it.
                 try appendDerivedDenseEmbeddingForConsumers(alloc, dense_embeddings, request.doc_key, null, existing_key, &.{}, consumer_indexes);
@@ -7939,32 +7694,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             return decision;
         }
 
-        /// Compares a seed with output already stored under `artifact_key`.
-        /// Only output accepted for the same input identity can conflict;
-        /// output for another input is stale and the seed simply replaces it.
-        fn seededDenseExisting(alloc: Allocator, db: anytype, artifact_key: []const u8, source_hash: ?u64, vector: []const f32) !?artifact_seeds.Result {
-            const raw = (try S.ownerField(db, "core").*.getStoreValue(alloc, artifact_key)) orelse return null;
-            defer alloc.free(raw);
-            const header = enrichment_artifact_codec.decodeHeader(raw) catch return null;
-            if (header.kind != .dense_embedding) return null;
-            const origin: artifact_seeds.Origin = if (header.flags.authored) .external else if (header.flags.seeded) .seeded else .generated;
-            if (!header.flags.authored) {
-                const expected = source_hash orelse return null;
-                if (!header.flags.has_source_hash or header.source_hash != expected) return null;
-            }
-            const existing = enrichment_artifact_codec.decodeDenseEmbeddingAlloc(alloc, raw) catch
-                return .{ .outcome = .conflict, .existing_origin = origin };
-            defer alloc.free(existing);
-            if (std.mem.eql(f32, existing, vector)) return .{ .outcome = .unchanged, .existing_origin = origin };
-            return .{ .outcome = .conflict, .existing_origin = origin };
-        }
-
-        /// Applies the policy to a comparison: identical output is kept as is,
-        /// a differing one is kept (`keep`, reported as conflict) or replaced.
-        fn seedDecision(existing: ?artifact_seeds.Result, policy: artifact_seeds.ConflictPolicy) artifact_seeds.Result {
-            const found = existing orelse return .{ .outcome = .accepted };
-            if (found.outcome == .conflict and policy == .replace) return .{ .outcome = .replaced, .existing_origin = found.existing_origin };
-            return found;
+        fn seededVectorExisting(db: anytype, key: []const u8, source_hash: ?u64, seed: VectorSeed) !?artifact_seeds.Result {
+            var read = try S.ownerField(db, "core").*.store.beginProbeTxn();
+            defer read.abort();
+            return compareStoredVector(&read, key, source_hash, seed);
         }
 
         /// Seeded document-level sparse vector, bound like generated output to
@@ -8008,7 +7741,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
 
             const existing_key = try embeddingArtifactKeyForBaseAlloc(alloc, request.doc_key, embedding_name);
             defer alloc.free(existing_key);
-            const decision = seedDecision(try seededSparseExisting(alloc, db, existing_key, source_hash, sparse), policy);
+            const decision = seedDecision(try seededVectorExisting(db, existing_key, source_hash, .{ .sparse = sparse }), policy);
             if (decision.outcome == .unchanged or decision.outcome == .conflict) {
                 try appendDerivedSparseEmbeddingForConsumers(alloc, sparse_embeddings, request.doc_key, existing_key, &.{}, &.{}, consumer_indexes);
                 return decision;
@@ -8076,23 +7809,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
         }
 
-        /// Output already accepted for this sparse input, compared with the seed.
-        fn seededSparseExisting(alloc: Allocator, db: anytype, artifact_key: []const u8, source_hash: u64, sparse: artifact_seeds.SparseVector) !?artifact_seeds.Result {
-            const raw = (try S.ownerField(db, "core").*.getStoreValue(alloc, artifact_key)) orelse return null;
-            defer alloc.free(raw);
-            const header = enrichment_artifact_codec.decodeHeader(raw) catch return null;
-            if (header.kind != .sparse_embedding) return null;
-            const origin: artifact_seeds.Origin = if (header.flags.authored) .external else if (header.flags.seeded) .seeded else .generated;
-            if (!header.flags.authored and (!header.flags.has_source_hash or header.source_hash != source_hash)) return null;
-            const stored = enrichment_artifact_codec.decodeSparseEmbeddingAlloc(alloc, raw) catch return .{ .outcome = .conflict, .existing_origin = origin };
-            defer alloc.free(stored.indices);
-            defer alloc.free(stored.values);
-            return .{
-                .outcome = if (std.mem.eql(u32, stored.indices, sparse.indices) and std.mem.eql(f32, stored.values, sparse.values)) .unchanged else .conflict,
-                .existing_origin = origin,
-            };
-        }
-
         /// Writes one seeded sparse chunk vector bound to `source_hash`, or
         /// attaches consumers to accepted output for the same input.
         fn applySeededSparseChunkVector(
@@ -8109,7 +7825,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         ) !artifact_seeds.Result {
             const existing_key = try embeddingArtifactKeyForBaseAlloc(alloc, chunk_key, embedding_name);
             defer alloc.free(existing_key);
-            const decision = seedDecision(try seededSparseExisting(alloc, db, existing_key, source_hash, sparse), policy);
+            const decision = seedDecision(try seededVectorExisting(db, existing_key, source_hash, .{ .sparse = sparse }), policy);
             if (decision.outcome == .unchanged or decision.outcome == .conflict) {
                 try appendDerivedSparseEmbeddingForConsumers(alloc, sparse_embeddings, chunk_key, existing_key, &.{}, &.{}, consumer_indexes);
                 return decision;
@@ -8272,7 +7988,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     enrichment_artifact_codec.hashEmbeddingSourceForGeneration(source.text, request.producer_json, request.reprocess_generation);
                 const existing_key = try embeddingArtifactKeyForBaseAlloc(alloc, source.key, embedding_name);
                 defer alloc.free(existing_key);
-                const decision = seedDecision(try seededDenseExisting(alloc, db, existing_key, source_hash, vector), policy);
+                const decision = seedDecision(try seededVectorExisting(db, existing_key, source_hash, .{ .dense = vector }), policy);
                 result = if (result) |prior| prior.merge(decision) else decision;
                 if (decision.outcome == .unchanged or decision.outcome == .conflict) {
                     try appendDerivedDenseEmbeddingForConsumers(alloc, dense_embeddings, source.key, request.doc_key, existing_key, &.{}, consumer_indexes);
@@ -8326,32 +8042,34 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // Seeded chunks bind to this revision's source text; with none the
             // chunk producer would publish an empty set instead.
             const text = source_text orelse return error.ArtifactSeedNotAccepted;
-            const fields = try artifact_seeds.decodeChunksAlloc(alloc, items, text.len);
-            defer alloc.free(fields);
-            const chunks = try artifact_seed_chunks.chunksFromFieldsAlloc(chunker_mod, alloc, fields);
-            errdefer chunker_mod.freeChunks(alloc, chunks);
+            const fields = if (artifact_seeds.stagedChunkCollection(items.len)) blk: {
+                try artifact_seeds.validateChunks(items, text.len);
+                break :blk null;
+            } else try artifact_seeds.decodeChunksAlloc(alloc, items, text.len);
+            defer if (fields) |owned| alloc.free(owned);
             // The chunk producer records no input identity of its own: keep
             // the accepted set with the input it was accepted for, so later
             // preparations and replays of this same input reuse it.
             {
                 const record_key = try artifact_seed_chunks.keyAlloc(alloc, request.doc_key, requestArtifactName(request));
-                defer alloc.free(record_key);
+                errdefer alloc.free(record_key);
                 const record = try artifact_seed_chunks.encodeAlloc(alloc, artifact_seed_chunks.inputDigest(text, request), items);
-                defer alloc.free(record);
-                try appendPreparedArtifactCopy(alloc, artifact_writes, record_key, record);
+                errdefer alloc.free(record);
+                try artifact_writes.append(alloc, .{ .key = record_key, .value = record });
             }
             // Too large for this write's atomic mutation: the producer reads
             // the accepted record on replay and publishes it in stages.
-            if (artifact_seeds.stagedChunkCollection(chunks.len)) {
+            const inline_fields = fields orelse {
                 if (artifact_seed_chunks.needsRenderReceipt(request)) {
                     const key = try artifact_seed_chunks.renderReceiptKey(alloc, request.doc_key, requestArtifactName(request));
                     defer alloc.free(key);
                     const receipt = try artifact_seed_chunks.renderReceipt(alloc, doc_value, request);
                     try appendPreparedArtifactCopy(alloc, artifact_writes, key, &receipt);
                 }
-                chunker_mod.freeChunks(alloc, chunks);
                 return .staged;
-            }
+            };
+            const chunks = try artifact_seed_chunks.chunksFromFieldsAlloc(chunker_mod, alloc, inline_fields);
+            errdefer chunker_mod.freeChunks(alloc, chunks);
             const cache_key = try makeChunkCacheKey(alloc, request);
             errdefer alloc.free(cache_key);
             for (cache.items) |*entry| {
@@ -8440,6 +8158,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             coverage_outcomes: *std.ArrayListUnmanaged(PrecomputedCoverageOutcome),
             policy: artifact_seeds.ConflictPolicy,
             binding: ?artifact_seeds.Source,
+            capture_packet: bool,
         ) !artifact_seeds.Result {
             try artifact_seeds.rejectSourceHash(binding);
             var producer_cfg = try asset_producer_mod.parseProducerConfig(alloc, request.producer_json);
@@ -8496,52 +8215,51 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             else
                 try artifact_seeds.assetBytesAlloc(alloc, seed_value, json_content);
             defer alloc.free(bytes);
-            // Output accepted for this same input is recorded by its state.
-            const existing: ?artifact_seeds.Result = existing: {
-                const stored_state = (try S.ownerField(db, "core").*.getStoreValue(alloc, state_key)) orelse break :existing null;
-                defer alloc.free(stored_state);
-                if (!std.mem.eql(u8, stored_state, state_value)) break :existing null;
-                const stored = (try S.ownerField(db, "core").*.getStoreValue(alloc, key)) orelse break :existing null;
-                defer alloc.free(stored);
-                // Asset rows carry no origin; a matching state means the
-                // producer (or an earlier seed) accepted output for it.
-                break :existing .{ .outcome = if (std.mem.eql(u8, stored, bytes)) .unchanged else .conflict, .existing_origin = .generated };
+            const decision, const value, const is_local = blk: {
+                var read = try S.ownerField(db, "core").*.store.beginProbeTxn();
+                defer read.abort();
+                const staged = try stageAssetSeed(
+                    alloc,
+                    &read,
+                    artifact_writes,
+                    .{ .key = state_key, .value = state_value },
+                    .{ .key = key, .value = bytes },
+                    policy,
+                );
+                break :blk .{ staged.decision, staged.value, try @import("../source_authority.zig").maintenanceMode(&read) == .local };
             };
-            const decision = seedDecision(existing, policy);
-            const value = if (decision.outcome == .unchanged or decision.outcome == .conflict) blk: {
-                break :blk (try S.ownerField(db, "core").*.getStoreValue(alloc, key)).?;
-            } else try alloc.dupe(u8, bytes);
-            defer alloc.free(value);
-            try appendPreparedArtifactCopy(alloc, artifact_writes, key, value);
             try appendInlineFullTextDocument(alloc, documents, key, value, request.consumer_indexes);
             try appendPrecomputedArtifactCoverageOutcomes(db, alloc, coverage_outcomes, request, .produced);
             try appendPreparedArtifactCopy(alloc, artifact_writes, state_key, state_value);
-            if (decision.outcome == .accepted or decision.outcome == .replaced) {
-                const seed_records = @import("artifact_seed_chunks.zig");
+            const accepted = decision.outcome == .accepted or decision.outcome == .replaced;
+            // An unprepared log entry has no format discriminator. It can
+            // predate the upgrade or be applied by a v77 peer, so only a
+            // versioned packet may bind the ordered marker to a receipt.
+            const seed_records = @import("artifact_seed_chunks.zig");
+            if (accepted and (is_local or !capture_packet)) {
                 const marker_key = try seed_records.assetKeyAlloc(alloc, request.doc_key, artifact_name);
                 defer alloc.free(marker_key);
                 const marker = seed_records.assetStateDigest(state_value);
                 try appendPreparedArtifactCopy(alloc, artifact_writes, marker_key, &marker);
             }
-            try appendSeededLocalPublicationReceipt(alloc, db, artifact_writes, request, key, if (S.ownerField(db, "core").*.index_manager.artifactFeedsGraph(artifact_name)) doc_value else text, value);
-            return decision;
-        }
+            if (!is_local and (!accepted or !capture_packet)) return decision;
 
-        /// Accepted seed output is reusable by the local maintenance worker
-        /// exactly as producer output is: record the same publication receipt
-        /// (`recipe || sha256(parent) || sha256(output)`) the worker writes,
-        /// so a later replay of the document skips the producer for it.
-        fn appendSeededLocalPublicationReceipt(alloc: Allocator, db: anytype, artifact_writes: anytype, request: enrichment_types.GeneratedEnrichmentRequest, artifact_key: []const u8, parent: []const u8, output: []const u8) !void {
-            {
-                var read = try S.ownerField(db, "core").*.store.beginProbeTxn();
-                defer read.abort();
-                if (try @import("../source_authority.zig").maintenanceMode(&read) != .local) return;
-            }
             const local = @import("artifact_local_publication.zig");
-            const receipt_key = try local.key(alloc, artifact_key);
-            defer alloc.free(receipt_key);
-            const receipt = local.encode(local.requestRecipe(request), parent, output);
-            try appendPreparedArtifactCopy(alloc, artifact_writes, receipt_key, &receipt);
+            const parent = if (S.ownerField(db, "core").*.index_manager.artifactFeedsGraph(artifact_name)) doc_value else text;
+            const receipt = local.encode(local.requestRecipe(request), parent, value);
+            if (is_local) {
+                const receipt_key = try local.key(alloc, key);
+                defer alloc.free(receipt_key);
+                try appendPreparedArtifactCopy(alloc, artifact_writes, receipt_key, &receipt);
+            } else {
+                // An ordered owner cannot issue a local receipt. Save only
+                // its digest for verification on a later portable restore.
+                const marker_key = try seed_records.assetKeyAlloc(alloc, request.doc_key, artifact_name);
+                defer alloc.free(marker_key);
+                const marker = seed_records.boundAssetMarker(state_value, &receipt);
+                try appendPreparedArtifactCopy(alloc, artifact_writes, marker_key, &marker);
+            }
+            return decision;
         }
 
         /// Plain-text seed for a document extraction asset.
@@ -8684,7 +8402,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const source_hash = enrichment_runtime_mod.retainedTextEmbeddingHashAtRevision(synthetic_request, chunk_text, generation.revision);
             const existing_key = try embeddingArtifactKeyForBaseAlloc(alloc, chunk_key, pending.embedding_name);
             defer alloc.free(existing_key);
-            const decision = seedDecision(try seededDenseExisting(alloc, db, existing_key, source_hash, vector), policy);
+            const decision = seedDecision(try seededVectorExisting(db, existing_key, source_hash, .{ .dense = vector }), policy);
             try recordUnitVectorResult(alloc, vector_results, pending.embedding_name, decision);
             if (decision.outcome == .unchanged or decision.outcome == .conflict) {
                 try appendDerivedDenseEmbeddingForConsumers(alloc, dense_embeddings, chunk_key, doc_key, existing_key, &.{}, pending.consumer_indexes);
@@ -8743,29 +8461,49 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             return try std.fmt.allocPrint(alloc, "seed-sha256:{x}", .{&digest});
         }
 
+        const ExtractionChildren = struct {
+            receipts: []const ChunkReceipt,
+            pending: *bool,
+        };
+
         fn reuseDocumentExtractionByFingerprint(
             alloc: Allocator,
             db: anytype,
             doc_key: []const u8,
             artifact_name: []const u8,
             fingerprint: []const u8,
+            children: ExtractionChildren,
             existing_state: ?[]const u8,
             existing_manifest: ?[]const u8,
             manifest_key: []const u8,
-            generation: u64,
+            header: ?*const extraction_completion.ManifestHeader,
+            execution: []const u8,
             artifact_writes: anytype,
             artifact_delete_keys: anytype,
         ) !bool {
             const state = existing_state orelse return false;
             const manifest = existing_manifest orelse return false;
-            if (!documentExtractionStateFingerprintMatches(alloc, state, fingerprint) or
-                !documentExtractionStateHasChunkUnitFingerprints(alloc, state)) return false;
-            const has_error = documentExtractionManifestHasLastError(alloc, manifest) catch |err| switch (err) {
+            const retained = header orelse return false;
+            if (!retained.matches(doc_key, artifact_name, fingerprint) or
+                !try extraction_completion.reusableHeader(alloc, retained, manifest, fingerprint, execution)) return false;
+            const saved = ChunkReceipt.read(alloc, state) catch |err| switch (err) {
                 error.OutOfMemory => return err,
-                else => true,
+                else => return false,
             };
-            if (has_error) return false;
-            try appendDocumentExtractionNavigationBackfill(alloc, db, doc_key, artifact_name, fingerprint, state, generation, artifact_writes, artifact_delete_keys);
+            defer saved.deinit();
+            if (!saved.value.current(fingerprint)) return false;
+            // The parent may predate a child. Leave that work to replay
+            // against retained pages, including for a full-index write.
+            if (children.receipts.len != 0) {
+                var recipes = try ChunkReceipt.index(alloc, saved.value.chunk_producers);
+                defer recipes.deinit(alloc);
+                for (children.receipts) |wanted| {
+                    if (wanted.matches(&recipes)) continue;
+                    children.pending.* = true;
+                    break;
+                }
+            }
+            try appendDocumentExtractionNavigationBackfill(alloc, db, doc_key, artifact_name, fingerprint, state, saved.value, retained.generation, artifact_writes, artifact_delete_keys);
             try appendPreparedArtifactCopy(alloc, artifact_writes, manifest_key, manifest);
             return true;
         }
@@ -8774,6 +8512,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             alloc: Allocator,
             db: anytype,
             catalog_view: *const DocumentExtractionCatalogView,
+            children: ExtractionChildren,
             doc_value: []const u8,
             source_url: []const u8,
             request: enrichment_types.GeneratedEnrichmentRequest,
@@ -8839,20 +8578,16 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 else => return err,
             };
             defer if (existing_manifest) |value| alloc.free(value);
-            var previous_child_ranges: []types.DocumentArtifactChildRange = &.{};
-            defer freeDocumentArtifactChildRanges(alloc, previous_child_ranges);
-            if (existing_manifest) |value| {
-                previous_child_ranges = documentArtifactChildRangesFromManifestJsonAlloc(alloc, value) catch |err| switch (err) {
+            const parsed_manifest = if (existing_manifest) |value|
+                extraction_completion.parseHeader(alloc, value) catch |err| switch (err) {
                     error.OutOfMemory => return err,
-                    else => &.{},
-                };
-            }
-
-            const from_generation = if (existing_manifest) |value|
-                documentExtractionManifestGeneration(alloc, value) catch 0
+                    else => null,
+                }
             else
-                0;
-            const to_generation = from_generation + 1;
+                null;
+            defer if (parsed_manifest) |parsed| parsed.deinit();
+            const published = if (parsed_manifest) |*parsed| &parsed.value else null;
+            const from_generation = if (published) |h| h.generation else try extraction_completion.previousGeneration(alloc, existing_manifest);
             const must_force = force_reprocess and (request.reprocess_generation == 0 or from_generation < request.reprocess_generation);
 
             const metadata_fingerprint = try document_extraction_mod.metadataFingerprintAlloc(alloc, source_url, config_json, config);
@@ -8866,13 +8601,25 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 for (seed.units) |page| {
                     const number = page.page_number.?;
                     if (number > page_count) return error.ArtifactSeedNotAccepted;
-                    if (page.page_bbox != null or page.review != null) {
+                    if (page.page_bbox != null or page.review != null or page.transcript != null) {
                         const id = try std.fmt.allocPrint(alloc, "page:{d:0>6}", .{number});
                         defer alloc.free(id);
                         const unit_key = try internal_keys.documentUnitArtifactKeyAlloc(alloc, request.doc_key, artifact_name, id);
                         defer alloc.free(unit_key);
-                        const bytes = (try S.ownerField(db, "core").*.getStoreValue(alloc, unit_key)) orelse return error.ArtifactSeedNotAccepted;
-                        defer alloc.free(bytes);
+                        // The physical row can outlive the selected extraction generation.
+                        // Pin the resolved page for validation, including reviews of legacy units.
+                        var unit_read = try S.ownerField(db, "core").*.store.beginProbeTxn();
+                        defer unit_read.abort();
+                        const bytes = try @import("artifact_extraction_generation.zig").readUnit(alloc, &unit_read, unit_key) orelse return error.ArtifactSeedNotAccepted;
+                        if (page.transcript) |edit| {
+                            if (!try @import("artifact_inventory.zig").Catalogs.requiresRetainedReplay(alloc, request.producer_json)) return error.ArtifactSeedNotAccepted;
+                            try @import("artifact_seed_chunks.zig").checkPublicationSlot(alloc, S.ownerField(db, "core").*, request.doc_key, artifact_name, request.producer_json, from_generation, true);
+                            if (!config.content_aware or !config.pinned_ocr_reader or config.ocr_mode != .auto or
+                                !(try completion.snapshot(alloc, existing_manifest.?)).complete() or
+                                !std.mem.eql(u8, published.?.pdf_sha256 orelse return error.ArtifactSeedNotAccepted, edit.pdf_sha256)) return error.ArtifactSeedNotAccepted;
+                            try edit.validatePage(alloc, bytes, request.doc_key, artifact_name, id, source_url);
+                            continue;
+                        }
                         const page_header = try std.json.parseFromSlice(struct { provenance: struct { page_bbox: ?[4]f64 = null, page_rotation: ?i32 = null, quality: ?struct { version: u8, status: []const u8 } = null, extraction_status: ?[]const u8 = null, source_sha256: ?[]const u8 = null } }, alloc, bytes, .{ .ignore_unknown_fields = true });
                         defer page_header.deinit();
                         const header = page_header.value.provenance;
@@ -8916,7 +8663,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     // identity: a seed keeps it (`keep`, reported as conflict)
                     // or replaces it; generation simply reuses it.
                     const keep = if (extraction_seed) |seed| seed.policy == .keep else true;
-                    if (keep and !has_unit_chunk_seeds and try reuseDocumentExtractionByFingerprint(alloc, db, request.doc_key, artifact_name, fingerprint, existing_state, existing_manifest, manifest_key, from_generation, artifact_writes, artifact_delete_keys)) {
+                    if (keep and !has_unit_chunk_seeds and try reuseDocumentExtractionByFingerprint(alloc, db, request.doc_key, artifact_name, fingerprint, children, existing_state, existing_manifest, manifest_key, published, request.execution_json, artifact_writes, artifact_delete_keys)) {
                         if (extraction_seed) |seed| seed.result.* = .{ .outcome = .conflict, .existing_origin = .generated };
                         return;
                     }
@@ -8984,8 +8731,20 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 const binding = try S.ownerField(db, "core").*.getStoreValue(alloc, binding_key);
                 defer if (binding) |bytes| alloc.free(bytes);
                 if (artifact_seed_chunks.extractionBindingFingerprint(binding, source_url, config_json)) |fingerprint| {
-                    if (try reuseDocumentExtractionByFingerprint(alloc, db, request.doc_key, artifact_name, fingerprint, existing_state, existing_manifest, manifest_key, from_generation, artifact_writes, artifact_delete_keys)) return;
+                    if (try reuseDocumentExtractionByFingerprint(alloc, db, request.doc_key, artifact_name, fingerprint, children, existing_state, existing_manifest, manifest_key, published, request.execution_json, artifact_writes, artifact_delete_keys)) return;
                 }
+            }
+
+            // A metadata hit has already returned without reading child
+            // ranges or constructing the next generation.
+            const to_generation = try std.math.add(u64, from_generation, 1);
+            var previous_child_ranges: []types.DocumentArtifactChildRange = &.{};
+            defer freeDocumentArtifactChildRanges(alloc, previous_child_ranges);
+            if (existing_manifest) |value| {
+                previous_child_ranges = documentArtifactChildRangesFromManifestJsonAlloc(alloc, value) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => &.{},
+                };
             }
 
             // See the matching log in enrichment_runtime.zig's
@@ -9049,9 +8808,13 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // this path, so hashing it here adds no additional buffering,
             // only an extra pass over memory already resident.
             // A declared checksum names the source bytes, not the seeded text.
-            if (extraction_seed == null and config.checksum_algorithm != null and config.checksum.len > 0) {
-                var content_digest: [32]u8 = undefined;
+            const source_is_pdf = extraction_seed == null and document_extraction_mod.resolvesToPdf(config, source_url, if (config.content_type.len > 0) config.content_type else downloaded_mut.content_type, downloaded_mut.data);
+            const verify_checksum = extraction_seed == null and config.checksum_algorithm != null and config.checksum.len > 0;
+            var content_digest: [32]u8 = undefined;
+            if (source_is_pdf or verify_checksum)
                 std.crypto.hash.sha2.Sha256.hash(downloaded_mut.data, &content_digest, .{});
+            const pdf_hash: ?[64]u8 = if (source_is_pdf) std.fmt.bytesToHex(content_digest, .lower) else null;
+            if (verify_checksum) {
                 document_extraction_mod.verifyChecksumDigest(config, &content_digest) catch |raw_err| {
                     try appendDocumentExtractionFailureManifest(alloc, db, view, request.doc_key, artifact_name, source_url, manifest_key, existing_state, previous_child_ranges, from_generation, to_generation, @errorName(raw_err), "declared checksum does not match the downloaded bytes", "document_checksum_verification", request.execution_json, artifact_writes);
                     return;
@@ -9080,7 +8843,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
 
             if (metadata_fingerprint == null and !must_force and !has_unit_chunk_seeds and (extraction_seed == null or extraction_seed.?.policy == .keep) and
-                try reuseDocumentExtractionByFingerprint(alloc, db, request.doc_key, artifact_name, source_fingerprint, existing_state, existing_manifest, manifest_key, from_generation, artifact_writes, artifact_delete_keys))
+                try reuseDocumentExtractionByFingerprint(alloc, db, request.doc_key, artifact_name, source_fingerprint, children, existing_state, existing_manifest, manifest_key, published, request.execution_json, artifact_writes, artifact_delete_keys))
             {
                 // The same seeded text was accepted before: unchanged.
                 if (extraction_seed) |seed| seed.result.* = .{ .outcome = .unchanged, .existing_origin = .seeded };
@@ -9100,7 +8863,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // charged at their actual live allocator size. OCR render scratch plus
             // provider/output memory are admitted atomically for each page window in
             // enrichment_runtime and released before the next window.
-            const source_is_pdf = extraction_seed == null and document_extraction_mod.resolvesToPdf(config, source_url, if (config.content_type.len > 0) config.content_type else downloaded_mut.content_type, downloaded_mut.data);
             const pdf_inspection_bytes: usize = if (source_is_pdf) config.pdf_decode_limits.max_working_set_bytes else 0;
 
             var pdf_inspection_reservation = enrichment_runtime_mod.ReservedWorkingSetAllocator.init(extraction_alloc, pdf_inspection_bytes);
@@ -9172,17 +8934,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     if (std.mem.eql(u8, guard.source_fingerprint, source_fingerprint)) {
                         const pages = try artifact_seeds.decodeStoredRepairUnitsAlloc(document_extraction_alloc, parsed.value);
                         repair_units = pages;
-                        var pdf_hash: ?[64]u8 = null;
                         for (pages) |*page| try by_number.put(document_extraction_alloc, page.page_number.?, page);
                         for (extraction.units) |*unit| {
                             const page = by_number.get(unit.page_number orelse continue) orelse continue;
                             // The source metadata can stay unchanged while bytes change.
                             if (page.review) |decision| {
-                                if (pdf_hash == null) {
-                                    var digest: [32]u8 = undefined;
-                                    std.crypto.hash.sha2.Sha256.hash(downloaded_mut.data, &digest, .{});
-                                    pdf_hash = std.fmt.bytesToHex(digest, .lower);
-                                }
                                 if (!std.mem.eql(u8, &pdf_hash.?, decision.pdf_sha256)) return error.ArtifactSeedNotAccepted;
                                 continue;
                             }
@@ -9226,6 +8982,15 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if (by_number.count() != 0) for (extraction.units) |*unit| {
                 const page = by_number.get(unit.page_number orelse continue) orelse continue;
                 if (page.review) |decision| try @import("enrichment/pdf_page_review.zig").replayOwned(document_extraction_alloc, decision, page.review_generation, unit);
+            };
+            // Synchronous writes must retain the same byte identity as
+            // background extraction for selective review and page reuse.
+            if (pdf_hash) |digest| for (extraction.units) |*unit| {
+                if (unit.source_sha256) |previous| {
+                    if (!std.mem.eql(u8, previous, &digest)) return error.EnrichmentSourceChanged;
+                } else {
+                    unit.source_sha256 = try document_extraction_alloc.dupe(u8, &digest);
+                }
             };
             document_extraction_mod.rebaseUnitCharOffsets(extraction.units);
             // Unit-scoped chunk seeds of this extraction's consumers become
@@ -9348,7 +9113,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 desired_chunk_keys.deinit(alloc);
             }
 
-            try collectDocumentExtractionDesiredKeys(alloc, view, request.doc_key, artifact_name, extraction.units, &desired_unit_keys, &desired_unit_fingerprints, &desired_chunk_keys);
+            try collectDocumentExtractionDesiredKeys(alloc, request.doc_key, artifact_name, extraction.units, &desired_unit_keys, &desired_unit_fingerprints);
 
             const desired_unit_descriptors = try documentExtractionUnitDescriptorsFromKeysAlloc(alloc, desired_unit_keys.items, desired_unit_fingerprints.items);
             defer alloc.free(desired_unit_descriptors);
@@ -9359,53 +9124,14 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 return error.InvalidDocumentExtractionState;
             const navigation_block_count = hierarchyNavigationBlockCount(navigation_unit_count);
 
-            const new_state = try documentExtractionStateValueForStagesAlloc(
-                alloc,
-                view.children_pending,
-                source_fingerprint,
-                desired_unit_keys.items,
-                desired_unit_descriptors,
-                desired_chunk_keys.items,
-                navigation_digest,
-                navigation_block_count,
-                true,
-            );
-            defer alloc.free(new_state);
             const navigation_summary_key = try internal_keys.documentUnitNavigationSummaryKeyAlloc(alloc, request.doc_key, artifact_name);
             defer alloc.free(navigation_summary_key);
-            const existing_navigation_summary = try S.ownerField(db, "core").*.getStoreValue(alloc, navigation_summary_key);
-            defer if (existing_navigation_summary) |value| alloc.free(value);
 
+            var operations = extraction_merge.Operations{};
             var previous_state = DocumentExtractionPreviousState{};
             defer previous_state.deinit(alloc);
-
-            if (existing_state) |state| {
-                // Unit-scoped seeds rewrite chunks and vectors the state
-                // does not describe; they never take the unchanged shortcut.
-                if (!force_reprocess and !has_unit_chunk_seeds and existing_navigation_summary != null and
-                    std.mem.eql(u8, state, new_state) and
-                    try hierarchy_navigation.indexMetadataMatches(alloc, state, existing_navigation_summary.?, from_generation))
-                {
-                    if (existing_manifest) |value| {
-                        if (!(try documentExtractionManifestHasLastError(alloc, value))) {
-                            try appendPreparedArtifactCopy(alloc, artifact_writes, manifest_key, value);
-                            return;
-                        }
-                    }
-                }
-
-                previous_state = try loadDocumentExtractionPreviousState(alloc, db, view, request.doc_key, artifact_name, state);
-                for (previous_state.unit_keys) |previous_key| {
-                    if (containsDeleteKey(desired_unit_keys.items, previous_key)) continue;
-                    try appendOwnedKey(alloc, artifact_delete_keys, previous_key);
-                }
-                for (previous_state.chunk_keys) |previous_key| {
-                    if (containsDeleteKey(desired_chunk_keys.items, previous_key)) continue;
-                    try appendOwnedKey(alloc, artifact_delete_keys, previous_key);
-                }
-                if (previous_state.recovered_from_store_scan) {
-                    try appendOwnedKey(alloc, artifact_delete_keys, state_key);
-                }
+            if (existing_state != null or existing_manifest != null) {
+                previous_state = try loadDocumentExtractionPreviousState(alloc, db, view, request.doc_key, artifact_name, existing_state);
             }
 
             // Persist compact, directly addressable hierarchy metadata with the same
@@ -9440,88 +9166,78 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 defer alloc.free(block_value);
                 try appendPreparedArtifactCopy(alloc, artifact_writes, block_key, block_value);
             }
-            var obsolete_navigation_block = navigation_block_count;
-            while (obsolete_navigation_block < previous_state.navigation_block_count) : (obsolete_navigation_block += 1) {
-                try appendPreparedOwnedDelete(
-                    alloc,
-                    artifact_delete_keys,
-                    try internal_keys.documentUnitNavigationBlockKeyAlloc(
-                        alloc,
-                        request.doc_key,
-                        artifact_name,
-                        obsolete_navigation_block,
-                    ),
-                );
-            }
 
             const text_indexes: []const []const u8 = request.consumer_indexes;
 
             const chunk_range_base_index = documentExtractionUnitRangeCount(extraction.units);
+            var unit_routes = child_ranges_mod.Cursor.init(previous_child_ranges, "unit", artifact_name);
+            var chunk_routes = child_ranges_mod.Cursor.init(previous_child_ranges, "chunk", "derived_chunks");
+            var prior = extraction_merge.Units{ .entries = previous_state.unit_descriptors };
+            defer prior.deinit(alloc);
+            var range_index: usize = 0;
+            var range_end: usize = 0;
             for (extraction.units, desired_unit_descriptors, 0..) |unit, unit_descriptor, unit_index| {
-                const unit_key = try internal_keys.documentUnitArtifactKeyAlloc(alloc, request.doc_key, artifact_name, unit.unit_id);
-                defer alloc.free(unit_key);
-                const unit_range_id = try documentExtractionRangeIdAlloc(alloc, documentExtractionUnitRangeIndex(extraction.units, unit_index));
-                defer alloc.free(unit_range_id);
-                const unit_route = documentExtractionRangeRoute(previous_child_ranges, unit_range_id, "unit", artifact_name);
-                const unit_unchanged = std.mem.eql(u8, unit_descriptor.key, unit_key) and
-                    unitDescriptorFingerprintMatches(previous_state.unit_descriptors, unit_key, unit_descriptor.fingerprint);
-                if (unit_unchanged and unit_vector_seeds.items.len == 0 and
-                    try documentUnitCanSkipLocalWrites(alloc, db, view, request.doc_key, artifact_name, unit_key, unit_descriptor.fingerprint, unit, desired_chunk_keys.items, chunk_range_base_index, previous_child_ranges))
-                {
-                    if (force_reprocess) {
-                        const payload = try documentUnitPayloadAlloc(alloc, request.doc_key, artifact_name, unit, unit_descriptor.fingerprint, source_url, extraction.content_type, unit_route);
-                        defer alloc.free(payload);
-                        try appendPreparedArtifactCopy(alloc, artifact_writes, unit_key, payload);
-                        if (text_indexes.len > 0) {
-                            const targets = try alloc.alloc(derived_types.DerivedTargetRef, text_indexes.len);
-                            errdefer {
-                                for (targets) |target| alloc.free(target.index_name);
-                                alloc.free(targets);
-                            }
-                            for (text_indexes, 0..) |index_name, i| {
-                                targets[i] = .{
-                                    .kind = .full_text,
-                                    .index_name = try alloc.dupe(u8, index_name),
-                                };
-                            }
-                            try documents.append(alloc, .{
-                                .key = try alloc.dupe(u8, unit_key),
-                                .action = .upsert,
-                                .cleaned_value = try alloc.dupe(u8, payload),
-                                .targets = targets,
-                            });
-                        }
-                        try appendDocumentUnitStoredChunkFullTextDocuments(alloc, view, request.doc_key, unit, documents);
-                    } else {
-                        try appendDocumentUnitStoredFullTextDocuments(alloc, view, request.doc_key, unit_key, unit, text_indexes, documents);
-                    }
-                    continue;
+                const unit_key = unit_descriptor.key;
+                if (unit_index == range_end) {
+                    if (unit_index != 0) range_index += 1;
+                    range_end = documentExtractionRangeEnd(extraction.units.len, extraction.units, unit_index);
                 }
-                const payload = try documentUnitPayloadAlloc(alloc, request.doc_key, artifact_name, unit, unit_descriptor.fingerprint, source_url, extraction.content_type, unit_route);
-                defer alloc.free(payload);
-                try appendPreparedArtifactCopy(alloc, artifact_writes, unit_key, payload);
-                if (text_indexes.len > 0) {
-                    const targets = try alloc.alloc(derived_types.DerivedTargetRef, text_indexes.len);
-                    errdefer {
-                        for (targets) |target| alloc.free(target.index_name);
-                        alloc.free(targets);
+                const unit_unchanged = try prior.contains(alloc, unit_index, unit_descriptor);
+                operations.include(unit_key, unit_unchanged);
+                const can_reuse = unit_unchanged and unit_vector_seeds.items.len == 0;
+                {
+                    // The logical fingerprint excludes source URL, content type and
+                    // placement. Never reuse an old envelope with stale provenance.
+                    const payload = try documentUnitPayloadAlloc(alloc, request.doc_key, artifact_name, unit, unit_descriptor.fingerprint, source_url, extraction.content_type, unit_routes.route(range_index));
+                    defer alloc.free(payload);
+                    if (can_reuse and !force_reprocess) {
+                        // Refresh metadata in the same commit. The text is
+                        // stable, so replay still needs only the stored key.
+                        if (!try storedPayloadMatches(alloc, db, unit_key, payload))
+                            try appendPreparedArtifactCopy(alloc, artifact_writes, unit_key, payload);
+                        try appendStoredFullTextDocument(alloc, documents, unit_key, text_indexes);
+                    } else {
+                        try appendPreparedArtifactCopy(alloc, artifact_writes, unit_key, payload);
+                        try appendInlineFullTextDocument(alloc, documents, unit_key, payload, text_indexes);
                     }
-                    for (text_indexes, 0..) |index_name, i| {
-                        targets[i] = .{
-                            .kind = .full_text,
-                            .index_name = try alloc.dupe(u8, index_name),
-                        };
-                    }
-                    try documents.append(alloc, .{
-                        .key = try alloc.dupe(u8, unit_key),
-                        .action = .upsert,
-                        .cleaned_value = try alloc.dupe(u8, payload),
-                        .targets = targets,
-                    });
                 }
 
-                try appendDocumentUnitChunkWrites(alloc, db, view, request.doc_key, artifact_name, unit_key, unit_descriptor.fingerprint, unit, desired_chunk_keys.items, chunk_range_base_index, previous_child_ranges, artifact_writes, documents, dense_embeddings, sparse_embeddings, preparation_memo, unit_vector_seeds.items, if (extraction_seed) |seed| seed.policy else .keep, if (extraction_seed) |seed| seed.unit_vector_results else null);
+                try appendDocumentUnitChunkWrites(alloc, db, view, request.doc_key, artifact_name, unit_key, unit_descriptor.fingerprint, unit, can_reuse, &desired_chunk_keys, chunk_range_base_index, &chunk_routes, artifact_writes, documents, dense_embeddings, sparse_embeddings, preparation_memo, unit_vector_seeds.items, if (extraction_seed) |seed| seed.policy else .keep, if (extraction_seed) |seed| seed.unit_vector_results else null);
             }
+
+            // Retire and serialize exactly the text chunks materialized
+            // above. No second chunking pass or per-key inventory search.
+            if (existing_state != null or existing_manifest != null) {
+                const Retire = struct {
+                    a: Allocator,
+                    keys: @TypeOf(artifact_delete_keys),
+
+                    pub fn remove(self: @This(), key: []const u8) !void {
+                        try appendOwnedKey(self.a, self.keys, key);
+                    }
+                };
+                const retire = Retire{ .a = alloc, .keys = artifact_delete_keys };
+                try operations.retire(alloc, .unit, previous_state.unit_keys, desired_unit_keys.items, retire);
+                try operations.retire(alloc, .chunk, previous_state.chunk_keys, desired_chunk_keys.items, retire);
+                if (existing_state != null and previous_state.recovered_from_store_scan) {
+                    try appendOwnedKey(alloc, artifact_delete_keys, state_key);
+                }
+            }
+            try appendObsoleteNavigationDeletes(alloc, request.doc_key, artifact_name, previous_state, navigation_block_count, artifact_delete_keys);
+
+            const new_state = try documentExtractionStateValueForStagesAlloc(
+                alloc,
+                view.children_pending,
+                source_fingerprint,
+                desired_unit_keys.items,
+                desired_unit_descriptors,
+                desired_chunk_keys.items,
+                children.receipts,
+                navigation_digest,
+                navigation_block_count,
+                true,
+            );
+            defer alloc.free(new_state);
 
             const manifest = try documentExtractionManifestPayloadAlloc(
                 alloc,
@@ -9530,13 +9246,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 source_url,
                 source_fingerprint,
                 extraction,
+                pdf_hash,
                 desired_unit_keys.items,
-                desired_unit_descriptors,
+                operations,
                 desired_chunk_keys.items,
                 previous_child_ranges,
-                previous_state.unit_keys,
-                previous_state.unit_descriptors,
-                previous_state.chunk_keys,
                 to_generation,
                 from_generation,
                 to_generation,
@@ -9869,27 +9583,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             return try out.toOwnedSlice(alloc);
         }
 
-        pub fn countKeysNotIn(keys: []const []const u8, exclude_keys: []const []const u8) usize {
-            var count: usize = 0;
-            for (keys) |key| {
-                if (!containsDeleteKey(exclude_keys, key)) count += 1;
-            }
-            return count;
-        }
-
-        pub fn countUnitDescriptorsByFingerprintMatch(
-            descriptors: []const DocumentExtractionUnitDescriptor,
-            comparison: []const DocumentExtractionUnitDescriptor,
-            want_match: bool,
-        ) usize {
-            var count: usize = 0;
-            for (descriptors) |descriptor| {
-                const matched = unitDescriptorFingerprintMatches(comparison, descriptor.key, descriptor.fingerprint);
-                if (matched == want_match) count += 1;
-            }
-            return count;
-        }
-
         pub fn decisionName(decision: resolver_lib.Decision) []const u8 {
             return switch (decision) {
                 .new => "new",
@@ -10063,32 +9756,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
         }
 
-        fn derivedCoverageOutcomeCounterValueForTxn(
-            alloc: Allocator,
-            txn: *docstore_mod.DocStore.Txn,
-            index_name: []const u8,
-            generation: u64,
-            outcome: []const u8,
-        ) !u64 {
-            const key = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(alloc, index_name, generation, outcome);
-            defer alloc.free(key);
-            const raw = txn.get(key) catch |err| if (err == error.NotFound) null else return err;
-            if (raw) |value| return try internal_keys.decodeDerivedCoverageOutcomeCount(value);
-            // Only legacy tuples without maintained counters need a prefix scan.
-            const prefix = try internal_keys.derivedCoverageOutcomeMarkerPrefixAlloc(alloc, index_name, generation);
-            defer alloc.free(prefix);
-            var cursor = try txn.openCursor();
-            defer cursor.close();
-            var row = try cursor.seekAtOrAfter(prefix);
-            var count: u64 = 0;
-            while (row) |entry| {
-                if (!std.mem.startsWith(u8, entry.key, prefix)) break;
-                if (std.mem.eql(u8, entry.value, outcome)) count += 1;
-                row = try cursor.next();
-            }
-            return count;
-        }
-
         fn deleteDerivedCoverageScopeForDocKeys(
             alloc: Allocator,
             store: *docstore_mod.DocStore,
@@ -10106,14 +9773,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer arena.deinit();
             const scratch = arena.allocator();
             var seen: std.StringHashMapUnmanaged(void) = .empty;
-            const outcomes = std.meta.tags(DerivedCoverageOutcome);
-            var counts: [outcomes.len]u64 = undefined;
-            inline for (outcomes, 0..) |outcome, i| {
-                counts[i] = try derivedCoverageOutcomeCounterValueForTxn(scratch, &txn, index_name, generation, @tagName(outcome));
-            }
-            var removed_counts = @as([outcomes.len]u64, @splat(0));
             const readiness = @import("artifact_producer_readiness.zig");
-            const source_specific = !std.mem.eql(u8, index_name, readiness.localScopeIndex(index_name));
+            const source_specific = index_name.len != readiness.localScopeIndex(index_name).len;
+            var counts: ?readiness.OutcomeCounts = null;
             for (doc_keys) |doc_key| {
                 const marker_key = try internal_keys.derivedCoverageOutcomeKeyAlloc(scratch, index_name, generation, doc_key);
                 if (seen.contains(marker_key)) continue;
@@ -10123,33 +9785,19 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 const outcome = std.meta.stringToEnum(DerivedCoverageOutcome, value) orelse return error.InvalidDerivedCoverageOutcome;
                 if (source_specific) {
                     const revision_key = try readiness.localReceiptRevisionKeyAlloc(scratch, marker_key);
-                    const revision = txn.get(revision_key) catch |err| if (err == error.NotFound) null else return err;
-                    const ordinal = try @import("doc_identity.zig").lookupOrdinalTxn(scratch, &txn, doc_key);
-                    const identity = if (ordinal) |id| try @import("doc_identity.zig").lookupStateTxn(&txn, id) else null;
-                    if (revision) |bytes| {
-                        if (bytes.len != 8) return error.InvalidDerivedCoverageOutcome;
-                        if (identity) |state| {
-                            // Untouched older documents have no primary stamp yet.
-                            // New primary writes always install it atomically.
-                            const primary = (try readiness.localPrimaryRevision(scratch, &txn, doc_key)) orelse state.created_generation;
-                            if (state.isLive() and std.mem.readInt(u64, bytes[0..8], .little) >= primary) continue;
-                        }
-                    }
+                    var proof = readiness.LocalReceiptCheck{ .document = doc_key };
+                    if (try proof.current(scratch, &txn, revision_key)) continue;
                     txn.delete(revision_key) catch |err| if (err != error.NotFound) return err;
                 }
+                if (counts == null) {
+                    counts = try readiness.OutcomeCounts.readCounters(&txn, try readiness.OutcomeCounts.keysAlloc(scratch, index_name, generation));
+                    if (!counts.?.complete()) try counts.?.fillMissing(scratch, &txn, source_specific);
+                }
+                try counts.?.apply(marker_key, outcome, null);
                 try txn.delete(marker_key);
-                removed_counts[@backingInt(outcome)] += 1;
             }
-            var removed: u64 = 0;
-            for (outcomes, removed_counts, 0..) |outcome, count, i| {
-                if (count == 0) continue;
-                removed += count;
-                if (counts[i] < count) return error.InvalidDerivedCoverageCounter;
-                const key = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(scratch, index_name, generation, @tagName(outcome));
-                var bytes: [8]u8 = undefined;
-                try txn.put(key, internal_keys.encodeDerivedCoverageOutcomeCount(&bytes, counts[i] - count));
-            }
-            if (removed == 0) return;
+            if (counts == null) return;
+            try counts.?.write(&txn);
             try txn.commit();
             committed = true;
         }
@@ -10213,17 +9861,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
 
         pub fn denseIndexIsArtifactBacked(entry: anytype) bool {
             return entry.external or entry.chunk_name != null or entry.embedding_name != null or entry.embedding_names.len > 0;
-        }
-
-        pub fn derivedCoverageOutcomeCounterValueForStore(
-            alloc: Allocator,
-            store: *docstore_mod.DocStore,
-            index_name: []const u8,
-            generation: u64,
-            outcome: []const u8,
-        ) !u64 {
-            return (try loadDerivedCoverageOutcomeCounterFromStore(alloc, store, index_name, generation, outcome)) orelse
-                try scanDerivedCoverageOutcomeFromStore(alloc, store, index_name, generation, outcome);
         }
 
         pub fn directGraphNeighborContextHintsAlloc(
@@ -10386,29 +10023,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             return try out.toOwnedSlice(alloc);
         }
 
-        pub fn documentExtractionKeyIndex(keys: []const []const u8, key: []const u8) ?usize {
-            for (keys, 0..) |candidate, i| {
-                if (std.mem.eql(u8, candidate, key)) return i;
-            }
-            return null;
-        }
-
-        pub fn documentExtractionManifestGeneration(alloc: Allocator, manifest: []const u8) !u64 {
-            var parsed = std.json.parseFromSlice(std.json.Value, alloc, manifest, .{}) catch return 0;
-            defer parsed.deinit();
-            if (parsed.value != .object) return 0;
-            const generation = parsed.value.object.get("generation") orelse return 0;
-            if (generation != .integer or generation.integer < 0) return error.InvalidDocumentExtractionManifest;
-            return std.math.cast(u64, generation.integer) orelse return error.InvalidDocumentExtractionManifest;
-        }
-
-        pub fn documentExtractionManifestHasLastError(alloc: Allocator, manifest_json: []const u8) !bool {
-            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, manifest_json, .{});
-            defer parsed.deinit();
-            if (parsed.value != .object) return false;
-            return parsed.value.object.get("last_error") != null;
-        }
-
         pub fn documentExtractionManifestPayloadAlloc(
             alloc: Allocator,
             doc_key: []const u8,
@@ -10416,13 +10030,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             source_url: []const u8,
             fingerprint: []const u8,
             extraction: document_extraction_mod.Result,
+            pdf_hash: ?[64]u8,
             unit_keys: []const []const u8,
-            unit_descriptors: []const DocumentExtractionUnitDescriptor,
+            operations: extraction_merge.Operations,
             chunk_keys: []const []const u8,
             previous_child_ranges: []const types.DocumentArtifactChildRange,
-            previous_unit_keys: []const []const u8,
-            previous_unit_descriptors: []const DocumentExtractionUnitDescriptor,
-            previous_chunk_keys: []const []const u8,
             manifest_generation: u64,
             from_generation: u64,
             to_generation: u64,
@@ -10441,6 +10053,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             try appendJsonFieldString(alloc, &out, &first, "source_fingerprint", fingerprint);
             try appendJsonFieldString(alloc, &out, &first, "content_type", extraction.content_type);
             try appendJsonFieldString(alloc, &out, &first, "route_type", extraction.route_type);
+            if (pdf_hash) |digest| try appendJsonFieldString(alloc, &out, &first, "pdf_sha256", &digest);
             if (extraction.execution_json.len > 0) {
                 try appendJsonFieldName(alloc, &out, &first, "execution");
                 try out.appendSlice(alloc, extraction.execution_json);
@@ -10475,6 +10088,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
             const quality_json = try std.json.Stringify.valueAlloc(alloc, quality_counts.summary, .{});
             defer alloc.free(quality_json);
+            try appendJsonFieldUsize(alloc, &out, &first, "review_selection_version", document_extraction_mod.review_selection_version);
             try appendJsonFieldName(alloc, &out, &first, "quality_counts");
             try out.appendSlice(alloc, quality_json);
             try appendJsonFieldUsize(alloc, &out, &first, "ocr_attempted_count", ocr_attempted_count);
@@ -10525,12 +10139,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             try appendJsonFieldString(alloc, &out, &merge_first, "operation_granularity", "unit_fingerprint");
             try appendJsonFieldName(alloc, &out, &merge_first, "operations");
             try out.append(alloc, '[');
-            var first_operation = true;
-            try appendDocumentExtractionUnitMergeOperation(alloc, &out, &first_operation, "keep", artifact_name, unit_descriptors, previous_unit_descriptors, true);
-            try appendDocumentExtractionUnitMergeOperation(alloc, &out, &first_operation, "upsert", artifact_name, unit_descriptors, previous_unit_descriptors, false);
-            try appendDocumentExtractionMergeOperation(alloc, &out, &first_operation, "upsert", "chunk", "derived_chunks", chunk_keys, &.{});
-            try appendDocumentExtractionMergeOperation(alloc, &out, &first_operation, "delete", "unit", artifact_name, previous_unit_keys, unit_keys);
-            try appendDocumentExtractionMergeOperation(alloc, &out, &first_operation, "delete", "chunk", "derived_chunks", previous_chunk_keys, chunk_keys);
+            try operations.append(alloc, &out, artifact_name, chunk_keys);
             try out.append(alloc, ']');
             try out.append(alloc, '}');
             try appendJsonFieldName(alloc, &out, &first, "coverage_plan");
@@ -10562,24 +10171,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 end += 1;
             }
             return end;
-        }
-
-        pub fn documentExtractionRangeIdAlloc(alloc: Allocator, range_index: usize) ![]u8 {
-            return try std.fmt.allocPrint(alloc, "range:{d:0>6}", .{range_index});
-        }
-
-        pub fn documentExtractionRangeRoute(
-            ranges: []const types.DocumentArtifactChildRange,
-            range_id: []const u8,
-            range_kind: []const u8,
-            artifact_name: []const u8,
-        ) DocumentExtractionRangeRoute {
-            const range = findDocumentArtifactChildRange(ranges, range_id, range_kind, artifact_name) orelse return .{ .range_id = range_id };
-            return .{
-                .range_id = range_id,
-                .route_status = range.route_status orelse "local_committed",
-                .owner_group_id = range.owner_group_id orelse 0,
-            };
         }
 
         pub fn documentExtractionSplitBoundary(range_kind: []const u8) []const u8 {
@@ -10642,15 +10233,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 initialized += 1;
             }
             return out;
-        }
-
-        pub fn documentExtractionStateNavigationBlockCount(alloc: Allocator, state: []const u8) !u32 {
-            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, state, .{});
-            defer parsed.deinit();
-            if (parsed.value != .object) return 0;
-            const value = parsed.value.object.get("navigation_block_count") orelse return 0;
-            if (value != .integer) return error.InvalidDocumentExtractionState;
-            return std.math.cast(u32, value.integer) orelse error.InvalidDocumentExtractionState;
         }
 
         pub fn documentExtractionStateUnitDescriptorFallbackAlloc(alloc: Allocator, object: std.json.ObjectMap) ![]DocumentExtractionUnitDescriptor {
@@ -10722,7 +10304,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             navigation_block_count: u32,
             chunk_unit_fingerprints: bool,
         ) ![]u8 {
-            return documentExtractionStateValueForStagesAlloc(alloc, false, fingerprint, unit_keys, unit_descriptors, chunk_keys, navigation_digest, navigation_block_count, chunk_unit_fingerprints);
+            return documentExtractionStateValueForStagesAlloc(alloc, false, fingerprint, unit_keys, unit_descriptors, chunk_keys, &.{}, navigation_digest, navigation_block_count, chunk_unit_fingerprints);
         }
 
         fn documentExtractionStateValueForStagesAlloc(
@@ -10732,6 +10314,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             unit_keys: []const []const u8,
             unit_descriptors: []const DocumentExtractionUnitDescriptor,
             chunk_keys: []const []const u8,
+            chunk_producers: []const ChunkReceipt,
             navigation_digest: []const u8,
             navigation_block_count: u32,
             chunk_unit_fingerprints: bool,
@@ -10743,6 +10326,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 .unit_keys = unit_keys,
                 .unit_descriptors = unit_descriptors,
                 .chunk_keys = chunk_keys,
+                .chunk_producers = chunk_producers,
                 .navigation_digest = navigation_digest,
                 .navigation_block_count = navigation_block_count,
                 .navigation_block_size = hierarchy_navigation_block_size,
@@ -10856,46 +10440,13 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             return try internal_keys.documentRangeLowerAlloc(alloc, raw_key);
         }
 
-        pub fn documentUnitCanSkipLocalWrites(
-            alloc: Allocator,
-            db: anytype,
-            view: *const DocumentExtractionCatalogView,
-            doc_key: []const u8,
-            source_artifact_name: []const u8,
-            unit_key: []const u8,
-            unit_fingerprint: []const u8,
-            unit: document_extraction_mod.Unit,
-            desired_chunk_keys: []const []const u8,
-            chunk_range_base_index: usize,
-            previous_child_ranges: []const types.DocumentArtifactChildRange,
-        ) !bool {
-            if (!(try storeKeyExists(alloc, db, unit_key))) return false;
-
-            for (view.chunks) |entry| {
-                const chunks = try documentUnitChunksAlloc(alloc, entry, unit);
-                defer chunker_mod.freeChunks(alloc, chunks);
-
-                var arena_state = std.heap.ArenaAllocator.init(alloc);
-                defer arena_state.deinit();
-                const scratch = arena_state.allocator();
-
-                for (chunks) |chunk| {
-                    if (!chunk.isText()) continue;
-                    defer _ = arena_state.reset(.retain_capacity);
-                    const chunk_key = try internal_keys.documentUnitChunkArtifactKeyAlloc(scratch, doc_key, entry.name, unit.unit_id, @intCast(chunk.chunk_id));
-                    const chunk_key_index = documentExtractionKeyIndex(desired_chunk_keys, chunk_key) orelse return false;
-                    const stored = (S.ownerField(db, "core").*.getStoreValue(scratch, chunk_key) catch |err| switch (err) {
-                        error.NotFound => return false,
-                        else => return err,
-                    }) orelse return false;
-                    const chunk_range_id = try documentExtractionRangeIdAlloc(scratch, chunk_range_base_index + (chunk_key_index / document_extraction_range_target_children));
-                    const chunk_route = documentExtractionRangeRoute(previous_child_ranges, chunk_range_id, "chunk", "derived_chunks");
-                    const expected = try buildDocumentUnitChunkPayloadAlloc(scratch, doc_key, unit_key, unit_fingerprint, entry.name, source_artifact_name, entry.source_field, unit, chunk, true, chunk_route);
-                    if (!std.mem.eql(u8, stored, expected)) return false;
-                    if (!(try documentUnitChunkEmbeddingArtifactsPresent(alloc, db, &entry, chunk_key))) return false;
-                }
-            }
-            return true;
+        fn storedPayloadMatches(alloc: Allocator, db: anytype, key: []const u8, expected: []const u8) !bool {
+            const stored = (S.ownerField(db, "core").*.getStoreValue(alloc, key) catch |err| switch (err) {
+                error.NotFound => return false,
+                else => return err,
+            }) orelse return false;
+            defer alloc.free(stored);
+            return std.mem.eql(u8, stored, expected);
         }
 
         pub fn documentUnitChunkEmbeddingArtifactsPresent(
@@ -10920,26 +10471,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             return true;
         }
 
-        pub fn documentUnitConfidence(unit: document_extraction_mod.Unit) ?f64 {
-            return unit.ocr_confidence orelse unit.transcript_confidence;
-        }
-
-        pub fn documentUnitPayloadAlloc(
-            alloc: Allocator,
-            doc_key: []const u8,
-            artifact_name: []const u8,
-            unit: document_extraction_mod.Unit,
-            unit_fingerprint: []const u8,
-            source_url: []const u8,
-            content_type: []const u8,
-            route: DocumentExtractionRangeRoute,
-        ) ![]u8 {
-            return @import("enrichment/document_unit_payload.zig").encodeAlloc(alloc, doc_key, artifact_name, unit, unit_fingerprint, source_url, content_type, .{
-                .range_id = route.range_id,
-                .owner_group_id = route.owner_group_id,
-                .route_status = route.route_status,
-            });
-        }
+        pub const documentUnitPayloadAlloc = @import("enrichment/document_unit_payload.zig").encodeAlloc;
 
         pub fn dupeConsumerIndexNames(alloc: Allocator, names: []const []const u8) ![][]u8 {
             const out = try alloc.alloc([]u8, names.len);
@@ -11284,23 +10816,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             };
         }
 
-        pub fn findDocumentArtifactChildRange(
-            ranges: []const types.DocumentArtifactChildRange,
-            range_id: []const u8,
-            range_kind: []const u8,
-            artifact_name: []const u8,
-        ) ?*const types.DocumentArtifactChildRange {
-            for (ranges) |*range| {
-                if (std.mem.eql(u8, range.range_id, range_id) and
-                    std.mem.eql(u8, range.range_kind, range_kind) and
-                    std.mem.eql(u8, range.artifact_name, artifact_name))
-                {
-                    return range;
-                }
-            }
-            return null;
-        }
-
         pub fn findOrAppendMentionEdgeAggregate(
             alloc: Allocator,
             aggregates: *std.ArrayListUnmanaged(MentionEdgeAggregate),
@@ -11533,11 +11048,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
         }
 
-        pub fn freeChunkArtifactKeys(alloc: Allocator, keys: []const []u8) void {
-            for (keys) |key| alloc.free(key);
-            alloc.free(keys);
-        }
-
         pub fn freeGraphWrites(alloc: Allocator, writes: []types.GraphEdgeWrite) void {
             for (writes) |write| freeGraphWriteFields(alloc, write);
             if (writes.len > 0) alloc.free(writes);
@@ -11551,24 +11061,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             alloc.free(item.artifact_key);
             alloc.free(item.state_key);
             alloc.free(item.state_value);
-        }
-
-        pub fn fullTextTargetRefsAlloc(
-            alloc: Allocator,
-            text_indexes: []const []const u8,
-        ) ![]derived_types.DerivedTargetRef {
-            const targets = try alloc.alloc(derived_types.DerivedTargetRef, text_indexes.len);
-            errdefer {
-                for (targets) |target| alloc.free(target.index_name);
-                alloc.free(targets);
-            }
-            for (text_indexes, 0..) |index_name, i| {
-                targets[i] = .{
-                    .kind = .full_text,
-                    .index_name = try alloc.dupe(u8, index_name),
-                };
-            }
-            return targets;
         }
 
         pub fn generatedConsumerSetsEqual(left: []const []const u8, right: []const []const u8) bool {
@@ -12097,27 +11589,21 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             existing_state: ?[]const u8,
         ) !DocumentExtractionPreviousState {
             if (existing_state) |state| {
-                if (loadDocumentExtractionPreviousStateFromJson(alloc, state)) |parsed| {
-                    return parsed;
+                if (DocumentExtractionPreviousState.decodeForArtifact(alloc, state, doc_key, artifact_name, S.ownerField(db, "core").*.index_manager)) |parsed| {
+                    if (!parsed.publishing_chunks) return parsed;
+                    // A split backfill can have committed keys that were
+                    // never part of the last published child inventory.
+                    var incomplete = parsed;
+                    incomplete.deinit(alloc);
                 } else |err| switch (err) {
-                    error.OutOfMemory => return err,
-                    else => {},
+                    error.InvalidDocumentExtractionState => {},
+                    else => return err,
                 }
             }
-            var recovered = try scanDocumentExtractionPreviousStateFromStore(alloc, db, view, doc_key, artifact_name);
-            recovered.recovered_from_store_scan = existing_state != null;
-            return recovered;
+            return scanDocumentExtractionPreviousStateFromStore(alloc, db, view, doc_key, artifact_name);
         }
 
-        pub fn loadDocumentExtractionPreviousStateFromJson(alloc: Allocator, state: []const u8) !DocumentExtractionPreviousState {
-            var out = DocumentExtractionPreviousState{};
-            errdefer out.deinit(alloc);
-            out.unit_keys = try documentExtractionStateUnitKeysAlloc(alloc, state);
-            out.unit_descriptors = try documentExtractionStateUnitDescriptorsAlloc(alloc, state);
-            out.chunk_keys = try documentExtractionStateChunkKeysAlloc(alloc, state);
-            out.navigation_block_count = try documentExtractionStateNavigationBlockCount(alloc, state);
-            return out;
-        }
+        pub const loadDocumentExtractionPreviousStateFromJson = DocumentExtractionPreviousState.decode;
 
         pub fn loadGraphAssetStateKeysAlloc(
             alloc: Allocator,
@@ -12253,6 +11739,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             index_ref: index_manager_mod.ManagedIndexRef,
             changed_embedding_names: ?*std.StringHashMapUnmanaged(void),
         ) ManagedIndexBatchApplicability {
+            // Match the targeted journal record on the inline path too.
+            // The embedding publisher retires its own rows after success.
+            if (batch.local_chunks != null and index_ref.kind != .full_text and index_ref.kind != .graph)
+                return .irrelevant;
             switch (index_ref.kind) {
                 .full_text, .algebraic => {
                     if (managedIndexDeleteKeysAffectProjection(index_manager, index_ref, batch.deleted_keys) or
@@ -13906,6 +13396,101 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             return recordArtifactRepairIssueContextDetailedGuarded(ctx, artifact_kind, index_name, doc_key, parent_doc_key, unit_id, index_source_artifact_name, source_artifact_name, artifact_name, artifact_key, chunk_id, sequence, reason, generation_attempts, generation_error, null);
         }
 
+        /// Called with the apply and repair locks held. The publication's arena
+        /// owns the staged bytes through the guarded commit. All consumers of
+        /// one root share one completion fence and one generation counter.
+        pub fn stageExtractionRepair(
+            a: Allocator,
+            ctx: *const AsyncContext,
+            consumers: []const []const u8,
+            root: []const u8,
+            document: []const u8,
+            producer: []const u8,
+            manifest: []const u8,
+            sequence: u64,
+            timestamp: u64,
+            writes: *std.ArrayListUnmanaged(docstore_mod.KVPair),
+            deletes: *std.ArrayListUnmanaged([]const u8),
+        ) !void {
+            const extraction = @import("enrichment/document_extraction_completion.zig");
+            const state = try extraction.publicationState(a, manifest);
+            if (state == .pending) return error.InvalidBatchRequest;
+            const failed = state == .failed;
+            const diagnosis = if (failed) blk: {
+                const header = try std.json.parseFromSliceLeaky(struct {
+                    last_error: ?std.json.Value = null,
+                }, a, manifest, .{ .ignore_unknown_fields = true });
+                if (header.last_error) |detail| if (detail == .object) {
+                    if (detail.object.get("code")) |code| if (code == .string and code.string.len != 0) break :blk code.string;
+                };
+                break :blk "DocumentExtractionFailed";
+            } else "";
+            const id = try bytesToHexAlloc(a, root);
+            const completion_key = try internal_keys.artifactRepairCompletionKeyAlloc(a, "asset", id);
+            var completion = (try loadArtifactRepairCompletionStateFromStore(a, ctx.store, completion_key)) orelse ArtifactRepairCompletionState{};
+            var owned_keys = std.ArrayListUnmanaged([]const u8).empty;
+            var counter: u64 = 0;
+            var changed = false;
+            for (consumers) |index| {
+                const key = try internal_keys.artifactRepairIssueKeyAlloc(a, index, "asset", id);
+                const loaded = try loadArtifactRepairIssueFromStoreByKey(a, ctx.store, key);
+                var issue = loaded orelse types.ArtifactRepairIssue{
+                    .artifact_kind = .asset,
+                    .index_name = index,
+                    .doc_key = document,
+                    .artifact_name = producer,
+                    .artifact_key = id,
+                    .first_seen_ns = timestamp,
+                };
+                const pending = issue.reason == .enrichment_failed;
+                if (issue.sequence > sequence or (!failed and !pending)) continue;
+                const kind_key = try artifactRepairIssueKindKeyForIssueAlloc(a, issue);
+                const failure_key = try internal_keys.artifactRepairEnrichmentFailureKeyAlloc(a, index, key);
+                changed = true;
+                if (!failed) {
+                    try deletes.appendSlice(a, &.{ key, kind_key, failure_key });
+                    try appendEnrichmentTerminalFailureMarkerDeletesForIssue(a, ctx.store, key, deletes, &owned_keys, true);
+                    completion.pending_issues -|= 1;
+                    completion.completed_sequence = @max(completion.completed_sequence, sequence);
+                    continue;
+                }
+                const marker = try EnrichmentTerminalFailureMarkerWrite.initForBatch(a, ctx.store, key, if (pending) issue.sequence else null, sequence, deletes, &owned_keys, &counter);
+                issue.sequence = sequence;
+                issue.last_seen_ns = nextArtifactRepairIssueTimestamp(issue.last_seen_ns, timestamp);
+                issue.reason = .enrichment_failed;
+                issue.generation_error = diagnosis;
+                issue.generation_attempts = 1;
+                issue.last_error = "";
+                try applyArtifactRepairability(a, &issue);
+                const encoded = try encodeArtifactRepairIssueValueAlloc(a, issue);
+                try writes.appendSlice(a, &.{
+                    .{ .key = key, .value = encoded },
+                    .{ .key = kind_key, .value = encoded },
+                    .{ .key = failure_key, .value = encoded },
+                    .{ .key = marker.generation_key, .value = try a.dupe(u8, &marker.generation_value) },
+                    .{ .key = marker.marker.sequence_key, .value = marker.marker_value },
+                    .{ .key = marker.marker.issue_key, .value = marker.marker.sequence_key },
+                });
+                if (!pending) completion.pending_issues +|= 1;
+                completion.completed_sequence = 0;
+            }
+            if (!changed) return;
+            if (failed) {
+                const value = try a.create([8]u8);
+                execution_resources.encodeEnrichmentTerminalFailureGeneration(value, counter);
+                try writes.append(a, .{ .key = &internal_keys.enrichment_terminal_failure_generation_counter_key, .value = value });
+                completion.epoch = @max(1, completion.epoch +% 1);
+            }
+            if (completion.pending_issues == 0) {
+                try deletes.append(a, completion_key);
+            } else {
+                const value = try a.create([artifact_repair_completion_state_len]u8);
+                encodeArtifactRepairCompletionState(value, completion);
+                try writes.append(a, .{ .key = completion_key, .value = value });
+            }
+            try appendArtifactRepairSummaryDirtyForStore(a, ctx.store, writes, deletes, &owned_keys);
+        }
+
         pub fn recordArtifactRepairIssueContextDetailedGuarded(
             ctx: *const AsyncContext,
             artifact_kind: types.ArtifactRepairKind,
@@ -14723,53 +14308,19 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             doc_key: []const u8,
             artifact_name: []const u8,
         ) !DocumentExtractionPreviousState {
-            var out = DocumentExtractionPreviousState{};
-            errdefer out.deinit(alloc);
-
-            var unit_keys = std.ArrayListUnmanaged([]const u8).empty;
-            errdefer {
-                for (unit_keys.items) |key| alloc.free(@constCast(key));
-                unit_keys.deinit(alloc);
+            const core = S.ownerField(db, "core").*;
+            // Direct precomputation defers chunkers, but a replacement must
+            // still retire their previously published rows.
+            if (view.children_pending and view.chunks.len == 0) {
+                var pin = try core.index_manager.acquireWritePlanSnapshot();
+                defer pin.release();
+                var txn = try core.store.beginReadTxn();
+                defer txn.abort();
+                return DocumentExtractionPreviousState.recover(alloc, &txn, doc_key, artifact_name, pin.plan().unit_chunks);
             }
-            const unit_prefix = try internal_keys.artifactNamedPrefixAlloc(alloc, doc_key, "asset", artifact_name);
-            defer alloc.free(unit_prefix);
-            const unit_rows = try S.ownerField(db, "core").*.store.scanPrefix(alloc, unit_prefix);
-            defer docstore_mod.DocStore.freeResults(alloc, unit_rows);
-            for (unit_rows) |entry| {
-                if (std.mem.eql(u8, entry.key, unit_prefix)) continue;
-                if (internal_keys.isDerivedEmbeddingArtifactKey(entry.key)) continue;
-                try appendOwnedKey(alloc, &unit_keys, entry.key);
-            }
-
-            var chunk_keys = std.ArrayListUnmanaged([]const u8).empty;
-            errdefer {
-                for (chunk_keys.items) |key| alloc.free(@constCast(key));
-                chunk_keys.deinit(alloc);
-            }
-            for (view.chunks) |entry| {
-                const chunk_prefix = try internal_keys.artifactNamedPrefixAlloc(alloc, doc_key, "chunk", entry.name);
-                defer alloc.free(chunk_prefix);
-                const chunk_rows = try S.ownerField(db, "core").*.store.scanPrefix(alloc, chunk_prefix);
-                defer docstore_mod.DocStore.freeResults(alloc, chunk_rows);
-                for (chunk_rows) |row| {
-                    if (!internal_keys.isChunkArtifactRecordKey(row.key)) continue;
-                    try appendOwnedKey(alloc, &chunk_keys, row.key);
-                }
-            }
-
-            out.unit_keys = try unit_keys.toOwnedSlice(alloc);
-            out.chunk_keys = try chunk_keys.toOwnedSlice(alloc);
-            out.unit_descriptors = try alloc.alloc(DocumentExtractionUnitDescriptor, out.unit_keys.len);
-            for (out.unit_descriptors) |*descriptor| {
-                descriptor.* = .{ .key = "", .fingerprint = "" };
-            }
-            for (out.unit_descriptors, out.unit_keys) |*descriptor, key| {
-                descriptor.* = .{
-                    .key = try alloc.dupe(u8, key),
-                    .fingerprint = "",
-                };
-            }
-            return out;
+            var txn = try core.store.beginReadTxn();
+            defer txn.abort();
+            return DocumentExtractionPreviousState.recover(alloc, &txn, doc_key, artifact_name, view.chunks);
         }
 
         pub fn scanMaterializedChunkSourceStoreBatch(
@@ -15202,14 +14753,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             alloc.free(incoming.*);
             incoming.* = &.{};
             return out;
-        }
-
-        pub fn unitDescriptorFingerprintMatches(descriptors: []const DocumentExtractionUnitDescriptor, key: []const u8, fingerprint: []const u8) bool {
-            if (fingerprint.len == 0) return false;
-            for (descriptors) |descriptor| {
-                if (std.mem.eql(u8, descriptor.key, key) and std.mem.eql(u8, descriptor.fingerprint, fingerprint)) return true;
-            }
-            return false;
         }
 
         pub fn upsertOwnedStoreWrite(

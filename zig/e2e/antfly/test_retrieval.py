@@ -22,7 +22,11 @@ import time
 
 import pytest
 import requests
-from helpers import assert_created_index, wait_until
+from helpers import assert_created_index, read_committed_document, wait_until
+from test_backup_restore import both_replication_backends
+from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
+
+three_by_three_backup_cluster = _cluster_fixture
 
 pytestmark = pytest.mark.reuse_antfly_process
 
@@ -173,10 +177,23 @@ def _ready_graph_index(
 
 
 def test_retrieval_agent_pipeline_query(backup_api):
+    _assert_retrieval_pipeline(backup_api)
+
+
+@both_replication_backends
+def test_distributed_retrieval_pipeline(three_by_three_backup_cluster, replicated_api):
+    _assert_retrieval_pipeline(replicated_api, three_by_three_backup_cluster)
+
+
+def _assert_retrieval_pipeline(backup_api, cluster=None):
     table_name = f"retrieval_{time.time_ns()}"
     created = backup_api.create_table(table_name, num_shards=1)
     assert created["name"] == table_name
 
+    if cluster is not None:
+        read_committed_document(
+            backup_api, f"/tables/{table_name}/documents/probe", 404
+        )
     batch = backup_api.batch_write(
         table_name,
         inserts={
@@ -187,6 +204,8 @@ def test_retrieval_agent_pipeline_query(backup_api):
     )
     assert batch["inserted"] == 2
 
+    if cluster is not None:
+        backup_api = type(backup_api)(backup_api.s, cluster.data_api_urls[1], None)
     result = wait_until(
         lambda: backup_api.post(
             "/agents/retrieval",
@@ -210,6 +229,56 @@ def test_retrieval_agent_pipeline_query(backup_api):
     assert result["strategy_used"] == "bm25"
     assert _hit_ids(result) == ["doc:a"]
     assert result["steps"][0]["name"] == "pipeline"
+    evaluation = backup_api.post(
+        "/eval",
+        {
+            "evaluators": ["recall", "mrr"],
+            "retrieved_ids": _hit_ids(result),
+            "ground_truth": {"relevant_ids": ["doc:a"]},
+        },
+    )
+    for metric in ("recall", "mrr"):
+        assert evaluation["scores"]["retrieval"][metric]["score"] == 1, evaluation
+    built = backup_api.post(
+        "/agents/query-builder",
+        {
+            "intent": "retrieval",
+            "table": table_name,
+            "mode": "full_text",
+            "interactive": False,
+        },
+    )
+    assert built["query_request"]["full_text_search"] == built["query"], built
+    response = backup_api.post(f"/tables/{table_name}/query", built["query_request"])
+    assert [hit["_id"] for hit in response["responses"][0]["hits"]["hits"]] == ["doc:a"]
+
+
+@both_replication_backends
+def test_distributed_research_clarification(
+    three_by_three_backup_cluster, replicated_api, inference_generator
+):
+    api = replicated_api
+    table = f"research_{time.time_ns()}"
+    api.create_table(table, num_shards=1)
+    read_committed_document(api, f"/tables/{table}/documents/probe", 404)
+    result = api.post(
+        "/agents/research",
+        {
+            "query": "How should I tune it?",
+            "queries": [{"table": table}],
+            "generator": {
+                "provider": "antfly",
+                "model": "research-clarification",
+                "api_url": inference_generator,
+                "api_key": "test-key",
+            },
+            "interactive": True,
+            "stream": False,
+        },
+    )
+    assert result["status"] == "clarification_required", result
+    assert result["questions"][0]["id"] == "research_scope"
+    assert result["research_state"]["phase"] == "plan"
 
 
 def test_retrieval_agent_generation_step(backup_api, inference_generator):

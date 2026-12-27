@@ -11,7 +11,11 @@ import urllib.error
 import urllib.request
 import uuid
 
-from cypher_qualification_retry import retry_allowed, rolled_back_sql_fixture
+from cypher_qualification_retry import (
+    await_durable_graph_commit,
+    retry_allowed,
+    rolled_back_sql_fixture,
+)
 
 
 def main():
@@ -100,7 +104,12 @@ def main():
             f"/graphs/{graph}/query",
             {"query": statement, "parameters": parameters or {}},
         )
-        assert result["complete"] is True, result
+        if result.get("commit"):
+            await_durable_graph_commit(
+                result, lambda txn: call(f"/transactions/{txn}/status", method="GET")
+            )
+        else:
+            assert result["complete"] is True, result
         return result["rows"]
 
     def verify_mutations():

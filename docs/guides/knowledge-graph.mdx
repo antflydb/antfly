@@ -217,6 +217,47 @@ A string target such as `"target": "person/ada"` refers to a key in `tasks` by d
 
 To find Ada's tasks, query the `links` index on `tasks` with `"direction": "in"` and `"start": {"identities": [{"table": "people", "key": "person/ada"}]}`. This excludes assignments to the same key in `tasks`. If an earlier version ignored a top-level `target_table`, rewrite those edges with the intended destination.
 
+### Match two tasks assigned to the same person
+
+Use this MATCH pattern when the edges store the durable identity of
+the destination table, as generated edges do. MATCH resolves the query's
+`people` name to that identity. An edge that stores only the public name
+`people`, like the manual write above, can return no rows in this pattern.
+
+Suppose `task/paint` and `task/prime` both have an outgoing `assigned`
+edge to the same person. Send this query to `POST /db/v1/tables/tasks/query`
+to find `task/prime`. The inequality excludes the starting task.
+
+```json
+{
+  "graph_queries": {
+    "cowork": {
+      "index": "links",
+      "match": {
+        "anchor": "start",
+        "nodes": {
+          "start": {"filter": {"ids": ["task/paint"]}},
+          "person": {"table": "people"},
+          "other": {}
+        },
+        "edges": [
+          {"from": "start", "to": "person", "types": ["assigned"], "direction": "out"},
+          {"from": "other", "to": "person", "types": ["assigned"], "direction": "out"}
+        ],
+        "where": {"not_equal": {"left": {"alias": "start"}, "right": {"alias": "other"}}}
+      },
+      "return": {"bindings": ["start", "person", "other"], "limit": 10}
+    }
+  }
+}
+```
+
+Both edges use the `links` index on `tasks`. The shared target includes
+the table identity, so a local task with the same key cannot stand in for
+the person. Each edge must be a single outgoing hop. Start a separate
+query on `people` to follow edges from the person. Reading a generated
+field on the person also requires access to its underlying sources.
+
 ## Choose how mentions match entities
 
 Choose a resolver before creating the docs table. The following examples change `indexes.knowledge.resolvers[0]` in step 2. Keep the other properties unless the example replaces them.

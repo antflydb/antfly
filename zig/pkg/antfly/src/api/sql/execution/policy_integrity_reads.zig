@@ -19,6 +19,63 @@ const operation = @import("antfly_local_sources").api_operation;
 const domain = @import("antfly_local_sources").system_catalog_domain;
 const http = @import("../../http_server.zig");
 
+const Owner = struct {
+    database: []const u8,
+    // The caller already pins the physical ID for writes. A legacy
+    // fallback also has to prove it via the forward catalog lookup.
+    forward_id: ?u64 = null,
+
+    pub fn requireId(self: Owner, expected: ?u64) !u64 {
+        const id = expected orelse return error.RowPolicyCatalogChanged;
+        if (id == 0 or (self.forward_id != null and self.forward_id.? != id)) return error.RowPolicyCatalogChanged;
+        return id;
+    }
+};
+
+/// Resolve one bounded batch in the caller's scratch arena. Legacy
+/// default.public tables predate reverse bindings. The absence of a
+/// binding alone never proves a table's identity or its database.
+pub fn resolveOwners(
+    source: http.StatusSource,
+    scratch: std.mem.Allocator,
+    context: operation.RequestContext,
+    physicals: []const []const u8,
+    revision: ?u64,
+    mode: enum { sign, discover },
+) !struct { revision: u64, owners: []const Owner } {
+    if (physicals.len > 256) return error.CatalogCommandTooLarge;
+    const reversed = try source.systemCatalog(scratch, context, .{ .resolve_many = .{ .storage_names = physicals, .expected_revision = revision } });
+    const names = try std.json.parseFromSliceLeaky(domain.ResolvedMany, scratch, reversed, .{});
+    if (names.logical_names.len != physicals.len or (revision != null and names.revision != revision.?)) return error.RowPolicyCatalogChanged;
+    const owners = try scratch.alloc(Owner, physicals.len);
+    var targets: std.ArrayList(domain.Target) = .empty;
+    for (physicals, names.logical_names, owners) |physical, logical, *owner| {
+        const target = if (logical) |name| try domain.Target.parse(name) else legacy: {
+            // A generated storage name can never be a legacy policy scope.
+            if (std.mem.startsWith(u8, physical, "table:")) return error.RowPolicyCatalogChanged;
+            break :legacy domain.Target.literal(physical) catch return error.RowPolicyCatalogChanged;
+        };
+        owner.* = .{ .database = target.database };
+        if (logical == null or mode == .discover) try targets.append(scratch, target);
+    }
+    // No extra RPC on the ordinary, fully bound write path.
+    if (targets.items.len != 0) {
+        const forward = try source.systemCatalog(scratch, context, .{ .resolve_many = .{ .targets = targets.items, .expected_revision = names.revision } });
+        const resolved = try std.json.parseFromSliceLeaky(domain.ResolvedMany, scratch, forward, .{});
+        if (resolved.revision != names.revision or resolved.tables.len != targets.items.len) return error.RowPolicyCatalogChanged;
+        var next: usize = 0;
+        for (physicals, names.logical_names, owners) |physical, logical, *owner| {
+            if (logical != null and mode == .sign) continue;
+            const table = resolved.tables[next] orelse return error.RowPolicyCatalogChanged;
+            next += 1;
+            if (table.table_id == 0 or !std.mem.eql(u8, table.name, physical)) return error.RowPolicyCatalogChanged;
+            if (logical == null) try table.requireRequestAccess(context.native_service, context.sql_relation_owner);
+            owner.forward_id = table.table_id;
+        }
+    }
+    return .{ .revision = names.revision, .owners = owners };
+}
+
 pub const Cache = struct {
     /// Borrowed from the immutable, already-authorized admission frame. This
     /// is a routing witness, never a grant: the proof provider still signs it.
@@ -97,18 +154,74 @@ pub const Cache = struct {
         return owned;
     }
     fn discover(self: *Cache, a: std.mem.Allocator, physical: []const u8) !Binding {
-        const reversed = try self.server.source.systemCatalog(a, self.context, .{ .resolve_many = .{ .storage_names = &.{physical} } });
-        const names = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, reversed, .{});
-        if (names.logical_names.len != 1) return error.RowPolicyCatalogChanged;
-        const target = try domain.Target.parse(names.logical_names[0] orelse return error.RowPolicyCatalogChanged);
-        const resolved_bytes = try self.server.source.systemCatalog(a, self.context, .{ .resolve_many = .{ .targets = &.{target}, .expected_revision = names.revision } });
-        const resolved = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, resolved_bytes, .{});
-        if (resolved.tables.len != 1) return error.RowPolicyCatalogChanged;
-        const table = resolved.tables[0] orelse return error.RowPolicyCatalogChanged;
-        if (!std.mem.eql(u8, table.name, physical)) return error.RowPolicyCatalogChanged;
-        return .{ .table_id = table.table_id, .database = target.database };
+        const resolved = try resolveOwners(self.server.source, a, self.context, &.{physical}, null, .discover);
+        const owner = resolved.owners[0];
+        return .{ .table_id = owner.forward_id orelse return error.RowPolicyCatalogChanged, .database = owner.database };
     }
 };
+
+test "SQL privileges legacy policy owners require a matching forward identity" {
+    const Source = struct {
+        forwards: usize = 0,
+        response: enum { valid, absent, renamed, stale, incomplete, service } = .valid,
+
+        fn call(raw: *anyopaque, a: std.mem.Allocator, _: operation.RequestContext, input: @import("../../../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (input != .resolve_many) return error.UnexpectedCall;
+            const query = input.resolve_many;
+            if (query.storage_names.len != 0) {
+                const logical = try a.alloc(?[]const u8, query.storage_names.len);
+                for (query.storage_names, logical) |name, *entry| {
+                    entry.* = if (std.mem.eql(u8, name, "table:bound"))
+                        try (domain.Target{ .database = "other", .table = "orders" }).resourceNameAlloc(a)
+                    else
+                        null;
+                }
+                return std.json.Stringify.valueAlloc(a, domain.ResolvedMany{ .revision = 5, .tables = &.{}, .logical_names = logical }, .{});
+            }
+            try std.testing.expectEqual(@as(?u64, 5), query.expected_revision);
+            self.forwards += 1;
+            const tables = try a.alloc(?domain.ResolvedTable, query.targets.len);
+            for (query.targets, tables) |target, *entry| {
+                try std.testing.expect(target.isDefault());
+                entry.* = if (self.response == .absent) null else .{
+                    .name = if (self.response == .renamed) "other" else target.table,
+                    .table_id = if (std.mem.eql(u8, target.table, "sales.events")) 7 else 9,
+                    .native_service = if (self.response == .service) .memory else null,
+                };
+            }
+            return std.json.Stringify.valueAlloc(a, domain.ResolvedMany{
+                .revision = if (self.response == .stale) 6 else 5,
+                .tables = if (self.response == .incomplete) &.{} else tables,
+            }, .{});
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var state: Source = .{};
+    const source: http.StatusSource = .{ .ptr = &state, .vtable = &.{ .status = undefined, .system_catalog = Source.call } };
+    const bound = try resolveOwners(source, a, .{}, &.{"table:bound"}, 5, .sign);
+    try std.testing.expectEqualStrings("other", bound.owners[0].database);
+    try std.testing.expectEqual(@as(usize, 0), state.forwards);
+    const result = try resolveOwners(source, a, .{}, &.{ "sales.events", "table:bound", "docs" }, null, .sign);
+    try std.testing.expectEqual(@as(usize, 1), state.forwards);
+    try std.testing.expectEqualStrings("default", result.owners[0].database);
+    try std.testing.expectEqual(@as(u64, 7), try result.owners[0].requireId(7));
+    try std.testing.expectError(error.RowPolicyCatalogChanged, result.owners[0].requireId(8));
+    try std.testing.expectEqualStrings("other", result.owners[1].database);
+    try std.testing.expectEqual(@as(u64, 9), try result.owners[2].requireId(9));
+    try std.testing.expectError(error.RowPolicyCatalogChanged, resolveOwners(source, a, .{}, &.{"table:orphan"}, null, .sign));
+    try std.testing.expectError(error.RowPolicyCatalogChanged, resolveOwners(source, a, .{}, &.{"docs"}, 4, .sign));
+    const read = try resolveOwners(source, a, .{}, &.{"docs"}, null, .discover);
+    try std.testing.expectEqual(@as(?u64, 9), read.owners[0].forward_id);
+    inline for (.{ .absent, .renamed, .stale, .incomplete }) |response| {
+        state.response = response;
+        try std.testing.expectError(error.RowPolicyCatalogChanged, resolveOwners(source, a, .{}, &.{"docs"}, null, .sign));
+    }
+    state.response = .service;
+    try std.testing.expectError(error.Forbidden, resolveOwners(source, a, .{}, &.{"docs"}, null, .sign));
+}
 
 test "SQL privileges integrity proof caches remain bound to their admission authority" {
     const a = std.testing.allocator;

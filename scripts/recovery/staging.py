@@ -1,0 +1,237 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Private, restartable workspace for native recovery publication."""
+
+import fcntl
+import os
+import shutil
+import stat
+from contextlib import contextmanager
+from pathlib import Path
+
+from .authority import open_pinned
+from .evidence import file_generation
+
+TRANSFER_BYTES = 1024 * 1024
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+class NativeStage:
+    def __init__(self, root, plan, resume, limit, *, verify_published=False):
+        if verify_published and (resume or limit is not None):
+            raise ValueError("published verification cannot copy or resume")
+        if limit is not None and limit <= 0:
+            raise ValueError("expected positive copy budget")
+        self.limit = limit
+        self.copied = 0
+        self.root = root
+        self.marker = root / (".antfly-stage-v1-" + plan)
+        self.verify_published = verify_published
+        self.resume = resume
+        self.directories = {}
+        self.files = set()
+        self._buffer = None
+
+    def transfer_buffer(self):
+        if self._buffer is None:
+            self._buffer = bytearray(TRANSFER_BYTES)
+        return memoryview(self._buffer)
+
+    def check(self, path, kind):
+        info = path.lstat()
+        if (
+            not kind(info.st_mode)
+            or info.st_dev != self.device
+            or info.st_uid != os.geteuid()
+            or info.st_mode & 0o077
+        ):
+            raise ValueError("unsafe staging path")
+        return info
+
+    @contextmanager
+    def locked(self):
+        creating = not self.resume and not self.verify_published
+        if creating:
+            self.root.mkdir(mode=0o700)
+        fd = os.open(self.root, os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            info = os.fstat(fd)
+            self.device = info.st_dev
+            self.directories[self.root] = info.st_ino
+            if self.check(self.root, stat.S_ISDIR).st_ino != info.st_ino:
+                raise ValueError("staging directory replaced")
+            if creating:
+                self.marker.mkdir(mode=0o700)
+                sync_directory(self.root)
+                sync_directory(self.root.parent)
+            self.published = (self.root / "refs").exists()
+            if self.verify_published:
+                # Only an already complete publication is eligible. Any
+                # staging marker will also fail the exact roster check.
+                if not self.published:
+                    raise ValueError("missing published refs")
+            else:
+                self.directories[self.marker] = self.check(
+                    self.marker, stat.S_ISDIR
+                ).st_ino
+            self.refs = Path("refs" if self.published else "refs.pending")
+            try:
+                yield
+            except Exception:
+                if (
+                    creating
+                    and not (self.root / "refs").exists()
+                    and os.path.samestat(info, self.root.lstat())
+                ):
+                    shutil.rmtree(self.root)
+                raise
+        finally:
+            os.close(fd)
+
+    def directory(self, path):
+        if path in self.directories:
+            return
+        self.directory(path.parent)
+        if not self.published:
+            path.mkdir(mode=0o700, exist_ok=self.resume)
+        self.directories[path] = self.check(path, stat.S_ISDIR).st_ino
+
+    @contextmanager
+    def output(self, relative, size):
+        path = self.root / relative
+        self.directory(path.parent)
+        if path in self.files:
+            raise ValueError("duplicate staged path")
+        self.files.add(path)
+        flags = os.O_NOFOLLOW | os.O_NONBLOCK
+        try:
+            info = self.check(path, stat.S_ISREG)
+        except FileNotFoundError:
+            if self.published:
+                raise
+            fd = os.open(path, flags | os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        else:
+            if (
+                (not self.resume and not self.verify_published)
+                or info.st_nlink != 1
+                or info.st_size > size
+                or (self.published and info.st_size != size)
+            ):
+                raise ValueError("invalid staged file")
+            fd = os.open(path, flags | (os.O_RDONLY if self.published else os.O_RDWR))
+        with os.fdopen(fd, "rb" if self.published else "r+b") as stream:
+            if not os.path.samestat(os.fstat(fd), self.check(path, stat.S_ISREG)):
+                raise ValueError("staged file replaced")
+            yield stream
+            if not self.published:
+                stream.flush()
+                os.fsync(fd)
+
+    def metadata(self, relative, data):
+        with self.output(relative, len(data)) as stream:
+            # Validate a resumed prefix in bounded chunks. A full manifest
+            # can already occupy the metadata limit in the caller.
+            prefix = os.fstat(stream.fileno()).st_size
+            if prefix > len(data):
+                raise ValueError("oversized staged metadata")
+            view = memoryview(data)
+            if prefix:
+                buffer = self.transfer_buffer()
+                offset = 0
+                while offset < prefix:
+                    count = stream.readinto(buffer[: prefix - offset])
+                    if not count or buffer[:count] != view[offset : offset + count]:
+                        raise ValueError("staged metadata differs")
+                    offset += count
+            if prefix < len(view):
+                stream.write(view[prefix:])
+        return self.root / relative
+
+    def blob(self, relative, pins, size):
+        # The repository verifier authenticates the whole file, including
+        # the reused prefix, before any reference becomes visible.
+        with self.output(relative, size) as stream:
+            offset = stream.seek(0, os.SEEK_END)
+            end = size
+            if self.limit is not None:
+                end = min(end, offset + self.limit - self.copied)
+            if offset < end:
+                with open_pinned(pins) as (reader, _):
+                    reader.seek(offset)
+                    buffer = self.transfer_buffer()
+                    while offset < end:
+                        count = reader.readinto(buffer[: end - offset])
+                        if not count:
+                            raise ValueError("short object")
+                        stream.write(buffer[:count])
+                        offset += count
+                        self.copied += count
+        return offset == size
+
+    def sync(self):
+        for path in reversed(self.directories):
+            sync_directory(path)
+
+    def publish(self, validate):
+        # Compare actual names, including their spelling on case-folding
+        # volumes. Never publish extra refs from an interrupted workspace.
+        if not self.verify_published:
+            self.sync()
+        # Consume the expected roster as we enumerate it, without building
+        # a second full tree or retaining unexpected entries in memory.
+        directories = set(self.directories) - {self.root}
+        scanned = {}
+        for path, inode in self.directories.items():
+            info = self.check(path, stat.S_ISDIR)
+            if info.st_ino != inode:
+                raise ValueError("staging directory changed")
+            scanned[path] = file_generation(info)
+            with os.scandir(path) as entries:
+                for entry in entries:
+                    child = path / entry.name
+                    if child in directories:
+                        directories.remove(child)
+                    elif child in self.files:
+                        if self.check(child, stat.S_ISREG).st_nlink != 1:
+                            raise ValueError("shared staged file")
+                        self.files.remove(child)
+                    else:
+                        raise ValueError("unexpected staged entry")
+        if self.files or directories:
+            raise ValueError("missing staged entries")
+        if not validate():
+            raise ValueError("recovery inputs changed")
+        # The verifier pins individual files, so it cannot see a new ref
+        # added after enumeration. Recheck each directory generation after
+        # the potentially long verification pass, including on receipt replay.
+        for path, generation in scanned.items():
+            if file_generation(self.check(path, stat.S_ISDIR)) != generation:
+                raise ValueError("staging directory changed")
+        if self.verify_published:
+            return
+        if not self.published:
+            (self.root / self.refs).rename(self.root / "refs")
+            sync_directory(self.root)
+        self.marker.rmdir()
+        sync_directory(self.root)

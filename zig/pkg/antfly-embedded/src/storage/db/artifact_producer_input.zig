@@ -90,6 +90,8 @@ pub const Token = struct {
     effect_protocol: u16 = 14,
     /// Process-local authority from before the provider attempt.
     work_token: ?publication.WorkToken = null,
+    /// A replica without an assignment may verify an existing receipt only.
+    observation_only: bool = false,
 
     pub fn deinit(self: *@This()) void {
         if (self.output_guard) |guard| self.alloc.free(@constCast(guard.key));
@@ -151,8 +153,11 @@ pub const Token = struct {
     /// The input recheck prevents an old receipt from crediting new work.
     pub fn authoredAccepted(self: *const Token, txn: anytype) !bool {
         const active = (try publication.authority(txn)) orelse return error.ArtifactCatalogDrift;
-        if (active.epoch != self.authority_epoch or !std.mem.eql(u8, &active.namespace, &self.namespace) or
-            !std.mem.eql(u8, &active.catalog_digest, &self.catalog_digest)) return error.ArtifactCatalogDrift;
+        if (!std.mem.eql(u8, &active.namespace, &self.namespace)) return error.ArtifactCatalogDrift;
+        // A newer authority invalidates this capture, including when a
+        // later catalog restores the same definition. Recapture the input.
+        if (active.epoch > self.authority_epoch) return error.EnrichmentSourceChanged;
+        if (active.epoch != self.authority_epoch or !std.mem.eql(u8, &active.catalog_digest, &self.catalog_digest)) return error.ArtifactCatalogDrift;
         const current_catalogs = try inventory.catalogs(txn);
         if (!std.mem.eql(u8, &current_catalogs.digest(), &self.catalog_digest)) return error.ArtifactCatalogDrift;
         const artifact = try keys.embeddingArtifactKeyForDocumentAlloc(self.alloc, self.source.document_key, self.artifact_name);
@@ -504,6 +509,25 @@ test "ordered artifact inventory resolved execution refreshes vectors and fences
         try std.testing.expect(try authored.authoredAccepted(&read));
     }
     try std.testing.expect(try Factory.accepted(&db, &authored));
+    var stale = authored;
+    stale.authority_epoch += 1;
+    try std.testing.expectError(error.ArtifactCatalogDrift, Factory.accepted(&db, &stale));
+    stale = authored;
+    stale.catalog_digest[0] ^= 1;
+    try std.testing.expectError(error.ArtifactCatalogDrift, Factory.accepted(&db, &stale));
+    {
+        var txn = try db.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        var next = catalog;
+        next.previous = catalog.binding;
+        next.binding.epoch += 1;
+        try inventory.stageOrdered(a, &txn, next, 10);
+        try txn.commit();
+    }
+    try std.testing.expectError(error.EnrichmentSourceChanged, Factory.accepted(&db, &authored));
+    stale = authored;
+    stale.namespace[0] ^= 1;
+    try std.testing.expectError(error.ArtifactCatalogDrift, Factory.accepted(&db, &stale));
 }
 
 test "ordered artifact inventory grouped sources production catalog activation upgrades and preserves protocol floors" {
@@ -603,4 +627,61 @@ test "ordered artifact inventory grouped sources production catalog activation u
         try std.testing.expectEqual(next.binding, try Observe.binding(&db));
         try std.testing.expect(try Observe.ready(&db, definition));
     }
+}
+
+test "grouped sources production activation applies a captured catalog across different local projections" {
+    const a = std.testing.allocator;
+    const db_mod = @import("selected_root.zig").db;
+    const DB = db_mod.DB;
+    const groups = @import("group_source_contract.zig");
+    const TestDirectory = @import("../../common/test_directory.zig").TestDirectory;
+    var leader_dir = try TestDirectory.init("group-catalog-command-leader");
+    defer leader_dir.cleanup();
+    var follower_dir = try TestDirectory.init("group-catalog-command-follower");
+    defer follower_dir.cleanup();
+    const config: db_mod.OpenOptions = .{
+        .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
+        .online_source_authority = .raft,
+        .executor = .{ .backend = .manual },
+        .start_optional_runtimes = false,
+        .start_index_workers = false,
+        .start_independent_maintenance = false,
+    };
+    var leader = try DB.open(a, leader_dir.path(), config);
+    defer leader.close();
+    var follower = try DB.open(a, follower_dir.path(), config);
+    defer follower.close();
+
+    var initial = try leader.artifactInventoryCommand(a);
+    defer initial.catalogs.deinit(a);
+    const first: db_mod.OrderedApplyReceipt = .{ .term = 1, .index = 1 };
+    for ([_]*DB{ &leader, &follower }) |replica| {
+        try replica.applyOrderedCommittedMutation(.{ .artifact_catalog = initial }, first, false);
+    }
+    const text_index: @import("types.zig").IndexConfig = .{ .name = "new_text", .kind = .full_text, .config_json = "{}", .coverage_generation = 42 };
+    try leader.addIndex(text_index);
+    const before_leader = try leader.artifactInventoryStatus();
+    const before_follower = try follower.artifactInventoryStatus();
+    try std.testing.expect(!std.meta.eql(before_leader.local.digest, before_follower.local.digest));
+    try std.testing.expectEqual(before_leader.ordered, before_follower.ordered);
+
+    const query = try std.json.Stringify.valueAlloc(a, groups.Query{
+        .action = .activation_catalog,
+        .artifact = "__group_source_gc",
+        .definition = .{ .table_incarnation = 1, .configuration = @splat(1) },
+    }, .{});
+    defer a.free(query);
+    const result = (try leader.lookup(a, "", .{ .group_source_query_json = query })).?;
+    defer a.free(result.json);
+    const captured = try std.json.parseFromSlice(inventory.Command, a, result.json, .{ .allocate = .alloc_always });
+    defer captured.deinit();
+    try std.testing.expectEqual(@as(u16, 16), captured.value.binding.effect_protocol);
+    const next: db_mod.OrderedApplyReceipt = .{ .term = 1, .index = 2 };
+    for ([_]*DB{ &leader, &follower }) |replica| {
+        try replica.applyOrderedCommittedMutation(.{ .artifact_catalog = captured.value }, next, false);
+        try std.testing.expectEqual(captured.value.binding, (try replica.artifactInventoryStatus()).ordered.?);
+    }
+    try std.testing.expect(!(try follower.artifactInventoryStatus()).ready);
+    try follower.addIndex(text_index);
+    try std.testing.expect((try follower.artifactInventoryStatus()).ready);
 }

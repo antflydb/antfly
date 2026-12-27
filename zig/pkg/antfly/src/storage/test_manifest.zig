@@ -46,6 +46,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_entity_alias_curation;
     _ = @import("antfly_local_sources").storage_db_group_prior_context;
     _ = @import("antfly_local_sources").storage_db_group_prior_scan;
+    _ = @import("antfly_local_sources").storage_db_group_source_apply;
     _ = @import("antfly_local_sources").storage_db_group_source_baseline;
     _ = @import("antfly_local_sources").storage_db_group_source_bytes;
     _ = @import("antfly_local_sources").storage_db_group_source_debt;
@@ -221,9 +222,12 @@ comptime {
     _ = @import("antfly_local_sources").storage_backend_types;
     _ = @import("antfly_local_sources").storage_background_runtime;
     _ = @import("antfly_local_sources").storage_backup_codec;
+    _ = @import("antfly_local_sources").storage_encrypted_backup;
     _ = @import("antfly_local_sources").storage_backup_bundle;
     _ = @import("antfly_local_sources").storage_backup_bundle_io;
     _ = @import("backup_repository.zig");
+    _ = @import("backup_manifest_attestation.zig");
+    _ = @import("native_backup_signers.zig");
     _ = @import("antfly_local_sources").storage_coverage_identity;
     _ = @import("data_raft_projection_wire.zig");
     _ = @import("db_split_vopr.zig");
@@ -296,6 +300,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_doc_identity;
     _ = @import("antfly_local_sources").storage_db_doc_set;
     _ = @import("antfly_local_sources").storage_db_document_content_hash;
+    _ = @import("antfly_local_sources").storage_db_document_extraction_merge;
     _ = @import("antfly_local_sources").storage_db_document_mapper;
     _ = @import("antfly_local_sources").storage_db_document_query;
     _ = @import("antfly_local_sources").storage_db_enrichment_artifact_codec;
@@ -304,6 +309,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_enrichment_chunker_stub;
     _ = @import("antfly_local_sources").storage_db_enrichment_config_validation;
     _ = @import("antfly_local_sources").storage_db_enrichment_document_checkpoints;
+    _ = @import("antfly_local_sources").storage_db_mutation_materialization;
     _ = @import("antfly_local_sources").storage_db_enrichment_vector_label_cache;
     _ = @import("antfly_local_sources").storage_db_enrichment_document_extraction;
     _ = @import("antfly_local_sources").storage_db_enrichment_document_extraction_client;
@@ -314,13 +320,17 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_enrichment_enrichment_state;
     _ = @import("antfly_local_sources").storage_db_enrichment_enrichment_types;
     _ = @import("antfly_local_sources").storage_db_enrichment_enrichment_worker;
+    _ = @import("antfly_local_sources").storage_db_enrichment_grounded_page;
+    _ = @import("antfly_local_sources").storage_db_enrichment_pdf_evidence;
     _ = @import("antfly_local_sources").storage_db_enrichment_media_pass;
     _ = @import("antfly_local_sources").storage_db_enrichment_scoped_retries;
     _ = @import("antfly_local_sources").storage_db_enrichment_scoped_retry_backlog;
     _ = @import("antfly_local_sources").storage_db_enrichment_scoped_retry_source;
     _ = @import("antfly_local_sources").storage_db_enrichment_vector_labels;
     _ = @import("antfly_local_sources").storage_db_context_api;
+    _ = @import("antfly_local_sources").storage_db_context_dependency_db;
     _ = @import("antfly_local_sources").storage_db_context_host_json;
+    _ = @import("antfly_local_sources").storage_db_context_host_wire;
     _ = @import("antfly_local_sources").storage_db_enrichment_context_dependency_command;
     _ = @import("antfly_local_sources").storage_db_enrichment_context_dependency_store;
     _ = @import("antfly_local_sources").storage_db_enrichment_context_notices;
@@ -429,6 +439,7 @@ comptime {
     _ = @import("hot_standby/lifecycle_receipt_inventory_test.zig");
     _ = @import("hot_standby/local_generation_gc.zig");
     _ = @import("hot_standby/metadata_effect_chunks.zig");
+    _ = @import("hot_standby/metadata_effects.zig");
     _ = @import("../replication/hot_standby/replay_floor.zig");
     _ = @import("hot_standby/restore_terminal_ledger.zig");
     _ = @import("hot_standby/metrics.zig");
@@ -484,6 +495,11 @@ comptime {
     _ = @import("antfly_local_sources").storage_lite_crash_sim_io;
     _ = @import("antfly_local_sources").storage_lite_redo_differential_test;
     _ = @import("antfly_local_sources").storage_lite_docstore;
+    _ = @import("antfly_local_sources").storage_lite_embedded_catalog;
+    _ = @import("antfly_local_sources").storage_lite_file_cipher;
+    _ = @import("antfly_local_sources").storage_lite_protected_column_schema;
+    _ = @import("antfly_local_sources").storage_lite_protected_column_values;
+    _ = @import("antfly_local_sources").storage_lite_protected_documents;
     _ = @import("antfly_local_sources").storage_lite_index_storage;
     _ = @import("antfly_local_sources").storage_lite_artifact_source;
     _ = @import("antfly_local_sources").storage_lite_ledger_digest;
@@ -496,6 +512,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_lite_reader_coordinator;
     _ = @import("antfly_local_sources").storage_lite_result_scratch;
     _ = @import("antfly_local_sources").storage_lite_reclamation;
+    _ = @import("antfly_local_sources").storage_lite_restore_allocator;
     _ = @import("antfly_local_sources").storage_lite_restore_staging;
     _ = @import("antfly_local_sources").storage_lite_secret_store;
     _ = @import("antfly_local_sources").storage_lite_snapshot_test;
@@ -511,6 +528,7 @@ comptime {
     _ = @import("lsm/table_layout.zig");
     _ = @import("lsm/zig_zag_merge.zig");
     _ = @import("antfly_local_sources").storage_lsm_backend;
+    _ = @import("antfly_local_sources").storage_lsm_backend_scratch_storage;
     _ = @import("antfly_local_sources").storage_lsm_backend_background;
     _ = @import("antfly_local_sources").storage_lsm_backend_cache;
     _ = @import("antfly_local_sources").storage_lsm_backend_closure_job;
@@ -542,6 +560,8 @@ comptime {
     _ = @import("lsm_backend_sim_test.zig");
     _ = @import("lsm_vopr.zig");
     _ = @import("antfly_local_sources").storage_maintenance;
+    _ = @import("antfly_local_sources").storage_managed_operation;
+    _ = @import("antfly_local_sources").storage_protected_text_segment;
     _ = @import("antfly_local_sources").storage_mem_backend;
     _ = @import("antfly_local_sources").storage_native_catalog_backend;
     _ = @import("antfly_local_sources").storage_commit_participant;
@@ -552,7 +572,9 @@ comptime {
     _ = @import("antfly_local_sources").storage_benchmark_device_io;
     _ = @import("antfly_local_sources").storage_benchmark_payload_aliases;
     _ = @import("antfly_local_sources").storage_dense_perf_experiments;
+    _ = @import("antfly_local_sources").storage_posting_checkpoint_pause;
     _ = @import("antfly_local_sources").storage_posting_refresh_progress;
+    _ = @import("antfly_local_sources").storage_posting_rewrite_window;
     _ = @import("antfly_local_sources").storage_primary_ranges_bench;
     _ = @import("antfly_local_sources").storage_projection_ranges;
     _ = @import("antfly_local_sources").storage_refinement_blocks_bench;
@@ -571,9 +593,11 @@ comptime {
     _ = @import("antfly_local_sources").storage_rowsource_logical;
     _ = @import("antfly_local_sources").storage_rowsource_external;
     _ = @import("antfly_local_sources").storage_rowsource_local;
+    _ = @import("replica_protection.zig");
     _ = @import("rowsource/mod.zig");
     _ = @import("antfly_local_sources").storage_rowsource_types;
     _ = @import("antfly_local_sources").storage_schema;
+    _ = @import("antfly_local_sources").storage_schema_spool;
     _ = @import("antfly_local_sources").storage_shard;
     _ = @import("antfly_local_sources").storage_sim_runtime;
     _ = @import("antfly_local_sources").storage_transactions;
@@ -590,6 +614,8 @@ comptime {
     // Ordered-artifact and transfer modules are included in the same audited
     // shard inventory as the older storage tests.
     _ = @import("antfly_local_sources").storage_artifact_footprint;
+    _ = @import("antfly_local_sources").storage_artifact_spool;
+    _ = @import("antfly_local_sources").storage_authenticated_stream;
     _ = @import("antfly_local_sources").storage_artifact_input_capture;
     _ = @import("artifact_publication_dispatch.zig");
     _ = @import("antfly_local_sources").storage_db_artifact_activation_boundary;
@@ -671,6 +697,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_retirement_set_summary;
     _ = @import("antfly_local_sources").storage_db_root_signing_identity;
     _ = @import("antfly_local_sources").storage_db_source_artifact_batch;
+    _ = @import("antfly_local_sources").storage_db_source_artifact_file;
     _ = @import("antfly_local_sources").storage_db_source_proof_batch;
     _ = @import("antfly_local_sources").storage_projection_seal;
     _ = @import("antfly_local_sources").storage_retained_frame;
@@ -688,6 +715,9 @@ comptime {
 test {
     _ = @import("sql_population_cohort_test.zig");
     _ = @import("antfly_local_sources").storage_db_enrichment_ocr_region_recovery;
+    _ = @import("antfly_local_sources").storage_db_enrichment_ocr_routing;
+    _ = @import("antfly_local_sources").storage_db_enrichment_grounded_page;
+    _ = @import("antfly_local_sources").storage_db_enrichment_pdf_evidence;
     _ = @import("antfly_local_sources").storage_db_enrichment_pdf_page_review;
     _ = @import("antfly_local_sources").storage_db_enrichment_ocr_ruled_layout;
     _ = @import("antfly_local_sources").storage_db_enrichment_execution_policy;

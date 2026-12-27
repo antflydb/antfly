@@ -110,7 +110,20 @@ pub const PlacementClass = enum {
 
 pub const TableRecord = @import("antfly_local_sources").metadata_local_catalog.TableRecord;
 
-pub const PrivacyWork = struct { table: TableRecord, term: u64 };
+/// Process-local authority captured before selecting a scan. Standalone HA
+/// fences the deployment epoch, while replicated catalogs fence the group.
+pub const PrivacyAuthority = union(enum) {
+    standalone: u64,
+    replicated: @import("antfly_local_sources").api_operation.GroupWorkToken,
+
+    pub fn generation(self: @This()) u64 {
+        return switch (self) {
+            .standalone => |epoch| epoch,
+            .replicated => |owner| owner.generation,
+        };
+    }
+};
+pub const PrivacyWork = struct { table: TableRecord, authority: PrivacyAuthority };
 pub const TableDefinition = TableRecord;
 
 /// Runtime progress has no effect on routing, planning, or owner definitions.
@@ -138,10 +151,9 @@ pub fn tableDefinitionsEqual(lhs: TableDefinition, rhs: TableDefinition) bool {
     return std.meta.eql(lhs.sql_persistence, rhs.sql_persistence) and std.mem.eql(u8, lhs.sql_native_indexes_json, rhs.sql_native_indexes_json) and lhs.sql_materialized_view_id == rhs.sql_materialized_view_id and std.meta.eql(lhs.schema_reader_requirements, rhs.schema_reader_requirements) and
         (if (lhs.full_text_read_index) |name| if (rhs.full_text_read_index) |other| std.mem.eql(u8, name, other) else false else rhs.full_text_read_index == null) and
         @import("antfly_local_sources").common_vector_migration.admissionsEqual(lhs.storage_migration, rhs.storage_migration) and
-        lhs.storage.engine == rhs.storage.engine and
+        std.meta.eql(lhs.storage, rhs.storage) and
         lhs.object_storage_generation == rhs.object_storage_generation and
         std.mem.eql(u8, &lhs.object_storage_identity, &rhs.object_storage_identity) and
-        lhs.storage.dense_embeddings == rhs.storage.dense_embeddings and
         lhs.table_id == rhs.table_id and
         std.mem.eql(u8, lhs.name, rhs.name) and
         std.mem.eql(u8, lhs.description, rhs.description) and
@@ -158,11 +170,11 @@ pub fn tableDefinitionsEqual(lhs: TableDefinition, rhs: TableDefinition) bool {
         lhs.min_ranges == rhs.min_ranges;
 }
 
-/// Engine changes require an explicit data migration. Initial object document
+/// Engine and primary key policy changes require explicit data migration. Object document
 /// tables pin their physical store once and retain an immutable data definition.
 /// Lake tables keep the existing metadata-fenced sidecar update lifecycle.
 pub fn validateObjectTableMutation(a: std.mem.Allocator, before: TableRecord, after: TableRecord) !void {
-    if (before.storage.engine != after.storage.engine) return error.ImmutableTableStorageSettings;
+    if (before.storage.engine != after.storage.engine or !std.meta.eql(before.storage.primary_key_policy_id, after.storage.primary_key_policy_id)) return error.ImmutableTableStorageSettings;
     if (before.storage.engine != .object) return;
     if (before.object_storage_generation != after.object_storage_generation) return error.ImmutableTableStorageSettings;
     if (!std.mem.allEqual(u8, &before.object_storage_identity, 0) and !std.mem.eql(u8, &before.object_storage_identity, &after.object_storage_identity)) return error.ImmutableTableStorageSettings;
@@ -223,6 +235,10 @@ pub fn tableDefinitionFingerprint(table: TableDefinition) TableDefinitionFingerp
         std.mem.writeInt(u64, &generation, table.object_storage_generation, .little);
         hasher.update(&generation);
         hasher.update(&table.object_storage_identity);
+    }
+    if (table.storage.primary_key_policy_id) |policy_id| {
+        hashTableDefinitionPart(&hasher, "managed-primary-key-policy-v1");
+        hashTableDefinitionPart(&hasher, &policy_id.bytes);
     }
     // Preserve fingerprints of existing default-mode tables.
     if (table.storage.dense_embeddings != .primary_lsm)
@@ -554,7 +570,16 @@ pub const node_lifecycle_finalizing = "finalizing";
 /// rolling data-plane upgrade instead of relying on the metadata codec level.
 /// Version 2 decodes restore admission witnesses. Version 3 additionally owns
 /// validated-scope finalization and rejects live transaction debt.
-pub const native_generation_restore_protocol_version: u16 = 3;
+pub const native_generation_restore_finalization_version: u16 = 3;
+/// Version 4 emits ML-DSA-87 native acceptance under the metadata proof floor.
+pub const native_generation_restore_mldsa87_version: u16 = 4;
+/// Owners can countersign SQL image initialization and adoption.
+pub const native_sql_binding_pq_version: u16 = 5;
+/// Native owners countersign FK generation and source retirement receipts.
+pub const native_fk_generation_pq_version: u16 = 6;
+/// Hidden unlogged FK children use boot-pinned initialization and recovery.
+pub const native_initial_child_protocol_version: u16 = 7;
+pub const native_generation_restore_protocol_version = native_initial_child_protocol_version;
 /// Published HBC image restoration still requires only its original decoder.
 pub const native_generation_restore_base_protocol_version: u16 = 1;
 
@@ -1361,9 +1386,17 @@ pub const RuntimeIndexStatusReport = struct {
     pub fn jsonStringify(self: @This(), writer: anytype) !void {
         try writer.beginObject();
         inline for (@typeInfo(@This()).@"struct".field_names) |name| {
-            // Released sparse-report JSON readers reject unknown fields.
-            const is_graph_drops = comptime std.mem.eql(u8, name, "graph_relation_drops");
-            if (!is_graph_drops or self.graph_relation_drops.any()) {
+            // Released sparse-report JSON readers reject even false or null
+            // extension fields. Keep actual pressure visible to current peers.
+            const include = if (comptime std.mem.eql(u8, name, "graph_relation_drops"))
+                self.graph_relation_drops.any()
+            else if (comptime std.mem.eql(u8, name, "capacity_blocked"))
+                self.capacity_blocked
+            else if (comptime std.mem.eql(u8, name, "floor_shortfall_bytes"))
+                self.floor_shortfall_bytes != null
+            else
+                true;
+            if (include) {
                 try writer.objectField(name);
                 try writer.write(@field(self, name));
             }
@@ -1421,6 +1454,52 @@ pub const RuntimeIndexStatusReport = struct {
     /// Missing proof is deliberately false so mixed-version reports fail closed.
     repair_active_generation_serviceable: bool = false,
 };
+
+test "table manager omits absent index capacity extensions for released readers" {
+    const a = std.testing.allocator;
+    const ordinary = try std.json.Stringify.valueAlloc(a, RuntimeIndexStatusReport{ .name = "text" }, .{});
+    defer a.free(ordinary);
+    for ([_][]const u8{ "capacity_blocked", "floor_shortfall_bytes", "graph_relation_drops" }) |field| {
+        try std.testing.expect(std.mem.indexOf(u8, ordinary, field) == null);
+    }
+    for ([_]?u64{ null, 0, 4096 }) |shortfall| {
+        const blocked: RuntimeIndexStatusReport = .{ .capacity_blocked = true, .floor_shortfall_bytes = shortfall };
+        const bytes = try std.json.Stringify.valueAlloc(a, blocked, .{});
+        defer a.free(bytes);
+        const parsed = try std.json.parseFromSlice(RuntimeIndexStatusReport, a, bytes, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.capacity_blocked);
+        try std.testing.expectEqual(shortfall, parsed.value.floor_shortfall_bytes);
+    }
+}
+
+test "metadata runtime index status projects capacity observations for released peers" {
+    const protocol = @import("runtime_status_protocol.zig");
+    const a = std.testing.allocator;
+    const idle = try std.json.Stringify.valueAlloc(a, RuntimeIndexStatusReport{}, .{});
+    defer a.free(idle);
+    try std.testing.expect(std.mem.indexOf(u8, idle, "capacity_blocked") == null);
+    try std.testing.expect(std.mem.indexOf(u8, idle, "floor_shortfall_bytes") == null);
+
+    for ([_]u64{ 0, 4096 }) |shortfall| {
+        var indexes = [_]RuntimeIndexStatusReport{.{ .capacity_blocked = true, .floor_shortfall_bytes = shortfall }};
+        var statuses = [_]RuntimeGroupStatusReport{.{ .group_id = 7, .indexes = &indexes }};
+        try std.testing.expect(protocol.requiresFramedIndexStatus(&statuses));
+        protocol.projectIndexCapacity(&statuses, true, protocol.framed_index_status_record_version);
+        const wire = try std.json.Stringify.valueAlloc(a, indexes[0], .{});
+        defer a.free(wire);
+        const received = try std.json.parseFromSlice(RuntimeIndexStatusReport, a, wire, .{});
+        defer received.deinit();
+        try std.testing.expect(received.value.capacity_blocked);
+        try std.testing.expectEqual(shortfall, received.value.floor_shortfall_bytes.?);
+        for ([_]bool{ false, true }) |supported| {
+            indexes[0] = received.value;
+            protocol.projectIndexCapacity(&statuses, supported, if (supported) protocol.positional_record_version else protocol.current_record_version);
+            try std.testing.expect(!protocol.requiresFramedIndexStatus(&statuses));
+            try std.testing.expectEqual(@as(?u64, null), indexes[0].floor_shortfall_bytes);
+        }
+    }
+}
 
 /// V15 is one atomic runtime-status profile. Keep profile selection next to the
 /// domain record so transport negotiation and durable encoding cannot evolve
@@ -1501,6 +1580,24 @@ pub const RestoreProgressRecord = struct {
     phase: []const u8 = "",
     last_error: []const u8 = "",
     updated_at_ms: u64 = 0,
+
+    pub fn identity(self: *const RestoreProgressRecord) RestoreProgressIdentity {
+        return .{ .table_id = self.table_id, .node_id = self.node_id, .group_id = self.group_id };
+    }
+
+    /// Bind progress to the exact artifact attempt. A logical backup ID
+    /// can recur at the same location with a different immutable namespace.
+    pub fn matchesRange(self: *const RestoreProgressRecord, range: *const RangeRecord) bool {
+        return self.table_id == range.table_id and self.group_id == range.group_id and
+            range.restore_backup_id.len != 0 and range.restore_location.len != 0 and
+            std.mem.eql(u8, self.backup_id, range.restore_backup_id) and
+            std.mem.eql(u8, self.artifact_backup_id, range.restore_artifact_backup_id) and
+            std.mem.eql(u8, self.location, range.restore_location) and
+            std.mem.eql(u8, self.snapshot_path, range.restore_snapshot_path) and
+            std.mem.eql(u8, self.artifact_sha256, range.restore_artifact_sha256) and
+            self.native_manifest_size_bytes == range.restore_native_manifest_size_bytes and
+            std.mem.eql(u8, self.native_manifest_sha256, range.restore_native_manifest_sha256);
+    }
 };
 
 /// Stable key for one node's durable restore-repair observation. Keeping the
@@ -1524,6 +1621,105 @@ pub const RestoreProgressSync = struct {
     upserts: []const RestoreProgressRecord = &.{},
     removals: []const RestoreProgressIdentity = &.{},
 };
+
+/// Owns the delta slices. Strings in the upserts borrow the local snapshot.
+pub const OwnedRestoreProgressSync = struct {
+    upserts: []RestoreProgressRecord,
+    removals: []RestoreProgressIdentity,
+
+    pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+        alloc.free(self.upserts);
+        alloc.free(self.removals);
+        self.* = undefined;
+    }
+};
+
+/// Compute the exact local delta before submitting any proposals, preserving
+/// input order for both local updates and projected removals.
+pub fn deriveRestoreProgressSync(
+    alloc: std.mem.Allocator,
+    local_node_id: u64,
+    local: []const RestoreProgressRecord,
+    projected: []const RestoreProgressRecord,
+) !OwnedRestoreProgressSync {
+    // Each projected index is consumed exactly once. A null index marks
+    // a local record, including replacements of stale projected content.
+    var by_identity = std.AutoHashMapUnmanaged(RestoreProgressIdentity, ?usize).empty;
+    defer by_identity.deinit(alloc);
+    var projected_count: usize = 0;
+    for (projected) |*record| {
+        if (record.node_id == local_node_id) projected_count += 1;
+    }
+    try by_identity.ensureTotalCapacity(alloc, @intCast(@max(projected_count, local.len)));
+    for (projected, 0..) |*record, i| {
+        if (record.node_id != local_node_id) continue;
+        const entry = by_identity.getOrPutAssumeCapacity(record.identity());
+        if (entry.found_existing) return error.InvalidRestoreProgressProjection;
+        entry.value_ptr.* = i;
+    }
+    var upserts = std.ArrayListUnmanaged(RestoreProgressRecord).empty;
+    errdefer upserts.deinit(alloc);
+    for (local) |*record| {
+        if (record.node_id != local_node_id) return error.InvalidRestoreProgressProjection;
+        const entry = try by_identity.getOrPut(alloc, record.identity());
+        var changed = true;
+        if (entry.found_existing) {
+            const i = entry.value_ptr.* orelse return error.InvalidRestoreProgressProjection;
+            changed = !restoreProgressEquivalent(projected[i], record.*);
+        }
+        entry.value_ptr.* = null;
+        if (changed) try upserts.append(alloc, record.*);
+    }
+    var removals = std.ArrayListUnmanaged(RestoreProgressIdentity).empty;
+    errdefer removals.deinit(alloc);
+    for (projected) |*record| {
+        if (record.node_id != local_node_id) continue;
+        if (by_identity.get(record.identity()).? != null) try removals.append(alloc, record.identity());
+    }
+    const owned_upserts = try upserts.toOwnedSlice(alloc);
+    errdefer alloc.free(owned_upserts);
+    const owned_removals = try removals.toOwnedSlice(alloc);
+    return .{ .upserts = owned_upserts, .removals = owned_removals };
+}
+
+fn restoreProgressEquivalent(
+    left: RestoreProgressRecord,
+    right: RestoreProgressRecord,
+) bool {
+    return std.mem.eql(u8, left.backup_id, right.backup_id) and
+        std.mem.eql(u8, left.artifact_backup_id, right.artifact_backup_id) and
+        std.mem.eql(u8, left.location, right.location) and
+        std.mem.eql(u8, left.snapshot_path, right.snapshot_path) and
+        std.mem.eql(u8, left.artifact_sha256, right.artifact_sha256) and
+        left.native_manifest_size_bytes == right.native_manifest_size_bytes and
+        std.mem.eql(u8, left.native_manifest_sha256, right.native_manifest_sha256) and
+        left.primary_restored == right.primary_restored and
+        left.runtime_repair_complete == right.runtime_repair_complete and
+        std.mem.eql(u8, left.phase, right.phase) and
+        std.mem.eql(u8, left.last_error, right.last_error);
+}
+
+test "metadata reconciler restore delta preserves attempt changes and rejects duplicate local reports" {
+    const Case = struct {
+        const old: RestoreProgressRecord = .{ .table_id = 3, .node_id = 2, .group_id = 9, .backup_id = "daily", .artifact_backup_id = "one" };
+        fn run(a: std.mem.Allocator) !void {
+            var current = old;
+            current.artifact_backup_id = "two";
+            var retired = old;
+            retired.group_id = 8;
+            var other = old;
+            other.node_id = 1;
+            var delta = try deriveRestoreProgressSync(a, 2, &.{current}, &.{ other, old, retired });
+            defer delta.deinit(a);
+            try std.testing.expectEqual(1, delta.upserts.len);
+            try std.testing.expectEqualStrings("two", delta.upserts[0].artifact_backup_id);
+            try std.testing.expectEqualSlices(RestoreProgressIdentity, &.{retired.identity()}, delta.removals);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try std.testing.expectError(error.InvalidRestoreProgressProjection, deriveRestoreProgressSync(std.testing.allocator, 2, &.{ Case.old, Case.old }, &.{}));
+    try std.testing.expectError(error.InvalidRestoreProgressProjection, deriveRestoreProgressSync(std.testing.allocator, 1, &.{Case.old}, &.{}));
+}
 
 pub const ReplicationSourceStatusRecord = struct {
     table_id: u64,

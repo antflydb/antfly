@@ -584,20 +584,22 @@ test "native index owner adapter inspects cold native ownership and rejects fore
         try std.testing.expectEqualDeep(actual_binding.fence.namespace, recovered_state.state.namespace);
         {
             const audit_key = try local.storage_db_root_signing_identity.loadOrCreate(alloc, std.testing.io, schema_root);
+            var audit_signer = try local.storage_db_root_signing_identity.preparePqIdentity(alloc, std.testing.io, schema_root);
+            std.crypto.secureZero(u8, &audit_signer.seed);
             // The runtime discovers a cold owner before it knows the job and
             // probes its native continuation before downloading immutable ASVI.
-            const cold_probe = try source.stepSchemaOwnerAuditAtRoot(7501, "items", actual_binding, "", audit_key, .{ .records = 1 }, .{});
+            const cold_probe = try source.stepSchemaOwnerAuditAtRoot(std.testing.io, 7501, "items", actual_binding, "", audit_key, .{ .records = 1 }, .{});
             try std.testing.expectEqual(.needs_inputs, std.meta.activeTag(cold_probe.result));
             try std.testing.expectEqualDeep(applied, try control.recoverCommitted());
-            try std.testing.expectError(error.InvalidSchemaValidationJob, source.stepSchemaOwnerAuditAtRoot(7501, "items", actual_binding, "wrong-inputs", audit_key, .{}, .{}));
+            try std.testing.expectError(error.InvalidSchemaValidationJob, source.stepSchemaOwnerAuditAtRoot(std.testing.io, 7501, "items", actual_binding, "wrong-inputs", audit_key, .{}, .{}));
             const changed_inputs = try local.storage_db_relational_schema_owner_contract.encodeInputs(alloc, .{ before_json, tightened, "different-catalog", "[\"id\"]" });
             defer alloc.free(changed_inputs);
-            try std.testing.expectError(error.SchemaValidationJobChanged, source.stepSchemaOwnerAuditAtRoot(7501, "items", actual_binding, changed_inputs, audit_key, .{}, .{}));
+            try std.testing.expectError(error.SchemaValidationJobChanged, source.stepSchemaOwnerAuditAtRoot(std.testing.io, 7501, "items", actual_binding, changed_inputs, audit_key, .{}, .{}));
             var audited = false;
             for (0..64) |iteration| {
                 // All later slices borrow the DB-owned snapshot/input state;
                 // no request-owned input bytes survive the initial call.
-                const turn = try source.stepSchemaOwnerAuditAtRoot(7501, "items", actual_binding, if (iteration == 0) inputs else "", audit_key, .{ .records = 1, .time_ns = std.time.ns_per_s }, .{});
+                const turn = try source.stepSchemaOwnerAuditAtRoot(std.testing.io, 7501, "items", actual_binding, if (iteration == 0) inputs else "", audit_key, .{ .records = 1, .time_ns = std.time.ns_per_s }, .{});
                 try std.testing.expectEqual(applied.root_generation, turn.root_generation);
                 try std.testing.expect(turn.result != .needs_inputs);
                 if (turn.result == .complete) {
@@ -616,9 +618,9 @@ test "native index owner adapter inspects cold native ownership and rejects fore
             // nor may it destroy progress needed by a subsequent clean slice.
             canceled.store(true, .release);
             try std.testing.expectError(error.Canceled, source.schemaOwnerStateAtRoot(7501, "items", .{ .cancellation = .fromAtomic(&canceled) }));
-            try std.testing.expectError(error.Canceled, source.stepSchemaOwnerAuditAtRoot(7501, "items", actual_binding, "", audit_key, .{}, .{ .cancellation = .fromAtomic(&canceled) }));
+            try std.testing.expectError(error.Canceled, source.stepSchemaOwnerAuditAtRoot(std.testing.io, 7501, "items", actual_binding, "", audit_key, .{}, .{ .cancellation = .fromAtomic(&canceled) }));
             canceled.store(false, .release);
-            const resumed = try source.stepSchemaOwnerAuditAtRoot(7501, "items", actual_binding, "", audit_key, .{}, .{});
+            const resumed = try source.stepSchemaOwnerAuditAtRoot(std.testing.io, 7501, "items", actual_binding, "", audit_key, .{}, .{});
             try std.testing.expectEqual(.complete, std.meta.activeTag(resumed.result));
             try resumed.result.complete.verify(audit_key.public_key);
             // Drop every current source lease before the real owner closes.
@@ -628,11 +630,11 @@ test "native index owner adapter inspects cold native ownership and rejects fore
             try control.reacquireAfterApply();
             const cold_state = try source.schemaOwnerStateAtRoot(7501, "items", .{});
             try std.testing.expectEqualDeep(recovered_state, cold_state);
-            const cold_again = try source.stepSchemaOwnerAuditAtRoot(7501, "items", actual_binding, "", audit_key, .{}, .{});
+            const cold_again = try source.stepSchemaOwnerAuditAtRoot(std.testing.io, 7501, "items", actual_binding, "", audit_key, .{}, .{});
             try std.testing.expect(cold_again.result == .needs_inputs);
             var recovered_audit = false;
             for (0..64) |iteration| {
-                const turn = try source.stepSchemaOwnerAuditAtRoot(7501, "items", actual_binding, if (iteration == 0) inputs else "", audit_key, .{ .records = 1, .time_ns = std.time.ns_per_s }, .{});
+                const turn = try source.stepSchemaOwnerAuditAtRoot(std.testing.io, 7501, "items", actual_binding, if (iteration == 0) inputs else "", audit_key, .{ .records = 1, .time_ns = std.time.ns_per_s }, .{});
                 try std.testing.expect(turn.result != .needs_inputs);
                 if (turn.result == .complete) {
                     try turn.result.complete.verify(audit_key.public_key);
@@ -720,7 +722,7 @@ test "native index owner adapter inspects cold native ownership and rejects fore
                 barrier.fail = false;
                 defer barrier.fail = true;
                 const payloads = @import("../raft/storage/snapshot_payload_store.zig");
-                const retention = @import("../raft/storage/snapshot_retention_source.zig");
+                const retention = @import("../replication/snapshot_retention.zig");
                 const wire = local.storage_db_native_raft_snapshot_contract;
                 const storage = @import("../raft/storage/mod.zig");
                 const parent_root = try std.fs.path.join(alloc, &.{ schema_root, "retained-parent" });
@@ -749,7 +751,7 @@ test "native index owner adapter inspects cold native ownership and rejects fore
                 defer alloc.free(spool);
                 const fixture_bytes: [128]u8 = @splat('a');
                 try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = spool, .data = &fixture_bytes });
-                const artifact = try @import("../raft/storage/file_snapshot_artifact.zig").FileSnapshotArtifact.createWithApplicationManifest(alloc, std.testing.io, spool, fixture_bytes.len, manifest);
+                const artifact = try @import("../replication/file_snapshot_artifact.zig").FileSnapshotArtifact.createWithApplicationManifest(alloc, std.testing.io, spool, fixture_bytes.len, manifest);
                 defer artifact.deinit();
                 try persisted.groupStorage().compactSnapshotArtifact(alloc, 7501, .{ .index = 1, .term = 1 }, artifact, 1);
                 const Retainer = struct {
@@ -858,6 +860,16 @@ test "native index owner adapter inspects cold native ownership and rejects fore
                     .snapshot = .{ .index = producer_request.index, .term = producer_request.term },
                     .image = producer_request,
                 };
+                // Temporarily withhold the provisioned signer. Capture must
+                // fail before reserving an outbox or pinning a snapshot.
+                const keys_dir = try std.Io.Dir.cwd().openDir(std.testing.io, schema_root, .{});
+                defer keys_dir.close(std.testing.io);
+                const key_file = "root_signing_identity.v2.checkpoint";
+                try std.Io.Dir.rename(keys_dir, key_file, keys_dir, "withheld-pq-key", std.testing.io);
+                const before_enrollment = retainer.calls;
+                try std.testing.expectError(error.SchemaValidationRuntimeRecoveryRequired, outbox.captureParent(@TypeOf(control), &control, alloc, std.testing.io, schema_root, intent, producer_root, .{}));
+                try std.testing.expectEqual(before_enrollment, retainer.calls);
+                try std.Io.Dir.rename(keys_dir, "withheld-pq-key", keys_dir, key_file, std.testing.io);
                 try std.testing.expectError(error.NotLeader, outbox.captureParent(@TypeOf(control), &control, alloc, std.testing.io, schema_root, intent, producer_root, .{}));
                 const namespace = local.storage_db_online_source_contract.namespaceBytes(actual_binding.fence.namespace);
                 const capture_serial = serial: {
@@ -909,7 +921,7 @@ test "native index owner adapter inspects cold native ownership and rejects fore
             try std.testing.expectError(error.ReadSafetyBarrierUnavailable, control.attest(scope, root_key));
         }
         control.releaseForApply();
-        try std.testing.expectEqual(@as(usize, 1), source.retireTable("items"));
+        try std.testing.expect((try source.writeSource().retireTableGroupLocal(7501, "items")) != null);
         const retained_path = try std.fs.path.join(alloc, &.{ schema_root, "retained-original" });
         defer alloc.free(retained_path);
         const replacement_path = try std.fs.path.join(alloc, &.{ schema_root, "retained-replacement" });
@@ -931,9 +943,7 @@ test "native index owner adapter inspects cold native ownership and rejects fore
             var committed = try applyCommittedSnapshotFixtureEntry(&provisioned, "items", row, 1, 1);
             committed.deinit();
         }
-        // Directory renames bypass the normal snapshot publication callback.
-        // Apply its cache invalidation before opening the replaced physical root.
-        try source.context.invalidateCaches();
+        // The retirement callback must have cleared blocks from the old disk.
         checkpoint = "observe committed replacement disk";
         const replacement = try source.raftSchemaOwnerObservationAtRoot(7501, "items", actual_binding, .{});
         try std.testing.expectEqual(applied.root_generation, replacement.root_generation);
@@ -1625,6 +1635,8 @@ test "native index owner adapter executes fresh permission stages and recovers r
         // Test startup establishes the root key before reading/signing. Serving
         // code only loads the existing key and never creates one after a read.
         const signing_root = try local.storage_db_root_signing_identity.loadOrCreate(alloc, std.testing.io, root);
+        var audit_signer = try local.storage_db_root_signing_identity.preparePqIdentity(alloc, std.testing.io, root);
+        std.crypto.secureZero(u8, &audit_signer.seed);
         const native_root: @import("../metadata/standalone_native_owner.zig").Binding = .{ .metadata_incarnation = metadata.value.metadata_incarnation, .node_id = 2, .store_id = 3, .root_incarnation = signing_root.root_incarnation };
         metadata.value.native_signing = .{ .identity = .{ .metadata_incarnation = native_root.metadata_incarnation, .node_id = 2, .store_id = 3, .root_incarnation = signing_root.root_incarnation, .public_key = signing_root.public_key }, .reporter_incarnation = 4, .binding_digest = try native_root.digest() };
         // ACK-status recovery authenticates every visited stage, not only
@@ -2288,10 +2300,15 @@ test "cold warmup reopens transient owners without disturbing resident siblings"
             var current = try snapshot(ptr);
             return contract.matches(&current);
         }
+        fn point(ptr: *anyopaque, name: []const u8, deadline_ns: ?u64) !metadata_api.CatalogRoutingSnapshot {
+            if (!std.mem.eql(u8, name, "warmup_probe")) return error.TableNotFound;
+            return table_catalog.TestAdminRoutingAdapter(snapshot, free).routingSnapshot(ptr, deadline_ns);
+        }
         fn source(self: *@This()) table_catalog.CatalogSource {
             return .{ .ptr = self, .vtable = &.{
                 .admin_snapshot = snapshot,
                 .free_admin_snapshot = free,
+                .table_routing_snapshot = point,
                 .routing_snapshot = table_catalog.TestAdminRoutingAdapter(snapshot, free).routingSnapshot,
                 .linearizable_routing_snapshot = table_catalog.TestAdminRoutingAdapter(snapshot, free).linearizableSnapshot,
                 .free_routing_snapshot = table_catalog.TestAdminRoutingAdapter(snapshot, free).freeRoutingSnapshot,
@@ -2334,9 +2351,7 @@ test "cold warmup reopens transient owners without disturbing resident siblings"
     // bounded RPC. Speculative transient warmup alone would close it here.
     try owners.prepareOnlineMergeOwner(7502, "warmup_probe");
     try std.testing.expectEqual(@as(usize, 2), owners.ownerCountForTest());
-    // Cutover removes serving authority before donor cleanup. Lifecycle reads
-    // keep the exact admitted physical owner and still reject foreign identity.
-    catalog.route_removed = true;
+    // Fresh donor admission needs a current serving descriptor before cutover.
     const wire = @import("antfly_local_sources").storage_db_online_merge_io_contract;
     var request: wire.Request = .{ .scope = .{
         .fence = .{ .admission_epoch = 0, .attempt = 0, .transition_id = 7, .owner_group_id = 7501, .peer_group_id = 7502, .role = .merge_source, .namespace = .{ .table_id = 71, .shard_id = 7501, .range_id = 7501 }, .catalog_digest = @splat(0) },
@@ -2345,23 +2360,43 @@ test "cold warmup reopens transient owners without disturbing resident siblings"
         .copy_attempt = .{},
     }, .operation = .{ .admission = .donor } };
     const context: @import("antfly_local_sources").api_operation.RequestContext = .{ .deadline_ns = @import("antfly_platform").time.monotonicNs() + 2 * std.time.ns_per_s };
+    // New admission requires a serving route. An identity-scoped
+    // inventory read still works on a prepared, empty donor before any
+    // retained history has been enrolled.
+    try std.testing.expectError(error.CatalogRoutingUnavailable, owners.onlineMergeIo(alloc, 7501, "warmup_probe", request, context));
+    request.operation = .{ .artifact_catalog = .donor };
+    const Inventory = struct { namespace: [24]u8 };
     const facts = try owners.onlineMergeIo(alloc, 7501, "warmup_probe", request, context);
     defer alloc.free(facts);
-    var parsed = try std.json.parseFromSlice(wire.AdmissionFacts, alloc, facts, .{});
+    var parsed = try std.json.parseFromSlice(Inventory, alloc, facts, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
-    try std.testing.expectEqual(@as(u64, 71), parsed.value.namespace.table_id);
-    request.scope.fence.namespace.table_id = 72;
-    request.scope.receiver_namespace.table_id = 72;
-    try std.testing.expectError(error.OnlineSourceScopeChanged, owners.onlineMergeIo(alloc, 7501, "warmup_probe", request, context));
+    try std.testing.expectEqual(request.scope.namespace(), parsed.value.namespace);
+    var foreign = request;
+    foreign.scope.fence.namespace.table_id = 72;
+    foreign.scope.receiver_namespace.table_id = 72;
+    try std.testing.expectError(error.OnlineSourceScopeChanged, owners.onlineMergeIo(alloc, 7501, "warmup_probe", foreign, context));
     request.scope.fence.namespace = .{ .table_id = 71, .shard_id = 7502, .range_id = 7502 };
     request.scope.fence.owner_group_id = 7502;
     request.scope.fence.peer_group_id = 7501;
     request.scope.receiver_namespace = .{ .table_id = 71, .shard_id = 7501, .range_id = 7501 };
     const cold_facts = try owners.onlineMergeIo(alloc, 7502, "warmup_probe", request, context);
     defer alloc.free(cold_facts);
-    var cold_parsed = try std.json.parseFromSlice(wire.AdmissionFacts, alloc, cold_facts, .{});
+    var cold_parsed = try std.json.parseFromSlice(Inventory, alloc, cold_facts, .{ .ignore_unknown_fields = true });
     defer cold_parsed.deinit();
-    try std.testing.expectEqual(@as(u64, 7502), cold_parsed.value.namespace.shard_id);
+    try std.testing.expectEqual(request.scope.namespace(), cold_parsed.value.namespace);
+
+    // After cutover, a new admission cannot establish a serving catalog.
+    // Lifecycle reads can still inspect the prepared donor's artifacts, but
+    // the physical owner must continue to reject a foreign namespace.
+    catalog.route_removed = true;
+    try std.testing.expectError(error.CatalogRoutingUnavailable, owners.onlineMergeIo(alloc, 7502, "warmup_probe", request, context));
+    request.operation = .{ .artifact_catalog = .donor };
+    const inventory = try owners.onlineMergeIo(alloc, 7502, "warmup_probe", request, context);
+    defer alloc.free(inventory);
+    try std.testing.expect(inventory.len != 0);
+    request.scope.fence.namespace.table_id = 72;
+    request.scope.receiver_namespace.table_id = 72;
+    try std.testing.expectError(error.OnlineSourceScopeChanged, owners.onlineMergeIo(alloc, 7502, "warmup_probe", request, context));
 }
 
 test "bulk callback ABI retains exact consumer error identity" {
@@ -2838,6 +2873,19 @@ test "restore publication recovers a cold compiled owner between preparation and
     const published = try owners.restoreOwnerControl(alloc, 7196, "hidden", descriptor, .{ .scope = scope, .action = .publish }, .{ .ptr = &publication, .propose = Publication.propose }, .{}, .{});
     try std.testing.expectEqual(staging.Phase.published, published.phase);
     try std.testing.expectEqual(@as(usize, 1), authority.reads);
+
+    // A later split can change the serving range, but cannot authorize a
+    // replacement bootstrap with a different original range and the same scope.
+    owners.deinit();
+    owners = Source.init(alloc, root, table_catalog.emptyCatalogSource(), barrier);
+    var changed = bootstrap;
+    changed.byte_range.end = "k";
+    const changed_json = try std.json.Stringify.valueAlloc(alloc, changed, .{});
+    defer alloc.free(changed_json);
+    var forged = descriptor;
+    forged.restore_bootstrap_json = changed_json;
+    try std.testing.expectError(error.RestoreStagingScopeChanged, owners.primeRestoreOwner(7196, "hidden", forged));
+    try owners.primeRestoreOwner(7196, "hidden", descriptor);
 }
 
 test "transition lease reads unpublished owner metadata without admitting document reads" {
@@ -3097,6 +3145,9 @@ test "provisioned batch lookup scan and query share one opaque live storage owne
         catalog.iface(),
         lease_capture.barrier(),
     );
+    // This fixture publishes local writes without a consensus dispatcher.
+    // A replicated owner must submit extraction replay through ordered apply.
+    owner_source.online_source_authority = .native;
     _ = owner_source.withGroupVisibleRootGeneration(generations.iface());
     _ = owner_source.withRuntimeStatusCache(&snapshot_cache);
     var owner_source_active = true;

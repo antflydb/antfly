@@ -1,0 +1,1471 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Run the packaged loopback transport, key rotation and lake recovery matrix."""
+
+import argparse
+import json
+import math
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+from datetime import UTC, datetime
+from pathlib import Path
+
+from .authority import digest_pinned, pin_file
+from .evidence import file_generation
+
+ROOT = Path(__file__).resolve().parents[2]
+E2E = ROOT / "zig/e2e/antfly"
+EMBEDDED = ROOT / "py/packages/embedded/tests"
+OUT = ROOT / "zig/zig-out"
+
+
+# Select individual enrollment cases so the checkpoint drill does not
+# also run unrelated SQL and upgrade scenarios.
+def managed_cases(*variants, columns=False):
+    tests = {
+        f"test_managed_enrollment_publishes_after_pgwire_client_disconnect[{case}]": (
+            None,
+        )
+        for case in variants
+    }
+    if columns:
+        tests["test_clustered_relational_column_replacement"] = (
+            "shared-role",
+            "separate-roles",
+        )
+    return {"test_managed_enrollment": tests}
+
+
+MANAGED_CHECKPOINTS = managed_cases(
+    "document-field-roles-strict-pq-catchup",
+    "relational-aes-strict-pq-compacted-catchup",
+)
+SNAPSHOT_FOCUS = "managed-snapshot-tls"
+SESSION_FOCUS = "encrypted-session-expiry"
+CONTINUITY_FOCUS = "encrypted-session-continuity"
+CONTINUITY_CASES = {
+    "test_encrypted_raft_session_rollback_retention": "raft",
+    "test_encrypted_quepaxa_session_reconnect": "quepaxa",
+}
+SESSION_CASES = {
+    f"test_encrypted_{backend}_session_expiry": (None,)
+    for backend in ("raft", "quepaxa")
+}
+RAFT_CATALOG_CASE = (
+    "test_backup_restore.py::test_encrypted_raft_rolling_catalog_rotation"
+)
+QUEPAXA_CATALOG_CASE = (
+    "test_backup_restore.py::test_encrypted_quepaxa_rolling_catalog_rotation"
+)
+CATALOG_CASES = {
+    RAFT_CATALOG_CASE: "raft_catalog_rotation",
+    QUEPAXA_CATALOG_CASE: "quepaxa_catalog_rotation",
+}
+DISCONNECT_CASES = {
+    f"test_backup_restore.py::test_encrypted_commit_disconnect_cold_receipt[{backend}]": backend
+    for backend in ("raft", "quepaxa")
+}
+REPLICA_FOCUS = "encrypted-replica-recovery"
+NATIVE_FOCUS = "encrypted-native-archives"
+ROTATION_FOCUS = "encrypted-managed-rotation"
+STANDBY_FOCUS = "encrypted-standby-recovery"
+STANDBY_UPGRADE_FOCUS = "released-standby-upgrade"
+RAFT_UPGRADE_FOCUS = "released-raft-verifiers"
+RELEASE_FOCUSES = (STANDBY_UPGRADE_FOCUS, RAFT_UPGRADE_FOCUS)
+PEER_FOCUS = "consensus-peer-tls"
+PEER_DISK_FOCUS = "encrypted-peer-recovery"
+TENANT_FOCUS = "encrypted-tenant-sdk"
+TENANT_STORAGE_FOCUS = "protected-tenant-recovery"
+TENANT_CHAIN_FOCUS = "tenant-chain-recovery"
+TENANT_FLEET_FOCUS = "tenant-fleet-recovery"
+TENANT_VOLUME_FOCUS = "mounted-tenant-recovery"
+OWNER_FOCUS = "encrypted-sql-owners"
+GO_TLS_FOCUS = "go-sdk-ingress"
+ISSUER_FOCUS = "oauth-issuer-tls"
+RANKED_FOCUS = "ranked-grant-revocation"
+RANKED_PROOFS = {"local": "mapped-token-expired", "lite": "encrypted-lite-key-revoked"}
+RANKED_CASE = "test_standalone_ranked_grant_revocation"
+DERIVED_FOCUS = "encrypted-derived-grants"
+RAFT_DERIVED_FOCUS = "encrypted-raft-derived-grants"
+QUEPAXA_DERIVED_FOCUS = "encrypted-quepaxa-derived-grants"
+DERIVED_BACKENDS = {
+    DERIVED_FOCUS: "encrypted-volume",
+    RAFT_DERIVED_FOCUS: "encrypted-raft",
+    QUEPAXA_DERIVED_FOCUS: "encrypted-quepaxa",
+}
+VOLUME_FOCUSES = (
+    PEER_DISK_FOCUS,
+    *RELEASE_FOCUSES,
+    DERIVED_FOCUS,
+    STANDBY_FOCUS,
+    ROTATION_FOCUS,
+    "managed-encrypted-checkpoints",
+    REPLICA_FOCUS,
+    SESSION_FOCUS,
+    CONTINUITY_FOCUS,
+    NATIVE_FOCUS,
+    TENANT_FOCUS,
+    TENANT_VOLUME_FOCUS,
+    OWNER_FOCUS,
+)
+PEER_CASES = {
+    "test_metadata_raft_requires_post_quantum_tls": ("checkpoint", "hosted-agents"),
+    "test_data_raft_requires_post_quantum_tls": ("data-only", "full-cluster"),
+    "test_quepaxa_peers_require_post_quantum_tls": ("cold", "rolling"),
+}
+# Independent expectations for the TLS group, test certificate and outcome.
+ISSUER_PROFILES = {
+    "default": ("require_hybrid", "X25519MLKEM768", "rsa", True),
+    "classical-kex": ("require_hybrid", "CurveP384", "rsa", False),
+    "mlkem1024": ("require_mlkem1024", "SecP384r1MLKEM1024", "rsa", True),
+    "smaller-group": ("require_mlkem1024", "X25519MLKEM768", "rsa", False),
+    "mlkem1024-classical": ("require_mlkem1024", "CurveP384", "rsa", False),
+    "strict-classical": ("require_mlkem1024_mldsa87", "CurveP384", "pq", False),
+    "strict-smaller": ("require_mlkem1024_mldsa87", "X25519MLKEM768", "pq", False),
+    "strict": ("require_mlkem1024_mldsa87", "SecP384r1MLKEM1024", "pq", True),
+    "classical-cert": (
+        "require_mlkem1024_mldsa87",
+        "SecP384r1MLKEM1024",
+        "classical",
+        False,
+    ),
+}
+ISSUER_VARIANTS = {
+    f"{profile}-{mode}": (mode, *expected)
+    for profile, expected in ISSUER_PROFILES.items()
+    for mode in ("discovery", "direct")
+}
+ISSUER_CASES = {"test_standalone_oauth_discovery": tuple(ISSUER_VARIANTS)}
+ISSUER_TESTS = {
+    f"test_auth.py::test_standalone_oauth_discovery[{variant}]": variant
+    for variant in ISSUER_VARIANTS
+}
+GO_TLS_CASES = {
+    "test_hybrid_tls_proxy_for_http_and_pgwire": (
+        "X25519MLKEM768-rsa:2048",
+        "SecP384r1MLKEM1024-rsa:2048",
+        "SecP384r1MLKEM1024-ML-DSA-87",
+    ),
+    "test_strict_tls_relay_verifies_both_http_and_pgwire_hops": (None,),
+}
+# Select protected variants only. The pre-stamp crash hook is Debug-only.
+OWNER_CASES = {
+    f"{test}[{variant}{backend}]": (None,)
+    for backend in ("raft", "quepaxa")
+    for test, variant in (
+        (
+            "test_sql_boot_pin_survives_metadata_failover_and_owner_restart",
+            "protected-",
+        ),
+        ("test_encrypted_fk_distinct_owners", ""),
+        ("test_enrolled_owner_becomes_encrypted_replacement_voter", ""),
+        *(
+            ("test_encrypted_private_fk_owner_loss", scenario + "-")
+            for scenario in (
+                "local-parent",
+                "remote-parent",
+                "both-lost",
+                "three-lost",
+                "mixed-parents",
+            )
+        ),
+    )
+}
+
+VERIFIER_FOCUS = "checkpoint-verifier-archive"
+VERIFIER_ARCHIVE = {
+    "test_sql_boot_enrollment": {
+        "test_raft_hybrid_enrollment_preserves_pq_pin_across_restart": (None,),
+        "test_standalone_boot_refuses_missing_enrolled_signer": (None,),
+        "test_sql_boot_preserves_enrolled_verifier_across_restart_and_crash": (None,),
+    },
+    "test_cli": {"test_released_store_root_proof_status_only": (None,)},
+    "test_checkpoint_verifier_archive": {
+        "test_checkpoint_verifier_archive_roundtrip": (None,),
+        "test_checkpoint_verifier_archive_requires_original_digest": (None,),
+        "test_checkpoint_verifier_archive_preserves_activation_boundary": (None,),
+        "test_checkpoint_verifier_archive_rejects_invalid_pairs": (None,),
+        "test_checkpoint_verifier_archive_retains_both_root_generations": (None,),
+        "test_checkpoint_verifier_archive_pins_one_root_across_promotion": (None,),
+    },
+}
+
+
+def derived_matrix(backend):
+    variants = {
+        "context_asset_point_projection_requires_source_access": (backend,),
+        "context_sources_honor_auth_and_row_policies": (backend,),
+        "retrieval_rechecks_grant_before_retry_and_fallback": (backend,),
+        "retrieval_rechecks_grant_after_model_call": (
+            f"revoked-{backend}",
+            f"regranted-{backend}",
+            f"ranked-revoked-{backend}",
+            f"ranked-regranted-{backend}",
+        ),
+    }
+    replicated = {
+        name: (f"1-{backend}", f"3-{backend}")
+        for name in (
+            "artifact_vector_search_requires_source_access",
+            "generated_graph_and_ranked_index_recheck_source_grants",
+            "graph_source_qualifiers_preserve_row_grants_and_membership",
+            "graph_target_rechecks_its_own_artifact_sources",
+        )
+    }
+    replicated["artifact_row_filter_checks_bound_source_image"] = tuple(
+        f"{backend}-{source}"
+        for source in ("document", "graph", "query", "ordered", "truncated")
+    )
+    ranked_case = "ranked_snapshot_descendant_requires_unfiltered_source_access"
+    inherited = ("graph", "generated_index", "generated_live", "generated_graph")
+    if backend == "encrypted-quepaxa":
+        replicated[ranked_case] = tuple(f"{backend}-{source}" for source in inherited)
+        for name in (
+            "artifact_vector_search_requires_source_access",
+            "generated_graph_and_ranked_index_recheck_source_grants",
+        ):
+            replicated[name] += (f"3-populated-{backend}",)
+        return {
+            "test_context_sources_auth": {
+                **{f"test_{name}": values for name, values in replicated.items()},
+                "test_encrypted_write_during_producer_backfill": (backend,),
+                "test_vector_backfill_with_unrelated_rows": (backend,),
+                "test_generated_chunk_replay_after_skipped_backfill": (backend,),
+                "test_retrieval_rechecks_grant_before_retry_and_fallback": (backend,),
+                "test_quepaxa_retrieval_revocation": tuple(
+                    f"{mode}-{change}-{backend}"
+                    for mode in ("direct", "ranked")
+                    for change in ("revoked", "regranted")
+                ),
+            }
+        }
+    variants.update(replicated)
+    variants["statement_producer_uses_current_owner_and_api_key_filters"] = (
+        f"{backend}-1",
+        f"{backend}-3",
+    )
+    ranked = ["none"]
+    if backend == "encrypted-volume":
+        variants["hierarchy_unit_scope_preserves_independent_source_grants"] = (
+            backend,
+        )
+    else:
+        variants["encrypted_write_during_producer_backfill"] = (backend,)
+        variants["lineage_wait_loses_admission_across_regrant"] = (backend,)
+        ranked.extend(
+            (
+                "term",
+                "boolean",
+                "unproven",
+                "multiple",
+                "partial",
+                "document",
+                "live",
+                "generated_hit",
+                "generated_document",
+                *inherited,
+            )
+        )
+    variants[ranked_case] = tuple(f"{backend}-{source}" for source in ranked)
+    return {
+        "test_context_sources_auth": {
+            f"test_{name}": values for name, values in variants.items()
+        }
+    }
+
+
+TENANT_STORAGE_ROUTES = {
+    "raft-protected": ("raft", "raft"),
+    "quepaxa-protected": ("quepaxa", "quepaxa"),
+    "raft-to-quepaxa": ("raft", "quepaxa"),
+    "quepaxa-to-raft": ("quepaxa", "raft"),
+}
+FOCUSED = {
+    **{focus: derived_matrix(backend) for focus, backend in DERIVED_BACKENDS.items()},
+    VERIFIER_FOCUS: VERIFIER_ARCHIVE,
+    RAFT_UPGRADE_FOCUS: {
+        "test_backup_restore": {
+            "test_released_plaintext_raft_verifier_upgrade": tuple(
+                f"{order}-{kind}"
+                for order in ("metadata-first", "data-first")
+                for kind in ("document", "relational")
+            )
+        },
+    },
+    STANDBY_UPGRADE_FOCUS: {
+        "test_standby": {"test_released_plaintext_standby_verifier_upgrade": (None,)},
+    },
+    STANDBY_FOCUS: {
+        "test_standby": {
+            "test_standby_promotion_preserves_context_vectors": (None,),
+            "test_standby_promotion_preserves_artifact_source_access": (None,),
+            "test_standby_promotion_preserves_ranked_graph_grants": (None,),
+        },
+    },
+    ROTATION_FOCUS: {
+        "test_managed_enrollment": {
+            "test_live_replica_rotation_waits_for_quorum": (None,),
+        }
+    },
+    SESSION_FOCUS: {"test_backup_restore": SESSION_CASES},
+    CONTINUITY_FOCUS: {
+        "test_backup_restore": {name: (None,) for name in CONTINUITY_CASES}
+    },
+    OWNER_FOCUS: {"test_sql_boot_enrollment": OWNER_CASES},
+    GO_TLS_FOCUS: {"test_post_quantum_ingress": GO_TLS_CASES},
+    ISSUER_FOCUS: {"test_auth": ISSUER_CASES},
+    RANKED_FOCUS: {"test_auth": {RANKED_CASE: tuple(RANKED_PROOFS)}},
+    TENANT_VOLUME_FOCUS: {
+        "test_tenant_failover": {
+            "test_mounted_tenant_streamed_snapshot": tuple(TENANT_STORAGE_ROUTES),
+        },
+    },
+    TENANT_FLEET_FOCUS: {
+        "test_tenant_failover": {
+            "test_retained_tenant_fleet_recovery": (None,),
+            "test_protected_tenant_source_lost_commit_reply": (
+                "raft-protected",
+                "quepaxa-protected",
+            ),
+        },
+    },
+    TENANT_CHAIN_FOCUS: {
+        "test_tenant_failover": {
+            "test_protected_tenant_chain_receipt": tuple(TENANT_STORAGE_ROUTES),
+        },
+    },
+    TENANT_STORAGE_FOCUS: {
+        "test_tenant_failover": {
+            "test_protected_tenant_streamed_snapshot": tuple(TENANT_STORAGE_ROUTES),
+        },
+    },
+    TENANT_FOCUS: {
+        "test_tenant_failover": {
+            "test_encrypted_tenant_sdk": ("transaction", "backup", "delivery"),
+            "test_encrypted_tenant_gateway_sdk": (None,),
+            "test_encrypted_tenant_streamed_snapshot": ("incremental", "large"),
+        }
+    },
+    PEER_FOCUS: {"test_post_quantum_ingress": PEER_CASES},
+    PEER_DISK_FOCUS: {
+        "test_post_quantum_ingress": {
+            test: PEER_CASES[test]
+            for test in (
+                "test_data_raft_requires_post_quantum_tls",
+                "test_quepaxa_peers_require_post_quantum_tls",
+            )
+        },
+    },
+    NATIVE_FOCUS: {
+        "test_backup_restore": {
+            **{
+                f"test_quepaxa_encrypted_replica_survives_cold_restart[{mode}-data-key-rotation]": (
+                    None,
+                )
+                for mode in ("document", "relational")
+            },
+            "test_quepaxa_native_archive_multi_roster_retirement": (
+                "populated-quepaxa",
+                "empty-middle-quepaxa",
+            ),
+        },
+    },
+    REPLICA_FOCUS: {
+        "test_tenant_failover": {
+            "test_encrypted_tenant_document_grant_withdrawal": (None,),
+            "test_encrypted_tenant_policy_transfer": (
+                "portable-document-3",
+                "portable-relational-1",
+                "native-document-3",
+                "native-relational-1",
+            ),
+        },
+        "test_backup_restore": {
+            "test_encrypted_quepaxa_metadata_sessions": (None,),
+            **SESSION_CASES,
+            "test_encrypted_raft_rolling_catalog_rotation": (None,),
+            "test_encrypted_quepaxa_rolling_catalog_rotation": (None,),
+            "test_encrypted_commit_disconnect_cold_receipt": ("raft", "quepaxa"),
+            "test_quepaxa_encrypted_frozen_replacement": ("full-history", "checkpoint"),
+            "test_raft_encrypted_frozen_generation": (None,),
+            "test_raft_encrypted_frozen_checkpoint_catches_up_offline_voter": (None,),
+            "test_raft_encrypted_frozen_checkpoint_installs_on_replacement": (None,),
+            "test_raft_encrypted_checkpoint_catches_up_offline_voter": ("3", "5"),
+            "test_encrypted_lost_volume_recovery": (
+                "raft-document",
+                "raft-relational",
+                "quepaxa-document",
+                "quepaxa-relational",
+            ),
+            "test_encrypted_chained_replacement": ("raft", "quepaxa"),
+            "test_encrypted_vector_lost_volume": (
+                "raft-generated",
+                "raft-leann",
+                "raft-mixed",
+                "raft-mixed-buffer",
+                "raft-chunked",
+                "quepaxa-generated",
+                "quepaxa-leann",
+                "quepaxa-mixed",
+                "quepaxa-mixed-buffer",
+                "quepaxa-chunked",
+            ),
+            "test_encrypted_raft_replacement_voter": (
+                "1-drain",
+                "1-outage",
+                "2-drain",
+                "2-outage",
+            ),
+            "test_encrypted_quepaxa_generated_replacement": (
+                "drain-generated",
+                "drain-chunked",
+                "outage-generated",
+                "outage-chunked",
+            ),
+            "test_encrypted_raft_generated_replacement": (
+                "drain-generated",
+                "drain-chunked",
+                "outage-generated",
+                "outage-chunked",
+            ),
+            "test_encrypted_replica_handoff": (
+                "document-raft-quepaxa",
+                "document-quepaxa-raft",
+                "relational-raft-quepaxa",
+                "relational-quepaxa-raft",
+            ),
+        },
+    },
+    SNAPSHOT_FOCUS: {
+        "test_managed_raft_upgrade": {
+            "test_managed_snapshot_upload_and_bootstrap_over_post_quantum_tls": (None,),
+        },
+    },
+    "managed-checkpoints": MANAGED_CHECKPOINTS,
+    "managed-encrypted-checkpoints": MANAGED_CHECKPOINTS,
+    "managed-grants": managed_cases(
+        "document", "document-multiple-fields", "document-field-roles", columns=True
+    ),
+}
+TLS_TOOLS = (("haproxy", "ANTFLY_HAPROXY"), ("openssl", "ANTFLY_PQ_OPENSSL"))
+
+# Otherwise select whole functions so changes to their parametrization are visible.
+SERVER = {
+    "test_auth": ISSUER_CASES,
+    **VERIFIER_ARCHIVE,
+    **MANAGED_CHECKPOINTS,
+    "test_post_quantum_ingress": {
+        **GO_TLS_CASES,
+        **PEER_CASES,
+    },
+    "test_standby": {
+        "test_standby_requires_hybrid_tls_with_private_ca": (
+            "hybrid",
+            "hybrid-mldsa87",
+        ),
+    },
+    "test_local_s3_transport": {"test_local_strict_s3_transport": (None,)},
+    "test_lake_sql": {
+        "test_lake_kms_mount_reuses_authenticated_unwrap": ("https", "strict-pq"),
+        "test_lake_cache_kms_rotation": tuple(
+            f"{cache}-{transport}"
+            for cache in ("encrypted-cache", "raft-cache", "quepaxa-cache")
+            for transport in ("https", "strict-pq")
+        ),
+        "test_protected_lake_index_survives_rewrap_and_cold_restart": (
+            "protected",
+            "encrypted-cache",
+            "raft",
+            "raft-cache",
+            "quepaxa-cache",
+            "quepaxa",
+            "plaintext-upgrade",
+            "released-upgrade",
+        ),
+    },
+}
+SIGNED_SERVER = {
+    **SERVER,
+    "test_hosted_backup_signers": {
+        "test_hosted_native_backup_round_trips_with_two_signatures": (
+            "data",
+            "metadata",
+        ),
+    },
+}
+ARCHIVE = {
+    "test_kms_encryption": {
+        "test_packaged_kms_strict_pq_archive_cold_recovery": ("strict_pq",),
+    }
+}
+
+SDK_RECOVERY = {
+    "test_kms_encryption": {
+        **ARCHIVE["test_kms_encryption"],
+        "test_sdk_default_kms_hybrid_transport": (
+            "default_mlkem768",
+            "default_mlkem1024",
+        ),
+        "test_kms_requires_hybrid_before_sending_keys": ("tls12",),
+        "test_sdk_strict_pq_archive_cold_recovery": ("strict_pq",),
+        "test_sdk_strict_pq_directory_recovery": ("strict_pq",),
+        "test_sdk_strict_pq_directory_rewrap": ("strict_pq",),
+        "test_sdk_strict_pq_retained_field_rotation": ("strict_pq",),
+        "test_sdk_strict_pq_field_rewrap_revocation": (
+            "document-strict_pq",
+            "relational-strict_pq",
+        ),
+        "test_sdk_strict_pq_resume_plaintext_migration": (
+            "staged-strict_pq",
+            "installed-strict_pq",
+        ),
+        "test_sdk_strict_pq_resume_released_migration": (
+            "document-strict_pq",
+            "relational-strict_pq",
+        ),
+        "test_sdk_strict_pq_managed_rewrap": (
+            "before-copy-strict_pq",
+            "staged-strict_pq",
+            "cancel-staged-strict_pq",
+            "published-strict_pq",
+        ),
+    },
+}
+
+
+def expected_cases(matrix):
+    return {
+        f"{module}.py::{test}" + (f"[{param}]" if param is not None else "")
+        for module, tests in matrix.items()
+        for test, params in tests.items()
+        for param in params
+    }
+
+
+CUTOVER_CASE = (
+    "test_hosted_backup_signers.py::"
+    "test_hosted_native_backup_round_trips_with_two_signatures[metadata]"
+)
+CUTOVER_METRICS = (
+    "key_rotation_to_publication_seconds",
+    "key_rotation_to_verified_restore_seconds",
+    "aes_restore_to_verified_read_seconds",
+    "detached_restart_to_verified_reads_seconds",
+)
+
+
+TENANT_INCREMENTAL_CASE = (
+    "test_tenant_failover.py::test_encrypted_tenant_streamed_snapshot[incremental]"
+)
+TENANT_COLD = {
+    "inventory_members": 4,
+    "admitted_members": 1,
+    "admitted_end_after": 2,
+    "restarted_processes": 6,
+    "remounts": 1,
+    "readback_rows": 138,
+    "source_status": 403,
+}
+TENANT_FLEET_CASE = "test_tenant_failover.py::test_retained_tenant_fleet_recovery"
+TENANT_GENERATIONS = ("chain", "merged", "rotated")
+TENANT_FLEET_COLD = {
+    f"{ref}_{key}": value
+    for ref in TENANT_GENERATIONS
+    for key, value in dict(
+        TENANT_COLD, admitted_members=2 if ref == "chain" else 1, remounts=0
+    ).items()
+}
+TENANT_VOLUME_CASES = expected_cases(FOCUSED[TENANT_VOLUME_FOCUS])
+TENANT_CHAIN_CASES = {
+    f"test_tenant_failover.py::test_protected_tenant_chain_receipt[{route}]": endpoints
+    for route, endpoints in TENANT_STORAGE_ROUTES.items()
+}
+TENANT_STORAGE_CASES = TENANT_CHAIN_CASES | {
+    f"test_tenant_failover.py::test_{mode}_tenant_streamed_snapshot[{route}]": endpoints
+    for mode in ("protected", "mounted")
+    for route, endpoints in TENANT_STORAGE_ROUTES.items()
+}
+TENANT_LARGE_CASE = (
+    "test_tenant_failover.py::test_encrypted_tenant_streamed_snapshot[large]"
+)
+TENANT_PHASES = (
+    "export",
+    "interrupt",
+    "checkpoint_1",
+    "checkpoint_2",
+    "checkpoint_3",
+    "resume",
+    "verify",
+)
+# This drill writes 64 rows per frame. Its final frame contains one row.
+# Require the observed durable position after each separate voter restart,
+# then a matching readback count from the destination export.
+TENANT_EXPECTED = {
+    phase: {"verified_source_pin": 1, "source_status": 403}
+    for phase in TENANT_PHASES
+    if phase != "export"
+}
+for _voter in range(1, 4):
+    TENANT_EXPECTED[f"checkpoint_{_voter}"].update(committed_rows=4096, log_head=64)
+TENANT_EXPECTED["verify"].update(committed_rows=8193, log_head=129, readback_rows=8193)
+TENANT_METRICS = {
+    f"tenant_{phase}_{field}": (phase, field)
+    for phase in TENANT_PHASES
+    for field in (
+        "elapsed_ns",
+        "peak_rss_bytes",
+        "allocated_bytes",
+        "gc_cycles",
+        *TENANT_EXPECTED.get(phase, {}),
+    )
+}
+
+
+SESSION_BACKENDS = {
+    f"test_backup_restore.py::test_encrypted_{backend}_session_expiry": backend
+    for backend in ("raft", "quepaxa")
+}
+
+
+CONTINUITY_BACKENDS = {
+    f"test_backup_restore.py::{case}": backend
+    for case, backend in CONTINUITY_CASES.items()
+}
+
+
+RELAY_CASE = "test_post_quantum_ingress.py::test_strict_tls_relay_verifies_both_http_and_pgwire_hops"
+RELAY_ALLOWED = (
+    "valid",
+    "mutual",
+    "overlap-old",
+    "overlap-new",
+    "successor-only",
+    "edge-overlap-old",
+    "edge-overlap-new",
+    "edge-successor-only",
+    "edge-drained",
+)
+RELAY_DENIED = (
+    "retired-issuer",
+    "wrong-host",
+    "wrong-ca",
+    "weaker-group",
+    "classical-group",
+    "classical-signature",
+)
+
+
+def relay_measurements(case, name):
+    # Each property is a complete HAProxy session. Never combine a frontend
+    # from one connection with a backend observed on another.
+    profiles = (*RELAY_ALLOWED, *RELAY_DENIED)
+    sessions = {}
+    for prop in case.findall("./properties/property"):
+        key = prop.get("name", "")
+        if not key.startswith("relay_session."):
+            continue
+        _, profile, channel = key.split(".")
+        if (
+            name != RELAY_CASE
+            or profile not in profiles
+            or channel not in ("api", "pgwire")
+            or channel in sessions.setdefault(profile, {})
+        ):
+            raise ValueError(f"unexpected or duplicate relay session: {key}")
+        fields = prop.get("value", "").split()
+        if len(fields) != 11 or fields[:3] != ["relay", channel + "~", channel]:
+            raise ValueError(f"invalid relay session: {key}")
+        (
+            tls,
+            group,
+            upstream_tls,
+            upstream_group,
+            sent,
+            termination,
+            cipher,
+            upstream_cipher,
+        ) = fields[3:]
+        if (
+            tls != "TLSv1.3"
+            or group.upper() != "SECP384R1MLKEM1024"
+            or cipher != "TLS_AES_256_GCM_SHA384"
+        ):
+            raise ValueError(f"invalid relay frontend: {key}")
+        observation = {"frontend": dict(protocol=tls, group=group, cipher=cipher)}
+        if profile in RELAY_ALLOWED:
+            if (
+                upstream_tls != tls
+                or upstream_group.upper() != group.upper()
+                or upstream_cipher != cipher
+                or not sent.isascii()
+                or not sent.isdecimal()
+                or len(sent) > 20
+                or int(sent) <= 0
+            ):
+                raise ValueError(f"invalid relay upstream: {key}")
+            observation["upstream"] = dict(
+                protocol=upstream_tls, group=upstream_group, cipher=upstream_cipher
+            )
+        else:
+            # Failed certificate checks can still log a cipher. Never report
+            # attempted parameters as a successfully negotiated upstream.
+            if sent != "0" or termination != "SC":
+                raise ValueError(f"missing relay upstream rejection: {key}")
+            observation["upstream"] = {"rejected": True}
+        observation["response_bytes"] = int(sent)
+        sessions[profile][channel] = observation
+    if name != RELAY_CASE:
+        return {}
+    if any(
+        sessions.get(profile, {}).keys() != {"api", "pgwire"} for profile in profiles
+    ):
+        raise ValueError("missing relay sessions")
+    return {"relay_sessions": sessions}
+
+
+def session_measurements(case, name):
+    continuity = name in CONTINUITY_BACKENDS
+    backend = (
+        CONTINUITY_BACKENDS.get(name) if continuity else SESSION_BACKENDS.get(name)
+    )
+    fields = {
+        "original_voter",
+        "admitting_voter",
+        "initial_denial_ns",
+        "restart_denial_ns",
+        "poll_start_ns",
+        "admitted_ns",
+        "quota_denials",
+        "probe",
+    }
+    second_field = None
+    if backend == "quepaxa" or continuity:
+        second_field = (
+            "fresh_admitted_ns" if backend == "quepaxa" else "persistent_admitted_ns"
+        )
+        fields.update(("second_poll_start_ns", second_field, "second_quota_denials"))
+    observed = {}
+    for prop in case.findall("./properties/property"):
+        key = prop.get("name", "")
+        if not key.startswith("session_expiry_"):
+            continue
+        field = key.removeprefix("session_expiry_")
+        if not backend or field not in fields or field in observed:
+            raise ValueError(f"unexpected session expiry measurement: {key}")
+        raw = prop.get("value", "")
+        if field == "probe":
+            if raw != ("fresh" if backend == "raft" or continuity else "persistent"):
+                raise ValueError("incorrect session expiry probe")
+            observed[field] = raw
+        elif raw.isascii() and raw.isdecimal() and len(raw) <= 20 and raw[0] != "0":
+            observed[field] = int(raw)
+        else:
+            raise ValueError(f"invalid session expiry measurement: {key}")
+    if not backend:
+        return {}
+    if observed.keys() != fields:
+        raise ValueError(f"missing session expiry measurements for {backend}")
+    voters = {observed["original_voter"], observed["admitting_voter"]}
+    admitted = observed["admitted_ns"]
+    start = observed["poll_start_ns"]
+    deadline = 150_000_000_000
+    if (
+        len(voters) != 2
+        or not voters <= {1, 2, 3}
+        or observed["quota_denials"] < 2
+        or not observed["initial_denial_ns"]
+        < observed["restart_denial_ns"]
+        <= start
+        < admitted
+        or admitted < 60_000_000_000
+        or admitted - start > deadline
+    ):
+        raise ValueError(f"inconsistent session expiry measurements for {backend}")
+    if second_field:
+        second = observed[second_field]
+        second_start = observed["second_poll_start_ns"]
+        if (
+            not admitted < second_start < second
+            or second - admitted < 60_000_000_000
+            or second - second_start > 90_000_000_000
+        ):
+            raise ValueError("inconsistent session expiry rollback interval")
+    if continuity:
+        if backend == "quepaxa" and observed["quota_denials"] <= 2:
+            raise ValueError("missing session expiry reconnect attempts")
+        return {f"{backend}_session_continuity": observed}
+    return {f"{backend}_session_expiry": observed}
+
+
+def recovery_timings(case, name):
+    timings = session_measurements(case, name)
+    route = TENANT_STORAGE_CASES.get(name)
+    cold = TENANT_COLD if name == TENANT_INCREMENTAL_CASE else None
+    if name == TENANT_FLEET_CASE:
+        cold = TENANT_FLEET_COLD
+    if route:
+        source, target = route
+        cold = {
+            **TENANT_COLD,
+            "admitted_members": 2 if name in TENANT_CHAIN_CASES else 1,
+            "remounts": 0,
+            "migrated_base_rows": 9 if source != target else 0,
+            f"source_{source}_stores": 42,
+            f"target_{target}_stores": 42,
+            f"source_{source}_catalog_stores": 6,
+            f"target_{target}_catalog_stores": 6,
+        }
+        if name in TENANT_VOLUME_CASES:
+            cold.update(
+                remounts=1,
+                source_detached=1,
+                archive_remounts=2,
+                rewrapped_primary_stores=21,
+                verified_successor_envelopes=21,
+            )
+    measurements = {}
+    for prop in case.findall("./properties/property"):
+        key = prop.get("name")
+        if cold and key and key.startswith("tenant_cold_"):
+            field = key.removeprefix("tenant_cold_")
+            if (
+                field not in cold
+                or field in measurements
+                or prop.get("value") != str(cold[field])
+            ):
+                raise ValueError(f"invalid tenant measurement: {key}")
+            measurements[field] = cold[field]
+            continue
+        if key and key.startswith("tenant_"):
+            if (
+                name != TENANT_LARGE_CASE
+                or key not in TENANT_METRICS
+                or key in measurements
+            ):
+                raise ValueError(f"misplaced or repeated tenant measurement: {key}")
+            phase, field = TENANT_METRICS[key]
+            expected = TENANT_EXPECTED.get(phase, {}).get(field)
+            raw = prop.get("value", "")
+            if (
+                not raw.isascii()
+                or not raw.isdecimal()
+                or len(raw) > 20
+                or (int(raw) == 0 and not key.endswith("_gc_cycles"))
+                or (expected is not None and raw != str(expected))
+            ):
+                raise ValueError(f"invalid tenant measurement: {key}")
+            measurements[key] = int(raw)
+            continue
+        if key not in CUTOVER_METRICS:
+            continue
+        if name != CUTOVER_CASE or key in timings:
+            raise ValueError(f"misplaced or repeated recovery measurement: {key}")
+        seconds = float(prop.get("value", "nan"))
+        if not math.isfinite(seconds) or seconds <= 0:
+            raise ValueError(f"invalid recovery measurement: {key}")
+        timings[key] = seconds
+    if cold:
+        if measurements.keys() != cold.keys():
+            raise ValueError("missing tenant measurements for cold recovery")
+        if route:
+            return {f"{source}_to_{target}_tenant_recovery": measurements}
+        if name == TENANT_FLEET_CASE:
+            return {
+                "tenant_fleet_recovery": {
+                    ref: {k: measurements[f"{ref}_{k}"] for k in TENANT_COLD}
+                    for ref in TENANT_GENERATIONS
+                }
+            }
+        return {"tenant_cold_recovery": measurements}
+    if name == TENANT_LARGE_CASE:
+        if missing := TENANT_METRICS.keys() - measurements.keys():
+            raise ValueError(f"missing tenant measurements: {sorted(missing)}")
+        phases = {phase: {} for phase in TENANT_PHASES}
+        for key, (phase, field) in TENANT_METRICS.items():
+            phases[phase][field] = measurements[key]
+        return {"tenant_restore": phases}
+    if name == CUTOVER_CASE:
+        if missing := set(CUTOVER_METRICS) - timings.keys():
+            raise ValueError(f"missing recovery measurements: {sorted(missing)}")
+        # Independently rounded millisecond intervals can overlap by 1 ms.
+        elapsed = timings["key_rotation_to_verified_restore_seconds"]
+        measured = (
+            timings["key_rotation_to_publication_seconds"]
+            + timings["aes_restore_to_verified_read_seconds"]
+        )
+        if measured > math.nextafter(elapsed + 0.001, math.inf):
+            raise ValueError("inconsistent recovery measurement intervals")
+    return timings
+
+
+def volume_profile():
+    if sys.platform == "darwin":
+        return "apfs"
+    if sys.platform == "linux":
+        return "luks2-ext4"
+    raise ValueError("volume qualification requires macOS or Linux")
+
+
+def issuer_measurements(case, name):
+    properties = [
+        (item.get("name"), item.get("value"))
+        for item in case.findall("./properties/property")
+        if item.get("name", "").startswith("issuer_")
+    ]
+    if name not in ISSUER_TESTS:
+        if properties:
+            raise ValueError("unexpected issuer evidence")
+        return None
+    variant = ISSUER_TESTS[name]
+    mode, policy, group, leaf, accepted = ISSUER_VARIANTS[variant]
+    result = {"mode": mode, "policy": policy, "fixture_leaf": leaf}
+    if not accepted:
+        reason = "signature" if leaf == "classical" else "group"
+        if properties != [
+            ("issuer_rejection", f"{mode} {policy} {group} {leaf} {reason}")
+        ]:
+            raise ValueError(f"invalid issuer handshake rejection: {variant}")
+        return {**result, "rejected_offer": group, "reason": reason}
+    routes = ["discovery", "jwks"] if mode == "discovery" else ["jwks"]
+    if len(properties) != 2 * len(routes):
+        raise ValueError(f"incomplete issuer rotation: {variant}")
+    sessions = []
+    for route, (key, value) in zip(routes * 2, properties, strict=True):
+        phase = "initial" if len(sessions) < len(routes) else "rotated"
+        prefix = f"{mode} {phase} {policy} {leaf} GET {route} TLS 1.3 {group} "
+        cipher = (value or "").removeprefix(prefix)
+        if (
+            key != "issuer_session"
+            or value != prefix + cipher
+            or cipher
+            not in {
+                "TLS_AES_128_GCM_SHA256",
+                "TLS_AES_256_GCM_SHA384",
+                "TLS_CHACHA20_POLY1305_SHA256",
+            }
+        ):
+            raise ValueError(f"invalid issuer session: {variant}")
+        sessions.append(
+            {"route": route, "protocol": "TLSv1.3", "group": group, "cipher": cipher}
+        )
+    return {
+        **result,
+        "initial": sessions[: len(routes)],
+        "rotated": sessions[len(routes) :],
+    }
+
+
+def verify_results(path, matrix, *, require_volume=False):
+    expected = expected_cases(matrix)
+    archive_marker = "encrypted_archive_destination_remount"
+    checkpoint_marker = "encrypted_checkpoint_volume"
+    standby_marker = "encrypted_standby_verifier_remount"
+    marker = None
+    if matrix == FOCUSED[NATIVE_FOCUS]:
+        marker = archive_marker
+    elif matrix in (FOCUSED[STANDBY_FOCUS], FOCUSED[STANDBY_UPGRADE_FOCUS]):
+        marker = standby_marker
+    elif require_volume or matrix in (
+        FOCUSED[RAFT_UPGRADE_FOCUS],
+        FOCUSED[DERIVED_FOCUS],
+        FOCUSED[ROTATION_FOCUS],
+        FOCUSED[REPLICA_FOCUS],
+        FOCUSED[SESSION_FOCUS],
+        FOCUSED[CONTINUITY_FOCUS],
+        FOCUSED[TENANT_FOCUS],
+        FOCUSED[TENANT_VOLUME_FOCUS],
+        FOCUSED[OWNER_FOCUS],
+        FOCUSED[PEER_DISK_FOCUS],
+    ):
+        marker = checkpoint_marker
+    seen = set()
+    timings = {}
+    for case in ET.parse(path).iter("testcase"):
+        name = f"{case.get('classname')}.py::{case.get('name')}"
+        if name not in expected or name in seen:
+            raise ValueError(f"unexpected or repeated test: {name}")
+        if any(case.find(tag) is not None for tag in ("failure", "error", "skipped")):
+            raise ValueError(f"required test did not pass: {name}")
+        if matrix in (FOCUSED[RAFT_DERIVED_FOCUS], FOCUSED[QUEPAXA_DERIVED_FOCUS]):
+            consensus = "Raft" if matrix == FOCUSED[RAFT_DERIVED_FOCUS] else "QuePaxa"
+            checks = [
+                (prop.get("name"), prop.get("value"))
+                for prop in case.findall("./properties/property")
+                if prop.get("name")
+                in ("raft_derived_storage", "quepaxa_derived_storage")
+            ]
+            if checks != [
+                (f"{consensus.lower()}_derived_storage", "authenticated-and-scanned")
+            ]:
+                raise ValueError(
+                    f"missing or invalid {consensus} storage evidence: {name}"
+                )
+        if marker:
+            markers = [
+                (prop.get("name"), prop.get("value"))
+                for prop in case.findall("./properties/property")
+                if prop.get("name")
+                in (archive_marker, checkpoint_marker, standby_marker)
+            ]
+            if markers != [(marker, volume_profile())]:
+                raise ValueError(
+                    f"missing or invalid encrypted volume evidence: {name}"
+                )
+        if matrix == FOCUSED[PEER_DISK_FOCUS]:
+            # Each of three voters has a session store and apply root plus
+            # primary, change journal, WAL and apply store per shard.
+            # QuePaxa also rotates the catalog WAL and projection on each voter.
+            backend, stores = (
+                ("raft", 42) if "::test_data_raft_" in name else ("quepaxa", 24)
+            )
+            receipts = [
+                prop.get("value")
+                for prop in case.findall("./properties/property")
+                if prop.get("name") == "peer_recovery"
+            ]
+            if receipts != [f"{backend}:{stores}"]:
+                raise ValueError(f"missing or invalid peer recovery evidence: {name}")
+            timings.setdefault("peer_recovery", {})[name] = {
+                "backend": backend,
+                "verified_directories": stores,
+            }
+        receipts = [
+            prop.get("value")
+            for prop in case.findall("./properties/property")
+            if prop.get("name") == "commit_disconnect"
+        ]
+        rotations = [
+            (prop.get("name"), prop.get("value"))
+            for prop in case.findall("./properties/property")
+            if prop.get("name") in CATALOG_CASES.values()
+        ]
+        if name in CATALOG_CASES or rotations:
+            expected_key = CATALOG_CASES.get(name)
+            backend = "Raft" if name == RAFT_CATALOG_CASE else "QuePaxa"
+            if (
+                len(rotations) != 1
+                or rotations[0][0] != expected_key
+                or not rotations[0][1]
+            ):
+                raise ValueError(
+                    f"missing or misplaced {backend} catalog rotation evidence"
+                )
+            steps = json.loads(rotations[0][1])
+            if (
+                not isinstance(steps, list)
+                or len(steps) != 3
+                or any(
+                    not isinstance(step, list)
+                    or len(step) != 2
+                    or any(type(n) is not int or not 0 < n < 2**64 for n in step)
+                    for step in steps
+                )
+                or {node for node, _ in steps} != {1, 2, 3}
+                or not steps[0][1] < steps[1][1] < steps[2][1]
+            ):
+                raise ValueError(f"invalid {backend} catalog rotation evidence")
+            timings[expected_key] = [
+                {"voter": node, "applied_through": cut} for node, cut in steps
+            ]
+        if name in DISCONNECT_CASES or receipts:
+            backend = DISCONNECT_CASES.get(name)
+            valid = {
+                f"{backend}:{issuer}:{successor}:6": (issuer, successor)
+                for issuer in range(1, 4)
+                for successor in range(1, 4)
+                if issuer != successor
+            }
+            if not backend or len(receipts) != 1 or receipts[0] not in valid:
+                raise ValueError(f"invalid commit disconnect evidence: {name}")
+            issuer, successor = valid[receipts[0]]
+            timings.setdefault("commit_disconnect", {})[backend] = {
+                "issuer": issuer,
+                "successor": successor,
+                "verified_directories": 6,
+            }
+        if matrix == FOCUSED[RANKED_FOCUS]:
+            engine = name.rsplit("[", 1)[1].removesuffix("]")
+            checks = [
+                prop.get("value")
+                for prop in case.findall("./properties/property")
+                if prop.get("name") == "ranked_revocation"
+            ]
+            if checks != ["rerank-regrant", "embedding-regrant", RANKED_PROOFS[engine]]:
+                raise ValueError(f"invalid ranked revocation evidence: {name}")
+            timings.setdefault("ranked_revocation", {})[engine] = checks
+        if issuer := issuer_measurements(case, name):
+            timings.setdefault("issuer_tls", {})[ISSUER_TESTS[name]] = issuer
+        timings.update(relay_measurements(case, name))
+        timings.update(recovery_timings(case, name))
+        seen.add(name)
+    if missing := expected - seen:
+        raise ValueError(f"missing required tests: {sorted(missing)}")
+    return sorted(seen), timings
+
+
+def fingerprint(path):
+    pins = pin_file(path)
+    return pins[-1][1], digest_pinned(pins)
+
+
+def run_suite(directory, matrix, env):
+    selectors = [
+        f"{module}.py::{test}" for module, tests in matrix.items() for test in tests
+    ]
+    # Collect the entire fixture variant, including future operators.
+    # An unaccounted case must fail the exact evidence inventory.
+    for focus, backend in DERIVED_BACKENDS.items():
+        if matrix == FOCUSED[focus]:
+            selectors = ["test_context_sources_auth.py", "-k", backend]
+            break
+    with tempfile.TemporaryDirectory() as tmp:
+        report = Path(tmp) / "results.xml"
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-q",
+                "-rs",
+                "--tb=short",
+                "--rootdir=.",
+                # Qualification also runs with a read-only source mount.
+                "-p",
+                "no:cacheprovider",
+                # Signed recovery cases attach evidence with record_property.
+                "-o",
+                "junit_family=xunit1",
+                f"--junitxml={report}",
+                *selectors,
+            ],
+            cwd=directory,
+            env={**env, "ANTFLY_E2E_DURATION_FILE": str(Path(tmp) / "durations.json")},
+            stdout=sys.stderr,
+            check=True,
+        )
+        return verify_results(
+            report,
+            matrix,
+            require_volume=env.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") == "1",
+        )
+
+
+def local_environment(tools, required):
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(
+            (
+                "ANTFLY_",
+                "AWS_",
+                "AZURE_",
+                "GCE_",
+                "MINIO_",
+                "OBJECTSTORE_",
+                "PYTEST_",
+                "GOOGLE_",
+                "CLOUDSDK_",
+                "GCS_",
+            )
+        )
+    }
+    for name, setting in required:
+        executable = shutil.which(os.environ.get(setting, name) if setting else name)
+        if not executable:
+            raise ValueError(f"missing executable: {name}")
+        tools[name] = Path(executable).resolve()
+        if setting:
+            env[setting] = str(tools[name])
+    env.update(
+        NO_PROXY="localhost,127.0.0.1,::1",
+        no_proxy="localhost,127.0.0.1,::1",
+    )
+    if "managed_raft_driver" in tools:
+        env["ANTFLY_MANAGED_RAFT_TEST_BIN"] = str(tools["managed_raft_driver"])
+    else:
+        env.update(ANTFLY_BIN=str(tools["antfly"]), ANTFLY_BINARY=str(tools["antfly"]))
+    return env
+
+
+def report_run(scope, tools, builds, started, cases, timings):
+    for name, path in tools.items():
+        if file_generation(path.stat()) != builds[name][0]:
+            raise ValueError(f"executable changed during qualification: {name}")
+    report = {
+        "version": 1,
+        "scope": scope,
+        "started_at": started.isoformat(),
+        "finished_at": datetime.now(UTC).isoformat(),
+        "sha256": {name: digest for name, (_, digest) in builds.items()},
+        "passed": cases,
+    }
+    signed = {k: timings[k] for k in CUTOVER_METRICS if k in timings}
+    if signed:
+        report["signed_recovery"] = signed
+    report.update({k: v for k, v in timings.items() if k not in CUTOVER_METRICS})
+    return report
+
+
+def check_released_writer(builds, released_sha256):
+    if builds["antfly"][1] == builds["released"][1]:
+        raise ValueError("released writer is a copy of the candidate")
+    if builds["released"][1] != released_sha256:
+        raise ValueError("released writer does not match the pinned SHA-256")
+
+
+def qualify_focused(binary, focus, *, released=None, released_sha256=None, proxy=None):
+    matrix = FOCUSED[focus]
+    # The snapshot host is linked into the test driver. No server CLI is run.
+    target = "managed_raft_driver" if focus == SNAPSHOT_FOCUS else "antfly"
+    tools = {target: binary.resolve(strict=True)}
+    if focus in RELEASE_FOCUSES:
+        if not released or not released_sha256:
+            raise ValueError("upgrade requires --released and --released-sha256")
+        tools["released"] = released.resolve(strict=True)
+    elif released is not None or released_sha256 is not None:
+        raise ValueError("unexpected released writer for this focus")
+    tls = focus in (
+        "managed-checkpoints",
+        "managed-encrypted-checkpoints",
+        SNAPSHOT_FOCUS,
+        PEER_FOCUS,
+        PEER_DISK_FOCUS,
+    )
+    required = TLS_TOOLS if tls else ()
+    if focus in (
+        TENANT_FOCUS,
+        TENANT_STORAGE_FOCUS,
+        TENANT_CHAIN_FOCUS,
+        TENANT_FLEET_FOCUS,
+        TENANT_VOLUME_FOCUS,
+    ):
+        if not os.environ.get("ANTFLY_TENANT_SDK_PROBE"):
+            raise ValueError("set ANTFLY_TENANT_SDK_PROBE to the Go tenant probe")
+        required = (("tenant_sdk", "ANTFLY_TENANT_SDK_PROBE"),)
+    if focus == GO_TLS_FOCUS:
+        if not os.environ.get("ANTFLY_GO_TLS_PROBE"):
+            raise ValueError("set ANTFLY_GO_TLS_PROBE to the Go TLS probe")
+        required = (
+            *TLS_TOOLS,
+            ("psql", "ANTFLY_PSQL"),
+            ("go_tls", "ANTFLY_GO_TLS_PROBE"),
+        )
+    if focus == RANKED_FOCUS:
+        required = (("go", "ANTFLY_ISSUER_GO"),)
+    if focus == ISSUER_FOCUS:
+        tools["proxy"] = (proxy or OUT / "s3-tls-proxy").resolve(strict=True)
+        required = (("go", "ANTFLY_ISSUER_GO"), ("openssl", "ANTFLY_PQ_OPENSSL"))
+    elif proxy is not None:
+        raise ValueError("unexpected proxy for this focus")
+    env = local_environment(tools, required)
+    if focus == ISSUER_FOCUS:
+        env["ANTFLY_ISSUER_PROXY"] = str(tools["proxy"])
+    if focus in (
+        REPLICA_FOCUS,
+        SESSION_FOCUS,
+        CONTINUITY_FOCUS,
+        NATIVE_FOCUS,
+        PEER_FOCUS,
+        PEER_DISK_FOCUS,
+        OWNER_FOCUS,
+        QUEPAXA_DERIVED_FOCUS,
+        TENANT_STORAGE_FOCUS,
+        TENANT_CHAIN_FOCUS,
+        TENANT_FLEET_FOCUS,
+        TENANT_VOLUME_FOCUS,
+    ):
+        env["ANTFLY_E2E_QUEPAXA"] = "1"
+    if focus in VOLUME_FOCUSES:
+        env["ANTFLY_QUALIFY_ENCRYPTED_VOLUMES"] = "1"
+    builds = {name: fingerprint(path) for name, path in tools.items()}
+    if focus in RELEASE_FOCUSES:
+        check_released_writer(builds, released_sha256)
+        env.update(
+            ANTFLY_RELEASED_RAFT_BIN=str(tools["released"]),
+            ANTFLY_RELEASED_RAFT_SHA256=released_sha256,
+        )
+    started = datetime.now(UTC)
+    cases, timings = run_suite(E2E, matrix, env)
+    report = report_run(
+        f"local-loopback/{focus}", tools, builds, started, cases, timings
+    )
+    if focus in VOLUME_FOCUSES:
+        report["volume_recovery"] = {
+            "profile": volume_profile(),
+            "kernel": platform.release(),
+            "architecture": platform.machine(),
+            "verified_cases": len(cases),
+        }
+        if focus in (
+            NATIVE_FOCUS,
+            STANDBY_FOCUS,
+            STANDBY_UPGRADE_FOCUS,
+            PEER_DISK_FOCUS,
+        ):
+            report["volume_recovery"]["verified_remounts"] = len(cases)
+        elif focus == TENANT_VOLUME_FOCUS:
+            observations = [
+                report[f"{source}_to_{target}_tenant_recovery"]
+                for source, target in TENANT_STORAGE_ROUTES.values()
+            ]
+            destination = sum(row["remounts"] for row in observations)
+            archive = sum(row["archive_remounts"] for row in observations)
+            report["volume_recovery"].update(
+                verified_remounts=destination + archive,
+                verified_destination_remounts=destination,
+                verified_archive_remounts=archive,
+            )
+    return report
+
+
+def qualify(
+    binary,
+    released,
+    proxy,
+    released_sha256,
+    *,
+    openssl_library=None,
+    embedded_library=None,
+):
+    tools = {
+        "antfly": binary.resolve(),
+        "released": released.resolve(),
+        "proxy": proxy.resolve(),
+    }
+    if tools["antfly"].samefile(tools["released"]):
+        raise ValueError("released plaintext writer must differ from candidate")
+    env = local_environment(
+        tools,
+        (
+            *TLS_TOOLS,
+            ("go", "ANTFLY_ISSUER_GO"),
+            ("psql", "ANTFLY_PSQL"),
+            ("minio", None),
+            ("aws", None),
+        ),
+    )
+    env.update(
+        ANTFLY_RELEASED_LAKE_BIN=str(tools["released"]),
+        ANTFLY_E2E_QUEPAXA="1",
+        ANTFLY_S3_TEST_TLS_PROXY=str(tools["proxy"]),
+        ANTFLY_ISSUER_PROXY=str(tools["proxy"]),
+        ANTFLY_KMS_TEST_TLS_PROXY=str(tools["proxy"]),
+    )
+    server_matrix = SERVER
+    if openssl_library is not None:
+        tools["libcrypto"] = openssl_library.resolve(strict=True)
+        env["ANTFLY_PQ_OPENSSL_LIBRARY"] = str(tools["libcrypto"])
+        server_matrix = SIGNED_SERVER
+    embedded_matrix = ARCHIVE
+    if embedded_library is not None:
+        tools["embedded"] = embedded_library.resolve(strict=True)
+        embedded_matrix = SDK_RECOVERY
+    builds = {name: fingerprint(path) for name, path in tools.items()}
+    check_released_writer(builds, released_sha256)
+    started = datetime.now(UTC)
+    # These projects have different conftest modules and must run separately.
+    cases, timings = run_suite(E2E, server_matrix, env)
+    embedded_env = env.copy()
+    if embedded_library is not None:
+        embedded_env.update(
+            ANTFLY_LIBRARY=str(tools["embedded"]),
+            ANTFLY_LITE_REQUIRE_LIBRARY="1",
+            PYTHONPATH=str(EMBEDDED.parent / "src"),
+        )
+    embedded_cases, _ = run_suite(EMBEDDED, embedded_matrix, embedded_env)
+    return report_run(
+        "local-loopback", tools, builds, started, cases + embedded_cases, timings
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--binary",
+        type=Path,
+        help="Path to managed-raft-recovery-tests for managed-snapshot-tls, otherwise antfly",
+    )
+    parser.add_argument(
+        "--focus", choices=sorted(FOCUSED), help="Run a scoped local check only"
+    )
+    parser.add_argument("--proxy", type=Path)
+    parser.add_argument("--released", type=Path)
+    parser.add_argument(
+        "--released-sha256",
+        help="Trusted digest of the extracted plaintext writer",
+    )
+    parser.add_argument(
+        "--openssl-library",
+        type=Path,
+        help="Require both signed native recovery cases using this OpenSSL 3.5+ libcrypto",
+    )
+    parser.add_argument(
+        "--embedded-library",
+        type=Path,
+        help="Require strict KMS recovery and rotation through this native Python SDK library",
+    )
+    args = parser.parse_args()
+    if args.binary is None:
+        name = (
+            "managed-raft-recovery-tests" if args.focus == SNAPSHOT_FOCUS else "antfly"
+        )
+        args.binary = OUT / "bin" / name
+    try:
+        if args.focus:
+            if any(
+                (
+                    args.proxy and args.focus != ISSUER_FOCUS,
+                    args.openssl_library,
+                    args.embedded_library,
+                )
+            ):
+                parser.error("focused checks cannot qualify full-suite inputs")
+            writer = {"proxy": args.proxy} if args.focus == ISSUER_FOCUS else {}
+            if args.focus in RELEASE_FOCUSES:
+                if not args.released or not args.released_sha256:
+                    parser.error("upgrade requires --released and --released-sha256")
+                writer = {
+                    "released": args.released,
+                    "released_sha256": args.released_sha256,
+                }
+            elif args.released is not None or args.released_sha256 is not None:
+                parser.error("unexpected released writer for this focus")
+            report = qualify_focused(args.binary, args.focus, **writer)
+        else:
+            if not args.released or not args.released_sha256:
+                parser.error(
+                    "full qualification requires --released and --released-sha256"
+                )
+            report = qualify(
+                args.binary,
+                args.released,
+                args.proxy or OUT / "s3-tls-proxy",
+                args.released_sha256,
+                openssl_library=args.openssl_library,
+                embedded_library=args.embedded_library,
+            )
+    except (OSError, ValueError, ET.ParseError, subprocess.CalledProcessError) as exc:
+        parser.exit(1, f"Local qualification failed: {exc}\n")
+    print(json.dumps(report, indent=2))
+
+
+if __name__ == "__main__":
+    main()

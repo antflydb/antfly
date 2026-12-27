@@ -260,6 +260,8 @@ pub const ProviderAttachmentRef = extern struct {
 /// appears in both channels so the host rejects a torn call before borrowing
 /// memory.
 pub const ReadEncodedImagesRequest = struct {
+    // Older callers omit the task and always request transcription.
+    task: enum { read, detect } = .read,
     model: []const u8,
     image_count: usize,
     prompt: ?[]const u8 = null,

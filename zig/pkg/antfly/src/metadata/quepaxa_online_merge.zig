@@ -19,7 +19,7 @@ const driver = @import("online_merge_driver.zig");
 const online = @import("online_merge.zig");
 const transitions = @import("transition_state.zig");
 const metadata = @import("table_manager.zig");
-const command = @import("storage/raft_apply_store.zig");
+const command = @import("storage/apply_store.zig");
 const catalog = @import("quepaxa_catalog.zig");
 const catalog_http = @import("quepaxa_catalog_http.zig");
 const operation = @import("antfly_local_sources").api_operation;
@@ -27,8 +27,10 @@ const Allocator = std.mem.Allocator;
 const ApiHttpClient = @import("../api/http_client.zig").ApiHttpClient;
 const http = @import("antfly_local_sources").common_http_http_common;
 const api = @import("api.zig");
+const data_protocol = @import("../common/data_raft_protocol.zig");
 
 pub const Routes = driver.Routes;
+const shard_work = @import("quepaxa_shard_work.zig");
 const work_routing = @import("../replication/shard_work_routing.zig");
 pub const WorkToken = work_routing.Token;
 
@@ -77,12 +79,15 @@ pub fn Adapter(comptime Group: type) type {
                     .context = context,
                     .admission = admission,
                     .routes = routes,
+                    .dag_producers = dagProducers,
+                    .history_drain = historyDrain,
                     .admit = admit,
                     .compare_and_set = compareAndSet,
                     .io = io,
                 },
                 .internal_service_secret = self.internal_service_secret,
                 .internal_service_issuer = self.internal_service_issuer,
+                .require_receiver_cutover_receipt = true,
             };
         }
 
@@ -152,12 +157,70 @@ pub fn Adapter(comptime Group: type) type {
             }
         }
 
-        fn publishAdmission(self: *Self, observed: driver.Context, next: online.State) !void {
+        fn dagProducers(ptr: *anyopaque, alloc: Allocator, state: online.State, request: operation.RequestContext) ![]online.DagProducer {
+            const self = owner(ptr);
+            var cut: ?catalog.ReadCut = null;
+            const source = catalog_http.catalogSource(self.group);
+            var snapshot = try catalog_http.captureAdminSnapshot(self.group, request, &cut);
+            defer source.freeAdminSnapshot(&snapshot);
+            const owned = try catalog_http.runCatalogRequest(catalog.ReadCut, self.group, request, Group.readWorkCut, .{ self.group, self.work });
+            if (cut == null or !std.meta.eql(cut.?, owned)) return error.PrefixChanged;
+            return dagProducerRoster(alloc, &snapshot, state);
+        }
+
+        fn historyDrain(ptr: *anyopaque, alloc: Allocator, state: online.State, name: []const u8, uri: []const u8, request: operation.RequestContext) !driver.Catalog.HistoryDrain {
+            const self = owner(ptr);
+            const table_catalog = @import("../api/table_catalog.zig");
+            const source = catalog_http.catalogSource(self.group);
+            var budget = source.budget(request.deadline_ns);
+            budget.io = request.deadline_io;
+            budget.cancellation = request.cancellation;
+            var routing = (try table_catalog.captureTableRouting(alloc, source, name, budget, true)) orelse return error.OnlineMergeRevisionChanged;
+            defer routing.deinit(alloc);
+            const scope = state.scope;
+            const group = scope.fence.owner_group_id;
+            const route = for (routing.ranges) |range| {
+                if (range.group_id == group) break routing.routeForRange(range);
+            } else return error.OnlineMergeRevisionChanged;
+            if (route.identity_namespace.table_id != scope.fence.namespace.table_id or
+                route.identity_namespace.shard_id != scope.fence.namespace.shard_id or
+                route.identity_namespace.range_id != scope.fence.namespace.range_id)
+                return error.OnlineMergeRevisionChanged;
+            const table = for (routing.snapshot.value.tables) |candidate| {
+                if (candidate.table_id == routing.table_id) break candidate;
+            } else return error.OnlineMergeRevisionChanged;
+            const fence = routing.fenceForRoute(route);
+            var client = ApiHttpClient.init(alloc, self.group.peer.transport);
+            _ = client.withInternalServiceAuth(self.internal_service_secret, self.internal_service_issuer);
+            const expected = @import("changefeed_control.zig").tableBinding(table);
+            const qualified = client.fetchGroupHistoryOwner(uri, group, name, .{ .version = 1, .expected_table_binding = expected }, fence, request) catch |err| switch (err) {
+                error.ChangefeedCapabilityUnsupported => return .no_history,
+                else => return err,
+            };
+            const cut = (try client.fetchGroupMergeHistoryCut(uri, group, name, .{
+                .namespace = qualified.owner.namespace,
+                .transition = scope.fence.transition_id,
+                .receiver_group = scope.fence.peer_group_id,
+                .root_generation = qualified.owner.root_generation,
+                .require_completion_drain = true,
+            }, fence, request)) orelse return .unsealed;
+            return if (cut.retirementReady()) .ready else .draining;
+        }
+
+        fn publishAdmission(self: *Self, observed: driver.Context, next: online.State, request: operation.RequestContext) !void {
             const cut = switch (observed.authority) {
                 .raft => return error.NotLeader,
                 .quepaxa => |value| value,
             };
-            const digest = try command.onlineMergeAdmissionDigest(self.group.peer.alloc, observed.record);
+            var arena = std.heap.ArenaAllocator.init(self.group.peer.alloc);
+            defer arena.deinit();
+            // The receiver may have an empty history root. Qualify its
+            // policy while ordinary ordered control writes can still apply.
+            if (!try catalog_http.prepareNativeSourceCheckpointTransfer(self.group, self.work, arena.allocator(), observed.record, self.internal_service_secret, self.internal_service_issuer, .provision_receiver, request))
+                return error.OnlineMergeRevisionChanged;
+            // Initial policy provisioning cannot advance the catalog cut.
+            // Keep the caller's exact merge record and work-token checks.
+            const digest = try command.onlineMergeAdmissionDigest(arena.allocator(), observed.record);
             try self.publish(cut, .{ .admit_online_merge = .{ .expected_record_digest = digest, .next = next, .work = self.work } });
             const actual = try self.readCurrent(next);
             if (!actual.state.eql(next) or actual.cancel) return error.OnlineMergeRevisionChanged;
@@ -165,10 +228,10 @@ pub fn Adapter(comptime Group: type) type {
 
         fn admit(ptr: *anyopaque, observed: driver.Context, next: online.State, request: operation.RequestContext) !void {
             const self = owner(ptr);
-            try catalog_http.runCatalogRequest(void, self.group, request, publishAdmission, .{ self, observed, next });
+            try catalog_http.runCatalogRequest(void, self.group, request, publishAdmission, .{ self, observed, next, request });
         }
 
-        fn commitUpdate(self: *Self, previous: online.State, next: online.State, cancel: bool, bounds: ?command.OnlineMergeCutoverBounds) !bool {
+        fn commitUpdate(self: *Self, previous: online.State, next: online.State, cancel: bool, bounds: ?command.OnlineMergeCutoverBounds, request: operation.RequestContext) !bool {
             if (!online.updateAllowed(previous, next)) return error.InvalidOnlineMergeState;
             var arena = std.heap.ArenaAllocator.init(self.group.peer.alloc);
             defer arena.deinit();
@@ -177,6 +240,13 @@ pub fn Adapter(comptime Group: type) type {
             if (current_state.eql(next)) return true;
             if (!current_state.eql(previous) or (found.record.rollback_reason != null) != cancel) return false;
             try driver.validateContext(found, previous);
+            if (previous.phase == .tail and next.phase == .freeze) {
+                const prepared = catalog_http.prepareNativeSourceCheckpointTransfer(self.group, self.work, arena.allocator(), found.record, self.internal_service_secret, self.internal_service_issuer, .transfer, request) catch |err| {
+                    std.log.debug("QuePaxa merge checkpoint preparation deferred donor={d} err={s}", .{ found.record.donor_group_id, @errorName(err) });
+                    return err;
+                };
+                if (!prepared) return false;
+            }
             try self.publish(found.authority.quepaxa, .{ .compare_and_set_online_merge = .{
                 .expected = previous,
                 .next = next,
@@ -190,13 +260,12 @@ pub fn Adapter(comptime Group: type) type {
 
         fn compareAndSet(ptr: *anyopaque, previous: online.State, next: online.State, cancel: bool, bounds: ?command.OnlineMergeCutoverBounds) !bool {
             const self = owner(ptr);
-            return catalog_http.runCatalogRequest(bool, self.group, turnDeadline(), commitUpdate, .{ self, previous, next, cancel, bounds });
+            const request = turnDeadline();
+            return catalog_http.runCatalogRequest(bool, self.group, request, commitUpdate, .{ self, previous, next, cancel, bounds, request });
         }
 
         fn publish(self: *Self, cut: catalog.ReadCut, mutation: command.TransitionCommand) !void {
-            const entropy: std.Random.IoSource = .{ .io = self.group.peer.io };
-            const receipt = try self.group.publishWorkAfter(self.work, cut, entropy.interface().int(u128) | 1, mutation);
-            _ = try self.group.waitForApplied(receipt);
+            try self.group.applyObservedWork(self.work, cut, mutation);
         }
 
         fn io(ptr: *anyopaque) !std.Io {
@@ -272,48 +341,46 @@ pub const Reconciler = struct {
     }
 };
 
-const Candidate = struct {
-    placement: @import("../raft/reconciler.zig").PlacementIntent,
-    endpoint: []const u8,
-};
+fn dagProducerRoster(alloc: Allocator, snapshot: *const api.AdminSnapshot, expected: online.State) ![]online.DagProducer {
+    if (snapshot.peer_view or snapshot.planning_view) return error.MetadataSnapshotUnavailable;
+    const transition = expected.scope.fence;
+    const table_id = transition.namespace.table_id;
+    const record = for (snapshot.merge_transitions) |record| {
+        if (record.transition_id == transition.transition_id and record.table_contract.table_id == table_id)
+            break record;
+    } else return error.OnlineMergeRevisionChanged;
+    if (record.rollback_reason != null or record.online == null or !record.online.?.eql(expected)) return error.OnlineMergeRevisionChanged;
 
-fn candidates(alloc: Allocator, snapshot: *const api.AdminSnapshot, group: u64) ![]Candidate {
-    var result: std.ArrayList(Candidate) = .empty;
-    defer result.deinit(alloc);
-    for (snapshot.placement_intents) |intent| {
-        if (intent.record.group_id != group or intent.record.bootstrap_mode != .quepaxa_genesis or
-            intent.serving_state != .serving or intent.record.metadata_version == 0 or intent.store_id == 0)
-            continue;
-        for (snapshot.stores) |store| {
-            if (store.store_id != intent.store_id) continue;
-            if (store.node_id == intent.record.local_node_id and store.live and store.api_url.len != 0)
-                try result.append(alloc, .{ .placement = intent, .endpoint = store.api_url });
-            break;
-        }
-    }
-    return result.toOwnedSlice(alloc);
-}
-
-fn findOwner(snapshot: *const api.AdminSnapshot, table_id: u64, group: u64, retained_merge: ?u64, peers: []const Candidate, client: anytype, context: operation.RequestContext) !struct { uri: []const u8, work: work_routing.Assignment } {
-    const incarnation = snapshot.status.metadata_incarnation orelse return error.MetadataSnapshotUnavailable;
-    for (peers) |peer| {
-        try context.ensureActive();
-        const placement: work_routing.Request = .{
-            .metadata_group = snapshot.status.metadata_group_id,
-            .metadata_incarnation = incarnation,
+    var producers: std.ArrayList(online.DagProducer) = .empty;
+    defer producers.deinit(alloc);
+    var found_donor = false;
+    var found_receiver = false;
+    for (snapshot.ranges) |range| {
+        if (range.table_id != table_id) continue;
+        const namespace: @FieldType(online.DagProducer, "namespace") = .{
             .table_id = table_id,
-            .node = peer.placement.record.local_node_id,
-            .placement_version = peer.placement.record.metadata_version,
-            .retained_merge = retained_merge,
+            .shard_id = metadata.rangeDocIdentityShardId(range),
+            .range_id = metadata.rangeDocIdentityRangeId(range),
         };
-        const token = client.fetchShardWorkOwner(peer.endpoint, group, placement, context) catch |err| switch (@as(anyerror, err)) {
-            error.Canceled, error.Cancelled, error.OutOfMemory, error.Forbidden, error.OnlineSourceScopeChanged => return err,
-            else => continue,
-        };
-        if (token.node != peer.placement.record.local_node_id or token.group != group) return error.OnlineSourceScopeChanged;
-        return .{ .uri = peer.endpoint, .work = .{ .placement = placement, .token = token.encode() } };
+        if (range.group_id == transition.owner_group_id) {
+            if (found_donor or !namespace.eql(transition.namespace)) return error.OnlineMergeReceiptMismatch;
+            found_donor = true;
+            continue;
+        }
+        if (range.group_id == transition.peer_group_id) {
+            if (found_receiver or !namespace.eql(expected.scope.receiver_namespace)) return error.OnlineMergeReceiptMismatch;
+            found_receiver = true;
+        }
+        if (producers.items.len == online.DagProducerProgress.limit) return error.OnlineMergeUnavailable;
+        try producers.append(alloc, .{ .group_id = range.group_id, .namespace = namespace });
     }
-    return error.GroupLeaderUnavailable;
+    if (!found_donor or !found_receiver) return error.OnlineMergeReceiptMismatch;
+    std.mem.sortUnstable(online.DagProducer, producers.items, {}, struct {
+        fn less(_: void, a: online.DagProducer, b: online.DagProducer) bool {
+            return a.group_id < b.group_id;
+        }
+    }.less);
+    return producers.toOwnedSlice(alloc);
 }
 
 pub fn resolveRoutes(alloc: Allocator, snapshot: *const api.AdminSnapshot, table_id: u64, donor: u64, receiver: ?u64, client: anytype, context: operation.RequestContext) !Routes {
@@ -322,15 +389,15 @@ pub fn resolveRoutes(alloc: Allocator, snapshot: *const api.AdminSnapshot, table
         if (record.donor_group_id == donor and record.table_contract.table_id == table_id and online.retainedDonor(snapshot, record))
             break record.transition_id;
     } else null;
-    const donor_candidates = try candidates(alloc, snapshot, donor);
+    const donor_candidates = try shard_work.candidates(alloc, snapshot, donor);
     defer alloc.free(donor_candidates);
-    const donor_owner = try findOwner(snapshot, table_id, donor, retained_merge, donor_candidates, client, context);
+    const donor_owner = try shard_work.findOwner(snapshot, table_id, donor, retained_merge, data_protocol.quepaxa_five_voter_merge_decoder_version, donor_candidates, client, context);
     const donor_uri = try alloc.dupe(u8, donor_owner.uri);
     errdefer alloc.free(donor_uri);
     const receiver_owner = if (receiver) |group| receiver_owner: {
-        const receiver_candidates = try candidates(alloc, snapshot, group);
+        const receiver_candidates = try shard_work.candidates(alloc, snapshot, group);
         defer alloc.free(receiver_candidates);
-        break :receiver_owner try findOwner(snapshot, table_id, group, null, receiver_candidates, client, context);
+        break :receiver_owner try shard_work.findOwner(snapshot, table_id, group, null, data_protocol.quepaxa_five_voter_merge_decoder_version, receiver_candidates, client, context);
     } else null;
     const receiver_uri = try alloc.dupe(u8, if (receiver_owner) |found| found.uri else "");
     errdefer alloc.free(receiver_uri);

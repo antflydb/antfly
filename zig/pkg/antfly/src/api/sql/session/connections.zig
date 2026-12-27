@@ -45,9 +45,17 @@ pub fn loadWithCommand(store: *transactions.DurableSessionStore, alloc: std.mem.
             break :blk try loadCommandTxn(&txn, alloc, id, principal, owner_node_id, now_ms, fence);
         },
         .runtime => |backend| blk: {
-            var txn = try backend.beginRead();
-            defer txn.abort();
-            break :blk try loadCommandTxn(&txn, alloc, id, principal, owner_node_id, now_ms, fence);
+            // Reopen both records together if a renewal invalidates the read.
+            // The supplied command fence must still match on the new cut.
+            var attempt: usize = 0;
+            while (true) : (attempt += 1) {
+                var txn = try backend.beginRead();
+                defer txn.abort();
+                break :blk loadCommandTxn(&txn, alloc, id, principal, owner_node_id, now_ms, fence) catch |err| {
+                    if (transactions.DurableSessionStore.retrySessionCompare(err, attempt)) continue;
+                    return err;
+                };
+            }
         },
     };
 }
@@ -244,7 +252,7 @@ fn loadCommandTxn(txn: anytype, alloc: std.mem.Allocator, id: [32]u8, principal:
 }
 
 pub const Action = union(enum) {
-    wire_keepalive: struct { id: [32]u8, epoch: [16]u8 },
+    wire_keepalive: struct { id: [32]u8, epoch: [16]u8, ttl_ms: u64 },
     notification_identity: struct { id: [32]u8, generation: u64, sender_pid: i32 },
     create: record.Record,
     discard: [32]u8,
@@ -262,14 +270,22 @@ pub const Action = union(enum) {
     sequence_state: struct { id: [32]u8, generation: u64, sequence_epoch: u64, active_txn: ?[16]u8, value: @import("antfly_local_sources").sql_sequence_session.Snapshot },
 };
 
+/// A shorter configured session lifetime must also bound the pgwire
+/// connection that pins its transaction. Preserve the native upper bound.
+pub fn wireTtlMs(session_ttl_ns: ?u64) u64 {
+    const ns = session_ttl_ns orelse return record.ttl_ms;
+    return std.math.clamp(ns / std.time.ns_per_ms, 1, record.ttl_ms);
+}
+
 /// Only the current authenticated socket can renew this process-bound record.
 /// The native source still owns its independent lease and retirement protocol.
-pub fn keepWireAlive(store: *transactions.DurableSessionStore, a: std.mem.Allocator, id: [32]u8, principal: []const u8, node: u64, epoch: [16]u8, now: u64) !void {
+pub fn keepWireAlive(store: *transactions.DurableSessionStore, a: std.mem.Allocator, id: [32]u8, principal: []const u8, node: u64, epoch: [16]u8, now: u64, session_ttl_ns: ?u64) !void {
     var connection = try load(store, a, id, principal, node, 0);
     defer connection.deinit();
     if (connection.value.wire_epoch == null or !std.mem.eql(u8, &connection.value.wire_epoch.?, &epoch)) return error.SqlConnectionChanged;
-    if (connection.value.expires_at_ms -| now > record.ttl_ms / 2) return;
-    _ = try mutate(store, .{ .wire_keepalive = .{ .id = id, .epoch = epoch } }, principal, node, now);
+    const ttl_ms = wireTtlMs(session_ttl_ns);
+    if (connection.value.expires_at_ms -| now > ttl_ms / 2) return;
+    _ = try mutate(store, .{ .wire_keepalive = .{ .id = id, .epoch = epoch, .ttl_ms = ttl_ms } }, principal, node, now);
 }
 
 pub fn create(store: *transactions.DurableSessionStore, registry: *transactions.SessionRegistry, value: record.Record, now_ms: u64) !void {
@@ -306,11 +322,17 @@ fn mutateMode(store: *transactions.DurableSessionStore, action: Action, principa
             break :blk result;
         },
         .runtime => |backend| blk: {
-            var txn = try backend.beginWrite();
-            errdefer txn.abort();
-            const result = try mutateTxn(store, &txn, store.alloc, action, principal, owner_node_id, now_ms, fence, reconciliation);
-            try txn.commit();
-            break :blk result;
+            var attempt: usize = 0;
+            while (true) : (attempt += 1) {
+                var txn = try backend.beginWrite();
+                errdefer txn.abort();
+                const guarded = action == .begin or action == .bind or action == .terminal;
+                const result = mutateTxn(store, &txn, store.alloc, action, principal, owner_node_id, now_ms, fence, reconciliation) catch |err| {
+                    if (transactions.DurableSessionStore.retryRejectedSessionEdit(&txn, guarded, attempt, err)) continue;
+                    return err;
+                };
+                if (try transactions.DurableSessionStore.commitSessionCompare(&txn, guarded, attempt)) break :blk result;
+            }
         },
     };
 }
@@ -419,8 +441,10 @@ fn mutateTxn(store: *transactions.DurableSessionStore, txn: anytype, alloc: std.
         var source = try @import("command_producer.zig").readTxn(alloc, txn, id);
         defer if (source) |*value| value.deinit();
         if (source) |value| if (!std.mem.eql(u8, value.value.principal, principal) or value.value.registration.lease.node != owner_node_id or !std.mem.eql(u8, &value.value.registration.connection, &id) or !std.mem.eql(u8, &value.value.instance, &epoch) or value.value.recovery or value.value.phase == .fencing or value.value.phase == .closing or value.value.phase == .retired or value.value.registration.lease.expires_at_ms <= now_ms) return error.SqlConnectionNotFound;
-        if (next.expires_at_ms -| now_ms > record.ttl_ms / 2) return 0;
-        next.expires_at_ms = now_ms +| record.ttl_ms;
+        const ttl_ms = action.wire_keepalive.ttl_ms;
+        if (ttl_ms == 0 or ttl_ms > record.ttl_ms) return error.InvalidSqlConnection;
+        if (next.expires_at_ms -| now_ms > ttl_ms / 2) return 0;
+        next.expires_at_ms = now_ms +| ttl_ms;
         const raw = try txn.get(directory_key);
         var directory = try std.json.parseFromSlice(Directory, alloc, raw, .{ .allocate = .alloc_always });
         defer directory.deinit();
@@ -747,7 +771,7 @@ test "HTTP connection keeps a referenced durable transaction through session GC"
     _ = try mutate(&store, .{ .bind = .{ .id = id, .txn_id = txn_id } }, "alice", 7, 2);
     const original = try registry.mutation(alloc, txn_id, 7);
     const status = (try registry.getStatus(alloc, txn_id)).?;
-    _ = try registry.renewOwnedLeases(7, status.lease_expires_at + std.time.ns_per_ms);
+    _ = try registry.renewOwnedLeases(alloc, 7, status.lease_expires_at + std.time.ns_per_ms);
     try std.testing.expectError(error.SessionLeaseLost, registry.retireBeforeExecution(alloc, original, begun.version, true));
     try std.testing.expectError(error.SessionLeaseLost, registry.retireBeforeExecution(alloc, original, begun.version, false));
     try std.testing.expectError(error.SessionLeaseLost, mutate(&store, .{ .uncertain = .{ .id = id, .guard = original } }, "alice", 7, 2));
@@ -783,7 +807,7 @@ test "HTTP connection keeps a referenced durable transaction through session GC"
     defer sweeper.deinit(alloc);
     var race = Race{ .store = &store, .registry = &sweeper };
     try std.testing.expectError(error.SessionLeaseLost, registry.stageValidated(alloc, try registry.mutation(alloc, txn_id, 7), &.{}, .{ .ptr = &race, .validate = Race.expire }));
-    try std.testing.expectEqual(@as(usize, 0), try registry.renewOwnedLeases(7, std.math.maxInt(u64)));
+    try std.testing.expectEqual(@as(usize, 0), try registry.renewOwnedLeases(alloc, 7, std.math.maxInt(u64)));
     try std.testing.expect((try leases.load(alloc, txn_id)) == null);
     try std.testing.expectError(error.SqlTransactionNotActive, registry.cloneSqlStaged(alloc, txn_id));
     try std.testing.expectError(error.SqlConnectionNotFound, load(&store, alloc, id, "alice", 7, 2));
@@ -1057,15 +1081,19 @@ test "pgwire notifications renew only the live socket epoch without changing SQL
     const id: [32]u8 = @splat('a');
     const epoch: [16]u8 = @splat(7);
     _ = try mutate(&store, .{ .create = .{ .id = id, .principal = "alice", .owner_node_id = 7, .expires_at_ms = record.ttl_ms, .wire_epoch = epoch, .database = "main", .namespace = "public" } }, "alice", 7, 0);
-    try std.testing.expectError(error.SqlConnectionChanged, keepWireAlive(&store, a, id, "alice", 7, @splat(8), record.ttl_ms / 2));
-    try keepWireAlive(&store, a, id, "alice", 7, epoch, record.ttl_ms / 2);
+    try std.testing.expectError(error.SqlConnectionChanged, keepWireAlive(&store, a, id, "alice", 7, @splat(8), record.ttl_ms / 2, null));
+    try keepWireAlive(&store, a, id, "alice", 7, epoch, record.ttl_ms / 2, null);
     var current = try load(&store, a, id, "alice", 7, record.ttl_ms + 1);
     defer current.deinit();
     try std.testing.expectEqual(record.ttl_ms + record.ttl_ms / 2, current.value.expires_at_ms);
     try std.testing.expectEqual(@as(u64, 1), current.value.revision);
     try std.testing.expectEqual(@as(u64, 1), current.value.generation);
-    try keepWireAlive(&store, a, id, "alice", 7, epoch, current.value.expires_at_ms + 1);
-    try std.testing.expectError(error.SqlConnectionNotFound, keepWireAlive(&store, a, id, "bob", 7, epoch, record.ttl_ms));
+    try keepWireAlive(&store, a, id, "alice", 7, epoch, current.value.expires_at_ms + 1, std.time.ns_per_min);
+    var renewed = try load(&store, a, id, "alice", 7, current.value.expires_at_ms + 2);
+    defer renewed.deinit();
+    try std.testing.expectEqual(current.value.expires_at_ms + 1 + std.time.ms_per_min, renewed.value.expires_at_ms);
+    try std.testing.expectEqual(record.ttl_ms, wireTtlMs(2 * std.time.ns_per_hour));
+    try std.testing.expectError(error.SqlConnectionNotFound, keepWireAlive(&store, a, id, "bob", 7, epoch, record.ttl_ms, null));
 }
 
 test "HTTP connection publishes terminal detachment once across lost replies and cold replay without releasing a successor" {
@@ -1179,4 +1207,140 @@ test "HTTP connection publishes terminal detachment once across lost replies and
         defer a.free(unchanged);
         try std.testing.expectEqualStrings(successor_bytes, unchanged);
     }
+}
+
+test "HTTP connection recovers BEGIN count contention without replaying lost replies" {
+    const local = @import("antfly_local_sources");
+    const records = @import("../../../metadata/transaction_session_record.zig");
+    const Host = struct {
+        physical: *local.storage_backend_erased.Store,
+        competitor: ?*local.storage_backend_erased.Store = null,
+        reject_next: usize = 0,
+        rejected: usize = 0,
+        proposals: usize = 0,
+        lose_reply: bool = false,
+        fn read(ptr: *anyopaque, _: std.mem.Allocator) !local.storage_backend_erased.ReadTxn {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.physical.beginRead();
+        }
+        fn term(_: *anyopaque, _: local.api_operation.RequestContext) !?u64 {
+            return 1;
+        }
+        fn propose(ptr: *anyopaque, bytes: []const u8, _: u64, submitted: *bool, _: local.api_operation.RequestContext) !bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.proposals += 1;
+            if (self.reject_next > 0) {
+                self.reject_next -= 1;
+                return false;
+            }
+            submitted.* = true;
+            if (self.competitor) |other| {
+                self.competitor = null;
+                var seed = try other.beginWrite();
+                errdefer seed.abort();
+                try seed.put(records.count_key, &(@as([8]u8, @splat(0))));
+                try seed.commit();
+            }
+            const applied = blk: {
+                var txn = try self.physical.beginWrite();
+                errdefer txn.abort();
+                const ok = try records.apply(&txn, std.testing.allocator, 7, bytes);
+                try txn.commit();
+                break :blk ok;
+            };
+            if (!applied) self.rejected += 1;
+            if (self.lose_reply) return error.TestLostReply;
+            return applied;
+        }
+    };
+    const a = std.testing.allocator;
+    var backend = local.storage_mem_backend.Backend.init(a, .{});
+    defer backend.close();
+    var physical = try backend.runtimeStore(a, .{ .name = "begin-contention" });
+    defer physical.deinit();
+    var host: Host = .{ .physical = &physical };
+    var replicated: @import("../../../metadata/transaction_session_store.zig").Store = .{
+        .host = .{ .ptr = &host, .read = Host.read, .term = Host.term, .propose = Host.propose },
+        .group = 7,
+    };
+    var logical = replicated.runtime(a);
+    defer logical.deinit();
+    var store = transactions.DurableSessionStore.initRuntime(a, &logical);
+    var registry = transactions.SessionRegistry.initWithOptions(&store, transactions.SessionLeaseStore.initFromDurable(&store), 30 * std.time.ns_per_s, null, 8, null);
+    defer registry.deinit(a);
+    const id: [32]u8 = @splat('d');
+    const txn_id = transactions.newSessionTxnId(7);
+    _ = try mutate(&store, .{ .create = .{ .id = id, .principal = "alice", .owner_node_id = 7, .expires_at_ms = 1000, .database = "main", .namespace = "public" } }, "alice", 7, 1);
+    _ = try mutate(&store, .{ .begin = .{ .id = id, .expected_revision = 1, .txn_id = txn_id } }, "alice", 7, 2);
+    // A second gateway serializes its own writes independently while
+    // proposing against the same physical metadata group.
+    var peer: @TypeOf(replicated) = .{ .host = replicated.host, .group = replicated.group };
+    var remote = peer.runtime(a);
+    defer remote.deinit();
+    host.competitor = &remote;
+    _ = try registry.beginForPrincipalWithSettingsAndId(a, .{ .sql = .{ .database = "main", .namespace = "public", .isolation = .read_committed, .mode = .read_write } }, 7, "alice", &.{}, id, txn_id);
+    try std.testing.expectEqual(@as(usize, 1), host.rejected);
+    const before = host.proposals;
+    host.lose_reply = true;
+    try std.testing.expectError(error.SessionWriteOutcomeUnknown, mutate(&store, .{ .bind = .{ .id = id, .txn_id = txn_id } }, "alice", 7, 3));
+    try std.testing.expectEqual(before + 1, host.proposals);
+    var current = try load(&store, a, id, "alice", 7, 4);
+    defer current.deinit();
+    try std.testing.expectEqual(record.State.active, current.value.state);
+    try std.testing.expectEqual(txn_id, current.value.active_txn.?);
+
+    host.lose_reply = false;
+    const guard = try registry.mutation(a, txn_id, 7);
+    const staged = host.proposals;
+    host.reject_next = 1;
+    _ = (try registry.stageValidated(a, guard, &.{ .tables = &.{} }, null)).?;
+    try std.testing.expectEqual(staged + 2, host.proposals);
+
+    // A rejected compare is definitive. A lost reply from that same
+    // persistence path may have published the edit and must stop immediately.
+    const published = host.proposals;
+    host.lose_reply = true;
+    try std.testing.expectError(error.SessionWriteOutcomeUnknown, registry.stageValidated(a, guard, &.{ .tables = &.{} }, null));
+    try std.testing.expectEqual(published + 1, host.proposals);
+
+    // An unrelated count publication can also reject the atomic rollback
+    // and detach. Its retry must retain the original transaction and tenure.
+    host.lose_reply = false;
+    const rollback_id: [32]u8 = @splat('e');
+    const rollback_txn = transactions.newSessionTxnId(7);
+    _ = try mutate(&store, .{ .create = .{ .id = rollback_id, .principal = "alice", .owner_node_id = 7, .expires_at_ms = 1000, .database = "main", .namespace = "public" } }, "alice", 7, 1);
+    _ = try mutate(&store, .{ .begin = .{ .id = rollback_id, .expected_revision = 1, .txn_id = rollback_txn } }, "alice", 7, 2);
+    const begun = try registry.beginForPrincipalWithSettingsAndId(a, .{ .sql = .{ .database = "main", .namespace = "public", .isolation = .read_committed, .mode = .read_write } }, 7, "alice", &.{}, rollback_id, rollback_txn);
+    _ = try mutate(&store, .{ .bind = .{ .id = rollback_id, .txn_id = rollback_txn } }, "alice", 7, 3);
+    const owner = try registry.mutation(a, rollback_txn, 7);
+    const before_rejections = host.proposals;
+    host.reject_next = 5;
+    try std.testing.expectError(error.SessionLeaseLost, registry.retireBeforeExecution(a, owner, begun.version, false));
+    try std.testing.expectEqual(before_rejections + 4, host.proposals);
+    const prior = host.proposals;
+    try std.testing.expect(try registry.retireBeforeExecution(a, owner, begun.version, false));
+    try std.testing.expectEqual(prior + 2, host.proposals);
+    var detached = try load(&store, a, rollback_id, "alice", 7, 4);
+    defer detached.deinit();
+    try std.testing.expectEqual(record.State.idle, detached.value.state);
+    try std.testing.expect(detached.value.active_txn == null);
+
+    // Retiring an older completion can race allocation for the next
+    // statement. Only a confirmed allocation consumes the reservation.
+    const encoded_id = std.fmt.bytesToHex(txn_id, .lower);
+    try store.reserveRegistrations(1);
+    const allocating = host.proposals;
+    host.reject_next = 1;
+    const reference = try store.createLocalPreparedRegistration(@splat(3), .{ .transaction_id = &encoded_id }, txn_id);
+    try std.testing.expectEqual(allocating + 2, host.proposals);
+    try std.testing.expectEqual(@as(usize, 0), store.reserved_registrations.load(.monotonic));
+    var registration = (try store.loadRegistration(a, reference)).?;
+    defer registration.deinit();
+    try std.testing.expect(registration.value.execution_admitted);
+    try store.reserveRegistrations(1);
+    defer store.releaseRegistrations(1);
+    host.lose_reply = true;
+    const allocating_lost = host.proposals;
+    try std.testing.expectError(error.SessionWriteOutcomeUnknown, store.createLocalPreparedRegistration(@splat(4), .{ .transaction_id = &encoded_id }, txn_id));
+    try std.testing.expectEqual(allocating_lost + 1, host.proposals);
 }

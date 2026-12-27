@@ -100,6 +100,38 @@ pub fn parseCreateTableRequest(alloc: std.mem.Allocator, body: []const u8) !tabl
     return parseCreateTableRequestWithOptions(alloc, body, .{});
 }
 
+test "managed enrollment cannot downgrade at ordinary table create or schema mutation" {
+    const a = std.testing.allocator;
+    inline for (.{ parseCreateTableRequest, tables_api.parseCreateTableRequest, tables_api.parseStoredCreateTableRequest }) |parse| {
+        for ([_][]const u8{
+            "{\"managed_encryption\":{\"field\":\"notes\"}}",
+            "{\"storage_mode\":\"protected_document\"}",
+            "{\"storage_mode\":\"protected_relational\",\"indexes\":{}}",
+        }) |body| try std.testing.expectError(error.InvalidCreateTableRequest, parse(a, body));
+        for ([_][]const u8{
+            "{\"schema\":{\"managed_encryption\":{},\"storage_mode\":\"document\"}}",
+            "{\"schema\":{\"storage_mode\":\"protected_relational\"}}",
+            "{\"schema\":{\"schema\":{\"managed_encryption\":null}}}",
+            "{\"schema_json\":\"{\\\"managed_encryption\\\":{}}\"}",
+            "{\"read_schema\":{\"managed_encryption\":true}}",
+            "{\"read_schema_json\":\"{\\\"storage_mode\\\":\\\"protected_relational\\\"}\"}",
+        }) |body| try std.testing.expectError(error.InvalidCreateTableSchemaRequest, parse(a, body));
+        // A user-defined document property may have the same name.
+        var ordinary = try parse(a, "{\"schema\":{\"default_type\":\"doc\",\"document_schemas\":{\"doc\":{\"schema\":{\"type\":\"object\",\"properties\":{\"managed_encryption\":{\"type\":\"string\"}}}}}}}");
+        defer ordinary.deinit(a);
+        try std.testing.expect(std.mem.indexOf(u8, ordinary.schema_json.?, "managed_encryption") != null);
+    }
+    const schema = @import("antfly_local_sources").schema_table_schema_impl;
+    const declared = "{\"storage_mode\":\"document\",\"managed_encryption\":{\"field\":\"notes\"}}";
+    try std.testing.expectError(error.InvalidSchemaUpdateRequest, parseSchemaUpdateRequest(a, declared));
+    try std.testing.expectError(error.InvalidSchemaUpdateRequest, schema.parseSchema(a, declared));
+    try std.testing.expectError(error.InvalidSchemaUpdateRequest, schema.parseSchema(a, "{\"schema\":{\"managed_encryption\":{}}}"));
+    try std.testing.expectError(error.InvalidSchemaUpdateRequest, mergeSchemaPatchRequest(a, "{}", declared));
+    try std.testing.expectError(error.InvalidSchemaUpdateRequest, mergeSchemaPatchRequest(a, declared, "{\"managed_encryption\":null}"));
+    const legacy = tables_api.deriveTableRecord("legacy", .{ .schema_json = @constCast(declared) });
+    try std.testing.expectError(error.InvalidSchemaUpdateRequest, tables_api.applySchemaMutationRecord(a, &legacy, .replace, "{}"));
+}
+
 const EmbeddingInitOptions = @import("antfly_local_sources").inference_managed_embedder.InitOptions;
 
 pub fn parseCreateTableRequestWithOptions(alloc: std.mem.Allocator, body: []const u8, embedding_options: EmbeddingInitOptions) !tables_api.CreateTableRequest {
@@ -122,6 +154,7 @@ pub fn parseCreateTableRequestWithOptions(alloc: std.mem.Allocator, body: []cons
         .object => |object| object,
         else => return error.InvalidCreateTableRequest,
     };
+    try tables_api.requireOrdinaryCreateEnvelope(alloc, raw_root);
     if (raw_root.get("sql_persistence") != null) return error.InvalidCreateTableRequest;
     if (raw_root.get("enrichments") != null or raw_root.get("artifact_enrichments") != null) {
         return error.TableEnrichmentsRequireArtifactEndpoint;
@@ -140,12 +173,14 @@ pub fn parseCreateTableRequestWithOptions(alloc: std.mem.Allocator, body: []cons
         const kind = source.object.get("kind") orelse break :external false;
         break :external kind == .string and std.mem.eql(u8, kind.string, "external");
     } else false;
-    const implicit_indexes = if (external_source) "{}" else tables_api.default_indexes_json;
-
     const storage_settings: ?@import("antfly_local_sources").common_table_storage.Settings = if (raw_root.get("storage")) |value|
         try @import("antfly_local_sources").common_table_storage.Settings.parse(value)
     else
         null;
+
+    const native_primary = if (storage_settings) |storage| storage.primary_key_policy_id != null else false;
+    const include_default_index = !external_source and !native_primary;
+    const implicit_indexes = if (include_default_index) tables_api.default_indexes_json else "{}";
 
     // Use typed OpenAPI parsing for scalar fields (num_shards, description, schema,
     // replication_sources). For indexes, parse from the raw body to preserve
@@ -165,7 +200,7 @@ pub fn parseCreateTableRequestWithOptions(alloc: std.mem.Allocator, body: []cons
             var fallback = fallback: {
                 if (raw_root.get("indexes")) |indexes_value| {
                     if (indexes_value != .null) {
-                        const normalized_indexes = try normalizeCreateTableIndexesWithDefaults(alloc, indexes_value, !external_source);
+                        const normalized_indexes = try normalizeCreateTableIndexesWithDefaults(alloc, indexes_value, include_default_index);
                         defer alloc.free(normalized_indexes);
                         var indexes = try std.json.parseFromSlice(std.json.Value, alloc, normalized_indexes, .{});
                         defer indexes.deinit();
@@ -212,7 +247,7 @@ pub fn parseCreateTableRequestWithOptions(alloc: std.mem.Allocator, body: []cons
 
     if (raw_root.get("indexes")) |indexes_value| {
         if (indexes_value != .null)
-            req.indexes_json = try normalizeCreateTableIndexesWithDefaults(alloc, indexes_value, !external_source)
+            req.indexes_json = try normalizeCreateTableIndexesWithDefaults(alloc, indexes_value, include_default_index)
         else
             req.indexes_json = try coverage_policy.withMissingIncarnationsAlloc(alloc, implicit_indexes);
     } else {
@@ -2086,6 +2121,40 @@ test "table contract rejects unknown fields in closed nested index objects" {
             error.InvalidCreateIndexRequest,
             parseCreateIndexRequest(std.testing.allocator, "test_idx", request),
         );
+    }
+}
+
+test "table contract preserves boolean hard separators in chunked indexes" {
+    const a = std.testing.allocator;
+    const values = [_]std.json.Value{ .{ .bool = true }, .{ .bool = false }, .null, .{ .integer = 1 }, .{ .string = "true" } };
+    for (values) |value| {
+        const body = try std.json.Stringify.valueAlloc(a, .{
+            .type = "embeddings",
+            .dimension = 3,
+            .chunker = .{
+                .provider = "antfly",
+                .model = "fixed",
+                .text = .{ .target_tokens = 4, .separator = " ", .hard_separator = value },
+            },
+        }, .{});
+        defer a.free(body);
+        if (value != .bool and value != .null) {
+            try std.testing.expectError(error.InvalidCreateIndexRequest, parseCreateIndexRequest(a, "dense", body));
+            continue;
+        }
+        const normalized = try parseCreateIndexRequest(a, "dense", body);
+        defer a.free(normalized);
+        const created = try indexes_api.encodeCreatedIndexConfig(a, "dense", normalized);
+        defer a.free(created);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, created, .{});
+        defer parsed.deinit();
+        const text = parsed.value.object.get("chunker").?.object.get("text").?.object;
+        try std.testing.expectEqualStrings(" ", text.get("separator").?.string);
+        if (value == .null) {
+            try std.testing.expect(!text.contains("hard_separator"));
+        } else {
+            try std.testing.expectEqual(value.bool, text.get("hard_separator").?.bool);
+        }
     }
 }
 

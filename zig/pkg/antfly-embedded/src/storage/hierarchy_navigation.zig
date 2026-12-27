@@ -98,24 +98,53 @@ pub fn indexMetadataMatches(
     summary_raw: []const u8,
     expected_generation: u64,
 ) !bool {
-    if (expected_generation == 0) return false;
-    var state = std.json.parseFromSlice(std.json.Value, alloc, state_raw, .{}) catch return false;
+    const Header = struct {
+        navigation_digest: std.json.Value = .null,
+        navigation_block_count: std.json.Value = .null,
+        navigation_block_size: std.json.Value = .null,
+    };
+    const state = std.json.parseFromSlice(Header, alloc, state_raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    };
     defer state.deinit();
-    var summary = std.json.parseFromSlice(std.json.Value, alloc, summary_raw, .{}) catch return false;
+    return try matchingBlockCount(alloc, state.value, summary_raw, expected_generation) != null;
+}
+
+/// A caller that already decoded the header can check the summary and
+/// locate the first obsolete block without parsing the child inventory.
+pub fn matchingBlockCount(alloc: std.mem.Allocator, header: anytype, summary: []const u8, generation: u64) !?u32 {
+    if (generation == 0 or header.navigation_digest != .string or header.navigation_block_count != .integer or
+        header.navigation_block_size != .integer or header.navigation_block_size.integer != block_size) return null;
+    const blocks = std.math.cast(u32, header.navigation_block_count.integer) orelse return null;
+    if (!try summaryMatches(alloc, summary, generation, header.navigation_digest.string, blocks, null)) return null;
+    return blocks;
+}
+
+/// Receipt recovery can also check the exact unit count from the manifest.
+/// Block counts alone cannot distinguish different lengths in the last block.
+pub fn summaryMatches(
+    alloc: std.mem.Allocator,
+    summary_raw: []const u8,
+    expected_generation: u64,
+    expected_digest: []const u8,
+    expected_blocks: u32,
+    expected_units: ?u32,
+) !bool {
+    if (!digestIsValid(expected_digest)) return false;
+    var summary = std.json.parseFromSlice(std.json.Value, alloc, summary_raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    };
     defer summary.deinit();
-    if (state.value != .object or summary.value != .object) return false;
-    const state_digest = state.value.object.get("navigation_digest") orelse return false;
-    const state_blocks = state.value.object.get("navigation_block_count") orelse return false;
-    const state_block_size = state.value.object.get("navigation_block_size") orelse return false;
+    if (summary.value != .object) return false;
     const kind = summary.value.object.get("kind") orelse return false;
     const generation = summary.value.object.get("generation") orelse return false;
     const digest = summary.value.object.get("digest") orelse return false;
     const unit_count = summary.value.object.get("unit_count") orelse return false;
     const blocks = summary.value.object.get("block_count") orelse return false;
     const summary_block_size = summary.value.object.get("block_size") orelse return false;
-    if (state_digest != .string or !digestIsValid(state_digest.string) or
-        state_blocks != .integer or state_block_size != .integer or
-        kind != .string or !std.mem.eql(u8, kind.string, "document_unit_navigation_summary_v1") or
+    if (kind != .string or !std.mem.eql(u8, kind.string, "document_unit_navigation_summary_v1") or
         generation != .integer or generation.integer <= 0 or
         digest != .string or unit_count != .integer or blocks != .integer or summary_block_size != .integer)
     {
@@ -125,9 +154,8 @@ pub fn indexMetadataMatches(
     const block_count = std.math.cast(u32, blocks.integer) orelse return false;
     const summary_generation = std.math.cast(u64, generation.integer) orelse return false;
     return summary_generation == expected_generation and
-        std.mem.eql(u8, state_digest.string, digest.string) and
-        state_blocks.integer == blocks.integer and
-        state_block_size.integer == summary_block_size.integer and
+        std.mem.eql(u8, expected_digest, digest.string) and
+        expected_blocks == block_count and (expected_units == null or expected_units.? == count) and
         summary_block_size.integer == block_size and
         block_count == blockCount(count);
 }
@@ -343,26 +371,27 @@ pub fn stripUnitFingerprintWithOptions(alloc: std.mem.Allocator, stored: []const
 /// representation unless a key-shaped token decodes to a private marker, which
 /// fails closed.
 pub fn publicArtifactPayloadAlloc(alloc: std.mem.Allocator, stored: []const u8) ![]u8 {
-    var first_non_whitespace: usize = 0;
-    while (first_non_whitespace < stored.len and std.ascii.isWhitespace(stored[first_non_whitespace])) : (first_non_whitespace += 1) {}
-    if (first_non_whitespace == stored.len or stored[first_non_whitespace] != '{') {
-        return try alloc.dupe(u8, stored);
-    }
-    if (!objectContainsPrivateFieldToken(stored)) {
-        return try alloc.dupe(u8, stored);
-    }
+    return (try sanitizedArtifactPayloadAlloc(alloc, stored)) orelse try alloc.dupe(u8, stored);
+}
+
+/// Returns owned replacement bytes only when sanitization changed the
+/// payload. A null result allows a short-lived reader to borrow the input.
+pub fn sanitizedArtifactPayloadAlloc(alloc: std.mem.Allocator, stored: []const u8) !?[]u8 {
+    if (!objectContainsPrivateFieldToken(stored)) return null;
 
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
-    var parsed = std.json.parseFromSlice(std.json.Value, scratch.allocator(), stored, .{}) catch
-        return error.InvalidDocumentExtractionState;
+    var parsed = std.json.parseFromSlice(std.json.Value, scratch.allocator(), stored, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidDocumentExtractionState,
+    };
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidDocumentExtractionState;
     if (parsed.value.object.get(unit_fingerprint_field) == null and
         parsed.value.object.get(grouped_unit_revision_envelope_field) == null and
         parsed.value.object.get("_resolution_work") == null)
     {
-        return try alloc.dupe(u8, stored);
+        return null;
     }
     stripPublicInternalFieldsValue(scratch.allocator(), &parsed.value);
     return try std.json.Stringify.valueAlloc(alloc, parsed.value, .{});
@@ -381,19 +410,20 @@ fn objectContainsPrivateFieldToken(stored: []const u8) bool {
     if (index == stored.len or stored[index] != '{') return false;
     index += 1;
 
-    while (index < stored.len) {
-        if (stored[index] == '"') {
-            const content_start = index + 1;
-            if (jsonQuotedAsciiEnd(stored, content_start, unit_fingerprint_field) orelse
-                jsonQuotedAsciiEnd(stored, content_start, grouped_unit_revision_envelope_field) orelse
-                jsonQuotedAsciiEnd(stored, content_start, "_resolution_work")) |closing_quote|
-            {
-                var after = closing_quote + 1;
-                while (after < stored.len and std.ascii.isWhitespace(stored[after])) : (after += 1) {}
-                if (after < stored.len and stored[after] == ':') return true;
-            }
+    while (std.mem.indexOfScalarPos(u8, stored, index, '"')) |quote| {
+        index = quote + 1;
+        // Every reserved name starts with an underscore, literal or
+        // Unicode-escaped. Keep probing at every quote in malformed text.
+        if (index == stored.len) break;
+        if (stored[index] != '_' and stored[index] != '\\') continue;
+        if (jsonQuotedAsciiEnd(stored, index, unit_fingerprint_field) orelse
+            jsonQuotedAsciiEnd(stored, index, grouped_unit_revision_envelope_field) orelse
+            jsonQuotedAsciiEnd(stored, index, "_resolution_work")) |closing_quote|
+        {
+            var after = closing_quote + 1;
+            while (after < stored.len and std.ascii.isWhitespace(stored[after])) : (after += 1) {}
+            if (after < stored.len and stored[after] == ':') return true;
         }
-        index += 1;
     }
     return false;
 }
@@ -546,6 +576,9 @@ test "public artifact payload sanitizer preserves opaque values and strips every
     try std.testing.expectEqualStrings(opaque_payload, unchanged);
 
     const ordinary_json = "{ \"text\": \"_artifact_unit_fingerprint\" }";
+    var refused = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try std.testing.expect((try sanitizedArtifactPayloadAlloc(refused.allocator(), ordinary_json)) == null);
+    try std.testing.expectError(error.OutOfMemory, sanitizedArtifactPayloadAlloc(refused.allocator(), "{\"_artifact_unit_fingerprint\":\"internal\"}"));
     const unchanged_json = try publicArtifactPayloadAlloc(alloc, ordinary_json);
     defer alloc.free(unchanged_json);
     try std.testing.expectEqualStrings(ordinary_json, unchanged_json);

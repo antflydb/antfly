@@ -39,6 +39,7 @@ test {
 
 pub const antfly_sources = struct {
     pub const physical_db = @import("antfly_local_sources").storage_db_db;
+    pub const local_write = @import("antfly_local_sources").storage_local_write;
     pub const selected_db = @import("antfly_local_sources").storage_db_mod;
 };
 

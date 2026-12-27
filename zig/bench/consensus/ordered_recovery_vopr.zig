@@ -49,14 +49,14 @@ fn OrderedRecovery(comptime members: anytype) type {
             machine: Machine = .{},
         };
         const Step = packed struct(u32) {
-            kind: enum(u8) { vote, announce, apply, restart, heal },
+            kind: enum(u8) { vote, announce, apply, restart, heal, crash_before_reply },
             sender: u8 = 0,
             recipient: u8 = 0,
             position: u8 = 0,
         };
 
         pub const name: []const u8 = std.fmt.comptimePrint("quepaxa-ordered-recovery-{d}", .{members.len});
-        pub const version: u32 = 3;
+        pub const version: u32 = 4;
         pub const properties = &[_]vopr.property.Declaration{
             .named(.always, "quepaxa.acknowledged_content_and_applied_prefix"),
             .named(.reachable, "quepaxa.rejoined_and_applied"),
@@ -67,6 +67,7 @@ fn OrderedRecovery(comptime members: anytype) type {
             nodes: *[members.len]Node, // the logs borrow stable addresses of their WALs
             rng: std.Random.DefaultPrng = .init(172),
             restarted: bool = false,
+            lost_reply: [members.len]bool = @splat(false),
             healed: bool = false,
 
             fn open(self: *World, a: std.mem.Allocator, i: usize, fresh: bool) !void {
@@ -80,6 +81,12 @@ fn OrderedRecovery(comptime members: anytype) type {
                 if (node.log) |*log| log.deinit();
                 node.log = null;
                 node.proposals = @splat(null);
+            }
+
+            fn restart(self: *World, a: std.mem.Allocator, i: usize) !void {
+                self.close(i);
+                try self.open(a, i, false);
+                try self.beginRecovery(i);
             }
 
             fn beginRecovery(self: *World, i: usize) !void {
@@ -121,6 +128,13 @@ fn OrderedRecovery(comptime members: anytype) type {
                     },
                     else => return err,
                 };
+                if (step.kind == .crash_before_reply) {
+                    // Keep the recorded vote but discard the reply and the
+                    // recorder's volatile proposals. The remote proposer still
+                    // has an outstanding request and may retry or change round.
+                    self.lost_reply[step.recipient] = true;
+                    return self.restart(a, step.recipient);
+                }
                 const action = sender.log.?.receive(&proposer.p, members[step.recipient], reply) catch |err| switch (err) {
                     error.MissingPayload => blk: {
                         try self.fetch(a, step.sender, proposer.p.decided.?);
@@ -171,7 +185,7 @@ fn OrderedRecovery(comptime members: anytype) type {
             try list.append(a, .{
                 .id = vopr.id.derive("quepaxa.ordered", 1, key),
                 .name = @tagName(step.kind),
-                .kind = if (step.kind == .restart or step.kind == .heal) .fault else .scheduler,
+                .kind = if (step.kind == .restart or step.kind == .heal or step.kind == .crash_before_reply) .fault else .scheduler,
                 .parameter = key,
             });
         }
@@ -192,7 +206,13 @@ fn OrderedRecovery(comptime members: anytype) type {
                     for (w.nodes, 0..) |*other, j| {
                         const receiver = if (other.log) |*l| l else continue;
                         if (node.proposals[pos]) |p| {
-                            if (!p.responded[j]) try offer(list, a, .{ .kind = .vote, .sender = @intCast(i), .recipient = @intCast(j), .position = @intCast(pos) });
+                            if (p.responded[j]) continue;
+                            var step = Step{ .kind = .vote, .sender = @intCast(i), .recipient = @intCast(j), .position = @intCast(pos) };
+                            try offer(list, a, step);
+                            if (i != j and !w.lost_reply[j]) {
+                                step.kind = .crash_before_reply;
+                                try offer(list, a, step);
+                            }
                         } else if (try log.decision(slot) != null and try receiver.decision(slot) == null) {
                             try offer(list, a, .{ .kind = .announce, .sender = @intCast(i), .recipient = @intCast(j), .position = @intCast(pos) });
                         }
@@ -205,7 +225,7 @@ fn OrderedRecovery(comptime members: anytype) type {
             const step: Step = @bitCast(@as(u32, @intCast(choice.parameter)));
             const sender = &w.nodes[step.sender];
             switch (step.kind) {
-                .vote => try w.vote(a, step),
+                .vote, .crash_before_reply => try w.vote(a, step),
                 .announce => {
                     const slot = try sender.log.?.slot(@as(u64, step.position) + 1);
                     const value = (try sender.log.?.decision(slot)).?;
@@ -217,9 +237,7 @@ fn OrderedRecovery(comptime members: anytype) type {
                 },
                 .apply => if (!try sender.log.?.applyOne(a, &sender.machine)) return error.MissingReadyEntry,
                 .restart => {
-                    w.close(minority);
-                    try w.open(a, minority, false);
-                    try w.beginRecovery(minority);
+                    try w.restart(a, minority);
                     w.restarted = true;
                 },
                 .heal => {
@@ -237,6 +255,9 @@ fn OrderedRecovery(comptime members: anytype) type {
                 frontiers = frontiers * 16 + @as(i64, @intCast(prefix * 4 + node.machine.cursor));
             }
             try obs.addNamed(a, "replica_prefixes_and_cursors", frontiers);
+            var lost: i64 = 0;
+            for (w.lost_reply) |dropped| lost = lost * 2 + @as(i64, @intFromBool(dropped));
+            try obs.addNamed(a, "crash_before_reply_mask", lost);
         }
 
         pub fn evaluate(w: *World, sink: *vopr.property.Sink, a: std.mem.Allocator) !void {
@@ -283,6 +304,7 @@ test "ordered prefixes and request deduplication replay across minority loss in 
 
 fn exercise(comptime Scenario: type) !void {
     const a = std.testing.allocator;
+    var crashed_quorum = false;
     for (0..32) |seed| {
         var source = vopr.choice.Seeded.init(seed);
         var trace = try vopr.runner.run(Scenario, a, source.source(), .{ .seed = seed, .transition_budget = 1024 });
@@ -290,7 +312,18 @@ fn exercise(comptime Scenario: type) !void {
         try std.testing.expect(trace.summary.?.transitions < 1024);
         try std.testing.expectEqual(@as(usize, 0), trace.failures.items.len);
         try std.testing.expectEqual(@as(u64, 0), trace.summary.?.property_failures);
+        // A pre-heal crash is offered at most once per surviving voter.
+        // Require a history that reopens every one of those WALs while the
+        // original proposer and the rest of its minority are still offline.
+        var crashes: usize = 0;
+        for (trace.transitions.items) |transition| {
+            const step: Scenario.Step = @bitCast(@as(u32, @intCast(transition.parameter)));
+            if (step.kind == .heal) break;
+            if (step.kind == .crash_before_reply) crashes += 1;
+        }
+        crashed_quorum = crashed_quorum or crashes == Scenario.quorum;
         var replay = try vopr.replay.exact(Scenario, a, &trace);
         defer replay.deinit();
     }
+    try std.testing.expect(crashed_quorum);
 }

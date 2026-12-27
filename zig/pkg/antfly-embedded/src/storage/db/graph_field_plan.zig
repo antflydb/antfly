@@ -104,7 +104,7 @@ pub fn fromSnapshot(fields: anytype, alloc: Allocator, key: []const u8, root: st
     try builder.publish(extracted);
 }
 
-fn appendGraphFieldTargets(
+pub fn appendGraphFieldTargets(
     alloc: Allocator,
     targets: *std.ArrayListUnmanaged([]u8),
     root: std.json.ObjectMap,
@@ -124,7 +124,7 @@ fn appendGraphFieldTargets(
     }
 }
 
-fn appendOwnedGraphFieldWrite(
+pub fn appendOwnedGraphFieldWrite(
     alloc: Allocator,
     writes: *std.ArrayListUnmanaged(types.GraphEdgeWrite),
     index_name: []const u8,

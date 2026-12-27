@@ -69,7 +69,7 @@ pub fn scopePrefixAlloc(allocator: Allocator, scope: []const u8) ![]u8 {
 /// "\x00"` back into `(namespace, key)`. Returns `null` if `full_key` does
 /// not belong to `scope` at all (defensive; callers are expected to have
 /// already prefix-matched via a catalog cursor).
-fn decodeAlloc(allocator: Allocator, scope: []const u8, full_key: []const u8, value: []const u8) !?native_catalog_backend.Entry {
+fn decodeKey(scope: []const u8, full_key: []const u8) !?struct { namespace: ?[]const u8, key: []const u8 } {
     const head_len = reserved_prefix.len + scope.len + 1;
     if (full_key.len < head_len) return null;
     if (!std.mem.startsWith(u8, full_key, reserved_prefix)) return null;
@@ -78,8 +78,13 @@ fn decodeAlloc(allocator: Allocator, scope: []const u8, full_key: []const u8, va
     const remainder = full_key[head_len..];
     const sep = std.mem.indexOfScalar(u8, remainder, 0) orelse return error.InvalidNativeCatalogKey;
     const ns = remainder[0..sep];
-    const key = remainder[sep + 1 ..];
-    const owned_ns = if (ns.len == 0) null else try allocator.dupe(u8, ns);
+    return .{ .namespace = if (ns.len == 0) null else ns, .key = remainder[sep + 1 ..] };
+}
+
+fn decodeAlloc(allocator: Allocator, scope: []const u8, full_key: []const u8, value: []const u8) !?native_catalog_backend.Entry {
+    const decoded = try decodeKey(scope, full_key) orelse return null;
+    const key = decoded.key;
+    const owned_ns = if (decoded.namespace) |ns| try allocator.dupe(u8, ns) else null;
     errdefer if (owned_ns) |n| allocator.free(n);
     const owned_key = try allocator.dupe(u8, key);
     errdefer allocator.free(owned_key);
@@ -249,10 +254,12 @@ pub const Sink = struct {
 
     pub fn sink(self: *Sink) native_catalog_backend.Sink {
         return .{
+            .scratch_policy = if (self.store.file.requiresArtifactProtection()) .encrypted else .plaintext,
             .ptr = self,
             .submit = submit,
             .submitTogether = submitTogether,
             .loadAllAlloc = loadAllAlloc,
+            .loadMirror = loadMirror,
             .loadOneAlloc = loadOneAlloc,
             .loadMany = loadMany,
             .loadTipAlloc = loadTipAlloc,
@@ -434,6 +441,29 @@ pub const Sink = struct {
         };
         var request = Request{ .prefix = prefix };
         try self.store.submitIndexScopeDeletion(scope, prefix, &request, Request.run);
+    }
+
+    fn loadMirror(ptr: *anyopaque, scope: []const u8, builder: *native_catalog_backend.MirrorBuilder) anyerror!void {
+        const self: *Sink = @ptrCast(@alignCast(ptr));
+        self.store.noteLoadedIndexScope(scope);
+        var txn = try self.store.beginRead();
+        defer txn.abort();
+        const file = try txn.readFile();
+        const prefix = try scopePrefixAlloc(builder.allocator, scope);
+        defer builder.allocator.free(prefix);
+        var cursor = try file.indexCatalogCursor(txn.checkpoint, prefix);
+        defer cursor.deinit();
+        const Scan = struct {
+            scope: []const u8,
+            builder: *native_catalog_backend.MirrorBuilder,
+
+            fn visit(ctx: @This(), full_key: []const u8, value: native.CatalogCursor.Value) !void {
+                const key = try decodeKey(ctx.scope, full_key) orelse return;
+                try ctx.builder.add(key.namespace, key.key, value);
+            }
+        };
+        const scan = Scan{ .scope = scope, .builder = builder };
+        while (try cursor.visitNext(scan, Scan.visit)) {}
     }
 
     fn loadAllAlloc(ptr: *anyopaque, allocator: Allocator, scope: []const u8) anyerror![]native_catalog_backend.Entry {
@@ -839,5 +869,43 @@ test "native catalog sink: a mid-stream index admission is visible to loadAllAll
     for (keys) |entry| {
         try std.testing.expectEqualStrings("", entry.value);
         try std.testing.expect(findEntry(reloaded, entry.namespace.?, entry.key) != null);
+    }
+}
+
+test "native catalog mirror fills external values within one payload allocation" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/mirror.aflite", .{tmp.sub_path});
+    defer a.free(path);
+    const scope = "/mirror";
+    const data = try a.alloc(u8, 1024 * 1024);
+    defer a.free(data);
+    for (data, 0..) |*byte, i| byte.* = @truncate(i);
+    for ([_]bool{ false, true }) |redo| {
+        const file_path = try std.fmt.allocPrint(a, "{s}-{d}", .{ path, @intFromBool(redo) });
+        defer a.free(file_path);
+        var store = try docstore.Store.createWithOptions(a, file_path, .{ .use_redo_log = redo, .io = std.testing.io });
+        defer store.close();
+        var sink = Sink{ .store = &store, .allocator = a };
+        const iface = sink.sink();
+        try iface.submit(iface.ptr, scope, &.{
+            .{ .namespace = "segments", .key = "large", .value = data },
+            .{ .namespace = null, .key = "small", .value = "value" },
+            .{ .namespace = native_catalog_backend.tip_namespace, .key = "tip", .value = data },
+        }, true);
+        const buffer = try a.alloc(u8, data.len + 16384);
+        defer a.free(buffer);
+        var fixed = std.heap.FixedBufferAllocator.init(buffer);
+        var backend = try native_catalog_backend.Backend.init(fixed.allocator(), .{ .scope = scope, .sink = iface });
+        defer backend.close();
+        try std.testing.expectEqual(@as(usize, 2), backend.state.state.tree.count());
+        try std.testing.expect(backend.state.state.tree.get(native_catalog_backend.tip_namespace, "tip") == null);
+        var runtime = try backend.runtimeNamespaceStore(a);
+        defer runtime.deinit();
+        var txn = try runtime.beginRead();
+        defer txn.abort();
+        try std.testing.expectEqualSlices(u8, data, try txn.get(.{ .name = "segments" }, "large"));
+        try std.testing.expectEqualStrings("value", try txn.get(.{ .name = null }, "small"));
     }
 }

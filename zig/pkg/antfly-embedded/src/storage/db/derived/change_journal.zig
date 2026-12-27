@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const lsm = @import("../../lsm_backend/mod.zig");
 const derived_log_mod = @import("derived_log.zig");
 const derived_types = @import("derived_types.zig");
 const internal_keys = @import("../../internal_keys.zig");
@@ -23,6 +24,37 @@ const resource_manager_mod = @import("../../resource_manager.zig");
 pub const Journal = derived_log_mod.DerivedLog;
 pub const StorageBackend = derived_log_mod.StorageBackend;
 pub const OpenOptions = derived_log_mod.OpenOptions;
+
+/// Open at the journal's final address. Replica owners may supply their
+/// own independently wrapped journal key. Other durable journals inherit
+/// the mounted primary's cipher policy and a distinct WAL and run key.
+pub fn openForPrimary(
+    journal: *Journal,
+    alloc: Allocator,
+    root: []const u8,
+    options: OpenOptions,
+    primary: ?*const lsm.WalProtection,
+    row_wal_enabled: bool,
+) !void {
+    const path = try std.fmt.allocPrintSentinel(alloc, "{s}/change_journal", .{root}, 0);
+    defer alloc.free(path);
+    var opts = options;
+    opts.lsm_options.wal_enabled = row_wal_enabled;
+    opts.lsm_options.sql_unlogged = !row_wal_enabled;
+    if (comptime @import("builtin").os.tag != .freestanding) {
+        if (opts.backend == .lsm and opts.lsm_options.directory_key == null) {
+            if (primary) |owner| {
+                if (opts.lsm_options.wal_protection != null) return error.LsmProtectionModeMismatch;
+                journal.inherited_scope = lsm.IndexLsmScope.change_journal.derive(owner, lsm.IndexLsmScope.journal_name);
+                errdefer journal.inherited_scope.?.deinit();
+                opts.lsm_options.wal_protection = &journal.inherited_scope.?;
+                journal.wal_impl = try Journal.openWal(path, opts);
+                return;
+            }
+        }
+    }
+    journal.* = try Journal.open(path, opts);
+}
 
 pub const TargetHint = enum {
     enrichment,
@@ -173,6 +205,7 @@ pub const BorrowedBinaryRecordScratch = struct {
 };
 
 const binary_magic = "CJ2\x00";
+const binary_header_size = binary_magic.len + @sizeOf(u16) + @sizeOf(u64) + 2;
 const FieldMask = packed struct(u8) {
     changed_doc_keys: bool = false,
     deleted_doc_keys: bool = false,
@@ -205,6 +238,167 @@ fn appendUniqueStringIndexed(alloc: Allocator, list: *std.ArrayListUnmanaged([]c
     try seen.put(alloc, owned, {});
     errdefer _ = seen.remove(owned);
     try list.append(alloc, owned);
+}
+
+/// Metadata in the existing journal key list, outside the document and
+/// artifact keyspaces. Older workers retain the ordinary document wake.
+/// Older scoped records carried a document in every output key. New
+/// records pair one producer list with each changed document, in order.
+const producer_prefix = "\x00\x00__source_replay_v1__:";
+const admission_prefix = "\x00\x00__index_replay_v1__:";
+const selection_prefix = "\x00\x00__producer_replay_v2__:";
+
+pub fn isEnrichmentReplayKey(key: []const u8) bool {
+    return internal_keys.isAssetReprocessReceiptKey(key) or std.mem.startsWith(u8, key, selection_prefix) or
+        std.mem.startsWith(u8, key, producer_prefix) or std.mem.startsWith(u8, key, admission_prefix);
+}
+
+pub const ReplayProducer = struct {
+    document: []const u8,
+    name: []const u8,
+    // Only receipt recovery carries a consumer. Admission selects outputs but
+    // retains normal generation and fingerprint checks for missing or stale data.
+    index: ?[]const u8,
+
+    pub fn decode(key: []const u8) !?ReplayProducer {
+        const admission = std.mem.startsWith(u8, key, admission_prefix);
+        if (!admission and !std.mem.startsWith(u8, key, producer_prefix)) return null;
+        const raw = key[if (admission) admission_prefix.len else producer_prefix.len..];
+        if (raw.len < 8) return error.InvalidBinaryRecord;
+        const doc_size = std.mem.readInt(u32, raw[0..4], .little);
+        const name_size = std.mem.readInt(u32, raw[4..8], .little);
+        if (doc_size >= raw.len - 8 or name_size == 0) return error.InvalidBinaryRecord;
+        const rest = raw[8 + @as(usize, doc_size) ..];
+        if (if (admission) name_size != rest.len else name_size >= rest.len) return error.InvalidBinaryRecord;
+        return .{ .document = raw[8..][0..doc_size], .name = rest[0..name_size], .index = if (admission) null else rest[name_size..] };
+    }
+
+    pub fn encode(self: ReplayProducer, alloc: Allocator) ![]u8 {
+        var sizes: [8]u8 = undefined;
+        std.mem.writeInt(u32, sizes[0..4], std.math.cast(u32, self.document.len) orelse return error.InvalidBatchRequest, .little);
+        std.mem.writeInt(u32, sizes[4..8], std.math.cast(u32, self.name.len) orelse return error.InvalidBatchRequest, .little);
+        if (self.name.len == 0) return error.InvalidBatchRequest;
+        const index = self.index orelse return std.mem.concat(alloc, u8, &.{ admission_prefix, &sizes, self.document, self.name });
+        if (index.len == 0) return error.InvalidBatchRequest;
+        return std.mem.concat(alloc, u8, &.{ producer_prefix, &sizes, self.document, self.name, index });
+    }
+};
+
+/// One scoped record has a single optional consumer. Each document has
+/// a nonempty, length-delimited list of output names. No borrowed string
+/// survives the journal callback.
+pub const ReplaySelections = struct {
+    cursor: BinaryCursor,
+    index: ?[]const u8,
+
+    fn present(record: Record) bool {
+        return record.changed_artifact_keys.len != 0 and std.mem.startsWith(u8, record.changed_artifact_keys[0], selection_prefix);
+    }
+
+    pub fn open(record: Record) !?ReplaySelections {
+        if (!present(record)) return null;
+        if (record.changed_artifact_keys.len != 1 or record.changed_doc_keys.len == 0) return error.InvalidBinaryRecord;
+        var cursor = BinaryCursor{ .raw = record.changed_artifact_keys[0], .index = selection_prefix.len };
+        const index = try cursor.readBytes(try cursor.readInt(u32));
+        return .{ .cursor = cursor, .index = if (index.len == 0) null else index };
+    }
+
+    pub fn next(self: *@This(), doc: []const u8, last: bool) !Outputs {
+        const bytes = try self.cursor.readBytes(try self.cursor.readInt(u32));
+        if (bytes.len == 0 or last != (self.cursor.remaining() == 0)) return error.InvalidBinaryRecord;
+        return .{ .cursor = .{ .raw = bytes }, .document = doc, .index = self.index };
+    }
+
+    pub const Outputs = struct {
+        cursor: BinaryCursor,
+        document: []const u8,
+        index: ?[]const u8,
+
+        pub fn count(self: @This()) !u32 {
+            var row = self;
+            var n: u32 = 0;
+            while (try row.next()) |_| n += 1;
+            return n;
+        }
+
+        /// The map for a new row can borrow all names and its one owner
+        /// from one allocation in the row's arena. The document stays
+        /// borrowed only during iteration.
+        pub fn retain(self: *@This(), a: Allocator) !void {
+            const index = self.index orelse "";
+            const raw = try std.mem.concat(a, u8, &.{ index, self.cursor.raw });
+            self.cursor.raw = raw[index.len..];
+            if (self.index != null) self.index = raw[0..index.len];
+        }
+
+        pub fn next(self: *@This()) !?ReplayProducer {
+            if (self.cursor.remaining() == 0) return null;
+            const name = try self.cursor.readBytes(try self.cursor.readInt(u32));
+            if (name.len == 0) return error.InvalidBinaryRecord;
+            return .{ .document = self.document, .name = name, .index = self.index };
+        }
+    };
+};
+
+/// Refs arrive grouped by primary row. Size the two lists before taking
+/// the writer. Repeated outputs borrow the primary key, however long it is.
+/// Ordinary vector catch-up retains its historical document-only payload.
+pub fn prepareProducerReplay(arena: *std.heap.ArenaAllocator, refs: []const @import("../enrichment/enrichment_types.zig").GeneratedEnrichmentRef, scope: union(enum) { document, producers: ?[]const u8 }) ![]u8 {
+    const alloc = arena.allocator();
+    var previous: ?[]const u8 = null;
+    const index = if (scope == .producers) scope.producers orelse "" else "";
+    if (scope == .producers and scope.producers != null and index.len == 0) return error.InvalidBatchRequest;
+    var count: usize = 0;
+    var selection_size = selection_prefix.len + @sizeOf(u32) +| index.len;
+    var document_size: usize = binary_header_size + @sizeOf(u32);
+    for (refs) |ref| {
+        if (previous == null or !std.mem.eql(u8, previous.?, ref.doc_key)) {
+            if (ref.doc_key.len > std.math.maxInt(u32)) return error.InvalidBatchRequest;
+            previous = ref.doc_key;
+            count += 1;
+            document_size = try std.math.add(usize, document_size, @sizeOf(u32) +| ref.doc_key.len);
+            selection_size +|= @sizeOf(u32);
+        }
+        if (scope == .document) continue;
+        const name = @import("../enrichment/enrichment_types.zig").generatedOutputName(ref);
+        if (name.len == 0) return error.InvalidBatchRequest;
+        selection_size +|= @sizeOf(u32) +| name.len;
+    }
+    if (count == 0 or count > std.math.maxInt(u32)) return error.InvalidBatchRequest;
+    const scoped = scope == .producers;
+    if (scoped and selection_size > std.math.maxInt(u32)) return error.InvalidBatchRequest;
+    const size = try std.math.add(usize, document_size, if (scoped) 2 * @sizeOf(u32) +| selection_size else 0);
+    var payload = try std.ArrayList(u8).initCapacity(alloc, size);
+    try encodeHeader(&payload, alloc, .{ .target_hints = &.{.enrichment} }, .{ .changed_doc_keys = true, .changed_artifact_keys = scoped });
+    try appendInt(&payload, alloc, u32, @intCast(count));
+    // Fill both sections in a single pass over the refs. Reserving the
+    // exact encoded lengths above keeps this document slice stable.
+    var documents: std.Io.Writer = .fixed(try payload.addManyAsSlice(alloc, document_size - payload.items.len));
+    if (scoped) {
+        try appendInt(&payload, alloc, u32, 1);
+        try appendInt(&payload, alloc, u32, @intCast(selection_size));
+        try payload.appendSlice(alloc, selection_prefix);
+        try appendInt(&payload, alloc, u32, @intCast(index.len));
+        try payload.appendSlice(alloc, index);
+    }
+    var i: usize = 0;
+    while (i < refs.len) {
+        const doc = refs[i].doc_key;
+        try documents.writeInt(u32, @intCast(doc.len), .little);
+        try documents.writeAll(doc);
+        const pos = payload.items.len;
+        if (scoped) try appendInt(&payload, alloc, u32, 0);
+        while (i < refs.len and std.mem.eql(u8, refs[i].doc_key, doc)) : (i += 1) {
+            if (!scoped) continue;
+            const name = @import("../enrichment/enrichment_types.zig").generatedOutputName(refs[i]);
+            try appendInt(&payload, alloc, u32, @intCast(name.len));
+            try payload.appendSlice(alloc, name);
+        }
+        if (scoped) std.mem.writeInt(u32, payload.items[pos..][0..4], @intCast(payload.items.len - pos - 4), .little);
+    }
+    std.debug.assert(documents.end == documents.buffer.len);
+    std.debug.assert(payload.items.len == size);
+    return payload.items;
 }
 
 pub fn recordFromDerivedBatch(alloc: Allocator, batch: derived_types.DerivedBatch, sequence: u64) !Record {
@@ -318,12 +512,9 @@ pub fn recordFromDerivedBatch(alloc: Allocator, batch: derived_types.DerivedBatc
     if (batch.graph_doc_clears.len > 0 or batch.graph_writes.len > 0 or batch.graph_deletes.len > 0) {
         try appendUniqueHintAlloc(alloc, &target_hints, .graph);
     }
-    for (batch.graph_doc_clears) |clear| try appendUniqueStringIndexed(alloc, &changed_doc_keys, &changed_doc_keys_seen, clear.key);
-    for (batch.graph_writes) |write| try appendUniqueStringIndexed(alloc, &changed_doc_keys, &changed_doc_keys_seen, if (write.owner_document.len > 0) write.owner_document else if (write.owner.len > 0) write.owner else write.source);
-    // Edge deletes preserve the source document. Recording the source as
-    // deleted makes graph replay clear its complete adjacency instead of only
-    // applying the target-specific artifact deletion.
-    for (batch.graph_deletes) |delete| try appendUniqueStringIndexed(alloc, &changed_doc_keys, &changed_doc_keys_seen, if (delete.owner_document.len > 0) delete.owner_document else if (delete.owner.len > 0) delete.owner else delete.source);
+    // Only document upserts above supply primary rows. Graph replay reads
+    // artifact identities, including tombstones for cleared edges. Adding
+    // the owner here makes a sibling text upsert wait for a nonexistent row.
     for (batch.graph_writes) |write| {
         const artifact_key = try internal_keys.graphRelationshipArtifactKeyAlloc(alloc, if (write.owner_document.len > 0) write.owner_document else if (write.owner.len > 0) write.owner else write.source, write.index_name, write.edge_type, write.target, write.source, write.edge_id);
         defer alloc.free(artifact_key);
@@ -376,6 +567,14 @@ fn appendUniqueHintAlloc(alloc: Allocator, list: *std.ArrayListUnmanaged(TargetH
     try list.append(alloc, hint);
 }
 
+fn encodeHeader(payload: *std.ArrayListUnmanaged(u8), alloc: Allocator, record: Record, fields: FieldMask) !void {
+    try payload.appendSlice(alloc, binary_magic);
+    try appendInt(payload, alloc, u16, record.version);
+    try appendInt(payload, alloc, u64, record.sequence);
+    try payload.append(alloc, hintMask(record.target_hints));
+    try payload.append(alloc, @bitCast(fields));
+}
+
 pub fn encodeRecord(alloc: Allocator, record: Record) ![]u8 {
     var payload = std.ArrayListUnmanaged(u8).empty;
     errdefer payload.deinit(alloc);
@@ -387,11 +586,7 @@ pub fn encodeRecord(alloc: Allocator, record: Record) ![]u8 {
         .changed_artifact_keys = record.changed_artifact_keys.len > 0,
     };
 
-    try payload.appendSlice(alloc, binary_magic);
-    try appendInt(&payload, alloc, u16, record.version);
-    try appendInt(&payload, alloc, u64, record.sequence);
-    try payload.append(alloc, hintMask(record.target_hints));
-    try payload.append(alloc, @bitCast(field_mask));
+    try encodeHeader(&payload, alloc, record, field_mask);
 
     if (field_mask.changed_doc_keys) try encodeStringList(&payload, alloc, record.changed_doc_keys);
     if (field_mask.deleted_doc_keys) try encodeStringList(&payload, alloc, record.deleted_doc_keys);
@@ -466,20 +661,48 @@ pub fn singleHintMask(hint: TargetHint) u8 {
 }
 
 pub fn encodedRecordHintMask(raw: []const u8) !u8 {
-    if (looksLikeBinaryRecord(raw)) {
-        if (raw.len < binary_magic.len + @sizeOf(u16) + @sizeOf(u64) + @sizeOf(u8)) {
-            return error.EndOfStream;
+    var input = try LaneInput.init(std.heap.page_allocator, raw, 0);
+    defer input.deinit(std.heap.page_allocator);
+    return input.mask;
+}
+
+/// Binary records borrow the original bytes and need only a header read.
+/// For legacy JSON, inspect the hints once. Normalize only when a selected
+/// lane needs a payload, before admission measures its maximum encoded size.
+pub const LaneInput = struct {
+    mask: u8,
+    bytes: []const u8,
+    owned: bool = false,
+
+    pub fn init(alloc: Allocator, raw: []const u8, project_mask: u8) !LaneInput {
+        if (looksLikeBinaryRecord(raw)) {
+            const offset = binary_magic.len + @sizeOf(u16) + @sizeOf(u64);
+            if (raw.len <= offset) return error.EndOfStream;
+            return .{ .mask = raw[offset], .bytes = raw };
         }
-        return raw[binary_magic.len + @sizeOf(u16) + @sizeOf(u64)];
+        var legacy = try decodeRecord(alloc, raw);
+        defer legacy.deinit();
+        const mask = hintMask(legacy.record.target_hints);
+        if (mask & project_mask == 0) return .{ .mask = mask, .bytes = raw };
+        return .{ .mask = mask, .bytes = try encodeRecord(alloc, legacy.record), .owned = true };
     }
 
-    const decoded = try decodeRecord(std.heap.page_allocator, raw);
-    defer {
-        var owned = decoded;
-        owned.deinit();
+    /// Opaque entries without readable hints belong to the all lane only.
+    /// An allocation failure must never silently drop a valid record's hints.
+    pub fn forAppend(alloc: Allocator, raw: []const u8, copy_lanes: bool) !LaneInput {
+        const opaque_entry: LaneInput = .{ .mask = 0, .bytes = raw };
+        if (!looksLikeEncodedRecord(raw)) return opaque_entry;
+        return init(alloc, raw, if (copy_lanes) 0xff else 0) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return opaque_entry,
+        };
     }
-    return hintMask(decoded.record.target_hints);
-}
+
+    pub fn deinit(self: *LaneInput, alloc: Allocator) void {
+        if (self.owned) alloc.free(self.bytes);
+        self.* = undefined;
+    }
+};
 
 fn decodeHintMask(alloc: Allocator, mask: u8) ![]TargetHint {
     var count: usize = 0;
@@ -715,19 +938,136 @@ fn decodeBinaryStringListBorrowedScratch(
 // Check all list boundaries, including skipped fields, before any allocation
 // derived from this record. Key payloads remain borrowed during the scan.
 fn validateBinaryRecord(raw: []const u8) !void {
+    _ = try scanBinaryRecord(raw, false, null);
+}
+
+/// Only a complete binary record with exactly the enrichment lane's
+/// fields can pass through without decoding and copying the payload.
+pub fn isEnrichmentProjection(raw: []const u8) bool {
+    return scanBinaryRecord(raw, true, null) catch false;
+}
+
+fn scanBinaryRecord(raw: []const u8, comptime enrichment_only: bool, lists: ?*[4][]const u8) !bool {
     if (!looksLikeBinaryRecord(raw)) return error.InvalidBinaryRecord;
     var cursor: BinaryCursor = .{ .raw = raw, .index = binary_magic.len };
-    _ = try cursor.readBytes(@sizeOf(u16) + @sizeOf(u64) + @sizeOf(u8));
+    _ = try cursor.readBytes(@sizeOf(u16) + @sizeOf(u64));
+    const hints = try cursor.readInt(u8);
     const mask = try cursor.readInt(u8);
+    if (enrichment_only) {
+        const fields: FieldMask = @bitCast(mask);
+        if (hints != singleHintMask(.enrichment) or fields.deleted_doc_keys or fields.overwritten_doc_keys) return false;
+    }
     if (mask & 0xf0 != 0) return error.InvalidBinaryRecord;
     for (0..4) |bit| {
         if (mask & (@as(u8, 1) << @intCast(bit)) == 0) continue;
+        const start = cursor.index;
         const count = try cursor.readInt(u32);
         if (count > cursor.remaining() / @sizeOf(u32)) return error.UnexpectedEndOfInput;
-        for (0..count) |_| _ = try cursor.readBytes(try cursor.readInt(u32));
+        for (0..count) |_| {
+            const key = try cursor.readBytes(try cursor.readInt(u32));
+            if (enrichment_only and bit == 3 and !isEnrichmentReplayKey(key)) return false;
+        }
+        if (lists) |spans| {
+            if (count != 0) spans[bit] = raw[start..cursor.index];
+        }
     }
     if (cursor.remaining() != 0) return error.InvalidBinaryRecord;
+    return true;
 }
+
+/// One validated view of the shared journal record. Borrow complete encoded
+/// lists so a page-heavy publication only allocates space for the keys that
+/// actually reach a consumer. Legacy JSON is normalized once per record.
+pub const LaneProjection = struct {
+    raw: []const u8,
+    lists: [4][]const u8 = @splat(&.{}),
+    owns_raw: bool = false,
+
+    pub fn init(alloc: Allocator, payload: []const u8) !LaneProjection {
+        var view = LaneProjection{ .raw = payload };
+        errdefer view.deinit(alloc);
+        if (!looksLikeBinaryRecord(payload)) {
+            var legacy = try decodeRecord(alloc, payload);
+            defer legacy.deinit();
+            view.raw = try encodeRecord(alloc, legacy.record);
+            view.owns_raw = true;
+        }
+        _ = try scanBinaryRecord(view.raw, false, &view.lists);
+        return view;
+    }
+
+    pub fn deinit(self: *LaneProjection, alloc: Allocator) void {
+        if (self.owns_raw) alloc.free(self.raw);
+        self.* = undefined;
+    }
+
+    // Final asset roots settle repair debt even without a posting or
+    // vector change. A sibling resolution can also refresh composition.
+    fn keepArtifact(hint: TargetHint, key: []const u8) bool {
+        return switch (hint) {
+            .enrichment => isEnrichmentReplayKey(key),
+            .full_text, .algebraic => internal_keys.isAssetArtifactKey(key),
+            .dense_vector, .sparse_vector => internal_keys.isEmbeddingArtifactKey(key) or
+                internal_keys.isDerivedEmbeddingArtifactKey(key) or internal_keys.isAssetArtifactKey(key),
+            .graph => internal_keys.isGraphEdgeArtifactKey(key) or internal_keys.isAssetArtifactKey(key) or
+                internal_keys.isChunkArtifactRecordKey(key) or internal_keys.isResolutionArtifactKey(key),
+            .resolution => internal_keys.isAssetArtifactKey(key) or internal_keys.isResolutionArtifactKey(key),
+            .promotion => internal_keys.isResolutionArtifactKey(key),
+        };
+    }
+
+    /// The returned bytes borrow the record or the caller's scratch buffer.
+    pub fn encode(self: *const LaneProjection, alloc: Allocator, hint: TargetHint, out: *std.ArrayListUnmanaged(u8)) ![]const u8 {
+        const docs: [3][]const u8 = switch (hint) {
+            .enrichment => .{ self.lists[0], &.{}, &.{} },
+            .full_text, .algebraic, .dense_vector, .sparse_vector => self.lists[0..3].*,
+            .graph, .resolution, .promotion => .{ &.{}, self.lists[1], &.{} },
+        };
+        const prefix_len = binary_header_size + docs[0].len + docs[1].len + docs[2].len;
+        const hints = singleHintMask(hint);
+        if (prefix_len == self.raw.len and self.raw[binary_header_size - 2] == hints) return self.raw;
+
+        out.clearRetainingCapacity();
+        try out.ensureTotalCapacity(alloc, prefix_len);
+        out.appendSliceAssumeCapacity(self.raw[0 .. binary_header_size - 2]);
+        out.appendAssumeCapacity(hints);
+        out.appendAssumeCapacity(0);
+        for (docs) |list| out.appendSliceAssumeCapacity(list);
+        var fields = FieldMask{
+            .changed_doc_keys = docs[0].len != 0,
+            .deleted_doc_keys = docs[1].len != 0,
+            .overwritten_doc_keys = docs[2].len != 0,
+        };
+        if (self.lists[3].len != 0) {
+            var cursor = BinaryCursor{ .raw = self.lists[3] };
+            const count = try cursor.readInt(u32);
+            // Copy contiguous runs together. A dense publication can carry
+            // thousands of adjacent vectors and needs only one bulk copy.
+            try appendInt(out, alloc, u32, 0);
+            var run_start = cursor.index;
+            var kept: u32 = 0;
+            for (0..count) |_| {
+                const start = cursor.index;
+                const key = try cursor.readBytes(try cursor.readInt(u32));
+                if (keepArtifact(hint, key)) {
+                    kept += 1;
+                    continue;
+                }
+                if (run_start < start) try out.appendSlice(alloc, cursor.raw[run_start..start]);
+                run_start = cursor.index;
+            }
+            if (kept == 0) {
+                out.shrinkRetainingCapacity(prefix_len);
+            } else {
+                try out.appendSlice(alloc, cursor.raw[run_start..]);
+                std.mem.writeInt(u32, out.items[prefix_len..][0..4], kept, .little);
+                fields.changed_artifact_keys = true;
+            }
+        }
+        out.items[binary_header_size - 1] = @bitCast(fields);
+        return out.items;
+    }
+};
 
 fn decodeBinaryRecord(alloc: Allocator, raw: []const u8) !Record {
     try validateBinaryRecord(raw);
@@ -854,6 +1194,8 @@ pub const RecordFields = struct {
     changed_artifact_keys: bool = true,
     asset_roots_only: bool = false,
     receipts_only: bool = false,
+    // Parked tickets only need document descriptors for grouped selections.
+    selection_documents: bool = false,
 };
 
 pub fn decodeBinaryRecordBorrowedScratch(alloc: Allocator, raw: []const u8, scratch: *BorrowedBinaryRecordScratch) !Record {
@@ -877,7 +1219,11 @@ fn decodeSelectedArtifacts(alloc: Allocator, cursor: *BinaryCursor, list: *std.A
     // or graph edge in a large publication. Still validate every encoded key.
     for (0..count) |_| {
         const key = try cursor.readBytes(try cursor.readInt(u32));
-        if (if (fields.receipts_only) internal_keys.isAssetReprocessReceiptKey(key) else internal_keys.isAssetArtifactKey(key)) try list.append(alloc, key);
+        const keep = if (fields.receipts_only)
+            isEnrichmentReplayKey(key)
+        else
+            internal_keys.isAssetArtifactKey(key);
+        if (keep) try list.append(alloc, key);
     }
     return list.items;
 }
@@ -897,7 +1243,8 @@ pub fn decodeBinaryRecordBorrowedScratchSelected(alloc: Allocator, raw: []const 
     if (!field_mask.overwritten_doc_keys or !fields.overwritten_doc_keys) scratch.overwritten_doc_keys.clearAndFree(alloc);
     if (!field_mask.changed_artifact_keys or !fields.changed_artifact_keys) scratch.changed_artifact_keys.clearAndFree(alloc);
     if (@popCount(hint_mask) <= 1) scratch.target_hints.clearAndFree(alloc);
-    const record: Record = .{
+    const body = cursor;
+    var record: Record = .{
         .version = version,
         .sequence = sequence,
         .target_hints = try decodeHintMaskBorrowedScratch(alloc, hint_mask, scratch),
@@ -907,6 +1254,10 @@ pub fn decodeBinaryRecordBorrowedScratchSelected(alloc: Allocator, raw: []const 
         .changed_artifact_keys = try decodeSelectedArtifacts(alloc, &cursor, &scratch.changed_artifact_keys, field_mask.changed_artifact_keys, fields),
     };
     if (cursor.remaining() != 0) return error.InvalidBinaryRecord;
+    if (fields.selection_documents and !fields.changed_doc_keys and field_mask.changed_doc_keys and ReplaySelections.present(record)) {
+        var docs = body;
+        record.changed_doc_keys = try decodeBinaryStringListBorrowedScratch(alloc, &docs, &scratch.changed_doc_keys);
+    }
     return record;
 }
 
@@ -1206,8 +1557,7 @@ test "change journal edge deletion preserves source document identity" {
     }, 43);
     defer deinitRecord(alloc, &record);
 
-    try std.testing.expectEqual(@as(usize, 1), record.changed_doc_keys.len);
-    try std.testing.expectEqualStrings("doc:a", record.changed_doc_keys[0]);
+    try std.testing.expectEqual(@as(usize, 0), record.changed_doc_keys.len);
     try std.testing.expectEqual(@as(usize, 0), record.deleted_doc_keys.len);
     try std.testing.expectEqual(@as(usize, 1), record.changed_artifact_keys.len);
     try std.testing.expect(recordHasHint(record, .graph));
@@ -1237,6 +1587,25 @@ test "change journal embedding-only batch does not invent primary document repla
     try std.testing.expect(recordHasHint(record, .dense_vector));
 }
 
+test "change journal mixed graph and text replay requires only materialized documents" {
+    const alloc = std.testing.allocator;
+    var record = try recordFromDerivedBatch(alloc, .{
+        .documents = &.{
+            .{ .key = "source", .action = .preserve_base_document, .targets = &.{.{ .kind = .graph, .index_name = "links" }} },
+            .{ .key = "target", .targets = &.{.{ .kind = .full_text, .index_name = "*" }} },
+        },
+        .graph_writes = &.{.{ .index_name = "links", .source = "source", .target = "target", .edge_type = "cites", .weight = 1 }},
+        .graph_deletes = &.{.{ .index_name = "links", .source = "other", .target = "target", .edge_type = "cites" }},
+    }, 7);
+    defer deinitRecord(alloc, &record);
+    try std.testing.expect(recordHasHint(record, .full_text));
+    try std.testing.expect(recordHasHint(record, .graph));
+    try std.testing.expectEqual(@as(usize, 1), record.changed_doc_keys.len);
+    try std.testing.expectEqualStrings("target", record.changed_doc_keys[0]);
+    try std.testing.expectEqual(@as(usize, 2), record.changed_artifact_keys.len);
+    try std.testing.expectEqual(@as(usize, 0), record.deleted_doc_keys.len);
+}
+
 test "change journal graph-only derived batch encodes graph hint and artifact identity" {
     const alloc = std.testing.allocator;
 
@@ -1253,8 +1622,7 @@ test "change journal graph-only derived batch encodes graph hint and artifact id
 
     try std.testing.expectEqual(@as(u64, 17), record.sequence);
     try std.testing.expect(recordHasHint(record, .graph));
-    try std.testing.expectEqual(@as(usize, 1), record.changed_doc_keys.len);
-    try std.testing.expectEqualStrings("doc:a", record.changed_doc_keys[0]);
+    try std.testing.expectEqual(@as(usize, 0), record.changed_doc_keys.len);
     try std.testing.expectEqual(@as(usize, 1), record.changed_artifact_keys.len);
 
     const expected_artifact = try internal_keys.graphEdgeArtifactKeyAlloc(alloc, "doc:a", "gr_v1", "links", "doc:b");
@@ -1645,6 +2013,66 @@ test "change journal trimming preserves small buffers after an oversized record"
     try std.testing.expectEqual(@as(usize, 0), scratch.retainedCapacityBytes());
 }
 
+test "change journal lane projection skips page keys within a fixed buffer" {
+    const a = std.testing.allocator;
+    const root = try internal_keys.artifactNamedPrefixAlloc(a, "doc", "asset", "units");
+    defer a.free(root);
+    const page = try internal_keys.documentUnitArtifactKeyAlloc(a, "doc", "units", "page:000001");
+    defer a.free(page);
+    var keys: [4097][]const u8 = @splat(page);
+    keys[2048] = root;
+    const raw = try encodeRecord(a, .{
+        .version = 2,
+        .sequence = 123,
+        .target_hints = &.{ .graph, .full_text },
+        .changed_doc_keys = &.{ "doc", "key\xff" },
+        .deleted_doc_keys = &.{"deleted"},
+        .overwritten_doc_keys = &.{"overwritten"},
+        .changed_artifact_keys = &keys,
+    });
+    defer a.free(raw);
+    var bytes: [1024]u8 = undefined;
+    var scratch = std.heap.FixedBufferAllocator.init(&bytes);
+    const alloc = scratch.allocator();
+    var view = try LaneProjection.init(alloc, raw);
+    defer view.deinit(alloc);
+    var out = std.ArrayListUnmanaged(u8).empty;
+    defer out.deinit(alloc);
+    for ([_]TargetHint{ .full_text, .graph }) |hint| {
+        const expected = try encodeRecord(a, .{
+            .version = 2,
+            .sequence = 123,
+            .target_hints = &.{hint},
+            .changed_doc_keys = if (hint == .graph) &.{} else &.{ "doc", "key\xff" },
+            .deleted_doc_keys = &.{"deleted"},
+            .overwritten_doc_keys = if (hint == .graph) &.{} else &.{"overwritten"},
+            .changed_artifact_keys = &.{root},
+        });
+        defer a.free(expected);
+        try std.testing.expectEqualSlices(u8, expected, try view.encode(alloc, hint, &out));
+    }
+}
+
+test "change journal lane projection reads legacy JSON and frees partial allocations" {
+    const Fixture = struct {
+        fn run(alloc: Allocator) !void {
+            const json =
+                \\{"sequence":9,"target_hints":["graph","enrichment"],"changed_doc_keys":["doc:a"],"deleted_doc_keys":["deleted"],"changed_artifact_keys":["skip"]}
+            ;
+            var view = try LaneProjection.init(alloc, json);
+            defer view.deinit(alloc);
+            var out = std.ArrayListUnmanaged(u8).empty;
+            defer out.deinit(alloc);
+            const projected = try view.encode(alloc, .enrichment, &out);
+            try std.testing.expect(isEnrichmentProjection(projected));
+            var decoded = try decodeRecord(alloc, projected);
+            defer decoded.deinit();
+            try std.testing.expectEqualDeep(Record{ .sequence = 9, .target_hints = &.{.enrichment}, .changed_doc_keys = &.{"doc:a"} }, decoded.record);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
+}
+
 test "change journal asset metadata decode retains only root descriptors" {
     const a = std.testing.allocator;
     const root = try internal_keys.artifactNamedPrefixAlloc(a, "doc", "asset", "units");
@@ -1683,6 +2111,7 @@ test "change journal binary decoders reject every truncated or trailing field be
         fn reject(payload: []const u8, expected: anyerror) !void {
             var denied = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
             const alloc = denied.allocator();
+            try std.testing.expectError(expected, LaneProjection.init(alloc, payload));
             try std.testing.expectError(expected, decodeRecord(alloc, payload));
             try std.testing.expectError(expected, decodeBinaryRecordBorrowed(alloc, payload));
             var scratch: BorrowedBinaryRecordScratch = .{};

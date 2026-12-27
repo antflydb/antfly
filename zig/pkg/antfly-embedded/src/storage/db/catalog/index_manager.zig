@@ -151,13 +151,14 @@ fn replacementNeedsProducerReader(job: GraphReplacementBuild) bool {
 }
 
 const text_field_analyzers_prefix = "\x00\x00__metadata__:text_field_analyzers:";
-const active_index_root_pointer_file = ".antfly-active-index-root";
-const active_index_root_pointer_magic_v1 = "antfly-active-index-root-v1\n";
+const root_pointer = @import("../../lsm_backend/index_root_pointer.zig");
+const active_index_root_pointer_file = root_pointer.filename;
+const active_index_root_pointer_magic_v1 = root_pointer.magic_v1;
 /// V2 is deliberately unreadable by pre-native binaries. It is selected only
 /// for a physical generation that already contains the crash-sticky native
 /// authority marker, making downgrade fail closed instead of opening stale or
 /// newly-created compatibility LSM state.
-const active_index_root_pointer_magic_v2 = "antfly-active-index-root-v2\n";
+const active_index_root_pointer_magic_v2 = root_pointer.magic_v2;
 const exact_dense_cancellation_stride: usize = 64;
 const exact_dense_metadata_batch_size: usize = 1024;
 const exact_dense_score_batch_size: usize = 1024;
@@ -186,7 +187,7 @@ inline fn checkDenseSearchCancelled(req: hbc_mod.SearchRequest) !void {
         if (cancellation.isCancelled()) return error.Cancelled;
     }
 }
-const repair_shadow_root_prefix = ".repair-shadow-";
+const repair_shadow_root_prefix = root_pointer.repair_shadow_root_prefix;
 const canonical_algebraic_generation = "canonical";
 const repair_shadow_in_progress_file = ".antfly-repair-shadow-in-progress";
 const repair_shadow_in_progress_magic = "antfly-repair-shadow-in-progress-v1\n";
@@ -221,7 +222,6 @@ var hbc_defer_bulk_quantized_rebuild_cache: std.atomic.Value(u8) = .init(0);
 var bench_hbc_metrics_cache: std.atomic.Value(u8) = .init(0);
 var bench_text_metrics_cache: std.atomic.Value(u8) = .init(0);
 var bench_text_profile_cache: std.atomic.Value(u8) = .init(0);
-var bench_memory_attribution_cache: std.atomic.Value(u8) = .init(0);
 var bench_memory_layout_detail_cache: std.atomic.Value(u8) = .init(0);
 var bench_memory_attribution_every_cache: std.atomic.Value(usize) = .init(0);
 var bench_memory_attribution_counter: platform.atomic.Value(u64) = .init(0);
@@ -376,9 +376,6 @@ pub const ReplacementSwapBoundary = enum { before_commit, after_commit };
 pub var test_replacement_swap_boundary: ?*const fn (ReplacementSwapBoundary) void = null;
 pub var test_text_backfill_batch_size: ?usize = null;
 pub var test_abort_text_backfill_after_batches: ?usize = null;
-/// Named (not anonymous) so `IndexManager`'s ABI layout id matches between
-/// the separately compiled storage owner and its clients.
-pub const ContextDrainHook = struct { ptr: *anyopaque, drain_fn: *const fn (*anyopaque) void };
 
 pub var test_text_backfill_invocations: usize = 0;
 pub var test_graph_contributor_migrations: std.atomic.Value(usize) = .init(0);
@@ -1499,6 +1496,7 @@ pub const IndexManager = struct {
     /// Owned copy of `IndexBackendOptions.native_catalog_scratch_dir`. See
     /// `persistent.PersistentIndexOptions.scratch_dir`.
     native_catalog_scratch_dir: ?[]u8 = null,
+    protection: db_config.IndexProtection,
     /// #1216 (creation side): borrowed, set only by `addWithOptions`
     /// (never by anything reopen uses) for the duration of its one call
     /// into `openConfiguredIndexWithAuthorization`, and cleared
@@ -1619,6 +1617,9 @@ pub const IndexManager = struct {
     // marker: restart can prove that a replacement base is required without
     // relying on this process-local bit.
     vector_block_projection_dirty: std.atomic.Value(bool) = .init(false),
+    // Protected by vector_block_build_mu. Avoid repeated manifest reads
+    // and fsyncs while subsequent batches wait for the same repair.
+    vector_block_rebuild_persisted: bool = false,
     vector_block_candidate_sequence: @import("antfly_platform").atomic.Value(u64) = @import("antfly_platform").atomic.Value(u64).init(0),
     vector_block_candidate_since_ns: @import("antfly_platform").atomic.Value(u64) = @import("antfly_platform").atomic.Value(u64).init(0),
     resolver_namespace_lookup: ?ResolverNamespaceLookup = null,
@@ -1674,8 +1675,11 @@ pub const IndexManager = struct {
     /// catalog clone under a thundering herd.
     write_plan_build_generation: @import("antfly_platform").atomic.Value(u64) = .init(0),
     write_plan_cache: ?*WritePlanSnapshotEpoch = null,
+    // One owned projection per live catalog, serialized by DB apply.
+    vector_store_projection: VectorStoreProjection = .{},
     next_dense_capture_incarnation: @import("antfly_platform").atomic.Value(u64) = .init(1),
     load_parallelism: ?usize = null,
+    restoring_catalog: bool = false,
     // Set only during the synchronous writer open. No other catalog mutations
     // run while the detached authoritative posting generation is recovered.
     dense_open_window: ?DenseOpenWindow = null,
@@ -1684,6 +1688,11 @@ pub const IndexManager = struct {
     text_indexes: std.ArrayListUnmanaged(TextIndex),
     index_publication_reopen_required: std.atomic.Value(bool) = .init(false),
     text_merge_scheduler: TextMergeScheduler,
+    // Private rebuilds have no producer runtime. Leave room for the live
+    // owner's largest admitted publication when handing a generation over.
+    text_repair_segment_limit: usize = std.math.maxInt(usize),
+    test_repair_max_inputs: if (builtin.is_test) usize else void = if (builtin.is_test) std.math.maxInt(usize) else {},
+    test_repair_max_attempt: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
     dense_indexes: std.ArrayListUnmanaged(DenseIndex),
     retired_lsm_owner_stats: std.ArrayListUnmanaged(LsmOwnerStats) = .empty,
     retired_lsm_owner_overflow_stats: [2]lsm_backend_mod.Backend.MaintenanceStats = .{ .{}, .{} },
@@ -1728,9 +1737,9 @@ pub const IndexManager = struct {
     /// dependency-generation fence is linearizable even on stores whose
     /// batches are not serializable transactions.
     context_dependency_mutex: std.atomic.Mutex = .unlocked,
-    /// Delivers staged context notices after generated records commit
-    /// (installed by the owning DB; outside every apply lock when invoked).
-    context_drain: ?ContextDrainHook = null,
+    /// The returned DB value may move before installation. Readers and
+    /// generated commits borrow this stable slot until workers join.
+    context_owner: std.atomic.Value(?*anyopaque) = .init(null),
     /// Replicated (Raft) owners: dependency-store mutations become leader
     /// proposals validated by every replica (installed by the host).
     context_replication: ?@import("../context_dependency_db.zig").Replication = null,
@@ -1741,14 +1750,19 @@ pub const IndexManager = struct {
     /// the primary store (the enrichment runtime), installed by the DB.
     context_committer: ?@import("../context_dependency_db.zig").Committer = null,
     context_table_id: []const u8 = "",
-    context_inbound: []const @import("../enrichment/context_notices.zig").DeclaredConfig = &.{},
+    context_inbound: []@import("../enrichment/context_notices.zig").DeclaredConfig = &.{},
     resolvers: std.ArrayListUnmanaged(resolver_catalog.ResolverConfig) = .empty,
     retired_resolvers: std.ArrayListUnmanaged(resolver_catalog.ResolverConfig) = .empty,
     cached_has_generated_enrichment_targets: std.atomic.Value(bool),
     /// Some enrichment maps a record field to its artifact seed.
     cached_has_seed_mappings: std.atomic.Value(bool) = .init(false),
     cached_has_group_sources: std.atomic.Value(bool) = .init(false),
+    // Catalog and host updates publish independently. Post-commit workers
+    // must not walk either collection after dropping apply.
+    cached_own_context: std.atomic.Value(ContextInputs) = .init(.none),
+    cached_inbound_context: std.atomic.Value(ContextInputs) = .init(.none),
     status_only_index_configs: []types.IndexConfig,
+    index_catalog_layout: IndexCatalogLayout = .{},
     // Indexes whose persisted artifacts failed to open (e.g. UnsupportedVersion).
     // Their configs are quarantined into status_only_index_configs so the
     // catalog, status reporting, and drop/recreate keep working while the
@@ -1793,6 +1807,9 @@ pub const IndexManager = struct {
         /// check O(1), independent of config JSON size.
         config_hash: u64,
         action: IndexLoadRecoveryAction,
+        /// Per-kind definition order, including unavailable siblings. Only
+        /// dropping an earlier definition changes this ordinal.
+        catalog_position: usize,
         retry_queue_position: usize,
         action_queue_position: usize,
         revision: u64 = 1,
@@ -2588,6 +2605,9 @@ pub const IndexManager = struct {
 
     pub const DenseIndex = struct {
         snapshot_pins: DenseSnapshotPins = .{},
+        // Guarded by the per-index apply lock. The durable source gives us
+        // replay records here, not a count of vectors or a visibility proof.
+        run_policy: @import("antfly_vectorindex").hbc_segments.Policy = .{ .target = 16 },
         append_snapshot_reported: std.atomic.Value(bool) = .init(false),
         apply_mutex: *std.atomic.Mutex,
         capture_incarnation: u64 = 0,
@@ -2617,6 +2637,7 @@ pub const IndexManager = struct {
         metric: vector_mod.DistanceMetric,
         external: bool,
         managed_direct_field: bool = false,
+        retain_primary_field: bool = false,
         /// LEANN with `vector_storage: transient` or `auto`: covered
         /// embeddings are stored as elided stubs, and exact vectors are
         /// re-embedded from the document through
@@ -3880,6 +3901,7 @@ pub const IndexManager = struct {
             .alloc = alloc,
             .base_path = try alloc.dupe(u8, base_path),
             .native_catalog_scratch_dir = native_catalog_scratch_dir,
+            .protection = opts.resolveProtection(opts.protection),
             .byte_range = .{ .start = "", .end = "" },
             .relaxed_split_durability = false,
             .leann_replication = opts.leann_replication,
@@ -4557,6 +4579,20 @@ pub const IndexManager = struct {
         if (self.source_payload_store) |source| {
             generation.source_snapshot = try source.snapshot(self.alloc);
             generation.opened.external_payloads = &generation.source_snapshot.?;
+            // The ANN key -> digest map is another immutable segment chain.
+            // Filter misses there as well as in the digest -> payload store.
+            // WAL-only successors already retain the admitted catalog. Do
+            // this last, before publication, since sharing transfers ownership
+            // of the arrays in opened. The writer's reference pins any old
+            // blocks while the new catalog checks physical identity.
+            const refs = &generation.opened;
+            if (refs.readers.len != 0 and refs.shared_catalog == null) {
+                const prior = self.acquireVectorBlockGeneration();
+                defer if (prior) |old| old.release();
+                refs.prepareSourceCatalogWithBase(if (prior) |old| &old.opened else null, true) catch |err| switch (err) {
+                    error.OutOfMemory => {}, // Optional. Exact lookup remains available.
+                };
+            }
         }
         return generation;
     }
@@ -4753,6 +4789,7 @@ pub const IndexManager = struct {
         self.lockAtomicWithBackoff(&self.vector_block_build_mu);
         defer self.vector_block_build_mu.unlock();
 
+        if (self.vector_block_projection_dirty.load(.acquire)) return false;
         const root = try self.vectorBlockRootAlloc();
         defer self.alloc.free(root);
         const scope_hashes = try self.vectorBlockArtifactScopeHashesAlloc();
@@ -4795,7 +4832,7 @@ pub const IndexManager = struct {
             if (dense_entry == entry or !denseIndexUsesVectorBlocks(dense_entry)) continue;
             if (dense_entry.index.stats().active_count != 0) return false;
         }
-        var writer = try vector_block_store_mod.Store.open(self.alloc, storage, root);
+        var writer = try vector_block_store_mod.Store.openWriter(self.alloc, storage, root, self.protection.vectors());
         defer writer.deinit();
         if (writer.manifest == null) {
             const artifact_scopes = try self.vectorBlockArtifactScopesAlloc();
@@ -4808,7 +4845,7 @@ pub const IndexManager = struct {
             if (writer.covered_source_sequence != snapshot_sequence) return false;
             _ = try writer.declareArtifactScopes(scope_hashes);
         }
-        var opened = try vector_block_store_mod.Store.openWithBlocks(self.alloc, storage, root);
+        var opened = try vector_block_store_mod.Store.openReaders(self.alloc, storage, root, self.protection.vectors(), false, null);
         var opened_owned = true;
         errdefer if (opened_owned) opened.deinit();
         if (!openedVectorBlockGenerationExactAtSequence(&opened, snapshot_sequence)) return false;
@@ -4817,6 +4854,11 @@ pub const IndexManager = struct {
         self.installVectorBlockGeneration(generation);
         self.vector_block_projection_dirty.store(false, .release);
         return true;
+    }
+
+    pub fn testVectorBlockSnapshot(self: *IndexManager) ?*SharedVectorBlockGeneration {
+        if (!builtin.is_test) @compileError("memory fixture only");
+        return self.acquireVectorBlockGeneration();
     }
 
     fn acquireVectorBlockGeneration(self: *IndexManager) ?*SharedVectorBlockGeneration {
@@ -5122,6 +5164,7 @@ pub const IndexManager = struct {
 
     fn installVectorBlockGeneration(self: *IndexManager, generation: *SharedVectorBlockGeneration) void {
         generation.opened.resource_manager = self.resource_manager;
+        if (self.resource_manager) |manager| generation.opened.attachServingMemory(manager);
         if (generation.opened.external_payloads) |source| if (self.resource_manager) |resources| {
             if (resources.dense_member_bindings and generation.member_bindings == null and
                 generation.opened.scorePrecision() == .authoritative_float32)
@@ -5312,6 +5355,7 @@ pub const IndexManager = struct {
     ) !bool {
         const started_ns = platform_time.monotonicNs();
         if (mutations.len == 0 or !denseIndexUsesVectorBlocks(entry)) return false;
+        if (self.vector_block_projection_dirty.load(.acquire)) return false;
         const storage = self.vector_block_storage orelse return false;
         const current = self.acquireVectorBlockGeneration() orelse return false;
         defer current.release();
@@ -5375,7 +5419,14 @@ pub const IndexManager = struct {
         const prepared_ns = platform_time.monotonicNs();
         try store.appendEncodedBatch(&encoded, records, .{});
         const committed_ns = platform_time.monotonicNs();
-        if (!self.vector_block_base_staging.load(.acquire) and try opened.checkpointWalToDelta(false)) {
+        // The linked engine checks the IndexManager layout even for test
+        // consumers. Keep the process-isolated fixture's override out of it.
+        const fixture_limit = if (builtin.is_test)
+            @import("antfly_platform").env.getenvUsize("ANTFLY_BENCH_MEMORY_ANN_CUT") orelse 0
+        else
+            0;
+        const fixture_cut = fixture_limit != 0 and opened.store.wal_committed_bytes >= fixture_limit;
+        if (!self.vector_block_base_staging.load(.acquire) and try opened.checkpointWalToDelta(fixture_cut)) {
             // Publication rotated WAL and CURRENT. Reopen so the installed
             // query lease owns exactly the new sparse generation rather than
             // the pre-checkpoint mmap/WAL view retained by the builder.
@@ -5427,6 +5478,7 @@ pub const IndexManager = struct {
         if (self.vector_block_base_staging.swap(true, .acq_rel)) return false;
         defer self.vector_block_base_staging.store(false, .release);
 
+        if (self.vector_block_projection_dirty.load(.acquire)) return false;
         var current = self.acquireVectorBlockGeneration() orelse return false;
         defer current.release();
         // This operation creates the preferred shard layout. Requiring that
@@ -5531,7 +5583,9 @@ pub const IndexManager = struct {
     }
 
     fn loadVectorBlockGenerationIfPresent(self: *IndexManager, read_only: bool) !void {
-        if (self.vector_block_storage == null) return;
+        // Catalog changes rebind an already-open primary too. A previous
+        // capture failure still requires a primary snapshot in that case.
+        if (self.vector_block_storage == null or self.vector_block_projection_dirty.load(.acquire)) return;
         if (self.acquireVectorBlockGeneration()) |current| {
             current.release();
             return;
@@ -5561,10 +5615,13 @@ pub const IndexManager = struct {
             defer lsm_backend_mod.Storage.freeFileNames(self.alloc, names);
             if (names.len == 0) return;
         }
-        var opened = if (read_only)
-            try vector_block_store_mod.Store.openReadOnlyWithBlocks(self.alloc, self.vector_block_storage.?, root)
-        else
-            try vector_block_store_mod.Store.openWithBlocks(self.alloc, self.vector_block_storage.?, root);
+        var opened = vector_block_store_mod.Store.openReaders(self.alloc, self.vector_block_storage.?, root, self.protection.vectors(), read_only, null) catch |err| switch (err) {
+            error.VectorBlockPrimaryRebuildRequired => {
+                self.vector_block_projection_dirty.store(true, .release);
+                return;
+            },
+            else => return err,
+        };
         var opened_owned = true;
         errdefer if (opened_owned) opened.deinit();
         if (!read_only) {
@@ -5616,6 +5673,18 @@ pub const IndexManager = struct {
                 self.repairUnavailable(entry.config.name)) return false;
         }
         return true;
+    }
+
+    fn prepareNativeVectorBlockAtPostingSequence(self: *IndexManager, entry: *DenseIndex, sequence: u64) !void {
+        if (!self.vectorBlockReadyAtSequenceAndCount(sequence, entry, entry.index.stats().active_count)) {
+            if (!try self.compactVectorBlockGenerationAtStableTip(entry, sequence))
+                return error.VectorBlockSourceCoveragePending;
+        }
+        // A concurrent append may survive compaction as a newer WAL suffix.
+        if (self.vector_block_projection_dirty.load(.acquire) or
+            entry.index.experimentalPostingDurableAppliedSequence() != sequence or
+            !self.vectorBlockReadyAtSequenceAndCount(sequence, entry, entry.index.stats().active_count))
+            return error.VectorBlockSourceCoveragePending;
     }
 
     fn ensureVectorBlockBaseAtAppliedSequenceWithEncoding(self: *IndexManager, name: []const u8, applied_sequence: u64, require_storage_encoding: bool, allow_primary_snapshot: bool) !void {
@@ -5681,14 +5750,11 @@ pub const IndexManager = struct {
         // maintenance lane. The empty-bootstrap exception remains enforced
         // by vectorBlockGenerationReadyAtSequenceAndCount, so initial
         // publication still produces a cardinality-certified base.
-        if (!converting and self.vectorBlockReadyAtSequenceAndCount(
-            applied_sequence,
-            entry,
-            entry.index.stats().active_count,
-        )) {
-            self.vector_block_projection_dirty.store(false, .release);
-            return;
-        }
+        // A sibling posting transaction can invalidate this projection
+        // after the readiness check. Only a committed repair may lift its
+        // fence. A matching source sequence alone cannot prove coverage.
+        if (!converting and !self.vector_block_projection_dirty.load(.acquire) and
+            self.vectorBlockReadyAtSequenceAndCount(applied_sequence, entry, entry.index.stats().active_count)) return;
 
         // Prefer the transactionally complete native mutation generation.
         // Its shard-local merge preserves exact revisions and source coverage
@@ -5732,7 +5798,8 @@ pub const IndexManager = struct {
             const established_overlay = !base_only and (current.opened.baseVectorCount() orelse 0) != 0;
             const certified_coverage_count = denseVectorArtifactCoverageCount(&current.opened, entry);
             current.release();
-            if (current_coverage == applied_sequence and preferred_encoding and preferred_layout and
+            if (!self.vector_block_projection_dirty.load(.acquire) and
+                current_coverage == applied_sequence and preferred_encoding and preferred_layout and
                 (established_overlay or
                     (base_only and
                         (certified_coverage_count != null and certified_coverage_count.? == entry.index.stats().active_count))))
@@ -5783,13 +5850,18 @@ pub const IndexManager = struct {
         defer if (budgeted_alloc) |*budget| budget.deinit();
         const build_alloc = if (budgeted_alloc) |*budget| budget.allocator() else self.alloc;
         try self.sealVectorBlockWal();
-        var store = vector_block_store_mod.Store.open(build_alloc, storage, root) catch |err| {
+        var store = vector_block_store_mod.Store.openRepairWriter(build_alloc, storage, root, self.protection.vectors()) catch |err| {
             if (err == error.OutOfMemory and budgeted_alloc != null and budgeted_alloc.?.denied())
                 return error.ResourceBudgetExceeded;
             return err;
         };
         defer store.deinit();
-        if (store.manifest != null and store.covered_source_sequence == applied_sequence) {
+        // The on-disk WAL can contain one index's mutations at this cut
+        // while another index failed to capture its updates. Never restore
+        // that partial generation over the in-memory invalidation.
+        if (!self.vector_block_projection_dirty.load(.acquire) and
+            store.manifest != null and store.covered_source_sequence == applied_sequence)
+        {
             try self.loadVectorBlockGenerationIfPresent(false);
             if (!converting and self.vectorBlockReadyAtSequenceAndCount(
                 applied_sequence,
@@ -5843,7 +5915,7 @@ pub const IndexManager = struct {
 
         self.lockAtomicWithBackoff(&self.vector_block_build_mu);
         build_mu_locked = true;
-        var publisher = vector_block_store_mod.Store.open(build_alloc, storage, root) catch |err| {
+        var publisher = vector_block_store_mod.Store.openRepairWriter(build_alloc, storage, root, self.protection.vectors()) catch |err| {
             if (err == error.OutOfMemory and budgeted_alloc != null and budgeted_alloc.?.denied())
                 return error.ResourceBudgetExceeded;
             return err;
@@ -5961,6 +6033,7 @@ pub const IndexManager = struct {
         self.installVectorBlockGeneration(shared);
         installed = true;
         self.requestInitialSourceConsolidation(shared);
+        self.vector_block_rebuild_persisted = false;
         self.vector_block_projection_dirty.store(false, .release);
         self.vector_block_build_mu.unlock();
         build_mu_locked = false;
@@ -6107,6 +6180,8 @@ pub const IndexManager = struct {
         options: NativePostingStableTipOptions,
     ) !bool {
         if (!self.densePostingSidecarEnabledForEntry(entry)) return false;
+        if (!entry.native_physical_v2 and !entry.native_candidate_build_authorized and
+            entry.index.deferEmptyPostingCheckpointForTest()) return false;
         if (options.validate_payloads) {
             const posting_steps = try drainDensePostingMaintenanceEntry(entry, .{
                 .max_postings_per_index = std.math.maxInt(usize),
@@ -6206,18 +6281,12 @@ pub const IndexManager = struct {
         if (builtin.os.tag == .freestanding) return false;
         const canonical_path = try self.indexPath(name);
         defer self.alloc.free(canonical_path);
-        const pointer_path = try self.activeIndexRootPointerPath(canonical_path);
-        defer self.alloc.free(pointer_path);
         var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
         defer io_impl.deinit();
-        const raw = self.readGenerationFileAlloc(io_impl.io(), pointer_path, 16 * 1024) catch |err| switch (err) {
-            error.FileNotFound => return false,
-            else => return err,
-        };
-        defer self.alloc.free(raw);
-        if (!std.mem.startsWith(u8, raw, active_index_root_pointer_magic_v2)) return false;
-        const selected = (try self.readActiveIndexRootPointer(canonical_path, name)) orelse return false;
-        self.alloc.free(selected);
+        const pointer = (try self.readIndexRootPointer(io_impl.io(), canonical_path, name)) orelse return false;
+        defer self.alloc.free(pointer.relative);
+        if (!pointer.native_v2) return false;
+        if (!try self.relativeIndexRootHasNativePhysicalAuthority(pointer.relative, name)) return error.InvalidIndexRootPointer;
         return true;
     }
 
@@ -6593,6 +6662,7 @@ pub const IndexManager = struct {
             content_type: []u8,
             /// `enrichment_catalog.externallyMaintained`.
             external: bool = false,
+            has_context_sources: bool = false,
         };
 
         alloc: Allocator,
@@ -6619,6 +6689,11 @@ pub const IndexManager = struct {
                 }
             }
             return try alloc.dupe(u8, "application/octet-stream");
+        }
+
+        pub fn hasContextSources(self: AssetContentTypeSnapshot, name: []const u8) bool {
+            for (self.entries) |entry| if (std.mem.eql(u8, entry.name, name)) return entry.has_context_sources;
+            return false;
         }
 
         pub fn isExternal(self: AssetContentTypeSnapshot, name: []const u8) bool {
@@ -6655,7 +6730,12 @@ pub const IndexManager = struct {
                 u8,
                 if (entry.content_type.len > 0) entry.content_type else "text/plain",
             );
-            entries[initialized] = .{ .name = name, .content_type = content_type, .external = enrichment_catalog.externallyMaintained(entry) };
+            entries[initialized] = .{
+                .name = name,
+                .content_type = content_type,
+                .external = enrichment_catalog.externallyMaintained(entry),
+                .has_context_sources = entry.context_sources_json.len != 0,
+            };
             initialized += 1;
         }
         std.mem.sort(AssetContentTypeSnapshot.Entry, entries, {}, struct {
@@ -6702,6 +6782,20 @@ pub const IndexManager = struct {
     }
 
     pub const WritePlanSnapshot = struct {
+        /// Inline extraction chunkers execute for every page. Keep them in
+        /// catalog order and resolve their consumer lists once per generation.
+        /// All slices borrow this snapshot or its completion arena.
+        pub const UnitChunk = struct {
+            name: []const u8,
+            source_artifact_name: []const u8,
+            source_field: []const u8,
+            chunk_size: u32,
+            chunk_overlap: u32,
+            chunker_json: []const u8,
+            text_indexes: []const []const u8,
+            projection_error: ?anyerror = null,
+        };
+
         alloc: Allocator,
         generation: u64,
         /// Catalog bytes and provider templates are captured under the same
@@ -6731,6 +6825,8 @@ pub const IndexManager = struct {
         /// Catalog-wide completion requirements include projections and
         /// resolver/promotion work that never appears in the provider queue.
         completion_plan: ?@import("../artifact_completion_plan.zig").Plan = null,
+        local_coverage: @import("../artifact_producer_readiness.zig").LocalCoverage = .{},
+        unit_chunks: []const UnitChunk = &.{},
         group_sources: ?@import("../group_source_mutations.zig").Plan = null,
         /// For each chunk template, indexes of embedding templates consuming
         /// its artifact. Compiling this adjacency once avoids an all-template
@@ -7040,21 +7136,68 @@ pub const IndexManager = struct {
             };
         }
 
+        pub const GeneratedInputs = struct {
+            extracted: ?*const mapper.ExtractedWrite = null,
+            direct: []const []const u8 = &.{},
+
+            fn satisfied(self: *const @This(), kind: enrichment_types.GeneratedEnrichmentKind, index: []const u8) bool {
+                if (self.extracted) |row| if (generatedConsumerSatisfied(row.*, kind, index)) return true;
+                for (self.direct) |name| if (std.mem.eql(u8, name, index)) return true;
+                return false;
+            }
+        };
+
+        /// Stored rows only need the identities of the supplied vectors.
+        /// Stream the same field checks as the live planner. A large array in
+        /// an unrelated field never needs a second JSON tree, and each vector
+        /// can be released immediately after validation.
+        pub fn storedReplayInputs(
+            self: *const WritePlanSnapshot,
+            a: Allocator,
+            raw: []const u8,
+            extracted: ?*const mapper.ExtractedWrite,
+            selected_indexes: ?*const std.StringHashMapUnmanaged(void),
+            names: *std.ArrayListUnmanaged([]const u8),
+        ) !GeneratedInputs {
+            names.clearRetainingCapacity();
+            if (self.dense_fields.len != 0 and std.mem.indexOfScalar(u8, raw, '[') != null) {
+                for (self.dense_fields) |field| {
+                    if (selected_indexes) |selected| if (!selected.contains(field.index_name)) continue;
+                    if (extracted) |row| if (hasExplicitDenseEmbedding(row.dense_embeddings, field.index_name)) continue;
+                    const vector = (try mapper.extractDenseVectorField(a, raw, field.field_name, field.dims)) orelse continue;
+                    a.free(vector);
+                    try names.append(a, field.index_name);
+                }
+            }
+            // A direct sparse vector needs an object inside the root.
+            // Preserve validation of malformed objects, even without arrays.
+            if (self.sparse_fields.len != 0 and std.mem.countScalar(u8, raw, '{') > 1) {
+                for (self.sparse_fields) |field| {
+                    if (selected_indexes) |selected| if (!selected.contains(field.index_name)) continue;
+                    if (extracted) |row| if (hasExplicitSparseEmbedding(row.sparse_embeddings, field.index_name)) continue;
+                    var vector = (try mapper.extractSparseVectorField(a, raw, field.field_name)) orelse continue;
+                    vector.deinit(a);
+                    try names.append(a, field.index_name);
+                }
+            }
+            return .{ .extracted = extracted, .direct = names.items };
+        }
+
         fn generatedEmbeddingRequired(
-            extracted: mapper.ExtractedWrite,
+            inputs: GeneratedInputs,
             request: enrichment_types.GeneratedEnrichmentRequest,
         ) bool {
             if (request.kind != .dense_embedding and request.kind != .sparse_embedding) return false;
             if (request.consumer_indexes.len == 0)
-                return !generatedConsumerSatisfied(extracted, request.kind, request.index_name);
+                return !inputs.satisfied(request.kind, request.index_name);
             for (request.consumer_indexes) |consumer|
-                if (!generatedConsumerSatisfied(extracted, request.kind, consumer)) return true;
+                if (!inputs.satisfied(request.kind, consumer)) return true;
             return false;
         }
 
         fn generatedChunkRequired(
             self: WritePlanSnapshot,
-            extracted: mapper.ExtractedWrite,
+            inputs: GeneratedInputs,
             template_index: usize,
         ) bool {
             const request = self.generated_templates[template_index];
@@ -7062,21 +7205,21 @@ pub const IndexManager = struct {
             if (request.independently_required or request.full_text_index or request.consumer_indexes.len > 0) return true;
             for (self.chunk_dependents[template_index]) |dependent_index| {
                 const consumer = self.generated_templates[dependent_index];
-                if (!generatedEmbeddingRequired(extracted, consumer)) continue;
+                if (!generatedEmbeddingRequired(inputs, consumer)) continue;
                 return true;
             }
             return false;
         }
 
-        fn generatedTemplateRequired(
+        pub fn generatedTemplateRequired(
             self: WritePlanSnapshot,
-            extracted: mapper.ExtractedWrite,
+            inputs: GeneratedInputs,
             template_index: usize,
         ) bool {
             const request = self.generated_templates[template_index];
             return switch (request.kind) {
-                .dense_embedding, .sparse_embedding => generatedEmbeddingRequired(extracted, request),
-                .chunk_text => self.generatedChunkRequired(extracted, template_index),
+                .dense_embedding, .sparse_embedding => generatedEmbeddingRequired(inputs, request),
+                .chunk_text => self.generatedChunkRequired(inputs, template_index),
                 // Asset enrichments are explicit producers in their own right,
                 // not merely implementation details of an index consumer.
                 .asset => true,
@@ -7099,7 +7242,7 @@ pub const IndexManager = struct {
                 requests.deinit(alloc);
             }
             for (self.generated_templates, 0..) |template, template_index| {
-                if (!self.generatedTemplateRequired(extracted, template_index) or !enrichment_types.appliesToDocument(template, doc_key)) continue;
+                if (!self.generatedTemplateRequired(.{ .extracted = &extracted }, template_index) or !enrichment_types.appliesToDocument(template, doc_key)) continue;
 
                 var request = try enrichment_types.cloneGeneratedRequest(alloc, template);
                 errdefer enrichment_types.freeGeneratedRequest(alloc, request);
@@ -7178,7 +7321,7 @@ pub const IndexManager = struct {
             }
             for (self.generated_templates, 0..) |template, template_index| {
                 if (context) |control| try control.check();
-                if (!self.generatedTemplateRequired(extracted, template_index) or !enrichment_types.appliesToDocument(template, doc_key)) continue;
+                if (!self.generatedTemplateRequired(.{ .extracted = &extracted }, template_index) or !enrichment_types.appliesToDocument(template, doc_key)) continue;
                 // Charge request/coverage/pending bookkeeping before any
                 // descriptor or consumer-list allocation, including deferred
                 // producers whose work still has to be represented in replay.
@@ -7344,7 +7487,7 @@ pub const IndexManager = struct {
             }
             chunk_dependents_initialized += 1;
         }
-        const catalog_indexes = try serializeCatalog(alloc, self);
+        const catalog_indexes = try self.publicationIndexes(alloc);
         errdefer alloc.free(catalog_indexes);
         const catalog_enrichments = try self.publicationEnrichments(alloc);
         errdefer alloc.free(catalog_enrichments);
@@ -7352,6 +7495,7 @@ pub const IndexManager = struct {
         errdefer alloc.free(catalog_resolvers);
         var completion_plan = try @import("../artifact_completion_plan.zig").Plan.init(alloc, .{ .indexes = catalog_indexes, .enrichments = catalog_enrichments, .resolvers = catalog_resolvers }, generated_templates);
         errdefer completion_plan.deinit();
+        const local_coverage = try @import("../artifact_producer_readiness.zig").LocalCoverage.init(self, &completion_plan, generated_templates);
         // Compile admission identities once per immutable catalog generation.
         var external_spaces: std.StringHashMapUnmanaged([]u8) = .empty;
         errdefer {
@@ -7396,6 +7540,37 @@ pub const IndexManager = struct {
         }.less);
         var seed_catalog = try enrichment_catalog.SeedCatalog.init(alloc, self.enrichments.items);
         errdefer seed_catalog.deinit(alloc);
+        const arena = completion_plan.arena.allocator();
+        const unit_chunks = try arena.alloc(WritePlanSnapshot.UnitChunk, completion_plan.unit_children.count());
+        if (unit_chunks.len != 0) {
+            var next: usize = 0;
+            for (self.enrichments.items) |entry| {
+                if (entry.kind != .chunk) continue;
+                const id = completion_plan.unit_children.get(entry.name) orelse continue;
+                const cfg = seed_catalog.getEnrichment(.chunk, entry.name) orelse return error.ArtifactCatalogDrift;
+                const node = completion_plan.nodes[id];
+                // A malformed legacy chunker should fail only when asked
+                // to project chunks, without preventing unrelated writes.
+                var projection_error: ?anyerror = null;
+                const include_default = cfg.full_text_index or (chunking_types.parseHasFullTextIndexFromSlice(alloc, cfg.chunker_json) catch |err| blk: {
+                    if (err == error.OutOfMemory) return err;
+                    projection_error = err;
+                    break :blk false;
+                });
+                unit_chunks[next] = .{
+                    .name = node.name,
+                    .source_artifact_name = node.upstream,
+                    .source_field = cfg.source_field,
+                    .chunk_size = cfg.chunk_size,
+                    .chunk_overlap = cfg.chunk_overlap,
+                    .chunker_json = cfg.chunker_json,
+                    .text_indexes = try self.textIndexesForChunk(arena, node.name, include_default),
+                    .projection_error = projection_error,
+                };
+                next += 1;
+            }
+            if (next != unit_chunks.len) return error.ArtifactCatalogDrift;
+        }
         var result: WritePlanSnapshot = .{
             .alloc = alloc,
             .generation = self.writePlanGeneration(),
@@ -7417,6 +7592,8 @@ pub const IndexManager = struct {
             .pdf_page_outputs = pdf_page_outputs,
             .group_sources = group_sources,
             .completion_plan = completion_plan,
+            .local_coverage = local_coverage,
+            .unit_chunks = unit_chunks,
             .chunk_dependents = chunk_dependents,
             .text_requires_root = text_requires_root,
             .text_fields = try text_fields.toOwnedSlice(alloc),
@@ -7461,20 +7638,24 @@ pub const IndexManager = struct {
         }
     };
 
+    /// Pin an already compiled epoch without waiting for the catalog or
+    /// triggering plan construction in a worker or storage callback.
+    pub fn cachedWritePlanSnapshot(self: *IndexManager) ?WritePlanSnapshotView {
+        self.write_plan_cache_mutex.lockUncancelable(self.checkpointIo());
+        defer self.write_plan_cache_mutex.unlock(self.checkpointIo());
+        const cached = self.write_plan_cache orelse return null;
+        if (cached.value.generation != self.writePlanGeneration()) return null;
+        cached.retain();
+        return .{ .epoch = cached };
+    }
+
     /// Pin the immutable extraction generation. The expensive owned clone is
     /// shared by all requests in a catalog epoch and rebuilt lazily only after
     /// a durable index/enrichment publication advances the generation.
     pub fn acquireWritePlanSnapshot(self: *IndexManager) !WritePlanSnapshotView {
         while (true) {
+            if (self.cachedWritePlanSnapshot()) |pin| return pin;
             const target_generation = self.writePlanGeneration();
-            self.write_plan_cache_mutex.lockUncancelable(self.checkpointIo());
-            if (self.write_plan_cache) |cached| if (cached.value.generation == target_generation) {
-                cached.retain();
-                self.write_plan_cache_mutex.unlock(self.checkpointIo());
-                return .{ .epoch = cached };
-            };
-            self.write_plan_cache_mutex.unlock(self.checkpointIo());
-
             if (self.write_plan_build_generation.cmpxchgStrong(
                 0,
                 target_generation,
@@ -7726,6 +7907,7 @@ pub const IndexManager = struct {
     const DenseReopen = enum { existing, fresh };
 
     fn reopenDenseIndexStorage(self: *IndexManager, entry: *DenseIndex, path: []const u8, reopen: DenseReopen) !void {
+        const storage_binding = try self.protection.openIndex(.dense_vector, entry.config.name);
         const zpath = try self.alloc.dupeSentinel(u8, path, 0);
         defer self.alloc.free(zpath);
 
@@ -7765,6 +7947,7 @@ pub const IndexManager = struct {
             .no_meta_sync = self.relaxed_split_durability,
         }, .{
             .backend_options = self.dense_lsm_options,
+            .posting_scope = storage_binding.posting,
             .storage = self.effectiveDenseStorage(),
             .cache = self.lsm_cache,
             .root_generation = self.lsm_root_generation,
@@ -7843,6 +8026,7 @@ pub const IndexManager = struct {
     }
 
     pub fn resetSparseIndexForArtifactRebuild(self: *IndexManager, index_name: []const u8) !void {
+        const storage_binding = try self.protection.openIndex(.sparse_vector, index_name);
         const entry = self.sparseIndex(index_name) orelse return error.IndexNotFound;
         const path = try self.activeIndexPath(index_name);
         defer self.alloc.free(path);
@@ -7855,6 +8039,7 @@ pub const IndexManager = struct {
         const zpath = try self.alloc.dupeSentinel(u8, path, 0);
         defer self.alloc.free(zpath);
         entry.index = try sparse_mod.SparseIndex.open(self.alloc, zpath, .{
+            .directory_index = storage_binding.directory,
             .no_sync = self.relaxed_split_durability,
             .no_meta_sync = self.relaxed_split_durability,
             .backend = self.sparse_backend,
@@ -7955,6 +8140,7 @@ pub const IndexManager = struct {
     pub const FullTextRebuildSlice = struct {
         rebuilt: u64,
         resume_key: ?[]u8 = null,
+        merge_progress: bool = false,
 
         pub fn deinit(self: *@This(), alloc: Allocator) void {
             if (self.resume_key) |key| alloc.free(key);
@@ -7978,11 +8164,12 @@ pub const IndexManager = struct {
             try entry.persistent.resetAllForRebuild();
             try rebuild_state.updateWithIo(self.checkpointIo(), "");
         }
-        const cursor = try self.backfillTextIndexFromReadTxn(store, read_txn, entry, resume_from, options.cancel_check, options.capacity_check, options.yield_check);
+        var lane = TextRepairMergeLane{ .manager = self, .entry = entry };
+        const cursor = try self.backfillTextIndexFromReadTxn(store, read_txn, &lane, resume_from, options);
         errdefer if (cursor) |key| self.alloc.free(key);
         try checkRepairCancelled(options.cancel_check);
         try entry.persistent.sync(true);
-        return .{ .rebuilt = entry.persistent.snapshot().liveDocCount(), .resume_key = cursor };
+        return .{ .rebuilt = entry.persistent.snapshot().liveDocCount(), .resume_key = cursor, .merge_progress = lane.progressed };
     }
 
     pub fn clearDenseHbcCaches(self: *IndexManager) void {
@@ -8073,14 +8260,18 @@ pub const IndexManager = struct {
     }
 
     pub fn deinit(self: *IndexManager) void {
-        self.deinitWithBackendDisposition(false);
+        self.deinitWithProgress(false, 0);
     }
 
     /// Release an old embedded connection generation without publishing cached
     /// index state or reclaiming files borrowed by its immutable readers.
     pub fn deinitImmutableSnapshot(self: *IndexManager) void {
-        self.prepareForCrashRollback();
-        self.deinitWithBackendDisposition(true);
+        self.deinitWithProgress(true, 0);
+    }
+
+    pub fn deinitWithProgress(self: *IndexManager, immutable: bool, close_id: u64) void {
+        if (immutable) self.prepareForCrashRollback();
+        self.deinitWithBackendDisposition(immutable, close_id);
     }
 
     /// Releases a pre-crash generation without executing backend finalizers.
@@ -8088,7 +8279,7 @@ pub const IndexManager = struct {
     /// device has already rolled back volatile state. Call
     /// prepareForCrashRollback() before performing that rollback.
     pub fn abandonAfterCrash(self: *IndexManager) void {
-        self.deinitWithBackendDisposition(true);
+        self.deinitWithBackendDisposition(true, 0);
     }
 
     /// Quiesce delayed full-text file reclamation before a modeled storage
@@ -8100,7 +8291,7 @@ pub const IndexManager = struct {
         }
     }
 
-    fn deinitWithBackendDisposition(self: *IndexManager, abandon_after_crash: bool) void {
+    fn deinitWithBackendDisposition(self: *IndexManager, abandon_after_crash: bool, close_id: u64) void {
         self.waitForGraphMetricSchedulePins();
         if (self.context_host_arena) |arena| {
             arena.deinit();
@@ -8108,19 +8299,24 @@ pub const IndexManager = struct {
             self.context_host_arena = null;
         }
         self.leann_reembed_cache.deinit(self.alloc);
+        self.vector_store_projection.deinit(self.alloc);
         if (self.write_plan_cache) |cached| {
             self.write_plan_cache = null;
             cached.release();
         }
+        types.write_stall_trace.closePhase(close_id, "vector_generation_close");
         self.clearVectorBlockGeneration();
+        types.write_stall_trace.closePhase(close_id, "text_close");
         self.releaseFullTextPendingBytes();
         self.text_merge_scheduler.deinit(self.alloc);
         for (self.text_indexes.items) |*entry| {
             if (abandon_after_crash) self.abandonTextIndexEntryAfterCrash(entry) else self.freeTextIndexEntry(entry);
         }
+        types.write_stall_trace.closePhase(close_id, "dense_close");
         for (self.dense_indexes.items) |*entry| {
             if (abandon_after_crash) self.abandonDenseIndexEntryAfterCrash(entry) else self.freeDenseIndexEntry(entry);
         }
+        types.write_stall_trace.closePhase(close_id, "other_indexes_close");
         for (self.retired_lsm_owner_stats.items) |*entry| entry.deinit(self.alloc);
         self.retired_lsm_owner_stats.deinit(self.alloc);
         for (self.sparse_indexes.items) |*entry| {
@@ -8183,6 +8379,7 @@ pub const IndexManager = struct {
     }
 
     fn clearStatusOnlyIndexConfigs(self: *IndexManager) void {
+        self.installIndexCatalogLayout(.{});
         for (self.status_only_index_configs) |*cfg| cfg.deinit(self.alloc);
         if (self.status_only_index_configs.len > 0) self.alloc.free(self.status_only_index_configs);
         self.status_only_index_configs = &.{};
@@ -8333,6 +8530,23 @@ pub const IndexManager = struct {
         self.catalog_mutex.lockShared();
         defer self.catalog_mutex.unlockShared();
         return self.failed_index_loads.count() > 0;
+    }
+
+    /// An isolated restore cannot publish a partially loaded catalog. Only
+    /// capacity failures are safe to defer without operator intervention.
+    pub fn requireRestoreIndexLoads(self: *IndexManager) !void {
+        self.catalog_mutex.lockShared();
+        defer self.catalog_mutex.unlockShared();
+        if (self.failed_index_loads.count() == 0) return;
+        var failures = self.failed_index_loads.valueIterator();
+        while (failures.next()) |failure| {
+            if (!std.mem.eql(u8, failure.err_name, @errorName(error.ResourceBudgetExceeded)) and
+                !std.mem.eql(u8, failure.err_name, @errorName(error.CapacityUnavailable)) and
+                !std.mem.eql(u8, failure.err_name, @errorName(error.CapacityObservationStale)) and
+                !std.mem.eql(u8, failure.err_name, @errorName(error.NoSpaceLeft)))
+                return error.RestoreIndexAvailabilityIncomplete;
+        }
+        return error.ResourceBudgetExceeded;
     }
 
     pub fn firstFailedIndexLoadName(self: *IndexManager, alloc: Allocator) !?[]u8 {
@@ -9052,6 +9266,7 @@ pub const IndexManager = struct {
         status_config: ?types.IndexConfig,
         failure_config: ?types.IndexConfig,
         status_replacement: ?[]types.IndexConfig,
+        catalog_position: usize,
         incarnation_id: u64,
         action: IndexLoadRecoveryAction,
         err_name: []const u8,
@@ -9090,10 +9305,22 @@ pub const IndexManager = struct {
             self.status_only_index_configs.len + 1,
         );
         errdefer self.alloc.free(status_replacement);
-        @memcpy(
-            status_replacement[0..self.status_only_index_configs.len],
-            self.status_only_index_configs,
-        );
+        // On open the failed definition follows all previously visited
+        // siblings. A rollback can instead quarantine a live slot in the
+        // middle. Keep the status slice ordered within each kind.
+        const live_position = self.liveIndexPosition(cfg);
+        var position = live_position orelse switch (cfg.kind) {
+            inline else => |kind| self.indexList(kind).items.len,
+        };
+        const before = for (self.status_only_index_configs, 0..) |other, i| {
+            if (other.kind != cfg.kind) continue;
+            const failure = self.failed_index_loads.getPtr(other.name) orelse continue;
+            if (failure.catalog_position > position) break i;
+            position += 1;
+        } else self.status_only_index_configs.len;
+        @memcpy(status_replacement[0..before], self.status_only_index_configs[0..before]);
+        status_replacement[before] = status_config;
+        @memcpy(status_replacement[before + 1 ..], self.status_only_index_configs[before..]);
         try self.failed_index_loads.ensureUnusedCapacity(self.alloc, 1);
         try self.failed_index_load_order.ensureUnusedCapacity(self.alloc, 1);
         const next_failure_count = self.failed_index_loads.count() + 1;
@@ -9112,6 +9339,7 @@ pub const IndexManager = struct {
             .status_config = status_config,
             .failure_config = failure_config,
             .status_replacement = status_replacement,
+            .catalog_position = position,
             .incarnation_id = incarnation_id,
             .action = action,
             .err_name = err_name,
@@ -9127,10 +9355,8 @@ pub const IndexManager = struct {
         prepared: *PreparedFailedIndexLoad,
     ) FailedIndexLoadSnapshot {
         const name_key = prepared.name_key.?;
-        const status_config = prepared.status_config.?;
         const failure_config = prepared.failure_config.?;
         const status_replacement = prepared.status_replacement.?;
-        status_replacement[self.status_only_index_configs.len] = status_config;
         if (self.status_only_index_configs.len > 0) self.alloc.free(self.status_only_index_configs);
         self.status_only_index_configs = status_replacement;
         prepared.status_config = null;
@@ -9145,6 +9371,7 @@ pub const IndexManager = struct {
             .config = failure_config,
             .config_hash = types.indexConfigHash(failure_config),
             .action = prepared.action,
+            .catalog_position = prepared.catalog_position,
             .retry_queue_position = retry_position,
             .action_queue_position = action_position,
             .repair_claim_owner_id = prepared.repair_claim_owner_id,
@@ -9501,55 +9728,30 @@ pub const IndexManager = struct {
                     opened.deinit(self);
                     continue;
                 }
-                var remove_idx: ?usize = null;
-                for (self.status_only_index_configs, 0..) |old_cfg, i| {
-                    if (std.mem.eql(u8, old_cfg.name, task.name)) {
-                        remove_idx = i;
-                        break;
-                    }
-                }
-                if (remove_idx == null) {
+                const removal = (self.prepareStatusRemoval(task.name) catch |err| {
+                    self.completeIndexLoadNoLock(task.name);
+                    self.catalog_mutex.unlockExclusive();
+                    opened.deinit(self);
+                    return err;
+                }) orelse {
                     self.completeIndexLoadNoLock(task.name);
                     self.dropFailedIndexLoad(task.name);
                     self.catalog_mutex.unlockExclusive();
                     opened.deinit(self);
                     continue;
-                }
-                // Pre-allocate the shrunken status-only list so registration
-                // and de-quarantine commit together once the open succeeded.
-                const old = self.status_only_index_configs;
-                const replacement: []types.IndexConfig = if (old.len <= 1)
-                    &.{}
-                else
-                    self.alloc.alloc(types.IndexConfig, old.len - 1) catch |err| {
-                        self.completeIndexLoadNoLock(task.name);
-                        self.catalog_mutex.unlockExclusive();
-                        opened.deinit(self);
-                        return err;
-                    };
-                self.appendOpenedIndex(opened) catch |err| {
-                    if (replacement.len > 0) self.alloc.free(replacement);
+                };
+                self.insertRecoveredIndex(&opened) catch |err| {
+                    removal.cancel(self);
                     self.completeIndexLoadNoLock(task.name);
                     self.catalog_mutex.unlockExclusive();
                     opened.deinit(self);
                     return err;
                 };
-                self.completeIndexLoadNoLock(task.name);
-                var wi: usize = 0;
-                for (old, 0..) |old_cfg, i| {
-                    if (i == remove_idx.?) {
-                        var removed = old_cfg;
-                        removed.deinit(self.alloc);
-                        continue;
-                    }
-                    replacement[wi] = old_cfg;
-                    wi += 1;
-                }
-                if (old.len > 0) self.alloc.free(old);
-                self.status_only_index_configs = replacement;
-                // Log before dropFailedIndexLoad frees the `name` key buffer.
+                removal.commit(self);
                 std.log.info("quarantined index recovered name={s} kind={s}", .{ task.name, @tagName(task.cfg.kind) });
-                self.dropFailedIndexLoad(task.name);
+                // Recovery changes the live extraction plan without a
+                // durable catalog rewrite. Publish both under the fence.
+                self.invalidateWritePlanSnapshot();
                 self.catalog_mutex.unlockExclusive();
                 recovered += 1;
                 if (target != null) target_outcome = .recovered;
@@ -10125,7 +10327,7 @@ pub const IndexManager = struct {
                 );
                 try native_specs.append(self.alloc, .{
                     .relative_path = authority_relative,
-                    .source = .{ .bytes = posting_segment_store_mod.authority_value },
+                    .source = .{ .bytes = try self.retainNativeBackupAllocation(&native_owned, try self.alloc.dupe(u8, generation.authority.bytes())) },
                 });
                 for (generation.segment_generations) |segment_generation| {
                     const source = try self.retainNativeBackupAllocation(
@@ -10209,7 +10411,7 @@ pub const IndexManager = struct {
                         // receipts/replay certify the newer backup target.
                         const current_bytes = try self.retainNativeBackupAllocation(
                             &native_owned,
-                            try manifest.encodeAlloc(self.alloc),
+                            try store.encodeManifest(self.alloc, manifest),
                         );
                         try native_specs.append(self.alloc, .{
                             .relative_path = "indexes/vector-blocks/CURRENT",
@@ -10268,7 +10470,7 @@ pub const IndexManager = struct {
                             .source = .{ .committed_prefix = .{
                                 .storage = store.storage,
                                 .path = wal_source,
-                                .bytes = store.wal_committed_bytes - try manifest.sealed_wals.bytes(),
+                                .bytes = try store.activeWalWireBytes(wal_source, store.wal_committed_bytes - try manifest.sealed_wals.bytes()),
                             } },
                         });
                     }
@@ -10325,7 +10527,7 @@ pub const IndexManager = struct {
             const relative = try self.retainNativeBackupAllocation(&native_owned, try std.fmt.allocPrint(self.alloc, "indexes/{s}/{s}", .{ name, active_index_root_pointer_file }));
             // The immutable primary checkpoint owns the facts. V1 here is a
             // namespace locator, not a promise of another physical backend.
-            const payload = try self.retainNativeBackupAllocation(&native_owned, try std.fmt.allocPrint(self.alloc, "{s}{s}\n", .{ active_index_root_pointer_magic_v1, active }));
+            const payload = try self.retainNativeBackupAllocation(&native_owned, try self.encodeIndexRootPointer(name, active_index_root_pointer_magic_v1, active));
             try native_specs.append(self.alloc, .{ .relative_path = relative, .source = .{ .bytes = payload } });
         }
         // Retain manifested files independently of the live index owners.
@@ -10338,8 +10540,11 @@ pub const IndexManager = struct {
             defer self.alloc.free(relative_root);
             switch (artifact.checkpoint) {
                 .lsm => |*checkpoint| {
-                    const manifest_path = try self.retainNativeBackupAllocation(&native_owned, try std.fs.path.join(self.alloc, &.{ relative_root, "manifest.bin" }));
-                    try native_specs.append(self.alloc, .{ .relative_path = manifest_path, .source = .{ .bytes = checkpoint.manifest_bytes } });
+                    for (0..checkpoint.controlFileCount()) |index| {
+                        const control = checkpoint.controlFile(index);
+                        const path = try self.retainNativeBackupAllocation(&native_owned, try std.fs.path.join(self.alloc, &.{ relative_root, control.name }));
+                        try native_specs.append(self.alloc, .{ .relative_path = path, .source = .{ .bytes = control.bytes } });
+                    }
                     for (checkpoint.run_paths, checkpoint.run_ids) |source, run_id| {
                         const relative = try self.retainNativeBackupAllocation(&native_owned, try std.fmt.allocPrint(self.alloc, "{s}/runs/{d}.tbl", .{ relative_root, run_id }));
                         try native_specs.append(self.alloc, .{ .relative_path = relative, .source = .{ .immutable_file = source } });
@@ -10349,7 +10554,7 @@ pub const IndexManager = struct {
                     for (checkpoint.snapshot.segments) |segment| {
                         const source = try self.retainNativeBackupAllocation(&native_owned, try std.fmt.allocPrint(self.alloc, "{s}/{d}.seg", .{ checkpoint.source_root, segment.id }));
                         const relative = try self.retainNativeBackupAllocation(&native_owned, try std.fmt.allocPrint(self.alloc, "{s}/{d}.seg", .{ relative_root, segment.id }));
-                        try native_specs.append(self.alloc, .{ .relative_path = relative, .source = .{ .immutable_file = source } });
+                        try native_specs.append(self.alloc, .{ .relative_path = relative, .source = .{ .immutable_file = source }, .expected_immutable_file = try checkpoint.protectedFileIdentity(segment.data) });
                     }
                 },
             }
@@ -10821,6 +11026,70 @@ pub const IndexManager = struct {
         return .{ .alloc = alloc, .apply_guard = .{ .manager = self, .mutex = entry.apply_mutex }, .snapshot = snapshot, .admission_key = admission_key, .index_name = entry.config.name, .seal = seal, .checkpoint = checkpoint };
     }
 
+    pub const DenseProjectionGuard = struct {
+        alloc: Allocator,
+        apply_guard: ManagedIndexApplyGuard,
+        snapshot: *apply_state.ProjectionSnapshot,
+        admission_key: []u8,
+        index_name: []const u8,
+        root: u128,
+        generation: u64,
+        checkpoint: apply_state.ProjectionCheckpoint,
+
+        pub fn deinit(self: *@This()) void {
+            self.alloc.free(self.admission_key);
+            self.apply_guard.unlock();
+            self.* = undefined;
+        }
+
+        pub fn requireCurrent(self: *const @This(), txn: anytype) !void {
+            try self.snapshot.requireCurrent(txn);
+            if (self.apply_guard.manager.artifact_projection_root != self.root) return error.EnrichmentSourceChanged;
+            _ = txn.get(self.admission_key) catch |err| if (err == error.NotFound) return else return err;
+            return error.EnrichmentSourceChanged;
+        }
+    };
+
+    /// The replay sidecar and the physical, query-visible generation must
+    /// agree. Never grant a certificate from a mutable vector count alone.
+    /// Hold both leases through the evidence commit, as for full text.
+    pub fn tryValidateDenseProjection(self: *IndexManager, alloc: Allocator, snapshot: *apply_state.ProjectionSnapshot, index_name: []const u8, expected_generation: u64) !?DenseProjectionGuard {
+        if (self.artifact_projection_root == 0 or !self.catalog_mutex.tryLockShared()) return null;
+        var catalog_owned = true;
+        defer if (catalog_owned) self.catalog_mutex.unlockShared();
+        const entry = self.denseIndex(index_name) orelse return null;
+        if (coverageGenerationForConfig(entry.config) != expected_generation or entry.index.leann != null) return null;
+        if (self.repair_unavailable_indexes.get(index_name)) |slot| if (slot.retained()) return null;
+        if (!self.managed_admission_mutex.tryLock()) return null;
+        const pending = self.managed_admission_indexes.contains(index_name);
+        self.managed_admission_mutex.unlock();
+        if (pending or !entry.apply_mutex.tryLock()) return null;
+        var apply_owned = true;
+        defer if (apply_owned) entry.apply_mutex.unlock();
+        var checkpoint = snapshot.get(index_name) orelse return null;
+        if (checkpoint.status != .clean or checkpoint.config_hash != types.indexConfigHash(entry.config)) return null;
+        const physical = denseProjectionCheckpointMetadataForEntry(entry) orelse return null;
+        if (physical.status != .clean or physical.config_hash != checkpoint.config_hash or
+            physical.generation != checkpoint.generation or physical.applied_sequence < checkpoint.applied_sequence) return null;
+        if (entry.index.experimentalPostingWalAuthoritative()) {
+            const serving = entry.index.nativeServingSnapshot() orelse return null;
+            // Native posting WAL commits advance independently of the count
+            // sidecar. Its count describes only its own sequence.
+            if (serving.source_sequence != physical.applied_sequence) return null;
+            if (physical.applied_sequence > checkpoint.applied_sequence) checkpoint = physical;
+            if (checkpoint.published_count) |published| if (serving.active_count != published) return null;
+        } else if (!entry.hasValidatedServingCertificate(checkpoint)) return null;
+        const path = try std.fmt.allocPrint(alloc, "{s}/indexes/{s}", .{ self.base_path, index_name });
+        defer alloc.free(path);
+        var rebuilding = try self.rebuildState(.dense_vector, path, entry.config).loadWithIo(alloc, self.checkpointIo());
+        defer rebuilding.deinit(alloc);
+        if (rebuilding != .absent) return null;
+        const admission_key = try internal_keys.managedIndexAdmissionKeyAlloc(alloc, index_name);
+        catalog_owned = false;
+        apply_owned = false;
+        return .{ .alloc = alloc, .apply_guard = .{ .manager = self, .mutex = entry.apply_mutex }, .snapshot = snapshot, .admission_key = admission_key, .index_name = entry.config.name, .root = self.artifact_projection_root, .generation = expected_generation, .checkpoint = checkpoint };
+    }
+
     pub fn publishFullTextReplaySeal(self: *IndexManager, update: apply_state.AppliedSequenceUpdate) !void {
         if (self.artifact_projection_root == 0) return;
         const store = self.primary_store orelse return;
@@ -11040,6 +11309,7 @@ pub const IndexManager = struct {
         batch_segments: usize,
     ) void {
         if (!memoryAttributionSampleDue()) return;
+        hbc_mod.logBenchMemory(self.hbc_cache, self.resource_manager);
 
         const memory = process_memory.snapshot();
         const text_stats = self.snapshotTextMemoryAttributionWithDetail(memoryLayoutDetailEnabled());
@@ -12542,7 +12812,9 @@ pub const IndexManager = struct {
                 }
                 std.mem.sort(Lookup, misses[0..missing_count], {}, Lookup.lessThan);
                 for (misses[0..missing_count], 0..) |miss, i| missing_ids[i] = miss.id;
-                try self.metadata.getManySorted(missing_ids[0..missing_count], metadata[0..missing_count]);
+                var selected: hbc_mod.HBCIndex.MetadataRows = .{};
+                defer self.metadata.releaseRows(&selected);
+                try self.metadata.getManySortedWithRows(&selected, missing_ids[0..missing_count], metadata[0..missing_count]);
                 for (misses[0..missing_count], metadata[0..missing_count]) |miss, doc| {
                     const key = try self.artifactKey(prepared.alloc, doc orelse return error.PreparedInputUnavailable);
                     const found = try opened.locateHashed(key, vector_block_mod.keyHash(key), self.metadata.source_sequence, null);
@@ -12886,7 +13158,16 @@ pub const IndexManager = struct {
         if (healthy and !entry.index.nativePostingAccelerationPending() and
             (!options.require_storage_encoding or self.vectorBlockUsesDesiredEncoding())) return .{ .published = published, .deferred = deferred };
         const sequence = entry.index.experimentalPostingDurableAppliedSequence() orelse return .{ .published = published, .deferred = deferred };
-        if (sequence != primary.lastReplaySequence(0)) {
+        // A source-only tail (for example an enrichment receipt) can leave
+        // both native ledgers at the same earlier boundary indefinitely.
+        // Only compact that exact transaction chain. Never read a newer
+        // primary snapshot or advance coverage on behalf of replay.
+        const primary_tip = primary.lastReplaySequence(0);
+        const native_only = sequence < primary_tip;
+        if (sequence > primary_tip or (native_only and
+            (!entry.native_physical_v2 or self.vector_block_projection_dirty.load(.acquire) or
+                (options.require_storage_encoding and !self.vectorBlockUsesDesiredEncoding()))))
+        {
             deferred = true;
             return .{ .published = published, .deferred = deferred };
         }
@@ -12917,7 +13198,11 @@ pub const IndexManager = struct {
             self.vector_block_stable_tip_index.store(0, .release);
             self.vector_block_stable_tip_finalizing.store(false, .release);
         };
-        self.ensureVectorBlockBaseForEntryAtAppliedSequenceWithEncoding(entry, sequence, options.require_storage_encoding, options.allow_primary_snapshot) catch |err| switch (err) {
+        const preparation = if (native_only)
+            self.prepareNativeVectorBlockAtPostingSequence(entry, sequence)
+        else
+            self.ensureVectorBlockBaseForEntryAtAppliedSequenceWithEncoding(entry, sequence, options.require_storage_encoding, options.allow_primary_snapshot);
+        preparation catch |err| switch (err) {
             error.PostingCheckpointSequenceMismatch,
             error.VectorBlockSnapshotAdvancedWithoutWal,
             error.VectorBlockGenerationReservationLost,
@@ -13070,6 +13355,9 @@ pub const IndexManager = struct {
         const previous_parallelism = self.load_parallelism;
         defer self.load_parallelism = previous_parallelism;
         self.load_parallelism = 1;
+        const previous_restoring = self.restoring_catalog;
+        defer self.restoring_catalog = previous_restoring;
+        self.restoring_catalog = true;
         try self.loadWithBackfill(store, true, false);
         try self.dropLeannKeysOutOfRange();
     }
@@ -13174,12 +13462,10 @@ pub const IndexManager = struct {
         };
 
         const configs = try deserializeCatalog(self.alloc, data);
+        defer types.freeIndexConfigs(self.alloc, configs);
+        self.installIndexCatalogLayout(try self.prepareIndexCatalogLayout(data, configs));
         txn.abort();
         probe_active = false;
-        defer {
-            for (configs) |*cfg| cfg.deinit(self.alloc);
-            self.alloc.free(configs);
-        }
 
         var parallelism: usize = 1;
         if (comptime builtin.single_threaded or builtin.os.tag == .freestanding) {
@@ -13349,15 +13635,16 @@ pub const IndexManager = struct {
         // reported via loadFailure()/status so clients can drop+recreate.
         // Transient read races on read-only opens propagate instead (the
         // deferred results cleanup releases any other opened indexes).
-        for (results, 0..) |*result, i| {
-            if (result.err) |err| {
-                if (indexOpenErrorIsTransientRead(err)) return err;
-                try self.recordFailedIndexLoad(configs[i], err);
-            }
+        for (results) |*result| {
+            if (result.err) |err| if (indexOpenErrorIsTransientRead(err)) return err;
         }
 
-        for (results) |*result| {
-            if (result.opened) |*opened| {
+        // Publish successes and failures in the same definition order as a
+        // serial open, independent of worker completion order.
+        for (results, 0..) |*result, i| {
+            if (result.err) |err| {
+                try self.recordFailedIndexLoad(configs[i], err);
+            } else if (result.opened) |*opened| {
                 try self.appendOpenedIndex(opened.*);
                 result.opened = null;
             }
@@ -13467,11 +13754,11 @@ pub const IndexManager = struct {
             .graph => self.effectiveGraphStorage(),
             .algebraic => null,
         };
-        return backfill_state_mod.RebuildState.initOwned(
+        return self.protection.bindRebuild(backfill_state_mod.RebuildState.initOwned(
             root_path,
             storage,
             coverageGenerationForConfig(cfg),
-        );
+        ), cfg.name, kind);
     }
 
     const GeneratedArtifactCleanupPlan = struct {
@@ -13547,18 +13834,33 @@ pub const IndexManager = struct {
         try self.addWithOptions(store, cfg, true, admission, old, prepared);
     }
 
-    fn requireGraphAdmission(self: *IndexManager, store: anytype, cfg: types.IndexConfig, graph: GraphConfig) !void {
+    fn requireGraphAdmission(self: *IndexManager, store: anytype, cfg: types.IndexConfig, graph: GraphConfig, opening_projection: bool) !bool {
         for (graph.edge_type_configs) |edge| {
             if (edge.topology == .dag) break;
-        } else return;
+        } else return false;
         var runtime_store = try initRuntimeStore(self.alloc, store);
         defer runtime_store.deinit();
         var read = try runtime_store.store.beginRead();
         defer read.abort();
         if (try @import("../doc_identity.zig").loadNamespaceTxn(&read)) |namespace| {
-            if (@import("../artifact_publication.zig").LocalDagBinding.requireDeclaredForProducer(self.alloc, &read, @import("../online_source_contract.zig").namespaceBytes(namespace), cfg.name, coverageGenerationForConfig(cfg), cfg.config_json)) |_| {
-                return;
+            const binding = @import("../artifact_publication.zig").LocalDagBinding;
+            const encoded = @import("../online_source_contract.zig").namespaceBytes(namespace);
+            if (binding.requireDeclaredForProducer(self.alloc, &read, encoded, cfg.name, coverageGenerationForConfig(cfg), cfg.config_json)) |_| {
+                return false;
             } else |err| if (err != error.GraphConstraintNotReady) return err;
+            if (opening_projection) {
+                const raw = read.get(index_catalog_key) catch |err| if (err == error.NotFound) return error.GraphConstraintNotReady else return err;
+                const configs = try deserializeCatalog(self.alloc, raw);
+                defer {
+                    for (configs) |*entry| entry.deinit(self.alloc);
+                    self.alloc.free(configs);
+                }
+                for (configs) |entry| {
+                    if (entry.kind == .graph and coverageGenerationForConfig(entry) == coverageGenerationForConfig(cfg) and
+                        std.mem.eql(u8, entry.name, cfg.name) and std.mem.eql(u8, entry.config_json, cfg.config_json))
+                        return binding.requirePublishedProjection(self.alloc, &read, encoded, cfg.name, coverageGenerationForConfig(cfg), cfg.config_json);
+                }
+            }
         }
         // Hosted admission can wait for its metadata activation job. A native
         // owner without a certificate has no such job to retry.
@@ -13599,7 +13901,7 @@ pub const IndexManager = struct {
         errdefer self.truncateResolvers(resolver_checkpoint);
         var stored = try indexConfigWithCoverageGeneration(self.alloc, self.io, cfg);
         errdefer stored.deinit(self.alloc);
-        try self.requireGraphAdmission(store, stored, validated);
+        _ = try self.requireGraphAdmission(store, stored, validated, false);
         try self.stageGraphReplacementResolvers(old, stored, pending.value);
         const needs_producer_replay = validated.artifact_sources.len > 0 or for (self.resolvers.items[resolver_checkpoint..]) |resolver| {
             if (self.getEnrichmentByName(resolver.source_artifact) != null) break true;
@@ -14051,7 +14353,9 @@ pub const IndexManager = struct {
             }
         }
         for (self.enrichments.items) |entry| try self.validateNeighborDependencyGraph(entry);
-        const has_generated_enrichment_targets = try self.computeGeneratedEnrichmentTargetCache();
+        // Replacement computes this against retained producers in the
+        // catalog transaction. Only a fresh admission needs to do so here.
+        const has_generated_enrichment_targets = if (replaces == null) try self.computeGeneratedEnrichmentTargetCache() else false;
         if (enrichments_changed) {
             try self.persistEnrichmentCatalog(store);
             enrichment_catalog_committed = true;
@@ -14060,6 +14364,8 @@ pub const IndexManager = struct {
         // A failed construction leaves the old catalog and runtime intact.
         if (replaces) |old| {
             const previous = self.get(old).?;
+            const status = try self.prepareStatusRemoval(old);
+            errdefer if (status) |removal| removal.cancel(self);
             const old_path = try self.indexPath(old);
             defer self.alloc.free(old_path);
             var cleanup = try self.prepareGeneratedArtifactCleanupPlan(old, .graph, coverageGenerationForConfig(previous.*), null, null, &.{});
@@ -14085,12 +14391,13 @@ pub const IndexManager = struct {
             try self.persistCatalogExcludingWithAtomicMutation(store, old, .{ .batch = .{ .puts = writes[0..write_count], .deletes = &.{ old_admission, build_key } } });
             if (builtin.is_test) if (test_replacement_swap_boundary) |hook| hook(.after_commit);
             self.clearManagedAdmissionSnapshotForIndex(old);
-            self.removeInMemory(old);
+            if (status == null) self.removeInMemory(old);
             self.clearAppliedSequenceAfterCatalogRemoval(store, old);
             self.invalidateIndexRootForName(old, old_path);
+            if (status) |removal| removal.commit(self);
         } else try self.persistCatalogWithAtomicMutation(store, admission);
         admission_committed = true;
-        self.storeGeneratedEnrichmentTargetCache(has_generated_enrichment_targets);
+        if (replaces == null) self.storeGeneratedEnrichmentTargetCache(has_generated_enrichment_targets);
         fresh_native_generation_committed = true;
         // The logical catalog is the final visibility boundary. Keep the
         // construction marker through that commit so crash cleanup cannot
@@ -14184,6 +14491,7 @@ pub const IndexManager = struct {
             self.removeInMemory(stored_cfg.name);
         }
         try self.refreshGeneratedEnrichmentTargetCache();
+        self.invalidateWritePlanSnapshot();
     }
 
     pub fn registerReplacementIndex(self: *IndexManager, store: anytype, cfg: types.IndexConfig) !void {
@@ -14215,25 +14523,46 @@ pub const IndexManager = struct {
         try self.openConfiguredIndexWithOptions(store, cfg, false, false, false, ordered_generation);
         errdefer self.removeInMemory(cfg.name);
         try self.refreshGeneratedEnrichmentTargetCache();
+        self.invalidateWritePlanSnapshot();
     }
 
     pub fn addEnrichment(self: *IndexManager, store: anytype, cfg: types.EnrichmentConfig) !void {
         self.catalog_mutex.lockExclusive();
         defer self.catalog_mutex.unlockExclusive();
         var internal = try enrichmentFromPublic(self.alloc, cfg);
-        defer internal.deinit(self.alloc);
+        errdefer internal.deinit(self.alloc);
 
         try validateEnrichmentConfig(self, internal);
         if (self.getEnrichmentByName(internal.name) != null) return error.EnrichmentAlreadyExists;
 
-        const enrichment_checkpoint = self.enrichments.items.len;
-        errdefer self.truncateEnrichments(enrichment_checkpoint);
+        try self.appendEnrichmentLocked(store, internal);
+    }
 
-        try self.enrichments.append(self.alloc, try enrichment_catalog.EnrichmentConfig.clone(self.alloc, internal));
+    /// Ownership transfers only after the new catalog is durable. On any
+    /// failure the caller still owns the converted configuration.
+    fn appendEnrichmentLocked(self: *IndexManager, store: anytype, internal: enrichment_catalog.EnrichmentConfig) !void {
+        try self.enrichments.append(self.alloc, internal);
+        errdefer _ = self.enrichments.pop();
+        try self.publishEnrichmentsLocked(store, &.{});
+    }
+
+    const EnrichmentReplacement = struct { index: usize, previous: enrichment_catalog.EnrichmentConfig };
+
+    fn publishEnrichmentsLocked(self: *IndexManager, store: anytype, replaced: []const EnrichmentReplacement) !void {
+        // Validate the complete candidate before checking live consumers.
+        // Invalid definitions must fail independently of index ownership.
         try self.validateEnrichmentCatalogGraph();
-        const has_generated_enrichment_targets = try self.computeGeneratedEnrichmentTargetCache();
+        for (replaced) |change| {
+            const current = self.enrichments.items[change.index];
+            // A cardinality change requires rebuilding persisted member
+            // mappings, replay state and publication coverage.
+            if (change.previous.kind == .embedding and current.kind == .embedding and
+                (change.previous.embedding_input == .pdf_page_images) != (current.embedding_input == .pdf_page_images) and
+                try self.embeddingHasIndexConsumer(current.name)) return error.EnrichmentInUse;
+        }
+        const targets = try self.computeGeneratedEnrichmentTargetCache();
         try self.persistEnrichmentCatalog(store);
-        self.storeGeneratedEnrichmentTargetCache(has_generated_enrichment_targets);
+        self.storeGeneratedEnrichmentTargetCache(targets);
     }
 
     pub const EnrichmentUpsertResult = enum {
@@ -14242,56 +14571,67 @@ pub const IndexManager = struct {
         unchanged,
     };
 
-    pub fn upsertEnrichment(self: *IndexManager, store: anytype, cfg: types.EnrichmentConfig) !EnrichmentUpsertResult {
-        self.catalog_mutex.lockExclusive();
-        defer self.catalog_mutex.unlockExclusive();
-        var internal = try enrichmentFromPublic(self.alloc, cfg);
-        defer internal.deinit(self.alloc);
+    pub const EnrichmentEnsureSummary = struct {
+        added: usize = 0,
+        updated: usize = 0,
 
-        try validateEnrichmentConfig(self, internal);
-
-        for (self.enrichments.items) |*entry| {
-            if (!std.mem.eql(u8, entry.name, internal.name)) continue;
-            if (entry.graph_inline_managed != true and try internalEnrichmentConfigsEqual(self.alloc, entry.*, internal)) return .unchanged;
-
-            // Changing the cardinality of a live consumer requires rebuilding its
-            // persisted member mappings, replay state and publication coverage.
-            if (entry.kind == .embedding and internal.kind == .embedding and
-                (entry.embedding_input == .pdf_page_images) != (internal.embedding_input == .pdf_page_images) and
-                try self.embeddingHasIndexConsumer(internal.name)) return error.EnrichmentInUse;
-
-            var replacement = try enrichment_catalog.EnrichmentConfig.clone(self.alloc, internal);
-            var previous = entry.*;
-            entry.* = replacement;
-            self.validateEnrichmentCatalogGraph() catch |err| {
-                entry.* = previous;
-                replacement.deinit(self.alloc);
-                return err;
-            };
-            const has_generated_enrichment_targets = self.computeGeneratedEnrichmentTargetCache() catch |err| {
-                entry.* = previous;
-                replacement.deinit(self.alloc);
-                return err;
-            };
-            self.persistEnrichmentCatalog(store) catch |err| {
-                entry.* = previous;
-                replacement.deinit(self.alloc);
-                return err;
-            };
-            previous.deinit(self.alloc);
-            self.storeGeneratedEnrichmentTargetCache(has_generated_enrichment_targets);
-            return .updated;
+        pub fn changed(self: @This()) bool {
+            return self.added != 0 or self.updated != 0;
         }
 
-        const enrichment_checkpoint = self.enrichments.items.len;
-        errdefer self.truncateEnrichments(enrichment_checkpoint);
+        pub fn singleResult(self: @This()) EnrichmentUpsertResult {
+            if (self.added != 0) return .added;
+            return if (self.updated != 0) .updated else .unchanged;
+        }
+    };
 
-        try self.enrichments.append(self.alloc, try enrichment_catalog.EnrichmentConfig.clone(self.alloc, internal));
-        try self.validateEnrichmentCatalogGraph();
-        const has_generated_enrichment_targets = try self.computeGeneratedEnrichmentTargetCache();
-        try self.persistEnrichmentCatalog(store);
-        self.storeGeneratedEnrichmentTargetCache(has_generated_enrichment_targets);
-        return .added;
+    pub fn upsertEnrichment(self: *IndexManager, store: anytype, cfg: types.EnrichmentConfig) !EnrichmentUpsertResult {
+        return (try self.upsertEnrichments(store, &.{cfg})).singleResult();
+    }
+
+    /// A hidden restore owner can already have physical consumers of several
+    /// missing producers. Validate and publish the complete graph once, never
+    /// an invalid prefix of the desired definitions.
+    pub fn upsertEnrichments(self: *IndexManager, store: anytype, configs: []const types.EnrichmentConfig) !EnrichmentEnsureSummary {
+        self.catalog_mutex.lockExclusive();
+        defer self.catalog_mutex.unlockExclusive();
+
+        const checkpoint = self.enrichments.items.len;
+        var replaced: std.ArrayList(EnrichmentReplacement) = .empty;
+        defer replaced.deinit(self.alloc);
+        errdefer {
+            // Appends may move entries. Undo replacements by slot, in reverse
+            // order, before freeing any newly appended definitions.
+            while (replaced.pop()) |undo| {
+                self.enrichments.items[undo.index].deinit(self.alloc);
+                self.enrichments.items[undo.index] = undo.previous;
+            }
+            self.truncateEnrichments(checkpoint);
+        }
+
+        for (configs) |cfg| {
+            var internal = try enrichmentFromPublic(self.alloc, cfg);
+            errdefer internal.deinit(self.alloc);
+            for (self.enrichments.items, 0..) |*entry, i| {
+                if (!std.mem.eql(u8, entry.name, internal.name)) continue;
+                if (entry.graph_inline_managed != true and try internalEnrichmentConfigsEqual(self.alloc, entry.*, internal)) {
+                    internal.deinit(self.alloc);
+                    break;
+                }
+
+                try replaced.append(self.alloc, .{ .index = i, .previous = entry.* });
+                entry.* = internal;
+                break;
+            } else {
+                try self.enrichments.append(self.alloc, internal);
+            }
+        }
+
+        const summary = EnrichmentEnsureSummary{ .added = self.enrichments.items.len - checkpoint, .updated = replaced.items.len };
+        if (!summary.changed()) return summary;
+        try self.publishEnrichmentsLocked(store, replaced.items);
+        for (replaced.items) |*undo| undo.previous.deinit(self.alloc);
+        return summary;
     }
 
     pub fn removeEnrichment(self: *IndexManager, store: anytype, kind: types.EnrichmentKind, name: []const u8) !bool {
@@ -14307,9 +14647,10 @@ pub const IndexManager = struct {
                 null,
                 .{ .kind = internal_kind, .name = name },
             );
-            entry.deinit(self.alloc);
-            _ = self.enrichments.orderedRemove(i);
+            var removed = self.enrichments.orderedRemove(i);
+            errdefer self.enrichments.insertAssumeCapacity(i, removed);
             try self.persistEnrichmentCatalog(store);
+            removed.deinit(self.alloc);
             self.storeGeneratedEnrichmentTargetCache(has_generated_enrichment_targets);
             return true;
         }
@@ -15612,21 +15953,21 @@ pub const IndexManager = struct {
                 defer self.alloc.free(index_name);
                 const prefix = try denseIndexMetadataPrefixAlloc(self.alloc, index_name);
                 defer self.alloc.free(prefix);
-                return try self.drainGeneratedArtifactCleanupMetadataPage(store, key, record, prefix, .derived_coverage);
+                return try self.drainGeneratedArtifactCleanupMetadataPage(store, key, record, prefix, .derived_coverage, null);
             },
             .derived_coverage => {
                 const index_name = try internal_keys.indexArtifactCleanupNameAlloc(self.alloc, key);
                 defer self.alloc.free(index_name);
                 const prefix = try internal_keys.derivedCoverageOutcomePrefixAlloc(self.alloc, index_name);
                 defer self.alloc.free(prefix);
-                return try self.drainGeneratedArtifactCleanupMetadataPage(store, key, record, prefix, .finalization);
+                return try self.drainGeneratedArtifactCleanupMetadataPage(store, key, record, prefix, .finalization, null);
             },
             .graph_global_contenders => {
                 const index_name = try internal_keys.indexArtifactCleanupNameAlloc(self.alloc, key);
                 defer self.alloc.free(index_name);
                 const prefix = try internal_keys.graphGlobalEdgeContenderIndexPrefixAlloc(self.alloc, index_name);
                 defer self.alloc.free(prefix);
-                return try self.drainGeneratedArtifactCleanupMetadataPage(store, key, record, prefix, .dense_metadata);
+                return try self.drainGeneratedArtifactCleanupMetadataPage(store, key, record, prefix, .dense_metadata, raw);
             },
             .algebraic_canonical_facts => return try self.drainGeneratedArtifactCleanupAlgebraicPage(store, key, record, .canonical, .facts, .algebraic_canonical_tuples),
             .algebraic_canonical_tuples => return try self.drainGeneratedArtifactCleanupAlgebraicPage(store, key, record, .canonical, .tuples, .algebraic_canonical_dictionary),
@@ -15653,6 +15994,7 @@ pub const IndexManager = struct {
         defer if (upper_owned) |upper| self.alloc.free(upper);
         const graph_index_name = if (cleanup_graph) try internal_keys.indexArtifactCleanupNameAlloc(self.alloc, key) else null;
         defer if (graph_index_name) |name| self.alloc.free(name);
+        const authority_before_scan = if (graph_index_name) |name| try store.graphReclamationAuthorityBeforeScan(name, key) else null;
 
         const ScanState = struct {
             manager: *IndexManager,
@@ -15680,11 +16022,7 @@ pub const IndexManager = struct {
                 }
                 if (!should_delete) should_delete = cleanupRecordMatchesEmbedding(state.record, candidate);
                 if (!should_delete) if (state.graph_index_name) |index_name| {
-                    should_delete = internal_keys.matchesGraphEdgeIndexName(candidate, index_name) or
-                        internal_keys.matchesGraphRetirementIndexName(candidate, index_name) or
-                        internal_keys.matchesGraphAssetStateIndexName(candidate, index_name) or
-                        internal_keys.matchesGraphEdgeContenderIndexName(candidate, index_name) or
-                        internal_keys.matchesGraphGlobalEdgeContenderIndexName(candidate, index_name);
+                    should_delete = internal_keys.matchesGraphArtifactIndexName(candidate, index_name);
                 };
                 if (should_delete) try state.deletes.append(state.manager.alloc, try state.manager.alloc.dupe(u8, candidate));
 
@@ -15716,19 +16054,14 @@ pub const IndexManager = struct {
         try delete_keys.ensureTotalCapacity(self.alloc, state.deletes.items.len + 1);
         for (state.deletes.items) |delete_key| delete_keys.appendAssumeCapacity(delete_key);
 
-        if (state.stopped) {
-            const next_value = try self.encodeGeneratedArtifactCleanupRecordFromDecoded(record.phase, record, state.last_key.?);
-            defer self.alloc.free(next_value);
-            const writes = [_]docstore_mod.KVPair{.{ .key = key, .value = next_value }};
-            try store.putBatch(&writes, delete_keys.items);
-            return .{ .found = true, .completed = false };
-        }
-
-        const next_phase: GeneratedArtifactCleanupPhase = if (cleanup_graph) .graph_global_contenders else .dense_metadata;
-        const next_value = try self.encodeGeneratedArtifactCleanupRecordFromDecoded(next_phase, record, null);
+        const next_phase: GeneratedArtifactCleanupPhase = if (state.stopped) record.phase else if (cleanup_graph) .graph_global_contenders else .dense_metadata;
+        const next_value = try self.encodeGeneratedArtifactCleanupRecordFromDecoded(next_phase, record, state.last_key);
         defer self.alloc.free(next_value);
-        const writes = [_]docstore_mod.KVPair{.{ .key = key, .value = next_value }};
-        try store.putBatch(&writes, delete_keys.items);
+        if (cleanup_graph) {
+            try store.reclaimGraphIndexPage(key, raw, authority_before_scan, next_value, delete_keys.items);
+        } else {
+            try store.putBatch(&.{.{ .key = key, .value = next_value }}, delete_keys.items);
+        }
         return .{ .found = true, .completed = false };
     }
 
@@ -15739,7 +16072,13 @@ pub const IndexManager = struct {
         record: GeneratedArtifactCleanupRecord,
         prefix: []const u8,
         next_phase: GeneratedArtifactCleanupPhase,
+        graph_tombstone: ?[]const u8,
     ) !GeneratedArtifactCleanupDrainResult {
+        const authority_before_scan = if (graph_tombstone != null) authority: {
+            const name = try internal_keys.indexArtifactCleanupNameAlloc(self.alloc, key);
+            defer self.alloc.free(name);
+            break :authority try store.graphReclamationAuthorityBeforeScan(name, key);
+        } else null;
         const rows = try store.scanPrefixPage(
             self.alloc,
             prefix,
@@ -15752,22 +16091,18 @@ pub const IndexManager = struct {
         defer self.alloc.free(delete_keys);
         for (rows, 0..) |row, i| delete_keys[i] = row.key;
 
-        if (rows.len == generated_artifact_cleanup_scan_limit) {
-            const next_value = try self.encodeGeneratedArtifactCleanupRecordFromDecoded(record.phase, record, rows[rows.len - 1].key);
-            defer self.alloc.free(next_value);
-            const writes = [_]docstore_mod.KVPair{.{ .key = key, .value = next_value }};
-            try store.putBatch(&writes, delete_keys);
-            return .{ .found = true, .completed = false };
-        }
-
-        if (next_phase == .finalization) {
+        const cursor = if (rows.len == generated_artifact_cleanup_scan_limit) rows[rows.len - 1].key else null;
+        if (cursor == null and next_phase == .finalization) {
             if (delete_keys.len != 0) try store.putBatch(&.{}, delete_keys);
             return .{ .found = true, .completed = true };
         }
-        const next_value = try self.encodeGeneratedArtifactCleanupRecordFromDecoded(next_phase, record, null);
+        const next_value = try self.encodeGeneratedArtifactCleanupRecordFromDecoded(if (cursor != null) record.phase else next_phase, record, cursor);
         defer self.alloc.free(next_value);
-        const writes = [_]docstore_mod.KVPair{.{ .key = key, .value = next_value }};
-        try store.putBatch(&writes, delete_keys);
+        if (graph_tombstone) |expected| {
+            try store.reclaimGraphIndexPage(key, expected, authority_before_scan, next_value, delete_keys);
+        } else {
+            try store.putBatch(&.{.{ .key = key, .value = next_value }}, delete_keys);
+        }
         return .{ .found = true, .completed = false };
     }
 
@@ -15819,7 +16154,7 @@ pub const IndexManager = struct {
         defer self.alloc.free(storage_namespace);
         const prefix = try self.algebraicCleanupPrefixAlloc(storage_namespace, family);
         defer self.alloc.free(prefix);
-        return try self.drainGeneratedArtifactCleanupMetadataPage(store, key, record, prefix, next_phase);
+        return try self.drainGeneratedArtifactCleanupMetadataPage(store, key, record, prefix, next_phase, null);
     }
 
     pub fn drainGeneratedArtifactCleanupOutboxPage(self: *IndexManager, store: anytype) !GeneratedArtifactCleanupDrainResult {
@@ -16008,19 +16343,11 @@ pub const IndexManager = struct {
         defer self.catalog_mutex.unlockExclusive();
         if (self.get(name) == null) return false;
 
-        if (try self.removeStatusOnlyConfig(store, name, atomic_mutation)) {
-            // Quarantined (failed-to-load) indexes live in the status-only
-            // list; removing one must also clear its recorded load error so a
-            // subsequent recreate starts clean.
-            self.dropFailedIndexLoad(name);
-            self.dropIndexLoadStateNoLock(name);
-            return true;
-        }
+        if (try self.removeStatusOnlyConfig(store, name, atomic_mutation)) return true;
         for (self.text_indexes.items, 0..) |*entry, i| {
             if (std.mem.eql(u8, entry.config.name, name)) {
                 const index_path = try self.indexPath(name);
                 defer self.alloc.free(index_path);
-                const has_generated_enrichment_targets = try self.computeGeneratedEnrichmentTargetCacheExcluding(name, null);
                 var cleanup = try self.prepareGeneratedArtifactCleanupPlan(name, entry.config.kind, coverageGenerationForConfig(entry.config), null, null, &.{});
                 defer cleanup.deinit();
                 try self.persistCatalogExcludingWithAtomicMutation(
@@ -16033,7 +16360,6 @@ pub const IndexManager = struct {
                 self.retireTextIndexEntry(entry);
                 _ = self.text_indexes.orderedRemove(i);
                 defer self.dropIndexLoadStateNoLock(name);
-                self.storeGeneratedEnrichmentTargetCache(has_generated_enrichment_targets);
                 self.clearAppliedSequenceAfterCatalogRemoval(store, name);
                 self.invalidateIndexRootForName(name, index_path);
                 return true;
@@ -16058,7 +16384,6 @@ pub const IndexManager = struct {
                 for (entry.embedding_names) |embedding_name| {
                     if (self.ownsGeneratedEmbeddingArtifacts(name, embedding_name)) try owned_embedding_names.append(self.alloc, embedding_name);
                 }
-                const has_generated_enrichment_targets = try self.computeGeneratedEnrichmentTargetCacheExcluding(name, null);
                 var artifact_cleanup = try self.prepareGeneratedArtifactCleanupPlan(
                     name,
                     entry.config.kind,
@@ -16080,7 +16405,6 @@ pub const IndexManager = struct {
                 self.retireDenseIndexEntry(entry);
                 _ = self.dense_indexes.orderedRemove(i);
                 defer self.dropIndexLoadStateNoLock(name);
-                self.storeGeneratedEnrichmentTargetCache(has_generated_enrichment_targets);
                 self.clearAppliedSequenceAfterCatalogRemoval(store, name);
                 if (replicated_leann) if (comptime @TypeOf(store) == *docstore_mod.DocStore) {
                     // Records are skipped by incarnation anyway; this only
@@ -16112,7 +16436,6 @@ pub const IndexManager = struct {
                 for (entry.embedding_names) |embedding_name| {
                     if (self.ownsGeneratedEmbeddingArtifacts(name, embedding_name)) try owned_embedding_names.append(self.alloc, embedding_name);
                 }
-                const has_generated_enrichment_targets = try self.computeGeneratedEnrichmentTargetCacheExcluding(name, null);
                 var artifact_cleanup = try self.prepareGeneratedArtifactCleanupPlan(
                     name,
                     entry.config.kind,
@@ -16127,7 +16450,6 @@ pub const IndexManager = struct {
                 self.freeSparseIndexEntry(entry);
                 _ = self.sparse_indexes.orderedRemove(i);
                 defer self.dropIndexLoadStateNoLock(name);
-                self.storeGeneratedEnrichmentTargetCache(has_generated_enrichment_targets);
                 self.clearAppliedSequenceAfterCatalogRemoval(store, name);
                 self.invalidateIndexRootForName(name, index_path);
                 return true;
@@ -16137,7 +16459,6 @@ pub const IndexManager = struct {
             if (std.mem.eql(u8, entry.config.name, name)) {
                 const index_path = try self.indexPath(name);
                 defer self.alloc.free(index_path);
-                const has_generated_enrichment_targets = try self.computeGeneratedEnrichmentTargetCacheExcluding(name, null);
                 var cleanup = try self.prepareGeneratedArtifactCleanupPlan(name, entry.config.kind, coverageGenerationForConfig(entry.config), null, null, &.{});
                 defer cleanup.deinit();
                 try self.persistCatalogExcludingWithAtomicMutation(
@@ -16149,7 +16470,6 @@ pub const IndexManager = struct {
                 self.freeGraphIndexEntry(entry);
                 _ = self.graph_indexes.orderedRemove(i);
                 defer self.dropIndexLoadStateNoLock(name);
-                self.storeGeneratedEnrichmentTargetCache(has_generated_enrichment_targets);
                 self.clearAppliedSequenceAfterCatalogRemoval(store, name);
                 self.invalidateIndexRootForName(name, index_path);
                 return true;
@@ -16159,7 +16479,6 @@ pub const IndexManager = struct {
             if (std.mem.eql(u8, entry.config.name, name)) {
                 const index_path = try self.indexPath(name);
                 defer self.alloc.free(index_path);
-                const has_generated_enrichment_targets = try self.computeGeneratedEnrichmentTargetCacheExcluding(name, null);
                 var cleanup = try self.prepareGeneratedArtifactCleanupPlan(name, entry.config.kind, coverageGenerationForConfig(entry.config), null, null, &.{});
                 defer cleanup.deinit();
                 try self.persistCatalogExcludingWithAtomicMutation(
@@ -16170,7 +16489,6 @@ pub const IndexManager = struct {
                 self.freeAlgebraicIndexEntry(entry);
                 _ = self.algebraic_indexes.orderedRemove(i);
                 defer self.dropIndexLoadStateNoLock(name);
-                self.storeGeneratedEnrichmentTargetCache(has_generated_enrichment_targets);
                 self.clearAppliedSequenceAfterCatalogRemoval(store, name);
                 self.invalidateIndexRootForName(name, index_path);
                 return true;
@@ -16183,51 +16501,28 @@ pub const IndexManager = struct {
         self.catalog_mutex.lockExclusive();
         defer self.catalog_mutex.unlockExclusive();
 
-        for (self.status_only_index_configs, 0..) |cfg, i| {
-            if (!std.mem.eql(u8, cfg.name, name)) continue;
+        const removal = try self.prepareStatusRemoval(name) orelse return error.IndexNotFound;
+        errdefer removal.cancel(self);
+        const cfg = self.status_only_index_configs[removal.index];
+        const index_path = try self.indexPath(name);
+        defer self.alloc.free(index_path);
 
-            var rebuild_cfg = try types.IndexConfig.clone(self.alloc, cfg);
-            errdefer rebuild_cfg.deinit(self.alloc);
-            const index_path = try self.indexPath(name);
-            defer self.alloc.free(index_path);
-
-            self.deleteIndexRootForName(name, index_path);
-            try self.openConfiguredIndex(store, rebuild_cfg, false, false);
-            errdefer self.removeInMemory(name);
-
-            const replacement: []types.IndexConfig = if (self.status_only_index_configs.len > 1)
-                try self.alloc.alloc(types.IndexConfig, self.status_only_index_configs.len - 1)
-            else
-                &.{};
-            errdefer if (replacement.len > 0) self.alloc.free(replacement);
-
-            var out: usize = 0;
-            var removed = cfg;
-            for (self.status_only_index_configs, 0..) |existing, existing_i| {
-                if (existing_i == i) continue;
-                replacement[out] = existing;
-                out += 1;
-            }
-            self.alloc.free(self.status_only_index_configs);
-            self.status_only_index_configs = replacement;
-
-            self.dropFailedIndexLoad(name);
-            self.dropIndexLoadStateNoLock(name);
-            try self.refreshGeneratedEnrichmentTargetCache();
-
-            const kind = rebuild_cfg.kind;
-            removed.deinit(self.alloc);
-            rebuild_cfg.deinit(self.alloc);
-            return kind;
-        }
-
-        return error.IndexNotFound;
+        self.deleteIndexRootForName(name, index_path);
+        try self.openConfiguredIndex(store, cfg, false, false);
+        errdefer self.removeInMemory(name);
+        const generated_targets = try self.computeGeneratedEnrichmentTargetCache();
+        removal.commit(self);
+        self.storeGeneratedEnrichmentTargetCache(generated_targets);
+        self.invalidateWritePlanSnapshot();
+        return cfg.kind;
     }
 
     pub fn detachReplacementIndex(self: *IndexManager, name: []const u8) !DetachedIndex {
         self.catalog_mutex.lockExclusive();
         defer self.catalog_mutex.unlockExclusive();
-        return self.detachInMemoryNoLock(name) orelse error.IndexNotFound;
+        const detached = self.detachInMemoryNoLock(name) orelse return error.IndexNotFound;
+        self.invalidateWritePlanSnapshot();
+        return detached;
     }
 
     pub fn destroyDetachedReplacementIndex(self: *IndexManager, entry: *DetachedIndex) void {
@@ -16268,7 +16563,7 @@ pub const IndexManager = struct {
         const replacement_relative_path = try self.relativeRepairIndexRootForActivePath(cfg.name, replacement_index_path);
         defer self.alloc.free(replacement_relative_path);
         _ = try index_generation_manifest.validateReadyWithStorage(
-            self.generation_storage,
+            self.generationContext(),
             self.alloc,
             replacement_index_path,
             null,
@@ -16277,7 +16572,7 @@ pub const IndexManager = struct {
         );
         switch (replacement.*) {
             .dense_vector => |*dense| {
-                var manifest = try index_generation_manifest.loadWithStorage(self.generation_storage, self.alloc, replacement_index_path);
+                var manifest = try index_generation_manifest.loadWithStorage(self.generationContext(), self.alloc, replacement_index_path);
                 defer manifest.deinit(self.alloc);
                 dense.native_physical_v2 = manifest.physical_format == .dense_native_v2 and
                     dense.index.experimentalPostingWalAuthoritative();
@@ -16285,48 +16580,18 @@ pub const IndexManager = struct {
             else => {},
         }
 
-        var status_only_index: ?usize = null;
-        for (self.status_only_index_configs, 0..) |status_cfg, i| {
-            if (std.mem.eql(u8, status_cfg.name, cfg.name)) {
-                status_only_index = i;
-                break;
-            }
-        }
-        const status_replacement: ?[]types.IndexConfig = if (status_only_index) |remove_i| blk: {
-            const next: []types.IndexConfig = if (self.status_only_index_configs.len > 1)
-                try self.alloc.alloc(types.IndexConfig, self.status_only_index_configs.len - 1)
-            else
-                &.{};
-            var out: usize = 0;
-            for (self.status_only_index_configs, 0..) |status_cfg, i| {
-                if (i == remove_i) continue;
-                next[out] = status_cfg;
-                out += 1;
-            }
-            break :blk next;
-        } else null;
-        var status_replacement_committed = false;
-        defer if (!status_replacement_committed) if (status_replacement) |next| {
-            if (next.len > 0) self.alloc.free(next);
-        };
-
-        try self.ensureDetachedIndexCapacity(replacement.*);
-        const replacement_generates = try self.configRequiresEnrichmentReplay(detachedIndexConfig(replacement).*);
+        const status = try self.prepareStatusRemoval(cfg.name);
+        errdefer if (status) |removal| removal.cancel(self);
+        const slot = try self.prepareReplacementSlot(cfg, status != null);
+        const replacement_generates = try self.openedIndexGenerates(replacement);
         const generated_targets = replacement_generates or
             try self.computeGeneratedEnrichmentTargetCacheExcluding(cfg.name, null);
 
         try self.writeActiveIndexRootPointer(target_path, replacement_relative_path);
-        const retired = self.detachInMemoryNoLock(cfg.name);
-        self.appendDetachedIndexAssumeCapacity(replacement);
-        if (status_only_index) |remove_i| {
-            var removed = self.status_only_index_configs[remove_i];
-            if (self.status_only_index_configs.len > 0) self.alloc.free(self.status_only_index_configs);
-            self.status_only_index_configs = status_replacement.?;
-            status_replacement_committed = true;
-            removed.deinit(self.alloc);
-        }
-        self.dropFailedIndexLoad(cfg.name);
+        const retired = self.installReplacementAssumeCapacity(slot, replacement);
+        if (status) |removal| removal.commit(self);
         self.storeGeneratedEnrichmentTargetCache(generated_targets);
+        self.invalidateWritePlanSnapshot();
         return retired;
     }
 
@@ -16353,6 +16618,10 @@ pub const IndexManager = struct {
         return try self.readPublishedIndexRootPointer(target_path, name);
     }
 
+    pub fn generationContext(self: *const IndexManager) index_generation_manifest.Context {
+        return self.protection.bindGeneration(self.generation_storage);
+    }
+
     /// Converts an already-authenticated native backup projection into the
     /// same explicit physical generation produced by an online shadow build.
     /// No corpus bytes are copied: the unpublished canonical directory is
@@ -16366,10 +16635,12 @@ pub const IndexManager = struct {
         config_hash: u64,
         covered_source_sequence: u64,
         restore_generation: u64,
+        protection: db_config.IndexProtection,
     ) !void {
         if (builtin.os.tag == .freestanding) return error.Unsupported;
         var manager = try IndexManager.init(alloc, db_root);
         defer manager.deinit();
+        manager.protection = protection;
 
         const canonical_path = try manager.indexPath(index_name);
         defer alloc.free(canonical_path);
@@ -16379,7 +16650,7 @@ pub const IndexManager = struct {
             defer alloc.free(relative);
             const active_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ db_root, relative });
             defer alloc.free(active_path);
-            var manifest = try index_generation_manifest.load(alloc, active_path);
+            var manifest = try index_generation_manifest.loadWithStorage(manager.generationContext(), alloc, active_path);
             defer manifest.deinit(alloc);
             if (!std.mem.eql(u8, manifest.index_name, index_name) or
                 manifest.config_hash != config_hash or
@@ -16423,7 +16694,10 @@ pub const IndexManager = struct {
             );
             defer alloc.free(authority_path);
             try std.Io.Dir.cwd().access(io, authority_path, .{});
-            try index_generation_manifest.writeReadyForPhysicalFormat(
+            var context = manager.generationContext();
+            context.publication_path = shadow_index_path;
+            try index_generation_manifest.writeReadyForPhysicalFormatWithStorage(
+                context,
                 alloc,
                 canonical_path,
                 generation_id,
@@ -16438,7 +16712,8 @@ pub const IndexManager = struct {
             const canonical_parent = std.fs.path.dirname(canonical_path) orelse db_root;
             try fs_paths.syncDirPortable(io, canonical_parent);
         }
-        _ = try index_generation_manifest.validateReady(
+        _ = try index_generation_manifest.validateReadyWithStorage(
+            manager.generationContext(),
             alloc,
             shadow_index_path,
             generation_id,
@@ -16467,6 +16742,7 @@ pub const IndexManager = struct {
             return error.IndexRootPointerChanged;
         }
         self.removeInMemory(name);
+        self.invalidateWritePlanSnapshot();
         if (previous_pointer) |value| {
             try self.writeActiveIndexRootPointer(target_path, value);
         } else {
@@ -16508,12 +16784,15 @@ pub const IndexManager = struct {
 
         var prepared = try self.prepareFailedIndexLoad(cfg.*, failure_reason, repair_id);
         defer prepared.deinit(self);
+        const generated_targets = try self.computeGeneratedEnrichmentTargetCacheExcluding(name, null);
         if (previous_pointer) |value| {
             try self.writeActiveIndexRootPointer(target_path, value);
         } else {
             try self.clearActiveIndexRootPointer(target_path);
         }
         self.removeInMemory(name);
+        self.cached_has_generated_enrichment_targets.store(generated_targets, .release);
+        self.invalidateWritePlanSnapshot();
         const snapshot = self.commitPreparedFailedIndexLoad(&prepared);
         return .{
             .token = snapshot.token,
@@ -16696,84 +16975,92 @@ pub const IndexManager = struct {
         }
     }
 
+    // Prepare under catalog ownership, before any durable cutover. The
+    // surviving configs transfer ownership only on commit. The removed
+    // definition and its retry identity must disappear together.
+    const StatusRemoval = struct {
+        index: usize,
+        next: []types.IndexConfig,
+
+        fn cancel(removal: @This(), manager: *IndexManager) void {
+            if (removal.next.len != 0) manager.alloc.free(removal.next);
+        }
+
+        fn commit(removal: @This(), manager: *IndexManager) void {
+            var removed = manager.status_only_index_configs[removal.index];
+            manager.alloc.free(manager.status_only_index_configs);
+            manager.status_only_index_configs = removal.next;
+            manager.dropFailedIndexLoad(removed.name);
+            manager.dropIndexLoadStateNoLock(removed.name);
+            removed.deinit(manager.alloc);
+        }
+    };
+
+    fn prepareStatusRemoval(self: *IndexManager, name: []const u8) !?StatusRemoval {
+        const old = self.status_only_index_configs;
+        for (old, 0..) |cfg, i| {
+            if (!std.mem.eql(u8, cfg.name, name)) continue;
+            const next: []types.IndexConfig = if (old.len > 1)
+                try self.alloc.alloc(types.IndexConfig, old.len - 1)
+            else
+                &.{};
+            @memcpy(next[0..i], old[0..i]);
+            @memcpy(next[i..], old[i + 1 ..]);
+            return .{ .index = i, .next = next };
+        }
+        return null;
+    }
+
     fn removeStatusOnlyConfig(
         self: *IndexManager,
         store: anytype,
         name: []const u8,
         atomic_mutation: ?AtomicCatalogMutation,
     ) !bool {
-        for (self.status_only_index_configs, 0..) |cfg, i| {
-            if (!std.mem.eql(u8, cfg.name, name)) continue;
-
-            const index_path = try self.indexPath(name);
-            defer self.alloc.free(index_path);
-            var artifact_refs = self.bestEffortArtifactRefsFromConfig(cfg);
-            defer artifact_refs.deinit(self.alloc);
-            const cleanup_artifacts = cfg.kind == .dense_vector or cfg.kind == .sparse_vector;
-            const owned_chunk_name = if (cleanup_artifacts) blk: {
-                const chunk_name = artifact_refs.chunk_name orelse break :blk null;
-                if (try self.chunkArtifactsReferencedElsewhereIncludingStatusOnly(name, chunk_name)) break :blk null;
-                break :blk try self.alloc.dupe(u8, chunk_name);
-            } else null;
-            defer if (owned_chunk_name) |chunk_name| self.alloc.free(chunk_name);
-            const owned_embedding_name = if (cleanup_artifacts) blk: {
-                const embedding_name = artifact_refs.embedding_name orelse break :blk null;
-                if (try self.embeddingArtifactsReferencedElsewhereIncludingStatusOnly(name, embedding_name)) break :blk null;
-                break :blk try self.alloc.dupe(u8, embedding_name);
-            } else null;
-            defer if (owned_embedding_name) |embedding_name| self.alloc.free(embedding_name);
-            var owned_embedding_names = std.ArrayListUnmanaged([]const u8).empty;
-            defer owned_embedding_names.deinit(self.alloc);
-            if (cleanup_artifacts) for (artifact_refs.embedding_names) |embedding_name| {
-                if (!try self.embeddingArtifactsReferencedElsewhereIncludingStatusOnly(name, embedding_name)) {
-                    try owned_embedding_names.append(self.alloc, embedding_name);
-                }
-            };
-            const replacement: []types.IndexConfig = if (self.status_only_index_configs.len > 1)
-                try self.alloc.alloc(types.IndexConfig, self.status_only_index_configs.len - 1)
-            else
-                &.{};
-            var replacement_owned = replacement.len > 0;
-            errdefer if (replacement_owned) self.alloc.free(replacement);
-            var out: usize = 0;
-            var removed = cfg;
-            var removed_owned = false;
-            defer if (removed_owned) removed.deinit(self.alloc);
-            for (self.status_only_index_configs, 0..) |existing, existing_i| {
-                if (existing_i == i) continue;
-                replacement[out] = existing;
-                out += 1;
+        const removal = try self.prepareStatusRemoval(name) orelse return false;
+        errdefer removal.cancel(self);
+        const cfg = self.status_only_index_configs[removal.index];
+        const index_path = try self.indexPath(name);
+        defer self.alloc.free(index_path);
+        var artifact_refs = self.bestEffortArtifactRefsFromConfig(cfg);
+        defer artifact_refs.deinit(self.alloc);
+        const cleanup_artifacts = cfg.kind == .dense_vector or cfg.kind == .sparse_vector;
+        const owned_chunk_name = if (cleanup_artifacts) blk: {
+            const chunk_name = artifact_refs.chunk_name orelse break :blk null;
+            if (try self.chunkArtifactsReferencedElsewhereIncludingStatusOnly(name, chunk_name)) break :blk null;
+            break :blk try self.alloc.dupe(u8, chunk_name);
+        } else null;
+        defer if (owned_chunk_name) |chunk_name| self.alloc.free(chunk_name);
+        const owned_embedding_name = if (cleanup_artifacts) blk: {
+            const embedding_name = artifact_refs.embedding_name orelse break :blk null;
+            if (try self.embeddingArtifactsReferencedElsewhereIncludingStatusOnly(name, embedding_name)) break :blk null;
+            break :blk try self.alloc.dupe(u8, embedding_name);
+        } else null;
+        defer if (owned_embedding_name) |embedding_name| self.alloc.free(embedding_name);
+        var owned_embedding_names = std.ArrayListUnmanaged([]const u8).empty;
+        defer owned_embedding_names.deinit(self.alloc);
+        if (cleanup_artifacts) for (artifact_refs.embedding_names) |embedding_name| {
+            if (!try self.embeddingArtifactsReferencedElsewhereIncludingStatusOnly(name, embedding_name)) {
+                try owned_embedding_names.append(self.alloc, embedding_name);
             }
-            // Status-only configs are deliberately excluded from the runtime
-            // generated-target cache, so this value is unchanged by removal.
-            // Compute it before the catalog commit to keep the commit boundary
-            // free of fallible planning.
-            const has_generated_enrichment_targets = try self.computeGeneratedEnrichmentTargetCache();
-            var artifact_cleanup = try self.prepareGeneratedArtifactCleanupPlan(
-                name,
-                cfg.kind,
-                coverageGenerationForConfig(cfg),
-                owned_chunk_name,
-                owned_embedding_name,
-                owned_embedding_names.items,
-            );
-            defer artifact_cleanup.deinit();
-            const commit_mutation = try combineRemovalCatalogMutation(atomic_mutation, &artifact_cleanup);
-            // All fallible cleanup planning is complete. Catalog absence and
-            // marker deletion now commit immediately before runtime removal.
-            try self.persistCatalogExcludingWithAtomicMutation(store, name, commit_mutation);
-            self.alloc.free(self.status_only_index_configs);
-            self.status_only_index_configs = replacement;
-            replacement_owned = false;
-            removed_owned = true;
-            defer self.dropIndexLoadStateNoLock(name);
-
-            self.storeGeneratedEnrichmentTargetCache(has_generated_enrichment_targets);
-            self.clearAppliedSequenceAfterCatalogRemoval(store, name);
-            self.invalidateIndexRootForName(name, index_path);
-            return true;
-        }
-        return false;
+        };
+        var artifact_cleanup = try self.prepareGeneratedArtifactCleanupPlan(
+            name,
+            cfg.kind,
+            coverageGenerationForConfig(cfg),
+            owned_chunk_name,
+            owned_embedding_name,
+            owned_embedding_names.items,
+        );
+        defer artifact_cleanup.deinit();
+        const commit_mutation = try combineRemovalCatalogMutation(atomic_mutation, &artifact_cleanup);
+        // All fallible cleanup planning is complete. Catalog absence and
+        // marker deletion now commit immediately before runtime removal.
+        try self.persistCatalogExcludingWithAtomicMutation(store, name, commit_mutation);
+        self.clearAppliedSequenceAfterCatalogRemoval(store, name);
+        self.invalidateIndexRootForName(name, index_path);
+        removal.commit(self);
+        return true;
     }
 
     pub fn requiresEnrichmentReplay(self: *const IndexManager, name: []const u8) !bool {
@@ -16810,56 +17097,10 @@ pub const IndexManager = struct {
         excluded_index_name: ?[]const u8,
         excluded_enrichment: ?ExcludedEnrichment,
     ) !bool {
-        for (self.dense_indexes.items) |entry| {
-            if (excluded_index_name) |index_name| {
-                if (std.mem.eql(u8, entry.config.name, index_name)) continue;
-            }
-            if (try parseDenseGeneratorConfig(self.alloc, entry.config.config_json)) |generator| {
-                generator.deinit(self.alloc);
-                return true;
-            }
-            if (entry.embedding_name) |embedding_name| {
-                if (self.getEnrichmentExcluding(.embedding, embedding_name, excluded_enrichment) != null) return true;
-            }
-            for (entry.embedding_names) |embedding_name| {
-                if (self.getEnrichmentExcluding(.embedding, embedding_name, excluded_enrichment) != null) return true;
-            }
-        }
-        for (self.sparse_indexes.items) |entry| {
-            if (excluded_index_name) |index_name| {
-                if (std.mem.eql(u8, entry.config.name, index_name)) continue;
-            }
-            if (try parseSparseGeneratorConfig(self.alloc, entry.config.config_json)) |generator| {
-                generator.deinit(self.alloc);
-                return true;
-            }
-            if (entry.embedding_name) |embedding_name| {
-                if (self.getEnrichmentExcluding(.embedding, embedding_name, excluded_enrichment) != null) return true;
-            }
-            for (entry.embedding_names) |embedding_name| {
-                if (self.getEnrichmentExcluding(.embedding, embedding_name, excluded_enrichment) != null) return true;
-            }
-        }
-        for (self.text_indexes.items) |entry| {
-            if (excluded_index_name) |index_name| {
-                if (std.mem.eql(u8, entry.config.name, index_name)) continue;
-            }
-            if (entry.chunk_name) |chunk_name| {
-                const chunk_cfg = self.getEnrichmentExcluding(.chunk, chunk_name, excluded_enrichment) orelse continue;
-                if (chunk_cfg.source_artifact_name.len == 0 or self.assetGroupRoot(chunk_cfg.source_artifact_name).len > 0 or self.assetSourceHasTextProjection(chunk_cfg.source_artifact_name)) return true;
-            }
-            for (entry.source_artifact_names) |artifact_name| {
-                if (self.getEnrichmentExcluding(.chunk, artifact_name, excluded_enrichment) != null or
-                    self.getEnrichmentExcluding(.asset, artifact_name, excluded_enrichment) != null) return true;
-            }
-        }
-        for (self.graph_indexes.items) |entry| {
-            if (excluded_index_name) |index_name| {
-                if (std.mem.eql(u8, entry.config.name, index_name)) continue;
-            }
-            for (entry.artifact_sources) |source| {
-                if (self.getEnrichmentExcluding(.chunk, source.artifact_name, excluded_enrichment) != null or
-                    self.getEnrichmentExcluding(.asset, source.artifact_name, excluded_enrichment) != null) return true;
+        inline for (.{ self.dense_indexes.items, self.sparse_indexes.items, self.text_indexes.items, self.graph_indexes.items }) |entries| {
+            for (entries) |*entry| {
+                if (excluded_index_name) |name| if (std.mem.eql(u8, entry.config.name, name)) continue;
+                if (try self.isGeneratedEnrichmentTarget(entry, excluded_enrichment)) return true;
             }
         }
         for (self.enrichments.items) |entry| {
@@ -16869,6 +17110,49 @@ pub const IndexManager = struct {
             if (entry.kind == .asset) return true;
         }
         return false;
+    }
+
+    // Inspect the opened entry so retry and repair use exactly the same
+    // criteria as catalog load without reparsing text or graph definitions.
+    fn isGeneratedEnrichmentTarget(self: *const IndexManager, entry: anytype, excluded: ?ExcludedEnrichment) !bool {
+        switch (@TypeOf(entry.*)) {
+            DenseIndex, SparseIndex => {
+                const parseGenerator = if (@TypeOf(entry.*) == DenseIndex) parseDenseGeneratorConfig else parseSparseGeneratorConfig;
+                if (try parseGenerator(self.alloc, entry.config.config_json)) |generator| {
+                    generator.deinit(self.alloc);
+                    return true;
+                }
+                if (entry.embedding_name) |name| {
+                    if (self.getEnrichmentExcluding(.embedding, name, excluded) != null) return true;
+                }
+                for (entry.embedding_names) |name| {
+                    if (self.getEnrichmentExcluding(.embedding, name, excluded) != null) return true;
+                }
+            },
+            TextIndex => {
+                if (entry.chunk_name) |name| {
+                    const chunk = self.getEnrichmentExcluding(.chunk, name, excluded) orelse return false;
+                    if (chunk.source_artifact_name.len == 0 or self.assetGroupRoot(chunk.source_artifact_name).len > 0 or self.assetSourceHasTextProjection(chunk.source_artifact_name)) return true;
+                }
+                for (entry.source_artifact_names) |name| {
+                    if (self.getEnrichmentExcluding(.chunk, name, excluded) != null or
+                        self.getEnrichmentExcluding(.asset, name, excluded) != null) return true;
+                }
+            },
+            GraphIndex => for (entry.artifact_sources) |source| {
+                if (self.getEnrichmentExcluding(.chunk, source.artifact_name, excluded) != null or
+                    self.getEnrichmentExcluding(.asset, source.artifact_name, excluded) != null) return true;
+            },
+            AlgebraicIndex => {},
+            else => unreachable,
+        }
+        return false;
+    }
+
+    fn openedIndexGenerates(self: *const IndexManager, opened: *const OpenedIndex) !bool {
+        return switch (opened.*) {
+            inline else => |*entry| self.isGeneratedEnrichmentTarget(entry, null),
+        };
     }
 
     fn refreshGeneratedEnrichmentTargetCache(self: *IndexManager) !void {
@@ -16884,6 +17168,13 @@ pub const IndexManager = struct {
             if (entry.seed_json.len > 0) break true;
         } else false;
         self.cached_has_seed_mappings.store(mapped, .release);
+        var context: ContextInputs = .none;
+        for (self.enrichments.items) |entry| {
+            if (entry.kind != .asset or entry.context_sources_json.len == 0) continue;
+            context = ContextInputs.fromDeclaration(entry.context_sources_json);
+            if (context == .generated) break;
+        }
+        self.cached_own_context.store(context, .release);
         self.cached_has_generated_enrichment_targets.store(value, .release);
     }
 
@@ -16913,9 +17204,21 @@ pub const IndexManager = struct {
         }
     };
 
-    /// Replace the host context-dependency topology. Callers hold the apply
-    /// lock so commits observe one consistent topology.
-    pub fn setContextDependencyHost(self: *IndexManager, table_id: []const u8, inbound: []const @import("../enrichment/context_notices.zig").DeclaredConfig) !void {
+    pub const ContextHost = struct {
+        arena: *std.heap.ArenaAllocator,
+        table_id: []const u8,
+        inbound: []@import("../enrichment/context_notices.zig").DeclaredConfig,
+
+        pub fn deinit(self: ContextHost) void {
+            const alloc = self.arena.child_allocator;
+            self.arena.deinit();
+            alloc.destroy(self.arena);
+        }
+    };
+
+    /// Allocate everything before committing the replacement. Inputs may
+    /// borrow from the currently installed topology.
+    pub fn prepareContextHost(self: *IndexManager, table_id: []const u8, inbound: []const @import("../enrichment/context_notices.zig").DeclaredConfig) !ContextHost {
         const arena = try self.alloc.create(std.heap.ArenaAllocator);
         arena.* = std.heap.ArenaAllocator.init(self.alloc);
         errdefer {
@@ -16929,14 +17232,44 @@ pub const IndexManager = struct {
             .artifact = try a.dupe(u8, d.artifact),
             .stored_json = try a.dupe(u8, d.stored_json),
         };
-        const owned_table_id = try a.dupe(u8, table_id);
+        return .{ .arena = arena, .table_id = try a.dupe(u8, table_id), .inbound = copy };
+    }
+
+    /// Ownership transfers under exclusive DB apply. There are no fallible
+    /// steps between publishing the durable and in-memory topologies.
+    pub fn installContextHost(self: *IndexManager, host: ContextHost) void {
         if (self.context_host_arena) |old| {
             old.deinit();
             self.alloc.destroy(old);
         }
-        self.context_host_arena = arena;
-        self.context_table_id = owned_table_id;
-        self.context_inbound = copy;
+        self.context_host_arena = host.arena;
+        self.context_table_id = host.table_id;
+        self.context_inbound = host.inbound;
+        self.refreshInboundContext();
+    }
+
+    /// The installed host owns these records in one arena. Compact under
+    /// exclusive apply so retiring a dependent never needs a new host.
+    pub fn pruneContextInbound(self: *IndexManager, live: anytype) bool {
+        var kept: usize = 0;
+        for (self.context_inbound, 0..) |entry, i| {
+            if (!live.containsDependent(entry.dependent_table_id)) continue;
+            if (kept != i) self.context_inbound[kept] = entry;
+            kept += 1;
+        }
+        if (kept == self.context_inbound.len) return false;
+        self.context_inbound = self.context_inbound[0..kept];
+        self.refreshInboundContext();
+        return true;
+    }
+
+    fn refreshInboundContext(self: *IndexManager) void {
+        var context: ContextInputs = .none;
+        for (self.context_inbound) |entry| {
+            context = ContextInputs.fromDeclaration(entry.stored_json);
+            if (context == .generated) break;
+        }
+        self.cached_inbound_context.store(context, .release);
     }
 
     pub fn lockContextDependencies(self: *IndexManager) void {
@@ -16965,7 +17298,11 @@ pub const IndexManager = struct {
     /// Whether writes to this table can affect any context dependency (own
     /// enrichments or registered foreign dependents). Cheap: no allocation.
     pub fn hasContextDependents(self: *const IndexManager) bool {
-        return self.context_inbound.len != 0 or self.hasAssetContextSources();
+        return self.hasInboundContext() or self.hasAssetContextSources();
+    }
+
+    pub fn hasInboundContext(self: *const IndexManager) bool {
+        return self.cached_inbound_context.load(.acquire) != .none;
     }
 
     /// Own and inbound declarations, for building source-side specs.
@@ -17064,28 +17401,24 @@ pub const IndexManager = struct {
         return false;
     }
 
-    /// Cheap gate for generated-record staging: does any declaration (own or
-    /// inbound) read generated artifacts or generated graph edges?
+    const ContextInputs = enum(u8) {
+        none,
+        primary,
+        generated,
+
+        fn fromDeclaration(stored_json: []const u8) ContextInputs {
+            if (std.mem.indexOf(u8, stored_json, "_artifacts.") != null or
+                std.mem.indexOf(u8, stored_json, "\"include_generated\":true") != null) return .generated;
+            return .primary;
+        }
+    };
+
     pub fn contextReadsGenerated(self: *const IndexManager) bool {
-        for (self.enrichments.items) |entry| {
-            if (std.mem.indexOf(u8, entry.context_sources_json, "_artifacts.") != null or
-                std.mem.indexOf(u8, entry.context_sources_json, "\"include_generated\":true") != null) return true;
-        }
-        for (self.context_inbound) |d| {
-            if (std.mem.indexOf(u8, d.stored_json, "_artifacts.") != null or
-                std.mem.indexOf(u8, d.stored_json, "\"include_generated\":true") != null) return true;
-        }
-        return false;
+        return self.cached_own_context.load(.acquire) == .generated or self.cached_inbound_context.load(.acquire) == .generated;
     }
 
-    /// Whether any admitted asset enrichment declares context sources. The
-    /// commit path consults this before computing dependency notices so tables
-    /// without dependents pay nothing.
     pub fn hasAssetContextSources(self: *const IndexManager) bool {
-        for (self.enrichments.items) |entry| {
-            if (entry.kind == .asset and entry.context_sources_json.len != 0) return true;
-        }
-        return false;
+        return self.cached_own_context.load(.acquire) != .none;
     }
 
     pub fn hasAssetNeighborContext(self: *const IndexManager) bool {
@@ -17603,7 +17936,7 @@ pub const IndexManager = struct {
 
             if (try parseDenseGeneratorConfig(alloc, entry.config.config_json)) |generator| {
                 defer generator.deinit(alloc);
-                const input_kind = embeddingInputKind(self, generator);
+                const input_kind = try plannedEmbeddingInputKind(alloc, self, generator, entry.leann_transient);
                 const chunk_cfg = resolveChunkGenerator(self, generator);
                 const embedding_name = entry.embedding_name orelse entry.config.name;
                 const embedding_cfg = self.getEnrichment(.embedding, embedding_name) orelse return error.InvalidIndexConfig;
@@ -17713,7 +18046,7 @@ pub const IndexManager = struct {
             if (try parseSparseGeneratorConfig(alloc, entry.config.config_json)) |generator| {
                 defer generator.deinit(alloc);
                 const chunk_cfg = resolveChunkGenerator(self, generator);
-                const input_kind = embeddingInputKind(self, generator);
+                const input_kind = try plannedEmbeddingInputKind(alloc, self, generator, false);
                 const embedding_name = if (chunk_cfg.embedding_name) |name| name else entry.config.name;
                 const embedding_cfg = self.getEnrichment(.embedding, embedding_name) orelse return error.InvalidIndexConfig;
                 if (generatorHasChunking(chunk_cfg) and !hasGeneratedChunkRequest(requests.items, doc_key, chunk_cfg.source_field, chunk_cfg.source_template, chunk_cfg.artifact_name)) {
@@ -18012,28 +18345,69 @@ pub const IndexManager = struct {
         }
     }
 
-    pub fn vectorStoreFieldNamesAlloc(self: *const IndexManager, alloc: Allocator) ![][]u8 {
-        var fields = std.ArrayListUnmanaged([]u8).empty;
-        errdefer {
-            for (fields.items) |field| alloc.free(field);
-            fields.deinit(alloc);
+    const VectorStoreProjection = struct {
+        generation: u64 = 0,
+        fields: mapper.TopLevelFieldSet = .empty,
+
+        fn include(self: *@This(), a: Allocator, field: []const u8) !void {
+            if (self.fields.contains(field)) return;
+            const owned = try a.dupe(u8, field);
+            errdefer a.free(owned);
+            try self.fields.putNoClobber(a, owned, {});
         }
 
-        for (self.dense_indexes.items) |entry| {
-            if (entry.external or entry.chunk_name != null or entry.embedding_name != null or entry.embedding_names.len > 0) continue;
-            if (containsOwnedString(fields.items, entry.field_name)) continue;
-            try appendOwnedString(alloc, &fields, entry.field_name);
+        fn deinit(self: *@This(), a: Allocator) void {
+            for (self.fields.keys()) |key| a.free(key);
+            self.fields.deinit(a);
         }
-        for (self.sparse_indexes.items) |entry| {
+    };
+
+    fn compileVectorStoreProjection(self: *const IndexManager, a: Allocator) !VectorStoreProjection {
+        // Retention wins over every direct consumer of the same field,
+        // including sparse indexes, regardless of catalog order.
+        var retained: std.StringHashMapUnmanaged(void) = .empty;
+        defer retained.deinit(a);
+        for (self.dense_indexes.items) |*entry| {
+            if (entry.retain_primary_field) try retained.put(a, entry.field_name, {});
+        }
+        var next: VectorStoreProjection = .{};
+        errdefer next.deinit(a);
+        for (self.dense_indexes.items) |*entry| {
+            if (entry.external or entry.chunk_name != null or entry.embedding_name != null or entry.embedding_names.len > 0) continue;
+            if (!retained.contains(entry.field_name)) try next.include(a, entry.field_name);
+        }
+        for (self.sparse_indexes.items) |*entry| {
             if (entry.external) continue;
-            if (try parseSparseGeneratorConfig(alloc, entry.config.config_json)) |generator| {
-                generator.deinit(alloc);
+            if (try parseSparseGeneratorConfig(a, entry.config.config_json)) |generator| {
+                generator.deinit(a);
                 continue;
             }
-            if (containsOwnedString(fields.items, entry.field_name)) continue;
-            try appendOwnedString(alloc, &fields, entry.field_name);
+            if (!retained.contains(entry.field_name)) try next.include(a, entry.field_name);
         }
-        return try fields.toOwnedSlice(alloc);
+        return next;
+    }
+
+    /// Caller owns the list and its strings, independent of the catalog.
+    pub fn vectorStoreFieldNamesAlloc(self: *const IndexManager, alloc: Allocator) ![][]u8 {
+        var projection = try self.compileVectorStoreProjection(alloc);
+        errdefer projection.deinit(alloc);
+        const names = try alloc.alloc([]u8, projection.fields.count());
+        for (names, projection.fields.keys()) |*name, key| name.* = @constCast(key);
+        projection.fields.deinit(alloc);
+        return names;
+    }
+
+    /// Borrow only under the exclusive DB apply lock. Unprepared document
+    /// writes also use this path, without acquiring a full extraction plan.
+    pub fn vectorStoreFieldsForApply(self: *IndexManager) !*const mapper.TopLevelFieldSet {
+        const generation = self.writePlanGeneration();
+        if (self.vector_store_projection.generation != generation) {
+            var next = try self.compileVectorStoreProjection(self.alloc);
+            next.generation = generation;
+            self.vector_store_projection.deinit(self.alloc);
+            self.vector_store_projection = next;
+        }
+        return &self.vector_store_projection.fields;
     }
 
     pub fn textIndex(self: *IndexManager, name: ?[]const u8) ?*persistent_mod.PersistentIndex {
@@ -18855,7 +19229,18 @@ pub const IndexManager = struct {
         return true;
     }
 
-    /// Leader only: plans the next record of every replicated LEANN index.
+    pub fn needsReplicatedLeannPlan(self: *IndexManager) bool {
+        if (!self.leann_replication) return false;
+        self.catalog_mutex.lockShared();
+        defer self.catalog_mutex.unlockShared();
+        for (self.dense_indexes.items) |*entry| {
+            const store = entry.index.leann orelse continue;
+            if (self.leann_range_pending.load(.acquire) or store.needsReplicatedPlan()) return true;
+        }
+        return false;
+    }
+
+    /// Owner only: plans the next record of every replicated LEANN index.
     /// Each index has at most one record in flight; it is re-planned if the
     /// proposal is lost or the log skips it.
     pub fn planLeannRecords(self: *IndexManager, alloc: Allocator) ![]LeannProposal {
@@ -19792,8 +20177,8 @@ pub const IndexManager = struct {
                         }
 
                         if (rebuilt.segment_bytes) |segment_bytes| {
-                            try entry.persistent.replaceSegmentsOwned(&.{plan_entry.seg_id}, segment_bytes);
                             rebuilt.segment_bytes = null;
+                            try entry.persistent.replaceSegmentsOwned(&.{plan_entry.seg_id}, segment_bytes);
                         } else {
                             try remove_ids.append(self.alloc, plan_entry.seg_id);
                         }
@@ -20518,6 +20903,19 @@ pub const IndexManager = struct {
         });
     }
 
+    // Called under vector_block_build_mu. Publish the invalidation before
+    // the posting WAL can acknowledge a mutation without its exact vectors.
+    fn invalidateVectorBlockProjection(self: *IndexManager) !void {
+        if (self.vector_block_rebuild_persisted and self.vector_block_projection_dirty.load(.acquire)) return;
+        self.vector_block_projection_dirty.store(true, .release);
+        self.clearVectorBlockGeneration();
+        const storage = self.vector_block_storage orelse return;
+        const root = try self.vectorBlockRootAlloc();
+        defer self.alloc.free(root);
+        try vector_block_store_mod.Store.requirePrimaryRebuild(self.alloc, storage, root, self.protection.vectors());
+        self.vector_block_rebuild_persisted = true;
+    }
+
     const ExactVectorCommit = struct {
         manager: *IndexManager,
         entry: *DenseIndex,
@@ -20525,8 +20923,9 @@ pub const IndexManager = struct {
         sequence: u64,
         source_read: ?*docstore_mod.DocStore.Txn,
         published: bool = false,
+        invalidated: bool = false,
 
-        fn publish(ctx: *anyopaque) void {
+        fn publish(ctx: *anyopaque) !void {
             const commit: *@This() = @ptrCast(@alignCast(ctx));
             const manager = commit.manager;
             manager.lockAtomicWithBackoff(&manager.vector_block_build_mu);
@@ -20545,8 +20944,8 @@ pub const IndexManager = struct {
             // Primary artifacts remain authoritative. Fence under the
             // publication mutex even if the subsequent posting append fails.
             if (!commit.published) {
-                manager.vector_block_projection_dirty.store(true, .release);
-                manager.clearVectorBlockGeneration();
+                try manager.invalidateVectorBlockProjection();
+                commit.invalidated = true;
             }
         }
     };
@@ -20638,11 +21037,11 @@ pub const IndexManager = struct {
             .source_read = options.source_read,
         };
         var append: hbc_mod.ExperimentalPostingWalAppendOptions = .{};
-        if (self.vector_block_storage != null and exact_vector_mutations.len != 0) {
+        if (self.vector_block_storage != null and (exact_vector_mutations.len != 0 or posting_capture_has_mutations)) {
             if (capture_active and entry.index.experimentalPostingWalAuthoritative()) {
                 append.on_admitted = .{ .ctx = &exact, .run = ExactVectorCommit.publish };
             } else {
-                ExactVectorCommit.publish(&exact);
+                try ExactVectorCommit.publish(&exact);
             }
         }
         entry.index.persistExperimentalPostingSidecarAtAppliedSequenceWithLease(
@@ -20686,14 +21085,10 @@ pub const IndexManager = struct {
             {
                 self.lockAtomicWithBackoff(&self.vector_block_build_mu);
                 defer self.vector_block_build_mu.unlock();
-                if (posting_capture_has_mutations and !exact.published) {
-                    // Never let an older exact-vector generation answer across a
-                    // source transaction that changed HBC state. Primary
-                    // artifacts remain the safe authority until quiescent
-                    // maintenance publishes the replacement snapshot.
-                    self.vector_block_projection_dirty.store(true, .release);
-                    self.clearVectorBlockGeneration();
-                } else if (!exact.published) {
+                if (posting_capture_has_mutations and !exact.published and !exact.invalidated) {
+                    // An optional sidecar may have skipped its admission hook.
+                    try self.invalidateVectorBlockProjection();
+                } else if (!exact.published and !exact.invalidated) {
                     _ = self.advanceVectorBlockCoverage(applied_sequence) catch |err| blk: {
                         // The posting transaction is already durable. Coverage
                         // acceleration is optional because primary artifacts are
@@ -20926,6 +21321,11 @@ pub const IndexManager = struct {
         append_lag: u64,
         ann: hbc_mod.HBCIndex.QuerySnapshot,
         source: DenseVectorLoadSession,
+        ordinal_lookups: u64 = 0,
+        ordinal_cache_hits: u64 = 0,
+        ordinal_window_lookups: u64 = 0,
+        ordinal_partial_hits: u64 = 0,
+        ordinal_range_lookups: u64 = 0,
         previous: ?*DenseVectorLoadSession = null,
         active: bool = false,
 
@@ -20972,26 +21372,26 @@ pub const IndexManager = struct {
             const ids = try alloc.alloc(u64, ordinals.len);
             errdefer alloc.free(ids);
             const txn = try self.documentReadTxn();
-            var values: [256]?[]const u8 = undefined;
-            var start: usize = 0;
-            while (start < ids.len) {
-                const end = start + @min(values.len, ids.len - start);
-                const batch = values[0 .. end - start];
-                var permit = try resource_manager_mod.StorageIo.acquireFor(self.source.context.manager.resource_manager, resource_manager_mod.StorageIo.current, self.source.context.manager.io);
-                defer permit.release();
-                try readDenseOrdinalMappings(alloc, txn, self.entry.config.name, ordinals[start..end], batch);
-                for (ids[start..end], batch) |*id, raw| {
-                    const bytes = raw orelse return error.DenseSnapshotNeedsPrimary;
-                    if (bytes.len != 8) return error.InvalidDenseVectorMetadata;
-                    id.* = std.mem.readInt(u64, bytes[0..8], .little);
-                }
-                start = end;
-            }
+            const manager = self.source.context.manager;
+            const allow_ranges = if (manager.resource_manager) |rm| rm.dense_snapshot_ordinal_ranges else false;
+            var reader = SnapshotOrdinalReader{ .alloc = alloc, .txn = txn, .index_name = self.entry.config.name };
+            defer reader.close();
+            try reader.readAll(ordinals, ids, allow_ranges, manager.resource_manager, manager.io);
+            self.ordinal_lookups += ordinals.len;
+            self.ordinal_cache_hits += reader.cache_hits;
+            self.ordinal_window_lookups += reader.window_lookups;
+            self.ordinal_partial_hits += reader.partial_hits;
+            self.ordinal_range_lookups += reader.range_lookups;
             return ids;
         }
         pub fn lookupDocKey(self: *@This(), vector_id: u64) !?[]u8 {
             if (self.source.snapshot_native_only) return error.DenseSnapshotNeedsPrimary;
             return self.source.context.manager.lookupDenseDocKeyByVectorIdTxn(&self.source.read_txn.?, self.entry.config.name, vector_id);
+        }
+        /// Document ownership proof only. Scoring still uses the exact
+        /// vector generation even in snapshot-native-only mode.
+        pub fn lookupScopedDocKey(self: *@This(), vector_id: u64) !?[]u8 {
+            return self.source.context.manager.lookupDenseDocKeyByVectorIdTxn(try self.documentReadTxn(), self.entry.config.name, vector_id);
         }
     };
 
@@ -21357,37 +21757,61 @@ pub const IndexManager = struct {
             // primary probe. Retry outside the immutable scoring bundle.
             if (pinned != null) return error.IncompletePublishedSnapshot;
             if (self.primary_store) |store| {
-                var legacy_vector_ordinals = std.AutoHashMapUnmanaged(u64, doc_identity.DocOrdinal).empty;
-                defer legacy_vector_ordinals.deinit(self.alloc);
-                var needs_legacy_reverse = false;
-                for (unique_candidate_ids, candidate_metadata, 0..) |vector_id, maybe_metadata, i| {
-                    if (i % exact_dense_cancellation_stride == 0) try checkDenseSearchCancelled(req);
-                    if (maybe_metadata == null and !entry.vector_ordinals.contains(vector_id)) {
-                        needs_legacy_reverse = true;
-                        break;
-                    }
-                }
-                if (needs_legacy_reverse) {
-                    entry.ordinal_vector_ids.lockMask(0xffff, false);
-                    defer entry.ordinal_vector_ids.unlockMask(0xffff, false);
-                    var reverse_count: usize = 0;
-                    for (&entry.ordinal_vector_ids.stripes) |*part| {
-                        try legacy_vector_ordinals.ensureUnusedCapacity(self.alloc, part.values.count());
-                        var reverse_it = part.values.iterator();
-                        while (reverse_it.next()) |item| : (reverse_count += 1) {
-                            if (reverse_count % exact_dense_cancellation_stride == 0) try checkDenseSearchCancelled(req);
-                            legacy_vector_ordinals.putAssumeCapacity(item.value_ptr.*, item.key_ptr.*);
-                        }
-                    }
-                }
-
                 var identity_txn = try store.beginProbeTxn();
                 defer identity_txn.abort();
-                for (unique_candidate_ids, candidate_metadata, 0..) |vector_id, maybe_metadata, i| {
-                    if (i % exact_dense_cancellation_stride == 0) try checkDenseSearchCancelled(req);
+                // The reverse cache is optional. Prefer the committed mapping
+                // over rebuilding a whole reverse hash table on every miss.
+                // Very old rows can have only a forward cache entry.
+                var unresolved = std.AutoHashMapUnmanaged(u64, usize).empty;
+                defer unresolved.deinit(self.alloc);
+                for (unique_candidate_ids, candidate_metadata, 0..) |vector_id, maybe_metadata, j| {
+                    if (j % exact_dense_cancellation_stride == 0) {
+                        try checkDenseSearchCancelled(req);
+                        // Resolved keys are owned copies. Do not pin every
+                        // physical block until the last candidate is scored.
+                        if (j != 0) _ = try identity_txn.releasePhysicalProbeResults();
+                    }
                     if (maybe_metadata != null) continue;
-                    const ordinal = entry.vector_ordinals.get(vector_id) orelse legacy_vector_ordinals.get(vector_id) orelse continue;
-                    fallback_doc_keys[i] = try doc_identity.lookupDocIdTxn(self.alloc, &identity_txn, ordinal);
+                    const ordinal = entry.vector_ordinals.get(vector_id) orelse
+                        try self.lookupDenseVectorOrdinalTxn(&identity_txn, entry.config.name, vector_id) orelse {
+                        // The bidirectional document mapping can predate the
+                        // identity ordinal. A cold or full cache must still
+                        // yield the same key for residuals and vector loads.
+                        fallback_doc_keys[j] = try self.lookupDenseDocKeyByVectorIdTxn(&identity_txn, entry.config.name, vector_id);
+                        if (fallback_doc_keys[j] == null) try unresolved.put(self.alloc, vector_id, j);
+                        continue;
+                    };
+                    fallback_doc_keys[j] = try doc_identity.lookupDocIdTxn(self.alloc, &identity_txn, ordinal);
+                }
+                if (unresolved.count() != 0) {
+                    _ = try identity_txn.releasePhysicalProbeResults();
+                    // Snapshot only missing candidates under the stripe gates.
+                    // Never hold those gates over a primary lookup.
+                    var found: std.ArrayListUnmanaged(struct { slot: usize, ordinal: doc_identity.DocOrdinal }) = .empty;
+                    defer found.deinit(self.alloc);
+                    try found.ensureTotalCapacity(self.alloc, unresolved.count());
+                    {
+                        entry.ordinal_vector_ids.lockMask(0xffff, false);
+                        defer entry.ordinal_vector_ids.unlockMask(0xffff, false);
+                        var walked: usize = 0;
+                        for (&entry.ordinal_vector_ids.stripes) |*part| {
+                            var it = part.values.iterator();
+                            while (it.next()) |item| : (walked += 1) {
+                                if (walked % exact_dense_cancellation_stride == 0) try checkDenseSearchCancelled(req);
+                                const match = unresolved.fetchRemove(item.value_ptr.*) orelse continue;
+                                found.appendAssumeCapacity(.{ .slot = match.value, .ordinal = item.key_ptr.* });
+                                if (unresolved.count() == 0) break;
+                            }
+                            if (unresolved.count() == 0) break;
+                        }
+                    }
+                    for (found.items, 0..) |row, i| {
+                        if (i % exact_dense_cancellation_stride == 0) {
+                            try checkDenseSearchCancelled(req);
+                            if (i != 0) _ = try identity_txn.releasePhysicalProbeResults();
+                        }
+                        fallback_doc_keys[row.slot] = try doc_identity.lookupDocIdTxn(self.alloc, &identity_txn, row.ordinal);
+                    }
                 }
             }
         }
@@ -21689,7 +22113,7 @@ pub const IndexManager = struct {
     }
 
     pub fn vectorIndexesDependingOnArtifact(self: *const IndexManager, alloc: Allocator, artifact_name: []const u8) ![][]u8 {
-        return self.indexesDependingOnArtifactInternal(alloc, artifact_name, false);
+        return self.indexesDependingOnArtifactInternal(alloc, &.{artifact_name}, false);
     }
 
     /// Resolve every projection transitively affected by an artifact producer.
@@ -21697,18 +22121,24 @@ pub const IndexManager = struct {
     /// important than maintaining separate, eventually-divergent consumers for
     /// vector, full-text, and graph indexes.
     pub fn indexesDependingOnArtifact(self: *const IndexManager, alloc: Allocator, artifact_name: []const u8) ![][]u8 {
-        return self.indexesDependingOnArtifactInternal(alloc, artifact_name, true);
+        return self.indexesDependingOnArtifacts(alloc, &.{artifact_name});
+    }
+
+    /// Inline chunkers publish together. A failed addition affects consumers
+    /// of those outputs while their already published parent stays available.
+    pub fn indexesDependingOnArtifacts(self: *const IndexManager, alloc: Allocator, artifact_names: []const []const u8) ![][]u8 {
+        return self.indexesDependingOnArtifactInternal(alloc, artifact_names, true);
     }
 
     fn indexesDependingOnArtifactInternal(
         self: *const IndexManager,
         alloc: Allocator,
-        artifact_name: []const u8,
+        artifact_names: []const []const u8,
         include_non_vector: bool,
     ) ![][]u8 {
         var dependent_artifacts = std.StringHashMapUnmanaged(void).empty;
         defer dependent_artifacts.deinit(alloc);
-        try dependent_artifacts.put(alloc, artifact_name, {});
+        for (artifact_names) |name| try dependent_artifacts.put(alloc, name, {});
         var changed = true;
         while (changed) {
             changed = false;
@@ -22280,7 +22710,7 @@ pub const IndexManager = struct {
 
     fn textBuildSpoolDirectory(entry: *const TextIndex) ?[]const u8 {
         if (comptime builtin.os.tag == .freestanding) return null;
-        return entry.persistent.privateScratchDirectory(std.fs.path.dirname(entry.rebuild_root_path) orelse ".");
+        return entry.persistent.authenticatedScratchDirectory(std.fs.path.dirname(entry.rebuild_root_path) orelse ".");
     }
 
     /// Publish already-projected documents directly into the production text
@@ -23171,7 +23601,7 @@ pub const IndexManager = struct {
             };
             defer result.deinit(self.alloc);
             const published = while (true) {
-                _ = self.finishTextMergeTask(&task, &result) catch |err| switch (err) {
+                const applied = self.finishTextMergeTask(&task, &result) catch |err| switch (err) {
                     // This synchronous scheduler does not acquire the runtime's
                     // database-wide apply lock. Prepare outside IndexManager's
                     // short per-index publication critical section and retry.
@@ -23182,6 +23612,11 @@ pub const IndexManager = struct {
                     error.EnrichmentWaitCanceled => break false,
                     else => return err,
                 };
+                // A stale result retires its own tracking and re-arms the
+                // index as needed. It published nothing. Yield to the owner
+                // so it can refresh the tip or release its apply lock before
+                // planning the same expensive inputs again.
+                if (!applied) return completed;
                 break true;
             };
             if (!published) {
@@ -23199,9 +23634,21 @@ pub const IndexManager = struct {
         return completed;
     }
 
+    /// Scratch for sparse score reduction and maintenance. Lite namespaces
+    /// share their database file's real parent. Enrolled directories retain
+    /// their runs on the primary volume with a disposable per-run key.
+    pub fn sparseScratchOptions(self: *IndexManager, runtime: ?std.Io, fallback: []const u8) ?@import("../../../spill_sort.zig").Options {
+        const io = runtime orelse return null;
+        const directory = if (self.sparse_backend == .native_catalog)
+            self.native_catalog_scratch_dir orelse return null
+        else
+            self.protection.scratchDirectory(self.base_path, fallback, self.effectiveSparseStorage()) orelse return null;
+        return .{ .io = io, .directory = directory, .resource_manager = self.resource_manager };
+    }
+
     pub fn beginSparseCompactionTask(self: *IndexManager) !?SparseCompactionTask {
         for (self.sparse_indexes.items) |*entry| {
-            var task = (try entry.index.beginSegmentCompactionTask(self.alloc, .{ .scratch = if (self.io) |io| .{ .io = io, .directory = self.base_path, .resource_manager = self.resource_manager } else null, .background_publication = true })) orelse continue;
+            var task = (try entry.index.beginSegmentCompactionTask(self.alloc, .{ .scratch = self.sparseScratchOptions(self.io, self.base_path), .background_publication = true })) orelse continue;
             errdefer task.deinit(self.alloc);
             return .{
                 .index_name = try self.alloc.dupe(u8, entry.config.name),
@@ -23543,11 +23990,6 @@ pub const IndexManager = struct {
         ordinal: ?doc_identity.DocOrdinal = null,
     };
 
-    const DenseOrdinalVectorCacheUpdate = struct {
-        ordinal: doc_identity.DocOrdinal,
-        vector_id: u64,
-    };
-
     pub fn applyDenseEmbeddingWrites(self: *IndexManager, store: *docstore_mod.DocStore, writes: []const mapper.DenseEmbeddingWrite) !void {
         return try self.applyDenseEmbeddingWritesWithOptions(store, writes, .{});
     }
@@ -23564,7 +24006,7 @@ pub const IndexManager = struct {
         // encoded embedding artifact key for multi-source indexes so equal
         // document keys from different artifact streams remain distinct.
         for (self.dense_indexes.items) |*entry| {
-            try self.applyDenseEmbeddingWritesEntry(store, entry, writes, batch_options, null);
+            try self.applyDenseEmbeddingWritesEntry(store, entry, writes, batch_options, null, null);
         }
     }
 
@@ -23811,7 +24253,7 @@ pub const IndexManager = struct {
     ) !void {
         if (writes.len == 0) return;
         const entry = self.denseIndex(index_name) orelse return error.IndexNotFound;
-        try self.applyDenseEmbeddingWritesEntry(store, entry, writes, batch_options, recovery_session);
+        try self.applyDenseEmbeddingWritesEntry(store, entry, writes, batch_options, recovery_session, null);
     }
 
     fn validateDenseEmbeddingWriteSources(entry: *const DenseIndex, writes: []const mapper.DenseEmbeddingWrite) !void {
@@ -23956,6 +24398,30 @@ pub const IndexManager = struct {
         std.debug.assert(prior > 0);
     }
 
+    pub fn setTextBackfillAbortForTest(limit: ?usize) ?usize {
+        std.debug.assert(builtin.is_test);
+        const previous = test_abort_text_backfill_after_batches;
+        test_abort_text_backfill_after_batches = limit;
+        return previous;
+    }
+
+    const TextBackfillMode = enum { ordinary, bounded, restore };
+
+    fn textBackfillLimits(mode: TextBackfillMode) struct { docs: usize, bytes: usize } {
+        const docs = if (builtin.is_test) test_text_backfill_batch_size orelse text_backfill_batch_size else text_backfill_batch_size;
+        const bytes = textProjectionSourceBuildTargetBytes();
+        return .{
+            .docs = if (mode == .ordinary) docs else @min(docs, 256),
+            .bytes = switch (mode) {
+                .ordinary => bytes,
+                .bounded => @min(bytes, 256 * 1024),
+                .restore => @min(bytes, 1024 * 1024),
+            },
+        };
+    }
+
+    const TextBackfillKeys = @import("text_backfill_keys.zig");
+
     fn backfillTextIndex(self: *IndexManager, store: *docstore_mod.DocStore, entry: *TextIndex, resume_from: ?[]const u8) !void {
         if (builtin.is_test) test_text_backfill_invocations += 1;
         self.beginTextBackfill(entry, resume_from == null);
@@ -23986,8 +24452,8 @@ pub const IndexManager = struct {
 
         var flushed_batches: usize = 0;
         var saw_visible_doc = false;
-        var batch_last_doc_key: ?[]const u8 = null;
-        defer if (batch_last_doc_key) |buf| self.alloc.free(buf);
+        var keys = TextBackfillKeys{ .allocator = self.alloc };
+        defer keys.deinit();
 
         const flush_batch = struct {
             fn run(
@@ -24003,10 +24469,15 @@ pub const IndexManager = struct {
                 // Bound fanout without forcing a merge-policy walk after every
                 // page. Larger policy batches reduce incremental merge/write
                 // amplification while the target generation is unpublished.
-                try manager.finalizeTextBatchMutations(text_entry, .{
-                    .compact_text = false,
-                    .compact_text_segment_threshold = text_backfill_compact_segment_threshold,
-                }, stats);
+                if (manager.text_main_backend == .native_catalog) {
+                    try manager.finalizeTextBatchMutations(text_entry, .{
+                        .compact_text = false,
+                        .compact_text_segment_threshold = null,
+                        .defer_text_compaction = true,
+                    }, stats);
+                } else if (stats.touched() and (stats.deleted_any or text_entry.persistent.snapshot().segments.len >= text_backfill_compact_segment_threshold)) {
+                    try manager.compactTextBackfill(&text_entry.persistent);
+                }
                 try rebuild.updateWithIo(manager.checkpointIo(), last_doc_key);
                 for (docs_buf.items) |doc| {
                     manager.alloc.free(@constCast(doc.key));
@@ -24026,24 +24497,24 @@ pub const IndexManager = struct {
             }
         }.run;
 
-        var scan_lower_buf: ?[]u8 = if (resume_from) |buf| try self.alloc.dupe(u8, buf) else null;
-        defer if (scan_lower_buf) |buf| self.alloc.free(buf);
-        const backfill_doc_limit = if (@import("builtin").is_test) test_text_backfill_batch_size orelse text_backfill_batch_size else text_backfill_batch_size;
-        const backfill_source_target_bytes = textProjectionSourceBuildTargetBytes();
+        var scan_lower_buf: ?[]const u8 = resume_from;
+        // Private restore builds one index at a time. Amortize its durable
+        // segment and progress writes over more source bytes while keeping
+        // the document cap and the shorter cooperative repair budget.
+        const native = self.text_main_backend == .native_catalog;
+        const limits = textBackfillLimits(if (!native) .ordinary else if (self.restoring_catalog) .restore else .bounded);
+        const backfill_doc_limit = limits.docs;
+        const backfill_source_target_bytes = limits.bytes;
         const scan_budget_per_page = @max(backfill_doc_limit * 2, 256);
         var reached_end = false;
 
         while (!reached_end) {
-            var page_last_seen_key: ?[]u8 = null;
-            defer if (page_last_seen_key) |buf| self.alloc.free(buf);
-
             const ScanState = struct {
                 manager: *IndexManager,
                 text_entry: *TextIndex,
                 lower_exclusive: ?[]const u8,
                 mapped_docs: *std.ArrayListUnmanaged(mapper.MapperDoc),
-                batch_last_doc_key: *?[]const u8,
-                page_last_seen_key: *?[]u8,
+                keys: *TextBackfillKeys,
                 saw_visible_doc: *bool,
                 scan_budget: usize,
                 doc_limit: usize,
@@ -24053,11 +24524,6 @@ pub const IndexManager = struct {
                 scanned: usize = 0,
                 stopped_early: bool = false,
 
-                fn rememberKey(state: *@This(), key: []const u8) !void {
-                    if (state.page_last_seen_key.*) |old| state.manager.alloc.free(old);
-                    state.page_last_seen_key.* = try state.manager.alloc.dupe(u8, key);
-                }
-
                 fn scanEntry(scan_ctx: ?*anyopaque, key: []const u8, value: []const u8) anyerror!backend_scan.ScanAction {
                     const state: *@This() = @ptrCast(@alignCast(scan_ctx orelse return error.InvalidArgument));
                     if (state.lower_exclusive) |exclusive| {
@@ -24065,7 +24531,7 @@ pub const IndexManager = struct {
                     }
                     state.scanned += 1;
                     if (isMetadataKey(key) or !state.manager.keyInRange(key) or !try textIndexShouldConsumeDoc(state.manager, state.text_entry, key)) {
-                        try state.rememberKey(key);
+                        try state.keys.remember(key, false);
                         if (state.scanned >= state.scan_budget) {
                             state.stopped_early = true;
                             return .stop;
@@ -24090,7 +24556,7 @@ pub const IndexManager = struct {
                     const doc_bytes = @sizeOf(mapper.MapperDoc) +| doc_id.len +| doc.retainedBytes();
                     if (state.mapped_docs.items.len > 0 and state.source_bytes +| doc_bytes > state.source_target_bytes) {
                         // Do not consume this key. The next page resumes after
-                        // page_last_seen_key and visits it again. Including the
+                        // the last consumed key and visits it again. Including the
                         // crossing document here created a one-document tail
                         // segment for almost every rebuild page.
                         state.manager.alloc.free(doc_id);
@@ -24116,10 +24582,7 @@ pub const IndexManager = struct {
                     doc_id_owned = false;
                     doc_owned = false;
                     state.source_bytes +|= doc_bytes;
-                    try state.rememberKey(key);
-
-                    if (state.batch_last_doc_key.*) |old| state.manager.alloc.free(old);
-                    state.batch_last_doc_key.* = try state.manager.alloc.dupe(u8, key);
+                    try state.keys.remember(key, true);
 
                     if (state.mapped_docs.items.len >= state.doc_limit or
                         state.source_bytes >= state.source_target_bytes or
@@ -24137,8 +24600,7 @@ pub const IndexManager = struct {
                 .text_entry = entry,
                 .lower_exclusive = scan_lower_buf,
                 .mapped_docs = &mapped_docs,
-                .batch_last_doc_key = &batch_last_doc_key,
-                .page_last_seen_key = &page_last_seen_key,
+                .keys = &keys,
                 .saw_visible_doc = &saw_visible_doc,
                 .scan_budget = scan_budget_per_page,
                 .doc_limit = backfill_doc_limit,
@@ -24146,21 +24608,15 @@ pub const IndexManager = struct {
                 .schema_views = &schema_views,
             };
             try backend_scan.scanWithContext(&runtime_store.store, if (scan_lower_buf) |buf| buf else lower, if (upper) |buf| buf else "", .{}, &scan_state, ScanState.scanEntry);
-            reached_end = !scan_state.stopped_early or page_last_seen_key == null;
-
-            if (page_last_seen_key) |seen| {
-                if (scan_lower_buf) |old| self.alloc.free(old);
-                scan_lower_buf = try self.alloc.dupe(u8, seen);
-            }
+            scan_lower_buf = keys.advance();
+            reached_end = !scan_state.stopped_early or scan_lower_buf == null;
 
             if (mapped_docs.items.len > 0) {
-                try flush_batch(self, store, entry, rebuild_state, &mapped_docs, batch_last_doc_key.?, &flushed_batches);
-                if (batch_last_doc_key) |old| self.alloc.free(old);
-                batch_last_doc_key = null;
+                try flush_batch(self, store, entry, rebuild_state, &mapped_docs, keys.document.items, &flushed_batches);
             }
         }
 
-        if (flushed_batches > 0) try self.compactTextIndex(&entry.persistent, activeTextMergePolicy());
+        if (flushed_batches > 0 and !native) try self.compactTextBackfill(&entry.persistent);
         if (!saw_visible_doc or flushed_batches > 0) try rebuild_state.clearWithIo(self.checkpointIo());
         if (flushed_batches > 0) try entry.persistent.checkpointLsmWalAfterDurableBoundary();
     }
@@ -24169,12 +24625,14 @@ pub const IndexManager = struct {
         self: *IndexManager,
         store: *docstore_mod.DocStore,
         read_txn: *docstore_mod.DocStore.Txn,
-        entry: *TextIndex,
+        lane: *TextRepairMergeLane,
         resume_from: ?[]const u8,
-        cancel_check: ?types.RepairCancelCheck,
-        capacity_check: ?types.RepairCapacityCheck,
-        yield_check: ?types.RepairYieldCheck,
+        options: types.ArtifactRepairRunOptions,
     ) !?[]u8 {
+        const entry = lane.entry;
+        const cancel_check = options.cancel_check;
+        const capacity_check = options.capacity_check;
+        const yield_check = options.yield_check;
         self.beginTextBackfill(entry, resume_from == null);
         defer endTextBackfill(entry);
         const rebuild_state = self.rebuildState(.full_text, entry.rebuild_root_path, entry.config);
@@ -24201,8 +24659,8 @@ pub const IndexManager = struct {
 
         var flushed_batches: usize = 0;
         var saw_visible_doc = false;
-        var batch_last_doc_key: ?[]const u8 = null;
-        defer if (batch_last_doc_key) |buf| self.alloc.free(buf);
+        var keys = TextBackfillKeys{ .allocator = self.alloc };
+        defer keys.deinit();
 
         const flush_batch = struct {
             fn run(
@@ -24271,28 +24729,28 @@ pub const IndexManager = struct {
             if (resume_from == null or std.mem.order(u8, cursor, resume_from.?) == .gt) cursor else resume_from
         else
             resume_from;
-        var scan_lower_buf: ?[]u8 = if (effective_resume) |buf| try self.alloc.dupe(u8, buf) else null;
-        defer if (scan_lower_buf) |buf| self.alloc.free(buf);
-        const configured_doc_limit = if (@import("builtin").is_test) test_text_backfill_batch_size orelse text_backfill_batch_size else text_backfill_batch_size;
-        // Bulk throughput settings are not scheduler quanta. Bound both rows
-        // and retained source bytes before checking the repair deadline.
-        const backfill_doc_limit = if (yield_check != null) @min(configured_doc_limit, 256) else configured_doc_limit;
-        const backfill_source_target_bytes = if (yield_check != null) @min(textProjectionSourceBuildTargetBytes(), 256 * 1024) else textProjectionSourceBuildTargetBytes();
+        var scan_lower_buf: ?[]const u8 = effective_resume;
+        const limits = textBackfillLimits(if (yield_check != null) .bounded else .ordinary);
+        const backfill_doc_limit = limits.docs;
+        const backfill_source_target_bytes = limits.bytes;
         const scan_budget_per_page = @max(backfill_doc_limit * 2, 256);
+        defer lane.discard();
+        if (resumable and !try lane.service(false, options)) {
+            // A slice may pay down a multi-segment page without moving
+            // the scan cursor. Report that progress separately.
+            return try self.alloc.dupe(u8, scan_lower_buf orelse return error.ResourceBudgetExceeded);
+        }
         var reached_end = false;
 
         while (!reached_end) {
             try checkRepairCancelled(cancel_check);
-            var page_last_seen_key: ?[]u8 = null;
-            defer if (page_last_seen_key) |buf| self.alloc.free(buf);
 
             const ScanState = struct {
                 manager: *IndexManager,
                 text_entry: *TextIndex,
                 lower_exclusive: ?[]const u8,
                 mapped_docs: *std.ArrayListUnmanaged(mapper.MapperDoc),
-                batch_last_doc_key: *?[]const u8,
-                page_last_seen_key: *?[]u8,
+                keys: *TextBackfillKeys,
                 saw_visible_doc: *bool,
                 scan_budget: usize,
                 doc_limit: usize,
@@ -24302,11 +24760,6 @@ pub const IndexManager = struct {
                 scanned: usize = 0,
                 stopped_early: bool = false,
 
-                fn rememberKey(state: *@This(), key: []const u8) !void {
-                    if (state.page_last_seen_key.*) |old| state.manager.alloc.free(old);
-                    state.page_last_seen_key.* = try state.manager.alloc.dupe(u8, key);
-                }
-
                 fn scanEntry(scan_ctx: ?*anyopaque, key: []const u8, value: []const u8) anyerror!docstore_mod.DocStore.ScanAction {
                     const state: *@This() = @ptrCast(@alignCast(scan_ctx orelse return error.InvalidArgument));
                     if (state.lower_exclusive) |exclusive| {
@@ -24314,7 +24767,7 @@ pub const IndexManager = struct {
                     }
                     state.scanned += 1;
                     if (isMetadataKey(key) or !state.manager.keyInRange(key) or !try textIndexShouldConsumeDoc(state.manager, state.text_entry, key)) {
-                        try state.rememberKey(key);
+                        try state.keys.remember(key, false);
                         if (state.scanned >= state.scan_budget) {
                             state.stopped_early = true;
                             return .stop;
@@ -24357,10 +24810,7 @@ pub const IndexManager = struct {
                     doc_id_owned = false;
                     doc_owned = false;
                     state.source_bytes +|= doc_bytes;
-                    try state.rememberKey(key);
-
-                    if (state.batch_last_doc_key.*) |old| state.manager.alloc.free(old);
-                    state.batch_last_doc_key.* = try state.manager.alloc.dupe(u8, key);
+                    try state.keys.remember(key, true);
 
                     if (state.mapped_docs.items.len >= state.doc_limit or
                         state.source_bytes >= state.source_target_bytes or
@@ -24378,8 +24828,7 @@ pub const IndexManager = struct {
                 .text_entry = entry,
                 .lower_exclusive = scan_lower_buf,
                 .mapped_docs = &mapped_docs,
-                .batch_last_doc_key = &batch_last_doc_key,
-                .page_last_seen_key = &page_last_seen_key,
+                .keys = &keys,
                 .saw_visible_doc = &saw_visible_doc,
                 .scan_budget = scan_budget_per_page,
                 .doc_limit = backfill_doc_limit,
@@ -24387,12 +24836,8 @@ pub const IndexManager = struct {
                 .schema_views = &schema_views,
             };
             try store.scanReadTxnWithContext(read_txn, if (scan_lower_buf) |buf| buf else lower, if (upper) |buf| buf else "", .{}, &scan_state, ScanState.scanEntry);
-            reached_end = !scan_state.stopped_early or page_last_seen_key == null;
-
-            if (page_last_seen_key) |seen| {
-                if (scan_lower_buf) |old| self.alloc.free(old);
-                scan_lower_buf = try self.alloc.dupe(u8, seen);
-            }
+            scan_lower_buf = keys.advance();
+            reached_end = !scan_state.stopped_early or scan_lower_buf == null;
 
             if (mapped_docs.items.len > 0) {
                 try flush_batch(
@@ -24401,27 +24846,24 @@ pub const IndexManager = struct {
                     entry,
                     rebuild_state,
                     &mapped_docs,
-                    batch_last_doc_key.?,
+                    keys.document.items,
                     &flushed_batches,
                     read_txn,
                     cancel_check,
                     capacity_check,
                     resumable,
                 );
-                if (batch_last_doc_key) |old| self.alloc.free(old);
-                batch_last_doc_key = null;
             }
-            if (!reached_end) if (yield_check) |check| {
-                if (check.requested()) {
-                    try entry.persistent.sync(true);
-                    try entry.persistent.checkpointLsmWalAfterDurableBoundary();
-                    return try self.alloc.dupe(u8, scan_lower_buf.?);
-                }
-            };
+            const yielding = !reached_end and (if (yield_check) |check| check.requested() else false);
+            const paused = resumable and !try lane.service(reached_end or yielding, options);
+            if (yielding or (paused and !reached_end)) {
+                try entry.persistent.sync(true);
+                try entry.persistent.checkpointLsmWalAfterDurableBoundary();
+                return try self.alloc.dupe(u8, scan_lower_buf.?);
+            }
         }
 
-        // Cooperative builds leave merging to the normal bounded text merge
-        // scheduler instead of adding a whole-index compaction to their tail.
+        // Leave ordinary tier optimization to the live merge worker.
         if (flushed_batches > 0 and !resumable) try self.compactTextIndex(&entry.persistent, activeTextMergePolicy());
         if (!saw_visible_doc or flushed_batches > 0) try rebuild_state.clearWithIo(self.checkpointIo());
         if (flushed_batches > 0) try entry.persistent.checkpointLsmWalAfterDurableBoundary();
@@ -24543,7 +24985,7 @@ pub const IndexManager = struct {
             // legacy first; completion atomically replaces this manifest with
             // dense_native_v2 only after native authority is durable.
             try index_generation_manifest.writeReadyForPhysicalFormatWithStorage(
-                self.generation_storage,
+                self.generationContext(),
                 self.alloc,
                 index_path,
                 generation_id,
@@ -24629,7 +25071,7 @@ pub const IndexManager = struct {
         }
         try storage.syncParentAbsolute(target_postings);
         try index_generation_manifest.writeReadyForPhysicalFormatWithStorage(
-            self.generation_storage,
+            self.generationContext(),
             self.alloc,
             target,
             1,
@@ -24735,7 +25177,7 @@ pub const IndexManager = struct {
         });
         try apply_state.saveProjectionCheckpoint(store, cfg.name, projection_checkpoint);
         try index_generation_manifest.writeReadyForPhysicalFormatWithStorage(
-            self.generation_storage,
+            self.generationContext(),
             self.alloc,
             generation.index_path,
             generation.generation_id,
@@ -24745,7 +25187,7 @@ pub const IndexManager = struct {
             .dense_native_v2,
         );
         const certified_sequence = try index_generation_manifest.validateReadyWithStorage(
-            self.generation_storage,
+            self.generationContext(),
             self.alloc,
             generation.index_path,
             generation.generation_id,
@@ -24959,77 +25401,76 @@ pub const IndexManager = struct {
         try fs_paths.syncDirPortable(io, shadow_root_path);
     }
 
-    const ActiveIndexRootPointerValidation = enum {
-        syntax_only,
-        physical_authority,
-    };
+    const pointer_frame = root_pointer.frame;
+    const max_pointer_bytes = root_pointer.max_bytes;
+    const pointer_domain = root_pointer.domain;
+    const IndexRootPointer = root_pointer.Pointer;
 
-    fn readActiveIndexRootPointerWithValidation(
-        self: *const IndexManager,
-        canonical_path: []const u8,
-        name: []const u8,
-        validation: ActiveIndexRootPointerValidation,
-    ) !?[]u8 {
-        if (builtin.os.tag == .freestanding) return null;
-        const marker_path = try self.activeIndexRootPointerPath(canonical_path);
-        defer self.alloc.free(marker_path);
-
-        var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
-        defer io_impl.deinit();
-        const raw = (if (self.generation_storage) |storage|
-            storage.readFileAlloc(self.alloc, marker_path, 4096)
-        else
-            std.Io.Dir.cwd().readFileAlloc(io_impl.io(), marker_path, self.alloc, .limited(4096))) catch |err| switch (err) {
-            error.FileNotFound => return null,
-            // A pointer larger than the complete framed format is corrupt
-            // publication state, not a transient filesystem failure.
-            error.StreamTooLong => return error.InvalidIndexRootPointer,
-            else => return err,
-        };
+    fn encodeIndexRootPointer(self: *const IndexManager, name: []const u8, magic: []const u8, relative: []const u8) ![]u8 {
+        if (!validRelativeRepairIndexRoot(name, relative) or relative.len > max_pointer_bytes - magic.len - 1)
+            return error.InvalidIndexRootPointer;
+        if (self.generationContext().parent) |owner| try owner.requireIndexMetadata();
+        const raw = try std.fmt.allocPrint(self.alloc, "{s}{s}\n", .{ magic, relative });
+        const parent = self.generationContext().parent orelse return raw;
         defer self.alloc.free(raw);
-        const is_v2 = std.mem.startsWith(u8, raw, active_index_root_pointer_magic_v2);
-        const magic = if (is_v2)
-            active_index_root_pointer_magic_v2
-        else if (std.mem.startsWith(u8, raw, active_index_root_pointer_magic_v1))
-            active_index_root_pointer_magic_v1
-        else
-            return error.InvalidIndexRootPointer;
-        const trimmed = std.mem.trim(u8, raw[magic.len..], "\r\n");
-        if (trimmed.len == 0) return error.InvalidIndexRootPointer;
-        if (!validRelativeRepairIndexRoot(name, trimmed)) return error.InvalidIndexRootPointer;
-        if (is_v2 and validation == .physical_authority and
-            !try self.relativeIndexRootHasNativePhysicalAuthority(trimmed))
-        {
-            return error.InvalidIndexRootPointer;
-        }
-        return try self.alloc.dupe(u8, trimmed);
+        defer std.crypto.secureZero(u8, raw);
+        var scope = parent.deriveIndex(name, pointer_domain);
+        defer scope.deinit();
+        return pointer_frame.seal(self.alloc, &scope, raw);
     }
 
-    /// Reads a pointer selected for serving and authenticates the physical
-    /// authority promised by its version. Recovery code must use the
-    /// syntax-only variant below so a damaged candidate can still be
-    /// identified and atomically rolled back to its captured predecessor.
+    /// Read one bounded pointer snapshot. Recovery and reclamation authenticate
+    /// the locator independently of the selected generation's availability.
+    fn readIndexRootPointer(self: *const IndexManager, io: std.Io, canonical_path: []const u8, name: []const u8) !?IndexRootPointer {
+        const marker_path = try self.activeIndexRootPointerPath(canonical_path);
+        defer self.alloc.free(marker_path);
+        const parent = self.generationContext().parent;
+        const limit: usize = if (parent != null) max_pointer_bytes + pointer_frame.overhead else max_pointer_bytes;
+        const encoded = self.readGenerationFileAlloc(io, marker_path, limit) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            error.StreamTooLong, error.FileTooBig => return error.InvalidIndexRootPointer,
+            else => return err,
+        };
+        defer self.alloc.free(encoded);
+        const raw = if (parent) |owner| plain: {
+            try owner.requireIndexMetadata();
+            var scope = owner.deriveIndex(name, pointer_domain);
+            defer scope.deinit();
+            break :plain pointer_frame.open(self.alloc, &scope, encoded) catch |err| switch (err) {
+                error.InvalidManifest, error.LsmProtectionModeMismatch, error.AuthenticationFailed => return error.InvalidIndexRootPointer,
+                else => return err,
+            };
+        } else encoded;
+        defer if (parent != null) {
+            std.crypto.secureZero(u8, raw);
+            self.alloc.free(raw);
+        };
+        return try root_pointer.parse(self.alloc, name, raw);
+    }
+
     fn readActiveIndexRootPointer(self: *const IndexManager, canonical_path: []const u8, name: []const u8) !?[]u8 {
-        return try self.readActiveIndexRootPointerWithValidation(
-            canonical_path,
-            name,
-            .physical_authority,
-        );
+        if (builtin.os.tag == .freestanding) return null;
+        var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
+        defer io_impl.deinit();
+        const pointer = (try self.readIndexRootPointer(io_impl.io(), canonical_path, name)) orelse return null;
+        errdefer self.alloc.free(pointer.relative);
+        if (pointer.native_v2 and !try self.relativeIndexRootHasNativePhysicalAuthority(pointer.relative, name)) return error.InvalidIndexRootPointer;
+        return pointer.relative;
     }
 
     fn readPublishedIndexRootPointer(self: *const IndexManager, canonical_path: []const u8, name: []const u8) !?[]u8 {
-        return try self.readActiveIndexRootPointerWithValidation(
-            canonical_path,
-            name,
-            .syntax_only,
-        );
+        if (builtin.os.tag == .freestanding) return null;
+        var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
+        defer io_impl.deinit();
+        const pointer = (try self.readIndexRootPointer(io_impl.io(), canonical_path, name)) orelse return null;
+        return pointer.relative;
     }
 
-    fn relativeIndexRootHasNativePhysicalAuthority(self: *const IndexManager, relative_path: []const u8) !bool {
+    fn relativeIndexRootHasNativePhysicalAuthority(self: *const IndexManager, relative_path: []const u8, name: []const u8) !bool {
         if (builtin.os.tag == .freestanding) return false;
         const index_path = try std.fs.path.join(self.alloc, &.{ self.base_path, relative_path });
         defer self.alloc.free(index_path);
-        var manifest = index_generation_manifest.loadWithStorage(self.generation_storage, self.alloc, index_path) catch |err| switch (err) {
+        var manifest = index_generation_manifest.loadWithStorage(self.generationContext(), self.alloc, index_path) catch |err| switch (err) {
             error.FileNotFound, error.InvalidIndexGenerationManifest => return false,
             else => return err,
         };
@@ -25040,11 +25481,12 @@ pub const IndexManager = struct {
             &.{ index_path, "posting-segments", posting_segment_store_mod.authority_name },
         );
         defer self.alloc.free(marker_path);
+        const expected_authority = posting_segment_store_mod.authorityReceipt((try self.protection.openIndex(.dense_vector, name)).posting);
         const authority = if (self.effectiveDenseStorage()) |storage|
             storage.readFileAlloc(
                 self.alloc,
                 marker_path,
-                posting_segment_store_mod.authority_value.len + 1,
+                expected_authority.length + 1,
             ) catch |err| switch (err) {
                 error.FileNotFound => return false,
                 else => return err,
@@ -25056,14 +25498,14 @@ pub const IndexManager = struct {
                 io_impl.io(),
                 marker_path,
                 self.alloc,
-                .limited(posting_segment_store_mod.authority_value.len + 1),
+                .limited(expected_authority.length + 1),
             ) catch |err| switch (err) {
                 error.FileNotFound => return false,
                 else => return err,
             };
         };
         defer self.alloc.free(authority);
-        return std.mem.eql(u8, authority, posting_segment_store_mod.authority_value);
+        return std.mem.eql(u8, authority, expected_authority.bytes());
     }
 
     /// Algebraic data lives in the primary store, so its physical namespace
@@ -25098,11 +25540,11 @@ pub const IndexManager = struct {
         } else try fs_paths.createDirPathPortable(io, canonical_path);
         const marker_path = try self.activeIndexRootPointerPath(canonical_path);
         defer self.alloc.free(marker_path);
-        const magic = if (try self.relativeIndexRootHasNativePhysicalAuthority(relative_active_path))
+        const magic = if (try self.relativeIndexRootHasNativePhysicalAuthority(relative_active_path, std.fs.path.basename(canonical_path)))
             active_index_root_pointer_magic_v2
         else
             active_index_root_pointer_magic_v1;
-        const payload = try std.fmt.allocPrint(self.alloc, "{s}{s}\n", .{ magic, relative_active_path });
+        const payload = try self.encodeIndexRootPointer(std.fs.path.basename(canonical_path), magic, relative_active_path);
         defer self.alloc.free(payload);
         if (self.generation_storage) |storage| {
             const staging = try std.fmt.allocPrint(self.alloc, "{s}.tmp", .{marker_path});
@@ -25169,6 +25611,12 @@ pub const IndexManager = struct {
             defer self.alloc.free(storage_namespace);
             return try self.algebraicStorageNamespaceBytes(storage_namespace);
         }
+        return self.activeIndexDirectoryBytes(name);
+    }
+
+    /// For a known directory-backed index, only the selected root matters.
+    /// A repair owner can walk it without retaining other catalog entries.
+    pub fn activeIndexDirectoryBytes(self: *const IndexManager, name: []const u8) !u64 {
         const path = try self.activeIndexPath(name);
         defer self.alloc.free(path);
         return self.generationStorageBytes(path);
@@ -25223,7 +25671,7 @@ pub const IndexManager = struct {
             return error.UnsupportedPlatform;
         } else {
             _ = try index_generation_manifest.validateReadyWithStorage(
-                self.generation_storage,
+                self.generationContext(),
                 self.alloc,
                 active_path,
                 null,
@@ -25273,23 +25721,12 @@ pub const IndexManager = struct {
         for (names) |name| {
             const canonical_path = try std.fs.path.join(self.alloc, &.{ indexes_path, name });
             defer self.alloc.free(canonical_path);
-            const pointer_path = try self.activeIndexRootPointerPath(canonical_path);
-            defer self.alloc.free(pointer_path);
-            const raw = self.readGenerationFileAlloc(io, pointer_path, 4096) catch |err| switch (err) {
-                error.FileNotFound => continue,
-                error.StreamTooLong => continue,
+            const pointer = (self.readIndexRootPointer(io, canonical_path, name) catch |err| switch (err) {
+                error.InvalidIndexRootPointer => continue,
                 else => return err,
-            };
-            defer self.alloc.free(raw);
-
-            const magic = if (std.mem.startsWith(u8, raw, active_index_root_pointer_magic_v2))
-                active_index_root_pointer_magic_v2
-            else if (std.mem.startsWith(u8, raw, active_index_root_pointer_magic_v1))
-                active_index_root_pointer_magic_v1
-            else
-                continue;
-            const relative = std.mem.trim(u8, raw[magic.len..], "\r\n");
-            if (!validRelativeRepairIndexRoot(name, relative)) continue;
+            }) orelse continue;
+            const relative = pointer.relative;
+            defer self.alloc.free(relative);
             const separator = std.mem.indexOfScalar(u8, relative, '/') orelse continue;
             const root = relative[0..separator];
             if (active_roots.contains(root)) continue;
@@ -25341,31 +25778,15 @@ pub const IndexManager = struct {
         for (names) |name| {
             const canonical_path = try std.fs.path.join(self.alloc, &.{ indexes_path, name });
             defer self.alloc.free(canonical_path);
-            const pointer_path = try self.activeIndexRootPointerPath(canonical_path);
-            defer self.alloc.free(pointer_path);
-            const raw = self.readGenerationFileAlloc(io, pointer_path, 4096) catch |err| switch (err) {
-                error.FileNotFound => continue,
-                error.StreamTooLong => {
+            const pointer = (self.readIndexRootPointer(io, canonical_path, name) catch |err| switch (err) {
+                error.InvalidIndexRootPointer => {
                     if (try self.repairShadowRootContainsIndex(io, candidate_root, name)) return true;
                     continue;
                 },
                 else => return err,
-            };
-            defer self.alloc.free(raw);
-
-            const magic = if (std.mem.startsWith(u8, raw, active_index_root_pointer_magic_v2))
-                active_index_root_pointer_magic_v2
-            else if (std.mem.startsWith(u8, raw, active_index_root_pointer_magic_v1))
-                active_index_root_pointer_magic_v1
-            else {
-                if (try self.repairShadowRootContainsIndex(io, candidate_root, name)) return true;
-                continue;
-            };
-            const relative = std.mem.trim(u8, raw[magic.len..], "\r\n");
-            if (!validRelativeRepairIndexRoot(name, relative)) {
-                if (try self.repairShadowRootContainsIndex(io, candidate_root, name)) return true;
-                continue;
-            }
+            }) orelse continue;
+            const relative = pointer.relative;
+            defer self.alloc.free(relative);
             const separator = std.mem.indexOfScalar(u8, relative, '/') orelse {
                 if (try self.repairShadowRootContainsIndex(io, candidate_root, name)) return true;
                 continue;
@@ -25435,6 +25856,25 @@ pub const IndexManager = struct {
             }
         }
         try fs_paths.syncDirPortable(io, canonical_path);
+    }
+
+    /// Replica repair may project explicitly supplied vectors from committed
+    /// rows. Named producers, multi-source indexes and generated embeddings
+    /// require their own publication authority.
+    pub fn isReplicaAuthoredVector(self: *const IndexManager, cfg: types.IndexConfig) !bool {
+        switch (cfg.kind) {
+            inline .dense_vector, .sparse_vector => |kind| {
+                const parse = if (kind == .dense_vector) parseDenseConfig else parseSparseConfig;
+                const vector = try parse(self.alloc, cfg.config_json);
+                defer vector.deinit(self.alloc);
+                if (!vector.external or vector.embedding_names.len != 0) return false;
+                if (vector.embedding_name) |name| {
+                    if (!std.mem.eql(u8, name, cfg.name)) return false;
+                }
+                return !try self.configRequiresEnrichmentReplay(cfg);
+            },
+            else => return false,
+        }
     }
 
     fn configRequiresEnrichmentReplay(self: *const IndexManager, cfg: types.IndexConfig) !bool {
@@ -25667,7 +26107,10 @@ pub const IndexManager = struct {
             );
         };
         errdefer opened.deinit(self);
-        try self.appendOpenedIndex(opened);
+        if (self.failed_index_loads.contains(cfg.name))
+            try self.insertRecoveredIndex(&opened)
+        else
+            try self.appendOpenedIndex(opened);
         if (cfg.kind == .algebraic) {
             if (comptime @TypeOf(store) == *docstore_mod.DocStore) {
                 if (self.algebraicIndex(cfg.name)) |entry| {
@@ -25711,6 +26154,7 @@ pub const IndexManager = struct {
         authorize_dense_native_candidate: bool,
         ordered_graph_generation: bool,
     ) !OpenedIndex {
+        const storage_binding = try self.protection.openIndex(kind, cfg.name);
         switch (kind) {
             .full_text => {
                 const managed_admission_pending = self.managedAdmissionPending(cfg.name);
@@ -25745,6 +26189,7 @@ pub const IndexManager = struct {
                     .io = self.io,
                     .main_backend = self.text_main_backend,
                     .main_native_catalog_sink = self.text_main_native_catalog_sink,
+                    .directory_text = storage_binding.directory,
                     .main_lsm_storage = self.effectiveTextMainStorage(),
                     .wal_storage = self.effectiveTextWalStorage(),
                     .main_lsm_options = self.text_main_lsm_options,
@@ -25756,6 +26201,7 @@ pub const IndexManager = struct {
                     .main_no_meta_sync = self.relaxed_split_durability,
                     .wal_no_sync = self.relaxed_split_durability,
                     .scratch_dir = if (self.text_main_backend == .native_catalog) self.native_catalog_scratch_dir else null,
+                    .scratch_requires_encryption = storage_binding.protected_scratch,
                 };
                 var restart_trace = @import("../../benchmark_device_io.zig").RestartTrace.begin();
                 var persistent = openTextPersistentIndexWithRetry(self.alloc, persistent_opts) catch |err| {
@@ -26033,6 +26479,7 @@ pub const IndexManager = struct {
                     .no_meta_sync = self.relaxed_split_durability,
                 }, .{
                     .backend_options = self.dense_lsm_options,
+                    .posting_scope = storage_binding.posting,
                     .storage = self.effectiveDenseStorage(),
                     .cache = self.lsm_cache,
                     .root_generation = self.lsm_root_generation,
@@ -26086,6 +26533,7 @@ pub const IndexManager = struct {
                     // LEANN persists its graph beside the empty HBC root
                     // through the configured storage provider.
                     const leann_store = try leann_store_mod.LeannStore.open(self.alloc, self.checkpointIo(), path, .{
+                        .directory_index = storage_binding.leann,
                         .dims = dense_cfg.dims,
                         .metric = dense_cfg.metric,
                         .max_degree = leann_opts.max_degree,
@@ -26209,7 +26657,10 @@ pub const IndexManager = struct {
                 var apply_mutex_owned = true;
                 errdefer if (apply_mutex_owned) self.destroyIndexApplyMutex(apply_mutex);
 
+                const ordinal_budget = if (self.resource_manager) |rm| &rm.ordinal_maps else null;
                 var entry = DenseIndex{
+                    .ordinal_vector_ids = .{ .shared = ordinal_budget },
+                    .vector_ordinals = .{ .shared = ordinal_budget },
                     .apply_mutex = apply_mutex,
                     .capture_incarnation = self.allocateDenseCaptureIncarnation(),
                     .config = try types.IndexConfig.clone(self.alloc, cfg),
@@ -26218,6 +26669,7 @@ pub const IndexManager = struct {
                     .metric = dense_cfg.metric,
                     .external = dense_cfg.external,
                     .managed_direct_field = !dense_cfg.external and dense_generator == null and referenced_embedding == null and dense_cfg.embedding_names.len == 0,
+                    .retain_primary_field = dense_cfg.retain_primary_field,
                     .has_pdf_page_members = self.denseHasPdfPageMembers(dense_cfg, dense_generator),
                     .leann_transient = leann_transient,
                     .leann_text_only = leann_storage == .auto,
@@ -26324,6 +26776,7 @@ pub const IndexManager = struct {
                 defer self.alloc.free(zpath);
 
                 var index = try sparse_mod.SparseIndex.open(self.alloc, zpath, .{
+                    .directory_index = storage_binding.directory,
                     .no_sync = self.relaxed_split_durability,
                     .no_meta_sync = self.relaxed_split_durability,
                     .backend = self.sparse_backend,
@@ -26407,7 +26860,7 @@ pub const IndexManager = struct {
                 var graph_cfg = try parseGraphConfig(self.alloc, cfg.config_json);
                 var graph_cfg_moved = false;
                 errdefer if (!graph_cfg_moved) graph_cfg.deinit(self.alloc);
-                try self.requireGraphAdmission(store, cfg, graph_cfg);
+                const sealed_donor = try self.requireGraphAdmission(store, cfg, graph_cfg, true);
                 // Fence legacy writers before backfill or any prepared source
                 // can publish the new private expiry accelerator namespace.
                 if (!read_only and graph_cfg.ttl_duration_ns != 0)
@@ -26456,6 +26909,7 @@ pub const IndexManager = struct {
                     .no_sync = self.relaxed_split_durability,
                     .no_meta_sync = self.relaxed_split_durability,
                     .reverse_backend = self.graph_reverse_backend,
+                    .directory_parent = storage_binding.parent,
                     .native_catalog_sink = self.graph_native_catalog_sink,
                     .reverse_lsm_storage = self.effectiveGraphStorage(),
                     .reverse_lsm_cache = self.lsm_cache,
@@ -26518,7 +26972,7 @@ pub const IndexManager = struct {
                 }
 
                 if (graphEntryHasContributors(&entry) and !try entry.index.contributionOrderingReady()) {
-                    if (read_only) return error.GraphContributorMigrationRequired;
+                    if (read_only or sealed_donor) return error.GraphContributorMigrationRequired;
                     const ordering_started_ns = nowNs();
                     if (ordered_graph_generation) {
                         try entry.index.publishContributionOrderingReady();
@@ -26589,8 +27043,9 @@ pub const IndexManager = struct {
 
     /// The caller holds catalog_mutex from before opening txn through commit
     /// and publication of the returned reader/envelope stamp.
-    pub fn alignRowDerivedArtifactCatalogNoLock(self: *IndexManager, txn: anytype, expected: @import("../artifact_inventory.zig").Catalogs, configs: []const types.IndexConfig) !CatalogReaderStamp {
-        if (self.count() != configs.len or self.text_indexes.items.len + self.dense_indexes.items.len + self.sparse_indexes.items.len != configs.len or self.resolvers.items.len != 0 or self.failed_index_loads.count() != 0) return error.ArtifactCatalogDrift;
+    pub fn alignLoadedArtifactCatalogNoLock(self: *IndexManager, txn: anytype, expected: @import("../artifact_inventory.zig").Catalogs, configs: []const types.IndexConfig) !CatalogReaderStamp {
+        const supported_count = self.text_indexes.items.len + self.dense_indexes.items.len + self.sparse_indexes.items.len + self.graph_indexes.items.len;
+        if (self.count() != configs.len or supported_count != configs.len or self.resolvers.items.len != 0 or self.failed_index_loads.count() != 0) return error.ArtifactCatalogDrift;
         const desired_encoding: resolver_catalog.CatalogEncoding = if (expected.resolvers.len == 0)
             .{ .minimum_reader_version = 1, .projection_dictionary = false }
         else
@@ -26608,7 +27063,7 @@ pub const IndexManager = struct {
             error.NotFound => null,
             else => return err,
         };
-        // Row-only reconciliation does not own private graph reservations.
+        // Catalog alignment does not own private graph reservations.
         if (reservation != null) return error.ArtifactCatalogDrift;
         if (expected.resolvers.len == 0) {
             if (self.retired_resolvers.items.len != 0) return error.ArtifactCatalogDrift;
@@ -26641,7 +27096,7 @@ pub const IndexManager = struct {
         // Validate every generation before changing even the in-memory order.
         for (configs) |config| {
             var matched = false;
-            inline for (.{ self.text_indexes.items, self.dense_indexes.items, self.sparse_indexes.items }) |entries| {
+            inline for (.{ self.text_indexes.items, self.dense_indexes.items, self.sparse_indexes.items, self.graph_indexes.items }) |entries| {
                 for (entries) |entry| {
                     if (config.kind == entry.config.kind and std.mem.eql(u8, config.name, entry.config.name) and coverageGenerationForConfig(config) == coverageGenerationForConfig(entry.config) and std.mem.eql(u8, config.config_json, entry.config.config_json)) matched = true;
                 }
@@ -26649,7 +27104,7 @@ pub const IndexManager = struct {
             if (!matched) return error.ArtifactCatalogDrift;
         }
         if (reader_version != current_reader) try txn.put(resolver_catalog.minimum_reader_key, try resolver_catalog.readerVersionBytes(reader_version));
-        inline for (.{ &self.text_indexes, &self.dense_indexes, &self.sparse_indexes }, .{ types.IndexKind.full_text, types.IndexKind.dense_vector, types.IndexKind.sparse_vector }) |entries, kind| {
+        inline for (.{ &self.text_indexes, &self.dense_indexes, &self.sparse_indexes, &self.graph_indexes }, .{ types.IndexKind.full_text, types.IndexKind.dense_vector, types.IndexKind.sparse_vector, types.IndexKind.graph }) |entries, kind| {
             var i: usize = 0;
             for (configs) |config| {
                 if (config.kind != kind) continue;
@@ -26689,7 +27144,7 @@ pub const IndexManager = struct {
         if (self.failed_index_loads.count() != 0 or self.status_only_index_configs.len != 0) return false;
         var repairs = self.repair_unavailable_indexes.valueIterator();
         while (repairs.next()) |slot| if (slot.blocked()) return false;
-        const indexes = try serializeCatalog(self.alloc, self);
+        const indexes = try self.publicationIndexes(self.alloc);
         defer self.alloc.free(indexes);
         const enrichments = try self.publicationEnrichments(self.alloc);
         defer self.alloc.free(enrichments);
@@ -26747,6 +27202,7 @@ pub const IndexManager = struct {
         };
         try @import("../artifact_inventory.zig").refresh(&txn);
         try txn.commit();
+        self.installIndexCatalogLayout(.{});
         if (reader_version) |version| self.publishCatalogReaderStamp(version);
         _ = self.write_plan_generation.fetchAdd(1, .release);
     }
@@ -27049,6 +27505,8 @@ pub const IndexManager = struct {
         }
         const retained_producers = try self.enrichmentsAfterIndexRemovalAlloc(excluded_name, definitions, jobs.value);
         defer self.alloc.free(retained_producers);
+        // Publish this once after commit. Callers still see the old producer
+        // set before this transaction and must not overwrite this decision.
         const has_generated_targets = targets: {
             const previous = self.enrichments.items;
             self.enrichments.items = retained_producers;
@@ -27112,6 +27570,8 @@ pub const IndexManager = struct {
         const reader_version = try self.stampCatalogReaderVersion(&txn, resolver_data);
         try @import("../artifact_inventory.zig").refresh(&txn);
         try txn.commit();
+        self.installIndexCatalogLayout(.{});
+        self.accountForCatalogRemoval(excluded_name);
         self.publishCatalogReaderStamp(reader_version);
         self.truncateResolvers(0);
         self.invalidateResolverNamespaceLookup();
@@ -27149,14 +27609,100 @@ pub const IndexManager = struct {
         };
 
         const configs = try enrichment_catalog.deserializeCatalog(self.alloc, data);
-        defer {
+        errdefer {
             for (configs) |*cfg| cfg.deinit(self.alloc);
             self.alloc.free(configs);
         }
-        for (configs) |cfg| {
-            try self.enrichments.append(self.alloc, try enrichment_catalog.EnrichmentConfig.clone(self.alloc, cfg));
+        // The decoder already owns every field. Validate the overlay before
+        // publishing anything and adopt its backing array on an ordinary open.
+        try @import("enrichment_execution.zig").apply(self.alloc, &txn, configs);
+        if (self.enrichments.capacity == 0) {
+            self.enrichments = .fromOwnedSlice(configs);
+        } else {
+            try self.enrichments.appendSlice(self.alloc, configs);
+            self.alloc.free(configs);
         }
-        try @import("enrichment_execution.zig").apply(self.alloc, &txn, self.enrichments.items);
+    }
+
+    // Physical publication binds exact bytes. Older writers could append
+    // quarantined indexes after all live kinds, and v1 omitted generations.
+    // Remember only the interleaving, never a second copy of the definitions.
+    const IndexCatalogLayout = struct {
+        version: u32 = 2,
+        kinds: []types.IndexKind = &.{},
+
+        pub fn deinit(self: @This(), manager: *IndexManager) void {
+            manager.alloc.free(self.kinds);
+        }
+    };
+
+    /// Called on validated catalog bytes before releasing the load snapshot
+    /// or committing a row catalog alignment. Normal catalogs allocate nothing.
+    pub fn prepareIndexCatalogLayout(self: *IndexManager, data: []const u8, configs: []const types.IndexConfig) !IndexCatalogLayout {
+        if (data.len == 0 and configs.len == 0) return .{};
+        if (data.len < 12 or std.mem.readInt(u32, data[8..12], .little) != configs.len) return error.InvalidIndexCatalog;
+        const version = std.mem.readInt(u32, data[4..8], .little);
+        if (version == 2) {
+            var previous: types.IndexKind = .full_text;
+            for (configs) |cfg| {
+                if (@backingInt(cfg.kind) < @backingInt(previous)) break;
+                previous = cfg.kind;
+            } else return .{};
+        } else if (version != 1) return error.UnsupportedIndexCatalogVersion;
+        const kinds = try self.alloc.alloc(types.IndexKind, configs.len);
+        for (configs, kinds) |cfg, *kind| kind.* = cfg.kind;
+        return .{ .version = version, .kinds = kinds };
+    }
+
+    pub fn installIndexCatalogLayout(self: *IndexManager, layout: IndexCatalogLayout) void {
+        self.index_catalog_layout.deinit(self);
+        self.index_catalog_layout = layout;
+    }
+
+    fn publicationIndexes(self: *IndexManager, alloc: Allocator) ![]u8 {
+        const layout = self.index_catalog_layout;
+        if (layout.version == 2 and layout.kinds.len == 0) return serializeCatalog(alloc, self);
+        if (layout.kinds.len != self.count()) return error.InvalidIndexCatalog;
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer out.deinit(alloc);
+        try out.appendSlice(alloc, "AIDX");
+        try appendU32(&out, alloc, layout.version);
+        try appendU32(&out, alloc, self.count());
+
+        // Rebuild from the current runtime, so changed generations still
+        // invalidate publication. Each kind advances monotonically through
+        // its live entries and any placeholders for unavailable indexes.
+        const Cursor = struct { live: usize = 0, missing: usize = 0, status: usize = 0 };
+        var cursors: [@typeInfo(types.IndexKind).@"enum".field_names.len]Cursor = @splat(.{});
+        for (layout.kinds) |kind| {
+            const cursor = &cursors[@backingInt(kind)];
+            const cfg = entry: {
+                while (cursor.status < self.status_only_index_configs.len) : (cursor.status += 1) {
+                    const candidate = &self.status_only_index_configs[cursor.status];
+                    if (candidate.kind != kind) continue;
+                    const failure = self.failed_index_loads.getPtr(candidate.name) orelse return error.InvalidIndexCatalog;
+                    const position = cursor.live + cursor.missing;
+                    if (failure.catalog_position > position) break;
+                    if (failure.catalog_position < position) return error.InvalidIndexCatalog;
+                    cursor.missing += 1;
+                    cursor.status += 1;
+                    break :entry candidate;
+                }
+                switch (kind) {
+                    inline else => |k| {
+                        const entries = self.indexList(k).items;
+                        if (cursor.live >= entries.len) return error.InvalidIndexCatalog;
+                        cursor.live += 1;
+                        break :entry &entries[cursor.live - 1].config;
+                    },
+                }
+            };
+            if (layout.version == 1) {
+                if (coverageGenerationForConfig(cfg.*) != internal_keys.derivedCoverageGeneration(cfg.config_json)) return error.InvalidIndexCatalog;
+                try appendCatalogDefinition(&out, alloc, cfg.*);
+            } else try appendCatalogConfig(&out, alloc, cfg.*);
+        }
+        return out.toOwnedSlice(alloc);
     }
 
     fn publicationEnrichments(self: *IndexManager, alloc: Allocator) ![]u8 {
@@ -27188,29 +27734,38 @@ pub const IndexManager = struct {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
+        const namespace = try @import("../doc_identity.zig").loadNamespaceTxn(&txn);
+        var table: u128 = if (namespace) |value| value.table_id else 0;
+        if (table == 0) {
+            const raw = txn.get(@import("../group_source_mutations.zig").table_identity_key) catch |err| switch (err) {
+                error.NotFound => "",
+                else => return err,
+            };
+            if (raw.len == 48) table = std.mem.readInt(u128, raw[0..16], .big);
+        }
+        var removed_sources: u64 = 0;
         if (txn.get(enrichment_catalog_key)) |previous| {
             const old = try std.json.parseFromSliceLeaky([]enrichment_catalog.EnrichmentConfig, a, previous, .{});
-            const namespace = try @import("../doc_identity.zig").loadNamespaceTxn(&txn);
-            var table: u128 = if (namespace) |value| value.table_id else 0;
-            if (table == 0) {
-                const raw = txn.get(@import("../group_source_mutations.zig").table_identity_key) catch |err| switch (err) {
-                    error.NotFound => "",
-                    else => return err,
-                };
-                if (raw.len == 48) table = std.mem.readInt(u128, raw[0..16], .big);
-            }
-            if (table != 0) for (old) |cfg| {
+            for (old) |cfg| {
                 if (cfg.group_source_json.len == 0) continue;
                 const retained = for (self.enrichments.items) |current| {
                     if (std.mem.eql(u8, current.name, cfg.name) and std.mem.eql(u8, current.group_source_json, cfg.group_source_json)) break true;
                 } else false;
                 if (retained) continue;
+                removed_sources += 1;
+                if (table == 0) continue;
                 const groups = @import("../group_sources.zig");
                 const source = try std.json.parseFromSliceLeaky(groups.Config, a, cfg.group_source_json, .{});
                 try @import("../group_source_baseline.zig").invalidate(a, &txn, .{ .table_incarnation = table, .configuration = groups.definitionDigest(cfg.name, source) });
-            };
+            }
         } else |err| if (err != error.NotFound) return err;
-        try @import("../group_source_retirement.zig").invalidate(a, &txn);
+        try @import("../group_source_retirement.zig").refreshCatalog(a, &txn, removed_sources);
+        if (table != 0) for (self.enrichments.items) |cfg| {
+            if (cfg.group_source_json.len == 0) continue;
+            const groups = @import("../group_sources.zig");
+            const source = try std.json.parseFromSliceLeaky(groups.Config, a, cfg.group_source_json, .{});
+            try @import("../group_source_baseline.zig").pinIncarnation(a, &txn, .{ .table_incarnation = table, .configuration = groups.definitionDigest(cfg.name, source) });
+        };
         try txn.put(enrichment_catalog_key, data);
         const resolvers = try self.serializeResolverDefinitionsForMutation(self.alloc);
         defer self.alloc.free(resolvers);
@@ -27241,11 +27796,13 @@ pub const IndexManager = struct {
             self.truncateEnrichments(enrichment_checkpoint);
             self.truncateResolvers(resolver_checkpoint);
         }
+        try self.enrichments.ensureUnusedCapacity(self.alloc, source.enrichments.items.len);
         for (source.enrichments.items) |cfg| {
-            try self.enrichments.append(self.alloc, try enrichment_catalog.EnrichmentConfig.clone(self.alloc, cfg));
+            self.enrichments.appendAssumeCapacity(try enrichment_catalog.EnrichmentConfig.clone(self.alloc, cfg));
         }
+        try self.resolvers.ensureUnusedCapacity(self.alloc, source.resolvers.items.len);
         for (source.resolvers.items) |cfg| {
-            try self.resolvers.append(self.alloc, try resolver_catalog.ResolverConfig.clone(self.alloc, cfg));
+            self.resolvers.appendAssumeCapacity(try resolver_catalog.ResolverConfig.clone(self.alloc, cfg));
         }
         try self.retired_resolvers.ensureUnusedCapacity(self.alloc, source.retired_resolvers.items.len);
         errdefer {
@@ -27280,6 +27837,17 @@ pub const IndexManager = struct {
     }
 
     const CatalogReaderStamp = struct { reader: u32, format: u32, projection_dictionary: bool };
+
+    /// Read the envelope staged by an ordered writer before it commits.
+    pub fn readCatalogReaderStamp(self: *IndexManager, txn: anytype) !CatalogReaderStamp {
+        const reader = try resolver_catalog.readMinimumReaderVersion(txn, resolver_catalog.supported_reader_version);
+        const data = txn.get(resolver_catalog_key) catch |err| switch (err) {
+            error.NotFound => return .{ .reader = reader, .format = 1, .projection_dictionary = false },
+            else => return err,
+        };
+        const encoding = try resolver_catalog.catalogEncoding(self.alloc, data);
+        return .{ .reader = @max(reader, encoding.minimum_reader_version), .format = encoding.minimum_reader_version, .projection_dictionary = encoding.projection_dictionary };
+    }
 
     /// Publish only after durability, while retaining the catalog publication fence.
     pub fn publishCatalogReaderStamp(self: *IndexManager, stamp: CatalogReaderStamp) void {
@@ -27776,6 +28344,11 @@ pub const IndexManager = struct {
         return changed;
     }
 
+    fn appendEnrichmentClone(self: *IndexManager, cfg: enrichment_catalog.EnrichmentConfig) !void {
+        try self.enrichments.ensureUnusedCapacity(self.alloc, 1);
+        self.enrichments.appendAssumeCapacity(try enrichment_catalog.EnrichmentConfig.clone(self.alloc, cfg));
+    }
+
     fn ensureChunkEnrichment(self: *IndexManager, cfg: enrichment_catalog.EnrichmentConfig) !bool {
         if (self.getEnrichment(.chunk, cfg.name)) |existing| {
             if (!std.mem.eql(u8, existing.source_field, cfg.source_field) or
@@ -27792,7 +28365,7 @@ pub const IndexManager = struct {
             return false;
         }
 
-        try self.enrichments.append(self.alloc, try enrichment_catalog.EnrichmentConfig.clone(self.alloc, cfg));
+        try self.appendEnrichmentClone(cfg);
         return true;
     }
 
@@ -27813,7 +28386,7 @@ pub const IndexManager = struct {
             return false;
         }
 
-        try self.enrichments.append(self.alloc, try enrichment_catalog.EnrichmentConfig.clone(self.alloc, cfg));
+        try self.appendEnrichmentClone(cfg);
         return true;
     }
 
@@ -27835,7 +28408,7 @@ pub const IndexManager = struct {
             return false;
         }
 
-        try self.enrichments.append(self.alloc, try enrichment_catalog.EnrichmentConfig.clone(self.alloc, cfg));
+        try self.appendEnrichmentClone(cfg);
         return true;
     }
 
@@ -28106,12 +28679,50 @@ pub const IndexManager = struct {
         return false;
     }
 
+    fn compactTextBackfill(self: *IndexManager, index: *persistent_mod.PersistentIndex) !void {
+        try self.compactTextIndexWithAdmission(index, activeTextMergePolicy(), .backfill);
+    }
+
     fn compactTextIndex(self: *IndexManager, index: *persistent_mod.PersistentIndex, policy: merger_mod.MergePolicy) !void {
+        try self.compactTextIndexWithAdmission(index, policy, .strict);
+    }
+
+    fn compactTextIndexWithAdmission(self: *IndexManager, index: *persistent_mod.PersistentIndex, initial_policy: merger_mod.MergePolicy, admission: enum { strict, backfill }) !void {
+        var policy = initial_policy;
         while (true) {
             const snap = index.snapshot();
             const planned = (try text_index_maintenance.planPolicyMergeAlloc(self.alloc, snap, policy)) orelse return;
             defer self.alloc.free(planned);
-            var reservation = try self.reserveTextMergeBuffers(index, snap, planned, .strict);
+            var reservation = self.reserveTextMergeBuffers(index, snap, planned, .strict) catch |err| fallback: {
+                if (err != error.ResourceBudgetExceeded or admission == .strict) return err;
+                // No merge has started. Replan a smaller set under the same
+                // hard limit. Both backfill callers recheck pending work before
+                // publication, so a bounded tail can wait for the scheduler.
+                const width = @max(2, planned.len / 2);
+                if (planned.len > 2 and width < policy.max_merge_at_once) {
+                    policy.max_merge_at_once = @intCast(width);
+                    continue;
+                }
+                if (snap.segments.len <= text_backfill_compact_segment_threshold) return;
+
+                // Tier scoring can prefer two large, similarly sized segments
+                // and skip a much smaller input. Above the unpublished tail
+                // limit we need progress, so allow the same skewed pair as
+                // mandatory repair, still under strict synchronous admission.
+                if (planned.len != 2) return err;
+                const pair = smallestRepairPair(snap);
+                const left = @max(policy.floor_segment_size, snap.segments[pair[0]].data.len());
+                const right = @max(policy.floor_segment_size, snap.segments[pair[1]].data.len());
+                if (left > policy.max_segment_size or right > policy.max_segment_size - left) return err;
+                if (!std.mem.eql(usize, planned, &pair)) {
+                    @memcpy(planned, &pair);
+                    if (self.reserveTextMergeBuffers(index, snap, planned, .strict)) |smaller| {
+                        break :fallback smaller;
+                    } else |failure| if (failure != error.ResourceBudgetExceeded) return failure;
+                }
+                try self.streamBackfillPair(index, snap, pair);
+                continue;
+            };
             defer if (reservation) |*active| active.release();
 
             if (!try text_index_maintenance.applyPlannedMerge(
@@ -28124,6 +28735,37 @@ pub const IndexManager = struct {
                 "compact text index apply merge failed",
             )) return;
         }
+    }
+
+    // An unpublished backfill owns its inputs exclusively. A large term
+    // dictionary can exceed the synchronous estimate even for two inputs.
+    // Enforce the ordinary slice ceiling on live task allocations instead,
+    // including external reader costs during publication. No oversized grant.
+    fn streamBackfillPair(self: *IndexManager, index: *persistent_mod.PersistentIndex, snap: *index_mod.IndexSnapshot, pair: [2]usize) !void {
+        const manager = self.resource_manager orelse return error.ResourceBudgetExceeded;
+        if (!index.supportsFileBackedSegmentArtifacts()) return error.ResourceBudgetExceeded;
+        const limit = manager.sliceStats(.text_merge_buffers).hard_limit_bytes;
+        if (limit < 8 * 1024 * 1024) return error.ResourceBudgetExceeded;
+        const reservation = try manager.reserve(.text_merge_buffers, limit);
+        var task = try self.initTextMergeTask("backfill", index, snap, &pair, reservation);
+        defer task.deinit(self.alloc);
+        var result = try executeTextMergeTask(self.alloc, &task);
+        defer result.deinit(self.alloc);
+        const ids = [2]u64{ task.source[0].id, task.source[1].id };
+        if (result.segments.len != 0) return error.ResourceBudgetExceeded;
+        const external = estimateTextMergePublicationExternalBytes(index, &task, &result) catch |err| return task.deletion_state.allocationError(err);
+        const charge = try task.deletion_state.budget.chargeExternal(external);
+        defer task.deletion_state.budget.releaseExternal(charge);
+        const prepared = result.prepared_segments;
+        result.prepared_segments = &.{};
+        result.prepared_owner = null;
+        const applied = index.replaceSegmentsIfActiveManyPreparedWithDeletesAndScratch(
+            task.mergeAllocator(),
+            &ids,
+            prepared,
+            null,
+        ) catch |err| return task.deletion_state.allocationError(err);
+        if (!applied or index.snapshot().segments.len >= snap.segments.len) return error.ResourceBudgetExceeded;
     }
 
     pub fn beginTextMergeTask(self: *IndexManager) !?TextMergeTask {
@@ -28183,6 +28825,8 @@ pub const IndexManager = struct {
     }
 
     pub fn executeTextMergeTask(alloc: Allocator, task: *const TextMergeTask) !TextMergeResult {
+        const maintenance_io = @import("../../benchmark_device_io.zig").Maintenance.begin(.text_merge);
+        defer if (maintenance_io) |trace| trace.finish();
         const started_ns = platform_time.monotonicNs();
         defer task.discardSourceCleanPages();
         logTextMergeTaskMemory("before", task, 0);
@@ -28489,7 +29133,7 @@ pub const IndexManager = struct {
             retire_task = false;
             return error.TextMergePublicationLookupRequired;
         }
-        const publication_external_bytes = estimateTextMergePublicationExternalBytes(entry, task, result) catch |err| {
+        const publication_external_bytes = estimateTextMergePublicationExternalBytes(&entry.persistent, task, result) catch |err| {
             return task.deletion_state.allocationError(err);
         };
         const publication_external_charge = try task.deletion_state.budget.chargeExternal(publication_external_bytes);
@@ -28555,11 +29199,19 @@ pub const IndexManager = struct {
         } else blk: {
             const segments = result.segments;
             result.segments = &.{};
+            var transfer: persistent_mod.PersistentIndex.MergeTransfer = .{ .backing = task.deletion_state.budget.backing };
+            defer {
+                task.deletion_state.budget.releaseTaskBytes(transfer.consumed);
+                if (memoryAttributionEnabled()) {
+                    std.log.info("antfly_bench_text_merge_transfer consumed_bytes={d}", .{transfer.consumed});
+                }
+            }
             break :blk entry.persistent.replaceSegmentsIfActiveManyOwnedWithDeletesAndScratchProfiled(
                 task.mergeAllocator(),
                 old_ids,
                 segments,
                 publication_deletes.bitmaps,
+                &transfer,
                 result.publication_profile,
             ) catch |err| switch (err) {
                 error.EmptySegment => try removeMergeInputs(entry, old_ids, &scope_changed),
@@ -28598,6 +29250,7 @@ pub const IndexManager = struct {
             index_apply_locked = false;
         }
 
+        if (scope_changed) self.text_merge_scheduler.skipped_stale_merges += 1;
         switch (refresh) {
             .current => if (applied and !try self.textIndexNeedsMerge(&entry.persistent, activeTextMergePolicy())) {
                 TextMergeScheduler.noteComplete(entry);
@@ -28658,11 +29311,13 @@ pub const IndexManager = struct {
         const now_ns = platform_time.monotonicNs();
         // The requests this refresh answers: those made before it reads the tip.
         const covers = entry.tip_refresh_requested.load(.acquire);
-        // From the changed records when their history is complete; the
-        // tip is read whole only when it is not.
+        // The feed can exclude commits with this handle's origin. Once
+        // publication has contradicted our view, an empty delta cannot
+        // establish that the same inputs are safe to schedule again.
         if (entry.persistent.prepareRefreshFromChanges()) |maybe_changes| changes: {
             var changes = maybe_changes orelse break :changes;
             defer changes.deinit(entry.persistent.alloc);
+            if (changes.delta == null) break :changes;
             if (builtin.is_test) if (test_after_tip_refresh_prepared) |hook| hook(entry);
             if (!entry.apply_mutex.tryLock()) {
                 entry.merge_retry_after_ns.store(now_ns +| text_merge_refresh_deferred_retry_ns, .release);
@@ -28807,6 +29462,232 @@ pub const IndexManager = struct {
         if (self.textIndexEntry(task.index_name)) |entry| entry.detachMergeDeletionState(task.deletion_state);
     }
 
+    // Only the build step runs concurrently. Planning, publication, cursor
+    // commits and scheduler bookkeeping stay on the private owner. Never
+    // transfer a pointer to an inline index beyond its repair slice.
+    const TextRepairMergeLane = struct {
+        manager: *IndexManager,
+        entry: *TextIndex,
+        task: ?TextMergeTask = null,
+        future: ?std.Io.Future(anyerror!TextMergeResult) = null,
+        handoff: bool = false,
+        progressed: bool = false,
+        done: std.atomic.Value(bool) = .init(false),
+        loaded_cap: bool = false,
+        cap: u32 = std.math.maxInt(u32),
+
+        const Outcome = enum { applied, narrowed, deferred };
+        const cap_key = persistent_mod.meta_repair_merge_width;
+        const optional_input_bytes = 8 * 1024 * 1024;
+
+        fn count(lane: *const TextRepairMergeLane) usize {
+            return lane.entry.persistent.snapshot().segments.len;
+        }
+
+        fn limit(lane: *const TextRepairMergeLane) usize {
+            const retained = lane.manager.text_repair_segment_limit;
+            // A low watermark of zero or one must not rewrite the growing
+            // corpus for every page. Allow one tier until final handoff.
+            return if (lane.handoff) retained else @max(retained, activeTextMergePolicy().max_segments_per_tier);
+        }
+
+        fn required(lane: *const TextRepairMergeLane) bool {
+            return lane.count() > lane.limit();
+        }
+
+        fn loadCap(lane: *TextRepairMergeLane) !void {
+            if (lane.loaded_cap) return;
+            const alloc = lane.manager.alloc;
+            if (try lane.entry.persistent.readGenerationMetadataAlloc(alloc, cap_key)) |bytes| {
+                defer alloc.free(bytes);
+                if (bytes.len == 4) {
+                    const width = std.mem.readInt(u32, bytes[0..4], .little);
+                    if (width >= 2) lane.cap = width;
+                }
+            }
+            lane.loaded_cap = true;
+        }
+
+        fn narrow(lane: *TextRepairMergeLane, width: usize) !Outcome {
+            if (width <= 2) return .deferred;
+            // A memory-denied plan must not return at its original width
+            // when a deadline closes the candidate before the next attempt.
+            const next: u32 = @intCast(@max(2, width / 2));
+            if (next >= lane.cap) return .deferred;
+            var bytes: [4]u8 = undefined;
+            std.mem.writeInt(u32, &bytes, next, .little);
+            try lane.entry.persistent.writeGenerationMetadata(cap_key, &bytes);
+            try lane.entry.persistent.sync(true);
+            lane.cap = next;
+            return .narrowed;
+        }
+
+        fn optionalAllowed(lane: *const TextRepairMergeLane) bool {
+            if (lane.manager.resource_manager) |resources| {
+                if (resources.maintenancePressure() != .idle) return false;
+            }
+            return !lane.manager.shouldDeferTextMergeForResourcePressure();
+        }
+
+        fn plan(lane: *TextRepairMergeLane) !?TextMergeTask {
+            const manager = lane.manager;
+            const entry = lane.entry;
+            if (lane.count() < 2) return null;
+            const mandatory = lane.required();
+            var policy = activeTextMergePolicy();
+            if (!mandatory) {
+                if (lane.count() <= policy.max_segments_per_tier or !lane.optionalAllowed()) return null;
+                // Compare actual input bytes and skew instead of treating a
+                // small growing output as equal to each new page. A normal
+                // build must not force a large rewrite for optional work.
+                policy.max_segment_size = @min(policy.max_segment_size, optional_input_bytes);
+                policy.floor_segment_size = 1;
+            } else {
+                policy.max_segments_per_tier = @intCast(@min(policy.max_segments_per_tier, lane.limit()));
+            }
+            try lane.loadCap();
+            policy.max_merge_at_once = @min(policy.max_merge_at_once, lane.cap);
+            const snap = entry.persistent.acquireSnapshot();
+            defer snap.release();
+            const planned = (try text_index_maintenance.planPolicyMergeAlloc(manager.alloc, snap, policy)) orelse blk: {
+                if (!mandatory) return null;
+                // A skewed pair is preferable to stalling activation forever.
+                break :blk try text_index_maintenance.planForceCompactAlloc(manager.alloc, snap, 2);
+            };
+            defer manager.alloc.free(planned);
+            if (planned.len < 2) return null;
+            return try manager.admitTextMergePlan(entry, snap, planned, if (mandatory) .required_repair else .tiered);
+        }
+
+        fn build(lane: *TextRepairMergeLane) anyerror!TextMergeResult {
+            defer lane.done.store(true, .release);
+            if (builtin.is_test) {
+                const width = lane.task.?.merge_indices.len;
+                lane.manager.test_repair_max_attempt = @max(lane.manager.test_repair_max_attempt, width);
+                if (width > lane.manager.test_repair_max_inputs) return error.ResourceBudgetExceeded;
+            }
+            return executeTextMergeTask(lane.manager.alloc, &lane.task.?);
+        }
+
+        fn start(lane: *TextRepairMergeLane) !bool {
+            std.debug.assert(lane.task == null);
+            lane.task = (lane.plan() catch |err| {
+                if (err != error.ResourceBudgetExceeded and err != error.PersistentDescriptorAdmissionExhausted and !isTextMergeContention(err)) return err;
+                lane.manager.text_merge_scheduler.deferred_for_pressure += 1;
+                return false;
+            }) orelse return false;
+            lane.done.store(false, .release);
+            // Mandatory work must complete before the owner can advance.
+            // Don't spend an executor slot just to await it immediately.
+            if (lane.required()) return true;
+            if (comptime builtin.os.tag != .freestanding) {
+                if (lane.manager.io) |io| {
+                    lane.future = io.concurrent(build, .{lane}) catch null;
+                }
+            }
+            if (lane.future == null) {
+                lane.discard();
+                return false;
+            }
+            return true;
+        }
+
+        fn discard(lane: *TextRepairMergeLane) void {
+            const task = if (lane.task) |*active| active else return;
+            if (lane.future) |*future| {
+                if (future.await(lane.manager.io.?)) |built| {
+                    var result = built;
+                    result.deinit(lane.manager.alloc);
+                } else |_| {}
+                lane.future = null;
+            }
+            lane.manager.cancelTextMergeTask(task);
+            task.deinit(lane.manager.alloc);
+            lane.task = null;
+        }
+
+        fn failed(lane: *TextRepairMergeLane, err: anyerror) !Outcome {
+            const task = &lane.task.?;
+            lane.manager.cancelTextMergeTask(task);
+            if (err == error.ResourceBudgetExceeded) return lane.narrow(task.merge_indices.len);
+            if (err == error.PersistentDescriptorAdmissionExhausted or isTextMergeContention(err)) return .deferred;
+            return err;
+        }
+
+        fn finish(lane: *TextRepairMergeLane) !Outcome {
+            const task = &lane.task.?;
+            const manager = lane.manager;
+            defer {
+                task.deinit(manager.alloc);
+                lane.task = null;
+            }
+            const work = if (lane.future) |*future| future.await(manager.io.?) else lane.build();
+            lane.future = null;
+            var result = work catch |err| return lane.failed(err);
+            defer result.deinit(manager.alloc);
+            const before = lane.count();
+            while (true) {
+                const applied = manager.finishTextMergeTask(task, &result) catch |err| {
+                    if (err != error.TextMergePublicationLookupRequired) return lane.failed(err);
+                    prepareTextMergeTaskPublicationLookup(task, &result) catch |lookup_err| return lane.failed(lookup_err);
+                    continue;
+                };
+                return if (applied and lane.count() < before) .applied else .deferred;
+            }
+        }
+
+        // False pauses scan admission at the last durable page. When the
+        // required merge cannot advance, adding another page would grow the
+        // backlog without bound. Optional work never stalls a producer.
+        fn service(lane: *TextRepairMergeLane, closing: bool, options: types.ArtifactRepairRunOptions) !bool {
+            if (lane.task != null) {
+                if (!closing and !lane.required() and !lane.done.load(.acquire)) return true;
+                try checkRepairCancelled(options.cancel_check);
+                const outcome = try lane.finish();
+                if (outcome != .applied) return !lane.required();
+            }
+            if (closing) return true;
+            if (lane.required()) return lane.drainRequired(options);
+            if (lane.count() <= activeTextMergePolicy().max_segments_per_tier or !lane.optionalAllowed()) return true;
+            try checkRepairCancelled(options.cancel_check);
+            if (options.capacity_check) |check| try check.boundary();
+            _ = try lane.start();
+            return true;
+        }
+
+        // A page or replay window can split at several build-memory
+        // boundaries. One successful pair merge need not cover that debt.
+        fn drainRequired(lane: *TextRepairMergeLane, options: types.ArtifactRepairRunOptions) !bool {
+            while (lane.required()) {
+                try checkRepairCancelled(options.cancel_check);
+                if (options.capacity_check) |admission| try admission.boundary();
+                if (!try lane.start()) return false;
+                if (try lane.finish() == .deferred) return false;
+                lane.progressed = true;
+                // Once handoff is ready, continue to the separately bounded
+                // activation fence. Yielding here could let each new replay
+                // window recreate the same debt before activation.
+                if (lane.handoff and !lane.required()) break;
+                if (options.yield_check) |check| if (check.requested()) return false;
+            }
+            return true;
+        }
+    };
+
+    pub const TextRepairHandoff = enum { ready, progressed, deferred };
+
+    /// Drain only outside the serving barrier. A reduced
+    /// width is durable progress even if the segment count has not moved yet.
+    pub fn drainTextRepairSegments(self: *IndexManager, name: []const u8, options: types.ArtifactRepairRunOptions, phase: enum { replay, handoff }) !TextRepairHandoff {
+        const entry = self.textIndexEntry(name) orelse return error.IndexNotFound;
+        var lane = TextRepairMergeLane{ .manager = self, .entry = entry, .handoff = phase == .handoff };
+        defer lane.discard();
+        const ready = try lane.drainRequired(options);
+        if (lane.progressed) try entry.persistent.sync(true);
+        if (ready) return .ready;
+        return if (lane.progressed) .progressed else .deferred;
+    }
+
     fn beginTextMergeTaskForEntry(self: *IndexManager, entry: *TextIndex) !?TextMergeTask {
         return self.beginTextMergeTaskForEntryWithPressure(entry, 0, false);
     }
@@ -28933,6 +29814,22 @@ pub const IndexManager = struct {
         if (planned.len < 2) return null;
         if (level0_plan == null) write_stage_profile.count(.merge_plan_tiered, planned.len);
 
+        return try self.admitTextMergePlan(entry, snap, planned, .tiered);
+    }
+
+    fn smallestRepairPair(snap: *const index_mod.IndexSnapshot) [2]usize {
+        const segments = snap.segments;
+        var pair: [2]usize = .{ 0, 1 };
+        if (segments[0].data.len() > segments[1].data.len()) std.mem.swap(usize, &pair[0], &pair[1]);
+        for (2..segments.len) |i| {
+            if (segments[i].data.len() >= segments[pair[1]].data.len()) continue;
+            pair[1] = i;
+            if (segments[i].data.len() < segments[pair[0]].data.len()) std.mem.swap(usize, &pair[0], &pair[1]);
+        }
+        return pair;
+    }
+
+    fn admitTextMergePlan(self: *IndexManager, entry: *TextIndex, snap: *index_mod.IndexSnapshot, planned: []const usize, mode: enum { tiered, required_repair }) !TextMergeTask {
         // The tier policy optimizes write amplification by selecting a wider
         // group, but that group may exceed the merge-buffer slice even though
         // a smaller merge can make forward progress. Adapt admission down to
@@ -28949,6 +29846,12 @@ pub const IndexManager = struct {
         var admitted_len = @min(planned.len, @as(usize, entry.merge_segment_cap.load(.acquire)));
         if (admitted_len < 2) admitted_len = @min(planned.len, 2);
         var task = while (true) {
+            // Tier skew and deletion scoring can skip the smallest input.
+            // At minimum width a private owner has no narrower retry left.
+            if (admitted_len == 2 and mode == .required_repair) {
+                const pair = smallestRepairPair(snap);
+                break try self.copyTextMergeTask(entry.config.name, &entry.persistent, snap, &pair);
+            }
             break self.copyTextMergeTask(entry.config.name, &entry.persistent, snap, planned[0..admitted_len]) catch |err| switch (err) {
                 error.ResourceBudgetExceeded => {
                     if (admitted_len == 2) return err;
@@ -28970,11 +29873,15 @@ pub const IndexManager = struct {
     }
 
     fn copyTextMergeTask(self: *IndexManager, index_name: []const u8, persistent: *persistent_mod.PersistentIndex, snap: *index_mod.IndexSnapshot, planned: []const usize) !TextMergeTask {
+        const reservation = try self.reserveTextMergeBuffers(persistent, snap, planned, .bounded_task);
+        return self.initTextMergeTask(index_name, persistent, snap, planned, reservation);
+    }
+
+    fn initTextMergeTask(self: *IndexManager, index_name: []const u8, persistent: *persistent_mod.PersistentIndex, snap: *index_mod.IndexSnapshot, planned: []const usize, reservation: ?resource_manager_mod.Reservation) !TextMergeTask {
+        var buffer_reservation = reservation;
+        errdefer if (buffer_reservation) |*held| held.release();
         const owned_index_name = try self.alloc.dupe(u8, index_name);
         errdefer self.alloc.free(owned_index_name);
-
-        var buffer_reservation = try self.reserveTextMergeBuffers(persistent, snap, planned, .bounded_task);
-        errdefer if (buffer_reservation) |*reservation| reservation.release();
 
         const deletion_state = try TextMergeDeletionState.create(self.alloc, &buffer_reservation, planned.len);
         deletion_state.preparation_io = self.checkpointIo();
@@ -29030,7 +29937,7 @@ pub const IndexManager = struct {
         var deletion_tracking_bytes: u64 = 0;
         var merge_working_set_bytes: u64 = 8 * 1024 * 1024;
         const file_backed_merge = persistent.supportsFileBackedSegmentArtifacts();
-        const native_scratch = file_backed_merge and persistent.io != null and persistent.privateScratchDirectory(".") != null;
+        const native_scratch = file_backed_merge and persistent.mergeScratch() != null;
         for (planned) |seg_idx| {
             const seg = &snap.segments[seg_idx];
             source_bytes = std.math.add(u64, source_bytes, @as(u64, @intCast(seg.data.len()))) catch return error.ResourceBudgetExceeded;
@@ -29092,7 +29999,7 @@ pub const IndexManager = struct {
     }
 
     fn estimateTextMergePublicationExternalBytes(
-        entry: *TextIndex,
+        persistent: *persistent_mod.PersistentIndex,
         task: *const TextMergeTask,
         result: *const TextMergeResult,
     ) !u64 {
@@ -29109,7 +30016,7 @@ pub const IndexManager = struct {
             result.prepared_segments.len
         else
             result.segments.len;
-        const current = entry.persistent.snapshot();
+        const current = persistent.snapshot();
         if (task.source.len > current.segments.len) return error.InvalidSegment;
         const new_segment_count = try addTextMergeEstimate(
             @intCast(current.segments.len - task.source.len),
@@ -29151,8 +30058,8 @@ pub const IndexManager = struct {
             }
         } else {
             for (result.segments) |segment_bytes| {
-                // Heap-backed publication copies task-owned output into the
-                // persistent allocator before releasing the task buffer.
+                // Reserve for a copy even when a native catalog might adopt
+                // the task buffer. Other backends still need both allocations.
                 bytes = try addTextMergeEstimate(bytes, @intCast(segment_bytes.len));
                 bytes = try addTextMergeReaderPublicationEstimate(
                     task.mergeAllocator(),
@@ -29524,38 +30431,104 @@ pub const IndexManager = struct {
         };
     }
 
-    fn ensureDetachedIndexCapacity(self: *IndexManager, entry: DetachedIndex) !void {
-        switch (entry) {
-            .full_text => try self.text_indexes.ensureUnusedCapacity(self.alloc, 1),
-            .dense_vector => try self.dense_indexes.ensureUnusedCapacity(self.alloc, 1),
-            .sparse_vector => try self.sparse_indexes.ensureUnusedCapacity(self.alloc, 1),
-            .graph => {
-                self.waitForGraphMetricSchedulePins();
-                try self.graph_indexes.ensureUnusedCapacity(self.alloc, 1);
+    fn indexList(self: *IndexManager, comptime kind: types.IndexKind) *std.ArrayListUnmanaged(@FieldType(OpenedIndex, @tagName(kind))) {
+        return switch (kind) {
+            .full_text => &self.text_indexes,
+            .dense_vector => &self.dense_indexes,
+            .sparse_vector => &self.sparse_indexes,
+            .graph => &self.graph_indexes,
+            .algebraic => &self.algebraic_indexes,
+        };
+    }
+
+    fn liveIndexPosition(self: *IndexManager, cfg: types.IndexConfig) ?usize {
+        switch (cfg.kind) {
+            inline else => |kind| for (self.indexList(kind).items, 0..) |*entry, i| {
+                if (std.mem.eql(u8, entry.config.name, cfg.name)) return i;
             },
-            .algebraic => try self.algebraic_indexes.ensureUnusedCapacity(self.alloc, 1),
+        }
+        return null;
+    }
+
+    /// Called only after the catalog transaction commits, with the old
+    /// runtime and status list still installed. A failed DDL changes nothing.
+    fn accountForCatalogRemoval(self: *IndexManager, name: []const u8) void {
+        if (self.failed_index_loads.count() == 0) return;
+        const cfg = self.get(name) orelse return;
+        const live = self.liveIndexPosition(cfg.*);
+        var position = live orelse if (self.failed_index_loads.getPtr(name)) |record| record.catalog_position else return;
+        for (self.status_only_index_configs) |other| {
+            if (other.kind != cfg.kind) continue;
+            const failure = self.failed_index_loads.getPtr(other.name) orelse continue;
+            if (failure.catalog_position > position) {
+                failure.catalog_position -= 1;
+            } else if (live != null) {
+                position += 1;
+            }
         }
     }
 
-    fn appendDetachedIndexAssumeCapacity(self: *IndexManager, entry: *DetachedIndex) void {
-        switch (entry.*) {
-            .full_text => |index| {
-                self.text_indexes.appendAssumeCapacity(index);
-                if (index.compaction_pending.load(.acquire)) TextMergeScheduler.schedule(&self.text_indexes.items[self.text_indexes.items.len - 1]);
-            },
-            .dense_vector => |index_value| {
-                const index = index_value;
-                if (index.vector_loader_context) |ctx| ctx.manager = self;
-                self.dense_indexes.appendAssumeCapacity(index);
-            },
-            .sparse_vector => |index| self.sparse_indexes.appendAssumeCapacity(index),
-            .graph => |index| {
-                self.graph_indexes.appendAssumeCapacity(index);
-                self.notifyGraphMetricConfiguration(index.metric_configs.len != 0);
-            },
-            .algebraic => |index| self.algebraic_indexes.appendAssumeCapacity(index),
+    const ReplacementSlot = struct { position: usize, occupied: bool };
+
+    /// Physical replacement leaves definition order unchanged. A live entry
+    /// keeps its slot even at full capacity. For recovery subtract the still
+    /// unavailable predecessors before committing the active pointer.
+    fn prepareReplacementSlot(self: *IndexManager, cfg: types.IndexConfig, quarantined: bool) !ReplacementSlot {
+        if (cfg.kind == .graph) self.waitForGraphMetricSchedulePins();
+        if (!quarantined) return .{
+            .position = self.liveIndexPosition(cfg) orelse return error.IndexReplacementConfigurationMismatch,
+            .occupied = true,
+        };
+        const failure = self.failed_index_loads.getPtr(cfg.name) orelse return error.IndexReplacementConfigurationMismatch;
+        var position = failure.catalog_position;
+        for (self.status_only_index_configs) |prior| {
+            if (prior.kind != cfg.kind) continue;
+            if (std.mem.eql(u8, prior.name, cfg.name)) break;
+            position = std.math.sub(usize, position, 1) catch return error.IndexReplacementConfigurationMismatch;
         }
-        entry.* = undefined;
+        switch (cfg.kind) {
+            inline else => |kind| {
+                const list = self.indexList(kind);
+                if (position > list.items.len) return error.IndexReplacementConfigurationMismatch;
+                try list.ensureUnusedCapacity(self.alloc, 1);
+            },
+        }
+        return .{ .position = position, .occupied = false };
+    }
+
+    fn insertRecoveredIndex(self: *IndexManager, opened: *OpenedIndex) !void {
+        // Only consumers change during a retry. A previously absent target
+        // must become visible before the next write sees the recovered plan.
+        const becomes_target = !self.hasGeneratedEnrichmentTargets() and try self.openedIndexGenerates(opened);
+        const slot = try self.prepareReplacementSlot(detachedIndexConfig(opened).*, true);
+        const retired = self.installReplacementAssumeCapacity(slot, opened);
+        std.debug.assert(retired == null);
+        if (becomes_target) self.cached_has_generated_enrichment_targets.store(true, .release);
+    }
+
+    fn installReplacementAssumeCapacity(self: *IndexManager, slot: ReplacementSlot, replacement: *DetachedIndex) ?DetachedIndex {
+        defer replacement.* = undefined;
+        switch (replacement.*) {
+            inline else => |*index, kind| {
+                const list = self.indexList(kind);
+                if (slot.occupied) {
+                    self.dropIndexLoadStateNoLock(index.config.name);
+                    std.mem.swap(@TypeOf(index.*), &list.items[slot.position], index);
+                } else {
+                    list.insertAssumeCapacity(slot.position, index.*);
+                }
+                const installed = &list.items[slot.position];
+                switch (kind) {
+                    .full_text => if (installed.compaction_pending.load(.acquire)) TextMergeScheduler.schedule(installed),
+                    .dense_vector => if (installed.vector_loader_context) |ctx| {
+                        ctx.manager = self;
+                    },
+                    .graph => self.notifyGraphMetricConfiguration(installed.metric_configs.len != 0),
+                    else => {},
+                }
+            },
+        }
+        return if (slot.occupied) replacement.* else null;
     }
 
     fn detachInMemoryNoLock(self: *IndexManager, name: []const u8) ?DetachedIndex {
@@ -30902,6 +31875,17 @@ pub const IndexManager = struct {
         return @max(start + 1, end);
     }
 
+    fn textEncoderAllocator(self: *const IndexManager) Allocator {
+        // A private Lite restore can build many large segments in succession.
+        // Return large encoder buffers to the OS between segments. The output
+        // sink and its pinned catalog bytes keep their original owner.
+        if (comptime builtin.link_libc and !builtin.single_threaded and builtin.os.tag != .freestanding) {
+            if (self.restoring_catalog and self.text_main_backend == .native_catalog)
+                return @import("../../lite/restore_allocator.zig").allocator;
+        }
+        return introducer_mod.textBuildScratchAllocator();
+    }
+
     fn indexPreparedTextProjectionSourceDocsWithArena(
         self: *IndexManager,
         arena: std.mem.Allocator,
@@ -31062,8 +32046,9 @@ pub const IndexManager = struct {
                     };
                     // Encoder buffers must return physical storage as fields/chunks finish.
                     // The projection has its own independent input lifetime.
-                    var segment_tracking = PhaseTrackingAllocator.init(introducer_mod.textBuildScratchAllocator(), &segment_alloc_stats);
-                    const segment_alloc = if (detailed_profile_enabled) segment_tracking.allocator() else introducer_mod.textBuildScratchAllocator();
+                    const scratch = self.textEncoderAllocator();
+                    var segment_tracking = PhaseTrackingAllocator.init(scratch, &segment_alloc_stats);
+                    const segment_alloc = if (detailed_profile_enabled) segment_tracking.allocator() else scratch;
                     const runtime_index_sort = if (entry.runtime_schema) |schema| schema.index_sort else &.{};
                     const index_sort = try textIndexSortFieldsForSegmentAlloc(segment_alloc, runtime_index_sort);
                     defer segment_alloc.free(index_sort);
@@ -31505,7 +32490,7 @@ pub const IndexManager = struct {
             });
         }
 
-        try self.applyDenseItemsWithOptions(entry, items.items, replacement_deletes.items, batch_options, all_vector_ids_new, store_txn);
+        try self.applyDenseItemsWithOptions(entry, items.items, replacement_deletes.items, batch_options, all_vector_ids_new, store_txn, .{});
         try self.commitDenseVectorMappingsWithRollback(&store_batch, store_txn, entry, entry.config.name, pending_mappings.items);
     }
 
@@ -32645,6 +33630,43 @@ pub const IndexManager = struct {
         });
     }
 
+    /// Called under the per-index replay guard. Sequence debt is only a
+    /// scheduling hint. Never use it to advance the searchable frontier.
+    pub fn applyDenseEmbeddingReplay(
+        self: *IndexManager,
+        store: *docstore_mod.DocStore,
+        index_name: []const u8,
+        writes: []const mapper.DenseEmbeddingWrite,
+        batch_options: StoreBatchOptions,
+        through: u64,
+        durable: u64,
+    ) !void {
+        return self.applyDenseReplayRecord(store, index_name, writes, batch_options, through, durable, @import("../../dense_perf_experiments.zig").stableHbcReplay());
+    }
+
+    fn applyDenseReplayRecord(
+        self: *IndexManager,
+        store: *docstore_mod.DocStore,
+        index_name: []const u8,
+        writes: []const mapper.DenseEmbeddingWrite,
+        batch_options: StoreBatchOptions,
+        through: u64,
+        durable: u64,
+        stable: bool,
+    ) !void {
+        const entry = self.denseIndex(index_name) orelse return error.IndexNotFound;
+        const eligible = entry.external and entry.index.leann == null and batch_options.mode == .bulk_ingest;
+        if (writes.len == 0) {
+            if (eligible and !stable) _ = entry.run_policy.attachReplay(durable, through, 0, entry.index.config.leaf_size);
+            return;
+        }
+        try self.applyDenseEmbeddingWritesEntry(store, entry, writes, batch_options, null, if (eligible) .{
+            .durable = durable,
+            .through = through,
+            .stable = stable,
+        } else null);
+    }
+
     fn applyDenseEmbeddingWritesEntry(
         self: *IndexManager,
         store: *docstore_mod.DocStore,
@@ -32652,6 +33674,7 @@ pub const IndexManager = struct {
         writes: []const mapper.DenseEmbeddingWrite,
         batch_options: StoreBatchOptions,
         recovery_session: ?*LeannRecoverySession,
+        replay: ?struct { durable: u64, through: u64, stable: bool },
     ) !void {
         const timed = benchMetricsEnabled();
         const prepare_started = if (timed) platform_time.monotonicNs() else 0;
@@ -33034,6 +34057,20 @@ pub const IndexManager = struct {
             });
         }
 
+        // Only distinct additions can fill replay leaves. Observe empty
+        // windows too so the last window can end a catch-up period.
+        // A failed apply must leave the same decision available on retry.
+        const previous_policy = if (replay != null) entry.run_policy else null;
+        errdefer if (previous_policy) |policy| {
+            entry.run_policy = policy;
+        };
+        const attach = if (replay) |window| decision: {
+            if (window.stable) {
+                break :decision @import("antfly_vectorindex").hbc_segments.Policy.attachRecord(window.durable, window.through, new_items.items.len, entry.index.config.leaf_size);
+            }
+            break :decision entry.run_policy.attachReplay(window.durable, window.through, new_items.items.len, entry.index.config.leaf_size);
+        } else false;
+
         if (items.items.items.len == 0) {
             if (replacement_deletes.items.len > 0) {
                 try entry.index.batchApplyOptions(
@@ -33066,10 +34103,13 @@ pub const IndexManager = struct {
             logBenchHbcWrite(self.alloc, "explicit_empty_batch_insert", entry, items.items.items.len, batch_options, all_vector_ids_new, before_stats, before_profile, before_lsm_stats, started);
         } else {
             if (new_items.items.len > 0) {
-                try self.applyDenseItemsWithOptions(entry, new_items.items, &.{}, batch_options, true, store_txn);
+                try self.applyDenseItemsWithOptions(entry, new_items.items, &.{}, batch_options, true, store_txn, .{
+                    .attach = attach,
+                    .stable = if (replay) |window| window.stable else false,
+                });
             }
             if (existing_items.items.len > 0 or replacement_deletes.items.len > 0) {
-                try self.applyDenseItemsWithOptions(entry, existing_items.items, replacement_deletes.items, batch_options, false, store_txn);
+                try self.applyDenseItemsWithOptions(entry, existing_items.items, replacement_deletes.items, batch_options, false, store_txn, .{});
             }
         }
         try self.commitDenseVectorMappingsWithRollback(&store_batch, store_txn, entry, entry.config.name, pending_mappings.items);
@@ -33394,16 +34434,6 @@ pub const IndexManager = struct {
         return true;
     }
 
-    fn commitDenseVectorMappingsTxn(self: *IndexManager, txn: anytype, index_name: []const u8, pending: []const PendingDenseVectorMapping) !void {
-        for (pending) |mapping| {
-            if (mapping.ordinal) |ordinal| {
-                try self.writeDenseVectorMappingTxnWithOrdinal(txn, index_name, mapping.doc_key, mapping.vector_id, mapping.vector_fingerprint, ordinal);
-            } else {
-                try self.writeDenseVectorMappingTxn(txn, index_name, mapping.doc_key, mapping.parent_doc_key, mapping.vector_id, mapping.vector_fingerprint);
-            }
-        }
-    }
-
     const DenseReplayKey = struct {
         index_name: []const u8,
         doc_key: []const u8,
@@ -33473,15 +34503,17 @@ pub const IndexManager = struct {
         txn: anytype,
         entry: *DenseIndex,
         index_name: []const u8,
-        pending: []const PendingDenseVectorMapping,
+        pending: []PendingDenseVectorMapping,
     ) !void {
         errdefer self.rollbackPendingDenseVectors(entry, pending);
-        const cache_updates = if (!entry.memberBacked() and entry.embedding_names.len == 0)
-            try self.collectDenseOrdinalVectorCacheUpdatesTxn(self.alloc, txn, pending)
-        else
-            &.{};
-        defer self.alloc.free(cache_updates);
-        try self.commitDenseVectorMappingsTxn(txn, index_name, pending);
+        // Resolve each identity once. Keep the proof on the pending row
+        // through commit so publication needs no second lookup or buffer.
+        for (pending) |*mapping| {
+            if (mapping.ordinal == null) {
+                mapping.ordinal = try doc_identity.lookupOrdinalTxn(self.alloc, txn, mapping.parent_doc_key orelse mapping.doc_key);
+            }
+            try self.writeDenseVectorMappingTxnOptionalOrdinal(txn, index_name, mapping.doc_key, mapping.vector_id, mapping.vector_fingerprint, mapping.ordinal);
+        }
         const trace_scope = wal_trace.scope(.hbc_metadata_commit);
         defer trace_scope.end();
         batch.commit() catch |err| {
@@ -33490,43 +34522,35 @@ pub const IndexManager = struct {
             }
             return err;
         };
-        applyDenseOrdinalVectorCacheUpdates(self.alloc, entry, cache_updates);
-    }
-
-    fn collectDenseOrdinalVectorCacheUpdatesTxn(
-        self: *IndexManager,
-        alloc: Allocator,
-        txn: anytype,
-        pending: []const PendingDenseVectorMapping,
-    ) ![]DenseOrdinalVectorCacheUpdate {
-        const mutable_txn = txn;
-        var updates = std.ArrayListUnmanaged(DenseOrdinalVectorCacheUpdate).empty;
-        errdefer updates.deinit(alloc);
-        for (pending) |mapping| {
-            const ordinal = mapping.ordinal orelse blk: {
-                const ordinal_doc_key = mapping.parent_doc_key orelse mapping.doc_key;
-                break :blk (try doc_identity.lookupOrdinalTxn(self.alloc, mutable_txn, ordinal_doc_key)) orelse continue;
-            };
-            try updates.append(alloc, .{
-                .ordinal = ordinal,
-                .vector_id = mapping.vector_id,
-            });
-        }
-        return try updates.toOwnedSlice(alloc);
+        if (!entry.memberBacked() and entry.embedding_names.len == 0)
+            applyDenseOrdinalVectorCacheUpdates(self.alloc, entry, pending);
     }
 
     fn applyDenseOrdinalVectorCacheUpdates(
         alloc: Allocator,
         entry: *DenseIndex,
-        updates: []const DenseOrdinalVectorCacheUpdate,
+        updates: []const PendingDenseVectorMapping,
     ) void {
         if (updates.len == 0) return;
+        if (!entry.ordinal_vector_ids.enabled() and !entry.vector_ordinals.enabled()) {
+            // A prepared filter still needs the mapping revision. With
+            // admission disabled, there are no table mutations to guard.
+            for (updates) |*update| {
+                if (update.ordinal == null) continue;
+                entry.ordinal_vector_ids.invalidate();
+                entry.vector_ordinals.invalidate();
+                break;
+            }
+            return;
+        }
         publish: {
             var forward: u16 = 0;
-            for (updates) |update| {
-                forward |= @TypeOf(entry.ordinal_vector_ids).stripeBit(update.ordinal);
+            for (updates) |*update| {
+                const ordinal = update.ordinal orelse continue;
+                forward |= @TypeOf(entry.ordinal_vector_ids).stripeBit(ordinal);
                 if (forward == 0xffff) break;
             }
+            if (forward == 0) return;
             entry.ordinal_vector_ids.lockMask(forward, true);
             defer entry.ordinal_vector_ids.unlockMask(forward, true);
             const reverse = &entry.vector_ordinals.stripes[0];
@@ -33534,14 +34558,18 @@ pub const IndexManager = struct {
             defer reverse.gate.unlockExclusive();
             entry.ordinal_vector_ids.invalidate();
             entry.vector_ordinals.invalidate();
-            for (updates) |update| {
-                entry.ordinal_vector_ids.stripe(update.ordinal).values.put(alloc, update.ordinal, update.vector_id) catch break;
-                reverse.values.put(alloc, update.vector_id, update.ordinal) catch break;
+            var refused_forward: u16 = 0;
+            var refused_reverse: u16 = 0;
+            for (updates) |*update| {
+                const ordinal = update.ordinal orelse continue;
+                entry.ordinal_vector_ids.putBatchLocked(alloc, ordinal, update.vector_id, &refused_forward) catch break;
+                entry.vector_ordinals.putBatchLocked(alloc, update.vector_id, ordinal, &refused_reverse) catch break;
             } else break :publish;
             // The transaction committed. Invalidate every affected key before
             // releasing either direction, including entries after the failure.
-            for (updates) |update| {
-                _ = entry.ordinal_vector_ids.stripe(update.ordinal).values.remove(update.ordinal);
+            for (updates) |*update| {
+                const ordinal = update.ordinal orelse continue;
+                _ = entry.ordinal_vector_ids.stripe(ordinal).values.remove(ordinal);
                 _ = reverse.values.remove(update.vector_id);
             }
             return;
@@ -33565,7 +34593,7 @@ pub const IndexManager = struct {
         batch_options: StoreBatchOptions,
         all_vector_ids_new: bool,
     ) !void {
-        try self.applyDenseItemsWithOptions(entry, items, &.{}, batch_options, all_vector_ids_new, null);
+        try self.applyDenseItemsWithOptions(entry, items, &.{}, batch_options, all_vector_ids_new, null, .{});
     }
 
     fn applyDenseItemsWithOptions(
@@ -33576,6 +34604,7 @@ pub const IndexManager = struct {
         batch_options: StoreBatchOptions,
         all_vector_ids_new: bool,
         primary_store_txn: ?docstore_mod.DocStore.Batch.BatchTxn,
+        placement: struct { attach: bool = false, stable: bool = false },
     ) !void {
         if (items.len == 0 and deletes.len == 0) return;
         const before_stats = entry.index.stats();
@@ -33626,11 +34655,12 @@ pub const IndexManager = struct {
             logBenchHbcWrite(self.alloc, "bulk_build", entry, items.len, batch_options, all_vector_ids_new, before_stats, before_profile, before_lsm_stats, started);
             return;
         }
-        try entry.index.batchApplyOptions(
-            items,
-            deletes,
-            denseHbcBatchOptions(batch_options, all_vector_ids_new, entry.index.hasExternalVectorLoader()),
-        );
+        var opts = denseHbcBatchOptions(batch_options, all_vector_ids_new, entry.index.hasExternalVectorLoader());
+        opts.append_replay_subtree = placement.attach and deletes.len == 0 and all_vector_ids_new;
+        // A checkpoint can make a clean quantized prefix available between
+        // two records. Stable placement must take the same path either way.
+        opts.exact_split_routing = placement.stable;
+        try entry.index.batchApplyOptions(items, deletes, opts);
         logBenchHbcWrite(self.alloc, "batch_apply", entry, items.len, batch_options, all_vector_ids_new, before_stats, before_profile, before_lsm_stats, started);
     }
 
@@ -33812,24 +34842,7 @@ pub const IndexManager = struct {
         return enabled;
     }
 
-    fn memoryAttributionEnabled() bool {
-        const cached = bench_memory_attribution_cache.load(.monotonic);
-        if (cached != 0) return cached == 2;
-        if (comptime builtin.os.tag == .freestanding) {
-            bench_memory_attribution_cache.store(1, .monotonic);
-            return false;
-        }
-        const raw_z = getenv("ANTFLY_BENCH_MEMORY_ATTRIBUTION") orelse {
-            bench_memory_attribution_cache.store(1, .monotonic);
-            return false;
-        };
-        const raw = std.mem.span(raw_z);
-        const enabled = !(std.mem.eql(u8, raw, "0") or
-            std.ascii.eqlIgnoreCase(raw, "false") or
-            std.ascii.eqlIgnoreCase(raw, "no"));
-        bench_memory_attribution_cache.store(if (enabled) 2 else 1, .monotonic);
-        return enabled;
-    }
+    const memoryAttributionEnabled = hbc_mod.memoryAttributionEnabled;
 
     fn memoryAttributionSampleDue() bool {
         if (!memoryAttributionEnabled()) return false;
@@ -34097,6 +35110,12 @@ pub const IndexManager = struct {
         if (!benchMetricsEnabled()) return;
         const after_stats = entry.index.stats();
         const after_profile = entry.index.getWriteProfile();
+        if (after_profile.appended_run_count > before_profile.appended_run_count) {
+            logDenseBenchmark("antfly_bench_replay_subtrees runs={d} rows={d}", .{
+                after_profile.appended_run_count - before_profile.appended_run_count,
+                after_profile.appended_run_rows -| before_profile.appended_run_rows,
+            });
+        }
         const after_lsm_stats = entry.index.snapshotLsmWriteStats();
         const after_lsm_maintenance = entry.index.snapshotLsmMaintenanceStats();
         const hbc_options = denseHbcBatchOptions(batch_options, all_vector_ids_new, entry.index.hasExternalVectorLoader());
@@ -34479,7 +35498,9 @@ pub const IndexManager = struct {
             !vectorBlockGenerationExactAtSequence(generation, base)) return error.NotFound;
         const key = try denseVectorArtifactKeyForMetadataAlloc(manager.alloc, entry, metadata);
         defer manager.alloc.free(key);
-        const found = try generation.opened.get(key, base, null);
+        var read_buffer: vector_block_store_mod.ExactReadBuffer = .{};
+        defer read_buffer.deinit(manager.alloc);
+        const found = try read_buffer.get(&generation.opened, manager.alloc, key, vector_block_mod.keyHash(key), base, null);
         const value = switch (found) {
             .vector => |value| value,
             .missing, .tombstone => return error.NotFound,
@@ -34940,6 +35961,8 @@ pub const IndexManager = struct {
             const shard_count = generation.opened.store.manifest.?.shard_count;
             std.mem.sort(DenseArtifactReadKey, artifact_reads[0..key_count], shard_count, DenseArtifactReadKey.blockLessThan);
             var remaining_count: usize = 0;
+            var read_buffer: vector_block_store_mod.ExactReadBuffer = .{};
+            defer read_buffer.deinit(manager.alloc);
             const LocatedRead = struct {
                 artifact: DenseArtifactReadKey,
                 located: vector_block_store_mod.LocatedValue,
@@ -35014,7 +36037,7 @@ pub const IndexManager = struct {
                         const end_read = payload_window.end(&generation.opened, wave[0..wave_count], start_read);
                         for (wave[start_read..end_read]) |read| {
                             const artifact_read = read.artifact;
-                            const value = generation.opened.viewExact(read.located) catch {
+                            const value = read_buffer.view(&generation.opened, manager.alloc, read.located) catch {
                                 artifact_reads[remaining_count] = artifact_read;
                                 remaining_count += 1;
                                 continue;
@@ -37695,6 +38718,9 @@ pub const IndexManager = struct {
         var sorted_copy: ?[]doc_identity.DocOrdinal = null;
         defer if (sorted_copy) |owned| alloc.free(owned);
         var primary_ordinals = ordinals;
+        var primary_ids = std.ArrayListUnmanaged(u64).empty;
+        defer primary_ids.deinit(alloc);
+        var observed_epoch: u64 = 0;
         if (prefer_primary_mapping) {
             // Filter bitmaps already emit strictly increasing ordinals. Only
             // unsorted or duplicate-bearing callers need a private sorted copy.
@@ -37707,12 +38733,13 @@ pub const IndexManager = struct {
                 break;
             }
             const entry = dense_entry.?;
-            if (try self.lookupPrimaryDenseCachedVectorIdsForOrdinalsAlloc(alloc, entry, primary_ordinals)) |cached| {
-                return cached;
-            }
+            primary_ids = try std.ArrayListUnmanaged(u64).initCapacity(alloc, primary_ordinals.len);
+            observed_epoch = entry.ordinal_vector_ids.revision();
+            if (entry.ordinal_vector_ids.enabled()) appendCachedPrimaryPrefix(entry, primary_ordinals, &primary_ids);
+            if (primary_ids.items.len == primary_ordinals.len and entry.ordinal_vector_ids.revision() == observed_epoch)
+                return primary_ids.toOwnedSlice(alloc);
         }
 
-        const observed_epoch = if (prefer_primary_mapping) dense_entry.?.ordinal_vector_ids.revision() else 0;
         var runtime_store = try initRuntimeStore(self.alloc, store);
         defer runtime_store.deinit();
 
@@ -37720,8 +38747,8 @@ pub const IndexManager = struct {
         defer txn.abort();
 
         if (prefer_primary_mapping) {
-            const entry = dense_entry.?;
-            return try self.lookupPrimaryDenseVectorIdsForOrdinalsAlloc(alloc, &txn, entry, index_name, primary_ordinals, observed_epoch);
+            try self.resolvePrimaryDenseVectorIds(alloc, &txn, dense_entry.?, index_name, primary_ordinals, observed_epoch, &primary_ids);
+            return primary_ids.toOwnedSlice(alloc);
         }
         var cursor = try txn.openCursor();
         defer cursor.close();
@@ -37763,11 +38790,13 @@ pub const IndexManager = struct {
 
         const entry = self.denseIndex(index_name) orelse return error.IndexNotFound;
         const reverse_epoch = entry.vector_ordinals.revision();
-        var complete = true;
+        const reverse = &entry.vector_ordinals.stripes[0];
+        const enabled = entry.vector_ordinals.enabled();
+        var complete = enabled;
+        if (!enabled) @memset(out, null);
         var pos: usize = 0;
-        while (pos < vector_ids.len) {
-            const end = pos + @min(vector_ids.len - pos, 128);
-            const reverse = &entry.vector_ordinals.stripes[0];
+        while (enabled and pos < vector_ids.len) {
+            const end = pos + @min(vector_ids.len - pos, dense_ordinal_probe_batch);
             reverse.gate.lockShared();
             defer reverse.gate.unlockShared();
             for (vector_ids[pos..end], out[pos..end]) |id, *slot| {
@@ -37778,48 +38807,59 @@ pub const IndexManager = struct {
         }
         // Hints never authorize visibility. The DB callback still applies
         // the request generation and live-document checks to every result.
-        if (!complete and !entry.memberBacked() and entry.embedding_names.len == 0)
+        const primary = !entry.memberBacked() and entry.embedding_names.len == 0;
+        if (!complete and primary and entry.ordinal_vector_ids.enabled())
             complete = try @import("filter_ordinals.zig").resolve(alloc, &entry.ordinal_vector_ids, hint, vector_ids, out);
         if (complete and reverse_epoch == entry.vector_ordinals.revision()) return out;
-        const forward_epoch = entry.ordinal_vector_ids.revision();
         var runtime_store = try initRuntimeStore(self.alloc, store);
         defer runtime_store.deinit();
         var txn = try runtime_store.store.beginRead();
         defer txn.abort();
         // If a writer intervened, resolve the whole result at this snapshot.
         if (entry.vector_ordinals.revision() != reverse_epoch) @memset(out, null);
+        var admit = enabled and primary;
         pos = 0;
         while (pos < vector_ids.len) {
             const end = pos + @min(vector_ids.len - pos, dense_ordinal_probe_batch);
             const slots = out[pos..end];
+            const batch = vector_ids[pos..end];
+            pos = end;
+            if (std.mem.indexOfScalar(?doc_identity.DocOrdinal, slots, null) == null) continue;
             var missed: [dense_ordinal_probe_batch]bool = undefined;
-            for (slots, missed[0..slots.len]) |slot, *missing| missing.* = slot == null;
-            try readDenseVectorOrdinalMisses(alloc, &txn, index_name, vector_ids[pos..end], slots);
-            if (!entry.memberBacked() and entry.embedding_names.len == 0) {
-                for (vector_ids[pos..end], slots, missed[0..slots.len]) |vector_id, slot, missing| {
-                    if (!missing) continue;
-                    const ordinal = slot orelse continue;
-                    try entry.vector_ordinals.fill(self.alloc, reverse_epoch, vector_id, ordinal);
-                    try entry.ordinal_vector_ids.fill(self.alloc, forward_epoch, ordinal, vector_id);
+            if (admit) {
+                for (slots, missed[0..slots.len]) |slot, *missing| missing.* = slot == null;
+            }
+            try readDenseVectorOrdinalMisses(alloc, &txn, index_name, batch, slots);
+            if (!admit) continue;
+            // One gate per batch. A writer or a full table ends admission
+            // for this request, without affecting the pinned read.
+            reverse.gate.lockExclusive();
+            defer reverse.gate.unlockExclusive();
+            if (entry.vector_ordinals.revision() != reverse_epoch) {
+                admit = false;
+                continue;
+            }
+            for (batch, slots, missed[0..slots.len]) |vector_id, slot, missing| {
+                if (!missing) continue;
+                const ordinal = slot orelse continue;
+                // Older vectors can point at this document too. Do not
+                // infer the current forward mapping from this direction.
+                if (!try entry.vector_ordinals.tryPutLocked(self.alloc, vector_id, ordinal)) {
+                    admit = false;
+                    break;
                 }
             }
-            pos = end;
         }
         return out;
     }
 
-    fn lookupPrimaryDenseCachedVectorIdsForOrdinalsAlloc(
-        self: *IndexManager,
-        alloc: Allocator,
+    // The all-hot path needs only the result buffer and no transaction.
+    // On a miss keep the proven prefix for the snapshot epoch check below.
+    fn appendCachedPrimaryPrefix(
         entry: *DenseIndex,
         ordinals: []const doc_identity.DocOrdinal,
-    ) !?[]u64 {
-        _ = self;
-        if (ordinals.len == 0) return try alloc.alloc(u64, 0);
-
-        var out = try std.ArrayListUnmanaged(u64).initCapacity(alloc, ordinals.len);
-        errdefer out.deinit(alloc);
-        const epoch = entry.ordinal_vector_ids.revision();
+        out: *std.ArrayListUnmanaged(u64),
+    ) void {
         var pos: usize = 0;
         while (pos < ordinals.len) {
             const part = entry.ordinal_vector_ids.stripe(ordinals[pos]);
@@ -37828,18 +38868,10 @@ pub const IndexManager = struct {
             const Cache = @TypeOf(entry.ordinal_vector_ids);
             const page = Cache.page(ordinals[pos]);
             while (pos < ordinals.len and Cache.page(ordinals[pos]) == page) : (pos += 1) {
-                const id = part.values.get(ordinals[pos]) orelse {
-                    out.deinit(alloc);
-                    return null;
-                };
+                const id = part.values.get(ordinals[pos]) orelse return;
                 out.appendAssumeCapacity(id);
             }
         }
-        if (entry.ordinal_vector_ids.revision() != epoch) {
-            out.deinit(alloc);
-            return null;
-        }
-        return try out.toOwnedSlice(alloc);
     }
 
     // Filter ordinals are strictly increasing here. Stream only a dense
@@ -37850,30 +38882,275 @@ pub const IndexManager = struct {
         return span <= ordinals.len + ordinals.len / 8;
     }
 
-    fn readDenseOrdinalRange(alloc: Allocator, txn: anytype, index_name: []const u8, ordinals: []const doc_identity.DocOrdinal, values: []?[]const u8, storage: [][8]u8) !void {
-        std.debug.assert(values.len == ordinals.len and storage.len == ordinals.len);
-        @memset(values, null);
-        const first = try denseOrdinalMappingKey(alloc, index_name, ordinals[0]);
-        defer alloc.free(first);
+    const snapshot_ordinal_batch = 256;
+
+    fn snapshotOrdinalRun(ordinals: []const doc_identity.DocOrdinal, interleaved: bool) bool {
+        return ordinals.len == snapshot_ordinal_batch and snapshotOrdinalSpan(ordinals, interleaved);
+    }
+
+    // A selection can be sparse across the index but locally interleaved
+    // with other views. Charge the span of each batch, including gaps.
+    // At most 256 requested IDs and 768 ordinal positions per permit.
+    fn snapshotOrdinalSpan(ordinals: []const doc_identity.DocOrdinal, interleaved: bool) bool {
+        const stride: usize = if (interleaved) 3 else 2;
+        if (ordinals.len < 2 or ordinals.len > snapshot_ordinal_batch or ordinals[ordinals.len - 1] -| ordinals[0] >= stride * ordinals.len) return false;
+        for (ordinals[1..], ordinals[0 .. ordinals.len - 1]) |next, prev| {
+            if (next <= prev) return false;
+        }
+        return true;
+    }
+
+    // Keep the merge cursor and its table leases across consecutive dense
+    // batches on the same pinned transaction. Seek each batch independently
+    // so a gap never adds unrequested work to either batch.
+    const SnapshotOrdinalReader = struct {
+        alloc: Allocator,
+        txn: *docstore_mod.DocStore.Txn,
+        index_name: []const u8,
+        stream: ?struct { first: []u8, cursor: docstore_mod.DocStore.Txn.CursorAdapter } = null,
+
+        cache_hits: u64 = 0,
+        window_lookups: u64 = 0,
+        partial_hits: u64 = 0,
+        range_lookups: u64 = 0,
+
+        const Pages = resource_manager_mod.ProjectionPageCache.Cache;
+        const page_ordinals = 5 * snapshot_ordinal_batch;
+
+        // The scoped proof covers exactly the key family read by readAll.
+        // An unrelated mutable write need not invalidate an entire index.
+        // Unsupported backends and oversized proofs keep the full snapshot key.
+        fn ordinalProof(self: *@This(), txn: anytype, dst: []u8) ?[]const u8 {
+            var storage: [512]u8 = undefined;
+            var arena = std.heap.FixedBufferAllocator.init(&storage);
+            var list: std.ArrayListUnmanaged(u8) = .empty;
+            appendDenseMetadataPrefix(&list, arena.allocator(), self.index_name, "ordinal") catch return null;
+            return txn.snapshotPrefixCacheKey(list.items, dst);
+        }
+
+        fn cacheContext(self: *@This(), rm: *resource_manager_mod.ResourceManager, ordinals: []const u32, dst: []u8) ?Pages.MappingScan {
+            const txn = if (self.txn.read) |*t| t else return null;
+            const scoped = if (rm.ordinal_scope) self.ordinalProof(txn, dst[2..]) else null;
+            const version = scoped orelse txn.snapshotCacheKey(dst[2..]) orelse return null;
+            if (self.index_name.len > dst.len - 2 - version.len) return null;
+            std.mem.writeInt(u16, dst[0..2], @intCast(version.len), .little);
+            const source = dst[0 .. 2 + version.len + self.index_name.len];
+            @memcpy(source[2 + version.len ..], self.index_name);
+            const cache = rm.snapshotOrdinalCache() orelse return null;
+            if (rm.dense_snapshot_ordinal_windows) return cache.windowScan(source, ordinals);
+            return cache.mappingScan(source, ordinals);
+        }
+
+        fn readAll(self: *@This(), ordinals: []const u32, ids: []u64, allow_ranges: bool, rm: ?*resource_manager_mod.ResourceManager, io: ?std.Io) !void {
+            const StorageIo = resource_manager_mod.StorageIo;
+            var source: [512]u8 = undefined;
+            const share = allow_ranges and rm != null and rm.?.dense_snapshot_ordinal_windows;
+            const interleaved = allow_ranges and rm != null and rm.?.ordinal_interleaved;
+            var cached = if (allow_ranges and rm != null and ordinals.len >= snapshot_ordinal_batch and
+                (share or snapshotOrdinalRun(ordinals[0..snapshot_ordinal_batch], interleaved)))
+                self.cacheContext(rm.?, ordinals, &source)
+            else
+                null;
+            defer if (cached) |*scan| scan.finish();
+            const aligned = if (cached) |scan| scan.windows else false;
+            var page: usize = 0;
+            var start: usize = 0;
+            while (start < ids.len) : (page += 1) {
+                // A compact page holds five batches. A window can cover
+                // several filters but cannot cross an aligned ordinal boundary.
+                const requested = @min(ids.len - start, page_ordinals);
+                const full = requested - requested % snapshot_ordinal_batch;
+                // Overflow uses ordinary bounded reads on this same pinned
+                // transaction. Never hash the suffix into the first windows.
+                const windows = aligned and ordinals[start] / Pages.Mapping.width < cached.?.window_end;
+                const end = if (windows) blk: {
+                    const width = Pages.Mapping.width;
+                    const window = ordinals[start] / width;
+                    var stop = start + 1;
+                    const limit = start + @min(ids.len - start, width);
+                    while (stop < limit and ordinals[stop] / width == window) stop += 1;
+                    self.window_lookups += stop - start;
+                    break :blk stop;
+                } else start + if (full != 0) full else requested;
+                const pos = start;
+                var admit: ?Pages.Mapping = null;
+                if (cached) |*scan| if (windows or (!aligned and full != 0)) {
+                    switch (scan.copy(page, ordinals[start..end], ids[start..end])) {
+                        .hit => {
+                            try StorageIo.checkCurrent();
+                            self.cache_hits += end - start;
+                            start = end;
+                            continue;
+                        },
+                        .admit => |key| admit = key,
+                        .miss => {},
+                    }
+                };
+                if (windows and rm.?.ordinal_partial and admit != null) {
+                    var missing: Pages.Missing = undefined;
+                    const present = cached.?.cache.available(admit.?, ids[pos..end], &missing);
+                    if (present != 0) {
+                        try StorageIo.checkCurrent();
+                        try self.resolveMissing(&missing, ordinals[pos..end], ids[pos..end], rm, io);
+                        self.cache_hits += present;
+                        self.partial_hits += present;
+                        cached.?.cache.putMapping(admit.?, ids[pos..end]);
+                        start = end;
+                        continue;
+                    }
+                }
+                while (start < end) {
+                    const stop = start + @min(snapshot_ordinal_batch, end - start);
+                    var permit = try StorageIo.acquireFor(rm, StorageIo.current, io);
+                    defer permit.release();
+                    // Drop block pins before handing the slot to another
+                    // reader or queuing for the next one.
+                    defer if (permit.owner != null) self.close();
+                    const batch = ordinals[start..stop];
+                    // A sparse batch uses point probes. It still proves
+                    // the same pinned mappings and can share the page.
+                    const stream = allow_ranges and (if (windows) snapshotOrdinalSpan(batch, interleaved) else snapshotOrdinalRun(batch, interleaved));
+                    if (!stream and !share) admit = null;
+                    try self.read(batch, ids[start..stop], stream);
+                    start = stop;
+                }
+                if (admit) |key| cached.?.cache.putMapping(key, ids[pos..end]);
+            }
+        }
+
+        fn resolveMissing(self: *@This(), missing: *const Pages.Missing, ordinals: []const u32, ids: []u64, rm: ?*resource_manager_mod.ResourceManager, io: ?std.Io) !void {
+            const StorageIo = resource_manager_mod.StorageIo;
+            var keys: [snapshot_ordinal_batch]u32 = undefined;
+            var rows: [snapshot_ordinal_batch]u16 = undefined;
+            var values: [snapshot_ordinal_batch]u64 = undefined;
+            var cursor: usize = 0;
+            while (cursor < ids.len) {
+                var batch_len: usize = 0;
+                while (cursor < ids.len and batch_len < keys.len) : (cursor += 1) {
+                    if (!missing.isSet(cursor)) continue;
+                    rows[batch_len] = @intCast(cursor);
+                    keys[batch_len] = ordinals[cursor];
+                    batch_len += 1;
+                }
+                if (batch_len == 0) break;
+                var permit = try StorageIo.acquireFor(rm, StorageIo.current, io);
+                defer permit.release();
+                defer if (permit.owner != null) self.close();
+                try self.read(keys[0..batch_len], values[0..batch_len], snapshotOrdinalSpan(keys[0..batch_len], rm != null and rm.?.ordinal_interleaved));
+                for (rows[0..batch_len], values[0..batch_len]) |row, value| ids[row] = value;
+            }
+        }
+
+        fn close(self: *@This()) void {
+            if (self.stream) |*s| {
+                s.cursor.close();
+                self.alloc.free(s.first);
+                self.stream = null;
+            }
+        }
+
+        fn read(self: *@This(), ordinals: []const doc_identity.DocOrdinal, ids: []u64, use_range: bool) !void {
+            std.debug.assert(ids.len == ordinals.len and ids.len <= snapshot_ordinal_batch);
+            if (use_range) {
+                const width = @sizeOf(doc_identity.DocOrdinal);
+                if (self.stream) |*s| {
+                    // The cursor borrows only the immutable prefix.
+                    std.mem.writeInt(doc_identity.DocOrdinal, s.first[s.first.len - width ..][0..width], ordinals[0], .big);
+                } else {
+                    const first = try denseOrdinalMappingKey(self.alloc, self.index_name, ordinals[0]);
+                    errdefer self.alloc.free(first);
+                    self.stream = .{
+                        .first = first,
+                        .cursor = try self.txn.openForwardPrefixCursor(first[0 .. first.len - width]),
+                    };
+                }
+                const s = &self.stream.?;
+                try scanDenseOrdinalRange(&s.cursor, s.first, ordinals, ids);
+                self.range_lookups += ordinals.len;
+                return;
+            }
+
+            self.close();
+            // A read transaction retains point results until abort, long
+            // after the I/O permit is returned. Keep the snapshot but drop
+            // each batch's block pins as soon as its IDs are copied out.
+            const alloc = platform.allocator.reclaimingScratch(self.alloc);
+            // Planning and result buffers outlive the encoded keys. Keep
+            // them on the transaction allocator so the query region can
+            // unwind its key workspace in reverse order on every batch.
+            var points = try self.txn.openReadScope(self.txn.alloc);
+            defer points.close();
+            var scratch: [snapshot_ordinal_batch]?[]const u8 = undefined;
+            const values = scratch[0..ids.len];
+            try readDenseOrdinalMappings(alloc, &points, self.index_name, ordinals, values);
+            for (ids, values) |*id, raw| {
+                const bytes = raw orelse return error.DenseSnapshotNeedsPrimary;
+                if (bytes.len != 8) return error.InvalidDenseVectorMetadata;
+                id.* = std.mem.readInt(u64, bytes[0..8], .little);
+            }
+        }
+    };
+
+    const DenseOrdinalRange = struct {
+        first: []u8,
+        cursor: backend_erased.Cursor,
+        row: ?backend_erased.Entry,
+
+        fn open(alloc: Allocator, txn: *backend_erased.ReadTxn, index_name: []const u8, ordinal: doc_identity.DocOrdinal) !@This() {
+            const first = try denseOrdinalMappingKey(alloc, index_name, ordinal);
+            errdefer alloc.free(first);
+            var cursor = try txn.openCursor();
+            errdefer cursor.close();
+            const row = try cursor.seekAtOrAfter(first);
+            return .{ .first = first, .cursor = cursor, .row = row };
+        }
+
+        fn close(self: *@This(), alloc: Allocator) void {
+            self.cursor.close();
+            alloc.free(self.first);
+        }
+
+        fn read(self: *@This(), ordinals: []const doc_identity.DocOrdinal, values: []?[]const u8, storage: [][8]u8, more: bool) !void {
+            std.debug.assert(values.len == ordinals.len and storage.len == ordinals.len);
+            @memset(values, null);
+            try scanDenseOrdinalRange(&self.cursor, self.first, ordinals, .{ .values = values, .storage = storage, .row = &self.row, .more = more });
+        }
+    };
+
+    // A detached snapshot requires every mapping in order. Decode directly
+    // into its output before advancing the cursor. The general lookup keeps
+    // gaps for legacy fallback and owns copies of the values it found.
+    fn scanDenseOrdinalRange(cursor: anytype, first: []const u8, ordinals: []const doc_identity.DocOrdinal, out: anytype) !void {
+        const snapshot = @TypeOf(out) == []u64;
         const prefix = first[0 .. first.len - @sizeOf(doc_identity.DocOrdinal)];
-        var cursor = try txn.openCursor();
-        defer cursor.close();
-        var row = try cursor.seekAtOrAfter(first);
+        var row = if (snapshot) try cursor.seekAtOrAfter(first) else out.row.*;
         var pos: usize = 0;
         while (row) |kv| : (row = try cursor.next()) {
             if (!std.mem.startsWith(u8, kv.key, prefix)) break;
             if (kv.key.len != first.len) continue;
             const ordinal = std.mem.readInt(doc_identity.DocOrdinal, kv.key[prefix.len..][0..@sizeOf(doc_identity.DocOrdinal)], .big);
+            if (snapshot and ordinals[pos] < ordinal) return error.DenseSnapshotNeedsPrimary;
             while (pos < ordinals.len and ordinals[pos] < ordinal) pos += 1;
             if (pos == ordinals.len) break;
             if (ordinals[pos] != ordinal) continue;
             if (kv.value.len != 8) return error.InvalidDenseVectorMetadata;
-            // Cursor storage can be invalidated by next() or close().
-            @memcpy(&storage[pos], kv.value);
-            values[pos] = &storage[pos];
+            if (snapshot) {
+                out[pos] = std.mem.readInt(u64, kv.value[0..8], .little);
+            } else {
+                @memcpy(&out.storage[pos], kv.value);
+                out.values[pos] = &out.storage[pos];
+            }
             pos += 1;
-            if (pos == ordinals.len) break;
+            if (pos == ordinals.len) {
+                // Advance only when we consumed the last requested key.
+                // A gap can leave this row at or beyond the next batch.
+                if (!snapshot and out.more) row = try cursor.next();
+                break;
+            }
         }
+        if (snapshot) {
+            if (pos != ordinals.len) return error.DenseSnapshotNeedsPrimary;
+        } else out.row.* = row;
     }
 
     fn readDenseOrdinalMappings(alloc: Allocator, txn: anytype, index_name: []const u8, lookup_ordinals: []const doc_identity.DocOrdinal, values: []?[]const u8) !void {
@@ -37899,7 +39176,7 @@ pub const IndexManager = struct {
         try mutable_txn.getManySorted(keys, values);
     }
 
-    fn lookupPrimaryDenseVectorIdsForOrdinalsAlloc(
+    fn resolvePrimaryDenseVectorIds(
         self: *IndexManager,
         alloc: Allocator,
         txn: anytype,
@@ -37907,113 +39184,197 @@ pub const IndexManager = struct {
         index_name: []const u8,
         ordinals: []const doc_identity.DocOrdinal,
         observed_epoch: u64,
-    ) ![]u64 {
-        if (ordinals.len == 0) return try alloc.alloc(u64, 0);
-
-        var cached_out = std.ArrayListUnmanaged(u64).empty;
-        errdefer cached_out.deinit(alloc);
-        var missing = std.ArrayListUnmanaged(doc_identity.DocOrdinal).empty;
-        defer missing.deinit(alloc);
-        var pos: usize = 0;
-        while (pos < ordinals.len and entry.ordinal_vector_ids.revision() == observed_epoch) {
-            const part = entry.ordinal_vector_ids.stripe(ordinals[pos]);
+        out: *std.ArrayListUnmanaged(u64),
+    ) !void {
+        // Each ordinal contributes at most one ID. Reserve the remaining
+        // space outside the stripe locks and never grow the result in them.
+        std.debug.assert(out.capacity >= ordinals.len);
+        const read_alloc = platform.allocator.reclaimingScratch(alloc);
+        const forward = &entry.ordinal_vector_ids;
+        const Cache = @TypeOf(forward.*);
+        const enabled = forward.enabled();
+        var pos = out.items.len;
+        var missing = try std.ArrayListUnmanaged(doc_identity.DocOrdinal).initCapacity(read_alloc, ordinals.len - pos);
+        defer missing.deinit(read_alloc);
+        while (enabled and pos < ordinals.len and forward.revision() == observed_epoch) {
+            const part = forward.stripe(ordinals[pos]);
             part.gate.lockShared();
             defer part.gate.unlockShared();
-            const Cache = @TypeOf(entry.ordinal_vector_ids);
             const page = Cache.page(ordinals[pos]);
             while (pos < ordinals.len and Cache.page(ordinals[pos]) == page) : (pos += 1) {
                 const ordinal = ordinals[pos];
                 if (part.values.get(ordinal)) |id| {
-                    try cached_out.append(alloc, id);
+                    out.appendAssumeCapacity(id);
                 } else {
-                    try missing.append(alloc, ordinal);
+                    missing.appendAssumeCapacity(ordinal);
                 }
             }
         }
-        if (entry.ordinal_vector_ids.revision() != observed_epoch) {
-            cached_out.clearRetainingCapacity();
+        if (!enabled or forward.revision() != observed_epoch) {
+            // A writer can invalidate the prefix before beginRead or race
+            // any later stripe. Resolve the entire set at the pinned snapshot.
+            out.clearRetainingCapacity();
             missing.clearRetainingCapacity();
-            try missing.appendSlice(alloc, ordinals);
+            try missing.ensureTotalCapacityPrecise(read_alloc, ordinals.len);
+            missing.appendSliceAssumeCapacity(ordinals);
         }
-        if (missing.items.len == 0) return try cached_out.toOwnedSlice(alloc);
+        if (missing.items.len == 0) return;
 
         const lookup_ordinals = missing.items;
-        const values = try alloc.alloc(?[]const u8, lookup_ordinals.len);
-        defer alloc.free(values);
-        const range_storage = if (useDenseOrdinalRange(lookup_ordinals)) try alloc.alloc([8]u8, lookup_ordinals.len) else null;
-        defer if (range_storage) |storage| alloc.free(storage);
-        if (range_storage) |storage| {
-            try readDenseOrdinalRange(alloc, txn, index_name, lookup_ordinals, values, storage);
-        } else {
-            try readDenseOrdinalMappings(alloc, txn, index_name, lookup_ordinals, values);
-        }
+        // Dense intervals use one forward cursor and copy out the values.
+        // Sparse probes must drop borrowed blocks between sorted batches,
+        // including when a capped cache leaves the entire filter unresolved.
+        const batch_size = @min(lookup_ordinals.len, snapshot_ordinal_batch);
+        const values = try read_alloc.alloc(?[]const u8, batch_size);
+        defer read_alloc.free(values);
 
-        var out = cached_out;
-        cached_out = .empty;
-        errdefer out.deinit(alloc);
+        // An exhausted table cannot grow for the next missing row either.
+        // Remember refusals only for this snapshot lookup, never for writes.
+        var refused: u16 = if (enabled) 0 else Cache.all_stripes;
         var missing_count: usize = 0;
+        {
+            try resource_manager_mod.StorageIo.checkCurrent();
+            var range = if (useDenseOrdinalRange(lookup_ordinals)) try DenseOrdinalRange.open(read_alloc, txn, index_name, lookup_ordinals[0]) else null;
+            defer if (range) |*reader| reader.close(read_alloc);
+            var storage: [snapshot_ordinal_batch][8]u8 = undefined;
+            pos = 0;
+            while (pos < lookup_ordinals.len) {
+                if (pos != 0) try resource_manager_mod.StorageIo.checkCurrent();
+                const start = pos;
+                const end = start + @min(batch_size, lookup_ordinals.len - start);
+                var points = if (range == null) try txn.openReadScope(txn.allocator) else null;
+                defer if (points) |*scope| scope.close();
+                if (points) |*scope| {
+                    try readDenseOrdinalMappings(read_alloc, scope, index_name, lookup_ordinals[start..end], values[0 .. end - start]);
+                } else {
+                    try range.?.read(lookup_ordinals[start..end], values[0 .. end - start], storage[0 .. end - start], end < lookup_ordinals.len);
+                }
+                while (pos < end) {
+                    const part = forward.stripe(lookup_ordinals[pos]);
+                    const bit = Cache.stripeBit(lookup_ordinals[pos]);
+                    const admit = refused & bit == 0;
+                    if (admit) part.gate.lockExclusive();
+                    defer if (admit) part.gate.unlockExclusive();
+                    var cache_current = admit and forward.revision() == observed_epoch;
+                    const page = Cache.page(lookup_ordinals[pos]);
+                    while (pos < end and Cache.page(lookup_ordinals[pos]) == page) : (pos += 1) {
+                        const raw = values[pos - start] orelse {
+                            lookup_ordinals[missing_count] = lookup_ordinals[pos];
+                            missing_count += 1;
+                            continue;
+                        };
+                        if (raw.len != 8) return error.InvalidDenseVectorMetadata;
+                        const vector_id = std.mem.readInt(u64, raw[0..8], .little);
+                        if (cache_current and !try forward.tryPutLocked(self.alloc, lookup_ordinals[pos], vector_id)) {
+                            refused |= bit;
+                            cache_current = false;
+                        }
+                        out.appendAssumeCapacity(vector_id);
+                    }
+                }
+            }
+        }
+        if (missing_count == 0) return;
+
+        // A cold or capped cache can leave an entire legacy filter here
+        // on every query. Reuse the current-format scratch and only encode
+        // a bounded batch of decimal keys at a time.
+        const capacity = @min(missing_count, dense_ordinal_probe_batch);
+        const probes = try LegacyForwardKeys.init(read_alloc, index_name, capacity);
+        defer read_alloc.free(probes.bytes);
+        const key_storage = try read_alloc.alloc([]const u8, capacity);
+        defer read_alloc.free(key_storage);
+        var legacy_hits: usize = 0;
+        const linear_limit = 8;
         pos = 0;
-        while (pos < lookup_ordinals.len) {
-            const part = entry.ordinal_vector_ids.stripe(lookup_ordinals[pos]);
+        while (pos < missing_count) {
+            try resource_manager_mod.StorageIo.checkCurrent();
+            const end = pos + @min(dense_ordinal_probe_batch, missing_count - pos);
+            const batch = lookup_ordinals[pos..end];
+            const keys = key_storage[0..batch.len];
+            for (batch, keys, 0..) |ordinal, *key, i| key.* = probes.encode(i, ordinal);
+            sortDenseOrdinalProbes(keys, batch);
+            const legacy_values = values[0..batch.len];
+            var scope = try txn.openReadScope(txn.allocator);
+            defer scope.close();
+            try scope.getManySorted(keys, legacy_values);
+            const first = out.items.len;
+            for (legacy_values, batch) |maybe_raw, ordinal| {
+                const vector_id = if (maybe_raw) |raw| blk: {
+                    if (raw.len != 8) return error.InvalidDenseVectorMetadata;
+                    break :blk std.mem.readInt(u64, raw[0..8], .little);
+                } else blk: {
+                    try resource_manager_mod.StorageIo.checkCurrent();
+                    const doc_key = (try doc_identity.lookupDocIdTxn(self.alloc, &scope, ordinal)) orelse continue;
+                    defer self.alloc.free(doc_key);
+                    break :blk (try self.lookupDenseVectorIdForDocKeyTxn(&scope, index_name, doc_key)) orelse continue;
+                };
+                legacy_hits += 1;
+                if (legacy_hits <= linear_limit and containsU64(out.items, vector_id)) continue;
+                batch[out.items.len - first] = ordinal;
+                out.appendAssumeCapacity(vector_id);
+            }
+            const added = out.items[first..];
+            if (added.len != 0 and refused != Cache.all_stripes and forward.revision() == observed_epoch)
+                try self.cacheLegacyOrdinalBatch(read_alloc, &scope, entry, index_name, observed_epoch, batch[0..added.len], added, &refused);
+            pos = end;
+        }
+        // The filter is a set. Keep a few misses cheap, but avoid a full
+        // scan per match or another hash table for a large legacy selection.
+        if (legacy_hits > linear_limit) {
+            ordinal_core.sort(u64, out.items);
+            out.items.len = uniqueSortedU64(out.items);
+        }
+    }
+
+    // A textual row or doc-key fallback may be an alias. Only the canonical
+    // ordinal can serve as a reverse hint for ranked visibility. Check once
+    // at admission so hot filters can still copy IDs without sorting.
+    fn cacheLegacyOrdinalBatch(
+        self: *IndexManager,
+        alloc: Allocator,
+        scope: *backend_erased.ReadScope,
+        entry: *DenseIndex,
+        index_name: []const u8,
+        epoch: u64,
+        ordinals: []const doc_identity.DocOrdinal,
+        ids: []const u64,
+        refused: *u16,
+    ) !void {
+        const forward = &entry.ordinal_vector_ids;
+        const Cache = @TypeOf(forward.*);
+        var storage: [dense_ordinal_probe_batch]?doc_identity.DocOrdinal = undefined;
+        const canonical = storage[0..ids.len];
+        var needs_read = false;
+        {
+            const reverse = &entry.vector_ordinals.stripes[0];
+            reverse.gate.lockShared();
+            defer reverse.gate.unlockShared();
+            for (ordinals, ids, canonical) |ordinal, id, *slot| {
+                if (refused.* & Cache.stripeBit(ordinal) != 0) {
+                    // A full stripe cannot admit another key this pass.
+                    slot.* = ordinal;
+                    continue;
+                }
+                slot.* = reverse.values.get(id);
+                if (slot.* == null) needs_read = true;
+            }
+        }
+        // These reads are only for cache admission. A failed proof leaves
+        // the original forward lookup available to this request.
+        if (needs_read) readDenseVectorOrdinalBatch(alloc, scope, index_name, ids, canonical) catch |err| switch (err) {
+            error.Canceled => return err,
+            else => return,
+        };
+        for (ordinals, ids, canonical) |ordinal, id, proof| {
+            const bit = Cache.stripeBit(ordinal);
+            if (refused.* & bit != 0 or proof != ordinal) continue;
+            const part = forward.stripe(ordinal);
             part.gate.lockExclusive();
             defer part.gate.unlockExclusive();
-            const cache_current = entry.ordinal_vector_ids.revision() == observed_epoch;
-            const Cache = @TypeOf(entry.ordinal_vector_ids);
-            const page = Cache.page(lookup_ordinals[pos]);
-            while (pos < lookup_ordinals.len and Cache.page(lookup_ordinals[pos]) == page) : (pos += 1) {
-                const raw = values[pos] orelse {
-                    missing_count += 1;
-                    continue;
-                };
-                if (raw.len != 8) return error.InvalidDenseVectorMetadata;
-                const vector_id = std.mem.readInt(u64, raw[0..8], .little);
-                if (cache_current) try part.values.put(self.alloc, lookup_ordinals[pos], vector_id);
-                try out.append(alloc, vector_id);
-            }
+            if (forward.revision() != epoch) return;
+            if (!try forward.tryPutLocked(self.alloc, ordinal, id)) refused.* |= bit;
         }
-        if (missing_count == 0) return try out.toOwnedSlice(alloc);
-
-        var legacy_keys = try alloc.alloc([]const u8, missing_count);
-        defer alloc.free(legacy_keys);
-        var legacy_values = try alloc.alloc(?[]const u8, missing_count);
-        defer alloc.free(legacy_values);
-        var missing_ordinals = try alloc.alloc(doc_identity.DocOrdinal, missing_count);
-        defer alloc.free(missing_ordinals);
-        var missing_index: usize = 0;
-        errdefer {
-            for (legacy_keys[0..missing_index]) |key| self.alloc.free(@constCast(key));
-        }
-        for (lookup_ordinals, values) |ordinal, maybe_raw| {
-            if (maybe_raw != null) continue;
-            legacy_keys[missing_index] = try legacyDenseOrdinalMappingKey(self.alloc, index_name, ordinal);
-            legacy_values[missing_index] = null;
-            missing_ordinals[missing_index] = ordinal;
-            missing_index += 1;
-        }
-        missing_index = 0;
-        defer {
-            for (legacy_keys) |key| self.alloc.free(@constCast(key));
-        }
-
-        sortDenseOrdinalProbes(legacy_keys, missing_ordinals);
-        var mutable_txn = txn;
-        try mutable_txn.getManySorted(legacy_keys, legacy_values);
-        for (legacy_values, missing_ordinals) |maybe_raw, ordinal| {
-            if (maybe_raw) |raw| {
-                if (raw.len != 8) return error.InvalidDenseVectorMetadata;
-                const vector_id = std.mem.readInt(u64, raw[0..8], .little);
-                try entry.ordinal_vector_ids.fill(self.alloc, observed_epoch, ordinal, vector_id);
-                if (!containsU64(out.items, vector_id)) try out.append(alloc, vector_id);
-                continue;
-            }
-            const doc_key = (try doc_identity.lookupDocIdTxn(self.alloc, mutable_txn, ordinal)) orelse continue;
-            defer self.alloc.free(doc_key);
-            const vector_id = (try self.lookupDenseVectorIdForDocKeyTxn(mutable_txn, index_name, doc_key)) orelse continue;
-            try entry.ordinal_vector_ids.fill(self.alloc, observed_epoch, ordinal, vector_id);
-            if (!containsU64(out.items, vector_id)) try out.append(alloc, vector_id);
-        }
-
-        return try out.toOwnedSlice(alloc);
     }
 
     fn collectDenseOrdinalMembers(
@@ -38242,6 +39603,110 @@ fn buildSplitSegment(
         .segment_bytes = rebuilt,
         .doc_keys = try doc_keys.toOwnedSlice(alloc),
     };
+}
+
+test "vector primary projection follows live index recovery and detach" {
+    const alloc = std.testing.allocator;
+    var buf: [256]u8 = undefined;
+    const path = indexManagerTmpPathWithSuffix(&buf, "projection-recovery");
+    defer cleanupIndexManagerDir(path);
+    var store = try docstore_mod.DocStore.open(alloc, path, .{});
+    defer store.close();
+    var manager = try IndexManager.init(alloc, std.mem.span(path));
+    defer manager.deinit();
+    manager.updateRange(.{ .start = "", .end = "" });
+    const cfg: types.IndexConfig = .{ .name = "term", .kind = .sparse_vector, .config_json = "{\"field\":\"vector\"}" };
+    try manager.recordFailedIndexLoad(cfg, error.OutOfMemory);
+    try std.testing.expectEqual(0, (try manager.vectorStoreFieldsForApply()).count());
+    const initial = manager.writePlanGeneration();
+    const Fence = struct {
+        fn lock(_: *anyopaque) void {}
+        fn unlock(_: *anyopaque) void {}
+    };
+    var context: u8 = 0;
+    const result = try manager.retryFailedIndexLoads(&store, 1, true, null, 1, .{
+        .ptr = &context,
+        .lock_fn = Fence.lock,
+        .unlock_fn = Fence.unlock,
+    });
+    try std.testing.expectEqual(1, result.recovered);
+    try std.testing.expect(manager.writePlanGeneration() != initial);
+    try std.testing.expect((try manager.vectorStoreFieldsForApply()).contains("vector"));
+    var retired = try manager.detachReplacementIndex(cfg.name);
+    defer manager.destroyDetachedReplacementIndex(&retired);
+    try std.testing.expectEqual(0, (try manager.vectorStoreFieldsForApply()).count());
+}
+
+test "vector primary projection retains shared fields and replaces generations atomically" {
+    const a = std.testing.allocator;
+    const names = [_][]const u8{ "held", "first", "first", "held", "second", "external", "derived", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10" };
+    const dense = try a.alloc(IndexManager.DenseIndex, names.len);
+    defer a.free(dense);
+    for (dense, names, 0..) |*entry, name, index| {
+        entry.field_name = @constCast(name);
+        entry.external = index == 5;
+        entry.chunk_name = if (index == 6) @constCast("source") else null;
+        entry.embedding_name = null;
+        entry.embedding_names = &.{};
+        entry.retain_primary_field = index == 3;
+    }
+    var sparse: [2]IndexManager.SparseIndex = undefined;
+    for (&sparse, [_][]const u8{ "held", "other" }) |*entry, name| {
+        entry.field_name = @constCast(name);
+        entry.external = false;
+        entry.config = .{ .name = name, .kind = .sparse_vector, .config_json = "{}" };
+    }
+
+    var manager: IndexManager = undefined;
+    manager.alloc = a;
+    manager.dense_indexes = .fromOwnedSlice(dense);
+    manager.sparse_indexes = .fromOwnedSlice(&sparse);
+    manager.vector_store_projection = .{};
+    manager.write_plan_generation = .init(1);
+    defer manager.vector_store_projection.deinit(a);
+    const initial = try manager.vectorStoreFieldsForApply();
+    try std.testing.expectEqual(11, initial.count());
+    try std.testing.expect(!initial.contains("held") and !initial.contains("external") and !initial.contains("derived"));
+    try std.testing.expect(initial.contains("other") and initial.contains("v10"));
+
+    // A second batch in the same generation must not even allocate.
+    manager.alloc = std.testing.failing_allocator;
+    try std.testing.expectEqual(initial, try manager.vectorStoreFieldsForApply());
+    dense[3].retain_primary_field = false;
+    manager.invalidateWritePlanSnapshot();
+    try std.testing.expectError(error.OutOfMemory, manager.vectorStoreFieldsForApply());
+    try std.testing.expect(!initial.contains("held"));
+    manager.alloc = a;
+    try std.testing.expect((try manager.vectorStoreFieldsForApply()).contains("held"));
+
+    const Check = struct {
+        fn owned(alloc: Allocator, source: *const IndexManager) !void {
+            const result = try source.vectorStoreFieldNamesAlloc(alloc);
+            defer {
+                for (result) |field| alloc.free(field);
+                alloc.free(result);
+            }
+            try std.testing.expectEqual(12, result.len);
+            try std.testing.expectEqualStrings("held", result[0]);
+            try std.testing.expectEqualStrings("first", result[1]);
+            try std.testing.expectEqualStrings("other", result[result.len - 1]);
+        }
+
+        fn strip(alloc: Allocator, fields: *const mapper.TopLevelFieldSet) !void {
+            for ([_][]const u8{
+                \\{"held":[],"other":[],"keep":{"n":7}}
+                ,
+                \\{"h\u0065ld":[],"other":[],"keep":{"n":7}}
+                ,
+            }) |input| {
+                const result = (try mapper.stripIndexedTopLevelFieldsAlloc(alloc, input, fields)).?;
+                defer alloc.free(result);
+                try std.testing.expectEqualStrings("{\"keep\":{\"n\":7}}", result);
+            }
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(a, Check.owned, .{&manager});
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(a, Check.strip, .{try manager.vectorStoreFieldsForApply()});
 }
 
 test "dense rebuild state uses configured durable storage" {
@@ -38494,10 +39959,14 @@ fn coverageIdentityForConfig(cfg: types.IndexConfig) IndexManager.CoverageIdenti
 }
 
 fn appendCatalogConfig(out: *std.ArrayListUnmanaged(u8), alloc: Allocator, cfg: types.IndexConfig) !void {
+    try appendCatalogDefinition(out, alloc, cfg);
+    try appendU64(out, alloc, coverageGenerationForConfig(cfg));
+}
+
+fn appendCatalogDefinition(out: *std.ArrayListUnmanaged(u8), alloc: Allocator, cfg: types.IndexConfig) !void {
     try appendStr(out, alloc, cfg.name);
     try out.append(alloc, @backingInt(cfg.kind));
     try appendStr(out, alloc, cfg.config_json);
-    try appendU64(out, alloc, coverageGenerationForConfig(cfg));
 }
 
 /// Build the proposed index catalog from one snapshot without opening the
@@ -38536,68 +40005,54 @@ pub fn catalogWithGraphDeclaration(alloc: Allocator, existing: []const u8, candi
 }
 
 fn serializeCatalog(alloc: Allocator, manager: *const IndexManager) ![]u8 {
-    var out = std.ArrayListUnmanaged(u8).empty;
-    errdefer out.deinit(alloc);
-
-    try out.appendSlice(alloc, "AIDX");
-    try appendU32(&out, alloc, 2);
-    const count = manager.text_indexes.items.len + manager.dense_indexes.items.len + manager.sparse_indexes.items.len + manager.algebraic_indexes.items.len + manager.status_only_index_configs.len;
-    const graph_count = manager.graph_indexes.items.len;
-    try appendU32(&out, alloc, @intCast(count + graph_count));
-
-    for (manager.text_indexes.items) |entry| {
-        try appendCatalogConfig(&out, alloc, entry.config);
-    }
-    for (manager.dense_indexes.items) |entry| {
-        try appendCatalogConfig(&out, alloc, entry.config);
-    }
-    for (manager.sparse_indexes.items) |entry| {
-        try appendCatalogConfig(&out, alloc, entry.config);
-    }
-    for (manager.graph_indexes.items) |entry| {
-        try appendCatalogConfig(&out, alloc, entry.config);
-    }
-    for (manager.algebraic_indexes.items) |entry| {
-        try appendCatalogConfig(&out, alloc, entry.config);
-    }
-    for (manager.status_only_index_configs) |cfg| {
-        try appendCatalogConfig(&out, alloc, cfg);
-    }
-
-    const owned = try alloc.dupe(u8, out.items);
-    out.deinit(alloc);
-    return owned;
+    return serializeCatalogExcluding(alloc, manager, null);
 }
 
-fn serializeCatalogExcluding(alloc: Allocator, manager: *const IndexManager, excluded_name: []const u8) ![]u8 {
+fn serializeCatalogExcluding(alloc: Allocator, manager: *const IndexManager, excluded_name: ?[]const u8) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
-
     try out.appendSlice(alloc, "AIDX");
     try appendU32(&out, alloc, 2);
-    std.debug.assert(manager.get(excluded_name) != null);
-    try appendU32(&out, alloc, manager.count() - 1);
+    if (excluded_name) |name| std.debug.assert(manager.get(name) != null);
+    try appendU32(&out, alloc, manager.count() - @as(u32, @intFromBool(excluded_name != null)));
 
-    for (manager.text_indexes.items) |entry| {
-        if (!std.mem.eql(u8, entry.config.name, excluded_name)) try appendCatalogConfig(&out, alloc, entry.config);
+    // Quarantine is local runtime state. Merge missing entries back into
+    // the definition stream so DDL on two replicas emits identical bytes.
+    inline for (.{
+        &manager.text_indexes,
+        &manager.dense_indexes,
+        &manager.sparse_indexes,
+        &manager.graph_indexes,
+        &manager.algebraic_indexes,
+    }, [_]types.IndexKind{ .full_text, .dense_vector, .sparse_vector, .graph, .algebraic }) |list, kind| {
+        var next: usize = 0;
+        var missing: usize = 0;
+        if (manager.failed_index_loads.count() != 0) for (manager.status_only_index_configs) |cfg| {
+            if (cfg.kind != kind) continue;
+            const failure = manager.failed_index_loads.getPtr(cfg.name) orelse continue;
+            const end = std.math.sub(usize, failure.catalog_position, missing) catch return error.InvalidIndexCatalog;
+            if (end < next or end > list.items.len) return error.InvalidIndexCatalog;
+            for (list.items[next..end]) |*entry| {
+                if (excluded_name) |name| if (std.mem.eql(u8, entry.config.name, name)) continue;
+                try appendCatalogConfig(&out, alloc, entry.config);
+            }
+            next = end;
+            missing += 1;
+            if (excluded_name) |name| if (std.mem.eql(u8, cfg.name, name)) continue;
+            try appendCatalogConfig(&out, alloc, cfg);
+        };
+        for (list.items[next..]) |*entry| {
+            if (excluded_name) |name| if (std.mem.eql(u8, entry.config.name, name)) continue;
+            try appendCatalogConfig(&out, alloc, entry.config);
+        }
     }
-    for (manager.dense_indexes.items) |entry| {
-        if (!std.mem.eql(u8, entry.config.name, excluded_name)) try appendCatalogConfig(&out, alloc, entry.config);
-    }
-    for (manager.sparse_indexes.items) |entry| {
-        if (!std.mem.eql(u8, entry.config.name, excluded_name)) try appendCatalogConfig(&out, alloc, entry.config);
-    }
-    for (manager.graph_indexes.items) |entry| {
-        if (!std.mem.eql(u8, entry.config.name, excluded_name)) try appendCatalogConfig(&out, alloc, entry.config);
-    }
-    for (manager.algebraic_indexes.items) |entry| {
-        if (!std.mem.eql(u8, entry.config.name, excluded_name)) try appendCatalogConfig(&out, alloc, entry.config);
-    }
+    // Catalog-only readers can also have definitions without a failed load.
     for (manager.status_only_index_configs) |cfg| {
-        if (!std.mem.eql(u8, cfg.name, excluded_name)) try appendCatalogConfig(&out, alloc, cfg);
+        if (manager.failed_index_loads.contains(cfg.name)) continue;
+        if (excluded_name) |name| if (std.mem.eql(u8, cfg.name, name)) continue;
+        try appendCatalogConfig(&out, alloc, cfg);
     }
-
-    return try out.toOwnedSlice(alloc);
+    return out.toOwnedSlice(alloc);
 }
 
 pub fn deserializeCatalog(alloc: Allocator, data: []const u8) ![]types.IndexConfig {
@@ -38849,6 +40304,7 @@ test "index catalog preserves malformed vector config for quarantine" {
 
 const DenseConfig = struct {
     field_name: []u8,
+    retain_primary_field: bool = false,
     dims: u32,
     metric: vector_mod.DistanceMetric,
     split_algo: vector_mod.ClustAlgorithm = .kmeans,
@@ -38902,16 +40358,47 @@ fn defaultFlatCentroidProbeCount() usize {
     return std.fmt.parseUnsigned(usize, std.mem.span(raw_z), 10) catch 0;
 }
 
+/// Interpret a catalog entry once, using the same validation as a live
+/// index. Stream names borrow the parsed config or the caller's index name.
+pub const DenseArtifactConfig = struct {
+    dense: DenseConfig,
+    generator: ?GeneratorConfig,
+    single_name: [1][]const u8,
+
+    pub fn init(alloc: Allocator, cfg: types.IndexConfig) !@This() {
+        if (cfg.kind != .dense_vector) return error.InvalidIndexConfiguration;
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, cfg.config_json, .{});
+        defer parsed.deinit();
+        const dense = try parseDenseConfigValue(alloc, parsed.value);
+        errdefer dense.deinit(alloc);
+        const generator = try parseDenseGeneratorConfigValue(alloc, parsed.value);
+        const name = if (generator) |g| g.embedding_name else dense.embedding_name;
+        return .{ .dense = dense, .generator = generator, .single_name = .{name orelse cfg.name} };
+    }
+
+    pub fn deinit(self: *const @This(), alloc: Allocator) void {
+        if (self.generator) |g| g.deinit(alloc);
+        self.dense.deinit(alloc);
+    }
+
+    pub fn requiresCoverage(self: *const @This()) bool {
+        return self.dense.external or self.dense.embedding_name != null or self.dense.embedding_names.len != 0 or self.generator != null;
+    }
+
+    pub fn names(self: *const @This()) []const []const u8 {
+        if (self.dense.embedding_names.len != 0) return self.dense.embedding_names;
+        return &self.single_name;
+    }
+};
+
 /// Returns whether rebuilding this dense projection depends on durable
 /// embedding artifacts and their authoritative coverage counter. Kept here so
 /// repair preflight and normal index open interpret the same config grammar.
 pub fn denseConfigRequiresArtifactCoverage(alloc: Allocator, cfg: types.IndexConfig) !bool {
     if (cfg.kind != .dense_vector) return false;
-    const dense_cfg = try parseDenseConfig(alloc, cfg.config_json);
-    defer dense_cfg.deinit(alloc);
-    const generator = try parseDenseGeneratorConfig(alloc, cfg.config_json);
-    defer if (generator) |value| value.deinit(alloc);
-    return dense_cfg.external or dense_cfg.embedding_name != null or dense_cfg.embedding_names.len > 0 or generator != null;
+    const config = try DenseArtifactConfig.init(alloc, cfg);
+    defer config.deinit(alloc);
+    return config.requiresCoverage();
 }
 
 /// The first online vector family has no asynchronous/external producer.
@@ -39084,13 +40571,9 @@ pub fn denseConfigDimensions(alloc: Allocator, cfg: types.IndexConfig) !u32 {
 }
 
 pub fn denseConfigArtifactNameAlloc(alloc: Allocator, cfg: types.IndexConfig) ![]u8 {
-    if (cfg.kind != .dense_vector) return error.InvalidIndexConfiguration;
-    const dense_cfg = try parseDenseConfig(alloc, cfg.config_json);
-    defer dense_cfg.deinit(alloc);
-    const generator = try parseDenseGeneratorConfig(alloc, cfg.config_json);
-    defer if (generator) |value| value.deinit(alloc);
-    if (generator) |value| return try alloc.dupe(u8, value.embedding_name orelse cfg.name);
-    return try alloc.dupe(u8, dense_cfg.embedding_name orelse cfg.name);
+    const config = try DenseArtifactConfig.init(alloc, cfg);
+    defer config.deinit(alloc);
+    return alloc.dupe(u8, config.single_name[0]);
 }
 
 pub fn baseVectorArtifactNamesAlloc(alloc: Allocator, cfg: types.IndexConfig) ![][]u8 {
@@ -39113,18 +40596,9 @@ pub fn baseVectorArtifactNamesAlloc(alloc: Allocator, cfg: types.IndexConfig) ![
 /// singular helper above remains for compatibility-only call sites and must
 /// not be used for multi-source accounting or replay.
 pub fn denseConfigArtifactNamesAlloc(alloc: Allocator, cfg: types.IndexConfig) ![][]u8 {
-    if (cfg.kind != .dense_vector) return error.InvalidIndexConfiguration;
-    const dense_cfg = try parseDenseConfig(alloc, cfg.config_json);
-    defer dense_cfg.deinit(alloc);
-    const generator = try parseDenseGeneratorConfig(alloc, cfg.config_json);
-    defer if (generator) |value| value.deinit(alloc);
-    const source_names: []const []const u8 = if (dense_cfg.embedding_names.len > 0)
-        dense_cfg.embedding_names
-    else if (generator) |value|
-        &.{value.embedding_name orelse cfg.name}
-    else
-        &.{dense_cfg.embedding_name orelse cfg.name};
-    return try cloneOwnedStrings(alloc, source_names);
+    const config = try DenseArtifactConfig.init(alloc, cfg);
+    defer config.deinit(alloc);
+    return cloneOwnedStrings(alloc, config.names());
 }
 
 const TextConfig = struct {
@@ -39368,55 +40842,43 @@ fn validateContextSourcesConfig(alloc: Allocator, cfg: enrichment_catalog.Enrich
 }
 
 fn enrichmentFromPublic(alloc: Allocator, cfg: types.EnrichmentConfig) !enrichment_catalog.EnrichmentConfig {
-    const execution_json = if (cfg.execution) |execution| blk: {
-        const json = try std.json.Stringify.valueAlloc(alloc, execution, .{});
-        errdefer alloc.free(json);
-        _ = try enrichment_types.parseExecutionPolicyJson(alloc, json);
-        break :blk json;
-    } else "";
-    errdefer if (execution_json.len > 0) alloc.free(execution_json);
-    const neighbor_context_json = if (cfg.neighbor_context) |context| blk: {
-        const json = try std.json.Stringify.valueAlloc(alloc, context, .{});
-        errdefer alloc.free(json);
-        var parsed = try enrichment_neighbor_context.parseConfigJson(alloc, json);
+    var out = try enrichment_catalog.EnrichmentConfig.clone(alloc, .{
+        .name = cfg.name,
+        .kind = publicEnrichmentKindToInternal(cfg.kind),
+        .source_field = if (cfg.kind == .group) "_group_unit" else if (cfg.template.len == 0) cfg.field else "",
+        .source_template = cfg.template,
+        .source_artifact_name = cfg.source_artifact_name,
+        .embedding_input = cfg.embedding_input,
+        .expected_dims = cfg.expected_dims,
+        .vector_space = cfg.vector_space,
+        .chunk_size = cfg.chunk_size,
+        .chunk_overlap = cfg.chunk_overlap,
+        .chunker_json = cfg.chunker_json,
+        .full_text_index = cfg.full_text_index,
+        .content_type = if (cfg.kind == .group) "application/json" else cfg.content_type,
+        .producer_json = if (cfg.kind == .group) "{\"type\":\"copy\"}" else cfg.producer_json,
+        .seed_json = cfg.seed_json,
+    });
+    errdefer out.deinit(alloc);
+    if (cfg.execution) |execution| {
+        out.execution_json = try std.json.Stringify.valueAlloc(alloc, execution, .{});
+        _ = try enrichment_types.parseExecutionPolicyJson(alloc, out.execution_json);
+    }
+    if (cfg.neighbor_context) |context| {
+        out.neighbor_context_json = try std.json.Stringify.valueAlloc(alloc, context, .{});
+        var parsed = try enrichment_neighbor_context.parseConfigJson(alloc, out.neighbor_context_json);
         parsed.deinit(alloc);
-        break :blk json;
-    } else "";
-    errdefer if (neighbor_context_json.len > 0) alloc.free(neighbor_context_json);
-    const context_sources_json = if (cfg.context_sources_json.len > 0) blk: {
+    }
+    if (cfg.context_sources_json.len > 0) {
         // Re-canonicalize: the stored form is the only accepted shape here,
         // public objects are converted (and table names resolved) at the edge.
         var parsed = try enrichment_context_sources.parseStoredJson(alloc, cfg.context_sources_json);
         defer parsed.deinit();
-        break :blk try parsed.canonicalJsonAlloc(alloc);
-    } else "";
-    errdefer if (context_sources_json.len > 0) alloc.free(context_sources_json);
-    const group_source_json = if (cfg.source) |source| try canonicalEnrichmentPart(alloc, source) else "";
-    errdefer if (group_source_json.len > 0) alloc.free(group_source_json);
-    const prior_context_json = if (cfg.prior_context) |context| try canonicalEnrichmentPart(alloc, context) else "";
-    errdefer if (prior_context_json.len > 0) alloc.free(prior_context_json);
-    return .{
-        .group_source_json = group_source_json,
-        .prior_context_json = prior_context_json,
-        .name = try alloc.dupe(u8, cfg.name),
-        .kind = publicEnrichmentKindToInternal(cfg.kind),
-        .source_field = if (cfg.kind == .group) try alloc.dupe(u8, "_group_unit") else if (cfg.template.len == 0 and cfg.field.len > 0) try alloc.dupe(u8, cfg.field) else "",
-        .source_template = if (cfg.template.len > 0) try alloc.dupe(u8, cfg.template) else "",
-        .source_artifact_name = if (cfg.source_artifact_name.len > 0) try alloc.dupe(u8, cfg.source_artifact_name) else "",
-        .embedding_input = cfg.embedding_input,
-        .expected_dims = cfg.expected_dims,
-        .vector_space = if (cfg.vector_space.len > 0) try alloc.dupe(u8, cfg.vector_space) else "",
-        .chunk_size = cfg.chunk_size,
-        .chunk_overlap = cfg.chunk_overlap,
-        .chunker_json = if (cfg.chunker_json.len > 0) try alloc.dupe(u8, cfg.chunker_json) else "",
-        .full_text_index = cfg.full_text_index,
-        .content_type = if (cfg.kind == .group) try alloc.dupe(u8, "application/json") else if (cfg.content_type.len > 0) try alloc.dupe(u8, cfg.content_type) else "",
-        .producer_json = if (cfg.kind == .group) try alloc.dupe(u8, "{\"type\":\"copy\"}") else if (cfg.producer_json.len > 0) try alloc.dupe(u8, cfg.producer_json) else "",
-        .neighbor_context_json = neighbor_context_json,
-        .context_sources_json = context_sources_json,
-        .execution_json = execution_json,
-        .seed_json = if (cfg.seed_json.len > 0) try alloc.dupe(u8, cfg.seed_json) else "",
-    };
+        out.context_sources_json = try parsed.canonicalJsonAlloc(alloc);
+    }
+    if (cfg.source) |source| out.group_source_json = try canonicalEnrichmentPart(alloc, source);
+    if (cfg.prior_context) |context| out.prior_context_json = try canonicalEnrichmentPart(alloc, context);
+    return out;
 }
 
 fn internalEnrichmentConfigsEqual(alloc: Allocator, a: enrichment_catalog.EnrichmentConfig, b: enrichment_catalog.EnrichmentConfig) !bool {
@@ -39455,36 +40917,35 @@ pub fn enrichmentToPublic(alloc: Allocator, cfg: enrichment_catalog.EnrichmentCo
         try parsePublicExecutionConfig(alloc, cfg.execution_json)
     else
         null;
-    const neighbor_context: ?types.EnrichmentNeighborContextConfig = if (cfg.neighbor_context_json.len > 0) blk: {
+    var out = try types.EnrichmentConfig.clone(alloc, .{
+        .name = cfg.name,
+        .kind = if (cfg.group_source_json.len > 0) .group else internalEnrichmentKindToPublic(cfg.kind),
+        .field = if (cfg.group_source_json.len > 0) "" else cfg.source_field,
+        .template = cfg.source_template,
+        .source_artifact_name = cfg.source_artifact_name,
+        .embedding_input = cfg.embedding_input,
+        .expected_dims = cfg.expected_dims,
+        .vector_space = cfg.vector_space,
+        .chunk_size = cfg.chunk_size,
+        .chunk_overlap = cfg.chunk_overlap,
+        .chunker_json = cfg.chunker_json,
+        .full_text_index = cfg.full_text_index,
+        .content_type = if (cfg.group_source_json.len > 0) "" else cfg.content_type,
+        .producer_json = if (cfg.group_source_json.len > 0) "" else cfg.producer_json,
+        .context_sources_json = cfg.context_sources_json,
+        .seed_json = cfg.seed_json,
+        .execution = execution,
+    });
+    errdefer out.deinit(alloc);
+    if (cfg.neighbor_context_json.len > 0) {
         const parsed = try enrichment_neighbor_context.parseConfigJson(alloc, cfg.neighbor_context_json);
-        break :blk .{
+        out.neighbor_context = .{
             .graph_index = parsed.graph_index,
             .edge_types = parsed.edge_types,
             .direction = parsed.direction,
             .limit = parsed.limit,
         };
-    } else null;
-    var out = types.EnrichmentConfig{
-        .name = try alloc.dupe(u8, cfg.name),
-        .kind = if (cfg.group_source_json.len > 0) .group else internalEnrichmentKindToPublic(cfg.kind),
-        .field = if (cfg.group_source_json.len > 0) "" else if (cfg.source_field.len > 0) try alloc.dupe(u8, cfg.source_field) else "",
-        .template = if (cfg.source_template.len > 0) try alloc.dupe(u8, cfg.source_template) else "",
-        .source_artifact_name = if (cfg.source_artifact_name.len > 0) try alloc.dupe(u8, cfg.source_artifact_name) else "",
-        .embedding_input = cfg.embedding_input,
-        .expected_dims = cfg.expected_dims,
-        .vector_space = if (cfg.vector_space.len > 0) try alloc.dupe(u8, cfg.vector_space) else "",
-        .chunk_size = cfg.chunk_size,
-        .chunk_overlap = cfg.chunk_overlap,
-        .chunker_json = if (cfg.chunker_json.len > 0) try alloc.dupe(u8, cfg.chunker_json) else "",
-        .full_text_index = cfg.full_text_index,
-        .content_type = if (cfg.group_source_json.len > 0) "" else if (cfg.content_type.len > 0) try alloc.dupe(u8, cfg.content_type) else "",
-        .producer_json = if (cfg.group_source_json.len > 0) "" else if (cfg.producer_json.len > 0) try alloc.dupe(u8, cfg.producer_json) else "",
-        .neighbor_context = neighbor_context,
-        .context_sources_json = if (cfg.context_sources_json.len > 0) try alloc.dupe(u8, cfg.context_sources_json) else "",
-        .seed_json = if (cfg.seed_json.len > 0) try alloc.dupe(u8, cfg.seed_json) else "",
-        .execution = execution,
-    };
-    errdefer out.deinit(alloc);
+    }
     if (cfg.group_source_json.len > 0) {
         const parsed = try std.json.parseFromSlice(@import("../group_sources.zig").Config, alloc, cfg.group_source_json, .{});
         defer parsed.deinit();
@@ -39826,16 +41287,40 @@ pub fn denseArtifactFlagsRequired(alloc: Allocator, cfg: types.IndexConfig) !boo
     return if (dense.leann) |leann| leann.vector_storage.elides() else false;
 }
 
+fn configString(value: std.json.Value) ![]const u8 {
+    if (value != .string) return error.InvalidIndexConfig;
+    return value.string;
+}
+
+fn configUnsigned(comptime T: type, value: std.json.Value) !T {
+    if (value != .integer) return error.InvalidIndexConfig;
+    return std.math.cast(T, value.integer) orelse error.InvalidIndexConfig;
+}
+
+fn configBool(value: std.json.Value) !bool {
+    if (value != .bool) return error.InvalidIndexConfig;
+    return value.bool;
+}
+
 fn parseDenseConfig(alloc: Allocator, raw: []const u8) !DenseConfig {
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
     defer parsed.deinit();
-    const root = parsed.value;
+    return parseDenseConfigValue(alloc, parsed.value);
+}
+
+fn parseDenseConfigValue(alloc: Allocator, root: std.json.Value) !DenseConfig {
     if (root != .object) return error.InvalidIndexConfig;
 
     const field = root.object.get("field") orelse return error.InvalidIndexConfig;
     const dims = root.object.get("dims") orelse return error.InvalidIndexConfig;
     const metric = root.object.get("metric");
     const leann = try parseLeannDenseOptions(root.object);
+    const retain_primary = if (root.object.get("retain_primary_field")) |v| blk: {
+        if (v != .bool) return error.InvalidIndexConfig;
+        if (v.bool and (root.object.contains("generator") or root.object.contains("external") or
+            root.object.contains("embedding_name") or root.object.contains("sources") or leann != null)) return error.InvalidIndexConfig;
+        break :blk v.bool;
+    } else false;
 
     const embedding_names = try parseArtifactSourcesAlloc(alloc, root.object);
     errdefer {
@@ -39844,26 +41329,23 @@ fn parseDenseConfig(alloc: Allocator, raw: []const u8) !DenseConfig {
     }
     if (embedding_names.len > 0 and root.object.get("embedding_name") != null) return error.InvalidIndexConfig;
 
+    const field_name = try alloc.dupe(u8, try configString(field));
+    errdefer alloc.free(field_name);
+    const embedding_name = if (root.object.get("embedding_name")) |value| try alloc.dupe(u8, try configString(value)) else null;
+    errdefer if (embedding_name) |name| alloc.free(name);
+
     return .{
-        .field_name = try alloc.dupe(u8, field.string),
-        .dims = std.math.cast(u32, dims.integer) orelse return error.InvalidIndexConfig,
-        .metric = if (metric) |value| try parseMetric(value.string) else .l2_squared,
-        .split_algo = if (root.object.get("split_algo")) |value| try parseClustAlgorithm(value.string) else .kmeans,
-        .embedding_name = if (root.object.get("embedding_name")) |value|
-            try alloc.dupe(u8, value.string)
-        else
-            null,
+        .retain_primary_field = retain_primary,
+        .field_name = field_name,
+        .dims = try configUnsigned(u32, dims),
+        .metric = if (metric) |value| try parseMetric(try configString(value)) else .l2_squared,
+        .split_algo = if (root.object.get("split_algo")) |value| try parseClustAlgorithm(try configString(value)) else .kmeans,
+        .embedding_name = embedding_name,
         .embedding_names = embedding_names,
         .leann = leann,
-        .external = if (root.object.get("external")) |value|
-            switch (value) {
-                .bool => value.bool,
-                else => return error.InvalidIndexConfig,
-            }
-        else
-            false,
+        .external = if (root.object.get("external")) |value| try configBool(value) else false,
         .search_width = if (root.object.get("search_width")) |value|
-            std.math.cast(u32, value.integer) orelse return error.InvalidIndexConfig
+            try configUnsigned(u32, value)
         else
             2 * 3 * 7 * 24,
         .epsilon = if (root.object.get("epsilon")) |value|
@@ -39875,41 +41357,41 @@ fn parseDenseConfig(alloc: Allocator, raw: []const u8) !DenseConfig {
         else
             7,
         .branching_factor = if (root.object.get("branching_factor")) |value|
-            std.math.cast(u32, value.integer) orelse return error.InvalidIndexConfig
+            try configUnsigned(u32, value)
         else
             7 * 24,
         .leaf_size = if (root.object.get("leaf_size")) |value|
-            std.math.cast(u32, value.integer) orelse return error.InvalidIndexConfig
+            try configUnsigned(u32, value)
         else
             7 * 24,
         .bulk_build_algo = if (root.object.get("bulk_build_algo")) |value|
-            try parseBulkBuildAlgo(value.string)
+            try parseBulkBuildAlgo(try configString(value))
         else
             .hilbert_seeded,
         .kmeans_backend = if (root.object.get("kmeans_backend")) |value|
-            try parseKmeansBackend(value.string)
+            try parseKmeansBackend(try configString(value))
         else
             .auto,
         .kmeans_update_strategy = if (root.object.get("kmeans_update_strategy")) |value|
-            try parseKmeansUpdateStrategy(value.string)
+            try parseKmeansUpdateStrategy(try configString(value))
         else
             .auto,
         .use_quantization = if (root.object.get("use_quantization")) |value|
-            value.bool
+            try configBool(value)
         else
             true,
         .rerank_policy = if (root.object.get("rerank_policy")) |value|
-            try parseDenseRerankPolicy(value.string)
+            try parseDenseRerankPolicy(try configString(value))
         else if (root.object.get("disable_reranking")) |value|
-            if (value.bool) .never else .boundary
+            if (try configBool(value)) .never else .boundary
         else
             .boundary,
         .quantizer_seed = if (root.object.get("quantizer_seed")) |value|
-            std.math.cast(u64, value.integer) orelse return error.InvalidIndexConfig
+            try configUnsigned(u64, value)
         else
             42,
         .use_random_ortho_trans = if (root.object.get("use_random_ortho_trans")) |value|
-            value.bool
+            try configBool(value)
         else
             false,
         .quantization_bits = if (root.object.get("quantization_bits")) |value| blk: {
@@ -39921,27 +41403,27 @@ fn parseDenseConfig(alloc: Allocator, raw: []const u8) !DenseConfig {
             break :blk std.meta.stringToEnum(@FieldType(hbc_mod.HBCConfig, "quantization_refine"), value.string) orelse return error.InvalidIndexConfig;
         } else .near_cutoff,
         .lazy_posting_maintenance = if (root.object.get("lazy_posting_maintenance")) |value|
-            value.bool
+            try configBool(value)
         else
             false,
         .auto_posting_maintenance_max_postings = if (root.object.get("auto_posting_maintenance_max_postings")) |value|
-            std.math.cast(usize, value.integer) orelse return error.InvalidIndexConfig
+            try configUnsigned(usize, value)
         else
             0,
         .centroid_directory_mode = if (root.object.get("centroid_directory_mode")) |value|
-            try parseCentroidDirectoryMode(value.string)
+            try parseCentroidDirectoryMode(try configString(value))
         else
             defaultDenseCentroidDirectoryMode(),
         .flat_exact_min_postings = if (root.object.get("flat_exact_min_postings")) |value|
-            std.math.cast(usize, value.integer) orelse return error.InvalidIndexConfig
+            try configUnsigned(usize, value)
         else
             1024,
         .flat_centroid_block_size = if (root.object.get("flat_centroid_block_size")) |value|
-            std.math.cast(usize, value.integer) orelse return error.InvalidIndexConfig
+            try configUnsigned(usize, value)
         else
             8192,
         .flat_centroid_probe_count = if (root.object.get("flat_centroid_probe_count")) |value|
-            std.math.cast(usize, value.integer) orelse return error.InvalidIndexConfig
+            try configUnsigned(usize, value)
         else
             defaultFlatCentroidProbeCount(),
     };
@@ -39973,10 +41455,26 @@ pub const TextArtifactConsumer = struct {
 
 /// Configurations reconstructible from the local committed document store.
 pub fn isReplicaLocalIndex(alloc: Allocator, config: types.IndexConfig) !bool {
-    if (config.kind != .full_text) return false;
-    const text = try parseTextConfig(alloc, config.config_json);
-    defer text.deinit(alloc);
-    return text.source_artifact_name == null and text.source_artifact_names.len == 0;
+    return switch (config.kind) {
+        .full_text => blk: {
+            const text = try parseTextConfig(alloc, config.config_json);
+            defer text.deinit(alloc);
+            break :blk text.source_artifact_name == null and text.source_artifact_names.len == 0;
+        },
+        .algebraic => blk: {
+            var parsed = try std.json.parseFromSlice(algebraic_mod.index.Config, alloc, config.config_json, .{ .ignore_unknown_fields = true });
+            defer parsed.deinit();
+            const algebraic = parsed.value;
+            // A schema-derived path index can be rebuilt from committed rows.
+            // Materializations and adaptive changes have separate ownership.
+            break :blk algebraic.version == 2 and
+                algebraic.table.len != 0 and algebraic.capability_fingerprint.len != 0 and
+                algebraic.joins.len == 0 and algebraic.materializations.len == 0 and
+                algebraic.hll_cardinalities.len == 0 and
+                !algebraic.adaptive.lazy_materialization and !algebraic.adaptive.dematerialization;
+        },
+        else => false,
+    };
 }
 
 fn parseTextConfig(alloc: Allocator, raw: []const u8) !TextConfig {
@@ -40395,7 +41893,10 @@ fn parseSparseConfig(alloc: Allocator, raw: []const u8) !SparseConfig {
 fn parseDenseGeneratorConfig(alloc: Allocator, raw: []const u8) !?GeneratorConfig {
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
     defer parsed.deinit();
-    const root = parsed.value;
+    return parseDenseGeneratorConfigValue(alloc, parsed.value);
+}
+
+fn parseDenseGeneratorConfigValue(alloc: Allocator, root: std.json.Value) !?GeneratorConfig {
     if (root != .object) return error.InvalidIndexConfig;
 
     const generator = root.object.get("generator") orelse return null;
@@ -40431,14 +41932,14 @@ fn parseDenseGeneratorConfig(alloc: Allocator, raw: []const u8) !?GeneratorConfi
         &.{};
     errdefer alloc.free(owned_source_template);
     const owned_artifact_name = if (chunk_name_value) |value|
-        try alloc.dupe(u8, value.string)
+        try alloc.dupe(u8, try configString(value))
     else if (artifact_value) |value|
-        try alloc.dupe(u8, value.string)
+        try alloc.dupe(u8, try configString(value))
     else
         try alloc.dupe(u8, source_field.string);
     errdefer alloc.free(owned_artifact_name);
     const owned_embedding_name = if (generator.object.get("embedding_name")) |value|
-        try alloc.dupe(u8, value.string)
+        try alloc.dupe(u8, try configString(value))
     else
         null;
     errdefer if (owned_embedding_name) |value| alloc.free(value);
@@ -40449,11 +41950,11 @@ fn parseDenseGeneratorConfig(alloc: Allocator, raw: []const u8) !?GeneratorConfi
         .artifact_name = owned_artifact_name,
         .embedding_name = owned_embedding_name,
         .chunk_size = if (generator.object.get("chunk_size")) |value|
-            std.math.cast(u32, value.integer) orelse return error.InvalidIndexConfig
+            try configUnsigned(u32, value)
         else
             0,
         .chunk_overlap = if (generator.object.get("chunk_overlap")) |value|
-            std.math.cast(u32, value.integer) orelse return error.InvalidIndexConfig
+            try configUnsigned(u32, value)
         else
             0,
         .chunker_json = chunker_json,
@@ -40783,8 +42284,43 @@ fn embeddingInputKind(self: *const IndexManager, generator: GeneratorConfig) enr
     return .document;
 }
 
+/// A stored text chunk is a durable producer output even when its source
+/// is a document field. Bind the worker and ordered completion plan to
+/// that stream. Transient LEANN recovery re-chunks the document itself.
+fn plannedEmbeddingInputKind(alloc: Allocator, self: *const IndexManager, generator: GeneratorConfig, transient: bool) !enrichment_types.EmbeddingInputKind {
+    const kind = embeddingInputKind(self, generator);
+    if (kind != .inline_chunks or transient or generator.embedding_input != .text or generator.artifact_name.len == 0) return kind;
+    const chunk = self.getEnrichment(.chunk, generator.artifact_name) orelse return kind;
+    if (chunk.chunker_json.len != 0 and try chunking_types.parseStoreChunksFromSlice(alloc, chunk.chunker_json)) return .materialized_chunks;
+    return kind;
+}
+
 fn embeddingInputKindForChunkEnrichment(cfg: *const enrichment_catalog.EnrichmentConfig) enrichment_types.EmbeddingInputKind {
     return if (cfg.source_artifact_name.len > 0) .materialized_chunks else .inline_chunks;
+}
+
+test "stored text chunk plans bind the producer stream and preserve transient rechunking" {
+    const alloc = std.testing.allocator;
+    var manager = try IndexManager.init(alloc, ".");
+    defer manager.deinit();
+    for ([_]bool{ true, false }) |stored| {
+        const name: []const u8 = if (stored) "stored" else "inline";
+        const config: []const u8 = if (stored)
+            \\{"provider":"antfly","model":"fixed-bert-tokenizer","store_chunks":true,"text":{"target_tokens":128}}
+        else
+            \\{"provider":"antfly","model":"fixed-bert-tokenizer","store_chunks":false,"text":{"target_tokens":128}}
+        ;
+        try std.testing.expect(try manager.ensureChunkEnrichment(.{
+            .name = name,
+            .kind = .chunk,
+            .source_field = "body",
+            .chunker_json = config,
+        }));
+        const generator: GeneratorConfig = .{ .source_field = @constCast("body"), .artifact_name = @constCast(name) };
+        const expected: enrichment_types.EmbeddingInputKind = if (stored) .materialized_chunks else .inline_chunks;
+        try std.testing.expectEqual(expected, try plannedEmbeddingInputKind(alloc, &manager, generator, false));
+        try std.testing.expectEqual(enrichment_types.EmbeddingInputKind.inline_chunks, try plannedEmbeddingInputKind(alloc, &manager, generator, true));
+    }
 }
 
 test "embedding input kind is explicit at the catalog boundary" {
@@ -41860,23 +43396,7 @@ fn writeFileAtomicallyDurable(alloc: Allocator, io: std.Io, path: []const u8, co
     if (std.fs.path.dirname(path)) |parent| try fs_paths.syncDirPortable(io, parent);
 }
 
-fn validRelativeRepairIndexRoot(index_name: []const u8, relative_path: []const u8) bool {
-    if (relative_path.len == 0) return false;
-    if (std.fs.path.isAbsolute(relative_path)) return false;
-
-    var iter = std.mem.splitScalar(u8, relative_path, '/');
-    const root = iter.next() orelse return false;
-    if (root.len == 0 or !std.mem.startsWith(u8, root, repair_shadow_root_prefix)) return false;
-    if (std.mem.eql(u8, root, repair_shadow_root_prefix)) return false;
-    if (iter.next()) |component| {
-        if (!std.mem.eql(u8, component, "indexes")) return false;
-    } else return false;
-    if (iter.next()) |component| {
-        if (!std.mem.eql(u8, component, index_name)) return false;
-        if (std.mem.eql(u8, component, ".") or std.mem.eql(u8, component, "..")) return false;
-    } else return false;
-    return iter.next() == null;
-}
+const validRelativeRepairIndexRoot = root_pointer.validRelativeRepairIndexRoot;
 
 test "active repair shadow root validation rejects escapes" {
     try std.testing.expect(validRelativeRepairIndexRoot("ft_v1", ".repair-shadow-1/indexes/ft_v1"));
@@ -42671,6 +44191,17 @@ test "standalone dense native migration still requires an explicit physical gene
 }
 
 test "restored native projection publishes an idempotent v2 physical generation without copying" {
+    try checkRestoredNativeGeneration(.plaintext);
+}
+
+test "index generation manifest protects restored native projection across rename and reopening" {
+    var parent = lsm_backend_mod.WalProtection.initForDirectory(std.testing.io, &@splat(1), @splat(2));
+    defer parent.deinit();
+    parent.index_format = .graph;
+    try checkRestoredNativeGeneration(.{ .directory = &parent });
+}
+
+fn checkRestoredNativeGeneration(protection: db_config.IndexProtection) !void {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -42691,9 +44222,10 @@ test "restored native projection publishes an idempotent v2 physical generation 
         .{ posting_path, posting_segment_store_mod.authority_name },
     );
     defer alloc.free(authority_path);
+    const receipt = posting_segment_store_mod.authorityReceipt((try protection.openIndex(.dense_vector, index_name)).posting);
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{
         .sub_path = authority_path,
-        .data = posting_segment_store_mod.authority_value,
+        .data = receipt.bytes(),
     });
 
     try IndexManager.publishRestoredNativePhysicalGeneration(
@@ -42703,6 +44235,7 @@ test "restored native projection publishes an idempotent v2 physical generation 
         config_hash,
         source_sequence,
         restore_generation,
+        protection,
     );
     // Publication is restart/retry safe and never copies the corpus back into
     // the canonical compatibility root.
@@ -42713,15 +44246,21 @@ test "restored native projection publishes an idempotent v2 physical generation 
         config_hash,
         source_sequence,
         restore_generation,
+        protection,
     );
 
     var manager = try IndexManager.init(alloc, path);
     defer manager.deinit();
+    manager.protection = protection;
     try std.testing.expect(try manager.activeIndexRootPointerUsesNativeV2(index_name));
     const active_path = try manager.activeIndexPath(index_name);
     defer alloc.free(active_path);
     try std.testing.expect(!std.mem.eql(u8, active_path, canonical_path));
-    _ = try index_generation_manifest.validateReady(
+    if (protection == .directory) {
+        try std.testing.expectError(error.InvalidIndexGenerationManifest, index_generation_manifest.load(alloc, active_path));
+    }
+    _ = try index_generation_manifest.validateReadyWithStorage(
+        manager.generationContext(),
         alloc,
         active_path,
         restoredNativeGenerationId(index_name, config_hash, restore_generation),
@@ -42736,6 +44275,34 @@ test "restored native projection publishes an idempotent v2 physical generation 
     defer alloc.free(restored_authority);
     try std.Io.Dir.cwd().access(std.testing.io, restored_authority, .{});
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, authority_path, .{}));
+
+    if (protection == .directory) {
+        const pointer_path = try manager.activeIndexRootPointerPath(canonical_path);
+        defer alloc.free(pointer_path);
+        const wire = try manager.readGenerationFileAlloc(std.testing.io, pointer_path, 8192);
+        defer alloc.free(wire);
+        const relative = active_path[path.len + 1 ..];
+        const root = relative[0..std.mem.indexOfScalar(u8, relative, '/').?];
+        try std.testing.expect(std.mem.indexOf(u8, wire, relative) == null);
+        try std.testing.expect(!std.mem.startsWith(u8, wire, active_index_root_pointer_magic_v2));
+        try std.Io.Dir.cwd().deleteFile(std.testing.io, restored_authority);
+        try std.testing.expectError(error.InvalidIndexRootPointer, manager.captureActiveIndexRootPointer(index_name));
+        const selected = (try manager.capturePublishedIndexRootPointerForRecovery(index_name)).?;
+        defer alloc.free(selected);
+        try std.testing.expectEqualStrings(relative, selected);
+        try std.testing.expect(try manager.publishedRepairShadowRootSelected(std.testing.io, root));
+
+        wire[wire.len - 1] ^= 1;
+        try writeFileAtomicallyDurable(alloc, std.testing.io, pointer_path, wire);
+        try std.testing.expectError(error.InvalidIndexRootPointer, manager.capturePublishedIndexRootPointerForRecovery(index_name));
+        try std.testing.expect(try manager.publishedRepairShadowRootSelected(std.testing.io, root));
+        const downgrade = try std.fmt.allocPrint(alloc, "{s}{s}\n", .{ active_index_root_pointer_magic_v1, relative });
+        defer alloc.free(downgrade);
+        try writeFileAtomicallyDurable(alloc, std.testing.io, pointer_path, downgrade);
+        try std.testing.expectError(error.InvalidIndexRootPointer, manager.captureActiveIndexRootPointer(index_name));
+        try std.testing.expectError(error.InvalidIndexRootPointer, manager.capturePublishedIndexRootPointerForRecovery(index_name));
+        try std.testing.expect(try manager.publishedRepairShadowRootSelected(std.testing.io, root));
+    }
 }
 
 fn denseDocMappingKey(alloc: Allocator, index_name: []const u8, doc_key: []const u8) ![]u8 {
@@ -42803,13 +44370,17 @@ fn denseMetadataKeyAlloc(
 }
 
 fn denseMetadataPrefixAlloc(alloc: Allocator, index_name: []const u8, kind: ?[]const u8) !std.ArrayListUnmanaged(u8) {
-    const prefix = "\x00\x00__metadata__:dense2:";
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
-    try out.appendSlice(alloc, prefix);
-    try internal_keys.appendEncodedComponent(&out, alloc, index_name);
-    if (kind) |kind_name| try internal_keys.appendEncodedComponent(&out, alloc, kind_name);
+    try appendDenseMetadataPrefix(&out, alloc, index_name, kind);
     return out;
+}
+
+fn appendDenseMetadataPrefix(out: *std.ArrayListUnmanaged(u8), alloc: Allocator, index_name: []const u8, kind: ?[]const u8) !void {
+    const prefix = "\x00\x00__metadata__:dense2:";
+    try out.appendSlice(alloc, prefix);
+    try internal_keys.appendEncodedComponent(out, alloc, index_name);
+    if (kind) |kind_name| try internal_keys.appendEncodedComponent(out, alloc, kind_name);
 }
 
 fn legacyDenseIndexMetadataPrefixAlloc(alloc: Allocator, index_name: []const u8) ![]u8 {
@@ -42836,8 +44407,38 @@ fn legacyDenseVectorIdMappingKey(alloc: Allocator, index_name: []const u8, vecto
     return std.fmt.allocPrint(alloc, "\x00\x00__metadata__:dense:{s}:vector:{d}", .{ index_name, vector_id });
 }
 
+const LegacyForwardKeys = LegacyOrdinalKeys("ordinal", doc_identity.DocOrdinal);
+const LegacyReverseKeys = LegacyOrdinalKeys("vector_ordinal", u64);
+
+// Prepare each slot's invariant prefix once. A sorted batch only borrows
+// these bytes until the read scope closes, then reuses the decimal suffixes.
+fn LegacyOrdinalKeys(comptime kind: []const u8, comptime Id: type) type {
+    return struct {
+        const prefix = "\x00\x00__metadata__:dense:{s}:" ++ kind ++ ":";
+        const digits = std.fmt.count("{d}", .{std.math.maxInt(Id)});
+        bytes: []u8,
+        stride: usize,
+
+        fn init(alloc: Allocator, index_name: []const u8, count: usize) !@This() {
+            std.debug.assert(count > 0);
+            const stride = try std.math.add(usize, std.fmt.count(prefix, .{index_name}), digits);
+            const bytes = try alloc.alloc(u8, try std.math.mul(usize, stride, count));
+            const first = std.fmt.bufPrint(bytes[0..stride], prefix, .{index_name}) catch unreachable;
+            for (1..count) |i| @memcpy(bytes[i * stride ..][0..first.len], first);
+            return .{ .bytes = bytes, .stride = stride };
+        }
+
+        fn encode(self: @This(), i: usize, id: Id) []const u8 {
+            const slot = self.bytes[i * self.stride ..][0..self.stride];
+            const start = self.stride - digits;
+            const len = std.fmt.printInt(slot[start..], id, 10, .lower, .{});
+            return slot[0 .. start + len];
+        }
+    };
+}
+
 fn legacyDenseOrdinalMappingKey(alloc: Allocator, index_name: []const u8, ordinal: doc_identity.DocOrdinal) ![]u8 {
-    return std.fmt.allocPrint(alloc, "\x00\x00__metadata__:dense:{s}:ordinal:{d}", .{ index_name, ordinal });
+    return std.fmt.allocPrint(alloc, LegacyForwardKeys.prefix ++ "{d}", .{ index_name, ordinal });
 }
 
 /// Legacy ordinal keys spell the ordinal in decimal, so numeric order is not
@@ -42869,6 +44470,270 @@ fn sortDenseOrdinalProbes(keys: [][]const u8, ordinals: []doc_identity.DocOrdina
     };
     // Sort both arrays together, with no heap scratch or extra failure path.
     std.sort.pdqContext(0, keys.len, Context{ .keys = keys, .ordinals = ordinals });
+}
+
+test "ordinal map budget bounds batch retries while publishing replacements" {
+    const alloc = std.testing.allocator;
+    var apply_mutex = std.atomic.Mutex.unlocked;
+    var entry = IndexManager.DenseIndex{
+        .apply_mutex = &apply_mutex,
+        .config = .{ .name = "dense", .kind = .dense_vector, .config_json = "{}" },
+        .field_name = @constCast("embedding"),
+        .dims = 2,
+        .metric = .l2_squared,
+        .external = false,
+        .chunk_name = null,
+        .embedding_name = null,
+        .index = undefined,
+    };
+    const forward = &entry.ordinal_vector_ids;
+    const reverse = &entry.vector_ordinals;
+    defer forward.deinit(alloc);
+    defer reverse.deinit(alloc);
+
+    // Fill a table in each direction, then deny the next rehash.
+    var i: u32 = 1;
+    while (i == 1 or forward.stripe(1).values.available != 0) : (i += 1)
+        try forward.put(alloc, i, i);
+    i = 1;
+    while (i == 1 or reverse.stripe(1).values.available != 0) : (i += 1)
+        try reverse.put(alloc, i, i);
+    forward.local.limit = forward.local.total.load(.monotonic);
+    reverse.local.limit = reverse.local.total.load(.monotonic);
+    IndexManager.applyDenseOrdinalVectorCacheUpdates(alloc, &entry, &.{
+        .{ .doc_key = "u", .ordinal = 128, .vector_id = 128 },
+        .{ .doc_key = "v", .ordinal = 129, .vector_id = 129 },
+        .{ .doc_key = "a", .ordinal = 1, .vector_id = 2 },
+        .{ .doc_key = "b", .ordinal = 2, .vector_id = 1 },
+    });
+    try std.testing.expectEqual(2, forward.get(1).?);
+    try std.testing.expectEqual(1, reverse.get(2).?);
+    try std.testing.expectEqual(1, forward.get(2).?);
+    try std.testing.expectEqual(2, reverse.get(1).?);
+    try std.testing.expectEqual(1, forward.local.bypasses.load(.monotonic));
+    try std.testing.expectEqual(1, reverse.local.bypasses.load(.monotonic));
+}
+
+test "ordinal map budget keeps mixed current and legacy probes bounded and distinct" {
+    const alloc = std.testing.allocator;
+    const count = dense_ordinal_probe_batch * 2 + 4;
+    var storage = lsm_backend_mod.MemoryStorage.init(alloc);
+    defer storage.deinit();
+    var cache = lsm_backend_mod.Cache.init(alloc, 1024 * 1024);
+    defer cache.deinit();
+    var backend = try lsm_backend_mod.Backend.open(alloc, "/bounded-legacy-probes", .{
+        .storage = storage.storage(),
+        .cache = &cache,
+        .local_block_cache_enabled = false,
+    });
+    defer backend.close();
+    var ordinals: [count]u32 = undefined;
+    {
+        var write = try backend.beginWrite();
+        errdefer write.abort();
+        // The last two legacy results repeat a current and an earlier
+        // legacy mapping. The final ordinal is absent from all layouts.
+        for (&ordinals, 0..) |*ordinal, i| {
+            ordinal.* = @intCast(i + 1);
+            if (i == count - 1) break;
+            const key = if (i == 0)
+                try denseOrdinalMappingKey(alloc, "dense", ordinal.*)
+            else
+                try legacyDenseOrdinalMappingKey(alloc, "dense", ordinal.*);
+            defer alloc.free(key);
+            var raw: [8]u8 = undefined;
+            std.mem.writeInt(u64, &raw, i % (count - 3) + 1, .little);
+            try write.put(.{ .name = "docs" }, key, &raw);
+            if (i < count - 3) {
+                const reverse = if (i == 0)
+                    try denseVectorOrdinalMappingKey(alloc, "dense", i + 1)
+                else
+                    try legacyDenseVectorOrdinalMappingKey(alloc, "dense", i + 1);
+                defer alloc.free(reverse);
+                var value: [4]u8 = undefined;
+                std.mem.writeInt(u32, &value, ordinal.*, .little);
+                try write.put(.{ .name = "docs" }, reverse, &value);
+            }
+        }
+        try write.commit();
+    }
+    try backend.sync(true);
+    var runtime = try backend.runtimeStore(alloc, .{ .name = "docs" });
+    defer runtime.deinit();
+    var read = try runtime.beginRead();
+    defer read.abort();
+    var manager = try IndexManager.init(alloc, "bounded-legacy-probes");
+    defer manager.deinit();
+    var apply_mutex = std.atomic.Mutex.unlocked;
+    var entry = IndexManager.DenseIndex{
+        .apply_mutex = &apply_mutex,
+        .config = .{ .name = "dense", .kind = .dense_vector, .config_json = "{}" },
+        .field_name = @constCast("embedding"),
+        .dims = 2,
+        .metric = .l2_squared,
+        .external = false,
+        .chunk_name = null,
+        .embedding_name = null,
+        .index = undefined,
+        .ordinal_vector_ids = .{ .local = .{ .limit = 0 } },
+    };
+    defer entry.ordinal_vector_ids.deinit(alloc);
+    const before = backend.snapshotReadStats();
+    var results = try std.ArrayListUnmanaged(u64).initCapacity(alloc, ordinals.len);
+    defer results.deinit(alloc);
+    try manager.resolvePrimaryDenseVectorIds(alloc, &read, &entry, "dense", &ordinals, 0, &results);
+    const ids = results.items;
+    try std.testing.expect(cache.snapshotStats().data_block_used_bytes > 0);
+    _ = cache.reclaimUnpinnedForTest();
+    try std.testing.expectEqual(0, cache.snapshotStats().data_block_used_bytes);
+    const after = backend.snapshotReadStats();
+    // Two binary batches and three decimal batches, each in byte order.
+    try std.testing.expectEqual(5, after.get_many_sorted_calls - before.get_many_sorted_calls);
+    try std.testing.expectEqual(before.get_many_sorted_out_of_order_pairs, after.get_many_sorted_out_of_order_pairs);
+    try std.testing.expectEqual(0, entry.ordinal_vector_ids.count());
+    try std.testing.expectEqual(count - 3, ids.len);
+    std.mem.sort(u64, ids, {}, std.sort.asc(u64));
+    for (ids, 1..) |id, i| try std.testing.expectEqual(i, id);
+
+    // Cancel before the next binary or decimal batch. Keep the pinned
+    // transaction usable and release every result scope along the way.
+    const Cancel = struct {
+        remaining: usize,
+        fn check(ptr: *const anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+            self.remaining -|= 1;
+            return self.remaining == 0;
+        }
+    };
+    const StorageIo = resource_manager_mod.StorageIo;
+    for ([_]usize{ 2, 4 }) |stop| {
+        const saved = StorageIo.request;
+        defer StorageIo.request = saved;
+        var cancel = Cancel{ .remaining = stop };
+        StorageIo.request = .{ .cancel = .{ .ptr = &cancel, .is_cancelled = Cancel.check } };
+        var partial = try std.ArrayListUnmanaged(u64).initCapacity(alloc, ordinals.len);
+        defer partial.deinit(alloc);
+        const prior = backend.snapshotReadStats().get_many_sorted_calls;
+        try std.testing.expectError(error.Canceled, manager.resolvePrimaryDenseVectorIds(alloc, &read, &entry, "dense", &ordinals, 0, &partial));
+        try std.testing.expectEqual(stop - 1, backend.snapshotReadStats().get_many_sorted_calls - prior);
+        _ = cache.reclaimUnpinnedForTest();
+        try std.testing.expectEqual(0, cache.snapshotStats().data_block_used_bytes);
+    }
+
+    // A single reverse batch can need two layouts. Stop before the
+    // decimal probe, even when there is no device queue.
+    {
+        const saved = StorageIo.request;
+        defer StorageIo.request = saved;
+        var cancel = Cancel{ .remaining = 2 };
+        StorageIo.request = .{ .cancel = .{ .ptr = &cancel, .is_cancelled = Cancel.check } };
+        const prior = backend.snapshotReadStats().get_many_sorted_calls;
+        var decoded: [2]?u32 = @splat(null);
+        try std.testing.expectError(error.Canceled, readDenseVectorOrdinalMisses(alloc, &read, "dense", ids[0..2], &decoded));
+        try std.testing.expectEqual(1, backend.snapshotReadStats().get_many_sorted_calls - prior);
+        _ = cache.reclaimUnpinnedForTest();
+        try std.testing.expectEqual(0, cache.snapshotStats().data_block_used_bytes);
+    }
+    // After a binary and a decimal probe, neither a cache admission
+    // proof nor the doc-key fallback should start on a canceled request.
+    for ([_]u32{ 2, count }) |ordinal| {
+        const saved = StorageIo.request;
+        defer StorageIo.request = saved;
+        var cancel = Cancel{ .remaining = 3 };
+        StorageIo.request = .{ .cancel = .{ .ptr = &cancel, .is_cancelled = Cancel.check } };
+        entry.ordinal_vector_ids.local.limit = 4096;
+        defer entry.ordinal_vector_ids.local.limit = 0;
+        var partial = try std.ArrayListUnmanaged(u64).initCapacity(alloc, 1);
+        defer partial.deinit(alloc);
+        const prior = backend.snapshotReadStats().get_many_sorted_calls;
+        try std.testing.expectError(error.Canceled, manager.resolvePrimaryDenseVectorIds(alloc, &read, &entry, "dense", &.{ordinal}, 0, &partial));
+        try std.testing.expectEqual(2, backend.snapshotReadStats().get_many_sorted_calls - prior);
+        _ = cache.reclaimUnpinnedForTest();
+        try std.testing.expectEqual(0, cache.snapshotStats().data_block_used_bytes);
+    }
+
+    // A ranked page can also span many batches when the reverse map
+    // cannot grow. Each decoded page must release its blocks independently.
+    var start: usize = 0;
+    while (start < ids.len) : (start += dense_ordinal_probe_batch) {
+        const batch = ids[start..@min(ids.len, start + dense_ordinal_probe_batch)];
+        var decoded: [dense_ordinal_probe_batch]?u32 = @splat(null);
+        try readDenseVectorOrdinalMisses(alloc, &read, "dense", batch, decoded[0..batch.len]);
+        for (batch, decoded[0..batch.len]) |id, ordinal| try std.testing.expectEqual(id, ordinal.?);
+        try std.testing.expect(cache.snapshotStats().data_block_used_bytes > 0);
+        _ = cache.reclaimUnpinnedForTest();
+        try std.testing.expectEqual(0, cache.snapshotStats().data_block_used_bytes);
+    }
+
+    // A cold contiguous filter needs its ordinal list and result IDs, but
+    // should not require an additional slice and value copy for every row.
+    // Cross a whole batch of legacy keys and resume at the next current key.
+    const n = 4099;
+    const dense = try alloc.alloc(u32, n);
+    defer alloc.free(dense);
+    {
+        var write = try backend.beginWrite();
+        errdefer write.abort();
+        for (dense, 0..) |*ordinal, i| {
+            ordinal.* = @intCast(i + 1024);
+            const key = if ((i >= 255 and i <= 511) or i == n - 1)
+                try legacyDenseOrdinalMappingKey(alloc, "dense", ordinal.*)
+            else
+                try denseOrdinalMappingKey(alloc, "dense", ordinal.*);
+            defer alloc.free(key);
+            var raw: [8]u8 = undefined;
+            std.mem.writeInt(u64, &raw, ordinal.*, .little);
+            try write.put(.{ .name = "docs" }, key, &raw);
+        }
+        try write.commit();
+    }
+    var next = try runtime.beginRead();
+    defer next.abort();
+    const buffer = try alloc.alloc(u8, 16 * n);
+    defer alloc.free(buffer);
+    var bounded = std.heap.FixedBufferAllocator.init(buffer);
+    var cold = try std.ArrayListUnmanaged(u64).initCapacity(bounded.allocator(), n);
+    try manager.resolvePrimaryDenseVectorIds(bounded.allocator(), &next, &entry, "dense", dense, 0, &cold);
+    const all = cold.items;
+    try std.testing.expectEqual(n, all.len);
+    std.mem.sort(u64, all, {}, std.sort.asc(u64));
+    for (all, dense) |id, ordinal| try std.testing.expectEqual(ordinal, id);
+
+    // A nonzero budget can still be too small for a table. One refusal
+    // per stripe is enough until the next lookup, including for legacy rows.
+    const budget = &entry.ordinal_vector_ids.local;
+    budget.limit = 1;
+    const denied_before = budget.bypasses.load(.monotonic);
+    var capped = try std.ArrayListUnmanaged(u64).initCapacity(alloc, n);
+    defer capped.deinit(alloc);
+    try manager.resolvePrimaryDenseVectorIds(alloc, &next, &entry, "dense", dense, 0, &capped);
+    std.mem.sort(u64, capped.items, {}, std.sort.asc(u64));
+    try std.testing.expectEqualSlices(u64, all, capped.items);
+    const denied = budget.bypasses.load(.monotonic) - denied_before;
+    try std.testing.expect(denied > 0);
+    if (denied > entry.ordinal_vector_ids.stripes.len) {
+        std.debug.print("{} refused growth attempts for {} ordinals\n", .{ denied, n });
+        return error.ExcessiveCacheRetries;
+    }
+
+    // With room for the whole selection, prove canonical legacy rows once
+    // per sorted batch. Neither alias can enter a later filter's hot path.
+    entry.ordinal_vector_ids.local.limit = 1024 * 1024;
+    const proof_start = backend.snapshotReadStats();
+    var warm = try std.ArrayListUnmanaged(u64).initCapacity(alloc, ordinals.len);
+    defer warm.deinit(alloc);
+    try manager.resolvePrimaryDenseVectorIds(alloc, &read, &entry, "dense", &ordinals, 0, &warm);
+    std.mem.sort(u64, warm.items, {}, std.sort.asc(u64));
+    try std.testing.expectEqualSlices(u64, ids, warm.items);
+    const proof_end = backend.snapshotReadStats();
+    try std.testing.expect(proof_end.get_many_sorted_calls - proof_start.get_many_sorted_calls <= 11);
+    try std.testing.expectEqual(proof_start.get_many_sorted_out_of_order_pairs, proof_end.get_many_sorted_out_of_order_pairs);
+    try std.testing.expectEqual(ids.len, entry.ordinal_vector_ids.count());
+    warm.clearRetainingCapacity();
+    IndexManager.appendCachedPrimaryPrefix(&entry, ordinals[0..ids.len], &warm);
+    try std.testing.expectEqualSlices(u64, ids, warm.items);
+    _ = cache.reclaimUnpinnedForTest();
+    try std.testing.expectEqual(0, cache.snapshotStats().data_block_used_bytes);
 }
 
 test "legacy dense ordinal probes are byte-ordered for sorted multi-gets" {
@@ -42924,14 +44789,20 @@ fn legacyDenseOrdinalMemberKey(alloc: Allocator, index_name: []const u8, ordinal
 }
 
 fn legacyDenseVectorOrdinalMappingKey(alloc: Allocator, index_name: []const u8, vector_id: u64) ![]u8 {
-    return std.fmt.allocPrint(alloc, "\x00\x00__metadata__:dense:{s}:vector_ordinal:{d}", .{ index_name, vector_id });
+    return std.fmt.allocPrint(alloc, LegacyReverseKeys.prefix ++ "{d}", .{ index_name, vector_id });
 }
 
 const dense_ordinal_probe_batch = 128;
 
 /// Resolve a page in the ranking's original order at one transaction snapshot.
 /// Current keys shadow legacy decimal keys, including malformed current values.
-fn readDenseVectorOrdinalMisses(alloc: Allocator, txn: anytype, index_name: []const u8, ids: []const u64, out: []?doc_identity.DocOrdinal) !void {
+fn readDenseVectorOrdinalMisses(alloc: Allocator, txn: *backend_erased.ReadTxn, index_name: []const u8, ids: []const u64, out: []?doc_identity.DocOrdinal) !void {
+    var scope = try txn.openReadScope(txn.allocator);
+    defer scope.close();
+    try readDenseVectorOrdinalBatch(platform.allocator.reclaimingScratch(alloc), &scope, index_name, ids, out);
+}
+
+fn readDenseVectorOrdinalBatch(alloc: Allocator, txn: anytype, index_name: []const u8, ids: []const u64, out: []?doc_identity.DocOrdinal) !void {
     std.debug.assert(ids.len == out.len and ids.len <= dense_ordinal_probe_batch);
     var keys: [dense_ordinal_probe_batch][]const u8 = undefined;
     var slots: [dense_ordinal_probe_batch]u32 = undefined;
@@ -42948,10 +44819,12 @@ fn readDenseVectorOrdinalMisses(alloc: Allocator, txn: anytype, index_name: []co
             }
         }
         if (count == 0) return;
+        // Both a ranked page and a legacy cache proof can need two
+        // separate reads. Check once per non-empty batch in either layout.
+        try resource_manager_mod.StorageIo.checkCurrent();
         if (legacy) {
-            for (keys[0..count], slots[0..count]) |*key, slot| {
-                key.* = try legacyDenseVectorOrdinalMappingKey(scratch, index_name, ids[slot]);
-            }
+            const probes = try LegacyReverseKeys.init(scratch, index_name, count);
+            for (keys[0..count], slots[0..count], 0..) |*key, slot, i| key.* = probes.encode(i, ids[slot]);
         } else {
             const prefix = try denseMetadataPrefixAlloc(scratch, index_name, "vector_ordinal");
             const stride = try std.math.add(usize, prefix.items.len, @sizeOf(u64));
@@ -43044,6 +44917,10 @@ test "cold reverse ordinal misses resolve a ranked page against the LSM read tra
 
 test "cold reverse ordinal misses batch sorted current and legacy keys" {
     const alloc = std.testing.allocator;
+    const boundary = try LegacyReverseKeys.init(alloc, "v:a", 1);
+    defer alloc.free(boundary.bytes);
+    try std.testing.expectEqualStrings("\x00\x00__metadata__:dense:v:a:vector_ordinal:18446744073709551615", boundary.encode(0, std.math.maxInt(u64)));
+    try std.testing.expectEqualStrings("\x00\x00__metadata__:dense:v:a:vector_ordinal:0", boundary.encode(0, 0));
     const Probe = struct {
         current: []const u8,
         legacy: []const u8,
@@ -43065,13 +44942,13 @@ test "cold reverse ordinal misses batch sorted current and legacy keys" {
     var probe: Probe = .{ .current = current, .legacy = legacy };
     const ids = [_]u64{ 999, 8, 10, 99, 999 };
     var out = [_]?doc_identity.DocOrdinal{ null, 7, null, null, null };
-    try readDenseVectorOrdinalMisses(alloc, &probe, "v", &ids, &out);
+    try readDenseVectorOrdinalBatch(alloc, &probe, "v", &ids, &out);
     try std.testing.expectEqualSlices(?doc_identity.DocOrdinal, &.{ 102, 7, 33, null, 102 }, &out);
     try std.testing.expectEqual(@as(usize, 2), probe.calls);
     probe.calls = 0;
     probe.malformed = true;
     out = .{ null, 7, null, null, null };
-    try std.testing.expectError(error.InvalidDenseVectorMetadata, readDenseVectorOrdinalMisses(alloc, &probe, "v", &ids, &out));
+    try std.testing.expectError(error.InvalidDenseVectorMetadata, readDenseVectorOrdinalBatch(alloc, &probe, "v", &ids, &out));
     try std.testing.expectEqual(@as(usize, 1), probe.calls);
 }
 
@@ -45254,6 +47131,28 @@ test "dense index unions multiple embedding artifact sources without overwriting
     defer updated_generation.release();
     try std.testing.expectEqual(base_generation, updated_generation.opened.store.manifest.?.base_generation);
     try std.testing.expect(updated_generation.opened.baseOnlyVectorCount() == null);
+
+    // Another posting transaction at this same source cut can fail to
+    // capture its exact mutations. Its fence must survive a CURRENT reload
+    // even though the previous WAL already reports the target sequence.
+    try manager.invalidateVectorBlockProjection();
+    try std.testing.expect(manager.vector_block_rebuild_persisted);
+    manager.vector_block_rebuild_persisted = false;
+    // Simulate loss of the in-memory flag across process recovery.
+    manager.vector_block_projection_dirty.store(false, .release);
+    manager.bindPrimaryStore(&store, false);
+    try std.testing.expect(manager.vector_block_projection_dirty.load(.acquire));
+    if (manager.acquireVectorBlockGeneration()) |stale| {
+        stale.release();
+        return error.TestUnexpectedResult;
+    }
+    test_vector_block_primary_snapshot_builds.store(0, .release);
+    try manager.ensureVectorBlockBaseAtAppliedSequence("document_vectors", update_sequence);
+    try std.testing.expectEqual(@as(usize, 1), test_vector_block_primary_snapshot_builds.load(.acquire));
+    try std.testing.expect(!manager.vector_block_projection_dirty.load(.acquire));
+    manager.clearVectorBlockGeneration();
+    manager.bindPrimaryStore(&store, false);
+    try std.testing.expect(manager.vectorBlockReadyForDenseIndex("document_vectors"));
 }
 
 test "sparse multi-source requests carry semantic producer identity" {
@@ -45881,6 +47780,110 @@ test "parseTextConfig canonicalizes artifact name and accepts internal chunk nam
     try std.testing.expectEqualStrings("internal_chunks_v1", internal.source_artifact_name.?);
 }
 
+test "enrichment catalog reload owns each field once and rolls back on failed overlay" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0);
+    defer a.free(path);
+    var store = try docstore_mod.DocStore.open(a, path, .{});
+    defer store.close();
+    var manager = try IndexManager.init(a, path);
+    defer manager.deinit();
+    const data = try enrichment_catalog.serializeCatalog(a, &.{.{
+        .name = "summary",
+        .kind = .asset,
+        .source_field = "body",
+        .context_sources_json =
+        \\{"sources":{"org":{"document":{"table":"orgs","table_id":"lite:2","key_from":"/org"},"fields":["voice"]}}}
+        ,
+    }});
+    defer a.free(data);
+    try store.put(enrichment_catalog_key, data);
+    var runtime_store = try initRuntimeStore(a, &store);
+    defer runtime_store.deinit();
+    const Check = struct {
+        fn run(alloc: Allocator, m: *IndexManager, source: *backend_erased.Store) !void {
+            const original = m.alloc;
+            m.alloc = alloc;
+            defer {
+                m.truncateEnrichments(0);
+                m.enrichments.deinit(alloc);
+                m.enrichments = .empty;
+                m.alloc = original;
+            }
+            try m.loadEnrichmentCatalog(source);
+            try std.testing.expectEqual(1, m.enrichments.items.len);
+            try std.testing.expect(m.enrichments.items[0].context_sources_json.len != 0);
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(a, Check.run, .{ &manager, &runtime_store.store });
+
+    const key = @import("enrichment_execution.zig").key;
+    try store.put(key, "{\"version\":2,\"rows\":[]}");
+    try std.testing.expectError(error.InvalidEnrichmentExecutionConfig, manager.loadEnrichmentCatalog(&store));
+    try std.testing.expectEqual(0, manager.enrichments.items.len);
+    try store.delete(key);
+    try manager.loadEnrichmentCatalog(&store);
+    try std.testing.expectEqual(1, manager.enrichments.items.len);
+    try std.testing.expectEqualStrings("summary", manager.enrichments.items[0].name);
+}
+
+test "enrichment catalog failed removal preserves order and remains retryable" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0);
+    defer alloc.free(path);
+    var store = try docstore_mod.DocStore.open(alloc, path, .{});
+    defer store.close();
+    var manager = try IndexManager.init(alloc, path);
+    defer manager.deinit();
+    try manager.addEnrichment(&store, .{ .name = "summary", .kind = .asset, .field = "text" });
+    try std.testing.expectEqual(IndexManager.EnrichmentUpsertResult.added, try manager.upsertEnrichment(&store, .{ .name = "second", .kind = .asset, .field = "body" }));
+
+    // The first allocation serializes the new catalog after orderedRemove.
+    const generation = manager.write_plan_generation.load(.acquire);
+    {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+        manager.alloc = failing.allocator();
+        defer manager.alloc = alloc;
+        try std.testing.expectError(error.OutOfMemory, manager.removeEnrichment(&store, .asset, "summary"));
+    }
+    try std.testing.expectEqual(generation, manager.write_plan_generation.load(.acquire));
+    try std.testing.expectEqual(2, manager.enrichments.items.len);
+    try std.testing.expectEqualStrings("summary", manager.enrichments.items[0].name);
+    try std.testing.expectEqualStrings("second", manager.enrichments.items[1].name);
+    try std.testing.expect(try manager.removeEnrichment(&store, .asset, "summary"));
+    try std.testing.expect(manager.getEnrichment(.asset, "summary") == null);
+    const replacement = types.EnrichmentConfig{ .name = "second", .kind = .asset, .field = "description" };
+    try std.testing.expectEqual(IndexManager.EnrichmentUpsertResult.updated, try manager.upsertEnrichment(&store, replacement));
+    try std.testing.expectEqual(IndexManager.EnrichmentUpsertResult.unchanged, try manager.upsertEnrichment(&store, replacement));
+    try std.testing.expectEqualStrings("description", manager.getEnrichment(.asset, "second").?.source_field);
+}
+
+test "enrichment catalog conversion frees partially owned fields" {
+    const Check = struct {
+        fn run(a: Allocator) !void {
+            var internal = try enrichmentFromPublic(a, .{
+                .name = "summary",
+                .kind = .asset,
+                .field = "body",
+                .content_type = "text/plain",
+                .producer_json = "{\"type\":\"copy\"}",
+                .context_sources_json =
+                \\{"sources":{"org":{"document":{"table":"orgs","table_id":"lite:2","key_from":"/org"},"fields":["voice"]}}}
+                ,
+            });
+            defer internal.deinit(a);
+            var public = try enrichmentToPublic(a, internal);
+            defer public.deinit(a);
+            try std.testing.expectEqualStrings(internal.context_sources_json, public.context_sources_json);
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+}
+
 test "full text single artifact name accepts textual asset source" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -46110,6 +48113,61 @@ test "dense vector id uses deterministic key hash with legacy mapping fallback" 
     try std.testing.expect(!second.needs_mapping);
     try std.testing.expectEqual(@as(u64, 42), second.vector_id);
     second_batch.abort();
+}
+
+test "cold reverse ordinal misses recover exact hits with only the durable document mapping" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(path);
+    const path_z = try alloc.dupeSentinel(u8, path, 0);
+    defer alloc.free(path_z);
+    var store = try docstore_mod.DocStore.open(alloc, path_z, .{});
+    defer store.close();
+    var manager = try IndexManager.init(alloc, path);
+    defer manager.deinit();
+    manager.primary_store = &store;
+
+    const hbc_path = try std.fs.path.joinZ(alloc, &.{ path, "legacy-hbc" });
+    defer alloc.free(hbc_path);
+    var index = try hbc_mod.HBCIndex.open(alloc, hbc_path.ptr, .{ .dims = 2, .leaf_size = 32, .branching_factor = 4 });
+    defer index.close();
+    var apply_mutex = std.atomic.Mutex.unlocked;
+    var entry = IndexManager.DenseIndex{
+        .apply_mutex = &apply_mutex,
+        .config = .{ .name = "dense", .kind = .dense_vector, .config_json = "{}" },
+        .field_name = @constCast("embedding"),
+        .dims = 2,
+        .metric = .l2_squared,
+        .external = false,
+        .chunk_name = null,
+        .embedding_name = null,
+        .index = &index,
+    };
+    // Pre-ordinal mappings survive a reopen without either in-memory map.
+    // Span two primary probe batches with missing IDs in between.
+    var ids: [exact_dense_cancellation_stride + 1]u64 = undefined;
+    for (&ids, 1..) |*id, i| id.* = i;
+    try index.insert(1, &.{ 1, 0 });
+    try manager.writeDenseVectorMapping(&store, "dense", "doc:legacy", 1);
+    try index.insert(ids.len, &.{ 0, 1 });
+    try manager.writeDenseVectorMapping(&store, "dense", "doc:next", ids.len);
+    for ([_][]const u8{ "doc:", "other:" }, [_]usize{ 2, 0 }) |prefix, expected| {
+        var outcome = try manager.exactScoreDenseEntryWithRequest(&entry, .{
+            .query = &.{ 1, 0 },
+            .k = 2,
+            .filter_ids = &ids,
+            .filter_prefix = prefix,
+        });
+        defer outcome.results.deinit();
+        const hits = outcome.results.getHits();
+        try std.testing.expectEqual(expected, hits.len);
+        if (expected != 0) {
+            try std.testing.expectEqualStrings("doc:legacy", hits[0].metadata.?);
+            try std.testing.expectEqualStrings("doc:next", hits[1].metadata.?);
+        }
+    }
 }
 
 test "production exact dense scorer cancels during bounded vector work" {
@@ -48031,7 +50089,9 @@ test "named text generation retains validation epochs and rebuilds only from pro
                 try std.testing.expectEqual(@as(u32, 1), loaded.version);
             }
         };
-        try std.testing.checkAllAllocationFailures(alloc, Faults.run, .{ &store, entry.config, &entry.persistent });
+        // Keep every allocation site reproducible even when the host can
+        // grow some schema serialization buffers in place.
+        try @import("antfly_platform").allocator.checkAllAllocationFailures(alloc, Faults.run, .{ &store, entry.config, &entry.persistent });
     }
     // Provenance alone cannot stand in for a missing immutable layout.
     try store.delete(history_key);
@@ -48533,6 +50593,263 @@ test "dense repair read retains source cut across scratch recycling and native g
     try std.testing.expectEqualStrings("new", try mismatched.source.get(&store, "fixture-payload"));
 }
 
+test "dense replay subtrees with stable records ignore changing durable lag" {
+    try verifyDenseReplaySubtrees("{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true,\"quantization_bits\":4,\"leaf_size\":16,\"branching_factor\":8}", .stable);
+}
+
+test "dense replay subtrees require durable debt and preserve identities across internal splits" {
+    try verifyDenseReplaySubtrees("{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true,\"quantization_bits\":4,\"leaf_size\":16,\"branching_factor\":8}", .ordinary);
+}
+
+test "dense replay subtrees count only distinct new members toward the large window threshold" {
+    try verifyDenseReplaySubtrees("{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true,\"quantization_bits\":4,\"leaf_size\":16,\"branching_factor\":8}", .dedup);
+}
+
+test "dense replay subtrees discard cancelled links in a bulk publication session" {
+    try verifyDenseReplaySubtrees("{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true,\"quantization_bits\":4,\"leaf_size\":16,\"branching_factor\":8}", .bulk_cancel);
+}
+
+test "dense replay subtrees follow the closer internal branch beside a shallow leaf" {
+    try verifyDenseReplaySubtrees("{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true,\"quantization_bits\":4,\"leaf_size\":16,\"branching_factor\":8}", .mixed);
+}
+
+test "dense replay subtrees keep one-bit and squared L2 indexes on ordinary replay under debt" {
+    try verifyDenseReplaySubtrees("{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true,\"quantization_bits\":1,\"leaf_size\":16,\"branching_factor\":8}", .ineligible);
+    try verifyDenseReplaySubtrees("{\"field\":\"embedding\",\"dims\":2,\"metric\":\"l2_squared\",\"external\":true,\"quantization_bits\":4,\"leaf_size\":16,\"branching_factor\":8}", .ineligible);
+}
+
+test "dense replay subtrees split a directory containing a cancelling cosine pair" {
+    try verifyDenseReplaySubtrees("{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true,\"quantization_bits\":4,\"leaf_size\":2,\"branching_factor\":2}", .opposing);
+}
+
+fn verifyDenseReplaySubtrees(config: []const u8, scenario: enum { ordinary, mixed, ineligible, opposing, dedup, bulk_cancel, stable }) !void {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const path_z = try alloc.dupeSentinel(u8, path, 0);
+    defer alloc.free(path_z);
+
+    var store = try docstore_mod.DocStore.open(alloc, path_z, .{});
+    defer store.close();
+
+    var manager = try IndexManager.init(alloc, path);
+    defer manager.deinit();
+    manager.updateRange(.{ .start = "", .end = "" });
+
+    try manager.addAllNoBackfill(&store, &.{
+        .{
+            .name = "dv_v1",
+            .kind = .dense_vector,
+            .config_json = config,
+        },
+    });
+    const entry = manager.denseIndex("dv_v1") orelse return error.IndexNotFound;
+
+    const previous_threshold_cache = hbc_bulk_ingest_bulk_build_min_items_cache.load(.monotonic);
+    hbc_bulk_ingest_bulk_build_min_items_cache.store(if (scenario == .opposing) 5 else 33, .monotonic);
+    defer hbc_bulk_ingest_bulk_build_min_items_cache.store(previous_threshold_cache, .monotonic);
+    const count = 64 * 12;
+    const index_name = try alloc.dupe(u8, "dv_v1");
+    defer alloc.free(index_name);
+    const writes = try alloc.alloc(mapper.DenseEmbeddingWrite, count);
+    defer alloc.free(writes);
+    const doc_keys = try alloc.alloc([]u8, count);
+    var initialized: usize = 0;
+    defer {
+        for (doc_keys[0..initialized]) |key| alloc.free(key);
+        alloc.free(doc_keys);
+    }
+    const vectors = try alloc.alloc(f32, count * 2);
+    defer alloc.free(vectors);
+
+    for (writes, 0..) |*write, i| {
+        doc_keys[i] = try std.fmt.allocPrint(alloc, "doc:{d:0>6}", .{i});
+        initialized += 1;
+        const vector = vectors[i * 2 ..][0..2];
+        vector[0] = @as(f32, @floatFromInt((i + 1) % 257)) / 257.0;
+        vector[1] = @as(f32, @floatFromInt((i * 17) % 263)) / 263.0;
+        write.* = .{
+            .index_name = index_name,
+            .doc_key = doc_keys[i],
+            .vector = vector,
+            .artifact_key = null,
+        };
+    }
+
+    try std.testing.expect(entry.index.hasExternalVectorLoader());
+    const opts: StoreBatchOptions = .{ .mode = .bulk_ingest };
+    if (scenario == .stable) {
+        for (0..count / 64) |window| {
+            const through = window + 1;
+            // Windows in the foreground have no debt. The others arrive
+            // during a catch-up period. Each record has four leaves.
+            const durable = if (window < 3) through else @max(through, 12);
+            try manager.applyDenseReplayRecord(&store, "dv_v1", writes[window * 64 ..][0..64], opts, through, durable, true);
+            try std.testing.expectEqual(@as(u64, window), entry.index.getWriteProfile().appended_run_count);
+            try std.testing.expect(!entry.run_policy.streaming);
+        }
+        const before = entry.index.getWriteProfile().appended_run_rows;
+        try manager.applyDenseReplayRecord(&store, "dv_v1", writes[64..128], opts, 13, 80, true);
+        try std.testing.expectEqual(before, entry.index.getWriteProfile().appended_run_rows);
+        try std.testing.expectEqual(@as(u64, count), entry.index.stats().active_count);
+        try std.testing.expect((try entry.index.verifyTreeLinks()).consistent());
+        var txn = try entry.index.beginReadTxn();
+        defer txn.abort();
+        const root_id = entry.index.metadata.root_node;
+        try std.testing.expectError(error.GeometryScanLimit, entry.index.inspectGeometry(&txn, root_id, alloc, 1, null));
+        const stats = try entry.index.inspectGeometry(&txn, root_id, alloc, 2 * count, null);
+        try std.testing.expectEqual(@as(usize, count), stats.memberships);
+        try std.testing.expect(stats.sibling_pairs > 0 and stats.within_leaf_variance == null);
+        return;
+    }
+    if (scenario == .dedup) {
+        try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[0..64], opts, 1, 1);
+        // Four leaves of existing IDs and two copies of two new leaves.
+        @memcpy(writes[96..128], writes[64..96]);
+        try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[0..128], opts, 2, 3);
+        try std.testing.expectEqual(@as(u64, 96), entry.index.stats().active_count);
+        try std.testing.expectEqual(@as(u64, 0), entry.index.getWriteProfile().appended_run_rows);
+        try std.testing.expect(!entry.run_policy.streaming);
+        try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[128..256], opts, 3, 3);
+        try std.testing.expectEqual(@as(u64, 128), entry.index.getWriteProfile().appended_run_rows);
+        try std.testing.expect((try entry.index.verifyTreeLinks()).consistent());
+        return;
+    }
+    if (scenario == .bulk_cancel) {
+        try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[0..64], opts, 1, 1);
+        const before = entry.index.metadata;
+        {
+            try entry.index.beginBulkIngestSession();
+            defer entry.index.abortBulkIngestSession();
+            const Probe = struct {
+                checks: usize = 0,
+                fn check(ptr: *const anyopaque) !void {
+                    const probe: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+                    probe.checks += 1;
+                    if (probe.checks >= 9) return error.Canceled;
+                }
+            };
+            var probe = Probe{};
+            entry.index.construction_cancellation = .{ .ptr = &probe, .check_fn = Probe.check };
+            defer entry.index.construction_cancellation = null;
+            try std.testing.expectError(error.Canceled, manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[64..192], opts, 2, 80));
+        }
+        try std.testing.expectEqual(before.node_count, entry.index.metadata.node_count);
+        try std.testing.expectEqual(before.root_node, entry.index.metadata.root_node);
+        try std.testing.expectEqual(before.active_count, entry.index.stats().active_count);
+        try std.testing.expect((try entry.index.verifyTreeLinks()).consistent());
+        try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[64..192], opts, 2, 80);
+        try std.testing.expectEqual(@as(u64, 192), entry.index.stats().active_count);
+        try std.testing.expect((try entry.index.verifyTreeLinks()).consistent());
+        return;
+    }
+    if (scenario == .opposing) {
+        // Two full leaves, then a window whose first or last pair
+        // straddles the boundary between opposite directions.
+        for (0..8) |i| {
+            vectors[2 * i] = if (i < 2 or i == 4) -1 else 1;
+            vectors[2 * i + 1] = 0;
+        }
+        try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[0..4], opts, 1, 1);
+        vectors[8] = 0;
+        try std.testing.expectError(error.NonUnitVector, manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[4..8], opts, 2, 80));
+        try std.testing.expectEqual(@as(u64, 4), entry.index.stats().active_count);
+        try std.testing.expectEqual(@as(u64, 0), entry.index.getWriteProfile().appended_run_rows);
+        try std.testing.expect(!entry.run_policy.streaming);
+        vectors[8] = -1;
+        try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[4..8], opts, 2, 80);
+        try std.testing.expectEqual(@as(u64, 4), entry.index.getWriteProfile().appended_run_rows);
+        try std.testing.expectEqual(@as(u64, 8), entry.index.stats().active_count);
+        try std.testing.expect((try entry.index.verifyTreeLinks()).consistent());
+        return;
+    }
+    if (scenario == .mixed) {
+        // The 16 negative rows fit a leaf. The 17 positive rows split.
+        for (0..65) |i| {
+            vectors[2 * i] = if (i < 16) -1 else 1;
+            vectors[2 * i + 1] = 0;
+        }
+        try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[0..33], opts, 1, 1);
+        // The existing internal child's range changes in the overlay.
+        // Ancestors must see that staged range before the batch commits.
+        {
+            try entry.index.beginBulkIngestSession();
+            errdefer entry.index.abortBulkIngestSession();
+            try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[33..65], opts, 2, 80);
+            try entry.index.finishBulkIngestSessionWithOptions(.{ .compact = false });
+        }
+        var range = (try entry.index.getNodeSplitRange(entry.index.metadata.root_node)) orelse return error.TestUnexpectedResult;
+        defer range.deinit(entry.index.alloc);
+        try std.testing.expectEqualStrings(doc_keys[0], range.min_key);
+        try std.testing.expectEqualStrings(doc_keys[64], range.max_key);
+        try std.testing.expectEqual(@as(u64, 32), entry.index.getWriteProfile().appended_run_rows);
+        var txn = try entry.index.beginRuntimeReadTxn();
+        defer txn.abort();
+        var root = try entry.index.loadNode(&txn, entry.index.metadata.root_node);
+        defer root.deinit(entry.index.alloc);
+        try std.testing.expectEqual(@as(usize, 2), root.children.len);
+        var deeper = false;
+        for (root.children) |id| {
+            var child = try entry.index.loadNode(&txn, id);
+            defer child.deinit(entry.index.alloc);
+            if (!child.is_leaf) {
+                try std.testing.expectEqual(@as(usize, 4), child.children.len);
+                deeper = true;
+            }
+        }
+        try std.testing.expect(deeper);
+        return;
+    }
+    if (scenario == .ineligible) {
+        // Same bootstrap and outstanding debt as the positive control.
+        try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[0..64], opts, 1, 1);
+        try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[64..128], opts, 2, 80);
+        try std.testing.expectEqual(@as(u64, 128), entry.index.stats().active_count);
+        try std.testing.expectEqual(@as(u64, 0), entry.index.getWriteProfile().appended_run_count);
+        try std.testing.expect((try entry.index.verifyTreeLinks()).consistent());
+        return;
+    }
+    for (0..count / 64) |window| {
+        if (window == 2) {
+            const Probe = struct {
+                checks: usize = 0,
+                fn check(ptr: *const anyopaque) !void {
+                    const probe: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+                    probe.checks += 1;
+                    if (probe.checks >= 4) return error.Canceled;
+                }
+            };
+            var probe = Probe{};
+            entry.index.construction_cancellation = .{ .ptr = &probe, .check_fn = Probe.check };
+            defer entry.index.construction_cancellation = null;
+            try std.testing.expectError(error.Canceled, manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[128..192], opts, 80, 80));
+            try std.testing.expect(entry.run_policy.streaming);
+            try std.testing.expectEqual(@as(u64, 128), entry.index.stats().active_count);
+            try std.testing.expectEqual(@as(u64, 1), entry.index.getWriteProfile().appended_run_count);
+            try std.testing.expect((try entry.index.verifyTreeLinks()).consistent());
+        }
+        // Retry the same final window without fresh debt. A later burst
+        // starts another catch-up period.
+        const through = if (window < 2) window + 1 else 78 + window;
+        const durable: u64 = if (window == 0) 1 else if (window <= 2) 80 else 160;
+        try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[window * 64 ..][0..64], opts, through, durable);
+        if (window == 2) try std.testing.expect(!entry.run_policy.streaming);
+        try std.testing.expectEqual(@as(u64, window), entry.index.getWriteProfile().appended_run_count);
+        try std.testing.expect((try entry.index.verifyTreeLinks()).consistent());
+    }
+    try std.testing.expectEqual(@as(u64, count), entry.index.stats().active_count);
+    try std.testing.expectEqual(@as(u64, count - 64), entry.index.getWriteProfile().appended_run_rows);
+    try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[64..128], opts, 90, 160);
+    try std.testing.expectEqual(@as(u64, count), entry.index.stats().active_count);
+    try std.testing.expectEqual(@as(u64, count - 64), entry.index.getWriteProfile().appended_run_rows);
+    try manager.applyDenseEmbeddingReplay(&store, "dv_v1", &.{}, opts, 160, 160);
+    try std.testing.expect(!entry.run_policy.streaming);
+    try std.testing.expect((try entry.index.verifyTreeLinks()).consistent());
+}
+
 test "dense bulk-ingest uses recursive bulk build for large empty index batch" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -48595,6 +50912,621 @@ test "dense bulk-ingest uses recursive bulk build for large empty index batch" {
     try std.testing.expectEqual(@as(u64, @intCast(count)), entry.index.stats().active_count);
     try std.testing.expect(after_profile.bulk_build_tree_ns > before_profile.bulk_build_tree_ns);
     try std.testing.expectEqual(before_profile.insert_calls, after_profile.insert_calls);
+}
+
+test "dense bulk-ingest populates primary ordinal mappings for bounded snapshot reads" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0);
+    defer alloc.free(path);
+    var store = try docstore_mod.DocStore.open(alloc, path, .{});
+    defer store.close();
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const n = IndexManager.snapshot_ordinal_batch;
+    var ordinals: [n]u32 = undefined;
+    var writes: [2 * n]docstore_mod.KVPair = undefined;
+    for (&ordinals, 0..) |*ordinal, i| ordinal.* = @intCast(i + 1);
+    for (&writes, 0..) |*write, i| {
+        const bytes = try a.create([8]u8);
+        std.mem.writeInt(u64, bytes, @intCast(3 * i + 7), .little);
+        write.* = .{ .key = try denseOrdinalMappingKey(a, "snapshot", @intCast(i + 1)), .value = bytes };
+    }
+    try store.putBatchWithReplay(null, &writes, &.{}, null);
+    try std.testing.expect(IndexManager.snapshotOrdinalRun(&ordinals, false));
+    try std.testing.expect(!IndexManager.snapshotOrdinalRun(ordinals[0 .. n - 1], false));
+    var points: [n]u64 = undefined;
+    var ranges: [n]u64 = undefined;
+    {
+        var txn = try store.beginReadTxn();
+        defer txn.abort();
+        var failing = std.testing.FailingAllocator.init(alloc, .{});
+        var reader = IndexManager.SnapshotOrdinalReader{ .alloc = failing.allocator(), .txn = &txn, .index_name = "snapshot" };
+        defer reader.close();
+        try reader.read(&ordinals, &points, false);
+        // Opening the cursor after publication must still read the same
+        // transaction as the earlier point lookups.
+        try store.delete(writes[55].key);
+        try store.put(writes[57].key, "x");
+        try reader.read(&ordinals, &ranges, true);
+        try std.testing.expectEqualSlices(u64, &points, &ranges);
+        // A second full batch may repeat the last ordinal of the first.
+        // Reuse the seek key and the original snapshot across publication.
+        var following: [n]u32 = undefined;
+        for (&following, 0..) |*ordinal, i| ordinal.* = @intCast(n + i);
+        try store.delete(writes[n + 20].key);
+        failing.fail_index = failing.alloc_index;
+        try reader.read(&following, &ranges, true);
+        failing.fail_index = std.math.maxInt(usize);
+        for (ranges, 0..) |id, i| try std.testing.expectEqual(@as(u64, @intCast(3 * (n + i - 1) + 7)), id);
+        try store.put(writes[n + 20].key, writes[n + 20].value);
+        var repeated = ordinals;
+        repeated[21] = repeated[20];
+        try std.testing.expect(!IndexManager.snapshotOrdinalRun(&repeated, false));
+        try reader.read(&repeated, &ranges, IndexManager.snapshotOrdinalRun(&repeated, false));
+        try std.testing.expect(reader.stream == null);
+        try std.testing.expectEqual(points[20], ranges[21]);
+        var sparse = ordinals;
+        sparse[n - 1] = sparse[0] + 2 * n - 1;
+        try std.testing.expect(IndexManager.snapshotOrdinalRun(&sparse, false));
+        try reader.read(&sparse, &ranges, true);
+        try std.testing.expectEqual(3 * (2 * n - 1) + 7, ranges[n - 1]);
+        sparse[n - 1] = sparse[0] + 2 * n;
+        try std.testing.expect(!IndexManager.snapshotOrdinalRun(&sparse, false));
+    }
+    // An earlier missing mapping takes precedence over a later malformed
+    // value, just as it does in the positional point-read decoder.
+    {
+        var txn = try store.beginReadTxn();
+        defer txn.abort();
+        var reader = IndexManager.SnapshotOrdinalReader{ .alloc = alloc, .txn = &txn, .index_name = "snapshot" };
+        defer reader.close();
+        for ([_]bool{ false, true }) |enabled| try std.testing.expectError(error.DenseSnapshotNeedsPrimary, reader.read(&ordinals, &ranges, enabled));
+    }
+    try store.put(writes[55].key, "x");
+    var txn = try store.beginReadTxn();
+    defer txn.abort();
+    var reader = IndexManager.SnapshotOrdinalReader{ .alloc = alloc, .txn = &txn, .index_name = "snapshot" };
+    defer reader.close();
+    for ([_]bool{ false, true }) |enabled| try std.testing.expectError(error.InvalidDenseVectorMetadata, reader.read(&ordinals, &ranges, enabled));
+
+    // Even ordinals are outside this predicate. The malformed value at
+    // ordinal 56 must neither be decoded nor occupy a result position.
+    for (&ordinals, 0..) |*ordinal, i| ordinal.* = @intCast(2 * i + 1);
+    try std.testing.expect(IndexManager.snapshotOrdinalRun(&ordinals, false));
+    try reader.read(&ordinals, &points, false);
+    try reader.read(&ordinals, &ranges, true);
+    try std.testing.expectEqualSlices(u64, &points, &ranges);
+    for (ranges, 0..) |id, i| try std.testing.expectEqual(@as(u64, @intCast(6 * i + 7)), id);
+}
+
+test "dense bulk-ingest populates primary ordinal pages for identical pinned sources only" {
+    const Reader = IndexManager.SnapshotOrdinalReader;
+    if (std.heap.pageSize() > resource_manager_mod.ProjectionPageCache.page_size) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var resources = resource_manager_mod.ResourceManager.init(.{});
+    defer resources.deinit(alloc);
+    resources.dense_snapshot_ordinal_ranges = true;
+    resources.dense_snapshot_ordinal_windows = false;
+    resources.storage_io.enabled = true;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0);
+    defer alloc.free(path);
+    var store = try docstore_mod.DocStore.open(alloc, path, .{});
+    defer store.close();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const n = Reader.page_ordinals + IndexManager.snapshot_ordinal_batch;
+    const ordinals = try a.alloc(u32, n + 1);
+    const ids = try a.alloc(u64, ordinals.len);
+    const writes = try a.alloc(docstore_mod.KVPair, ordinals.len);
+    for (ordinals, writes, 0..) |*ordinal, *write, i| {
+        ordinal.* = @intCast(i + 1);
+        const value = try a.create([8]u8);
+        std.mem.writeInt(u64, value, i + 100, .little);
+        write.* = .{ .key = try denseOrdinalMappingKey(a, "vec", ordinal.*), .value = value };
+    }
+    try store.putBatchWithReplay(null, writes, &.{}, null);
+    try store.sync(true);
+    const pages = resources.snapshotOrdinalCache().?;
+    var pinned = try store.beginReadTxn();
+    defer pinned.abort();
+    for (0..3) |attempt| {
+        var txn = try store.beginReadTxn();
+        defer txn.abort();
+        var reader = Reader{ .alloc = alloc, .txn = &txn, .index_name = "vec" };
+        defer reader.close();
+        @memset(ids, 0);
+        try reader.readAll(ordinals, ids, true, &resources, std.testing.io);
+        for (ids, 0..) |id, i| try std.testing.expectEqual(@as(u64, i + 100), id);
+        try std.testing.expectEqual(@as(u64, if (attempt == 2) 2 else 0), pages.hits.load(.monotonic));
+        try std.testing.expect(reader.stream == null);
+    }
+    var reader = Reader{ .alloc = alloc, .txn = &pinned, .index_name = "vec" };
+    defer reader.close();
+    {
+        const StorageIo = resource_manager_mod.StorageIo;
+        const saved = StorageIo.request;
+        defer StorageIo.request = saved;
+        StorageIo.request = .{ .deadline_ns = 0 };
+        const hits = pages.hits.load(.monotonic);
+        try std.testing.expectError(error.Canceled, reader.readAll(ordinals, ids, true, &resources, std.testing.io));
+        try std.testing.expectEqual(hits + 1, pages.hits.load(.monotonic));
+        // A miss must check the same deadline when no queue is active.
+        resources.storage_io.enabled = false;
+        defer resources.storage_io.enabled = true;
+        try std.testing.expectError(error.Canceled, reader.readAll(ordinals, ids, false, &resources, std.testing.io));
+    }
+    // Keep the placement sample unchanged. Alter the last key of
+    // the second page, immediately before the uncacheable tail.
+    const before_change = pages.hits.load(.monotonic);
+    ordinals[n - 1] += 1;
+    try reader.readAll(ordinals, ids, true, &resources, std.testing.io);
+    try std.testing.expectEqual(before_change + 1, pages.hits.load(.monotonic));
+    try std.testing.expectEqual(n + 100, ids[n - 1]);
+    try std.testing.expectEqual(n + 100, ids[n]);
+    ordinals[n - 1] -= 1;
+    const old_hits = pages.hits.load(.monotonic);
+    try reader.readAll(ordinals, ids, false, &resources, std.testing.io);
+    try std.testing.expectEqual(old_hits, pages.hits.load(.monotonic));
+
+    // Change one value without advancing the replay number. The old
+    // transaction may still hit while the new one must see the change.
+    try store.put(writes[0].key, writes[1].value);
+    for (0..3) |_| {
+        var txn = try store.beginReadTxn();
+        defer txn.abort();
+        var fresh = Reader{ .alloc = alloc, .txn = &txn, .index_name = "vec" };
+        defer fresh.close();
+        try fresh.readAll(ordinals, ids, true, &resources, std.testing.io);
+        try std.testing.expectEqual(101, ids[0]);
+        try reader.readAll(ordinals, ids, true, &resources, std.testing.io);
+        try std.testing.expectEqual(100, ids[0]);
+    }
+    try store.put(writes[0].key, "short");
+    for ([_]bool{ false, true }) |flush| {
+        if (flush) try store.sync(true);
+        var txn = try store.beginReadTxn();
+        defer txn.abort();
+        var fresh = Reader{ .alloc = alloc, .txn = &txn, .index_name = "vec" };
+        defer fresh.close();
+        const misses = pages.misses.load(.monotonic);
+        try std.testing.expectError(error.InvalidDenseVectorMetadata, fresh.readAll(ordinals, ids, true, &resources, std.testing.io));
+        try std.testing.expectEqual(misses + 1, pages.misses.load(.monotonic));
+        try reader.readAll(ordinals, ids, true, &resources, std.testing.io);
+        try std.testing.expectEqual(100, ids[0]);
+    }
+    try std.testing.expect(Reader.Pages.reclaim(pages, std.math.maxInt(u64)) > 0);
+    try std.testing.expectEqual(0, pages.resident.load(.monotonic));
+}
+
+test "dense bulk-ingest populates primary ordinal pages for scattered filters without filling the gaps" {
+    const Reader = IndexManager.SnapshotOrdinalReader;
+    if (std.heap.pageSize() > resource_manager_mod.ProjectionPageCache.page_size) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var resources = resource_manager_mod.ResourceManager.init(.{});
+    defer resources.deinit(alloc);
+    resources.dense_snapshot_ordinal_ranges = true;
+    resources.ordinal_expand = false;
+    var storage = lsm_backend_mod.MemoryStorage.init(alloc);
+    defer storage.deinit();
+    var cache = lsm_backend_mod.Cache.init(alloc, 1024 * 1024);
+    defer cache.deinit();
+    var backend = try lsm_backend_mod.Backend.open(alloc, "/sparse-ordinals", .{
+        .storage = storage.storage(),
+        .cache = &cache,
+        .local_block_cache_enabled = false,
+    });
+    defer backend.close();
+    var runtime = try backend.runtimeStore(alloc, .{});
+    defer runtime.deinit();
+    var store = try docstore_mod.DocStore.openRuntime(alloc, &runtime);
+    defer store.close();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const n = IndexManager.snapshot_ordinal_batch;
+    // About 9% eligibility. Use point lookups, a compact selection page,
+    // and a short tail which must still consult the pinned transaction.
+    var ordinals: [n + 3]u32 = undefined;
+    var ids: [ordinals.len]u64 = undefined;
+    var writes: [ordinals.len]docstore_mod.KVPair = undefined;
+    for (&ordinals, &writes, 0..) |*ordinal, *write, pos| {
+        ordinal.* = @intCast(pos * 11 + 1);
+        const value = try a.create([8]u8);
+        std.mem.writeInt(u64, value, pos + 100, .little);
+        write.* = .{ .key = try denseOrdinalMappingKey(a, "vec", ordinal.*), .value = value };
+    }
+    try store.putBatchWithReplay(null, &writes, &.{}, null);
+    try store.sync(true);
+    var pinned = try store.beginReadTxn();
+    defer pinned.abort();
+    var reader = Reader{ .alloc = alloc, .txn = &pinned, .index_name = "vec" };
+    defer reader.close();
+    var reference: [ordinals.len]u64 = undefined;
+    try reader.readAll(&ordinals, &reference, false, &resources, std.testing.io);
+    // The caller keeps its snapshot for subsequent scoring. No sparse
+    // mapping block should remain pinned by the decoded batches.
+    try std.testing.expect(cache.snapshotStats().data_block_used_bytes > 0);
+    _ = cache.reclaimUnpinnedForTest();
+    try std.testing.expectEqual(0, cache.snapshotStats().data_block_used_bytes);
+    // A large filter reuses its key workspace from batch to batch. The
+    // storage planner must not strand encoded keys in the query region.
+    {
+        const lifetime = resource_manager_mod.Lifetime;
+        resources.lifetimes.enabled[@backingInt(lifetime.Domain.query)] = true;
+        resources.lifetimes.limit = 1024 * 1024;
+        var region = lifetime.Region.init(&resources, .query, alloc, 512 * 1024);
+        defer region.deinit();
+        try std.testing.expect(region.usage != null);
+        var sparse = Reader{ .alloc = region.allocator(), .txn = &pinned, .index_name = "vec" };
+        defer sparse.close();
+        for (0..64) |_| try sparse.read(ordinals[0..n], ids[0..n], false);
+        try std.testing.expectEqualSlices(u64, reference[0..n], ids[0..n]);
+        try std.testing.expectEqual(0, resources.lifetimes.snapshot().spills[@backingInt(lifetime.Domain.query)]);
+    }
+    for ([_]bool{ false, true }) |enabled| {
+        resources.dense_snapshot_ordinal_windows = enabled;
+        for (0..3) |pass| {
+            @memset(&ids, 0);
+            try reader.readAll(&ordinals, &ids, true, &resources, std.testing.io);
+            try std.testing.expectEqualSlices(u64, &reference, &ids);
+            try std.testing.expectEqual(@as(u64, if (enabled and pass == 2) n else 0), reader.cache_hits);
+            try std.testing.expectEqual(0, reader.window_lookups);
+        }
+    }
+    // Keep the placement sample fixed. The missing key inside the page
+    // must invalidate the selection even though its neighbours still hit.
+    ordinals[11] += 1;
+    try std.testing.expectError(error.DenseSnapshotNeedsPrimary, reader.readAll(&ordinals, &ids, true, &resources, std.testing.io));
+    _ = cache.reclaimUnpinnedForTest();
+    try std.testing.expectEqual(0, cache.snapshotStats().data_block_used_bytes);
+    ordinals[11] -= 1;
+    try store.delete(writes[11].key);
+    var fresh = try store.beginReadTxn();
+    defer fresh.abort();
+    var current = Reader{ .alloc = alloc, .txn = &fresh, .index_name = "vec" };
+    defer current.close();
+    try std.testing.expectError(error.DenseSnapshotNeedsPrimary, current.readAll(&ordinals, &ids, true, &resources, std.testing.io));
+    try reader.readAll(&ordinals, &ids, true, &resources, std.testing.io);
+    try std.testing.expectEqualSlices(u64, &reference, &ids);
+}
+
+test "dense bulk-ingest populates primary ordinal interleaved batches under a pinned transaction" {
+    const Reader = IndexManager.SnapshotOrdinalReader;
+    const alloc = std.testing.allocator;
+    const n = IndexManager.snapshot_ordinal_batch;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0);
+    defer alloc.free(path);
+    var store = try docstore_mod.DocStore.open(alloc, path, .{});
+    defer store.close();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var writes: [3 * n]docstore_mod.KVPair = undefined;
+    var ordinals: [n]u32 = undefined;
+    for (&ordinals, 0..) |*ordinal, i| ordinal.* = @intCast(3 * i);
+    for (&writes, 0..) |*write, i| {
+        const bytes = try arena.allocator().create([8]u8);
+        std.mem.writeInt(u64, bytes, @intCast(7 * i + 1), .little);
+        // Poison every excluded row. A span can traverse, but must never
+        // decode or return, another scope's mappings.
+        write.* = .{ .key = try denseOrdinalMappingKey(arena.allocator(), "vec", @intCast(i)), .value = if (i % 3 == 0) bytes else "x" };
+    }
+    try std.testing.expect(!IndexManager.snapshotOrdinalSpan(&ordinals, false));
+    try std.testing.expect(IndexManager.snapshotOrdinalSpan(&ordinals, true));
+    var other = ordinals;
+    other[n - 1] = 3 * n;
+    try std.testing.expect(!IndexManager.snapshotOrdinalSpan(&other, true));
+    other[n - 1] -= 1;
+    try std.testing.expect(IndexManager.snapshotOrdinalSpan(&other, true));
+    other[4] = other[3];
+    try std.testing.expect(!IndexManager.snapshotOrdinalSpan(&other, true));
+    other[4] -= 1;
+    try std.testing.expect(!IndexManager.snapshotOrdinalSpan(&other, true));
+    try store.putBatchWithReplay(null, &writes, &.{}, null);
+    try store.sync(true);
+    var resources = resource_manager_mod.ResourceManager.init(.{});
+    defer resources.deinit(alloc);
+    resources.dense_snapshot_ordinal_windows = false;
+    resources.ordinal_interleaved = true;
+    var pinned = try store.beginReadTxn();
+    defer pinned.abort();
+    try store.delete(writes[21].key);
+    var fresh = try store.beginReadTxn();
+    defer fresh.abort();
+    var ids: [n]u64 = undefined;
+    for ([_]bool{ false, true }) |allow| {
+        var reader = Reader{ .alloc = alloc, .txn = &pinned, .index_name = "vec" };
+        defer reader.close();
+        try reader.readAll(&ordinals, &ids, allow, &resources, std.testing.io);
+        try std.testing.expectEqual(@as(u64, if (allow) n else 0), reader.range_lookups);
+        for (ordinals, ids) |ordinal, id| try std.testing.expectEqual(7 * ordinal + 1, id);
+        var updated = Reader{ .alloc = alloc, .txn = &fresh, .index_name = "vec" };
+        defer updated.close();
+        try std.testing.expectError(error.DenseSnapshotNeedsPrimary, updated.readAll(&ordinals, &ids, allow, &resources, std.testing.io));
+    }
+}
+
+test "dense bulk-ingest populates primary ordinal mixed density benchmark" {
+    const groups = @import("antfly_platform").env.getenvU64("ANTFLY_BENCH_ORDINAL_GROUPS") orelse return error.SkipZigTest;
+    if (groups < 1 or groups > 512) return error.InvalidGroupCount;
+    const alloc = std.heap.smp_allocator;
+    var storage = lsm_backend_mod.MemoryStorage.init(alloc);
+    defer storage.deinit();
+    var cache = lsm_backend_mod.Cache.init(alloc, 128 * 1024 * 1024);
+    defer cache.deinit();
+    var backend = try lsm_backend_mod.Backend.open(alloc, "/mixed-density", .{
+        .storage = storage.storage(),
+        .cache = &cache,
+        .local_block_cache_enabled = false,
+    });
+    defer backend.close();
+    var runtime = try backend.runtimeStore(alloc, .{});
+    defer runtime.deinit();
+    var store = try docstore_mod.DocStore.openRuntime(alloc, &runtime);
+    defer store.close();
+
+    // Each predicate selects 10% globally. In each source block, either
+    // two predicates share interleaved triples or one selects every pair.
+    const block = 1024;
+    const total: usize = @as(usize, @intCast(groups)) * block;
+    const ids = try alloc.alloc(u64, total);
+    defer alloc.free(ids);
+    const ordinals = try alloc.alloc(u32, total);
+    defer alloc.free(ordinals);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    for (0..groups) |g| {
+        _ = arena.reset(.retain_capacity);
+        const writes = try arena.allocator().alloc(docstore_mod.KVPair, 10 * block);
+        for (writes, 0..) |*write, i| {
+            const ordinal: u32 = @intCast(g * writes.len + i);
+            const value = try arena.allocator().create([8]u8);
+            std.mem.writeInt(u64, value, 7 * ordinal + 1, .little);
+            write.* = .{ .key = try denseOrdinalMappingKey(arena.allocator(), "vec", ordinal), .value = value };
+        }
+        try store.putBatchWithReplay(null, writes, &.{}, null);
+    }
+    try store.sync(true);
+    var txn = try store.beginReadTxn();
+    defer txn.abort();
+    var resources = resource_manager_mod.ResourceManager.init(.{});
+    defer resources.deinit(alloc);
+    resources.dense_snapshot_ordinal_ranges = true;
+    resources.dense_snapshot_ordinal_windows = true;
+    const Reader = IndexManager.SnapshotOrdinalReader;
+    for (0..6) |wave| {
+        for ([_]usize{ 0, 1, 3 * block, 3 * block + 1, 6 * block, 8 * block }, 0..) |base, group| {
+            const stride: usize = if (group < 4) 3 else 2;
+            for (ordinals, 0..) |*ordinal, i| ordinal.* = @intCast((i / block) * 10 * block + base + i % block * stride);
+            @memset(ids, 0);
+            var reader = Reader{ .alloc = alloc, .txn = &txn, .index_name = "vec" };
+            defer reader.close();
+            const start = platform_time.monotonicNs();
+            try reader.readAll(ordinals, ids, true, &resources, std.testing.io);
+            const elapsed = platform_time.monotonicNs() -| start;
+            for (ordinals, ids) |ordinal, id| try std.testing.expectEqual(7 * ordinal + 1, id);
+            try std.testing.expect(reader.range_lookups + reader.cache_hits <= total);
+            std.debug.print("ordinal_mix wave={} group={} stride={} rows={} windows={} hits={} ranges={} ns={}\n", .{ wave, group, stride, total, reader.window_lookups, reader.cache_hits, reader.range_lookups, elapsed });
+        }
+    }
+}
+
+test "dense bulk-ingest populates primary ordinal windows through unrelated writes only with scoped proof" {
+    const Reader = IndexManager.SnapshotOrdinalReader;
+    if (std.heap.pageSize() > resource_manager_mod.ProjectionPageCache.page_size) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0);
+    defer alloc.free(path);
+    var store = try docstore_mod.DocStore.open(alloc, path, .{});
+    defer store.close();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const n = 4096;
+    const ordinals = try a.alloc(u32, n);
+    const ids = try a.alloc(u64, n);
+    const writes = try a.alloc(docstore_mod.KVPair, n);
+    for (ordinals, writes, 0..) |*ordinal, *write, j| {
+        ordinal.* = @intCast(j);
+        const value = try a.create([8]u8);
+        std.mem.writeInt(u64, value, 7 * j + 3, .little);
+        write.* = .{ .key = try denseOrdinalMappingKey(a, "vec", ordinal.*), .value = value };
+    }
+    try store.putBatchWithReplay(null, writes, &.{}, null);
+    try store.sync(true);
+    for ([_]bool{ false, true }) |scoped| {
+        var resources = resource_manager_mod.ResourceManager.init(.{});
+        defer resources.deinit(alloc);
+        resources.dense_snapshot_ordinal_ranges = true;
+        resources.dense_snapshot_ordinal_windows = true;
+        resources.ordinal_first_fill = true;
+        resources.ordinal_scope = scoped;
+        for (0..5) |round| {
+            try store.put("maintenance", &.{ @intFromBool(scoped), @intCast(round) });
+            var txn = try store.beginReadTxn();
+            defer txn.abort();
+            var reader = Reader{ .alloc = alloc, .txn = &txn, .index_name = "vec" };
+            defer reader.close();
+            @memset(ids, 0);
+            try reader.readAll(ordinals, ids, true, &resources, std.testing.io);
+            try std.testing.expectEqual(@as(u64, if (scoped and round != 0) n else 0), reader.cache_hits);
+            for (ids, 0..) |id, j| try std.testing.expectEqual(7 * j + 3, id);
+        }
+    }
+}
+
+test "dense bulk-ingest populates primary ordinal windows across filters and snapshot changes" {
+    const Reader = IndexManager.SnapshotOrdinalReader;
+    if (std.heap.pageSize() > resource_manager_mod.ProjectionPageCache.page_size) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var resources = resource_manager_mod.ResourceManager.init(.{});
+    defer resources.deinit(alloc);
+    resources.dense_snapshot_ordinal_ranges = true;
+    resources.dense_snapshot_ordinal_windows = true;
+    resources.ordinal_scope = true;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0);
+    defer alloc.free(path);
+    var store = try docstore_mod.DocStore.open(alloc, path, .{});
+    defer store.close();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const n = 1024;
+    const ordinals = try a.alloc(u32, n);
+    const ids = try a.alloc(u64, n);
+    const writes = try a.alloc(docstore_mod.KVPair, n);
+    for (ordinals, writes, 0..) |*ordinal, *write, i| {
+        ordinal.* = @intCast(256 + i * 3);
+        const value = try a.create([8]u8);
+        std.mem.writeInt(u64, value, i, .little);
+        write.* = .{ .key = try denseOrdinalMappingKey(a, "vec", ordinal.*), .value = value };
+    }
+    try store.putBatchWithReplay(null, writes, &.{}, null);
+    try store.sync(true);
+    const pages = resources.snapshotOrdinalCache().?;
+    var pinned = try store.beginReadTxn();
+    defer pinned.abort();
+    var reader = Reader{ .alloc = alloc, .txn = &pinned, .index_name = "vec" };
+    defer reader.close();
+    try std.testing.expect(!IndexManager.snapshotOrdinalRun(ordinals[0..256], false));
+    // The first sparse selection spans two windows. A second selection
+    // proves other positions, with no negative lookup filled in the gaps.
+    for (0..2) |_| try reader.readAll(ordinals, ids, true, &resources, std.testing.io);
+    resources.ordinal_partial = true;
+    const before = pages.hits.load(.monotonic);
+    @memset(ids, 0);
+    try reader.readAll(ordinals[60..900], ids[0..840], true, &resources, std.testing.io);
+    try std.testing.expectEqual(before + 2, pages.hits.load(.monotonic));
+    for (ids[0..840], 60..) |id, i| try std.testing.expectEqual(i, id);
+    // Repeated positions stay in request order. A missing key inside
+    // the same window still takes the ordinary snapshot fallback.
+    ordinals[1] = ordinals[0];
+    try reader.readAll(ordinals, ids, true, &resources, std.testing.io);
+    try std.testing.expectEqual(0, ids[1]);
+    const partial_before = reader.partial_hits;
+    ordinals[1] += 1;
+    try std.testing.expectError(error.DenseSnapshotNeedsPrimary, reader.readAll(ordinals, ids, true, &resources, std.testing.io));
+    try std.testing.expectEqual(partial_before, reader.partial_hits);
+    ordinals[1] += 2;
+    // Fill a new window with only the odd positions. A wider predicate
+    // must fetch exactly the missing keys, in several permit-sized batches.
+    _ = Reader.Pages.reclaim(pages, std.math.maxInt(u64));
+    const odd = try a.alloc(u32, n / 2);
+    for (odd, 0..) |*o, i| o.* = ordinals[2 * i + 1];
+    for (0..2) |_| try reader.readAll(odd, ids[0..odd.len], true, &resources, std.testing.io);
+    @memset(ids, 0);
+    try reader.readAll(ordinals, ids, true, &resources, std.testing.io);
+    try std.testing.expectEqual(partial_before + odd.len, reader.partial_hits);
+    for (ids, 0..) |id, i| try std.testing.expectEqual(i, id);
+    const before_full = reader.cache_hits;
+    try reader.readAll(ordinals, ids, true, &resources, std.testing.io);
+    try std.testing.expectEqual(before_full + n, reader.cache_hits);
+    try store.put(writes[0].key, writes[1].value);
+    var txn = try store.beginReadTxn();
+    defer txn.abort();
+    var fresh = Reader{ .alloc = alloc, .txn = &txn, .index_name = "vec" };
+    defer fresh.close();
+    try fresh.readAll(ordinals, ids, true, &resources, std.testing.io);
+    try std.testing.expectEqual(1, ids[0]);
+    try reader.readAll(ordinals, ids, true, &resources, std.testing.io);
+    try std.testing.expectEqual(0, ids[0]);
+    reader.index_name = "other";
+    try std.testing.expectError(error.DenseSnapshotNeedsPrimary, reader.readAll(ordinals, ids, true, &resources, std.testing.io));
+}
+
+test "dense bulk-ingest populates primary ordinal windows keep pinned mappings across delete and reinsert" {
+    if (std.heap.pageSize() > resource_manager_mod.ProjectionPageCache.page_size) return error.SkipZigTest;
+    const Reader = IndexManager.SnapshotOrdinalReader;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0);
+    defer alloc.free(path);
+    var store = try docstore_mod.DocStore.open(alloc, path, .{});
+    defer store.close();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // The disjoint predicates span the same physical windows. Change an
+    // interior mapping, keeping the predicate and the sampled endpoints fixed.
+    const n = 2048;
+    const selections = [2][]u32{ try a.alloc(u32, n), try a.alloc(u32, n) };
+    const writes = try a.alloc(docstore_mod.KVPair, n * 2);
+    for (writes, 0..) |*write, i| {
+        const ordinal: u32 = @intCast(i + 1);
+        selections[i % 2][i / 2] = ordinal;
+        const value = try a.create([8]u8);
+        std.mem.writeInt(u64, value, ordinal, .little);
+        write.* = .{ .key = try denseOrdinalMappingKey(a, "vec", ordinal), .value = value };
+    }
+    const changed = 2048;
+    const ids = try a.alloc(u64, n);
+    const truth = try a.alloc(u64, n);
+    for ([_]bool{ false, true }) |scoped| {
+        var resources = resource_manager_mod.ResourceManager.init(.{});
+        defer resources.deinit(alloc);
+        resources.dense_snapshot_ordinal_ranges = true;
+        resources.dense_snapshot_ordinal_windows = true;
+        resources.ordinal_scope = scoped;
+        try store.putBatchWithReplay(null, writes, &.{}, null);
+        try store.sync(true);
+
+        var original = try store.beginReadTxn();
+        defer original.abort();
+        var pinned = Reader{ .alloc = alloc, .txn = &original, .index_name = "vec" };
+        defer pinned.close();
+        for (0..3) |_| {
+            for (selections) |selection| {
+                try pinned.readAll(selection, ids, true, &resources, std.testing.io);
+                for (selection, ids) |ordinal, id| try std.testing.expectEqual(@as(u64, ordinal), id);
+            }
+        }
+        try std.testing.expect(pinned.window_lookups >= 2 * n);
+        try std.testing.expect(pinned.cache_hits >= 2 * n);
+
+        // Keep the old transaction live while taking a new read at each
+        // boundary. Missing keys must force fallback even on a warm window.
+        for ([_]?u64{ 9001, null, 9003 }) |replacement| {
+            if (replacement) |id| {
+                var value: [8]u8 = undefined;
+                std.mem.writeInt(u64, &value, id, .little);
+                try store.put(writes[changed].key, &value);
+            } else try store.delete(writes[changed].key);
+            var txn = try store.beginReadTxn();
+            defer txn.abort();
+            var fresh = Reader{ .alloc = alloc, .txn = &txn, .index_name = "vec" };
+            defer fresh.close();
+            for (0..3) |_| {
+                for (selections, 0..) |selection, group| {
+                    if (group == 0 and replacement == null) {
+                        for ([_]bool{ false, true }) |ranges| {
+                            try std.testing.expectError(error.DenseSnapshotNeedsPrimary, fresh.readAll(selection, ids, ranges, &resources, std.testing.io));
+                        }
+                    } else {
+                        try fresh.readAll(selection, truth, false, &resources, std.testing.io);
+                        try fresh.readAll(selection, ids, true, &resources, std.testing.io);
+                        try std.testing.expectEqualSlices(u64, truth, ids);
+                        if (group == 0) try std.testing.expectEqual(replacement.?, ids[changed / 2]);
+                    }
+                    try pinned.readAll(selection, ids, true, &resources, std.testing.io);
+                    for (selection, ids) |ordinal, id| try std.testing.expectEqual(@as(u64, ordinal), id);
+                }
+            }
+        }
+    }
 }
 
 test "dense bulk-ingest populates primary ordinal vector cache before first lookup" {
@@ -48700,6 +51632,31 @@ test "dense bulk-ingest populates primary ordinal vector cache before first look
         try std.testing.expectEqualSlices(u64, &.{ deterministicDenseVectorId("doc:a"), deterministicDenseVectorId("doc:b"), deterministicDenseVectorId("doc:c") }, ids);
     }
 
+    // A late miss must fit alongside just the output and one point probe.
+    // Do not repeat the cache walk or grow another copy of the hot prefix.
+    {
+        const rows = 4096;
+        const ordinals = try alloc.alloc(u32, rows);
+        defer alloc.free(ordinals);
+        for (ordinals, 0..) |*ordinal, i| ordinal.* = @intCast(i + 1024);
+        const last = ordinals[rows - 1];
+        const key = try denseOrdinalMappingKey(alloc, "dv_v1", last);
+        defer alloc.free(key);
+        var raw: [8]u8 = undefined;
+        std.mem.writeInt(u64, &raw, last, .little);
+        try store.putBatchWithReplay(null, &.{.{ .key = key, .value = &raw }}, &.{}, null);
+        defer for (ordinals) |ordinal| {
+            _ = entry.ordinal_vector_ids.remove(ordinal);
+        };
+        for (ordinals[0 .. rows - 1]) |ordinal| try entry.ordinal_vector_ids.put(alloc, ordinal, ordinal);
+        const buffer = try alloc.alloc(u8, rows * @sizeOf(u64) + 1024);
+        defer alloc.free(buffer);
+        var bounded = std.heap.FixedBufferAllocator.init(buffer);
+        const result = try manager.lookupDenseVectorIdsForOrdinalsAlloc(bounded.allocator(), &store, "dv_v1", ordinals);
+        try std.testing.expectEqual(rows, result.len);
+        for (result, ordinals) |id, ordinal| try std.testing.expectEqual(ordinal, id);
+    }
+
     if (@import("antfly_platform").env.getenvBool("ANTFLY_BENCH_ORDINAL_RANGE")) {
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
@@ -48708,14 +51665,37 @@ test "dense bulk-ingest populates primary ordinal vector cache before first look
         const ordinals = try a.alloc(doc_identity.DocOrdinal, rows);
         const probe_rows = try a.alloc(docstore_mod.KVPair, rows);
         for (ordinals, probe_rows, 0..) |*ordinal, *write, i| {
-            ordinal.* = @intCast(i + 1);
+            ordinal.* = @intCast(i + 1024);
             const bytes = try a.create([8]u8);
             std.mem.writeInt(u64, bytes, @intCast(i * 7 + 1), .little);
-            write.* = .{ .key = try denseOrdinalMappingKey(a, "bench", ordinal.*), .value = bytes };
+            write.* = .{ .key = try denseOrdinalMappingKey(a, "dv_v1", ordinal.*), .value = bytes };
         }
         try store.putBatchWithReplay(null, probe_rows, &.{}, null);
         const values = try a.alloc(?[]const u8, rows);
         const storage = try a.alloc([8]u8, rows);
+        // At each stride resolve the same 32K keys across disjoint
+        // residue classes. No skipped mapping can contribute a result.
+        const batch_size = IndexManager.snapshot_ordinal_batch;
+        var mapped: [batch_size]u64 = undefined;
+        var batch: [batch_size]doc_identity.DocOrdinal = undefined;
+        for ([_]usize{ 1, 2, 4, 8 }) |stride| {
+            for ([_]bool{ false, true, true, false, false, true }) |stream| {
+                var txn = try store.beginReadTxn();
+                defer txn.abort();
+                const start = platform_time.monotonicNs();
+                for (0..stride) |offset| {
+                    var reader = IndexManager.SnapshotOrdinalReader{ .alloc = a, .txn = &txn, .index_name = "dv_v1" };
+                    defer reader.close();
+                    var pos = offset;
+                    while (pos < rows) : (pos += batch_size * stride) {
+                        for (&batch, 0..) |*v, i| v.* = ordinals[pos + i * stride];
+                        try reader.read(&batch, &mapped, stream);
+                        for (mapped, 0..) |id, i| try std.testing.expectEqual(@as(u64, @intCast((pos + i * stride) * 7 + 1)), id);
+                    }
+                }
+                std.debug.print("snapshot_ordinal_range stream={} stride={} rows={} batch={} ns={}\n", .{ stream, stride, rows, batch_size, platform_time.monotonicNs() -| start });
+            }
+        }
         var runtime_store = try initRuntimeStore(alloc, &store);
         defer runtime_store.deinit();
         for ([_]bool{ false, true, true, false, false, true }) |stream| {
@@ -48723,13 +51703,40 @@ test "dense bulk-ingest populates primary ordinal vector cache before first look
             defer txn.abort();
             const start = platform_time.monotonicNs();
             if (stream) {
-                try IndexManager.readDenseOrdinalRange(a, &txn, "bench", ordinals, values, storage);
+                var range = try IndexManager.DenseOrdinalRange.open(a, &txn, "dv_v1", ordinals[0]);
+                defer range.close(a);
+                var pos: usize = 0;
+                while (pos < rows) {
+                    const end = @min(rows, pos + batch_size);
+                    try range.read(ordinals[pos..end], values[pos..end], storage[pos..end], end < rows);
+                    pos = end;
+                }
             } else {
-                try IndexManager.readDenseOrdinalMappings(a, &txn, "bench", ordinals, values);
+                try IndexManager.readDenseOrdinalMappings(a, &txn, "dv_v1", ordinals, values);
             }
             const elapsed = platform_time.monotonicNs() -| start;
             for (probe_rows, values) |write, value| try std.testing.expectEqualSlices(u8, write.value, value orelse return error.MissingMapping);
             std.debug.print("ordinal_range stream={} rows={} ns={}\n", .{ stream, rows, elapsed });
+        }
+
+        // Include cache admission and the result allocation. Keep fixture
+        // setup outside the measured interval and verify every returned ID.
+        const cache = &entry.ordinal_vector_ids;
+        defer for (ordinals) |ordinal| {
+            _ = cache.remove(ordinal);
+        };
+        for (0..6) |_| {
+            for ([_]usize{ 0, rows / 2, rows - 1, rows }) |prefix| {
+                for (ordinals[prefix..]) |ordinal| _ = cache.remove(ordinal);
+                try std.testing.expectEqual(prefix + doc_ids.len, cache.count());
+                const start = platform_time.monotonicNs();
+                const ids = try manager.lookupDenseVectorIdsForOrdinalsAlloc(alloc, &store, "dv_v1", ordinals);
+                const elapsed = platform_time.monotonicNs() -| start;
+                defer alloc.free(ids);
+                try std.testing.expectEqual(rows, ids.len);
+                for (ids, 0..) |id, i| try std.testing.expectEqual(i * 7 + 1, id);
+                std.debug.print("primary_ordinal rows={} cached={} ns={}\n", .{ rows, prefix, elapsed });
+            }
         }
     }
 
@@ -48744,7 +51751,9 @@ test "dense bulk-ingest populates primary ordinal vector cache before first look
         var streamed: [ordinals.len]?[]const u8 = undefined;
         var points: [ordinals.len]?[]const u8 = undefined;
         var storage: [ordinals.len][8]u8 = undefined;
-        try IndexManager.readDenseOrdinalRange(alloc, &txn, "dv_v1", &ordinals, &streamed, &storage);
+        var range = try IndexManager.DenseOrdinalRange.open(alloc, &txn, "dv_v1", ordinals[0]);
+        defer range.close(alloc);
+        try range.read(&ordinals, &streamed, &storage, false);
         try IndexManager.readDenseOrdinalMappings(alloc, &txn, "dv_v1", &ordinals, &points);
         try std.testing.expect(streamed[1] != null and streamed[2] != null);
         for (points, streamed) |expected, actual| try std.testing.expectEqualDeep(expected, actual);
@@ -48762,10 +51771,12 @@ test "dense bulk-ingest populates primary ordinal vector cache before first look
         defer runtime_store.deinit();
         var txn = try runtime_store.store.beginRead();
         defer txn.abort();
+        var ids = try std.ArrayListUnmanaged(u64).initCapacity(alloc, 2);
+        defer ids.deinit(alloc);
+        ids.appendAssumeCapacity(99);
         try entry.ordinal_vector_ids.put(alloc, 1, 42);
-        const ids = try manager.lookupPrimaryDenseVectorIdsForOrdinalsAlloc(alloc, &txn, entry, "dv_v1", &.{1}, epoch);
-        defer alloc.free(ids);
-        try std.testing.expectEqualSlices(u64, &.{deterministicDenseVectorId("doc:a")}, ids);
+        try manager.resolvePrimaryDenseVectorIds(alloc, &txn, entry, "dv_v1", &.{ 1, 2 }, epoch, &ids);
+        try std.testing.expectEqualSlices(u64, &.{ deterministicDenseVectorId("doc:a"), deterministicDenseVectorId("doc:b") }, ids.items);
         try std.testing.expectEqual(@as(?u64, 42), entry.ordinal_vector_ids.get(1));
     }
 
@@ -48775,7 +51786,7 @@ test "dense bulk-ingest populates primary ordinal vector cache before first look
     entry.vector_ordinals = .{};
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
     IndexManager.applyDenseOrdinalVectorCacheUpdates(failing.allocator(), entry, &.{
-        .{ .ordinal = 1, .vector_id = deterministicDenseVectorId("doc:a") },
+        .{ .doc_key = "doc:a", .ordinal = 1, .vector_id = deterministicDenseVectorId("doc:a") },
     });
     try std.testing.expect(failing.has_induced_failure);
     try std.testing.expectEqual(@as(?u64, null), entry.ordinal_vector_ids.get(1));
@@ -48818,6 +51829,82 @@ test "dense bulk-ingest populates primary ordinal vector cache before first look
         }
     }
     for (ok) |result| try std.testing.expect(result);
+
+    // A legacy forward row can alias a current mapping. Warm the alias
+    // through a different selection before asking for the combined set.
+    {
+        const id = deterministicDenseVectorId("doc:a");
+        const key = try legacyDenseOrdinalMappingKey(alloc, "dv_v1", 513);
+        defer alloc.free(key);
+        var raw: [8]u8 = undefined;
+        std.mem.writeInt(u64, &raw, id, .little);
+        try store.putBatchWithReplay(null, &.{.{ .key = key, .value = &raw }}, &.{}, null);
+        entry.vector_ordinals.clearRetainingCapacity();
+        for ([_][]const u32{ &.{513}, &.{ 1, 513 }, &.{ 1, 513 } }) |selection| {
+            const ids = try manager.lookupDenseVectorIdsForOrdinalsAlloc(alloc, &store, "dv_v1", selection);
+            defer alloc.free(ids);
+            try std.testing.expectEqualSlices(u64, &.{id}, ids);
+        }
+        // Reverse lookup for ranked visibility must use the canonical row,
+        // even if a hint contains only the alias.
+        const reverse = try manager.lookupDenseOrdinalsForVectorIdsHintAlloc(alloc, &store, "dv_v1", &.{id}, .{
+            .ordinals = &.{513},
+            .revision = entry.ordinal_vector_ids.revision(),
+        });
+        defer alloc.free(reverse);
+        try std.testing.expectEqualSlices(?u32, &.{1}, reverse);
+
+        // The converse is also possible: an old vector points to the
+        // current document. Its reverse lookup must not change eligibility.
+        const old_id = deterministicDenseVectorId("doc:a:prior");
+        const old_key = try legacyDenseVectorOrdinalMappingKey(alloc, "dv_v1", old_id);
+        defer alloc.free(old_key);
+        var old_raw: [4]u8 = undefined;
+        std.mem.writeInt(u32, &old_raw, 1, .little);
+        try store.putBatchWithReplay(null, &.{.{ .key = old_key, .value = &old_raw }}, &.{}, null);
+        const old_reverse = try manager.lookupDenseOrdinalsForVectorIdsAlloc(alloc, &store, "dv_v1", &.{old_id});
+        defer alloc.free(old_reverse);
+        try std.testing.expectEqualSlices(?u32, &.{1}, old_reverse);
+        const current = try manager.lookupDenseVectorIdsForOrdinalsAlloc(alloc, &store, "dv_v1", &.{1});
+        defer alloc.free(current);
+        try std.testing.expectEqualSlices(u64, &.{id}, current);
+    }
+
+    // Exhaust both map budgets. Cold lookups must still find all committed
+    // mappings in either direction, without refilling either table.
+    entry.ordinal_vector_ids.deinit(alloc);
+    entry.vector_ordinals.deinit(alloc);
+    entry.ordinal_vector_ids = .{ .local = .{ .limit = 0 } };
+    entry.vector_ordinals = .{ .local = .{ .limit = 0 } };
+    // Prepared filters compare revisions even without a resident map.
+    const uncached_epoch = entry.ordinal_vector_ids.revision();
+    IndexManager.applyDenseOrdinalVectorCacheUpdates(alloc, entry, &.{
+        .{ .doc_key = "doc:a", .ordinal = 1, .vector_id = deterministicDenseVectorId("doc:a") },
+    });
+    try std.testing.expect(entry.ordinal_vector_ids.revision() != uncached_epoch);
+    try std.testing.expectEqual(0, entry.ordinal_vector_ids.local.bypasses.load(.monotonic));
+    try std.testing.expectEqual(0, entry.vector_ordinals.local.bypasses.load(.monotonic));
+    try Concurrent.check(&manager, &store);
+    try std.testing.expectEqual(0, entry.ordinal_vector_ids.count());
+    try std.testing.expectEqual(0, entry.vector_ordinals.count());
+
+    // Reverse order and multiplicity survive a refusal in the first batch.
+    const reverse_budget = &entry.vector_ordinals.local;
+    reverse_budget.limit = 1;
+    const previous = reverse_budget.bypasses.load(.monotonic);
+    var ranked: [2 * dense_ordinal_probe_batch + 1]u64 = undefined;
+    for (&ranked, 0..) |*id, i| id.* = deterministicDenseVectorId(doc_ids[2 - i % 3]);
+    const ords = try manager.lookupDenseOrdinalsForVectorIdsAlloc(alloc, &store, "dv_v1", &ranked);
+    defer alloc.free(ords);
+    for (ords, 0..) |ord, i| try std.testing.expectEqual(3 - i % 3, ord.?);
+    try std.testing.expectEqual(1, reverse_budget.bypasses.load(.monotonic) - previous);
+
+    const StorageIo = resource_manager_mod.StorageIo;
+    const saved = StorageIo.request;
+    defer StorageIo.request = saved;
+    StorageIo.request = .{ .deadline_ns = 0 };
+    try std.testing.expectError(error.Canceled, manager.lookupDenseOrdinalsForVectorIdsAlloc(alloc, &store, "dv_v1", &ranked));
+    try std.testing.expectEqual(1, reverse_budget.bypasses.load(.monotonic) - previous);
 }
 
 test "dense embedding writes prefer inline vectors over artifact reloads" {
@@ -49845,7 +52932,7 @@ test "generated artifact cleanup upgrades v2 debt without losing its cursor or o
     }
 }
 
-test "graph retirement durably removes edge artifacts and source state before same-name recreation" {
+test "graph retirement waits for ordered withdrawal before reclaiming artifacts and allowing recreation" {
     const alloc = std.testing.allocator;
     var path_buf: [256]u8 = undefined;
     const path = indexManagerTmpPathWithSuffix(&path_buf, "graph-artifact-remove-outbox");
@@ -49900,8 +52987,67 @@ test "graph retirement durably removes edge artifacts and source state before sa
         .{ .key = unrelated_global_contender_key, .value = "other-global-contender" },
     }, &.{});
 
+    const inventory = @import("../artifact_inventory.zig");
+    const ordered = struct {
+        fn install(a: std.mem.Allocator, s: *docstore_mod.DocStore, previous: ?inventory.Binding) !inventory.Binding {
+            const namespace: [24]u8 = @splat(1);
+            var txn = try s.beginWriteTxn();
+            errdefer txn.abort();
+            try @import("../../source_authority.zig").bind(&txn, .raft, namespace);
+            var catalogs = try inventory.copyCatalogs(a, &txn);
+            defer catalogs.deinit(a);
+            const command = try inventory.desiredCommand(a, &txn, namespace, catalogs, .{
+                .ordered = previous,
+                .applied_index = 0,
+                .local = try inventory.local(&txn),
+                .ready = false,
+            }, 16);
+            try inventory.stageOrdered(a, &txn, command, command.binding.epoch);
+            try txn.commit();
+            return command.binding;
+        }
+    };
+    const active = try ordered.install(alloc, &store, null);
     try std.testing.expect(try manager.remove(&store, cfg.name));
     try std.testing.expectError(error.IndexArtifactCleanupPending, manager.addManaged(&store, cfg, null));
+    try std.testing.expectError(error.IndexArtifactCleanupPending, manager.drainGeneratedArtifactCleanupOutboxPage(&store));
+    try std.testing.expectError(error.RetainedEffectsFenceMismatch, store.delete(edge_key));
+    const withdrawn = try ordered.install(alloc, &store, active);
+    // A follower can receive the successor immediately after withdrawal,
+    // before its first retirement page. Reusing the name at that point
+    // would strand the tombstone under the new publication authority.
+    var successor = cfg;
+    successor.coverage_generation = removed_generation + 1;
+    const encoded = try catalogWithGraphDeclaration(alloc, "", successor);
+    defer alloc.free(encoded);
+    const next = next: {
+        var txn = try store.beginWriteTxn();
+        defer txn.abort();
+        const command = try inventory.desiredCommand(alloc, &txn, @splat(1), .{ .indexes = encoded }, .{
+            .ordered = withdrawn,
+            .applied_index = withdrawn.epoch,
+            .local = try inventory.local(&txn),
+            .ready = false,
+        }, 16);
+        try std.testing.expect((try inventory.pendingGraphRetirement(alloc, &txn, command)) != null);
+        break :next command;
+    };
+    const retained = @import("../../retained_effects.zig");
+    const pin: [32]u8 = @splat(2);
+    try store.put(&internal_keys.identity_namespace_key, &@as(retained.Namespace, @splat(1)));
+    {
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        _ = try retained.admitWithArtifactCapabilities(&txn, @splat(1), 1, pin, retained.default_limit, true, true, true);
+        try txn.commit();
+    }
+    try std.testing.expectError(error.RetainedEffectsFenceMismatch, manager.drainGeneratedArtifactCleanupOutboxPage(&store));
+    {
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        try retained.release(&txn, @splat(1), 1, pin);
+        try txn.commit();
+    }
     while (true) {
         var result = try manager.drainGeneratedArtifactCleanupOutboxPage(&store);
         defer result.deinit();
@@ -49926,6 +53072,11 @@ test "graph retirement durably removes edge artifacts and source state before sa
     const unrelated_global_contender = try store.get(alloc, unrelated_global_contender_key);
     defer alloc.free(unrelated_global_contender);
     try std.testing.expectEqualStrings("other-global-contender", unrelated_global_contender);
+    {
+        var txn = try store.beginWriteTxn();
+        defer txn.abort();
+        try std.testing.expect((try inventory.pendingGraphRetirement(alloc, &txn, next)) == null);
+    }
     try manager.addManaged(&store, cfg, null);
 }
 
@@ -50223,6 +53374,24 @@ test "remove status-only malformed dense config drops catalog entry" {
     try std.testing.expect(manager.loadFailure("bad_dense") == null);
     try std.testing.expectEqual(@as(usize, 0), manager.status_only_index_configs.len);
     try std.testing.expectEqual(@as(usize, 0), manager.index_load_states.count());
+}
+
+test "restore index load admission defers only capacity failures" {
+    const alloc = std.testing.allocator;
+    var path_buf: [256]u8 = undefined;
+    const path = indexManagerTmpPathWithSuffix(&path_buf, "restore-capacity");
+    defer cleanupIndexManagerDir(path);
+    var manager = try IndexManager.init(alloc, std.mem.span(path));
+    defer manager.deinit();
+    try manager.requireRestoreIndexLoads();
+    try manager.recordFailedIndexLoad(.{ .name = "budget", .kind = .full_text, .config_json = "{}" }, error.ResourceBudgetExceeded);
+    try std.testing.expectError(error.ResourceBudgetExceeded, manager.requireRestoreIndexLoads());
+    try manager.recordFailedIndexLoad(.{ .name = "full", .kind = .full_text, .config_json = "{}" }, error.CapacityUnavailable);
+    try manager.recordFailedIndexLoad(.{ .name = "stale", .kind = .full_text, .config_json = "{}" }, error.CapacityObservationStale);
+    try manager.recordFailedIndexLoad(.{ .name = "disk", .kind = .full_text, .config_json = "{}" }, error.NoSpaceLeft);
+    try std.testing.expectError(error.ResourceBudgetExceeded, manager.requireRestoreIndexLoads());
+    try manager.recordFailedIndexLoad(.{ .name = "invalid", .kind = .full_text, .config_json = "{}" }, error.InvalidIndexConfig);
+    try std.testing.expectError(error.RestoreIndexAvailabilityIncomplete, manager.requireRestoreIndexLoads());
 }
 
 test "failed index recovery queues partition actions and retain exact aggregates" {
@@ -51075,6 +54244,7 @@ test "dense mapping commit failure rolls back inserted HBC vectors" {
     const Shared = struct {
         commits: usize = 0,
         puts: usize = 0,
+        lookups: usize = 0,
         fail_lookup: bool = false,
     };
 
@@ -51086,6 +54256,7 @@ test "dense mapping commit failure rolls back inserted HBC vectors" {
             return error.CommitFailed;
         }
         pub fn get(self: *@This(), _: []const u8) ![]const u8 {
+            self.shared.lookups += 1;
             if (self.shared.fail_lookup) return error.LookupFailed;
             return error.NotFound;
         }
@@ -51097,25 +54268,16 @@ test "dense mapping commit failure rolls back inserted HBC vectors" {
 
     var shared = Shared{};
     var batch = MockBatch{ .shared = &shared };
+    var pending = [_]IndexManager.PendingDenseVectorMapping{.{ .doc_key = "doc:rollback", .vector_id = 1 }};
 
     try std.testing.expectError(
         error.CommitFailed,
-        manager.commitDenseVectorMappingsWithRollback(
-            &batch,
-            &batch,
-            entry,
-            "dv_v1",
-            &.{
-                .{
-                    .doc_key = "doc:rollback",
-                    .vector_id = 1,
-                },
-            },
-        ),
+        manager.commitDenseVectorMappingsWithRollback(&batch, &batch, entry, "dv_v1", &pending),
     );
 
     try std.testing.expectEqual(@as(usize, 1), shared.commits);
     try std.testing.expectEqual(@as(usize, 2), shared.puts);
+    try std.testing.expectEqual(@as(usize, 1), shared.lookups);
     try std.testing.expectEqual(@as(u64, 0), entry.index.stats().active_count);
     try std.testing.expect(entry.index.experimentalPostingMutationCaptureActive());
     entry.index.cancelExperimentalPostingMutationCapture();
@@ -51124,20 +54286,15 @@ test "dense mapping commit failure rolls back inserted HBC vectors" {
     defer if (metadata) |value| alloc.free(value);
     try std.testing.expect(metadata == null);
 
-    // A failure preparing the ordinal cache is also before the commit.
+    // An identity read failure must still roll back before the commit.
     try entry.index.batchInsertWithMetadata(&.{.{
         .vector_id = 3,
         .vector = &[_]f32{ 1.0, 2.0, 3.0 },
         .metadata = "doc:ordinal-failure",
     }});
     shared = .{ .fail_lookup = true };
-    try std.testing.expectError(error.LookupFailed, manager.commitDenseVectorMappingsWithRollback(
-        &batch,
-        &batch,
-        entry,
-        "dv_v1",
-        &.{.{ .doc_key = "doc:ordinal-failure", .vector_id = 3 }},
-    ));
+    pending[0] = .{ .doc_key = "doc:ordinal-failure", .vector_id = 3 };
+    try std.testing.expectError(error.LookupFailed, manager.commitDenseVectorMappingsWithRollback(&batch, &batch, entry, "dv_v1", &pending));
     try std.testing.expectEqual(@as(usize, 0), shared.puts);
     try std.testing.expectEqual(@as(usize, 0), shared.commits);
     try std.testing.expectEqual(@as(u64, 0), entry.index.stats().active_count);
@@ -51157,18 +54314,10 @@ test "dense mapping commit failure rolls back inserted HBC vectors" {
         },
     });
     shared = .{};
+    pending[0] = .{ .doc_key = "doc:base-less-candidate", .vector_id = 2 };
     try std.testing.expectError(
         error.CommitFailed,
-        manager.commitDenseVectorMappingsWithRollback(
-            &batch,
-            &batch,
-            entry,
-            "dv_v1",
-            &.{.{
-                .doc_key = "doc:base-less-candidate",
-                .vector_id = 2,
-            }},
-        ),
+        manager.commitDenseVectorMappingsWithRollback(&batch, &batch, entry, "dv_v1", &pending),
     );
     try std.testing.expectEqual(@as(u64, 0), entry.index.stats().active_count);
     entry.index.cancelExperimentalPostingMutationCapture();
@@ -51200,20 +54349,10 @@ test "dense mapping commit failure rolls back inserted HBC vectors" {
     });
 
     shared = .{};
+    pending[0] = .{ .doc_key = "doc:captured", .vector_id = 2 };
     try std.testing.expectError(
         error.CommitFailed,
-        manager.commitDenseVectorMappingsWithRollback(
-            &batch,
-            &batch,
-            entry,
-            "dv_v1",
-            &.{
-                .{
-                    .doc_key = "doc:captured",
-                    .vector_id = 2,
-                },
-            },
-        ),
+        manager.commitDenseVectorMappingsWithRollback(&batch, &batch, entry, "dv_v1", &pending),
     );
     try std.testing.expect(entry.index.experimentalPostingMutationCaptureActive());
     try std.testing.expectEqual(@as(u64, 2), entry.index.stats().active_count);
@@ -52679,6 +55818,34 @@ const StaleTextMergeFixture = struct {
 // is behind; nothing is planned until the refresh run outside that lock
 // takes the index from the tip, and the next plan starts from the peer's
 // segments instead of the stale inputs.
+test "text merge scheduler reports no progress for a refused publication" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    setBenchmarkTextMergePolicyOverride(.{ .max_segments_per_tier = 2, .max_segment_size = 5 * 1024 * 1024 * 1024, .floor_segment_size = 0 });
+    defer setBenchmarkTextMergePolicyOverride(null);
+    var fixture: StaleTextMergeFixture = undefined;
+    try fixture.initWith(alloc, &tmp, true);
+    // Simulate a local retirement filtered out of the change feed.
+    fixture.peer_feed.origin = fixture.own_feed.origin;
+    defer fixture.deinit();
+
+    var task = (try fixture.manager.beginTextMergeTask()) orelse return error.TestExpectedMergeTask;
+    defer task.deinit(alloc);
+    try fixture.peerRetiresInputs(&task);
+    fixture.manager.cancelTextMergeTask(&task);
+    try std.testing.expectEqual(@as(usize, 0), try fixture.manager.runTextMergeScheduler(1));
+    try std.testing.expect(fixture.textEntry().tipRefreshRequired());
+    try std.testing.expectEqual(@as(u64, 0), fixture.manager.textMergeStats().completed_merges);
+    try std.testing.expectEqual(@as(u64, 0), fixture.manager.textMergeStats().in_flight_merges);
+    try std.testing.expectEqual(@as(u64, 1), fixture.manager.textMergeStats().skipped_stale_merges);
+    const loads = fixture.sink.full_loads;
+    fixture.manager.refreshTextIndexesBehindTip();
+    try std.testing.expect(fixture.sink.full_loads > loads);
+    try std.testing.expect(!fixture.textEntry().tipRefreshRequired());
+    try fixture.expectPeerActiveSet();
+}
+
 test "text merge refused at a peer-advanced tip replans from the peer's segments" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -52934,7 +56101,15 @@ test "text merge refresh failures back off exponentially up to a second" {
     try std.testing.expectEqual(IndexManager.text_merge_refresh_max_backoff_ns, IndexManager.textMergeRefreshFailureBackoffNs(40));
 }
 
-test "text merge file provenance resolves deletion races off lock and retries read failures" {
+test "text merge file provenance rejects retries after authentication failure" {
+    try exerciseTextMergeFileProvenance(true);
+}
+
+test "text merge file provenance resolves deletion races off lock" {
+    try exerciseTextMergeFileProvenance(false);
+}
+
+fn exerciseTextMergeFileProvenance(corrupt: bool) !void {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -52988,12 +56163,28 @@ test "text merge file provenance resolves deletion races off lock and retries re
     try std.testing.expect(entry.mergeDeletionStateCurrent(task.deletion_state));
 
     const mapping = result.source_map.?.file.?.mapping;
-    var original: [16]u8 = undefined;
-    try std.testing.expectEqual(@as(usize, original.len), try mapping.file.readPositionalAll(mapping.io, &original, 0));
-    try mapping.file.setLength(mapping.io, 0);
-    try std.testing.expectError(error.EndOfStream, IndexManager.prepareTextMergeTaskPublicationLookup(&task, &result));
-    try std.testing.expectEqual(@as(usize, 0), result.prepared_delta_counts.len);
-    try mapping.file.writePositionalAll(mapping.io, &original, 0);
+    // Four coordinates fit in the plaintext tail. Seal a separate extent
+    // so the first mapping must actually be authenticated from disk.
+    const padding: [@import("../../artifact_spool.zig").RunFile.page_size]u8 = @splat(0);
+    const end = mapping.len();
+    try mapping.appendSlice(&padding);
+    try mapping.seal(end);
+    if (corrupt) {
+        const file = mapping.scratch.fileForTest();
+        const io = std.testing.io;
+        var original: [1]u8 = undefined;
+        try std.testing.expectEqual(original.len, try file.readPositionalAll(io, &original, 0));
+        try file.writePositionalAll(io, &.{original[0] ^ 1}, 0);
+        try std.testing.expectError(error.AuthenticationFailed, IndexManager.prepareTextMergeTaskPublicationLookup(&task, &result));
+        try std.testing.expectEqual(@as(usize, 0), result.prepared_delta_counts.len);
+        try file.writePositionalAll(io, &original, 0);
+        // Authentication failure permanently disqualifies this scratch file.
+        // Restoring its bytes cannot make the failed merge publishable.
+        try std.testing.expectError(error.AuthenticationFailed, IndexManager.prepareTextMergeTaskPublicationLookup(&task, &result));
+        try std.testing.expectEqual(@as(usize, 0), result.prepared_delta_counts.len);
+        try std.testing.expectError(error.TextMergePublicationLookupRequired, manager.finishTextMergeTask(&task, &result));
+        return;
+    }
     try IndexManager.prepareTextMergeTaskPublicationLookup(&task, &result);
     try std.testing.expectEqual(@as(usize, 1), result.prepared_output_deletes[0].?.cardinality());
 
@@ -53415,7 +56606,7 @@ test "heap-backed text merge reservation covers output and publication working s
         defer result.deinit(alloc);
         var output_bytes: u64 = 0;
         for (result.segments) |segment| output_bytes += segment.len;
-        const publication_bytes = try IndexManager.estimateTextMergePublicationExternalBytes(entry, &task, &result);
+        const publication_bytes = try IndexManager.estimateTextMergePublicationExternalBytes(&entry.persistent, &task, &result);
         try std.testing.expect(publication_bytes > output_bytes);
 
         // Leave one byte less than the complete publication envelope. This is
@@ -54496,7 +57687,8 @@ test "native projection build scratch reuses bounded memory and releases on fail
 
 test "native read scratch pool reuses pages and reclaims only idle leases" {
     const alloc = std.testing.allocator;
-    var resources = resource_manager_mod.ResourceManager.init(.{});
+    var resources = resource_manager_mod.ResourceManager.init(.{ .memory_budget = .{ .soft_limit_bytes = 1 } });
+    resources.post_ingest_reclaim = true;
     defer resources.deinit(alloc);
     const pool = try native_read_scratch_pool.Pool.create(alloc, &resources);
     defer pool.destroy();
@@ -54505,6 +57697,12 @@ test "native read scratch pool reuses pages and reclaims only idle leases" {
     @memset(bytes, 73);
     pool.release(first);
     try std.testing.expect(resources.sliceStats(.dense_search_working_set).used_bytes > 0);
+    {
+        try std.testing.expect(pool.mutex.tryLock());
+        defer pool.mutex.unlock();
+        try std.testing.expectEqual(0, resources.trimAfterIdleForTest(1));
+        try std.testing.expectEqual(1, pool.idle_count);
+    }
     const second = try pool.acquire();
     try std.testing.expectEqual(first, second);
     const reused = try second.allocator().alloc(u8, 1024);
@@ -54513,7 +57711,7 @@ test "native read scratch pool reuses pages and reclaims only idle leases" {
     try std.testing.expectEqual(@as(u64, 0), pool.reclaim(std.math.maxInt(u64)));
     for (reused) |byte| try std.testing.expectEqual(@as(u8, 41), byte);
     pool.release(second);
-    try std.testing.expect(pool.reclaim(1) > 0);
+    try std.testing.expect(resources.trimAfterIdleForTest(2) > 0);
     try std.testing.expectEqual(@as(u64, 0), resources.sliceStats(.dense_search_working_set).used_bytes);
 }
 
@@ -54650,6 +57848,144 @@ test "native residual scratch reuses capacity and releases its bounded reservati
         session.endResidualScratch();
     }
     try std.testing.expectEqual(@as(u64, 0), resource_manager.sliceStats(.dense_search_working_set).used_bytes);
+}
+
+test "text backfill retains separate scan and document positions across page reuse" {
+    var keys = IndexManager.TextBackfillKeys{ .allocator = std.testing.allocator };
+    defer keys.deinit();
+    try std.testing.expect(keys.advance() == null);
+    var transient = "row".*;
+    try keys.remember(&transient, true);
+    @memset(&transient, 0);
+    try keys.remember("skipped", false);
+    const lower = keys.advance().?;
+    try std.testing.expectEqualStrings("row", keys.document.items);
+    try keys.remember("second-page", true);
+    try std.testing.expectEqualStrings("skipped", lower);
+    try std.testing.expectEqualStrings("second-page", keys.advance().?);
+    try keys.remember("third", false);
+    try std.testing.expectEqualStrings("third", keys.advance().?);
+    try std.testing.expect(keys.advance() == null);
+}
+
+test "text backfill can retry either cursor allocation failure without losing progress" {
+    for (0..2) |offset| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        var keys = IndexManager.TextBackfillKeys{ .allocator = failing.allocator() };
+        defer keys.deinit();
+        try keys.remember("first", true);
+        failing.fail_index = failing.alloc_index + offset;
+        failing.resize_fail_index = failing.resize_index;
+        const large: *const [4096]u8 = &@splat('z');
+        try std.testing.expectError(error.OutOfMemory, keys.remember(large, true));
+        try std.testing.expectEqualStrings("first", keys.seen.items);
+        try std.testing.expectEqualStrings("first", keys.document.items);
+        failing.fail_index = std.math.maxInt(usize);
+        failing.resize_fail_index = std.math.maxInt(usize);
+        try keys.remember(large, true);
+        try std.testing.expectEqualStrings(large, keys.advance().?);
+        try std.testing.expectEqualStrings(large, keys.document.items);
+    }
+}
+
+test "text backfill isolates merge work under query pressure and joins before retirement" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const path_z = try alloc.dupeSentinel(u8, path, 0);
+    defer alloc.free(path_z);
+
+    var store = try docstore_mod.DocStore.open(alloc, path_z, .{});
+    defer store.close();
+
+    var manager = try IndexManager.init(alloc, path);
+    defer manager.deinit();
+    manager.setIo(std.testing.io);
+    manager.updateRange(.{ .start = "", .end = "" });
+    const name = "private";
+    try manager.addAllNoBackfill(&store, &.{.{ .name = name, .kind = .full_text, .config_json = "{}" }});
+    // Make one input too small for a balanced pair with any of its peers.
+    var payload: [32 * 1024]u8 = undefined;
+    const prefix = "{\"body\":\"";
+    @memcpy(payload[0..prefix.len], prefix);
+    @memcpy(payload[payload.len - 2 ..], "\"}");
+    const body = payload[prefix.len .. payload.len - 2];
+    var random = std.Random.DefaultPrng.init(42);
+    random.random().bytes(body);
+    for (body, 0..) |*ch, i| ch.* = if (i % 8 == 7) ' ' else 'a' + ch.* % 26;
+    for (0..14) |i| {
+        var buf: [16]u8 = undefined;
+        const id = try std.fmt.bufPrint(&buf, "row{d}", .{i});
+        _ = try manager.indexTextKernelDocuments(name, &.{.{
+            .id = id,
+            .stored_data = if (i == 0) "{}" else &payload,
+            .text_fields = &.{.{ .field_name = "body", .text = if (i == 0) "original" else body }},
+            .doc_ordinal = @intCast(i + 1),
+        }});
+    }
+    const entry = manager.textIndexEntry(name).?;
+    manager.beginTextBackfill(entry, true);
+    defer IndexManager.endTextBackfill(entry);
+    var lane = IndexManager.TextRepairMergeLane{ .manager = &manager, .entry = entry };
+    defer lane.discard();
+    const resources = manager.resource_manager.?;
+    try std.testing.expectEqual(@as(usize, 14), lane.count());
+    {
+        resources.beginForegroundQuery();
+        defer resources.finishForegroundQuery();
+        try std.testing.expect(!try lane.start());
+        try std.testing.expect(lane.task == null);
+    }
+    resources.foreground_query_quiet_until_ns.store(0, .release);
+    try std.testing.expect(try lane.start());
+    try std.testing.expect(lane.future != null);
+    // Commit an empty page while a merge owns the old segment snapshot.
+    var page = persistent_mod.PersistentIndex.RebuildPage{ .index = &entry.persistent, .cursor = "end" };
+    defer page.deinit();
+    try page.begin();
+    try page.commit();
+    lane.discard();
+    try std.testing.expectEqual(@as(u64, 0), manager.textMergeStats().in_flight_merges);
+    try std.testing.expectEqual(@as(usize, 14), lane.count());
+    const cursor = (try entry.persistent.rebuildCursorAlloc(alloc)).?;
+    defer alloc.free(cursor);
+    try std.testing.expectEqualStrings("end", cursor);
+    manager.text_repair_segment_limit = 10;
+    // Even the minimum width can be denied. Stop taking pages, release
+    // all reservations, and resume when the same pair fits.
+    lane.cap = 2;
+    manager.test_repair_max_inputs = 1;
+    try std.testing.expect(!try lane.service(false, .{}));
+    try std.testing.expect(!lane.progressed);
+    try std.testing.expectEqual(@as(u64, 0), manager.textMergeStats().in_flight_merges);
+    try std.testing.expectEqual(@as(usize, 14), lane.count());
+    manager.test_repair_max_inputs = 2;
+    resources.beginForegroundQuery();
+    defer resources.finishForegroundQuery();
+    try std.testing.expect(try lane.start());
+    const task = &lane.task.?;
+    const segments = task.snapshot.segments;
+    try std.testing.expect(segments[task.merge_indices[0]].data.len() * 4 < segments[task.merge_indices[1]].data.len());
+    try std.testing.expect(try lane.finish() == .applied);
+    try std.testing.expectEqual(@as(usize, 13), lane.count());
+
+    // A split page can leave several segments above the scan limit. A
+    // deadline should pause after one pair. On resume, drain both remaining
+    // pairs before allowing another page, even under foreground pressure.
+    var token: u8 = 0;
+    try std.testing.expect(!try lane.service(false, .{ .yield_check = .{ .ptr = &token, .is_requested = struct {
+        fn requested(_: *anyopaque) bool {
+            return true;
+        }
+    }.requested } }));
+    try std.testing.expect(lane.progressed);
+    try std.testing.expectEqual(@as(usize, 12), lane.count());
+    try std.testing.expect(try lane.service(false, .{}));
+    try std.testing.expectEqual(@as(usize, 10), lane.count());
+    try std.testing.expectEqual(@as(u64, 14), entry.persistent.snapshot().liveDocCount());
 }
 
 test "text backfill isolates merge admission and preserves unrelated in-flight work" {
@@ -55122,6 +58458,154 @@ test "text merge resource manager accounts pending bytes and active buffers" {
     try std.testing.expect((try manager.beginTextMergeTask()) == null);
     resource_stats = resource_manager.snapshot();
     try std.testing.expect(resource_stats.slices[@backingInt(resource_manager_mod.Slice.text_merge_buffers)].hard_limit_rejections > 0);
+}
+
+test "restore index load admission streams a private merge within a smaller live budget" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var budgets = resource_manager_mod.Options.defaultBudgets();
+    budgets[@backingInt(resource_manager_mod.Slice.text_merge_buffers)] = .{
+        .soft_limit_bytes = 1,
+        .hard_limit_bytes = 8 * 1024 * 1024,
+    };
+    var resource_manager = resource_manager_mod.ResourceManager.init(.{ .budgets = budgets });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const path_z = try alloc.dupeSentinel(u8, path, 0);
+    defer alloc.free(path_z);
+
+    var store = try docstore_mod.DocStore.open(alloc, path_z, .{});
+    defer store.close();
+
+    var manager = try IndexManager.initWithOptions(alloc, path, .{
+        .resource_manager = &resource_manager,
+    });
+    defer manager.deinit();
+    manager.updateRange(.{ .start = "", .end = "" });
+
+    try manager.addAllNoBackfill(&store, &.{.{ .name = "text", .kind = .full_text, .config_json = "{}" }});
+    const index = &manager.textIndexEntry("text").?.persistent;
+    const count = text_backfill_compact_segment_threshold + 1;
+    for (0..count) |i| {
+        var buf: [16]u8 = undefined;
+        _ = try manager.indexTextKernelDocuments("text", &.{.{
+            .id = try std.fmt.bufPrint(&buf, "row{d}", .{i}),
+            .stored_data = "{}",
+            .text_fields = &.{.{ .field_name = "body", .text = "restore" }},
+            .doc_ordinal = @intCast(i + 1),
+        }});
+    }
+    try std.testing.expectError(error.ResourceBudgetExceeded, manager.compactTextIndex(index, activeTextMergePolicy()));
+    try manager.compactTextBackfill(index);
+    try std.testing.expectEqual(count - 1, index.snapshot().segments.len);
+    try std.testing.expectEqual(count, index.snapshot().liveDocCount());
+    var all = try resource_manager.reserve(.text_merge_buffers, 8 * 1024 * 1024);
+    all.release();
+}
+
+test "restore index load admission merges a smaller skewed pair under the same hard limit" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var resource_manager = resource_manager_mod.ResourceManager.init(.{});
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const path_z = try alloc.dupeSentinel(u8, path, 0);
+    defer alloc.free(path_z);
+
+    var store = try docstore_mod.DocStore.open(alloc, path_z, .{});
+    defer store.close();
+
+    var manager = try IndexManager.initWithOptions(alloc, path, .{
+        .resource_manager = &resource_manager,
+    });
+    defer manager.deinit();
+    manager.updateRange(.{ .start = "", .end = "" });
+
+    try manager.addAllNoBackfill(&store, &.{.{ .name = "text", .kind = .full_text, .config_json = "{}" }});
+    const index = &manager.textIndexEntry("text").?.persistent;
+    var body = std.ArrayListUnmanaged(u8).empty;
+    defer body.deinit(alloc);
+    for (0..4096) |n| try body.print(alloc, "word{x} ", .{n});
+    const count = text_backfill_compact_segment_threshold + 1;
+    for (0..count) |i| {
+        var buf: [16]u8 = undefined;
+        _ = try manager.indexTextKernelDocuments("text", &.{.{
+            .id = try std.fmt.bufPrint(&buf, "row{d}", .{i}),
+            .stored_data = "{}",
+            .text_fields = &.{.{ .field_name = "body", .text = if (i == 0) "tiny" else body.items }},
+            .doc_ordinal = @intCast(i + 1),
+        }});
+    }
+    const snap = index.snapshot();
+    try std.testing.expectEqual(count, snap.segments.len);
+    const smallest = IndexManager.smallestRepairPair(snap);
+    var probe = (try manager.reserveTextMergeBuffers(index, snap, &smallest, .strict)).?;
+    const required = probe.bytes;
+    probe.release();
+    const stats = resource_manager.sliceStats(.text_merge_buffers);
+    var pressure = try resource_manager.reserve(.text_merge_buffers, stats.hard_limit_bytes - required);
+    defer pressure.release();
+
+    // The tier policy excludes the tiny input to avoid rewriting an
+    // unbalanced pair. Even its narrowest preferred merge cannot fit.
+    var policy = activeTextMergePolicy();
+    policy.max_merge_at_once = 2;
+    try std.testing.expectError(error.ResourceBudgetExceeded, manager.compactTextIndex(index, policy));
+    try manager.compactTextBackfill(index);
+    try std.testing.expectEqual(count - 1, index.snapshot().segments.len);
+    try std.testing.expectEqual(count, index.snapshot().liveDocCount());
+}
+
+test "restore index load admission leaves bounded text compaction pending" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var budgets = resource_manager_mod.Options.defaultBudgets();
+    budgets[@backingInt(resource_manager_mod.Slice.text_merge_buffers)] = .{
+        .soft_limit_bytes = 1,
+        .hard_limit_bytes = 1024 * 1024,
+    };
+    var resource_manager = resource_manager_mod.ResourceManager.init(.{ .budgets = budgets });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const path_z = try alloc.dupeSentinel(u8, path, 0);
+    defer alloc.free(path_z);
+
+    var store = try docstore_mod.DocStore.open(alloc, path_z, .{});
+    defer store.close();
+
+    var manager = try IndexManager.initWithOptions(alloc, path, .{
+        .resource_manager = &resource_manager,
+    });
+    defer manager.deinit();
+    manager.updateRange(.{ .start = "", .end = "" });
+
+    try manager.addAllNoBackfill(&store, &.{.{ .name = "text", .kind = .full_text, .config_json = "{}" }});
+    const index = &manager.textIndexEntry("text").?.persistent;
+    for (0..text_backfill_compact_segment_threshold + 1) |i| {
+        if (i == text_backfill_compact_segment_threshold) {
+            try std.testing.expectError(error.ResourceBudgetExceeded, manager.compactTextIndex(index, activeTextMergePolicy()));
+            try manager.compactTextBackfill(index);
+            try std.testing.expect(try manager.textIndexNeedsMerge(index, activeTextMergePolicy()));
+            try std.testing.expectEqual(i, index.snapshot().liveDocCount());
+        }
+        var buf: [16]u8 = undefined;
+        _ = try manager.indexTextKernelDocuments("text", &.{.{
+            .id = try std.fmt.bufPrint(&buf, "row{d}", .{i}),
+            .stored_data = "{}",
+            .text_fields = &.{.{ .field_name = "body", .text = "restore" }},
+            .doc_ordinal = @intCast(i + 1),
+        }});
+    }
+    try std.testing.expectError(error.ResourceBudgetExceeded, manager.compactTextBackfill(index));
 }
 
 test "text merge resource pressure defers background merges" {
@@ -55774,6 +59258,82 @@ test "authoritative posting capture starts inside an existing replay session" {
         error.PostingWalCaptureSuperseded,
         manager.finishDensePostingSidecarCaptureLeaseByName("dv_v1", second_lease, 0),
     );
+}
+
+test "native projection compacts a matched WAL behind a source-only tail" {
+    const alloc = std.testing.allocator;
+    var runtime = std.Io.Threaded.init(alloc, .{});
+    defer runtime.deinit();
+    var resources = resource_manager_mod.ResourceManager.init(.{});
+    defer resources.deinit(alloc);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const path_z = try alloc.dupeSentinel(u8, path, 0);
+    defer alloc.free(path_z);
+    var store = try docstore_mod.DocStore.open(alloc, path_z, .{});
+    defer store.close();
+    var memory = lsm_backend_mod.MemoryStorage.init(alloc);
+    defer memory.deinit();
+    var manager = try IndexManager.initWithOptions(alloc, path, .{ .resource_manager = &resources });
+    defer manager.deinit();
+    manager.setIo(runtime.io());
+    manager.updateRange(.{ .start = "", .end = "" });
+    try manager.addAllNoBackfill(&store, &.{.{
+        .name = "completion",
+        .kind = .dense_vector,
+        .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"l2_squared\",\"external\":true}",
+    }});
+    const entry = manager.denseIndex("completion").?;
+    const Loader = struct {
+        fn load(_: *anyopaque, a: Allocator, _: u64, _: []const u8) ![]f32 {
+            return a.dupe(f32, &.{ 1, 0 });
+        }
+    };
+    var context: u8 = 0;
+    entry.index.setExternalVectorLoader(&context, Loader.load);
+    entry.index.setExperimentalPostingAuthorityTransitionPermitted(true);
+    try entry.index.finalizeExperimentalPostingGenerationAtAppliedSequence(0, .{ .flatten = false, .make_authoritative = true });
+    try entry.index.beginExperimentalPostingMutationCapture();
+    try entry.index.batchInsertWithMetadataOptions(&.{.{ .vector_id = 1, .vector = &.{ 1, 0 }, .metadata = "doc:1" }}, .{ .skip_vector_store = true });
+    try entry.index.persistExperimentalPostingSidecarAtAppliedSequence(1, .{});
+
+    // No-backfill setup skips catalog publication. Model the native root
+    // only after its authoritative posting WAL is durable.
+    entry.native_physical_v2 = true;
+    manager.primary_store = &store;
+    manager.setVectorBlockStorage(memory.storage());
+    const root = try manager.vectorBlockRootAlloc();
+    defer alloc.free(root);
+    const old = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, "doc:1", "completion");
+    defer alloc.free(old);
+    const scopes = try manager.vectorBlockArtifactScopesAlloc();
+    defer alloc.free(scopes);
+    try store.appendReplayOpaque(alloc, 1, "source");
+    try store.appendReplayOpaque(alloc, 2, "receipt");
+    const tip = store.lastReplaySequence(0);
+    try std.testing.expectEqual(@as(u64, 2), tip);
+    {
+        var writer = try vector_block_store_mod.Store.open(alloc, memory.storage(), root);
+        defer writer.deinit();
+        try writer.publishEmptyBase(1, 0, .{ .artifact_scopes = scopes, .encoding = IndexManager.denseVectorBlockPreferredEncoding() });
+        try writer.appendBatch(1, &.{.{ .kind = .upsert, .key = old, .source_sequence = 1, .revision = 1, .vector = &.{ 1, 0 } }}, 1, .{});
+    }
+    const opened = try vector_block_store_mod.Store.openWithBlocks(alloc, memory.storage(), root);
+    manager.installVectorBlockGeneration(try manager.createVectorBlockGeneration(opened));
+    test_vector_block_primary_snapshot_builds.store(0, .release);
+    manager.vector_block_projection_dirty.store(true, .release);
+    const blocked = try manager.publishVectorBlockBaseForEntryOnlineReported(entry, .{});
+    try std.testing.expect(blocked.deferred);
+    try std.testing.expect(!manager.vectorBlockReadyAtSequenceAndCount(1, entry, 1));
+
+    manager.vector_block_projection_dirty.store(false, .release);
+    _ = try manager.publishVectorBlockBaseForEntryOnlineReported(entry, .{});
+    try std.testing.expect(manager.vectorBlockReadyAtSequenceAndCount(1, entry, 1));
+    try std.testing.expect(!manager.vectorBlockReadyAtSequenceAndCount(tip, entry, 1));
+    try std.testing.expectEqual(@as(?u64, 1), entry.index.experimentalPostingDurableAppliedSequence());
+    try std.testing.expectEqual(@as(usize, 0), test_vector_block_primary_snapshot_builds.load(.acquire));
 }
 
 test "posting capacity rejection preserves exact vector capture through retry and reopen" {
@@ -56826,7 +60386,7 @@ test "dense repair primary matrix projects bounded source-only waves without der
 }
 
 test "replay matrix reads exact native base across five qualification-sized leaf splits" {
-    try exerciseSplitMatrix(false);
+    try exerciseSplitMatrix(false, false);
 }
 
 test "split matrix payload proof requires the correct document and exact float bytes" {
@@ -56849,10 +60409,18 @@ test "split matrix payload proof requires the correct document and exact float b
 }
 
 test "split matrix payload proof handles mixed origins and failed proofs in native waves" {
-    try exerciseSplitMatrix(true);
+    try exerciseSplitMatrix(true, false);
 }
 
-fn exerciseSplitMatrix(duplicates: bool) !void {
+test "split matrix payload proof never borrows authenticated range scratch" {
+    try exerciseSplitMatrix(true, true);
+}
+
+fn exerciseSplitMatrix(duplicates: bool, protected: bool) !void {
+    var protection = lsm_backend_mod.WalProtection.initForDirectory(std.testing.io, &@splat(69), @splat(13));
+    defer protection.deinit();
+    protection.index_format = .graph;
+    const owner = if (protected) &protection else null;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -56877,7 +60445,7 @@ fn exerciseSplitMatrix(duplicates: bool) !void {
     const vectors = try alloc.alloc([768]f32, count);
     defer alloc.free(vectors);
     var records: [count]vector_block_store_mod.BatchRecord = undefined;
-    const direct = getenv("ANTFLY_BENCH_SPLIT_DIRECT") != null;
+    const direct = !protected and getenv("ANTFLY_BENCH_SPLIT_DIRECT") != null;
     const source_deltas = if (getenv("ANTFLY_BENCH_SPLIT_SOURCE_DELTAS")) |value| try std.fmt.parseInt(usize, std.mem.span(value), 10) else 0;
     if (source_deltas > 22 or (direct and source_deltas != 0)) return error.InvalidSplitHistory;
     var digests: [count][32]u8 = undefined;
@@ -56930,12 +60498,12 @@ fn exerciseSplitMatrix(duplicates: bool) !void {
     for ([_][]const u8{ root, payload_root }, 0..) |dir, plane| {
         if (direct and plane == 1) break;
         {
-            var writer = try vector_block_store_mod.Store.open(alloc, native.storage(), dir);
+            var writer = try vector_block_store_mod.Store.openWriter(alloc, native.storage(), dir, owner);
             defer writer.deinit();
             try writer.publishEmptyBase(1, 0, .{ .encoding = if (!direct and plane == 0) .artifact_reference else .float32 });
             try writer.appendBatch(1, if (plane == 0) &records else source_records, 1, .{});
         }
-        var builder = try vector_block_store_mod.Store.openWithBlocks(alloc, native.storage(), dir);
+        var builder = try vector_block_store_mod.Store.openReaders(alloc, native.storage(), dir, owner, false, null);
         defer builder.deinit();
         try std.testing.expect(try builder.compactDeltasToBaseWithShardCount(128, 64 * 1024));
     }
@@ -56952,24 +60520,24 @@ fn exerciseSplitMatrix(duplicates: bool) !void {
                 record.* = .{ .kind = .upsert, .key = digest, .source_sequence = sequence, .revision = sequence, .vector = v };
             }
             {
-                var writer = try vector_block_store_mod.Store.open(alloc, native.storage(), payload_root);
+                var writer = try vector_block_store_mod.Store.openWriter(alloc, native.storage(), payload_root, owner);
                 defer writer.deinit();
                 try writer.appendBatch(sequence, source_records, sequence, .{});
             }
-            var builder = try vector_block_store_mod.Store.openWithBlocks(alloc, native.storage(), payload_root);
+            var builder = try vector_block_store_mod.Store.openReaders(alloc, native.storage(), payload_root, owner, false, null);
             defer builder.deinit();
             try std.testing.expect(try builder.checkpointWalToDeltaWithPolicy(true, true));
         }
     }
     {
         const generation = generation: {
-            var opened = try vector_block_store_mod.Store.openWithBlocks(alloc, native.storage(), root);
+            var opened = try vector_block_store_mod.Store.openReaders(alloc, native.storage(), root, owner, false, null);
             errdefer opened.deinit();
             break :generation try manager.createVectorBlockGeneration(opened);
         };
         errdefer generation.release();
         if (!direct) {
-            generation.source_snapshot = try vector_block_store_mod.Store.openWithBlocks(alloc, native.storage(), payload_root);
+            generation.source_snapshot = try vector_block_store_mod.Store.openReaders(alloc, native.storage(), payload_root, owner, false, null);
             const source = &generation.source_snapshot.?;
             if (source_deltas != 0) {
                 const manifest = source.store.manifest.?;
@@ -56994,7 +60562,7 @@ fn exerciseSplitMatrix(duplicates: bool) !void {
     defer entry.index.cancelExperimentalPostingMutationCapture();
     const ctx = entry.vector_loader_context.?;
     const benchmark_io = @import("../../benchmark_device_io.zig");
-    const cold = getenv("ANTFLY_BENCH_SPLIT_COLD") != null;
+    const cold = !protected and getenv("ANTFLY_BENCH_SPLIT_COLD") != null;
     var evicted_pages: usize = 0;
     if (cold) {
         const generation = manager.acquireVectorBlockGeneration() orelse return error.MissingBenchmarkGeneration;
@@ -57055,7 +60623,10 @@ fn exerciseSplitMatrix(duplicates: bool) !void {
             _ = entry.index.transformVector(&source, &expected);
             try std.testing.expectEqualSlices(f32, &expected, row);
         }
-        if (duplicates and !direct and getenv("ANTFLY_BENCH_DISABLE_SPLIT_PROOF") == null) {
+        if (protected) {
+            try std.testing.expectEqual(0, session.matrix_proof_attempts);
+            try std.testing.expectEqual(0, session.matrix_proof_hits);
+        } else if (duplicates and !direct and getenv("ANTFLY_BENCH_DISABLE_SPLIT_PROOF") == null) {
             try std.testing.expect(session.matrix_proof_hits > count / 2);
             try std.testing.expect(session.matrix_proof_attempts > session.matrix_proof_hits);
         } else try std.testing.expectEqual(0, session.matrix_proof_hits);
@@ -57354,6 +60925,15 @@ test "ANN base publication serves exact source references before source consolid
     const published = manager.acquireVectorBlockGeneration().?;
     defer published.release();
     try std.testing.expectEqual(@as(?u64, 1), IndexManager.denseVectorArtifactCoverageCount(&published.opened, entry));
+    const catalog = published.opened.shared_catalog orelse return error.MissingReferenceCatalog;
+    const membership = catalog.membership orelse return error.MissingReferenceMembership;
+    const hash = vector_block_mod.keyHash(key);
+    const shard: usize = @intCast(hash & (published.opened.store.manifest.?.shard_count - 1));
+    const slot = published.opened.reader_order[published.opened.shard_offsets[shard]];
+    try std.testing.expect(membership.mayContain(slot, hash));
+    var successor = try published.opened.clone(alloc);
+    defer successor.deinit();
+    try std.testing.expect(successor.shared_catalog == catalog);
     const first = try published.opened.get(key, 1, 1);
     var scratch: [3]f32 = undefined;
     try std.testing.expectEqualSlices(f32, &vector, try first.vector.decodeExactInto(&scratch));
@@ -57869,17 +61449,52 @@ fn testDenseSnapshotProjection(native_only: bool, with_authority: bool, with_sco
     if (with_scope) {
         // Exercise the production scoped default with the broad experiment off.
         resources.dense_query_snapshot = false;
+        if (text_scope) {
+            // Exercise the actual wire defaults, including the result mode
+            // and the borrowed parsed predicate supplied by the decoder.
+            const contract = @import("../../../api/query_contract.zig");
+            var wire = try contract.parsePublicQueryRequest(alloc, null, "docs",
+                \\{"embeddings":{"dense_idx":[1,2]},"indexes":["dense_idx"],"limit":1,"fields":["tenant"],"filter_query":{"field":"tenant","term":"alpha"}}
+            );
+            defer wire.deinit(alloc);
+            var request = wire.req;
+            request.primary_text_index_name = "text";
+            var result = try db.searchWithDenseProfile(alloc, request);
+            defer result.result.deinit();
+            try std.testing.expectEqualStrings(expected_route, result.dense_profile.?.search_route);
+            try std.testing.expectEqual(1, result.result.hits.len);
+            try std.testing.expectEqualStrings("doc:a", result.result.hits[0].id);
+            try std.testing.expectEqualStrings("{\"tenant\":\"alpha\",\"body\":\"original\"}", result.result.hits[0].stored_data.?);
+        }
         var scoped: types.SearchRequest = .{ .index_name = "dense_idx", .include_stored = false, .limit = 1, .filter_doc_ids = &.{"doc:a"}, .filter_doc_ids_positive = true };
         if (projected) {
             scoped.include_stored = true;
             scoped.include_all_fields = false;
             scoped.defer_stored_projection = mode == .deferred;
             if (mode == .deferred) {
+                scoped.return_mode = .member;
                 scoped.privacy_policy_version = @splat(0);
                 scoped.response_table_name = "docs";
                 scoped.graph_owning_table = "docs";
             }
             scoped.fields = &.{"tenant"};
+        }
+        if (text_scope) {
+            // Member results are only interchangeable with parent results
+            // for a plain document index. Probe the catalog checks before
+            // the positive snapshot and concurrent publication below.
+            var names = [_][]u8{@constCast("other")};
+            defer entry.embedding_names = &.{};
+            defer entry.has_pdf_page_members = false;
+            defer entry.chunk_name = null;
+            entry.chunk_name = @constCast("chunks");
+            try std.testing.expect((try db.trySnapshotDenseSearch(alloc, scoped, dense, true)) == null);
+            entry.chunk_name = null;
+            entry.has_pdf_page_members = true;
+            try std.testing.expect((try db.trySnapshotDenseSearch(alloc, scoped, dense, true)) == null);
+            entry.has_pdf_page_members = false;
+            entry.embedding_names = &names;
+            try std.testing.expect((try db.trySnapshotDenseSearch(alloc, scoped, dense, true)) == null);
         }
         var allowed = try db.searchDenseProfiledWithCapturedRequest(alloc, scoped, dense);
         defer allowed.profiled.result.deinit();
@@ -57918,6 +61533,12 @@ fn testDenseSnapshotProjection(native_only: bool, with_authority: bool, with_sco
             tenant.filter_doc_ids = &.{};
             tenant.filter_doc_ids_positive = false;
             tenant.filter_query_json = "{\"term\":{\"tenant\":\"alpha\"}}";
+            // Shard decode attaches a parsed view to the deferred HTTP
+            // projection. It must neither keep apply held while ranking
+            // nor serve a different tenant after a filter rewrite.
+            const predicate = @import("../query/predicate.zig");
+            if (mode == .deferred) tenant.parsed_filter = try predicate.parseOwned(alloc, tenant.filter_query_json);
+            defer if (tenant.parsed_filter) |parsed| predicate.destroyOwned(alloc, parsed);
             if (text_scope) {
                 // Exact ID predicates use primary identity even if the named
                 // text index failed to open. Never consult it for these IDs.
@@ -57930,7 +61551,8 @@ fn testDenseSnapshotProjection(native_only: bool, with_authority: bool, with_sco
                 try std.testing.expectEqualStrings(expected_route, exact.profiled.profile.search_route);
                 try std.testing.expectEqual(@as(usize, 1), exact.profiled.result.hits.len);
                 try std.testing.expectEqualStrings("doc:a", exact.profiled.result.hits[0].id);
-
+            }
+            if (mode == .deferred) {
                 // Prove eligibility before waiting on a post-capture hook.
                 // A fallback should fail with the actual route, not a timeout.
                 var check = try db.searchDenseProfiledWithCapturedRequest(alloc, tenant, dense);

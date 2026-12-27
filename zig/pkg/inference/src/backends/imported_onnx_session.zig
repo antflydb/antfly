@@ -594,7 +594,7 @@ pub fn createSessionWithOptions(
         }
     }
     const boolean = try cacheBranchBinding(&model, options.input_shapes);
-    var converted = try model.convertToGraphWithBindings(allocator, dim_overrides, if (options.input_shapes != null) &concrete_inputs else null, boolean);
+    var converted = try model.convertWithFusion(allocator, dim_overrides, if (options.input_shapes != null) &concrete_inputs else null, boolean, requested_backend == .native);
     errdefer converted.deinit(allocator);
     var parameter_names_arena = std.heap.ArenaAllocator.init(allocator);
     defer parameter_names_arena.deinit();
@@ -622,6 +622,11 @@ pub fn createSessionWithOptions(
     var program_owned = true;
     errdefer if (program_owned) program.deinit();
     try validateImportedGraph(&program.graph, "shared_preparation");
+    if (requested_backend == .native and try @import("../graph/native_image_fusion.zig").run(allocator, &program.graph)) {
+        const analysis = try graph_interpreter.CachedAnalysis.compute(allocator, &program.graph);
+        program.analysis.deinit(allocator);
+        program.analysis = analysis;
+    }
     try validateRuntimeShapeBackend(&program.graph, requested_backend);
 
     const remapped_params = try remapReachableParameters(
@@ -1638,6 +1643,8 @@ fn runConcreteObservedWithOutputs(
     backend_operation: ?@import("../execution/backend_operation.zig").Borrowed,
     diagnostics_before: ?*const @import("../execution/diagnostics.zig").Start,
 ) !if (resident) ResidentOutputs else []Tensor {
+    if (self.shared_backend_ctx.workspace) |pool| pool.begin();
+    defer if (self.shared_backend_ctx.workspace) |pool| pool.end();
     const input_len = if (host_inputs) |inputs| inputs.len else if (resident_inputs) |inputs| inputs.len else 0;
     if (input_len != self.input_info.len) return error.InputArityMismatch;
 
@@ -8056,5 +8063,52 @@ fn qualifyCompleteMetalPrimitive(comptime kind: enum { rms, layer_norm, dot, fus
         defer a.free(negative);
         try std.testing.expectEqual(actual.len, negative.len);
         for (negative) |item| try std.testing.expectApproxEqAbs(-expected, item, 2e-5);
+    }
+}
+
+// Optional NCHW conformance and warm latency fixture. Reference files
+// contain little-endian dense f32 values, with one probability per pixel.
+test "native detector ONNX conformance" {
+    const a = @import("antfly_platform").allocator.processAllocator(std.heap.smp_allocator);
+    const env = @import("antfly_platform").env;
+    const path = env.getenv("ANTFLY_PROFILE_DB_MODEL") orelse return error.SkipZigTest;
+    // Exercise the Io-aware serving path. The sync fallback has no
+    // parallel executor on platforms without the Linux kernel pool.
+    var workers = std.Io.Threaded.init(a, .{});
+    defer workers.deinit();
+    var session = try createSessionWithOptions(a, path, .native, .{ .io = workers.io() });
+    defer session.close();
+    const buf = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, env.getenv("ANTFLY_PROFILE_DB_INPUT") orelse return error.MissingInput, a, .limited(4 * 1024 * 1024));
+    defer a.free(buf);
+    const expected = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, env.getenv("ANTFLY_PROFILE_DB_REF") orelse return error.MissingReference, a, .limited(4 * 1024 * 1024));
+    defer a.free(expected);
+    try std.testing.expectEqual(3 * 512 * 384 * 4, buf.len);
+    try std.testing.expectEqual(512 * 384 * 4, expected.len);
+    var input = try Tensor.initFloat32(a, "x", &.{ 1, 3, 512, 384 }, @alignCast(std.mem.bytesAsSlice(f32, buf)));
+    defer input.deinit();
+    const threshold: f32 = if (env.getenv("ANTFLY_PROFILE_DB_THRESHOLD")) |t| try std.fmt.parseFloat(f32, t) else 0.3;
+    if (!std.math.isFinite(threshold) or threshold <= 0 or threshold >= 1) return error.InvalidThreshold;
+    for (0..16) |idx| {
+        const start = std.Io.Clock.awake.now(std.testing.io);
+        const outputs = try session.run(&.{input}, a);
+        defer {
+            for (outputs) |*out| out.deinit();
+            a.free(outputs);
+        }
+        const ns = start.durationTo(std.Io.Clock.awake.now(std.testing.io)).toNanoseconds();
+        var diff: f32 = 0;
+        var flips: usize = 0;
+        try std.testing.expectEqual(1, outputs.len);
+        try std.testing.expectEqual(512 * 384, outputs[0].asFloat32().len);
+        for (outputs[0].asFloat32(), std.mem.bytesAsSlice(f32, expected)) |actual, want| {
+            try std.testing.expect(std.math.isFinite(actual) and std.math.isFinite(want));
+            diff = @max(diff, @abs(actual - want));
+            flips += @intFromBool((actual > threshold) != (want > threshold));
+        }
+        if (!std.mem.eql(u8, buf, std.mem.sliceAsBytes(input.asFloat32()))) return error.ModifiedInput;
+        if (!(diff < 0.0001)) std.debug.print("max diff {d}, flips {d}\n", .{ diff, flips });
+        try std.testing.expect(diff < 0.0001);
+        try std.testing.expectEqual(0, flips);
+        std.debug.print("DB run {d} ns {d} diff {d} flips {d}\n", .{ idx, ns, diff, flips });
     }
 }

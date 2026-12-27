@@ -184,7 +184,7 @@ func migratePipeline(args []string, output io.Writer, sealed bool) error {
 	table := f.String("table", "", "Required PDF table from the serving collection")
 	suffix := f.String("pipeline", "", "Required physical pipeline suffix")
 	coverage := f.String("coverage", "complete", "PDF publication policy (complete or available)")
-	action := f.String("action", "plan", "plan, stage, start, advance, status, cancel, attach, validate, promote or restore")
+	action := f.String("action", "plan", "plan, stage, start, advance, status, cancel, build, attach, validate, promote or restore")
 	state := f.String("state", "./grepstein-corpus", "Sealed publication for coverage checks")
 	caption := f.String("caption-model", "", "For captions_<version>, primary, recovery or pinned model")
 	executor := f.String("caption-executor", "", "reader or generator (direct models default to generator)")
@@ -192,6 +192,10 @@ func migratePipeline(args []string, output io.Writer, sealed bool) error {
 	provider := f.String("caption-provider", "antfly", "Caption provider")
 	revision := f.String("caption-revision", "", "External deployment revision")
 	tokens := f.Int("caption-tokens", 1024, "Caption output budget per page")
+	contentAware := f.Bool("content-aware", false, "Use native content-aware OCR routing for a new PDF stage")
+	preserve := f.String("preserve-from", "", "Explicitly retain v1 as a fallback during grounded migration")
+	grounding := f.Bool("grounding", false, "Request grounded literal text and separate descriptions")
+	detector := f.String("detector-model", "", "Pinned Antfly detector for a new PDF stage")
 	reader := f.String("reader-config", "", "Primary reader configuration")
 	recovery := f.String("recovery-model", "", "Pinned alternate OCR reader")
 	connection := f.String("source-connection", "", "Source connection")
@@ -213,6 +217,12 @@ func migratePipeline(args []string, output io.Writer, sealed bool) error {
 	var errFlag error
 	f.Visit(func(option *flag.Flag) {
 		switch option.Name {
+		case "grounding", "content-aware", "detector-model", "preserve-from":
+			if *action != "stage" || strings.HasPrefix(*suffix, "captions_") {
+				errFlag = fmt.Errorf("--%s requires a literal PDF stage", option.Name)
+			} else if option.Name == "detector-model" && !pinnedReader(*detector) {
+				errFlag = fmt.Errorf("--detector-model requires a pinned Antfly detector")
+			}
 		case "batch-size", "from-key", "to-key":
 			if *action != "start" {
 				errFlag = fmt.Errorf("--%s only applies to start", option.Name)
@@ -294,7 +304,22 @@ func migratePipeline(args []string, output io.Writer, sealed bool) error {
 		}
 		return byName, nil
 	}
-	if *action == "start" || *action == "advance" || *action == "attach" || *action == "promote" || *action == "validate" {
+	var baseline corpusPipeline
+	if !p.visual() && (*action == "promote" || (*action == "validate" && *expected != "")) {
+		// On first creation compare to v1. The alias CAS still requires absence.
+		baseline = originalPipeline
+		if *expected != "" && *expected != corpusTextIndex {
+			baseline, err = selectPipeline(strings.TrimPrefix(*expected, corpusTextIndex+"_"))
+			if err != nil || baseline.text != *expected || baseline.visual() || baseline == p {
+				return fmt.Errorf("--expected-index must name a different literal document index")
+			}
+		}
+	}
+	build := *action == "build"
+	if build && (p.visual() || *alias == p.text || *alias == p.pages || *key != "" || *expected != "") {
+		return fmt.Errorf("build only creates isolated literal indexes and cannot change a serving alias")
+	}
+	if build || *action == "start" || *action == "advance" || *action == "attach" || *action == "promote" || *action == "validate" {
 		if *action == "advance" && *job == 0 {
 			return fmt.Errorf("advance requires --job")
 		}
@@ -304,6 +329,18 @@ func migratePipeline(args []string, output io.Writer, sealed bool) error {
 		catalog, e := inventory()
 		if e != nil {
 			return e
+		}
+		if baseline.units != "" {
+			if catalog[baseline.units].Kind != "asset" || catalog[baseline.chunks].Kind != "chunk" || catalog[baseline.chunks].Source != baseline.units {
+				return fmt.Errorf("cannot verify baseline producer %s", baseline.units)
+			}
+			raw, e := request("GET", "/indexes/"+baseline.text, nil)
+			if e != nil {
+				return e
+			}
+			if !pipelineTextIndex(raw, baseline.chunks) {
+				return fmt.Errorf("unexpected source for baseline %s", baseline.text)
+			}
 		}
 		if catalog[p.units].Kind != "asset" || catalog[p.chunks].Kind != "chunk" || catalog[p.chunks].Source != p.units {
 			return fmt.Errorf("expected %s to consume %s", p.chunks, p.units)
@@ -316,6 +353,26 @@ func migratePipeline(args []string, output io.Writer, sealed bool) error {
 		if !p.visual() && (*reader == "" || *recovery == "") {
 			return fmt.Errorf("stage requires --reader-config and --recovery-model")
 		}
+		var reference corpusPipeline
+		if *preserve != "" {
+			reference, err = selectPipeline(*preserve)
+			if err != nil || reference != originalPipeline || reference == p || !*grounding {
+				return fmt.Errorf("--preserve-from only supports v1 as a separate fallback with --grounding")
+			}
+		}
+		var comparisons []string
+		detail := p.units == correctedUnits
+		if detail {
+			if !*grounding {
+				return fmt.Errorf("v3_preserved requires --grounding")
+			}
+			// Neither frozen transcript is ground truth. Automatic retention
+			// is opt-in, and only the serving generation is eligible.
+			if reference.units == "" {
+				comparisons = append(comparisons, corpusUnits)
+			}
+			comparisons = append(comparisons, secondaryUnits)
+		}
 		primary, alternate := *reader, *recovery
 		if p.visual() {
 			alternate = ""
@@ -323,7 +380,7 @@ func migratePipeline(args []string, output io.Writer, sealed bool) error {
 				primary = ""
 			}
 		}
-		indexes, e := corpusIndexes("", "", *inference, primary, false, false, corpusIndexOptions{InferenceSecret: *secret, SourceConnection: *connection, RecoveryModel: alternate})
+		indexes, e := corpusIndexes("", "", *inference, primary, false, false, corpusIndexOptions{InferenceSecret: *secret, SourceConnection: *connection, RecoveryModel: alternate, ContentAware: *contentAware, Grounding: *grounding, DetectorModel: *detector, PreserveFrom: reference.units, CompareWith: comparisons, RecoveryDetail: detail})
 		if e != nil {
 			return e
 		}
@@ -340,6 +397,14 @@ func migratePipeline(args []string, output io.Writer, sealed bool) error {
 		catalog, e := inventory()
 		if e != nil {
 			return e
+		}
+		for _, name := range comparisons {
+			if catalog[name].Kind != "asset" {
+				return fmt.Errorf("missing frozen comparison producer %s", name)
+			}
+		}
+		if reference.units != "" && catalog[reference.units].Kind != "asset" {
+			return fmt.Errorf("missing frozen literal producer %s", reference.units)
 		}
 		for _, name := range []string{p.units, p.chunks} {
 			if _, exists := catalog[name]; exists {
@@ -369,12 +434,12 @@ func migratePipeline(args []string, output io.Writer, sealed bool) error {
 		} else {
 			result, err = request("POST", path+"/"+*action, map[string]any{})
 		}
-	case "attach", "promote", "restore", "validate":
+	case "build", "attach", "validate", "promote", "restore":
 		restore := *action == "restore"
 		if restore && p != originalPipeline {
 			return fmt.Errorf("restore is reserved for the original v1 index")
 		}
-		if *action != "attach" && *action != "validate" && (*key == "" || len(*key) > 256) {
+		if !build && *action != "attach" && *action != "validate" && (*key == "" || len(*key) > 256) {
 			return fmt.Errorf("alias change needs --alias and --idempotency-key")
 		}
 		var q extractionQualification
@@ -422,21 +487,41 @@ func migratePipeline(args []string, output io.Writer, sealed bool) error {
 				return fmt.Errorf("expected a complete source index with %d records, observed %d (ready=%t). Use a sealed source-only table for migration", receipt.Records, inventory.Status.Count, ready)
 			}
 
-			// Reject a pending or misbound target before scanning every source.
-			// Recheck after the scan in case publication changed during qualification.
-			q, e = inspectPublication(ctx, client, base, *state, 4, p, *action == "promote" || *action == "validate", false, available)
-			if e != nil {
-				return e
-			}
-			expectedProfile := "pdf"
-			if p.visual() {
-				expectedProfile = "captions"
-			}
-			if (!q.Complete && !available) || q.Unverified != 0 || q.Records != receipt.Records || q.Profile != expectedProfile {
-				return fmt.Errorf("expected a qualified PDF publication")
-			}
+			if build {
+				// Index creation may overlap extraction. Proof of page
+				// identity is still mandatory at validation and cutover.
+				if _, e = publicationPipeline(*endpoint, table, *suffix, *state); e != nil {
+					return e
+				}
+				if e = validatePublication(*state); e != nil {
+					return e
+				}
+				binding, err := request("GET", "/index-aliases/"+*alias, nil)
+				var current struct{ Index string }
+				if err != nil {
+					return fmt.Errorf("verify current alias before building: %w", err)
+				}
+				if json.Unmarshal(binding, &current) != nil || !validExplorerIndex(current.Index) || current.Index == p.text || current.Index == p.pages {
+					return fmt.Errorf("expected a separate active serving index before building %s", p.text)
+				}
+			} else {
+				// Reject a pending or misbound target before scanning every source.
+				// Recheck after the scan in case publication changed during qualification.
+				q, e = inspectPublication(ctx, client, base, *state, 4, p, *action == "promote" || *action == "validate", false, available, baseline.units)
+				if e != nil {
+					return e
+				}
+				expectedProfile := "pdf"
+				if p.visual() {
+					expectedProfile = "captions"
+				}
+				if (!q.Complete && !available) || q.Unverified != 0 || q.Records != receipt.Records || q.Profile != expectedProfile {
+					return fmt.Errorf("expected a qualified PDF publication")
+				}
 
+			}
 		}
+		var missing []struct{ name, artifact string }
 		for _, target := range []struct{ name, artifact string }{{p.pages, p.units}, {p.text, p.chunks}} {
 			// The hosted adapter follows this alias for both native streams.
 			// Local bootstraps can still create a text-only v1 alias.
@@ -446,11 +531,8 @@ func migratePipeline(args []string, output io.Writer, sealed bool) error {
 			path := "/indexes/" + target.name
 			raw, e := request("GET", path, nil)
 			var httpErr *corpusHTTPError
-			if *action == "attach" && errors.As(e, &httpErr) && httpErr.StatusCode == 404 {
-				_, e = request("POST", path, map[string]any{"type": "full_text", "field": "text", "sources": []any{map[string]string{"artifact": target.artifact}}})
-				if e != nil {
-					return e
-				}
+			if (build || *action == "attach") && errors.As(e, &httpErr) && httpErr.StatusCode == 404 {
+				missing = append(missing, target)
 				continue
 			}
 			if e != nil {
@@ -468,6 +550,16 @@ func migratePipeline(args []string, output io.Writer, sealed bool) error {
 					return fmt.Errorf("%s has not reached complete coverage", target.name)
 				}
 			}
+		}
+		// Check both bindings before issuing the first create. After
+		// a partial failure the next run reuses compatible indexes.
+		for _, target := range missing {
+			if _, e := request("POST", "/indexes/"+target.name, map[string]any{"type": "full_text", "field": "text", "sources": []any{map[string]string{"artifact": target.artifact}}}); e != nil {
+				return fmt.Errorf("create %s: %w", target.name, e)
+			}
+		}
+		if build {
+			return report.Encode(map[string]any{"pages": p.pages, "text": p.text, "created": len(missing), "qualified": false})
 		}
 		if *action == "attach" || *action == "validate" {
 			return report.Encode(q)

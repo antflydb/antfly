@@ -91,6 +91,9 @@ pub const Config = struct {
     random_seed: ?u64 = null,
     random_source: ?random_mod.RandomSource = null,
     applied: types.Index = 0,
+    /// The storage provider persists membership before acknowledging apply.
+    /// Snapshot-only storage must leave this false and replay the full suffix.
+    conf_state_covers_applied: bool = false,
     max_size_per_msg: usize = std.math.maxInt(usize),
     max_committed_size_per_ready: usize = 0,
     max_inflight_msgs: u32 = 256,
@@ -175,6 +178,10 @@ pub const Raft = struct {
     snapshot_in_progress: bool = false,
     next_snapshot_attempt_generation: u64 = 1,
     uncommitted_size: usize = 0,
+    batch_read_index_heartbeats: bool = false,
+    // The election no-op commits the inherited prefix, including entries
+    // acknowledged by the previous leader before its commit reached us.
+    leader_start_index: types.Index = 0,
     read_sequence: u64 = 0,
     pending_reads: std.ArrayListUnmanaged(PendingRead) = .empty,
     read_states: std.ArrayListUnmanaged(types.ReadState) = .empty,
@@ -215,10 +222,16 @@ pub const Raft = struct {
             try (types.ConfState{ .voters = peers }).clone(alloc);
         errdefer conf_state.deinit(alloc);
 
-        if (hard_state.commit_index > initial_snapshot.metadata.index) {
+        // Replaying a previous learner admission over a later joint swap
+        // would treat the admission as a second overlapping configuration.
+        const replay_base = if (normalized_cfg.conf_state_covers_applied and initial_state.conf_state.voters.len != 0)
+            @max(initial_snapshot.metadata.index, normalized_cfg.applied)
+        else
+            initial_snapshot.metadata.index;
+        if (hard_state.commit_index > replay_base) {
             const committed_entries = try storage.entries(
                 alloc,
-                initial_snapshot.metadata.index + 1,
+                replay_base + 1,
                 hard_state.commit_index + 1,
                 0,
             );
@@ -605,7 +618,8 @@ pub const Raft = struct {
             }
             return;
         }
-        if (self.cfg.read_only_option == .lease_based) {
+        const established = self.log.committed >= self.leader_start_index;
+        if (established and self.cfg.read_only_option == .lease_based) {
             if (requester == self.cfg.id) {
                 try self.enqueueReadState(self.log.committed, rctx);
             } else {
@@ -625,21 +639,26 @@ pub const Raft = struct {
             .term = self.hard_state.current_term,
             .sequence = self.read_sequence,
         };
-        var pending = PendingRead{
-            .index = self.log.committed,
-            .requester = requester,
-            .context = try self.alloc.dupe(u8, rctx),
-            .read_context = read_context,
-            .acks = try self.alloc.alloc(bool, self.peers.len),
+        const start_round = self.pending_reads.items.len == 0;
+        // Before the first commit even a valid lease cannot establish the
+        // previous term's committed prefix. Queue those reads for a fresh
+        // quorum heartbeat once the election entry has committed.
+        try self.pending_reads.ensureUnusedCapacity(self.alloc, 1);
+        const context = try self.alloc.dupe(u8, rctx);
+        const acks = self.alloc.alloc(bool, self.peers.len) catch |err| {
+            self.alloc.free(context);
+            return err;
         };
-        errdefer pending.deinit(self.alloc);
-        @memset(pending.acks, false);
-        if (peerIndex(self.peers, self.cfg.id)) |self_idx| pending.acks[self_idx] = true;
-
-        try self.pending_reads.append(self.alloc, pending);
-        var encoded_context: [encoded_read_context_len]u8 = undefined;
-        encodeReadContext(&encoded_context, read_context);
-        try self.bcastHeartbeatWithContext(&encoded_context);
+        @memset(acks, false);
+        if (peerIndex(self.peers, self.cfg.id)) |self_idx| acks[self_idx] = true;
+        self.pending_reads.appendAssumeCapacity(.{
+            .index = @max(self.log.committed, self.leader_start_index),
+            .requester = requester,
+            .context = context,
+            .read_context = read_context,
+            .acks = acks,
+        });
+        if (established and (start_round or !self.batch_read_index_heartbeats)) try self.bcastHeartbeat();
     }
 
     pub fn proposeConfChange(self: *Raft, conf_change: types.ConfChange) !void {
@@ -1007,7 +1026,11 @@ pub const Raft = struct {
         }
 
         self.trace(.become_leader, null);
-        _ = try self.appendLocalEntry(&.{});
+        self.leader_start_index = self.appendLocalEntry(&.{}) catch |err| {
+            // Never expose an old term's read floor after a failed election append.
+            self.becomeFollower(self.hard_state.current_term, null);
+            return err;
+        };
         _ = self.maybeCommit();
         try self.bcastAppend();
     }
@@ -1146,8 +1169,10 @@ pub const Raft = struct {
         self.progress[idx].match_index = msg.log_index;
         self.progress[idx].next_index = if (was_probe) msg.log_index + 1 else @max(self.progress[idx].next_index, msg.log_index + 1);
         self.progress[idx].probe_sent = false;
+        const waiting_reads = self.pending_reads.items.len != 0 and self.log.committed < self.leader_start_index;
         if (self.maybeCommit()) {
             try self.bcastAppend();
+            if (waiting_reads) try self.bcastHeartbeat();
         } else if (was_probe or self.progress[idx].next_index <= self.log.lastIndex()) {
             try self.sendAppend(msg.from);
         }
@@ -1424,7 +1449,7 @@ pub const Raft = struct {
     }
 
     fn bcastHeartbeat(self: *Raft) !void {
-        if (self.pending_reads.items.len > 0) {
+        if (self.pending_reads.items.len > 0 and self.log.committed >= self.leader_start_index) {
             var encoded_context: [encoded_read_context_len]u8 = undefined;
             encodeReadContext(&encoded_context, self.pending_reads.items[self.pending_reads.items.len - 1].read_context);
             try self.bcastHeartbeatWithContext(&encoded_context);
@@ -1943,6 +1968,7 @@ pub const Raft = struct {
     }
 
     fn handleReadAck(self: *Raft, from: types.NodeId, context: []const u8) !void {
+        if (self.log.committed < self.leader_start_index) return;
         const read_context = decodeReadContext(context) orelse return;
         if (read_context.term != self.hard_state.current_term) return;
         for (self.pending_reads.items, 0..) |*pending_read, i| {
@@ -1972,6 +1998,7 @@ pub const Raft = struct {
                 self.pending_reads.items[release_count..],
             );
             self.pending_reads.shrinkRetainingCapacity(self.pending_reads.items.len - release_count);
+            if (self.batch_read_index_heartbeats and self.pending_reads.items.len != 0) try self.bcastHeartbeat();
             return;
         }
     }
@@ -2472,14 +2499,6 @@ fn confStateContainsTarget(conf_state: types.ConfState, node_id: types.NodeId) b
         containsNode(conf_state.learners_next, node_id);
 }
 
-fn confStateEq(a: types.ConfState, b: types.ConfState) bool {
-    return std.mem.eql(types.NodeId, a.voters, b.voters) and
-        std.mem.eql(types.NodeId, a.voters_outgoing, b.voters_outgoing) and
-        std.mem.eql(types.NodeId, a.learners, b.learners) and
-        std.mem.eql(types.NodeId, a.learners_next, b.learners_next) and
-        a.auto_leave == b.auto_leave;
-}
-
 fn replayProducesCurrentJointState(
     alloc: std.mem.Allocator,
     base_conf_state: types.ConfState,
@@ -2493,7 +2512,7 @@ fn replayProducesCurrentJointState(
     if (replayed) |replayed_next| {
         var next = replayed_next;
         defer next.deinit(alloc);
-        return confStateEq(next, current_conf_state);
+        return next.eql(current_conf_state);
     }
     return false;
 }

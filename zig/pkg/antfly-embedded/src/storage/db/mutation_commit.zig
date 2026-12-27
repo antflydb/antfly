@@ -305,6 +305,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         const MutationWriteBuffers = struct {
             alloc: Allocator,
             use_preprepared_rows: bool,
+            // All receipt and document revision writes borrow the same
+            // sequence through staging and the durability wait.
+            source_revision: [8]u8 = undefined,
             store_writes: std.ArrayListUnmanaged(docstore_mod.KVPair) = .empty,
             owned_store_keys: std.ArrayListUnmanaged([]u8) = .empty,
             owned_store_values: std.ArrayListUnmanaged([]u8) = .empty,
@@ -322,7 +325,24 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             identity_visibility_deletes: std.ArrayListUnmanaged([]u8) = .empty,
             prepared_embedding_artifact_count: usize = 0,
             prepared_graph_artifact_count: usize = 0,
-            vector_store_field_names: [][]u8 = &.{},
+
+            fn stageCoverage(
+                buffers: *@This(),
+                core: anytype,
+                outcomes: []const execution_resources.PrecomputedCoverageOutcome,
+            ) !index_manager_mod.IndexManager.LocalCoverageGuard {
+                return appendPrecomputedCoverageOutcomeMutations(
+                    buffers.alloc,
+                    core.store,
+                    core.index_manager,
+                    outcomes,
+                    &buffers.source_revision,
+                    &buffers.store_writes,
+                    &buffers.delete_keys,
+                    &buffers.owned_store_keys,
+                    &buffers.owned_store_values,
+                );
+            }
 
             noinline fn deinit(buffers: *@This()) void {
                 for (buffers.identity_visibility_deletes.items) |key| buffers.alloc.free(key);
@@ -370,9 +390,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 }
                 buffers.timestamp_writes.deinit(buffers.alloc);
 
-                for (buffers.vector_store_field_names) |field| buffers.alloc.free(field);
-                if (buffers.vector_store_field_names.len > 0) buffers.alloc.free(buffers.vector_store_field_names);
-
                 for (buffers.owned_store_values.items) |value| buffers.alloc.free(value);
                 buffers.owned_store_values.deinit(buffers.alloc);
 
@@ -394,6 +411,13 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         ) anyerror!void {
             self.preparation_context = opts.preparation_context;
             if (opts.preparation_context) |context| try context.check();
+            // Validate and resolve the original transform exactly once, in
+            // the engine that applies it. A substituted request has lost
+            // the transform paths that establish seed-only ownership.
+            if (comptime @import("../engine_selection.zig").enabled) {
+                prepared_row_allocator.captureIoDomain();
+                return @import("antfly_source_root").antfly_sources.storage_engine.call("batchPrepared", .{ self, incoming_req, profile, opts, generated_memo, prepared_row_allocator });
+            }
             var decoded_prepared = if (incoming_req.prepared_enrichments_json) |json|
                 try std.json.parseFromSlice(execution_resources.PreparedEnrichments, S.ownerField(self, "alloc").*, json, .{ .allocate = .alloc_always })
             else
@@ -407,7 +431,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 if (seeds_packet == (req.commit_requires == .direct_enrichments)) return error.InvalidBatchRequest;
                 // A transaction's seeds packet is consumed at its resolution.
                 if (seeds_packet and req.transaction != null) return error.InvalidBatchRequest;
+                if (!seeds_packet and packet.value.seed_only_documents.len != 0) return error.InvalidBatchRequest;
                 if (opts.transaction_resolution == null) {
+                    if (seeds_packet) try @import("artifact_seeds.zig").validateSeedOnlyDocuments(S.ownerField(self, "alloc").*, req, packet.value.seed_only_documents);
                     req.writes = packet.value.writes;
                     req.deletes = packet.value.deletes;
                     req.transforms = &.{};
@@ -416,10 +442,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 }
             }
 
-            if (comptime @import("../engine_selection.zig").enabled) {
-                prepared_row_allocator.captureIoDomain();
-                return @import("antfly_source_root").antfly_sources.storage_engine.call("batchPrepared", .{ self, req, profile, opts, generated_memo, prepared_row_allocator });
-            }
             @setEvalBranchQuota(100_000);
             const maintenance_contract = @import("relational/indexes/maintenance_contract.zig");
             var maintenance_attempted = false;
@@ -531,6 +553,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 } else try manager.awaitAdmission(.lsm_in_memory_state, projectedBatchLsmAdmissionBytes(req));
             }
             const preparation_timestamp_ns = if (req.document_version_scheme == .revision_v1 or req.timestamp_ns != 0) req.timestamp_ns else S.ownerField(self, "backend_runtime").*.clock().nowRealtimeNs();
+            const ordered_relational_version = if (opts.ordered_relational_version)
+                try @import("../ttl.zig").orderedRelationalVersion((opts.ordered_apply_receipt orelse return error.InvalidOrderedApplyReceipt).index)
+            else
+                null;
             const preparation_alloc = prepared_row_allocator.allocator();
             var reserved_document_versions = std.StringHashMapUnmanaged(u64).empty;
             defer reserved_document_versions.deinit(preparation_alloc);
@@ -871,6 +897,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         rows,
                         opts.durable_rows,
                         opts.restore_timestamps,
+                        opts.restore_ttl_sources,
                         historical_restore or opts.preserve_logical_values,
                     );
                     // Authorize the exact old/postimage pair before exposing
@@ -926,8 +953,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                     effect.store_key = try encodeStoreLookupKeyAlloc(self, effects_alloc, write.key);
                                     if (shouldWriteTimestamp(write.key)) {
                                         const write_timestamp_ns = try relational_row_codec.rowWriteTimestampNsTrusted(row.packed_row);
+                                        const restored_version = if (opts.restore_timestamps) |versions| versions.get(write.key) else null;
+                                        const restored_source = if (opts.restore_ttl_sources) |sources| sources.get(write.key) else null;
                                         effect.timestamp_key = try makeTimestampKey(effects_alloc, write.key);
-                                        effect.timestamp_value = try encodeTimestampValue(effects_alloc, write_timestamp_ns);
+                                        effect.timestamp_value = try @import("../ttl.zig").encodeTimestampAlloc(effects_alloc, ordered_relational_version orelse restored_version orelse write_timestamp_ns, restored_source orelse write_timestamp_ns);
                                     }
                                 }
                                 // Receipt validation ran against the pinned plan
@@ -981,7 +1010,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                 preparation_alloc,
                                 effective_req,
                                 extracted_rows,
-                                preparation.write_plan.?.plan().*,
+                                preparation.write_plan.?.plan(),
                             );
                         }
                     }
@@ -1005,8 +1034,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                             effective_req,
                             extracted_rows,
                             generatedPrecomputeMode(req),
-                            opts.force_generated_artifact_names,
-                            opts.extraction_selection,
+                            &opts,
                             &preparation.generated_plan.?,
                             generated_memo,
                         );
@@ -1103,8 +1131,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         effective_req,
                         extracted_rows[0..extracted_rows_initialized],
                         generatedPrecomputeMode(effective_req),
-                        opts.force_generated_artifact_names,
-                        opts.extraction_selection,
+                        &opts,
                         null,
                         generated_memo,
                     );
@@ -1182,7 +1209,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 if (req.commit_requires != .direct_enrichments) return error.InvalidBatchRequest;
                 if (preparation.write_plan == null) preparation.write_plan = try S.ownerField(self, "core").*.index_manager.acquireWritePlanSnapshot();
                 if (preparation.generated == null and preparation.document_generated == null)
-                    preparation.document_generated = try prepareGeneratedEnrichments(self, preparation_alloc, effective_req, &.{}, .direct, &.{}, .all, null, generated_memo);
+                    preparation.document_generated = try prepareGeneratedEnrichments(self, preparation_alloc, effective_req, &.{}, .direct, &opts, null, generated_memo);
                 try capturePreparedEnrichments(self, capture, effective_req, preparation.write_plan.?.plan(), if (preparation.generated) |*generated| generated else &preparation.document_generated.?);
                 errdefer if (capture.json) |json| {
                     capture.alloc.free(json);
@@ -1341,6 +1368,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 } else try @import("../source_producer_policy.zig").Store.requirePhysical(preparation_alloc, &producer_read, @import("online_source_contract.zig").namespaceBytes(S.ownerField(self, "core").*.identity_namespace), S.ownerField(self, "core").*.root_generation, producer);
             }
 
+            var dag_merge_copy: ?@import("../artifact_input_capture.zig").DagMergeCopy = null;
             var merge_page_value: ?[]u8 = null;
             defer if (merge_page_value) |value| S.ownerField(self, "alloc").*.free(value);
             var merge_source_catalog_value: ?[]u8 = null;
@@ -1402,6 +1430,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                 return;
                             },
                             .apply => |next| {
+                                if (req.merge_page.?.tail) |tail| if (tail == .finish and tail.finish.adoption_end != null) {
+                                    var read = try S.ownerField(self, "core").*.store.beginReadTxn();
+                                    defer read.abort();
+                                    try @import("merge_proof_adoption.zig").validateCompletion(&read, progress.value, tail.finish);
+                                };
                                 if (req.merge_page.?.chunk != null) {
                                     const expected = opts.merge_chunk_expected_progress orelse return error.InvalidMergePage;
                                     if (!std.mem.eql(u8, &expected, &@import("merge_page_chunks.zig").checksum(page_raw.?))) return error.MergePageSequenceGap;
@@ -1418,6 +1451,17 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                     const expected = try @import("online_integrity_shadow.zig").cleanup(cleanup_arena.allocator(), &cleanup_scan, donor, req.merge_page.?.after);
                                     if (expected.effects.len != req.merge_page.?.integrity.len or expected.exhausted != req.merge_page.?.exhausted) return error.InvalidMergePage;
                                     for (expected.effects, req.merge_page.?.integrity) |left, right| if (!std.mem.eql(u8, left.key, right.key) or right.value != null) return error.InvalidMergePage;
+                                }
+                                if (next.source.dag_enrollment) |enrollment| {
+                                    if (!enrollment.authority().eql(next.receiver_namespace)) {
+                                        if (opts.ordered_apply_receipt == null or opts.transaction_resolution != null)
+                                            return error.InvalidMergePage;
+                                        dag_merge_copy = .{
+                                            .source = next.source,
+                                            .receiver = next.receiver_namespace,
+                                            .transition_id = next.transition_id,
+                                        };
+                                    }
                                 }
                                 merge_page_value = try pages.encode(S.ownerField(self, "alloc").*, next);
                             },
@@ -1907,10 +1951,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{ .key = copied_key, .value = existing });
             };
             const vector_field_names_start_ns = monotonicTimeNs();
-            write_buffers.vector_store_field_names = if (relationalColumns(self) == null)
-                try S.ownerField(self, "core").*.index_manager.vectorStoreFieldNamesAlloc(S.ownerField(self, "alloc").*)
+            const vector_fields: *const mapper.TopLevelFieldSet = if (effective_req.writes.len != 0 and relationalColumns(self) == null)
+                try S.ownerField(self, "core").*.index_manager.vectorStoreFieldsForApply()
             else
-                &.{};
+                &.empty;
             if (profile) |active_profile| recordProfileNs(profile, &active_profile.extract_vector_field_names_ns, vector_field_names_start_ns);
 
             if (req.graph_endpoint_cleanup and !req.graph_endpoint_cleanup_planned) {
@@ -2200,9 +2244,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     };
                     const restored_source = if (opts.restore_ttl_sources) |sources| sources.get(write.key) else null;
                     const restored_version = if (opts.restore_timestamps) |timestamps| timestamps.get(write.key) else null;
+                    const restored_row_timestamp = if (restored_source) |source| std.math.cast(u64, source) else null;
                     const resolved_write_timestamp_ns: ?i128 = if (!use_preprepared_rows and shouldWriteTimestamp(write.key))
                         if (prepared_relational) |*prepared|
-                            if (restored_version) |version| @as(i128, version) else try resolveWriteTimestampFromValue(self, batch_timestamp_ns, prepared.parsedValue())
+                            if (restored_row_timestamp orelse restored_version) |version| @as(i128, version) else try resolveWriteTimestampFromValue(self, batch_timestamp_ns, prepared.parsedValue())
                         else if (restored_source) |source| source else if (opts.restore_ttl_sources != null and restored_version != null and restored_version.? == 0) 0 else try resolveWriteTimestampNs(self, restored_version orelse batch_timestamp_ns, write.value)
                     else
                         null;
@@ -2248,7 +2293,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     } else try strippedStoredDocumentValueAlloc(
                         S.ownerField(self, "alloc").*,
                         cleaned,
-                        write_buffers.vector_store_field_names,
+                        vector_fields,
                         &write_buffers.owned_store_values,
                     );
                     if (profile) |active_profile| recordProfileNs(profile, &active_profile.extract_strip_store_value_ns, strip_store_value_start_ns);
@@ -2285,7 +2330,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         errdefer if (!use_preprepared_rows) S.ownerField(self, "alloc").*.free(timestamp_key);
                         const timestamp_value = if (use_preprepared_rows) preparation.effects.?[i].timestamp_value.? else blk: {
                             break :blk if (prepared_relational != null)
-                                try encodeTimestampValue(S.ownerField(self, "alloc").*, @intCast(resolved_write_timestamp_ns.?))
+                                try @import("../ttl.zig").encodeTimestampAlloc(S.ownerField(self, "alloc").*, ordered_relational_version orelse restored_version orelse @intCast(resolved_write_timestamp_ns.?), restored_source orelse resolved_write_timestamp_ns.?)
                             else if (!document_revisions and restored_version == null)
                                 try encodeTimestampValue(S.ownerField(self, "alloc").*, std.math.cast(u64, resolved_write_timestamp_ns.?) orelse return error.InvalidArgument)
                             else
@@ -2325,6 +2370,14 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 if (!assume_all_new_identity_upserts) self.clearBulkIngestIdentityAllNewLocked();
             }
 
+            var changed_graph_artifact_keys = std.ArrayListUnmanaged([]u8).empty;
+            defer {
+                for (changed_graph_artifact_keys.items) |key| S.ownerField(self, "alloc").*.free(key);
+                changed_graph_artifact_keys.deinit(S.ownerField(self, "alloc").*);
+            }
+            var changed_graph_artifact_key_set = std.StringHashMapUnmanaged(void).empty;
+            defer changed_graph_artifact_key_set.deinit(S.ownerField(self, "alloc").*);
+
             if (!assume_all_new_identity_upserts and write_buffers.overwrite_probe_entries.items.len > 0) {
                 const overwrite_probe_start_ns = monotonicTimeNs();
                 const unchanged_derived_targets_serviceable = try self.unchangedDerivedReplayTargetsServiceable(S.ownerField(self, "alloc").*);
@@ -2346,6 +2399,18 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         const stored_hash = try relational_store.rowSemanticHash(existing);
                         break :blk std.mem.eql(u8, &expected_hash, &stored_hash);
                     } else storedDocumentValuesEqual(S.ownerField(self, "alloc").*, existing, entry.value);
+                    if (!values_equal and extracted_write.mentioned_graph_indexes.len != 0) {
+                        try appendPreviousGraphFieldKeys(
+                            S.ownerField(self, "alloc").*,
+                            S.ownerField(self, "core").*.index_manager,
+                            effective_req.writes[entry.write_index].key,
+                            entry.key,
+                            existing,
+                            extracted_write.mentioned_graph_indexes,
+                            &changed_graph_artifact_keys,
+                            &changed_graph_artifact_key_set,
+                        );
+                    }
                     if (unchanged_derived_targets_serviceable and
                         values_equal and
                         extracted_write.dense_embeddings.len == 0 and
@@ -2411,13 +2476,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             else
                 0;
 
-            var changed_graph_artifact_keys = std.ArrayListUnmanaged([]u8).empty;
-            defer {
-                for (changed_graph_artifact_keys.items) |key| S.ownerField(self, "alloc").*.free(key);
-                changed_graph_artifact_keys.deinit(S.ownerField(self, "alloc").*);
-            }
-            var changed_graph_artifact_key_set = std.StringHashMapUnmanaged(void).empty;
-            defer changed_graph_artifact_key_set.deinit(S.ownerField(self, "alloc").*);
             if (opts.restore_staging) |admission| if (admission.projection_page) {
                 for (opts.restore_artifacts) |write| if (isMergeArtifactKey(write.key)) {
                     try appendUniqueOwnedKeyIndexed(S.ownerField(self, "alloc").*, &changed_graph_artifact_keys, &changed_graph_artifact_key_set, write.key);
@@ -2483,6 +2541,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         while (keys.next()) |key| preparation_alloc.free(key.*);
                         skipped.deinit(preparation_alloc);
                     }
+                    // A prepared seed-only transform also has a resolved
+                    // document intent. Retire its lock and commit its effects
+                    // without applying the literal row again in the manager.
+                    if (opts.transaction_resolution != null and relationalColumns(self) == null)
+                        try artifact_only.appendSlice(preparation_alloc, seed_only);
                     for (seed_only) |document| {
                         const store_key = try encodeStoreLookupKeyAlloc(self, preparation_alloc, document);
                         skipped.put(preparation_alloc, store_key, {}) catch |err| {
@@ -2510,7 +2573,63 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // Scoped restore artifacts share the normal presence, source-index,
             // target-cardinality and journal transaction; extra control writes are
             // appended too late in the pipeline for those derived invariants.
-            for (opts.restore_artifacts) |artifact| {
+            const context_store = @import("enrichment/context_dependency_store.zig");
+            var restored_lineage = context_store.Plan.init(commit_alloc);
+            defer restored_lineage.deinit();
+            if (opts.restore_staging != null and opts.restore_staging.?.artifact_lineage_page) {
+                const staging = @import("restore_staging.zig");
+                const core = S.ownerField(self, "core").*;
+                // The audience check scans an ordered prefix as well as
+                // checking point keys. Probe transactions cannot open cursors.
+                var read = try core.store.beginReadTxn();
+                defer read.abort();
+                const current = (try staging.optional(&read)) orelse return error.RestoreStagingScopeChanged;
+                var progress = try staging.Progress.decode(commit_alloc, current);
+                defer progress.deinit();
+                const catalog = @import("catalog/enrichment_catalog.zig");
+                const encoded_configs = read.get(@import("artifact_inventory.zig").enrichment_key) catch |err| switch (err) {
+                    error.NotFound => null,
+                    else => return err,
+                };
+                const configs = if (encoded_configs) |bytes| try catalog.deserializeCatalog(commit_alloc, bytes) else &.{};
+                var declarations: std.StringHashMapUnmanaged([]const u8) = .empty;
+                defer declarations.deinit(commit_alloc);
+                for (configs) |cfg| {
+                    if (cfg.supportsRestoredLineage()) try declarations.put(commit_alloc, cfg.name, cfg.context_sources_json);
+                }
+                var reader: context_store.TxnReader(@TypeOf(read)) = .{ .txn = &read };
+                var scratch = std.heap.ArenaAllocator.init(commit_alloc);
+                defer scratch.deinit();
+                for (opts.restore_artifacts) |artifact| {
+                    _ = scratch.reset(.retain_capacity);
+                    const a = scratch.allocator();
+                    const archived = try context_store.parseArchivedLineageKey(a, artifact.key);
+                    const target = declarations.get(archived.artifact) orelse continue;
+                    const key = try internal_keys.artifactNamedPrefixAlloc(a, archived.doc, "asset", archived.artifact);
+                    const output = read.get(key) catch |err| switch (err) {
+                        error.NotFound => continue,
+                        else => return err,
+                    };
+                    const document: ?std.json.Value = if (opts.restore_staging.?.restore_query_lineage and
+                        try context_store.archivedManifestHasQueries(a, artifact.value))
+                    blk: {
+                        const row_key = if (relationalColumns(self) != null)
+                            try internal_keys.relationalRowKeyAlloc(a, archived.doc)
+                        else
+                            try internal_keys.documentKeyAlloc(a, archived.doc);
+                        const raw = read.get(row_key) catch |err| switch (err) {
+                            error.NotFound => continue,
+                            else => return err,
+                        };
+                        const logical = try core.index_manager.materializeStoredValueAlloc(a, row_key, raw);
+                        break :blk try std.json.parseFromSliceLeaky(std.json.Value, a, logical, .{});
+                    } else null;
+                    _ = try context_store.planRestoreBoundManifest(a, reader.reader(), &restored_lineage, archived.doc, archived.artifact, artifact.value, output, artifact.source_context_declaration orelse return error.InvalidRestoreStagingCommand, target, progress.value.scope, document);
+                }
+                for (restored_lineage.puts.keys(), restored_lineage.puts.values()) |key, value| {
+                    try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{ .key = key, .value = value });
+                }
+            } else for (opts.restore_artifacts) |artifact| {
                 try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{ .key = artifact.key, .value = artifact.value });
             }
             for (effective_req.merge_artifacts) |row| {
@@ -2777,10 +2896,22 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // Artifact seeds are accepted in producer preparation, which needs no
             // inference for the seeded outputs; their effects then commit with
             // the source like any prepared producer result.
-            const carries_artifact_seeds = S.ownerField(self, "core").*.index_manager.hasSeedMappings() or for (extracted[0..extracted_initialized]) |row| {
+            // A durable vote can carry mapped effects even after the last
+            // mapping is removed. Its source rows have no explicit seeds.
+            // Preserve the original catalog check for all v1 ordered
+            // entries. A peer may already have applied the same log entry.
+            const seed_packet = decoded_prepared != null and decoded_prepared.?.value.mode == .seeds;
+            const retain_packet = seed_packet and (opts.ordered_apply_receipt == null or
+                decoded_prepared.?.value.version == @import("artifact_seeds.zig").seed_effects_packet_version);
+            const carries_artifact_seeds = retain_packet or
+                S.ownerField(self, "core").*.index_manager.hasSeedMappings() or for (extracted[0..extracted_initialized]) |row|
+            {
                 if (row.artifact_seeds_json != null) break true;
             } else false;
-            const prepare_generated = !use_thin_replay_fast_path or effective_req.commit_requires == .direct_enrichments or carries_artifact_seeds or opts.seed_plan != null;
+            // Capture must return before staging even if the leader observed
+            // a seed mapping that is no longer in this catalog generation.
+            const prepare_generated = opts.seed_preparation != null or opts.seed_plan != null or
+                !use_thin_replay_fast_path or effective_req.commit_requires == .direct_enrichments or carries_artifact_seeds;
 
             var precomputed_generated: PrecomputedGeneratedBatch = .{};
             defer precomputed_generated.deinit(preparation_alloc);
@@ -2838,8 +2969,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         effective_req,
                         extracted[0..extracted_initialized],
                         generatedPrecomputeMode(effective_req),
-                        opts.force_generated_artifact_names,
-                        opts.extraction_selection,
+                        &opts,
                         null,
                         generated_memo,
                     );
@@ -2904,6 +3034,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 }
                 for (precomputed_generated.artifact_delete_keys) |key| {
                     try write_buffers.delete_keys.append(S.ownerField(self, "alloc").*, key);
+                    // A receipt in the replay key list selects a newly accepted
+                    // job. Clearing an old target during seed replacement must
+                    // leave the ordinary producer wake intact.
+                    if (internal_keys.isAssetReprocessReceiptKey(key)) continue;
                     try appendUniqueOwnedKeyIndexed(S.ownerField(self, "alloc").*, &changed_graph_artifact_keys, &changed_graph_artifact_key_set, key);
                 }
                 if (profile) |active_profile| recordProfileNs(profile, &active_profile.precompute_generated_ns, precompute_generated_start_ns);
@@ -3094,7 +3228,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             else
                 S.ownerField(self, "core").*.reserveDerivedAppendSequence();
             var staged_reprocess_sequence: u64 = 0;
-            if (opts.force_generated_artifact_names.len != 0 or carries_artifact_seeds or (decoded_prepared != null and decoded_prepared.?.value.mode == .seeds)) {
+            // Materialized split replay can consume a v1 packet even if
+            // the live catalog no longer has a mapping. Stamp it as before.
+            if (opts.force_generated_artifact_names.len != 0 or carries_artifact_seeds or seed_packet) {
                 for (precomputed_generated.artifact_writes) |write| {
                     const records = @import("artifact_seed_chunks.zig");
                     if (records.isRepairKey(write.key)) try records.stampRepairSequence(@constCast(write.value), sequence);
@@ -3641,6 +3777,15 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 var page_progress = if (page_raw) |value| try pages.decode(S.ownerField(self, "alloc").*, value) else null;
                 defer if (page_progress) |*value| value.deinit();
                 const page_plan = try pages.checkpointPlan(merge_existing_state, plan.state, checkpoint, if (page_progress) |value| value.value else null);
+                const has_dag_source = if (checkpoint.page_source) |source| source.dag_enrollment != null else false;
+                const has_dag_progress = if (page_progress) |value| value.value.source.dag_enrollment != null else false;
+                if (has_dag_source or has_dag_progress) {
+                    // Checking for pending DAG activation needs a cursor.
+                    // The apply lock keeps this read at the checkpoint cut.
+                    var dag_read = try S.ownerField(self, "core").*.store.beginReadTxn();
+                    defer dag_read.abort();
+                    try pages.requireDagCheckpoint(S.ownerField(self, "alloc").*, &dag_read, checkpoint, if (page_progress) |value| value.value else null, S.ownerField(self, "core").*.identity_namespace, .materialized);
+                }
                 switch (page_plan) {
                     .unchanged => {},
                     .clear => {
@@ -3732,6 +3877,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // responsible only for requests retained in generated_enrichment_refs.
             // Local producer receipts are fenced by the latest primary mutation,
             // not by the immutable document identity. Stamp in the primary batch.
+            std.mem.writeInt(u64, &write_buffers.source_revision, sequence, .little);
             if (S.ownerField(self, "core").*.hasGeneratedEnrichmentTargets() and !try orderedCoverageActive(S.ownerField(self, "core").*.store)) {
                 const readiness = @import("artifact_producer_readiness.zig");
                 for (write_buffers.identity_upsert_keys.items, write_buffers.identity_upsert_write_indexes.items) |document, write_index| {
@@ -3742,13 +3888,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         S.ownerField(self, "alloc").*.free(key);
                         return err;
                     };
-                    const value = try S.ownerField(self, "alloc").*.alloc(u8, 8);
-                    write_buffers.owned_store_values.append(S.ownerField(self, "alloc").*, value) catch |err| {
-                        S.ownerField(self, "alloc").*.free(value);
-                        return err;
-                    };
-                    std.mem.writeInt(u64, value[0..8], sequence, .little);
-                    try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{ .key = key, .value = value });
+                    try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{ .key = key, .value = &write_buffers.source_revision });
                 }
                 for (effective_req.deletes) |document| {
                     const key = try readiness.localPrimaryRevisionKeyAlloc(S.ownerField(self, "alloc").*, document);
@@ -3759,24 +3899,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     try write_buffers.delete_keys.append(S.ownerField(self, "alloc").*, key);
                 }
             }
-            var local_coverage_guard = if (precomputed_generated.coverage_outcomes.len != 0)
-                S.ownerField(self, "core").*.index_manager.lockLocalCoverage()
-            else
-                index_manager_mod.IndexManager.LocalCoverageGuard{};
-            defer local_coverage_guard.release();
-            try appendPrecomputedCoverageOutcomeMutations(
-                S.ownerField(self, "alloc").*,
-                S.ownerField(self, "core").*.store,
-                S.ownerField(self, "core").*.index_manager,
-                precomputed_generated.coverage_outcomes,
-                sequence,
-                &write_buffers.store_writes,
-                &write_buffers.owned_store_keys,
-                &write_buffers.owned_store_values,
-            );
             try write_buffers.store_writes.appendSlice(S.ownerField(self, "alloc").*, opts.extra_store_writes);
             try write_buffers.store_writes.appendSlice(S.ownerField(self, "alloc").*, native_atomic_effects.writes);
-            if (opts.outcome_marker_write) |marker| try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, marker);
+            try write_buffers.store_writes.appendSlice(S.ownerField(self, "alloc").*, opts.outcome_marker_writes);
             if (req.merge_page) |page| if (page.integrity.len != 0) {
                 // Private page shape, exact generation/ownership and replay cursor
                 // have been checked under this same apply fence. The physical
@@ -3833,6 +3958,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         .apply => {},
                     }
                 }
+                var preview_guard = try write_buffers.stageCoverage(S.ownerField(self, "core").*, precomputed_generated.coverage_outcomes);
+                defer preview_guard.release();
                 const source = try S.ownerField(self, "core").*.store.previewDagSourceImage(
                     preview.scratch,
                     resolution.txn_id,
@@ -4779,7 +4906,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 if (commit_participants.len != 0) commit_participants.participant() else null;
             const commit_participant = if (generated_acceptance) |*acceptance| acceptance.participant() else if (authored_acceptance.vectors.len != 0) authored_acceptance.participant() else null;
 
-            if (opts.row_policy_lease) |lease| try lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
             // What a replacement runtime must still match for this write to
             // finish there (`ReplacementContinuation`), taken while its
             // admission owns the catalog and before it commits, so nothing
@@ -4794,6 +4920,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 test_before_primary_commit = null;
                 try hook.run(hook.ptr);
             };
+            // Background publication owns its index guard before it updates
+            // counters. Finish all catalog and index preparation before taking
+            // that same coverage lock, and hold it through physical staging.
+            var local_coverage_guard = try write_buffers.stageCoverage(S.ownerField(self, "core").*, precomputed_generated.coverage_outcomes);
+            defer local_coverage_guard.release();
+            if (opts.row_policy_lease) |lease| try lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
             // WS3: staged, not yet durable. The primary write is applied and
             // enqueued for the native store's group commit here, under the
             // apply lock (sequence assignment/validation above stays under
@@ -4907,6 +5039,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     else
                         opts.ordered_history_commit_time_ns,
                     if (opts.checked_native_atomic == null and opts.prepared_commit_disposition != null) &opts.prepared_commit_disposition.?.deferred_source else null,
+                    dag_merge_copy,
                 ) catch |err| {
                     if (opts.prepared_commit_disposition) |d| {
                         if (d.deferred_source != null) {
@@ -5579,7 +5712,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 return error.RowPolicyMutationUnsupported;
             const bundle = if (S.ownerField(self, "local_execution").*.row_policy_bundle) |*installed| installed else return error.RowPolicyCatalogChanged;
             const schema = schema_view.tableSchema().*;
-            var requirements = try @import("row_policy_bundle.zig").MutationRequirements.init(S.ownerField(self, "alloc").*, req.predicates, principal);
+            var requirements = try @import("row_policy_bundle.zig").MutationRequirements.init(S.ownerField(self, "alloc").*, req.predicates, principal, bundle.parsed.value.records);
             defer requirements.deinit(S.ownerField(self, "alloc").*);
             const select_check = if (requirements.needsSelect()) try bundle.captureEvaluationAtSchemaView(S.ownerField(self, "alloc").*, schema_view, principal, .select) else null;
             defer if (select_check) |evaluation| evaluation.deinit();
@@ -5931,13 +6064,18 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             for (pending) |entry| {
                 const kind = try durableReplicationOutboxKindFromKey(entry.key);
                 const outbox = try decodeDurableReplicationOutbox(entry.value);
+                var ctx = self.batchContext();
+                if (kind == .primary_effect and ctx.replication_async_effect_mirror == null) {
+                    const binding = S.ownerField(self, "local_execution").*.context_replication;
+                    ctx.replication_async_effect_mirror = binding.mirror;
+                    if (binding.gate) |gate| ctx.replication_write_gate = gate;
+                }
                 const mirror = switch (kind) {
                     .batch, .restore_batch => S.ownerField(self, "local_execution").*.replication_async_batch_mirror,
-                    .replay, .primary_effect => S.ownerField(self, "local_execution").*.replication_async_effect_mirror,
+                    .replay, .primary_effect => ctx.replication_async_effect_mirror,
                     .schema, .row_policy, .metadata_control => S.ownerField(self, "local_execution").*.replication_async_metadata_mirror,
                 } orelse return error.ReplicationPublisherUnavailable;
                 if (kind != .restore_batch and kind != .primary_effect and kind != .row_policy and kind != .metadata_control and !replicationMirrorRequiresDurableOutbox(mirror)) return error.ReplicationPublisherUnavailable;
-                var ctx = self.batchContext();
                 try recoverDurableReplicationOutboxContext(&ctx, mirror, outbox, kind);
                 // The key names this exact mutation, so concurrent publishers cannot
                 // replace the record which this recovery pass is about to remove.
@@ -7199,6 +7337,43 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
 
         pub const elapsedSince = execution_resources.elapsedSince;
 
+        // A backfilled field can have serving adjacency before its first
+        // ordered write creates a graph artifact. Journal its previous keys
+        // too so thin replay resolves each against the committed postimage.
+        // A surviving contributor still supplies a write, not a deletion.
+        fn appendPreviousGraphFieldKeys(
+            alloc: Allocator,
+            manager: anytype,
+            document: []const u8,
+            stored_key: []const u8,
+            before: []const u8,
+            indexes: []const []const u8,
+            changed: *std.ArrayListUnmanaged([]u8),
+            seen: *std.StringHashMapUnmanaged(void),
+        ) !void {
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const scratch = arena.allocator();
+            var root: ?std.json.Value = null;
+            for (indexes) |name| {
+                const graph = manager.graphIndex(name) orelse return error.IndexNotFound;
+                for (graph.edge_type_configs) |edge| {
+                    const field = edge.field_name orelse continue;
+                    if (root == null) {
+                        const json = try manager.materializeStoredValueAlloc(scratch, stored_key, before);
+                        root = try std.json.parseFromSliceLeaky(std.json.Value, scratch, json, .{});
+                        if (root.? != .object) return;
+                    }
+                    var targets: std.ArrayListUnmanaged([]u8) = .empty;
+                    try @import("graph_field_plan.zig").appendGraphFieldTargets(scratch, &targets, root.?.object, field);
+                    for (targets.items) |target| {
+                        const key = try internal_keys.graphEdgeArtifactKeyAlloc(scratch, document, name, edge.name, target);
+                        try appendUniqueOwnedKeyIndexed(alloc, changed, seen, key);
+                    }
+                }
+            }
+        }
+
         pub fn encodeStoreLookupKeyAlloc(self: anytype, alloc: Allocator, key: []const u8) ![]u8 {
             // Point reads deliberately avoid the global apply lock. Fence before
             // consulting the runtime schema so a native generation swap cannot encode
@@ -7354,8 +7529,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 }
             }
 
+            // Match recordFromDerivedBatch. Direct edge mutations identify
+            // artifacts and do not imply a primary upsert for their owner.
             for (req.graph_writes) |write| {
-                try appendUniqueReplayRecordKeyWithSet(alloc, &changed_doc_keys, &changed_doc_key_set, if (write.owner_document.len > 0) write.owner_document else if (write.owner.len > 0) write.owner else write.source);
                 const artifact_key = try internal_keys.graphRelationshipArtifactKeyAlloc(alloc, if (write.owner_document.len > 0) write.owner_document else if (write.owner.len > 0) write.owner else write.source, write.index_name, write.edge_type, write.target, write.source, write.edge_id);
                 defer alloc.free(artifact_key);
                 try appendUniqueReplayRecordKeyWithSet(alloc, &thin_changed_artifact_keys, &thin_changed_artifact_key_set, artifact_key);
@@ -7366,7 +7542,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 // does not delete the source document. Classifying it as a document
                 // deletion makes graph replay clear every source edge before applying
                 // the targeted artifact delta.
-                try appendUniqueReplayRecordKeyWithSet(alloc, &changed_doc_keys, &changed_doc_key_set, if (delete.owner_document.len > 0) delete.owner_document else if (delete.owner.len > 0) delete.owner else delete.source);
                 const artifact_key = try internal_keys.graphRelationshipArtifactKeyAlloc(alloc, if (delete.owner_document.len > 0) delete.owner_document else if (delete.owner.len > 0) delete.owner else delete.source, delete.index_name, delete.edge_type, delete.target, delete.source, delete.edge_id);
                 defer alloc.free(artifact_key);
                 try appendUniqueReplayRecordKeyWithSet(alloc, &thin_changed_artifact_keys, &thin_changed_artifact_key_set, artifact_key);

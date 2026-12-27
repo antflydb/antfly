@@ -1120,18 +1120,23 @@ pub fn matchesGraphGlobalEdgeContenderIndexName(key: []const u8, index_name: []c
     return componentEquals(key, doc_term + 2 + 1, index_name);
 }
 
+/// The key's generation identifies the owner even for a tombstone.
+pub fn requireGraphGlobalEdgeContenderGeneration(key: []const u8, generation: u64) !usize {
+    if (!isGraphGlobalEdgeContenderKey(key) or generation == 0) return error.InvalidGraphEdgeContender;
+    const doc_end = (findComponentTerminator(key, 1) orelse unreachable) + 2;
+    const offset = (findComponentTerminator(key, doc_end + 1) orelse unreachable) + 2;
+    if (std.mem.readInt(u64, key[offset..][0..8], .big) != generation) return error.GraphGenerationMismatch;
+    return offset;
+}
+
 /// Move an authenticated contender into a receiver's physical incarnation.
 /// Logical edge/state hashes remain unchanged; only the fenced generation is
 /// owner-local. Tombstones use this same operation as live records.
 pub fn rebindGraphGlobalEdgeContenderKeyAlloc(alloc: Allocator, key: []const u8, source_generation: u64, receiver_generation: u64) ![]u8 {
-    if (!isGraphGlobalEdgeContenderKey(key) or source_generation == 0 or receiver_generation == 0)
-        return error.InvalidGraphEdgeContender;
-    const doc_end = (findComponentTerminator(key, 1) orelse unreachable) + 2;
-    const generation_offset = (findComponentTerminator(key, doc_end + 1) orelse unreachable) + 2;
-    if (std.mem.readInt(u64, key[generation_offset..][0..8], .big) != source_generation)
-        return error.GraphGenerationMismatch;
+    if (receiver_generation == 0) return error.InvalidGraphEdgeContender;
+    const offset = try requireGraphGlobalEdgeContenderGeneration(key, source_generation);
     const rebound = try alloc.dupe(u8, key);
-    std.mem.writeInt(u64, rebound[generation_offset..][0..8], receiver_generation, .big);
+    std.mem.writeInt(u64, rebound[offset..][0..8], receiver_generation, .big);
     return rebound;
 }
 
@@ -1145,14 +1150,24 @@ pub fn artifactTypePrefixAlloc(alloc: Allocator, doc_key: []const u8, artifact_t
 }
 
 pub fn artifactNamedPrefixAlloc(alloc: Allocator, doc_key: []const u8, artifact_type: []const u8, artifact_name: []const u8) ![]u8 {
-    var list = std.ArrayListUnmanaged(u8).empty;
-    defer list.deinit(alloc);
-    try appendDocumentPrefix(&list, alloc, doc_key);
-    try list.append(alloc, artifact_kind);
-    try appendEncodedComponent(&list, alloc, artifact_type);
-    try appendEncodedComponent(&list, alloc, artifact_name);
+    return artifactNamedKeyAlloc(alloc, doc_key, artifact_type, artifact_name, 0);
+}
 
-    return try list.toOwnedSlice(alloc);
+fn artifactNamedPrefixLen(doc_key: []const u8, kind: []const u8, artifact_name: []const u8) usize {
+    return 1 + encodedComponentLen(doc_key) + 1 + encodedComponentLen(kind) + encodedComponentLen(artifact_name);
+}
+
+// Reserve the member suffix in the same allocation as its escaped prefix.
+fn artifactNamedKeyAlloc(alloc: Allocator, doc_key: []const u8, kind: []const u8, artifact_name: []const u8, extra: usize) ![]u8 {
+    const key = try alloc.alloc(u8, artifactNamedPrefixLen(doc_key, kind, artifact_name) + extra);
+    key[0] = user_namespace;
+    var offset = 1 + encodeComponent(key[1..], doc_key);
+    key[offset] = artifact_kind;
+    offset += 1;
+    offset += encodeComponent(key[offset..], kind);
+    offset += encodeComponent(key[offset..], artifact_name);
+    std.debug.assert(offset + extra == key.len);
+    return key;
 }
 
 pub fn derivedCoverageGeneration(config_json: []const u8) u64 {
@@ -1306,29 +1321,27 @@ pub fn derivedCoverageOutcomeGenerationPrefixAlloc(alloc: Allocator, index_name:
     return try list.toOwnedSlice(alloc);
 }
 
+// Each coverage transition builds one marker and several counters. Size
+// the escaped keys once so even long source identities need one allocation.
+fn coverageOutcomeKeyAlloc(alloc: Allocator, index_name: []const u8, generation: u64, kind: u8, suffix: ?[]const u8) ![]u8 {
+    const prefix = [_]u8{ replay_namespace, 0xff, derived_coverage_kind };
+    const offset = prefix.len + encodedComponentLen(index_name);
+    const tail = offset + @sizeOf(u64) + 1;
+    const key = try alloc.alloc(u8, tail + if (suffix) |value| encodedComponentLen(value) else 0);
+    @memcpy(key[0..prefix.len], &prefix);
+    _ = encodeComponent(key[prefix.len..offset], index_name);
+    std.mem.writeInt(u64, key[offset..][0..8], generation, .little);
+    key[tail - 1] = kind;
+    if (suffix) |value| _ = encodeComponent(key[tail..], value);
+    return key;
+}
+
 pub fn derivedCoverageOutcomeMarkerPrefixAlloc(alloc: Allocator, index_name: []const u8, generation: u64) ![]u8 {
-    var list = std.ArrayListUnmanaged(u8).empty;
-    defer list.deinit(alloc);
-    try list.appendSlice(alloc, &[_]u8{ replay_namespace, 0xff, derived_coverage_kind });
-    try appendEncodedComponent(&list, alloc, index_name);
-    var generation_buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &generation_buf, generation, .little);
-    try list.appendSlice(alloc, &generation_buf);
-    try list.append(alloc, derived_coverage_outcome_marker_kind);
-    return try list.toOwnedSlice(alloc);
+    return coverageOutcomeKeyAlloc(alloc, index_name, generation, derived_coverage_outcome_marker_kind, null);
 }
 
 pub fn derivedCoverageOutcomeKeyAlloc(alloc: Allocator, index_name: []const u8, generation: u64, doc_key: []const u8) ![]u8 {
-    var list = std.ArrayListUnmanaged(u8).empty;
-    defer list.deinit(alloc);
-    try list.appendSlice(alloc, &[_]u8{ replay_namespace, 0xff, derived_coverage_kind });
-    try appendEncodedComponent(&list, alloc, index_name);
-    var generation_buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &generation_buf, generation, .little);
-    try list.appendSlice(alloc, &generation_buf);
-    try list.append(alloc, derived_coverage_outcome_marker_kind);
-    try appendEncodedComponent(&list, alloc, doc_key);
-    return try list.toOwnedSlice(alloc);
+    return coverageOutcomeKeyAlloc(alloc, index_name, generation, derived_coverage_outcome_marker_kind, doc_key);
 }
 
 pub fn derivedCoverageOutcomeDocKeyAlloc(
@@ -1349,16 +1362,47 @@ pub fn derivedCoverageOutcomeDocKeyAlloc(
 }
 
 pub fn derivedCoverageOutcomeCountKeyAlloc(alloc: Allocator, index_name: []const u8, generation: u64, outcome: []const u8) ![]u8 {
-    var list = std.ArrayListUnmanaged(u8).empty;
-    defer list.deinit(alloc);
-    try list.appendSlice(alloc, &[_]u8{ replay_namespace, 0xff, derived_coverage_kind });
-    try appendEncodedComponent(&list, alloc, index_name);
-    var generation_buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &generation_buf, generation, .little);
-    try list.appendSlice(alloc, &generation_buf);
-    try list.append(alloc, derived_coverage_outcome_count_kind);
-    try appendEncodedComponent(&list, alloc, outcome);
-    return try list.toOwnedSlice(alloc);
+    return coverageOutcomeKeyAlloc(alloc, index_name, generation, derived_coverage_outcome_count_kind, outcome);
+}
+
+/// Reuse the already escaped scope and generation from a counter. The
+/// runtime retains the encoded keys, without a second copy of each scope.
+pub fn derivedCoverageRecountKeys(alloc: Allocator, produced: []const u8) !struct { prefix: []u8, progress: []u8 } {
+    const suffix = "produced\x00\x00";
+    if (produced.len <= suffix.len or !std.mem.endsWith(u8, produced, suffix)) return error.InvalidDerivedCoverageOutcomeKey;
+    const stem = produced[0 .. produced.len - suffix.len];
+    if (stem[stem.len - 1] != derived_coverage_outcome_count_kind) return error.InvalidDerivedCoverageOutcomeKey;
+    const prefix = try alloc.dupe(u8, stem);
+    errdefer alloc.free(prefix);
+    prefix[prefix.len - 1] = derived_coverage_outcome_marker_kind;
+    return .{ .prefix = prefix, .progress = try std.mem.concat(alloc, u8, &.{ stem, "receipt_recount_v1\x00\x00" }) };
+}
+
+test "producer readiness local receipt migration preserves binary coverage keys" {
+    const a = std.testing.allocator;
+    const name = "text\x00\xff";
+    const generation = 0x0102030405060708;
+    const prefix = try derivedCoverageOutcomeGenerationPrefixAlloc(a, name, generation);
+    defer a.free(prefix);
+    const lower = try derivedCoverageOutcomeMarkerPrefixAlloc(a, name, generation);
+    defer a.free(lower);
+    try std.testing.expectEqualSlices(u8, prefix, lower[0..prefix.len]);
+    try std.testing.expectEqualStrings("\x00", lower[prefix.len..]);
+    const key = try derivedCoverageOutcomeKeyAlloc(a, name, generation, "\x00\xffdoc");
+    defer a.free(key);
+    try std.testing.expectEqualSlices(u8, lower, key[0..lower.len]);
+    try std.testing.expectEqualStrings("\x00\xff\xffdoc\x00\x00", key[lower.len..]);
+    const count_key = try derivedCoverageOutcomeCountKeyAlloc(a, name, generation, "produced");
+    defer a.free(count_key);
+    try std.testing.expectEqualSlices(u8, prefix, count_key[0..prefix.len]);
+    try std.testing.expectEqualStrings("\xffproduced\x00\x00", count_key[prefix.len..]);
+    const siblings = try derivedCoverageRecountKeys(a, count_key);
+    defer a.free(siblings.prefix);
+    defer a.free(siblings.progress);
+    try std.testing.expectEqualStrings(lower, siblings.prefix);
+    const checkpoint = try derivedCoverageOutcomeCountKeyAlloc(a, name, generation, "receipt_recount_v1");
+    defer a.free(checkpoint);
+    try std.testing.expectEqualStrings(checkpoint, siblings.progress);
 }
 
 pub fn encodeDerivedCoverageOutcomeCount(out: *[8]u8, count: u64) []const u8 {
@@ -1770,19 +1814,7 @@ pub fn embeddingArtifactRepairIssueIndexPrefixAlloc(alloc: Allocator, index_name
 }
 
 pub fn chunkArtifactKeyAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const u8, chunk_id: u32) ![]u8 {
-    var list = std.ArrayListUnmanaged(u8).empty;
-    defer list.deinit(alloc);
-
-    try appendDocumentPrefix(&list, alloc, doc_key);
-    try list.append(alloc, artifact_kind);
-    try appendEncodedComponent(&list, alloc, "chunk");
-    try appendEncodedComponent(&list, alloc, artifact_name);
-
-    try list.append(alloc, chunk_record_kind);
-    const be = std.mem.nativeToBig(u32, chunk_id);
-    try list.appendSlice(alloc, std.mem.asBytes(&be));
-
-    return try list.toOwnedSlice(alloc);
+    return artifactMemberKeyAlloc(alloc, doc_key, artifact_name, null, chunk_id);
 }
 
 /// Window zero keeps its legacy parent key. All other windows sort inside
@@ -1810,35 +1842,33 @@ pub fn mediaWindowParent(key: []const u8) []const u8 {
 }
 
 pub fn documentUnitChunkArtifactKeyAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const u8, unit_id: []const u8, chunk_id: u32) ![]u8 {
-    var list = std.ArrayListUnmanaged(u8).empty;
-    defer list.deinit(alloc);
-
-    try appendDocumentPrefix(&list, alloc, doc_key);
-    try list.append(alloc, artifact_kind);
-    try appendEncodedComponent(&list, alloc, "chunk");
-    try appendEncodedComponent(&list, alloc, artifact_name);
-    try list.append(alloc, document_unit_record_kind);
-    try appendEncodedComponent(&list, alloc, unit_id);
-
-    const be = std.mem.nativeToBig(u32, chunk_id);
-    try list.append(alloc, chunk_record_kind);
-    try list.appendSlice(alloc, std.mem.asBytes(&be));
-
-    return try list.toOwnedSlice(alloc);
+    return artifactMemberKeyAlloc(alloc, doc_key, artifact_name, unit_id, chunk_id);
 }
 
 pub fn documentUnitArtifactKeyAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const u8, unit_id: []const u8) ![]u8 {
-    var list = std.ArrayListUnmanaged(u8).empty;
-    defer list.deinit(alloc);
+    return artifactMemberKeyAlloc(alloc, doc_key, artifact_name, unit_id, null);
+}
 
-    try appendDocumentPrefix(&list, alloc, doc_key);
-    try list.append(alloc, artifact_kind);
-    try appendEncodedComponent(&list, alloc, "asset");
-    try appendEncodedComponent(&list, alloc, artifact_name);
-    try list.append(alloc, document_unit_record_kind);
-    try appendEncodedComponent(&list, alloc, unit_id);
+pub fn documentUnitIdOffset(doc_key: []const u8, kind: []const u8, artifact_name: []const u8) usize {
+    return artifactNamedPrefixLen(doc_key, kind, artifact_name) + 1;
+}
 
-    return try list.toOwnedSlice(alloc);
+fn artifactMemberKeyAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const u8, unit_id: ?[]const u8, chunk_id: ?u32) ![]u8 {
+    const kind = if (chunk_id == null) "asset" else "chunk";
+    const unit_len = if (unit_id) |unit| 1 + encodedComponentLen(unit) else 0;
+    const extra = if (chunk_id != null) unit_len + 5 else unit_len;
+    const key = try artifactNamedKeyAlloc(alloc, doc_key, kind, artifact_name, extra);
+    var offset = key.len - extra;
+    if (unit_id) |unit| {
+        key[offset] = document_unit_record_kind;
+        offset += 1;
+        offset += encodeComponent(key[offset..], unit);
+    }
+    if (chunk_id) |id| {
+        key[offset] = chunk_record_kind;
+        std.mem.writeInt(u32, key[offset + 1 ..][0..4], id, .big);
+    }
+    return key;
 }
 
 pub fn embeddingArtifactKeyForDocumentAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const u8) ![]u8 {
@@ -2246,31 +2276,21 @@ pub fn matchesDerivedEmbeddingArtifactName(key: []const u8, artifact_name: []con
 /// bytes so embedded NULs have the same identity as the caller's configured
 /// artifact name without allocating during a corpus scan.
 pub fn embeddingArtifactScopeHash(key: []const u8) ?u64 {
-    if (!isInternalUserKey(key)) return null;
-    const doc_term = findComponentTerminator(key, 1) orelse return null;
-    var pos = doc_term + 2;
-    if (pos >= key.len) return null;
+    return hashEncodedComponentBody(artifactNameBody(key, .embedding) orelse return null);
+}
 
-    if (key[pos] == artifact_kind) {
-        pos += 1;
-        const type_term = findComponentTerminator(key, pos) orelse return null;
-        if (componentEquals(key, pos, "embedding")) {
-            pos = type_term + 2;
-            const name_term = findComponentTerminator(key, pos) orelse return null;
-            if (name_term + 2 == key.len) return hashEncodedComponentBody(key[pos..name_term]);
-        }
-        pos = type_term + 2;
-        const name_term = findComponentTerminator(key, pos) orelse return null;
-        pos = name_term + 2;
-        if (pos == key.len) return null;
-        pos = skipDerivedEmbeddingBaseRecordSuffix(key, pos) orelse return null;
-    } else return null;
+pub fn isDirectOrDerivedEmbeddingKey(key: []const u8) bool {
+    return artifactNameBody(key, .embedding) != null;
+}
 
-    if (pos >= key.len or key[pos] != derived_embedding_kind) return null;
-    pos += 1;
-    const embedding_term = findComponentTerminator(key, pos) orelse return null;
-    if (embedding_term + 2 != key.len) return null;
-    return hashEncodedComponentBody(key[pos..embedding_term]);
+/// Borrow just the terminal stream, including for embeddings of unit chunks
+/// and media windows. Escaped names share the scan's decode buffer.
+pub fn decodeEmbeddingArtifactNameScratch(
+    scratch: *std.ArrayListUnmanaged(u8),
+    alloc: Allocator,
+    key: []const u8,
+) !?[]const u8 {
+    return decodeBodyScratch(scratch, alloc, artifactNameBody(key, .embedding) orelse return null);
 }
 
 pub fn embeddingArtifactScopeHashForName(artifact_name: []const u8) u64 {
@@ -2347,6 +2367,14 @@ fn isGraphRelationshipRecordKey(key: []const u8, owner_kind: u8) bool {
 
 pub fn matchesGraphEdgeIndexName(key: []const u8, index_name: []const u8) bool {
     return matchesGraphRelationshipIndexName(key, index_name, false);
+}
+
+pub fn matchesGraphArtifactIndexName(key: []const u8, index_name: []const u8) bool {
+    return matchesGraphEdgeIndexName(key, index_name) or
+        matchesGraphRetirementIndexName(key, index_name) or
+        matchesGraphAssetStateIndexName(key, index_name) or
+        matchesGraphEdgeContenderIndexName(key, index_name) or
+        matchesGraphGlobalEdgeContenderIndexName(key, index_name);
 }
 
 pub fn matchesGraphRetirementIndexName(key: []const u8, index_name: []const u8) bool {
@@ -2854,47 +2882,51 @@ pub fn parseEmbeddingArtifactKeyView(key: []const u8) !?struct { doc_key: []cons
 /// chunk/asset source name. Callers that accept arbitrary binary components
 /// must fall back to the allocating decoder when this returns null.
 pub fn artifactNameView(key: []const u8) !?[]const u8 {
-    const encoded = (try artifactNameEncodedView(key)) orelse return null;
-    return try decodeBodyView(encoded);
+    return decodeBodyView(artifactNameBody(key, .any) orelse return null);
 }
 
 /// Decode only the terminal stream name, including escaped binary names.
 pub fn artifactNameAlloc(alloc: Allocator, key: []const u8) !?[]u8 {
-    const encoded = (try artifactNameEncodedView(key)) orelse return null;
-    return try decodeBodyAlloc(alloc, encoded);
+    return try decodeBodyAlloc(alloc, artifactNameBody(key, .any) orelse return null);
 }
 
-fn artifactNameEncodedView(key: []const u8) !?[]const u8 {
+/// The name borrows the key or, for escaped components, the scratch buffer
+/// until its next use. Neither path copies the parent document or unit.
+pub fn decodeArtifactNameScratch(
+    scratch: *std.ArrayListUnmanaged(u8),
+    alloc: Allocator,
+    key: []const u8,
+) !?[]const u8 {
+    return decodeBodyScratch(scratch, alloc, artifactNameBody(key, .any) orelse return null);
+}
+
+fn decodeBodyScratch(scratch: *std.ArrayListUnmanaged(u8), alloc: Allocator, body: []const u8) !?[]const u8 {
+    return (try decodeBodyView(body)) orelse try decodeBodyIntoList(scratch, alloc, body);
+}
+
+fn artifactNameBody(key: []const u8, comptime family: enum { any, embedding }) ?[]const u8 {
     if (!isInternalUserKey(key)) return null;
     const doc_term = findComponentTerminator(key, 1) orelse return null;
-    var pos = doc_term + 2;
-    if (pos >= key.len or key[pos] != artifact_kind) return null;
-    pos += 1;
-
-    const type_term = findComponentTerminator(key, pos) orelse return null;
-    const is_graph = componentEquals(key, pos, "graph") or componentEquals(key, pos, "resolution");
-    pos = type_term + 2;
-    const name_term = findComponentTerminator(key, pos) orelse return null;
-    const base_name = key[pos..name_term];
-    pos = name_term + 2;
-    if (pos == key.len) return base_name;
-
-    if (is_graph) return base_name;
-    if (pos < key.len and key[pos] == document_unit_record_kind) {
-        pos += 1;
-        const unit_term = findComponentTerminator(key, pos) orelse return null;
-        pos = unit_term + 2;
+    const kind = doc_term + 2;
+    if (kind >= key.len or key[kind] != artifact_kind) return null;
+    const type_term = findComponentTerminator(key, kind + 1) orelse return null;
+    const label = key[kind + 1 .. type_term];
+    const name = type_term + 2;
+    const name_term = findComponentTerminator(key, name) orelse return null;
+    const base = key[name..name_term];
+    if (name_term + 2 == key.len) {
+        if (family == .embedding and !std.mem.eql(u8, label, "embedding")) return null;
+        return base;
     }
-    if (pos < key.len and key[pos] == chunk_record_kind) {
-        if (pos + 1 + @sizeOf(u32) > key.len) return null;
-        pos += 1 + @sizeOf(u32);
-    }
-    if (pos == key.len) return base_name;
-    if (key[pos] != derived_embedding_kind) return null;
-    pos += 1;
-    const derived_term = findComponentTerminator(key, pos) orelse return null;
-    if (derived_term + 2 != key.len) return null;
-    return key[pos..derived_term];
+
+    // Graph and resolution records own their suffix grammar.
+    if (family == .any and (std.mem.eql(u8, label, "graph") or std.mem.eql(u8, label, "resolution"))) return base;
+    const derived = skipDerivedEmbeddingBaseRecordSuffix(key, name_term + 2) orelse return null;
+    if (derived == key.len) return if (family == .any) base else null;
+    if (key[derived] != derived_embedding_kind) return null;
+    const embedding_term = findComponentTerminator(key, derived + 1) orelse return null;
+    if (embedding_term + 2 != key.len) return null;
+    return key[derived + 1 .. embedding_term];
 }
 
 pub fn parseGraphEdgeArtifactKeyAlloc(
@@ -2963,7 +2995,11 @@ pub fn graphRetirementPrefixAlloc(alloc: Allocator, owner: []const u8) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
     try appendDocumentPrefix(&out, alloc, owner);
+    // The historical kind byte also prefixes extraction ordinals.
+    // A producer can itself be called "graph", so readers still check
+    // isGraphRetirementKey before interpreting or deleting a record.
     try out.append(alloc, graph_retirement_kind);
+    try appendEncodedComponent(&out, alloc, "graph");
     return out.toOwnedSlice(alloc);
 }
 
@@ -3318,6 +3354,14 @@ test "embedding artifact scope hash is shared by direct and derived keys" {
     try std.testing.expectEqual(expected, embeddingArtifactScopeHash(direct).?);
     try std.testing.expectEqual(expected, embeddingArtifactScopeHash(derived).?);
     try std.testing.expect(embeddingArtifactScopeHash(chunk) == null);
+
+    var scratch = std.ArrayListUnmanaged(u8).empty;
+    defer scratch.deinit(alloc);
+    for ([_][]const u8{ direct, derived }) |key| {
+        try std.testing.expectEqualStrings(artifact_name, (try decodeEmbeddingArtifactNameScratch(&scratch, alloc, key)).?);
+        try std.testing.expect((try decodeEmbeddingArtifactNameScratch(&scratch, alloc, key[0 .. key.len - 1])) == null);
+    }
+    try std.testing.expect((try decodeEmbeddingArtifactNameScratch(&scratch, alloc, chunk)) == null);
 }
 
 test "embedding artifact key round trip with zero bytes in doc key" {
@@ -3441,6 +3485,15 @@ test "artifact name view resolves direct and derived streams without allocation"
     const decoded = (try artifactNameAlloc(alloc, binary)).?;
     defer alloc.free(decoded);
     try std.testing.expectEqualStrings("vectors\x00binary", decoded);
+
+    const window = try mediaWindowKeyAlloc(alloc, chunk, 3);
+    defer alloc.free(window);
+    const child = try derivedEmbeddingArtifactKeyAlloc(alloc, window, "model");
+    defer alloc.free(child);
+    try std.testing.expectEqualStrings("document_chunks", (try artifactNameView(window)) orelse return error.MissingWindowStream);
+    try std.testing.expectEqualStrings("model", (try artifactNameView(child)) orelse return error.MissingWindowVector);
+    try std.testing.expect((try artifactNameView(window[0 .. window.len - 1])) == null);
+    try std.testing.expect((try artifactNameView(child[0 .. child.len - 1])) == null);
 }
 
 test "graph edge artifact key round trip" {

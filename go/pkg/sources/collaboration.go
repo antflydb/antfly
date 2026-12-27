@@ -408,6 +408,11 @@ func (c *CollaborationConnector) Enumerate(ctx context.Context, r Request) (Inve
 			inv.Objects[i].SourceKind = ProviderGoogleWorkspace
 			inv.Objects[i].Metadata["resource"] = "drive"
 			if config.Attachments {
+				// Content can change after an extractor upgrade even when Drive's
+				// pinned version is unchanged. Include that in inventory comparison.
+				if isDrivePDF(inv.Objects[i]) {
+					inv.Objects[i].Metadata["extraction_selection"] = c.hydrationSelection(r)
+				}
 				inv.Objects[i].Metadata["native_size"] = inv.Objects[i].Size
 				inv.Objects[i].Metadata["size_is_upper_bound"] = true
 				inv.Objects[i].Size = maxImportSourceObjectBytes
@@ -635,9 +640,10 @@ func (c *CollaborationConnector) materialItems(ctx context.Context, r Request, c
 				metadata["calendar_uids"] = calendarInvitationUIDs(data)
 			}
 			text := data
+			var diagnosticItem Item
 			var err error
 			if !c.NativeAttachments {
-				text, err = extract(ctx, file.Name, file.MIME, data)
+				text, err = extract(diagnosticItem.captureOmittedPDFPages(ctx), file.Name, file.MIME, data)
 			}
 			if err != nil {
 				return nil, fmt.Errorf("attachment %s: %w", file.Name, err)
@@ -671,6 +677,7 @@ func (c *CollaborationConnector) materialItems(ctx context.Context, r Request, c
 			attachmentRef := ref
 			attachmentRef.Attachment = file.ID
 			input := makeInput(attachmentRef, text, meta)
+			input.OmittedPDFPages = diagnosticItem.OmittedPDFPages
 			input.Filename = file.Name
 			if file.CanonicalURL != "" {
 				input.URL = file.CanonicalURL

@@ -315,6 +315,8 @@ pub const NativeProjectionBuildSource = struct {
 
 pub const WriteProfile = struct {
     bulk_build_store_ns: u64 = 0,
+    appended_run_count: u64 = 0,
+    appended_run_rows: u64 = 0,
     bulk_build_tree_ns: u64 = 0,
     bulk_spool_partition_bytes: u64 = 0,
     bulk_spool_partition_read_bytes: u64 = 0,
@@ -472,6 +474,10 @@ pub const BatchVectorLookup = struct {
 };
 
 pub const BatchInsertOptions = struct {
+    append_replay_subtree: bool = false,
+    /// A replay that promises stable placement must not decide whether to
+    /// reconstruct split coordinates based on availability of a clean prefix.
+    exact_split_routing: bool = false,
     /// Share one authoritative transformed leaf matrix between centroid and
     /// payload refresh on eager batch deletes. Does not defer either refresh.
     reuse_delete_vectors: bool = false,
@@ -878,24 +884,30 @@ pub fn cacheMetadata(self: anytype, vector_id: u64, metadata: []const u8) ![]con
 }
 
 pub fn acquireSearchScratch(self: anytype) !ScratchHandle {
+    return acquireSearchScratchForConfig(self, &self.metadata);
+}
+
+pub fn acquireSearchScratchForConfig(self: anytype, geometry: anytype) !ScratchHandle {
     lockAtomic(&self.scratch_mu);
     if (self.cached_scratch) |scratch| {
         self.cached_scratch = null;
+        if (comptime @hasDecl(@TypeOf(self.*), "noteIdleScratch")) self.noteIdleScratch(false, scratch.bytes());
         self.scratch_mu.unlock();
         return .{ .scratch = scratch, .from_cache = true, .accounted_bytes = scratch.bytes() };
     }
     const Index = @TypeOf(self.*);
     if (comptime @hasField(Index, "cached_search_scratches")) {
         if (self.cached_search_scratches.pop()) |scratch| {
+            if (comptime @hasDecl(Index, "noteIdleScratch")) self.noteIdleScratch(false, scratch.bytes());
             self.scratch_mu.unlock();
             return .{ .scratch = scratch, .from_cache = true, .accounted_bytes = scratch.bytes() };
         }
     }
     self.scratch_mu.unlock();
 
-    const dims: usize = @intCast(self.metadata.dims);
-    const branching_factor: usize = @intCast(self.metadata.branching_factor);
-    const leaf_size: usize = @intCast(self.metadata.leaf_size);
+    const dims: usize = @intCast(geometry.dims);
+    const branching_factor: usize = @intCast(geometry.branching_factor);
+    const leaf_size: usize = @intCast(geometry.leaf_size);
     const initial_bytes = try SearchScratch.initialBytes(dims, branching_factor, leaf_size);
     const pre_admitted = comptime @hasDecl(Index, "admitNewSearchScratchBytes") and
         @hasDecl(Index, "releaseSearchScratchBytes");
@@ -945,9 +957,19 @@ pub fn endSearchEpoch(self: anytype) void {
 }
 
 pub fn releaseSearchScratch(self: anytype, handle: *ScratchHandle) void {
+    const capped = comptime @hasDecl(@TypeOf(self.*), "tryReserveIdleScratch");
+    const bytes = if (capped) handle.scratch.bytes() else 0;
+    if (capped and !self.tryReserveIdleScratch(bytes)) {
+        deinitReleasedSearchScratch(self, handle);
+        return;
+    }
+    var kept = false;
+    defer if (capped and !kept) self.noteIdleScratch(false, bytes);
     lockAtomic(&self.scratch_mu);
     if (self.cached_scratch == null) {
         self.cached_scratch = handle.scratch;
+        kept = true;
+        if (comptime !capped and @hasDecl(@TypeOf(self.*), "noteIdleScratch")) self.noteIdleScratch(true, handle.scratch.bytes());
         self.scratch_mu.unlock();
         return;
     }
@@ -960,6 +982,8 @@ pub fn releaseSearchScratch(self: anytype, handle: *ScratchHandle) void {
                 deinitReleasedSearchScratch(self, handle);
                 return;
             };
+            kept = true;
+            if (comptime !capped and @hasDecl(Index, "noteIdleScratch")) self.noteIdleScratch(true, handle.scratch.bytes());
             self.scratch_mu.unlock();
             return;
         }
@@ -969,14 +993,15 @@ pub fn releaseSearchScratch(self: anytype, handle: *ScratchHandle) void {
 }
 
 fn deinitReleasedSearchScratch(self: anytype, handle: *ScratchHandle) void {
-    var scratch = handle.scratch;
+    // An overflow handle can own a full query's worth of storage. Keep
+    // the charge until all its allocations have actually been freed.
+    handle.scratch.deinit(self.alloc);
     const Index = @TypeOf(self.*);
     if (comptime @hasDecl(Index, "releaseSearchScratchBytes")) {
         self.releaseSearchScratchBytes(handle.accounted_bytes);
     } else if (comptime @hasDecl(Index, "observeSearchWorkspaceBytes")) {
         self.observeSearchWorkspaceBytes(self.search_workspace_bytes_accounted -| handle.accounted_bytes);
     }
-    scratch.deinit(self.alloc);
 }
 
 pub fn transformVector(self: anytype, original: []const f32, transformed: []f32) []const f32 {

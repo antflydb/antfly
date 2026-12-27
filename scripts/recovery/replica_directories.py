@@ -1,0 +1,215 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Physical store identities shared by Raft and QuePaxa voters."""
+
+import hashlib
+import re
+from typing import NamedTuple
+
+
+_WAL_PATH = re.compile(
+    r"(?:^|/)group-[1-9][0-9]*/node-(?P<node>[1-9][0-9]*)"
+    r"(?:(?P<raft>/raft-log/state-wal)|(?:-quepaxa-epoch-(?P<epoch>[1-9][0-9]*))?"
+    r"(?:/quepaxa-wal-(?P<generation>[0-9a-f]{32}))?/wal)\Z"
+)
+
+
+def replica_wal_path(directory):
+    """Match only canonical group/node WAL locations, without normalizing staging paths."""
+    return _WAL_PATH.search(str(directory))
+
+
+_TABLE_PATH = re.compile(
+    r"(?:^|/)group-[1-9][0-9]*/(?P<table>table-db"
+    r"(?P<frozen>\.frozen-import-[0-9a-f]{64}(?:\.generation-images/[0-9a-f]{64})?"
+    r"|/frozen-archive-[0-9a-f]{64})?"
+    r"(?P<journal>/change_journal)?)\Z"
+)
+
+
+def live_table_root(path):
+    return (
+        path.name == "table-db"
+        and re.fullmatch("group-[1-9][0-9]*", path.parent.name) is not None
+    )
+
+
+def replica_table_path(directory):
+    """Classify live and historical table roles after removing exchange suffixes."""
+    normalized = re.sub(
+        r"\.restore-stage-[a-fA-F0-9]+-[a-fA-F0-9]+(?=/|\Z)", "", str(directory)
+    )
+    return normalized, _TABLE_PATH.search(normalized)
+
+
+class Directory(NamedTuple):
+    role: str
+    path: str
+    owner: str
+
+
+RAFT_CATALOG_GROUP = (1 << 63) | 1
+
+
+def mount_digest(root, generations, directories, domain):
+    digest = hashlib.sha256(domain)
+    identities = set()
+    for suffix in ("", *sorted(directories)):
+        generation = generations.get(root / suffix)
+        if not generation or not generation[1] or generation[:2] in identities:
+            raise ValueError("missing or repeated rotation directory")
+        identities.add(generation[:2])
+        digest.update(f"{suffix}\x00{generation[0]}:{generation[1]}\n".encode())
+    return digest.hexdigest()
+
+
+def raft_catalog_mount_digest(root, generations, node):
+    return mount_digest(
+        root,
+        generations,
+        [t.path for t in raft_catalog_targets(node)],
+        b"antfly/raft/metadata-mount/v1\x00",
+    )
+
+
+def raft_catalog_stores(node):
+    """Store labels differ from the shared keyring role."""
+    return dict(zip(("wal", "apply"), raft_catalog_targets(node), strict=True))
+
+
+def raft_catalog_identity(owner):
+    if not owner.startswith("antfly/metadata-raft/"):
+        return None
+    node = owner.rsplit("/", 1)[-1]
+    if re.fullmatch(r"[1-9][0-9]{0,19}", node):
+        for role, target in raft_catalog_stores(int(node)).items():
+            if target.owner == owner:
+                return role, int(node)
+    raise ValueError("invalid Raft catalog owner")
+
+
+def raft_catalog_location(store, owner):
+    """Resolve native Raft catalog pairs independently of the operator's labels."""
+    wal = replica_wal_path(store)
+    journal = (
+        wal and wal["raft"] and store.parents[2].name == f"group-{RAFT_CATALOG_GROUP}"
+    )
+    projection = store.name == "metadata-apply-store" and (
+        store.parent.name != "metadata" or owner.startswith("antfly/metadata-raft/")
+    )
+    if not journal and not projection:
+        return None
+    identity = raft_catalog_identity(owner)
+    if identity is None:
+        raise ValueError("expected Raft catalog owner")
+    role, node = identity
+    root = store.parents[3] if journal else store.parent
+    target = raft_catalog_targets(node)[0 if journal else 1]
+    if owner != target.owner or store != root / target.path:
+        raise ValueError("Raft catalog owner differs from physical role")
+    return root, role, node
+
+
+def raft_catalog_targets(node):
+    """The Raft catalog journal and projection share a ring and distinct owners."""
+    if type(node) is not int or not 0 < node < 1 << 64:
+        raise ValueError("invalid Raft catalog voter")
+    group = RAFT_CATALOG_GROUP
+    return [
+        Directory(
+            "metadata",
+            f"group-{group}/node-{node}/raft-log/state-wal",
+            f"antfly/metadata-raft/wal/v1/{group}/{node}",
+        ),
+        Directory(
+            "metadata",
+            "metadata-apply-store",
+            f"antfly/metadata-raft/apply/v1/{group}/{node}",
+        ),
+    ]
+
+
+def _validate_root(root):
+    if (
+        not isinstance(root, str)
+        or not re.fullmatch(r"[0-9a-f]{32}", root)
+        or not int(root, 16)
+    ):
+        raise ValueError("invalid data root")
+
+
+def root_projection(root):
+    _validate_root(root)
+    return Directory(
+        "data", "data-apply-store", f"antfly/data-raft/apply/v1/{root}/root"
+    )
+
+
+def transaction_sessions(root):
+    _validate_root(root)
+    return Directory(
+        "primary", "api-transaction-sessions", f"antfly/data-sessions/v1/{root}"
+    )
+
+
+def root_directories(root):
+    return [root_projection(root), transaction_sessions(root)]
+
+
+def _validate_group(group):
+    if type(group) is not int or not 0 < group < 2**64:
+        raise ValueError("invalid apply group")
+
+
+def group_projection(root, group):
+    _validate_root(root)
+    _validate_group(group)
+    return Directory(
+        "data",
+        f"data-apply-groups/group-{group}",
+        f"antfly/data-raft/apply/v1/{root}/group-{group}",
+    )
+
+
+def table_owners(backend, root, group, *, frozen=False):
+    """Mirror replica_protection.zig's backend and little-endian group binding."""
+    _validate_root(root)
+    _validate_group(group)
+    if backend not in ("raft", "quepaxa"):
+        raise ValueError("invalid consensus backend")
+    primary = hashlib.sha256(
+        b"antfly/embedded/directory-table-owner/v1\0"
+        + f"antfly/{backend}/table-root/v1/{root}".encode()
+        + group.to_bytes(8, "little")
+    ).hexdigest()
+    if frozen:
+        primary = hashlib.sha256(
+            f"antfly/{backend}/frozen-primary/v1\0".encode() + primary.encode()
+        ).hexdigest()
+    journal = hashlib.sha256(
+        f"antfly/{backend}/change-journal/v1\0".encode() + primary.encode()
+    ).hexdigest()
+    return primary, journal
+
+
+def table_directories(backend, root, group):
+    """Return both independently enrolled live stores in physical path order."""
+    primary, journal = table_owners(backend, root, group)
+    path = f"group-{group}/table-db"
+    return (
+        Directory("primary", path, primary),
+        Directory("primary", path + "/change_journal", journal),
+    )

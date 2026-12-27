@@ -74,7 +74,18 @@ fn open(a: A, path: []const u8, runtime: ?*background.BackendRuntime) !DB {
 fn bundleBytes(a: A, generation: u64, phase: policies.Publication.Phase, coupled: bool) ![]u8 {
     const version: u32 = if (coupled) 2 else 1;
     const digest = try typedDigest(a, if (coupled) after_json else before_json);
-    const record: policies.Record = .{ .id = 1, .generation = generation, .table_id = 7, .schema_version = version, .schema_digest = digest, .name = "visible", .commands = .{ .select = true }, .roles = &.{"PUBLIC"}, .using = .{ .instructions = &.{.{ .type = .{ .kind = .boolean }, .operation = .{ .literal = .{ .bool = true } } }}, .root = 0 } };
+    return encodeBundle(a, generation, phase, coupled, version, digest, null);
+}
+fn encodeBundle(
+    a: A,
+    generation: u64,
+    phase: policies.Publication.Phase,
+    coupled: bool,
+    version: u32,
+    digest: [32]u8,
+    fields: ?[]const []const u8,
+) ![]u8 {
+    const record: policies.Record = .{ .id = 1, .generation = generation, .table_id = 7, .schema_version = version, .schema_digest = digest, .name = "visible", .document_fields = fields, .commands = .{ .select = true }, .roles = &.{"PUBLIC"}, .using = .{ .instructions = &.{.{ .type = .{ .kind = .boolean }, .operation = .{ .literal = .{ .bool = true } } }}, .root = 0 } };
     return std.json.Stringify.valueAlloc(a, policies.InstallSnapshot{ .table_id = 7, .schema_version = version, .schema_digest = digest, .policy_generation = generation, .catalog_epoch = generation + 1, .phase = phase, .schema_pair = if (coupled) try pair(a) else null, .records = &.{record}, .settings = &.{} }, .{});
 }
 fn request(a: A, generation: u64, phase: policies.Publication.Phase) !policies.InstallRequest {
@@ -193,6 +204,87 @@ test "row-policy coupled schema retains real readers and recovers exact serving 
         try expectRow(a, &db, 2);
         try std.testing.expectEqual(@as(u64, 21), (try db.loadRowPolicyReceipt(2, .serving_install)).applied_index);
     }
+}
+
+test "row-policy coupled schema first document scan completes the serving receipt after cold replay" {
+    const a = std.testing.allocator;
+    var dir = try @import("../../common/test_directory.zig").TestDirectory.init("cold-document-policy");
+    defer dir.cleanup();
+    const documents =
+        \\{"version":1,"storage_mode":"document","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"string"}}}}}}
+    ;
+    {
+        var db = try open(a, dir.path(), null);
+        defer db.close();
+        try db.setSchemaJson(a, documents);
+        try db.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"id\":\"a\"}" }}, .sync_level = .write });
+        const native = db.core.schema orelse return error.MissingDocumentSchema;
+        const bytes = try schema.serializeSchema(a, native);
+        defer a.free(bytes);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(bytes, &digest, .{});
+        const owner = policies.OwnerDescriptor{ .table_id = 7, .group_id = owner_group, .shard_id = namespace.shard_id, .range_id = namespace.range_id, .schema_version = native.version, .schema_digest = digest, .range_start = "", .range_end = "" };
+        // A follower can apply the serving decision without ever receiving
+        // the catalog's receipt probe. Do not warm it with a point lookup.
+        for ([_]policies.Publication.Phase{ .pending_install, .serving_install }, 0..) |phase, i| {
+            const encoded = try encodeBundle(a, 1, phase, false, native.version, digest, &.{"id"});
+            defer a.free(encoded);
+            const install = policies.InstallRequest{ .table_id = 7, .expected_generation = 1, .expected_catalog_epoch = 2, .expected_phase = phase, .owner_group_id = owner_group, .expected_descriptor_digest = try owner.digest() };
+            _ = try db.applyReplicatedRowPolicyPublication(encoded, install, .{ .term = 3, .index = 11 + i });
+        }
+    }
+    var db = try open(a, dir.path(), null);
+    defer db.close();
+    try std.testing.expectEqual(.preparing, db.local_execution.row_policy_gate.currentPhase());
+    const signed = try token(a, 1);
+    defer a.free(signed);
+    var result = try db.scan(a, "", "", .{ .include_documents = true, .include_all_fields = true, .row_policy_principal_proof = signed, .row_policy_database = "main" });
+    defer result.deinit(a);
+    try std.testing.expectEqual(1, result.documents.len);
+    try std.testing.expectEqualStrings("a", result.documents[0].id);
+    try std.testing.expectEqual(.active, db.local_execution.row_policy_gate.currentPhase());
+    try std.testing.expectEqual(12, (try db.loadRowPolicyReceipt(1, .serving_install)).applied_index);
+    try std.testing.expectError(error.RowPolicyAuthenticationRequired, db.scan(a, "", "", .{}));
+    const stale = try token(a, 2);
+    defer a.free(stale);
+    try std.testing.expectError(error.Forbidden, db.scan(a, "", "", .{ .row_policy_principal_proof = stale, .row_policy_database = "main" }));
+}
+
+test "unacknowledged policy generations replay after a newer generation replaces the pending intent" {
+    const a = std.testing.allocator;
+    var dir = try @import("../../common/test_directory.zig").TestDirectory.init("unacked-policy-generation");
+    defer dir.cleanup();
+    const phases = [_]policies.Publication.Phase{ .pending_install, .serving_install };
+    {
+        var db = try open(a, dir.path(), null);
+        defer db.close();
+        try db.setSchemaJson(a, before_json);
+        for (1..3) |generation| {
+            for (phases, 0..) |phase, i| {
+                const encoded = try bundleBytes(a, generation, phase, false);
+                defer a.free(encoded);
+                var install = try request(a, 1, phase);
+                install.expected_generation = generation;
+                install.expected_catalog_epoch = generation + 1;
+                _ = try db.applyReplicatedRowPolicyPublication(encoded, install, .{ .term = 3, .index = generation * 2 + i });
+            }
+        }
+        _ = try db.loadRowPolicyReceipt(2, .serving_install);
+    }
+    var db = try open(a, dir.path(), null);
+    defer db.close();
+    for (phases, 0..) |phase, i| {
+        const encoded = try bundleBytes(a, 1, phase, false);
+        defer a.free(encoded);
+        const install = try request(a, 1, phase);
+        const position = @import("db.zig").OrderedApplyReceipt{ .term = 3, .index = 2 + i };
+        try std.testing.expect(try db.applyReplicatedRowPolicyPublication(encoded, install, position) == null);
+        try std.testing.expectError(error.NotFound, db.loadRowPolicyReceipt(1, phase));
+        var changed = install;
+        changed.expected_descriptor_digest[0] ^= 1;
+        try std.testing.expectError(error.InvalidRowPolicyReceipt, db.applyReplicatedRowPolicyPublication(encoded, changed, position));
+    }
+    try std.testing.expectEqual(5, (try db.loadRowPolicyReceipt(2, .serving_install)).applied_index);
 }
 
 test "row-policy coupled schema candidate survives cold open and rejects changed replay bytes" {

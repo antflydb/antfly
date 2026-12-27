@@ -100,6 +100,8 @@ pub fn point(a: A, sql: local.sql_compiler.Compiled, params: []const Json) !Plan
                     id = try key(cell);
                 } else try add(a, &doc, field, cell);
             }
+            // Let the bound SQL backend generate a scoped physical key.
+            if (id == null) return error.Forbidden;
             break :blk ins.table;
         },
         inline .update, .delete => |change, tag| blk: {

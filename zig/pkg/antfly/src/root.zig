@@ -226,6 +226,7 @@ test {
     // Explicit discovery for the metadata graph/logical contract gate.
     _ = @import("system_catalog/graph_preparation.zig");
     _ = @import("antfly_local_sources").sql_catalog.trigger_preparation;
+    _ = @import("api/dense_search_profile.zig");
     _ = @import("system_catalog/server_call.zig");
     _ = @import("system_catalog/operations.zig");
     _ = @import("vopr/index_maintenance.zig");
@@ -333,6 +334,9 @@ test {
 
     // Raft integration
     _ = raft;
+    // The catalog-host filter excludes raft/mod.zig's integration test,
+    // which would otherwise be the only reference to the managed host.
+    _ = raft.managed_host;
     _ = raft_vopr;
     _ = @import("raft/reconciler.zig");
     _ = extensions;
@@ -343,6 +347,7 @@ test {
     _ = metadata_admin;
     _ = metadata_http_routes;
     _ = metadata_http_server;
+    _ = @import("metadata/node_operations.zig");
     _ = metadata_http_client;
     _ = metadata_service;
     _ = metadata_server;

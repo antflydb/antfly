@@ -20,6 +20,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -29,15 +30,33 @@ import (
 	"strings"
 	"time"
 
+	"github.com/antflydb/antfly/go/pkg/sdk/tenantstatus"
 	jsonv2 "github.com/go-json-experiment/json"
 )
 
 const TenantGatewayHeader = "X-Antfly-Tenant-Gateway"
+const TenantRankedSQLHeader = tenantstatus.RankedSQLHeader
+const TenantWriterHeader = "X-Antfly-Tenant-Writer"
+const TenantPlacementHeader = "X-Antfly-Tenant-Placement"
 const TenantPrincipalHeader = "X-Antfly-Trusted-Principal"
+
+// TenantRankedSQLState is a status observation. Each snapshot checks the voters again.
+type TenantRankedSQLState = tenantstatus.RankedSQLState
+
+const (
+	TenantRankedSQLUnknown = tenantstatus.RankedSQLUnknown
+	TenantRankedSQLPending = tenantstatus.RankedSQLPending
+	TenantRankedSQLReady   = tenantstatus.RankedSQLReady
+)
 
 // TenantGatewayCapabilities describes the active profile on a single ingress.
 // A controller must check every serving ingress after a rollout.
 type TenantGatewayCapabilities struct {
+	RankedSQL TenantRankedSQLState `json:"-"`
+	// WriterVersion zero describes a legacy ingress without migration support.
+	WriterVersion uint8 `json:"-"`
+	// PlacementRevision acknowledges loaded intent. Moving replicas may still be in progress.
+	PlacementRevision  string `json:"-"`
 	Version            int    `json:"version"`
 	GrantsTableID      uint64 `json:"grants_table_id"`
 	GrantEpoch         uint64 `json:"grant_epoch"`
@@ -57,7 +76,27 @@ func ParseTenantGatewayCapabilities(h http.Header) (TenantGatewayCapabilities, e
 	if len(values) != 1 || len(values[0]) > 1024 || jsonv2.Unmarshal([]byte(values[0]), &result) != nil || result.Version != 1 {
 		return TenantGatewayCapabilities{}, errors.New("unsupported tenant gateway contract")
 	}
+	ranked, err := tenantstatus.ParseRankedSQL(h)
+	if err != nil {
+		return TenantGatewayCapabilities{}, err
+	}
+	result.RankedSQL = ranked
+	if writers := h.Values(TenantWriterHeader); len(writers) != 0 {
+		if len(writers) != 1 || writers[0] != "1" {
+			return TenantGatewayCapabilities{}, errors.New("unsupported tenant writer protocol")
+		}
+		result.WriterVersion = 1
+	}
 	var fields map[string]json.RawMessage
+	if revisions := h.Values(TenantPlacementHeader); len(revisions) != 0 {
+		if len(revisions) != 1 || len(revisions[0]) != 64 || strings.ToLower(revisions[0]) != revisions[0] {
+			return TenantGatewayCapabilities{}, errors.New("invalid tenant placement revision")
+		}
+		if _, err := hex.DecodeString(revisions[0]); err != nil {
+			return TenantGatewayCapabilities{}, errors.New("invalid tenant placement revision")
+		}
+		result.PlacementRevision = revisions[0]
+	}
 	if err := json.Unmarshal([]byte(values[0]), &fields); err != nil {
 		return TenantGatewayCapabilities{}, err
 	}

@@ -30,7 +30,9 @@ pub const ModelSource = union(enum) {
 /// Model-aware source fields may contain plain media locators. Keep this
 /// recognition shared with offline backup inspection; parsing never fetches.
 pub fn isRemoteModelLocator(value: []const u8) bool {
-    return std.ascii.startsWithIgnoreCase(value, "https://") or std.ascii.startsWithIgnoreCase(value, "http://") or std.ascii.startsWithIgnoreCase(value, "s3://") or std.ascii.startsWithIgnoreCase(value, "gs://");
+    for ([_][]const u8{ "https://", "http://", "s3://", "gs://", "az://", "abfss://" }) |scheme|
+        if (std.ascii.startsWithIgnoreCase(value, scheme)) return true;
+    return false;
 }
 
 pub fn modelSourceFromValue(field: std.json.Value) !ModelSource {
@@ -573,6 +575,13 @@ fn base64EncodeAlloc(alloc: Allocator, bytes: []const u8) ![]u8 {
     const out = try alloc.alloc(u8, size);
     _ = std.base64.standard.Encoder.encode(out, bytes);
     return out;
+}
+
+test "model aware media locators cover every fetchable object store" {
+    for ([_][]const u8{ "https://h/a.wav", "s3://b/a.wav", "gs://b/a.wav", "az://box/a.wav", "ABFSS://box@acct.dfs.core.windows.net/a.wav" }) |uri|
+        try std.testing.expect(isRemoteModelLocator(uri));
+    for ([_][]const u8{ "az: a note", "blazing az://box/a.wav", "plain text" }) |text|
+        try std.testing.expect(!isRemoteModelLocator(text));
 }
 
 test "artifact text resolves canonical selector through stored source field" {

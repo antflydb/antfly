@@ -170,6 +170,57 @@ pub fn addIndexToTableIndexesJsonWithIo(
     return try @import("antfly_local_sources").storage_db_resolver_curation.retainRetiredMetadata(alloc, current_indexes_json, out.items);
 }
 
+/// Compute a replacement catalog definition from a single snapshot. Callers
+/// must compare and swap the original definition before sending the control.
+pub fn prepareGraphMetricControl(
+    a: std.mem.Allocator,
+    indexes_json: []const u8,
+    index_name: []const u8,
+    metric_name: []const u8,
+    paused: bool,
+) !struct { indexes_json: []u8, decision: db_mod.types.GraphMetricControl } {
+    var root = try std.json.parseFromSliceLeaky(std.json.Value, a, indexes_json, .{});
+    if (root != .object) return error.InvalidTableIndexMetadata;
+    const index = root.object.getPtr(index_name) orelse return error.IndexNotFound;
+    if (index.* != .object) return error.IndexNotFound;
+    const kind = index.object.get("type") orelse return error.IndexNotFound;
+    if (kind != .string or !std.mem.eql(u8, kind.string, "graph")) return error.IndexNotFound;
+    const metrics = index.object.get("metrics") orelse return error.MetricNotReady;
+    if (metrics != .object) return error.InvalidTableIndexMetadata;
+    const metric = metrics.object.get(metric_name) orelse return error.MetricNotReady;
+    if (metric != .object) return error.MetricNotReady;
+    if (metric.object.get("enabled")) |enabled| if (enabled != .bool or !enabled.bool) return error.MetricNotReady;
+    const generation = (try indexRuntimeIdentity(a, index_name, index.*) orelse return error.TableGenerationChanged).incarnation;
+    const field = coverage_policy_mod.metric_controls_field;
+    var controls = index.object.get(field) orelse std.json.Value{ .object = .empty };
+    if (controls != .object) return error.InvalidTableIndexMetadata;
+    var latest: u64 = 0;
+    for (controls.object.values()) |value| {
+        const previous = try std.json.parseFromValueLeaky(db_mod.types.GraphMetricControl, a, value, .{});
+        latest = @max(latest, previous.revision);
+    }
+    const decision: db_mod.types.GraphMetricControl = .{ .incarnation = generation, .revision = try std.math.add(u64, latest, 1), .paused = paused };
+    const encoded = try std.json.Stringify.valueAlloc(a, decision, .{});
+    try controls.object.put(a, metric_name, try std.json.parseFromSliceLeaky(std.json.Value, a, encoded, .{}));
+    try index.object.put(a, field, controls);
+    return .{ .indexes_json = try std.json.Stringify.valueAlloc(a, root, .{}), .decision = decision };
+}
+
+// A same-generation DDL retry cannot reset maintenance state or reuse its
+// revision for a different decision. Replacements get a new incarnation.
+fn reuseIndexIncarnation(alloc: std.mem.Allocator, current: std.json.Value, requested: std.json.Value, generation: u64) ![]u8 {
+    const field = coverage_policy_mod.metric_controls_field;
+    const controls = current.object.get(field) orelse return coverage_policy_mod.withIncarnationAlloc(alloc, requested, generation);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Validate the caller's public fields before attaching trusted state.
+    const encoded = try coverage_policy_mod.withIncarnationAlloc(a, requested, generation);
+    var retained = try std.json.parseFromSliceLeaky(std.json.Value, a, encoded, .{});
+    try retained.object.put(a, field, controls);
+    return std.json.Stringify.valueAlloc(alloc, retained, .{});
+}
+
 fn storedIndexConfigForMutationAlloc(
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -189,7 +240,7 @@ fn storedIndexConfigForMutationAlloc(
             defer alloc.free(next);
             if (try @import("antfly_local_sources").api_index_metadata.isDagPromotion(alloc, old, next)) {
                 const generation = coverage_policy_mod.incarnation(current) orelse internal_keys.derivedCoverageGeneration(old);
-                return coverage_policy_mod.withIncarnationAlloc(alloc, requested, generation);
+                return reuseIndexIncarnation(alloc, current, requested, generation);
             }
         }
         if (coverage_policy_mod.incarnation(current)) |current_incarnation| {
@@ -199,7 +250,7 @@ fn storedIndexConfigForMutationAlloc(
             else
                 equivalentDerivedOutputConfig(alloc, index_name, current, requested);
             if (output_match) {
-                return try coverage_policy_mod.withIncarnationAlloc(alloc, requested, current_incarnation);
+                return try reuseIndexIncarnation(alloc, current, requested, current_incarnation);
             }
         }
     }
@@ -1447,7 +1498,7 @@ fn appendIndexStatusWithIdentity(
     try out.append(alloc, '}');
 }
 
-fn configuredArtifactSourceNames(index_name: []const u8, config: std.json.Value, index_type: ApiIndexType, buffer: *[64][]const u8) []const []const u8 {
+pub fn configuredArtifactSourceNames(index_name: []const u8, config: std.json.Value, index_type: ApiIndexType, buffer: *[64][]const u8) []const []const u8 {
     if (config != .object) return &.{};
     var count: usize = 0;
     if (config.object.get("sources")) |sources| if (sources == .array) {
@@ -1630,6 +1681,7 @@ fn appendPublicIndexConfig(
     var it = config.object.iterator();
     while (it.next()) |entry| {
         if (std.mem.eql(u8, entry.key_ptr.*, "name") or
+            std.mem.eql(u8, entry.key_ptr.*, coverage_policy_mod.metric_controls_field) or
             std.mem.eql(u8, entry.key_ptr.*, coverage_policy_mod.incarnation_field) or
             std.mem.eql(u8, entry.key_ptr.*, coverage_policy_mod.legacy_coverage_incarnation_field)) continue;
         if (single_full_text_artifact != null and std.mem.eql(u8, entry.key_ptr.*, "artifact_name")) continue;
@@ -2376,6 +2428,7 @@ const AggregatedIndexStatus = struct {
     // All observed physical consumers retain their own checkpoint fence;
     // shard-wide producer telemetry cannot establish this proof.
     scoped_checkpoint_complete: bool = true,
+    full_text_admission_blocked: bool = false,
     catch_up_active: bool = false,
     catch_up_phase: db_mod.types.DenseCatchUpStats.Phase = .idle,
     catch_up_applied_sequence: u64 = 0,
@@ -2990,8 +3043,9 @@ fn aggregateIndexStatusIndexed(
                 aggregate.embedding_activity.merge(runtime.group_id, item.embedding_activity);
             }
         }
+        aggregate.full_text_admission_blocked = aggregate.full_text_admission_blocked or fullTextAdmissionBlocked(public_item);
         aggregate.scoped_checkpoint_complete = aggregate.scoped_checkpoint_complete and
-            std.mem.eql(u8, public_item.projection_checkpoint_status, "clean");
+            consumerCheckpointComplete(public_item);
         aggregate.replay_applied_sequence += public_item.replay_applied_sequence;
         aggregate.replay_target_sequence += public_item.replay_target_sequence;
         for (public_item.source_replay) |source| accumulateSourceReplayStatus(&aggregate, source);
@@ -3123,11 +3177,22 @@ fn coverageIdentityMatches(item: anytype, expected_generation: u64, expected_con
     return true;
 }
 
+fn fullTextAdmissionBlocked(item: anytype) bool {
+    const Item = @TypeOf(item);
+    if (@hasField(Item, "full_text_admission_blocked")) return item.full_text_admission_blocked;
+    return @hasField(Item, "index_lifecycle_work_class") and item.kind == .full_text and
+        item.index_lifecycle_work_class == .initial_build and !item.serving_snapshot_ready;
+}
+
 /// Physical checkpoint completion is independent of materialization counts
 /// and producer telemetry. Aggregates carry the conjunction of their shards.
 fn consumerCheckpointComplete(item: anytype) bool {
     const Item = @TypeOf(item);
     if (@hasField(Item, "projection_checkpoint_status") and !std.mem.eql(u8, item.projection_checkpoint_status, "clean")) return false;
+    // Initial materialization deliberately has no public repair status.
+    // Only the resident admission bit can distinguish a published checkpoint
+    // retained during receipt replay from a gated catalog generation.
+    if (fullTextAdmissionBlocked(item)) return false;
     if (@hasField(Item, "scoped_checkpoint_complete") and !item.scoped_checkpoint_complete) return false;
     return true;
 }
@@ -4685,7 +4750,7 @@ fn appendIndexReadinessStatus(
     // revoke an already admitted immutable snapshot. Load/repair failures have
     // their own active-generation fence; enrichment uses the exact serving
     // snapshot proof so threshold waits can still consume published results.
-    const full_text_serviceable = index_type == .full_text and
+    const full_text_serviceable = index_type == .full_text and !fullTextAdmissionBlocked(item) and
         (active_generation_serviceable or
             (observation.observation_available and consumerCheckpointComplete(item) and
                 !repair_blocks_queryable));
@@ -4702,7 +4767,7 @@ fn appendIndexReadinessStatus(
     const coverage_pending = index_type == .embeddings and embeddings_coverage_policy != .external and
         !source_coverage_complete;
     const sources_complete = observation.sources_complete;
-    const stale_generation_serviceable = active_generation_serviceable and incarnation_current and
+    const stale_generation_serviceable = active_generation_serviceable and incarnation_current and !fullTextAdmissionBlocked(item) and
         if (@hasField(Item, "repair_observation_count") and @hasField(Item, "expected_group_count"))
             item.expected_group_count > 0 and item.repair_observation_count == item.expected_group_count
         else
@@ -5478,6 +5543,44 @@ fn consumerTests() type {
                     try appendSingleIndexRuntimeStatus(a, &encoded, .full_text, item, 1, .strict, false, 7, 41, .{}, null, null, null, .{}, metadata, true);
                     try ant_json.testing.expectSubsetJsonText(a, "{\"milestones\":{\"queryable\":{\"reached\":true},\"complete\":{\"reached\":false}},\"sources\":[{\"artifact\":\"pages\",\"complete\":false}]}", encoded.items);
                 }
+            }
+            // Receipt replay and the first catalog build share the scheduler.
+            // Only the resident search gate can distinguish their serving states.
+            var replay = item;
+            replay.backfill_active = true;
+            replay.index_lifecycle_work_class = .initial_build;
+            replay.source_replay = &.{};
+            for ([_]bool{ false, true }) |admitted| {
+                replay.serving_snapshot_ready = admitted;
+                encoded.clearRetainingCapacity();
+                try appendSingleIndexRuntimeStatus(a, &encoded, .full_text, replay, 1, .strict, false, 7, 41, .{}, null, null, null, .{}, metadata, true);
+                try ant_json.testing.expectSubsetJsonText(a, if (admitted)
+                    \\{"milestones":{"queryable":{"reached":true},"complete":{"reached":false}}}
+                else
+                    \\{"milestones":{"queryable":{"reached":false,"blockers":["publication"]},"complete":{"reached":false}}}
+                , encoded.items);
+                var left = [_]db_mod.types.DBIndexStats{replay};
+                var right = [_]db_mod.types.DBIndexStats{item};
+                const runtimes = [_]runtime_status.LocalTableRuntimeStatus{
+                    .{ .group_id = 1, .metadata = metadata, .stats = .{ .index_count = 1, .indexes = &left } },
+                    .{ .group_id = 2, .metadata = metadata, .stats = .{ .index_count = 1, .indexes = &right } },
+                };
+                const aggregate = aggregateIndexStatusIndexed(&runtimes, "text", &.{ 1, 2 }, 7, 41, null) orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqual(admitted, consumerCheckpointComplete(aggregate));
+
+                // A serviceable shadow repair on another shard cannot
+                // override an initial generation still closed here.
+                right[0].index_lifecycle_work_class = .repair;
+                right[0].index_repair_status = .rebuilding;
+                right[0].index_repair_active_generation_serviceable = true;
+                const mixed = aggregateIndexStatusIndexed(&runtimes, "text", &.{ 1, 2 }, 7, 41, null) orelse return error.TestUnexpectedResult;
+                encoded.clearRetainingCapacity();
+                try appendSingleIndexRuntimeStatus(a, &encoded, .full_text, mixed, 2, .strict, false, 7, 41, .{}, null, null, null, .{}, null, true);
+                try ant_json.testing.expectSubsetJsonText(a, if (admitted)
+                    \\{"milestones":{"queryable":{"reached":true}}}
+                else
+                    \\{"milestones":{"queryable":{"reached":false}}}
+                , encoded.items);
             }
             // Even a failed producer supervisor cannot revoke a readable
             // full-text checkpoint. It does keep source completion failed.
@@ -11794,6 +11897,30 @@ fn consumerTests() type {
             const shard_b_runtime = shard_status.get("8").?.object.get("graph_metric_runtime").?.object;
             try std.testing.expectEqualStrings("coordinator", shard_a_runtime.get("role").?.string);
             try std.testing.expectEqualStrings("worker_pool", shard_b_runtime.get("role").?.string);
+        }
+
+        test "graph metric catalog controls preserve revisions across index retries" {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const original =
+                \\{"g":{"type":"graph","_index_incarnation":17,"metrics":{"rank":{"kind":"pagerank"}}}}
+            ;
+            const paused = try prepareGraphMetricControl(a, original, "g", "rank", true);
+            try std.testing.expectEqual(@as(u64, 17), paused.decision.incarnation);
+            try std.testing.expectEqual(@as(u64, 1), paused.decision.revision);
+            const previous = try std.json.parseFromSliceLeaky(std.json.Value, a, paused.indexes_json, .{});
+            var requested = (try std.json.parseFromSliceLeaky(std.json.Value, a, original, .{})).object.get("g").?;
+            _ = requested.object.orderedRemove(coverage_policy_mod.incarnation_field);
+            const current = previous.object.get("g").?;
+            const retried = try reuseIndexIncarnation(a, current, requested, 17);
+            try requested.object.put(a, coverage_policy_mod.metric_controls_field, .{ .object = .empty });
+            try std.testing.expectError(error.InvalidIndexConfig, reuseIndexIncarnation(a, current, requested, 17));
+            const definition = try std.fmt.allocPrint(a, "{{\"g\":{s}}}", .{retried});
+            const resumed = try prepareGraphMetricControl(a, definition, "g", "rank", false);
+            try std.testing.expectEqual(@as(u64, 2), resumed.decision.revision);
+            try std.testing.expect(!resumed.decision.paused);
+            try std.testing.expectError(error.MetricNotReady, prepareGraphMetricControl(a, definition, "g", "absent", true));
         }
 
         test "graph metric status encoder exposes active build pages" {

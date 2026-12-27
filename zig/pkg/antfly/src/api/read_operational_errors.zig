@@ -14,9 +14,28 @@
 // limitations under the License.
 
 //! Shared read availability classification without importing execution owners.
+const std = @import("std");
 /// Normalize known read-transport failures before they cross a compiled
 /// boundary. Reads have no ambiguous mutation outcome; unavailable peers must
 /// not become an unknown runtime defect or a successful empty/partial result.
+/// Transport failures attributable to an endpoint. A request deadline,
+/// cancellation, local admission failure, or an HTTP reply is not such proof.
+pub fn isReadEndpointFailure(err: anyerror) bool {
+    return switch (err) {
+        error.ConnectionRefused,
+        error.ConnectionFailed,
+        error.ConnectionReset,
+        error.ConnectionResetByPeer,
+        error.ConnectionAborted,
+        error.ConnectionClosed,
+        error.BrokenPipe,
+        error.HostUnreachable,
+        error.NetworkUnreachable,
+        => true,
+        else => false,
+    };
+}
+
 pub fn normalizeDistributedReadTransportError(err: anyerror) anyerror {
     return switch (err) {
         // Local request/watchdog admission is also an availability outcome.
@@ -31,6 +50,7 @@ pub fn normalizeDistributedReadTransportError(err: anyerror) anyerror {
         error.ConnectionRefused,
         error.ConnectionResetByPeer,
         error.ConnectionClosed,
+        error.UpstreamResponseTruncated,
         error.ConnectionAborted,
         error.ConnectionTimeout,
         error.ConnectionTimedOut,
@@ -62,7 +82,29 @@ pub fn normalizeDistributedQueryOperationalError(err: anyerror) anyerror {
         error.GroupLeaderUnavailable,
         error.LeaderUnavailable,
         error.ReadIndexTimeout,
+        error.ReadUnavailable,
         => error.DistributedQueryUnavailable,
         else => err,
     };
+}
+
+test "truncated upstream reads are unavailable while invalid responses remain errors" {
+    try std.testing.expectEqual(error.StorageReadTemporarilyUnavailable, normalizeDistributedReadTransportError(error.UpstreamResponseTruncated));
+    try std.testing.expectEqual(error.DistributedQueryUnavailable, normalizeDistributedQueryOperationalError(error.UpstreamResponseTruncated));
+    try std.testing.expectEqual(error.InvalidResponse, normalizeDistributedReadTransportError(error.InvalidResponse));
+}
+
+test "peer routing only penalizes endpoint transport failures" {
+    try std.testing.expect(isReadEndpointFailure(error.ConnectionRefused));
+    try std.testing.expect(isReadEndpointFailure(error.ConnectionResetByPeer));
+    for ([_]anyerror{
+        error.ConcurrencyUnavailable,
+        error.StorageReadTemporarilyUnavailable,
+        error.ReadIndexTimeout,
+        error.Canceled,
+        error.Timeout,
+        error.InvalidResponse,
+    }) |err| {
+        try std.testing.expect(!isReadEndpointFailure(err));
+    }
 }

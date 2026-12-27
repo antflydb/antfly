@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Apply checked SQL and graph operation hooks after oapi-codegen. Fail closed if an
+// Apply checked transport hooks after oapi-codegen. Fail closed if an
 // upstream generator changes the expected functions instead of silently
 // dropping transport safety from regenerated clients.
 package main
@@ -32,7 +32,8 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
-	for _, change := range []struct{ function, from, to string }{
+	type hook struct{ function, from, to string }
+	changes := []hook{
 		{`func \(c \*Client\) PollSQLNotificationsWithBody\(`, "return c.Client.Do(req)", "return executeSQLNotificationRequest(c.Client, req)"},
 		{`func \(c \*Client\) PollSQLNotifications\(`, "return c.Client.Do(req)", "return executeSQLNotificationRequest(c.Client, req)"},
 		{`func NewPollSQLNotificationsRequest\(`, "json.Marshal(body)", "marshalSQLRequest(body)"},
@@ -69,16 +70,31 @@ func main() {
 		{`func ParseExecutePreparedSQLResponse\(`, "io.ReadAll(rsp.Body)", "readSQLResponseBody(rsp.Body)"},
 		{`func \(c \*Client\) ClosePreparedSQL\(`, "return c.Client.Do(req)", "return executeSQLRequest(c.Client, req)"},
 		{`func ParseClosePreparedSQLResponse\(`, "io.ReadAll(rsp.Body)", "readSQLResponseBody(rsp.Body)"},
+	}
+	// Protect raw WithBody calls as well as typed requests. Missing or renamed
+	// methods must fail generation just like the SQL and graph hooks.
+	for _, name := range []string{
+		"Backup", "BackupWithBody", "BackupTable", "BackupTableWithBody",
+		"BackupNamespaceTable", "BackupNamespaceTableWithBody", "ListBackups",
+		"Restore", "RestoreWithBody", "RestoreTable", "RestoreTableWithBody",
+		"RestoreNamespaceTable", "RestoreNamespaceTableWithBody",
+		"ListRestoreJobs", "GetRestoreJob", "CancelRestoreJob",
 	} {
+		changes = append(changes, hook{
+			`func \(c \*Client\) ` + name + `\(`,
+			"return c.Client.Do(req)", "return DoBackupRequest(c.Client, req)",
+		})
+	}
+	for _, change := range changes {
 		re := regexp.MustCompile(`(?s)` + change.function + `.*?\n}`)
 		matches := re.FindAllIndex(source, -1)
 		if len(matches) != 1 {
-			panic(fmt.Sprintf("SQL generator hook matched %d functions: %s", len(matches), change.function))
+			panic(fmt.Sprintf("SDK generator hook matched %d functions: %s", len(matches), change.function))
 		}
 		start, end := matches[0][0], matches[0][1]
 		function := source[start:end]
 		if bytes.Count(function, []byte(change.from)) != 1 {
-			panic("SQL generator hook no longer matches: " + change.function)
+			panic("SDK generator hook no longer matches: " + change.function)
 		}
 		replacement := bytes.Replace(function, []byte(change.from), []byte(change.to), 1)
 		updated := append([]byte{}, source[:start]...)

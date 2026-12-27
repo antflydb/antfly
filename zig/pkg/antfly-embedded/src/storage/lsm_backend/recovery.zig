@@ -124,10 +124,11 @@ pub fn openInto(comptime BackendType: type, backend: *BackendType, allocator: Al
     if (@hasDecl(BackendType, "acquireRootWriterLock")) {
         try backend.acquireRootWriterLock();
     }
-    if (@hasDecl(BackendType, "prepareWalOperationLockFile")) {
-        try backend.prepareWalOperationLockFile();
-    }
-
+    if (!options.read_only and @hasDecl(BackendType, "prepareWalOperationLockFile")) try backend.prepareWalOperationLockFile();
+    if (@hasDecl(BackendType, "admitWalProtection")) try backend.admitWalProtection();
+    // Sealed read-only cuts have no mutable WAL and must retain their exact
+    // captured inventory. Admission distinguishes them from live journals.
+    if (options.read_only and @hasDecl(BackendType, "prepareWalOperationLockFile")) try backend.prepareWalOperationLockFile();
     cleanupRecoveredRunFiles(BackendType, backend, "before_manifest", true);
 
     const loaded_manifest = blk: {
@@ -138,7 +139,7 @@ pub fn openInto(comptime BackendType: type, backend: *BackendType, allocator: Al
             for (loaded_runs.items) |*run| run.deinit(allocator);
             loaded_runs.deinit(allocator);
         }
-        const loaded = try repository_mod.loadManifestWithRecoveryState(
+        const loaded = try repository_mod.loadManifestWithProtection(
             backend.storage.?,
             allocator,
             backend.root_dir.?,
@@ -147,7 +148,11 @@ pub fn openInto(comptime BackendType: type, backend: *BackendType, allocator: Al
             &loaded_runs,
             &backend.obsolete_paths,
             if (@hasField(BackendType, "recovered_manifest")) &backend.recovered_manifest else null,
+            if (@hasField(@TypeOf(backend.options), "wal_protection")) backend.options.wal_protection else null,
         );
+        if (!loaded and @hasField(@TypeOf(backend.options), "wal_protection")) {
+            if (backend.options.wal_protection) |scope| if (scope.runs != null) return error.LsmManifestMissing;
+        }
         try compaction_mod.appendOwnedRuns(&backend.runs, allocator, &loaded_runs);
         break :blk loaded;
     };
@@ -178,6 +183,10 @@ pub fn openInto(comptime BackendType: type, backend: *BackendType, allocator: Al
                 );
                 return err;
             };
+            if (@import("run_reads.zig").view(backend)) |reads| {
+                var file = try repository_mod.ProtectedRunFile.openPath(backend.storage.?, allocator, path, run.id, reads.protection);
+                file.deinit();
+            }
             repository_mod.validateManifestRunPhysicalSize(run.size_bytes, physical_size) catch |err| {
                 std.log.warn(
                     "lsm backend open rejected mismatched manifest run root={s} run_id={} path={s} manifest_bytes={} physical_bytes={} err={}",
@@ -212,12 +221,22 @@ pub fn openInto(comptime BackendType: type, backend: *BackendType, allocator: Al
         const locked = runtime_mod.lockBackend(BackendType, backend);
         defer runtime_mod.unlockBackend(BackendType, backend, locked);
 
+        // Replay can flush and publish a journal edit. Its predecessor must
+        // be the recovered checkpoint and valid suffix, before any WAL runs
+        // enter the live directory. This also trims a torn tail before append.
+        if (loaded_manifest and @hasDecl(BackendType, "mountRunDirectory")) try backend.mountRunDirectory();
+
         if (@hasDecl(BackendType, "replayWalIntoMutable")) {
             if (debug_open) std.log.info("lsm backend open wal replay begin root={s}", .{backend.root_dir.?});
             const phase_start = beginOpenPhase(BackendType, backend, .replaying_wal);
             defer finishOpenPhase(BackendType, backend, .replaying_wal, phase_start);
             try backend.replayWalIntoMutable();
             recordOpenReplayComplete(BackendType, backend);
+            if (@hasDecl(BackendType, "cleanupInterruptedWalControls")) {
+                backend.cleanupInterruptedWalControls() catch |err| {
+                    std.log.warn("lsm backend open skipped WAL control cleanup root={?s} err={}", .{ backend.root_dir, err });
+                };
+            }
             if (platform.env.getenvBool("ANTFLY_DB_OPEN_PROFILE")) {
                 std.log.info("lsm_open_stage root={s} phase=wal_replay_complete at_ns={d}", .{ backend.root_dir.?, platform.time.monotonicNs() });
             }
@@ -236,9 +255,7 @@ pub fn openInto(comptime BackendType: type, backend: *BackendType, allocator: Al
         defer finishOpenPhase(BackendType, backend, .mounting_runs, phase_start);
         if (comptime @TypeOf(backend.runs) != @import("run_store.zig").Store) compaction_mod.sortRuns(backend.runs.items);
         if (@hasDecl(BackendType, "registerOpenManifestRunRefs")) try backend.registerOpenManifestRunRefs();
-        // Build cold metadata before publishing the opened backend. Subsequent
-        // writes maintain this root incrementally, including before first read.
-        if (@hasDecl(BackendType, "mountRunDirectory")) try backend.mountRunDirectory();
+        if (!loaded_manifest and @hasDecl(BackendType, "mountRunDirectory")) try backend.mountRunDirectory();
         if (loaded_manifest and @hasDecl(BackendType, "cleanupOrphanedRunFilesForManifest")) {
             if (backend.cleanupOrphanedRunFilesForManifest()) |orphan_stats| {
                 if (orphan_stats.cleaned()) {
@@ -412,6 +429,8 @@ fn cleanup(comptime BackendType: type, backend: *BackendType, finalize_deferred:
     if (@hasDecl(BackendType, "releaseRootLockState")) {
         backend.releaseRootLockState();
     }
+    if (@hasField(BackendType, "protected_run_reads")) if (backend.protected_run_reads) |view| backend.allocator.destroy(view);
+    if (@hasDecl(BackendType, "releaseDirectoryKey")) backend.releaseDirectoryKey();
     if (@hasField(BackendType, "storage_owner") and
         (!@hasField(BackendType, "native_storage_owner_transferred") or !backend.native_storage_owner_transferred))
     {

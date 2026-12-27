@@ -375,10 +375,25 @@ pub const PreparedPublication = struct {
         // Namespace and catalog are stable under the owner fence. The native
         // writer validates the captured source digests/incarnations and lease
         // inside its live transaction, preserving unrelated primary commits.
+        if (batch.local_chunks != null) {
+            if (guards.len != 1 or guards[0].local_chunks == null) return error.InvalidGeneratedSourceGuard;
+            try self.guardDocument(database, guards[0].local_chunks.?.source.doc_key);
+        }
         const result = database.publishPreparedGeneratedBatch(batch, promotions, deletes, guards, fence) catch |err| switch (err) {
             error.EnrichmentSourceChanged, error.EnrichmentLeaseFenceLost => return error.EnrichmentWaitCanceled,
             else => return err,
         };
+        if (batch.local_chunks != null and database != self.snapshot_database) {
+            // This commit also replaced primary rows. Rebind the detached
+            // reader before a dependent producer runs, even on a turn with
+            // no separate coverage write.
+            const snapshot = self.snapshot_root.owned_lite_backend.?.native_docstore.?;
+            const writer = self.owner.current.?.owned_lite_backend.?.native_docstore.?;
+            if (snapshot.tryAdoptPublication(writer))
+                self.snapshot_database.core.store.observeExternalReplayCommit(result.sequence)
+            else
+                self.refreshSnapshotCheckpoint(result.sequence);
+        }
         self.owner.notifyMutation();
         return result;
     }
@@ -396,7 +411,7 @@ pub const PreparedPublication = struct {
         // abandon an in-flight preparation while this fence is held.
         _ = try self.current();
         try @import("entity_sink.zig").upsertBatch(self.owner.current.?, allocator, entries);
-        self.refreshSnapshotCheckpoint();
+        self.refreshSnapshotCheckpoint(null);
         self.owner.notifyMutation();
     }
 
@@ -409,7 +424,7 @@ pub const PreparedPublication = struct {
         fn release(ptr: *anyopaque) void {
             const held: *@This() = @ptrCast(@alignCast(ptr));
             const p = held.publication;
-            p.refreshSnapshotCheckpoint();
+            p.refreshSnapshotCheckpoint(null);
             MaintenanceHoldSites.record(&p.owner.publication_stats.maintenance_hold_sites.generated_store, held.held_from);
             // Matches the `Owner.enterMaintenanceWriter` admission `acquireStore`
             // took below -- see that call site's own doc comment.
@@ -439,12 +454,12 @@ pub const PreparedPublication = struct {
         return true;
     }
 
-    fn refreshSnapshotCheckpoint(self: *@This()) void {
+    fn refreshSnapshotCheckpoint(self: *@This(), replay_sequence: ?u64) void {
         const snapshot = self.snapshot_root.owned_lite_backend.?.native_docstore.?;
         // Opening the live coordinator can add immutable-reader leases.
         // Rebind primary reads after publication, but remember any changed
         // LSM inputs: adopting a header must never erase that evidence.
-        var latest = native.NativeFile.openWithIo(alloc, h.handleLockIo(), self.owner.path, .{ .read_only = true, .internal_reader = true }) catch null;
+        var latest = native.NativeFile.openWithIo(alloc, h.handleLockIo(), self.owner.path, .{ .mounted_file_key = self.owner.options.mounted_file_key, .read_only = true, .internal_reader = true }) catch null;
         if (latest) |*file| {
             defer file.close();
             if (file.sameDataFile(&snapshot.file)) {
@@ -454,7 +469,10 @@ pub const PreparedPublication = struct {
                 }
                 snapshot.refreshIndexPublicationCheckpoint(file.header) catch {
                     self.index_inputs_changed.store(true, .release);
+                    return;
                 };
+                // Never expose a replay watermark beyond the adopted root.
+                if (replay_sequence) |sequence| self.snapshot_database.core.store.observeExternalReplayCommit(sequence);
                 if (self.owner.current) |live_root| snapshot.file.inheritAllocatorVerification(&live_root.owned_lite_backend.?.native_docstore.?.file) catch {};
             } else self.index_inputs_changed.store(true, .release);
         } else self.index_inputs_changed.store(true, .release);
@@ -588,8 +606,7 @@ pub const PreparedPublication = struct {
         const sequence = try apply(request, database);
         // The physical header alone does not update the detached DocStore's
         // committed/reserved sequence caches. Only mirror successful commits.
-        self.refreshSnapshotCheckpoint();
-        self.snapshot_database.core.store.observeExternalReplayCommit(sequence);
+        self.refreshSnapshotCheckpoint(sequence);
         self.owner.notifyMutation();
         // A changed index input cancels subsequent detached index work, not
         // this already committed primary record. Report its durable success.
@@ -1988,7 +2005,7 @@ pub const WriterLane = struct {
                 hook.notify(hook.ptr);
             }
         };
-        var held = native.fairWriterLockWithIo(alloc, io, owner.path_lock_io.io(), owner.path, deadline) catch |err| {
+        var held = native.fairWriterLockWithCredential(alloc, io, owner.path_lock_io.io(), owner.path, deadline, .forMounted(owner.options.mounted_file_key)) catch |err| {
             self.cancelCheckout();
             return err;
         };
@@ -2454,6 +2471,7 @@ pub const Owner = struct {
     options: api.LiteResolvedOpenOptions,
     owned_ttl_owner_id: ?[]u8 = null,
     owned_models_dir: ?[]u8 = null,
+    owned_file_key: ?*native.FileKey = null,
     owned_inference_connections_json: ?[]u8 = null,
     gate: *PathGate,
     /// WS3 writer lane: see `WriterLane`'s doc comment. One per Owner (one
@@ -2860,6 +2878,7 @@ pub const Owner = struct {
                 }
             }
             var recovered_probe = try native.NativeFile.openWithIo(alloc, h.handleLockIo(), self.path, .{
+                .mounted_file_key = self.options.mounted_file_key,
                 .read_only = true,
                 .internal_reader = true,
                 .redo_recovery_base = self.redo_recovery_cursor,
@@ -3008,6 +3027,7 @@ pub const Owner = struct {
         defer if (retained_turn) self.releaseMaintenanceTurnAssumeLocked();
         if (self.options.profile == .native and self.options.open_mode == .writer) {
             certified = try native.NativeFile.openWithIo(alloc, h.handleLockIo(), self.path, .{
+                .mounted_file_key = self.options.mounted_file_key,
                 .read_only = true,
                 .internal_reader = true,
                 .redo_recovery_base = options.redo_recovery_base,
@@ -3129,6 +3149,7 @@ pub const Owner = struct {
     /// every owner's full graph walk after allocator-only housekeeping.
     fn unindexedRuntimeOpen(self: *Owner, tip: *native.NativeFile) !bool {
         var backend = try h.lite_backend.Handle.open(alloc, self.path, .{
+            .mounted_file_key = self.options.mounted_file_key,
             .read_only = true,
             .externally_locked = true,
             .io = h.handleLockIo(),
@@ -3825,7 +3846,7 @@ pub const Owner = struct {
                 return error.FileBusy;
             },
             .fresh => blk: {
-                var fresh = native.tryFairWriterLockWithIo(alloc, h.handleLockIo(), self.path) catch |err| {
+                var fresh = native.tryFairWriterLockWithCredential(alloc, h.handleLockIo(), self.path, .forMounted(self.options.mounted_file_key)) catch |err| {
                     self.writer_lane.cancelCheckout();
                     return err;
                 };
@@ -4025,7 +4046,7 @@ pub const Owner = struct {
         errdefer maintenance_store.writer_held_by_maintenance.store(false, .release);
         // The hold starts here: admission checks and rebases run under it.
         const held_from = nowNs();
-        var probe = try native.NativeFile.openWithIo(alloc, h.handleLockIo(), self.path, .{ .read_only = true, .internal_reader = true });
+        var probe = try native.NativeFile.openWithIo(alloc, h.handleLockIo(), self.path, .{ .mounted_file_key = self.options.mounted_file_key, .read_only = true, .internal_reader = true });
         defer probe.close();
         const file = &root.owned_lite_backend.?.native_docstore.?.file;
         if (!probe.sameDataFile(file)) return error.EnrichmentWaitCanceled;
@@ -4050,7 +4071,7 @@ pub const Owner = struct {
             // Validation can itself commit under this lease (runtime refresh,
             // SQL recovery, immutable-reader leases), so the probe above may
             // be stale. Compare and rebase against the header it produced.
-            var latest = try native.NativeFile.openWithIo(alloc, h.handleLockIo(), self.path, .{ .read_only = true, .internal_reader = true });
+            var latest = try native.NativeFile.openWithIo(alloc, h.handleLockIo(), self.path, .{ .mounted_file_key = self.options.mounted_file_key, .read_only = true, .internal_reader = true });
             defer latest.close();
             if (!latest.sameDataFile(file)) return error.EnrichmentWaitCanceled;
             // Replayed redo commits leave the index catalog root in place.
@@ -4217,7 +4238,7 @@ pub const Owner = struct {
         var certified: ?native.NativeFile = null;
         defer if (certified) |*donor| donor.close();
         if (need_database and file.header.indexed_reclamation) {
-            certified = try native.NativeFile.openWithIo(alloc, h.handleLockIo(), self.path, .{ .read_only = true, .internal_reader = true });
+            certified = try native.NativeFile.openWithIo(alloc, h.handleLockIo(), self.path, .{ .mounted_file_key = self.options.mounted_file_key, .read_only = true, .internal_reader = true });
             certified.?.allocator_cancel_token = &self.verification_cancel;
             certified.?.allocator_certificate_on_commit = true;
             if (self.maintenance_snapshot) |old| if (old.maintenance_references == 0 and old.allocator_verification_references == 0) {
@@ -4240,6 +4261,7 @@ pub const Owner = struct {
             // Reclamation needs the physical store, never a DB/catalog/provider
             // runtime. Keep this cheap owner across idle polls of the same tip.
             var backend = try h.lite_backend.Handle.open(alloc, self.path, .{
+                .mounted_file_key = self.options.mounted_file_key,
                 .externally_locked = true,
                 .no_sync = options.no_sync,
                 .io = h.handleLockIo(),
@@ -4331,7 +4353,7 @@ pub const Owner = struct {
         const held_from = nowNs();
         defer MaintenanceHoldSites.record(&self.publication_stats.maintenance_hold_sites.idle_adopt, held_from);
         defer lease.close();
-        var probe = try native.NativeFile.openWithIo(alloc, h.handleLockIo(), self.path, .{ .read_only = true, .internal_reader = true });
+        var probe = try native.NativeFile.openWithIo(alloc, h.handleLockIo(), self.path, .{ .mounted_file_key = self.options.mounted_file_key, .read_only = true, .internal_reader = true });
         defer probe.close();
         if (!std.meta.eql(probe.header, maintenance.file.header) or
             !probe.sameDataFile(&store.file) or
@@ -5172,7 +5194,7 @@ pub const Owner = struct {
             // redo-only commit advances the whole header on every commit
             // without ever touching the free map) must still be the one
             // on disk.
-            var probe = try native.NativeFile.openWithIo(alloc, io, self.path, .{ .read_only = true, .internal_reader = true });
+            var probe = try native.NativeFile.openWithIo(alloc, io, self.path, .{ .mounted_file_key = self.options.mounted_file_key, .read_only = true, .internal_reader = true });
             defer probe.close();
             if (std.meta.eql(native.NativeFile.allocatorProofIdentity(file.header), native.NativeFile.allocatorProofIdentity(probe.header)) and
                 file.sameDataFile(&probe))
@@ -5194,7 +5216,12 @@ pub const Owner = struct {
             foreground.allocator_verification_references -= 1;
             self.collectRetired();
         }
-        const reader = try file.captureAllocatorVerificationSnapshot(&self.verification_cancel);
+        const reader = try file.tryCaptureAllocatorVerificationSnapshot(&self.verification_cancel) orelse {
+            // Foreground admission refreshes the owner and checks capacity
+            // again. An unbounded writer can append without reusing pages.
+            if (connection != null) return;
+            return error.EnrichmentWaitCanceled;
+        };
         self.allocator_verification_started = true;
         std.debug.assert(!self.allocator_verification_active);
         self.allocator_verification_active = true;
@@ -5245,7 +5272,7 @@ pub const Owner = struct {
         // writer lease during the detached proof. Background turns stay
         // nonblocking and yield to that writer instead of consuming its budget.
         lease.* = if (connection) |caller| try caller.acquirePathLeaseAssumeLocked(skip_lane_wait) else self.withReadRegistrationBatch(try self.tryWriterLeaseAssumeLocked());
-        var probe = try native.NativeFile.openWithIo(alloc, io, self.path, .{ .read_only = true, .internal_reader = true });
+        var probe = try native.NativeFile.openWithIo(alloc, io, self.path, .{ .mounted_file_key = self.options.mounted_file_key, .read_only = true, .internal_reader = true });
         defer probe.close();
         if (self.current) |current| {
             // A foreground publication may have failed while the walk ran.
@@ -5301,7 +5328,7 @@ pub const Owner = struct {
             var proof_bytes: u64 = 0;
             var can_prove_current = false;
             {
-                var tip = try native.NativeFile.openWithIo(alloc, io, self.path, .{ .read_only = true, .internal_reader = true });
+                var tip = try native.NativeFile.openWithIo(alloc, io, self.path, .{ .mounted_file_key = self.options.mounted_file_key, .read_only = true, .internal_reader = true });
                 defer tip.close();
                 // Revision-3 files cannot carry this certificate. Their
                 // conversion belongs to maintenance, never shutdown.
@@ -5459,6 +5486,10 @@ pub const Owner = struct {
         self.deinitMaintenanceSchedules();
         self.reader_coordinator.release();
         if (self.owned_ttl_owner_id) |id| alloc.free(id);
+        if (self.owned_file_key) |key| {
+            key.deinit();
+            alloc.destroy(key);
+        }
         if (self.owned_models_dir) |directory| alloc.free(directory);
         if (self.owned_inference_connections_json) |json| {
             @memset(json, 0);
@@ -5473,6 +5504,13 @@ pub const Owner = struct {
 fn compatible(a: api.LiteResolvedOpenOptions, b: api.LiteResolvedOpenOptions) bool {
     var left = a;
     var right = b;
+    if (left.mounted_file_key) |key| {
+        const other = right.mounted_file_key orelse return false;
+        if (!std.mem.eql(u8, &key.file_id, &other.file_id) or
+            !std.crypto.timing_safe.eql(@TypeOf(key.key), key.key, other.key)) return false;
+        left.mounted_file_key = null;
+        right.mounted_file_key = null;
+    }
     // This controls an individual caller's admission deadline, not storage.
     left.busy_timeout_ms = 0;
     right.busy_timeout_ms = 0;
@@ -5674,7 +5712,7 @@ pub const Connection = struct {
                     hook.notify(hook.ptr);
                 }
             };
-            var lease = native.fairWriterLockWithIo(alloc, io, self.owner.path_lock_io.io(), self.path, deadline) catch |err| {
+            var lease = native.fairWriterLockWithCredential(alloc, io, self.owner.path_lock_io.io(), self.path, deadline, .forMounted(self.owner.options.mounted_file_key)) catch |err| {
                 if (err == error.FileBusy) stats.recordBusy(@intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds - started)));
                 return err;
             };
@@ -6087,6 +6125,11 @@ pub fn open(path: []const u8, options: api.LiteResolvedOpenOptions, create: bool
     // Own string options before opening a generation: its lazy table opens
     // retain these settings after the caller's options buffer disappears.
     var resolved_options = options;
+    var mounted = if (options.file_key_provider != null) try alloc.create(native.FileKey) else null;
+    defer if (mounted) |key| {
+        key.deinit();
+        alloc.destroy(key);
+    };
     var ttl_owner_id: ?[]u8 = null;
     if (options.ttl_cleanup) |ttl| {
         ttl_owner_id = try alloc.dupe(u8, ttl.owner_id);
@@ -6117,7 +6160,9 @@ pub fn open(path: []const u8, options: api.LiteResolvedOpenOptions, create: bool
         var resolved = resolved_options;
         resolved.externally_locked = true;
         initial = try callOnOpenStack(null, api.openLiteHandleAllocWithRuntime, .{ alloc, path, resolved, true, h.handleLockIo(), null });
-        try initial.?.owned_lite_backend.?.native_docstore.?.file.releaseWriterOwnership();
+        const created = &initial.?.owned_lite_backend.?.native_docstore.?.file;
+        if (mounted) |key| key.* = (created.page_cipher orelse return error.LiteFileKeyRequired).*;
+        try created.releaseWriterOwnership();
         // Marks this instance subject to the `active_writer` backstop
         // (native.zig's `publishCheckpoint`/inode_lock.zig's own doc
         // comment): this becomes `owner.current` below, the Owner's own
@@ -6127,8 +6172,11 @@ pub fn open(path: []const u8, options: api.LiteResolvedOpenOptions, create: bool
         const probe = try std.Io.Dir.cwd().openFile(h.handleLockIo(), path, .{
             .mode = if (h.liteOpenModeCanWrite(options.open_mode)) .read_write else .read_only,
         });
-        probe.close(h.handleLockIo());
+        defer probe.close(h.handleLockIo());
+        if (try native.authenticateOpenFile(alloc, h.handleLockIo(), probe, options.file_key_provider)) |key| mounted.?.* = key;
     }
+    resolved_options.file_key_provider = null;
+    resolved_options.mounted_file_key = mounted;
     const canonical = try native.realPathAlloc(alloc, h.handleLockIo(), path);
     defer alloc.free(canonical);
     const gate = try retainGate(canonical);
@@ -6141,7 +6189,7 @@ pub fn open(path: []const u8, options: api.LiteResolvedOpenOptions, create: bool
     const wrapper = try alloc.create(h.Handle);
     errdefer alloc.destroy(wrapper);
     const existing = for (gate.owners.items) |owner| {
-        if (compatible(owner.options, options)) break owner;
+        if (compatible(owner.options, resolved_options)) break owner;
     } else null;
     const owner = existing orelse try alloc.create(Owner);
     errdefer if (existing == null) alloc.destroy(owner);
@@ -6149,7 +6197,7 @@ pub fn open(path: []const u8, options: api.LiteResolvedOpenOptions, create: bool
         // Runtime snapshots may close out of order or before this owner. Keep
         // the process signal owner alive until this executor has joined too.
         @import("io_lifetime.zig").acquire();
-        owner.* = .{ .path = gate.path, .gate = gate, .options = resolved_options, .current = initial, .owned_ttl_owner_id = ttl_owner_id, .owned_models_dir = models_dir, .owned_inference_connections_json = inference_connections_json, .path_lock_io = std.Io.Threaded.init(alloc, .{ .async_limit = .nothing, .concurrent_limit = .limited(2) }) };
+        owner.* = .{ .path = gate.path, .gate = gate, .options = resolved_options, .current = initial, .owned_ttl_owner_id = ttl_owner_id, .owned_file_key = mounted, .owned_models_dir = models_dir, .owned_inference_connections_json = inference_connections_json, .path_lock_io = std.Io.Threaded.init(alloc, .{ .async_limit = .nothing, .concurrent_limit = .limited(2) }) };
         if (initial) |root| {
             root.lite_refresh_adoption_epoch = root.owned_lite_backend.?.native_docstore.?.file.adoptionEpoch();
             root.lite_runtime_sequence = root.owned_lite_backend.?.native_docstore.?.file.committedSequence();
@@ -6176,7 +6224,7 @@ pub fn open(path: []const u8, options: api.LiteResolvedOpenOptions, create: bool
         if (!create) {
             if (!h.liteOpenModeCanWrite(options.open_mode)) gate.mutex.dropRetained();
             const attempt = if (h.liteOpenModeCanWrite(options.open_mode))
-                (if (gate.mutex.takeRetained()) |kept| kept else native.tryFairWriterLockWithIo(alloc, io, gate.path))
+                (if (gate.mutex.takeRetained()) |kept| kept else native.tryFairWriterLockWithCredential(alloc, io, gate.path, .forMounted(owner.options.mounted_file_key)))
             else
                 native.lockReaderPathWithIo(alloc, io, gate.path);
             if (attempt) |held| {
@@ -6215,6 +6263,7 @@ pub fn open(path: []const u8, options: api.LiteResolvedOpenOptions, create: bool
     initial = null;
     if (existing == null) {
         ttl_owner_id = null;
+        mounted = null;
         models_dir = null;
         inference_connections_json = null;
     }
@@ -8353,6 +8402,83 @@ test "issue1015 issue1431 warm SQL retains the incremental allocator digest" {
         try std.testing.expect(root.owned_lite_backend.?.native_docstore.?.file.ledger == ledger);
         try std.testing.expect(ledger.digestWork() - before < 1000);
     }
+}
+
+test "capi native allocator proof chunk publication makes members visible within the detached turn" {
+    if (h.builtin.single_threaded or h.builtin.os.tag == .freestanding) return error.SkipZigTest;
+    var fixture = try AdmissionFollowupFixture.init("chunk-publication", 1000, .batch);
+    defer fixture.deinit();
+    try std.testing.expectEqual(h.capi.ErrorCode.ok, fixture.call(.batch));
+    const owner = fixture.connection.owner;
+    const root = capture: {
+        var lease = try fixture.connection.acquire();
+        defer {
+            lease.close();
+            fixture.connection.gate.mutex.unlock(h.handleLockIo());
+        }
+        break :capture try owner.refreshMaintenanceSnapshot(owner.current.?, true);
+    };
+    try std.testing.expect(root != owner.current.?);
+    const db = &root.db;
+    if (db.enrichment_runtime == null) try db.reconfigureEnrichmentRuntimePaused(.{ .enable_without_producers = true });
+    const runtime = db.enrichment_runtime.?;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var catalog = try PublicationCatalog.capture(a, root, db);
+    defer catalog.deinit();
+    var source_read = try db.core.store.runtime_store.beginRead();
+    defer source_read.abort();
+    var publication: PreparedPublication = .{
+        .owner = owner,
+        .name = "default",
+        .identity = db.core.identity_namespace,
+        .incarnation = db.root_incarnation,
+        .catalog = &catalog,
+        .index_prefix = "unused/",
+        .snapshot_root = root,
+        .snapshot_database = db,
+        .source_read = &source_read,
+        .root_catalog_read = &source_read,
+        .relational_rows = false,
+    };
+    root.maintenance_owner = owner;
+    root.maintenance_publication = &publication;
+    defer {
+        root.maintenance_publication = null;
+        root.maintenance_owner = null;
+    }
+    const doc = "accepted";
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(try source_read.get(try keys.documentKeyAlloc(a, doc)), &digest, .{});
+    const key = try keys.chunkArtifactKeyAlloc(a, doc, "chunks", 0);
+    const payload = "{\"text\":\"word\"}";
+    const before = db.core.store.lastReplaySequence(0);
+    const result = try PreparedPublication.commit(&publication, .{
+        .changed_artifact_keys = &.{key},
+        .local_chunks = &.{ .writes = &.{.{ .key = key, .value = payload }}, .deletes = &.{}, .text_keys = &.{} },
+    }, &.{}, &.{}, &.{.{
+        .key = doc,
+        .expected_digest = digest,
+        .local_chunks = &.{ .runtime = runtime, .source = .{ .doc_key = doc, .digest = digest, .catalog_generation = runtime.index_manager.writePlanGeneration() } },
+    }}, null);
+    try std.testing.expect(result.sequence > before);
+    // No coverage or heartbeat write intervenes before the next consumer.
+    try std.testing.expectEqualStrings(payload, try owner.current.?.db.core.store.get(a, key));
+    try std.testing.expectEqualStrings(payload, try db.core.store.get(a, key));
+    try std.testing.expectEqual(result.sequence, db.core.store.lastReplaySequence(0));
+    try std.testing.expectError(error.NotFound, source_read.get(key));
+
+    // A refused rebind leaves the watermark on the last readable root.
+    const snapshot = root.owned_lite_backend.?.native_docstore.?;
+    const writer = owner.current.?.owned_lite_backend.?.native_docstore.?;
+    try std.testing.expect(snapshot.tryAdoptPublication(writer));
+    snapshot.secret_store_uncertain = true;
+    defer snapshot.secret_store_uncertain = false;
+    try std.testing.expect(!snapshot.tryAdoptPublication(writer));
+    publication.refreshSnapshotCheckpoint(result.sequence + 1);
+    try std.testing.expect(publication.index_inputs_changed.load(.acquire));
+    try std.testing.expectEqual(result.sequence, db.core.store.lastReplaySequence(0));
 }
 
 test "capi native allocator proof issue1362 storage publication fences a named table without opening its indexes" {

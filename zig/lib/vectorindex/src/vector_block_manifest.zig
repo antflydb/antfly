@@ -29,6 +29,9 @@ const magic: [8]u8 = .{ 'A', 'F', 'V', 'B', 'M', 'A', 'N', 0 };
 // All native vector formats in this PR are unreleased: write and read one layout.
 const version: u16 = 6;
 const header_size: usize = 72;
+// Older readers reject this as an unknown score precision. Clean manifests
+// retain their existing wire representation.
+const rebuild_bit: u32 = 1 << 31;
 const segment_size: usize = 40;
 const coverage_size: usize = 32;
 const footer_size: usize = 12;
@@ -92,6 +95,7 @@ pub const Manifest = struct {
     segments: []const Segment,
     coverages: []const Coverage = &.{},
     score_precision: ScorePrecision = .authoritative_float32,
+    requires_primary_rebuild: bool = false,
     sealed_wals: wal_extents.Set = .{},
 
     pub fn hasPhysicalBase(self: Manifest) bool {
@@ -119,7 +123,7 @@ pub const Manifest = struct {
         writeU32(out[52..56], self.shard_count);
         writeU32(out[56..60], @intCast(self.segments.len));
         writeU32(out[60..64], @intCast(self.coverages.len));
-        writeU32(out[64..68], @backingInt(self.score_precision));
+        writeU32(out[64..68], @as(u32, @backingInt(self.score_precision)) | (if (self.requires_primary_rebuild) rebuild_bit else 0));
         writeU32(out[68..72], Crc32.hash(out[0..68]));
         var pos = header_size;
         for (self.sealed_wals.slice()) |extent| {
@@ -215,6 +219,16 @@ pub const Decoded = struct {
 };
 
 pub fn decodeAlloc(alloc: Allocator, bytes: []const u8) !Decoded {
+    var decoded = try decodeForRepairAlloc(alloc, bytes);
+    if (decoded.manifest.requires_primary_rebuild) {
+        decoded.deinit(alloc);
+        return error.VectorBlockPrimaryRebuildRequired;
+    }
+    return decoded;
+}
+
+/// Only the primary snapshot builder may consume a fenced manifest.
+pub fn decodeForRepairAlloc(alloc: Allocator, bytes: []const u8) !Decoded {
     if (bytes.len < header_size + footer_size or !std.mem.eql(u8, bytes[0..8], &magic)) return error.InvalidVectorBlockManifest;
     if (readU16(bytes[8..10]) != version) return error.UnsupportedVectorBlockManifestVersion;
     const extent_count = readU16(bytes[10..12]);
@@ -274,7 +288,8 @@ pub fn decodeAlloc(alloc: Allocator, bytes: []const u8) !Decoded {
         .segments = segments,
         .coverages = coverages,
         .sealed_wals = sealed_wals,
-        .score_precision = std.enums.fromInt(ScorePrecision, readU32(bytes[64..68])) orelse
+        .requires_primary_rebuild = readU32(bytes[64..68]) & rebuild_bit != 0,
+        .score_precision = std.enums.fromInt(ScorePrecision, readU32(bytes[64..68]) & ~rebuild_bit) orelse
             return error.UnsupportedVectorBlockScorePrecision,
     };
     try manifest.validate();

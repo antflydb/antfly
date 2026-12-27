@@ -227,7 +227,10 @@ pub const ChunkGeneration = struct {
     retired_through: ?u32 = null,
 };
 pub const Command = struct {
-    mode: enum { activate, publish, baseline, validate_inputs, census, complete_streams, reconcile_units, append_chunks, prune_chunks } = .publish,
+    /// Null for ordinary work. Zero selects all review reasons.
+    extraction_review_mask: ?u8 = null,
+    extraction_digest_only: bool = false,
+    mode: enum { activate, publish, baseline, validate_inputs, census, complete_streams, reconcile_units, append_chunks, prune_chunks, request_extraction } = .publish,
     producer_kind: enum { index, enrichment, resolver, graph, promotion } = .index,
     namespace: Namespace,
     authority_epoch: u64,
@@ -251,6 +254,17 @@ pub const Command = struct {
     census: ?CensusPage = null,
     completion: ?CompletionPage = null,
     chunk_generation: ?ChunkGeneration = null,
+
+    pub fn planAuthority(self: Command) Authority {
+        return .{ .namespace = self.namespace, .epoch = self.authority_epoch, .catalog_digest = self.catalog_digest };
+    }
+
+    pub fn requiresLocalPlan(self: Command) bool {
+        return switch (self.mode) {
+            .census, .complete_streams, .reconcile_units => true,
+            else => false,
+        };
+    }
 
     /// Dependencies participate in the immutable read set but do not earn a
     /// producer receipt. Only documents owning an authored output (including
@@ -279,6 +293,11 @@ pub const Command = struct {
         var hash = std.crypto.hash.Blake3.init(.{});
         hash.update("antfly-artifact-publication-v1\x00");
         bytes(&hash, @tagName(self.mode));
+        if (self.extraction_digest_only) hash.update("extraction-page-digests-v1\x00");
+        if (self.extraction_review_mask) |mask| {
+            hash.update("extraction-review-v1\x00");
+            hash.update(&.{mask});
+        }
         bytes(&hash, @tagName(self.producer_kind));
         hash.update(&self.namespace);
         number(&hash, self.authority_epoch);
@@ -407,6 +426,8 @@ pub const Command = struct {
     /// Structural validation is shared by proposal and apply. Family-specific
     /// codecs and catalog consumer authorization are checked by the owner too.
     pub fn validate(self: Command, alloc: std.mem.Allocator) !void {
+        if (self.extraction_digest_only and self.extraction_review_mask != null) return error.InvalidBatchRequest;
+        if ((self.extraction_review_mask != null or self.extraction_digest_only) and (self.mode != .request_extraction or self.mutation_preconditions.len != 2)) return error.InvalidBatchRequest;
         if (self.execution_identity != null) {
             // Index vectors bind the deployed model revision; enrichment
             // assets built from context sources bind the rendered context.
@@ -461,7 +482,12 @@ pub const Command = struct {
             if (self.mode == .append_chunks and self.mutations.len > 128) return error.InvalidBatchRequest;
             if (self.mode == .prune_chunks and self.mutations.len != 0) return error.InvalidBatchRequest;
         }
-        if (self.mode != .publish and self.mode != .append_chunks and self.mode != .prune_chunks) {
+        if (self.mode == .request_extraction) {
+            if (self.producer_kind != .enrichment or self.producer_scope_key.len != 0 or
+                self.producer_generation != self.authority_epoch or !std.mem.eql(u8, self.producer_name, self.producer_artifact_name) or
+                self.sources.len != 1 or !self.sources[0].exists or self.artifact_sources.len != 1 or
+                (self.mutation_preconditions.len != 0 and self.mutation_preconditions.len != 2) or self.mutations.len != 0) return error.InvalidBatchRequest;
+        } else if (self.mode != .publish and self.mode != .append_chunks and self.mode != .prune_chunks) {
             if (self.producer_kind != .index) return error.InvalidBatchRequest;
             if (self.producer_scope_key.len != 0) return error.InvalidBatchRequest;
             if (self.mutation_preconditions.len != 0) return error.InvalidBatchRequest;
@@ -471,7 +497,7 @@ pub const Command = struct {
         }
         if ((self.producer_generation == 0 and self.producer_kind != .resolver) or
             self.producer_name.len == 0 or self.producer_artifact_name.len == 0 or self.sources.len == 0 or
-            self.sources.len > max_source_documents or (self.mutations.len == 0 and self.mode != .prune_chunks and self.mode != .append_chunks) or
+            self.sources.len > max_source_documents or (self.mutations.len == 0 and self.mode != .prune_chunks and self.mode != .append_chunks and self.mode != .request_extraction) or
             self.artifact_sources.len > max_source_documents or self.mutation_preconditions.len > max_source_documents - self.artifact_sources.len or
             self.mutations.len > max_mutations or
             std.mem.allEqual(u8, &self.namespace, 0) or
@@ -848,7 +874,7 @@ pub fn stageArtifactTombstoneRevision(txn: anytype, namespace: Namespace, artifa
 }
 
 pub fn guardedArtifactKey(key_bytes: []const u8) bool {
-    return guardedOutputKey(key_bytes) or @import("artifact_seed_chunks.zig").isScalarSeedKey(key_bytes);
+    return guardedOutputKey(key_bytes) or keys.isAssetReprocessReceiptKey(key_bytes) or @import("artifact_seed_chunks.zig").isScalarSeedKey(key_bytes);
 }
 
 pub fn guardedOutputKey(key_bytes: []const u8) bool {
@@ -903,6 +929,20 @@ test "ordered artifact inventory generation heads are read guards not generic mu
     try std.testing.expect(!guardedArtifactKey(malformed));
 }
 
+/// Exclude mutable retry diagnostics, but bind the ordered command even
+/// when a restored replica reuses a sequence and target generation.
+pub fn guardDigest(key_bytes: []const u8, value: []const u8) !Digest {
+    var result: Digest = undefined;
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    if (keys.isAssetReprocessReceiptKey(key_bytes)) {
+        const intent = @import("artifact_reprocess_intent.zig");
+        hash.update(try intent.receiptIdentity(value));
+        if (intent.orderedDigest(value)) |digest| hash.update(&digest);
+    } else hash.update(value);
+    hash.final(&result);
+    return result;
+}
+
 pub fn validateArtifactSources(alloc: std.mem.Allocator, txn: anytype, namespace: Namespace, sources: []const Source, artifact_sources: []const ArtifactSource) !void {
     return validateArtifactSourcesWithBudget(alloc, txn, namespace, sources, artifact_sources, null);
 }
@@ -922,8 +962,7 @@ pub fn validateArtifactSourcesWithBudget(alloc: std.mem.Allocator, txn: anytype,
         if (raw) |value| {
             const expected = source.content_digest orelse return error.EnrichmentSourceChanged;
             if (budget) |limit| try limit.consume(.bytes, value.len);
-            var actual: Digest = undefined;
-            std.crypto.hash.sha2.Sha256.hash(value, &actual, .{});
+            const actual = try guardDigest(source.key, value);
             if (!std.mem.eql(u8, &expected, &actual)) return error.EnrichmentSourceChanged;
         } else if (source.content_digest != null) return error.EnrichmentSourceChanged;
     }
@@ -1280,6 +1319,8 @@ pub fn validateRequest(alloc: std.mem.Allocator, request: anytype) !void {
     const defaults: @TypeOf(request) = .{};
     inline for (@typeInfo(@TypeOf(request)).@"struct".field_names, @typeInfo(@TypeOf(request)).@"struct".field_types) |reflected_name, field_type| {
         if (comptime std.mem.eql(u8, reflected_name, "document_version_scheme")) continue;
+        if (comptime std.mem.eql(u8, reflected_name, "bind_context_artifact_output") or
+            std.mem.eql(u8, reflected_name, "record_context_artifact_audience")) continue;
         if (comptime !std.mem.eql(u8, reflected_name, "artifact_publication") and
             !std.mem.eql(u8, reflected_name, "sync_level") and !std.mem.eql(u8, reflected_name, "timestamp"))
         {
@@ -1401,15 +1442,17 @@ pub const Dispatcher = struct {
         return applied;
     }
 
+    fn enqueueOwned(self: Dispatcher, namespace: Namespace, command: []const u8, token: *const WorkToken) !DispatchReceipt {
+        const enqueue = self.enqueue_owned_status orelse return error.ArtifactPublicationPending;
+        var receipt: DispatchReceipt = .{};
+        errdefer receipt.release();
+        try @import("kernel_error_identity").statusToError(enqueue(self.ptr, &namespace, command.ptr, command.len, token, &receipt));
+        return receipt;
+    }
+
     pub fn submitTracked(self: Dispatcher, namespace: Namespace, command: []const u8) !DispatchReceipt {
-        if (self.work_token) |*token| {
-            const enqueue = self.enqueue_owned_status orelse return error.ArtifactPublicationPending;
-            var receipt: DispatchReceipt = .{};
-            errdefer receipt.release();
-            @import("kernel_error_identity").statusToError(enqueue(self.ptr, &namespace, command.ptr, command.len, token, &receipt)) catch |err|
-                return submissionError(err);
-            return receipt;
-        }
+        if (self.work_token) |*token|
+            return self.enqueueOwned(namespace, command, token) catch |err| return submissionError(err);
         const enqueue = self.enqueue_tracked_status orelse {
             try self.submit(namespace, command);
             return .{};
@@ -1422,6 +1465,12 @@ pub const Dispatcher = struct {
     }
 
     pub fn enqueueCommand(self: Dispatcher, namespace: Namespace, command: []const u8) !void {
+        // Forgoing receipt observation must never drop the producer fence.
+        if (self.work_token) |*token| {
+            var receipt = try self.enqueueOwned(namespace, command, token);
+            receipt.release();
+            return;
+        }
         if (self.enqueue_status) |enqueue|
             return @import("kernel_error_identity").statusToError(enqueue(self.ptr, &namespace, command.ptr, command.len));
         const enqueue = self.enqueue orelse return error.ArtifactCatalogDrift;
@@ -1475,6 +1524,42 @@ test "ordered artifact inventory producer dispatch backpressure is not terminal 
     try std.testing.expectError(error.InvalidBatchRequest, dispatcher.submit(@splat(1), "bounded command"));
 }
 
+test "ordered artifact inventory producer dispatch preserves authority without a receipt" {
+    const Harness = struct {
+        owner: WorkToken = @splat(1),
+        accepted: usize = 0,
+        released: usize = 0,
+        fn release(ctx: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.released += 1;
+        }
+        fn owned(ptr: *anyopaque, _: *const Namespace, _: [*]const u8, _: usize, token: *const WorkToken, receipt: *DispatchReceipt) callconv(.c) owner_abi.Status {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            receipt.* = .{ .ctx = ptr, .release_fn = release };
+            if (!std.mem.eql(u8, &self.owner, token)) return .not_leader;
+            self.accepted += 1;
+            return .ok;
+        }
+        fn unowned(_: *anyopaque, _: Namespace, _: []const u8) !void {
+            return error.TestUnexpectedResult;
+        }
+    };
+    var harness: Harness = .{};
+    var dispatcher: Dispatcher = .{ .ptr = &harness, .work_token = harness.owner, .enqueue = Harness.unowned };
+    try std.testing.expectError(error.ArtifactPublicationPending, dispatcher.submit(@splat(1), "missing callback"));
+    dispatcher.enqueue_owned_status = Harness.owned;
+    harness.owner = @splat(2);
+    try std.testing.expectError(error.NotLeader, dispatcher.enqueueCommand(@splat(1), "old"));
+    try std.testing.expectError(error.ArtifactPublicationPending, dispatcher.submit(@splat(1), "old"));
+    try std.testing.expectError(error.ArtifactPublicationPending, dispatcher.submitTracked(@splat(1), "old"));
+    try std.testing.expectEqual(0, harness.accepted);
+    try std.testing.expectEqual(3, harness.released);
+    dispatcher.work_token = harness.owner;
+    try dispatcher.submit(@splat(1), "fresh");
+    try std.testing.expectEqual(1, harness.accepted);
+    try std.testing.expectEqual(4, harness.released);
+}
+
 test "privacy publication callback carries stable backpressure statuses" {
     const Identity = @import("kernel_error_identity");
     const Capture = struct {
@@ -1505,6 +1590,8 @@ pub const PreparedEffects = struct {
     graph_publication_digest: ?Digest = null,
     coverage: []const Coverage = &.{},
     chunk_fence: ?@import("artifact_chunk_publication.zig").Fence = null,
+    extraction_projection: []const @import("../docstore.zig").KVPair = &.{},
+    extraction_deletes: []const []const u8 = &.{},
     chunk_vector_fence: ?@import("artifact_chunk_vector_publication.zig").Fence = null,
     asset_upstream_fences: []@import("artifact_asset_publication.zig").UpstreamFence = &.{},
     target_hints: ?[]const @import("derived/change_journal.zig").TargetHint = null,
@@ -1637,6 +1724,21 @@ pub const LocalDagBinding = struct {
     }
 
     pub fn requireDeclaredForProducer(alloc: std.mem.Allocator, txn: anytype, source_namespace: [24]u8, producer_name: []const u8, generation: u64, config_json: []const u8) !void {
+        _ = try checkDeclaredForProducer(alloc, txn, source_namespace, producer_name, generation, config_json, null);
+    }
+
+    /// Read admission for a previously published projection. New index
+    /// admission and catalog publication still require active authority.
+    pub fn requirePublishedProjection(alloc: std.mem.Allocator, txn: anytype, source_namespace: [24]u8, producer_name: []const u8, generation: u64, config_json: []const u8) !bool {
+        const topology = @import("relational/integrity/topology.zig");
+        const fence = try topology.current(txn);
+        return checkDeclaredForProducer(alloc, txn, source_namespace, producer_name, generation, config_json, if (fence) |value|
+            if (value.role == .merge_source and std.meta.eql(@import("online_source_contract.zig").namespaceBytes(value.namespace), source_namespace)) value else null
+        else
+            null);
+    }
+
+    fn checkDeclaredForProducer(alloc: std.mem.Allocator, txn: anytype, source_namespace: [24]u8, producer_name: []const u8, generation: u64, config_json: []const u8, donor_fence: ?@import("relational/integrity/topology.zig").Fence) !bool {
         const syntax = try std.json.parseFromSlice(std.json.Value, alloc, config_json, .{ .parse_numbers = false });
         defer syntax.deinit();
         var constrained: usize = 0;
@@ -1648,9 +1750,9 @@ pub const LocalDagBinding = struct {
                 if (topology == .string and std.mem.eql(u8, topology.string, "dag")) constrained += 1;
             };
         }
-        if (constrained == 0 and !try hasBindings(txn)) return;
+        if (constrained == 0 and !try hasBindings(txn)) return false;
         const parsed = (try readForProducer(alloc, txn, source_namespace, producer_name, generation)) orelse {
-            if (constrained == 0) return;
+            if (constrained == 0) return false;
             return error.GraphConstraintNotReady;
         };
         // A certified generation keeps its original domain membership.
@@ -1666,6 +1768,7 @@ pub const LocalDagBinding = struct {
                 return error.InvalidDagDomain;
         }
         const dag = @import("../../graph/dag_authority.zig");
+        var sealed = false;
         for (config.edge_type_configs) |edge| {
             if (edge.topology != .dag) continue;
             const found = for (parsed.value.edge_types) |name| {
@@ -1681,8 +1784,17 @@ pub const LocalDagBinding = struct {
             // A remote source binding was installed under the activation
             // fence. Catalog refresh preserves that binding while mutations
             // still require read-indexed evidence from its authority root.
-            if (remote == null) _ = try dag.Storage.requireActive(txn, id);
+            if (remote == null) {
+                _ = dag.Storage.requireActive(txn, id) catch |err| {
+                    if (err != error.GraphConstraintNotReady) return err;
+                    const fence = donor_fence orelse return err;
+                    try dag.AuthorityHandoff.requireSealedProjection(txn, id, source_namespace, fence.transition_id, fence.peer_group_id);
+                    sealed = true;
+                    continue;
+                };
+            }
         }
+        return sealed;
     }
 
     fn validate(self: LocalDagBinding) !void {
@@ -1779,10 +1891,27 @@ pub const LocalDagBinding = struct {
         try self.save(alloc, txn, localDagBindingKeyFor(namespace, name, generation));
     }
 
-    fn save(self: LocalDagBinding, alloc: std.mem.Allocator, txn: anytype, key: [local_dag_prefix.len + 32]u8) !void {
-        const raw = try std.json.Stringify.valueAlloc(alloc, self, .{ .emit_strings_as_arrays = true, .emit_null_optional_fields = false });
+    /// The ordered handoff publisher has checked the exact producer roster
+    /// and holds its source fence. Keep the existing generation and fields.
+    pub fn rebindAuthority(self: LocalDagBinding, alloc: std.mem.Allocator, txn: anytype, namespace: [24]u8, name: []const u8, generation: u64, donor: [24]u8, receiver: [24]u8) !void {
+        if (!std.meta.eql(self.authority_namespace orelse namespace, donor)) return error.GraphConstraintOwnerChanged;
+        var updated = self;
+        updated.authority_namespace = if (std.meta.eql(namespace, receiver)) null else receiver;
+        const raw = try updated.encode(alloc);
         defer alloc.free(raw);
+        try txn.put(&localDagBindingKeyFor(namespace, name, generation), raw);
+    }
+
+    fn encode(self: LocalDagBinding, alloc: std.mem.Allocator) ![]u8 {
+        const raw = try std.json.Stringify.valueAlloc(alloc, self, .{ .emit_strings_as_arrays = true, .emit_null_optional_fields = false });
+        errdefer alloc.free(raw);
         if (raw.len > local_dag_max_bytes) return error.GraphConstraintCapacity;
+        return raw;
+    }
+
+    fn save(self: LocalDagBinding, alloc: std.mem.Allocator, txn: anytype, key: [local_dag_prefix.len + 32]u8) !void {
+        const raw = try self.encode(alloc);
+        defer alloc.free(raw);
         if (txn.get(&key)) |old| {
             if (!std.mem.eql(u8, old, raw)) return error.GraphConstraintAttemptConflict;
         } else |err| {
@@ -1899,13 +2028,16 @@ pub fn prepareBaseVectors(alloc: std.mem.Allocator, command: Command, catalogs: 
 /// an admission/baseline responsibility: apply never starts a legacy full
 /// scan, nor fabricates a zero counter over possibly existing markers.
 pub fn stageCoverage(alloc: std.mem.Allocator, txn: anytype, command: Command, coverage: []const Coverage) !void {
+    return stageCoverageForSources(alloc, txn, @import("artifact_coverage_epoch.zig").forCommand(command), command.sources, command.mutations, coverage);
+}
+
+pub fn stageCoverageForSources(alloc: std.mem.Allocator, txn: anytype, scope: Authority, sources: []const Source, mutations: []const Mutation, coverage: []const Coverage) !void {
     const epoch = @import("artifact_coverage_epoch.zig");
-    const scope = epoch.forCommand(command);
-    const outcomes = [_][]const u8{ "produced", "skipped", "terminal_failed" };
+    const layout = @import("artifact_coverage_layout.zig").Layout;
     for (coverage) |item| {
         var produced = false;
         for (item.artifact_keys) |key| {
-            const present = for (command.mutations) |effect| {
+            const present = for (mutations) |effect| {
                 if (std.mem.eql(u8, effect.key, key)) break effect.value != null;
             } else try @import("artifact_producer_provenance.zig").currentArtifactProduced(alloc, txn, key);
             if (present) {
@@ -1916,7 +2048,7 @@ pub fn stageCoverage(alloc: std.mem.Allocator, txn: anytype, command: Command, c
         for (item.artifact_names) |name| {
             const key = try keys.embeddingArtifactKeyForDocumentAlloc(alloc, item.document_key, name);
             defer alloc.free(key);
-            const present = for (command.mutations) |effect| {
+            const present = for (mutations) |effect| {
                 if (std.mem.eql(u8, effect.key, key)) break effect.value != null;
             } else blk: {
                 _ = txn.get(key) catch |err| switch (err) {
@@ -1930,48 +2062,22 @@ pub fn stageCoverage(alloc: std.mem.Allocator, txn: anytype, command: Command, c
                 break;
             }
         }
-        const target: ?usize = if (tombstonedSource(command.sources, item.document_key)) null else if (item.outcome) |outcome| switch (outcome) {
+        const target: ?usize = if (tombstonedSource(sources, item.document_key)) null else if (item.outcome) |outcome| switch (outcome) {
             .produced => 0,
             .skipped => 1,
             .terminal_failed => 2,
         } else if (produced) 0 else 1;
         const marker = try epoch.marker(alloc, scope, item.index_name, item.generation, item.document_key);
         defer alloc.free(marker);
-        const previous_raw = txn.get(marker) catch |err| switch (err) {
-            error.NotFound => null,
-            else => return err,
-        };
-        const previous: ?usize = if (previous_raw) |raw| for (outcomes, 0..) |name, index| {
-            if (std.mem.eql(u8, name, raw)) break index;
-        } else return error.InvalidDerivedCoverageOutcome else null;
-        var counters: [3][]u8 = undefined;
+        var counters: [3][]const u8 = undefined;
         var initialized: usize = 0;
         defer for (counters[0..initialized]) |counter| alloc.free(counter);
-        var counts: [3]u64 = undefined;
-        for (outcomes, 0..) |name, index| {
+        for (layout.outcomes, 0..) |name, index| {
             const counter = try epoch.counter(alloc, scope, item.index_name, item.generation, name);
             counters[index] = counter;
             initialized += 1;
-            const raw = txn.get(counter) catch |err| switch (err) {
-                error.NotFound => return error.ArtifactCoverageBaselinePending,
-                else => return err,
-            };
-            counts[index] = try keys.decodeDerivedCoverageOutcomeCount(raw);
         }
-        // Even an unchanged marker needs a complete accounting baseline.
-        // Otherwise an old marker can certify a new publication while its
-        // generation is still missing the counters required for drain/seal.
-        if (previous == target) continue;
-        for (counts, 0..) |old_count, index| {
-            if (previous != index and target != index) continue;
-            var count = old_count;
-            if (previous == index) count = std.math.sub(u64, count, 1) catch return error.InvalidDerivedCoverageCounter;
-            if (target == index) count = std.math.add(u64, count, 1) catch return error.InvalidDerivedCoverageCounter;
-            var encoded: [8]u8 = undefined;
-            std.mem.writeInt(u64, &encoded, count, .little);
-            try txn.put(counters[index], &encoded);
-        }
-        if (target) |index| try txn.put(marker, outcomes[index]) else try txn.delete(marker);
+        try layout.transition(txn, marker, counters, target, .publication);
     }
 }
 

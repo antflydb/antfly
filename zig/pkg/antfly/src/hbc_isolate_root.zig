@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub const benchmark_device_io = @import("antfly_local_sources").storage_benchmark_device_io;
 pub const hbc = @import("antfly_local_sources").storage_hbc_adapter;
 pub const lsm_backend = @import("antfly_local_sources").storage_lsm_backend_mod;
 pub const platform_time = @import("antfly_platform").time;

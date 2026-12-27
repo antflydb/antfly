@@ -5,6 +5,95 @@ runtime. The repository contains product packages, shared libraries, benchmark
 harnesses, compatibility suites, and Python end-to-end tests that exercise the
 same checked-in source tree.
 
+## Reusing local build outputs
+
+On macOS and Linux with Zig 0.17.0, `make -C zig build`, `make -C zig test`
+and other one-shot Antfly builds through `tools/run_bounded_zig_build.py`
+enable [compiler output records](build_support/antfly/cache_records.zig).
+The first successful build establishes a baseline for each target in
+`.zig-cache/antfly-outputs-v9.json`. Older indexes and journals are ignored.
+A cache hit can bring an existing output under management when its manifest
+is unique. Other untracked files stay in place.
+
+Each compiler step has its own retention profile. It includes target and
+linker settings, test filters on that step, the modules it imports, and
+the profiles of linked dependencies. It preserves the order of include,
+library and runtime search paths, framework settings, and per-file and
+grouped C compiler flags. Switching frame-pointer settings or changing
+`-Dblas-root` on a target that uses it keeps both binaries reusable.
+Changing a filter on an unrelated test leaves the executable's profile
+unchanged.
+
+Generated options and inline module sources distinguish build variants.
+For file, directory and untracked path options, the profile includes the
+option name, tracking mode and source path.
+When `addCopyFile` copies different sources to the same destination, the
+recorder keeps a binary for each source path. Editing a file in place
+replaces the previous binary for that path. Copies of generated options and
+inline modules retain their original configuration even through multiple
+copies or renames.
+The recorder treats top-level `[32]u8` options ending in `_digest` as source
+fingerprints. Their values still trigger Zig rebuilds, and the new output
+replaces the previous revision within that profile. Job counts, memory
+reservations and summary verbosity don't split profiles.
+
+The graph skips ambiguous profiles and steps that don't emit binaries.
+Each tracked step records its output directory and compiler inputs, including
+on cache hits. If a library compiles before a later step fails, its record
+survives in the local cache.
+Failed and overlapping builds contribute their observed inputs. Only a
+successful build of the same target can replace that input list. A
+superseded output keeps its dependencies while another consumer still
+needs it, even when the dependencies appear only in the build graph.
+When several profiles share an output, each keeps its own pending inputs.
+Reusing the output replaces only that profile’s inputs. Cleanup removes consumers before their inputs and
+skips dependency cycles. It saves dependencies from manifests in the index
+before unlinking them so an interrupted cleanup can safely retry.
+Each index update includes the IDs of the journals it consumed. A retry
+can discard those journals without replaying superseded observations.
+The next update drops IDs for journals that have already been removed.
+
+Existing v9 indexes remain readable. Pending inputs without a recorded
+profile stay protected until the output retires. Older indexes that stored
+only output IDs can recover inputs from manifests or later builds.
+
+The wrapper holds a shared lock while Zig runs. After a successful exit it
+needs exclusive access to merge the records and retire superseded outputs.
+If another invocation publishes records during the build, the wrapper keeps
+both versions until an uncontested build establishes which one to reuse.
+It checks for other active builds with `scripts/cache_gc_activity.sh` and
+uses `zig cache-cat` to check changed manifests for additional consumers.
+It retains shared inputs until all consumers release them and invalidates
+stale link manifests before deleting their files so a revert can rebuild.
+After partial cache cleanup, a missing consumer stops retaining its inputs
+only when its output directory and manifest are both gone. A dangling
+symlink or an inconclusive filesystem check keeps the inputs protected.
+
+**Why cleanup runs after Zig exits**
+
+Zig 0.17 configures the graph before its Maker executes the steps. A step
+depending on the final target can be skipped after a failure, and one
+target finishing doesn't mean other selected targets have finished. The
+launcher sees the process exit status and owns the lock across that whole
+interval. A standalone Zig collector would still need a launcher or a custom
+runner to coordinate builds. The existing Python launcher handles that
+boundary without adding a second tool to bootstrap.
+
+Direct `zig build` invocations do not participate in the lock. Avoid running
+them concurrently in the same cache. Watch mode, custom runners and
+alternate build files skip collection.
+
+The wrapper also accepts a private cache inside this worktree selected with
+`--cache-dir` or `ZIG_LOCAL_CACHE_DIR`. It keeps the index in that cache.
+It skips redirected paths, other worktrees and disposable `zig-local`
+caches. It leaves `zig-out` and the global cache alone.
+
+After establishing a baseline, preview a rebuild with
+`ANTFLY_ZIG_CACHE_GC=dry-run make -C zig build`. Preview leaves the index
+unchanged. Use `ANTFLY_ZIG_CACHE_GC=0` to disable collection. For older
+or untracked outputs, preview the broader cleanup from the repository
+root with `make gc DRY_RUN=1`.
+
 ## Evented enrichment executor
 
 Linux enrichment can use `EventedExecutor.io()` for fiber concurrency, timers,
