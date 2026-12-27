@@ -1004,13 +1004,13 @@ def _remount_peer_cluster(
     assert len(observed) == 3 * (2 + 4 * shards)
     for node in cluster.data_node_ids:
         assert_voter_no_cleartext(cluster.root, node, markers)
-    # QuePaxa shares the WAL ring with the catalog. The rotation helper
-    # rewraps those six additional directories and restarts that quorum.
+    # Rotation restarts the catalog quorum with its successor keys on
+    # both backends. Only the data processes are still stopped here.
     _, _, rotated = _rotate_stopped_replica_stores(
         cluster, inventory, observed, shards=shards
     )
-    if cluster.backend == "raft":
-        cluster.restart_crashed_nodes(metadata=True, indices=range(3))
+    assert all(proc.poll() is None for proc in cluster.metadata_procs)
+    assert all(proc.poll() is not None for proc in cluster.data_procs)
     offset = data_log.stat().st_size
     cluster.restart_crashed_nodes(metadata=False, indices=range(3))
     assert check_voters(expected) == before

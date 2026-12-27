@@ -1135,12 +1135,13 @@ def verify_results(path, matrix, *, require_volume=False):
                     f"missing or invalid encrypted volume evidence: {name}"
                 )
         if matrix == FOCUSED[PEER_DISK_FOCUS]:
-            # Each of three voters has a session store and apply root plus
-            # primary, change journal, WAL and apply store per shard.
-            # QuePaxa also rotates the catalog WAL and projection on each voter.
-            backend, stores = (
-                ("raft", 42) if "::test_data_raft_" in name else ("quepaxa", 24)
+            # The same stopped cut covers all three metadata and data voters.
+            # Each catalog has a WAL, projection and auth store. Data has a
+            # session store and apply root plus four directories per shard.
+            backend, shards = (
+                ("raft", 3) if "::test_data_raft_" in name else ("quepaxa", 1)
             )
+            stores = 3 * (3 + 2 + 4 * shards)
             receipts = [
                 prop.get("value")
                 for prop in case.findall("./properties/property")

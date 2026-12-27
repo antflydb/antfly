@@ -129,7 +129,7 @@ def results(path, names, *, volume=False):
                 case.find("properties"),
                 "property",
                 name="peer_recovery",
-                value="raft:42" if "test_data_raft_" in name else "quepaxa:24",
+                value="raft:51" if "test_data_raft_" in name else "quepaxa:27",
             )
         if name in local.SESSION_BACKENDS or name in local.CONTINUITY_BACKENDS:
             metrics = (
@@ -791,9 +791,9 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
         }
     if focus == local.PEER_DISK_FOCUS:
         assert report["peer_recovery"] == {
-            name: dict(backend="raft", verified_directories=42)
+            name: dict(backend="raft", verified_directories=51)
             if "test_data_raft_" in name
-            else dict(backend="quepaxa", verified_directories=24)
+            else dict(backend="quepaxa", verified_directories=27)
             for name in expected
         }
     if focus == local.GO_TLS_FOCUS:
@@ -1016,7 +1016,7 @@ def test_encrypted_checkpoint_focus_requires_evidence_from_each_case(tmp_path, f
     "case_name", sorted(local.expected_cases(local.FOCUSED[local.PEER_DISK_FOCUS]))
 )
 @pytest.mark.parametrize(
-    "change", ["missing", "duplicate", "wrong-backend", "incomplete"]
+    "change", ["missing", "duplicate", "wrong-backend", "incomplete", "without-auth"]
 )
 def test_peer_recovery_requires_each_voter_store(tmp_path, case_name, change):
     matrix = local.FOCUSED[local.PEER_DISK_FOCUS]
@@ -1031,8 +1031,11 @@ def test_peer_recovery_requires_each_voter_store(tmp_path, case_name, change):
         props.append(receipt)
     elif change == "wrong-backend":
         receipt.set(
-            "value", "quepaxa:24" if "test_data_raft_" in case_name else "raft:42"
+            "value", "quepaxa:27" if "test_data_raft_" in case_name else "raft:51"
         )
+    elif change == "without-auth":
+        backend, stores = receipt.get("value").split(":")
+        receipt.set("value", f"{backend}:{int(stores) - 3}")
     else:
         backend, stores = receipt.get("value").split(":")
         receipt.set("value", f"{backend}:{int(stores) - 1}")
