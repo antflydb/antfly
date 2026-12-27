@@ -155,6 +155,9 @@ pub const LeannStore = struct {
     /// Set in replicated mode; the local-mode fields above stay empty.
     replicated: ?*replicated_mod.ReplicatedState = null,
     durable_raft_index: u64 = 0,
+    // Native capture must pin the graph we opened or published. A missing
+    // file is an empty graph only before the first publication.
+    published_graph: ?std.Io.File.Stat = null,
 
     /// Opens the store kept in `dir_path`, loading its file when present.
     pub fn open(alloc: Allocator, io: std.Io, dir_path: []const u8, opts: Options) !*LeannStore {
@@ -184,6 +187,7 @@ pub const LeannStore = struct {
         }
         const existing = if (self.graph_protection == null) try self.readPersisted() else null;
         defer if (existing) |bytes| self.freeSerialized(bytes);
+        if (existing != null) try self.observePublication();
         if (opts.replicated) {
             const state = try alloc.create(replicated_mod.ReplicatedState);
             errdefer alloc.destroy(state);
@@ -1313,6 +1317,7 @@ pub const LeannStore = struct {
         var stream: graph_cipher.ReadStream = .{ .source = &reader };
         const len = std.math.cast(usize, reader.length) orelse return error.FileTooBig;
         self.readCheckedGraph(&stream.reader, len) catch |err| return stream.err orelse err;
+        self.published_graph = stat;
         return true;
     }
 
@@ -1344,9 +1349,21 @@ pub const LeannStore = struct {
         self.pending_of.deinit(self.alloc);
     }
 
+    fn observePublication(self: *LeannStore) !void {
+        if (self.opts.storage) |storage| if (!storage.supportsHostPathGenerationPublication()) return;
+        const stat = try std.Io.Dir.cwd().statFile(self.io, self.path, .{ .follow_symlinks = false });
+        if (stat.kind != .file) return error.UnsupportedFileType;
+        self.published_graph = stat;
+    }
+
     /// Atomically replaces the persisted file. Every write lands in a new
     /// file (temp + rename), which native backups rely on to pin it.
     fn persist(self: *LeannStore) !void {
+        try self.writePublication();
+        try self.observePublication();
+    }
+
+    fn writePublication(self: *LeannStore) !void {
         if (self.graph_protection) |*scope| {
             const storage = self.opts.storage orelse return error.InvalidArgument;
             if (std.fs.path.dirname(self.path)) |parent| try storage.createDirPath(parent);
@@ -1386,10 +1403,14 @@ pub const LeannStore = struct {
         if (self.replicated) |state| if (self.durable_raft_index != state.applied_raft_index)
             return error.NativeBackupProjectionNotQuiescent;
         if (self.opts.storage) |storage| if (!storage.supportsHostPathGenerationPublication()) return error.NativeBackupProjectionBackendUnsupported;
-        std.Io.Dir.cwd().access(self.io, self.path, .{}) catch |err| switch (err) {
-            error.FileNotFound => return null,
+        const current = std.Io.Dir.cwd().statFile(self.io, self.path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => if (self.published_graph == null) return null else return error.NativeBackupProjectionNotQuiescent,
             else => return err,
         };
+        const expected = self.published_graph orelse return error.NativeBackupProjectionNotQuiescent;
+        // Creating a backup hard link changes ctime and the link count.
+        if (current.kind != .file or current.inode != expected.inode or current.size != expected.size or
+            !std.meta.eql(current.mtime, expected.mtime)) return error.NativeBackupProjectionNotQuiescent;
         return self.path;
     }
 
@@ -2750,5 +2771,43 @@ test "protected LEANN sync and cold reopen stream both roles within a fixed allo
         wire[wire.len - 1024] ^= 1;
         try tmp.dir.writeFile(io, .{ .sub_path = file, .data = wire });
         try std.testing.expectError(error.AuthenticationFailed, LeannStore.open(a, io, root, opts));
+    }
+}
+
+test "protected LEANN backup refuses missing or replaced graph publications in both roles" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(19), @splat(58));
+    defer parent.deinit();
+    for ([_]bool{ false, true }) |replicated| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(root);
+        const opts = Options{
+            .directory_index = .{ .parent = &parent, .name = "profiles" },
+            .dims = 16,
+            .metric = .l2_squared,
+            .replicated = replicated,
+        };
+        const store = try LeannStore.open(a, io, root, opts);
+        defer store.deinit();
+        try testing.expect(try store.nativeBackupPath() == null);
+        const file = if (replicated) replicated_mod.file_name else file_name;
+        try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "unowned" });
+        try testing.expectError(error.NativeBackupProjectionNotQuiescent, store.nativeBackupPath());
+        try tmp.dir.deleteFile(io, file);
+        const items = [_]TestItem{.{ .vector_id = 1, .metadata = "profile", .vector = &@as([16]f32, @splat(1.0)) }};
+        try store.apply(&items, &.{});
+        try store.sync();
+        const cold = try LeannStore.open(a, io, root, opts);
+        defer cold.deinit();
+        try std.Io.Dir.hardLink(tmp.dir, file, tmp.dir, "retained", io, .{});
+        for ([_]*LeannStore{ store, cold }) |reader| try testing.expect(try reader.nativeBackupPath() != null);
+        try tmp.dir.deleteFile(io, file);
+        for ([_]*LeannStore{ store, cold }) |reader| try testing.expectError(error.NativeBackupProjectionNotQuiescent, reader.nativeBackupPath());
+        // Even a byte-for-byte copy is a new generation, outside the fence.
+        try std.Io.Dir.copyFile(tmp.dir, "retained", tmp.dir, file, io, .{ .replace = false });
+        for ([_]*LeannStore{ store, cold }) |reader| try testing.expectError(error.NativeBackupProjectionNotQuiescent, reader.nativeBackupPath());
     }
 }
