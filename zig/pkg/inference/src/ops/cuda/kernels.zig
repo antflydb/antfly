@@ -25952,6 +25952,9 @@ test "paged causal prefill on CUDA preserves logical masking and output bounds" 
     var module = try KernelModule.load(&ctx);
     defer module.unload(&ctx);
     module.gqa_prefill_profile = .mma;
+    // These cases qualify the paged MMA image; the grouped flash kernels,
+    // which take eligible chunks by default, have their own tests.
+    module.grouped_flash_prefill_enabled = false;
     try checkPagedCausalPrefillFixture(&ctx, &module, 8, 2049, 0);
     try checkPagedCausalPrefillFixture(&ctx, &module, 16, 189, 3840);
 }
@@ -26167,6 +26170,9 @@ test "CUDA causal paged tiles at head dim 256 match the 64-row paged prefill ima
     var module = try KernelModule.load(&ctx);
     defer module.unload(&ctx);
     module.gqa_prefill_profile = .mma;
+    // These cases qualify the paged MMA image; the grouped flash kernels,
+    // which take eligible chunks by default, have their own tests.
+    module.grouped_flash_prefill_enabled = false;
     const allocator = std.testing.allocator;
     const heads = 16;
     const kv_heads = 4;
