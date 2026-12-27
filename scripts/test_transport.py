@@ -985,6 +985,34 @@ def test_offline_recovery_requests_bind_terminating_proxy_legs(recovery_routes):
     ]
 
 
+@pytest.mark.parametrize("change", ["ingress", "service", "time"])
+def test_archive_route_receipt_keeps_both_tls_legs_and_the_service_observation(
+    recovery_routes, change
+):
+    from recovery.object_transport import route_digests
+
+    plan, evidence = recovery_routes
+
+    def digests():
+        return route_digests(verify(plan, evidence, NOW))
+
+    before = digests()
+    origin, terminal = evidence["hops"][:2]
+    plan["hops"].reverse()
+    evidence["hops"].reverse()
+    assert digests() == before
+    if change == "ingress":
+        origin["key_exchange"] = "SecP384r1MLKEM1024"
+    elif change == "service":
+        terminal["connection_id"] = "another-service-connection"
+    else:
+        terminal["server_request"]["observed_at"] = "2026-12-17T11:59:21Z"
+    after = digests()
+    assert {key for key in before if before[key] != after[key]} == {
+        "storage.googleapis.com"
+    }
+
+
 @pytest.mark.parametrize("leg", ["origin", "proxy", "terminal"])
 @pytest.mark.parametrize("side", ["client_request", "server_request"])
 def test_request_cannot_predate_any_tls_leg(recovery_routes, leg, side):

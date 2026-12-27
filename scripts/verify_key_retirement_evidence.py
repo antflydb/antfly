@@ -1142,6 +1142,7 @@ def fleet_status(targets, reports, results, fleet_ciphers=()):
     if conflicts:
         for scope_id, scope in reports.items():
             if any(digest in conflicts for digest, _ in retained_bindings(*scope)):
+                results[scope_id].pop("recovery_transport", None)
                 results[scope_id].update(
                     status=UNVERIFIED, reason="conflicting fleet envelope bindings"
                 )
@@ -2811,6 +2812,28 @@ def match_s3_restore(pin, audit, copy, sources, now, roster=None):
     return report
 
 
+def match_archive_transport(entry, result, restores, roster, sources, now, bindings):
+    # A missing or inconsistent route can block clearance, but must never
+    # erase a provider or archive dependency already observed in this scope.
+    verifier = (
+        gcs_transport.verify if entry["audit"] == GCS else cloudtrail.verify_s3_recovery
+    )
+    try:
+        result["recovery_transport"] = verifier(
+            dict(
+                entry["recovery_transport"],
+                inventory_sha256=entry["inventory_sha256"],
+                audit_sha256=result["report_sha256"],
+            ),
+            restores,
+            partial(roster.observe_file, sources=sources),
+            now,
+            bindings,
+        )
+    except (OSError, ValueError, TypeError, KeyError, VerificationError) as error:
+        result.update(status=UNVERIFIED, reason=str(error))
+
+
 def match_s3_archives(entry, audit, scan, sources, result, now, *, roster=None):
     if roster is None and "recovery_transport" in entry:
         roster = EvidenceRoster([entry], {}, None)
@@ -2822,7 +2845,7 @@ def match_s3_archives(entry, audit, scan, sources, result, now, *, roster=None):
             scan.receipts.verified_archive(pin, receipt)
         scan.envelope_bindings.extend(recovery_bindings(receipt))
         if "recovery_transport" in entry:
-            restores.append(s3_transport.observation(receipt))
+            restores.append(s3_transport.observation(receipt, pin["report_sha256"]))
 
     count, errors = reconcile_archive_restores(
         audit["copies"],
@@ -2835,16 +2858,9 @@ def match_s3_archives(entry, audit, scan, sources, result, now, *, roster=None):
     if errors:
         result.update(status=UNVERIFIED, reason=errors[0])
     elif "recovery_transport" in entry:
-        try:
-            result["recovery_transport"] = cloudtrail.verify_s3_recovery(
-                entry["recovery_transport"],
-                restores,
-                partial(roster.observe_file, sources=sources),
-                now,
-                scan.envelope_bindings,
-            )
-        except (OSError, ValueError, TypeError, KeyError, VerificationError) as error:
-            result.update(status=UNVERIFIED, reason=str(error))
+        match_archive_transport(
+            entry, result, restores, roster, sources, now, scan.envelope_bindings
+        )
 
 
 def match_gcs_archives(entry, audit, scan, sources, result, now, *, roster=None):
@@ -2905,15 +2921,8 @@ def match_gcs_archives(entry, audit, scan, sources, result, now, *, roster=None)
         scan.envelope_bindings.extend(recovery_bindings(receipt))
         if "recovery_transport" in entry:
             restores.append(
-                (
-                    gcs_transport.generation_digest(
-                        audit["bucket"], copy["name"], copy["generation"]
-                    ),
-                    receipt["started_at"],
-                    receipt["completed_at"],
-                    receipt.get("media_request")
-                    if receipt.get("environment") == "gcs"
-                    else None,
+                object_transport.observation(
+                    receipt, pin["report_sha256"], "bucket", "object", "generation"
                 )
             )
         if scan.fleet_ciphers:
@@ -2936,18 +2945,9 @@ def match_gcs_archives(entry, audit, scan, sources, result, now, *, roster=None)
     if errors:
         result.update(status=UNVERIFIED, reason=errors[0])
     elif "recovery_transport" in entry:
-        # The transport gate can block clearance, but a missing service
-        # receipt must not erase the provider or archive keys observed above.
-        try:
-            result["recovery_transport"] = gcs_transport.verify(
-                entry["recovery_transport"],
-                restores,
-                partial(roster.observe_file, sources=sources),
-                now,
-                scan.envelope_bindings,
-            )
-        except (OSError, ValueError, TypeError, KeyError) as error:
-            result.update(status=UNVERIFIED, reason=str(error))
+        match_archive_transport(
+            entry, result, restores, roster, sources, now, scan.envelope_bindings
+        )
 
 
 def recovery_document(recovery, raw, *, versions=(1,)):
@@ -3960,6 +3960,15 @@ def reconcile(
                     "inventory_sha256": results[identity]["inventory_sha256"],
                     "report_sha256": results[identity]["report_sha256"],
                     "resources": scan.resources,
+                    **(
+                        {
+                            "recovery_transport_sha256": canonical_json_sha256(
+                                results[identity]["recovery_transport"]
+                            )
+                        }
+                        if "recovery_transport" in results[identity]
+                        else {}
+                    ),
                     **(
                         {"azure_retention": results[identity]["azure_retention"]}
                         if "azure_retention" in entry

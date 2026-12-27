@@ -1048,6 +1048,21 @@ def test_recover_pinned_generation_with_packaged_antfly(
     result = fleet.reconcile(plan, lambda: datetime.now(UTC))
     assert result["status"] == fleet.DEPENDENCY, result
     assert result["scopes"][0]["recovery_transport"]["matched_generations"] == 1
+    proof = result["scopes"][0]["recovery_transport"]
+    (job,) = proof["recoveries"]
+    assert proof["audit_sha256"] == hashlib.sha256(audit.read_bytes()).hexdigest()
+    assert (
+        proof["inventory_sha256"] == hashlib.sha256(inventory.read_bytes()).hexdigest()
+    )
+    assert job["report_sha256"] == hashlib.sha256(receipt.read_bytes()).hexdigest()
+    assert job["archive_sha256"] == hashlib.sha256(provider.payload).hexdigest()
+    assert job["request_id_sha256"] == report["media_request"]["request_id_sha256"]
+    assert (
+        job["principal_sha256"]
+        == route["hops"][0]["server_request"]["principal_sha256"]
+    )
+    assert job["size_bytes"] == len(provider.payload)
+    assert provider.request_id not in json.dumps(proof)
     keys = {row["key"]: row for row in result["fleet"]["keys"]}
     assert keys[retiring]["status"] == fleet.CLEAR
     assert keys["archive"]["status"] == fleet.DEPENDENCY

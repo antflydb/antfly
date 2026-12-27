@@ -41,6 +41,42 @@ versions. Restoring only artifacts or only WAL can produce an unusable
 namespace. Exercise recovery into an isolated prefix and validate table reads,
 searches, and catalog status before promotion.
 
+### Verify a retained archive download
+
+To require transport evidence for a portable backup, use a fleet plan of
+version 3 or later. Add `recovery_transport` beside `archive_recoveries`
+in the corresponding storage scope.
+
+1. Audit the retained inventory first. For each [GCS generation](../reference/backup-preflight.md#reconcile-gcs-archive-recoveries-with-fleet-keys)
+   or [S3 version](../reference/s3-storage.md#restoring-a-retained-portable-backup),
+   add `--deployment "$DEPLOYMENT" --run-id "$RUN_ID"` to the restore drill.
+   Pin a separate restore report for each full download.
+2. List one probe per revision in the transport plan's `required_service_probes`.
+   Match the approved principal and versioned object at both endpoints.
+   For GCS, correlate `storage.objects.get` with the media response's
+   `X-GUploader-UploadID`. For S3, match `s3:GetObject` to the recovery
+   role session and full byte count in the bucket owner's CloudTrail event.
+   If the service hop pins a record cipher, require a matching `cipherSuite`.
+3. Set `deployment`, `run_id`, `plan`, `plan_sha256`, `evidence` and
+   `evidence_sha256` in `recovery_transport`. For S3 add `cloudtrail`, a
+   list of log pins with `path` and `sha256`. Resolve paths relative to the
+   retirement plan. Authenticate the collectors before approving these pins.
+
+Run the [fleet verifier](../reference/s3-storage.md#fleet-dependency-manifest)
+with `--dependency-manifest`. For each required scope, check
+`recovery_transport.matched_generations` against the inventory. Match
+`inventory_sha256` and `audit_sha256` to the scope's inventory and audit.
+Each `recoveries` row links the restore report and archive to the principal,
+object revision, request and TLS route by digest. The manifest scope's
+`recovery_transport_sha256` commits to the complete receipt. Recollect
+missing, conflicting or expired evidence. Only `verified_clear` allows
+retirement to proceed.
+
+Offline fixtures exercise reconciliation. Hosted GCP qualification requires
+an approved isolated restore with the deployed identity and route. A GET
+receipt covers the observed download. Verify disk recovery and KMS calls
+separately. Keep AWS checks offline and defer the Colony rollout.
+
 ## Credential rotation
 
 Prefer the cloud credential chain, where Antfly refreshes expiring credentials.

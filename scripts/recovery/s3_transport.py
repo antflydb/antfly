@@ -81,6 +81,7 @@ def inputs(path, digest):
     ):
         yield (
             digest,
+            config["report_sha256"],
             {
                 name: read_verified_document(
                     observed,
@@ -96,28 +97,19 @@ def _digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
 
 
-def observation(report):
-    """Retain the media binding only, after the full archive checks pass."""
-    return {
-        field: report.get(field)
-        for field in (
-            "audit",
-            "status",
-            "environment",
-            "media_request",
-            "region",
-            "bucket",
-            "bucket_owner",
-            "object_key",
-            "version",
-            "verified_recovery_bytes",
-            "archive",
-            "recovery_principal",
-            "recovery_role_id",
-            "started_at",
-            "completed_at",
-        )
-    }
+def observation(report, report_sha256):
+    return object_transport.observation(
+        report,
+        report_sha256,
+        "region",
+        "bucket",
+        "bucket_owner",
+        "object_key",
+        "version",
+        "verified_recovery_bytes",
+        "recovery_principal",
+        "recovery_role_id",
+    )
 
 
 def selector(event):
@@ -134,6 +126,7 @@ def selector(event):
 class Download:
     request: dict
     terminal: dict
+    report: dict
     region: str
     owner: str
     principal_id: str
@@ -161,6 +154,11 @@ class Download:
             self.request["request_id"] != event["requestID"]
             or event["host"] not in (authority, authority.removesuffix(":443"))
             or self.terminal["key_exchange"] != event["tlsDetails"]["keyExchange"]
+            or (
+                "cipher_suite" in self.terminal
+                and self.terminal["cipher_suite"]
+                != event["tlsDetails"].get("cipherSuite")
+            )
             or type(event.get("bytes")) is not int
             or event["bytes"] != self.size
             or not self.first <= timestamp(event["eventTime"]) <= self.last
@@ -174,7 +172,6 @@ def bind(plan, checked, restores, now):
     hops = {h["id"]: h for h in checked["verified_hops"]}
     downloads = {}
     for report in restores:
-        media = report["media_request"]
         size = report["verified_recovery_bytes"]
         archive = report["archive"]
         owner = report["bucket_owner"]
@@ -187,9 +184,6 @@ def bind(plan, checked, restores, now):
             report["audit"] not in ("s3-restore", "s3-managed-restore")
             or report["status"] != "verified"
             or report["environment"] != "s3"
-            or not isinstance(media, dict)
-            or media.keys() != {"deployment", "run_id", "started_at", "completed_at"}
-            or any(media[k] != checked[k] for k in ("deployment", "run_id"))
             or not re.fullmatch(r"[0-9]{12}", owner)
             or not session
             or not re.fullmatch("[A-Za-z0-9]+", role)
@@ -213,19 +207,11 @@ def bind(plan, checked, restores, now):
             raise VerificationError(
                 "S3 transport does not match the version and principal"
             )
-        first, last = timestamp(media["started_at"]), timestamp(media["completed_at"])
-        if not timestamp(report["started_at"]) <= first <= last <= timestamp(
-            report["completed_at"]
-        ) <= now or any(
-            not first <= timestamp(request[side + "_observed_at"]) <= last
-            for side in ("client", "server")
-        ):
-            raise VerificationError(
-                "S3 observations outside the approved transfer interval"
-            )
+        first, last = object_transport.transfer_interval(checked, request, report, now)
         downloads[bucket, key, version, principal] = Download(
             request,
             hops[request["server_hop"]],
+            report,
             report["region"],
             owner,
             role + ":" + session[1],
@@ -267,12 +253,19 @@ def _check_restore(report):
 
 def verify(inputs, region, bucket, key, version, write, read, tls_policy):
     """A fresh-key drill must also prove which version its writer produced."""
-    digest, docs = inputs
+    digest, report_sha256, docs = inputs
     report, plan = docs["report"], docs["plan"]
     now = datetime.now(UTC)
     checked = transport.verify(plan, docs["evidence"], now)
     _check_restore(report)
-    downloads = bind(plan, checked, [report], now)
+    object_transport.check_freshness(
+        {
+            "oldest_observation": report["started_at"],
+            "max_age_seconds": plan["max_age_seconds"],
+        },
+        now,
+    )
+    downloads = bind(plan, checked, [observation(report, report_sha256)], now)
     download = downloads.get(selector(read))
     writer_id = write["userIdentity"].get("principalId")
     if (
@@ -303,5 +296,10 @@ def verify(inputs, region, bucket, key, version, write, read, tls_policy):
         "run_id": checked["run_id"],
         "probe_id": probe,
         "manifest_sha256": digest,
-        "archive_sha256": report["archive"]["sha256"],
+        **object_transport.recovery_record(
+            object_transport.route_digests(checked),
+            download.request,
+            download.report,
+            read["sha256"],
+        ),
     }

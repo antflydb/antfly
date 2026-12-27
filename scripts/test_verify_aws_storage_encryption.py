@@ -264,6 +264,24 @@ class AwsEncryptionTest(unittest.TestCase):
             proof = json.loads(message)["recovery_transport"]
             self.assertEqual(proof["archive_sha256"], "4" * 64)
             self.assertEqual(proof["probe_id"], "retained")
+            self.assertEqual(
+                proof["resource_sha256"], hashlib.sha256(resource.encode()).hexdigest()
+            )
+            self.assertEqual(
+                proof["report_sha256"],
+                hashlib.sha256((root / "report.json").read_bytes()).hexdigest(),
+            )
+            self.assertEqual(
+                proof["principal_sha256"],
+                hashlib.sha256(report["recovery_principal"].encode()).hexdigest(),
+            )
+            self.assertEqual(
+                proof["request_id_sha256"], hashlib.sha256(b"s3-request").hexdigest()
+            )
+            self.assertEqual(proof["size_bytes"], 200)
+            self.assertEqual(proof["operation"], "s3:GetObject")
+            self.assertEqual(len(proof["route_sha256"]), 64)
+            self.assertEqual(len(proof["event_sha256"]), 64)
             self.assertNotIn("s3-request", message)
 
             for name in ("report", "plan", "evidence", "manifest"):
@@ -273,6 +291,7 @@ class AwsEncryptionTest(unittest.TestCase):
                     )
             for path, value in (
                 (("report", "status"), "unverified"),
+                (("report", "started_at"), "2000-01-01T00:00:00Z"),
                 (("report", "environment"), "kind"),
                 (("report", "version"), "other"),
                 (("report", "media_request", "run_id"), "other-run"),
@@ -311,6 +330,18 @@ class AwsEncryptionTest(unittest.TestCase):
                         row = row[part]
                     row[path[-1]] = value
                     self.assertEqual(replay_s3_transport(root, changed)[0], 1)
+
+            # If the approved service leg pins the record cipher, the
+            # independent bucket-owner event must corroborate the selection.
+            pinned = deepcopy(fixture)
+            for document in ("plan", "evidence"):
+                pinned[document]["hops"][0]["cipher_suite"] = "TLS_AES_256_GCM_SHA384"
+            self.assertEqual(replay_s3_transport(root, pinned)[0], 1)
+            tls = pinned["records"][1]["tlsDetails"]
+            tls["cipherSuite"] = "TLS_AES_128_GCM_SHA256"
+            self.assertEqual(replay_s3_transport(root, pinned)[0], 1)
+            tls["cipherSuite"] = "TLS_AES_256_GCM_SHA384"
+            self.assertEqual(replay_s3_transport(root, pinned)[0], 0)
 
             # Both endpoints and the plan can agree about a different principal or version.
             for field in ("principal_sha256", "resource_sha256"):

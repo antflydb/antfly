@@ -8362,10 +8362,34 @@ def test_gcs_fleet_matches_actual_download_to_deployed_route(
         assert verified["run_id"] == scope["run_id"]
         assert verified["matched_generations"] == 1
         assert verified["evidence_sha256"] == pins["evidence_sha256"]
+        assert verified["inventory_sha256"] == entry["inventory_sha256"]
+        assert verified["audit_sha256"] == status["report_sha256"]
+        (job,) = verified["recoveries"]
+        assert job["operation"] == "storage.objects.get"
+        assert job["resource_sha256"] == hashlib.sha256(resource.encode()).hexdigest()
+        assert job["principal_sha256"] == row["client_request"]["principal_sha256"]
+        assert job["request_id_sha256"] == media["request_id_sha256"]
+        assert job["archive_sha256"] == restore["archive"]["sha256"]
+        assert job["size_bytes"] == source["size_bytes"]
+        assert job["report_sha256"] == entry["archive_recoveries"][0]["report_sha256"]
+        assert "media-42" not in json.dumps(result)
+        assert manifest_scopes(result)["gcs"][
+            "recovery_transport_sha256"
+        ] == canonical_json_sha256(verified)
 
 
 @pytest.mark.parametrize(
-    "case", ["overlap", "distinct", "changed_generation", "changed_principal"]
+    "case",
+    [
+        "overlap",
+        "distinct",
+        "changed_generation",
+        "changed_principal",
+        "changed_deployment",
+        "changed_run",
+        "changed_route",
+        "changed_report",
+    ],
 )
 def test_gcs_fleet_binds_download_across_transport_plans(inventories, tmp_path, case):
     from test_verify_gcs_backup_recovery import (
@@ -8379,7 +8403,7 @@ def test_gcs_fleet_binds_download_across_transport_plans(inventories, tmp_path, 
     other.update(id="other", report="other.json", inventory="other.inventory")
     plan.update(scopes=[entry, other], fleet_retiring_keys=entry["retiring_keys"])
     duplicate = reports["other"] = deepcopy(audit)
-    same_object = case in ("overlap", "changed_principal")
+    same_object = case not in ("distinct", "changed_generation")
     other["scope"]["prefix"] = duplicate["prefix"] = "" if same_object else "warm/"
     if not same_object:
         duplicate["copies"][0].update(name="warm/one", generation="13")
@@ -8405,6 +8429,13 @@ def test_gcs_fleet_binds_download_across_transport_plans(inventories, tmp_path, 
         folder.mkdir()
         receipt, restore = pin_gcs_lite_recovery(folder, scope, report, copy)
         pins = scope["recovery_transport"] = dict(deployment="fixture", run_id="run")
+        if scope is other:
+            if case == "changed_deployment":
+                pins["deployment"] = "another-deployment"
+            elif case == "changed_run":
+                pins["run_id"] = "another-run"
+            elif case == "changed_report":
+                restore["completed_at"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
         when = restore["started_at"]
         restore.update(
             environment="gcs",
@@ -8431,6 +8462,8 @@ def test_gcs_fleet_binds_download_across_transport_plans(inventories, tmp_path, 
             for document in (route, events):
                 for side in ("client_request", "server_request"):
                     document["hops"][0][side]["principal_sha256"] = "aa" * 32
+        elif scope is other and case == "changed_route":
+            events["hops"][0]["key_exchange"] = "SecP384r1MLKEM1024"
         pin_gcs_transport(folder, pins, route, events)
         for field in ("plan", "evidence"):
             pins[field] = str((folder / pins[field]).relative_to(tmp_path))
@@ -8442,6 +8475,7 @@ def test_gcs_fleet_binds_download_across_transport_plans(inventories, tmp_path, 
     assert ("dependency_manifest" in result) is not conflict
     if conflict:
         assert set(result["fleet"]["unverified_scopes"]) == {"gcs", "other"}
+        assert all("recovery_transport" not in row for row in result["scopes"])
 
 
 @pytest.mark.parametrize("managed", [False, True])
@@ -11286,6 +11320,31 @@ def test_s3_fleet_requires_exact_tls_receipts_for_identical_versions(
         assert (
             status["recovery_transport"]["evidence_sha256"] == config["evidence_sha256"]
         )
+        transport = status["recovery_transport"]
+        assert transport["inventory_sha256"] == entry["inventory_sha256"]
+        assert transport["audit_sha256"] == status["report_sha256"]
+        assert manifest_scopes(result)["s3"][
+            "recovery_transport_sha256"
+        ] == canonical_json_sha256(transport)
+        jobs = transport["recoveries"]
+        assert len(jobs) == 2
+        assert [job["resource_sha256"] for job in jobs] == sorted(
+            hashlib.sha256(
+                f"s3://backup/vault/backup?versionId={r['version']}".encode()
+            ).hexdigest()
+            for r in receipts
+        )
+        assert {job["operation"] for job in jobs} == {"s3:GetObject"}
+        assert {job["report_sha256"] for job in jobs} == {
+            pin["report_sha256"] for pin in entry["archive_recoveries"]
+        }
+        assert {job["event_sha256"] for job in jobs} == {
+            canonical_json_sha256(event) for event in (a, b)
+        }
+        assert len({job["route_sha256"] for job in jobs}) == 2
+        assert {job["archive_sha256"] for job in jobs} == {
+            receipts[0]["archive"]["sha256"]
+        }
         assert "s3-request" not in json.dumps(result)
 
 
@@ -11298,6 +11357,9 @@ def test_s3_fleet_requires_exact_tls_receipts_for_identical_versions(
         "swapped_events",
         "changed_export",
         "changed_event_id",
+        "duplicate_report",
+        "changed_route",
+        "changed_report",
     ],
 )
 def test_s3_fleet_binds_download_across_transport_plans(
@@ -11325,7 +11387,7 @@ def test_s3_fleet_binds_download_across_transport_plans(
             item = s3_transport_fixture(receipt, resource, version)
             event = item["records"][1]
             if second:
-                if case in ("distinct", "swapped_events"):
+                if case in ("distinct", "duplicate_report", "swapped_events"):
                     request = "new-" + version
                 elif case == "swapped_requests":
                     request = "s3-request" + versions[1 - i]
@@ -11334,12 +11396,21 @@ def test_s3_fleet_binds_download_across_transport_plans(
                 for side in ("client_request", "server_request"):
                     item["evidence"]["hops"][0][side]["request_id"] = request
                 event["requestID"] = request
-                if case in ("distinct", "swapped_requests", "changed_event_id"):
+                if case in (
+                    "distinct",
+                    "duplicate_report",
+                    "swapped_requests",
+                    "changed_event_id",
+                ):
                     event["eventID"] = "new-event-" + version
                 elif case == "swapped_events":
                     event["eventID"] = "reader" + versions[1 - i]
                 elif case == "changed_export":
                     event["extra"] = "changed"
+                elif case == "changed_route":
+                    item["evidence"]["hops"][0]["connection_id"] = (
+                        "different-" + version
+                    )
             fixtures.append(item)
         first, last = fixtures
         first["plan"]["required_service_probes"].extend(
@@ -11371,6 +11442,22 @@ def test_s3_fleet_binds_download_across_transport_plans(
     nested["inventory_sha256"] = audit["inventory_sha256"] = hashlib.sha256(
         path.read_bytes()
     ).hexdigest()
+    if case in ("distinct", "changed_report"):
+        # A second restore opens a new destination. Each independent full
+        # download needs its own pinned report, even for identical bytes.
+        for index, (pin, receipt) in enumerate(
+            zip(nested["archive_recoveries"], receipts, strict=True)
+        ):
+            fresh = deepcopy(receipt)
+            file = fresh["lite_restore"]["file_protection"]
+            file["file_id"] = file["key_dependency"]["member"] = f"{index + 20:032x}"
+            file["sha256"] = f"{index + 22:064x}"
+            path = tmp_path / ("nested-" + pin["report"])
+            path.write_text(json.dumps(fresh))
+            pin.update(
+                report=path.name,
+                report_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+            )
     approve(nested, second=True)
     plan["scopes"] = [nested]
     assert verify()["status"] == evidence.CLEAR
@@ -11381,6 +11468,7 @@ def test_s3_fleet_binds_download_across_transport_plans(
     assert ("dependency_manifest" in result) is not conflict
     if conflict:
         assert set(result["fleet"]["unverified_scopes"]) == {"s3", "nested"}
+        assert all("recovery_transport" not in row for row in result["scopes"])
 
 
 @pytest.mark.parametrize("section", ["archive", "file_protection"])

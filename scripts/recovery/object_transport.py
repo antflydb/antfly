@@ -13,14 +13,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Bind approved service observations to a complete set of archive recoveries."""
+"""Bind approved service observations to a complete set of archive recoveries.
+
+Each recovery record links the exact report bytes and archive to the
+provider revision and principal approved on both ends of one GET. Its
+route_sha256 covers that service receipt and every verified TLS leg for
+the probe, ordered by hop ID. Raw request and connection IDs stay private.
+Independent prefix audits may share a recovery record. A different
+download requires a separate restore report.
+"""
 
 import hashlib
 import re
+from collections import defaultdict
 
 from . import transport
 from .authority import read_verified_document
-from .evidence import timestamp
+from .evidence import canonical_json_sha256, timestamp
 
 
 def require_scope(deployment, run_id):
@@ -104,16 +113,80 @@ def requests(plan, verified, operation):
     return selected
 
 
-def request_binding(config, request, *, event_sha256=None):
-    """Reconcile a matched media GET across separately pinned fleet scopes."""
-    key = (
-        "recovery_request",
-        request["operation"],
-        config["deployment"],
-        config["run_id"],
-        hashlib.sha256(request["request_id"].encode()).hexdigest(),
-    )
-    return key, (request["resource_sha256"], request["principal_sha256"], event_sha256)
+def observation(report, report_sha256, *fields):
+    """Retain only the identity of the already authenticated archive and read."""
+    return {
+        "report_sha256": report_sha256,
+        "archive": {k: report["archive"][k] for k in ("sha256", "size_bytes")},
+        **{
+            key: report.get(key)
+            for key in (
+                "audit",
+                "status",
+                "environment",
+                "media_request",
+                "started_at",
+                "completed_at",
+                *fields,
+            )
+        },
+    }
+
+
+def transfer_interval(verified, request, report, now, *, request_id_sha256=None):
+    """Both TLS observers must see the GET inside this restore's download."""
+    media = report["media_request"]
+    fields = {"deployment", "run_id", "started_at", "completed_at"}
+    if request_id_sha256 is not None:
+        fields.add("request_id_sha256")
+    if (
+        not isinstance(media, dict)
+        or media.keys() != fields
+        or any(media[k] != verified[k] for k in ("deployment", "run_id"))
+        or media.get("request_id_sha256") != request_id_sha256
+    ):
+        raise ValueError("media request differs from recovery transport")
+    first, last = timestamp(media["started_at"]), timestamp(media["completed_at"])
+    if not timestamp(report["started_at"]) <= first <= last <= timestamp(
+        report["completed_at"]
+    ) <= now or any(
+        not first <= timestamp(request[side + "_observed_at"]) <= last
+        for side in ("client", "server")
+    ):
+        raise ValueError("recovery request outside media download interval")
+    return first, last
+
+
+def route_digests(verified):
+    """Keep every proxy leg while avoiding raw connection IDs in fleet evidence."""
+    routes = defaultdict(list)
+    for hop in verified["verified_hops"]:
+        if "probe_id" in hop:
+            routes[hop["probe_id"]].append(hop)
+    return {
+        request["probe_id"]: canonical_json_sha256(
+            {
+                "request": request,
+                "hops": sorted(routes[request["probe_id"]], key=lambda hop: hop["id"]),
+            }
+        )
+        for request in verified["verified_requests"]
+    }
+
+
+def recovery_record(routes, request, report, event_sha256=None):
+    """One row per provider revision, even for byte-identical archives."""
+    return {
+        "operation": request["operation"],
+        "resource_sha256": request["resource_sha256"],
+        "principal_sha256": request["principal_sha256"],
+        "request_id_sha256": hashlib.sha256(request["request_id"].encode()).hexdigest(),
+        "route_sha256": routes[request["probe_id"]],
+        "archive_sha256": report["archive"]["sha256"],
+        "size_bytes": report["archive"]["size_bytes"],
+        "report_sha256": report["report_sha256"],
+        **({"event_sha256": event_sha256} if event_sha256 else {}),
+    }
 
 
 def check_freshness(receipt, now):
@@ -122,18 +195,43 @@ def check_freshness(receipt, now):
         raise ValueError("recovery transport evidence expired")
 
 
-def receipt(config, plan, verified, starts, now):
-    if not starts:
+def receipt(config, plan, verified, matches, now, bindings):
+    if not matches:
         raise ValueError("missing restores for transport qualification")
     oldest = min(hop["observed_at"] for hop in verified["verified_hops"])
+    routes = route_digests(verified)
+    recoveries = []
+    pending = []
+    for request, report, event_sha256 in matches:
+        row = recovery_record(routes, request, report, event_sha256)
+        recoveries.append(row)
+        oldest = min(oldest, report["started_at"])
+        # The same transfer can satisfy overlapping prefixes with distinct
+        # inventory pins. Its job, restore report, route and principal must
+        # agree. Conversely, a single-read restore cannot prove two GETs.
+        job = canonical_json_sha256(
+            dict(row, deployment=config["deployment"], run_id=config["run_id"])
+        )
+        key = ("recovery_request", row["operation"], row["request_id_sha256"])
+        pending.append((key, job))
+        pending.append((("recovery_report", row["report_sha256"]), job))
     proof = {
         **{
             field: config[field]
-            for field in ("deployment", "run_id", "plan_sha256", "evidence_sha256")
+            for field in (
+                "deployment",
+                "run_id",
+                "inventory_sha256",
+                "audit_sha256",
+                "plan_sha256",
+                "evidence_sha256",
+            )
         },
-        "matched_generations": len(starts),
-        "oldest_observation": min(oldest, min(starts)),
+        "matched_generations": len(recoveries),
+        "recoveries": sorted(recoveries, key=lambda row: row["resource_sha256"]),
+        "oldest_observation": oldest,
         "max_age_seconds": plan["max_age_seconds"],
     }
     check_freshness(proof, now)
+    bindings.extend(pending)
     return proof

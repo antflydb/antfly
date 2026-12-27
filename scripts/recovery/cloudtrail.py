@@ -231,7 +231,7 @@ def _transfer_evidence(event, *, scoped=False):
             "requestParameters",
             ("bucketName", "key", "versionId", "uploadId", "partNumber"),
         ),
-        ("tlsDetails", ("tlsVersion", "keyExchange")),
+        ("tlsDetails", ("tlsVersion", "keyExchange", "cipherSuite")),
     ):
         values = event.get(section) or {}
         evidence[section] = {key: values[key] for key in fields if key in values}
@@ -503,21 +503,19 @@ def verify_s3_recovery(config, restores, observations, now, bindings):
         logs[log["path"]] = pins
     with cloudtrail_records(logs, observations=logs.__getitem__) as records:
         complete = _verify_s3_recovery_reads(records, downloads)
-    proof = object_transport.receipt(
-        config, plan, checked, [row["started_at"] for row in restores], now
-    )
-    proof["cloudtrail_log_sha256"] = sorted(
-        log["sha256"] for log in config["cloudtrail"]
-    )
     # Publish only after the complete scope passed transport, data-event
     # and freshness checks. One CloudTrail export may cover several scopes.
+    matches, events = [], []
     for download in downloads.values():
         request = download.request
         event_id, digest = complete[request["request_id"]]
-        bindings.append(
-            object_transport.request_binding(config, request, event_sha256=digest)
-        )
-        bindings.append((("s3_recovery_event", event_id), digest))
+        matches.append((request, download.report, digest))
+        events.append((("s3_recovery_event", event_id), digest))
+    proof = object_transport.receipt(config, plan, checked, matches, now, bindings)
+    proof["cloudtrail_log_sha256"] = sorted(
+        log["sha256"] for log in config["cloudtrail"]
+    )
+    bindings.extend(events)
     return proof
 
 

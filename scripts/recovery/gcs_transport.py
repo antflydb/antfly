@@ -32,7 +32,6 @@ import hashlib
 from urllib.parse import quote
 
 from . import object_transport
-from .evidence import timestamp
 from .object_transport import require_scope as require_scope
 
 
@@ -61,35 +60,27 @@ def verify(config, restores, observations, now, bindings):
     plan, verified = object_transport.verify(config, observations, now)
     requests = object_transport.requests(plan, verified, "storage.objects.get")
     matched = []
-    for resource, start, end, media in restores:
+    for report in restores:
+        resource = generation_digest(
+            report["bucket"], report["object"], report["generation"]
+        )
         row = requests.pop(resource, None)
         if (
             row is None
             or row["authority"] != "storage.googleapis.com:443"
-            or not isinstance(media, dict)
-            or media.keys()
-            != {
-                "deployment",
-                "run_id",
-                "request_id_sha256",
-                "started_at",
-                "completed_at",
-            }
-            or any(media[field] != config[field] for field in ("deployment", "run_id"))
-            or media["request_id_sha256"] != request_digest(row["request_id"])
+            or report["environment"] != "gcs"
         ):
             raise ValueError("GCS media request differs from recovery transport")
-        first, last = timestamp(media["started_at"]), timestamp(media["completed_at"])
-        if not timestamp(start) <= first <= last <= timestamp(end) <= now or any(
-            not first <= timestamp(row[side + "_observed_at"]) <= last
-            for side in ("client", "server")
-        ):
-            raise ValueError("GCS request outside media download interval")
-        matched.append(object_transport.request_binding(config, row))
+        # The trusted plan and both observers pin the principal. The
+        # observed upload ID connects that approval to this exact ADC read.
+        object_transport.transfer_interval(
+            verified,
+            row,
+            report,
+            now,
+            request_id_sha256=request_digest(row["request_id"]),
+        )
+        matched.append((row, report, None))
     if requests:
         raise ValueError("GCS transport inventory includes unmatched generations")
-    receipt = object_transport.receipt(
-        config, plan, verified, [row[1] for row in restores], now
-    )
-    bindings.extend(matched)
-    return receipt
+    return object_transport.receipt(config, plan, verified, matched, now, bindings)
