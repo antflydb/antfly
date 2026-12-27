@@ -95,11 +95,20 @@ fn compilerProfile(hash: *Hash, artifact: *Compile) void {
 // Generated paths only resolve at execution time. Identify their producer
 // and relative path without including the output digest of a source revision.
 fn addPath(b: *std.Build, hash: *Hash, source: std.Build.LazyPath) error{UnknownPath}!void {
+    _ = try addPathAndResolve(b, hash, source);
+}
+
+// Return the original input so a copied module can be profiled using its
+// actual generator and filename, even after multiple renames.
+fn addPathAndResolve(b: *std.Build, hash: *Hash, source: std.Build.LazyPath) error{UnknownPath}!std.Build.LazyPath {
     var path = source;
     // Bound the walk by the graph size so a copy cycle is left to Zig to diagnose.
     next_path: for (0..b.graph.generated_files.items.len + 1) |_| {
         hash.add(std.meta.activeTag(path));
-        if (paths.authored(b, path)) |authored| return hash.addBytes(authored);
+        if (paths.authored(b, path)) |authored| {
+            hash.addBytes(authored);
+            return path;
+        }
         const producer = paths.producer(b, path) orelse return error.UnknownPath;
         hash.add(producer.tag);
         hash.addBytes(producer.name);
@@ -107,7 +116,7 @@ fn addPath(b: *std.Build, hash: *Hash, source: std.Build.LazyPath) error{Unknown
         hash.addBytes(path.generated.sub_path);
         // Different inputs can be copied to the same destination. Follow only
         // the selected file, keeping edits at one source path in one profile.
-        const files = producer.cast(std.Build.Step.WriteFile) orelse return;
+        const files = producer.cast(std.Build.Step.WriteFile) orelse return path;
         const config = &producer.owner.graph.wip_configuration;
         for (files.copies.items) |copy| {
             if (!std.mem.eql(u8, config.stringSlice(copy.sub_path), path.generated.sub_path)) continue;
@@ -115,7 +124,7 @@ fn addPath(b: *std.Build, hash: *Hash, source: std.Build.LazyPath) error{Unknown
             path = copy.src_file;
             continue :next_path;
         }
-        return;
+        return path;
     }
     return error.UnknownPath;
 }
@@ -190,8 +199,8 @@ fn moduleProfile(b: *std.Build, hash: *Hash, module: *std.Build.Module) bool {
     hash.addListOfBytes(module.c_macros.items);
     hash.addListOfBytes(module.export_symbol_names);
     nativeInputs(b, hash, module) catch return false;
-    const source = module.root_source_file orelse return true;
-    addPath(b, hash, source) catch return false;
+    const root = module.root_source_file orelse return true;
+    const source = addPathAndResolve(b, hash, root) catch return false;
     const producer = paths.producer(b, source) orelse return true;
     if (producer.cast(std.Build.Step.Options)) |options| return addOptions(hash, options);
     if (producer.cast(std.Build.Step.WriteFile)) |files| {

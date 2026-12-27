@@ -76,8 +76,8 @@ class CacheTest(unittest.TestCase):
         self.assertTrue(self.manifest.exists())
 
     def test_previous_profiles_do_not_pin_new_outputs(self):
-        old_index = self.cache / "antfly-outputs-v6.json"
-        old_journal = self.cache / f"antfly-observed-v6-{OTHER}.json"
+        old_index = self.cache / "antfly-outputs-v7.json"
+        old_journal = self.cache / f"antfly-observed-v7-{OTHER}.json"
         old_index.write_text("legacy index")
         old_journal.write_text("legacy journal")
         with mock.patch.object(gc, "idle", return_value=True):
@@ -610,6 +610,13 @@ pub fn build(b: *std.Build) void {
 
     @unittest.skipUnless(sys.platform in ("darwin", "linux"), "POSIX locking")
     def test_generated_option_variants_survive_switching(self):
+        self.check_generated_variants([])
+
+    @unittest.skipUnless(sys.platform in ("darwin", "linux"), "POSIX locking")
+    def test_copied_generated_variants_survive_switching(self):
+        self.check_generated_variants(["-Dcopy"])
+
+    def check_generated_variants(self, copy_flags):
         zig = os.environ.get("ZIG", "zig")
         if subprocess.check_output([zig, "version"], text=True).strip() != "0.17.0":
             self.skipTest("requires Zig 0.17.0")
@@ -633,10 +640,20 @@ pub fn build(b: *std.Build) void {
     const exe = b.addExecutable(.{.name = "probe", .root_module = b.createModule(.{
         .root_source_file = b.path("main.zig"), .target = b.graph.host,
     })});
-    exe.root_module.addOptions("settings", options);
     const mode = b.option(bool, "extra", "extra instrumentation") orelse false;
     const generated = b.addWriteFiles().add("mode.zig", if (mode) "pub const extra = true;" else "pub const extra = false;");
-    exe.root_module.addImport("mode", b.createModule(.{.root_source_file = generated}));
+    if (b.option(bool, "copy", "copy generated modules") orelse false) {
+        const stage = b.addWriteFiles();
+        const files = b.addWriteFiles();
+        const settings = files.addCopyFile(options.getOutput(), "settings.zig");
+        const intermediate = stage.addCopyFile(generated, "intermediate.zig");
+        const renamed = files.addCopyFile(intermediate, "renamed.zig");
+        exe.root_module.addImport("settings", b.createModule(.{.root_source_file = settings}));
+        exe.root_module.addImport("mode", b.createModule(.{.root_source_file = renamed}));
+    } else {
+        exe.root_module.addOptions("settings", options);
+        exe.root_module.addImport("mode", b.createModule(.{.root_source_file = generated}));
+    }
     b.installArtifact(exe);
 }
 """)
@@ -646,7 +663,8 @@ pub fn build(b: *std.Build) void {
 
             def build():
                 return subprocess.call(
-                    [zig, "build", "-Drecord-compiler-outputs", *flags], cwd=root
+                    [zig, "build", "-Drecord-compiler-outputs", *copy_flags, *flags],
+                    cwd=root,
                 )
 
             cached = {}
