@@ -39,6 +39,7 @@ after voter replacement and a resolver timeout during the indexed seed.
 | Completion | Carry one deadline through voter selection, decision recovery and participant delivery. Wait for the requested index revision once. | Replace owners and race retirement. Both engines must avoid early acknowledgments, missing writes and duplicate decisions. |
 | Aggregation | Require a compatible count layout for grouped hourly results. Charge the pinned scan and replay corrections to one budget. | Compare mixed and exact buckets and revisions after filtered deletes, updates, named index replacement and replay. |
 | Lifetime | Account for overlapping Lite pins and physical LSM retirement. Bound remote cleanup and Lake reads. | Cancel or expire construction, drop cursor and fork replies, reject late pages and verify reclamation and sibling survival. |
+| Performance | Coalesce exact decision hints, use a bounded queue for temporal work and borrow scalar values during projected reads. | Confirm fewer disjoint captures and closes per replacement. Exercise skew, strict transfer limits, cancellation and pending corrections. Compare admission, ordinary and forced reads, and indexed commit under the same reader cadence. |
 | Simplification | Use the replicated activation queue and a decoder floor for fresh tables. Remove coordinator history and table-name nomination. | Use a new coordinator, check the first read on both engines, restart with recovery only and verify Lite compatibility. |
 
 | Qualification step | Required observation |
@@ -60,9 +61,10 @@ workloads and report outliers separately from correctness failures.
 - [ ] Requalify statement admission, grouped counts, profiled hybrid reads
   and LSM retirement after the Run 2103 failures. Confirm materialization
   in the execution profile and compare the result with the exact scan.
-- [x] The original and balanced fixtures pass the offline checks and a
-  four-shard Debug smoke run. Repeat both in ReleaseFast with controlled
-  load before reporting a latency improvement.
+- [x] Run 2104 passed 98 offline checks. Debug smoke runs cover the
+  original and balanced layouts, async resource sampling, paced readers
+  and the isolated serial control. Repeat the timings in ReleaseFast on
+  a quiet host before attributing a performance change.
 
 - [x] Run 2101 verified that an indexed wait drains only through its
   confirmed transaction. The Lake reopen case failed and is recorded in
@@ -177,6 +179,21 @@ and fresh results separate. Record failures, skipped arms, reader cadence,
 host contention, CPU time, queue wait and wall time alongside throughput,
 latency percentiles and retention. A failing baseline cannot establish a
 speedup. Include the release line when backport qualification begins.
+
+Use `--size release --reader-period-ms 100` for the historical paced
+diagnostic. Omit the period for the fixed-concurrency release comparison.
+The paced reader drops overdue slots. Report scheduled, issued, drained
+and missed slots per stream alongside latency for completed requests.
+Compare ordinary requests including scan fallback with the accelerated
+subset and the forced-scan stream. A slow fallback cannot be hidden by
+a fast accelerated p99. Keep `--layout balanced` as a separate control.
+
+Capture setup, sampled and teardown host load. The sampler attempts one
+observation every ten writes and records missed samples when its only
+worker is busy. Pause experiments deliberately bracket the pause with
+synchronous samples. Report sampling time separately from gaps between
+confirmed writes. End workload and drain clocks at the last receipt even
+if a sample or reader is still in flight.
 
 ## Connector qualification
 

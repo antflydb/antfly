@@ -118,6 +118,89 @@ def test_worker_io_coverage_is_numeric_and_bounded():
     }
 
 
+_RETIREMENT = re.compile(
+    r"statement_retirement statement_id=([0-9]{39}) "
+    r"outcome=(background|inline_capacity|inline_duplicate|inline_submission_failed|inline_unsupported) "
+    r"occupied=([0-9]{1,2}) capacity=([0-9]{1,2})"
+)
+
+
+def paired_write_summary(lines):
+    """Join one retirement attempt to one verified write and commit, in constant space."""
+    attempt = commit_id = None
+    attempts = commits = 0
+
+    def records():
+        nonlocal attempt, commit_id, attempts, commits
+        for line in lines:
+            if line.startswith("statement_retirement "):
+                attempts += 1
+                attempt = _RETIREMENT.fullmatch(line.rstrip("\r\n"))
+            elif '"transaction_commit"' in line:
+                pos = line.find('{"event":')
+                if pos >= 0:
+                    try:
+                        event = json.loads(line[pos:])
+                    except (ValueError, RecursionError):
+                        continue
+                    if (
+                        event.get("event") == "slow_operation"
+                        and event.get("operation") == "transaction_commit"
+                    ):
+                        commits += 1
+                        commit_id = event.get("statement_id")
+            yield line
+
+    result = slow_operation_summary(records(), pair_commit=True)
+    commit = result.get("transaction_commit", {})
+    if (
+        not commit.get("matched_write")
+        or commits != 1
+        or attempts != 1
+        or not attempt
+        or int(attempt[1]) != commit_id
+    ):
+        return result
+    outcome = attempt[2]
+    occupied, capacity = int(attempt[3]), int(attempt[4])
+    if not 0 <= occupied <= capacity <= 64:
+        return result
+    if outcome == "inline_capacity" and (not capacity or occupied != capacity):
+        return result
+    if outcome == "inline_duplicate" and not capacity:
+        return result
+    if (
+        outcome in ("background", "inline_submission_failed")
+        and capacity
+        and occupied == capacity
+    ):
+        return result
+    if outcome == "inline_unsupported" and capacity:
+        return result
+    # Only the bounded fields leave this window. A missing observation is
+    # distinct from zero occupied slots and from a declined submission.
+    commit["retirement"] = {"outcome": outcome}
+    if capacity:
+        commit["retirement"].update(occupied=occupied, capacity=capacity)
+    return result
+
+
+def retirement_observations(*groups):
+    rows = []
+    for windows in groups:
+        for window in windows:
+            commit = window["overlap"].get("transaction_commit", {})
+            if "retirement" in commit:
+                rows.append(
+                    dict(
+                        batch=window["batch"],
+                        delivery_ack_ns=commit.get("commit_delivery_ack_ns"),
+                        **commit["retirement"],
+                    )
+                )
+    return rows
+
+
 def workload_slow_operations(path, start, end, *, pair_commit=False, worker_io=None):
     # Seeding is often much slower than replacement. Bound the scan to
     # complete lines appended during the measured window. Never retain raw
@@ -143,7 +226,9 @@ def workload_slow_operations(path, start, end, *, pair_commit=False, worker_io=N
             skipping = False
 
     with path.open("rb") as stream:
-        return slow_operation_summary(records(stream), pair_commit=pair_commit)
+        if pair_commit:
+            return paired_write_summary(records(stream))
+        return slow_operation_summary(records(stream))
 
 
 def test_write_and_commit_pair_requires_matching_trace():
@@ -160,6 +245,68 @@ def test_write_and_commit_pair_requires_matching_trace():
         )
         assert pair["transaction_commit"]["matched_write"] is (other == key)
         assert "statement_id" not in pair["transaction_commit"]
+
+
+def test_retirement_requires_an_unambiguous_paired_commit(tmp_path):
+    key = 2**127
+    path = tmp_path / "data.log"
+
+    def operation(name, trace_id=key):
+        return json.dumps(
+            dict(
+                event="slow_operation",
+                operation=name,
+                statement_id=trace_id,
+                wall_ns=12,
+            )
+        )
+
+    def run(*attempts, write_id=key):
+        lines = [
+            operation("write", write_id),
+            *attempts,
+            operation("transaction_commit"),
+        ]
+        path.write_text("\n".join(lines) + "\n")
+        result = workload_slow_operations(
+            path, 0, path.stat().st_size, pair_commit=True
+        )
+        assert str(key) not in json.dumps(result)
+        return result["transaction_commit"].get("retirement")
+
+    prefix = f"statement_retirement statement_id={key} outcome="
+    accepted = prefix + "background occupied=1 capacity=2"
+    sample = run(accepted)
+    assert sample == dict(outcome="background", occupied=1, capacity=2)
+    control = dict(transaction_commit=dict(retirement=sample, commit_delivery_ack_ns=7))
+    assert retirement_observations(
+        [dict(overlap={})], [dict(batch=2, overlap=control)]
+    ) == [dict(batch=2, delivery_ack_ns=7, **sample)]
+    assert run(prefix + "inline_unsupported occupied=0 capacity=0") == dict(
+        outcome="inline_unsupported"
+    )
+    for outcome, used in (
+        ("inline_capacity", 2),
+        ("inline_duplicate", 0),
+        ("inline_submission_failed", 1),
+    ):
+        assert run(f"{prefix}{outcome} occupied={used} capacity=2") == dict(
+            outcome=outcome, occupied=used, capacity=2
+        )
+    assert run() is None
+    assert run(accepted, accepted) is None
+    assert run(accepted, operation("transaction_commit")) is None
+    assert run(accepted, write_id=key + 1) is None
+    for bad in (
+        accepted.replace(str(key), str(key + 1)),
+        accepted + " extra",
+        accepted.replace("background", "unknown"),
+        accepted.replace("capacity=2", "capacity=65"),
+        accepted.replace("occupied=1", "occupied=2"),
+        accepted.replace("occupied=1", "occupied=3"),
+        accepted.replace("background", "inline_capacity"),
+    ):
+        assert run(bad) is None
 
 
 def check_projection_boundary(span, level):
@@ -1647,6 +1794,124 @@ def route_rates(counts, elapsed_ns):
     return {key: count * 1e9 / elapsed_ns for key, count in counts.items()}
 
 
+def reader_stream(events, origin, end, period):
+    """Count attempts in [origin, end). Each event retains its chosen 1-based slot."""
+    offered = (end - origin + period - 1) // period if period else None
+    issued = completed = correct = overruns = late_slots = 0
+    for started, finished, slot, route in events:
+        if started >= end:
+            # Shutdown may race with starting a POST after the last receipt.
+            continue
+        issued += 1
+        if finished < end:
+            completed += 1
+            correct += route is not None
+        if period:
+            # A short request dispatched late can cross a slot boundary.
+            # One long request can instead cost many unissued slots.
+            overruns += finished - started > period
+            late_slots += finished > origin + slot * period
+    return dict(
+        scheduled=offered,
+        issued=issued,
+        completed=completed,
+        correct=correct,
+        drained=issued - completed,
+        started_after_window=len(events) - issued,
+        missed=offered - issued if period else None,
+        overruns=overruns if period else None,
+        slot_overruns=late_slots if period else None,
+    )
+
+
+def test_reader_stream_separates_missed_slots_from_drain_and_failures():
+    events = [
+        (1000, 1250, 1, "scan"),
+        (1290, 1310, 3, None),
+        (1400, 1500, 5, "scan"),
+        (1500, 1510, 6, "scan"),
+    ]
+    assert reader_stream(events, 1000, 1500, 100) == dict(
+        scheduled=5,
+        issued=3,
+        completed=2,
+        correct=1,
+        drained=1,
+        started_after_window=1,
+        missed=2,
+        overruns=1,
+        slot_overruns=2,
+    )
+    # The final partial interval offers a slot. No submission is a miss.
+    assert reader_stream([], 1000, 1501, 100)["missed"] == 6
+
+
+def test_reader_stream_unpaced_has_no_imputed_schedule():
+    data = reader_stream([(10, 12, 0, "scan"), (13, 20, 0, None)], 10, 19, 0)
+    assert data["issued"] == 2 and data["completed"] == data["drained"] == 1
+    for field in ("scheduled", "missed", "overruns", "slot_overruns"):
+        assert data[field] is None
+
+
+def client_latencies(latency):
+    """Pool successful requests by client intent, before computing percentiles."""
+    normal, forced = Counter(), Counter()
+    fallback = other = 0
+    for key, bins in latency.items():
+        kind, route = key.split("/", 1)
+        if route == "failed":
+            continue
+        if kind == "forced":
+            # check_read accepts scan and reason-specific scan_* responses.
+            assert route.startswith("scan")
+            forced.update(bins)
+        else:
+            normal.update(bins)
+            if route.startswith("scan"):
+                fallback += bins.total()
+            elif route != "materialized_temporal":
+                other += bins.total()
+
+    def summary(bins):
+        return dict(
+            count=bins.total(),
+            p99_ms=percentile_99_ms(bins) / 1_000 if bins else None,
+        )
+
+    return dict(
+        normal=dict(
+            **summary(normal),
+            fallback_count=fallback,
+            other_count=other,
+            fallback_fraction=fallback / normal.total()
+            if normal and not other
+            else None,
+        ),
+        forced=summary(forced),
+    )
+
+
+def test_client_latencies_include_all_scan_labels_and_keep_failures_separate():
+    counts = client_latencies(
+        {
+            "normal/materialized_temporal": Counter({10_000: 98}),
+            "normal/scan_stale_temporal_index": Counter({260_000: 2}),
+            "normal/failed": Counter({900_000: 3}),
+            "forced/scan": Counter({120_000: 98}),
+            "forced/scan_missing_temporal_index": Counter({220_000: 2}),
+            "forced/failed": Counter({800_000: 4}),
+        }
+    )
+    assert counts["normal"] == dict(
+        count=100, p99_ms=260, fallback_count=2, other_count=0, fallback_fraction=0.02
+    )
+    assert counts["forced"] == dict(count=100, p99_ms=220)
+    unknown = client_latencies({"normal/unreported": Counter({20_000: 1})})
+    assert unknown["normal"]["other_count"] == 1
+    assert unknown["normal"]["fallback_fraction"] is None
+    assert unknown["forced"] == dict(count=0, p99_ms=None)
+
+
 def duration_bin_us(ns):
     # Bound sparse phase histograms to at most 10k bins per decade.
     # Return the lower edge. No bucket can straddle a strict target.
@@ -1698,6 +1963,7 @@ class NativePhases:
             for phase in (
                 "alignment_backoff",
                 "capture_backoff",
+                "route",
                 "fence",
                 "pin",
                 "validate",
@@ -1868,6 +2134,7 @@ def test_native_phases_merge_partial_cpu_and_slowest_sample():
 def p99_observations(report):
     """Use the same native admission evidence with or without verbose logging."""
     routes = report["latency_by_route"]
+    clients = report.get("latency_by_client", {})
     native = report.get("native_phases", {})
     acquire = native.get("milliseconds", {}).get("admission_elapsed", {})
     if native.get("complete") != native.get("samples"):
@@ -1885,8 +2152,9 @@ def p99_observations(report):
 
     return {
         "acquisition": observation(20, acquire),
+        "normal": observation(50, clients.get("normal", {})),
         "materialized": observation(50, routes.get("normal/materialized_temporal", {})),
-        "exact": observation(200, routes.get("forced/scan", {})),
+        "exact": observation(200, clients.get("forced", {})),
         "confirmed_commit": observation(
             250, {"p99_ms": report["write_p99_ms"], "count": report["batches"]}
         ),
@@ -1913,10 +2181,17 @@ def test_target_observations_require_complete_native_acquisition():
 def test_target_observations_keep_route_and_confirmation_boundaries():
     metrics = p99_observations(
         {
+            "latency_by_client": client_latencies(
+                {
+                    "normal/scan": Counter({240_000: 100}),
+                    "normal/materialized_temporal": Counter({49_000: 20}),
+                    "forced/scan_missing_temporal_index": Counter({200_000: 30}),
+                }
+            ),
             "latency_by_route": {
                 "normal/scan": {"count": 100, "p99_ms": 240},
                 "normal/materialized_temporal": {"count": 20, "p99_ms": 49},
-                "forced/scan": {"count": 30, "p99_ms": 200},
+                "forced/scan_missing_temporal_index": {"count": 30, "p99_ms": 200},
             },
             "batches": 10,
             "ack_p99_ms": 50,
@@ -1926,7 +2201,10 @@ def test_target_observations_keep_route_and_confirmation_boundaries():
     assert metrics["acquisition"]["below_target"] is None
     assert metrics["materialized"]["samples"] == 20
     assert metrics["materialized"]["below_target"]
-    assert not metrics["exact"]["below_target"]
+    assert metrics["normal"]["samples"] == 120
+    assert metrics["normal"]["below_target"] is False
+    assert metrics["exact"]["samples"] == 30
+    assert metrics["exact"]["below_target"] is False
     assert not metrics["confirmed_commit"]["below_target"]
 
 
@@ -2169,6 +2447,74 @@ def test_control_rejects_torn_bins_and_wrong_mode():
     assert check_read(response, expected, False, False) == "http_503"
 
 
+class ResourceSampler:
+    """One in-flight sample. Filesystem walks must not pace foreground writes."""
+
+    def __init__(self, pool, collect):
+        self.pool = pool
+        self.collect = collect
+        self.pending = None
+        self.skipped = []
+        self.synchronous_ns = 0
+
+    def offer(self, batch):
+        if self.pending is not None and not self.pending.done():
+            self.skipped.append(batch)
+            return
+        self.join()
+        self.pending = self.pool.submit(self.collect, batch)
+
+    def join(self):
+        if self.pending is not None:
+            self.pending.result()
+            self.pending = None
+
+    def pause_boundary(self, batch, after_pause=False):
+        # Intentional pauses need an ordered before/after pair. Their
+        # sampling overhead stays separate from the configured sleep.
+        start = time.monotonic_ns()
+        self.join()
+        self.collect(batch, after_pause=after_pause)
+        self.synchronous_ns += time.monotonic_ns() - start
+
+
+def test_resource_sampler_does_not_gate_writer_or_build_a_queue():
+    entered, release = Event(), Event()
+    seen = []
+
+    def collect(batch, after_pause=False):
+        seen.append((batch, after_pause))
+        if batch == 10:
+            entered.set()
+            assert release.wait(5)
+        elif batch == 40:
+            raise ValueError("resource probe failed")
+
+    with ThreadPoolExecutor(1) as pool:
+        sampler = ResourceSampler(pool, collect)
+        try:
+            sampler.offer(10)
+            assert entered.wait(5)
+            sampler.offer(20)
+            assert sampler.skipped == [20]
+        finally:
+            release.set()
+        sampler.pause_boundary(30)
+        sampler.pause_boundary(30, after_pause=True)
+        assert seen == [(10, False), (30, False), (30, True)]
+        sampler.offer(40)
+        with pytest.raises(ValueError, match="resource probe failed"):
+            sampler.join()
+
+
+def between_receipts_ns(receipts):
+    return [
+        current["start_ns"] - prev["start_ns"] - prev["confirmed_ns"]
+        for prev, current in zip(receipts, receipts[1:])
+        if "confirmed_ns" in prev and "start_ns" in current and "start_ns" in prev
+    ]
+
+
 @pytest.mark.skipif(
     not os.getenv("ANTFLY_COMPARISON_ARM"), reason="dedicated local comparison"
 )
@@ -2301,7 +2647,7 @@ def test_hourly_comparison(stateful_api):
     pause_ms = int(os.getenv("ANTFLY_COMPARISON_PAUSE_MS", "0"))
     pause_every = int(os.getenv("ANTFLY_COMPARISON_PAUSE_EVERY", "200"))
     assert pause_every > 0 and pause_ms >= 0
-    assert not isolated or (reader_mode == "mixed" and not pause_ms)
+    assert not isolated or (reader_mode == "mixed" and not pause_ms and not period)
     reader_count = 0 if reader_mode == "none" else 4
     workers = 1 if serial else reader_count
     ready = Barrier(
@@ -2380,8 +2726,9 @@ def test_hourly_comparison(stateful_api):
                     )
                 routes.update(route)
                 key = next(iter(route)) if status == "ok" else "failed"
-                if not isolated:
-                    completions.append((finished, key if status == "ok" else None))
+                completions.append(
+                    (started, finished, slot, key if status == "ok" else None)
+                )
                 if status == "ok":
                     phases[key].observe(sample[0], elapsed_ns, shards)
                 times[key][duration_bin_us(elapsed_ns)] += 1
@@ -2412,6 +2759,7 @@ def test_hourly_comparison(stateful_api):
                     "after_pause": after_pause,
                     **usage,
                     **debt_sample(api._server),
+                    "finished_ns": time.monotonic_ns(),
                 }
             )
         loads.append(os.getloadavg()[0])
@@ -2437,9 +2785,12 @@ def test_hourly_comparison(stateful_api):
     # The drain clock starts with the last write. Reserve a sampler
     # alongside the readers so their shutdown cannot extend the deadline.
     drain = None
-    with ThreadPoolExecutor(
-        max(1, workers + int(check_drain and not isolated))
-    ) as pool:
+    # In isolated mode all reader slots become available before the
+    # first write. Adding a sampler slot there would run serial readers
+    # concurrently and could start a queued reader before the barrier.
+    slots = workers if isolated else workers + 1 + int(check_drain)
+    with ThreadPoolExecutor(slots) as pool:
+        sampler = ResourceSampler(pool, sample)
         futures = [pool.submit(reader, i) for i in range(reader_count)]
         try:
             ready.wait()
@@ -2452,15 +2803,15 @@ def test_hourly_comparison(stateful_api):
             writer_start = time.monotonic_ns()
             for i in range(rounds):
                 if pause_ms and i and i % pause_every == 0:
-                    if diagnostic and i % 10:
-                        sample(i)
+                    if diagnostic:
+                        sampler.pause_boundary(i)
                     before = time.monotonic_ns()
                     time.sleep(pause_ms / 1000)
                     pauses.append(
                         {"after_batch": i, "elapsed_ns": time.monotonic_ns() - before}
                     )
                     if diagnostic:
-                        sample(i, after_pause=True)
+                        sampler.pause_boundary(i, after_pause=True)
                 event_start = data_path.stat().st_size if diagnostic else 0
                 count = 120 if i % 2 else 24
                 stopped = measured_write(
@@ -2475,8 +2826,9 @@ def test_hourly_comparison(stateful_api):
                 if stopped:
                     break
                 batches[duration_bin_us(receipts[-1]["confirmed_ns"])] += 1
-                if (i + 1) % 10 == 0 and i + 1 < rounds:
-                    sample(i + 1)
+                will_pause = diagnostic and pause_ms and (i + 1) % pause_every == 0
+                if (i + 1) % 10 == 0 and i + 1 < rounds and not will_pause:
+                    sampler.offer(i + 1)
         finally:
             stop.set()
             # Attribute the end to the last confirmed receipt, excluding
@@ -2486,11 +2838,17 @@ def test_hourly_comparison(stateful_api):
                 if receipts and "confirmed_ns" in receipts[-1] and not stopped
                 else time.monotonic_ns()
             )
+        # Do not extend the reader or drain clocks to include the final
+        # sample. A late sample cannot act as a pre-stop baseline.
+        sampler.join()
         if check_drain and not stopped:
+            baseline = next(
+                s for s in reversed(snapshots) if s["finished_ns"] <= clock[1]
+            )
             drain = pool.submit(
                 observe_drain,
                 api._server,
-                snapshots[-1],
+                baseline,
                 clock[1],
                 followup=60,
                 shards=shards,
@@ -2520,7 +2878,8 @@ def test_hourly_comparison(stateful_api):
     )
     seconds = ((read_end_ns if isolated else end) - clock[0]) / 1e9
     latency = defaultdict(Counter)
-    normal, scan, outcomes = Counter(), Counter(), Counter()
+    outcomes = Counter()
+    streams = []
     route_counts = []
     window = Counter()
     verified = Counter()
@@ -2529,10 +2888,14 @@ def test_hourly_comparison(stateful_api):
     for i, future in enumerate(futures):
         times, counts, routes, completions, phases = future.result()
         kind = "forced" if i == 3 and reader_mode == "mixed" else "normal"
+        stream = reader_stream(
+            completions, clock[0], read_end_ns if isolated else clock[1], period
+        )
+        streams.append(dict(reader=i, kind=kind, **stream))
         for key, measurements in phases.items():
             by_route[kind + "/" + key].merge(measurements)
             native.merge(measurements)
-        for finished, key in completions:
+        for _, finished, _, key in completions:
             if finished < writer_start:
                 window["before"] += 1
             elif finished >= clock[1]:
@@ -2545,10 +2908,8 @@ def test_hourly_comparison(stateful_api):
         route_counts.append(routes)
         for route, bins in times.items():
             latency[kind + "/" + route].update(bins)
-            if route != "failed":
-                if isolated:
-                    verified[kind + "/" + route] += bins.total()
-                (scan if kind == "forced" else normal).update(bins)
+            if isolated and route != "failed":
+                verified[kind + "/" + route] += bins.total()
         outcomes.update(counts)
     final = [] if stopped else [quiet(1), quiet(2, True)]
     sentinel = []
@@ -2570,11 +2931,7 @@ def test_hourly_comparison(stateful_api):
                         expected_groups=initial_groups,
                     )
                 )
-    scheduled = (
-        reader_count * ((clock[1] - clock[0] + period - 1) // period)
-        if period
-        else None
-    )
+    clients = client_latencies(latency)
     recovery_windows(receipts, pauses)
     pause_ns = sum(item["elapsed_ns"] for item in pauses)
     worker_io = Counter()
@@ -2605,9 +2962,12 @@ def test_hourly_comparison(stateful_api):
         latency_bins="lower edges in microseconds, four significant digits",
         native_phases=native.report(),
         native_phases_by_route={k: v.report() for k, v in by_route.items()},
-        scheduled=scheduled,
+        reader_period_ns=period,
+        reader_streams=streams,
+        scheduled=sum(s["scheduled"] for s in streams) if period else None,
+        # Preserve the historical total, which includes shutdown completions.
         completed=outcomes.total(),
-        missed=scheduled - outcomes.total() if period else None,
+        missed=sum(s["missed"] for s in streams) if period else None,
         workload=workload,
         confirmed_batches_s=batches.total() * 1e9 / max(1, clock[1] - writer_start),
         writer_seconds=(clock[1] - writer_start) / 1e9,
@@ -2625,13 +2985,18 @@ def test_hourly_comparison(stateful_api):
                 / max(1, clock[1] - writer_start),
             )
         ),
-        resource_sampling="endpoints and every tenth write",
-        writer_sampler_seconds=sum(sampler_ns[1:-1]) / 1e9,
+        resource_sampling="endpoints, pauses and async every tenth write",
+        skipped_resource_samples=sampler.skipped,
+        writer_sampler_seconds=sampler.synchronous_ns / 1e9,
+        resource_sampler_seconds=sum(sampler_ns[1:-1]) / 1e9,
+        between_receipts_seconds=sum(between_receipts_ns(receipts)) / 1e9,
+        largest_receipt_gap_seconds=max(between_receipts_ns(receipts), default=0) / 1e9,
         sentinel=sentinel,
         sentinel_receipts=sentinel_receipts,
         correct_reads_s_by_route=route_rates(
             verified, read_end_ns - clock[0] if isolated else clock[1] - writer_start
         ),
+        latency_by_client=clients,
         latency_by_route={
             key: dict(
                 count=bins.total(),
@@ -2689,8 +3054,8 @@ def test_hourly_comparison(stateful_api):
         reads_s=sum(outcomes.values()) / seconds,
         correct_reads_s=outcomes["ok"] / seconds,
         write_p99_ms=percentile_99_ms(batches) / 1_000 if batches else None,
-        normal_p99_ms=percentile_99_ms(normal) / 1_000 if normal else None,
-        scan_p99_ms=percentile_99_ms(scan) / 1_000 if scan else None,
+        normal_p99_ms=clients["normal"]["p99_ms"],
+        scan_p99_ms=clients["forced"]["p99_ms"],
         load1=loads,
         competing_zig_by_batch=compiler_overlap,
         peak_rss_kib=max(rss),
@@ -2736,6 +3101,12 @@ def test_hourly_comparison(stateful_api):
     ]
     report["control_commits"] = slow_commit_breakdown(controls)
     report["control_delivery"] = delivery_breakdown(controls)
+    if trace and diagnostic:
+        # Preserve control observations too. Join to the public receipt by
+        # fixture batch number and discard private trace identifiers.
+        report["retirement_observations"] = retirement_observations(
+            report["slow_write_windows"], controls
+        )
     report["p99_observations"] = p99_observations(report)
     if drain is not None:
         report["drain"] = drain
@@ -2796,6 +3167,7 @@ def test_hourly_decision_floor(request, tmp_path, monkeypatch, crash):
         monkeypatch.setenv(hook, str(marker))
         if crash in ("write", "full_index"):
             monkeypatch.setenv("ANTFLY_SLOW_OPERATION_MS", "0")
+            monkeypatch.setenv("ANTFLY_STATEMENT_PHASES", "1")
     api = request.getfixturevalue("stateful_api")
     assert not os.getenv("ANTFLY_STATEFUL_URL")
     assert os.environ["ANTFLY_E2E_STATEFUL_RAFT"] == "1"
@@ -2862,6 +3234,9 @@ def test_hourly_decision_floor(request, tmp_path, monkeypatch, crash):
                 pair_commit=True,
             )["transaction_commit"]
             check_projection_boundary(span, level)
+            handoff = span["retirement"]
+            assert handoff["outcome"] == "background"
+            assert 0 <= handoff["occupied"] < handoff["capacity"]
         marker.unlink()
         api.s.close()
         api.resume_server()

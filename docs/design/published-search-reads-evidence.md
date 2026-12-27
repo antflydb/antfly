@@ -9,6 +9,18 @@ such as `-Dstatement-timeline=migrate`. For current qualification use the
 
 ## Implementation and qualification evidence
 
+- Baseline code checkpoint `6a2410988a`. Run 2104pacing used the revised
+  measurement client on Debug server 2103. Across 20 indexed writes,
+  435 reads were correct and replay drained. The exact stream issued
+  106 of 124 slots with one in-flight completion after the last write.
+  No resource samples were skipped. The isolated serial control ran
+  80 reads followed by 20 confirmed writes and drained too. Both were
+  loaded harness checks while a separate server build was running.
+- The older diagnostic 1920 completed 577 exact requests across 1,509
+  scheduled slots. Synchronous resource sampling consumed 5.46 seconds
+  of the 150.85-second writer window. Re-run the pre-change binary with
+  the same measurement client used for the candidate.
+
 - Performance baseline 2104 uses main candidate `961ee720ce` plus the
   Zig worktree diff (binary patch SHA-256
   `326369430bd4f980c44ebebaa1397f7fe06fdae42fd97f6b14055b500d14405d`).

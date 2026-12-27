@@ -72,7 +72,7 @@ def unmet_targets(metrics):
     # Presence of a successful profile on one route cannot qualify another.
     observations = metrics.get("p99_observations", {})
     missing = []
-    for key in ("acquisition", "materialized", "exact", "confirmed_commit"):
+    for key in ("acquisition", "normal", "materialized", "exact", "confirmed_commit"):
         observed = observations.get(key, {})
         if not observed.get("samples") or observed.get("below_target") is not True:
             missing.append(key)
@@ -129,8 +129,11 @@ def main():
         parser.error("--serial requires --isolated")
     if args.isolated and (args.size == "release" or args.reader_period_ms):
         parser.error("Isolated controls are unpaced diagnostics only")
-    if args.reader_period_ms < 0 or (args.size == "release" and args.reader_period_ms):
-        parser.error("Only diagnostic runs support a positive reader period")
+    if args.reader_period_ms < 0:
+        parser.error("Reader cadence cannot be negative")
+    # Size controls row and batch counts. A paced run at release size
+    # reproduces older latency measurements but cannot qualify throughput.
+    qualification = args.size == "release" and args.reader_period_ms == 0
     baseline, output = args.baseline.resolve(), args.output.resolve()
     base = git(ROOT, "rev-parse", args.base_ref)
     candidate = git(ROOT, "rev-parse", "HEAD")
@@ -178,6 +181,7 @@ def main():
         binaries={},
         runs=[],
         reader_period_ms=args.reader_period_ms,
+        qualification=qualification,
         performance_review="pending",
     )
 
@@ -186,7 +190,7 @@ def main():
 
     prior = None
     if args.reuse:
-        if args.size == "release":
+        if qualification:
             parser.error("Release qualification requires fresh builds")
         prior = json.loads((args.reuse / "manifest.json").read_text())
         if any(
@@ -332,9 +336,27 @@ def main():
         if report.exists():
             metrics = json.loads(report.read_text())
             run["metrics"] = metrics
+            # Include active samples. Startup load by itself misses a second
+            # workload starting halfway through a run. Host load includes
+            # the fixture, so report drift separately from compiler overlap.
+            load1 = metrics.get("load1", [])
+            run["during_load1"] = dict(
+                samples=len(load1),
+                min=min(load1, default=None),
+                max=max(load1, default=None),
+                above_cpu_count=sum(value > os.cpu_count() for value in load1),
+            )
+            run["compiler_overlap"] = bool(
+                metrics.get("competing_zig_by_batch")
+                or after["zig_processes"]
+                or sample["zig_processes"]
+            )
+            if args.size == "release" and run["compiler_overlap"]:
+                print("Competing Zig processes during", arm, flush=True)
+                failed = True
             if arm == "fresh":
                 run["unmet_targets"] = unmet_targets(metrics)
-                if args.size == "release" and run["unmet_targets"]:
+                if qualification and run["unmet_targets"]:
                     print(
                         "Missing or unmet fresh p99 targets",
                         run["unmet_targets"],
