@@ -10515,7 +10515,11 @@ pub const ApiHttpServer = struct {
                 .node_id = report.node_id,
             },
             .stats = .{
-                .source_doc_count = report.doc_identity.live_ordinals,
+                // Current owner reports publish controlPlaneDocumentCount
+                // for this group. A split keeps identity ordinals of moved
+                // documents, so counting those again inflates coverage.
+                // Legacy reports may carry derived fan-out in doc_count.
+                .source_doc_count = if (report.source_authority != null) report.doc_count else report.doc_identity.live_ordinals,
                 .doc_count = report.doc_count,
                 .index_count = report.index_count,
                 .indexes = indexes,
@@ -29037,6 +29041,7 @@ pub const ApiHttpServer = struct {
     }
 
     pub fn executeFkInitialChild(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, request: @import("relational_fk_generation_publication.zig").InitialChildRequest, context: api_operation.RequestContext) !@import("relational_fk_generation_publication.zig").InitialChildReceipt {
+        if (!context.setting_admin or !context.fk_generation_publication_authority) return error.Forbidden;
         try context.ensureActive();
         try request.validate(group_id);
         if (!std.mem.eql(u8, request.child_table_name, table_name)) return error.InvalidGenerationPublication;
@@ -29059,6 +29064,7 @@ pub const ApiHttpServer = struct {
         const decision = parsed.value;
         try decision.validate();
         if (decision.child.table_id != request.child_table_id or decision.range.group_id != group_id or
+            !std.meta.eql(decision.child.sql_persistence, request.native_owner) or
             !std.mem.eql(u8, &decision.plan_id, &request.plan_id) or
             !std.mem.eql(u8, decision.child.name, table_name) or
             !std.mem.eql(u8, decision.child.name, request.child_table_name)) return error.GenerationPublicationChanged;
@@ -62894,6 +62900,18 @@ test "api index status uses propagated remote store runtime status" {
     try std.testing.expectEqual(@as(?bool, true), shard_10.catch_up_active);
 }
 
+test "remote runtime status counts only owned split documents for coverage" {
+    const a = std.testing.allocator;
+    var status = try ApiHttpServer.localRuntimeStatusFromRemoteReport(a, .{
+        .source_authority = .{ .kind = .raft, .namespace = @splat(1) },
+        .doc_count = 2,
+        .doc_identity = .{ .live_ordinals = 4 },
+    });
+    defer status.deinit(a);
+    try std.testing.expectEqual(@as(u64, 2), status.stats.source_doc_count);
+    try std.testing.expectEqual(@as(u64, 4), status.stats.doc_identity.live_ordinals);
+}
+
 test "remote runtime status reports replay debt separately from active catch-up" {
     const alloc = std.testing.allocator;
 
@@ -75832,6 +75850,35 @@ test "SQL relation lifetime captured retirement delivery selects exact native st
         local_calls: usize = 0,
         local_owner: bool = false,
         ordinary_expected: bool = false,
+        decision_reads: usize = 0,
+        fn catalog(raw: *anyopaque, alloc: std.mem.Allocator, context: api_operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expect(context.setting_admin and context.fk_generation_publication_authority);
+            if (input != .fk_initial_child_decision) return error.TestUnexpectedFullCatalog;
+            const query = input.fk_initial_child_decision;
+            try std.testing.expectEqual(child_request.plan_id, query.plan_id);
+            try std.testing.expectEqual(child_request.child_table_id, query.child_table_id);
+            try std.testing.expectEqual(child_request.child_group_id, query.child_group_id);
+            try std.testing.expectEqual(child_request.action, query.action);
+            self.decision_reads += 1;
+            var child_record = captured.table;
+            if (self.ordinary_expected) child_record.sql_persistence = null;
+            const Decision = @import("../metadata/fk_generation_publication.zig").InitialChildDecision;
+            return std.json.Stringify.valueAlloc(alloc, Decision{
+                .plan_id = query.plan_id,
+                .plan_digest = @splat(2),
+                .revision = 1,
+                .phase = .provisioning_child,
+                .child = child_record,
+                .range = captured.range,
+                .catalog_b64 = "YQ==",
+                .catalog_digest = @splat(4),
+                .schema_digest = @splat(5),
+                .metadata_group_id = 2188,
+                .metadata_incarnation = "0123456789abcdef0123456789abcdef".*,
+                .metadata_epoch = 1,
+            }, .{});
+        }
         fn status(_: *anyopaque) !metadata_api.MetadataStatus {
             return .{ .metadata_group_id = 2188, .metrics = .{} };
         }
@@ -75933,7 +75980,7 @@ test "SQL relation lifetime captured retirement delivery selects exact native st
         .internal_service_issuer = "delivery-test",
         .session_executor = .{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute } },
         .relational_maintenance_leadership = .{ .ptr = &fixture, .vtable = &.{ .is_local_leader = Fixture.raft, .native_local = Fixture.native } },
-    }, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .admin_snapshot = Fixture.snapshot, .native_owner_data_uri = Fixture.endpoint, .free_admin_snapshot = Fixture.release, .routing_snapshot = Fixture.routing, .linearizable_routing_snapshot = Fixture.routing, .free_routing_snapshot = Fixture.freeRouting } }, null, null);
+    }, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .system_catalog = Fixture.catalog, .admin_snapshot = Fixture.snapshot, .native_owner_data_uri = Fixture.endpoint, .free_admin_snapshot = Fixture.release, .routing_snapshot = Fixture.routing, .linearizable_routing_snapshot = Fixture.routing, .free_routing_snapshot = Fixture.freeRouting } }, null, null);
     defer server.deinit();
     const context: api_operation.RequestContext = .{ .setting_admin = true, .schema_validation_authority = true, .fk_generation_publication_authority = true };
     try std.testing.expectError(error.Forbidden, server.executeCapturedFkGenerationSource(a, captured, source_request, .{}));
@@ -75972,10 +76019,16 @@ test "SQL relation lifetime captured retirement delivery selects exact native st
     try std.testing.expectEqual(fixture.snapshots, fixture.releases);
     // Before publication the hidden child has no public routing entry.
     server.cfg.fk_initial_child = .{ .ptr = &fixture, .execute_fn = Fixture.child };
+    try std.testing.expectError(error.Forbidden, server.executeFkInitialChild(a, "rows", 72, child_request, .{ .setting_admin = true }));
     try std.testing.expectError(error.TestCapturedLocalDelivery, server.executeFkInitialChild(a, "rows", 72, child_request, context));
     server.cfg.deployment_mode = .distributed;
     try std.testing.expectError(error.Forbidden, server.executeFkInitialChild(a, "rows", 72, child_request, .{}));
     try std.testing.expectError(error.InvalidGenerationPublication, server.executeFkInitialChild(a, "wrong", 72, child_request, context));
+    try std.testing.expectEqual(@as(usize, 0), fixture.decision_reads);
+    var stale_owner = child_request;
+    stale_owner.native_owner.?.owner_store_id += 1;
+    try std.testing.expectError(error.GenerationPublicationChanged, server.executeFkInitialChild(a, "rows", 72, stale_owner, context));
+    try std.testing.expectEqual(@as(usize, 1), fixture.decision_reads);
     fixture.stores[2].store_id = 12;
     try std.testing.expectError(error.SqlRelationOwnerUnavailable, server.executeFkInitialChild(a, "rows", 72, child_request, context));
     fixture.stores[2].store_id = 11;

@@ -1352,6 +1352,10 @@ pub fn derivedCoverageOutcomeDocKeyAlloc(
 ) ![]u8 {
     const prefix = try derivedCoverageOutcomeMarkerPrefixAlloc(alloc, index_name, generation);
     defer alloc.free(prefix);
+    return derivedCoverageOutcomeDocKeyFromPrefixAlloc(alloc, prefix, key);
+}
+
+pub fn derivedCoverageOutcomeDocKeyFromPrefixAlloc(alloc: Allocator, prefix: []const u8, key: []const u8) ![]u8 {
     if (!std.mem.startsWith(u8, key, prefix)) return error.InvalidDerivedCoverageOutcomeKey;
     const component_start = prefix.len;
     const component_end = findComponentTerminator(key, component_start) orelse

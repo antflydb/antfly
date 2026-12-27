@@ -53653,7 +53653,7 @@ pub const DB = struct {
         // the same apply-lock boundary before publishing live counters.
         var identity_stats = try doc_identity.fastStatsFromStore(self.core.store);
         applyCachedIdentityVisibilitySummary(&identity_stats, self.core.identity_visibility.summary);
-        runtime_stats.source_doc_count = identity_stats.live_ordinals;
+        runtime_stats.source_doc_count = try self.ownedSourceCount(stats_alloc, identity_stats.live_ordinals);
         runtime_stats.doc_identity = dbDocIdentityStats(identity_stats, self.core.identity_namespace);
         runtime_stats.columnar_maintenance = self.relational_column_maintenance.snapshot();
         try self.hydrateDerivedCoverageIdentities(stats_alloc, runtime_stats.indexes);
@@ -53993,6 +53993,16 @@ pub const DB = struct {
         };
         self.overlayRuntimeStatusRuntimeBestEffort(&result.stats);
         return result;
+    }
+
+    fn ownedSourceCount(self: *DB, alloc: Allocator, namespace_live: u64) !u64 {
+        // A split preserves the identity namespace on both sides. Only the
+        // maintained range counter describes this owner's coverage inputs.
+        // Keep the coalesced summary on unsplit stores and the bounded
+        // legacy fallback when no range counter has been published yet.
+        const range = self.core.byteRange();
+        if (range.start.len == 0 and range.end.len == 0) return namespace_live;
+        return (try range_cardinality.load(alloc, self.core.store)) orelse namespace_live;
     }
 
     fn applyCachedIdentityVisibilitySummary(identity_stats: *doc_identity.Stats, summary: ?doc_identity.VisibilitySummary) void {
@@ -56593,7 +56603,7 @@ pub const DB = struct {
         return .{
             .runtime_owner_id = self.backend_owner_id,
             .storage_change_token = storage_token,
-            .source_doc_count = identity_stats.live_ordinals,
+            .source_doc_count = try self.ownedSourceCount(alloc, identity_stats.live_ordinals),
             .schema_epoch = self.core.table_catalog.active_schema_version,
             .row_format_version = self.core.table_catalog.row_format_version,
             .table_catalog_generation = self.core.table_catalog.generation,
@@ -56855,7 +56865,7 @@ pub const DB = struct {
         }
 
         return .{
-            .source_doc_count = identity_stats.live_ordinals,
+            .source_doc_count = try self.ownedSourceCount(alloc, identity_stats.live_ordinals),
             .doc_count = visible_doc_count,
             .index_count = @intCast(self.core.indexCount()),
             .indexes = index_stats[0..index_count],
@@ -57036,7 +57046,7 @@ pub const DB = struct {
         }
 
         return .{
-            .source_doc_count = identity_stats.live_ordinals,
+            .source_doc_count = try self.ownedSourceCount(alloc, identity_stats.live_ordinals),
             .doc_count = visible_doc_count,
             .index_count = @intCast(self.core.indexCount()),
             .indexes = index_stats[0..index_count],
@@ -79257,11 +79267,20 @@ fn rebaseRangeCoverageMetadata(
     defer seen_indexes.deinit(alloc);
     try writes.appendSlice(alloc, extra_writes);
 
+    // Read and rebase the same producer epoch used by coverage status and
+    // ordered publications. Legacy markers must not satisfy a new epoch.
+    const epoch = @import("artifact_coverage_epoch.zig");
+    const authority = blk: {
+        var read = try store.beginReadTxn();
+        defer read.abort();
+        break :blk try @import("artifact_publication.zig").authority(&read);
+    };
     const append_index = struct {
         fn run(
             inner_alloc: Allocator,
             inner_store: *docstore_mod.DocStore,
             inner_manager: *index_manager_mod.IndexManager,
+            scope: ?@import("artifact_publication.zig").Authority,
             range: types.ByteRange,
             index_name: []const u8,
             seen: *std.StringHashMapUnmanaged(void),
@@ -79272,27 +79291,21 @@ fn rebaseRangeCoverageMetadata(
             const gop = try seen.getOrPut(inner_alloc, index_name);
             if (gop.found_existing) return;
             const generation = inner_manager.coverageGenerationForIndex(index_name) orelse return;
-            const prefix = try internal_keys.derivedCoverageOutcomeMarkerPrefixAlloc(inner_alloc, index_name, generation);
+            const prefix = try epoch.markerPrefix(inner_alloc, scope, index_name, generation);
             defer inner_alloc.free(prefix);
             const upper = try internal_keys.nextPrefixAlloc(inner_alloc, prefix);
             defer if (upper) |key| inner_alloc.free(key);
 
             const ScanState = struct {
                 alloc: Allocator,
-                index_name: []const u8,
-                generation: u64,
+                marker_prefix: []const u8,
                 byte_range: types.ByteRange,
                 counts: [std.meta.tags(DerivedCoverageOutcome).len]u64 =
                     @as([std.meta.tags(DerivedCoverageOutcome).len]u64, @splat(0)),
 
                 fn scanEntry(ctx: ?*anyopaque, key: []const u8, value: []const u8) anyerror!docstore_mod.DocStore.ScanAction {
                     const state: *@This() = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
-                    const doc_key = try internal_keys.derivedCoverageOutcomeDocKeyAlloc(
-                        state.alloc,
-                        state.index_name,
-                        state.generation,
-                        key,
-                    );
+                    const doc_key = try internal_keys.derivedCoverageOutcomeDocKeyFromPrefixAlloc(state.alloc, state.marker_prefix, key);
                     defer state.alloc.free(doc_key);
                     if (!state.byte_range.contains(doc_key)) return .@"continue";
                     const outcome = std.meta.stringToEnum(DerivedCoverageOutcome, value) orelse
@@ -79306,14 +79319,22 @@ fn rebaseRangeCoverageMetadata(
 
             var state = ScanState{
                 .alloc = inner_alloc,
-                .index_name = index_name,
-                .generation = generation,
+                .marker_prefix = prefix,
                 .byte_range = range,
             };
             try inner_store.scanWithContext(prefix, if (upper) |key| key else "", .{}, &state, ScanState.scanEntry);
 
+            // Only catalog activation may establish a new epoch baseline.
+            // A range change cannot bless a partial or missing counter set.
+            if (scope != null) {
+                var read = try inner_store.beginReadTxn();
+                defer read.abort();
+                inline for (std.meta.tags(DerivedCoverageOutcome)) |outcome| {
+                    _ = (try loadDerivedCoverageOutcomeCounterFromTxn(inner_alloc, &read, index_name, generation, @tagName(outcome), scope)) orelse return error.ArtifactCoverageBaselinePending;
+                }
+            }
             inline for (std.meta.tags(DerivedCoverageOutcome), 0..) |outcome, i| {
-                const key = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(inner_alloc, index_name, generation, @tagName(outcome));
+                const key = try epoch.counter(inner_alloc, scope, index_name, generation, @tagName(outcome));
                 keys.append(inner_alloc, key) catch |err| {
                     inner_alloc.free(key);
                     return err;
@@ -79330,10 +79351,10 @@ fn rebaseRangeCoverageMetadata(
     }.run;
 
     for (index_manager.dense_indexes.items) |entry| {
-        try append_index(alloc, store, index_manager, byte_range, entry.config.name, &seen_indexes, &writes, &owned_keys, &owned_values);
+        try append_index(alloc, store, index_manager, authority, byte_range, entry.config.name, &seen_indexes, &writes, &owned_keys, &owned_values);
     }
     for (index_manager.sparse_indexes.items) |entry| {
-        try append_index(alloc, store, index_manager, byte_range, entry.config.name, &seen_indexes, &writes, &owned_keys, &owned_values);
+        try append_index(alloc, store, index_manager, authority, byte_range, entry.config.name, &seen_indexes, &writes, &owned_keys, &owned_values);
     }
 
     const document_count = try range_cardinality.countPrimaryDocuments(alloc, store, byte_range);
@@ -171396,6 +171417,52 @@ test "db document SQL exact count uses the pinned unfiltered range only" {
     var page = try legacy.next(a, 1);
     defer page.deinit();
     try std.testing.expectEqualStrings("a", page.rows[0].id);
+}
+
+test "db range cardinality and ordered coverage exclude retained split identities" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("range-coverage");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{ .start_index_workers = false, .start_optional_runtimes = false });
+    defer db.close();
+    try db.addIndex(.{ .name = "dense", .kind = .dense_vector, .coverage_generation = 42, .config_json = "{\"field\":\"embedding\",\"dims\":3,\"external\":true}" });
+    try db.batch(.{ .writes = &.{ .{ .key = "a", .value = "{}" }, .{ .key = "z", .value = "{}" } } });
+
+    const publication = @import("artifact_publication.zig");
+    const epoch = @import("artifact_coverage_epoch.zig");
+    const scope = publication.Authority{ .namespace = @splat(1), .epoch = 1, .catalog_digest = @splat(2) };
+    {
+        var txn = try db.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        try publication.stageAuthority(&txn, .{ .mode = .activate, .namespace = scope.namespace, .authority_epoch = scope.epoch, .catalog_digest = scope.catalog_digest, .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) });
+        for ([_][]const u8{ "produced", "skipped", "terminal_failed" }, 0..) |tag, i| {
+            const counter = try epoch.counter(a, scope, "dense", 42, tag);
+            defer a.free(counter);
+            var bytes: [8]u8 = undefined;
+            try txn.put(counter, internal_keys.encodeDerivedCoverageOutcomeCount(&bytes, @intFromBool(i < 2)));
+            if (i == 2) continue;
+            const marker = try epoch.marker(a, scope, "dense", 42, if (i == 0) "a" else "z");
+            defer a.free(marker);
+            try txn.put(marker, tag);
+        }
+        try txn.commit();
+    }
+
+    for ([_]bool{ true, false }) |left| {
+        try db.updateRange(.{ .start = if (left) "" else "m", .end = if (left) "m" else "" });
+        const status = try db.runtimeStatusStatsConsistent(a);
+        defer types.freeDBStats(a, status);
+        try std.testing.expectEqual(@as(u64, 2), status.doc_identity.live_ordinals);
+        try std.testing.expectEqual(@as(u64, 1), status.source_doc_count);
+        try std.testing.expectEqual(@as(usize, 1), status.indexes.len);
+        try std.testing.expectEqual(@as(u64, @intFromBool(left)), status.indexes[0].coverage_produced_count);
+        try std.testing.expectEqual(@as(u64, @intFromBool(!left)), status.indexes[0].coverage_skipped_count);
+    }
+    const missing = try epoch.counter(a, scope, "dense", 42, "skipped");
+    defer a.free(missing);
+    try db.core.store.delete(missing);
+    try std.testing.expectError(error.ArtifactCoverageBaselinePending, db.updateRange(.{ .start = "", .end = "m" }));
+    try std.testing.expectEqualStrings("m", db.getRange().start);
 }
 
 test "db range cardinality remains exact across mutations and reopen" {
