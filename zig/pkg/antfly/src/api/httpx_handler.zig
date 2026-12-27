@@ -2530,6 +2530,11 @@ pub const AntflyApiHandler = struct {
     }
 
     fn respondOwnedApiResponseWithAllocator(ctx: *httpx.Context, resp: anytype, alloc: std.mem.Allocator) !httpx.Response {
+        try setOwnedApiResponse(ctx, resp, alloc);
+        return ctx.response.build();
+    }
+
+    fn setOwnedApiResponse(ctx: *httpx.Context, resp: anytype, alloc: std.mem.Allocator) !void {
         defer resp.deinit(alloc);
         const Response = @TypeOf(resp.*);
         _ = ctx.status(resp.status);
@@ -2564,8 +2569,10 @@ pub const AntflyApiHandler = struct {
                 );
             }
         }
-        _ = ctx.response.body(resp.body);
-        return ctx.response.build();
+        // The caller can build the HTTP response after this helper returns.
+        // Keep its body valid even if the producer releases its allocator.
+        const body = try ctx.allocator.dupe(u8, resp.body);
+        _ = ctx.response.bodyOwned(ctx.allocator, body);
     }
 
     fn respondOwnedContextualResponse(
@@ -12746,8 +12753,11 @@ pub const AntflyApiHandler = struct {
         const caller = operationContext(ctx, identity.*);
         const bytes = self.api_server.source.systemCatalog(alloc, try routing.bind(caller), .{ .resolve = target }) catch |failure| {
             const err = routing.failure(caller, failure);
-            if (err == error.ReadUnavailable and operation == .batch) {
-                _ = try ctx.response.status(503).text("table routing unavailable");
+            if (operation == .batch and (err == error.ReadUnavailable or err == error.CatalogRoutingUnavailable or err == error.CatalogProjectionRefreshRequired)) {
+                // The table binding is still unknown. No object, native,
+                // managed or ordinary writer has seen the request.
+                var failure_response = try public_table_http.precommitReadUnavailable(alloc, .routing);
+                try setOwnedApiResponse(ctx, &failure_response, alloc);
                 return null;
             }
             if (route == null and err == error.UnsupportedOperation) {
@@ -14208,7 +14218,11 @@ pub const AntflyApiHandler = struct {
             const lookup: native_birth.PointRouteRequest = .{ .table = target.table, .key_hex = key_hex };
             const context = tableMutationContext(ctx, identity);
             if (self.resolveNativePointRoute(a, lookup, try route_budget.bind(context)) catch |err| switch (route_budget.failure(context, err)) {
-                error.ReadUnavailable, error.CatalogRoutingUnavailable, error.InvalidCatalogRecord => return jsonErrorResponse(ctx, 503, "native document routing unavailable"),
+                error.ReadUnavailable, error.CatalogRoutingUnavailable, error.CatalogProjectionRefreshRequired => {
+                    var response = try public_table_http.precommitReadUnavailable(a, .routing);
+                    return respondOwnedApiResponse(ctx, &response);
+                },
+                error.InvalidCatalogRecord => return jsonErrorResponse(ctx, 503, "native document routing unavailable"),
                 error.Timeout, error.DeadlineExceeded => return jsonErrorResponse(ctx, 504, "request deadline exceeded"),
                 error.Canceled, error.Cancelled => return jsonErrorResponse(ctx, 408, "request canceled"),
                 else => return err,
@@ -19928,6 +19942,27 @@ test "httpx managed replica rotation requires an admin and forwards the exact ta
     try std.testing.expectEqual(@as(usize, 2), fake.cancels);
 }
 
+test "httpx owned response survives producer teardown before build" {
+    const alloc = std.testing.allocator;
+    var request = try httpx.Request.init(alloc, .GET, "http://localhost/");
+    defer request.deinit();
+    var ctx = httpx.Context.init(alloc, std.testing.io, &request);
+    defer ctx.deinit();
+
+    const payload = "response from a temporary allocator";
+    var storage: [128]u8 = undefined;
+    var producer = std.heap.FixedBufferAllocator.init(&storage);
+    var result = public_table_http.OwnedResponse{
+        .status = 200,
+        .body = try producer.allocator().dupe(u8, payload),
+    };
+    try AntflyApiHandler.setOwnedApiResponse(&ctx, &result, producer.allocator());
+    @memset(&storage, 0);
+    var response = try ctx.response.build();
+    defer response.deinit();
+    try std.testing.expectEqualStrings(payload, response.body.?);
+}
+
 test "httpx owned response preserves retryable JSON metadata" {
     const alloc = std.testing.allocator;
     var request = try httpx.Request.init(alloc, .GET, "http://127.0.0.1/db/v1/tables/docs/doc:a");
@@ -20435,6 +20470,63 @@ test "httpx query admission releases a cancelled query slot" {
     admission.release();
     try std.testing.expect(admission.tryAcquire());
     admission.release();
+}
+
+test "batch routing admission proves no attempt and never converts an ambiguous outcome" {
+    const Source = struct {
+        failure: anyerror,
+        reads: usize = 0,
+
+        fn catalog(ptr: *anyopaque, _: std.mem.Allocator, _: operation_contract.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            const source: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expect(call == .resolve);
+            source.reads += 1;
+            return source.failure;
+        }
+    };
+    const alloc = std.testing.allocator;
+    const Case = struct { failure: anyerror, retryable: bool };
+    for ([_]Case{
+        .{ .failure = error.ReadUnavailable, .retryable = true },
+        .{ .failure = error.CatalogRoutingUnavailable, .retryable = true },
+        .{ .failure = error.CatalogProjectionRefreshRequired, .retryable = true },
+        .{ .failure = error.MetadataMutationOutcomeUnknown, .retryable = false },
+        .{ .failure = error.InvalidCatalogRecord, .retryable = false },
+        .{ .failure = error.DeadlineExceeded, .retryable = false },
+    }) |case| {
+        var source = Source{ .failure = case.failure };
+        var server = ApiHttpServer.init(alloc, .{ .write_max_concurrent_requests = 1 }, .{
+            .ptr = &source,
+            .vtable = &.{ .status = AuthStatusSource.status, .system_catalog = Source.catalog },
+        }, null, null);
+        defer server.deinit();
+        var handler = AntflyApiHandler{ .api_server = &server };
+        try std.testing.expect(server.tryAcquireWrite());
+        defer server.releaseWrite();
+        var request = try httpx.Request.init(alloc, .POST, "http://127.0.0.1/db/v1/tables/docs/batch");
+        defer request.deinit();
+        request.body = "{}";
+        var ctx = httpx.Context.init(alloc, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try handler.batchWrite(&ctx, "docs");
+        defer response.deinit();
+        try std.testing.expectEqual(@as(usize, 1), source.reads);
+        try std.testing.expectEqual(@as(u64, 0), server.writeAdmissionStats().rejected_total);
+        if (!case.retryable) {
+            try std.testing.expect(response.headers.get("Retry-After") == null);
+            try std.testing.expect(std.mem.indexOf(u8, response.body.?, "transaction_precommit_read_unavailable") == null);
+            continue;
+        }
+        try std.testing.expectEqual(@as(u16, 503), response.status.code);
+        try std.testing.expectEqualStrings("1", response.headers.get("Retry-After").?);
+        try std.testing.expectEqualStrings("application/json", response.headers.get("Content-Type").?);
+        const Reply = struct { code: []const u8, message: []const u8, retryable: bool, retry_after_ms: u32 };
+        var reply = try std.json.parseFromSlice(Reply, alloc, response.body.?, .{});
+        defer reply.deinit();
+        try std.testing.expectEqualStrings("transaction_precommit_read_unavailable", reply.value.code);
+        try std.testing.expect(reply.value.retryable);
+        try std.testing.expectEqual(@as(u32, 1000), reply.value.retry_after_ms);
+    }
 }
 
 test "httpx write admission rejects saturated table mutations" {

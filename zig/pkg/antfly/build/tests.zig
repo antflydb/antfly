@@ -5168,6 +5168,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "routed table mutation ",
 
             "catalog routing preserves",
+            "batch routing admission proves no attempt",
+            "httpx owned response ",
             "retained read client admission retries",
             "retained read client preserves canonical",
             "retained read client never replays",

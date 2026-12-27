@@ -121,6 +121,12 @@ handler and replication source worker borrow the same opened store. Both
 hosts size their HTTP executors for routed index replies and use the host
 transport for SQL peers unless the operator supplies an override.
 
+A batch can encounter an unavailable catalog while resolving its first
+table binding. That lookup and the native route probe run before any
+writer is called. They use the same explicit precommit refusal as integrity
+reads, with a retry interval. The client must never infer that refusal
+from an HTTP status alone or from a timeout after submission.
+
 Both hosts bind scheduling and assignment capture together for catalog
 and restore work. [QuePaxa's hosted mount](quepaxa_hosted_catalog.zig) supplies
 the application callbacks separately from listener authentication. The
