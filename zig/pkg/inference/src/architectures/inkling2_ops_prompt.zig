@@ -70,6 +70,9 @@ fn promptRows(cb: *const ComputeBackend, plan: ?*plan_mod.PlanCompute, allocator
         if (rgb.width != item.image.width or rgb.height != item.image.height) return error.InvalidInkling2Image;
         const encoder = tower orelse return error.InvalidInkling2Image;
         const rows = if (plan) |p| try vision_ops.encodePlanned(cb, p, encoder, rgb.data, rgb.width, rgb.height) else try vision_ops.encode(cb, encoder, rgb.data, rgb.width, rgb.height);
+        // Each image shape records its own tower plan; releasing it keeps
+        // device memory at one image's activations, not every shape seen.
+        if (plan) |p| p.forget(vision_ops.planKey(rgb.width, rgb.height));
         // Under the stage profile, the tower's time is its device time.
         if (inkling2.Profile.on()) try cb.synchronize();
         timing.encode_ns += clock.monotonicNs() - encode_started;
@@ -110,6 +113,9 @@ pub fn prefill(cb: *const ComputeBackend, plan: ?*plan_mod.PlanCompute, allocato
             const input: inkling2.Input = .{ .rows = .{ .tensor = part, .count = count } };
             const logits = if (plan) |p| try inkling2.appendPlanned(cb, p, allocator, model, seq, input) else try inkling2.append(cb, allocator, model, seq, input);
             cb.free(logits);
+            // Release each width's recording (and its device arena) once
+            // the prompt is past it; the decode step's recording stays.
+            if (plan) |p| if (count != chunk or offset + count >= total) p.forget(inkling2.appendKey(count, true));
             offset += count;
             timing.appends += 1;
         }

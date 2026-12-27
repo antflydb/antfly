@@ -188,6 +188,12 @@ pub fn encode(cb: *const ComputeBackend, vision: *const Vision, rgb: []const u8,
     return e.linear(wide, vision.weights.get(.out), null, merged_rows, inner, schema.text_width, .none);
 }
 
+/// The plan key of `encodePlanned` for an `x` by `y` image.
+pub fn planKey(x: u32, y: u32) u64 {
+    const geometry = Geometry.fromDimensions(x, y);
+    return plan_mod.key("inkling2-vision-ops", &.{ geometry.grid_x, geometry.grid_y, x, y });
+}
+
 /// `encode` through a recorded plan, one recording per grid shape, so a
 /// backend with command frames or stream capture replays the tower. The
 /// rows come back detached to `cb`; the caller frees them on `cb`.
@@ -195,7 +201,7 @@ pub fn encodePlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, vis
     const geometry = try Geometry.fromRgb(rgb, x, y);
     var attempt: usize = 0;
     while (true) : (attempt += 1) {
-        plan.begin(plan_mod.key("inkling2-vision-ops", &.{ geometry.grid_x, geometry.grid_y, x, y }));
+        plan.begin(planKey(x, y));
         var forward = plan.backend();
         const failure: anyerror = blk: {
             const rows = encode(&forward, vision, rgb, x, y) catch |err| break :blk err;

@@ -1520,6 +1520,13 @@ pub fn append(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *c
     return logits;
 }
 
+/// The plan key of an `appendPlanned` of `rows` rows. A prompt's appends
+/// rarely recur at the same width, so a caller may `PlanCompute.forget`
+/// it once the prompt is in, releasing the recording's device arena.
+pub fn appendKey(rows: u32, input_rows: bool) u64 {
+    return plan_mod.key("inkling2-ops-append", &.{ rows, @intFromBool(input_rows) });
+}
+
 /// `append` through a recorded plan (see `stepPlanned`). The plan key
 /// carries the row count and the input kind, so each append width keeps
 /// its own recording. Retries a declined frame as `stepRowsPlanned` does.
@@ -1532,7 +1539,7 @@ pub fn appendPlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, all
     const position: usize = seq.position();
     var attempt: usize = 0;
     while (true) : (attempt += 1) {
-        plan.beginStepWithExtra(plan_mod.key("inkling2-ops-append", &.{ rows, @intFromBool(input == .rows) }), position, position + rows, &.{position -| @as(usize, text.sliding_window_size)});
+        plan.beginStepWithExtra(appendKey(rows, input == .rows), position, position + rows, &.{position -| @as(usize, text.sliding_window_size)});
         var forward = plan.backend();
         var state: Step = .{ .cb = &forward, .raw_cb = cb, .allocator = allocator, .model = model, .seq = seq, .append = &kv_append, .position = @intCast(position), .rows = rows, .wide = true };
         var detached: [visit_count][4]?CT = @splat(@splat(null));
