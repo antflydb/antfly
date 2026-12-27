@@ -12612,6 +12612,73 @@ change sits:
   new kernels are standalone PTX (`unmasked_gqa_flash.ptx`,
   `lighton_recurrent.ptx`), so the Q4 evidence receipts were not re-bound.
 
+## Whisper on Metal: pipelined planned steps and the planned GELU epilogue, 2026-12-26
+
+Same host and clips, ReleaseFast with `-Dstrip=true`, load average 1 to
+2.4. `w3` is the reverted non-plan decoder (the target), `w5` adds
+pipelined planned steps (35f73a731c), `w6` the planned GELU epilogue
+(b74ddc7ce7) on top. Every transcript below is the same hash in every
+configuration and as `n4`'s.
+
+**Pipelined planned steps.** A pipelined step now takes the planned
+schedule. Its two embedding gathers are supplied from the device
+(`Schedule.supplyGather`): the token the previous step chose
+(`embeddingLookupDeviceToken`) and the position looked up from a fresh
+index buffer, so the schedule's host inputs are not rebound and the step
+is encoded while the previous one runs (it waited on `beforeHostInputReuse`
+before). `ANTFLY_WHISPER_METAL_DISABLE_PIPELINED_PLANNED_STEPS=1` keeps the
+non-plan steps. Small at 180 s: 1,442 and 1,483 ms against 1,459 and 1,469
+for the non-plan steps over the same slots (same session); tiny 365 against
+374, base 571 to 574 against 607 to 611, medium 3,757 to 3,760 against
+3,721 to 3,724.
+
+**The GELU epilogue.** `Invocation.epilogue_activation` carries the
+activation that only consumes a linear; Metal applies it in the half row
+kernel's store for one row and otherwise over the projection's output in
+place. `Schedule.executeLinearGelu` runs Whisper's planned fc1 and GELU as
+that one call.
+
+Plan (`w6`) against non-plan (`w3`), one session, two rounds, ms:
+
+| Size | Clip | Plan, `w6` | Non-plan, `w3` | Plan against non-plan |
+|------|------|------------|----------------|-----------------------|
+| tiny | 5 s | 21.4, 21.5 | 22.2, 22.5 | 3 to 5% ahead |
+| | 30 s | 29.7, 28.4 | 31.3, 30.4 | 5 to 7% ahead |
+| | 180 s | 363.4, 361.8 | 371.2, 371.4 | 2% ahead |
+| | dense | 335.2, 336.5 | 353.5, 338.9 | level to 5% ahead |
+| base | 5 s | 32.5, 33.6 | 33.8, 33.6 | level |
+| | 30 s | 44.4, 45.1 | 44.6, 45.0 | level |
+| | 180 s | 562.2, 557.9 | 553.3, 552.8 | 1 to 2% behind |
+| | dense | 554.4, 586.0 | 536.2, 535.6 | 3 to 9% behind |
+| small | 5 s | 87.2, 87.5 | 85.8, 86.0 | 2% behind |
+| | 30 s | 220.4, 220.1 | 207.7, 193.6 | 6 to 14% behind |
+| | 180 s | 1,379.3, 1,387.6 | 1,299.6, 1,305.8 | 6% behind |
+| | dense | 1,182.8, 1,194.9 | 1,163.4, 1,167.2 | 2 to 3% behind |
+| medium | 5 s | 232.1, 229.0 | 220.9, 221.3 | 4 to 5% behind |
+| | 30 s | 543.7, 521.9 | 485.0, 502.5 | 4 to 12% behind |
+| | 180 s | 3,724.3, 3,722.2 | 3,446.4, 3,484.2 | 7 to 8% behind |
+| | dense | 2,967.9, 2,971.5 | 2,626.6, 2,678.4 | 11 to 13% behind |
+| peaks | | small 904 to 944, medium 2,054 to 2,132 MB | small 885 to 920, medium 2,007 to 2,051 | |
+
+What still separates them is the cross-attention cache (F32 slabs in the
+plan: 428 against 277 µs a small step in the per-kernel trace above, and
+the peak difference) and the F32 cross K/V slots, the larger the model the
+more. Not done: f16 cross-slab roles (the prefix descriptor accepts only
+F32 K/V, Metal reports half planes as `.i16`, and the Metal physical view
+refuses a half plane at an offset), an assigned multi-row route over half
+cross K/V slots, the packed Q/K/V in the plan, and a planned decoder for
+large-v3 and large-v3-turbo (float16 held weight planes). No non-plan
+Whisper decoder code was removed.
+
+Debug, `-Dstrip=true`, wolfspider: `zig build test -Dstrip=true --
+--test-filter Whisper --test-filter whisper --test-filter transcription
+--test-filter "planned cross attention" --test-filter "wide split
+attention" --test-filter "GELU in its store" --test-filter "one-row
+attention splits" --test-filter "preserves source lease" --test-filter
+"native incremental"`: 961 of 965 selected passed, 4 skipped; the inference
+binary 184 (177 passed, 7 skipped); the failed step is `finetune-tests`
+with no matching test. `zig build check` passed on the laptop.
+
 ## Not done
 
 - **Gemma 4 multimodal and short requests on Metal** (see Gemma 4 on
