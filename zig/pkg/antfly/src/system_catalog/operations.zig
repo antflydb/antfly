@@ -3923,173 +3923,9 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         // a future store-bound transport, but never serve it through this
         // generic operation.
         .fk_initial_retirement_page => error.InitialFkRetirementNotActivated,
-        .managed_file_work_page => |request| blk: {
-            try context.ensureActive();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.managedFileWorkPageJson(alloc, svc.metadata_group_id, request);
-        },
-        .managed_file_offer_assignment => |request| blk: {
-            try context.ensureActive();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk std.json.Stringify.valueAlloc(alloc, try store.managedFileOfferAssignment(svc.metadata_group_id, request), .{});
-        },
-        .advance_managed_table => |request| @import("../metadata/service.zig").advanceManagedTable(svc, alloc, context, request),
-        .reserve_managed_cohort_files => |request| @import("../metadata/service.zig").reserveManagedCohortFiles(svc, alloc, context, request),
-        .publish_native_primary_routes => |table_id| blk: {
-            const services = @import("../metadata/service.zig");
-            const Service = @TypeOf(svc.*);
-            if (comptime Service == services.MetadataService or Service == services.MetadataHttpService)
-                break :blk services.publishNativePrimaryRoutes(svc, alloc, context, table_id);
-            return error.UnsupportedOperation;
-        },
-        .advance_native_canceled_restore_range => |data_group| blk: {
-            const services = @import("../metadata/service.zig");
-            const Service = @TypeOf(svc.*);
-            if (comptime Service == services.MetadataService or Service == services.MetadataHttpService)
-                break :blk services.advanceNativeCanceledRestoreRange(svc, alloc, context, data_group);
-            return error.UnsupportedOperation;
-        },
-        .confirm_native_canceled_restore_drained_voter => |proof| blk: {
-            const services = @import("../metadata/service.zig");
-            const Service = @TypeOf(svc.*);
-            if (comptime Service == services.MetadataService or Service == services.MetadataHttpService)
-                break :blk services.confirmNativeCanceledRestoreDrainedVoter(svc, alloc, context, proof);
-            return error.UnsupportedOperation;
-        },
-        .confirm_native_restore_range => |evidence| blk: {
-            const services = @import("../metadata/service.zig");
-            const Service = @TypeOf(svc.*);
-            if (comptime Service == services.MetadataService or Service == services.MetadataHttpService)
-                break :blk services.confirmNativeRestoreRange(svc, alloc, context, evidence);
-            return error.UnsupportedOperation;
-        },
-        .publish_native_restore_table => |request| blk: {
-            const services = @import("../metadata/service.zig");
-            const Service = @TypeOf(svc.*);
-            if (comptime Service == services.MetadataService or Service == services.MetadataHttpService)
-                break :blk services.publishNativeRestoreTable(svc, alloc, context, request);
-            return error.UnsupportedOperation;
-        },
-        .begin_native_primary_retirement => |publication| blk: {
-            const services = @import("../metadata/service.zig");
-            const Service = @TypeOf(svc.*);
-            if (comptime Service == services.MetadataService or Service == services.MetadataHttpService)
-                break :blk services.beginNativePrimaryRetirement(svc, alloc, context, publication);
-            return error.UnsupportedOperation;
-        },
-        .release_native_primary_name => |publication| blk: {
-            const services = @import("../metadata/service.zig");
-            const Service = @TypeOf(svc.*);
-            if (comptime Service == services.MetadataService or Service == services.MetadataHttpService)
-                break :blk services.releaseNativePrimaryName(svc, alloc, context, publication);
-            return error.UnsupportedOperation;
-        },
-        .drop_native_primary_table => |publication| blk: {
-            const services = @import("../metadata/service.zig");
-            const Service = @TypeOf(svc.*);
-            if (comptime Service == services.MetadataService or Service == services.MetadataHttpService)
-                break :blk services.dropNativePrimaryTable(svc, alloc, context, publication);
-            return error.UnsupportedOperation;
-        },
-        .drain_native_primary_table => |publication| blk: {
-            const services = @import("../metadata/service.zig");
-            const Service = @TypeOf(svc.*);
-            if (comptime Service == services.MetadataService or Service == services.MetadataHttpService)
-                break :blk services.drainNativePrimaryTable(svc, alloc, context, publication);
-            return error.UnsupportedOperation;
-        },
-        .advance_native_primary_retirement => |publication| blk: {
-            const services = @import("../metadata/service.zig");
-            const Service = @TypeOf(svc.*);
-            if (comptime Service == services.MetadataService or Service == services.MetadataHttpService)
-                break :blk services.advanceNativePrimaryRetirement(svc, alloc, context, publication);
-            return error.UnsupportedOperation;
-        },
-        .fence_native_primary_range => |data_group| blk: {
-            const services = @import("../metadata/service.zig");
-            const Service = @TypeOf(svc.*);
-            if (comptime Service == services.MetadataService or Service == services.MetadataHttpService)
-                break :blk services.fenceNativePrimaryRange(svc, alloc, context, data_group);
-            return error.UnsupportedOperation;
-        },
-        .verify_native_primary_retirement_support => |proof| blk: {
-            try context.ensureActive();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            try store.verifyNativePrimaryRetirementSupport(alloc, svc.metadata_group_id, proof);
-            break :blk try alloc.dupe(u8, "true");
-        },
-        .native_primary_drain_scope => |request| blk: {
-            try context.ensureActive();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.nativePrimaryDrainScopeJson(alloc, svc.metadata_group_id, request);
-        },
-        .prepare_native_primary_mounts => |table_id| blk: {
-            const services = @import("../metadata/service.zig");
-            const Service = @TypeOf(svc.*);
-            if (comptime Service == services.MetadataService or Service == services.MetadataHttpService)
-                break :blk services.prepareNativePrimaryMounts(svc, alloc, context, table_id);
-            return error.UnsupportedOperation;
-        },
-        .prepare_native_primary_create => |request| blk: {
-            const services = @import("../metadata/service.zig");
-            const Service = @TypeOf(svc.*);
-            if (comptime Service == services.MetadataService or Service == services.MetadataHttpService)
-                break :blk services.prepareNativePrimaryCreate(svc, alloc, context, request);
-            return error.UnsupportedOperation;
-        },
-        .native_primary_canceled_restore_reclaim_cut => |request| blk: {
-            try context.ensureActive();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.nativeCanceledRestoreReclaimCutJson(alloc, svc.metadata_group_id, request);
-        },
-        .native_primary_reclaim_cut => |request| blk: {
-            try context.ensureActive();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk std.json.Stringify.valueAlloc(alloc, try store.nativePrimaryReclaimCut(alloc, svc.metadata_group_id, request), .{});
-        },
-        .managed_cohort_attestation_scope => |request| blk: {
-            try context.ensureActive();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk std.json.Stringify.valueAlloc(alloc, try store.managedCohortAttestationScope(svc.metadata_group_id, request), .{});
-        },
-        .managed_file_provision_ticket => |request| blk: {
-            try context.ensureActive();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.managedFileProvisionTicketJson(alloc, svc.metadata_group_id, request);
-        },
-        .managed_raft_bootstrap_ticket => |request| blk: {
-            try context.ensureActive();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.managedRaftBootstrapTicketJson(alloc, svc.metadata_group_id, request);
-        },
-        .managed_table_file => |command| @import("../metadata/service.zig").mutateManagedTableFile(svc, alloc, context, command),
-        .reserve_managed_table => |request| @import("../metadata/service.zig").reserveManagedTable(svc, alloc, context, request),
-        .seal_managed_table => |ready| @import("../metadata/service.zig").sealManagedTable(svc, alloc, context, ready),
-        .publish_managed_table => |publish| @import("../metadata/service.zig").publishManagedTable(svc, alloc, context, publish),
-        .advance_managed_table_grants => |update| @import("../metadata/service.zig").advanceManagedTableGrants(svc, alloc, context, update),
-        .assemble_managed_replica_cohort => |request| @import("../metadata/service.zig").assembleManagedReplicaCohort(svc, alloc, context, request),
-        .admit_managed_replica_cohort => |request| @import("../metadata/service.zig").admitManagedReplicaCohort(svc, alloc, context, request),
-        .start_managed_checkpoint_policy => |request| @import("../metadata/service.zig").startManagedCheckpointPolicy(svc, alloc, context, request),
-        .activate_managed_checkpoint_policy => |request| @import("../metadata/service.zig").activateManagedCheckpointPolicy(svc, alloc, context, request),
         .store_root_enroll, .fk_initial_retirement_ack => storeRootMutation(svc, alloc, context, input),
         .store_root_enrollment_status => |identity| storeRootEnrollmentStatus(svc, alloc, context, identity),
         .store_root_pq_pins => |identities| storeRootPqPins(svc, alloc, context, identities),
-        .managed_checkpoint_authority => |query| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try context.ensureActive();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.storeRootControlJson(alloc, svc.metadata_group_id, .{ .managed_checkpoint_authority = query });
-        },
         .native_raft_return_cutover => |command| commitNativeRaftReturn(svc, alloc, context, command, protocol.native_return_cutover_version),
         .reserve_quepaxa_successor, .quepaxa_replacement_candidate, .quepaxa_successor_plan, .record_quepaxa_successor_readiness, .quepaxa_successor_ready_cut, .activate_quepaxa_successor => error.UnsupportedOperation,
         .fk_initial_retirement_signed_page => |request| storeRootPage(svc, alloc, context, request),
@@ -4100,6 +3936,10 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         .native_primary_restore_route,
         .native_primary_drop_target,
         .native_primary_retirement_route,
+        .native_primary_reclaim_cut,
+        .native_primary_canceled_restore_reclaim_cut,
+        .native_primary_drain_scope,
+        .verify_native_primary_retirement_support,
         .native_primary_canceled_restore_range,
         .native_primary_canceled_restore_mount,
         .native_primary_preparation_cut,
@@ -4110,6 +3950,12 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         .managed_table_range_plan,
         .managed_table_enrollment_status,
         .managed_table_readiness,
+        .managed_file_offer_assignment,
+        .managed_cohort_attestation_scope,
+        .managed_file_provision_ticket,
+        .managed_file_work_page,
+        .managed_checkpoint_authority,
+        .managed_raft_bootstrap_ticket,
         .store_report_basis,
         .write_validation_revision,
         .write_validation,
@@ -4204,6 +4050,7 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         .native_memory_create => |request| createNativeMemory(svc, alloc, context, request),
         .native_memory_drop => |drop| dropNativeMemory(svc, alloc, context, drop),
         .mutate => |request| mutate(svc, alloc, context, request),
+        inline else => |payload, tag| @import("../metadata/catalog_lifecycle.zig").dispatch(svc, alloc, context, tag, payload),
     };
 }
 

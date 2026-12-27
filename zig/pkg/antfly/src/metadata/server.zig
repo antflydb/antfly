@@ -926,17 +926,7 @@ pub const MetadataServer = struct {
     fn runManagedEnrollment(ptr: *anyopaque) !void {
         const self: *MetadataServer = @ptrCast(@alignCast(ptr));
         self.managedEnrollmentQuantum() catch |err| {
-            if (metadata_authority.isRetryableError(err) or switch (err) {
-                error.CatalogPublicationProofPending,
-                error.CatalogGenerationChanged,
-                error.MetadataMutationOutcomeUnknown,
-                error.TableTopologyProtocolUpgradeRequired,
-                error.Canceled,
-                error.Cancelled,
-                error.DeadlineExceeded,
-                => true,
-                else => false,
-            }) return;
+            if (@import("catalog_lifecycle.zig").enrollmentDeferred(err)) return;
             if (self.managed_enrollment_error == null or self.managed_enrollment_error.? != err)
                 std.log.warn("managed table enrollment deferred err={s}", .{@errorName(err)});
             self.managed_enrollment_error = err;
@@ -948,22 +938,7 @@ pub const MetadataServer = struct {
     fn managedEnrollmentQuantum(self: *MetadataServer) !void {
         const svc = self.svc;
         const context = try self.managed_enrollment_sweep.workContext(&self.restore_supervisor_stop);
-        const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-        // The local index only selects a candidate. Advance reads the
-        // reservation under ReadIndex before acting, so idle polls need no
-        // quorum round trip and a stale candidate cannot advance enrollment.
-        const bytes = (try store.nextManagedEnrollmentWorkJson(self.alloc, svc.metadata_group_id, self.managed_enrollment_sweep.after_table)) orelse {
-            _ = try self.managed_enrollment_sweep.begin(null);
-            return;
-        };
-        defer self.alloc.free(bytes);
-        const Work = @import("managed_table_birth.zig").EnrollmentWork;
-        if (bytes.len > Work.max_encoded_bytes) return error.InvalidCatalogRecord;
-        const parsed = try std.json.parseFromSlice(Work, self.alloc, bytes, .{});
-        defer parsed.deinit();
-        if (!std.meta.eql(context.metadata_work.?, try svc.acquireCatalogWork(context))) return error.NotLeader;
-        const request = (try self.managed_enrollment_sweep.begin(parsed.value)) orelse return;
-        _ = try service.advanceManagedTableProgress(svc, self.alloc, context, request);
+        try @import("catalog_lifecycle.zig").enrollNext(svc, self.alloc, &self.managed_enrollment_sweep, context);
     }
 
     fn finishManagedEnrollment(ptr: *anyopaque) void {

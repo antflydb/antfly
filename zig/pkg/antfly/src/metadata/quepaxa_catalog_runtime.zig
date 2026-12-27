@@ -169,6 +169,12 @@ pub fn Server(comptime voters: usize) type {
                 host.voter.catalog.enableRankedProtocol(g);
             }
             errdefer host.voter.catalog.ranked_sql = null;
+            host.voter.catalog.replica_transport = .{
+                .executor = host.voter.catalog.peer.transport,
+                .secret = credentials.primary.secret,
+                .issuer = credentials.primary.issuer,
+            };
+            errdefer host.voter.catalog.replica_transport = null;
             self.* = .{
                 .ranked_gate = gate,
                 .alloc = a,
@@ -575,6 +581,27 @@ pub fn Server(comptime voters: usize) type {
             }
         }
 
+        pub fn runManagedEnrollment(self: *Self, io: std.Io) void {
+            const catalog = &self.host.voter.catalog;
+            var sweep: @import("managed_table_coordinator.zig").Sweep = .{};
+            var last_error: ?anyerror = null;
+            while (!self.stopping.load(.acquire)) {
+                io.sleep(.fromSeconds(1), .awake) catch return;
+                const owner = catalog.localWork() orelse continue;
+                sweep.assign(owner);
+                const request = sweep.workContext(&self.stopping) catch continue;
+                catalog_http.reconcileManagedEnrollment(catalog, &sweep, request) catch |err| {
+                    io.checkCancel() catch return;
+                    if (@import("catalog_lifecycle.zig").enrollmentDeferred(err)) continue;
+                    if (last_error == null or last_error.? != err)
+                        std.log.warn("managed table enrollment deferred err={s}", .{@errorName(err)});
+                    last_error = err;
+                    continue;
+                };
+                last_error = null;
+            }
+        }
+
         pub fn runRelationalIndexPublication(self: *Self, io: std.Io) void {
             const catalog = &self.host.voter.catalog;
             var coordinator: @import("relational_index/worker.zig").Coordinator = .{};
@@ -914,6 +941,7 @@ pub fn Server(comptime voters: usize) type {
             self.http_server.deinit();
             self.admin.deinit();
             self.peer_listener.deinitWithTimeout(deadline.remainingMilliseconds()) catch |err| std.log.err("QuePaxa catalog peer listener shutdown err={s}", .{@errorName(err)});
+            self.host.voter.catalog.replica_transport = null;
             self.host.voter.catalog.ranked_sql = null;
             if (self.ranked_gate) |gate| self.alloc.destroy(gate);
             self.alloc.destroy(self);

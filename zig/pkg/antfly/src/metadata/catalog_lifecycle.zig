@@ -1,0 +1,188 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Shared managed storage and native primary lifecycle. Both catalog
+//! adapters dispatch their remaining Call tags here at compile time.
+//! Register a handler once. An unhandled tag fails compilation.
+const std = @import("std");
+const service = @import("service.zig");
+const protocol = @import("topology_protocol.zig");
+const Command = @import("storage/mod.zig").TransitionCommand;
+const Request = @import("antfly_local_sources").api_operation.RequestContext;
+const Handlers = struct {
+    const advance_managed_table = service.advanceManagedTable;
+    const reserve_managed_cohort_files = service.reserveManagedCohortFiles;
+    const publish_native_primary_routes = service.publishNativePrimaryRoutes;
+    const advance_native_canceled_restore_range = service.advanceNativeCanceledRestoreRange;
+    const confirm_native_canceled_restore_drained_voter = service.confirmNativeCanceledRestoreDrainedVoter;
+    const confirm_native_restore_range = service.confirmNativeRestoreRange;
+    const publish_native_restore_table = service.publishNativeRestoreTable;
+    const begin_native_primary_retirement = service.beginNativePrimaryRetirement;
+    const release_native_primary_name = service.releaseNativePrimaryName;
+    const drop_native_primary_table = service.dropNativePrimaryTable;
+    const drain_native_primary_table = service.drainNativePrimaryTable;
+    const advance_native_primary_retirement = service.advanceNativePrimaryRetirement;
+    const fence_native_primary_range = service.fenceNativePrimaryRange;
+    const prepare_native_primary_mounts = service.prepareNativePrimaryMounts;
+    const prepare_native_primary_create = service.prepareNativePrimaryCreate;
+    const managed_table_file = service.mutateManagedTableFile;
+    const reserve_managed_table = service.reserveManagedTable;
+    const seal_managed_table = service.sealManagedTable;
+    const publish_managed_table = service.publishManagedTable;
+    const advance_managed_table_grants = service.advanceManagedTableGrants;
+    const assemble_managed_replica_cohort = service.assembleManagedReplicaCohort;
+    const admit_managed_replica_cohort = service.admitManagedReplicaCohort;
+    const start_managed_checkpoint_policy = service.startManagedCheckpointPolicy;
+    const activate_managed_checkpoint_policy = service.activateManagedCheckpointPolicy;
+};
+
+pub fn dispatch(session: anytype, a: std.mem.Allocator, request: Request, comptime tag: std.meta.Tag(@import("../system_catalog/server_call.zig").Call), payload: anytype) anyerror![]u8 {
+    const handler = @field(Handlers, @tagName(tag));
+    // Only restart individual conditional mutations. A coordinator can
+    // already have published earlier steps when a later proposal loses.
+    const single = switch (tag) {
+        .seal_managed_table,
+        .advance_managed_table_grants,
+        .publish_managed_table,
+        .activate_managed_checkpoint_policy,
+        .managed_table_file,
+        .admit_managed_replica_cohort,
+        .reserve_managed_table,
+        .confirm_native_restore_range,
+        .confirm_native_canceled_restore_drained_voter,
+        => true,
+        else => false,
+    };
+    if (comptime single and @hasDecl(@TypeOf(session.*), "retryCatalogMutation"))
+        return session.retryCatalogMutation(request, handler, .{ a, request, payload });
+    return handler(session, a, request, payload);
+}
+
+/// These versions identify storage protocols. Reserved and unrelated
+/// versions must never become admissible through this registry.
+pub fn supportsDecoder(version: u16) bool {
+    return switch (version) {
+        protocol.managed_table_file_version...protocol.managed_field_roles_version,
+        protocol.managed_sql_grant_cut_version,
+        protocol.managed_document_confirmation_version,
+        protocol.managed_checkpoint_pq_version,
+        protocol.managed_table_file_cipher_version,
+        protocol.native_primary_readiness_version...protocol.native_primary_restore_cleanup_version,
+        protocol.managed_initial_wrapping_keys_version,
+        protocol.managed_file_rotation_version,
+        protocol.managed_file_rotation_cutover_pq_version...protocol.managed_file_installation_pq_version,
+        => true,
+        else => false,
+    };
+}
+
+/// Both voter admission and conditional submission use the wire payload's
+/// decoder floor. A null result leaves admission to another command family.
+pub fn decoder(a: std.mem.Allocator, command: Command) error{OutOfMemory}!?u16 {
+    switch (command) {
+        .admit_native_primary => return protocol.native_primary_readiness_version,
+        .confirm_native_primary_mount => return protocol.native_primary_mount_version,
+        .confirm_native_canceled_restore_drained_voter => return protocol.native_primary_restore_cleanup_version,
+        .confirm_native_restore_range, .publish_native_restore_table => return protocol.native_primary_restore_verification_version,
+        .publish_native_primary_routes => return protocol.native_primary_publication_version,
+        .begin_native_primary_retirement => return protocol.native_primary_retirement_version,
+        .confirm_native_primary_fenced_range => return protocol.native_primary_fenced_range_version,
+        .confirm_native_primary_drained_store => return protocol.native_primary_drain_receipt_version,
+        .release_native_primary_name => return protocol.native_primary_name_release_version,
+        .reserve_native_primary_table => |bytes| {
+            const birth = @import("native_primary_birth.zig");
+            const fields = struct { restore_source: ?birth.RestoreSource = null };
+            const decoded = std.json.parseFromSlice(fields, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return protocol.native_primary_restore_reservation_version,
+            };
+            defer decoded.deinit();
+            return if (decoded.value.restore_source) |source|
+                if (source.job_id != null) protocol.native_primary_restore_verification_version else protocol.native_primary_restore_reservation_version
+            else
+                protocol.native_primary_birth_version;
+        },
+        .apply_managed_table_file => |bytes| {
+            const parsed = std.json.parseFromSlice(@import("managed_table_file.zig").Command, a, bytes, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return protocol.managed_file_provision_ticket_version,
+            };
+            defer parsed.deinit();
+            if (parsed.value.proofProtocolVersion()) |version| return version;
+            return if (parsed.value.plan().cohort_digest != null)
+                protocol.managed_file_provision_ticket_version
+            else
+                protocol.managed_table_file_version;
+        },
+        .apply_managed_checkpoint_policy => return protocol.managed_checkpoint_pq_version,
+        .apply_managed_replica_cohort => |bytes| {
+            const parsed = std.json.parseFromSlice(@import("managed_replica_cohort.zig").Cohort, a, bytes, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return protocol.managed_cohort_row_bounds_version,
+            };
+            defer parsed.deinit();
+            return parsed.value.requiredVersion();
+        },
+        .reserve_managed_table => |bytes| {
+            const parsed = std.json.parseFromSlice(@import("managed_table_birth.zig").Pending, a, bytes, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return protocol.managed_sql_reservation_version,
+            };
+            defer parsed.deinit();
+            return @max(parsed.value.protocolVersion(), protocol.managed_table_range_reservation_version);
+        },
+        .seal_managed_table => return protocol.managed_table_seal_version,
+        .publish_managed_table => return protocol.managed_table_publish_version,
+        .advance_managed_table_grants => return protocol.managed_table_grant_revision_version,
+        else => return null,
+    }
+}
+
+pub fn enrollmentDeferred(err: anyerror) bool {
+    return @import("authority.zig").isRetryableError(err) or switch (err) {
+        error.MetadataMutationNotApplied,
+        error.CatalogPublicationProofPending,
+        error.CatalogGenerationChanged,
+        error.MetadataMutationOutcomeUnknown,
+        error.TableTopologyProtocolUpgradeRequired,
+        error.Canceled,
+        error.Cancelled,
+        error.DeadlineExceeded,
+        => true,
+        else => false,
+    };
+}
+
+/// One bounded page per dispatch. Both schedulers bind a fresh request to
+/// the captured assignment, including cancellation and the setup deadline.
+pub fn enrollNext(svc: anytype, a: std.mem.Allocator, sweep: *@import("managed_table_coordinator.zig").Sweep, context: Request) !void {
+    if (context.metadata_work == null or !std.meta.eql(context.metadata_work, sweep.owner)) return error.NotLeader;
+    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+    // The local index only selects a candidate. Advance reads the
+    // reservation at an authorized cut before acting, so idle polls need no
+    // quorum round trip and a stale candidate cannot advance enrollment.
+    const bytes = (try store.nextManagedEnrollmentWorkJson(a, svc.metadata_group_id, sweep.after_table)) orelse {
+        _ = try sweep.begin(null);
+        return;
+    };
+    defer a.free(bytes);
+    const Work = @import("managed_table_birth.zig").EnrollmentWork;
+    if (bytes.len > Work.max_encoded_bytes) return error.InvalidCatalogRecord;
+    const parsed = try std.json.parseFromSlice(Work, a, bytes, .{});
+    defer parsed.deinit();
+    try @import("catalog_session.zig").validateWorkAuthority(svc, context);
+    const request = (try sweep.begin(parsed.value)) orelse return;
+    _ = try service.advanceManagedTableProgress(svc, a, context, request);
+}

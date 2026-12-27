@@ -105,6 +105,7 @@ fn retryAtCut(
 }
 
 pub const TestDriver = if (@import("builtin").is_test) struct {
+    pub const enrollmentSweep = @import("managed_table_coordinator.zig").Sweep;
     pub const retry = retryUnapplied;
     pub const retryAtPrefix = retryAtCut;
 
@@ -360,6 +361,23 @@ fn AdapterFor(comptime Group: type) type {
                 return .{ .group = group, .request = request, .alloc = group.peer.alloc, .metadata_group_id = group.peer.log.config.group };
             }
 
+            pub fn acquireCatalogWork(self: *@This(), request: operation.RequestContext) !WorkToken {
+                try request.ensureActive();
+                return self.group.localWork() orelse error.NotLeader;
+            }
+
+            pub fn catalogReplicaTransport(self: *@This()) !@import("managed_cohort_coordinator.zig").ReplicaTransport {
+                return self.group.replica_transport orelse error.MetadataSnapshotUnavailable;
+            }
+
+            pub fn catalogSnapshot(self: *@This(), request: operation.RequestContext) !api.AdminSnapshot {
+                return adminSnapshotAtCut(self.group, request, &self.cut);
+            }
+
+            pub fn retryCatalogMutation(self: *@This(), request: operation.RequestContext, comptime handler: anytype, args: anytype) anyerror![]u8 {
+                return retryUnapplied(self, request, handler, args);
+            }
+
             fn lane(self: *@This(), name: []const u8) *std.Io.Mutex {
                 const index = std.hash.Wyhash.hash(0, name) % self.group.table_mutation_lanes.len;
                 return &self.group.table_mutation_lanes[index];
@@ -579,7 +597,7 @@ fn AdapterFor(comptime Group: type) type {
                         required_version == topology_protocol.restore_single_audience_binding_version);
                 // Graph and schema admission may activate their own decoder.
                 // The voter rechecks the live membership before publishing it.
-                if (!restore_binding and !Catalog.isProofDecoder(required_version) and !source_payload and required_version != topology_protocol.graph_definition_version and
+                if (!restore_binding and !@import("catalog_lifecycle.zig").supportsDecoder(required_version) and !Catalog.isProofDecoder(required_version) and !source_payload and required_version != topology_protocol.graph_definition_version and
                     required_version != Catalog.graph_topology_version and required_version != Catalog.graph_receipt_topology_version and
                     required_version != topology_protocol.graph_unadmitted_abort_version and
                     required_version != topology_protocol.graph_history_completion_version and
@@ -622,7 +640,8 @@ fn AdapterFor(comptime Group: type) type {
                     _ = try self.ensureTableTopologyProtocolReadyWithContext(self.request, required_version);
                 const cut = self.cut orelse return error.MetadataSnapshotUnavailable;
                 const current = try self.group.store.topologyActivation(cut.group);
-                const required = self.group.topologyActivation(if (current) |activation| @max(activation.version, required_version) else required_version);
+                const floor = Catalog.activationFloor(required_version);
+                const required = self.group.topologyActivation(if (current) |activation| @max(activation.version, floor) else floor);
                 if (Catalog.catalogDecoderVersion(required.version) == null) return error.TableTopologyProtocolUpgradeRequired;
                 if (current) |activation| if (activation.satisfies(required)) return activation.version;
                 const a = self.group.peer.alloc;
@@ -705,7 +724,7 @@ fn AdapterFor(comptime Group: type) type {
                 const graph_receipt_admission = command == .apply_sql_prepared_transaction and
                     (required == Catalog.graph_receipt_topology_version or required == topology_protocol.graph_unadmitted_abort_version);
                 const graph_definition = command == .apply_system_catalog and required == topology_protocol.graph_definition_version;
-                const prepared_catalog = required > limit and Catalog.preparedCatalogDecoder(command) == required;
+                const prepared_catalog = required > limit and (try Catalog.preparedCatalogDecoder(self.group.peer.alloc, command)) == required;
                 const partition_membership = (command == .apply_fk_initial_create or command == .apply_schema_validation) and
                     required == topology_protocol.sql_partition_membership_version;
                 const schema_prefix = command == .apply_schema_validation and
@@ -1766,43 +1785,6 @@ fn AdapterFor(comptime Group: type) type {
                     try request.ensureActive();
                     return result;
                 },
-                // These placement and lifecycle operations require the Raft
-                // catalog's managed cohort or native primary authority.
-                .managed_table_file,
-                .advance_managed_table,
-                .reserve_managed_cohort_files,
-                .managed_file_offer_assignment,
-                .assemble_managed_replica_cohort,
-                .managed_cohort_attestation_scope,
-                .native_primary_reclaim_cut,
-                .native_primary_canceled_restore_reclaim_cut,
-                .prepare_native_primary_mounts,
-                .publish_native_primary_routes,
-                .advance_native_canceled_restore_range,
-                .confirm_native_canceled_restore_drained_voter,
-                .confirm_native_restore_range,
-                .publish_native_restore_table,
-                .begin_native_primary_retirement,
-                .native_primary_drain_scope,
-                .verify_native_primary_retirement_support,
-                .fence_native_primary_range,
-                .advance_native_primary_retirement,
-                .drain_native_primary_table,
-                .release_native_primary_name,
-                .drop_native_primary_table,
-                .prepare_native_primary_create,
-                .managed_file_provision_ticket,
-                .managed_file_work_page,
-                .seal_managed_table,
-                .publish_managed_table,
-                .advance_managed_table_grants,
-                .reserve_managed_table,
-                .admit_managed_replica_cohort,
-                .managed_checkpoint_authority,
-                .start_managed_checkpoint_policy,
-                .activate_managed_checkpoint_policy,
-                .managed_raft_bootstrap_ticket,
-                => return error.UnsupportedOperation,
                 .store_root_enrollment_status => |identity| return operations.storeRootEnrollmentStatus(&session, a, request, identity),
                 .fk_initial_retirement_signed_page => |page| return operations.storeRootPage(&session, a, request, page),
                 .fk_initial_retirement_ack => return retryUnapplied(&session, request, operations.storeRootMutation, .{ a, request, input }),
@@ -1911,6 +1893,10 @@ fn AdapterFor(comptime Group: type) type {
                 .native_primary_restore_route,
                 .native_primary_drop_target,
                 .native_primary_retirement_route,
+                .native_primary_reclaim_cut,
+                .native_primary_canceled_restore_reclaim_cut,
+                .native_primary_drain_scope,
+                .verify_native_primary_retirement_support,
                 .native_primary_canceled_restore_range,
                 .native_primary_canceled_restore_mount,
                 .native_primary_preparation_cut,
@@ -1921,6 +1907,12 @@ fn AdapterFor(comptime Group: type) type {
                 .managed_table_range_plan,
                 .managed_table_enrollment_status,
                 .managed_table_readiness,
+                .managed_file_offer_assignment,
+                .managed_cohort_attestation_scope,
+                .managed_file_provision_ticket,
+                .managed_file_work_page,
+                .managed_checkpoint_authority,
+                .managed_raft_bootstrap_ticket,
                 .store_report_basis,
                 .write_validation_revision,
                 .write_validation,
@@ -1951,6 +1943,7 @@ fn AdapterFor(comptime Group: type) type {
                 .graph_authority,
                 .read,
                 => {},
+                inline else => |payload, tag| return @import("catalog_lifecycle.zig").dispatch(&session, a, request, tag, payload),
             }
             try reads.authorize(request, input);
             if (input.requiresSqlSnapshotCapability()) {
@@ -1964,7 +1957,18 @@ fn AdapterFor(comptime Group: type) type {
             const required: u64 = if (input.requiresSqlSnapshotCapability()) Catalog.sql_cast_and_routine_reads else 0;
             if (session.catalog_worker != null) try session.ensureLinearizableReadWithContext(request) else try runRequest(void, self, request, quorum, .{ self, required });
             const cfg = self.peer.log.config;
-            return reads.project(self.store, a, cfg.group, cfg.incarnation, request, input);
+            // Check before projecting. A later activation cannot certify a
+            // route built without live grant confirmation. Ordinary tables
+            // still return null without requiring a managed decoder.
+            const require_grants = input == .managed_table_point_route or input == .managed_table_range_plan;
+            const grants_ready = if (require_grants) blk: {
+                const active = (try self.store.topologyActivation(cfg.group)) orelse break :blk false;
+                break :blk active.satisfies(self.topologyActivation(topology_protocol.managed_document_confirmation_version));
+            } else true;
+            const result = try reads.project(self.store, a, cfg.group, cfg.incarnation, request, input);
+            errdefer a.free(result);
+            if (!grants_ready and !std.mem.eql(u8, result, "null")) return error.TableTopologyProtocolUpgradeRequired;
+            return result;
         }
 
         fn reseedReplicationSource(raw: *anyopaque, a: std.mem.Allocator, name: []const u8, ordinal: u32) !http.ReseedExactCutoverResult {
@@ -2815,6 +2819,12 @@ fn makeIndexWorker(group: anytype, owner: WorkToken, credentials: @import("../ap
     var client = @import("../api/http_client.zig").ApiHttpClient.init(group.peer.alloc, group.peer.transport);
     _ = client.withInternalServiceAuth(credentials.secret, credentials.issuer);
     return .{ .source = catalogWorkerSource(group, owner, request), .client = client };
+}
+
+pub fn reconcileManagedEnrollment(group: anytype, sweep: *@import("managed_table_coordinator.zig").Sweep, request: operation.RequestContext) !void {
+    var session = AdapterFor(@TypeOf(group.*)).CatalogMutation.init(group, request);
+    session.catalog_worker = request.metadata_work orelse return error.NotLeader;
+    return @import("catalog_lifecycle.zig").enrollNext(&session, group.peer.alloc, sweep, request);
 }
 
 pub fn reconcileRelationalIndex(group: anytype, owner: WorkToken, coordinator: *@import("relational_index/worker.zig").Coordinator, credentials: @import("../api/internal_service_auth.zig").Config) !bool {

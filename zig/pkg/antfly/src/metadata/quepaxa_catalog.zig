@@ -57,7 +57,8 @@ pub fn isGuardedDocumentViewTable(table: @import("table_manager.zig").TableRecor
 
 /// Catalog commands that require a dedicated, membership-scoped activation
 /// above the ordinary QuePaxa topology profile.
-pub fn preparedCatalogDecoder(command: storage.TransitionCommand) ?u16 {
+pub fn preparedCatalogDecoder(a: std.mem.Allocator, command: storage.TransitionCommand) !?u16 {
+    if (try @import("catalog_lifecycle.zig").decoder(a, command)) |version| return version;
     const document_views = topology_protocol.sql_document_view_indexes_version;
     return switch (command) {
         .apply_transaction_sessions => topology_protocol.transaction_sessions_version,
@@ -96,7 +97,18 @@ pub fn preparedCatalogDecoder(command: storage.TransitionCommand) ?u16 {
     };
 }
 
+/// QuePaxa has no pre-confirmation release. Publishing a managed table
+/// requires both live document revocation and SQL grants bound to a cut,
+/// even though the older publication command itself is wire compatible.
+pub fn activationFloor(version: u16) u16 {
+    return if (version == topology_protocol.managed_table_publish_version)
+        topology_protocol.managed_document_confirmation_version
+    else
+        version;
+}
+
 pub fn topologyActivationDecoder(version: u16) ?u16 {
+    if (@import("catalog_lifecycle.zig").supportsDecoder(version)) return version;
     return if (version <= table_topology_version)
         0
     else if (version == topology_protocol.transaction_sessions_version)
@@ -331,6 +343,7 @@ pub fn Group(comptime Peer: type) type {
         store: *storage.ApplyStore,
         max_entries: usize = 128,
         max_rounds: usize = 128,
+        replica_transport: ?@import("managed_cohort_coordinator.zig").ReplicaTransport = null,
         table_mutation_lanes: [32]std.Io.Mutex = @splat(.init),
         allow_online_merge_admissions: bool = false,
         managed_iceberg_sources: bool = false,
@@ -1264,10 +1277,10 @@ pub fn Group(comptime Peer: type) type {
                     try self.peer.requireDecoderVersion(decoder);
                 }
             }
-            if (preparedCatalogDecoder(command)) |decoder| {
+            if (try preparedCatalogDecoder(self.peer.alloc, command)) |decoder| {
                 if (prefix == null) return error.WrongCatalogCut;
                 const active = (try self.store.topologyActivation(cfg.group)) orelse return error.ApplicationDecoderUnavailable;
-                if (!active.satisfies(self.topologyActivation(decoder))) return error.ApplicationDecoderUnavailable;
+                if (!active.satisfies(self.topologyActivation(activationFloor(decoder)))) return error.ApplicationDecoderUnavailable;
             }
             const index_wire = @import("schema_reader_wire.zig");
             const index_decoder: u16 = switch (command) {

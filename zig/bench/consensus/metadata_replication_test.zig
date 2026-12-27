@@ -137,6 +137,23 @@ const native_route_requests = [_]antfly.metadata.quepaxa_catalog_http.TestDriver
     .{ .native_primary_preparation_cut = 2 },
     .{ .native_primary_writer_cut = 2 },
     .{ .native_primary_writer_resume_cut = 2 },
+    .{ .native_primary_reclaim_cut = .{ .data_group = 2, .target = .{ .node_id = 4, .store_id = 4, .root_incarnation = 1 } } },
+    .{ .native_primary_canceled_restore_reclaim_cut = .{ .data_group = 2, .target = .{ .node_id = 4, .store_id = 4, .root_incarnation = 1 } } },
+};
+
+// A plausible but stale publication or proof must never authorize cleanup.
+const stale_retirement_requests = [_]antfly.metadata.quepaxa_catalog_http.TestDriver.catalogCall{
+    .{ .native_primary_drain_scope = .{
+        .publication = .{ .table_id = 42, .transition_generation = 1, .reservation = @splat(1), .mount_plan = @splat(2) },
+        .target = .{ .node_id = 4, .store_id = 4, .root_incarnation = 1 },
+        .nonce = @splat(3),
+    } },
+    .{ .verify_native_primary_retirement_support = .{
+        .data_group = 2,
+        .plan = @splat(1),
+        .binding = .{ .intent = @splat(2), .mount = .{ .nonce = @splat(3), .position = .{ .leader_id = 4, .term = 1, .index = 1 } } },
+        .receipts = &.{.{ .node_id = 4, .pq_key_id = @splat(4), .ed25519 = @splat(5), .mldsa87 = @splat('A') }},
+    } },
 };
 
 const native_restore_requests = [_]antfly.metadata.quepaxa_catalog_http.TestDriver.catalogCall{
@@ -150,6 +167,129 @@ const managed_read_requests = [_]antfly.metadata.quepaxa_catalog_http.TestDriver
     .{ .managed_table_enrollment_status = .{ .target = .{ .table = "unpublished" }, .policy_id = @splat(1) } },
     .{ .managed_table_readiness = .{ .table_id = 42, .policy_id = @splat(1) } },
 };
+
+test "QuePaxa HTTP managed publication requires an authorized cut and every voter decoder" {
+    const fixture = @import("http_cluster.zig");
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const adapter = antfly.metadata.quepaxa_catalog_http;
+    const group = 41;
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(group, catalog.application_id, true, fixture.members, null, null, @splat('4'));
+    defer cluster.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const path = try std.fmt.allocPrint(tmp, ".zig-cache/tmp/{s}/managed-publication", .{cluster.dir.sub_path});
+    var store = try MetadataStore.init(a, .{ .root_dir = path });
+    defer store.deinit();
+    var first = try catalog.Group(fixture.Group).open(&cluster.peers[0], &store, .enroll);
+    try first.activate();
+    const source = adapter.adminSource(&first);
+    const call = source.vtable.system_catalog.?;
+    const admin: antfly.public_api.operation.RequestContext = .{ .setting_admin = true };
+    const Call = adapter.TestDriver.catalogCall;
+    const protocol = antfly.metadata.topology_protocol;
+    const seal: Call = .{ .seal_managed_table = .{ .table_id = 42, .policy_id = @splat(1), .installation = @splat(2), .evidence = @splat(3), .catalog_epoch = 1, .ranges = 1, .copies = 1 } };
+    const grant: Call = .{ .advance_managed_table_grants = .{ .table_id = 42, .policy_id = @splat(1), .installation = @splat(2), .expected_revision = 1 } };
+    const publish: Call = .{ .publish_managed_table = .{ .table_id = 42, .policy_id = @splat(1), .installation = @splat(2) } };
+    for ([_]Call{ seal, grant, publish }) |operation| {
+        try std.testing.expectError(error.Forbidden, call(source.ptr, tmp, .{}, operation));
+    }
+    try std.testing.expectError(error.WrongCatalogCut, first.propose(1234, .{ .seal_managed_table = seal.seal_managed_table }));
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, first.proposeAfter(try first.readCut(), 1234, .{ .seal_managed_table = seal.seal_managed_table }));
+    for (&cluster.peers, 0..) |*peer, index| {
+        if (index == 2) {
+            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, call(source.ptr, tmp, admin, seal));
+            try std.testing.expectEqual(null, try store.topologyActivation(group));
+        }
+        peer.mutex.lockUncancelable(peer.io);
+        defer peer.mutex.unlock(peer.io);
+        peer.config.decoder_version = if (index == 2) protocol.managed_sql_grant_cut_version else protocol.current_version;
+    }
+    try std.testing.expectError(error.CatalogGenerationChanged, call(source.ptr, tmp, admin, seal));
+    try std.testing.expectError(error.CatalogGenerationChanged, call(source.ptr, tmp, admin, grant));
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, call(source.ptr, tmp, admin, publish));
+    try std.testing.expectEqualDeep(first.topologyActivation(protocol.managed_table_grant_revision_version), (try store.topologyActivation(group)).?);
+    {
+        const peer = &cluster.peers[2];
+        peer.mutex.lockUncancelable(peer.io);
+        defer peer.mutex.unlock(peer.io);
+        peer.config.decoder_version = protocol.current_version;
+    }
+    try std.testing.expectError(error.CatalogOccupancyNotReady, call(source.ptr, tmp, admin, publish));
+    try std.testing.expectError(error.CatalogGenerationChanged, call(source.ptr, tmp, admin, seal));
+    try std.testing.expectEqualDeep(first.topologyActivation(protocol.managed_document_confirmation_version), (try store.topologyActivation(group)).?);
+
+    // Start both projections from the same sealed installation. Exercise the
+    // real grant command through the second voter after losing the first reply.
+    const second_path = try std.fmt.allocPrint(tmp, "{s}-second", .{path});
+    var second_store = try MetadataStore.init(a, .{ .root_dir = second_path });
+    defer second_store.deinit();
+    var second = try catalog.Group(fixture.Group).open(&cluster.peers[1], &second_store, .enroll);
+    try second.activate();
+    _ = try second.readCut();
+    const publication = seal.seal_managed_table.publication();
+    for ([_]*MetadataStore{ &store, &second_store }) |projection| {
+        var txn = try projection.store.beginWriteTxn();
+        errdefer txn.abort();
+        var key: [128]u8 = undefined;
+        try txn.put(try @TypeOf(publication).key(&key, group, publication.table_id), try std.json.Stringify.valueAlloc(tmp, publication, .{}));
+        try txn.commit();
+    }
+    _ = try call(source.ptr, tmp, admin, grant);
+    const retry = adapter.adminSource(&second);
+    try std.testing.expectEqualStrings("{\"grant_revision\":2}", try call(retry.ptr, tmp, admin, grant));
+    _ = try first.readCut();
+    for ([_]*MetadataStore{ &store, &second_store }) |projection| {
+        try projection.managedTableGrantControl(group, grant.advance_managed_table_grants, true);
+    }
+
+    // A metadata decoder activation alone conveys no data voter authority.
+    const start: Call = .{ .start_managed_checkpoint_policy = .{ .metadata_incarnation = @splat('4'), .data_group = 2, .nonce = @splat(1) } };
+    const begin: Call = .{ .activate_managed_checkpoint_policy = .{ .begin = .{
+        .metadata_incarnation = @splat('4'),
+        .data_group = 2,
+        .catalog_revision = 1,
+        .leader_term = 1,
+        .leader = 1,
+        .cohort = @splat(2),
+        .nonce = @splat(1),
+    } } };
+    for ([_]Call{ start, begin }) |operation| {
+        try std.testing.expectError(error.Forbidden, call(source.ptr, tmp, .{}, operation));
+        try std.testing.expectError(error.CheckpointActivationChanged, call(source.ptr, tmp, admin, operation));
+    }
+    try std.testing.expectEqualDeep(first.topologyActivation(protocol.managed_document_confirmation_version), (try store.topologyActivation(group)).?);
+
+    const mounts: Call = .{ .prepare_native_primary_mounts = 42 };
+    const routes: Call = .{ .publish_native_primary_routes = 42 };
+    for ([_]Call{ mounts, routes }) |operation|
+        try std.testing.expectError(error.Forbidden, call(source.ptr, tmp, .{}, operation));
+    try std.testing.expectError(error.InvalidNativePrimaryReadiness, call(source.ptr, tmp, admin, mounts));
+    try std.testing.expectError(error.CatalogGenerationChanged, call(source.ptr, tmp, admin, routes));
+
+    // A worker returning to its original node cannot reuse its first grant.
+    const original = try first.claimWork(0);
+    const transferred = try second.claimWork(original.generation);
+    const returned = try first.claimWork(transferred.generation);
+    var worker = admin;
+    worker.metadata_work = original;
+    var next = grant;
+    next.advance_managed_table_grants.expected_revision = 2;
+    const before = try first.readCut();
+    try std.testing.expectError(error.NotLeader, call(source.ptr, tmp, worker, next));
+    try std.testing.expectEqualDeep(before, try first.readCut());
+    var sweep: adapter.TestDriver.enrollmentSweep = .{};
+    sweep.assign(original);
+    sweep.after_table = 42;
+    sweep.assign(returned);
+    try std.testing.expectEqual(null, sweep.after_table);
+    try std.testing.expectError(error.NotLeader, adapter.reconcileManagedEnrollment(&first, &sweep, worker));
+    worker.metadata_work = returned;
+    try std.testing.expectEqualStrings("{\"grant_revision\":3}", try call(source.ptr, tmp, worker, next));
+    _ = try second.readCut();
+    try second_store.managedTableGrantControl(group, next.advance_managed_table_grants, true);
+}
 
 test "QuePaxa HTTP managed routing and enrollment reads require admin and a live quorum" {
     const fixture = @import("http_cluster.zig");
@@ -170,12 +310,47 @@ test "QuePaxa HTTP managed routing and enrollment reads require admin and a live
     const source = adapter.adminSource(&first);
     const call = source.vtable.system_catalog.?;
     const admin: antfly.public_api.operation.RequestContext = .{ .setting_admin = true };
+    const Call = adapter.TestDriver.catalogCall;
+    const Ticket = @FieldType(Call, "managed_file_provision_ticket");
+    const Work = @FieldType(Call, "managed_file_work_page");
+    const seed: [32]u8 = @splat(7);
+    const public_key = (try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed)).public_key.toBytes();
+    const ticket: Ticket = .{
+        .identity = .{ .metadata_incarnation = @splat('4'), .node_id = 4, .store_id = 4, .root_incarnation = 1, .public_key = public_key },
+        .metadata_group = group,
+        .range_group = 2,
+        .reporter = 1,
+    };
+    const work: Work = .{ .identity = ticket.identity, .metadata_group = group, .reporter = 1 };
+    const Root = @typeInfo(@TypeOf(Ticket.sign)).@"fn".param_types[1].?;
+    const root: Root = .{ .seed = seed, .root_incarnation = 1, .public_key = public_key };
+    const bootstrap = try ticket.sign(root, .bootstrap);
+    const checkpoint: Call = .{ .managed_checkpoint_authority = .{ .ticket = bootstrap, .peer = 4, .cohort = @splat(1) } };
+    try std.testing.expectError(error.Forbidden, call(source.ptr, tmp, .{}, checkpoint));
+    // A signed bootstrap ticket cannot authorize a different purpose.
+    try std.testing.expectError(error.Forbidden, call(source.ptr, tmp, admin, .{ .managed_file_provision_ticket = bootstrap }));
+    try std.testing.expectError(error.Forbidden, call(source.ptr, tmp, admin, .{ .managed_file_work_page = work }));
+    const signed_reads = [_]Call{
+        .{ .managed_file_offer_assignment = try ticket.sign(root, .offer_file) },
+        .{ .managed_file_provision_ticket = try ticket.sign(root, .provision) },
+        .{ .managed_raft_bootstrap_ticket = bootstrap },
+        .{ .managed_file_work_page = try work.sign(root) },
+        checkpoint,
+    };
+    for (&signed_reads) |*query| {
+        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, call(source.ptr, tmp, admin, query.*));
+    }
+    const attestation: Call = .{ .managed_cohort_attestation_scope = try ticket.sign(root, .attest_cohort) };
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, call(source.ptr, tmp, admin, attestation));
     for (&managed_read_requests) |*query| {
         try std.testing.expectError(error.Forbidden, call(source.ptr, tmp, .{}, query.*));
         try std.testing.expectEqualStrings("null", try call(source.ptr, tmp, admin, query.*));
     }
     for (&native_route_requests) |*query| {
         try std.testing.expectEqualStrings("null", try call(source.ptr, tmp, .{}, query.*));
+    }
+    for (&stale_retirement_requests) |*query| {
+        try std.testing.expectError(error.CatalogGenerationChanged, call(source.ptr, tmp, .{}, query.*));
     }
     for (&native_restore_requests) |*query| {
         try std.testing.expectError(error.Forbidden, call(source.ptr, tmp, .{}, query.*));
@@ -185,10 +360,18 @@ test "QuePaxa HTTP managed routing and enrollment reads require admin and a live
     cluster.stop(1);
     cluster.stop(2);
     first.max_rounds = 2;
+    try std.testing.expectError(error.Forbidden, call(source.ptr, tmp, .{}, checkpoint));
+    try std.testing.expectError(error.MetadataSnapshotUnavailable, call(source.ptr, tmp, admin, attestation));
+    for (&signed_reads) |*query| {
+        try std.testing.expectError(error.MetadataSnapshotUnavailable, call(source.ptr, tmp, admin, query.*));
+    }
     var invalid = native_route_requests[3];
     invalid.native_primary_backup_route.expected.range_id = 0;
     try std.testing.expectError(error.InvalidNativePrimaryReadiness, call(source.ptr, tmp, .{}, invalid));
     for (&native_route_requests) |*query| {
+        try std.testing.expectError(error.MetadataSnapshotUnavailable, call(source.ptr, tmp, .{}, query.*));
+    }
+    for (&stale_retirement_requests) |*query| {
         try std.testing.expectError(error.MetadataSnapshotUnavailable, call(source.ptr, tmp, .{}, query.*));
     }
     for (&native_restore_requests) |*query| {

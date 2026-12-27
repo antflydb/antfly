@@ -1273,8 +1273,48 @@ the same quorum check. Restore destinations and publication
 observations require administrative authority and the stored topology
 activation. [Paired document recovery](../../e2e/antfly/test_replication_recovery.py)
 checks that ordinary documents never acquire native destinations, backup
-plans or drop targets. Managed cohort creation, publication and native
-primary lifecycle mutations still depend on Raft authority.
+plans, reclaim cuts or drop targets. Drain scope and retirement support
+verification also require a current read. File offers, enrollment tickets,
+work pages and cohort attestations retain the store signature and purpose
+checks. Checkpoint authority requires an administrator.
+
+### Catalog lifecycle
+
+Both catalog adapters select [the same lifecycle handler](../../pkg/antfly/src/metadata/catalog_lifecycle.zig)
+at compile time for managed storage and native primary commands. Register
+the handler there once after defining the call. A new transition must
+also declare its decoder requirement. The registry derives the required version from the
+wire payload, including rotation and restore variants. QuePaxa requires a
+matching membership activation and a conditional proposal at the validated
+prefix. Each adapter supplies its own read barrier and application receipt.
+
+The [request session](../../pkg/antfly/src/metadata/catalog_session.zig)
+carries the backend through preflight, submission and observation. Wait for
+application outside the admission lock. A failed observation after admission
+leaves the outcome unknown. Only retry a single conditional mutation when
+the backend proves it lost its slot. Multi-step workflows recover from
+their durable state. Worker reads and proposals retain the original work
+token across those steps.
+
+QuePaxa requires the managed document confirmation decoder (383) for
+publication, including SQL grant binding to the catalog cut (382). All
+catalog voters must support that floor. Existing routes also require a
+current activation before they can issue grants. The older publication
+wire format alone cannot establish the revocation guarantees.
+
+Both servers resume unfinished enrollment through the same bounded sweep.
+The scheduler captures the assignment before dispatch and discards the
+cursor when the owner generation or incarnation changes. A local candidate
+only triggers work. The session checks the reservation at an authorized cut.
+The [paired process tests](../../e2e/antfly/test_managed_enrollment.py)
+exercise client disconnect, grant revocation, data leader replacement,
+an interrupted drain, and replay of an old deletion after name reuse.
+
+The server supplies the replica HTTP executor and credentials separately.
+A QuePaxa catalog can coordinate existing Raft data voters. Native mounts,
+fences and checkpoint approvals still need data voter proofs. Catalog
+activation alone does not grant permission to serve data. Qualify the
+encrypted lifecycle separately for each supported data voter configuration.
 
 The [paired catalog tests](../../e2e/antfly/test_system_catalog.py) cover
 cold recovery for these SQL payloads. Connected subscriptions require

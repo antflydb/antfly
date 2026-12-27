@@ -364,7 +364,13 @@ def _assert_no_managed_route(cluster, table, table_id):
     )
     target = {"table": table}
     policy = [1] * 16
+    reclaim = {
+        "data_group": group_id,
+        "target": {"node_id": 4, "store_id": 4, "root_incarnation": 1},
+    }
     queries = {
+        "native_primary_reclaim_cut": reclaim,
+        "native_primary_canceled_restore_reclaim_cut": reclaim,
         "native_primary_point_route": {"table": table, "key_hex": b"doc:first".hex()},
         "native_primary_drop_target": table,
         "native_primary_retirement_route": group_id,

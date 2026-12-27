@@ -55,7 +55,11 @@ from e2e_scheduler import e2e_resource
 from encrypted_volumes import record_volume_evidence
 from helpers import wait_until
 from recovery_files import assert_no_cleartext, assert_same_contents, file_sha256
-from test_backup_restore import BACKUP_CONNECTION, ThreeByThreeBackupCluster
+from test_backup_restore import (
+    BACKUP_CONNECTION,
+    ThreeByThreeBackupCluster,
+    _quepaxa_backend,
+)
 from test_managed_raft_upgrade import record_traffic
 from test_post_quantum_ingress import (
     _raft_tls_proxy,
@@ -584,6 +588,7 @@ def test_managed_fixture_publication_preserves_private_config(tmp_path):
 
 
 class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
+    enroll_quepaxa_roots = True
     auth_enabled = True
     previous_metadata_index = 2
     previous_data_index = 2
@@ -593,6 +598,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         binary,
         *,
         root_parent,
+        backend="raft",
         previous_metadata_package=None,
         previous_data_package=None,
         native_backup=False,
@@ -602,7 +608,11 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         self.previous_metadata_package = previous_metadata_package
         self.previous_data_package = previous_data_package
         self.native_backup = native_backup
-        super().__init__(binary, root_parent=root_parent)
+        # Native primary data voters use their own election and mount proofs.
+        # Vary the catalog engine independently of those data voters.
+        super().__init__(
+            binary, root_parent=root_parent, backend=backend, data_backend="raft"
+        )
 
     def _write_config(self):
         super()._write_config()
@@ -880,13 +890,17 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         assert self.metadata_stable_leader_id(timeout_s=30) == origin
 
     def catalog_read(self, call: dict, *, purpose: str = "admin") -> dict | None:
-        leader = self.metadata_leader_id_once(request_timeout_s=2)
-        if leader is None:
-            return None
+        if self.backend == "quepaxa":
+            voter = self.wait_for_metadata_work_owner()
+        else:
+            leader = self.metadata_leader_id_once(request_timeout_s=2)
+            if leader is None:
+                return None
+            voter = leader - 1
         body = json.dumps(call).encode()
         try:
             response = requests.post(
-                self.metadata_admin_urls[leader - 1] + "/internal/v1/system-catalog",
+                self.metadata_admin_urls[voter] + "/internal/v1/system-catalog",
                 data=body,
                 headers={
                     **internal_service_headers(),
@@ -2076,7 +2090,7 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
             else _enrollment_cluster_with_rotation_gate(resources)
             if request.node.name == "test_live_replica_rotation_waits_for_quorum"
             else _document_confirmation_cluster(resources)
-            if callspec is not None and callspec.id == "document"
+            if callspec is not None and callspec.id in ("document", "document-quepaxa")
             else _delayed_duplicate_cluster(resources)
             if callspec is not None and callspec.id == "relational"
             else ManagedEnrollmentCluster
@@ -2084,6 +2098,7 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
         cluster = cluster_type(
             str(binary),
             root_parent=tmp_path,
+            **getattr(request, "param", {}),
             previous_metadata_package=previous_package,
             previous_data_package=previous_package if mixed_relational else None,
             native_backup=getattr(request.node, "originalname", request.node.name)
@@ -2206,6 +2221,11 @@ def _install_native_archive_signatures(
     return policy_path
 
 
+@pytest.mark.parametrize(
+    "managed_enrollment_cluster",
+    [pytest.param({"backend": "raft"}, id="raft"), _quepaxa_backend()],
+    indirect=True,
+)
 def test_native_point_write_after_leader_replacement(managed_enrollment_cluster):
     """Exercise the packaged API/data callback boundary with a stale leader hint."""
     cluster = managed_enrollment_cluster
@@ -2215,7 +2235,10 @@ def test_native_point_write_after_leader_replacement(managed_enrollment_cluster)
     path = f"/databases/default/namespaces/public/tables/{name}"
     auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
 
+    last_pending = None
+
     def create():
+        nonlocal last_pending
         response = requests.post(
             cluster.data_api_urls[0] + path,
             auth=auth,
@@ -2223,11 +2246,12 @@ def test_native_point_write_after_leader_replacement(managed_enrollment_cluster)
             timeout=22,
         )
         if response.status_code == 503:
+            last_pending = response.text
             return None
         assert response.status_code == 201, response.text
         return response.json()
 
-    assert wait_until(create, timeout_s=90), cluster.debug_logs()
+    assert wait_until(create, timeout_s=90), (last_pending, cluster.debug_logs())
     lookup = {"table": name, "key_hex": b"row".hex()}
     route = wait_until(
         lambda: cluster.catalog_read({"native_primary_point_route": lookup}),
@@ -2306,6 +2330,66 @@ def test_native_point_write_after_leader_replacement(managed_enrollment_cluster)
     write(successor)
     cluster.cold_restart_data_voters()
     assert wait_until(read, timeout_s=45) == successor, cluster.debug_logs()
+
+    # The same catalog must finish an interrupted drain after the data
+    # leader has changed and the original mount hint has gone stale.
+    publication = wait_until(
+        lambda: cluster.catalog_read({"native_primary_drop_target": name}), timeout_s=30
+    )
+    assert publication == route["publication"], cluster.debug_logs()
+    old_dirs = [
+        cluster.data_volumes[i]
+        / f"data-{node}-replicas"
+        / f"group-{route['group_id']}"
+        / f"node-{node}"
+        for i, node in enumerate(cluster.data_node_ids)
+    ]
+    with requests.Session() as session:
+        session.auth = auth
+        _drop_with_missing_data_voter(
+            cluster, session, cluster.data_api_urls[0] + path, old_dirs
+        )
+    recreated = wait_until(create, timeout_s=90)
+    assert recreated and int(recreated["table_id"]) != int(publication["table_id"]), (
+        cluster.debug_logs()
+    )
+    assert (
+        requests.get(base + "/documents/row", auth=auth, timeout=5).status_code == 404
+    )
+    replacement = {"value": secrets.token_hex(16)}
+    write(replacement)
+    assert (
+        wait_until(
+            lambda: cluster.catalog_read({"drop_native_primary_table": publication}),
+            timeout_s=30,
+        )
+        == publication
+    )
+    assert wait_until(read, timeout_s=30) == replacement, cluster.debug_logs()
+
+
+def _drop_with_missing_data_voter(cluster, session, table, old_dirs):
+    # A live majority can fence the Raft log, but DELETE must still
+    # wait for the outstanding voter's durable apply and store drain.
+    offline = 2
+    cluster.data_procs[offline].kill()
+    cluster.data_procs[offline].wait(timeout=10)
+    try:
+        pending = session.delete(table, timeout=22)
+        assert pending.status_code == 409, pending.text
+        assert pending.headers["X-Antfly-Raft-Mutation-Outcome"] == "unknown-v1"
+        assert all(path.is_dir() for path in old_dirs)
+    finally:
+        cluster.restart_crashed_node(metadata=False, index=offline)
+
+    def drop():
+        response = session.delete(table, timeout=22)
+        if response.status_code in (409, 503):
+            return None
+        assert response.status_code == 204, response.text
+        return True
+
+    assert wait_until(drop, timeout_s=90), cluster.debug_logs()
 
 
 def _sdk_endpoint(cluster):
@@ -3595,27 +3679,7 @@ def test_native_encrypted_document_lifecycle(
         for path in old_dirs:
             assert_no_cleartext(path, markers)
 
-        # A live majority can fence the Raft log, but DELETE must still
-        # wait for the outstanding voter's durable apply and store drain.
-        offline = 2
-        cluster.data_procs[offline].kill()
-        cluster.data_procs[offline].wait(timeout=10)
-        try:
-            pending = session.delete(table, timeout=22)
-            assert pending.status_code == 409, pending.text
-            assert pending.headers["X-Antfly-Raft-Mutation-Outcome"] == "unknown-v1"
-            assert all(path.is_dir() for path in old_dirs)
-        finally:
-            cluster.restart_crashed_node(metadata=False, index=offline)
-
-        def drop():
-            response = session.delete(table, timeout=22)
-            if response.status_code in (409, 503):
-                return None
-            assert response.status_code == 204, response.text
-            return True
-
-        assert wait_until(drop, timeout_s=90), cluster.debug_logs()
+        _drop_with_missing_data_voter(cluster, session, table, old_dirs)
         recreated = wait_until(create, timeout_s=90)
         assert recreated is not None, cluster.debug_logs()
         assert recreated["table_id"] != original["table_id"]
@@ -4004,8 +4068,47 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
     checkpoint_compaction,
     file_cipher,
 ):
+    _exercise_disconnected_enrollment(
+        managed_enrollment_cluster,
+        storage_mode,
+        failover,
+        multiple_fields,
+        independent_roles,
+        strict_pq,
+        checkpoint_compaction,
+        file_cipher,
+    )
+
+
+@pytest.mark.parametrize(
+    "managed_enrollment_cluster",
+    [_quepaxa_backend(test_id="document-quepaxa")],
+    indirect=True,
+)
+def test_quepaxa_disconnected_enrollment(managed_enrollment_cluster):
+    _exercise_disconnected_enrollment(
+        managed_enrollment_cluster,
+        "protected_document",
+        failover=False,
+        multiple_fields=False,
+        independent_roles=False,
+        strict_pq=False,
+        checkpoint_compaction=None,
+        file_cipher=None,
+    )
+
+
+def _exercise_disconnected_enrollment(
+    cluster,
+    storage_mode,
+    failover,
+    multiple_fields,
+    independent_roles,
+    strict_pq,
+    checkpoint_compaction,
+    file_cipher,
+):
     psycopg = pytest.importorskip("psycopg")
-    cluster = managed_enrollment_cluster
     primary_policy = secrets.token_hex(16)
     enrollment_id = secrets.token_hex(16)
 
@@ -4020,7 +4123,11 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             connect_timeout=10,
         )
 
-    origin = cluster.current_metadata_leader()
+    origin = (
+        cluster.wait_for_metadata_work_owner() + 1
+        if cluster.backend == "quepaxa"
+        else cluster.current_metadata_leader()
+    )
 
     # Crossing the four-range work page exercises the successor's sweep.
     ranges = 5 if failover else 1

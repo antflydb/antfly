@@ -1824,6 +1824,7 @@ fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_li
                 else => return supervisor.fail("metadata", "quepaxa-catalog-activation", err),
             };
             try workers.concurrent(io, Runtime.runWorkOwnership, .{ server, io });
+            try workers.concurrent(io, Runtime.runManagedEnrollment, .{ server, io });
             try workers.concurrent(io, Runtime.runRelationalIndexPublication, .{ server, io });
             try workers.concurrent(io, Runtime.runLogicalPublication, .{ server, io });
             if (cdc_payload != null or lake_resolver != null)

@@ -37,6 +37,20 @@ pub fn authorize(context: operation.RequestContext, input: Call) !void {
         .native_primary_writer_cut,
         .native_primary_writer_resume_cut,
         => try context.ensureActive(),
+        .native_primary_reclaim_cut,
+        .native_primary_canceled_restore_reclaim_cut,
+        => |request| {
+            try context.ensureActive();
+            try request.validate();
+        },
+        .native_primary_drain_scope => |request| {
+            try context.ensureActive();
+            try request.validate();
+        },
+        .verify_native_primary_retirement_support => |proof| {
+            try context.ensureActive();
+            try proof.validate();
+        },
         .native_primary_backup_route => |request| {
             try context.ensureActive();
             try request.validate();
@@ -50,6 +64,15 @@ pub fn authorize(context: operation.RequestContext, input: Call) !void {
             try context.ensureActive();
             try request.validate();
         },
+        // These requests carry purpose-specific store signatures. The
+        // projection checks the signatures and enrollment in the live cut.
+        .managed_file_offer_assignment,
+        .managed_cohort_attestation_scope,
+        .managed_file_provision_ticket,
+        .managed_file_work_page,
+        .managed_raft_bootstrap_ticket,
+        => try context.ensureActive(),
+        .managed_checkpoint_authority,
         .observe_native_restore_publication,
         .managed_table_point_route,
         .managed_table_range_plan,
@@ -110,6 +133,13 @@ pub fn project(
 ) ![]u8 {
     try context.ensureActive();
     const bytes = try switch (input) {
+        .native_primary_reclaim_cut => |request| std.json.Stringify.valueAlloc(a, try store.nativePrimaryReclaimCut(a, group, request), .{}),
+        .native_primary_canceled_restore_reclaim_cut => |request| store.nativeCanceledRestoreReclaimCutJson(a, group, request),
+        .native_primary_drain_scope => |request| store.nativePrimaryDrainScopeJson(a, group, request),
+        .verify_native_primary_retirement_support => |proof| blk: {
+            try store.verifyNativePrimaryRetirementSupport(a, group, proof);
+            break :blk a.dupe(u8, "true");
+        },
         .native_primary_retirement_route => |data_group| store.nativePrimaryRetirementRouteJson(a, group, data_group),
         .native_primary_canceled_restore_range => |data_group| store.nativeCanceledRestoreRangeJson(a, group, data_group),
         .native_primary_canceled_restore_mount => |data_group| store.nativeCanceledRestoreMountCutJson(a, group, data_group),
@@ -122,6 +152,12 @@ pub fn project(
         .native_primary_restore_route => |request| store.nativePrimaryRestoreRouteJson(a, group, request),
         .native_primary_drop_target => |name| std.json.Stringify.valueAlloc(a, try store.nativePrimaryDropTarget(a, group, name), .{}),
         .observe_native_restore_publication => |request| std.json.Stringify.valueAlloc(a, try store.observeNativeRestorePublication(group, request), .{}),
+        .managed_file_offer_assignment => |request| std.json.Stringify.valueAlloc(a, try store.managedFileOfferAssignment(group, request), .{}),
+        .managed_cohort_attestation_scope => |request| std.json.Stringify.valueAlloc(a, try store.managedCohortAttestationScope(group, request), .{}),
+        .managed_file_provision_ticket => |request| store.managedFileProvisionTicketJson(a, group, request),
+        .managed_file_work_page => |request| store.managedFileWorkPageJson(a, group, request),
+        .managed_checkpoint_authority => |query| store.storeRootControlJson(a, group, .{ .managed_checkpoint_authority = query }),
+        .managed_raft_bootstrap_ticket => |request| store.managedRaftBootstrapTicketJson(a, group, request),
         .managed_table_point_route => |request| (try store.managedTablePointRouteJson(a, group, request)) orelse a.dupe(u8, "null"),
         .managed_table_range_plan => |request| (try store.managedTableRangePlanJson(a, group, request)) orelse a.dupe(u8, "null"),
         .managed_table_enrollment_status => |request| std.json.Stringify.valueAlloc(a, try store.managedTableEnrollmentStatus(group, request), .{}),

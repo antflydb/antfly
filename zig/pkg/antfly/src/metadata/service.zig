@@ -17,6 +17,7 @@ const server_group_metadata = @import("../storage/server_group_metadata.zig");
 const builtin = @import("builtin");
 const GroupFloor = @import("hybrid_proof.zig").GroupFloor;
 const std = @import("std");
+const CatalogSession = @import("catalog_session.zig");
 const ProofPolicy = @import("hybrid_proof.zig").Policy;
 const RestoreReadiness = @import("restore_readiness.zig");
 const store_report_baseline = @import("store_report_baseline.zig");
@@ -4810,62 +4811,9 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
         else => false,
     };
     if (has_lake_catalog) return metadata_topology_protocol.lake_index_catalog_version;
+    if (try @import("catalog_lifecycle.zig").decoder(a, command)) |version| return version;
     const requires_v11 = switch (command) {
         .apply_sql_completion_reference => return metadata_topology_protocol.sql_completion_reference_version,
-        .admit_native_primary => return metadata_topology_protocol.native_primary_readiness_version,
-        .confirm_native_primary_mount => return metadata_topology_protocol.native_primary_mount_version,
-        .confirm_native_canceled_restore_drained_voter => return metadata_topology_protocol.native_primary_restore_cleanup_version,
-        .confirm_native_restore_range, .publish_native_restore_table => return metadata_topology_protocol.native_primary_restore_verification_version,
-        .publish_native_primary_routes => return metadata_topology_protocol.native_primary_publication_version,
-        .begin_native_primary_retirement => return metadata_topology_protocol.native_primary_retirement_version,
-        .confirm_native_primary_fenced_range => return metadata_topology_protocol.native_primary_fenced_range_version,
-        .confirm_native_primary_drained_store => return metadata_topology_protocol.native_primary_drain_receipt_version,
-        .release_native_primary_name => return metadata_topology_protocol.native_primary_name_release_version,
-        .reserve_native_primary_table => |bytes| {
-            const birth = @import("native_primary_birth.zig");
-            const fields = struct { restore_source: ?birth.RestoreSource = null };
-            const decoded = std.json.parseFromSlice(fields, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return metadata_topology_protocol.native_primary_restore_reservation_version,
-            };
-            defer decoded.deinit();
-            return if (decoded.value.restore_source) |source|
-                if (source.job_id != null) metadata_topology_protocol.native_primary_restore_verification_version else metadata_topology_protocol.native_primary_restore_reservation_version
-            else
-                metadata_topology_protocol.native_primary_birth_version;
-        },
-        .apply_managed_table_file => |bytes| {
-            const parsed = std.json.parseFromSlice(@import("managed_table_file.zig").Command, a, bytes, .{}) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return metadata_topology_protocol.managed_file_provision_ticket_version,
-            };
-            defer parsed.deinit();
-            if (parsed.value.proofProtocolVersion()) |version| return version;
-            return if (parsed.value.plan().cohort_digest != null)
-                metadata_topology_protocol.managed_file_provision_ticket_version
-            else
-                metadata_topology_protocol.managed_table_file_version;
-        },
-        .apply_managed_checkpoint_policy => return metadata_topology_protocol.managed_checkpoint_pq_version,
-        .apply_managed_replica_cohort => |bytes| {
-            const parsed = std.json.parseFromSlice(@import("managed_replica_cohort.zig").Cohort, a, bytes, .{}) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return metadata_topology_protocol.managed_cohort_row_bounds_version,
-            };
-            defer parsed.deinit();
-            return parsed.value.requiredVersion();
-        },
-        .reserve_managed_table => |bytes| {
-            const parsed = std.json.parseFromSlice(@import("managed_table_birth.zig").Pending, a, bytes, .{}) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return metadata_topology_protocol.managed_sql_reservation_version,
-            };
-            defer parsed.deinit();
-            return @max(parsed.value.protocolVersion(), metadata_topology_protocol.managed_table_range_reservation_version);
-        },
-        .seal_managed_table => return metadata_topology_protocol.managed_table_seal_version,
-        .publish_managed_table => return metadata_topology_protocol.managed_table_publish_version,
-        .advance_managed_table_grants => return metadata_topology_protocol.managed_table_grant_revision_version,
         .apply_store_root_enrollment => return metadata_topology_protocol.store_root_enrollment_version,
         .ack_initial_fk_retirement => |bytes| return @import("fk_initial_retirement_wire.zig").AckRequest.decoderVersion(a, bytes),
         .apply_fk_generation_publication => return metadata_topology_protocol.fk_generation_column_addition_version,
@@ -5463,9 +5411,8 @@ pub fn reserveManagedTable(service: anytype, a: std.mem.Allocator, context: api_
     try context.ensureActive();
     const group = service.metadata_group_id;
     const version = try request.reservationProtocolVersion(a);
-    try ensureDurableDecoderActivation(service, context, version);
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    try CatalogSession.ensureDecoderActivation(service, context, version);
+    const store = try CatalogSession.readConsistent(service, context);
     service.lockCatalogMutation();
     var locked = true;
     defer if (locked) service.unlockCatalogMutation();
@@ -5477,11 +5424,10 @@ pub fn reserveManagedTable(service: anytype, a: std.mem.Allocator, context: api_
         } else |err| if (err != error.MetadataMutationOutcomeUnknown) return err;
     }
     try store.managedTableReservationControl(group, bytes, false);
-    const receipt = try proposeCatalogWithContext(service, context, .{ .reserve_managed_table = bytes });
+    const receipt = try CatalogSession.commitConditional(service, context, .{ .reserve_managed_table = bytes });
     service.unlockCatalogMutation();
     locked = false;
-    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
-    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
+    try CatalogSession.awaitApplied(service, context, receipt);
     store.managedTableReservationControl(group, bytes, true) catch return error.MetadataMutationOutcomeUnknown;
     return bytes;
 }
@@ -5500,8 +5446,7 @@ pub fn advanceManagedTableProgress(service: anytype, a: std.mem.Allocator, input
 
         fn setupPage(ptr: *anyopaque, context: api_operation.RequestContext, query: birth.AdvanceRequest) !?birth.SetupPage {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            try self.svc.ensureLinearizableReadWithContext(context);
-            const store = self.svc.projectedStore() orelse return error.MissingMetadataStore;
+            const store = try CatalogSession.readConsistent(self.svc, context);
             return store.managedTableSetupPage(self.svc.metadata_group_id, query);
         }
 
@@ -5515,8 +5460,7 @@ pub fn advanceManagedTableProgress(service: anytype, a: std.mem.Allocator, input
 
         fn readiness(ptr: *anyopaque, context: api_operation.RequestContext, query: birth.ReadyRequest) !?birth.Ready {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            try self.svc.ensureLinearizableReadWithContext(context);
-            const store = self.svc.projectedStore() orelse return error.MissingMetadataStore;
+            const store = try CatalogSession.readConsistent(self.svc, context);
             return store.managedTableReadiness(self.svc.metadata_group_id, query);
         }
 
@@ -5550,18 +5494,16 @@ pub fn publishManagedTable(service: anytype, a: std.mem.Allocator, context: api_
     try context.ensureActive();
     try publish.validate();
     const group = service.metadata_group_id;
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_table_publish_version);
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    try CatalogSession.ensureDecoderActivation(service, context, metadata_topology_protocol.managed_table_publish_version);
+    const store = try CatalogSession.readConsistent(service, context);
     service.lockCatalogMutation();
     var locked = true;
     defer if (locked) service.unlockCatalogMutation();
     try store.managedTablePublishControl(group, publish, false);
-    const receipt = try proposeCatalogWithContext(service, context, .{ .publish_managed_table = publish });
+    const receipt = try CatalogSession.commitConditional(service, context, .{ .publish_managed_table = publish });
     service.unlockCatalogMutation();
     locked = false;
-    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
-    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
+    try CatalogSession.awaitApplied(service, context, receipt);
     store.managedTablePublishControl(group, publish, true) catch return error.MetadataMutationOutcomeUnknown;
     return std.json.Stringify.valueAlloc(a, publish, .{});
 }
@@ -5571,18 +5513,16 @@ pub fn advanceManagedTableGrants(service: anytype, a: std.mem.Allocator, context
     try context.ensureActive();
     try update.validate();
     const group = service.metadata_group_id;
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_table_grant_revision_version);
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    try CatalogSession.ensureDecoderActivation(service, context, metadata_topology_protocol.managed_table_grant_revision_version);
+    const store = try CatalogSession.readConsistent(service, context);
     service.lockCatalogMutation();
     var locked = true;
     defer if (locked) service.unlockCatalogMutation();
     try store.managedTableGrantControl(group, update, false);
-    const receipt = try proposeCatalogWithContext(service, context, .{ .advance_managed_table_grants = update });
+    const receipt = try CatalogSession.commitConditional(service, context, .{ .advance_managed_table_grants = update });
     service.unlockCatalogMutation();
     locked = false;
-    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
-    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
+    try CatalogSession.awaitApplied(service, context, receipt);
     store.managedTableGrantControl(group, update, true) catch return error.MetadataMutationOutcomeUnknown;
     return std.json.Stringify.valueAlloc(a, .{ .grant_revision = update.expected_revision + 1 }, .{});
 }
@@ -5592,45 +5532,45 @@ pub fn sealManagedTable(service: anytype, a: std.mem.Allocator, context: api_ope
     try context.ensureActive();
     try ready.validate();
     const group = service.metadata_group_id;
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_table_seal_version);
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    try CatalogSession.ensureDecoderActivation(service, context, metadata_topology_protocol.managed_table_seal_version);
+    const store = try CatalogSession.readConsistent(service, context);
     service.lockCatalogMutation();
     var locked = true;
     defer if (locked) service.unlockCatalogMutation();
     try store.managedTableSealControl(group, ready, false);
-    const receipt = try proposeCatalogWithContext(service, context, .{ .seal_managed_table = ready });
+    const receipt = try CatalogSession.commitConditional(service, context, .{ .seal_managed_table = ready });
     service.unlockCatalogMutation();
     locked = false;
-    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
-    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
+    try CatalogSession.awaitApplied(service, context, receipt);
     store.managedTableSealControl(group, ready, true) catch return error.MetadataMutationOutcomeUnknown;
     return std.json.Stringify.valueAlloc(a, ready.publication(), .{});
 }
 
 const CohortHttp = @import("../common/http/std_http_executor.zig").StdHttpExecutor;
 
-fn managedCohortHttpExecutor(service: anytype, local: *?CohortHttp) !@import("antfly_local_sources").common_http_http_common.RequestExecutor {
-    if (comptime @hasField(@TypeOf(service.raft.host), "http_host")) return service.raft.host.http_host.request_executor;
-    local.* = CohortHttp.init(service.alloc, try raft_host.peerHttpExecutorConfig(.{}));
-    return local.*.?.executor();
+const ReplicaTransport = @import("managed_cohort_coordinator.zig").ReplicaTransport;
+
+fn catalogTransport(session: anytype, local: *?CohortHttp) !ReplicaTransport {
+    if (comptime @hasDecl(@TypeOf(session.*), "catalogReplicaTransport"))
+        return session.catalogReplicaTransport();
+    local.* = CohortHttp.init(session.alloc, try raft_host.peerHttpExecutorConfig(.{}));
+    return .{ .executor = local.*.?.executor(), .secret = session.internal_service_secret, .issuer = session.internal_service_issuer };
 }
 
 pub fn assembleManagedReplicaCohort(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, request: @import("managed_replica_cohort.zig").AssemblyRequest) ![]u8 {
     if (!context.setting_admin) return error.Forbidden;
-    try ensureDurableDecoderActivation(service, context, ProofPolicy.managed_file.version());
+    try CatalogSession.ensureDecoderActivation(service, context, ProofPolicy.managed_file.version());
     const cohort = @import("managed_replica_cohort.zig");
     const Catalog = struct {
         fn read(ptr: *anyopaque, alloc: std.mem.Allocator, input: api_operation.RequestContext, query: cohort.CandidateQuery) ![]u8 {
             const svc: @TypeOf(service) = @ptrCast(@alignCast(ptr));
-            try svc.ensureLinearizableReadWithContext(input);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            const store = try CatalogSession.readConsistent(svc, input);
             return store.managedCohortAssemblyPageJson(alloc, svc.metadata_group_id, query);
         }
 
         fn prepare(ptr: *anyopaque, input: api_operation.RequestContext, version: u16) !void {
             const svc: @TypeOf(service) = @ptrCast(@alignCast(ptr));
-            try ensureDurableDecoderActivation(svc, input, version);
+            try CatalogSession.ensureDecoderActivation(svc, input, version);
         }
 
         fn admit(ptr: *anyopaque, alloc: std.mem.Allocator, input: api_operation.RequestContext, assembled: cohort.Cohort) ![]u8 {
@@ -5642,11 +5582,7 @@ pub fn assembleManagedReplicaCohort(service: anytype, a: std.mem.Allocator, cont
     defer if (local) |*executor| executor.deinit();
     const coordinator: @import("managed_cohort_coordinator.zig").Coordinator = .{
         .catalog = .{ .ptr = service, .read_page = Catalog.read, .prepare = Catalog.prepare, .admit = Catalog.admit },
-        .transport = .{
-            .executor = try managedCohortHttpExecutor(service, &local),
-            .secret = service.internal_service_secret,
-            .issuer = service.internal_service_issuer,
-        },
+        .transport = try catalogTransport(service, &local),
     };
     return coordinator.run(a, context, request);
 }
@@ -5655,9 +5591,8 @@ pub fn startManagedCheckpointPolicy(service: anytype, a: std.mem.Allocator, cont
     if (!context.setting_admin) return error.Forbidden;
     try request.validate();
     try context.ensureActive();
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_checkpoint_pq_version);
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    try CatalogSession.ensureDecoderActivation(service, context, metadata_topology_protocol.managed_checkpoint_pq_version);
+    const store = try CatalogSession.readConsistent(service, context);
     const response = store.storeRootControlJson(a, service.metadata_group_id, .{ .plan_checkpoint_policy = request }) catch |err| switch (err) {
         error.ReadUnavailable => return error.CheckpointLeaderUnavailable,
         else => return err,
@@ -5677,9 +5612,8 @@ pub fn startManagedCheckpointPolicy(service: anytype, a: std.mem.Allocator, cont
 pub fn activateManagedCheckpointPolicy(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, command: @import("managed_checkpoint_rollout.zig").Command) ![]u8 {
     if (!context.setting_admin) return error.Forbidden;
     try context.ensureActive();
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_checkpoint_pq_version);
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    try CatalogSession.ensureDecoderActivation(service, context, metadata_topology_protocol.managed_checkpoint_pq_version);
+    const store = try CatalogSession.readConsistent(service, context);
     const bytes = try std.json.Stringify.valueAlloc(a, command, .{});
     defer a.free(bytes);
     if (bytes.len > @import("managed_checkpoint_rollout.zig").max_command_bytes) return error.CatalogCommandTooLarge;
@@ -5688,11 +5622,10 @@ pub fn activateManagedCheckpointPolicy(service: anytype, a: std.mem.Allocator, c
     defer if (locked) service.unlockCatalogMutation();
     const checked = try store.storeRootControlJson(a, service.metadata_group_id, .{ .preflight_checkpoint_policy = command });
     a.free(checked);
-    const receipt = try proposeCatalogWithContext(service, context, .{ .apply_managed_checkpoint_policy = bytes });
+    const receipt = try CatalogSession.commitConditional(service, context, .{ .apply_managed_checkpoint_policy = bytes });
     service.unlockCatalogMutation();
     locked = false;
-    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
-    try service.ensureLinearizableReadWithContext(context);
+    try CatalogSession.awaitApplied(service, context, receipt);
     return store.storeRootControlJson(a, service.metadata_group_id, .{ .checkpoint_policy_status = command }) catch return error.MetadataMutationOutcomeUnknown;
 }
 
@@ -5704,18 +5637,16 @@ pub fn admitManagedReplicaCohort(service: anytype, a: std.mem.Allocator, context
     if (cohort.scope.range.metadata_group_id != group) return error.StoreRootEnrollmentChanged;
     const bytes = try std.json.Stringify.valueAlloc(a, cohort, .{});
     errdefer a.free(bytes);
-    try ensureDurableDecoderActivation(service, context, ProofPolicy.managed_file.version());
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    try CatalogSession.ensureDecoderActivation(service, context, ProofPolicy.managed_file.version());
+    const store = try CatalogSession.readConsistent(service, context);
     service.lockCatalogMutation();
     var locked = true;
     defer if (locked) service.unlockCatalogMutation();
     try store.managedReplicaCohortControl(group, bytes, false);
-    const receipt = try proposeCatalogWithContext(service, context, .{ .apply_managed_replica_cohort = bytes });
+    const receipt = try CatalogSession.commitConditional(service, context, .{ .apply_managed_replica_cohort = bytes });
     service.unlockCatalogMutation();
     locked = false;
-    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
-    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
+    try CatalogSession.awaitApplied(service, context, receipt);
     store.managedReplicaCohortControl(group, bytes, true) catch return error.MetadataMutationOutcomeUnknown;
     return bytes;
 }
@@ -5725,9 +5656,8 @@ pub fn reserveManagedCohortFiles(service: anytype, a: std.mem.Allocator, input: 
     const coordinator = @import("managed_cohort_coordinator.zig");
     const files = @import("managed_table_file.zig");
     const context = try coordinator.setupDeadline(input);
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
-    try ensureDurableDecoderActivation(service, context, ProofPolicy.managed_file.version());
+    const store = try CatalogSession.readConsistent(service, context);
+    try CatalogSession.ensureDecoderActivation(service, context, ProofPolicy.managed_file.version());
     const bytes = try store.managedCohortFileWorkJson(a, service.metadata_group_id, request);
     defer a.free(bytes);
     if (bytes.len > files.ReservationWork.max_bytes) return error.InvalidCatalogRecord;
@@ -5743,18 +5673,13 @@ pub fn reserveManagedCohortFiles(service: anytype, a: std.mem.Allocator, input: 
     };
     var local: ?CohortHttp = null;
     defer if (local) |*executor| executor.deinit();
-    const progress = try coordinator.reserveFiles(a, context, .{
-        .executor = try managedCohortHttpExecutor(service, &local),
-        .secret = service.internal_service_secret,
-        .issuer = service.internal_service_issuer,
-    }, work.value, .{ .ptr = service, .reserve = Writer.reserve });
+    const progress = try coordinator.reserveFiles(a, context, try catalogTransport(service, &local), work.value, .{ .ptr = service, .reserve = Writer.reserve });
     return std.json.Stringify.valueAlloc(a, progress, .{});
 }
 
 pub fn nativePrimaryTableReadiness(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, table_id: u64) !@import("native_primary_readiness.zig").TableStatus {
     if (!context.setting_admin) return error.Forbidden;
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    const store = try CatalogSession.readConsistent(service, context);
     return store.nativePrimaryTableReadiness(a, service.metadata_group_id, table_id);
 }
 
@@ -5771,7 +5696,7 @@ pub fn prepareNativePrimaryCreate(service: anytype, a: std.mem.Allocator, input:
         metadata_topology_protocol.native_primary_public_create_version
     else
         metadata_topology_protocol.native_primary_birth_version;
-    try ensureDurableDecoderActivation(service, context, version);
+    try CatalogSession.ensureDecoderActivation(service, context, version);
     try service.ensureLinearizableReadWithContext(context);
     table.table_id = try service.resolveTableCreateIdentity(table.table_id);
     const store = service.projectedStore() orelse return error.MissingMetadataStore;
@@ -5799,17 +5724,15 @@ pub fn reserveNativePrimaryTable(service: anytype, a: std.mem.Allocator, context
     try context.ensureActive();
     const bytes = try std.json.Stringify.valueAlloc(a, request, .{});
     defer a.free(bytes);
-    try ensureDurableDecoderActivation(service, context, request.requiredVersion());
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    try CatalogSession.ensureDecoderActivation(service, context, request.requiredVersion());
+    const store = try CatalogSession.readConsistent(service, context);
     const receipt = blk: {
         service.lockCatalogMutation();
         defer service.unlockCatalogMutation();
         try store.nativePrimaryBirthControl(service.metadata_group_id, bytes, false);
-        break :blk try proposeCatalogWithContext(service, context, .{ .reserve_native_primary_table = bytes });
+        break :blk try CatalogSession.commitConditional(service, context, .{ .reserve_native_primary_table = bytes });
     };
-    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
-    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
+    try CatalogSession.awaitApplied(service, context, receipt);
     return store.nativePrimaryBirthControl(service.metadata_group_id, bytes, true) catch error.MetadataMutationOutcomeUnknown;
 }
 
@@ -5819,7 +5742,7 @@ pub fn advanceNativePrimaryTable(service: anytype, a: std.mem.Allocator, input: 
     if (!input.setting_admin) return error.Forbidden;
     const transport_mod = @import("managed_cohort_coordinator.zig");
     const context = try transport_mod.setupDeadline(input);
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_readiness_version);
+    try CatalogSession.ensureDecoderActivation(service, context, metadata_topology_protocol.native_primary_readiness_version);
     var status = try nativePrimaryTableReadiness(service, a, context, table_id);
     if (status.pending_groups.len == 0) return status;
     defer status.deinit(a);
@@ -5831,11 +5754,7 @@ pub fn advanceNativePrimaryTable(service: anytype, a: std.mem.Allocator, input: 
 
     var local: ?CohortHttp = null;
     defer if (local) |*executor| executor.deinit();
-    const transport: transport_mod.ReplicaTransport = .{
-        .executor = try managedCohortHttpExecutor(service, &local),
-        .secret = service.internal_service_secret,
-        .issuer = service.internal_service_issuer,
-    };
+    const transport: transport_mod.ReplicaTransport = try catalogTransport(service, &local);
     for (status.pending_groups) |group| {
         const bytes = try store.nativePrimaryPreparationCutJson(a, service.metadata_group_id, group);
         defer a.free(bytes);
@@ -5846,7 +5765,10 @@ pub fn advanceNativePrimaryTable(service: anytype, a: std.mem.Allocator, input: 
             const cut = preparation.snapshot();
             break :blk try collector.collectRange(a, context, transport, preparation.authority, &cut, table_id, group);
         } else blk: {
-            if (legacy_cut == null) legacy_cut = try coherentLinearizableAdminSnapshot(@TypeOf(service.*), service, context);
+            if (legacy_cut == null) legacy_cut = if (comptime @hasDecl(@TypeOf(service.*), "catalogSnapshot"))
+                try service.catalogSnapshot(context)
+            else
+                try coherentLinearizableAdminSnapshot(@TypeOf(service.*), service, context);
             const cut = &legacy_cut.?;
             const incarnation = cut.status.metadata_incarnation orelse return error.InvalidNativePrimaryReadiness;
             break :blk try collector.collectRange(a, context, transport, .{ .metadata_group_id = service.metadata_group_id, .metadata_incarnation = incarnation }, cut, table_id, group);
@@ -5863,9 +5785,8 @@ pub fn prepareNativePrimaryMounts(service: anytype, a: std.mem.Allocator, input:
     if (!input.setting_admin) return error.Forbidden;
     const coordinator = @import("managed_cohort_coordinator.zig");
     const context = try coordinator.setupDeadline(input);
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_mount_version);
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    try CatalogSession.ensureDecoderActivation(service, context, metadata_topology_protocol.native_primary_mount_version);
+    const store = try CatalogSession.readConsistent(service, context);
     const group = service.metadata_group_id;
     const prepared = try store.nativePrimaryTableReadiness(a, group, table_id);
     defer a.free(prepared.pending_groups);
@@ -5876,11 +5797,7 @@ pub fn prepareNativePrimaryMounts(service: anytype, a: std.mem.Allocator, input:
 
     var local: ?CohortHttp = null;
     defer if (local) |*executor| executor.deinit();
-    const transport: coordinator.ReplicaTransport = .{
-        .executor = try managedCohortHttpExecutor(service, &local),
-        .secret = service.internal_service_secret,
-        .issuer = service.internal_service_issuer,
-    };
+    const transport: coordinator.ReplicaTransport = try catalogTransport(service, &local);
     const wire = @import("native_primary_readiness.zig");
     for (pending.pending_groups) |data_group| {
         try context.ensureActive();
@@ -5910,16 +5827,14 @@ fn confirmNativePrimaryMount(service: anytype, a: std.mem.Allocator, context: ap
     try context.ensureActive();
     const bytes = try std.json.Stringify.valueAlloc(a, proof, .{});
     defer a.free(bytes);
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    const store = try CatalogSession.readConsistent(service, context);
     const receipt = blk: {
         service.lockCatalogMutation();
         defer service.unlockCatalogMutation();
         try store.nativePrimaryMountControl(service.metadata_group_id, bytes, false);
-        break :blk try proposeCatalogWithContext(service, context, .{ .confirm_native_primary_mount = bytes });
+        break :blk try CatalogSession.commitConditional(service, context, .{ .confirm_native_primary_mount = bytes });
     };
-    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
-    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
+    try CatalogSession.awaitApplied(service, context, receipt);
     return store.nativePrimaryMountControl(service.metadata_group_id, bytes, true) catch error.MetadataMutationOutcomeUnknown;
 }
 
@@ -5929,18 +5844,16 @@ pub fn confirmNativeRestoreRange(service: anytype, a: std.mem.Allocator, input: 
     const context = try @import("managed_cohort_coordinator.zig").setupDeadline(input);
     const bytes = try std.json.Stringify.valueAlloc(a, evidence, .{});
     defer a.free(bytes);
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_restore_verification_version);
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    try CatalogSession.ensureDecoderActivation(service, context, metadata_topology_protocol.native_primary_restore_verification_version);
+    const store = try CatalogSession.readConsistent(service, context);
     const group = service.metadata_group_id;
     const receipt = blk: {
         service.lockCatalogMutation();
         defer service.unlockCatalogMutation();
         try store.nativeRestoreRangeControl(group, bytes, false);
-        break :blk try proposeCatalogWithContext(service, context, .{ .confirm_native_restore_range = bytes });
+        break :blk try CatalogSession.commitConditional(service, context, .{ .confirm_native_restore_range = bytes });
     };
-    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
-    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
+    try CatalogSession.awaitApplied(service, context, receipt);
     store.nativeRestoreRangeControl(group, bytes, true) catch return error.MetadataMutationOutcomeUnknown;
     return a.dupe(u8, "{}");
 }
@@ -5956,9 +5869,8 @@ fn recordNativeCanceledRestoreDrainedVoter(service: anytype, a: std.mem.Allocato
     try proof.request.validate();
     const bytes = try std.json.Stringify.valueAlloc(a, proof, .{});
     defer a.free(bytes);
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_restore_cleanup_version);
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    try CatalogSession.ensureDecoderActivation(service, context, metadata_topology_protocol.native_primary_restore_cleanup_version);
+    const store = try CatalogSession.readConsistent(service, context);
     const group = service.metadata_group_id;
     const receipt = blk: {
         service.lockCatalogMutation();
@@ -5970,10 +5882,9 @@ fn recordNativeCanceledRestoreDrainedVoter(service: anytype, a: std.mem.Allocato
             else => return err,
         }
         try store.nativeCanceledRestoreDrainedControl(group, bytes, false);
-        break :blk try proposeCatalogWithContext(service, context, .{ .confirm_native_canceled_restore_drained_voter = bytes });
+        break :blk try CatalogSession.commitConditional(service, context, .{ .confirm_native_canceled_restore_drained_voter = bytes });
     };
-    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
-    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
+    try CatalogSession.awaitApplied(service, context, receipt);
     store.nativeCanceledRestoreDrainedControl(group, bytes, true) catch return error.MetadataMutationOutcomeUnknown;
 }
 
@@ -5989,12 +5900,11 @@ pub fn publishNativeRestoreTable(service: anytype, a: std.mem.Allocator, input: 
 fn publishNativeTable(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, table_id: u64, restore_source: ?@import("native_primary_birth.zig").RestoreSource) ![]u8 {
     if (!input.setting_admin) return error.Forbidden;
     const context = try @import("managed_cohort_coordinator.zig").setupDeadline(input);
-    try ensureDurableDecoderActivation(service, context, if (restore_source != null)
+    try CatalogSession.ensureDecoderActivation(service, context, if (restore_source != null)
         metadata_topology_protocol.native_primary_restore_verification_version
     else
         metadata_topology_protocol.native_primary_publication_version);
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    const store = try CatalogSession.readConsistent(service, context);
     const group = service.metadata_group_id;
     const publication = if (restore_source) |source|
         try store.nativeRestorePublicationPlan(group, .{ .table_id = table_id, .source = source })
@@ -6007,13 +5917,12 @@ fn publishNativeTable(service: anytype, a: std.mem.Allocator, input: api_operati
             try store.nativeRestorePublicationControl(group, publication, false)
         else
             try store.nativePrimaryPublicationControl(group, publication, false);
-        break :blk try proposeCatalogWithContext(service, context, if (restore_source != null)
+        break :blk try CatalogSession.commitConditional(service, context, if (restore_source != null)
             .{ .publish_native_restore_table = .{ .publication = publication, .completed_at_ms = platform_clock.Clock.real().nowRealtimeMs() } }
         else
             .{ .publish_native_primary_routes = publication });
     };
-    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
-    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
+    try CatalogSession.awaitApplied(service, context, receipt);
     const observed = if (restore_source != null)
         store.nativeRestorePublicationControl(group, publication, true)
     else
@@ -6033,9 +5942,8 @@ pub fn beginNativePrimaryRetirement(service: anytype, a: std.mem.Allocator, inpu
 
 fn commitNativePrimaryRetirementIntent(service: anytype, context: api_operation.RequestContext, publication: @import("native_primary_birth.zig").Publication) !void {
     try publication.validate();
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_retirement_version);
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    try CatalogSession.ensureDecoderActivation(service, context, metadata_topology_protocol.native_primary_retirement_version);
+    const store = try CatalogSession.readConsistent(service, context);
     const group = service.metadata_group_id;
     const receipt = blk: {
         service.lockCatalogMutation();
@@ -6047,10 +5955,9 @@ fn commitNativePrimaryRetirementIntent(service: anytype, context: api_operation.
             else => return err,
         }
         try store.nativePrimaryRetirementControl(group, publication, false);
-        break :blk try proposeCatalogWithContext(service, context, .{ .begin_native_primary_retirement = publication });
+        break :blk try CatalogSession.commitConditional(service, context, .{ .begin_native_primary_retirement = publication });
     };
-    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
-    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
+    try CatalogSession.awaitApplied(service, context, receipt);
     store.nativePrimaryRetirementControl(group, publication, true) catch return error.MetadataMutationOutcomeUnknown;
 }
 
@@ -6064,8 +5971,7 @@ pub fn fenceNativePrimaryRange(service: anytype, a: std.mem.Allocator, input: ap
 
 fn fenceNativePrimaryRangeForIntent(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, data_group: u64, expected_intent: ?[32]u8) !@import("native_primary_readiness.zig").RetirementFenceReceipt {
     const coordinator = @import("managed_cohort_coordinator.zig");
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    const store = try CatalogSession.readConsistent(service, context);
     const group = service.metadata_group_id;
     if (try store.nativePrimaryFencedRange(a, group, data_group)) |durable| {
         if (expected_intent) |expected| {
@@ -6093,16 +5999,12 @@ fn fenceNativePrimaryRangeForIntent(service: anytype, a: std.mem.Allocator, cont
         if (!std.crypto.timing_safe.eql([32]u8, expected, scope.intent)) return error.CatalogGenerationChanged;
     } else {
         // The table-scoped caller already activated the decoder for its cut.
-        try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_fenced_range_version);
+        try CatalogSession.ensureDecoderActivation(service, context, metadata_topology_protocol.native_primary_fenced_range_version);
     }
 
     var local: ?CohortHttp = null;
     defer if (local) |*executor| executor.deinit();
-    const transport: coordinator.ReplicaTransport = .{
-        .executor = try managedCohortHttpExecutor(service, &local),
-        .secret = service.internal_service_secret,
-        .issuer = service.internal_service_issuer,
-    };
+    const transport: coordinator.ReplicaTransport = try catalogTransport(service, &local);
     var nonce: [32]u8 = undefined;
     try std.Io.Threaded.global_single_threaded.io().randomSecure(&nonce);
     const native = @import("native_primary_coordinator.zig");
@@ -6141,10 +6043,9 @@ fn fenceNativePrimaryRangeForIntent(service: anytype, a: std.mem.Allocator, cont
                 else => return error.MetadataMutationOutcomeUnknown,
             }
             store.nativePrimaryFencedRangeControl(group, encoded, false) catch return error.MetadataMutationOutcomeUnknown;
-            break :blk proposeCatalogWithContext(service, context, .{ .confirm_native_primary_fenced_range = encoded }) catch return error.MetadataMutationOutcomeUnknown;
+            break :blk CatalogSession.commitConditional(service, context, .{ .confirm_native_primary_fenced_range = encoded }) catch return error.MetadataMutationOutcomeUnknown;
         };
-        service.waitForTransitionAppliedWithContext(proposal, context) catch return error.MetadataMutationOutcomeUnknown;
-        service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
+        try CatalogSession.awaitApplied(service, context, proposal);
         store.nativePrimaryFencedRangeControl(group, encoded, true) catch return error.MetadataMutationOutcomeUnknown;
         return receipt;
     }
@@ -6158,8 +6059,7 @@ pub fn advanceNativeCanceledRestoreRange(service: anytype, a: std.mem.Allocator,
     const Scope = @import("native_primary_birth.zig").CanceledRestoreRange;
     const coordinator = @import("managed_cohort_coordinator.zig");
     const context = try coordinator.setupDeadline(input);
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    const store = try CatalogSession.readConsistent(service, context);
     const group = service.metadata_group_id;
     const bytes = try store.nativeCanceledRestoreRangeJson(a, group, data_group);
     defer a.free(bytes);
@@ -6174,11 +6074,7 @@ pub fn advanceNativeCanceledRestoreRange(service: anytype, a: std.mem.Allocator,
     if (scope.pending_store_ids.len == 0) return a.dupe(u8, bytes);
     var local: ?CohortHttp = null;
     defer if (local) |*executor| executor.deinit();
-    const transport: coordinator.ReplicaTransport = .{
-        .executor = try managedCohortHttpExecutor(service, &local),
-        .secret = service.internal_service_secret,
-        .issuer = service.internal_service_issuer,
-    };
+    const transport: coordinator.ReplicaTransport = try catalogTransport(service, &local);
     var nonce: [32]u8 = undefined;
     try std.Io.Threaded.global_single_threaded.io().randomSecure(&nonce);
     for (scope.endpoints) |endpoint| {
@@ -6208,8 +6104,7 @@ pub fn advanceNativePrimaryRetirement(service: anytype, a: std.mem.Allocator, in
     const wire = @import("native_primary_birth.zig").Retirement;
     const context = try @import("managed_cohort_coordinator.zig").setupDeadline(input);
     try publication.validate();
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    const store = try CatalogSession.readConsistent(service, context);
     const group = service.metadata_group_id;
     const initial_json = try store.nativePrimaryRetirementProgressJson(a, group, publication);
     defer a.free(initial_json);
@@ -6219,7 +6114,7 @@ pub fn advanceNativePrimaryRetirement(service: anytype, a: std.mem.Allocator, in
     if (!std.meta.eql(initial.value.publication, publication)) return error.CatalogGenerationChanged;
     // All metadata readers must enforce the terminal writer cut before
     // issuing table-wide drain authority, including on completed retries.
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_drain_version);
+    try CatalogSession.ensureDecoderActivation(service, context, metadata_topology_protocol.native_primary_drain_version);
     if (initial.value.retiring and initial.value.pending_groups.len == 0)
         return a.dupe(u8, initial_json);
     if (!initial.value.retiring) try commitNativePrimaryRetirementIntent(service, context, publication);
@@ -6244,8 +6139,7 @@ pub fn drainNativePrimaryTable(service: anytype, a: std.mem.Allocator, input: ap
     const coordinator = @import("managed_cohort_coordinator.zig");
     const context = try coordinator.setupDeadline(input);
     try publication.validate();
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    const store = try CatalogSession.readConsistent(service, context);
     const group = service.metadata_group_id;
     const bytes = try store.nativePrimaryDrainEndpointsJson(a, group, publication);
     defer a.free(bytes);
@@ -6254,15 +6148,11 @@ pub fn drainNativePrimaryTable(service: anytype, a: std.mem.Allocator, input: ap
     defer endpoints.deinit();
     if (endpoints.value.len == 0)
         return std.json.Stringify.valueAlloc(a, birth.Retirement.DrainProgress{ .publication = publication, .pending_targets = &.{} }, .{});
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_drain_receipt_version);
+    try CatalogSession.ensureDecoderActivation(service, context, metadata_topology_protocol.native_primary_drain_receipt_version);
 
     var local: ?CohortHttp = null;
     defer if (local) |*executor| executor.deinit();
-    const transport: coordinator.ReplicaTransport = .{
-        .executor = try managedCohortHttpExecutor(service, &local),
-        .secret = service.internal_service_secret,
-        .issuer = service.internal_service_issuer,
-    };
+    const transport: coordinator.ReplicaTransport = try catalogTransport(service, &local);
     var nonce: [32]u8 = undefined;
     try std.Io.Threaded.global_single_threaded.io().randomSecure(&nonce);
     for (endpoints.value) |endpoint| {
@@ -6288,8 +6178,7 @@ pub fn drainNativePrimaryTable(service: anytype, a: std.mem.Allocator, input: ap
 }
 
 fn confirmNativePrimaryDrainedStore(service: anytype, context: api_operation.RequestContext, encoded: []const u8) !void {
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    const store = try CatalogSession.readConsistent(service, context);
     const group = service.metadata_group_id;
     const proposal = blk: {
         service.lockCatalogMutation();
@@ -6301,11 +6190,10 @@ fn confirmNativePrimaryDrainedStore(service: anytype, context: api_operation.Req
             else => return err,
         }
         try store.nativePrimaryDrainedStoreControl(group, encoded, false);
-        break :blk try proposeCatalogWithContext(service, context, .{ .confirm_native_primary_drained_store = encoded });
+        break :blk try CatalogSession.commitConditional(service, context, .{ .confirm_native_primary_drained_store = encoded });
     };
-    try service.waitForTransitionAppliedWithContext(proposal, context);
-    try service.ensureLinearizableReadWithContext(context);
-    try store.nativePrimaryDrainedStoreControl(group, encoded, true);
+    try CatalogSession.awaitApplied(service, context, proposal);
+    store.nativePrimaryDrainedStoreControl(group, encoded, true) catch return error.MetadataMutationOutcomeUnknown;
 }
 
 /// Make the exact retired publication disappear from name-based lookups.
@@ -6313,9 +6201,8 @@ pub fn releaseNativePrimaryName(service: anytype, a: std.mem.Allocator, input: a
     if (!input.setting_admin) return error.Forbidden;
     const context = try @import("managed_cohort_coordinator.zig").setupDeadline(input);
     try publication.validate();
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_name_release_version);
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    try CatalogSession.ensureDecoderActivation(service, context, metadata_topology_protocol.native_primary_name_release_version);
+    const store = try CatalogSession.readConsistent(service, context);
     const group = service.metadata_group_id;
     const proposal = blk: {
         service.lockCatalogMutation();
@@ -6327,10 +6214,9 @@ pub fn releaseNativePrimaryName(service: anytype, a: std.mem.Allocator, input: a
             else => return err,
         }
         try store.nativePrimaryReleaseControl(group, publication, false);
-        break :blk try proposeCatalogWithContext(service, context, .{ .release_native_primary_name = publication });
+        break :blk try CatalogSession.commitConditional(service, context, .{ .release_native_primary_name = publication });
     };
-    service.waitForTransitionAppliedWithContext(proposal, context) catch return error.MetadataMutationOutcomeUnknown;
-    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
+    try CatalogSession.awaitApplied(service, context, proposal);
     store.nativePrimaryReleaseControl(group, publication, true) catch return error.MetadataMutationOutcomeUnknown;
     return std.json.Stringify.valueAlloc(a, publication, .{});
 }
@@ -6342,9 +6228,8 @@ pub fn dropNativePrimaryTable(service: anytype, a: std.mem.Allocator, input: api
     const birth = @import("native_primary_birth.zig");
     const context = try @import("managed_cohort_coordinator.zig").setupDeadline(input);
     try publication.validate();
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_name_release_version);
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    try CatalogSession.ensureDecoderActivation(service, context, metadata_topology_protocol.native_primary_name_release_version);
+    const store = try CatalogSession.readConsistent(service, context);
     if (store.nativePrimaryReleaseControl(service.metadata_group_id, publication, true)) |_| {
         return std.json.Stringify.valueAlloc(a, publication, .{});
     } else |err| switch (err) {
@@ -6435,17 +6320,15 @@ pub fn admitNativePrimary(service: anytype, a: std.mem.Allocator, context: api_o
     try context.ensureActive();
     const bytes = try std.json.Stringify.valueAlloc(a, request, .{});
     defer a.free(bytes);
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_readiness_version);
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    try CatalogSession.ensureDecoderActivation(service, context, metadata_topology_protocol.native_primary_readiness_version);
+    const store = try CatalogSession.readConsistent(service, context);
     const receipt = blk: {
         service.lockCatalogMutation();
         defer service.unlockCatalogMutation();
         try store.nativePrimaryReadinessControl(service.metadata_group_id, bytes, false);
-        break :blk try proposeCatalogWithContext(service, context, .{ .admit_native_primary = bytes });
+        break :blk try CatalogSession.commitConditional(service, context, .{ .admit_native_primary = bytes });
     };
-    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
-    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
+    try CatalogSession.awaitApplied(service, context, receipt);
     return store.nativePrimaryReadinessControl(service.metadata_group_id, bytes, true) catch error.MetadataMutationOutcomeUnknown;
 }
 
@@ -6459,21 +6342,19 @@ pub fn mutateManagedTableFile(service: anytype, a: std.mem.Allocator, context: a
     // An administrative request may advance the voter floor. Store-issued
     // acknowledgments and cutover decisions require an active decoder.
     if (command.proofProtocolVersion()) |version| {
-        if (context.setting_admin) try ensureDurableDecoderActivation(service, context, version);
+        if (context.setting_admin) try CatalogSession.ensureDecoderActivation(service, context, version);
     }
-    if (command == .reserve) try ensureDurableDecoderActivation(service, context, ProofPolicy.managed_file.version());
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    if (command == .reserve) try CatalogSession.ensureDecoderActivation(service, context, ProofPolicy.managed_file.version());
+    const store = try CatalogSession.readConsistent(service, context);
     service.lockCatalogMutation();
     var locked = true;
     defer if (locked) service.unlockCatalogMutation();
     const checked = try store.managedTableFileControlJson(a, service.metadata_group_id, .{ .preflight = command });
     a.free(checked);
-    const receipt = try proposeCatalogWithContext(service, context, .{ .apply_managed_table_file = bytes });
+    const receipt = try CatalogSession.commitConditional(service, context, .{ .apply_managed_table_file = bytes });
     service.unlockCatalogMutation();
     locked = false;
-    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
-    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
+    try CatalogSession.awaitApplied(service, context, receipt);
     return store.managedTableFileControlJson(a, service.metadata_group_id, .{ .observe = command }) catch return error.MetadataMutationOutcomeUnknown;
 }
 
@@ -11853,6 +11734,10 @@ pub const MetadataService = struct {
 };
 
 pub const MetadataHttpService = struct {
+    pub fn catalogReplicaTransport(self: *@This()) ReplicaTransport {
+        return .{ .executor = self.raft.host.http_host.request_executor, .secret = self.internal_service_secret, .issuer = self.internal_service_issuer };
+    }
+
     read_endpoint_backoff: @import("../common/read_endpoint_backoff.zig").ReadEndpointBackoff = .{},
     agent_job_mount: ?@import("agent_placement.zig").Mount = null,
 
