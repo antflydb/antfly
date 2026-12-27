@@ -47,6 +47,14 @@ pub const Provider = enum {
     vertex,
     apple,
 
+    pub fn defaultModel(self: @This()) ?[]const u8 {
+        return switch (self) {
+            .openai => "gpt-4.1-mini",
+            .vertex => "gemini-2.5-flash",
+            else => null,
+        };
+    }
+
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.write(switch (self) {
             .antfly => "antfly",

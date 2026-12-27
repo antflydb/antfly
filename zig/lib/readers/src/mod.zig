@@ -1277,12 +1277,7 @@ fn CloudReaderState(comptime provider: Provider) type {
                 .vertex => "https://aiplatform.googleapis.com/v1",
                 else => unreachable,
             });
-            state.model = try alloc.dupe(u8, cfg.model orelse switch (provider) {
-                .cloudflare => return error.InvalidReaderConfig,
-                .openai => "gpt-4.1-mini",
-                .vertex => "gemini-2.5-flash",
-                else => unreachable,
-            });
+            state.model = try alloc.dupe(u8, cfg.model orelse provider.defaultModel() orelse return error.InvalidReaderConfig);
             state.prompt = try dupOpt(alloc, cfg.prompt);
             state.project_id = try dupOpt(alloc, cfg.project_id);
             state.location = try dupOpt(alloc, cfg.location);

@@ -793,7 +793,7 @@ pub const Config = struct {
             .allocate = .alloc_always,
         });
         defer raw_tree.deinit();
-        try applyModelReplacements(&raw_tree.value);
+        try @import("model_replacement.zig").applyRegistry(raw_tree.arena.allocator(), &raw_tree.value);
         const raw_root = switch (raw_tree.value) {
             .object => |object| object,
             else => return error.InvalidConfig,
@@ -813,7 +813,7 @@ pub const Config = struct {
             for (replacement_strings.items) |value| alloc.free(value);
             replacement_strings.deinit(alloc);
         }
-        try applyModelReplacements(&parsed_tree.value);
+        try @import("model_replacement.zig").applyRegistry(parsed_tree.arena.allocator(), &parsed_tree.value);
         try resolveSecretReferencesInValue(alloc, &parsed_tree.value, secret_store, &replacement_strings, .config_root);
         const root = switch (parsed_tree.value) {
             .object => |object| object,
@@ -2745,57 +2745,89 @@ fn resolveSecretReferencesInValue(
     }
 }
 
-/// Named inference operations have no corpus or reprocess journal.
-/// Apply model-only changes while building the new, immutable registry,
-/// before any connection is opened. Both parsed trees own the source names.
-fn applyModelReplacements(tree: *std.json.Value) !void {
-    if (tree.* != .object) return error.InvalidConfig;
-    const replacements = tree.object.get("model_replacements") orelse return;
-    if (replacements != .object) return error.InvalidConfig;
-    var iter = replacements.object.iterator();
-    while (iter.next()) |entry| {
-        const key = entry.key_ptr.*;
-        const slash = std.mem.indexOfScalar(u8, key, '/') orelse return error.InvalidConfig;
-        const group = key[0..slash];
-        const name = key[slash + 1 ..];
-        if (name.len == 0) return error.InvalidConfig;
-        const supported = inline for (.{ "generators", "readers", "deciders", "extractors", "predictors", "rerankers", "rewriters", "transcribers", "text_to_speech" }) |allowed| {
-            if (std.mem.eql(u8, group, allowed)) break true;
-        } else false;
-        if (!supported) return error.InvalidConfig;
-        const entries = tree.object.get(group) orelse return error.InvalidConfig;
-        if (entries != .object) return error.InvalidConfig;
-        var target = entries.object.get(name) orelse return error.InvalidConfig;
-        const models = @import("model_replacement.zig");
-        if (!models.compatible(target)) return error.InvalidConfig;
-        if (target.object.get("generator")) |inner| {
-            if (inner != .null) {
-                if (inner != .object) return error.InvalidConfig;
-                target = inner;
-            }
-        }
-        const model = target.object.getPtr("model") orelse return error.InvalidConfig;
-        const replacement = entry.value_ptr.*;
-        if (model.* != .string or model.string.len == 0 or replacement != .object) return error.InvalidConfig;
-        const next = replacement.object.get("model") orelse return error.InvalidConfig;
-        if (next != .string or !models.validName(next.string) or !models.sameConnection(model.string, next.string)) return error.InvalidConfig;
-        var keys = replacement.object.iterator();
-        while (keys.next()) |field| {
-            const k = field.key_ptr.*;
-            if (std.mem.eql(u8, k, "model")) continue;
-            if (std.mem.eql(u8, k, "reprocess")) {
-                const work = field.value_ptr.*;
-                if (work != .object or work.object.count() != 1) return error.InvalidConfig;
-                const selection = work.object.get("selection") orelse return error.InvalidConfig;
-                if (selection != .string or !std.mem.eql(u8, selection.string, "none")) return error.InvalidConfig;
-                continue;
-            }
-            if (!std.mem.eql(u8, k, "provider") and !std.mem.eql(u8, k, "connection")) return error.InvalidConfig;
-            const prior = target.object.get(k) orelse return error.InvalidConfig;
-            if (prior != .string or field.value_ptr.* != .string or !std.mem.eql(u8, prior.string, field.value_ptr.string)) return error.InvalidConfig;
-        }
-        model.* = next;
+test "common config model replacements use the effective decider and reranker models" {
+    const a = std.testing.allocator;
+    var cfg = try Config.parseFromSlice(a,
+        \\{"deciders":{"labels":{"provider":"jev","model":""}},
+        \\ "rerankers":{"search":{"provider":"cohere","field":"body"}},
+        \\ "model_replacements":{"deciders/labels":{"model":"jev-v2"},
+        \\                       "rerankers/search":{"model":"rank-v4","provider":"cohere"}}}
+    );
+    defer cfg.deinit();
+    try std.testing.expectEqualStrings("jev-v2", (try cfg.registry.getDeciderConfig("labels")).modelName());
+    try std.testing.expectEqualStrings("rank-v4", (try cfg.registry.getRerankerConfig("search")).model);
+}
+
+test "common config model replacements write only the provider speech selector" {
+    const a = std.testing.allocator;
+    var cfg = try Config.parseFromSlice(a,
+        \\{"text_to_speech":{"basic":{"provider":"openai"},
+        \\                   "narration":{"provider":"elevenlabs","voice_id":"speaker","model_id":"eleven_multilingual_v2"}},
+        \\ "model_replacements":{"text_to_speech/basic":{"model":"tts-1-hd"},
+        \\                       "text_to_speech/narration":{"model":"eleven_turbo_v2_5"}}}
+    );
+    defer cfg.deinit();
+    try std.testing.expectEqualStrings("tts-1-hd", (try cfg.text_to_speech.getConfig("basic")).model.?);
+    const voice = try cfg.text_to_speech.getConfig("narration");
+    try std.testing.expect(voice.model == null);
+    try std.testing.expectEqualStrings("eleven_turbo_v2_5", voice.model_id.?);
+    try std.testing.expectEqualStrings("speaker", voice.voice_id.?);
+}
+
+test "common config model replacements reject ignored and incompatible speech selectors" {
+    const a = std.testing.allocator;
+    inline for (.{
+        "{\"provider\":\"vertex\",\"model\":\"ignored\"}",
+        "{\"provider\":\"cloudflare\",\"account_id\":\"worker\",\"model\":\"@cf/myshell-ai/melotts\"}",
+        "{\"provider\":\"elevenlabs\",\"model\":\"ambiguous\",\"model_id\":\"first\"}",
+    }) |speech| {
+        try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(a, "{\"text_to_speech\":{\"speech\":" ++ speech ++ "},\"model_replacements\":{\"text_to_speech/speech\":{\"model\":\"@cf/cloudflare/clef\"}}}"));
     }
+}
+
+test "common config model replacements verify the runtime binding default connection" {
+    const a = std.testing.allocator;
+    const base =
+        \\{"predictors":{"risk":{"model":"old"}},"model_replacements":{"predictors/risk":{"model":"new","connection":
+    ;
+    var cfg = try Config.parseFromSlice(a, base ++ "\"local-inference\"}}}");
+    defer cfg.deinit();
+    try std.testing.expectEqualStrings("new", cfg.registry.predictor_configs.get("risk").?.model);
+    try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(a, base ++ "\"other\"}}}"));
+}
+
+test "common config model replacements reject unsupported speech models" {
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(a,
+        \\{"transcribers":{"speech":{"provider":"cloudflare","account_id":"worker","model":"@cf/openai/whisper-large-v3-turbo"}},
+        \\ "model_replacements":{"transcribers/speech":{"model":"@cf/cloudflare/clef"}}}
+    ));
+}
+
+test "common config model replacements can override implicit provider defaults" {
+    const a = std.testing.allocator;
+    var cfg = try Config.parseFromSlice(a,
+        \\{"readers":{"image":{"provider":"openai"}},
+        \\ "transcribers":{"speech":{"provider":"openai","model":null}},
+        \\ "model_replacements":{"readers/image":{"model":"image-next","provider":"openai"},
+        \\                       "transcribers/speech":{"model":"speech-next"}}}
+    );
+    defer cfg.deinit();
+    try std.testing.expectEqualStrings("image-next", (try cfg.readers.getConfig("image")).model.?);
+    try std.testing.expectEqualStrings("speech-next", (try cfg.transcribers.getConfig("speech")).model.?);
+}
+
+test "common config model replacements honor the typed decider default provider" {
+    const a = std.testing.allocator;
+    const base =
+        \\{"deciders":{"labels":{"model":"old"}},"model_replacements":{"deciders/labels":{"model":"new","provider":
+    ;
+    var cfg = try Config.parseFromSlice(a, base ++ "\"antfly\"}}}");
+    defer cfg.deinit();
+    const labels = try cfg.registry.getDeciderConfig("labels");
+    try std.testing.expect(labels.provider == .antfly);
+    try std.testing.expectEqualStrings("new", labels.model);
+    try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(a, base ++ "\"openai\"}}}"));
 }
 
 test "common config model replacements keep qualified model names inside one connection" {
