@@ -64,6 +64,58 @@ workloads and report outliers separately from correctness failures.
   Of 94 slow admissions, capture backoff occupied at least half the
   request in 35 cases and alignment backoff in five. These categories
   can overlap. The concurrent optimized build rules out timing comparisons.
+- [x] Main dfea7f9c5f lets up to four capture workers take new ranges
+  independently. A completed capture releases its fence before taking
+  more work. Join every worker before validating physical intervals
+  or transferring pins. Failure compacts acquired readers in route order
+  for one unwind. Run 1956 passed 96 tests, including a 65-owner check
+  that blocks the second owner until the last one pins, then exercises
+  delivery, cancellation and rejection. Run 1957 passed 434 tests across
+  158 steps. Debug 1960 verified 184 reads during 20 replacements, all
+  21 decisions retired and tracked debt drained. Exclude timing because
+  of compiler overlap. Run 1952 lost its build cache and produced no
+  benchmark candidate.
+- [x] Main 8503dbe909 allows standalone management profiles to require
+  published full-text evidence. Run 1958 passed the Sources module.
+  Run 1959 used the local grepaf executable with a synthetic provider to
+  check distributed freshness and revocation. A response without proof
+  failed after one request. Live verification remains open.
+- [ ] Verify the recovery race on both Raft and QuePaxa. A terminal
+  receipt prevents duplicate application. A retry requesting full index
+  coverage must still wait if recovery applied the mutation at write
+  level. Check cancellation, delayed projection and successful retry.
+  Run 1963 (main through c11d2ccf58) passed the simulated blocked
+  owner case and the transaction and mounted QuePaxa suites. It did
+  not verify the race end to end on a live replica.
+- [x] Native Sources HTTP fixture on main 0e669596b0. Run 1962
+  reproduced HTTP 422 on the pre-fix server with published text and a
+  scoped named artifact. Verify a matching parent produces one hit,
+  a different source produces none and both responses prove freshness.
+  Include Lite and LSM asset and chunk cases in statement-admission-test.
+  Reject unrelated index names and mismatched parent generations.
+  Run 1963 reused a parent binding after removing the scope predicate
+  and failed four cases. Run 1964 separated the routed and unbound
+  cases and passed all 36. The HTTP fixture on 1963 still returned
+  503 for scoped and unscoped generated text with both indexes ready
+  at 4/4. Primary search succeeded. Runs 1965 and 1966 passed native
+  HTTP search, transcripts and restart tests with profiling on and off.
+  The opt-in knowledge cardinality case was skipped. These are synthetic
+  local results and do not establish a production cause.
+  For generated text, prove producer coverage with the checkpoint in
+  the pinned primary transaction. Accept a gap only when the journal
+  proves there is no enrichment work. The initial 1965 unit fixture
+  assumed precomputed writes queued replay. Run 1966 uses explicit
+  journal entries, checks both sides of checkpoint publication on Lite
+  and LSM, and passed 37 admission tests with no leaks.
+- [x] Main 0e669596b0 debug run 1967 checked 192 reads during 20 batch
+  replacements. All 21 decisions retired and tracked debt drained. All
+  20 deliveries matched. The worst slow delivery spent 56.7 of 113.2 ms
+  on index visibility. Run 1968 passed all four decision floor cases,
+  including restart after visible and indexed confirmation. These runs
+  do not measure release performance.
+- [x] Run 1963 passed rolling capture with equal-priority failures in
+  different lanes (b3c2b32bcd) and numeric fallback for a 4,096-element
+  array under constrained scratch space.
 - [ ] Verify sustained worker progress and bounded debt for each class
   under saturation, including cancellation, replacement and shutdown.
 - [ ] Measure admission separately on the merged build. Coalesce repeated
@@ -91,8 +143,14 @@ workloads and report outliers separately from correctness failures.
   164/210 ms immediate and 173 ms spaced. Exclude 1906 for compiler overlap.
   Immediate mixed passed 5,169 reads with 167 ms write, 109 ms materialized
   and 389 ms exact p99. These measurements do not clear the release gates.
-- [ ] Attribute worker time before proposal separately from local apply and
-  visibility. Run 1908 batches 148 and 394 waited 264 ms for apply and
+- [ ] Measure pre-proposal work, local apply and visibility separately
+  on the rebuilt server. The delivery trace now records statement
+  admission across all attempts, including terminal observations. Local
+  apply measures Raft confirmation or QuePaxa apply through the chosen
+  slot. Charge neither nested CPU nor sync to the wall-time sum. Exclude
+  older traces with missing phase observations from this breakdown.
+  Fixture analysis passed 80 tests with five skips and 24 live cases
+  deselected. Run 1908 batches 148 and 394 waited 264 ms for apply and
   93 ms for index visibility respectively. Proposal lock wait averaged
   under 0.02 ms for ordinary deliveries. Repeat under controlled load before
   attributing the earlier tail regression to frontier advancement.
