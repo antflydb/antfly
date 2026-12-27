@@ -1688,11 +1688,12 @@ pub fn tdtGreedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
 /// Frames whose joint network one `DeviceDecoder` iteration evaluates. A
 /// blank leaves the prediction network unchanged, so every frame a run of
 /// blanks can reach shares its output. `ANTFLY_PARAKEET_TDT_WINDOW` sets it
-/// (default 2: in speech nearly every step emits a label, and a batch of
-/// eight windows keeps the joint head at 16 rows).
+/// (default 1: in speech nearly every step emits a label, and an iteration
+/// without one skips the LSTM layers; a batch of eight windows' 180 s took
+/// 55 ms at 1 against 63 at 2).
 fn tdtWindow() usize {
-    const value = @import("antfly_platform").env.getenv("ANTFLY_PARAKEET_TDT_WINDOW") orelse return 2;
-    return std.fmt.parseInt(usize, value, 10) catch 2;
+    const value = @import("antfly_platform").env.getenv("ANTFLY_PARAKEET_TDT_WINDOW") orelse return 1;
+    return std.fmt.parseInt(usize, value, 10) catch 1;
 }
 
 const transducer_step = @import("antfly_tile").transducer_step;
@@ -1847,7 +1848,7 @@ pub const DeviceDecoder = struct {
             .hidden = try allocator.alloc(CT, 2 * layers),
             .cell = try allocator.alloc(CT, layers),
         };
-        if (self.window == 0) self.window = 2;
+        if (self.window == 0) self.window = 1;
         for (0..layers) |layer| {
             self.input_weights[layer] = try deviceCopy(cb, allocator, &w, "decoder.lstm.weight_ih_l{d}", .{layer}, &.{ 4 * h, h });
             self.state_weights[layer] = try deviceCopy(cb, allocator, &w, "decoder.lstm.weight_hh_l{d}", .{layer}, &.{ 4 * h, h });
@@ -2089,6 +2090,10 @@ pub const DeviceDecoder = struct {
         try self.run("parakeet-tdt-prepare", dims[0 .. windows.len + 1], Prepare{ .decoder = self, .windows = windows, .batch = batch }, Prepare.body);
         var state: [transducer_step.max_batch * S.len]f32 = @splat(0);
         var iterations: usize = 0;
+        var forwards: usize = 0;
+        const trace = @import("antfly_platform").env.getenvBoolDefault("ANTFLY_PARAKEET_TDT_TRACE", false);
+        const started = @import("antfly_platform").time.monotonicNs();
+        defer if (trace) std.debug.print("parakeet tdt batch: windows={d} width={d} forwards={d} iterations={d} ms={d:.2}\n", .{ windows.len, batch, forwards, iterations, @as(f64, @floatFromInt(@import("antfly_platform").time.monotonicNs() -| started)) / 1e6 });
         while (true) {
             if (control) |active| try active.check();
             // Iterations a forward runs: the frames the furthest-behind
@@ -2105,6 +2110,7 @@ pub const DeviceDecoder = struct {
             const k = std.math.clamp(std.math.ceilPowerOfTwo(usize, wanted) catch 64, 4, 64);
             try self.run("parakeet-tdt-iterations", &.{ k, self.window, batch }, Iterate{ .decoder = self, .k = k, .batch = batch }, Iterate.body);
             iterations += k;
+            forwards += 1;
             const values = try self.cb.toFloat32(self.state, self.allocator);
             defer self.allocator.free(values);
             if (values.len < batch * S.len) return error.InvalidOutputShape;

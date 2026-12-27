@@ -1062,20 +1062,38 @@ pub const Model = struct {
                 helper = std.Thread.spawn(.{}, flushFullBatches, .{self}) catch null;
             }
         }
-        // The caller's next audio encodes while this call's windows decode.
-        if (self.encodeAhead(options.encode_ahead)) if (options.next) |next| {
-            if (next.len >= min_piece and next.len <= max_piece and self.aheadFree(options.ahead_owner)) {
-                if (self.encodePcmGated(self.allocator, next, options.control)) |made| self.keepAhead(options.ahead_owner, next, made) else |_| {}
-            }
-        };
         encoding = false;
         _ = self.encoders_busy.fetchSub(1, .acq_rel);
         if (helper) |thread| {
             thread.join();
             helper = null;
         }
+        // The caller's next audio (`TranscribeOptions.next`) encodes while
+        // this call's windows decode on the lane.
+        const ahead: ?[]const f32 = if (self.encodeAhead(options.encode_ahead)) if (options.next) |next|
+            (if (next.len >= min_piece and next.len <= max_piece and self.aheadFree(options.ahead_owner)) next else null)
+        else
+            null else null;
+        const Waiter = struct {
+            model: *Model,
+            jobs: []const *DecodeJob,
+            control: ?parakeet_arch.ExecutionControl,
+            failure: ?anyerror = null,
+            fn run(w: *@This()) void {
+                for (w.jobs) |job| w.model.awaitDecode(job, w.control) catch |err| {
+                    w.failure = err;
+                    return;
+                };
+            }
+        };
         const decode_start = platform.time.monotonicNs();
-        for (jobs.items) |job| try self.awaitDecode(job, options.control);
+        var waiter = Waiter{ .model = self, .jobs = jobs.items, .control = options.control };
+        const waiting: ?std.Thread = if (ahead != null) std.Thread.spawn(.{}, Waiter.run, .{&waiter}) catch null else null;
+        if (waiting) |thread| {
+            if (self.encodePcmGated(self.allocator, ahead.?, options.control)) |made| self.keepAhead(options.ahead_owner, ahead.?, made) else |_| {}
+            thread.join();
+        } else waiter.run();
+        if (waiter.failure) |err| return err;
         transcript.timing.decode_ns += platform.time.monotonicNs() -| decode_start;
         for (jobs.items, starts.items) |job, piece_start| {
             const tokens = try job.result.tokens;
