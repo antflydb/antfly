@@ -969,6 +969,7 @@ fn consumerTests() type {
                     try std.testing.expectEqual(self.admission_closes + 1, self.captures_closed);
                     try validateRankedFixture(ptr);
                     self.admissions += 1;
+                    if (self.revoke) |action| action.registry.disconnectScoped(action.scope, 2);
                     if (self.lose_authority) return error.SqlRelationOwnerChanged;
                 }
                 fn validateRankedFixture(ptr: *anyopaque) !void {
@@ -1318,6 +1319,16 @@ fn consumerTests() type {
                 try std.testing.expectError(error.InvalidRetainedReadQuery, owner.open(scope, restricted, 8, "", "", .{}, deadline));
             }
             try std.testing.expectEqual(5, fixture.ranked_closed);
+            // Disconnect after the native callback's last cancellation
+            // check. The ranked lease must still reject publication and
+            // reclaim both the short fence and its unpublished reader.
+            const pending = try peer.local.prepareRanked(scope, 2, "rows", payload, deadline);
+            const before_disconnect = fixture.captures_closed;
+            fixture.revoke = .{ .registry = &registry, .scope = scope };
+            try std.testing.expectError(error.RetainedReadExpired, peer.local.pinPublished(scope, pending, 2, deadline));
+            try std.testing.expectEqual(before_disconnect + 1, fixture.captures_closed);
+            try std.testing.expectEqual(6, fixture.ranked_closed);
+            try std.testing.expectError(error.RetainedReadNotFound, registry.borrow(pending, scope, .ranked, time.monotonicNs()));
         }
 
         test "retained read owner expiry runtime joins maintenance before freeing registry" {

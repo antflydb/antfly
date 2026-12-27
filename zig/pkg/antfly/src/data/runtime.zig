@@ -66794,6 +66794,21 @@ fn consumerTests() type {
             }
             try std.testing.expectEqual(0, sm.completion_groups.count());
             try std.testing.expectEqual(0, sm.progress_waiters);
+            {
+                // The replacement may publish the same index before the old
+                // waiter runs. Only the old watch must observe a transition.
+                const old = Watch.arm(&sm, 7, 6).?;
+                defer old.deinit();
+                RaftTableApplyStateMachine.retireGroup(&sm, 7);
+                try std.testing.expect(Watch.arm(&sm, 7, 6) == null);
+                try sm.publishAppliedReady(7, 0, &.{}, 6);
+                const fresh = Watch.arm(&sm, 7, 6).?;
+                defer fresh.deinit();
+                try std.testing.expect(try old.wait(0));
+                try std.testing.expect(!try fresh.wait(0));
+            }
+            try std.testing.expectEqual(0, sm.completion_groups.count());
+            try std.testing.expectEqual(0, sm.progress_waiters);
             // A timeout releases the registration but never fabricates a read.
             var server: DataServer = undefined;
             server.data_raft_apply = &sm;
