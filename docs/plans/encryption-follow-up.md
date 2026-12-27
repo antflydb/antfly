@@ -1783,3 +1783,26 @@ denied projection and an authorized historical audience followed by
 revocation. These focused checks do not qualify running distributed
 workers or a cluster upgrade. The rebuilt CLI is still needed for the
 end-to-end revocation and transport scenarios.
+
+At `8a260096e3`, 34 stripped Debug artifact HTTP tests passed on
+spiderbeetle with one job and baseline CPU. All 67 query authorization
+architecture checks passed. The coordinator checks the right projection
+before shuffle job lookup. Scoped finalizer, partition, row and unmatched
+requests carry the approved audience and index incarnations. A scoped
+clause omits the old required table field so an older parser rejects it.
+The tests cover job identity, worker round trips, actual group-local
+query scope and denial before dispatch. Mixed-version clusters and
+post-seed withdrawal still require end-to-end testing.
+
+Managed lifecycle and fleet checks passed 296 cases with the prebuilt
+binaries. Inspection pins file identities through SDK close and checks
+retained file generations. Active files still require an exclusive
+maintenance fence because the SDK can checkpoint them in place. The
+reclaim path checks the predecessor again after reading the intent.
+
+Offline AWS and retirement checks passed 2,113 tests and 255 subtests,
+with 207 tests and 255 subtests rerun after simplifying the final
+bindings. Regenerate earlier PR-only S3 reports. Audits and restore
+receipts now require the KMS mode and Bucket Key flag independently for
+the bucket default and each object version. No live AWS or GCP resources
+were used for these checks.
