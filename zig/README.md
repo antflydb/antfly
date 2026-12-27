@@ -8,26 +8,39 @@ same checked-in source tree.
 ## Reusing local build outputs
 
 On macOS and Linux with Zig 0.17.0, `make -C zig build`, `make -C zig test`
-and other one-shot builds through `tools/run_bounded_zig_build.py` maintain
-`.zig-cache/antfly-outputs-v2.json`. The first successful build records a
-baseline. Later successful builds use `zig cache-cat` to decode changed
-manifests. When the same manifest points to a new output directory, the
-wrapper can remove its previous compiled output. It keeps current outputs,
-inputs named in other manifests, and directories it cannot identify.
-If another manifest still needs a superseded output, the wrapper records it
-in the index and retries after later builds release the reference.
+and other one-shot Antfly builds through `tools/run_bounded_zig_build.py`
+enable [compiler output records](build_support/antfly/cache_records.zig).
+The first successful build establishes a baseline for each target in
+`.zig-cache/antfly-outputs-v3.json`. Older untracked files stay in place.
 
-Rebuilding a library can give a linked executable a new manifest key. The
-wrapper matches these builds by command arguments, normalized input paths,
-output filenames and known library replacements. For a unique match, it
-invalidates the stale link manifest before removing unreferenced files.
-Ambiguous matches and unrelated key changes can leave old files behind.
+Zig identifies compiler steps by their artifact, target, module sources,
+build settings, filters and linked dependencies. Changing `-j`, `--maxrss`
+or summary verbosity keeps the same identity. The graph skips ambiguous
+profiles and steps that don't emit binaries. Each tracked step records its
+output directory and compiler inputs, including on cache hits. If a library
+compiles before a later step fails, its record survives in the local cache.
+Cleanup waits for a successful build of the same target.
 
-The wrapper shares a lock while building and needs exclusive access to
-collect. It also checks for other builds with `scripts/cache_gc_activity.sh`.
+The wrapper holds a shared lock while Zig runs. After a successful exit it
+needs exclusive access to merge the records and retire superseded outputs.
+It checks for other active builds with `scripts/cache_gc_activity.sh` and
+uses `zig cache-cat` to check changed manifests for additional consumers.
+It retains shared inputs until all consumers release them and invalidates
+stale link manifests before deleting their files so a revert can rebuild.
+
+**Why cleanup runs after Zig exits**
+
+Zig 0.17 configures the graph before its Maker executes the steps. A step
+depending on the final target can be skipped after a failure, and one
+target finishing doesn't mean other selected targets have finished. The
+launcher sees the process exit status and owns the lock across that whole
+interval. A standalone Zig collector would still need a launcher or a custom
+runner to coordinate builds. The existing Python launcher handles that
+boundary without adding a second tool to bootstrap.
+
 Direct `zig build` invocations do not participate in the lock. Avoid running
-them concurrently in the same cache. Failed builds, watch mode, custom
-runners and alternate build files skip collection.
+them concurrently in the same cache. Watch mode, custom runners and
+alternate build files skip collection.
 
 The wrapper also accepts a private cache inside this worktree selected with
 `--cache-dir` or `ZIG_LOCAL_CACHE_DIR`. It keeps the index in that cache.

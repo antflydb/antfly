@@ -18,7 +18,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -26,7 +25,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections import defaultdict
+import uuid
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
@@ -35,16 +35,18 @@ DIGEST = re.compile(r"[0-9a-f]{32}")
 OUTPUT = re.compile(rb'^    \.discovered_hash = "([0-9a-f]{32})",$', re.MULTILINE)
 INPUT = re.compile(rb'^    \.input_hash = "([0-9a-f]{32})",$', re.MULTILINE)
 ACTIVITY = Path(__file__).resolve().parents[2] / "scripts/cache_gc_activity.sh"
-INDEX = "antfly-outputs-v2.json"
+INDEX = "antfly-outputs-v3.json"
 REF = re.compile(rb"o[/\\]([0-9a-f]{32})")
-PATH = re.compile(rb"\.prefix = [0-9]+, \.path = .*$", re.MULTILINE)
+JOURNAL = "ANTFLY_ZIG_BUILD_JOURNAL"
+# Target -> output directory digest -> direct compiler input digests.
+Targets = dict[str, dict[str, list[str]]]
 
 
 class Entry(NamedTuple):
     stamp: list[int]
     output: str
-    signature: str
     inputs: list[str]
+    tracked: bool
 
 
 def manifests(cache: Path) -> dict[str, list[int]]:
@@ -67,7 +69,7 @@ def manifests(cache: Path) -> dict[str, list[int]]:
     return result
 
 
-def discover(zig: str, cache: Path, changed: list[str]) -> dict[str, tuple[str, str]]:
+def discover(zig: str, cache: Path, changed: list[str]) -> dict[str, str]:
     # Use Zig's own decoder. Never infer an output from a filename or its age.
     result = {}
     for start in range(0, len(changed), 32):
@@ -81,24 +83,7 @@ def discover(zig: str, cache: Path, changed: list[str]) -> dict[str, tuple[str, 
             outputs
         ) != len(batch):
             raise ValueError("unrecognized zig cache-cat output")
-        # Separate a target's stable input paths from the output hashes
-        # embedded in them. Discovery order varies with compiler scheduling.
-        begin = 0
-        for key, match in zip(batch, OUTPUT.finditer(data)):
-            paths = PATH.findall(data, begin, match.start())
-            # Zig regenerates builtin.zig under a new b/ hash for each link.
-            normalized = sorted(
-                REF.sub(
-                    b"o/*",
-                    re.sub(rb'b/[0-9a-f]{32}/builtin\.zig"', b'b/*/builtin.zig"', path),
-                )
-                for path in paths
-            )
-            signature = (
-                hashlib.sha256(b"\n".join(normalized)).hexdigest() if paths else ""
-            )
-            result[key] = match[1].decode(), signature
-            begin = match.end()
+        result.update(zip(batch, (output.decode() for output in outputs)))
     return result
 
 
@@ -132,154 +117,147 @@ def compiler_files(path: Path) -> tuple[str, ...]:
     return tuple(sorted(f.name for f in files))
 
 
-def read_index(index: Path) -> tuple[dict[str, Entry], dict[str, str]]:
+def validate(*digests: str) -> None:
+    if not all(isinstance(d, str) and DIGEST.fullmatch(d) for d in digests):
+        raise ValueError("invalid cache digest")
+
+
+def read_records(cache: Path, journal: Path) -> Targets:
+    """Accept only graph-reported o/<digest> paths in this exact cache."""
+    targets: Targets = {}
+    if journal.is_symlink():
+        raise ValueError("redirected journal")
+    for record in journal.iterdir():
+        if not record.name.isdecimal() or record.is_symlink() or not record.is_file():
+            raise ValueError("unexpected compiler record")
+        target, output, *inputs, end = record.read_bytes().split(b"\0")
+        if end:
+            raise ValueError("truncated compiler record")
+        key = target.decode()
+        paths = [Path(os.fsdecode(raw)) for raw in (output, *inputs)]
+        if any(path.parent != cache / "o" for path in paths):
+            raise ValueError("compiler output outside local object cache")
+        digest, *deps = [path.name for path in paths]
+        validate(key, digest, *deps)
+        versions = targets.setdefault(key, {})
+        versions[digest] = sorted(set(versions.get(digest, [])) | set(deps))
+    return targets
+
+
+def validated_targets(targets: Targets) -> Targets:
+    for target, versions in targets.items():
+        validate(target)
+        for output, inputs in versions.items():
+            validate(output, *inputs)
+    return targets
+
+
+def read_index(index: Path) -> tuple[dict[str, Entry], Targets, set[str]]:
     if not index.exists():
-        return {}, {}
+        return {}, {}, set()
     data = json.loads(index.read_text())
-    if not isinstance(data, dict) or not isinstance(data.get("entries"), dict):
-        raise ValueError("invalid manifest index")
     entries = {key: Entry(*value) for key, value in data["entries"].items()}
-    pending = data["pending"]
+    targets = validated_targets(data["targets"])
+    pending = set(data["pending"])
+    validate(*pending)
     for key, entry in entries.items():
-        if not all(DIGEST.fullmatch(d) for d in (key, entry.output, *entry.inputs)):
-            raise ValueError("invalid manifest index")
-    if not isinstance(pending, dict) or not all(
-        DIGEST.fullmatch(k) and DIGEST.fullmatch(v) for k, v in pending.items()
-    ):
-        raise ValueError("invalid pending outputs")
-    return entries, pending
+        validate(key, entry.output, *entry.inputs)
+        if not isinstance(entry.tracked, bool):
+            raise ValueError("invalid manifest ownership")
+    return entries, targets, pending
 
 
-def successor(digest: str, replacements: dict[str, str]) -> str:
-    seen = set()
-    while digest in replacements and digest not in seen:
-        seen.add(digest)
-        digest = replacements[digest]
-    return digest
-
-
-def linked_replacements(
-    objects: Path,
-    entries: dict[str, Entry],
-    added: set[str],
-    unchanged: set[str],
-    pending: dict[str, str],
-) -> set[str]:
-    """Propagate proven producer changes through the link graph, leaf first."""
-    if not pending or not added:
-        return set()
-    removed = set()
-    names = {}
-
-    def target(entry, inputs):
-        if entry.output not in names:
-            names[entry.output] = compiler_files(objects / entry.output)
-        return entry.signature, names[entry.output], tuple(sorted(inputs))
-
-    # A new linker key is eligible only when its inputs match an existing
-    # target after substituting known replacements. Never pair by basename.
-    fresh = defaultdict(list)
-    for key in added:
-        entry = entries[key]
-        if entry.inputs and entry.signature:
-            fresh[target(entry, entry.inputs)].append(key)
-
-    while fresh:
-        matches = defaultdict(list)
-        for key in unchanged - removed:
-            entry = entries[key]
-            if not entry.signature or not any(d in pending for d in entry.inputs):
-                continue
-            identity = target(entry, [successor(d, pending) for d in entry.inputs])
-            if identity[1] and identity in fresh:
-                matches[identity].append(key)
-        if not matches:
-            break
-        for identity, old in matches.items():
-            new = fresh.pop(identity)
-            if len(old) == len(new) == 1:
-                src, dst = entries[old[0]].output, entries[new[0]].output
-                if src != dst:
-                    pending[src] = dst
-                    removed.add(old[0])
-    return removed
-
-
-def collect(zig: str, cache: Path, *, preview: bool = False, scope: str = "") -> None:
+def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -> None:
     index = cache / INDEX
     if cache.is_symlink() or index.is_symlink() or not (cache / "h").is_dir():
         return
-    previous, pending = read_index(index)
+    previous, targets, pending = read_index(index)
     stamps = manifests(cache)
     changed = [
         key
         for key, stamp in stamps.items()
         if key not in previous or previous[key].stamp != stamp
     ]
-    if not changed and stamps.keys() == previous.keys():
-        return
-    entries = {k: previous[k] for k in stamps.keys() & previous.keys()}
-    objects = cache / "o"
-    for key, (output, signature) in discover(zig, cache, changed).items():
-        inputs = [d.decode() for d in REF.findall((cache / "h" / key).read_bytes())]
-        entries[key] = Entry(
-            stamps[key], output, scope + signature if signature else "", inputs
-        )
-        if (
-            key in previous
-            and previous[key].output != output
-            and compiler_files(objects / output)
-        ):
-            pending[previous[key].output] = output
+    # Only accept launcher-created journals. A failed or overlapping build
+    # records history without advancing the last successful target.
+    backlog = [
+        p
+        for p in cache.glob("antfly-observed-*.json")
+        if re.fullmatch(r"antfly-observed-[0-9a-f]{32}\.json", p.name)
+    ]
+    observed = {digest for versions in current.values() for digest in versions}
+    for journal in backlog:
+        if journal.is_symlink() or not journal.is_file():
+            raise ValueError("invalid compiler journal")
+        for target, versions in validated_targets(
+            json.loads(journal.read_text())
+        ).items():
+            observed.update(versions)
+            targets.setdefault(target, {}).update(versions)
 
-    # Never treat a currently produced digest as obsolete (including a revert).
-    live = {entry.output for entry in entries.values()}
-    replacements = {k: v for k, v in pending.items() if k not in live}
-    retired = linked_replacements(
-        objects,
-        entries,
-        stamps.keys() - previous.keys(),
-        stamps.keys() - set(changed),
-        replacements,
-    )
-    pending.update(replacements)
-    # A consumer may skip several rebuilds of a library. Keep its mapping
-    # current even when an intermediate library is eligible for deletion.
-    for digest, replacement in pending.items():
-        pending[digest] = successor(replacement, replacements)
-    for key in retired:
-        del entries[key]
+    entries = {k: previous[k] for k in stamps.keys() & previous.keys()}
+    for key, output in discover(zig, cache, changed).items():
+        inputs = [d.decode() for d in REF.findall((cache / "h" / key).read_bytes())]
+        entries[key] = Entry(stamps[key], output, inputs, output in observed)
+
+    objects = cache / "o"
+    for target, versions in current.items():
+        if not versions or not all(compiler_files(objects / d) for d in versions):
+            continue
+        pending.update(targets.get(target, {}).keys() - versions.keys())
+        targets[target] = versions
+
+    # Only the graph may nominate an output. Manifests are a veto for other
+    # consumers, including uninstrumented steps and builds outside the wrapper.
     roots = set(entries)
+    # Never invalidate unrelated or multiply-owned manifests.
+    owners = Counter(entry.output for entry in entries.values())
     for entry in entries.values():
-        roots.add(entry.output)
-        roots.update(entry.inputs)
-    candidates = pending.keys() - roots
-    if retired or candidates:
-        if not idle(cache.parent):
-            return
-        if cache.parent != Path.cwd() and not idle(Path.cwd()):
+        if not entry.tracked or owners[entry.output] > 1:
+            roots.add(entry.output)
+    for versions in targets.values():
+        for output, inputs in versions.items():
+            roots.add(output)
+            roots.update(inputs)
+    candidates = {d for d in pending - roots if compiler_files(objects / d)}
+    # A retained consumer keeps its entire input chain. Iterate until stable
+    # so an executable and its obsolete libraries can retire in one sweep.
+    while candidates:
+        before = len(candidates)
+        for entry in entries.values():
+            if entry.output not in candidates:
+                candidates.difference_update(entry.inputs)
+        if len(candidates) == before:
+            break
+    if candidates:
+        if not idle(cache.parent) or (
+            cache.parent != Path.cwd() and not idle(Path.cwd())
+        ):
             return
     if cache.is_symlink() or manifests(cache) != stamps:
         return
-    # Invalidate stale link manifests first. Zig may otherwise report a hit
-    # for an executable that no longer exists, e.g. after reverting a change.
-    if not preview:
-        for key in retired:
-            (cache / "h" / key).unlink()
+    if preview:
+        for digest in sorted(candidates):
+            print(f"Zig cache: would retire {objects / digest}", file=sys.stderr)
+        return
+    # Invalidate stale link manifests before removing binaries, including
+    # when a revert would otherwise hit a manifest for a missing output.
+    for key in [k for k, entry in entries.items() if entry.output in candidates]:
+        (cache / "h" / key).unlink()
+        del entries[key]
     for digest in sorted(candidates):
         path = objects / digest
         if compiler_files(path):
-            if preview:
-                print(f"Zig cache: would retire {path}", file=sys.stderr)
-            else:
-                shutil.rmtree(path)
-                print(f"Zig cache: retired {path}", file=sys.stderr)
-        del pending[digest]
-    if not preview:
-        with tempfile.TemporaryDirectory(dir=cache) as tmp:
-            staged = Path(tmp) / INDEX
-            staged.write_text(json.dumps({"entries": entries, "pending": pending}))
-            staged.replace(index)
+            shutil.rmtree(path)
+            print(f"Zig cache: retired {path}", file=sys.stderr)
+    pending.difference_update(candidates)
+    data = {"entries": entries, "targets": targets, "pending": sorted(pending)}
+    with tempfile.TemporaryDirectory(dir=cache) as tmp:
+        staged = Path(tmp) / INDEX
+        staged.write_text(json.dumps(data))
+        staged.replace(index)
+    for journal in backlog:
+        journal.unlink()
 
 
 def cache_for(arguments: list[str]) -> Path | None:
@@ -328,14 +306,10 @@ def private_cache(cwd: Path, local: str, global_dir: str | None) -> Path | None:
     return cache
 
 
-def run(
-    zig: str, build: Callable[[], int], *, cache: Path | None = None, arguments=()
-) -> int:
-    """Share a lock during builds. Only the last successful builder may sweep."""
+def run(zig: str, build: Callable[[], int], *, cache: Path) -> int:
+    """Share a lock throughout graph execution and sweep only under exclusive access."""
     import fcntl
 
-    cache = cache or Path.cwd() / ".zig-cache"
-    scope = hashlib.sha256(json.dumps(arguments).encode()).hexdigest()
     try:
         cache.mkdir(exist_ok=True, parents=True)
         fd = os.open(cache, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -344,19 +318,39 @@ def run(
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_SH)
+            temporary = tempfile.TemporaryDirectory(dir=cache)
         except OSError:
             return build()
-        result = build()
-        if result == 0:
+        with temporary as tmp:
+            journal = Path(tmp) / "records"
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                if os.path.samestat(os.fstat(fd), cache.stat()):
-                    collect(
-                        zig,
-                        cache,
-                        scope=scope,
-                        preview=os.environ.get("ANTFLY_ZIG_CACHE_GC") == "dry-run",
-                    )
+                journal.mkdir()
+            except OSError:
+                return build()
+            old = os.environ.get(JOURNAL)
+            os.environ[JOURNAL] = str(journal)
+            try:
+                result = build()
+            finally:
+                if old is None:
+                    os.environ.pop(JOURNAL, None)
+                else:
+                    os.environ[JOURNAL] = old
+            try:
+                preview = os.environ.get("ANTFLY_ZIG_CACHE_GC") == "dry-run"
+                current = read_records(cache, journal)
+                if not current or not os.path.samestat(os.fstat(fd), cache.stat()):
+                    return result
+                if not preview:
+                    # Publish atomically while still sharing the build lock.
+                    # An overlapping builder may be the one to collect.
+                    staged = Path(tmp) / "observed.json"
+                    staged.write_text(json.dumps(current))
+                    staged.rename(cache / f"antfly-observed-{uuid.uuid4().hex}.json")
+                if result == 0:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if os.path.samestat(os.fstat(fd), cache.stat()):
+                        collect(zig, cache, current, preview=preview)
             except BlockingIOError:
                 pass
             except (
@@ -364,10 +358,11 @@ def run(
                 ValueError,
                 TypeError,
                 KeyError,
+                AttributeError,
                 IndexError,
                 subprocess.SubprocessError,
             ) as exc:
                 print(f"Skipping Zig cache cleanup: {exc}", file=sys.stderr)
-        return result
+            return result
     finally:
         os.close(fd)

@@ -15,6 +15,7 @@
 # limitations under the License.
 
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -54,21 +55,22 @@ class CacheTest(unittest.TestCase):
         patch = mock.patch.object(gc, "discover", side_effect=self.discover)
         patch.start()
         self.addCleanup(patch.stop)
-        gc.collect("zig", self.cache)
+        gc.collect("zig", self.cache, {KEY: {OLD: []}})
+        self.current = {KEY: {NEW: []}}
         self.mapping[KEY] = NEW
         self.manifest.write_text("replacement")
 
     def discover(self, zig, cache, keys):
-        return {key: (self.mapping[key], "test") for key in keys}
+        return {key: self.mapping[key] for key in keys}
 
     def test_preview_busy_retry_and_reuse(self):
         with mock.patch.object(gc, "idle", return_value=False):
-            gc.collect("zig", self.cache)
+            gc.collect("zig", self.cache, self.current)
         self.assertTrue(self.old.exists())
         with mock.patch.object(gc, "idle", return_value=True):
-            gc.collect("zig", self.cache, preview=True)
+            gc.collect("zig", self.cache, self.current, preview=True)
             self.assertTrue(self.old.exists())
-            gc.collect("zig", self.cache)
+            gc.collect("zig", self.cache, self.current)
         self.assertFalse(self.old.exists())
         self.assertTrue(self.new.exists())
         self.assertTrue(self.manifest.exists())
@@ -77,15 +79,15 @@ class CacheTest(unittest.TestCase):
         with mock.patch.object(gc, "idle", return_value=True):
             self.mapping[OTHER] = OLD
             (self.h / OTHER).write_text("other step")
-            gc.collect("zig", self.cache)
+            gc.collect("zig", self.cache, self.current)
             self.assertTrue(self.old.exists())
             self.mapping[OTHER] = NEW
             (self.h / OTHER).write_bytes(b"\x00o/" + OLD.encode() + b"/test_zcu.o\x00")
-            gc.collect("zig", self.cache)
+            gc.collect("zig", self.cache, self.current)
             self.assertTrue(self.old.exists())
 
             (self.h / OTHER).write_text("released input")
-            gc.collect("zig", self.cache)
+            gc.collect("zig", self.cache, self.current)
             self.assertFalse(self.old.exists())
 
     def test_ambiguous_link_targets_survive(self):
@@ -97,13 +99,14 @@ class CacheTest(unittest.TestCase):
             directory.mkdir()
             (directory / "test_zcu.o").touch()
         self.mapping[KEY] = OLD
-        gc.collect("zig", self.cache)
+        gc.collect("zig", self.cache, {KEY: {OLD: []}})
+        self.current = {KEY: {NEW: []}}
         self.mapping[KEY] = NEW
         self.manifest.write_text("new library")
         (self.h / OTHER).write_text("o/" + NEW + "/lib.a")
         self.mapping[OTHER] = NEW
         with mock.patch.object(gc, "idle", return_value=True):
-            gc.collect("zig", self.cache)
+            gc.collect("zig", self.cache, self.current)
         self.assertTrue(self.old.exists())
         for key in links:
             self.assertTrue((self.h / key).exists())
@@ -142,18 +145,65 @@ class CacheTest(unittest.TestCase):
                 with self.subTest(path=path):
                     self.assertIsNone(gc.cache_for(["build", "--cache-dir=" + path]))
 
+    def test_graph_consumer_keeps_input_until_it_rebuilds(self):
+        with mock.patch.object(gc, "idle", return_value=True):
+            gc.collect("zig", self.cache, {OTHER: {NEW: [OLD]}})
+            gc.collect("zig", self.cache, self.current)
+            self.assertTrue(self.old.exists())
+            gc.collect("zig", self.cache, {OTHER: {NEW: []}})
+            self.assertFalse(self.old.exists())
+            self.assertTrue(self.new.exists())
+
+    def test_shared_graph_output_requires_both_replacements(self):
+        with mock.patch.object(gc, "idle", return_value=True):
+            gc.collect("zig", self.cache, {OTHER: {OLD: []}})
+            gc.collect("zig", self.cache, self.current)
+            self.assertTrue(self.old.exists())
+            gc.collect("zig", self.cache, {OTHER: {NEW: []}})
+            self.assertFalse(self.old.exists())
+
+    def test_foreign_and_truncated_records_are_rejected(self):
+        journal = self.cache / "records"
+        journal.mkdir()
+        for raw in (os.fsencode(self.old), os.fsencode(self.root / "o" / OLD) + b"\0"):
+            (journal / "0").write_bytes(KEY.encode() + b"\0" + raw)
+            with self.assertRaises(ValueError):
+                gc.read_records(self.cache, journal)
+
+    @unittest.skipUnless(sys.platform in ("darwin", "linux"), "POSIX locking")
+    def test_partial_build_waits_for_its_own_target(self):
+        failed = self.cache / "o" / ("f" * 32)
+        failed.mkdir()
+        (failed / "lib.a").touch()
+
+        def build():
+            record = Path(os.environ[gc.JOURNAL]) / "0"
+            record.write_bytes(KEY.encode() + b"\0" + os.fsencode(failed) + b"\0")
+            return 1
+
+        with mock.patch.object(gc, "idle", return_value=True):
+            self.assertEqual(gc.run("zig", build, cache=self.cache), 1)
+            gc.collect("zig", self.cache, {OTHER: {NEW: []}})
+            self.assertTrue(failed.exists())
+            self.assertTrue(self.old.exists())
+            gc.collect("zig", self.cache, self.current, preview=True)
+            self.assertTrue(failed.exists())
+            gc.collect("zig", self.cache, self.current)
+            self.assertFalse(failed.exists())
+            self.assertFalse(self.old.exists())
+
     def test_manifest_changes_during_sweep(self):
         def another_build(_):
             self.manifest.write_text("concurrent replacement")
             return True
 
         with mock.patch.object(gc, "idle", side_effect=another_build):
-            gc.collect("zig", self.cache)
+            gc.collect("zig", self.cache, self.current)
         self.assertTrue(self.old.exists())
 
     def test_unknown_output_and_missing_manifest_survive(self):
         self.manifest.unlink()
-        gc.collect("zig", self.cache)
+        gc.collect("zig", self.cache, {})
         self.assertTrue(self.old.exists())
         self.assertTrue(self.new.exists())
 
@@ -161,15 +211,17 @@ class CacheTest(unittest.TestCase):
         import json
 
         index = self.cache / gc.INDEX
-        index.write_text(json.dumps({"entries": {}, "pending": {"../../outside": NEW}}))
+        index.write_text(
+            json.dumps({"entries": {}, "targets": {}, "pending": ["../../outside"]})
+        )
         with self.assertRaises(ValueError):
-            gc.collect("zig", self.cache)
+            gc.collect("zig", self.cache, self.current)
         self.assertTrue(self.old.exists())
 
     def test_missing_replacement(self):
         self.new.rename(self.cache / "other")
         with mock.patch.object(gc, "idle", return_value=True):
-            gc.collect("zig", self.cache)
+            gc.collect("zig", self.cache, self.current)
         self.assertTrue(self.old.exists())
 
     def test_symlink_does_not_redirect_removal(self):
@@ -177,27 +229,34 @@ class CacheTest(unittest.TestCase):
         self.old.rename(outside)
         self.old.symlink_to(outside, target_is_directory=True)
         with mock.patch.object(gc, "idle", return_value=True):
-            gc.collect("zig", self.cache)
+            gc.collect("zig", self.cache, self.current)
         self.assertTrue((outside / "test_zcu.o").exists())
 
     @unittest.skipUnless(sys.platform in ("darwin", "linux"), "POSIX locking")
     def test_failed_build_and_concurrent_writer(self):
         import fcntl
 
+        def completed():
+            journal = Path(os.environ[gc.JOURNAL])
+            (journal / "0").write_bytes(
+                KEY.encode() + b"\0" + os.fsencode(self.new) + b"\0"
+            )
+            return 0
+
         with (
             mock.patch.object(Path, "cwd", return_value=self.root),
             mock.patch.object(gc, "idle", return_value=True),
         ):
-            self.assertEqual(gc.run("zig", lambda: 7), 7)
+            self.assertEqual(gc.run("zig", lambda: 7, cache=self.cache), 7)
             self.assertTrue(self.old.exists())
             fd = os.open(self.cache, os.O_RDONLY)
             try:
                 fcntl.flock(fd, fcntl.LOCK_SH)
-                self.assertEqual(gc.run("zig", lambda: 0), 0)
+                self.assertEqual(gc.run("zig", completed, cache=self.cache), 0)
                 self.assertTrue(self.old.exists())
             finally:
                 os.close(fd)
-            self.assertEqual(gc.run("zig", lambda: 0), 0)
+            self.assertEqual(gc.run("zig", completed, cache=self.cache), 0)
             self.assertFalse(self.old.exists())
 
 
@@ -206,6 +265,7 @@ class LauncherTest(unittest.TestCase):
     def test_worktree_builds(self):
         with (
             mock.patch.dict(os.environ, {"ANTFLY_ZIG_CACHE_GC": "1"}),
+            mock.patch.object(Path, "cwd", return_value=ROOT),
             mock.patch.object(launcher, "zig_version", return_value=(0, 17, 0)),
             mock.patch.object(launcher, "execute_build", return_value=0),
             mock.patch.object(gc, "run", return_value=0) as run,
@@ -213,6 +273,7 @@ class LauncherTest(unittest.TestCase):
             os.environ.pop("ZIG_LOCAL_CACHE_DIR", None)
             for args in (
                 ["--watch"],
+                ["-Drecord-compiler-outputs=false"],
                 ["--cache-dir", "/outside"],
                 ["--help"],
                 ["--cache-dir=zig-local"],
@@ -234,6 +295,52 @@ class LauncherTest(unittest.TestCase):
 
 
 class RealBuildTest(unittest.TestCase):
+    def install_recorder(self, root):
+        for name in (
+            "compile_memory.zig",
+            "antfly/source_paths.zig",
+            "antfly/cache_records.zig",
+        ):
+            dest = root / "build_support" / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(ROOT / "build_support" / name, dest)
+
+    @unittest.skipUnless(sys.platform in ("darwin", "linux"), "POSIX locking")
+    def test_conflicting_profiles_are_skipped(self):
+        zig = os.environ.get("ZIG", "zig")
+        if subprocess.check_output([zig, "version"], text=True).strip() != "0.17.0":
+            self.skipTest("requires Zig 0.17.0")
+        parent = ROOT / ".zig-cache"
+        parent.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=parent) as tmp:
+            root = Path(tmp)
+            self.install_recorder(root)
+            (root / "main.zig").write_text("pub fn main() void {}")
+            (root / "build.zig").write_text("""
+const std = @import("std");
+pub fn build(b: *std.Build) void {
+    defer @import("build_support/antfly/cache_records.zig").add(b);
+    for ([_][]const u8{"first", "second"}) |name| {
+        const exe = b.addExecutable(.{.name = "same", .root_module = b.createModule(.{
+            .root_source_file = b.path("main.zig"), .target = b.graph.host,
+        })});
+        b.step(name, name).dependOn(&b.addInstallArtifact(exe, .{}).step);
+    }
+}
+""")
+            journal = root / "records"
+            journal.mkdir()
+            env = dict(
+                os.environ,
+                ZIG_LOCAL_CACHE_DIR=str(root / ".zig-cache"),
+                ANTFLY_ZIG_BUILD_JOURNAL=str(journal),
+            )
+            subprocess.check_call(
+                [zig, "build", "first", "-Drecord-compiler-outputs"], cwd=root, env=env
+            )
+            self.assertTrue((root / "zig-out/bin/same").is_file())
+            self.assertEqual(list(journal.iterdir()), [])
+
     def test_decoder_fails_closed(self):
         with mock.patch.object(
             subprocess, "check_output", return_value=b"changed format"
@@ -250,9 +357,11 @@ class RealBuildTest(unittest.TestCase):
         parent.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=parent) as tmp:
             root = Path(tmp)
+            self.install_recorder(root)
             (root / "build.zig").write_text("""
 const std = @import("std");
 pub fn build(b: *std.Build) void {
+    defer @import("build_support/antfly/cache_records.zig").add(b);
     const exe = b.addExecutable(.{.name = "probe", .root_module = b.createModule(.{
         .root_source_file = b.path("main.zig"), .target = b.graph.host,
     })});
@@ -262,7 +371,9 @@ pub fn build(b: *std.Build) void {
             source = root / "main.zig"
 
             def build():
-                return subprocess.call([zig, "build"], cwd=root)
+                return subprocess.call(
+                    [zig, "build", "-Drecord-compiler-outputs"], cwd=root
+                )
 
             def binary():
                 paths = list((root / ".zig-cache/o").glob("*/probe"))
@@ -276,16 +387,16 @@ pub fn build(b: *std.Build) void {
             ):
                 os.environ.pop("ZIG_LOCAL_CACHE_DIR", None)
                 source.write_text("pub fn main() void {}")
-                self.assertEqual(gc.run(zig, build), 0)
+                self.assertEqual(gc.run(zig, build, cache=root / ".zig-cache"), 0)
                 first = binary()
                 source.write_text(
                     'pub fn main() void { @import("std").debug.print("ok", .{}); }'
                 )
-                self.assertEqual(gc.run(zig, build), 0)
+                self.assertEqual(gc.run(zig, build, cache=root / ".zig-cache"), 0)
                 self.assertFalse(first.exists())
                 second = binary()
                 stat = second.stat()
-                self.assertEqual(gc.run(zig, build), 0)
+                self.assertEqual(gc.run(zig, build, cache=root / ".zig-cache"), 0)
                 self.assertEqual(stat.st_mtime_ns, binary().stat().st_mtime_ns)
                 self.assertEqual(
                     subprocess.check_output(
@@ -308,9 +419,11 @@ pub fn build(b: *std.Build) void {
         ):
             os.environ.pop("ZIG_LOCAL_CACHE_DIR", None)
             root = Path(tmp)
+            self.install_recorder(root)
             (root / "build.zig").write_text("""
 const std = @import("std");
 pub fn build(b: *std.Build) void {
+    defer @import("build_support/antfly/cache_records.zig").add(b);
     const lib = b.addLibrary(.{.name = "demo", .root_module = b.createModule(.{.root_source_file = b.path("lib.zig"), .target = b.graph.host})});
     const exe = b.addExecutable(.{.name = "probe", .root_module = b.createModule(.{.root_source_file = b.path("main.zig"), .target = b.graph.host})});
     exe.root_module.linkLibrary(lib);
@@ -321,20 +434,42 @@ pub fn build(b: *std.Build) void {
             (root / "main.zig").write_text(
                 'extern fn probe() u32; pub fn main() void { @import("std").debug.print("{d}", .{probe()}); }'
             )
-            args = ["build", "--cache-dir", "private-cache"]
+            args = [
+                "build",
+                "-Drecord-compiler-outputs",
+                "--cache-dir",
+                "private-cache",
+            ]
             cache = root / "private-cache"
 
             def build():
-                return subprocess.call([zig, *args], cwd=root)
+                return subprocess.call(
+                    [zig, *args, *jobs],
+                    cwd=root,
+                    stderr=subprocess.DEVNULL if value == 4 else None,
+                )
 
             last = {}
             previous = None
-            for value in (1, 2, 3, 3, 1):
+            main = root / "main.zig"
+            working = main.read_text()
+            for value in (1, 2, 3, 3, 4, 5, 1):
+                jobs = {2: ["-j2"], 3: ["-j3"]}.get(value, [])
+                if value == 4:
+                    main.write_text("compile error")
+                elif value == 5:
+                    main.write_text(working)
                 if value != previous:
                     (root / "lib.zig").write_text(
                         f"export fn probe() u32 {{ return {value}; }}"
                     )
-                self.assertEqual(gc.run(zig, build, cache=cache, arguments=args), 0)
+                result = gc.run(zig, build, cache=cache)
+                if value == 4:
+                    self.assertNotEqual(result, 0)
+                    self.assertEqual(len(list(cache.glob("o/*/libdemo.a"))), 2)
+                    self.assertTrue(list(cache.glob("antfly-observed-*")))
+                    continue
+                self.assertEqual(result, 0)
                 self.assertEqual(
                     subprocess.check_output(
                         [root / "zig-out/bin/probe"], stderr=subprocess.STDOUT

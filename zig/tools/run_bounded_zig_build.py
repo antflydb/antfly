@@ -256,6 +256,7 @@ def main() -> int:
             and build_arguments[0] == "build"
             and version == (0, 17, 0)
             and os.environ.get("ANTFLY_ZIG_CACHE_GC", "1") in ("1", "dry-run")
+            and not has_build_option(build_arguments, "-Drecord-compiler-outputs")
             and not has_build_option(build_arguments, "--watch")
             and not has_build_option(build_arguments, "--help")
             and not has_build_option(build_arguments, "--build-file")
@@ -264,12 +265,15 @@ def main() -> int:
             import zig_cache_gc
 
             cache = zig_cache_gc.cache_for(build_arguments)
-            if cache is not None:
+            if (
+                cache is not None
+                and (Path.cwd() / "build_support/antfly/cache_records.zig").is_file()
+            ):
+                command.insert(2, "-Drecord-compiler-outputs=true")
                 return zig_cache_gc.run(
                     args.zig,
                     lambda: execute_build(command, args.report),
                     cache=cache,
-                    arguments=build_arguments,
                 )
         return execute_build(command, args.report)
 
