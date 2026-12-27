@@ -28,6 +28,7 @@ from urllib.parse import quote
 
 import pytest
 import requests
+from conftest import ready_index_status
 from helpers import assert_created_index, read_committed_document, wait_until
 
 DOCUMENT_UNITS_ARTIFACT = "document_units_v1"
@@ -6455,6 +6456,20 @@ def test_pdf_visual_descriptions(stateful_api, pdf_ocr_e2e_server, executor, cas
             f"/tables/{table}/indexes/caption_text",
             {"type": "full_text", "sources": [{"artifact": chunks, "field": "text"}]},
         )
+        if stateful_api.uses_stateful_raft:
+            # Index registration can precede the owner's catalog refresh.
+            # Wait for this graph and a quorum read before the first write.
+            assert wait_until(
+                lambda: ready_index_status(
+                    stateful_api.get_index(table, "caption_text"), until="queryable"
+                ),
+                retry_not_found=True,
+                timeout_s=30,
+                interval_s=0.2,
+            )
+            read_committed_document(
+                stateful_api, f"/tables/{table}/documents/pdf", expected_status=404
+            )
     raw = (
         _region_window_pdf(3)
         if case == "text"
@@ -6544,7 +6559,12 @@ def test_pdf_visual_descriptions(stateful_api, pdf_ocr_e2e_server, executor, cas
                     },
                     "ancestors": {
                         "unit": {
-                            "fields": ["provenance.method", "provenance.page_number"]
+                            "fields": [
+                                "provenance.method",
+                                "provenance.page_number",
+                                "provenance.reader_model",
+                                "provenance.reader_revision",
+                            ]
                         }
                     },
                 },
@@ -6555,13 +6575,17 @@ def test_pdf_visual_descriptions(stateful_api, pdf_ocr_e2e_server, executor, cas
         assert result["status"] == 200, result
         return result["hits"]["hits"]
 
-    assert wait_until(lambda: len(matches("rectangle")) == 1, timeout_s=30)
-    hit = matches("rectangle")[0]["hierarchy"]["matches"][0]
-    ancestor = hit["hierarchy"]["ancestors"]["unit"]
-    assert ancestor["artifact_name"] == name, ancestor
-    assert ancestor.get("document", ancestor)["provenance"]["method"] == method, (
-        ancestor
-    )
+    def matched_page(term):
+        records = wait_until(lambda: matches(term), timeout_s=30)
+        assert records and len(records) == 1, records
+        hit = records[0]["hierarchy"]["matches"][0]
+        ancestor = hit["hierarchy"]["ancestors"]["unit"]
+        assert ancestor["artifact_name"] == name, ancestor
+        page = ancestor.get("document", ancestor)["provenance"]
+        assert page["method"] == method, ancestor
+        return page
+
+    assert matched_page("rectangle")["reader_revision"] == provenance["reader_revision"]
     assert not matches("footer")
     if case == "external":
         request = server.generator_calls[0]
@@ -6585,8 +6609,8 @@ def test_pdf_visual_descriptions(stateful_api, pdf_ocr_e2e_server, executor, cas
             },
         )
         assert change.status_code == 202, change.text
-        job = stateful_api.post(
-            path + f"/reprocess-jobs/{change.json()['job_id']}/advance", {}
+        job = _advance_generator_job(
+            stateful_api, path + f"/reprocess-jobs/{change.json()['job_id']}/advance"
         )
         assert job["reprocessed"] == 1 and job["failed"] == 0, job
 
@@ -6596,7 +6620,9 @@ def test_pdf_visual_descriptions(stateful_api, pdf_ocr_e2e_server, executor, cas
 
         assert wait_until(updated, timeout_s=35), (published(), server.generator_calls)
         assert server.generator_calls[-1]["model"] == "vision-next"
-        assert wait_until(lambda: matches("emerald"), timeout_s=20)
+        replacement = matched_page("emerald")
+        assert replacement["reader_model"] == "openai/vision-next"
+        assert replacement["reader_revision"] == "c" * 40
         assert not matches("green")
         return
     if executor == "generator":
