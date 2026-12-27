@@ -38,6 +38,14 @@ class FederationTests(unittest.TestCase):
         self.fallback = False
         self.live_only = False
         self.healthy_docs = False
+        self.evidence = {
+            "consistency": "published",
+            "freshness": {
+                "read_revision": 103,
+                "target_revision": 105,
+                "caught_up": False,
+            },
+        }
         self.chat_status = "connected"
         self.mode = "live"
         owner = self
@@ -103,11 +111,7 @@ class FederationTests(unittest.TestCase):
                             {
                                 "source_id": "a",
                                 "status": "ok",
-                                "freshness": {
-                                    "read_revision": 103,
-                                    "target_revision": 105,
-                                    "caught_up": False,
-                                },
+                                **owner.evidence,
                             },
                             {
                                 "source_id": "b",
@@ -210,6 +214,34 @@ class FederationTests(unittest.TestCase):
         result = self.cli("--allow-live", "--search=why?", "--source=all", "--json")
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertTrue(json.loads(result.stdout)["partial"])
+
+    def test_published_freshness_required_before_output(self):
+        scalar = self.evidence["freshness"]
+        one = dict(scalar, group_id=17)
+        two = dict(scalar, group_id=3, read_revision=105, caught_up=True)
+        args = ("--source", "all", "--search", "why?", "--allow-live")
+        self.evidence = {"consistency": "published", "shard_freshness": [one, two]}
+        r = self.cli(*args)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("1 of 2 shards", r.stderr)
+        for evidence in (
+            {},
+            {"shard_freshness": []},
+            {"shard_freshness": [one, one]},
+            {"freshness": scalar, "shard_freshness": [one]},
+        ):
+            self.evidence = {"consistency": "published", **evidence}
+            for output in ((), ("--json",)):
+                with self.subTest(keys=list(evidence), output=output):
+                    r = self.cli(*args, *output)
+                    self.assertNotEqual(r.returncode, 0)
+                    self.assertEqual(r.stdout, "")
+                    self.assertNotIn("Decision", r.stderr)
+        for legacy in ({}, {"consistency": "live_read"}):
+            self.evidence = legacy
+            r = self.cli(*args)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("Decision", r.stdout)
 
     def test_named_inference(self):
         r = self.cli(

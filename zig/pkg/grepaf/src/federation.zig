@@ -66,9 +66,29 @@ fn laggingShards(a: A, scalar: ?Freshness, shards: []const Freshness) !usize {
     return lagging;
 }
 
+const Outcome = struct {
+    source_id: Str,
+    status: Str,
+    consistency: Str = "",
+    freshness: ?Freshness = null,
+    shard_freshness: []const Freshness = &.{},
+    truncated: bool = false,
+    retry_after: u32 = 0,
+    method: Str = "",
+
+    fn checkFreshness(self: Outcome, a: A) !usize {
+        // Live and legacy outcomes may have no database observation.
+        // Validate a successful published result before emitting any hits.
+        if (eq(self.status, "ok") and eq(self.consistency, "published") and
+            self.freshness == null and self.shard_freshness.len == 0)
+            return error.InvalidSourceResponse;
+        return laggingShards(a, self.freshness, self.shard_freshness);
+    }
+};
+
 const Response = struct {
     hits: []const struct { source_id: Str, item_id: Str, title: Str, uri: Str = "", snippet: Str = "", probability: ?f64 = null },
-    outcomes: []const struct { source_id: Str, status: Str, freshness: ?Freshness = null, shard_freshness: []const Freshness = &.{}, truncated: bool = false, retry_after: u32 = 0, method: Str = "" },
+    outcomes: []const Outcome,
     answer: Str = "",
     answer_status: Str = "",
     partial: bool,
@@ -228,7 +248,7 @@ pub fn run(a: A, io: std.Io, env: *const std.process.Environ.Map, profile: conne
     var partial = false;
     var lagging: [16]usize = undefined;
     for (response.outcomes, ids.items, 0..) |item, id, i| {
-        lagging[i] = try laggingShards(a, item.freshness, item.shard_freshness);
+        lagging[i] = try item.checkFreshness(a);
         if (!eq(item.source_id, id)) return error.InvalidSourceResponse;
         if (!eq(item.status, "ok")) partial = true;
     }
@@ -270,6 +290,18 @@ pub fn run(a: A, io: std.Io, env: *const std.process.Environ.Map, profile: conne
     if (output.written().len > o.max_output_bytes) return error.OutputLimitExceeded;
     try stdout.writeStreamingAll(io, output.written());
     return if (response.partial or unavailable) 2 else if (response.hits.len == 0) 1 else 0;
+}
+
+test "ranked freshness requires evidence on a successful published outcome" {
+    const a = std.testing.allocator;
+    var outcome: Outcome = .{ .source_id = "docs", .status = "ok" };
+    try std.testing.expectEqual(0, try outcome.checkFreshness(a));
+    outcome.consistency = "live_read";
+    try std.testing.expectEqual(0, try outcome.checkFreshness(a));
+    outcome.consistency = "published";
+    try std.testing.expectError(error.InvalidSourceResponse, outcome.checkFreshness(a));
+    outcome.status = "unavailable";
+    try std.testing.expectEqual(0, try outcome.checkFreshness(a));
 }
 
 test "ranked freshness validates independent shard counters" {
