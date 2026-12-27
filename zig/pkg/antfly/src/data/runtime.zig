@@ -2721,7 +2721,7 @@ pub const RaftTableApplyStateMachine = struct {
         const invalidation_start = if (DataServer.trace_statement_rounds) platform_time.monotonicNs() else 0;
         if (self.statement_server) |server| {
             if (decoded.participant_commit) |commit| {
-                server.statement_closes.committed(table, commit);
+                server.statement_closes.committed(table, commit, server.dataRaftRealtimeNs());
             } else if (decoded.rows != null) server.statement_closes.changed(table);
         }
         if (decoded.rows) |rows| self.write_source.publishStorageOwnerDataChange(table, rows.req);
@@ -12316,7 +12316,9 @@ pub const DataServer = struct {
                 const route = self.statementCloseRoute(visit.range.group_id);
                 const goal = self.statement_closes.target(table.name, route != .raft);
                 self.tryCloseStatementRange(&batch, table.table_id, table.name, visit.range.group_id, until, close_deadline, route, pending_visit orelse goal) catch |err| switch (err) {
-                    error.NotLeader, error.TopologyChanged => break,
+                    // Sample again on the periodic pass, with a new route
+                    // and proof. Followers must not schedule active retries.
+                    error.NotLeader, error.LeaderTransferInProgress, error.TopologyChanged => break,
                     // A different prefix won or we lost a quorum reply.
                     // Resample on a later sweep and never resend this close.
                     error.PrefixChanged, error.RaftBatchWriteOutcomeUnknown, error.StatementClockBehind => {
@@ -13476,6 +13478,7 @@ pub const DataServer = struct {
                 .cancellation = .fromAtomic(&self.background_jobs_shutdown),
             };
             const cut = host.observeStatement(read) catch |err| return recovery.beforeMountedProposal(err);
+            self.statement_closes.observeProgress(table, cut.observed.progress.progress);
             // Skip a participant that already closed through the decision.
             // Only this owner's durable progress can establish coverage.
             if (try goal.through(cut.observed.progress.progress) == null) {
@@ -13496,6 +13499,7 @@ pub const DataServer = struct {
         visit.enter(.observe, self.dataRaftMonotonicNs());
         const probe = (try owner.observeStatementAtCut(group, table, desc, timeline.lineage, null, platform_time.monotonicNs() +| remaining, snapshot)).progress;
         // Encode and revalidate the catalog outside the Raft critical section.
+        self.statement_closes.observeProgress(table, probe.progress);
         const through = try goal.through(probe.progress) orelse {
             self.statement_stats.add(.close_suppressed, 1);
             return;
@@ -31425,7 +31429,7 @@ pub const DataServer = struct {
             } else if (req.transaction.? == .resolve and req.transaction.?.resolve.status == .committed) {
                 if (input.decision) |*decision| confirmDecisionReceipt(decision_receipt, candidate, req, decision);
                 const logical = if (input.decision) |*decision| decision.logical else null;
-                if (logical) |commit| self.statement_closes.committed(table, commit) else self.statement_closes.changed(table);
+                if (logical) |commit| self.statement_closes.committed(table, commit, self.dataRaftRealtimeNs()) else self.statement_closes.changed(table);
             }
             break input.probe.binding.root;
         };
