@@ -2559,6 +2559,25 @@ fn decodeBlockCached(
     }
     if (output == .stats) {
         const request = output.stats;
+        if (profile.assigned == null) {
+            if (try encodeRowStats(cb, allocator, logits, &request)) |stats_ct| {
+                defer cb.free(stats_ct);
+                try frame.finish();
+                if (try readRowStats(cb, allocator, stats_ct)) |stats| {
+                    profile.device_choice = true;
+                    profile.mark(cb, .readback);
+                    profile.report(start, n);
+                    cache.positions += n;
+                    return .{ .stats = stats };
+                }
+                // A non-finite row reads the logits, as the host oracle does.
+                const result = try cb.toFloat32(logits, allocator);
+                profile.mark(cb, .readback);
+                profile.report(start, n);
+                cache.positions += n;
+                return .{ .logits = result };
+            }
+        }
         if (try cb.whisperLogitsStatsEncode(logits, &request.params, request.suppress)) {
             try frame.finish();
             var stats: ops.WhisperLogitsStatsRaw = undefined;
@@ -2577,6 +2596,35 @@ fn decodeBlockCached(
     profile.report(start, n);
     cache.positions += n;
     return .{ .logits = result };
+}
+
+/// The step's choice statistics as a device tensor (`rowSelectionStats`):
+/// the window and suppressed ids go up as one int32 tensor, so a planned
+/// step records the choice with the rest of its calls and reads back
+/// sixteen floats instead of the logits row. Null when the backend has no
+/// such op or the request is not a plain greedy choice.
+fn encodeRowStats(cb: *const ComputeBackend, allocator: std.mem.Allocator, logits: CT, request: *const StatsRequest) !?CT {
+    if (cb.vtable.rowSelectionStats == null or request.params.mode != 0 or request.params.reserved != 0) return null;
+    if (request.suppress.len != request.params.suppress_count) return error.InvalidInputShape;
+    const words = try allocator.alloc(i32, 3 + request.suppress.len);
+    defer allocator.free(words);
+    const window = [3]u32{ request.params.text_allowed, request.params.ts_min, request.params.ts_max };
+    for (words[0..3], window) |*out, value| out.* = std.math.cast(i32, value) orelse return null;
+    @memcpy(words[3..], request.suppress);
+    const device_words = (try cb.fromInt32Shape(words, &.{@intCast(words.len)})) orelse return null;
+    defer cb.free(device_words);
+    var params = request.params;
+    params.mode = ops.whisper_logits_mode_device_window;
+    return cb.rowSelectionStats(logits, device_words, &params);
+}
+
+fn readRowStats(cb: *const ComputeBackend, allocator: std.mem.Allocator, stats: CT) !?ops.WhisperLogitsStatsRaw {
+    const values = try cb.toFloat32(stats, allocator);
+    defer allocator.free(values);
+    if (values.len != 16) return error.UnexpectedOutputShape;
+    const raw: ops.WhisperLogitsStatsRaw = values[0..16].*;
+    if (!@import("../ops/row_selection_stats.zig").completedFiniteResult(&raw)) return null;
+    return raw;
 }
 
 /// Fold the freshly projected keys or values for `[start, start + dec_seq)`
@@ -2969,6 +3017,127 @@ fn checkPlannedDecodeSteps(cb: ComputeBackend, reference: ComputeBackend) !void 
     // step runs unguided and records afresh.
     try std.testing.expect(plan.stats.guided_forwards >= 1);
     std.debug.print("whisper plan: {d} segments, {d} nodes, {d} eager calls, {d} guided over {d} steps\n", .{ plan.stats.segments, plan.stats.nodes, plan.stats.eager_calls, plan.stats.guided_forwards, steps.len });
+}
+
+/// A decoder of Whisper's head width (64) for the CUDA step: two heads, one
+/// layer, 64 tokens.
+const hd64_config: Config = .{ .d_model = 128, .num_mel_bins = 2, .encoder_layers = 0, .decoder_layers = 1, .encoder_attention_heads = 2, .decoder_attention_heads = 2, .encoder_ffn_dim = 256, .decoder_ffn_dim = 256, .max_source_positions = 4, .max_target_positions = 32, .vocab_size = 64 };
+
+fn populateHd64(store: *@import("../ops/native_compute.zig").WeightStore) !void {
+    const Tensor = @import("../backends/tensor.zig").Tensor;
+    const d: i64 = 128;
+    const Spec = struct { name: []const u8, shape: []const i64, norm: bool = false };
+    var specs: std.ArrayList(Spec) = .empty;
+    defer specs.deinit(store.allocator);
+    const a = store.allocator;
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |name| a.free(name);
+        names.deinit(a);
+    }
+    try specs.append(a, .{ .name = "model.decoder.embed_tokens.weight", .shape = &.{ 64, d } });
+    try specs.append(a, .{ .name = "model.decoder.embed_positions.weight", .shape = &.{ 32, d } });
+    try specs.append(a, .{ .name = "model.decoder.layer_norm.weight", .shape = &.{d}, .norm = true });
+    try specs.append(a, .{ .name = "model.decoder.layer_norm.bias", .shape = &.{d} });
+    for ([_][]const u8{ "self_attn_layer_norm", "encoder_attn_layer_norm", "final_layer_norm" }) |name| {
+        const w = try std.fmt.allocPrint(a, "model.decoder.layers.0.{s}.weight", .{name});
+        try names.append(a, w);
+        try specs.append(a, .{ .name = w, .shape = &.{d}, .norm = true });
+        const b = try std.fmt.allocPrint(a, "model.decoder.layers.0.{s}.bias", .{name});
+        try names.append(a, b);
+        try specs.append(a, .{ .name = b, .shape = &.{d} });
+    }
+    const shapes = struct {
+        const square = [_]i64{ 128, 128 };
+        const up = [_]i64{ 256, 128 };
+        const down = [_]i64{ 128, 256 };
+        const row = [_]i64{128};
+        const wide = [_]i64{256};
+    };
+    for ([_][]const u8{ "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.out_proj", "encoder_attn.q_proj", "encoder_attn.k_proj", "encoder_attn.v_proj", "encoder_attn.out_proj", "fc1", "fc2" }) |name| {
+        const fc1 = std.mem.eql(u8, name, "fc1");
+        const w = try std.fmt.allocPrint(a, "model.decoder.layers.0.{s}.weight", .{name});
+        try names.append(a, w);
+        try specs.append(a, .{ .name = w, .shape = if (fc1) &shapes.up else if (std.mem.eql(u8, name, "fc2")) &shapes.down else &shapes.square });
+        const b = try std.fmt.allocPrint(a, "model.decoder.layers.0.{s}.bias", .{name});
+        try names.append(a, b);
+        try specs.append(a, .{ .name = b, .shape = if (fc1) &shapes.wide else &shapes.row });
+    }
+    for (specs.items, 0..) |spec, index| {
+        var count: usize = 1;
+        for (spec.shape) |dim| count *= @intCast(dim);
+        const values = try a.alloc(f32, count);
+        defer a.free(values);
+        var prng = std.Random.DefaultPrng.init(0x5717 + index);
+        const random = prng.random();
+        for (values) |*value| value.* = if (spec.norm) 1 + (random.float(f32) - 0.5) * 0.1 else (random.float(f32) - 0.5) * 0.3;
+        const key = try a.dupe(u8, spec.name);
+        errdefer a.free(key);
+        var tensor = try Tensor.initFloat32(a, key, spec.shape, values);
+        errdefer tensor.deinit();
+        try store.resident_weights.put(a, key, .{ .tensor = tensor });
+    }
+}
+
+test "CUDA Whisper decode steps through a plan relaunch one recording and match eager steps bit for bit" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const cuda = @import("../ops/cuda/cuda_compute.zig");
+    const native = @import("../ops/native_compute.zig");
+    const a = std.testing.allocator;
+    var weights = native.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    defer weights.deinitOwned();
+    try populateHd64(&weights);
+    var owned = cuda.CudaCompute.init(a) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer owned.deinit();
+    const compute = &owned;
+    // Whisper's CUDA route: F16 encoder K/V and the split cross schedule.
+    compute.capability_profile = .transformer_seq2seq;
+    try compute.configureSeq2seqPolicy(.{ .cross_kv = .f16, .cross_schedule = .split_kv_128, .kv_reuse = false });
+    var it = weights.resident_weights.iterator();
+    while (it.next()) |entry| try compute.insertWeightFromTensor(try a.dupe(u8, entry.key_ptr.*), &entry.value_ptr.tensor);
+    const cb = compute.computeBackend();
+    const plan_mod = @import("../plan/root.zig");
+    const config = hd64_config;
+    const rows = 4;
+    var encoder: [rows * 128]f32 = undefined;
+    for (&encoder, 0..) |*value, i| value.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 37) % 41)) - 20)) / 23;
+    const operand = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&encoder, &.{ 1, rows, 128 }));
+    defer cb.free(operand);
+    var eager_cache = try DecodeCache.init(&cb, a, config, operand, rows);
+    defer eager_cache.deinit(&cb);
+    var planned_cache = try DecodeCache.init(&cb, a, config, operand, rows);
+    defer planned_cache.deinit(&cb);
+    if (!planned_cache.preallocated()) return error.SkipZigTest;
+    var options = plan_mod.optionsFor(&cb);
+    options.adopt_foreign = true;
+    const plan = try plan_mod.PlanCompute.create(a, cb, options);
+    defer plan.destroy();
+    const forward = plan.backend();
+    const suppress = [_]i32{ 3, 17 };
+    const request = StatsRequest{ .params = .{ .out_dim = 64, .suppress_count = suppress.len, .ts_begin = 64, .text_allowed = 1, .ts_min = 64, .ts_max = 64, .eot = 63, .probe_id = 64 }, .suppress = &suppress };
+    var token: i64 = 5;
+    const relaunched_before = compute.plan_frame.stats.relaunched;
+    for (0..12) |step| {
+        const tokens: []const i64 = if (step == 0) &.{ 1, 2 } else &.{token};
+        const want = try decoderStepCached(&cb, a, config, tokens, &eager_cache, .{ .stats = request });
+        const position = planned_cache.positions;
+        const key = plan_mod.key("whisper-step", &.{tokens.len});
+        if (step == 0) plan.beginDynamic(key, &.{ position, position + tokens.len }) else plan.beginStep(key, position, position + 1);
+        const got = try decoderStepCached(&forward, a, config, tokens, &planned_cache, .{ .stats = request });
+        try plan.end();
+        // Both choose on the device with the same kernels.
+        try std.testing.expect(want == .stats and got == .stats);
+        for (want.stats, got.stats) |x, y| try std.testing.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
+        const timestamps = @import("../pipelines/whisper_timestamps.zig");
+        token = @intCast(@min(62, timestamps.statsId(&got.stats, timestamps.stats_raw_id) orelse 0));
+    }
+    try std.testing.expectEqual(eager_cache.positions, planned_cache.positions);
+    // The steps after the first few relaunch one recording: the self cache
+    // write and attention read the step's row and length from the device.
+    try std.testing.expect(compute.plan_frame.stats.relaunched > relaunched_before);
 }
 
 test "a rewound decode cache decodes another continuation as a fresh cache does" {

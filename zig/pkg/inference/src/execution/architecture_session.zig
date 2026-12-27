@@ -5729,9 +5729,24 @@ pub const WhisperNativeDecoder = struct {
         };
         var forward = plan.backend();
         forward.execution_control = self.cb.backend.execution_control;
-        // One plan per step width: the cache position and live length vary
-        // from step to step as inputs, not as part of the key.
-        plan.beginDynamic(plan_mod.key("whisper-step", &.{tokens.len}), &.{ self.cache.positions, self.cache.positions + tokens.len });
+        // One plan per step width and kind of choice: the cache position and
+        // live length vary from step to step as inputs, not as part of the
+        // key. The choice's fixed operands (how many ids are suppressed,
+        // whether the no-speech probe is read) change only at the first
+        // free token, which gets its own plan instead of re-recording the
+        // steady one.
+        const choice: [3]usize = switch (output) {
+            .stats => |request| .{ 1 + @as(usize, request.params.suppress_count), request.params.probe_id, request.params.ts_begin },
+            else => .{ 0, 0, 0 },
+        };
+        const key = plan_mod.key("whisper-step", &.{ tokens.len, choice[0], choice[1], choice[2] });
+        // A single token after the prompt is a decode step: the backend reads
+        // its cache row and live length from the device, so one recording
+        // relaunches for every step.
+        if (tokens.len == 1 and self.cache.positions != 0)
+            plan.beginStep(key, self.cache.positions, self.cache.positions + 1)
+        else
+            plan.beginDynamic(key, &.{ self.cache.positions, self.cache.positions + tokens.len });
         const result = whisper_arch.decoderStepCachedWithWorkspace(&forward, self.allocator, self.config, tokens, &self.cache, output, workspace) catch |err| {
             plan.abandon();
             if (err == error.PlanUnsupportedOp or err == error.PlanDiverged) {
