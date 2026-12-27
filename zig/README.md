@@ -9,20 +9,30 @@ same checked-in source tree.
 
 On macOS and Linux with Zig 0.17.0, `make -C zig build`, `make -C zig test`
 and other one-shot builds through `tools/run_bounded_zig_build.py` maintain
-`.zig-cache/antfly-outputs-v1.json`. The first successful build records a
+`.zig-cache/antfly-outputs-v2.json`. The first successful build records a
 baseline. Later successful builds use `zig cache-cat` to decode changed
 manifests. When the same manifest points to a new output directory, the
 wrapper can remove its previous compiled output. It keeps current outputs,
 inputs named in other manifests, and directories it cannot identify.
-An edit that changes the manifest key itself can leave the old files behind.
+If another manifest still needs a superseded output, the wrapper records it
+in the index and retries after later builds release the reference.
+
+Rebuilding a library can give a linked executable a new manifest key. The
+wrapper matches these builds by command arguments, normalized input paths,
+output filenames and known library replacements. For a unique match, it
+invalidates the stale link manifest before removing unreferenced files.
+Ambiguous matches and unrelated key changes can leave old files behind.
 
 The wrapper shares a lock while building and needs exclusive access to
 collect. It also checks for other builds with `scripts/cache_gc_activity.sh`.
 Direct `zig build` invocations do not participate in the lock. Avoid running
 them concurrently in the same cache. Failed builds, watch mode, custom
-runners, alternate build files and explicit cache flags skip collection.
-The collector only manages the default local cache. It leaves `zig-out`,
-global caches and other worktrees alone.
+runners and alternate build files skip collection.
+
+The wrapper also accepts a private cache inside this worktree selected with
+`--cache-dir` or `ZIG_LOCAL_CACHE_DIR`. It keeps the index in that cache.
+It skips redirected paths, other worktrees and disposable `zig-local`
+caches. It leaves `zig-out` and the global cache alone.
 
 After establishing a baseline, preview a rebuild with
 `ANTFLY_ZIG_CACHE_GC=dry-run make -C zig build`. Preview leaves the index

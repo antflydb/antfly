@@ -256,9 +256,6 @@ def main() -> int:
             and build_arguments[0] == "build"
             and version == (0, 17, 0)
             and os.environ.get("ANTFLY_ZIG_CACHE_GC", "1") in ("1", "dry-run")
-            and not os.environ.get("ZIG_LOCAL_CACHE_DIR")
-            and not has_build_option(build_arguments, "--cache-dir")
-            and not has_build_option(build_arguments, "--global-cache-dir")
             and not has_build_option(build_arguments, "--watch")
             and not has_build_option(build_arguments, "--help")
             and not has_build_option(build_arguments, "--build-file")
@@ -266,9 +263,14 @@ def main() -> int:
         ):
             import zig_cache_gc
 
-            return zig_cache_gc.run(
-                args.zig, lambda: execute_build(command, args.report)
-            )
+            cache = zig_cache_gc.cache_for(build_arguments)
+            if cache is not None:
+                return zig_cache_gc.run(
+                    args.zig,
+                    lambda: execute_build(command, args.report),
+                    cache=cache,
+                    arguments=build_arguments,
+                )
         return execute_build(command, args.report)
 
 
