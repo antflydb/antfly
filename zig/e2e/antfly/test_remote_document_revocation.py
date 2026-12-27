@@ -65,7 +65,7 @@ class _RemoteReads:
         # Forward the original request, including its original filter.
         return False
 
-    def during(self, match, change, read, owner_status):
+    def during(self, match, change, read, owner_status, owner_method):
         starts = {index: len(log) for index, log in self.traffic.items()}
         done = Future()
         with self.lock:
@@ -80,9 +80,9 @@ class _RemoteReads:
         # Prove an owner actually completed the lookup or page. A proxy
         # rejection or an unrelated failed RPC is not revocation evidence.
         assert any(
-            route == path and status == owner_status
-            for _, route, status, _ in self.traffic[index][starts[index] :]
-        ), (path, owner_status)
+            method == owner_method and route == path and status == owner_status
+            for method, route, status, _ in self.traffic[index][starts[index] :]
+        ), (owner_method, path, owner_status)
         return response
 
 
@@ -162,12 +162,10 @@ def test_remote_document_grant_revocation(remote_document_cluster, record_proper
     prefix = f"/internal/v1/groups/{group}/tables/"
     documents = f"{api.url}/tables/{table}/documents"
 
-    def check(surface):
-        key = {"present": "doc-a", "hidden": "doc-b", "missing": "doc-missing"}.get(
-            surface
-        )
-        expected = 404 if surface in ("hidden", "missing") else 200
-        filtered = surface != "unfiltered"
+    def check(surface, *, key=None, expected=200, filtered=True):
+        # Short unfiltered keys still take the GET transport during upgrades.
+        # A credential alone must fence both the body and the absence result.
+        owner_method = "GET" if key is not None and not filtered else "POST"
         start, end = ("none-", "none.") if surface == "empty" else ("doc-", "doc.")
         token = api.post(keys, {"name": f"remote-{surface}"})
 
@@ -189,6 +187,8 @@ def test_remote_document_grant_revocation(remote_document_cluster, record_proper
                     payload.get("from") == start
                     and bool(payload.get("filter_query")) == filtered
                 )
+            if owner_method == "GET":
+                return not body and path.partition("?")[0].endswith(f"/documents/{key}")
             if not path.endswith("/document-read"):
                 return False
             payload = json.loads(body)
@@ -223,7 +223,7 @@ def test_remote_document_grant_revocation(remote_document_cluster, record_proper
             assert response.status_code == expected, response.text
             if filtered:
                 assert hidden["title"] not in response.text
-            if surface == "present":
+            if key is not None and expected == 200:
                 assert response.json() == visible
             elif expected == 404:
                 assert visible["title"] not in response.text
@@ -241,14 +241,14 @@ def test_remote_document_grant_revocation(remote_document_cluster, record_proper
                 assert value not in response.text
 
         allowed(fetch())
-        replaced = reads.during(match, replace_filter, fetch, expected)
+        replaced = reads.during(match, replace_filter, fetch, expected, owner_method)
         denied(replaced, (403,))
         allowed(fetch())
 
         def revoke_key():
             api.delete(f"{keys}/{token['key_id']}")
 
-        withdrawn = reads.during(match, revoke_key, fetch, expected)
+        withdrawn = reads.during(match, revoke_key, fetch, expected, owner_method)
         denied(withdrawn, (401, 403))
         retry = fetch()
         denied(retry, (401,))
@@ -261,8 +261,12 @@ def test_remote_document_grant_revocation(remote_document_cluster, record_proper
             f"{withdrawn.status_code}:{retry.status_code}",
         )
 
-    for surface in ("present", "hidden", "missing", "page", "empty"):
-        check(surface)
-    # A key without a row filter remains revocable as the first page arrives.
+    check("present", key="doc-a")
+    check("hidden", key="doc-b", expected=404)
+    check("missing", key="doc-missing", expected=404)
+    check("page")
+    check("empty")
     api.delete(policy)
-    check("unfiltered")
+    check("unfiltered", filtered=False)
+    check("get_present", key="doc-a", filtered=False)
+    check("get_missing", key="doc-missing", expected=404, filtered=False)

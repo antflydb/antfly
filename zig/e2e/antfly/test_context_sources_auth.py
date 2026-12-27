@@ -5640,7 +5640,8 @@ def test_shuffle_join_rechecks_right_row_grants(
     check("join_reader")
     policy = "/auth/v1/users/join_reader/row-filters/join_customers"
     _as(ingress, "admin", AUTH_BOOTSTRAP_PASSWORD)
-    token = ingress.post("/auth/v1/users/join_reader/api-keys", {"name": "shuffle"})
+    credentials = "/auth/v1/users/join_reader/api-keys"
+    token = ingress.post(credentials, {"name": "shuffle"})
     server = inference_reranker_server
 
     def buffered():
@@ -5680,33 +5681,43 @@ def test_shuffle_join_rechecks_right_row_grants(
         assert ranked["profile"]["reranker"]["documents_reranked"] > 0
         assert ranked["hits"]["hits"][0]["_source"]["body"] == "shipment"
 
-    changed = threading.Event()
+    def withheld(response, statuses):
+        assert response.status_code in statuses, response.status_code
+        for marker in (
+            '"hits"',
+            '"profile"',
+            '"responses"',
+            '"worker_attempts"',
+            '"rows_matched"',
+            "shipment",
+        ):
+            assert marker not in response.text
+        for customer in customers.values():
+            assert customer["title"] not in response.text
+
+    def deny_during_reply(change, statuses):
+        changed = threading.Event()
+
+        def interrupt():
+            server.before_reply = None
+            change()
+            changed.set()
+
+        server.before_reply = interrupt
+        try:
+            blocked = buffered()
+        finally:
+            server.before_reply = None
+        assert changed.is_set(), blocked.status_code
+        withheld(blocked, statuses)
 
     def replace_and_restore():
-        server.before_reply = None
         ingress.put(policy, {"term": {"tier": "silver"}})
         ingress.put(policy, {"term": {"tier": "gold"}})
-        changed.set()
 
     ingress.put(policy, {"term": {"tier": "gold"}})
     check_buffered("gold")
-    server.before_reply = replace_and_restore
-    try:
-        blocked = buffered()
-    finally:
-        server.before_reply = None
-    assert changed.is_set(), blocked.text
-    assert blocked.status_code == 403, blocked.text
-    for marker in (
-        '"hits"',
-        '"profile"',
-        '"responses"',
-        '"worker_attempts"',
-        "shipment",
-    ):
-        assert marker not in blocked.text
-    for customer in customers.values():
-        assert customer["title"] not in blocked.text
+    deny_during_reply(replace_and_restore, (403,))
 
     def check_isolation(tier):
         check_buffered(tier)
@@ -5718,6 +5729,16 @@ def test_shuffle_join_rechecks_right_row_grants(
     _as(ingress, "admin", AUTH_BOOTSTRAP_PASSWORD)
     ingress.put(policy, {"term": {"tier": "silver"}})
     check_isolation("silver")
+    # Keep the reader's grants and right-hand filter unchanged. Withdrawing
+    # only the credential must also withhold the already-buffered first line.
+    _as(ingress, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    deny_during_reply(
+        lambda: ingress.delete(f"{credentials}/{token['key_id']}"), (401, 403)
+    )
+    before = server.requests_received
+    withheld(buffered(), (401,))
+    assert server.requests_received == before
+    check("join_reader", "silver")
     _as(ingress, "admin", AUTH_BOOTSTRAP_PASSWORD)
     ingress.delete(policy)
     check("join_reader")

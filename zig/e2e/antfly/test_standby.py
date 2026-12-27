@@ -3286,7 +3286,7 @@ class _PendingAnswers:
             timeout=60,
         )
 
-    def check_research_resume(self, client, token, *, prior=None):
+    def check_research_resume(self, client, token, *, prior=None, withdrawn=None):
         """A signed plan belongs to the effective read scope that created it."""
         calls = 0
         question = "Which source should the report use?"
@@ -3298,7 +3298,7 @@ class _PendingAnswers:
                 json.dumps({"clarification": {"question": question}})
             )
 
-        def plan(stream, state=None):
+        def plan(stream, state=None, *, credential=token):
             body = {
                 **self.bodies["research", stream],
                 "queries": [
@@ -3309,7 +3309,7 @@ class _PendingAnswers:
                 body["research_state"] = state
             return requests.post(
                 client.url + "/agents/research",
-                headers={"Authorization": f"Bearer {token['encoded']}"},
+                headers={"Authorization": f"Bearer {credential['encoded']}"},
                 json=body,
                 timeout=30,
             )
@@ -3317,6 +3317,22 @@ class _PendingAnswers:
         previous_reply = self.generator.reply
         self.generator.reply = reply
         try:
+            if withdrawn is not None:
+                # Re-submit the exact state the server previously resumed.
+                # Authentication must fail before even starting an SSE stream.
+                assert prior is not None and withdrawn["key_id"] != token["key_id"]
+                for stream in (False, True):
+                    response = plan(stream, prior, credential=withdrawn)
+                    assert response.status_code == 401
+                    assert calls == 0 and not self.generator.errors
+                    for marker in (
+                        question,
+                        prior["signature"],
+                        '"research_state"',
+                        "event:",
+                    ):
+                        assert marker not in response.text
+
             if prior is not None:
                 for stream in (False, True):
                     denied = plan(stream, prior)
@@ -3998,6 +4014,7 @@ def test_standby_promotion_preserves_ranked_graph_grants(
     # invalidate a plan. The inherited filter is the sole grant change.
     pending.check_research_resume(api, inherited_key, prior=research)
     streamed_key = api.post(credentials, {"name": "withdraw-after-seed"})
+    sibling = api.post(credentials, {"name": "research-same-account"})
     identity, check_revoked = _seed_context_standby(
         cluster, monkeypatch, api, projection, sources=sources
     )
@@ -4141,6 +4158,9 @@ def test_standby_promotion_preserves_ranked_graph_grants(
     verify(api)
     api.s.headers["Authorization"] = f"Bearer {streamed_key['encoded']}"
     check(api, status=200)
+    # Issue and successfully resume on the live primary after seed capture.
+    # This avoids a restart invalidating the checkpoint before withdrawal.
+    streamed_plan = pending.check_research_resume(api, streamed_key)
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     refused = api.request_raw("POST", credentials, json={"name": "unreplicated"})
     assert refused.status_code == 503, refused.text
@@ -4170,6 +4190,11 @@ def test_standby_promotion_preserves_ranked_graph_grants(
     )
     assert retry.status_code == 404, retry.text
     check_streamed_withdrawal(api)
+    # Both keys inherited the same grants from the same account. The surviving
+    # one can start and resume its own research but cannot take over this plan.
+    pending.check_research_resume(
+        api, sibling, prior=streamed_plan, withdrawn=streamed_key
+    )
     pending.withdraw(cluster, answer_ids)
     check_revoked(api, denied)
     promoted = _promote_context_standby(cluster, _primary_lsn(cluster), identity)
@@ -4177,6 +4202,9 @@ def test_standby_promotion_preserves_ranked_graph_grants(
     check_streamed_withdrawal(promoted)
     pending.check_revoked(promoted, answer_ids)
     pending.check_research_resume(promoted, inherited_key, prior=research)
+    pending.check_research_resume(
+        promoted, sibling, prior=streamed_plan, withdrawn=streamed_key
+    )
     reject_unreplicated_deletion(promoted)
     _as(promoted, "admin", AUTH_BOOTSTRAP_PASSWORD)
     blocked = promoted.request_raw("DELETE", row_policy)
