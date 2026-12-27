@@ -4298,27 +4298,20 @@ fn executeMultiTableCommitOnce(
     var visibility_repair_required = false;
     var propagation_pending = false;
     var propagation_failed = false;
+    // Index work can depend on other participants. Establish the decision
+    // first, deliver it to every owner, then wait for their projections.
+    // Reusable IDs, special routes and strict callers retain their original
+    // recovery protocol. A one-owner transaction has nothing to overlap.
+    const defer_visibility = native_timeline and participants.items.len > 1 and
+        !special_routes and !resume_committed and worker.owned_prepare == null and
+        !options.retain_terminal and !options.report_post_commit_failure and worker.vtable.resolve_group_until != null and
+        (sync_level == .full_index or sync_level == .enrichments or sync_level == .full_text);
     if (participants.items.len > 0) {
+        // Even proposal-only callers need one durable decision before
+        // another participant can learn the outcome.
         const participant = participants.items[0];
-        const coordinator_sync_level: db_mod.types.SyncLevel = if (sync_level == .propose) .write else sync_level;
-        const decision: TxnResolveRequest = .{
-            .restore_staging_scope = participant.restore_staging_scope,
-            .restore_staging_plan_id = participant.restore_staging_plan_id,
-            .txn_id = txn_id,
-            .status = .committed,
-            .commit_version = commit_version,
-            // Fence every first-pass resolution against the topology pinned at
-            // admission. Recovery deliberately uses epoch zero: a durable
-            // commit decision must remain resolvable after a topology change.
-            .topology_epoch = if (!resume_committed) participant.decision_epoch else 0,
-            // The first participant is the transaction decision record. It must
-            // be committed and applied before any other participant can learn a
-            // commit decision, even when the public request selected the faster
-            // proposal-only acknowledgement level. Later participants retain
-            // the caller's requested visibility contract and are recoverable
-            // from the durable coordinator decision.
-            .sync_level = coordinator_sync_level,
-        };
+        const coordinator_sync_level: db_mod.types.SyncLevel = if (sync_level == .propose or defer_visibility) .write else sync_level;
+        const decision = participant.commitRequest(txn_id, commit_version, coordinator_sync_level, resume_committed);
         worker.resolveGroupWithCancellation(alloc, participant.group_id, participant.table_name, decision, options.post_commit_cancellation) catch |err| switch (err) {
             error.DecisionConflict => {
                 if (trace_writer) |tw| {
@@ -4453,8 +4446,9 @@ fn executeMultiTableCommitOnce(
         // A follower proposal has no durable acknowledgement. If no
         // worker accepted delivery, finish the original decision at write
         // level so the coordinator can seal without a recovery scan.
-        if (proposal) .write else sync_level,
+        if (proposal or defer_visibility) .write else sync_level,
         resume_committed,
+        if (defer_visibility) sync_level else null,
         fanout_slots,
         delivery_options,
         timing.commit,
@@ -4697,6 +4691,21 @@ const ParticipantTxn = struct {
     relational_activation: ?integrity_activation.Command = null,
     relational_retirement: ?integrity_retirement.Command = null,
     relational_index_maintenance: ?@import("antfly_local_sources").storage_db_relational_index_maintenance_contract.Command = null,
+
+    // Delivery and the later projection check must agree on the exact
+    // decision, including each owner's original epoch and restore scope.
+    // Recovery alone can resolve a decision across a topology change.
+    fn commitRequest(self: *const ParticipantTxn, id: db_mod.types.TxnId, version: u64, level: db_mod.types.SyncLevel, recovery: bool) TxnResolveRequest {
+        return .{
+            .restore_staging_scope = self.restore_staging_scope,
+            .restore_staging_plan_id = self.restore_staging_plan_id,
+            .txn_id = id,
+            .status = .committed,
+            .commit_version = version,
+            .topology_epoch = if (recovery) 0 else self.decision_epoch,
+            .sync_level = level,
+        };
+    }
 
     fn validateDocumentRevisionHandoff(self: ParticipantTxn, a: std.mem.Allocator) !void {
         const handoff = self.document_revision_handoff orelse return;
@@ -5020,15 +5029,8 @@ const ResolveFollowerFanoutTask = struct {
         };
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
-        deliverFollowerDecision(worker, arena.allocator(), participant.group_id, participant.table_name, .{
-            .restore_staging_scope = participant.restore_staging_scope,
-            .restore_staging_plan_id = participant.restore_staging_plan_id,
-            .txn_id = txn_id,
-            .status = .committed,
-            .commit_version = commit_version,
-            .topology_epoch = if (resume_committed) 0 else participant.decision_epoch,
-            .sync_level = sync_level,
-        }, cancellation) catch |err| {
+        const request = participant.commitRequest(txn_id, commit_version, sync_level, resume_committed);
+        deliverFollowerDecision(worker, arena.allocator(), participant.group_id, participant.table_name, request, cancellation) catch |err| {
             slot.err = err;
             // These errors are emitted only after the participant mutation is
             // durable; only its requested derived-visibility barrier remains.
@@ -5076,6 +5078,89 @@ test "distributed txn keeps last finisher and its own nested timings across wind
     try std.testing.expectEqualDeep(last, stats.delivery_tail.?);
 }
 
+// This participant has already acknowledged this exact decision at
+// write level. A missing barrier receipt can only leave visibility pending.
+// Never convert it into a lost decision or permit an abort.
+fn awaitParticipantProjection(
+    worker: ParticipantWorker,
+    owner: *const ParticipantTxn,
+    req: TxnResolveRequest,
+    options: ExecuteOptions,
+    slot: *ParticipantFanoutSlot,
+) void {
+    const span = if (slot.submitted_ns != 0) CommitTelemetry.Span.begin(.transaction_commit) else null;
+    defer if (span) |capture| {
+        slot.finished_ns = platform_time.monotonicNs();
+        slot.delivery = capture.delivery(owner.group_id, slot.submitted_ns, slot.finished_ns);
+    };
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const context = options.completion_context.platformDeadline() catch {
+        slot.err = error.CommitVisibilityNotSatisfied;
+        return;
+    };
+    const deadline: u64 = @min(context.deadline_ns orelse std.math.maxInt(u64), options.external_deadline_ns orelse std.math.maxInt(u64));
+    for (0..2) |attempt| {
+        allowStatementRediscovery(options) catch {
+            slot.err = error.CommitVisibilityNotSatisfied;
+            return;
+        };
+        const until = if (attempt == 0) deadline else @min(deadline, platform_time.monotonicNs() +| coordinator_resolution_timeout_ns);
+        const result = if (until == std.math.maxInt(u64))
+            worker.resolveGroupWithCancellation(arena.allocator(), owner.group_id, owner.table_name, req, options.post_commit_cancellation)
+        else
+            worker.resolveBarrierUntil(arena.allocator(), owner.group_id, owner.table_name, req, until, options.post_commit_cancellation);
+        result catch |err| {
+            if (attempt == 0 and retryStatementDelivery(err)) continue;
+            slot.err = if (isPostCommitVisibilityError(err)) err else error.CommitVisibilityNotSatisfied;
+            return;
+        };
+        return;
+    }
+}
+
+// Use the bounded participant executor a second time only for requested
+// derived visibility. Never wait for a projection while another participant
+// still needs the same executor to commit. Keep durable delivery receipts
+// intact even if the index wait fails or the client has disconnected.
+fn awaitStatementProjections(
+    worker: ParticipantWorker,
+    participants: []const ParticipantTxn,
+    txn_id: db_mod.types.TxnId,
+    commit_version: u64,
+    level: db_mod.types.SyncLevel,
+    slots: []ParticipantFanoutSlot,
+    options: ExecuteOptions,
+    telemetry: ?*CommitTelemetry.Commit,
+) void {
+    const width = fanoutWidth(options, participants.len);
+    var start: usize = 0;
+    while (start < participants.len) : (start += width) {
+        const end = @min(start + width, participants.len);
+        const window_start = if (telemetry != null) platform_time.monotonicNs() else 0;
+        var group: std.Io.Group = .init;
+        for (start..end) |i| {
+            const slot = &slots[i];
+            slot.delivery = null;
+            if (slot.err != null or (i != 0 and !slot.acknowledgement_ready)) continue;
+            const owner = &participants[i];
+            const req = owner.commitRequest(txn_id, commit_version, level, false);
+            if (telemetry != null) slot.submitted_ns = platform_time.monotonicNs();
+            if (options.fanout_io) |io| {
+                // The caller can run the final task in each window.
+                if (i + 1 < end) {
+                    group.concurrent(io, awaitParticipantProjection, .{ worker, owner, req, options, slot }) catch
+                        awaitParticipantProjection(worker, owner, req, options, slot);
+                    continue;
+                }
+            }
+            awaitParticipantProjection(worker, owner, req, options, slot);
+        }
+        if (options.fanout_io) |io| awaitFanout(&group, io);
+        if (telemetry) |stats| observeDeliveryWindow(stats, slots[start..end], window_start);
+    }
+}
+
 fn runResolveFollowerFanout(
     worker: ParticipantWorker,
     txn_id: db_mod.types.TxnId,
@@ -5084,6 +5169,7 @@ fn runResolveFollowerFanout(
     participant_ids: []const []const u8,
     sync_level: db_mod.types.SyncLevel,
     resume_committed: bool,
+    projection_level: ?db_mod.types.SyncLevel,
     slots: []ParticipantFanoutSlot,
     options: ExecuteOptions,
     telemetry: ?*CommitTelemetry.Commit,
@@ -5167,6 +5253,17 @@ fn runResolveFollowerFanout(
                 ResolveFollowerFanoutTask.run(worker, &participants[0], &participants[i], participant_ids[i], txn_id, commit_version, sync_level, resume_committed, options.post_commit_cancellation, &slots[i]);
             }
         };
+        if (end == participants.len) {
+            if (projection_level) |level| {
+                const before = if (telemetry) |stats| stats.delivery_window_ns else 0;
+                const started = if (telemetry != null) platform_time.monotonicNs() else 0;
+                awaitStatementProjections(worker, participants, txn_id, commit_version, level, slots, options, telemetry);
+                if (telemetry) |stats| {
+                    stats.delivery_projection_ns = platform_time.monotonicNs() -| started;
+                    stats.delivery_tail_is_projection = stats.delivery_window_ns > before;
+                }
+            }
+        }
         const start_ack = platform_time.monotonicNs();
         defer ack_ns +|= platform_time.monotonicNs() -| start_ack;
         if (!acknowledgeStatementWindow(worker, txn_id, participants, participant_ids, slots, end, true, options))
@@ -8111,6 +8208,12 @@ fn implementationTests() type {
             const Fixture = struct {
                 tables: [1]manager.TableRecord,
                 delivered: usize = 0,
+                barrier: ?db_mod.types.SyncLevel = null,
+                barrier_failure: ?anyerror = null,
+                decision: ?TxnResolveRequest = null,
+                followers: [2]?TxnResolveRequest = @splat(null),
+                follower_waited: usize = 0,
+                waited: usize = 0,
                 abort_failure: ?anyerror = null,
                 prepare_error: anyerror = error.TopologyChanged,
                 persistent: bool = false,
@@ -8124,7 +8227,8 @@ fn implementationTests() type {
                         .tables = self.tables[0..],
                         .ranges = @constCast((&[_]manager.RangeRecord{
                             .{ .group_id = 7001, .table_id = 7, .start_key = "", .end_key = "doc:m" },
-                            .{ .group_id = 7002, .table_id = 7, .start_key = "doc:m", .end_key = null },
+                            .{ .group_id = 7003, .table_id = 7, .start_key = "doc:m", .end_key = "doc:t" },
+                            .{ .group_id = 7002, .table_id = 7, .start_key = "doc:t", .end_key = null },
                         })[0..]),
                         .stores = &.{},
                         .placement_intents = &.{},
@@ -8135,8 +8239,9 @@ fn implementationTests() type {
 
                 fn release(_: *anyopaque, _: *@import("../metadata/api.zig").AdminSnapshot) void {}
 
-                fn begin(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, req: TxnBeginRequest) !void {
-                    try std.testing.expectEqual(2, req.participants.len);
+                fn begin(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, req: TxnBeginRequest) !void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try std.testing.expectEqual(@as(usize, if (self.barrier == null) 2 else 3), req.participants.len);
                 }
 
                 fn prepare(ptr: *anyopaque, _: std.mem.Allocator, group: u64, _: []const u8, req: TxnPrepareRequest) !void {
@@ -8164,6 +8269,43 @@ fn implementationTests() type {
                         return;
                     }
                     try std.testing.expect(req.status == .committed);
+                    const level = self.barrier orelse return;
+                    try std.testing.expectEqual(0, self.delivered);
+                    if (group == 7002 or group == 7003) {
+                        const follower = &self.followers[@intCast(group - 7002)];
+                        try std.testing.expect(self.decision != null);
+                        if (req.sync_level == .write) {
+                            try std.testing.expect(follower.* == null);
+                            follower.* = req;
+                            self.deliveries += 1;
+                            return;
+                        }
+                        if (self.deliveries != 2) return error.EnrichmentWaitTimeout;
+                        var expected = follower.* orelse return error.EnrichmentWaitTimeout;
+                        expected.sync_level = level;
+                        expected.admission_deadline_ns = req.admission_deadline_ns;
+                        try std.testing.expectEqualDeep(expected, req);
+                        self.follower_waited += 1;
+                        return;
+                    }
+                    try std.testing.expectEqual(7001, group);
+                    if (req.sync_level == .write) {
+                        try std.testing.expect(self.decision == null);
+                        self.decision = req;
+                        return;
+                    }
+                    // Deterministic dependency on a follower with no
+                    // parallel executor. A premature wait would time out.
+                    if (self.deliveries != 2) return error.EnrichmentWaitTimeout;
+                    var expected = self.decision.?;
+                    expected.sync_level = level;
+                    expected.admission_deadline_ns = req.admission_deadline_ns;
+                    try std.testing.expectEqualDeep(expected, req);
+                    self.waited += 1;
+                    if (self.barrier_failure) |failure| {
+                        if (failure == error.LeaderUnavailable and self.waited > 1) return;
+                        return failure;
+                    }
                 }
 
                 fn resolveUntil(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, table: []const u8, req: TxnResolveRequest, deadline: u64, cancellation: db_mod.types.CancellationToken) !void {
@@ -8182,6 +8324,14 @@ fn implementationTests() type {
 
                 fn complete(ptr: *anyopaque, _: std.mem.Allocator, group: u64, _: []const u8, req: TxnAcknowledgeManyRequest) !void {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
+                    if (self.barrier != null) {
+                        try std.testing.expect(self.waited != 0 and self.follower_waited == 2);
+                        try std.testing.expect(self.delivered < 4);
+                        try std.testing.expectEqual(self.delivered == 0 or self.delivered == 3, group == 7001);
+                        try std.testing.expectEqual(@as(usize, if (self.delivered == 0) 1 else 3), req.participants.len);
+                        self.delivered += 1;
+                        return;
+                    }
                     try std.testing.expect(self.delivered < 3);
                     try std.testing.expectEqual(@as(u64, if (self.delivered == 1) 7002 else 7001), group);
                     try std.testing.expectEqual(@as(usize, if (self.delivered == 0) 1 else 2), req.participants.len);
@@ -8197,6 +8347,55 @@ fn implementationTests() type {
             }}, .write, null, .{ .report_post_commit_failure = true });
             try std.testing.expect(outcome == .committed);
             try std.testing.expectEqual(3, fixture.delivered);
+            for ([_]db_mod.types.SyncLevel{ .full_index, .enrichments, .full_text }) |level| {
+                for ([_]?anyerror{ null, error.LeaderUnavailable, error.EnrichmentWorkerFailed, error.RaftBatchWriteOutcomeUnknown }) |fault| {
+                    fixture = .{ .tables = fixture.tables, .barrier = level, .barrier_failure = fault };
+                    const result = try executeMultiTableCommitWithOptions(std.testing.allocator, source, worker, @splat(7), 10_000, 10_001, &.{.{
+                        .table_name = "docs",
+                        .writes = &.{ .{ .key = "doc:a", .value = "{}" }, .{ .key = "doc:n", .value = "{}" }, .{ .key = "doc:z", .value = "{}" } },
+                    }}, level, null, .{ .report_post_commit_failure = false });
+                    try std.testing.expect(result == .committed);
+                    try std.testing.expect(!result.committed.propagation_pending);
+                    const repair = fault != null and fault.? == error.EnrichmentWorkerFailed;
+                    const pending = fault != null and fault.? == error.RaftBatchWriteOutcomeUnknown;
+                    const retry = fault != null and fault.? == error.LeaderUnavailable;
+                    try std.testing.expectEqual(repair, result.committed.visibility_repair_required);
+                    try std.testing.expectEqual(pending, result.committed.visibility_retry_pending);
+                    try std.testing.expectEqual(pending or repair, result.committed.visibility_pending);
+                    try std.testing.expectEqual(@as(usize, if (retry) 2 else 1), fixture.waited);
+                    try std.testing.expectEqual(2, fixture.deliveries);
+                    try std.testing.expectEqual(2, fixture.follower_waited);
+                    try std.testing.expectEqual(4, fixture.delivered);
+                }
+            }
+            // Cancellation and deadline expiry after commit only affect
+            // projection. A missing participant receipt remains a delivery
+            // failure, and a confirmed receipt remains acknowledged.
+            const owners = [_]ParticipantTxn{
+                .{ .table_name = "docs", .group_id = 7001, .topology_epoch = 1 },
+                .{ .table_name = "docs", .group_id = 7002, .topology_epoch = 1 },
+                .{ .table_name = "docs", .group_id = 7003, .topology_epoch = 1 },
+            };
+            var stopped = std.atomic.Value(bool).init(true);
+            const prior_decision = fixture.decision.?;
+            const waits = fixture.waited;
+            for ([_]ExecuteOptions{
+                .{ .post_commit_cancellation = .fromAtomic(&stopped), .fanout_io = std.testing.io },
+                .{ .external_deadline_ns = 1 },
+            }) |budget| {
+                var receipts = [_]ParticipantFanoutSlot{
+                    .{},
+                    .{ .acknowledgement_ready = true },
+                    .{ .err = error.LeaderUnavailable, .propagation_pending = true },
+                };
+                awaitStatementProjections(worker, &owners, prior_decision.txn_id, prior_decision.commit_version, .full_index, &receipts, budget, null);
+                try std.testing.expectEqual(error.CommitVisibilityNotSatisfied, receipts[0].err.?);
+                try std.testing.expectEqual(error.CommitVisibilityNotSatisfied, receipts[1].err.?);
+                try std.testing.expect(receipts[1].acknowledgement_ready);
+                try std.testing.expectEqual(error.LeaderUnavailable, receipts[2].err.?);
+                try std.testing.expect(receipts[2].propagation_pending);
+                try std.testing.expectEqual(waits, fixture.waited);
+            }
             for ([_]anyerror{ error.LeaderUnavailable, error.GroupLeaderUnavailable, error.RaftBatchWriteOutcomeUnknown }) |failure| {
                 fixture = .{ .tables = fixture.tables, .abort_failure = failure };
                 const expected: anyerror = if (failure == error.RaftBatchWriteOutcomeUnknown) error.TransactionPrepareAbortedUnavailable else error.TopologyChanged;

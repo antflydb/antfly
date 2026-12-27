@@ -322,6 +322,10 @@ pub const Commit = struct {
     delivery_tail: ?Delivery = null,
     delivery_window_ns: u64 = 0,
     delivery_rediscovery_ns: u64 = 0,
+    // Only the separate post-delivery barrier contributes here. Its
+    // critical worker can also appear in delivery_tail.
+    delivery_projection_ns: ?u64 = null,
+    delivery_tail_is_projection: bool = false,
 
     participants: usize = 0,
     route_ns: ?u64 = null,
