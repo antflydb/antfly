@@ -70,7 +70,9 @@ Both distributed engines apply ordered commands to the same durable
    conditional submission and exact applied receipt. Retain the original
    read position throughout validation. Keep waits outside admission locks.
 4. Exercise the shared behavior on the two hosted profiles. From `zig/` run
-   `zig build antfly-catalog-contract-test -Dstrip=true`. The
+   `zig build antfly-catalog-contract-test -Dstrip=true`. The gate runs the
+   catalog and data gateway test roots separately. Each must select the
+   declared tests and run without skips. The
    [paired process tests](../../../../e2e/antfly/test_replication_recovery.py)
    also check public metadata and gateway requests across quorum restarts.
 
@@ -86,7 +88,9 @@ order and spends one request budget across discovery and delivery.
 A compact topology response identifies ordinary coordinators and assigned
 workers. A gateway can stop probing at the first suitable endpoint. The hint
 grants no authority. The destination still checks the current assignment
-before accepting worker commands. An endpoint exposing only Raft topology
+before accepting worker commands. Privacy policy writes and scan creation
+require this worker because both can stage private scan data.
+An endpoint exposing only Raft topology
 retains the elected-leader preference.
 A request that never reached admission can try another endpoint. A rejected
 conditional proposal can be rebuilt only when the next attempt carries
@@ -115,7 +119,10 @@ cannot fall through to a gateway with the same node ID.
 
 During shutdown stop ingress, cancel and join the jobs that call back into
 the API, then drain the handler and sessions. Release storage owners only
-after the last job borrowing storage has finished.
+after the last job borrowing storage has finished. The
+[admin listener](http_server.zig) owns outstanding diagnostic and control
+snapshot transfer pages. Both hosts use the same constructor and release
+those pages on shutdown and partial startup failure.
 
 [Maintenance](catalog_maintenance.zig) captures the full group assignment
 once per scheduling pass. A job checks that assignment before planning
@@ -144,6 +151,10 @@ and streaming work separate scan positions and time budgets. It resets
 both positions when the full assignment changes. The durable source
 checkpoint still controls what data may be replayed. Shutdown, loss of
 authority or an uncertain write stops the current pass.
+[Retained delivery](../api/hosted_completion.zig) uses a single catalog
+observation to find the serving placement, its health and its address.
+Leader-based placements require an eligible leader. QuePaxa placements
+require a serving voter. The receiver checks the original route fence.
 
 The [backup cohort client](../api/backup_cohort_catalog.zig) carries the
 checkpoint grant on the conditional write and on the reads used to resolve
@@ -170,6 +181,11 @@ the queue for the captured assignment. Under the queue lock, admission and
 cancellation check the original owner, generation and catalog incarnation.
 A retired worker cannot borrow a successor's queue.
 
+[Table retirement](retirement/table/physical.zig) stores source and parent
+acknowledgments in checksummed records. The fixed buffer reserves space
+for a full native countersignature in addition to the placement and schema
+evidence. The wire uses the actual length of the encoded receipt.
+
 A deployment-level standby promotion requires a separate fence.
 
 Both a catalog transition and a prepared transaction can carry a logical
@@ -183,8 +199,27 @@ even when the former owner is unavailable for decoder activation.
 [Point routing](../api/managed_point_client.zig) uses the highest reported
 term in the enrolled voter set to pick an initial endpoint. The report
 can be absent while a file mounts. It grants no permission to write.
-The destination checks the signed grant and current assignment. A proxy
-timeout after delivery leaves the outcome unknown.
+The destination checks the signed grant and current assignment.
+[Managed point writes](../api/managed_point_operations.zig) have separate
+submission and receipt deadlines. Routing and preconditions share one
+three-second admission window. A delayed quorum can use up to three more
+seconds to report the original term and index. Both deadlines honor the
+caller's tighter limit and cancellation. A timeout after possible delivery
+leaves the outcome unknown. Only proof that a voter did not propose the
+write permits a different voter to be tried.
+
+The [range progress relay](../data/managed_range_progress.zig) wakes the
+same driver as ordinary data groups on proposal, inbound peer traffic
+and WAL completion. A checkpoint replacement attaches the incoming host
+before switching owners. Driver shutdown waits for notifications already
+in progress and prevents later callbacks from borrowing a stopped driver.
+
+An exported [managed checkpoint](../data/managed_checkpoint_artifact.zig)
+can appear on disk before the last voter probe and the durable WAL update.
+The donor increments `antfly_raft_managed_checkpoint_compactions_total`
+after completing compaction. The restart fixture checks both the new
+counter value and the snapshot index on the serving voter before killing
+it. The managed native range uses Raft data voters with either catalog.
 
 [Post-commit observation](../api/catalog_observation.zig) sends one
 [convergence request](catalog_convergence.zig) through the mounted source.
@@ -202,6 +237,20 @@ Raft table also requires leader evidence. Transition, restore and replay
 state can block both paths. Every range needs a placed quorum for write
 readiness.
 
+[Table and scope retirement](retirement/submission.zig) share admission,
+receipt validation and recovery. Admission checks the prior effect while
+holding the catalog gate. The gate is released before waiting. A lost reply
+permits one consistent observation under the original request budget.
+Table receipts identify the exact transition and effect, including the
+owner evidence digest. A scope journal also binds the nonce and command
+digest and can carry a durable rejection.
+
+The [proof decoder](catalog_proof_decoder.zig) identifies generation
+receipts in initial creation, publication, retirement and SQL catalog
+commands. QuePaxa checks the activation against the incarnation and voter
+fingerprint at submission. A parent receipt accepted during retirement
+cannot activate the native child decoder required for initial creation.
+
 After an ambiguous submission, recover the exact outcome from the durable
 journal or report it as unknown. [Restore control](../api/restore_job_control.zig)
 checks the authorized record and owner again at cancellation. A failed
@@ -213,7 +262,10 @@ requires a fresh observation before reporting success.
 Raft and QuePaxa each have a dedicated peer listener. The public API and
 internal `/internal/v1` RPCs share the metadata HTTP listener. Internal
 requests require their own authentication. [Request admission](catalog_admission.zig)
-selects the local worker, forwarding or a read barrier.
+selects the local worker, forwarding or a read barrier. The listener
+authenticates internal privacy requests before consulting the worker.
+A denial supplies no retry hint. Only a known pre-admission failure can
+tell the gateway to try the assigned worker again.
 [Catalog RPC handling](catalog_rpc.zig) validates the operation's transport
 and any body-bound grant before dispatch.
 

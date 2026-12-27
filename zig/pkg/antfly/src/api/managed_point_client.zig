@@ -123,7 +123,16 @@ pub const Client = struct {
     }
 
     pub fn write(self: Client, a: std.mem.Allocator, route: birth.PointRoute, request: ops.WriteRequest, context: Context) !ops.WriteReceipt {
-        var response = try self.exchange(a, route, request, context, true);
+        // exchange converts every unconfirmed delivery to an unknown
+        // result. An internal deadline can escape only before delivery or
+        // after a voter explicitly proved that it did not propose.
+        var response = self.exchange(a, route, request, context, true) catch |err| switch (err) {
+            error.Timeout, error.DeadlineExceeded => {
+                try context.ensureActive();
+                return error.ReadUnavailable;
+            },
+            else => return err,
+        };
         defer response.deinit(a);
         const status = response.header(outcome.raft_mutation_outcome_header) orelse return error.ManagedWriteOutcomeUnknown;
         if (response.status != 200) {
@@ -156,7 +165,8 @@ pub const Client = struct {
 
     fn exchange(self: Client, a: std.mem.Allocator, route: birth.PointRoute, request: anytype, input: Context, comptime is_write: bool) !http.HttpResponse {
         if (!std.meta.eql(route.range, request.expected) or route.data_urls.len != route.replicas.len) return error.CatalogGenerationChanged;
-        var context = try input.platformDeadline();
+        const caller = try input.platformDeadline();
+        var context = caller;
         const now = @import("antfly_platform").time.monotonicNs();
         context.deadline_ns = @min(context.deadline_ns orelse std.math.maxInt(u64), now +| ops.exchange_timeout_ms * std.time.ns_per_ms);
         context.deadline_io = null;
@@ -178,7 +188,6 @@ pub const Client = struct {
             a.free(token);
         }
         const cancellation = http.RequestCancellation.fromToken(context.cancellation);
-        var preproposal_timeout = false;
         // A proxy can accept the request while its former leader is down.
         // Prefer the current catalog observation before sending any bytes.
         // Never treat a proxy error as proof that the voter did not commit.
@@ -209,13 +218,20 @@ pub const Client = struct {
             // write cannot. Give the voter the remaining shared deadline for
             // catalog validation, application and the committed response.
             const remaining = (try context.remainingTimeoutMs()).?;
+            // A slow voter can consume its whole admission slice. Spending
+            // just the reply reserve on another POST turns a known refusal
+            // into an ambiguous write if that reply races the timeout.
+            if (is_write and attempted and remaining <= ops.max_write_reply_reserve_ms) break;
             attempted = true;
+            const budget = if (is_write) try ops.WriteBudget.init(remaining, try caller.remainingTimeoutMs()) else {};
             var delivery: http.RequestDeliveryTracker = .{};
             var ms_buffer: [10]u8 = undefined;
+            var observation_buffer: [10]u8 = undefined;
             const credential: http.RequestHeader = .{ .name = auth.header_name, .value = token };
             const headers: []const http.RequestHeader = if (is_write) &.{
                 credential,
-                .{ .name = ops.write_remaining_ms_header, .value = try std.fmt.bufPrint(&ms_buffer, "{d}", .{try ops.writeVoterBudget(remaining)}) },
+                .{ .name = ops.write_remaining_ms_header, .value = try std.fmt.bufPrint(&ms_buffer, "{d}", .{budget.voter_ms}) },
+                .{ .name = ops.write_observation_ms_header, .value = try std.fmt.bufPrint(&observation_buffer, "{d}", .{budget.observationMs()}) },
             } else &.{credential};
             var response = self.executor.execute(a, .{
                 .method = .POST,
@@ -223,7 +239,7 @@ pub const Client = struct {
                 .content_type = "application/json",
                 .headers = headers,
                 .body = body,
-                .timeout_ms = if (is_write) remaining else @min(remaining, 1100),
+                .timeout_ms = if (is_write) budget.response_ms else @min(remaining, 1100),
                 .max_response_bytes = if (is_write) 256 else ops.max_response_bytes,
                 .cancellation = &cancellation,
                 .delivery_tracker = if (is_write) &delivery else null,
@@ -244,7 +260,6 @@ pub const Client = struct {
             if ((response.status == 503 and (!is_write or not_proposed)) or
                 (is_write and response.status == 504 and not_proposed))
             {
-                preproposal_timeout = preproposal_timeout or response.status == 504;
                 std.crypto.secureZero(u8, response.body);
                 response.deinit(a);
                 continue;
@@ -254,7 +269,7 @@ pub const Client = struct {
             }
             return response;
         }
-        if (preproposal_timeout) return error.DeadlineExceeded;
+        if (is_write) try input.ensureActive();
         return error.ReadUnavailable;
     }
 };
@@ -308,8 +323,12 @@ test "managed coordinator retries only definitely unsubmitted writes" {
                 return .{ .status = 200, .body = try row.encode(alloc) };
             }
             try std.testing.expect(std.mem.endsWith(u8, request.uri, ops.write_path));
-            const budget = try ops.writeIngressBudget(request.header(ops.write_remaining_ms_header));
-            try std.testing.expectEqual(try ops.writeVoterBudget(self.timeout_ms), budget);
+            const wire_budget = try ops.IngressBudget.parse(request.header(ops.write_remaining_ms_header), request.header(ops.write_observation_ms_header));
+            const budget = wire_budget.admission_ms;
+            try std.testing.expect(wire_budget.observation_ms < self.timeout_ms);
+            try std.testing.expectEqual((ops.WriteBudget{ .voter_ms = budget, .response_ms = self.timeout_ms }).observationMs(), wire_budget.observation_ms);
+            try std.testing.expect(budget < self.timeout_ms and budget <= ops.exchange_timeout_ms);
+            try std.testing.expect(self.timeout_ms <= ops.exchange_timeout_ms * 2);
             const tracker = request.delivery_tracker orelse return error.TestUnexpectedResult;
             var input = try std.json.parseFromSlice(ops.WriteRequest, alloc, request.body, .{});
             defer input.deinit();
@@ -432,8 +451,15 @@ test "managed coordinator retries only definitely unsubmitted writes" {
     var one_voter = route;
     one_voter.replicas = route.replicas[0..1];
     one_voter.data_urls = &.{"https://follower.invalid"};
-    try std.testing.expectError(error.DeadlineExceeded, client.write(a, one_voter, put, .{}));
+    try std.testing.expectError(error.ReadUnavailable, client.write(a, one_voter, put, .{}));
     try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+    fixture = .{ .mode = .preproposal_timeout };
+    try std.testing.expectError(error.DeadlineExceeded, client.write(a, route, put, .{ .deadline_ns = 0 }));
+    try std.testing.expectEqual(0, fixture.calls);
+    // Simulate starting with only the previous voter's response reserve.
+    const reserve_deadline = @import("antfly_platform").time.monotonicNs() + ops.max_write_reply_reserve_ms * std.time.ns_per_ms;
+    try std.testing.expectError(error.ReadUnavailable, client.write(a, route, put, .{ .deadline_ns = reserve_deadline }));
+    try std.testing.expectEqual(1, fixture.calls);
     fixture = .{ .mode = .denied };
     try std.testing.expectError(error.Forbidden, client.write(a, route, put, .{}));
     try std.testing.expectEqual(@as(usize, 1), fixture.calls);
@@ -454,7 +480,7 @@ test "managed coordinator retries only definitely unsubmitted writes" {
     fixture = .{ .mode = .duplicate };
     try std.testing.expectError(error.UniqueConstraintViolation, client.write(a, route, conditional, .{}));
     try std.testing.expectEqual(@as(usize, 1), fixture.calls);
-    try std.testing.expect(fixture.timeout_ms > 1100 and fixture.timeout_ms <= 3000);
+    try std.testing.expect(fixture.timeout_ms > ops.exchange_timeout_ms and fixture.timeout_ms <= 2 * ops.exchange_timeout_ms);
     fixture = .{ .mode = .duplicate };
     try std.testing.expectError(error.UniqueConstraintViolation, client.write(a, route, conditional, .{
         .deadline_ns = @import("antfly_platform").time.monotonicNs() +| 750 * std.time.ns_per_ms,

@@ -871,6 +871,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "relational index publication admission requires its own coordinated decoder floor",
             "source receipt admission preserves",
             "logical collection admission preserves",
+            "catalog receipt activation binds",
             "SQL logical replication capture receipts",
             "SQL logical replication installation waits",
             "relational index publication and other enrolled proof policies",
@@ -4204,10 +4205,12 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "HTTP published native inventory follows normal public table permissions",
             "HTTP managed table principal issues live document and typed SQL point grants",
             "managed point read requires a service credential",
+            "managed point ambiguous writes",
             "managed relational range stream",
             "managed coordinator retries only definitely unsubmitted writes",
             "managed point routing requires an unambiguous",
             "managed point write rechecks the admission cut",
+            "managed point progress follows checkpoint replacement",
             "managed point write budget is shared",
             "managed write recovery requires the original committed decision",
             "managed cohort peer envelopes",
@@ -5168,7 +5171,17 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "retained read client preserves canonical",
             "retained read client never replays",
             "read admission never downgrades",
+            "metadata mutation topology avoids diagnostics",
+            "data raft ordered history hosted endpoints",
+            "catalog backed router",
+            "managed point write budget",
+            "managed write recovery requires",
+            "managed point read requires a service credential",
+            "managed point ambiguous writes",
+            "managed point route admission",
+            "managed coordinator retries only definitely unsubmitted writes",
             "catalog admission separates",
+            "catalog admission authenticates internal work",
             "catalog capabilities intersect",
             "catalog negotiation ignores",
             "metadata public api server carries auth",
@@ -5178,6 +5191,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "metadata service status reflects reconcile lease ownership",
             "catalog client binds",
             "logical collection admission preserves",
+            "FK generation proof decoder gates",
+            "catalog receipt activation binds",
+            "catalog retirement resolves",
             "catalog recovery binds",
             "hosted catalog ",
             "metadata SQL session routing",
@@ -5228,8 +5244,30 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     const run_catalog_contract_tests = addFilteredTestRunArtifact(b, catalog_contract_tests);
     run_catalog_contract_tests.addArg("--require-no-skips");
-    b.step("antfly-catalog-contract-test", "Verify shared catalog dispatch, admission, capabilities and recovery")
-        .dependOn(&run_catalog_contract_tests.step);
+    // RemoteMetadataSource is exercised by the data consumer root. Keep
+    // both roots in the same parity gate with independently audited filters.
+    const catalog_remote_tests = @import("linked_tests.zig").add(b, .{
+        .name = "catalog-remote-contract-tests",
+        .root_module = data_consumer_module,
+        .filters = &.{
+            "remote metadata mutation",
+            "remote metadata status source advertises exact table drop",
+            "remote metadata routing negotiation",
+            "remote metadata source retains mutation authority",
+            "remote metadata source restore staging",
+            "remote metadata changefeed port",
+            "remote policy publication",
+            "remote metadata neutral counter",
+            "remote metadata source pins read affinity",
+            "privacy remote mutation forwarding",
+        },
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    const run_catalog_remote_tests = catalog_remote_tests.run(b);
+    run_catalog_remote_tests.addArg("--require-no-skips");
+    const catalog_contract_step = b.step("antfly-catalog-contract-test", "Verify shared catalog dispatch, admission, capabilities and recovery");
+    catalog_contract_step.dependOn(&run_catalog_contract_tests.step);
+    catalog_contract_step.dependOn(&run_catalog_remote_tests.step);
 
     const metadata_admission_proof_tests = b.addTest(.{
         .name = "metadata-admission-proof-tests",
@@ -11155,7 +11193,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         // enrichment-compute, and inference provider archives onto that whole family.
         // The metadata storage rotation test opens a checkpoint through the
         // kernel ABI. Both lane A and its storage inventory need the providers.
-        .linked_consumer_tests = std.mem.concat(b.allocator, *std.Build.Step.Compile, &.{ api_tests_addTests_result.linked_consumer_tests, data_tests_addTests_result.linked_consumer_tests, &.{ unit_metadata_tests[0], unit_metadata_baseline_tests[8], lib_metadata_logic_tests.executable, managed_raft_recovery_tests, quepaxa_mounted_tests.executable, mounted_batch_tests.executable, lite_cmd_tests, provisioned_query_visibility_tests.consumer.executable, graph_metric_remote_wire_tests.consumer.executable, lib_standalone_runtime_tests, native_schema_submission_tests.executable, standalone_restore_tests, system_catalog_standalone_tests, vopr_cli, vopr_runtime_regression_tests } }) catch @panic("OOM"),
+        .linked_consumer_tests = std.mem.concat(b.allocator, *std.Build.Step.Compile, &.{ api_tests_addTests_result.linked_consumer_tests, data_tests_addTests_result.linked_consumer_tests, &.{ unit_metadata_tests[0], unit_metadata_baseline_tests[8], lib_metadata_logic_tests.executable, catalog_remote_tests.executable, managed_raft_recovery_tests, quepaxa_mounted_tests.executable, mounted_batch_tests.executable, lite_cmd_tests, provisioned_query_visibility_tests.consumer.executable, graph_metric_remote_wire_tests.consumer.executable, lib_standalone_runtime_tests, native_schema_submission_tests.executable, standalone_restore_tests, system_catalog_standalone_tests, vopr_cli, vopr_runtime_regression_tests } }) catch @panic("OOM"),
     };
 }
 

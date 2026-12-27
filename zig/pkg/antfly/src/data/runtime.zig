@@ -3465,6 +3465,7 @@ pub const HealthSource = struct {
         try health_metrics.appendPromMetric(writer, "antfly_raft_quarantine_resume_attempts_total", "counter", "Fenced operator attempts to resume quarantined Raft groups", raft_metrics.runtime_quarantine_resume_attempts);
         try health_metrics.appendPromMetric(writer, "antfly_raft_quarantine_resume_successes_total", "counter", "Successful fenced resumes of quarantined Raft groups", raft_metrics.runtime_quarantine_resume_successes);
         try health_metrics.appendPromMetric(writer, "antfly_raft_quarantine_resume_conflicts_total", "counter", "Rejected stale quarantine incident acknowledgements", raft_metrics.runtime_quarantine_resume_conflicts);
+        try health_metrics.appendPromMetric(writer, "antfly_raft_managed_checkpoint_compactions_total", "counter", "Managed checkpoints durably published and applied to the local Raft log", self.data_server.managed_compactions_completed.load(.acquire));
         try health_metrics.appendPromMetric(writer, "antfly_raft_snapshot_compaction_completions_total", "counter", "Raft snapshot compactions published", raft_metrics.runtime_snapshot_compaction_completions);
         try health_metrics.appendPromMetric(writer, "antfly_raft_snapshot_compaction_failures_total", "counter", "Raft snapshot compaction build or publication failures", raft_metrics.runtime_snapshot_compaction_failures);
         try health_metrics.appendPromMetric(writer, "antfly_raft_snapshot_compaction_candidates", "gauge", "Raft groups currently queued for snapshot compaction", raft_metrics.runtime_snapshot_compaction_candidates);
@@ -5327,6 +5328,7 @@ pub const ControlledRaftHost = struct {
     }
 
     pub fn deinit(self: *ControlledRaftHost) void {
+        self.raft.host.releaseProgressWake();
         self.raft.deinit();
         self.factory.deinit();
         self.fallback.deinit();
@@ -5789,6 +5791,7 @@ pub const ManagedCohortMount = struct {
         try mount.link.startAsyncDelivery(delivery);
         mount.host = try cfg.openManagedCohortHost(a, io, ticket, request, &mount.link, file, observer);
         errdefer mount.host.deinit();
+        try ranges.progress.attach(mount.host.raft.host);
         mount.physical_file = mount.host.replica.row_owner;
         mount.link.receiver = .{
             .ptr = mount,
@@ -6682,6 +6685,7 @@ pub const ManagedRaftRanges = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
     router: cohort.Router,
+    progress: @import("managed_range_progress.zig").Relay,
     mutex: std.Io.Mutex = .init,
     mounts: std.AutoArrayHashMapUnmanaged(u64, *ManagedCohortMount) = .empty,
     native_mounts: std.AutoArrayHashMapUnmanaged(u64, *NativeRaftMount) = .empty,
@@ -6722,6 +6726,7 @@ pub const ManagedRaftRanges = struct {
             .alloc = a,
             .io = io,
             .router = .init(a, io, node_id),
+            .progress = .{ .io = io },
             .executor = .init(a, executor_config),
         };
     }
@@ -6847,6 +6852,8 @@ pub const ManagedRaftRanges = struct {
             break :reserve self.next_owner_epoch;
         };
         const mount = try NativeRaftMount.open(self.alloc, self.io, cfg, authority, cut, &self.router, self.executor.executor(), max_bytes, self.reads.observer());
+        errdefer mount.deinit();
+        try self.progress.attach(mount.host.raft.host);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         mount.owner_epoch = owner_epoch;
@@ -7142,13 +7149,16 @@ pub const ManagedRaftRanges = struct {
     }
 
     pub fn writePointRows(self: *ManagedRaftRanges, route: PointRoute, token: []const u8, rows: []const @import("managed_row_log.zig").Row, document_batch: bool, context: antfly.public_api.operation.RequestContext) !@import("../api/managed_point_operations.zig").WriteReceipt {
-        return self.writePointRowsWithOperation(route, token, rows, document_batch, context, null);
+        return self.writePointRowsWithOperation(route, token, rows, document_batch, .shared(context), null);
     }
 
-    fn writePointRowsWithOperation(self: *ManagedRaftRanges, route: PointRoute, token: []const u8, rows: []const @import("managed_row_log.zig").Row, document_batch: bool, context: antfly.public_api.operation.RequestContext, operation: ?@import("managed_row_log.zig").Operation) !@import("../api/managed_point_operations.zig").WriteReceipt {
+    fn writePointRowsWithOperation(self: *ManagedRaftRanges, route: PointRoute, token: []const u8, rows: []const @import("managed_row_log.zig").Row, document_batch: bool, control: @import("../api/managed_point_operations.zig").WriteControl, operation: ?@import("managed_row_log.zig").Operation) !@import("../api/managed_point_operations.zig").WriteReceipt {
         if (rows.len == 0 or (operation != null and (document_batch or rows[0].condition == null))) return error.InvalidCatalogMutation;
+        const context = control.admission;
+        const ops = @import("../api/managed_point_operations.zig");
+        const max_ms = ops.exchange_timeout_ms;
         const now = std.Io.Clock.awake.now(self.io).nanoseconds;
-        const max_ms = @import("../api/managed_point_operations.zig").exchange_timeout_ms;
+        const observation_ms = @min(try control.observation.remainingTimeoutMs() orelse max_ms, ops.max_observation_ms);
         const timeout = @min(try context.remainingTimeoutMs() orelse max_ms, max_ms);
         const deadline = now + @as(i96, timeout) * std.time.ns_per_ms;
         try context.ensureActive();
@@ -7160,8 +7170,11 @@ pub const ManagedRaftRanges = struct {
         }
         try context.ensureActive();
         const pending = try self.beginPointWrite(route, token, rows, document_batch, operation, .{ .context = context, .deadline = deadline });
-        while (std.Io.Clock.awake.now(self.io).nanoseconds < deadline) {
-            context.ensureActive() catch |err| {
+        // The proposal is fixed. Additional time can only observe its exact
+        // term and index, never start another proposal or refresh its grant.
+        const observation_deadline = now + @as(i96, observation_ms) * std.time.ns_per_ms;
+        while (std.Io.Clock.awake.now(self.io).nanoseconds < observation_deadline) {
+            control.observation.ensureActive() catch |err| {
                 std.log.warn("managed write observation interrupted group={d} term={d} index={d} err={s}", .{ pending.group, pending.term, pending.index, @errorName(err) });
                 return error.ManagedWriteOutcomeUnknown;
             };
@@ -7169,18 +7182,15 @@ pub const ManagedRaftRanges = struct {
                 std.log.warn("managed write observation failed group={d} term={d} index={d} err={s}", .{ pending.group, pending.term, pending.index, @errorName(err) });
                 return error.ManagedWriteOutcomeUnknown;
             };
-            if (observed) |outcome| return switch (outcome) {
-                .applied => .{ .term = pending.term, .index = pending.index, .rows_affected = if (operation != null) 1 else null },
-                .no_match => .{ .term = pending.term, .index = pending.index, .rows_affected = 0 },
-                .version_conflict => error.VersionConflict,
-                .duplicate_key => error.UniqueConstraintViolation,
-                .operation_id_conflict => error.ManagedOperationIdConflict,
-                .operation_id_expired => error.ManagedOperationIdExpired,
-                .value_too_large => error.ManagedPrivateValueTooLarge,
-            };
+            if (observed) |outcome| return ops.WriteReceipt.fromApplied(
+                pending.term,
+                pending.index,
+                outcome,
+                if (operation != null) .identified else .batch,
+            );
             self.io.sleep(.fromMilliseconds(2), .awake) catch return error.ManagedWriteOutcomeUnknown;
         }
-        std.log.warn("managed write observation timed out group={d} term={d} index={d} budget_ms={d}", .{ pending.group, pending.term, pending.index, timeout });
+        std.log.warn("managed write observation timed out group={d} term={d} index={d} budget_ms={d}", .{ pending.group, pending.term, pending.index, observation_ms });
         return error.ManagedWriteOutcomeUnknown;
     }
 
@@ -8140,6 +8150,8 @@ pub const ManagedRaftRanges = struct {
         if (replacement.replica.wal.durableCompletedAppliedIndex() != cut.index) return error.InvalidManagedApplyIdentity;
         const state_machine = replacement.raft.owned_routed_state_machine orelse return error.InvalidManagedApplyIdentity;
         try file.advanceGrantRevision(mount.grant_revision);
+        try self.progress.attach(replacement.raft.host);
+        errdefer replacement.raft.host.releaseProgressWake();
 
         // While the channel is locked no callback can borrow the old host.
         // An offer callback takes the range lock only with tryLock.
@@ -8159,6 +8171,7 @@ pub const ManagedRaftRanges = struct {
         mount.link.resetCheckpointAttempts();
         self.next_owner_epoch = next_epoch;
         mount.owner_epoch = next_epoch;
+        retired.host.raft.host.releaseProgressWake();
         mount.host = replacement;
         mount.physical_file = file;
         mount.prepared_checkpoint = null;
@@ -8326,6 +8339,7 @@ pub const ManagedRaftRanges = struct {
         mount.host.replica.cohort_base = pending_compaction.manifest;
         const grp = mount.host.raft.host.runtime_host.group(pending_compaction.manifest.cut.group) orelse return error.UnknownGroup;
         try grp.compactAppliedLogTo(pending_compaction.manifest.cut.index);
+        if (self.checkpoint_server) |server| _ = server.managed_compactions_completed.fetchAdd(1, .release);
     }
 
     /// The native control lane serializes this with startup mounting.
@@ -10278,6 +10292,7 @@ pub const DataServer = struct {
     pressure_ticking: std.atomic.Value(bool) = .init(false),
     dense_publication_future: ?std.Io.Future(void) = null,
     publication_exit_test: if (@import("builtin").is_test) std.atomic.Value(bool) else void = if (@import("builtin").is_test) .init(false) else {},
+    managed_compactions_completed: std.atomic.Value(u64) = .init(0),
     dense_publication_rounds: std.atomic.Value(u64) = .init(0),
     lsm_maintenance_stop: std.atomic.Value(bool) = .init(false),
     lsm_maintenance_wake: std.atomic.Value(bool) = .init(false),
@@ -14781,10 +14796,10 @@ pub const DataServer = struct {
         try finishManagedRange(&output);
     }
 
-    fn managedPointWriteOperation(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../api/managed_point_operations.zig").WriteRequest, rows: []const @import("managed_row_log.zig").Row, context: antfly.public_api.operation.RequestContext) !@import("../api/managed_point_operations.zig").WriteReceipt {
+    fn managedPointWriteOperation(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../api/managed_point_operations.zig").WriteRequest, rows: []const @import("managed_row_log.zig").Row, control: @import("../api/managed_point_operations.zig").WriteControl) !@import("../api/managed_point_operations.zig").WriteReceipt {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
-        return writeManagedRowsWithIssuer(self, ranges, self.status_source, a, request, rows, context);
+        return writeManagedRowsWithIssuer(self, ranges, self.status_source, a, request, rows, control);
     }
 
     pub fn writeManagedPoint(ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, request: @import("../api/managed_point_operations.zig").WriteRequest, row: @import("managed_row_log.zig").Row, context: antfly.public_api.operation.RequestContext) !@import("../api/managed_point_operations.zig").WriteReceipt {
@@ -14792,10 +14807,11 @@ pub const DataServer = struct {
     }
 
     pub fn writeManagedRows(ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, request: @import("../api/managed_point_operations.zig").WriteRequest, rows: []const @import("managed_row_log.zig").Row, context: antfly.public_api.operation.RequestContext) !@import("../api/managed_point_operations.zig").WriteReceipt {
-        return writeManagedRowsWithIssuer(null, ranges, source, a, request, rows, context);
+        return writeManagedRowsWithIssuer(null, ranges, source, a, request, rows, .shared(context));
     }
 
-    fn writeManagedRowsWithIssuer(server: ?*DataServer, ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, request: @import("../api/managed_point_operations.zig").WriteRequest, rows: []const @import("managed_row_log.zig").Row, context: antfly.public_api.operation.RequestContext) !@import("../api/managed_point_operations.zig").WriteReceipt {
+    fn writeManagedRowsWithIssuer(server: ?*DataServer, ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, request: @import("../api/managed_point_operations.zig").WriteRequest, rows: []const @import("managed_row_log.zig").Row, control: @import("../api/managed_point_operations.zig").WriteControl) !@import("../api/managed_point_operations.zig").WriteReceipt {
+        const context = control.admission;
         var key_buf: [point_catalog.PointRouteRequest.max_key_bytes]u8 = undefined;
         const document_batch = request.rows != null;
         if (rows.len == 0 or !std.mem.eql(u8, rows[0].key, try request.lookup.key(&key_buf)) or
@@ -14804,7 +14820,7 @@ pub const DataServer = struct {
         var selected = try resolveManagedPoint(source, a, request.lookup, request.expected, context);
         defer selected.deinit();
         try confirmManagedDocument(server, a, selected.value.?, request, context);
-        return ranges.writePointRowsWithOperation(selected.value.?, request.grant, rows, document_batch, context, request.operation);
+        return ranges.writePointRowsWithOperation(selected.value.?, request.grant, rows, document_batch, control, request.operation);
     }
 
     const point_catalog = @import("../metadata/managed_table_birth.zig");
@@ -15052,23 +15068,8 @@ pub const DataServer = struct {
             self.managed_file_next_at_ns = now +| 250 * std.time.ns_per_ms;
     }
 
-    const CohortScratch = struct {
-        path: []u8,
-
-        fn init(a: std.mem.Allocator, io: std.Io, root: []const u8) !CohortScratch {
-            var nonce: [16]u8 = undefined;
-            try io.randomSecure(&nonce);
-            const path = try std.fmt.allocPrint(a, "{s}/.cohort-transfer-{x}", .{ root, &nonce });
-            errdefer a.free(path);
-            try std.Io.Dir.cwd().createDir(io, path, .fromMode(0o700));
-            return .{ .path = path };
-        }
-
-        fn deinit(self: CohortScratch, a: std.mem.Allocator, io: std.Io) void {
-            std.Io.Dir.cwd().deleteTree(io, self.path) catch {};
-            a.free(self.path);
-        }
-    };
+    const checkpoint_artifact = @import("managed_checkpoint_artifact.zig");
+    const CohortScratch = checkpoint_artifact.Scratch;
 
     fn runManagedCheckpointDonor(self: *DataServer) !void {
         const ranges = self.managed_raft_ranges orelse return;
@@ -15101,22 +15102,9 @@ pub const DataServer = struct {
             .{ .metadata = .{ .term = cut.term, .index = cut.index, .conf_state = .{ .voters = @constCast(voters) } }, .leader_term = donor.key.term },
             &self.background_jobs_shutdown,
         );
-        const stage = try CohortScratch.init(self.alloc, io, self.write_source.replica_root_dir);
-        defer stage.deinit(self.alloc, io);
-        const primary_path = try std.fs.path.join(self.alloc, &.{ stage.path, "primary.afe" });
-        defer self.alloc.free(primary_path);
-        var materialized = try donor.capture.materialize(self.alloc, io, keys.operator_secret, primary_path, transfer);
-        defer materialized.deinit(self.alloc, io);
-        const checkpoint = @import("storage/managed_apply_snapshot.zig");
-        var ring: @import("antfly_local_sources").common_secret_keyring.Keyring = .{ .alloc = self.alloc, .io = io, .path = resolved.keyring_path };
-        const authority: checkpoint.Authority = .{ .scope = resolved.scope, .provider = ring.provider() };
-        var files = try authority.openCohortFiles(self.alloc, io, donor.capture.cut, materialized.sealed_manifest, materialized.projection.path, primary_path);
-        defer files.deinit(io);
-        const offer = try store.publishCohortCheckpoint(self.alloc, .{
-            .io = io,
-            .files = files,
-            .sealed_manifest = materialized.sealed_manifest,
-        }, donor.key.term, voters, server.cfg.max_managed_checkpoint_bytes, server.cfg.max_request_bytes, context);
+        var prepared = try checkpoint_artifact.Prepared.init(self.alloc, io, self.write_source.replica_root_dir, &donor.capture, keys.operator_secret, transfer);
+        defer prepared.deinit(self.alloc);
+        const offer = try store.publishCohortCheckpoint(self.alloc, prepared.payload, donor.key.term, voters, server.cfg.max_managed_checkpoint_bytes, server.cfg.max_request_bytes, context);
         try context.ensureActive();
         try ranges.announceDonorCheckpoint(&donor, offer);
     }
@@ -15242,28 +15230,13 @@ pub const DataServer = struct {
         var resolved = try self.snapshot_key_registry.resolve(self.alloc, io, .{ .bytes = plan.primary_policy }, plan.group);
         defer resolved.deinit(self.alloc);
         const transfer: policy.SnapshotKeyring = .{ .scope = resolved.scope, .keyring_path = resolved.keyring_path };
-        const stage = try CohortScratch.init(self.alloc, io, self.write_source.replica_root_dir);
-        defer stage.deinit(self.alloc, io);
-        const primary_path = try std.fs.path.join(self.alloc, &.{ stage.path, "primary.afe" });
-        defer self.alloc.free(primary_path);
-        var materialized = try capture.materialize(self.alloc, io, keys.operator_secret, primary_path, transfer);
-        defer materialized.deinit(self.alloc, io);
-        const checkpoint = @import("storage/managed_apply_snapshot.zig");
-        var ring: @import("antfly_local_sources").common_secret_keyring.Keyring = .{ .alloc = self.alloc, .io = io, .path = resolved.keyring_path };
-        const authority: checkpoint.Authority = .{ .scope = resolved.scope, .provider = ring.provider() };
-        var files = try authority.openCohortFiles(self.alloc, io, capture.cut, materialized.sealed_manifest, materialized.projection.path, primary_path);
-        defer files.deinit(io);
         const wal = &source.mount.host.replica.wal;
-        const payload_store = antfly.raft.storage.snapshot_payload_store;
-        const receipt = try payload_store.writeArtifact(self.alloc, io, wal.layout.snapshot_dir, capture.cut.index, capture.cut.term, checkpoint.CohortPayload{
-            .io = io,
-            .files = files,
-            .sealed_manifest = materialized.sealed_manifest,
-        }, wal.snapshot_keyring orelse return error.ManagedApplySnapshotProtectionRequired);
-        errdefer payload_store.delete(self.alloc, io, wal.layout.snapshot_dir, receipt.identity.index, receipt.identity.term);
+        const staged = try checkpoint_artifact.Staged.write(self.alloc, io, self.write_source.replica_root_dir, &capture, keys.operator_secret, transfer, wal.layout.snapshot_dir, wal.snapshot_keyring);
+        errdefer staged.discard(self.alloc, io, wal.layout.snapshot_dir);
         try context.ensureActive();
         try self.probeCompactionVoters(transport, source, context);
-        try ranges.beginLocalCompaction(source, files.manifest, receipt);
+        try context.ensureActive();
+        try ranges.beginLocalCompaction(source, staged.manifest, staged.payload.receipt);
     }
 
     fn runManagedCheckpointRecipient(self: *DataServer) !void {
@@ -19771,12 +19744,15 @@ pub const DataServer = struct {
         defer self.data_raft_mutex.unlock();
         const raft = self.data_raft orelse return;
         try raft.host.http_host.host.registerProgressWake(.{ .ptr = wake.ptr, .notify_fn = wake.notify_fn });
+        errdefer raft.host.http_host.host.releaseProgressWake();
+        if (self.managed_raft_ranges) |ranges| try ranges.progress.acquire(wake);
     }
 
     fn releaseRaftProgressOwner(ptr: *anyopaque) void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         lockAtomic(&self.data_raft_mutex);
         defer self.data_raft_mutex.unlock();
+        if (self.managed_raft_ranges) |ranges| ranges.progress.release();
         if (self.data_raft) |raft| raft.host.http_host.host.releaseProgressWake();
     }
 

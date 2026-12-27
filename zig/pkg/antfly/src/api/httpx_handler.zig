@@ -2032,6 +2032,16 @@ pub const AntflyApiHandler = struct {
         return textResponse(ctx, 503, message);
     }
 
+    fn managedBatchOutcomeUnknown(ctx: *httpx.Context) !httpx.Response {
+        const wire = metadata_http_routes.Routes;
+        try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_unknown);
+        return ctx.status(409).json(.{
+            .code = "managed_batch_outcome_unknown",
+            .retryable = false,
+            .@"error" = "managed batch outcome unknown; reconcile before replay",
+        });
+    }
+
     fn metadataMutationOutcomeUnknownResponse(ctx: *httpx.Context) !httpx.Response {
         try ctx.setHeader(
             metadata_http_routes.Routes.raft_mutation_outcome_header,
@@ -6104,12 +6114,13 @@ pub const AntflyApiHandler = struct {
         var identity = self.api_server.authenticateInternalServiceRequest(credential) catch return unauthorizedResponse(ctx);
         defer identity.deinit(self.api_server.alloc);
         if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
-        const budget_ms = if (write) operations.writeIngressBudget(ctx.header(operations.write_remaining_ms_header)) catch {
+        const start_ns = platform_time.monotonicNs();
+        const budget = if (write) operations.IngressBudget.parse(ctx.header(operations.write_remaining_ms_header), ctx.header(operations.write_observation_ms_header)) catch {
             const wire = metadata_http_routes.Routes;
             try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_not_proposed);
             return textResponse(ctx, 400, "invalid managed write budget");
-        } else operations.read_timeout_ms;
-        @import("../request_deadline.zig").tighten(ctx, budget_ms);
+        } else {};
+        @import("../request_deadline.zig").tighten(ctx, if (write) budget.observation_ms else operations.read_timeout_ms);
         try ctx.setHeader("Cache-Control", "no-store");
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "managed point request required");
         const limit = if (write) operations.max_write_request_bytes else operations.max_request_bytes;
@@ -6118,7 +6129,11 @@ pub const AntflyApiHandler = struct {
         if (write) {
             const wire = metadata_http_routes.Routes;
             try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_unknown);
-            const receipt = operations.executeWrite(self.api_server.cfg.managed_point_write, ctx.allocator, body, context) catch |err| {
+            const control = operations.WriteControl.fromIngress(context, start_ns, budget) catch |err| {
+                try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_not_proposed);
+                return managedPointFailure(ctx, err);
+            };
+            const receipt = operations.executeWrite(self.api_server.cfg.managed_point_write, ctx.allocator, body, control) catch |err| {
                 const outcome = switch (err) {
                     error.VersionConflict, error.UniqueConstraintViolation, error.ManagedOperationIdConflict, error.ManagedOperationIdExpired, error.ManagedPrivateValueTooLarge => wire.raft_mutation_outcome_committed,
                     error.ManagedWriteOutcomeUnknown, error.RuntimeBoundaryFailure => wire.raft_mutation_outcome_unknown,
@@ -14243,7 +14258,7 @@ pub const AntflyApiHandler = struct {
         if (body.len > ops.max_write_request_bytes) return jsonErrorResponse(ctx, 413, "managed document batch exceeds byte limit");
         const committed = self.api_server.writeManagedDocumentBatch(a, principal, target, rows[0..next], operationContext(ctx, identity.*), route_budget) catch |err| switch (err) {
             error.Forbidden, error.RowPolicyAuthenticationRequired, error.ApiKeyExpired, error.ApiKeyNotFound, error.UserNotFound => return jsonErrorResponse(ctx, 403, "managed document write denied"),
-            error.ManagedWriteOutcomeUnknown => return jsonErrorResponse(ctx, 409, "managed batch outcome unknown; reconcile before replay"),
+            error.ManagedWriteOutcomeUnknown => return managedBatchOutcomeUnknown(ctx),
             error.CatalogGenerationChanged, error.RowPolicyCatalogChanged => return jsonErrorResponse(ctx, 409, "managed document routing changed"),
             error.InvalidCatalogMutation => return jsonErrorResponse(ctx, 400, "invalid managed document batch"),
             error.ManagedBatchCrossesRanges => return jsonErrorResponse(ctx, 400, "managed document batch must address one range"),
@@ -33358,6 +33373,26 @@ test "managed cohort attestation requires a service credential" {
     try std.testing.expectEqual(@as(usize, 2), fixture.calls);
 }
 
+test "managed point ambiguous writes require reconciliation and disallow blind retries" {
+    const a = std.testing.allocator;
+    const wire = metadata_http_routes.Routes;
+    var request = try httpx.Request.init(a, .POST, "/tables/records/batch");
+    defer request.deinit();
+    var ctx = httpx.Context.init(a, std.testing.io, &request);
+    defer ctx.deinit();
+    var response = try AntflyApiHandler.managedBatchOutcomeUnknown(&ctx);
+    defer response.deinit();
+    try std.testing.expectEqual(@as(u16, 409), response.status.code);
+    try std.testing.expectEqualStrings(wire.raft_mutation_outcome_unknown, response.headers.get(wire.raft_mutation_outcome_header).?);
+    try std.testing.expect(response.headers.get(http_common.metadata_mutation_not_admitted_header) == null);
+    try std.testing.expect(response.headers.get("Retry-After") == null);
+    const Reply = struct { code: []const u8, retryable: bool, @"error": []const u8 };
+    const parsed = try std.json.parseFromSlice(Reply, a, response.body.?, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("managed_batch_outcome_unknown", parsed.value.code);
+    try std.testing.expect(!parsed.value.retryable);
+}
+
 test "managed point read requires a service credential and forwards the scoped grant" {
     const a = std.testing.allocator;
     const operations = @import("managed_point_operations.zig");
@@ -33377,10 +33412,11 @@ test "managed point read requires a service credential and forwards the scoped g
             const row: operations.Row = .{ .json = "{}", .private_value = if (input.decrypt) "\x00\xff" else null };
             return try row.encode(alloc);
         }
-        fn write(raw: *anyopaque, _: std.mem.Allocator, input: operations.WriteRequest, rows: []const @import("../data/managed_row_log.zig").Row, _: operation_contract.RequestContext) !operations.WriteReceipt {
+        fn write(raw: *anyopaque, _: std.mem.Allocator, input: operations.WriteRequest, rows: []const @import("../data/managed_row_log.zig").Row, control: operations.WriteControl) !operations.WriteReceipt {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.writes += 1;
             if (input.rows != null) {
+                try std.testing.expect(control.admission.deadline_ns.? < control.observation.deadline_ns.?);
                 try std.testing.expectEqual(@as(usize, 2), rows.len);
                 try std.testing.expectEqualStrings("\xff", rows[0].key);
                 try std.testing.expectEqualStrings("{}", rows[0].json.?);
@@ -33526,6 +33562,8 @@ test "managed point read requires a service credential and forwards the scoped g
         var request = try httpx.Request.init(a, .POST, operations.write_path);
         defer request.deinit();
         try request.headers.set(internal_service_auth.header_name, token);
+        try request.headers.set(operations.write_remaining_ms_header, "1000");
+        try request.headers.set(operations.write_observation_ms_header, "4000");
         request.body = body;
         var ctx = httpx.Context.init(a, std.testing.io, &request);
         defer ctx.deinit();
@@ -33555,7 +33593,7 @@ test "managed point read requires a service credential and forwards the scoped g
     try std.testing.expectEqual(cases.len, fixture.writes);
     const omitted_mutation = try std.json.Stringify.valueAlloc(a, .{ .lookup = write_input.lookup, .expected = write_input.expected, .grant = "writer" }, .{});
     defer a.free(omitted_mutation);
-    try std.testing.expectError(error.InvalidCatalogMutation, operations.executeWrite(null, a, omitted_mutation, .{}));
+    try std.testing.expectError(error.InvalidCatalogMutation, operations.executeWrite(null, a, omitted_mutation, .shared(.{})));
 }
 
 test "publication receipt admission requires budgets on every registered group operation" {

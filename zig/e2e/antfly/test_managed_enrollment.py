@@ -59,6 +59,7 @@ from test_backup_restore import (
     BACKUP_CONNECTION,
     ThreeByThreeBackupCluster,
     _quepaxa_backend,
+    _raft_counter,
 )
 from test_managed_raft_upgrade import record_traffic
 from test_post_quantum_ingress import (
@@ -66,6 +67,103 @@ from test_post_quantum_ingress import (
     _require_tls_support,
     _tls_certificate,
 )
+
+
+def _submit_document_batch(send, *, timeout_s):
+    # This fixture talks directly to the gateway. Only its explicit
+    # pre-admission 503 can be retried. requests.Response is falsey for
+    # *all* HTTP errors, including the gateway's unknown-outcome 409.
+    return wait_until(
+        send,
+        ready_when=lambda reply: reply is not None and reply.status_code != 503,
+        timeout_s=timeout_s,
+        interval_s=0.25,
+    )
+
+
+def test_managed_document_batch_never_retries_an_ambiguous_reply():
+    for status in (400, 403, 409, 500, 504):
+        reply = requests.Response()
+        reply.status_code = status
+        once = iter([reply])
+        assert _submit_document_batch(lambda: next(once), timeout_s=1) is reply
+    refused, accepted = requests.Response(), requests.Response()
+    refused.status_code, accepted.status_code = 503, 201
+    consecutive = iter([refused, accepted])
+    assert _submit_document_batch(lambda: next(consecutive), timeout_s=5) is accepted
+
+
+_CHECKPOINT_ENTRIES = 4096
+_CHECKPOINT_WRITES = _CHECKPOINT_ENTRIES + 64
+
+
+class _CheckpointDocumentReceipts:
+    """Keep lost replies in the cold recovery proof without replaying a write.
+
+    Only the fixture's fresh, single-writer keys can be reconciled by comparing
+    the complete document. A match would not identify a general client request.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._confirmed = set()
+        self._unknown = set()
+
+    def observe(self, key, response):
+        if response.status_code == 201:
+            assert response.json()["inserted"] == 1, key
+            destination = self._confirmed
+        else:
+            assert response.status_code == 409, (key, response.text)
+            assert (
+                response.headers.get("X-Antfly-Raft-Mutation-Outcome") == "unknown-v1"
+            ), key
+            outcome = response.json()
+            assert outcome["code"] == "managed_batch_outcome_unknown", key
+            assert outcome["retryable"] is False, key
+            destination = self._unknown
+        with self._lock:
+            assert key not in self._confirmed and key not in self._unknown, key
+            destination.add(key)
+
+    def verification_keys(self, sample):
+        # All writer lanes have joined. Keep a full checkpoint's worth of
+        # acknowledgements and prove every unconfirmed row after restart.
+        assert len(self._confirmed) >= _CHECKPOINT_ENTRIES, len(self._confirmed)
+        assert len(self._confirmed) + len(self._unknown) == _CHECKPOINT_WRITES
+        return tuple(dict.fromkeys((*sample, *sorted(self._unknown))))
+
+
+def test_checkpoint_document_reconciles_only_explicit_unknowns_after_restart():
+    receipts = _CheckpointDocumentReceipts()
+    ack = requests.Response()
+    ack.status_code = 201
+    ack._content = b'{"inserted":1}'
+    pending = requests.Response()
+    pending.status_code = 409
+    pending._content = b'{"code":"managed_batch_outcome_unknown","retryable":false}'
+    with pytest.raises(AssertionError):
+        receipts.observe("lost", pending)
+    pending.headers["X-Antfly-Raft-Mutation-Outcome"] = "unknown-v1"
+    once = iter([pending])
+    receipts.observe("lost", _submit_document_batch(lambda: next(once), timeout_s=1))
+    with pytest.raises(AssertionError):
+        receipts.observe("lost", ack)
+    with pytest.raises(AssertionError):
+        receipts.verification_keys(("first",))
+    receipts.observe("last", pending)
+    for i in range(_CHECKPOINT_WRITES - 2):
+        receipts.observe(str(i), ack)
+    assert receipts.verification_keys(("0", "last")) == ("0", "last", "lost")
+    for status, code, retryable in [
+        (504, "managed_batch_outcome_unknown", False),
+        (409, "conflict", False),
+        (409, "managed_batch_outcome_unknown", True),
+    ]:
+        pending.status_code = status
+        pending._content = json.dumps({"code": code, "retryable": retryable}).encode()
+        with pytest.raises(AssertionError):
+            receipts.observe("unexpected", pending)
 
 
 def _connect_after_publication(connect, *args):
@@ -632,6 +730,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         previous_data_package=None,
         native_backup=False,
         pgwire_retained_bytes=None,
+        data_health=False,
     ):
         self.pgwire_retained_bytes = pgwire_retained_bytes
         self.previous_metadata_package = previous_metadata_package
@@ -640,7 +739,11 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         # Native primary data voters use their own election and mount proofs.
         # Vary the catalog engine independently of those data voters.
         super().__init__(
-            binary, root_parent=root_parent, backend=backend, data_backend="raft"
+            binary,
+            root_parent=root_parent,
+            backend=backend,
+            data_backend="raft",
+            data_health=data_health,
         )
 
     def _write_config(self):
@@ -1402,9 +1505,19 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
     ) -> tuple[Path, int, tuple[str, ...]]:
         # Production retains 4,096 applied entries. Include one full batch
         # of the 64-entry durable applied watermark.
-        count = 4096 + 64
+        count = _CHECKPOINT_WRITES
         donor = self.checkpoint_data_leader(group)
         replica_index = donor - 4
+
+        # There is one managed group in this cluster. The payload path is
+        # visible before the last voter probe and WAL commit. Require a new
+        # completion on its donor before losing the process or moving a voter.
+        def completions(voter):
+            return _raft_counter(
+                self, requests, voter - 4, "managed_checkpoint_compactions"
+            )
+
+        initial = {voter: completions(voter) for voter in range(4, 7)}
         saved_voters = {}
         if exercise_transfer:
             for voter in range(4, 7):
@@ -1430,12 +1543,14 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                     / f"data-{voter}-replicas/group-{group}/node-{voter}/snapshots"
                 )
                 for path in sorted(snapshots.glob("state-*-*.snap")):
-                    if int(path.stem.split("-")[1]) >= 4096:
+                    if int(path.stem.split("-")[1]) >= _CHECKPOINT_ENTRIES:
                         artifacts[voter] = path
             if not artifacts:
                 return None
             leader = self.checkpoint_data_leader(group)
-            return (leader, artifacts[leader]) if leader in artifacts else None
+            if leader not in artifacts or completions(leader) <= initial[leader]:
+                return None
+            return leader, artifacts[leader]
 
         published_cut = wait_until(published, timeout_s=120, interval_s=0.5)
         assert published_cut is not None, self.debug_logs()
@@ -1535,10 +1650,6 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 private_row["patient"] = {"ward": 14, "diagnosis": diagnosis}
             rows = {"inserts": {"visit-a": private_row}}
 
-            def put():
-                response = session.post(batch, json=rows, timeout=5)
-                return None if response.status_code == 503 else response
-
             assert session.get(document, timeout=5).status_code == 403
             assert session.post(batch, json=rows, timeout=5).status_code == 403
             for destination in memberships:
@@ -1566,7 +1677,9 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                     for _, traffic in self.point_proxies.values()
                     for _, _, status, body in traffic
                 )
-            written = wait_until(put, timeout_s=20, interval_s=0.25)
+            written = _submit_document_batch(
+                lambda: session.post(batch, json=rows, timeout=5), timeout_s=20
+            )
             assert written is not None, self.debug_logs()
             assert written.status_code == 201, written.text
             assert written.json()["inserted"] == 1
@@ -1773,6 +1886,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 group = int(activation_request["data_group"])
                 checkpoint_audit = None
                 if checkpoint_compaction:
+                    receipts = _CheckpointDocumentReceipts()
 
                     @contextmanager
                     def open_writer(replica_index):
@@ -1783,18 +1897,18 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                             writer.auth = (reader, password)
 
                             def write_row(key):
-                                def write():
-                                    result = writer.post(
+                                response = _submit_document_batch(
+                                    lambda: writer.post(
                                         donor_batch,
                                         json={"inserts": {key: private_row}},
                                         timeout=15,
-                                    )
-                                    return None if result.status_code == 503 else result
-
-                                response = wait_until(
-                                    write, timeout_s=30, interval_s=0.25
+                                    ),
+                                    timeout_s=30,
                                 )
                                 assert response is not None, (key, self.debug_logs())
+                                if key.startswith("checkpoint-compaction-"):
+                                    receipts.observe(key, response)
+                                    return
                                 assert response.status_code == 201, (key, response.text)
                                 assert response.json()["inserted"] == 1, key
 
@@ -1805,6 +1919,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                         open_writer,
                         exercise_transfer=checkpoint_compaction == "transfer",
                     )
+                    later_keys = receipts.verification_keys(later_keys)
                     if checkpoint_compaction == "local":
                         route = self.catalog_read(
                             {
@@ -1845,18 +1960,13 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
 
                         offset = self.cohort_tls_log.stat().st_size
 
-                        def write_after_failover():
-                            response = session.post(
+                        written_after_failover = _submit_document_batch(
+                            lambda: session.post(
                                 replacement,
                                 json={"inserts": {"checkpoint-failover": private_row}},
                                 timeout=5,
-                            )
-                            return None if response.status_code == 503 else response
-
-                        written_after_failover = wait_until(
-                            write_after_failover,
+                            ),
                             timeout_s=30,
-                            ready_when=lambda response: response is not None,
                         )
                         assert written_after_failover is not None, self.debug_logs()
                         assert written_after_failover.status_code == 201, (
@@ -2177,6 +2287,7 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
             str(binary),
             root_parent=tmp_path,
             **getattr(request, "param", {}),
+            data_health=bool(callspec and callspec.params.get("checkpoint_compaction")),
             previous_metadata_package=previous_package,
             previous_data_package=previous_package if mixed_relational else None,
             native_backup=getattr(request.node, "originalname", request.node.name)

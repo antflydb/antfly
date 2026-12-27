@@ -34,25 +34,108 @@ pub const max_response_bytes = 512 * 1024;
 /// read timeout on quorum replication. A voter also honors tighter ingress
 /// deadlines. Only a definitely unsubmitted write can probe another voter.
 pub const write_remaining_ms_header = "X-Antfly-Managed-Write-Remaining-Ms";
+pub const write_observation_ms_header = "X-Antfly-Managed-Write-Observe-Ms";
 pub const exchange_timeout_ms: u32 = 3000;
+pub const max_observation_ms: u32 = exchange_timeout_ms * 2;
+pub const max_write_reply_reserve_ms: u32 = 100;
 pub const read_timeout_ms: u32 = 1000;
 
 pub fn writeVoterBudget(client_ms: u32) !u32 {
     if (client_ms <= 1) return error.DeadlineExceeded;
-    const reserve = std.math.clamp(client_ms / 20, 1, 100);
+    const reserve = std.math.clamp(client_ms / 20, 1, max_write_reply_reserve_ms);
     return @min(exchange_timeout_ms, client_ms - reserve);
 }
 
+/// A voter can already have accepted the command when a response stalls.
+/// Keep the admission cutoff for all attempts. Only an outstanding HTTP
+/// exchange may consume the extra time, and never beyond caller cancellation
+/// or the original caller deadline.
+pub const WriteBudget = struct {
+    voter_ms: u32,
+    response_ms: u32,
+
+    pub fn observationMs(self: WriteBudget) u32 {
+        const reserve = std.math.clamp(self.response_ms / 20, 1, max_write_reply_reserve_ms);
+        return self.response_ms - reserve;
+    }
+
+    pub fn init(admission_ms: u32, caller_ms: ?u32) !WriteBudget {
+        const limit = caller_ms orelse std.math.maxInt(u32);
+        const available = @min(admission_ms, limit, exchange_timeout_ms);
+        return .{
+            .voter_ms = try writeVoterBudget(available),
+            .response_ms = @min(available + exchange_timeout_ms, limit),
+        };
+    }
+};
+
 pub fn writeIngressBudget(header: ?[]const u8) !u32 {
-    const raw = header orelse return exchange_timeout_ms;
+    return parseBudget(header orelse return exchange_timeout_ms, exchange_timeout_ms);
+}
+
+fn parseBudget(raw: []const u8, maximum: u32) !u32 {
     if (raw.len == 0 or raw.len > 10) return error.InvalidWriteBudget;
     for (raw) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidWriteBudget;
     const budget = std.fmt.parseUnsigned(u32, raw, 10) catch return error.InvalidWriteBudget;
-    if (budget == 0 or budget > exchange_timeout_ms) return error.InvalidWriteBudget;
+    if (budget == 0 or budget > maximum) return error.InvalidWriteBudget;
     return budget;
 }
 
+/// Only the original admission budget can authorize submission. Once the
+/// proposal has an index, a voter may observe it up to the second cutoff.
+pub const IngressBudget = struct {
+    admission_ms: u32,
+    observation_ms: u32,
+
+    pub fn parse(admission: ?[]const u8, observation: ?[]const u8) !IngressBudget {
+        const limit = try writeIngressBudget(admission);
+        const wait = if (observation) |raw| try parseBudget(raw, limit + exchange_timeout_ms) else limit;
+        if (wait < limit) return error.InvalidWriteBudget;
+        return .{ .admission_ms = limit, .observation_ms = wait };
+    }
+};
+
+pub const WriteControl = struct {
+    admission: Context,
+    observation: Context,
+
+    pub fn shared(context: Context) WriteControl {
+        return .{ .admission = context, .observation = context };
+    }
+
+    pub fn fromIngress(context: Context, start_ns: u64, budget: IngressBudget) !WriteControl {
+        var observation = try context.platformDeadline();
+        observation.deadline_ns = @min(observation.deadline_ns orelse std.math.maxInt(u64), start_ns +| @as(u64, budget.observation_ms) * std.time.ns_per_ms);
+        var admission = observation;
+        admission.deadline_ns = @min(observation.deadline_ns.?, start_ns +| @as(u64, budget.admission_ms) * std.time.ns_per_ms);
+        try admission.ensureActive();
+        return .{ .admission = admission, .observation = observation };
+    }
+};
+
 test "managed point write budget is shared from gateway through admission and quorum observation" {
+    try std.testing.expectEqual(WriteBudget{ .voter_ms = 2900, .response_ms = 6000 }, try WriteBudget.init(3000, null));
+    try std.testing.expectEqual(WriteBudget{ .voter_ms = 2900, .response_ms = 3456 }, try WriteBudget.init(3000, 3456));
+    try std.testing.expectEqual(WriteBudget{ .voter_ms = 713, .response_ms = 750 }, try WriteBudget.init(3000, 750));
+    try std.testing.expectEqual(WriteBudget{ .voter_ms = 475, .response_ms = 3500 }, try WriteBudget.init(500, 5900));
+    try std.testing.expectError(error.DeadlineExceeded, WriteBudget.init(3000, 1));
+    const extended = try WriteBudget.init(3000, null);
+    try std.testing.expectEqual(5900, extended.observationMs());
+    const bounded = try WriteBudget.init(3000, 750);
+    try std.testing.expectEqual(bounded.voter_ms, bounded.observationMs());
+    try std.testing.expectEqual(IngressBudget{ .admission_ms = 2900, .observation_ms = 2900 }, try IngressBudget.parse("2900", null));
+    const budget = try IngressBudget.parse("2900", "5900");
+    try std.testing.expectError(error.InvalidWriteBudget, IngressBudget.parse("2900", "5901"));
+    try std.testing.expectError(error.InvalidWriteBudget, IngressBudget.parse("2900", "2899"));
+    const now = @import("antfly_platform").time.monotonicNs();
+    const earlier = now + 1000 * std.time.ns_per_ms;
+    const tight = try WriteControl.fromIngress(.{ .deadline_ns = earlier }, now, budget);
+    try std.testing.expectEqual(earlier, tight.admission.deadline_ns.?);
+    try std.testing.expectEqual(earlier, tight.observation.deadline_ns.?);
+    const later = now + 5000 * std.time.ns_per_ms;
+    const split = try WriteControl.fromIngress(.{ .deadline_ns = later }, now, budget);
+    try std.testing.expectEqual(now + 2900 * std.time.ns_per_ms, split.admission.deadline_ns.?);
+    try std.testing.expectEqual(later, split.observation.deadline_ns.?);
     try std.testing.expectEqual(exchange_timeout_ms, try writeIngressBudget(null));
     try std.testing.expectEqual(@as(u32, 2900), try writeVoterBudget(3000));
     try std.testing.expectEqual(@as(u32, 713), try writeVoterBudget(750));
@@ -165,7 +248,7 @@ test "managed point scratch wipes escaped values and incomplete grants" {
     }
     try std.testing.expect(std.mem.allEqual(u8, &bytes, 0));
     const truncated = "{\"grant\":\"private\\u002dmarker\",";
-    try std.testing.expectError(error.InvalidCatalogMutation, executeWrite(null, pool.allocator(), truncated, .{}));
+    try std.testing.expectError(error.InvalidCatalogMutation, executeWrite(null, pool.allocator(), truncated, .shared(.{})));
     try std.testing.expect(std.mem.allEqual(u8, &bytes, 0));
     try std.testing.expectError(error.InvalidCatalogMutation, execute(null, pool.allocator(), truncated, .{}));
     try std.testing.expect(std.mem.allEqual(u8, &bytes, 0));
@@ -248,17 +331,28 @@ pub const WriteReceipt = struct {
             .committed => |value| value,
             else => return error.ManagedWriteOutcomeUnknown,
         };
-        if (committed.term == 0 or committed.index == 0) return error.ManagedWriteOutcomeUnknown;
+        // An operation id can expire or collide without revealing the
+        // outcome of the original submission. Only the live command's own
+        // applied position can report those two errors as its result.
+        return switch (committed.outcome) {
+            .operation_id_conflict, .operation_id_expired => error.ManagedWriteOutcomeUnknown,
+            else => fromApplied(committed.term, committed.index, committed.outcome, .identified),
+        };
+    }
+
+    pub fn fromApplied(term: u64, index: u64, outcome: row_log.Outcome, kind: enum { batch, identified }) !WriteReceipt {
+        if (term == 0 or index == 0) return error.ManagedWriteOutcomeUnknown;
         return .{
-            .term = committed.term,
-            .index = committed.index,
-            .rows_affected = switch (committed.outcome) {
-                .applied => 1,
+            .term = term,
+            .index = index,
+            .rows_affected = switch (outcome) {
+                .applied => if (kind == .identified) 1 else null,
                 .no_match => 0,
                 .duplicate_key => return error.UniqueConstraintViolation,
                 .version_conflict => return error.VersionConflict,
                 .value_too_large => return error.ManagedPrivateValueTooLarge,
-                .operation_id_conflict, .operation_id_expired => return error.ManagedWriteOutcomeUnknown,
+                .operation_id_conflict => return error.ManagedOperationIdConflict,
+                .operation_id_expired => return error.ManagedOperationIdExpired,
             },
         };
     }
@@ -271,12 +365,12 @@ pub const WriteReceipt = struct {
 
 pub const WritePort = struct {
     ptr: *anyopaque,
-    write_fn: *const fn (*anyopaque, std.mem.Allocator, WriteRequest, []const row_log.Row, Context) anyerror!WriteReceipt,
+    write_fn: *const fn (*anyopaque, std.mem.Allocator, WriteRequest, []const row_log.Row, WriteControl) anyerror!WriteReceipt,
     boundary_dispatch: Boundary.Dispatch = Boundary.local_dispatch,
     const VTable = struct { write: @FieldType(WritePort, "write_fn") };
     const Boundary = local.runtime_callback_abi.Boundary(VTable);
 
-    fn write(self: WritePort, a: std.mem.Allocator, request: WriteRequest, rows: []const row_log.Row, context: Context) !WriteReceipt {
+    fn write(self: WritePort, a: std.mem.Allocator, request: WriteRequest, rows: []const row_log.Row, context: WriteControl) !WriteReceipt {
         return Boundary.call("write", self.boundary_dispatch, self.write_fn, .{ self.ptr, a, request, rows, context });
     }
 };
@@ -291,7 +385,7 @@ fn validateBinding(lookup: birth.PointRouteRequest, expected: Binding, grant: []
     _ = try lookup.key(&key);
 }
 
-pub fn executeWrite(port: ?WritePort, a: std.mem.Allocator, body: []const u8, context: Context) !WriteReceipt {
+pub fn executeWrite(port: ?WritePort, a: std.mem.Allocator, body: []const u8, context: WriteControl) !WriteReceipt {
     if (body.len == 0 or body.len > max_write_request_bytes) return error.InvalidCatalogMutation;
     var scratch = sensitiveScratch(a);
     var request = std.json.parseFromSlice(WriteRequest, scratch.allocator(), body, .{ .allocate = .alloc_always }) catch |err| switch (err) {
@@ -331,7 +425,7 @@ pub fn executeWrite(port: ?WritePort, a: std.mem.Allocator, body: []const u8, co
             out.* = .{ .key = key, .json = mutation.json };
         }
         if (!std.mem.eql(u8, rows[0].key, anchor)) return error.InvalidCatalogMutation;
-        try context.ensureActive();
+        try context.admission.ensureActive();
         return write.write(a, input, rows, context);
     }
     var row: row_log.Row = .{ .key = anchor, .json = null, .condition = input.condition };
@@ -360,7 +454,7 @@ pub fn executeWrite(port: ?WritePort, a: std.mem.Allocator, body: []const u8, co
         .replace_private_columns => |version| if (version == 0 or row.json == null or row.private.len == 0) return error.InvalidCatalogMutation,
         .no_match_update, .no_match_delete => if (input.operation == null or row.json != null) return error.InvalidCatalogMutation,
     };
-    try context.ensureActive();
+    try context.admission.ensureActive();
     return write.write(a, input, &.{row}, context);
 }
 
@@ -423,6 +517,15 @@ test "managed write recovery requires the original committed decision" {
     try std.testing.expectError(error.VersionConflict, WriteReceipt.fromObservation(observed));
     observed.committed.outcome = .value_too_large;
     try std.testing.expectError(error.ManagedPrivateValueTooLarge, WriteReceipt.fromObservation(observed));
+    try std.testing.expect((try WriteReceipt.fromApplied(3, 15, .applied, .batch)).rows_affected == null);
+    try std.testing.expectError(error.ManagedWriteOutcomeUnknown, WriteReceipt.fromApplied(0, 15, .applied, .identified));
+    for ([_]row_log.Outcome{ .operation_id_conflict, .operation_id_expired }) |outcome| {
+        observed.committed.outcome = outcome;
+        try std.testing.expectError(error.ManagedWriteOutcomeUnknown, WriteReceipt.fromObservation(observed));
+        const live = if (outcome == .operation_id_conflict) error.ManagedOperationIdConflict else error.ManagedOperationIdExpired;
+        try std.testing.expectError(live, WriteReceipt.fromApplied(3, 15, outcome, .identified));
+    }
+    observed.committed.outcome = .applied;
     observed.committed.index = 0;
     try std.testing.expectError(error.ManagedWriteOutcomeUnknown, WriteReceipt.fromObservation(observed));
 }
