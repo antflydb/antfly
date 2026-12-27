@@ -892,6 +892,75 @@ def test_live_restart_gate_reconstructs_joint_and_stable_stages(handoff, count, 
             require_restart_ready(step | change, pin, **gate)
 
 
+@pytest.mark.parametrize("boundary", ["start", "scan", "recheck"])
+def test_restart_cancellation_rechecks_the_live_quorum_on_retry(
+    handoff, boundary, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from recovery import rolling
+
+    recovery, observed, _, check, _ = handoff
+    pin = recovery["rolling"]["primary"]
+    proof = observed["primary", "b"]["restart"]["transition"]
+    index = _handoff_key_index(pin)
+    step = check(1, {"primary": proof}, key_index=index)
+    original = deepcopy(step)
+    ready = pin["order"].copy()
+    events = ["start"]
+
+    def check_current():
+        if events[-1] == boundary:
+            raise InterruptedError("restart cancelled")
+
+    def scan(*args):
+        events.append("scan")
+        return []
+
+    def observe():
+        events.append("observe")
+        return dict(
+            membership_sha256=proof["membership_sha256"],
+            processes=proof["processes"],
+            ready=ready.copy(),
+            keyrings=pin["keyrings"],
+        )
+
+    def recheck(files):
+        events.append("recheck")
+        return True
+
+    monkeypatch.setattr(rolling, "current_generations", recheck)
+
+    def attempt():
+        return require_restart_ready(
+            step,
+            pin,
+            cluster="primary",
+            voter="b",
+            key_index=index,
+            restart_files=SimpleNamespace(check=scan),
+            observe=observe,
+            check_current=check_current,
+        )
+
+    with pytest.raises(InterruptedError, match="cancelled"):
+        attempt()
+    assert events[-1] == boundary
+    assert step == original
+
+    # The earlier quorum observation cannot be reused after cancellation.
+    boundary = None
+    ready.remove("d")
+    with pytest.raises(ValueError, match="live roster"):
+        attempt()
+    assert events[-2:] == ["scan", "observe"]
+    ready.append("d")
+    assert attempt()["ready"] == ready
+    assert events[-4:] == ["scan", "observe", "recheck", "recheck"]
+    assert step == original
+
+
 @pytest.mark.parametrize(
     "fault",
     [
@@ -1662,10 +1731,13 @@ def test_live_gate_reconciles_shared_transfer_roles_before_stop(backend, fault):
         "missing_commitment",
         "changed_during_observation",
         "changed_during_hash",
+        "ready_changed_during_recheck",
+        "plan_changed_during_recheck",
+        "peer_replaced_during_approval",
         "incomplete_sample",
     ],
 )
-def test_live_restart_gate_rechecks_peers_before_stop(fault, tmp_path):
+def test_live_restart_gate_rechecks_peers_before_stop(fault, tmp_path, monkeypatch):
     copies, uses = [], []
     for voter in ORDER:
         path = tmp_path / voter / "directory.key"
@@ -1717,7 +1789,11 @@ def test_live_restart_gate_rechecks_peers_before_stop(fault, tmp_path):
         restart_files=RestartFiles(tmp_path, [scope]),
         observe=lambda: deepcopy(live),
     )
-    assert require_restart_ready(step, pin, **gate) == live
+    receipt = require_restart_ready(step, pin, **(gate | {"observe": lambda: live}))
+    assert receipt == live
+    live["keyrings"]["c"].append("later")
+    assert "later" not in receipt["keyrings"]["c"]
+    live["keyrings"]["c"].pop()
     if fault == "peer":
         live["processes"]["a"] = "unexpected"
     elif fault == "ready":
@@ -1790,6 +1866,34 @@ def test_live_restart_gate_rechecks_peers_before_stop(fault, tmp_path):
             return pins
 
         gate["restart_files"].check = changed
+    elif fault == "peer_replaced_during_approval":
+        observed = False
+
+        def observe():
+            nonlocal observed
+            observed = True
+            return live
+
+        def refresh_approval():
+            if observed:
+                path = tmp_path / "c" / "directory.key"
+                replacement = tmp_path / "replacement"
+                replacement.write_bytes(path.read_bytes())
+                replacement.replace(path)
+
+        gate.update(observe=observe, check_current=refresh_approval)
+    elif fault.endswith("_during_recheck"):
+        from recovery import rolling
+
+        def refresh(files):
+            if fault == "ready_changed_during_recheck":
+                live["ready"].remove("c")
+            else:
+                pin["keyrings"]["c"].append("changed")
+            return True
+
+        gate["observe"] = lambda: live
+        monkeypatch.setattr(rolling, "current_generations", refresh)
     elif fault == "incomplete_sample":
         del live["keyrings"]
     with pytest.raises(ValueError):

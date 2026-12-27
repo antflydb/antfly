@@ -19,6 +19,7 @@ import json
 import os
 import re
 import stat
+from copy import deepcopy
 from itertools import chain
 
 from recovery.evidence import canonical_json_sha256 as digest
@@ -876,11 +877,15 @@ def prepare_restart(
     restart_files,
     prior_evidence=None,
     prior_data_receipt=None,
+    check_current=None,
 ):
     """Collect a live restart sample between the file audit and its final recheck.
 
     The first scan can hash large snapshots. Ask for process, readiness,
     membership and keyring observations only after that work finishes.
+    As for checkpoint publication, check_current must raise if the operator
+    cancelled the rollout or its approval expired. Retry from the verified
+    step with fresh file and quorum observations.
     """
     if (
         step["next_check"] != "before_restart"
@@ -917,7 +922,11 @@ def prepare_restart(
             stage["placement"]["generations"],
             step.get("mounted_data_prefixes"),
         )
+    if check_current is not None:
+        check_current()
     files = list(restart_files.check(cluster, step["expected_processes"], key_index))
+    if check_current is not None:
+        check_current()
     sample = observe()
     if (
         not isinstance(sample, dict)
@@ -930,6 +939,7 @@ def prepare_restart(
         or string_set(sample["ready"]) != string_set(step["required_ready"])
     ):
         raise ValueError("restart decision no longer matches the live roster")
+    observed = digest(sample)
     if placement:
         check_placement_sample(sample["placement_reports"], stage, floor)
     if data:
@@ -942,7 +952,6 @@ def prepare_restart(
             cluster, key_index, members, sources=files
         )
         data.sample(mounted, members)
-        sample = dict(sample, data_checkpoints=mounted)
     processes = sample["processes"]
     keyrings = sample["keyrings"]
     if (
@@ -955,22 +964,33 @@ def prepare_restart(
         )
     ):
         raise ValueError("live voter keyrings differ from restart plan")
+    if not current_generations(files):
+        raise ValueError("restart files changed during live observation")
+    if check_current is not None:
+        check_current()
+        # The operator may have refreshed mounts while checking its lease.
+        if not current_generations(files):
+            raise ValueError("restart files changed during approval")
+    # Keep the receipt independent of mutable controller caches, including
+    # nested process and keyring observations.
+    receipt = deepcopy(sample)
     # File inspection and controller callbacks can span a plan refresh.
-    # Keep the exact decision and its operator inputs pinned through both.
+    # Keep the exact decision, operator inputs and live roster pinned through
+    # the last blocking check, including the mounted checkpoint reads.
     if (
         digest(step) != decision
         or restart_inputs_digest(cluster, pin, digest(key_index))
         != step["restart_inputs_sha256"]
+        or digest(receipt) != observed
     ):
         raise ValueError("restart inputs changed during live observation")
-    if not current_generations(files):
-        raise ValueError("restart files changed during live observation")
     capture = None
     if data:
+        receipt["data_checkpoints"] = deepcopy(mounted)
         capture = RestartCheckpointCapture(
             data, voter, nonvoting=stage.get("nonvoting", ())
         )
-    return sample, capture
+    return receipt, capture
 
 
 def restart_keys(planned, key_index):

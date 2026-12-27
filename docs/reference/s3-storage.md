@@ -1451,6 +1451,15 @@ observation and returns the checked sample for the restart receipt.
 Stop the voter immediately after this check. A delayed restart needs a
 fresh check.
 
+Pass a `check_current` callback when the rollout has an approval deadline
+or can be cancelled. Raise an exception when the approval expires, the plan
+changes or the operator cancels. The gate calls it before hashing files,
+before sampling the live cluster and after checking file generations. It
+rechecks those generations after the last callback. On interruption, leave
+the voter running and retry from the verified checkpoint with a fresh
+observation. Serialize the stop with the operator's approval and cancellation
+handling so a withdrawn decision cannot be used after the gate returns.
+
 Pass the entire `voter_key_index` from
 the same verified checkpoint, including dependencies on other clusters.
 The step's `restart_inputs_sha256` binds the cluster name, approved rolling
