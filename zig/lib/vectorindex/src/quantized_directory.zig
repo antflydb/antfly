@@ -1302,6 +1302,8 @@ pub const VerifiedReader = struct {
     singleton_membership: enum { unknown, absent, members, projected } = .unknown,
     mapped_checksum_reads: bool = false,
     refill_evicted: bool = false,
+    selected_reads: bool = false,
+    adaptive_reads: bool = false,
     sample_refill: bool = false,
     hot: HotLeaves = .{},
     residency: if (@import("builtin").is_test) ?@import("passage_residency.zig").Budget else void = if (@import("builtin").is_test) null else {},
@@ -1860,6 +1862,61 @@ pub const VerifiedReader = struct {
     /// On a large, partly evicted index a filtered query can still touch dozens
     /// of nonadjacent leaves. A positional read per selected leaf avoids a
     /// separate synchronous fault for each 4 KiB page of a verified entry.
+    /// For tree traversal, estimate density from this request's previous
+    /// selections in the same aligned group. A second distinct posting in a
+    /// group enables a positional read. Never fetch unselected neighbors.
+    pub fn clusteredSelection(groups: *[4]std.atomic.Value(u64), index: usize) bool {
+        if (index >= max_slots) return false;
+        const group = index / 32;
+        const tag = @as(u64, group) << 32;
+        const bit = @as(u64, 1) << @intCast(index % 32);
+        const slot = &groups[group % groups.len];
+        var prev = slot.load(.monotonic);
+        while (true) {
+            const prior = if (prev >> 32 == group) prev & 0xffff_ffff else 0;
+            prev = slot.cmpxchgWeak(prev, tag | prior | bit, .monotonic, .monotonic) orelse
+                return (prior & ~bit) != 0;
+        }
+    }
+
+    /// Flat routing knows the selection density before issuing any reads.
+    /// Widen dense waves only. Never bridge a gap in the selection bitmap.
+    pub fn selectedSpan(maximum: usize, count: usize, selected: usize) usize {
+        if (count == 0 or selected < 2 or selected *| 8 < count) return @min(maximum, ordered_limit);
+        return maximum;
+    }
+
+    /// A tree traversal or late probe selects one leaf at a time. Reuse the
+    /// ordered-reader claims and process buffer cap without waiting behind
+    /// another owner. Read only cold, projection-free leaves. The caller
+    /// still obtains its view and validates the original mapped bytes.
+    pub fn readSelected(self: *VerifiedReader, alloc: Allocator, index: usize, mapping: anytype, io: std.Io) !usize {
+        return self.readSelectedWithProbe(alloc, index, mapping, io, mappedResident);
+    }
+
+    fn readSelectedWithProbe(self: *VerifiedReader, alloc: Allocator, index: usize, mapping: anytype, io: std.Io, comptime resident: fn ([]const u8) ?bool) !usize {
+        if (!self.selected_reads or index >= self.pending.len or !self.wantsOrderedRead(index)) return 0;
+        const loc = self.locationAt(index) orelse return error.InvalidQuantizedDirectory;
+        if (loc.len == 0 or loc.len > ordered_limit) return 0;
+        const data = self.reader.data;
+        const start = @intFromPtr(data.ptr);
+        const origin = @intFromPtr(mapping.bytes.ptr);
+        if (start < origin or start - origin > mapping.bytes.len or data.len > mapping.bytes.len - (start - origin)) return 0;
+        if (!self.pending[index].tryLock()) return 0;
+        defer {
+            self.pending[index].unlock();
+            self.notifyReaders(io);
+        }
+        const entry = data[@intCast(loc.offset)..][0..loc.len];
+        if (resident(entry) orelse true) return 0;
+        defer _ = buffers.fetchSub(1, .release);
+        if (buffers.fetchAdd(1, .acq_rel) >= 8) return 0;
+        const scratch = alloc.alloc(u8, loc.len) catch return 0;
+        defer alloc.free(scratch);
+        if (!try mapping.tryReadAllAt(scratch, start - origin + @as(usize, @intCast(loc.offset)))) return 0;
+        return loc.len;
+    }
+
     pub fn acceptsFlatPlan(count: usize, probes: usize, refill: bool) bool {
         if (count == 0 or probes < 2) return false;
         if (count <= probes *| 8) return true;
@@ -3496,6 +3553,76 @@ fn orderedTestSet() proto.RaBitQuantizedVectorSet {
         .centroid_dot_products = @constCast(&[_]f32{ 2.25, 2.5 }),
         .centroid_norm = 3.5,
     };
+}
+
+test "ordered posting single selected entry respects contention and still verifies corruption" {
+    const alloc = std.testing.allocator;
+    var writer = try Writer.init(alloc, 3, 2);
+    defer writer.deinit();
+    const set = orderedTestSet();
+    try writer.append(5, &set);
+    try writer.append(7, &set);
+    const encoded = try writer.build();
+    defer alloc.free(encoded);
+    var dir = try VerifiedReader.init(alloc, encoded);
+    defer dir.deinit();
+    dir.mapped_checksum_reads = true;
+    try dir.enableOrderedReads();
+    const loc = dir.entryLocation(7).?;
+    const Source = struct {
+        bytes: []const u8,
+        offset: usize,
+        len: usize,
+        calls: usize = 0,
+        fn cold(_: []const u8) ?bool {
+            return false;
+        }
+        fn warm(_: []const u8) ?bool {
+            return true;
+        }
+        fn tryReadAllAt(self: *@This(), out: []u8, start: usize) !bool {
+            try std.testing.expectEqual(self.offset, start);
+            try std.testing.expectEqual(self.len, out.len);
+            self.calls += 1;
+            if (self.calls == 1) return error.EndOfStream;
+            @memset(out, 0);
+            return true;
+        }
+    };
+    var source = Source{ .bytes = encoded, .offset = @intCast(loc.offset), .len = loc.len };
+    const io = std.testing.io;
+    try std.testing.expectEqual(0, try dir.readSelectedWithProbe(alloc, 1, &source, io, Source.cold));
+    dir.selected_reads = true;
+    try std.testing.expectEqual(0, try dir.readSelectedWithProbe(alloc, 1, &source, io, Source.warm));
+    try std.testing.expect(dir.pending[1].tryLock());
+    try std.testing.expectEqual(0, try dir.readSelectedWithProbe(alloc, 1, &source, io, Source.cold));
+    dir.pending[1].unlock();
+    try std.testing.expectError(error.EndOfStream, dir.readSelectedWithProbe(alloc, 1, &source, io, Source.cold));
+    try std.testing.expectEqual(loc.len, try dir.readSelectedWithProbe(alloc, 1, &source, io, Source.cold));
+    try std.testing.expectEqual(2, source.calls);
+    try std.testing.expect(dir.needsVerificationAt(1));
+    encoded[@intCast(loc.offset)] ^= 1;
+    try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, dir.getAt(1, 7));
+    _ = try dir.getAt(0, 5);
+}
+
+test "ordered posting selection density bounds sparse reads and preserves narrow controls" {
+    var recent: [4]std.atomic.Value(u64) = @splat(.init(0));
+    try std.testing.expect(!VerifiedReader.clusteredSelection(&recent, 31));
+    try std.testing.expect(!VerifiedReader.clusteredSelection(&recent, 31));
+    try std.testing.expect(!VerifiedReader.clusteredSelection(&recent, 32));
+    try std.testing.expect(VerifiedReader.clusteredSelection(&recent, 0));
+    try std.testing.expect(!VerifiedReader.clusteredSelection(&recent, 128));
+    try std.testing.expect(!VerifiedReader.clusteredSelection(&recent, 0));
+    try std.testing.expect(VerifiedReader.clusteredSelection(&recent, 33));
+    try std.testing.expect(!VerifiedReader.clusteredSelection(&recent, 1 << 20));
+    const wide = 1024 * 1024;
+    const small = VerifiedReader.ordered_limit;
+    try std.testing.expectEqual(small, VerifiedReader.selectedSpan(wide, 0, 0));
+    try std.testing.expectEqual(small, VerifiedReader.selectedSpan(wide, 8, 1));
+    try std.testing.expectEqual(small, VerifiedReader.selectedSpan(wide, 256, 31));
+    try std.testing.expectEqual(wide, VerifiedReader.selectedSpan(wide, 256, 32));
+    try std.testing.expectEqual(small, VerifiedReader.selectedSpan(small, 256, 256));
 }
 
 test "ordered posting reads widen contiguous spans without crossing a hole" {

@@ -2344,6 +2344,10 @@ pub const StreamingRunFileWriter = struct {
             .plain => |*plain| try plain.flush(),
             .protected => |cipher| try cipher.finish(),
         }
+        if (self.resource_manager) |manager| {
+            if (manager.lifetimes.retain_tables)
+                self.writer.retainCompletedRange(0, self.writer.len(), self.resource_manager, .tables);
+        }
         self.writer_active = false;
         try self.writer.finish();
         self.releaseAdapter();
