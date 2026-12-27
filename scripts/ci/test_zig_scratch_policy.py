@@ -271,6 +271,69 @@ def policy_tokens(source):
     return [t for i, t in enumerate(ts) if i not in skip]
 
 
+def generation_manifest_overrides(source, methods, owners):
+    """Flag generation calls that don't forward the mount's whole context.
+
+    Context-free helpers are useful in Zig tests, but a production alias of a
+    helper would let a repair, audit or publish path bypass the mounted owner.
+    """
+    if "index_generation_manifest" not in source:
+        return
+    ts = policy_tokens(source)
+    pairs = delimiter_pairs(ts)
+    imports = {
+        pairs[i + 1]
+        for i, t in enumerate(ts)
+        if t.value == "@import"
+        and ts[i + 2].value.endswith('index_generation_manifest.zig"')
+    }
+    modules = {
+        "index_generation_manifest",
+        "storage_db_derived_index_generation_manifest",
+    }
+    aliases = {}
+    for i, token in enumerate(ts):
+        if token.value == "const":
+            target = namespace_alias_target(ts, pairs, i)
+            if target in imports:
+                modules.add(ts[i + 1].value)
+            elif target is not None:
+                aliases.setdefault(ts[target].value, set()).add(ts[i + 1].value)
+    pending = list(modules)
+    while pending:
+        names = aliases.get(pending.pop(), set()) - modules
+        modules.update(names)
+        pending.extend(names)
+
+    function = None
+    skip = -1
+    for i, token in enumerate(ts):
+        if i <= skip:
+            continue
+        if token.value == "test":
+            body = i + (2 if ts[i + 1].kind == "string" else 1)
+            if ts[body].value == "{":
+                skip = pairs[body]
+        if token.value == "fn" and ts[i + 1].kind == "identifier":
+            function = ts[i + 1].value
+        if token.value not in methods or i < 2 or ts[i - 1].value != ".":
+            continue
+        if i - 2 not in imports and ts[i - 2].value not in modules:
+            continue
+        if ts[i + 1].value != "(":
+            yield function, token.value, None  # indirect reference
+            continue
+        end = i + 2
+        while end < pairs[i + 1] and ts[end].value != ",":
+            end = pairs[end] + 1 if ts[end].value in {"(", "[", "{"} else end + 1
+        context = "".join(t.value for t in ts[i + 2 : end])
+        if token.value.endswith("WithStorage") and context == owners.get(
+            function, owners.get("*")
+        ):
+            continue
+        yield function, token.value, context
+
+
 def fresh_search_requests(source):
     """Detect explicit and inferred SearchRequest constructors outside Zig tests."""
     if "SearchRequest" not in source:
@@ -6780,6 +6843,12 @@ class StorageKeyPolicy(unittest.TestCase):
                 "tryowner.requireNamedIndex(name);",
                 ".controlTag(",
             ),
+            (
+                "db/derived/index_generation_manifest",
+                "derive",
+                "tryparent.requireNamedIndex(name);",
+                ".deriveIndex(",
+            ),
         ):
             with self.subTest(function=function):
                 body = function_flow((storage / f"{file}.zig").read_text(), function)
@@ -6879,6 +6948,198 @@ class StorageKeyPolicy(unittest.TestCase):
                 )
         self.assertCountEqual(actual, expected)
 
+    def test_generation_manifest_overrides_follow_aliases_and_complete_context(self):
+        source = """
+            const m = catalog.storage_db_derived_index_generation_manifest;
+            const receipt = namespace;
+            const namespace: type = @import("derived/index_generation_manifest.zig");
+            test "plaintext" { try receipt.load(a, path); }
+            test { try m.load(a, path); }
+            fn repair() !void {
+                // try receipt.load(a, path);
+                try m.loadWithStorage(self.generationContext(), a, path);
+                try @field(receipt, "loadWithStorage")(.{ .files = f, .parent = null }, a, path);
+                try receipt.loadWithStorage(self.generationContext() orelse .{}, a, path);
+                const read = receipt.load;
+                try @import("index_generation_manifest.zig").load(a, path);
+                try unrelated.load(a, path);
+            }
+        """
+        self.assertEqual(
+            list(
+                generation_manifest_overrides(
+                    source,
+                    {"load", "loadWithStorage"},
+                    {"repair": "self.generationContext()"},
+                )
+            ),
+            [
+                ("repair", "loadWithStorage", ".{.files=f,.parent=null}"),
+                ("repair", "loadWithStorage", "self.generationContext()orelse.{}"),
+                ("repair", "load", None),
+                ("repair", "load", "a"),
+            ],
+        )
+
+    def test_generation_manifest_callers_inherit_the_mounted_owner(self):
+        embedded = ROOT / "antfly-embedded/src"
+        db = embedded / "storage/db"
+        manifest = (db / "derived/index_generation_manifest.zig").read_text()
+        declarations = tokens(manifest)
+        methods = {
+            declarations[i + 2].value
+            for i, token in enumerate(declarations)
+            if token.value == "pub" and declarations[i + 1].value == "fn"
+        }
+        manager = db / "catalog/index_manager.zig"
+        owners = {
+            db / "db.zig": {"*": "self.core.index_manager.generationContext()"},
+            manager: {
+                "*": "self.generationContext()",
+                "publishRestoredNativePhysicalGeneration": "manager.generationContext()",
+                "checkRestoredNativeGeneration": "manager.generationContext()",
+            },
+        }
+        exceptions = [
+            (path, *operation)
+            for path in embedded.rglob("*.zig")
+            for operation in generation_manifest_overrides(
+                path.read_text(), methods, owners.get(path, {})
+            )
+        ]
+        # A staged restore binds the future shadow path. A retained-file
+        # audit already owns the pinned artifact. The only unbound read is
+        # the negative test in a helper declared outside its Zig test block.
+        self.assertCountEqual(
+            exceptions,
+            [
+                (
+                    manager,
+                    "publishRestoredNativePhysicalGeneration",
+                    "writeReadyForPhysicalFormatWithStorage",
+                    "context",
+                ),
+                (
+                    embedded / "common/backup_files.zig",
+                    "verifyDirectoryIndexArtifact",
+                    "decodeWithContext",
+                    ".{.parent=&artifact.protection}",
+                ),
+                (manager, "checkRestoredNativeGeneration", "load", "alloc"),
+            ],
+        )
+        self.assertIn(
+            "std.testing.expectError(error.InvalidIndexGenerationManifest,index_generation_manifest.load(alloc,active_path))",
+            function_flow(manager.read_text(), "checkRestoredNativeGeneration"),
+        )
+
+    def test_generation_manifest_staging_uses_the_same_scope_as_readers(self):
+        db = ROOT / "antfly-embedded/src/storage/db"
+        policy = (db / "protection.zig").read_text()
+        self.assertIn(
+            ".directory=>|parent|parent,", function_flow(policy, "directoryParent")
+        )
+        self.assertIn(
+            "return.{.files=files,.parent=self.directoryParent()};",
+            function_flow(policy, "bindGeneration"),
+        )
+        manager = (db / "catalog/index_manager.zig").read_text()
+        self.assertIn(
+            "returnself.protection.bindGeneration(self.generation_storage);",
+            function_flow(manager, "generationContext"),
+        )
+        manifest = (db / "derived/index_generation_manifest.zig").read_text()
+        derive = function_flow(manifest, "derive")
+        for check in (
+            "constparent=self.parentorelsereturnnull;",
+            "consttarget=self.publication_pathorelsepath;",
+            "!std.mem.eql(u8,name,std.fs.path.basename(target))",
+            "hash.update(std.fs.path.basename(shadow));",
+            "hash.update(std.fs.path.basename(target));",
+            "returnparent.deriveIndex(&hash.finalResult(),",
+        ):
+            self.assertIn(check, derive)
+        write = function_flow(manifest, "writeReadyForPhysicalFormatWithStorage")
+        seal = write.index(
+            "constraw=if(scope)|*key|tryframe.seal(alloc,key,plain)elseplain;"
+        )
+        self.assertLess(write.index("varscope=trycontext.derive(index_path);"), seal)
+        for sink in (
+            "files.writeFileAbsolute(staging,raw)",
+            "writer.interface.writeAll(raw)",
+        ):
+            self.assertLess(seal, write.index(sink))
+        for operation, callee in (
+            ("certifyReadyWithStorage", "validateReadyWithStorage"),
+            ("validateReadyWithStorage", "loadReadyWithStorage"),
+            ("loadReadyWithStorage", "loadWithStorage"),
+            ("loadWithStorage", "decodeWithContext"),
+        ):
+            self.assertRegex(
+                function_flow(manifest, operation),
+                callee + r"\(context,alloc,index_path[,)]",
+            )
+        decode = function_flow(manifest, "decodeWithContext")
+        self.assertIn("varscope=trycontext.derive(index_path);if(scope)|*key|{", decode)
+        self.assertLess(
+            decode.index("constplain=frame.open(alloc,key,raw)"),
+            decode.index("trydecode(alloc,plain)"),
+        )
+
+    def test_generation_manifest_inventory_rechecks_the_pinned_file(self):
+        source = ROOT / "antfly-embedded/src/common/backup_files.zig"
+        audit = function_flow(source.read_text(), "verifyDirectoryIndexArtifact")
+        # A retained generation can be replaced between opening and reporting.
+        # Authenticate the bytes we measured, then recheck the pinned identity.
+        audit = audit.split("request.kind==.index_generation){", 1)[1]
+        read = audit.index("artifact.file.readPositionalAll(io,wire,0)")
+        decode = audit.index(
+            "trygeneration.decodeWithContext(.{.parent=&artifact.protection},alloc,index,wire)"
+        )
+        recheck = audit.index("tryartifact.recheck(io,request)")
+        self.assertLess(read, decode)
+        self.assertLess(
+            audit.index("!pointer.validRelativeRepairIndexRoot(name,relative)"), decode
+        )
+        self.assertLess(decode, recheck)
+        self.assertLess(recheck, audit.index("returnartifact.dependency.reportJson("))
+
+    def test_generation_manifest_is_reauthenticated_even_on_restore_retry(self):
+        manager = ROOT / "antfly-embedded/src/storage/db/catalog/index_manager.zig"
+        restore = function_flow(
+            manager.read_text(), "publishRestoredNativePhysicalGeneration"
+        )
+        # After a crash, the target can already exist. The authenticated
+        # reread must be outside the branch that creates and renames it.
+        branch = restore.index("if(!target_exists){") + len("if(!target_exists)")
+        ts = tokens(restore[branch:])
+        end = branch + ts[delimiter_pairs(ts)[0]].offset
+        self.assertLess(
+            restore.index("manager.protection=protection;"),
+            restore.index("manager.readIndexRootPointer("),
+        )
+        stage = restore[branch:end]
+        self.assertLess(
+            stage.index(
+                "varcontext=manager.generationContext();context.publication_path=shadow_index_path;"
+                "tryindex_generation_manifest.writeReadyForPhysicalFormatWithStorage(context,alloc,canonical_path,",
+            ),
+            stage.index(
+                "std.Io.Dir.rename(std.Io.Dir.cwd(),canonical_path,std.Io.Dir.cwd(),shadow_index_path,io)"
+            ),
+        )
+        reopen = restore.index(
+            "index_generation_manifest.loadReadyWithStorage(manager.generationContext(),alloc,shadow_index_path,generation_id,"
+        )
+        validate = restore.index(
+            "if(manifest.ready_applied_sequence!=covered_source_sequenceormanifest.physical_format!=.dense_native_v2)returnerror.IndexGenerationManifestMismatch;"
+        )
+        self.assertLess(end, reopen)
+        self.assertLess(reopen, validate)
+        self.assertLess(
+            validate, restore.index("manager.writeCertifiedIndexRootPointer(")
+        )
+
     def test_mounted_indexes_inherit_child_storage(self):
         db = ROOT / "antfly-embedded/src/storage/db"
         # Only the mounted owner can open production managers. Options
@@ -6907,9 +7168,6 @@ class StorageKeyPolicy(unittest.TestCase):
             (db / "db.zig").read_text(),
         )
         self.assertIn("self.protection.bindRebuild(", manager)
-        self.assertIn(
-            "self.protection.bindGeneration(self.generation_storage)", manager
-        )
         # Check new catalog modules and repair paths too.
         methods = {
             "directory_text",
