@@ -262,6 +262,10 @@ pub const Config = struct {
 
     // Weight naming
     weight_prefix: []const u8 = "",
+    /// A prefixed name that is missing stays missing: no unprefixed
+    /// fallback (a drafter served beside its target under a prefix must
+    /// never read the target's weight of the same name).
+    weight_prefix_exclusive: bool = false,
 
     /// Runtime-only storage choice for the native LightOn reader epoch.
     /// Recurrent histories remain separately allocated for every linear layer.

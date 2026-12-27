@@ -69,6 +69,7 @@ pub const Assistant = struct {
     pub fn init(mapped: gpt_mod.Config, screened: bool) Assistant {
         var config = mapped;
         config.weight_prefix = companion_prefix ++ "model";
+        config.weight_prefix_exclusive = true;
         return .{ .config = config, .screened = screened };
     }
 };

@@ -15437,7 +15437,7 @@ pub fn getModelWeight(cb: *const ComputeBackend, config: Config, name: []const u
         var buf: [256]u8 = undefined;
         const prefixed = try maybePrefixedModelName(config, name, &buf);
         return cb.getWeight(prefixed) catch |err| switch (err) {
-            error.MissingWeight, error.WeightNotFound => getModelWeightUnprefixedFallback(cb, name),
+            error.MissingWeight, error.WeightNotFound => if (config.weight_prefix_exclusive) err else getModelWeightUnprefixedFallback(cb, name),
             else => err,
         };
     }
@@ -15451,7 +15451,7 @@ pub fn getModelEmbeddingWeight(cb: *const ComputeBackend, config: Config, name: 
         var buf: [256]u8 = undefined;
         const prefixed = try maybePrefixedModelName(config, name, &buf);
         return cb.getEmbeddingWeight(prefixed) catch |err| switch (err) {
-            error.MissingWeight, error.WeightNotFound => getModelEmbeddingWeightUnprefixed(cb, name),
+            error.MissingWeight, error.WeightNotFound => if (config.weight_prefix_exclusive) err else getModelEmbeddingWeightUnprefixed(cb, name),
             else => err,
         };
     }
