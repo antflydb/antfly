@@ -2470,6 +2470,278 @@ def _check_model_revision(
     return fresh
 
 
+def _assert_compaction_blocked(response, source_ids, *, stream, revoked, status=403):
+    # Already delivered hits cannot be recalled. The summary was still in
+    # flight, so neither diagnostics nor another model call may follow it.
+    content = response.text
+    for fragment in (
+        "restricted summary fact",
+        "restricted final answer",
+        "context_management",
+        "event: generation",
+        "event: done",
+        '"generation"',
+        '"summary_model"',
+    ):
+        assert fragment not in content
+    if revoked and stream:
+        assert response.status_code == 200
+        assert response.headers["Content-Type"].startswith("text/event-stream")
+        events = [line for line in content.splitlines() if line.startswith("event: ")]
+        assert "event: hit" in events
+        assert events[-1] == "event: error" and events.count("event: error") == 1
+        assert '"Forbidden"' in content
+    else:
+        assert response.status_code == status
+        assert '"hits"' not in content and "event: hit" not in content
+        assert all(key not in content for key in source_ids)
+
+
+def _check_compacted_answer(
+    api, generator, key, query, source_ids, *, stream=False, revoke=None, denied=None
+):
+    """Force protected hits through separate summarization and answer calls."""
+    summary = "gpt-4.1-mini"
+    answer = "gpt-4.1"
+    facts = "restricted summary fact"
+    completion = "restricted final answer"
+    calls = []
+    provider = {"provider": "openai", "url": generator.url, "api_key": "fixture-key"}
+    body = {
+        "query": "summarize the results",
+        "stream": stream,
+        "queries": [query],
+        "steps": {"generation": {}},
+        "generator": {**provider, "model": answer, "max_tokens": 100},
+        # Keep the records small. Only the rendered evidence exceeds the
+        # destination budget, just as it would for a large source document.
+        "document_renderer": "{{this.id}} {{encodeToon this.fields}} " + "x" * 6000,
+        "context_management": {
+            "context_window_tokens": 5000,
+            "target_input_tokens": 3800,
+            "reserved_output_tokens": 1000,
+            "summarizer_context_window_tokens": 64000,
+            "summarizer": {**provider, "model": summary},
+            "max_summary_batches": 1,
+        },
+    }
+    assert source_ids and not (revoke and denied)
+
+    def reply(payload):
+        calls.append(payload["model"])
+        if calls == [summary]:
+            text = payload["messages"][1]["content"]
+            frame = json.loads(
+                text.removeprefix("<compaction_input>").removesuffix(
+                    "</compaction_input>"
+                )
+            )
+            (tool,) = [m for m in frame["messages"] if m["role"] == "tool"]
+            assert tool["tool_call_id"] == "antfly_context_evidence"
+            assert sorted(tool["source_ids"]) == sorted(source_ids)
+            assert all(f"id={identity}" in tool["content"] for identity in source_ids)
+            value = json.dumps(
+                {
+                    "conversation": facts,
+                    "tool_evidence": [
+                        {
+                            "tool_call_id": tool["tool_call_id"],
+                            "tool_name": "assembled_evidence",
+                            "facts": facts,
+                            "source_ids": tool["source_ids"],
+                        }
+                    ],
+                    "unresolved_tool_calls": [],
+                }
+            )
+            if revoke:
+                revoke()
+        else:
+            assert calls == [summary, answer]
+            prompt = json.dumps(payload["messages"])
+            assert facts in prompt and "conversation_memory" in prompt
+            assert all(identity in prompt for identity in source_ids)
+            value = completion
+        return json.dumps(
+            {
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": value},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 10},
+            }
+        ).encode()
+
+    original = generator.reply
+    generator.reply = reply
+    try:
+        # Do not hold the admin client's request lock during the callback.
+        response = requests.post(
+            api.url + "/agents/retrieval",
+            headers={"Authorization": f"Bearer {key['encoded']}"},
+            json=body,
+            timeout=60,
+        )
+    finally:
+        generator.reply = original
+    assert not generator.errors, generator.errors
+    if revoke or denied:
+        assert calls == ([summary] if revoke else [])
+        _assert_compaction_blocked(
+            response,
+            source_ids,
+            stream=stream,
+            revoked=bool(revoke),
+            status=denied or 403,
+        )
+        return
+    assert calls == [summary, answer], response.status_code
+    assert response.status_code == 200
+    if stream:
+        frames = response.text
+        assert frames.index("event: hit") < frames.index("event: context_management")
+        assert frames.index("event: context_management") < frames.index(
+            "event: generation"
+        )
+        assert completion in frames and "event: done" in frames
+        assert "event: error" not in frames
+    else:
+        result = response.json()
+        assert result["generation"] == completion
+        assert result["usage"]["llm_calls"] == 2
+        (event,) = result["context_management"]
+        assert event["summary_model"] == summary
+        assert event["diagnostics"]["batches"] == 1
+
+
+def test_summary_revocation_rejects_partial_delivery_and_unavailable_responses():
+    from types import SimpleNamespace
+
+    def check(code, content, *, stream=False, revoked=True):
+        response = SimpleNamespace(
+            status_code=code,
+            text=content,
+            headers={"Content-Type": "text/event-stream"},
+        )
+        _assert_compaction_blocked(
+            response, ["af1:chunk:restricted"], stream=stream, revoked=revoked
+        )
+
+    failure = 'event: error\ndata: {"code":"Forbidden"}\n\n'
+    interrupted = 'event: hit\ndata: {"_id":"af1:chunk:restricted"}\n\n' + failure
+    check(403, '{"code":"Forbidden"}')
+    check(200, interrupted, stream=True)
+    for leaked in (
+        "event: context_management",
+        "event: generation",
+        "event: done",
+        "event: hit",
+    ):
+        with pytest.raises(AssertionError):
+            check(200, interrupted + leaked, stream=True)
+    with pytest.raises(AssertionError):
+        check(200, interrupted, stream=True, revoked=False)
+    with pytest.raises(AssertionError):
+        check(503, "unavailable")
+    for private in (
+        "restricted summary fact",
+        "restricted final answer",
+        "af1:chunk:restricted",
+    ):
+        with pytest.raises(AssertionError):
+            check(403, private)
+
+
+def _check_compacted_vector_roles(api, embedder, reranker, ranking):
+    from test_context_sources import EchoGenerator
+
+    # QuePaxa writes and reads enter different data voters. Run this only
+    # after all three shards have finished producing their remote artifacts.
+    ingress = _retrieval_ingress(api)
+    _as(ingress, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    reader = "summary_reader"
+    _create_user(
+        ingress, reader, [("vector_inputs", "read"), ("vector_outputs", "read")]
+    )
+    owner = f"/auth/v1/users/{reader}"
+    token = ingress.post(f"{owner}/api-keys", {"name": "summary"})
+    role = "role:summary-input"
+    ingress.post(f"{owner}/roles", {"role": role})
+    policy = f"/auth/v1/subjects/{role}/row-filters/vector_inputs"
+    query = {
+        key: ranking[key]
+        for key in ("semantic_search", "indexes", "full_text_search", "reranker")
+    }
+    query["limit"] = 5
+
+    def ready():
+        response = ingress.request_raw(
+            "POST", "/tables/vector_outputs/query", json=query, timeout=15
+        )
+        if _setup_unavailable(response):
+            return None
+        assert response.status_code == 200, response.status_code
+        hits = response.json()["responses"][0]["hits"]["hits"]
+        if any("semantic" in hit.get("_index_scores", {}) for hit in hits):
+            return [hit["_id"] for hit in hits]
+        return None
+
+    ids = _wait_until(ready, timeout=30)
+    assert ids, "semantic projection not ready at the retrieval ingress"
+    generator = EchoGenerator()
+    original = embedder.before_reply
+
+    def retrieve(probe, **kwargs):
+        # A distinct search string makes an unexpected provider call
+        # observable even if the admitted request warmed the query cache.
+        text = f"protected summary {probe}"
+        embeddings = []
+        embedder.before_reply = lambda inputs: embeddings.extend(
+            item for item in inputs if item == text
+        )
+        before = reranker.requests_received
+        _check_compacted_answer(
+            ingress,
+            generator,
+            token,
+            {**query, "table": "vector_outputs", "semantic_search": text},
+            ids,
+            **kwargs,
+        )
+        if kwargs.get("denied"):
+            assert not embeddings and reranker.requests_received == before
+        else:
+            assert embeddings and reranker.requests_received > before
+
+    def restrict():
+        ingress.put(policy, {"term": {"org": "unavailable"}})
+
+    def replace_and_restore():
+        restrict()
+        ingress.delete(policy)
+
+    try:
+        retrieve("allowed")
+        # Replacing the grant before the summarizer answers cannot permit
+        # a model handoff under a different authorization revision.
+        retrieve("regranted", revoke=replace_and_restore)
+        retrieve("withdrawn", stream=True, revoke=restrict)
+        public = requests.get(
+            ingress.url + "/tables/vector_outputs/documents/generated?fields=body",
+            headers={"Authorization": f"Bearer {token['encoded']}"},
+            timeout=15,
+        )
+        assert public.status_code == 200 and public.json()["body"] == "public owner"
+        retrieve("blocked", denied=403)
+        ingress.delete(policy)
+        retrieve("restored", stream=True)
+    finally:
+        embedder.before_reply = original
+        generator.stop()
+
+
 def _check_embedding_role_revocation(api, embedder, reranker, path, query, markers):
     # Issue the key before role membership. The source policy changes while
     # embedding, with the key, direct grants and output owner left intact.
@@ -3125,6 +3397,15 @@ def test_artifact_vector_search_requires_source_access(
         ("Protected vector input", '"generated"', '"aggregations"', '"buckets"'),
     )
     assert fresh["aggregations"]["owners"]["buckets"][0]["key"] == "generated", fresh
+
+    if (
+        isinstance(api, _EncryptedArtifactApi)
+        and num_shards == NUM_SHARDS
+        and not populated
+    ):
+        _check_compacted_vector_roles(
+            api, progressive_openai_embedder, inference_reranker_server, embedding_query
+        )
 
     # A source filter that still admits the input row permits point projection
     # but must deny index-wide queries, including counts, on the warm index.

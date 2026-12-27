@@ -73,7 +73,12 @@ from test_context_sources import (
     _statement,
     echo_generator as echo_generator_fixture,
 )
-from test_context_sources_auth import _as, _create_user, _withdraw_embedding_key
+from test_context_sources_auth import (
+    _as,
+    _check_compacted_answer,
+    _create_user,
+    _withdraw_embedding_key,
+)
 
 echo_generator = echo_generator_fixture
 
@@ -3614,6 +3619,7 @@ def test_standby_promotion_preserves_context_vectors(
     credentials = "/auth/v1/users/both_tables/api-keys"
     unrestricted = api.post(credentials, {"name": "vector-reader"})
     embedding_key = api.post(credentials, {"name": "pending-embedding"})
+    summary_key = api.post(credentials, {"name": "pending-summary"})
     restricted = api.post(
         credentials,
         {
@@ -3700,6 +3706,30 @@ def test_standby_promotion_preserves_context_vectors(
     after = _primary_lsn(cluster)
     assert after > before
     _wait_for_standby_applied(cluster, after)
+    # This key was valid at capture. Let the primary compact the exact
+    # protected chunk IDs, then withdraw the key before the summarizer
+    # returns. The destination generator must never receive that summary.
+    summary_query = {"table": "outputs", **alias}
+
+    def check_summary(client, token, **kwargs):
+        _check_compacted_answer(
+            client, pending.generator, token, summary_query, expected_ids, **kwargs
+        )
+
+    def withdraw_summary_key():
+        response = api.request_raw(
+            "DELETE", f"{credentials}/{summary_key['key_id']}", timeout=60
+        )
+        assert response.status_code == 204, response.status_code
+
+    check_summary(api, summary_key)
+    before = _primary_lsn(cluster)
+    check_summary(api, summary_key, stream=True, revoke=withdraw_summary_key)
+    after = _primary_lsn(cluster)
+    assert after > before
+    _wait_for_standby_applied(cluster, after)
+    check_summary(api, summary_key, denied=401)
+
     providers.close()
     echo_generator.stop()
     progressive_openai_embedder.stop()
@@ -3820,6 +3850,12 @@ def test_standby_promotion_preserves_context_vectors(
     promoted = _promote_context_standby(cluster, lsn, identity)
     _check_promoted_source_revocation(promoted, verify, denied, check_revoked)
     pending.check_revoked(promoted, expected_ids)
+    # The promoted receiver must enforce the streamed key withdrawal
+    # and the independently scoped key from the seed, while still serving
+    # the unrestricted sibling after the indexing providers are offline.
+    check_summary(promoted, summary_key, denied=401)
+    check_summary(promoted, restricted, denied=403)
+    check_summary(promoted, unrestricted, stream=True)
 
 
 def test_standby_promotion_preserves_ranked_graph_grants(
