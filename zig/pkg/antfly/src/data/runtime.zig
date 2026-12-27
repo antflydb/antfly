@@ -5556,6 +5556,33 @@ pub const ManagedCohortMount = struct {
         };
     }
 
+    /// The catalog verifies the bootstrap ticket, ordered cohort, current
+    /// file reservation and both pins in one transaction. Hold no mount or
+    /// Raft lock over that read. Its deadline cannot be an access denial.
+    fn readCheckpointAuthority(server: *DataServer, a: std.mem.Allocator, plan: wire.Plan, query: CheckpointPolicy.Query) !CheckpointPolicy.Authority {
+        const LookupBudget = @import("../replication/read_admission.zig").LookupBudget;
+        const caller: antfly.public_api.operation.RequestContext = .{
+            .setting_admin = true,
+            .cancellation = .fromAtomic(&server.background_jobs_shutdown),
+        };
+        const budget = LookupBudget.start(LookupBudget.catalog_timeout_ms);
+        const context = try budget.bind(caller);
+        const bytes = DataServer.callManagedFileCatalog(server, a, context, .{ .managed_checkpoint_authority = query }) catch |err| {
+            if (antfly.metadata.authority.isRetryableError(err)) return error.ReadUnavailable;
+            return switch (err) {
+                error.StorageReadTemporarilyUnavailable, error.CatalogRoutingSnapshotTimeout => error.ReadUnavailable,
+                else => budget.failure(caller, err),
+            };
+        };
+        defer a.free(bytes);
+        if (bytes.len == 0 or bytes.len > CheckpointPolicy.Authority.max_wire_bytes) return error.InvalidCheckpointVerifier;
+        const parsed = try std.json.parseFromSlice(CheckpointPolicy.Authority, a, bytes, .{});
+        defer parsed.deinit();
+        try parsed.value.requirePlan(a, plan);
+        context.ensureActive() catch |err| return budget.failure(caller, err);
+        return parsed.value;
+    }
+
     fn resolveCheckpointAuthority(ptr: *anyopaque, group: u64, commitment: [32]u8, source: CheckpointIdentity, recipient: CheckpointIdentity) !cohort.CheckpointAuthority.Resolved {
         const self: *ManagedCohortMount = @ptrCast(@alignCast(ptr));
         const server = self.ranges.checkpoint_server orelse return error.ReadUnavailable;
@@ -5574,18 +5601,11 @@ pub const ManagedCohortMount = struct {
             .range_group = group,
             .reporter = self.reporter,
         }).sign(root, .bootstrap);
-        const context = checkpointContext(server);
-        const bytes = try DataServer.callManagedFileCatalog(server, self.alloc, context, .{ .managed_checkpoint_authority = .{
+        const verified = try readCheckpointAuthority(server, self.alloc, self.plan, .{
             .ticket = ticket,
             .peer = peer.node_id,
             .cohort = commitment,
-        } });
-        defer self.alloc.free(bytes);
-        if (bytes.len == 0 or bytes.len > CheckpointPolicy.Authority.max_wire_bytes) return error.InvalidCheckpointVerifier;
-        const parsed = try std.json.parseFromSlice(CheckpointPolicy.Authority, self.alloc, bytes, .{});
-        defer parsed.deinit();
-        const verified = parsed.value;
-        if (!std.crypto.timing_safe.eql([32]u8, verified.cohort, commitment)) return error.StoreRootEnrollmentChanged;
+        });
         _ = try self.checkpoint_floor.observe(verified.policy_revision);
         if (verified.local == null or verified.remote == null) return error.InvalidCheckpointVerifier;
         const from = if (sends) verified.local.? else verified.remote.?;
@@ -5683,18 +5703,12 @@ pub const ManagedCohortMount = struct {
         const other = if (source.node_id == identity.node_id) for (self.link.voter_ids) |node| {
             if (node != identity.node_id) break node;
         } else identity.node_id else source.node_id;
-        const bytes = try DataServer.callManagedFileCatalog(server, self.alloc, checkpointContext(server), .{ .managed_checkpoint_authority = .{
+        const authority = try readCheckpointAuthority(server, self.alloc, self.plan, .{
             .ticket = ticket,
             .peer = other,
             .cohort = cut.cohort,
             .activation = cut,
-        } });
-        defer self.alloc.free(bytes);
-        if (bytes.len == 0 or bytes.len > CheckpointPolicy.Authority.max_wire_bytes)
-            return error.InvalidCheckpointVerifier;
-        var parsed = try std.json.parseFromSlice(CheckpointPolicy.Authority, self.alloc, bytes, .{});
-        defer parsed.deinit();
-        const authority = parsed.value;
+        });
         if (!std.mem.eql(u8, &authority.cohort, &cut.cohort) or authority.policy_revision != null or authority.remote == null)
             return error.CheckpointActivationChanged;
         const pin = authority.local orelse return error.InvalidCheckpointVerifier;
@@ -15167,32 +15181,27 @@ pub const DataServer = struct {
             .range_group = mount.plan.group.group_id,
             .reporter = mount.reporter,
         }).sign(root, .bootstrap);
-        const bytes = callManagedFileCatalog(self, self.alloc, ManagedCohortMount.checkpointContext(self), .{ .managed_checkpoint_authority = .{
+        const authority = ManagedCohortMount.readCheckpointAuthority(self, self.alloc, mount.plan, .{
             .ticket = ticket,
             .peer = peer,
             .cohort = commitment,
             .include_activation_intent = true,
-        } }) catch |err| switch (err) {
+        }) catch |err| switch (err) {
             error.UnsupportedOperation, error.TableTopologyProtocolUpgradeRequired => return,
             else => return err,
         };
-        defer self.alloc.free(bytes);
-        if (bytes.len == 0 or bytes.len > ManagedCohortMount.CheckpointPolicy.Authority.max_wire_bytes) return error.InvalidCheckpointVerifier;
-        var parsed = try std.json.parseFromSlice(ManagedCohortMount.CheckpointPolicy.Authority, self.alloc, bytes, .{});
-        defer parsed.deinit();
-        if (!std.crypto.timing_safe.eql([32]u8, parsed.value.cohort, commitment)) return error.CheckpointActivationChanged;
-        if (parsed.value.policy_revision) |revision| {
+        if (authority.policy_revision) |revision| {
             _ = try mount.checkpoint_floor.observe(revision);
             return;
         }
-        const cut = parsed.value.pending_activation orelse return;
+        const cut = authority.pending_activation orelse return;
         if (cut.leader != identity.node_id) return;
         std.log.scoped(.checkpoint_rollout).debug("leader {d} is collecting approval for group {d} term {d}, next voter {?d}", .{
-            identity.node_id, cut.data_group, cut.leader_term, parsed.value.next_activation_voter,
+            identity.node_id, cut.data_group, cut.leader_term, authority.next_activation_voter,
         });
         if (try mount.checkpointActivationEpoch(cut) != owner.epoch) return error.CheckpointActivationChanged;
         const Rollout = @import("../metadata/managed_checkpoint_rollout.zig");
-        const command: Rollout.Command = if (parsed.value.next_activation_voter) |voter| vote: {
+        const command: Rollout.Command = if (authority.next_activation_voter) |voter| vote: {
             const proof = if (voter == identity.node_id)
                 try ManagedCohortMount.approveCheckpointActivation(mount, identity, cut)
             else
@@ -21312,47 +21321,29 @@ pub const DataServer = struct {
             .range_group = transfer.group,
             .reporter = mounted.reporter,
         }).sign(root, .bootstrap);
-        const context: antfly.public_api.operation.RequestContext = .{ .setting_admin = true, .deadline_ns = platform_time.monotonicNs() +| std.time.ns_per_s, .cancellation = .fromAtomic(&self.background_jobs_shutdown) };
-        const bytes = try callManagedFileCatalog(self, a, context, .{ .managed_raft_bootstrap_ticket = request });
-        defer a.free(bytes);
-        if (bytes.len > wire.max_bootstrap_ticket_bytes) return error.CatalogCommandTooLarge;
-        const ticket = try std.json.parseFromSlice(wire.BootstrapTicket, a, bytes, .{});
-        defer ticket.deinit();
-        if (!std.meta.eql(mounted.plan, ticket.value.file.entry.plan)) return error.StoreRootEnrollmentChanged;
-        const cohort = try ticket.value.verifiedCohort(a, request);
-        defer cohort.deinit();
-        const checkpoint_policy = @import("../metadata/managed_checkpoint_policy.zig");
-        const authority_bytes = try callManagedFileCatalog(self, a, context, .{ .managed_checkpoint_authority = .{
+        const verified = try ManagedCohortMount.readCheckpointAuthority(self, a, mounted.plan, .{
             .ticket = request,
             .peer = if (role == .source) transfer.to else transfer.from,
             .cohort = commitment,
-        } });
-        defer a.free(authority_bytes);
-        if (authority_bytes.len == 0 or authority_bytes.len > checkpoint_policy.Authority.max_wire_bytes) return error.InvalidCheckpointVerifier;
-        const policy = try std.json.parseFromSlice(checkpoint_policy.Authority, a, authority_bytes, .{});
-        defer policy.deinit();
-        const verified = policy.value;
-        if (!std.crypto.timing_safe.eql([32]u8, verified.cohort, commitment)) return error.StoreRootEnrollmentChanged;
+        });
         const revision = verified.policy_revision orelse return error.CheckpointProofDowngrade;
         var peers: [2]Retention.Enrollment = undefined;
-        for ([_]u64{ transfer.from, transfer.to }, &peers) |id, *identity| {
-            for (cohort.value.replicas) |replica| {
-                if (replica.identity.node_id == id) {
-                    identity.* = replica.identity;
-                    break;
-                }
-            } else return error.ManagedSnapshotPeerRejected;
-        }
-        const voters = try cohort.value.voterIds(a);
-        defer a.free(voters);
         const membership = check: {
             if (!ranges.mutex.tryLock()) return error.ReadUnavailable;
             defer ranges.mutex.unlock(io);
             const mount = ranges.mounts.get(transfer.group) orelse return error.UnknownGroup;
             if (mount.owner_epoch != mounted.epoch or mount.physical_file == null or mount.selection_uncertain.load(.acquire) or mount.compaction_failed) return error.StoreRootEnrollmentChanged;
+            // Link.init retained the ordered identities from the verified
+            // bootstrap ticket. Never use them across a remount or a change
+            // to the file plan, reporter, cohort or elected donor.
+            if (mount.reporter != mounted.reporter or !std.meta.eql(mount.plan, mounted.plan) or
+                !std.crypto.timing_safe.eql([32]u8, mount.link.commitment, commitment)) return error.StoreRootEnrollmentChanged;
+            for ([_]u64{ transfer.from, transfer.to }, &peers) |id, *identity| {
+                identity.* = mount.link.memberIdentity(id) catch return error.ManagedSnapshotPeerRejected;
+            }
             _ = try mount.checkpoint_floor.observe(revision);
             const status = mount.host.raft.host.raftStatus(transfer.group) orelse return error.UnknownGroup;
-            break :check try ManagedPeer.cohortMembership(transfer, role, voters, status);
+            break :check try ManagedPeer.cohortMembership(transfer, role, mount.link.voter_ids, status);
         };
         var ring = try self.snapshot_key_registry.resolve(a, io, .{ .bytes = mounted.plan.primary_policy }, mounted.plan.group);
         errdefer ring.deinit(a);

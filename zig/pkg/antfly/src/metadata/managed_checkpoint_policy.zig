@@ -37,11 +37,21 @@ pub const Authority = struct {
     pub const max_wire_bytes = 24 * 1024;
 
     cohort: [32]u8,
+    file_plan_digest: [32]u8,
     policy_revision: ?u64,
     next_activation_voter: ?u64 = null,
     pending_activation: ?@import("../raft/transport/managed_checkpoint_activation.zig").Cut = null,
     local: ?@import("store_root_enrollment.zig").PqPin,
     remote: ?@import("store_root_enrollment.zig").PqPin,
+
+    /// The ordered cohort authenticates membership. A file replacement can
+    /// retain those voters, so the local reservation must still match in full.
+    pub fn requirePlan(self: *const Authority, a: std.mem.Allocator, plan: @import("managed_table_file.zig").Plan) !void {
+        const commitment = plan.cohort_digest orelse return error.StoreRootEnrollmentChanged;
+        if (!std.crypto.timing_safe.eql([32]u8, self.cohort, commitment)) return error.StoreRootEnrollmentChanged;
+        const digest = try @import("managed_table_file.zig").ReservationOffer.digest(a, plan);
+        if (!std.crypto.timing_safe.eql([32]u8, self.file_plan_digest, digest)) return error.StoreRootEnrollmentChanged;
+    }
 };
 
 pub const Scope = struct {
@@ -198,6 +208,47 @@ pub fn requireSnapshotRetains(
         if (old != null) remaining -= 1;
     }
     if (remaining != 0) return error.CheckpointProofDowngrade;
+}
+
+test "managed checkpoint proof binds the exact physical file within a cohort and fits the wire budget" {
+    const a = std.testing.allocator;
+    const file = @import("managed_table_file.zig");
+    const cluster = "0123456789abcdef0123456789abcdef".*;
+    const commitment: [32]u8 = @splat(255);
+    const plan: file.Plan = .{
+        .identity = .{ .metadata_incarnation = cluster, .node_id = 2, .store_id = 3, .root_incarnation = 5, .public_key = @splat(6) },
+        .group = .{ .metadata_incarnation = cluster, .metadata_group_id = 1, .group_id = 11, .namespace = .{ .table_id = 7, .shard_id = 9, .range_id = 11 } },
+        .replica_id = 1,
+        .primary_policy = @splat(7),
+        .policy_id = @splat(8),
+        .policy_digest = @splat(9),
+        .expected = .{ .owner_binding = @splat(12), .file_id = @splat(10), .installed_digest = @splat(11) },
+        .cohort_digest = commitment,
+    };
+    const pin: @import("store_root_enrollment.zig").PqPin = .{ .key_id = @splat(255), .public_key = @splat(255) };
+    const proof: Authority = .{
+        .cohort = commitment,
+        .file_plan_digest = try file.ReservationOffer.digest(a, plan),
+        .local = pin,
+        .remote = pin,
+        .policy_revision = null,
+        .pending_activation = .{ .metadata_incarnation = cluster, .data_group = 11, .catalog_revision = 2, .leader_term = 4, .leader = 2, .cohort = commitment, .nonce = @splat(255) },
+        .next_activation_voter = 2,
+    };
+    const bytes = try std.json.Stringify.valueAlloc(a, proof, .{});
+    defer a.free(bytes);
+    try std.testing.expect(bytes.len <= Authority.max_wire_bytes);
+    const decoded = try std.json.parseFromSlice(Authority, a, bytes, .{});
+    defer decoded.deinit();
+    try decoded.value.requirePlan(a, plan);
+    var stale = plan;
+    stale.expected.installed_digest[0] ^= 1;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, decoded.value.requirePlan(a, stale));
+    stale = plan;
+    stale.cohort_digest = null;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, decoded.value.requirePlan(a, stale));
+    stale.cohort_digest = @splat(1);
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, decoded.value.requirePlan(a, stale));
 }
 
 test "managed checkpoint activation survives cold decode and rejects policy rewind" {

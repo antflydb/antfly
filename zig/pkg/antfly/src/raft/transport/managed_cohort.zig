@@ -763,7 +763,13 @@ pub const Link = struct {
     }
 
     fn localIdentity(self: *const Link) !Identity {
-        const index = findPeer(self.voter_ids, self.local_node) orelse return error.Forbidden;
+        return self.memberIdentity(self.local_node);
+    }
+
+    /// Copy an identity from the immutable cohort verified at mount time.
+    /// Current checkpoint policy and root pins still come from the catalog.
+    pub fn memberIdentity(self: *const Link, node: u64) !Identity {
+        const index = findPeer(self.voter_ids, node) orelse return error.Forbidden;
         return self.peers[index].identity;
     }
 
@@ -1509,6 +1515,9 @@ test "managed cohort checkpoint offers bind the enrolled sender channel and mess
     follower.local_node = 5;
     follower.signer.root_incarnation = 5;
     follower.activation_signer = receiver_pq;
+    try std.testing.expectEqualDeep(peers[0].identity, try follower.memberIdentity(3));
+    try std.testing.expectEqualDeep(peers[1].identity, try leader.memberIdentity(5));
+    try std.testing.expectError(error.Forbidden, follower.memberIdentity(4));
     defer if (peers[0].inbound_public) |key_bytes| a.destroy(key_bytes);
     var router = Router.init(a, io, follower.local_node);
     defer router.deinit();

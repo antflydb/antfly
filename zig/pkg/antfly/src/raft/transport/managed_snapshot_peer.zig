@@ -339,7 +339,12 @@ pub const Authority = struct {
 
     fn resolveAccess(self: Authority, a: A, transfer: Transfer, role: Role) !Access {
         const get = (if (transfer.cohort == null) self.resolve else self.resolve_cohort) orelse return error.SnapshotTransferProtocolUpgradeRequired;
-        var access = try get(self.ptr, a, transfer, role);
+        // Resolution is a fresh authority read for every negotiation and
+        // chunk. An unavailable catalog cannot pronounce a credential invalid.
+        var access = get(self.ptr, a, transfer, role) catch |err| switch (err) {
+            error.Timeout, error.DeadlineExceeded, error.CatalogRoutingSnapshotTimeout, error.StorageReadTemporarilyUnavailable => return error.ReadUnavailable,
+            else => return err,
+        };
         errdefer access.deinit(a);
         const scope = &access.checkpoint.scope;
         if (transfer.cohort) |cohort| {
@@ -941,9 +946,11 @@ test "managed checkpoint snapshot routes negotiate a hybrid read without placing
         issuer: capability.Issuer,
         strict: bool = true,
         directory: bool = false,
+        recipient_error: ?anyerror = null,
 
         fn resolve(raw: *anyopaque, allocator: A, tx: Transfer, role: Role) !Access {
             const fixture: *@This() = @ptrCast(@alignCast(raw));
+            if (role == .recipient) if (fixture.recipient_error) |err| return err;
             const local_index: usize = if (role == .source) 0 else 1;
             const cluster = "0123456789abcdef0123456789abcdef".*;
             const owner: [2]enrollment.Identity = .{
@@ -982,6 +989,10 @@ test "managed checkpoint snapshot routes negotiate a hybrid read without placing
 
         fn protectedGroup(_: *anyopaque, _: u64) !bool {
             return true;
+        }
+
+        fn rejectBatch(_: *anyopaque, _: @import("raft_engine").runtime.transport_iface.PeerBatch) !void {
+            return error.UnexpectedBatch;
         }
 
         fn authority(fixture: *@This()) Authority {
@@ -1056,6 +1067,20 @@ test "managed checkpoint snapshot routes negotiate a hybrid read without placing
         .metadata = .{ .index = 2, .term = 2, .conf_state = .{ .voters = &voters } },
     };
     try authority.probeCohort(a, executor, "https://checkpoint.invalid", probe, cut, 1000, &cancellation);
+    // Drive the actual HTTP handler. A transient resolver failure must
+    // produce a retryable 503, while a stale enrollment still fails closed.
+    var server = @import("http_server.zig").HttpServer.init(a, .{ .managed_peer_authority = authority }, @import("raft_engine").runtime.BinaryCodec.codec(), .{
+        .ptr = &fixture,
+        .vtable = &.{ .handle_peer_batch = Fixture.rejectBatch },
+    }, null, null);
+    for ([_]anyerror{ error.DeadlineExceeded, error.CatalogRoutingSnapshotTimeout, error.ReadUnavailable }) |failure| {
+        fixture.recipient_error = failure;
+        try t.expectError(error.SnapshotAdmissionBackpressure, authority.probeCohort(a, server.executor(), path, probe, cut, 1000, &cancellation));
+    }
+    fixture.recipient_error = error.StoreRootEnrollmentChanged;
+    try t.expectError(error.ManagedSnapshotPeerRejected, authority.probeCohort(a, server.executor(), path, probe, cut, 1000, &cancellation));
+    fixture.recipient_error = null;
+    try authority.probeCohort(a, server.executor(), path, probe, cut, 1000, &cancellation);
     try authority.verifyGrantAndCheckpoint(a, transfer, grant.proof(), .recipient, cut);
     var ordinary = transfer;
     ordinary.cohort = null;

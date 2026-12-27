@@ -238,6 +238,15 @@ The cold recovery test uses unique keys and checks both public and decrypted
 values of every uncertain row after restart. This proof is specific to the
 fixture, which has no concurrent writer for those keys.
 
+For an identified relational write, the SQL client keeps the original
+`MANAGED WRITE PREPARE` ticket and bound parameters through `EXECUTE`
+and `OBSERVE`. A lost completion needs a fresh, authorized quorum read
+of that operation. A failed read supplies no retry evidence. After a
+successful execution, the client waits for its exact receipt. The
+[checkpoint fixture](../../../../e2e/antfly/test_managed_enrollment.py)
+uses the same ticket for an unresolved submission and checks the receipt's
+term, index and outcome. An expired or conflicting identity is terminal.
+
 The [range progress relay](../data/managed_range_progress.zig) wakes the
 same driver as ordinary data groups on proposal, inbound peer traffic
 and WAL completion. A checkpoint replacement attaches the incoming host
@@ -250,6 +259,16 @@ The donor increments `antfly_raft_managed_checkpoint_compactions_total`
 after completing compaction. The restart fixture checks both the new
 counter value and the snapshot index on the serving voter before killing
 it. The managed native range uses Raft data voters with either catalog.
+
+For each [checkpoint transfer](../raft/transport/managed_snapshot_peer.zig)
+the catalog authenticates the bootstrap ticket and checks the file plan,
+ordered cohort, proof policy and both peers' pins in one read transaction.
+The [authority response](managed_checkpoint_policy.zig) carries the digest
+of the exact reservation, including the expected file and installation
+digest. The receiver checks this against its mount and rechecks the local
+owner epoch, reporter, donor term and voter set before using the identities
+in the mounted cohort. A temporary loss of read authority returns HTTP 503.
+An invalid peer proof still fails with HTTP 403.
 
 [Table creation](../api/catalog_create.zig) prepares the stored request once
 for REST and MCP. An initial foreign key reserves the hidden child and parent

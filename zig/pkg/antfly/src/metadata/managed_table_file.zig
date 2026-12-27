@@ -249,7 +249,9 @@ pub const ReservationOffer = struct {
         try evidence.verify(&countersignatureMessage(hash, self.signature, evidence.keyId()));
     }
 
-    fn digest(a: std.mem.Allocator, plan: Plan) ![32]u8 {
+    /// The checkpoint verifier uses the same complete plan commitment as the
+    /// reservation, including the expected file and its installation digest.
+    pub fn digest(a: std.mem.Allocator, plan: Plan) ![32]u8 {
         const encoded = try std.json.Stringify.valueAlloc(a, plan, .{});
         defer a.free(encoded);
         var hash = std.crypto.hash.Blake3.init(.{});

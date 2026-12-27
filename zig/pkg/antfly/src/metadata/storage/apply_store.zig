@@ -31926,6 +31926,7 @@ pub const ApplyStore = struct {
         if (activation != null and (pins[0] == null or pins[1] == null)) return error.StoreRootEnrollmentChanged;
         const summary = .{
             .cohort = commitment,
+            .file_plan_digest = try managed_file.ReservationOffer.digest(a, ticket.file.entry.plan),
             .policy_revision = if (activation) |active| active.revision else null,
             .local = pins[0],
             .remote = pins[1],
@@ -31933,6 +31934,7 @@ pub const ApplyStore = struct {
         if (!include_intent) return std.json.Stringify.valueAlloc(alloc, summary, .{});
         return std.json.Stringify.valueAlloc(alloc, checkpoint_policy.Authority{
             .cohort = summary.cohort,
+            .file_plan_digest = summary.file_plan_digest,
             .policy_revision = summary.policy_revision,
             .local = summary.local,
             .remote = summary.remote,
@@ -106266,6 +106268,12 @@ fn runManagedHiddenTableRecovery() !void {
     const proof_query: checkpoint_policy.Query = .{ .ticket = requests[0], .peer = tickets[1].file.entry.plan.identity.node_id, .cohort = tickets[0].file.entry.plan.cohort_digest.? };
     const proof_json = try store.storeRootControlJson(scratch, group, .{ .managed_checkpoint_authority = proof_query });
     const proof_authority = try std.json.parseFromSliceLeaky(checkpoint_policy.Authority, scratch, proof_json, .{});
+    try std.testing.expect(proof_json.len <= checkpoint_policy.Authority.max_wire_bytes);
+    try proof_authority.requirePlan(scratch, tickets[0].file.entry.plan);
+    var changed_file = tickets[0].file.entry.plan;
+    changed_file.expected.file_id[0] ^= 1;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, proof_authority.requirePlan(scratch, changed_file));
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, proof_authority.requirePlan(scratch, tickets[1].file.entry.plan));
     try std.testing.expectEqual(proof_query.cohort, proof_authority.cohort);
     try std.testing.expect(proof_authority.policy_revision == null and proof_authority.local != null and proof_authority.remote != null);
     var bad_proof_query = proof_query;
