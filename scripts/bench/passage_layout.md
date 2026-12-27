@@ -657,6 +657,70 @@ that boundary, major and minor faults, process read bytes, first latency,
 and p50/p95/p99. These process counters include background work. Measure
 physical read operations separately on the benchmark device.
 
+### Memory pressure through ingestion and serving
+
+Run `passage_memory_crossover.py` on an idle Linux Docker VM with cgroup v2,
+four CPUs available and the Python Alpine image already installed. Use the
+device backing Docker's local volumes. Its device path and major/minor number
+must agree. The runner checks the actual read cap and memory limit inside
+each container. Run one case at a time. Reuse the same binary and reverse
+the case order on the second pass.
+
+```sh
+cd zig
+zig build install-memory-cycle-bench -Dtarget=aarch64-linux-musl -Doptimize=fast -Dstrip=true
+binary=zig-out/bin/memory-cycle-bench
+digest=$(shasum -a 256 "$binary" | cut -d ' ' -f 1)
+for arm in ordinary slabs; do
+  python3 ../scripts/bench/passage_memory_crossover.py "$binary" "$digest" \
+    "zig-out/$arm.json" --allocator "$arm" --device /dev/vdb --device-id 253:16 \
+    --rate 300 --limit-mib 512 --quiet-ms 12000
+done
+```
+
+Each invocation builds the same synthetic four-bit, 128-dimensional text
+and vector dataset on a new direct volume, then removes its container and
+volume. The default 65,536 rows and 128 filtered probes use a fixed seed and
+replay boundary. The fixture checks ordered identities and scores across
+indexing, post-idle, immediate repeat, embedded reopen and warm passes.
+On follow-up runs, pass `--reference zig-out/ordinary.json` to require the
+same rows, seed, query count, ordered ID digest and exhaustive recall.
+An embedded reopen preserves the process allocator and the OS file cache.
+
+* Use `--cache-mib` to vary the LSM cache ceiling on both opens. The
+  default is 16. Verify observed occupancy before attributing an effect.
+* `--release` asks the nonblocking production reclaimer to drop unpinned
+  LSM entries once, after consolidation and before the quiet interval.
+  Its duration and actual release are reported separately. The immediate
+  repeat after post-idle search makes no second intervention.
+* `--transient` forces the adaptive cache admission policy to its highest
+  level during loading and restores the previous level once searchable.
+  This tests admission independently of the pressure detector.
+* `--allocator slabs` uses the storage-owner slab implementation for small
+  requests. The `medium` and `large` controls page-back only requests above
+  32 KiB through 1 MiB and above 1 MiB respectively.
+* `--grouped`, `--compact`, `--retain` and `--scratch` independently control
+  grouped LSM reads, compact vector metadata reads, retention of clean
+  posting and table pages, and LSM merge scratch.
+* Use `--owners` separately with extra memory. The allocation ledger
+  attributes requested bytes to the scope that created each allocation,
+  even after a move to a different worker. A phase snapshot locks the ledger
+  and checks its totals. The ordinary sample and ledger are consecutive
+  observations, so concurrent allocations may change between them. The raw
+  site log stays local. This diagnostic changes timing and memory use.
+
+Read `intervals` for device deltas and `maintenance` for per-thread counters.
+They overlap. Spans that cross a phase boundary have their own groups.
+The external sampler reads cumulative cgroup gauges after phase markers.
+Use the final `closed` sample in `groups` for I/O charged from container
+startup through fixture close, including ingestion and compaction. This
+excludes any later writeback or volume removal. The initial sample may
+precede the first charge. Later samples must have monotone I/O counters.
+Memory charged to a budget, live requested bytes, cgroup file bytes and
+anonymous RSS measure different quantities. Never add these values. A
+zero live count after close confirms that all tracked allocations were freed.
+The process may still retain allocator pages.
+
 ### Forward merge reads
 
 The opt-in `ANTFLY_EXPERIMENT_LSM_MERGE_READS=1` experiment groups

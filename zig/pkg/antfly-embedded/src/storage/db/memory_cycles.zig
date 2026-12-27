@@ -30,7 +30,9 @@ const Atomic = std.atomic.Value(usize);
 // allocator so the ordinary cases retain their original allocation shapes.
 // Resizing and moving an allocation preserve its original requesting site.
 const Census = struct {
-    const Block = struct { site: usize, len: usize };
+    const Owner = ManagerProbe.Origin;
+    const ManagerProbe = @import("../resource_manager.zig").LinkedAllocationProbe;
+    const Block = struct { site: usize, len: usize, owner: Owner };
     const PageMask = struct { seen: u64 = 0, live: u64 = 0 };
     const Totals = struct { bytes: usize = 0, count: usize = 0 };
     const allocator = std.heap.page_allocator;
@@ -121,16 +123,47 @@ const Census = struct {
         while (!self.mutex.tryLock()) platform.time.yieldNow();
     }
 
-    fn record(self: *Census, ptr: [*]u8, len: usize, site: usize) void {
+    fn record(self: *Census, ptr: [*]u8, len: usize, site: usize, owner: Owner) void {
         self.observe(@intFromPtr(ptr), len);
-        self.items.putNoClobber(allocator, @intFromPtr(ptr), .{ .site = site, .len = len }) catch
+        self.items.putNoClobber(allocator, @intFromPtr(ptr), .{ .site = site, .len = len, .owner = owner }) catch
             @panic("out of memory recording benchmark allocations");
     }
 
-    fn remove(self: *Census, address: usize, len: usize) usize {
+    fn remove(self: *Census, address: usize, len: usize) Block {
         const entry = self.items.fetchRemove(address) orelse @panic("untracked benchmark allocation");
         if (entry.value.len != len) @panic("incorrect benchmark allocation size");
-        return entry.value.site;
+        return entry.value;
+    }
+
+    // Requested bytes by the scope at first allocation. Resizes and handoff
+    // across workers keep that attribution. The ledger itself uses separate
+    // pages and belongs only in diagnostic runs, never in timed comparisons.
+    fn owners(self: *Census, counter: *Counter, phase: []const u8, cycle: usize) !void {
+        var bytes: [ManagerProbe.origins.len]usize = @splat(0);
+        var count: [ManagerProbe.origins.len]usize = @splat(0);
+        var sizes: [3]usize = @splat(0);
+        {
+            self.lock();
+            defer self.mutex.unlock();
+            var entries = self.items.valueIterator();
+            var total: usize = 0;
+            while (entries.next()) |b| {
+                bytes[@backingInt(b.owner)] += b.len;
+                count[@backingInt(b.owner)] += 1;
+                sizes[if (b.len <= 32768) @as(usize, 0) else if (b.len <= 1048576) @as(usize, 1) else @as(usize, 2)] += b.len;
+                total += b.len;
+            }
+            try std.testing.expectEqual(counter.live.load(.monotonic), total);
+            try std.testing.expectEqual(counter.blocks.load(.monotonic), self.items.count());
+        }
+        std.debug.print("memory_origins {f}\n", .{std.json.fmt(.{
+            .cycle = cycle,
+            .phase = phase,
+            .names = ManagerProbe.origins,
+            .bytes = bytes,
+            .blocks = count,
+            .sizes = sizes,
+        }, .{})});
     }
 
     fn report(self: *Census, cycle: usize, counter: *Counter) !void {
@@ -303,7 +336,7 @@ const Counter = struct {
         if (self.census) |ledger| ledger.lock();
         defer if (self.census) |ledger| ledger.mutex.unlock();
         if (self.history) |history| history.record(result, len, ra);
-        if (self.census) |ledger| ledger.record(result, len, ra);
+        if (self.census) |ledger| ledger.record(result, len, ra, Census.ManagerProbe.current);
         _ = self.blocks.fetchAdd(1, .monotonic);
         self.change(0, len);
         return result;
@@ -334,7 +367,10 @@ const Counter = struct {
         if (self.crossesClass(old, len)) return null;
         const result = self.backend(old).rawRemap(memory, alignment, len, ra) orelse return null;
         if (self.history) |history| history.record(result, len, ra);
-        if (self.census) |ledger| ledger.record(result, len, ledger.remove(address, old));
+        if (self.census) |ledger| {
+            const prior = ledger.remove(address, old);
+            ledger.record(result, len, prior.site, prior.owner);
+        }
         self.change(old, len);
         return result;
     }
@@ -568,6 +604,7 @@ const Sample = struct {
             self.malloc_reserved = info.arena + info.hblkhd;
         }
         if (c.census) |ledger| {
+            if (platform.env.getenvBool("ANTFLY_BENCH_MEMORY_ORIGINS")) try ledger.owners(c, self.phase, self.cycle);
             if (std.mem.eql(u8, self.phase, "closed") or std.mem.eql(u8, self.phase, "idle") or std.mem.startsWith(u8, self.phase, "fixed_")) ledger.residency(self);
         }
         var buf: [6144]u8 = undefined;
@@ -1161,6 +1198,12 @@ fn initCycleManager(observer: Allocator) Manager {
 }
 
 pub fn run(comptime DB: type, path: []const u8) !void {
+    const cache_mib = platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_CACHE_MIB") orelse 16;
+    if (cache_mib == 0 or cache_mib > 2048) return error.InvalidFixture;
+    const release = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_RELEASE_BLOCKS");
+    const transient = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_TRANSIENT_BUILD");
+    const owners = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_ORIGINS");
+    if (owners and !platform.env.getenvBool("ANTFLY_BENCH_MEMORY_SITES")) return error.InvalidFixture;
     const rows = platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_ROWS") orelse 128;
     const cycles = platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_CYCLES") orelse 3;
     const repeats = platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_READ_REPEATS") orelse 0;
@@ -1247,6 +1290,7 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     else
         .filtered;
     const mixed = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_INTERLEAVED");
+    if ((release or transient) and (transition_count == 0 or paired)) return error.InvalidFixture;
     if (mixed and (transition_count == 0 or transition_count % predicates.len != 0 or rows % period != 0)) return error.InvalidFixture;
     const mapping_slots = platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_MAPPING_SLOTS") orelse 0;
     if (mapping_slots != 0 and (!mixed or mapping_slots < 2 or mapping_slots > 2048 or !std.math.isPowerOfTwo(mapping_slots))) return error.InvalidFixture;
@@ -1262,13 +1306,14 @@ pub fn run(comptime DB: type, path: []const u8) !void {
             const mappings = manager.snapshotOrdinalCache() orelse return error.MissingOrdinalCache;
             mappings.test_mapping_slots = mapping_slots;
         }
+        if (transient) manager.lifetimes.adaptive_blocks = true;
         if (paired) {
             // This field is immutable once workers start. Only change the
             // atomic admission level between the two reads of each query.
             manager.lifetimes.adaptive_blocks = true;
             manager.lifetimes.admission_level.store(0, .monotonic);
         }
-        var cache = Cache.init(a, 16 * 1024 * 1024);
+        var cache = Cache.init(a, cache_mib * 1024 * 1024);
         cache.attachResourceManager(&manager);
         defer cache.deinit();
         const f: Fixture = .{ .counter = &counter, .manager = &manager, .cache = &cache, .rows = rows, .seed_offset = seed_offset, .dense = dense, .text = text, .search_mode = search_mode, .mixed = mixed };
@@ -1288,18 +1333,22 @@ pub fn run(comptime DB: type, path: []const u8) !void {
             \\{"field":"embedding","dims":128,"metric":"cosine","external":true,"quantization_bits":4}
         });
         for (0..cycles) |cycle| {
+            const level = manager.lifetimes.admission_level.load(.acquire);
+            if (transient) manager.lifetimes.admission_level.store(4, .release);
             const started = platform.time.monotonicNs();
             try f.update(&db, cycle);
             const acknowledged = platform.time.monotonicNs();
             try f.sample(&db, cycle, "ack", null);
             try db.waitForCurrentSyncLevel(.full_index);
             const searchable = platform.time.monotonicNs();
+            if (transient) manager.lifetimes.admission_level.store(level, .release);
             std.debug.print("memory_progress {f}\n", .{std.json.fmt(.{
                 .cycle = cycle,
                 .seed = seed_offset + cycle,
                 .ack_us = (acknowledged -| started) / std.time.ns_per_us,
                 .searchable_us = (searchable -| started) / std.time.ns_per_us,
             }, .{})});
+            if (owners) try f.sample(&db, cycle, "before_indexed_search", null);
             try transition.pass(f, &db, cycle, .indexed);
             try f.sample(&db, cycle, "indexed", try f.verify(&db, cycle));
             const maintenance = try transition.begin();
@@ -1312,6 +1361,15 @@ pub fn run(comptime DB: type, path: []const u8) !void {
             }
             if (maintenance) |window| try window.finish("consolidation");
             try f.sample(&db, cycle, "consolidated", null);
+            if (release) {
+                const start_ns = platform.time.monotonicNs();
+                const released = cache.reclaimUnpinnedForTest();
+                std.debug.print("memory_block_release {f}\n", .{std.json.fmt(.{
+                    .bytes = released,
+                    .elapsed_ns = platform.time.monotonicNs() -| start_ns,
+                }, .{})});
+                try f.sample(&db, cycle, "released", null);
+            }
             // Exercise the manager's ordinary deadlines. A bounded final
             // sample exposes any trim debt left at the idle deadline.
             const quiet = try transition.begin();
@@ -1384,7 +1442,7 @@ pub fn run(comptime DB: type, path: []const u8) !void {
             const mappings = manager.snapshotOrdinalCache() orelse return error.MissingOrdinalCache;
             mappings.test_mapping_slots = mapping_slots;
         }
-        var cache = Cache.init(a, 16 * 1024 * 1024);
+        var cache = Cache.init(a, cache_mib * 1024 * 1024);
         cache.attachResourceManager(&manager);
         defer cache.deinit();
         const f: Fixture = .{ .counter = &counter, .manager = &manager, .cache = &cache, .rows = rows, .seed_offset = seed_offset, .dense = dense, .text = text, .search_mode = search_mode, .mixed = mixed };
@@ -1398,6 +1456,7 @@ pub fn run(comptime DB: type, path: []const u8) !void {
         try db.waitForCurrentSyncLevel(.full_index);
         try transition.pass(f, &db, 0, .reopened);
         try transition.pass(f, &db, 0, .warm);
+        if (owners) try f.sample(&db, 0, "reopened_warm", null);
     }
     slabs.deinit();
     heap_live = false;

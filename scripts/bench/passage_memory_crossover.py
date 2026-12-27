@@ -1,0 +1,294 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Run the generated-passage memory experiment against an idle Linux Docker VM.
+
+An isolated, direct volume per run avoids both overlay copy-up and reusing a
+different arm's page cache. Only the synthetic fixture and sampler enter it.
+"""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+
+from passage_memory_cycles import transition_summary
+
+
+# Keep the sampler in the workload cgroup. Reads here are after each marker,
+# separate from the exact device intervals printed within Zig.
+SAMPLER = r"""
+import json, os, pathlib, subprocess
+root=pathlib.Path('/sys/fs/cgroup')
+def counters(name):
+    return {k:int(v) for k,v in (line.split() for line in (root/name).read_text().splitlines())}
+def io():
+    for line in (root/'io.stat').read_text().splitlines():
+        fields=line.split()
+        if fields and fields[0]==os.environ['ANTFLY_BENCH_DENSE_IO_DEVICE']:
+            if len(fields)==1:  # Device exists before its first charged I/O.
+                return None
+            items=dict(v.split('=',1) for v in fields[1:])
+            return {k:int(items[k]) for k in ('rbytes','wbytes','rios','wios')}
+    return None
+if (root/'memory.max').read_text().strip()!=str(int(os.environ['LIMIT_MIB'])*1024**2):
+    raise ValueError('memory cap mismatch')
+if not any(line.split()[0]==os.environ['ANTFLY_BENCH_DENSE_IO_DEVICE'] and
+           'riops='+os.environ['RATE'] in line.split() for line in (root/'io.max').read_text().splitlines()):
+    raise ValueError('device cap mismatch')
+with subprocess.Popen(['/fixture','--require-no-skips'],stdout=subprocess.PIPE,
+                      stderr=subprocess.STDOUT,text=True) as proc:
+    for line in proc.stdout:
+        print(line,end='')
+        if 'memory_cycle {' in line or 'memory_transition {' in line:
+            kind='memory_cycle' if 'memory_cycle {' in line else 'memory_transition'
+            item=json.loads(line.split(kind+' ',1)[1])
+            mem=counters('memory.stat')
+            print('group_sample', json.dumps(dict(
+                phase=item['phase'],kind=kind,peak=int((root/'memory.peak').read_text()),
+                **{key:mem[key] for key in ('anon','file','pgmajfault','workingset_refault_file')},
+                events=counters('memory.events'),io=io())),flush=True)
+    raise SystemExit(proc.wait())
+"""
+
+
+def records(lines, kind):
+    label = kind + " "
+    return [
+        json.loads(line.split(label, 1)[1]) for line in lines if label + "{" in line
+    ]
+
+
+def check(lines, queries, *, release, transient, owners):
+    result = transition_summary(lines, queries, False)
+    if not all(i["device"] is not None for i in result["intervals"].values()):
+        raise ValueError("missing device counters")
+    samples = records(lines, "memory_cycle")
+    groups = records(lines, "group_sample")
+    releases = records(lines, "memory_block_release")
+    origins = records(lines, "memory_origins")
+    if (
+        not samples
+        or samples[-1]["phase"] != "closed"
+        or samples[-1]["live"]
+        or samples[-1]["blocks"]
+    ):
+        raise ValueError("fixture failed to release tracked state")
+    expected = [
+        (name, json.loads(line.split(name + " ", 1)[1])["phase"])
+        for line in lines
+        for name in ("memory_cycle", "memory_transition")
+        if name + " {" in line
+    ]
+    if [(g["kind"], g["phase"]) for g in groups] != expected or any(
+        g["events"]["oom"] or g["events"]["oom_kill"] for g in groups
+    ):
+        raise ValueError("missing memory samples or cgroup exhaustion")
+    if len(releases) != int(release) or (release and releases[0]["bytes"] <= 0):
+        raise ValueError("wrong or unexercised release arm")
+    (indexed,) = (s for s in samples if s["phase"] == "indexed")
+    (resumed,) = (s for s in samples if s["phase"] == "resumed")
+    if any(s.get("search_route") != "hbc" for s in (indexed, resumed)):
+        raise ValueError("expected filtered HBC searches")
+    if transient and indexed["transient_scan"] + indexed["transient_first"] == 0:
+        raise ValueError("transient admission never ran")
+    if len(origins) != (len(samples) if owners else 0):
+        raise ValueError("incomplete allocation ledger")
+    for sample, origin in zip(samples if owners else [], origins, strict=True):
+        if (
+            sample["phase"] != origin["phase"]
+            or sample["cycle"] != origin["cycle"]
+            or len(origin["sizes"]) != 3
+            or len(set(origin["names"])) != len(origin["names"])
+            or any(
+                type(n) is not int or n < 0
+                for n in origin["sizes"] + origin["blocks"] + origin["bytes"]
+            )
+            or sum(origin["sizes"]) != sum(origin["bytes"])
+            or len(origin["bytes"]) != len(origin["names"])
+            or len(origin["blocks"]) != len(origin["names"])
+        ):
+            raise ValueError("inconsistent ownership sample")
+    (progress,) = records(lines, "memory_progress")
+    previous = dict.fromkeys(("rbytes", "wbytes", "rios", "wios"), 0)
+    for group in groups:
+        io = group["io"]
+        if io is None and group["phase"] == "baseline":
+            continue
+        if io is None or any(
+            type(io.get(key)) is not int or io[key] < value
+            for key, value in previous.items()
+        ):
+            raise ValueError("missing or decreasing cgroup I/O")
+        previous = io
+    for s in samples:
+        s.pop("ordered_rows", None)
+    return dict(
+        progress=progress,
+        samples=samples,
+        groups=groups,
+        origins=origins,
+        release=releases,
+        **result,
+    )
+
+
+def compare(control, trial):
+    for key in ("ROWS", "SEED_OFFSET", "TRANSITION_QUERIES"):
+        field = "ANTFLY_BENCH_MEMORY_" + key
+        if control["settings"][field] != trial["settings"][field]:
+            raise ValueError(f"different {key} in reference")
+    if control["recall_at_10"] != trial["recall_at_10"] or any(
+        result["ordered"] != control["passes"][0]["ordered"]
+        for receipt in (control, trial)
+        for result in receipt["passes"]
+    ):
+        raise ValueError("different recall or ordered results")
+
+
+def docker(*args):
+    return subprocess.check_output(["docker", *args], text=True).strip()
+
+
+def run(args):
+    if (
+        not args.binary.is_file()
+        or hashlib.sha256(args.binary.read_bytes()).hexdigest() != args.sha256
+    ):
+        raise ValueError("binary mismatch")
+    if docker("ps", "-q"):
+        raise RuntimeError("benchmark requires an idle VM")
+    if args.output.suffix != ".json":
+        raise ValueError("expect a .json receipt path")
+    if args.output.exists():
+        raise FileExistsError(args.output)
+    env = dict(
+        ROWS=args.rows,
+        CYCLES=1,
+        SEED_OFFSET=args.seed,
+        TRANSITION_QUERIES=args.queries,
+        IDLE_MS=args.quiet_ms,
+        SYNC=1,
+        COLLECT=1,
+        TRUTH=1,
+        FILTERED=1,
+        CHECK_ORDER=1,
+        CACHE_MIB=args.cache_mib,
+        RELEASE_BLOCKS=int(args.release),
+        TRANSIENT_BUILD=int(args.transient),
+        ORIGINS=int(args.owners),
+        SITES=int(args.owners),
+        PAGE_CLASS={"ordinary": 0, "slabs": 1, "medium": 2, "large": 3}[args.allocator],
+        RECYCLE=int(args.allocator == "slabs"),
+    )
+    settings = {"ANTFLY_BENCH_MEMORY_" + k: v for k, v in env.items()}
+    settings.update(
+        ANTFLY_BENCH_MAINTENANCE_IO=1,
+        ANTFLY_BENCH_DENSE_IO_DEVICE=args.device_id,
+        LIMIT_MIB=args.limit_mib,
+        RATE=args.rate,
+        ANTFLY_EXPERIMENT_LSM_MERGE_READS=int(args.grouped),
+        ANTFLY_EXPERIMENT_LSM_MERGE_SCRATCH=int(args.scratch),
+        ANTFLY_EXPERIMENT_COMPACT_METADATA_READS=int(args.compact),
+    )
+    if args.retain:
+        settings.update(
+            ANTFLY_EXPERIMENT_RETAIN_POSTING_PAGES=1,
+            ANTFLY_EXPERIMENT_RETAIN_TABLE_PAGES=1,
+        )
+    limit = f"{args.limit_mib}m"
+    command = [
+        "create",
+        "--pull=never",
+        "--network=none",
+        "--cpus",
+        "4",
+        "--memory",
+        limit,
+        "--memory-swap",
+        limit,
+        "--device-read-iops",
+        f"{args.device}:{args.rate}",
+        "--volume",
+        "/work",
+        "--workdir",
+        "/work",
+    ]
+    for key, value in settings.items():
+        command.extend(["--env", f"{key}={value}"])
+    log = args.output.with_suffix(".log")
+    with log.open("x") as receipt:
+        cid = docker(*command, args.image, "python3", "-u", "-c", SAMPLER)
+        try:
+            docker("cp", str(args.binary), cid + ":/fixture")
+            subprocess.run(
+                ["docker", "start", "-a", cid],
+                stdout=receipt,
+                stderr=subprocess.STDOUT,
+                check=True,
+            )
+            if docker("inspect", "-f", "{{.State.ExitCode}}", cid) != "0":
+                raise RuntimeError("fixture failed")
+        finally:
+            docker("rm", "-v", cid)
+    summary = check(
+        log.read_text().splitlines(),
+        args.queries,
+        release=args.release,
+        transient=args.transient,
+        owners=args.owners,
+    )
+    result = dict(sha256=args.sha256, settings=settings, **summary)
+    if args.reference:
+        compare(json.loads(args.reference.read_text()), result)
+    with args.output.open("x") as output:
+        json.dump(result, output, allow_nan=False)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("sha256")
+    parser.add_argument("output", type=Path)
+    parser.add_argument(
+        "--reference", type=Path, help="Check order and recall against this receipt"
+    )
+    parser.add_argument("--image", default="python:3.12-alpine")
+    parser.add_argument("--device", default="/dev/vdb")
+    parser.add_argument("--device-id", default="253:16")
+    parser.add_argument("--rate", type=int, default=300)
+    parser.add_argument("--rows", type=int, default=65536)
+    parser.add_argument("--queries", type=int, default=128)
+    parser.add_argument("--quiet-ms", type=int, default=15000)
+    parser.add_argument("--cache-mib", type=int, default=16)
+    parser.add_argument("--limit-mib", type=int, default=1024)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--allocator",
+        choices=("ordinary", "slabs", "medium", "large"),
+        default="ordinary",
+    )
+    for name in (
+        "release",
+        "transient",
+        "owners",
+        "retain",
+        "grouped",
+        "scratch",
+        "compact",
+    ):
+        parser.add_argument("--" + name, action="store_true")
+    run(parser.parse_args())
