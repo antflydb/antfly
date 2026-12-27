@@ -15815,6 +15815,92 @@ E2B short and A4B long k=3.
   portable PTX and fatbin are regenerated on glowworm, then the screen is
   measured in situ on both backends.
 
+### Planned speculative rounds on Metal, 2026-12-27
+
+A Gemma 4 speculative round is now one planned forward on the target's
+backend (`execution/planned_speculation.zig`), chosen by default where the
+planned greedy step serves (`ANTFLY_GPT_PLAIN_KV=1`, greedy, no grammar;
+`ANTFLY_INFERENCE_PLANNED_SPECULATION=0` turns it off). In order:
+
+1. The newest token runs as the planned greedy step runs it: one row,
+   with its key and value written.
+2. `k` assistant steps run on the target's backend. The assistant's
+   weights are served beside the target's under the `mtp.` prefix
+   (`ComputeBackend.attachCompanionWeights`), so they stay one copy. Each
+   step reads the target's donor KV through the same plain views, and the
+   draft token comes from the cluster screen as a device tensor.
+3. The verify runs the `k` drafts as a batch of one-row steps
+   (`plain_kv_batch`). Each row's attention, write and per-layer input are
+   the one-row step's, so the target's choices equal greedy decode's.
+
+The rows are accounted in the decode state before the verify, and the
+rejected ones are truncated afterwards. Because planned rounds only read rows
+inside the window, a request served by them keeps the sliding-window
+ring and the CUDA window store (746c221cea). This removes the A4B KV
+refusal: A4B now drafts on Metal.
+
+Measured on wolfspider (M4 Max): ReleaseFast at 2e9726ccd1, 256 tokens,
+`--ignore-eos`, the same prompts as above, two runs each. Decode tok/s;
+acceptance is mtp_acceptance_permille / 1000; memory is the peak footprint.
+
+| Model, prompt | Default greedy | Planned greedy | Planned MTP k=2 / 3 / 4 | Acceptance k=2 / 3 / 4 | Non-plan MTP k=3 (acceptance) | llama.cpp greedy / best MTP |
+| --- | ---: | ---: | --- | --- | --- | --- |
+| E2B, 31 | 151-157 | 149-151 | 42.0-42.5 / 35.4-35.7 / 32.4 | 0.37 / 0.27 / 0.21 | 66.9 (0.39) | 147.4 / 170.6 |
+| E2B, 18,291 | 127.0-127.1 | 126.4-126.6 | 0.47 / 0.51 / 0.53 | 0.35 / 0.28 / 0.23 | not run (did not finish before) | 122.6 / 168.3 |
+| E4B, 31 | 87.1-87.2 | 87.3-92.2 | 27.3-28.0 / 22.6 / 21.2 | 0.34 / 0.27 / 0.21 | 48.5-48.6 (0.40) | 85.9 / 128.4 |
+| E4B, 18,291 | 77.4-77.8 | 78.7-80.1 | 0.52 / 0.53 / 0.55 | 0.46 / 0.32 / 0.26 | not run | 75.4 / 113.8 |
+| A4B, 31 | 99.7-103.4 | 103.8-104.7 | 48.0-51.3 / 47.8 / 47.8 | 0.67 / 0.55 / 0.52 | off: 80.2-80.8, nothing drafted | 105.2 / 111.9 |
+
+- **Equality holds everywhere.** The token ids of every planned
+  speculative run equal default greedy's and planned greedy's: E2B
+  5aa9f64b and 26ba155c, E4B 98eb6ced and 6f2bb6ec, A4B cc784a89, for
+  k = 2 to 4 on both prompts.
+- **Memory.** Planned speculation adds the assistant once: E2B 885 →
+  1,019 MB, E4B 1,112 → 1,147 MB, A4B 806 → 1,070-1,083 MB on the short
+  prompt. The non-plan path adds more (E2B 1,210 MB, E4B 1,430 MB). At
+  18,291 tokens: E2B 1,303 → 1,592-1,602 MB, E4B 2,180 → 2,326-2,331 MB.
+- **Planned greedy is at parity with default greedy** on all three
+  models (measured above).
+- **Planned speculation is slower than everything else.** On the short
+  prompt it runs at 28-42% of greedy and 55-63% of the non-plan rounds.
+  On the long prompt it manages about 0.5 tok/s, about 2 s per round.
+  The acceptance is close to the non-plan path's (0.37 against 0.39 for
+  E2B; the k=2 and k=3 rows differ because the round sizes differ), so
+  the drafts are right and the time goes into the round itself. That
+  cost grows with the context. Suspects, not yet confirmed: per-round
+  host work proportional to the cache (the truncate's block-table sync,
+  device-KV rebinding after a truncate, or the plain views rebuilt), and
+  a host read of the drafts and choices that ends every round. A
+  plan-stats and `sample` run is queued.
+- **Debug tests** (wolfspider, `test-embeddinggemma2` filtered to
+  speculative verify rows, matched drafts, cluster-screened argmax,
+  gemma4, weight lookup, cold offset norm, traced, model weight
+  fallback, decoder storage, ring): 497 selected, 438 passed, 59
+  skipped, none failed.
+
+The unprefixed weight fallback is gone (2e9726ccd1). A prefixed name that
+is missing now stays missing. Its only legitimate user was the Gemma 4
+assistant, whose config carries `text_config` but whose checkpoint names
+its weights `model.layers.*`; assistant model types no longer take the
+`model.language_model` prefix.
+
+Qwen4 MTP is not started. What it needs: one MTP block, read from the
+RadixArk NVFP4 safetensors (`mtp.*`; the ggml-org GGUF drops it). As
+llama.cpp's `qwen4exp` `graph_mtp` builds it:
+
+- RMS-norm the token embedding (`pre_fc_norm_embedding`) and the whole
+  4 x 2,048 residual (`pre_fc_norm_hidden`).
+- Project the pair into four streams (`fc_embedding`, `fc_hidden`).
+- Run one hyper-connected full-attention layer with its own KV, indexer,
+  and 256-expert MoE.
+- The next draft reads that layer's residual. A head mixer
+  (`hyper_connection_mixer`) then feeds the shared output projection.
+
+The verify has to roll back Gated DeltaNet state for rejected rows (per-row
+state snapshots, or a re-run of the accepted rows). The references are
+llama.cpp (needs a GGUF that keeps the nextn tensors) and vLLM
+`Qwen4ExpMTP` on the NVFP4 checkpoint.
+
 ## Not done
 
 - **Gemma 4 multimodal and short requests on Metal** (see Gemma 4 on
