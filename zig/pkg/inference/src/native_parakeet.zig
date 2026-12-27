@@ -1136,13 +1136,20 @@ pub const Model = struct {
         const own = jobs.items.len;
         var ahead_windows: [parakeet_arch.max_tdt_batch][]const f32 = undefined;
         var ahead_count: usize = 0;
-        // Batching needs no lane: without one the batch decodes after the
-        // forwards, still reading the weights once for every window.
+        // Without a decoder lane the decode cannot overlap an encoder
+        // forward, so the next windows encode now and decode in one batch,
+        // reading the weights once for all of them. With a lane, the next
+        // window instead encodes while this call's decode runs beside it:
+        // measured on Metal, a call that encoded a 180 s request's six
+        // windows and decoded them together took 522 ms against 490 for one
+        // window at a time beside the next one's forward.
+        const next_windows: []const []const f32 = if (self.decoder_lane != null) &.{} else options.next_windows;
+        const next_one: ?[]const f32 = if (self.decoder_lane != null and options.next_windows.len != 0) options.next_windows[0] else options.next;
         const batch_ahead = self.session.active() != null and (options.encode_ahead orelse platform.env.getenvBoolDefault("ANTFLY_PARAKEET_ENCODE_AHEAD", true));
         // While an earlier call's prepared run lasts, nothing is prepared:
         // the next batch starts when this caller holds none of its windows.
-        const prepared_run = options.next_windows.len != 0 and self.holdsPrepared(options.ahead_owner, options.next_windows[0]);
-        if (batch_ahead and !prepared_run) for (options.next_windows) |window| {
+        const prepared_run = next_windows.len != 0 and self.holdsPrepared(options.ahead_owner, next_windows[0]);
+        if (batch_ahead and !prepared_run) for (next_windows) |window| {
             if (window.len < min_piece or window.len > max_piece or !self.aheadFree(options.ahead_owner) or own + ahead_count >= capacity) break;
             const encoded = self.encodePcmGated(self.allocator, window, options.control) catch break;
             const job = self.queueWindow(allocator, encoded, options, &encodings, &jobs, transcript) catch break;
@@ -1162,7 +1169,7 @@ pub const Model = struct {
         }
         // The caller's next audio (`TranscribeOptions.next`) encodes while
         // this call's windows decode on the lane.
-        const ahead: ?[]const f32 = if (options.next_windows.len != 0) null else if (self.encodeAhead(options.encode_ahead)) if (options.next) |next|
+        const ahead: ?[]const f32 = if (next_windows.len != 0) null else if (self.encodeAhead(options.encode_ahead)) if (next_one) |next|
             (if (next.len >= min_piece and next.len <= max_piece and self.aheadFree(options.ahead_owner)) next else null)
         else
             null else null;
@@ -1722,7 +1729,9 @@ fn checkEncodeAhead(a: std.mem.Allocator, model: *Model) !void {
         }
         var first = try model.transcribePcmWithOptions(a, pieces[0], 30, .{ .next_windows = pieces[1..], .ahead_owner = 9 });
         defer first.deinit(a);
-        try std.testing.expectEqual(@as(usize, 2), model.heldAheads());
+        // Without a lane both later windows are prepared, decoded; with one
+        // the next window's forward is.
+        try std.testing.expectEqual(@as(usize, if (model.decoder_lane == null) 2 else 1), model.heldAheads());
         try std.testing.expectEqualStrings(alone[0].text, first.text);
         for (pieces[1..], alone[1..], 1..) |piece, expected_piece, index| {
             // Each later call names the windows after it, as a long
