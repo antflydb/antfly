@@ -9669,7 +9669,7 @@ unmasked attention at head width 64. It now has a head width 32 entry
 eight value columns) and both take an optional per-token key mask (one F32
 per token; the diarizer passes none and its kernel's arithmetic is
 unchanged). `ANTFLY_METAL_BERT_TENSOR_ATTENTION=1` routes BERT's attention,
-masked or not, through them ("tensor" below). It is opt-in: its online
+masked or not, through them ("tensor" below). It was opt-in when measured (it is the default since the user's decision of 2026-12-26; `=0` restores the generic kernel): its online
 softmax sums keys in another order than the default kernel, so outputs are
 not bit-identical to eager (cosine 1.000000 to PyTorch fp32 at every shape
 and model, rerank scores within 1.7e-5 of PyTorch's).
@@ -9945,8 +9945,11 @@ mask test is CPU-only and compiles with the CUDA tests).
   CUDA against 1.0 for PyTorch). The one-text forward is 15 rows; the time
   is per-dispatch and per-request overhead, not traced past the per-op
   profile, which is dominated by submission at that size.
-- **Defaults.** `ANTFLY_METAL_BERT_TENSOR_ATTENTION` and
-  `ANTFLY_CUDA_VENDOR_ATTENTION` are opt-in because their outputs differ in
+- **Defaults (decided 2026-12-26).** The Metal TensorOps attention is BERT's
+  default (it runs through the plan and is reference-validated);
+  `ANTFLY_METAL_BERT_TENSOR_ATTENTION=0` turns it off. The CUDA vendor
+  attention stays opt-in: BERT's CUDA fix is the lib/tile attention
+  migration with a fast tensor-core schedule. As measured, both were opt-in because their outputs differ in
   the last bits from the default kernels' (reference-validated, cosine
   1.000000 to PyTorch fp32). Making them the default is a decision for the
   owner; on Metal it would put all-MiniLM-L6-v2's long and mixed rows

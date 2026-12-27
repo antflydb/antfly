@@ -1896,11 +1896,26 @@ fn publishMetalProviderOutsideExecution(session: Session, arch: *ArchSession, co
     try effective.check();
 }
 
-/// `ANTFLY_METAL_BERT_TENSOR_ATTENTION=1`: a BERT's attention takes the F32
-/// TensorOps row schedule (docs/design/inference/plan-execution.md, "BERT
-/// against the references").
+/// A BERT's attention takes the F32 TensorOps row schedule by default
+/// (docs/design/inference/plan-execution.md, "BERT against the references");
+/// `ANTFLY_METAL_BERT_TENSOR_ATTENTION=0` restores the generic one-query
+/// kernel.
 fn bertTensorAttention(self: *const ArchSession) bool {
-    return self.arch_config == .bert and platform.env.getenvBool("ANTFLY_METAL_BERT_TENSOR_ATTENTION");
+    if (self.arch_config != .bert) return false;
+    return bertTensorAttentionEnabled(platform.env.getenv("ANTFLY_METAL_BERT_TENSOR_ATTENTION"));
+}
+
+fn bertTensorAttentionEnabled(setting: ?[]const u8) bool {
+    const value = setting orelse return true;
+    return !(std.mem.eql(u8, value, "0") or std.ascii.eqlIgnoreCase(value, "false") or std.ascii.eqlIgnoreCase(value, "off"));
+}
+
+test "BERT's Metal attention takes the TensorOps rows unless the variable turns them off" {
+    try std.testing.expect(bertTensorAttentionEnabled(null));
+    try std.testing.expect(bertTensorAttentionEnabled("1"));
+    try std.testing.expect(!bertTensorAttentionEnabled("0"));
+    try std.testing.expect(!bertTensorAttentionEnabled("false"));
+    try std.testing.expect(!bertTensorAttentionEnabled("OFF"));
 }
 
 fn makeMetalHostedComputeBackend(self: *ArchSession, allocator: std.mem.Allocator, run_budget: ?*runtime.tier.memory.RunBudget) !ops.ComputeBackend {
