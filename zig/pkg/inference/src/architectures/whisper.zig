@@ -3021,7 +3021,7 @@ fn checkPlannedDecodeSteps(cb: ComputeBackend, reference: ComputeBackend) !void 
 
 /// A decoder of Whisper's head width (64) for the CUDA step: two heads, one
 /// layer, 64 tokens.
-const hd64_config: Config = .{ .d_model = 128, .num_mel_bins = 2, .encoder_layers = 0, .decoder_layers = 1, .encoder_attention_heads = 2, .decoder_attention_heads = 2, .encoder_ffn_dim = 256, .decoder_ffn_dim = 256, .max_source_positions = 4, .max_target_positions = 32, .vocab_size = 64 };
+const hd64_config: Config = .{ .d_model = 128, .num_mel_bins = 2, .encoder_layers = 0, .decoder_layers = 1, .encoder_attention_heads = 2, .decoder_attention_heads = 2, .encoder_ffn_dim = 256, .decoder_ffn_dim = 256, .max_source_positions = 40, .max_target_positions = 32, .vocab_size = 64 };
 
 fn populateHd64(store: *@import("../ops/native_compute.zig").WeightStore) !void {
     const Tensor = @import("../backends/tensor.zig").Tensor;
@@ -3101,7 +3101,9 @@ test "CUDA Whisper decode steps through a plan relaunch one recording and match 
     const cb = compute.computeBackend();
     const plan_mod = @import("../plan/root.zig");
     const config = hd64_config;
-    const rows = 4;
+    // More encoder rows than decoder positions: the cross attention's key
+    // count never equals a step's length, as in Whisper (1,500 against 448).
+    const rows = 40;
     var encoder: [rows * 128]f32 = undefined;
     for (&encoder, 0..) |*value, i| value.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 37) % 41)) - 20)) / 23;
     const operand = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&encoder, &.{ 1, rows, 128 }));
@@ -3120,13 +3122,24 @@ test "CUDA Whisper decode steps through a plan relaunch one recording and match 
     const request = StatsRequest{ .params = .{ .out_dim = 64, .suppress_count = suppress.len, .ts_begin = 64, .text_allowed = 1, .ts_min = 64, .ts_max = 64, .eot = 63, .probe_id = 64 }, .suppress = &suppress };
     var token: i64 = 5;
     const relaunched_before = compute.plan_frame.stats.relaunched;
+    var diverged: usize = 0;
     for (0..12) |step| {
         const tokens: []const i64 = if (step == 0) &.{ 1, 2 } else &.{token};
         const want = try decoderStepCached(&cb, a, config, tokens, &eager_cache, .{ .stats = request });
         const position = planned_cache.positions;
         const key = plan_mod.key("whisper-step", &.{tokens.len});
         if (step == 0) plan.beginDynamic(key, &.{ position, position + tokens.len }) else plan.beginStep(key, position, position + 1);
-        const got = try decoderStepCached(&forward, a, config, tokens, &planned_cache, .{ .stats = request });
+        // As the decoder session does: a step whose calls left the recorded
+        // plan runs again eagerly over the same cache rows.
+        const got = decoderStepCached(&forward, a, config, tokens, &planned_cache, .{ .stats = request }) catch |err| switch (err) {
+            error.PlanDiverged => rerun: {
+                plan.abandon();
+                diverged += 1;
+                break :rerun try decoderStepCached(&cb, a, config, tokens, &planned_cache, .{ .stats = request });
+            },
+            else => return err,
+        };
+        // After an abandoned forward `end` has nothing left to run.
         try plan.end();
         // Both choose on the device with the same kernels.
         try std.testing.expect(want == .stats and got == .stats);
@@ -3138,6 +3151,7 @@ test "CUDA Whisper decode steps through a plan relaunch one recording and match 
     // The steps after the first few relaunch one recording: the self cache
     // write and attention read the step's row and length from the device.
     try std.testing.expect(compute.plan_frame.stats.relaunched > relaunched_before);
+    try std.testing.expect(diverged <= 2);
 }
 
 test "a rewound decode cache decodes another continuation as a fresh cache does" {
