@@ -282,6 +282,13 @@ successor. A signed retirement acknowledgment must already be durable.
 Checkpoint activation rechecks the voter roster even after a successful
 apply. Failure to confirm leaves the outcome unknown.
 
+Decoder preparation can advance an independent protocol floor. Enrollment
+tracks submission at the root command itself. A gateway can send the same
+proof again only after the catalog proves non-admission or non-application.
+A linearizable status read finding no matching receipt returns
+`MetadataMutationOutcomeUnknown` immediately. The coordinator may poll for
+the same identity. A missing receipt never proves non-application.
+
 The [proof decoder](catalog_proof_decoder.zig) identifies generation
 receipts in initial creation, publication, retirement and SQL catalog
 commands. QuePaxa checks the activation against the incarnation and voter

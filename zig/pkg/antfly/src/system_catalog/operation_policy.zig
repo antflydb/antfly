@@ -228,7 +228,9 @@ pub fn definition(tag: Tag) Policy {
         .fk_initial_create_work => .{ .access = .read, .grant = .service, .setting_read = true, .authority = .foreign_key },
         .fk_initial_parent_decision => .{ .access = .read, .grant = .service, .setting_read = true, .authority = .foreign_key },
         .fk_initial_retirement_page => .{ .wire = .store_bound, .access = .read, .grant = .service },
-        .store_root_enroll => .{ .access = .mutation, .grant = .admin, .retry = .conditional, .decoder = .store_root },
+        // Decoder activation is independent of this enrollment. Advertise
+        // non-admission only until the root transition itself can be submitted.
+        .store_root_enroll => .{ .access = .mutation, .grant = .admin, .submission = .handler, .pre_admission = .not_applied, .retry = .conditional, .decoder = .store_root },
         .managed_table_file => .{ .access = .mutation, .grant = .file, .submission = .file, .retry = .conditional, .projection = .independent, .token = .file_enrollment },
         .advance_managed_table => .{ .access = .mutation, .grant = .admin, .retry = .coordinator },
         .reserve_managed_cohort_files => .{ .access = .mutation, .grant = .admin, .retry = .coordinator },
@@ -275,7 +277,7 @@ pub fn definition(tag: Tag) Policy {
         .advance_managed_table_grants => .{ .access = .mutation, .grant = .admin, .retry = .conditional },
         .reserve_managed_table => .{ .access = .mutation, .grant = .admin, .retry = .conditional },
         .admit_managed_replica_cohort => .{ .access = .mutation, .grant = .admin, .retry = .conditional },
-        .store_root_enrollment_status => .{ .access = .read, .grant = .admin },
+        .store_root_enrollment_status => .{ .access = .read, .grant = .admin, .consistency = .linearizable_receipt },
         .store_root_pq_pins => .{ .access = .read, .grant = .admin },
         .managed_checkpoint_authority => .{ .access = .read, .grant = .admin },
         .start_managed_checkpoint_policy => .{ .access = .mutation, .grant = .admin, .submission = .handler, .retry = .coordinator },
@@ -400,6 +402,10 @@ pub const ReadDisposition = enum { ordinary, unsupported_peer, propagate, snapsh
 /// A missing optional selector is distinct from losing a peer. A caller
 /// with a snapshot floor can never fall back to a weaker observation.
 pub fn readFailure(call: Call, err: anyerror, require_snapshot: bool) ReadDisposition {
+    // A successful barrier can find no receipt yet. Return this observation
+    // to the coordinator. Trying other voters cannot establish rejection.
+    if (call.policy().consistency == .linearizable_receipt and err == error.MetadataMutationOutcomeUnknown)
+        return .propagate;
     const incompatible = err == error.UnsupportedOperation or err == error.TableTopologyProtocolUpgradeRequired;
     if (require_snapshot and call.requiresSqlSnapshotCapability() and incompatible) return .snapshot_unavailable;
     switch (call.policy().read_strategy) {
@@ -624,6 +630,13 @@ test "catalog routing preserves admission certainty and capability floors" {
     try std.testing.expectEqual(error.MetadataMutationNotApplied, call.routedMutationError(error.ConcurrencyUnavailable));
     try std.testing.expectEqual(error.MetadataMutationOutcomeUnknown, call.routedMutationError(error.MetadataMutationOutcomeUnknown));
     try std.testing.expectEqual(error.DeadlineExceeded, call.routedMutationError(error.DeadlineExceeded));
+    const enroll: Call = .{ .store_root_enroll = undefined };
+    try std.testing.expect(enroll.tracksSQLSubmission());
+    try std.testing.expectEqual(error.MetadataMutationNotApplied, enroll.routedMutationError(error.NotLeader));
+    try std.testing.expectEqual(error.MetadataMutationOutcomeUnknown, enroll.routedMutationError(error.MetadataMutationOutcomeUnknown));
+    const status: Call = .{ .store_root_enrollment_status = undefined };
+    try std.testing.expectEqual(.propagate, status.readFailure(error.MetadataMutationOutcomeUnknown, false));
+    try std.testing.expectEqual(.ordinary, status.readFailure(error.NotLeader, false));
     const ordinary: Call = .{ .shuffle_join_lease_remove = 5 };
     try std.testing.expectEqual(error.NotLeader, ordinary.routedMutationError(error.NotLeader));
     const raw: Call = .{ .schema_validation_submit = "" };

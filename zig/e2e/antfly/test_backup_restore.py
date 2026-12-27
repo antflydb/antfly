@@ -5845,6 +5845,21 @@ def test_store_root_enrollment_survives_cold_catalog(three_by_three_backup_clust
     # Drop a real, successful reply, then use a different gateway for the
     # observation. Verify the same immutable identity after a cold quorum.
     with LostReply() as session:
+        # A consistent miss is a completed observation. Retrying that miss as
+        # a failed connection would block every gateway until its RPC deadline.
+        # The fixture can already have enrolled its current root during
+        # bootstrap. Select an unused incarnation in the same catalog.
+        missing = dict(proof["identity"])
+        missing["root_incarnation"] = "2" if missing["root_incarnation"] == "1" else "1"
+        pending = session.post(
+            cluster.data_api_urls[2] + "/store-roots/enrollment-status",
+            json=missing,
+            auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+            timeout=5,
+        )
+        assert pending.status_code == 503, pending.status_code
+        assert pending.text.strip() == "MetadataMutationOutcomeUnknown", pending.text
+        assert "X-Antfly-Raft-Mutation-Outcome" not in pending.headers
         _enroll_store_root_once(
             session,
             None,

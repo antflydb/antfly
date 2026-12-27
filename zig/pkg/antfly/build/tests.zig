@@ -5199,6 +5199,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "FK generation proof decoder gates",
             "catalog receipt activation binds",
             "catalog root control observes",
+            "store-root enrollment status is a body-bound admin read",
+            "SQL pgwire native metadata system catalog distinguishes preflight",
             "catalog retirement resolves",
             "catalog recovery binds",
             "hosted catalog rejects scheduling hints",

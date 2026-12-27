@@ -4035,6 +4035,7 @@ const LocalStandaloneMetadata = struct {
                 if (bytes.len > @import("../metadata/store_root_enrollment.zig").max_command_bytes) return error.CatalogCommandTooLarge;
                 try context.ensureActive();
                 const prior_revision = self.durable_revision;
+                context.markSQLSubmission();
                 store.applyStandaloneCommand(group_ids.main_metadata_group_id, .{ .apply_store_root_enrollment = bytes }) catch
                     return error.MetadataMutationOutcomeUnknown;
                 const observed_revision = store.standaloneRevision() catch return error.MetadataMutationOutcomeUnknown;

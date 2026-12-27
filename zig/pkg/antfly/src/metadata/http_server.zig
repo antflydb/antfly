@@ -9055,6 +9055,18 @@ test "SQL pgwire native metadata system catalog distinguishes preflight from acc
                 .txn_id = @splat(5),
             } },
         } },
+        .{ .store_root_enroll = .{
+            .identity = .{
+                .metadata_incarnation = @splat('1'),
+                .node_id = 3,
+                .store_id = 4,
+                .root_incarnation = 7,
+                .public_key = @splat(2),
+                .pq_key_id = @as([32]u8, @splat(3)),
+            },
+            .signature = @splat(4),
+            .mldsa87 = .{ .public_key = "binding", .signature = "proof" },
+        } },
         .{ .mutate = .{ .mutation = .{ .action = .create, .kind = .database, .name = "submission" } } },
         .{ .sql_type_mutate = .{
             .admission = .{ .nonce = @splat(1), .head = 0 },

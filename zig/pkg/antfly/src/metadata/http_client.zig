@@ -1579,7 +1579,9 @@ pub const MetadataHttpClient = struct {
                 error.CatalogGenerationChanged,
             413 => error.CatalogCommandTooLarge,
             426 => error.TableTopologyProtocolUpgradeRequired,
-            503 => if ((input == .native_primary_drain_scope or input == .native_primary_backup_route or input == .native_primary_backup_plan or input == .native_primary_restore_route) and std.mem.eql(u8, response.body, "StorageOwnerAdmissionPending"))
+            503 => if (input.policy().consistency == .linearizable_receipt and std.mem.eql(u8, response.body, @errorName(error.MetadataMutationOutcomeUnknown)))
+                error.MetadataMutationOutcomeUnknown
+            else if ((input == .native_primary_drain_scope or input == .native_primary_backup_route or input == .native_primary_backup_plan or input == .native_primary_restore_route) and std.mem.eql(u8, response.body, "StorageOwnerAdmissionPending"))
                 error.StorageOwnerAdmissionPending
             else if (std.mem.eql(u8, response.body, "CatalogPublicationProofPending"))
                 error.CatalogPublicationProofPending
@@ -5777,18 +5779,21 @@ test "system catalog direct read carries identity and deadline without a discove
     try std.testing.expectEqual(@as(usize, 4), executor.calls);
 }
 
-test "store-root enrollment status is a body-bound admin read and preserves absent identity" {
+test "store-root enrollment status is a body-bound admin read and preserves pending and conflicting identities" {
     const alloc = std.testing.allocator;
     const authority = @import("../system_catalog/setting_authority.zig");
     const Executor = struct {
-        fn execute(_: *anyopaque, a: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+        pending: bool = false,
+        fn execute(ptr: *anyopaque, a: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
             try std.testing.expect(std.mem.endsWith(u8, request.uri, "/internal/v1/system-catalog"));
             try authority.verify("enrollment-admin-secret", "enrollment-admin-issuer", .admin, request.body, @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s)), request.header(authority.header_name) orelse return error.TestUnexpectedResult);
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.pending) return .{ .status = 503, .body = try a.dupe(u8, "MetadataMutationOutcomeUnknown") };
             return .{ .status = 409, .body = try a.dupe(u8, "StoreRootEnrollmentChanged") };
         }
     };
-    var ignored: u8 = 0;
-    var client = MetadataHttpClient.init(alloc, .{ .ptr = &ignored, .vtable = &.{ .execute = Executor.execute } });
+    var executor: Executor = .{};
+    var client = MetadataHttpClient.init(alloc, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
     _ = client.withSettingAuthority("enrollment-admin-secret", "enrollment-admin-issuer");
     const identity: @import("store_root_enrollment.zig").Identity = .{
         .metadata_incarnation = "0123456789abcdef0123456789abcdef".*,
@@ -5797,6 +5802,9 @@ test "store-root enrollment status is a body-bound admin read and preserves abse
         .root_incarnation = 7,
         .public_key = @splat(1),
     };
+    executor.pending = true;
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.readSystemCatalog("http://metadata.invalid", .{ .store_root_enrollment_status = identity }, 25, null));
+    executor.pending = false;
     try std.testing.expectError(error.StoreRootEnrollmentChanged, client.readSystemCatalog("http://metadata.invalid", .{ .store_root_enrollment_status = identity }, 25, null));
     // A missing issuer is an enrollment failure. Retrying the same DDL
     // against a newer catalog revision cannot repair a missing verifier.
