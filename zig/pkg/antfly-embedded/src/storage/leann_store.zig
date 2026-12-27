@@ -1558,6 +1558,7 @@ pub const LeannStore = struct {
 
     pub const ProjectionStatus = union(enum) {
         pending,
+        first_replay,
         rebuild,
         ready: ReplaySeal,
     };
@@ -1572,7 +1573,13 @@ pub const LeannStore = struct {
     pub fn projectionStatus(self: *LeannStore, expected: ReplaySeal, published: ?u64) !ProjectionStatus {
         if (!self.lock.tryLock(self.io)) return .pending;
         defer self.lock.unlock(self.io);
-        const seal = self.replaySeal().* orelse return .rebuild;
+        const seal = self.replaySeal().* orelse {
+            // A clean zero checkpoint can precede the first graph file.
+            // Only a source outside the replay journal needs adoption here.
+            if (expected.applied_sequence == 0 and (published orelse 0) == 0 and self.published_graph == null)
+                return .first_replay;
+            return .rebuild;
+        };
         if (!seal.sameIdentity(expected) or seal.applied_sequence < expected.applied_sequence) return .rebuild;
         if (self.replicated) |state| {
             // The sidecar counts the graph at source replay. Committed

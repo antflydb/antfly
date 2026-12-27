@@ -676,10 +676,10 @@ pub fn refreshProjectionsWithAdoption(alloc: std.mem.Allocator, store: anytype, 
     for (pending[0..count], 0..) |ordinal, visited| {
         if (visited != 0 and @import("antfly_platform").time.monotonicNs() >= deadline) break;
         const node = &plan.nodes[ordinal];
+        var hint: @import("catalog/index_manager.zig").IndexManager.ProjectionAdoption = .none;
         if (node.index_kind == .dense_vector) {
-            var missing_seal = false;
-            var dense = (try manager.tryValidateDenseProjectionWithAdoptionHint(alloc, &projection, node.name, node.generation, &missing_seal)) orelse {
-                if (missing_seal) if (adoption) |requests| requests.add(ordinal);
+            var dense = (try manager.tryValidateDenseProjectionWithAdoptionHint(alloc, &projection, node.name, node.generation, &hint)) orelse {
+                if (hint.required(requires_baseline)) if (adoption) |requests| requests.add(ordinal);
                 continue;
             };
             defer dense.deinit();
@@ -692,9 +692,8 @@ pub fn refreshProjectionsWithAdoption(alloc: std.mem.Allocator, store: anytype, 
             if (needs_adoption) if (adoption) |requests| requests.add(ordinal);
             continue;
         }
-        var missing_seal = false;
-        var guard = (try manager.tryValidateFullTextProjectionWithAdoptionHint(alloc, &projection, node.name, node.generation, &missing_seal)) orelse {
-            if (missing_seal) if (adoption) |requests| requests.add(ordinal);
+        var guard = (try manager.tryValidateFullTextProjectionWithAdoptionHint(alloc, &projection, node.name, node.generation, &hint)) orelse {
+            if (hint.required(requires_baseline)) if (adoption) |requests| requests.add(ordinal);
             continue;
         };
         defer guard.deinit();
@@ -869,7 +868,30 @@ fn checkProjectionCompletion(comptime adapter: type, comptime projection_kind: e
     for ([_]*db_mod.DB{ &source, &target }) |db| {
         try adapter.applyOrdered(&db, .{ .artifact_catalog = catalog }, .{ .term = 1, .index = 1 });
         try adapter.applyOrdered(&db, .{ .artifact_publication = activation }, .{ .term = 1, .index = 2 });
-        try adapter.applyOrdered(&db, .{ .writes = &.{.{ .key = "doc", .value = "{\"body\":\"independent replica\",\"embedding\":[1,0,0]}" }}, .sync_level = if (replicated) .write else .full_index, .timestamp_ns = 100 }, .{ .term = 1, .index = 3 });
+        const waits_for_replay = leann or !dense;
+        if (waits_for_replay) {
+            const entry = db.core.index_manager.get(index_name).?;
+            try @import("derived/apply_state.zig").saveProjectionCheckpoint(db.core.store, index_name, .{
+                .config_hash = @import("types.zig").indexConfigHash(entry.*),
+                .published_count = 0,
+            });
+        }
+        try adapter.applyOrdered(&db, .{ .writes = &.{.{ .key = "doc", .value = "{\"body\":\"independent replica\",\"embedding\":[1,0,0]}" }}, .sync_level = if (waits_for_replay) .write else .full_index, .timestamp_ns = 100 }, .{ .term = 1, .index = 3 });
+        if (waits_for_replay) {
+            // The first source write can arrive before any physical seal.
+            // Wait for derived replay without starting a shadow rebuild or
+            // certifying an empty file as covering that write.
+            var initial = try db.core.index_manager.acquireWritePlanSnapshot();
+            defer initial.release();
+            var requests: AdoptionRequests = .{};
+            try refreshProjectionsWithAdoption(alloc, db.core.store, db.core.index_manager, db.root_incarnation, "doc", initial.plan(), .{ .time_budget_ns = null }, &requests);
+            try std.testing.expectEqual(@as(usize, 0), requests.count);
+            var read = try db.core.store.beginReadTxn();
+            defer read.abort();
+            const materialized = (try publication.materializationState(&read, catalog.namespace, "doc")).?;
+            try std.testing.expect(materialized.replay_sequence.? > 0);
+            try std.testing.expect(try certificates.load(&read, &certificates.key(index_name)) == null);
+        }
         try db.runUntilIdle();
         var pin = try db.core.index_manager.acquireWritePlanSnapshot();
         defer pin.release();

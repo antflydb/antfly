@@ -10980,6 +10980,16 @@ pub const IndexManager = struct {
         return self.tryValidateFullTextProjectionWithAdoptionHint(alloc, snapshot, index_name, expected_generation, null);
     }
 
+    pub const ProjectionAdoption = enum {
+        none,
+        first_replay,
+        rebuild,
+
+        pub fn required(self: ProjectionAdoption, requires_baseline: bool) bool {
+            return self == .rebuild or (self == .first_replay and requires_baseline);
+        }
+    };
+
     /// Missing or incompatible proof on an otherwise clean, idle generation
     /// needs a baseline build. Imported physical data cannot adopt another
     /// root's evidence. Contention or existing repair never creates a hint.
@@ -10989,9 +10999,9 @@ pub const IndexManager = struct {
         snapshot: *apply_state.ProjectionSnapshot,
         index_name: []const u8,
         expected_generation: u64,
-        needs_adoption: ?*bool,
+        needs_adoption: ?*ProjectionAdoption,
     ) !?FullTextProjectionGuard {
-        if (needs_adoption) |hint| hint.* = false;
+        if (needs_adoption) |hint| hint.* = .none;
         if (self.artifact_projection_root == 0 or !self.catalog_mutex.tryLockShared()) return null;
         var catalog_owned = true;
         defer if (catalog_owned) self.catalog_mutex.unlockShared();
@@ -11014,11 +11024,14 @@ pub const IndexManager = struct {
         const loaded_seal = entry.persistent.loadProjectionSeal(alloc) catch |err| switch (err) {
             // Rebuild from source; never reconstruct physical completeness
             // from a plausible sidecar when the generation's proof is lost.
-            error.InvalidProjectionSeal => null,
+            error.InvalidProjectionSeal => {
+                if (needs_adoption) |hint| hint.* = .rebuild;
+                return null;
+            },
             else => return err,
         };
         const seal = loaded_seal orelse {
-            if (needs_adoption) |hint| hint.* = true;
+            if (needs_adoption) |hint| hint.* = if (checkpoint.applied_sequence == 0 and (checkpoint.published_count orelse 0) == 0) .first_replay else .rebuild;
             return null;
         };
         if (seal.root != self.artifact_projection_root or
@@ -11029,7 +11042,7 @@ pub const IndexManager = struct {
             // The clean sidecar is not authority to relabel physical proof.
             // Reconstruct under the current owner and publish a new seal only
             // after the ordinary snapshot/catch-up activation fences pass.
-            if (needs_adoption) |hint| hint.* = true;
+            if (needs_adoption) |hint| hint.* = .rebuild;
             return null;
         }
         const admission_key = try internal_keys.managedIndexAdmissionKeyAlloc(alloc, index_name);
@@ -11072,8 +11085,8 @@ pub const IndexManager = struct {
         return self.tryValidateDenseProjectionWithAdoptionHint(alloc, snapshot, index_name, expected_generation, null);
     }
 
-    pub fn tryValidateDenseProjectionWithAdoptionHint(self: *IndexManager, alloc: Allocator, snapshot: *apply_state.ProjectionSnapshot, index_name: []const u8, expected_generation: u64, needs_adoption: ?*bool) !?DenseProjectionGuard {
-        if (needs_adoption) |hint| hint.* = false;
+    pub fn tryValidateDenseProjectionWithAdoptionHint(self: *IndexManager, alloc: Allocator, snapshot: *apply_state.ProjectionSnapshot, index_name: []const u8, expected_generation: u64, needs_adoption: ?*ProjectionAdoption) !?DenseProjectionGuard {
+        if (needs_adoption) |hint| hint.* = .none;
         if (self.artifact_projection_root == 0 or !self.catalog_mutex.tryLockShared()) return null;
         var catalog_owned = true;
         defer if (catalog_owned) self.catalog_mutex.unlockShared();
@@ -11121,8 +11134,12 @@ pub const IndexManager = struct {
                 .applied_sequence = checkpoint.applied_sequence,
             }, checkpoint.published_count)) {
                 .pending => return null,
+                .first_replay => {
+                    if (needs_adoption) |hint| hint.* = .first_replay;
+                    return null;
+                },
                 .rebuild => {
-                    if (needs_adoption) |hint| hint.* = true;
+                    if (needs_adoption) |hint| hint.* = .rebuild;
                     return null;
                 },
                 .ready => |seal| verified_seal = seal,
