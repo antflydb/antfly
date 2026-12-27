@@ -167,6 +167,141 @@ def test_rewrap_cancel_retry_binds_exact_native_copy(tmp_path, rewrap_table, pre
     table.rewrap_key.assert_not_called()
 
 
+@pytest.mark.skipif(
+    not os.environ.get("ANTFLY_LIBRARY"), reason="requires configured embedded library"
+)
+@pytest.mark.parametrize("renamed", [False, True])
+def test_native_rewrap_cancellation_across_rename(tmp_path, monkeypatch, renamed):
+    from contextlib import contextmanager
+
+    import antfly_embedded as af
+    from antfly_embedded._protected import ProtectedTable
+    from antfly_embedded.errors import AntflyError, BusyError
+
+    secret = secrets.token_bytes(32)
+    root = tmp_path / "db"
+    checkpoint = tmp_path / "progress"
+    tables = root / "embedded/tables"
+    options = dict(database="main", issuer="hospital", auth_revision=7, catalog_epoch=4)
+    for scope in ("file_keyring", "field_keyring"):
+        path = tmp_path / scope
+        with path.open("x") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            keys = [dict(id=k, key=secrets.token_hex(32)) for k in ("old", "new")]
+            json.dump(dict(active="old", keys=keys), stream)
+        options[scope] = str(path)
+
+    @contextmanager
+    def opened():
+        with af.open(root, storage=af.Storage.DIRECTORY) as db:
+            db.configure_protected_tables(options, signing_secret=secret)
+            yield db
+
+    native = ProtectedTable.rewrap_key
+
+    def step(db, cancel=False):
+        return advance(db, plan, checkpoint, operator_secret=secret, cancel=cancel)
+
+    def interrupt(table, *args, **kwargs):
+        # Only interrupt the native call after the source is open. The
+        # catalog can reserve the successor, but the writer cannot stage it.
+        held = tmp_path / "held"
+        tables.rename(held)
+        try:
+            tables.touch()
+            return native(table, *args, **kwargs)
+        finally:
+            tables.unlink(missing_ok=True)
+            held.rename(tables)
+
+    with opened() as db:
+        db.create_table(
+            "docs",
+            dict(
+                storage_mode="protected_document",
+                managed_encryption=dict(
+                    field="notes",
+                    read_role="reader",
+                    write_role="writer",
+                    decrypt_role="decryptor",
+                ),
+            ),
+        )
+        plan = rewrap_plan(db.protected_table("docs"), secret, "file", "new")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ProtectedTable, "rewrap_key", interrupt)
+            with pytest.raises(AntflyError):
+                step(db)
+    assert json.loads(checkpoint.read_bytes())["phase"] == "planned"
+
+    with opened() as db:
+        table = db.protected_table("docs")
+        inventory = table.file_inventory(operator_secret=secret)
+        active, pending = inventory["file_generations"]
+        assert active["role"] == "active"
+        assert pending["role"] == "pending" and pending["presence"] == "missing"
+        version = pending["version"]
+        candidate = tables / f"{inventory['table_id']}-{version}.aflite"
+        if renamed:
+            # The copy uses a private staging inode. Its new owner needs
+            # this lock only after rename, before the catalog publishes it.
+            lock = Path(str(candidate) + ".aflite-lock")
+            lock.mkdir()
+            try:
+                with pytest.raises(BusyError):
+                    step(db)
+            finally:
+                lock.rmdir()
+    assert candidate.is_file() == renamed
+
+    def lose_reply(table, *args, **kwargs):
+        assert kwargs["cancel"]
+        changed = native(table, *args, **kwargs)
+        assert changed is True
+        raise OSError("lost native cancellation reply")
+
+    with opened() as db, monkeypatch.context() as patch:
+        table = db.protected_table("docs")
+        job = table.policy()["file_rewrap"]
+        assert not job["published"] and (not renamed or job["source_fenced"])
+        patch.setattr(ProtectedTable, "rewrap_key", lose_reply)
+        with pytest.raises(OSError, match="lost native cancellation reply"):
+            step(db, cancel=True)
+    intent = json.loads(checkpoint.read_bytes())
+    assert intent["phase"] == "cancelling" and intent["rewrap_version"] == version
+    assert intent["rewrap_presence"] == ("file" if renamed else "missing")
+
+    monkeypatch.setattr(
+        ProtectedTable,
+        "rewrap_key",
+        Mock(side_effect=AssertionError("replayed cancellation")),
+    )
+    with opened() as db:
+        done = step(db, cancel=True)
+        assert done["phase"] == "cancelled"
+        table = db.protected_table("docs")
+        assert rewrap_plan(table, secret, "file", "new") == plan
+        if renamed:
+            keys = table.retired_key_dependencies(version, operator_secret=secret)
+            assert keys["file_id"] == plan["expected_file_id"]
+            assert keys["file_wrapping_key_id"] == "new"
+            removed = table.reclaim_retired_file(version, operator_secret=secret)
+            assert removed is True
+    assert not candidate.exists()
+    with opened() as db:
+        assert step(db) == done
+        # A fresh publication must be able to install its own source fence.
+        changed = native(
+            db.protected_table("docs"), "file", "new", operator_secret=secret
+        )
+        assert changed is True
+    with opened() as db:
+        keys = db.protected_table("docs").key_dependencies(operator_secret=secret)
+        assert keys["file_id"] == plan["expected_file_id"]
+        assert keys["file_wrapping_key_id"] == "new"
+
+
 def test_file_rewrap_cancellation_after_interruption(tmp_path, rewrap_table):
     db = Mock()
     db.protected_table.return_value = table = rewrap_table
