@@ -489,7 +489,7 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             const previous_site = enterMemorySite(.weights);
             defer _ = enterMemorySite(previous_site);
             self.weights = try diffusion.model.TextModel.loadGguf(&self.device.computeBackend(), a, self.store);
-            if (backend_kind == .cuda and planned_forward.requested() and planned_forward.supported(&self.device.computeBackend(), &self.weights)) {
+            if (planned_forward.requested() and planned_forward.supported(&self.device.computeBackend(), &self.weights)) {
                 errdefer self.weights.deinit(&self.device.computeBackend());
                 self.planned = try planned_forward.Planned.create(a, self.device.computeBackend(), &self.weights);
                 if (self.projector) |projector| try self.planned.?.attachProjector(projector);
@@ -517,13 +517,13 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             // The planned forward charges its own phases (the plan's measured
             // peaks or the forward's tensor bounds); the media phase runs
             // before the text phases, so it is charged against them, not added.
-            if (self.planned) |planned| if (backend_kind == .cuda) {
+            if (self.planned) |planned| {
                 var estimate = try planned.estimate(reserved, aligned_output, has_media, prepared.workspace);
                 estimate.host_metadata_bytes +|= prepared.host;
                 if (has_media) estimate.host_metadata_bytes +|= reserved *| @as(usize, cfg.hidden_size) *| 4;
                 if (estimate.retained_tokens > cfg.max_position_embeddings) return error.PromptTooLong;
                 return self.generateAdmitted(a, session, control, prepared, encoding, tokenizer, rendered, prompt, prompt_count, limit, stops, sink, estimate, has_media);
-            };
+            }
             var estimate = try self.memory.requestEstimate(cfg, reserved, aligned_output, has_media);
             if (backend_kind == .cuda) diffusion.reserveCudaReferenceWorkspace(&estimate, cfg, has_media);
             const text_scratch = estimate.scratch_bytes;

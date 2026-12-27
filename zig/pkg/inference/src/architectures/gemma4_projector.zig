@@ -1148,7 +1148,7 @@ const ProjectorWeights = struct {
     }
 
     fn metalDiffusionSource(self: *const ProjectorWeights) bool {
-        return self.cb.kind() == .metal and self.owner != null and self.owner.?.diffusion_checkpoint and
+        return !self.ops_tower and self.cb.kind() == .metal and self.owner != null and self.owner.?.diffusion_checkpoint and
             @import("diffusion_gemma_mps_reference.zig").active();
     }
 

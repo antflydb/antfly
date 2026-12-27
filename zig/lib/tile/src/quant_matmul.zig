@@ -48,18 +48,24 @@ pub const Format = enum {
     q4_0,
     q4_k,
     q6_k,
+    /// Stored BF16 rows (Metal grouped entries): each value widened exactly
+    /// and staged in the half tile; a value under half's normal range
+    /// (2^-14) keeps half's subnormal precision.
+    bf16,
 
     pub fn blockBytes(f: Format) usize {
         return switch (f) {
             .q4_0 => 18,
             .q4_k => 144,
             .q6_k => 210,
+            .bf16 => 2,
         };
     }
     pub fn blockValues(f: Format) usize {
         return switch (f) {
             .q4_0 => 32,
             .q4_k, .q6_k => 256,
+            .bf16 => 1,
         };
     }
     fn stager(f: Format) []const u8 {
@@ -67,6 +73,7 @@ pub const Format = enum {
             .q4_0 => "antfly_qmm_q4_0",
             .q4_k => "antfly_qmm_q4_k",
             .q6_k => "antfly_qmm_q6_k",
+            .bf16 => "antfly_qmm_bf16",
         };
     }
     /// A 64-thread/2-simdgroup stager for a 32-row tile (see `narrow` on
@@ -76,7 +83,7 @@ pub const Format = enum {
     fn narrowStager(f: Format) []const u8 {
         return switch (f) {
             .q4_k => "antfly_qmm_q4_k_narrow",
-            .q4_0, .q6_k => @compileError("no narrow stager rendered for this format yet"),
+            .q4_0, .q6_k, .bf16 => @compileError("no narrow stager rendered for this format yet"),
         };
     }
 };
@@ -160,6 +167,16 @@ pub const helpers =
     \\                wt[(khalf * 16u + j) * 64u + col] = half(d * q - m);
     \\            }
     \\        }
+    \\    }
+    \\};
+    \\// BF16 rows: thread (col, khalf) widens sixteen consecutive values of
+    \\// one weight row (the bits shifted into an F32) and stages them as half.
+    \\struct antfly_qmm_bf16 {
+    \\    typedef half Tile;
+    \\    static void stage(threadgroup half *wt, device const uchar *weight, uint first_o, uint out_dim, uint in_dim, uint k0, uint tid) {
+    \\        const uint col = tid & 63u, khalf = tid >> 6u;
+    \\        device const ushort *row = reinterpret_cast<device const ushort *>(weight) + ulong(min(first_o + col, out_dim - 1u)) * in_dim + k0 + khalf * 16u;
+    \\        for (uint j = 0; j < 16u; ++j) wt[(khalf * 16u + j) * 64u + col] = half(as_type<float>(uint(row[j]) << 16));
     \\    }
     \\};
     \\template<typename T> struct antfly_qmm_q6_k_tile {
@@ -441,6 +458,7 @@ pub fn renderCudaEntry(comptime desc: Matmul) []const u8 {
         .q4_0 => "antfly_qmm_q4_0",
         .q4_k => "antfly_qmm_q4_k",
         .q6_k => "antfly_qmm_q6_k",
+        .bf16 => @compileError("CUDA BF16 experts use GroupedBf16"),
     };
     if (!desc.grouped) return fmt(
         \\extern "C" __global__ void {0s}(const float *input, const unsigned char *weight, float *output, unsigned rows, unsigned in_dim, unsigned out_dim) {{
@@ -511,6 +529,7 @@ pub fn renderCudaPlaneEntry(comptime desc: Plane) []const u8 {
         .q4_0 => "antfly_qmm_q4_0",
         .q4_k => "antfly_qmm_q4_k",
         .q6_k => "antfly_qmm_q6_k",
+        .bf16 => @compileError("CUDA BF16 experts use GroupedBf16"),
     };
     return fmt(
         \\extern "C" __global__ void {0s}(const unsigned char *weight, __half *plane, unsigned out_dim, unsigned in_dim) {{

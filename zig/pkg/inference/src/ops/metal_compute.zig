@@ -3200,6 +3200,34 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return tensor;
     }
 
+    /// A packed expert tensor (`[experts, rows, columns]` storage with its
+    /// `packed_expert` view) as a weight tensor whose routed projections bind
+    /// the model's file mapping in place (`ensurePackedMoeLinearDescriptor`):
+    /// the mapping stays the bank's only copy, and the pages the device reads
+    /// stream from the file. Ownership of `storage_value` is transferred.
+    pub fn takePackedExpertStorage(cb: *const ops.ComputeBackend, storage_value: QuantizedStorage) !CT {
+        var owned_value = storage_value;
+        if (cb.kind() != .metal or owned_value.packed_expert == null or owned_value.shape.len != 3 or !owned_value.raw_mmap_backed) {
+            owned_value.deinit();
+            return error.UnsupportedTensorType;
+        }
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        const storage = self.allocator.create(QuantizedStorage) catch |err| {
+            owned_value.deinit();
+            return err;
+        };
+        storage.* = owned_value;
+        errdefer {
+            storage.deinit();
+            self.allocator.destroy(storage);
+        }
+        const shape = try self.allocator.dupe(i64, storage.shape);
+        errdefer self.allocator.free(shape);
+        const tensor = try self.makeWeightBuf(&.{}, false, shape, null, storage, null);
+        toBuf(tensor).owned_quantized_storage = storage;
+        return tensor;
+    }
+
     pub fn uploadPreparedA4bVector(
         self: *MetalCompute,
         tensor: CT,
@@ -9051,10 +9079,21 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const gate = (try self.ensurePackedMoeLinearDescriptor(request.w1, request.hidden_size, request.inter_size)) orelse return null;
         const up = (try self.ensurePackedMoeLinearDescriptor(request.w3, request.hidden_size, request.inter_size)) orelse return null;
         const down = (try self.ensurePackedMoeLinearDescriptor(request.w2, request.inter_size, request.hidden_size)) orelse return null;
-        for ([_]metal_runtime.PackedMoeLinearDescriptor{ gate, up, down }) |d| if (d.format != .q4_0 and d.format != .q4_k and d.format != .q6_k) {
+        var bf16_banks = false;
+        for ([_]metal_runtime.PackedMoeLinearDescriptor{ gate, up, down }) |d| {
+            if (d.format == .bf16) {
+                bf16_banks = true;
+                continue;
+            }
+            if (d.format != .q4_0 and d.format != .q4_k and d.format != .q6_k) {
+                deviceRouteDecline("experts", "plain-format");
+                return null;
+            }
+        }
+        if (bf16_banks and (gate.format != .bf16 or up.format != .bf16 or down.format != .bf16)) {
             deviceRouteDecline("experts", "plain-format");
             return null;
-        };
+        }
         var input = try self.ownedDeviceMetalTensorFromCt(request.input);
         defer self.retireTemporaryWorkspaceValue(&input);
         const frame_owned = try self.beginDeviceRouteFrame();
@@ -9063,7 +9102,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         try weights.retainForActiveFrame();
         // Few tokens: a row GEMV per route. More: the grouped matrix tiles,
         // whose expert grouping amortizes over 64-row tiles.
-        const grouped = request.total >= grouped_routed_min_tokens;
+        // BF16 banks have only the grouped tiles (streamed from the mapping).
+        const grouped = bf16_banks or request.total >= grouped_routed_min_tokens;
         const token_input: metal_runtime.RouteInput = if (request.total == 1) .shared else .{ .grouped = k };
         const project = struct {
             fn run(compute: *MetalCompute, use_grouped: bool, d: metal_runtime.PackedMoeLinearDescriptor, x: MetalTensor, route_ids: MetalTensor, routes: usize, per_input: metal_runtime.RouteInput, in_dim: usize, out_dim: usize) !?MetalTensor {

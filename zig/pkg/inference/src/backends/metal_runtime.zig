@@ -909,10 +909,12 @@ pub const RawQuantizedRuntimeLinearKind = enum {
     nvfp4,
     tl1,
     tl2,
+    /// Stored BF16 rows (the routed experts of a BF16 checkpoint).
+    bf16,
 
     pub fn matmulFormat(self: @This()) ?quant_matmul.Format {
         return switch (self) {
-            .none => null,
+            .none, .bf16 => null,
             inline else => |kind| @field(quant_matmul.Format, @tagName(kind)),
         };
     }
@@ -956,6 +958,7 @@ pub const MetalQuantFormat = enum(u32) {
     nvfp4 = 28,
     tl1 = 29,
     tl2 = 30,
+    bf16 = 31,
 };
 
 pub const PackedMoeLinearDescriptor = struct {
@@ -26291,6 +26294,7 @@ pub fn quantizedRuntimeLinearKind(storage: *const QuantizedStorage) RawQuantized
             .MXFP4 => .mxfp4,
             .NVFP4 => .nvfp4,
             .TL1 => .tl1,
+            .BF16 => .bf16,
             else => .none,
         },
         .bitnet_tl2 => .tl2,
@@ -27125,6 +27129,8 @@ pub fn ensureQuantizedRuntimeLinearSlotPrepared(self: anytype, slot: usize, in_d
         .iq3_s,
         .tq1_0,
         .tq2_0,
+        // Packed BF16 experts bind only the grouped routed projection.
+        .bf16,
         => .none,
     };
 }
@@ -27679,8 +27685,9 @@ pub fn decoderRuntimePreparePackedMoeLinear(
     if (row_offset > meta.source_out_dim or out_dim > meta.source_out_dim - row_offset) return null;
     const flat_out_dim = std.math.mul(usize, meta.source_out_dim, expert_count) catch return null;
     const kind = quantizedRuntimeLinearKind(storage);
-    // Q4_0 takes the routed-expert kernels; Q4_K and Q6_K the routed row GEMV.
-    if (kind != .q4_0 and kind != .q4_k and kind != .q6_k) return null;
+    // Q4_0 takes the routed-expert kernels; Q4_K and Q6_K the routed row GEMV;
+    // BF16 the grouped tiles only.
+    if (kind != .q4_0 and kind != .q4_k and kind != .q6_k and kind != .bf16) return null;
     const format = metalQuantFormatForKind(kind);
     const descriptor: PackedMoeLinearDescriptor = .{
         .slot = slot,
@@ -28102,7 +28109,7 @@ pub fn decoderRuntimeApplyPackedMoeLinearGrouped(
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
     if (antfly_metal_decode_runtime_ready(runtime) == 0 or !input.isDevice() or !ids.isDevice() or ids.elemCount() != routes) return null;
-    if (descriptor.format != .q4_0 and descriptor.format != .q4_k and descriptor.format != .q6_k) return null;
+    if (descriptor.format != .q4_0 and descriptor.format != .q4_k and descriptor.format != .q6_k and descriptor.format != .bf16) return null;
     const shape = [_]i32{ @intCast(routes), @intCast(out_dim) };
     var output = try MetalTensor.deviceAllocate(runtime, routes * out_dim * @sizeOf(f32), .private, &shape);
     errdefer output.deinit();
@@ -28646,6 +28653,7 @@ pub fn tryApplyQuantizedRuntimeLinearWithOutput(
         .mxfp4,
         .nvfp4,
         .iq2_xs,
+        .bf16,
         .tl1,
         .tl2,
         => antfly_metal_decode_runtime_apply_quantized_linear_slot_host(

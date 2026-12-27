@@ -15,7 +15,7 @@
 
 //! Many-row quantized projections on simdgroup matrices (`lib/tile`
 //! `quant_matmul`): the dense Q4_K/Q6_K matrix entries, the grouped routed
-//! experts for Q4_0/Q4_K/Q6_K, a narrow (32-row) variant of the Q4_K
+//! experts for Q4_0/Q4_K/Q6_K and BF16 banks, a narrow (32-row) variant of the Q4_K
 //! grouped kernel for sparsely-occupied tiles, and the expert grouping
 //! they read.
 
@@ -29,6 +29,7 @@ pub const entries = [_]quant_matmul.Matmul{
     .{ .name = "antfly_q4_k_grouped_mm", .format = .q4_k, .grouped = true },
     .{ .name = "antfly_q4_k_grouped_mm_32", .format = .q4_k, .grouped = true, .narrow = true },
     .{ .name = "antfly_q6_k_grouped_mm", .format = .q6_k, .grouped = true },
+    .{ .name = "antfly_bf16_grouped_mm", .format = .bf16, .grouped = true },
 };
 
 pub const source_0 = program.metal(quant_matmul.renderFamily(&entries) ++ quant_matmul.grouping);

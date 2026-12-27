@@ -65,9 +65,57 @@ pub fn requested() bool {
 pub fn supported(cb: *const ComputeBackend, text: *const model.TextModel) bool {
     if (cb.vtable.groupedAttention == null or cb.vtable.moeSelectRoutesTensor == null or cb.vtable.moeRoutedExperts == null or
         cb.vtable.rmsNormHeadsRope == null) return false;
-    for (text.layers) |layer| if (layer.moe.gate_up.resident == null or layer.moe.down.resident == null) return false;
+    for (text.layers) |layer| {
+        if (layer.moe.gate_up.resident != null and layer.moe.down.resident != null) continue;
+        // Metal streams the banks from the file mapping in place.
+        if (cb.kind() == .metal and streamable(layer.moe.gate_up) and streamable(layer.moe.down)) continue;
+        return false;
+    }
     return text.layers.len != 0;
 }
+
+fn streamable(bank: anytype) bool {
+    return bank.mapping != null and bank.dtype == .known and bank.dtype.known == .BF16;
+}
+
+/// One layer's expert banks as packed-expert views of the model's file
+/// mapping (Metal): the gate rows, the up rows (a row offset into the same
+/// stacked bank) and the down bank. The device reads them in place.
+const StreamedBanks = struct {
+    gate: CT,
+    up: CT,
+    down: CT,
+
+    fn init(cb: *const ComputeBackend, allocator: std.mem.Allocator, moe: model.RoutedExperts) !StreamedBanks {
+        if (comptime !@import("build_options").enable_metal) return error.UnsupportedBackendOp;
+        const inner: u32 = moe.down.columns;
+        const gate = try view(cb, allocator, moe.gate_up, moe.experts, 0);
+        errdefer cb.free(gate);
+        const up = try view(cb, allocator, moe.gate_up, moe.experts, inner);
+        errdefer cb.free(up);
+        return .{ .gate = gate, .up = up, .down = try view(cb, allocator, moe.down, moe.experts, 0) };
+    }
+
+    fn view(cb: *const ComputeBackend, allocator: std.mem.Allocator, bank: anytype, experts: usize, row_offset: u32) !CT {
+        const shape = try allocator.dupe(i64, &.{ @intCast(experts), bank.rows, bank.columns });
+        return @import("../ops/metal_compute.zig").MetalCompute.takePackedExpertStorage(cb, .{
+            .tensor_type = bank.dtype,
+            .raw_bytes = bank.bytes,
+            .shape = shape,
+            .raw_owned = false,
+            .raw_mmap_backed = true,
+            .raw_mmap_source_bytes = bank.mapping,
+            .packed_expert = .{ .expert_index = 0, .expert_count = @intCast(experts), .expert_axis = 0, .row_offset = row_offset },
+            .allocator = allocator,
+        });
+    }
+
+    fn deinit(self: StreamedBanks, cb: *const ComputeBackend) void {
+        cb.free(self.down);
+        cb.free(self.up);
+        cb.free(self.gate);
+    }
+};
 
 /// One layer's retained keys and values: token-major F32 `[kept,
 /// kv_heads * dim]` each, the last `window - 1` rows on sliding layers.
@@ -119,6 +167,8 @@ pub const Planned = struct {
     text: *const model.TextModel,
     /// Per-layer expert output scales `[experts]` F32.
     expert_scales: []CT,
+    /// Per-layer streamed bank views where the banks are not resident (Metal).
+    streamed: ?[]StreamedBanks = null,
     /// Prompt rows per planned forward (`ANTFLY_DIFFUSIONGEMMA_PLANNED_CHUNK_ROWS`).
     chunk_rows: usize,
     /// The largest live activation bytes the plan's memory planner measured
@@ -139,9 +189,28 @@ pub const Planned = struct {
             scale.* = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(layer.ffn.expert_scales, &.{@intCast(layer.ffn.expert_scales.len)}));
             made += 1;
         }
+        var streamed: ?[]StreamedBanks = null;
+        errdefer if (streamed) |banks| {
+            for (banks) |b| b.deinit(&cb);
+            allocator.free(banks);
+        };
+        if (text.layers.len != 0 and text.layers[0].moe.gate_up.resident == null) {
+            const banks = try allocator.alloc(StreamedBanks, text.layers.len);
+            var built: usize = 0;
+            errdefer {
+                for (banks[0..built]) |b| b.deinit(&cb);
+                allocator.free(banks);
+            }
+            for (text.layers, banks) |layer, *bank| {
+                bank.* = try StreamedBanks.init(&cb, allocator, layer.moe);
+                built += 1;
+            }
+            streamed = banks;
+        }
         var options = plan_mod.optionsFor(&cb);
         options.adopt_foreign = true;
         self.* = .{
+            .streamed = streamed,
             .allocator = allocator,
             .cb = cb,
             .plan = try plan_mod.PlanCompute.create(allocator, cb, options),
@@ -162,6 +231,10 @@ pub const Planned = struct {
         }
         for (self.expert_scales) |t| self.cb.free(t);
         self.allocator.free(self.expert_scales);
+        if (self.streamed) |banks| {
+            for (banks) |b| b.deinit(&self.cb);
+            self.allocator.free(banks);
+        }
         self.allocator.destroy(self);
     }
 
@@ -602,22 +675,27 @@ pub const Planned = struct {
         const normalized = try f.rmsNorm(residual, moe.pre_norm, width, moe.epsilon);
         defer f.free(normalized);
         const inner = moe.down.columns;
+        // Resident banks (CUDA) read one stacked gate/up bank; streamed
+        // banks (Metal) take a view of each half. The expert scale goes to
+        // both route ops: a backend applies it once (CUDA in the selection,
+        // Metal in the routed sum).
+        const streamed = if (self.streamed) |banks| banks[index] else null;
         const mixed = (try f.moeRoutedExperts(&.{
             .layer_index = index,
             .input = normalized,
             .route_ids = routes.ids,
             .route_weights = routes.weights,
-            .w1 = moe.gate_up.resident.?,
-            .w3 = moe.gate_up.resident.?,
-            .w2 = moe.down.resident.?,
-            .expert_scale = null,
+            .w1 = if (streamed) |b| b.gate else moe.gate_up.resident.?,
+            .w3 = if (streamed) |b| b.up else moe.gate_up.resident.?,
+            .w2 = if (streamed) |b| b.down else moe.down.resident.?,
+            .expert_scale = self.expert_scales[index],
             .total = rows,
             .hidden_size = width,
             .inter_size = inner,
             .num_experts = ffn.experts,
             .top_k = ffn.top_k,
             .activation = .gelu_new,
-            .packed_gate_up = true,
+            .packed_gate_up = streamed == null,
         })) orelse return error.UnsupportedBackendOp;
         defer f.free(mixed);
         return f.rmsNorm(mixed, moe.post_norm, width, moe.epsilon);

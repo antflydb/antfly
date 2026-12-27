@@ -867,6 +867,7 @@ static const uint16_t ANTFLY_METAL_TAIL_STEP_KINDS[ANTFLY_METAL_TAIL_STEP_COUNT]
 #define ANTFLY_METAL_QUANT_FORMAT_NVFP4 28u
 #define ANTFLY_METAL_QUANT_FORMAT_TL1 29u
 #define ANTFLY_METAL_QUANT_FORMAT_TL2 30u
+#define ANTFLY_METAL_QUANT_FORMAT_BF16 31u
 
 // Dense (format, epilogue) indices for the generated small-batch quant kernel
 // dispatch counters stored in antfly_generated_dispatch_counts[format][epilogue].
@@ -1981,7 +1982,7 @@ typedef struct antfly_metal_decode_runtime {
     id<MTLComputePipelineState> route_group_count_pipeline;
     id<MTLComputePipelineState> route_group_layout_pipeline;
     id<MTLComputePipelineState> route_group_scatter_pipeline;
-    id<MTLComputePipelineState> grouped_mm_pipelines[3];
+    id<MTLComputePipelineState> grouped_mm_pipelines[4];
     // 32-row/64-thread variant of grouped_mm_pipelines[1] (Q4_K only): the
     // generic grouping mechanism's product dispatch (plan-2106 occupancy
     // measurement) is sparse enough on real Qwen4 shapes that most of a
@@ -12430,6 +12431,16 @@ static NSString *antfly_metal_shader_source(void) {
            "        }\n"
            "    }\n"
            "};\n"
+           "// BF16 rows: thread (col, khalf) widens sixteen consecutive values of\n"
+           "// one weight row (the bits shifted into an F32) and stages them as half.\n"
+           "struct antfly_qmm_bf16 {\n"
+           "    typedef half Tile;\n"
+           "    static void stage(threadgroup half *wt, device const uchar *weight, uint first_o, uint out_dim, uint in_dim, uint k0, uint tid) {\n"
+           "        const uint col = tid & 63u, khalf = tid >> 6u;\n"
+           "        device const ushort *row = reinterpret_cast<device const ushort *>(weight) + ulong(min(first_o + col, out_dim - 1u)) * in_dim + k0 + khalf * 16u;\n"
+           "        for (uint j = 0; j < 16u; ++j) wt[(khalf * 16u + j) * 64u + col] = half(as_type<float>(uint(row[j]) << 16));\n"
+           "    }\n"
+           "};\n"
            "template<typename T> struct antfly_qmm_q6_k_tile {\n"
            "    typedef T Tile;\n"
            "    // Thread (col, khalf): sixteen consecutive values of one quarter, so\n"
@@ -12598,6 +12609,14 @@ static NSString *antfly_metal_shader_source(void) {
            "    const ulong row_bytes = ulong(p.in_dim / 256u) * 210u;\n"
            "    device const uchar *expert_weight = weight + (ulong(tile.x) * p.source_out_dim + p.row_offset) * row_bytes;\n"
            "    antfly_qmm_tile<antfly_qmm_q6_k, float, true>(input, expert_weight, output, p.in_dim, p.out_dim, group_pos.x * 64u, 0u, tile.z, routes, tile.y, p.routes_per_input, thread_pos.x, simdgroup_id, shared_f);\n"
+           "}\n"
+           "kernel void antfly_bf16_grouped_mm(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], device const uint *routes [[buffer(3)]], device const uint4 *tiles [[buffer(4)]], constant antfly_qmm_grouped_params &p [[buffer(5)]], device const uint *tile_count [[buffer(6)]], uint3 thread_pos [[thread_position_in_threadgroup]], uint3 group_pos [[threadgroup_position_in_grid]], ushort simdgroup_id [[simdgroup_index_in_threadgroup]]) {\n"
+           "    threadgroup float shared_f[2048];\n"
+           "    if (group_pos.y >= tile_count[0] || group_pos.x * 64u >= p.out_dim) return;\n"
+           "    const uint4 tile = tiles[group_pos.y];\n"
+           "    const ulong row_bytes = ulong(p.in_dim / 1u) * 2u;\n"
+           "    device const uchar *expert_weight = weight + (ulong(tile.x) * p.source_out_dim + p.row_offset) * row_bytes;\n"
+           "    antfly_qmm_tile<antfly_qmm_bf16, float, true>(input, expert_weight, output, p.in_dim, p.out_dim, group_pos.x * 64u, 0u, tile.z, routes, tile.y, p.routes_per_input, thread_pos.x, simdgroup_id, shared_f);\n"
            "}\n"
            "struct antfly_route_group_params { uint routes, experts, max_tiles, grid_x, tile_rows; };\n"
            "kernel void antfly_route_group_count(device const uint *ids [[buffer(0)]], device atomic_uint *counts [[buffer(1)]], constant antfly_route_group_params &p [[buffer(2)]], uint r [[thread_position_in_grid]]) {\n"
@@ -32313,6 +32332,7 @@ static bool antfly_metal_quant_format_block_layout(
         case ANTFLY_METAL_QUANT_FORMAT_NVFP4: *values_per_block = 64u; *bytes_per_block = 36u; return true;
         case ANTFLY_METAL_QUANT_FORMAT_TL1:
         case ANTFLY_METAL_QUANT_FORMAT_TL2: *values_per_block = 1u; *bytes_per_block = 1u; return true;
+        case ANTFLY_METAL_QUANT_FORMAT_BF16: *values_per_block = 1u; *bytes_per_block = 2u; return true;
         default: return false;
     }
 }
@@ -59181,14 +59201,15 @@ int antfly_metal_decode_runtime_grouped_routed_projection(
     void *output_handle, size_t output_offset
 ) {
     if (runtime == NULL || input_handle == NULL || ids_handle == NULL || output_handle == NULL) return -1;
-    const int f = format == ANTFLY_METAL_QUANT_FORMAT_Q4_0 ? 0 : format == ANTFLY_METAL_QUANT_FORMAT_Q4_K ? 1 : format == ANTFLY_METAL_QUANT_FORMAT_Q6_K ? 2 : -1;
+    const int f = format == ANTFLY_METAL_QUANT_FORMAT_Q4_0 ? 0 : format == ANTFLY_METAL_QUANT_FORMAT_Q4_K ? 1 : format == ANTFLY_METAL_QUANT_FORMAT_Q6_K ? 2 : format == ANTFLY_METAL_QUANT_FORMAT_BF16 ? 3 : -1;
     if (f < 0 || slot >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY) return -2;
-    const size_t block_values = f == 0 ? 32u : 256u, block_bytes = f == 0 ? 18u : f == 1 ? 144u : 210u;
+    const size_t block_values = f == 0 ? 32u : f == 3 ? 1u : 256u, block_bytes = f == 0 ? 18u : f == 1 ? 144u : f == 3 ? 2u : 210u;
+    if (f == 3 && in_dim % 32u != 0) return -3;
     if (routes == 0 || routes > UINT32_MAX || expert_count == 0 || expert_count > UINT32_MAX || in_dim == 0 || in_dim % block_values != 0 ||
         out_dim == 0 || row_offset > source_out_dim || out_dim > source_out_dim - row_offset || source_out_dim > SIZE_MAX / expert_count) return -3;
     if (antfly_metal_quant_linear_slot_prepared(runtime, slot) == 0 || runtime->quant_linear_formats[slot] != format ||
         runtime->quant_linear_in_dims[slot] != in_dim || runtime->quant_linear_out_dims[slot] != source_out_dim * expert_count) return -4;
-    static NSString *const mm_names[3] = {@"antfly_q4_0_grouped_mm", @"antfly_q4_k_grouped_mm", @"antfly_q6_k_grouped_mm"};
+    static NSString *const mm_names[4] = {@"antfly_q4_0_grouped_mm", @"antfly_q4_k_grouped_mm", @"antfly_q6_k_grouped_mm", @"antfly_bf16_grouped_mm"};
     id<MTLComputePipelineState> count = antfly_metal_routing_pipeline(runtime, &runtime->route_group_count_pipeline, @"antfly_route_group_count");
     id<MTLComputePipelineState> layout = antfly_metal_routing_pipeline(runtime, &runtime->route_group_layout_pipeline, @"antfly_route_group_layout");
     id<MTLComputePipelineState> scatter = antfly_metal_routing_pipeline(runtime, &runtime->route_group_scatter_pipeline, @"antfly_route_group_scatter");
