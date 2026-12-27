@@ -53,6 +53,42 @@ def metrics():
 
 
 class LinkedOwnerTest(unittest.TestCase):
+    def test_legacy_receipt_cannot_certify_shared_owner_teardown(self):
+        import io
+        import tempfile
+        from unittest.mock import patch
+
+        import passage_linked_owner as linked
+
+        with tempfile.NamedTemporaryFile() as binary:
+            args = [
+                "bench",
+                binary.name,
+                "--paper-io",
+                "--verify-restart",
+                "--unprofiled",
+            ]
+            for legacy in (False, True):
+                argv = args + (["--legacy-close-trace"] if legacy else [])
+                with (
+                    patch("sys.argv", argv),
+                    patch.object(linked, "run", return_value={}) as execute,
+                    patch("sys.stdout", new_callable=io.StringIO) as output,
+                ):
+                    linked.main()
+                    execute.assert_called_once()
+                    self.assertTrue(execute.call_args.args[1])
+                    receipt = json.loads(output.getvalue())
+                    self.assertIs(receipt["owner_close_checked"], not legacy)
+
+    def test_invalid_owner_proof_request_leaves_server_running(self):
+        from unittest.mock import Mock
+
+        docker = Mock()
+        with self.assertRaisesRegex(ValueError, "requires close tracing"):
+            checked_stop(docker, "subject", "test", owner_slabs=True)
+        docker.assert_not_called()
+
     def test_shutdown_catches_failures_after_both_databases_close(self):
         events = [
             f"antfly_close phase={stage} at_ns=7 close_id={i}"

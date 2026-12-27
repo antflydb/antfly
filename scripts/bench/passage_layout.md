@@ -1759,6 +1759,12 @@ It checks ordered IDs and filtered projections across restarts. It uses
 generated groups without the paper's tenant policies. Use the separate
 tenant lifecycle test for policy changes and concurrent shutdown.
 
+When reproducing a failure on the original executable built before shared
+owner tracing, also pass `--legacy-close-trace`. Both DB close sequences,
+clean process exits, and ordered results on recovery are still required.
+The receipt records `owner_close_checked=false` because the original
+binary cannot verify the shared runtime or the final slab count.
+
 The close traces cover each DB and the shared storage owner separately.
 The latter includes stores, query resources, the runtime, shared caches,
 the allocator and the final context release. With slabs, the instrumented
