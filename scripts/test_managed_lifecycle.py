@@ -356,6 +356,55 @@ def test_rotation_resume_binds_native_reservation_before_mutation(
     assert path.read_bytes() == before
 
 
+@pytest.mark.parametrize("first_page", [True, False])
+def test_rotation_lost_cutover_reply_does_not_dispatch_again(tmp_path, first_page):
+    db = Mock()
+    table = db.protected_table.return_value
+    plan = rotation()
+    path = tmp_path / "copy"
+    secret = secrets.token_bytes(32)
+    pending_rotation(table)
+    if not first_page:
+        table.rekey_field.return_value = dict(
+            rows_copied=2,
+            complete=False,
+            cancelled=False,
+            file_id=plan["expected_file_id"],
+        )
+        assert advance(db, plan, path, operator_secret=secret)["phase"] == "copying"
+
+    def cutover(**kwargs):
+        successor = "ab" * 16
+        rows = 0 if first_page else 3
+        table.policy.return_value["field_rekey"] = rotation_job(
+            plan, successor, rows=rows
+        )
+        table.file_inventory.return_value = dict(
+            file_generations=[
+                dict(role="retired", version=None, presence="file"),
+                dict(role="active", version=successor, presence="file"),
+            ]
+        )
+        table.key_dependencies.return_value = dict(
+            file_id=successor, file_wrapping_key_id="new", field_wrapping_key_id="new"
+        )
+        raise OSError("lost reply after cutover")
+
+    table.rekey_field.side_effect = cutover
+    with pytest.raises(OSError, match="lost reply"):
+        advance(db, plan, path, operator_secret=secret)
+    table.rekey_field.reset_mock()
+    table.key_dependencies.return_value["file_wrapping_key_id"] = "wrong"
+    with pytest.raises(ValueError, match="unexpected successor key"):
+        advance(db, plan, path, operator_secret=secret)
+    table.key_dependencies.return_value["file_wrapping_key_id"] = "new"
+    result = advance(db, plan, path, operator_secret=secret)
+    assert result["phase"] == "complete"
+    assert result["rows"] == (0 if first_page else 3)
+    assert result["file_id"] == "ab" * 16
+    table.rekey_field.assert_not_called()
+
+
 @pytest.mark.parametrize("fault", ["missing", "page", "close", "none"])
 def test_offline_rotation_pins_only_the_pending_writer(tmp_path, monkeypatch, fault):
     from contextlib import contextmanager
@@ -4092,6 +4141,287 @@ def test_migration_checkpoint_covers_exact_schema_sent_to_native(tmp_path):
     }
 
 
+@pytest.fixture
+def interrupted_migration(tmp_path):
+    plan = dict(
+        operation="migrate",
+        table="docs",
+        source=str(tmp_path / "offline.afb"),
+        source_sha256="aa" * 32,
+        schema={"storage_mode": "protected_document"},
+    )
+    path = tmp_path / "copy"
+    secret = secrets.token_bytes(32)
+    db = Mock()
+    db.list_tables.return_value = ["default"]
+    job = dict(
+        table=plan["table"],
+        table_id=9,
+        file_id="ba" * 16,
+        source_sha256=plan["source_sha256"],
+        file_sha256=None,
+        state="copying",
+        rows=0,
+    )
+    db.pending_plaintext_migrations.return_value = [job]
+    db.migrate_plaintext_table.side_effect = OSError("copy interrupted")
+
+    def step(**kwargs):
+        return advance(db, plan, path, operator_secret=secret, **kwargs)
+
+    with pytest.raises(OSError, match="copy interrupted"):
+        step()
+    return step, path, job, db
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "no_intent",
+        "absent",
+        "published",
+        "verified",
+        "digest",
+        "source",
+        "file_id",
+        "table",
+        "table_id",
+        "duplicate",
+        "changed_before_cleanup",
+    ],
+)
+def test_cancel_copy_requires_exact_unverified_reservation(
+    interrupted_migration, fault
+):
+    step, path, job, db = interrupted_migration
+    action = dict(cancel=True, copy_file_id=job["file_id"])
+    old = path.read_bytes()
+    if fault == "no_intent":
+        path.unlink()
+    elif fault == "absent":
+        db.pending_plaintext_migrations.return_value = []
+    elif fault == "published":
+        db.list_tables.return_value.append("docs")
+    elif fault == "duplicate":
+        db.pending_plaintext_migrations.return_value.append(
+            dict(job, file_id="cd" * 16)
+        )
+    elif fault == "changed_before_cleanup":
+        db.pending_plaintext_migrations.side_effect = [[job], [dict(job, table_id=10)]]
+    else:
+        job.update(
+            {
+                "verified": {"state": "verified"},
+                "digest": {"file_sha256": "ee" * 32},
+                "source": {"source_sha256": "bb" * 32},
+                "file_id": {"file_id": "cd" * 16},
+                "table": {"table": "other"},
+                "table_id": {"table_id": True},
+            }[fault]
+        )
+    with pytest.raises(ValueError):
+        step(**action)
+    db.cancel_plaintext_copy.assert_not_called()
+    if fault == "no_intent":
+        assert not path.exists()
+    elif fault == "changed_before_cleanup":
+        assert step(dry_run=True, **action)["phase"] == "cancelling"
+    else:
+        assert path.read_bytes() == old
+
+
+def test_cancel_copy_retry_never_redispatches_a_completed_removal(
+    interrupted_migration,
+):
+    step, path, job, db = interrupted_migration
+    action = dict(cancel=True, copy_file_id=job["file_id"])
+    for invalid in (None, "ff", "00" * 16, True):
+        with pytest.raises(ValueError, match="--copy-file-id"):
+            step(cancel=True, copy_file_id=invalid)
+    with pytest.raises(ValueError, match="unexpected migration"):
+        step(copy_file_id=job["file_id"])
+    assert step(dry_run=True, **action)["requested_copy_file_id"] == job["file_id"]
+
+    def lose_reply(table, *, file_id, operator_secret):
+        assert table == job["table"] and file_id == job["file_id"]
+        assert json.loads(path.read_bytes())["phase"] == "cancelling"
+        db.pending_plaintext_migrations.return_value = []
+        raise OSError("reply lost")
+
+    db.cancel_plaintext_copy.side_effect = lose_reply
+    with pytest.raises(OSError, match="reply lost"):
+        step(**action)
+    with pytest.raises(ValueError, match="explicit cancellation"):
+        step()
+    with pytest.raises(ValueError, match="matching interrupted"):
+        step(cancel=True, copy_file_id="dd" * 16)
+    cancelled = step(**action)
+    assert cancelled["phase"] == "cancelled"
+    assert cancelled["file_id"] == job["file_id"] and cancelled["table_id"] == 9
+    assert step() == step(**action) == step(verify_phase="cancelled") == cancelled
+    db.pending_plaintext_migrations.return_value = [job]
+    with pytest.raises(ValueError, match="reappeared"):
+        step()
+    db.cancel_plaintext_copy.assert_called_once()
+    db.migrate_plaintext_table.assert_called_once()
+
+
+@pytest.mark.skipif(
+    not os.environ.get("ANTFLY_LIBRARY"), reason="requires native library"
+)
+@pytest.mark.parametrize("fleet", [False, True], ids=["store", "fleet"])
+def test_cancel_interrupted_release_copy_without_source(tmp_path, monkeypatch, fleet):
+    import antfly_embedded as af
+    import managed_lifecycle
+    from recovery import lifecycle
+
+    monkeypatch.syspath_prepend(
+        Path(__file__).resolve().parents[1] / "py/packages/embedded/tests"
+    )
+    from test_protected_tables import (
+        _column_schemas,
+        _interrupt_copy,
+        _migration_config,
+        released_column_export,
+    )
+
+    campaign, _, state = mock_fleet(tmp_path)
+    root = tmp_path / "left"
+    source, digest = released_column_export(tmp_path)
+    secret, options, _ = _migration_config(tmp_path)
+    _, _, schema = _column_schemas()
+    plan = dict(
+        operation="migrate",
+        table="reports",
+        schema=schema,
+        source=str(source),
+        source_sha256=digest,
+    )
+    (tmp_path / "secret").write_bytes(secret)
+    (tmp_path / "options").write_text(json.dumps(options))
+    (tmp_path / "rotate").write_text(json.dumps(plan))
+
+    def store(*args):
+        return managed_lifecycle.run(
+            [
+                "--directory",
+                str(root),
+                "--options",
+                str(tmp_path / "options"),
+                "--operator-secret-file",
+                str(tmp_path / "secret"),
+                *args,
+            ]
+        )
+
+    def step(*flags):
+        if fleet:
+            return campaign(*flags)
+        return store(
+            "advance",
+            "--plan",
+            str(tmp_path / "rotate"),
+            "--checkpoint",
+            str(state / "single"),
+            *flags,
+        )
+
+    # Persist the coordinator's intent. Run its native import in a disposable
+    # process so the test can interrupt the real released-column reader.
+    with monkeypatch.context() as first:
+        first.setattr(
+            lifecycle, "_migrate", Mock(side_effect=OSError("stop before SDK"))
+        )
+        with pytest.raises(OSError, match="stop before SDK"):
+            step()
+    _interrupt_copy(
+        root,
+        source,
+        digest,
+        options,
+        schema,
+        secret,
+        watch="import.aflite",
+        growth=512 * 1024,
+    )
+    offline = source.rename(tmp_path / "offline.afb")
+    (job,) = store("pending-migrations")["pending_migrations"]
+    assert job["state"] == "copying" and job["source_sha256"] == digest
+    flags = ("--cancel", "--copy-file-id", job["file_id"])
+    preview = step("--dry-run", *flags)
+    approval = tmp_path / "approved.json"
+    approval.write_text(json.dumps(preview))
+    with pytest.raises(ValueError, match="differs from approved"):
+        step(
+            "--expect-progress", str(approval), "--cancel", "--copy-file-id", "dd" * 16
+        )
+    (candidate,) = (root / "embedded/tables").glob(".antfly-protected-*/table.aflite")
+    # Interrupt after the native unlink. A sibling outside the managed
+    # inventory must survive. Reopening the same intent can finish cleanup.
+    sibling = candidate.parent / "unexpected"
+    sibling.write_bytes(b"preserve")
+    with pytest.raises(af.errors.AntflyError):
+        step("--expect-progress", str(approval), *flags)
+    assert not candidate.exists()
+    assert sibling.read_bytes() == b"preserve"
+    assert store("pending-migrations")["pending_migrations"] == [
+        dict(job, state="cancelling")
+    ]
+    with pytest.raises(ValueError, match="explicit cancellation"):
+        step()
+    sibling.rename(tmp_path / "preserved")
+    # Lose either the member's publication or the fleet acknowledgement
+    # after native cleanup committed. Both retries must only verify the cut.
+    save = lifecycle.LockedCheckpoint.save
+
+    def lose_receipt(self, progress, **kwargs):
+        if (
+            progress["phase"] == "cancelled"
+            and (progress["operation"] == "fleet") == fleet
+        ):
+            raise OSError("lost cancellation receipt")
+        return save(self, progress, **kwargs)
+
+    with monkeypatch.context() as lost:
+        lost.setattr(lifecycle.LockedCheckpoint, "save", lose_receipt)
+        with pytest.raises(OSError, match="lost cancellation receipt"):
+            step(*flags)
+    assert store("pending-migrations")["pending_migrations"] == []
+    monkeypatch.setattr(
+        af.Database,
+        "cancel_plaintext_copy",
+        Mock(side_effect=AssertionError("repeated cleanup")),
+    )
+    result = step() if fleet else step(*flags)
+    assert result["phase"] == "cancelled"
+    receipt = result["step"] if fleet else result
+    assert (
+        receipt["file_id"] == job["file_id"] and receipt["table_id"] == job["table_id"]
+    )
+    assert step(*flags)["phase"] == "cancelled"
+    if fleet:
+        assert campaign("--verify-phase", "cancelled")["verified_members"] == 1
+        assert not (state / "members/1.json").exists()
+    else:
+        assert (
+            store(
+                "verify",
+                "--phase",
+                "cancelled",
+                "--plan",
+                str(tmp_path / "rotate"),
+                "--checkpoint",
+                str(state / "single"),
+            )
+            == result
+        )
+    assert not candidate.parent.exists()
+    assert (
+        not source.exists()
+        and hashlib.sha256(offline.read_bytes()).hexdigest() == digest
+    )
+
+
 @pytest.mark.parametrize(
     "operation,phase,target",
     [
@@ -4102,6 +4432,9 @@ def test_migration_checkpoint_covers_exact_schema_sent_to_native(tmp_path):
         ("retire", "reclaiming", "verified"),
         ("recover", "complete", "planned"),
         ("migrate", "planned", "complete"),
+        ("migrate", "planned", "cancelled"),
+        ("migrate", "staged", "cancelling"),
+        ("migrate", "cancelling", "staged"),
         ("rotate", "copying", "cancelled"),
         ("rotate", "cancelling", "complete"),
     ],

@@ -61,6 +61,7 @@ class Member:
         *,
         reclaim=False,
         cancel=False,
+        copy_file_id=None,
         check_current=None,
         before_reclaim=None,
         verify_phase=None,
@@ -80,6 +81,7 @@ class Member:
             checkpoint_pin=checkpoint_pin,
             reclaim=reclaim,
             cancel=cancel,
+            copy_file_id=copy_file_id,
             before_reclaim=before_reclaim,
             verify_phase=verify_phase,
         )
@@ -289,6 +291,10 @@ def run(argv=None):
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--reclaim", action="store_true")
     actions.add_argument("--cancel", action="store_true")
+    parser.add_argument(
+        "--copy-file-id",
+        help="required with --cancel for an interrupted migration on the current member",
+    )
     actions.add_argument(
         "--verify-phase",
         choices=("complete", "verified", "cancelled"),
@@ -310,6 +316,7 @@ def run(argv=None):
     targets = [*operator_pins[1:], *plan_pins]
     members = roster(plan_pins[-1][0], state, observed, targets)
     kind = members[0].plan["operation"]
+    lifecycle.require_copy_action(members[0].plan, args.cancel, args.copy_file_id)
     if (args.reclaim and kind != "retire") or (
         args.cancel and not lifecycle.can_cancel(members[0].plan)
     ):
@@ -375,6 +382,8 @@ def run(argv=None):
         )
         progress = checkpoint.state
         resuming = checkpoint.generation is not None
+        if not resuming:
+            lifecycle.require_copy_intent(None, args.copy_file_id)
         if args.verify_phase and (
             not resuming or progress["phase"] != args.verify_phase
         ):
@@ -385,7 +394,10 @@ def run(argv=None):
         def preview(receipts):
             return dict(
                 lifecycle.action_preview(
-                    progress, cancel=args.cancel, reclaim=args.reclaim
+                    progress,
+                    cancel=args.cancel,
+                    reclaim=args.reclaim,
+                    copy_file_id=args.copy_file_id,
                 ),
                 kind=kind,
                 count=len(members),
@@ -408,6 +420,7 @@ def run(argv=None):
                                 "phase",
                                 "rows",
                                 "file_id",
+                                "table_id",
                                 "staged_file_sha256",
                                 "active_dependencies_sha256",
                                 "cancelled_version",
@@ -496,11 +509,19 @@ def run(argv=None):
         phase = progress["phase"]
         with lifecycle.admit_checkpoint_set(child, info, dry_run=args.dry_run):
             peers, receipts = _admit_members(members, progress, cancel=args.cancel)
-        if kind == "migrate" and resuming and phase in {"planned", "running"}:
+        current = receipts[cursor] if cursor < len(members) else None
+        lifecycle.require_copy_intent(current, args.copy_file_id)
+        if (
+            kind == "migrate"
+            and resuming
+            and phase in {"planned", "running"}
+            and not args.cancel
+            and (current is None or current["phase"] not in ("cancelling", "cancelled"))
+        ):
             # A preview must still validate the unprocessed suffix. Execution
             # checks each source natively as it stages, avoiding a quadratic
-            # scan of large exports over the course of the rollout.
-            current = receipts[cursor]
+            # scan of large exports over the course of the rollout. Cancellation
+            # and its lost replies never consume any remaining plaintext.
             staged = current is not None and current["phase"] in {"staged", "complete"}
             retry = current is not None and current["phase"] == "planned"
             if phase == "planned" or args.dry_run:
@@ -627,7 +648,10 @@ def run(argv=None):
             if active.generation is None:
                 return publish("cancelled", cursor)
             receipt = target.step(
-                cancel=True, check_current=check_roster, checkpoint_pin=active
+                cancel=True,
+                copy_file_id=args.copy_file_id,
+                check_current=check_roster,
+                checkpoint_pin=active,
             )
             if receipt["phase"] != "cancelled":
                 raise ValueError("cannot cancel published member")

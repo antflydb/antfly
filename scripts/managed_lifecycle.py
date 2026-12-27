@@ -52,6 +52,10 @@ def run(argv=None):
     parser.add_argument("--directory-owner")
     parser.add_argument("--directory-keyring", type=Path)
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser(
+        "pending-migrations",
+        help="list authenticated import reservations and their file IDs without opening the sources",
+    )
     inspect = commands.add_parser("inspect")
     inspect.add_argument(
         "--ordinary-table",
@@ -94,6 +98,10 @@ def run(argv=None):
     action = step.add_mutually_exclusive_group()
     action.add_argument("--cancel", action="store_true")
     action.add_argument("--reclaim", action="store_true")
+    step.add_argument(
+        "--copy-file-id",
+        help="required with --cancel for an interrupted unverified migration, from pending-migrations",
+    )
     args = parser.parse_args(argv)
     mount = {}
     if args.directory_owner is not None or args.directory_keyring is not None:
@@ -107,8 +115,8 @@ def run(argv=None):
             directory_owner=args.directory_owner,
             directory_keyring=args.directory_keyring,
         )
-    migration = False
-    if args.command != "inspect":
+    migration = args.command == "pending-migrations"
+    if args.command in ("advance", "verify"):
         plan_sources = pin_file(args.plan)
         plan = read_document(plan_sources)
         migration = lifecycle._validate(plan) == "migrate"
@@ -119,12 +127,14 @@ def run(argv=None):
         preview=args.command == "advance" and args.dry_run,
     )
     directory = store_pin.directory
-    if args.command != "inspect":
+    if args.command in ("advance", "verify"):
         flags = dict(store=store_pin.identity)
         if args.command == "verify":
             flags["verify_phase"] = args.phase
         else:
-            flags.update(cancel=args.cancel, reclaim=args.reclaim)
+            flags.update(
+                cancel=args.cancel, copy_file_id=args.copy_file_id, reclaim=args.reclaim
+            )
             if args.dry_run:
                 pin = lifecycle.CheckpointPin(args.checkpoint)
                 if pin.generation is None:
@@ -146,7 +156,7 @@ def run(argv=None):
     )
     if mount:
         observed.extend(pin_file(args.directory_keyring))
-    if args.command != "inspect":
+    if args.command in ("advance", "verify"):
         observed.extend(plan_sources)
     secret = read_secret(operator)
 
@@ -160,6 +170,10 @@ def run(argv=None):
         return result
 
     check()
+    if args.command == "pending-migrations":
+        with lifecycle.open_offline(directory, mount, options, secret, check) as db:
+            jobs = db.pending_plaintext_migrations(operator_secret=secret)
+        return checked(dict(pending_migrations=jobs))
     if args.command == "inspect":
         return checked(
             managed.inspect(

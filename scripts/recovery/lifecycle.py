@@ -17,8 +17,10 @@
 
 Pass the same JSON plan, private checkpoint path and operator secret on each
 call. Use one path per operation. A migration copies a single closed source
-with the native resumable cursor, then publishes on a separate call. Rotation
-advances one native page. Rewrap changes one wrapper under an exact pair
+with the native resumable cursor, then publishes on a separate call. To cancel
+an interrupted, unverified import, supply cancel=True and the copy_file_id
+returned by pending_plaintext_migrations. Cleanup never opens the source.
+Rotation advances one native page. Rewrap changes one wrapper under an exact pair
 of envelope digests and active inventory version from inspect. File rewrap
 leaves a retained predecessor and supports pre-publication cancellation.
 Recovery authenticates one predecessor. Retirement requires a verified
@@ -165,13 +167,23 @@ def _validate_member(state, initial):
     kind = initial["operation"]
     phase = state.get("phase")
     extras = set(state) - set(initial)
-    if phase in ("verified", "reclaiming", "complete", "cancelled"):
+    if phase in ("verified", "reclaiming", "complete") or (
+        phase == "cancelled" and kind != "migrate"
+    ):
         _hex(state.get("active_dependencies_sha256"), 64)
         extras.remove("active_dependencies_sha256")
     valid = phase == "planned" and not extras
     if kind == "migrate" and phase in ("staged", "complete"):
         valid = extras == {"file_id", "rows", "staged_file_sha256"}
         _hex(state.get("staged_file_sha256"), 64)
+    elif kind == "migrate" and phase in ("cancelling", "cancelled"):
+        # There is no active table or dependency receipt on cancellation.
+        valid = (
+            extras == {"file_id", "table_id"}
+            and state["file_id"] != "00" * 16
+            and type(state["table_id"]) is int
+            and 0 < state["table_id"] < 2**64
+        )
     elif kind == "rotate":
         if phase in ("copying", "complete"):
             valid = extras == {"file_id", "rows"}
@@ -236,9 +248,10 @@ def _validate_fleet(progress, initial, kind, count):
     if phase == "cancelled":
         fields.add("cancelled_member")
         valid = (
-            kind in ("rotate", "rewrap")
+            kind in ("migrate", "rotate", "rewrap")
             and cursor < count
             and type(progress.get("cancelled_member")) is bool
+            and (kind != "migrate" or progress["cancelled_member"])
         )
     elif phase == "running":
         valid = cursor < count and (cursor > 0 or pending)
@@ -288,7 +301,11 @@ _TRANSITIONS = {
         "reclaiming": {"reclaiming", "confirming"},
         "confirming": {"complete"},
     },
-    "migrate": {"planned": {"planned", "staged"}, "staged": {"complete"}},
+    "migrate": {
+        "planned": {"planned", "staged", "cancelling"},
+        "staged": {"complete"},
+        "cancelling": {"cancelled"},
+    },
     "rotate": {
         "planned": {"planned", "copying", "cancelling", "complete"},
         "copying": {"copying", "cancelling", "complete"},
@@ -328,7 +345,7 @@ def _validate_transition(previous, progress):
         if previous.get("pending") and target == "cancelled":
             # An acknowledged copy cannot become an untouched suffix on retry.
             _require(
-                progress["cancelled_member"],
+                "pending_file_sha256" not in previous and progress["cancelled_member"],
                 "missing pending fleet member cancellation",
             )
         if previous.get("pending") and progress.get("pending"):
@@ -350,6 +367,11 @@ def _validate_transition(previous, progress):
             progress["file_id"] == previous["file_id"]
             and progress["staged_file_sha256"] == previous["staged_file_sha256"],
             "staged file changed",
+        )
+    if previous["operation"] == "migrate" and phase == "cancelling":
+        _require(
+            all(previous[k] == progress[k] for k in ("file_id", "table_id")),
+            "migration cancellation identity changed",
         )
     if previous["operation"] == "rotate" and "file_id" in previous:
         _require(
@@ -442,7 +464,7 @@ class CheckpointPin:
         self.generation = self._observe()
         self._admission = None
 
-    def _step(self, initial, secret, phase, cancel, reclaim):
+    def _step(self, initial, secret, phase, cancel, reclaim, copy_file_id):
         # A first intent has no authenticated file yet. Bind its plan, store,
         # operator and requested action even when the generation is absent.
         return _tag(
@@ -451,18 +473,20 @@ class CheckpointPin:
                 generation=self.generation,
                 verify_phase=phase,
                 cancel=cancel,
+                copy_file_id=copy_file_id,
                 reclaim=reclaim,
             ),
             secret,
         )
 
-    def check_admission(self, initial, secret, phase, cancel, reclaim):
+    def check_admission(self, initial, secret, phase, cancel, reclaim, copy_file_id):
         # Fleet pins are admitted as a set by the coordinator. Individual
         # admissions stay fixed even when save() advances the live close pin.
         if self._admission is not None:
             _require(
                 hmac.compare_digest(
-                    self._admission, self._step(initial, secret, phase, cancel, reclaim)
+                    self._admission,
+                    self._step(initial, secret, phase, cancel, reclaim, copy_file_id),
                 ),
                 "lifecycle admission changed",
             )
@@ -807,6 +831,78 @@ def _migrate(db, plan, state, secret, check, pin_active):
     )
 
 
+def _copy_reservation(db, plan, secret, file_id, check, table_id=None):
+    """Resolve an unverified import by both its catalog name and reserved file."""
+    jobs = db.pending_plaintext_migrations(operator_secret=secret)
+    check()
+    tables = db.list_tables()
+    check()
+    _require(
+        isinstance(jobs, list) and isinstance(tables, list),
+        "missing native migration inventory",
+    )
+    _require(plan["table"] not in tables, "cannot cancel published migration")
+    matches = [
+        job
+        for job in jobs
+        if job["table"] == plan["table"]
+        or job["file_id"] == file_id
+        or (table_id is not None and job["table_id"] == table_id)
+    ]
+    if not matches:
+        return None
+    _require(len(matches) == 1, "ambiguous migration reservation")
+    job = matches[0]
+    _require(
+        job["table"] == plan["table"]
+        and job["file_id"] == file_id
+        and job["source_sha256"] == plan["source_sha256"]
+        and type(job["table_id"]) is int
+        and 0 < job["table_id"] < 2**64
+        and (table_id is None or job["table_id"] == table_id)
+        and job["state"] in ("copying", "cancelling")
+        and job["file_sha256"] is None,
+        "migration reservation changed or already verified",
+    )
+    return job["table_id"]
+
+
+def _cancel_copy(
+    db, plan, state, secret, file_id, save, check, confirm_checkpoint, pin_predecessor
+):
+    """Discard only a pinned native copy. A lost reply may leave no reservation."""
+    first = state["phase"] == "planned"
+    if first:
+        table_id = _copy_reservation(db, plan, secret, file_id, check)
+        _require(table_id is not None, "missing interrupted migration")
+    else:
+        file_id, table_id = state["file_id"], state["table_id"]
+    if pin_predecessor is not None:
+        pin_predecessor(table_id, None, "missing")
+    if first:
+        state = save(
+            dict(state, phase="cancelling", file_id=file_id, table_id=table_id)
+        )
+
+    def still_pending():
+        return _copy_reservation(db, plan, secret, file_id, check, table_id) is not None
+
+    # The coordinator and the native catalog each persist a cancellation
+    # intent before unlink. If the native catalog already dropped the name,
+    # confirm absence under the original intent without dispatching again.
+    pending = still_pending()
+    confirm_checkpoint(state, "migration cancellation intent changed")
+    if state["phase"] == "cancelled":
+        _require(not pending, "cancelled migration reappeared")
+        return state
+    _require(pending or not first, "migration disappeared before cancellation")
+    if pending:
+        db.cancel_plaintext_copy(plan["table"], file_id=file_id, operator_secret=secret)
+        check()
+        _require(not still_pending(), "migration cancellation not confirmed")
+    return save(dict(state, phase="cancelled"))
+
+
 def _rewrap_observation(table, plan, secret, pin_active=None):
     """Identify the original pair or the authorized successor, including native fences."""
     scope = plan["scope"]
@@ -925,9 +1021,27 @@ def _rotation_file(policy, plan, *, rows=None):
     return candidate
 
 
-def _require_rotation_file(table, plan, state, secret, *, cancel, pin_active=None):
-    """Check an acknowledged generation before native provisioning or cleanup."""
+def _require_rotation_file(
+    table, plan, state, secret, *, cancel, pin_active=None, resuming=False
+):
+    """Bind the candidate and return its published identity after a lost reply."""
     if "file_id" not in state:
+        # A one-page rotation can reach cutover before even the first page
+        # receipt arrives. Only the exact signed operation can settle it.
+        if resuming and not cancel:
+            policy = table.policy()
+            job = policy.get("field_rekey")
+            if (
+                job is not None
+                and job["rows_copied"] is not None
+                and _raw(job["operation_id"]).hex() == plan["operation_id"]
+            ):
+                rows = job["rows_copied"]
+                _require(
+                    type(rows) is int and 0 <= rows < 2**64,
+                    "invalid published rotation count",
+                )
+                return _rotation_file(policy, plan, rows=rows), rows
         return
     if not cancel and pin_active is not None:
         # The offline executor knows the physical mount. Pin the writable
@@ -981,6 +1095,8 @@ def _require_rotation_file(table, plan, state, secret, *, cancel, pin_active=Non
         _rotation_file(policy, plan, rows=rows) == state["file_id"],
         "rotation successor changed",
     )
+    if role == "active":
+        return state["file_id"], rows
 
 
 def _rotate(table, plan, state, secret, cancel, pin_active, pin_predecessor):
@@ -1037,6 +1153,10 @@ def _rotate(table, plan, state, secret, cancel, pin_active, pin_predecessor):
             # its inode through close and the fleet receipt publication.
             pin_active(policy["policy"]["table_id"], candidate)
         return dict(state, phase="copying", rows=rows, file_id=candidate)
+    return _complete_rotation(table, plan, state, secret, pin_active, file_id, rows)
+
+
+def _complete_rotation(table, plan, state, secret, pin_active, file_id, rows):
     active = _verify_successor(table, plan, file_id, rows, secret, pin_active)
     return dict(
         _bind_active(state, active), phase="complete", file_id=file_id, rows=rows
@@ -1244,18 +1364,21 @@ def _require_verifiable_phase(kind, phase):
     _require(
         phase == "complete"
         or (phase == "verified" and kind == "retire")
-        or (phase == "cancelled" and kind in ("rotate", "rewrap")),
+        or (phase == "cancelled" and kind in ("migrate", "rotate", "rewrap")),
         "invalid verification phase",
     )
 
 
-def action_preview(progress, *, cancel, reclaim):
+def action_preview(progress, *, cancel, reclaim, copy_file_id=None):
     """Bind an exceptional action to its preview without persisting it as progress."""
     # A verified retirement can be rechecked or reclaimed at the same cursor.
     # A rotation page can likewise be resumed or cancelled. Never let approval
     # for one command authorize the other.
     if cancel or reclaim:
-        return dict(progress, requested_action="cancel" if cancel else "reclaim")
+        preview = dict(progress, requested_action="cancel" if cancel else "reclaim")
+        if copy_file_id is not None:
+            preview["requested_copy_file_id"] = copy_file_id
+        return preview
     return progress
 
 
@@ -1275,12 +1398,13 @@ def pin_for_open(
     store,
     phase=None,
     cancel=False,
+    copy_file_id=None,
     reclaim=False,
     expected_progress=None,
 ):
     """Authenticate existing progress before opening a store for resume or verification."""
     kind = _validate(plan)
-    _require_action(plan, cancel, reclaim)
+    _require_action(plan, cancel, reclaim, copy_file_id)
     if phase is not None:
         _require_verifiable_phase(kind, phase)
     _require(store, "missing lifecycle store binding")
@@ -1296,12 +1420,20 @@ def pin_for_open(
         pin.check_directory(directory)
         initial = _initial(plan, kind, store)
         cursor = LockedCheckpoint(path, directory, operator_secret, initial)
+        require_copy_intent(
+            cursor.state if cursor.generation is not None else None, copy_file_id
+        )
         if expected_progress is not None:
             # Match the entire preview, including plan, store and row cursor.
             # A planned receipt may already exist after a lost first reply.
             # The returned pin keeps this cut fixed until advance takes its lock.
             require_expected_progress(
-                action_preview(cursor.state, cancel=cancel, reclaim=reclaim),
+                action_preview(
+                    cursor.state,
+                    cancel=cancel,
+                    reclaim=reclaim,
+                    copy_file_id=copy_file_id,
+                ),
                 expected_progress,
             )
         if phase is not None:
@@ -1311,20 +1443,47 @@ def pin_for_open(
         else:
             _require_resume_action(cursor.state["phase"], cancel, reclaim)
         pin.check()
-        pin._admission = pin._step(initial, operator_secret, phase, cancel, reclaim)
+        pin._admission = pin._step(
+            initial, operator_secret, phase, cancel, reclaim, copy_file_id
+        )
         return pin
     finally:
         os.close(directory)
 
 
 def can_cancel(plan):
-    return plan["operation"] == "rotate" or (
+    return plan["operation"] in ("rotate", "migrate") or (
         plan["operation"] == "rewrap" and plan["scope"] == "file"
     )
 
 
-def _require_action(plan, cancel, reclaim):
+def require_copy_action(plan, cancel, copy_file_id):
+    if cancel and plan["operation"] == "migrate":
+        _require(
+            isinstance(copy_file_id, str)
+            and re.fullmatch("[0-9a-f]{32}", copy_file_id)
+            and copy_file_id != "00" * 16,
+            "migration cancellation requires the exact --copy-file-id",
+        )
+    else:
+        _require(copy_file_id is None, "unexpected migration copy file ID")
+
+
+def require_copy_intent(progress, copy_file_id):
+    if copy_file_id is None:
+        return
+    _require(
+        progress is not None
+        and progress["operation"] == "migrate"
+        and progress["phase"] in ("planned", "cancelling", "cancelled")
+        and progress.get("file_id", copy_file_id) == copy_file_id,
+        "expected matching interrupted migration checkpoint",
+    )
+
+
+def _require_action(plan, cancel, reclaim, copy_file_id):
     kind = plan["operation"]
+    require_copy_action(plan, cancel, copy_file_id)
     _require(
         type(cancel) is bool and (not cancel or can_cancel(plan)),
         "invalid cancellation",
@@ -1378,6 +1537,7 @@ def advance_offline(
     check_current,
     checkpoint_pin=None,
     cancel=False,
+    copy_file_id=None,
     reclaim=False,
     verify_phase=None,
     before_reclaim=None,
@@ -1391,6 +1551,7 @@ def advance_offline(
             checkpoint,
             phase=verify_phase,
             cancel=cancel,
+            copy_file_id=copy_file_id,
             reclaim=reclaim,
             operator_secret=operator_secret,
             store=store,
@@ -1405,6 +1566,7 @@ def advance_offline(
         verify_phase,
         cancel,
         reclaim,
+        copy_file_id,
     )
 
     def admit():
@@ -1426,6 +1588,7 @@ def advance_offline(
             check_current=check_current,
             checkpoint_pin=checkpoint_pin,
             cancel=cancel,
+            copy_file_id=copy_file_id,
             reclaim=reclaim,
             verify_phase=verify_phase,
             before_reclaim=before_reclaim,
@@ -1444,6 +1607,7 @@ def advance(
     operator_secret,
     dry_run=False,
     cancel=False,
+    copy_file_id=None,
     reclaim=False,
     store=None,
     check_current=None,
@@ -1459,7 +1623,7 @@ def advance(
     # by the durable intent, including across blocking native calls.
     plan = deepcopy(plan)
     kind = _validate(plan)
-    _require_action(plan, cancel, reclaim)
+    _require_action(plan, cancel, reclaim, copy_file_id)
     if verify_phase is not None:
         _require(not (dry_run or reclaim or cancel), "invalid verification phase")
         _require_verifiable_phase(kind, verify_phase)
@@ -1468,6 +1632,7 @@ def advance(
         # A plan-only preview is valid only before the first checkpoint.
         pin = CheckpointPin(Path(checkpoint))
         _require(pin.generation is None, "operator secret required for resume preview")
+        require_copy_intent(None, copy_file_id)
         _require_resume_action(initial["phase"], cancel, reclaim)
         pin.check()
         return action_preview(initial, cancel=cancel, reclaim=reclaim)
@@ -1483,12 +1648,13 @@ def advance(
         if checkpoint_pin is not None:
             checkpoint_pin.check_directory(directory)
             checkpoint_pin.check_admission(
-                initial, operator_secret, verify_phase, cancel, reclaim
+                initial, operator_secret, verify_phase, cancel, reclaim, copy_file_id
             )
         cursor = LockedCheckpoint(
             path, directory, operator_secret, initial, dry_run=dry_run
         )
         state = cursor.state
+        resuming = cursor.generation is not None
         if checkpoint_pin is not None:
             _require(
                 checkpoint_pin.path == path
@@ -1507,10 +1673,13 @@ def advance(
                 check_current()
             cursor.check()
 
+        require_copy_intent(state if resuming else None, copy_file_id)
         _require_resume_action(state["phase"], cancel, reclaim)
         if dry_run:
             check()
-            return action_preview(state, cancel=cancel, reclaim=reclaim)
+            return action_preview(
+                state, cancel=cancel, reclaim=reclaim, copy_file_id=copy_file_id
+            )
 
         def save(progress):
             check()
@@ -1553,6 +1722,19 @@ def advance(
             confirm_checkpoint(state, "terminal lifecycle checkpoint changed")
             return state
 
+        if kind == "migrate" and (cancel or state["phase"] == "cancelled"):
+            check()
+            return _cancel_copy(
+                db,
+                plan,
+                state,
+                operator_secret,
+                copy_file_id,
+                save,
+                check,
+                confirm_checkpoint,
+                pin_predecessor,
+            )
         if kind == "rewrap":
             check()
             table = db.protected_table(plan["table"])
@@ -1654,18 +1836,30 @@ def advance(
                 # Resume under the original intent, even if cleanup ran and
                 # the caller lost its response before publishing cancellation.
                 confirm_checkpoint(state, "cancellation intent changed")
-            _require_rotation_file(
+            published = _require_rotation_file(
                 table,
                 plan,
                 state,
                 operator_secret,
                 cancel=cancel,
                 pin_active=pin_active,
+                resuming=resuming,
             )
             check()
-            result = _rotate(
-                table, plan, state, operator_secret, cancel, pin_active, pin_predecessor
-            )
+            if published is not None:
+                result = _complete_rotation(
+                    table, plan, state, operator_secret, pin_active, *published
+                )
+            else:
+                result = _rotate(
+                    table,
+                    plan,
+                    state,
+                    operator_secret,
+                    cancel,
+                    pin_active,
+                    pin_predecessor,
+                )
         else:
             table = db.protected_table(plan["table"])
             result = _historical(
