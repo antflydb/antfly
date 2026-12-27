@@ -45731,7 +45731,7 @@ pub const DB = struct {
             ordinalProjectionFields(opts.fields, opts.include_all_fields)
         else
             null;
-        var read_txn = if (cut) |pinned| try pinned.primary.forkRead() else try self.core.store.beginReadTxn();
+        var read_txn = if (cut) |pinned| try pinned.primary.forkRead() else try self.core.store.beginReadTxnWithBlockCacheAdmission(if (replay_keys != null) .transient else .retain);
         defer read_txn.abort();
         var projection_context = TransactionProjectionContext{
             .source = .{ .core = self.core },
@@ -45806,11 +45806,12 @@ pub const DB = struct {
             schema_admission: SchemaCacheAdmission = .{},
             transient_schema_plan: ?SchemaPlan = null,
             visitor: types.ScanVisitor,
-            replay_keys: ?*ReplayKeys,
+            replay: ?@import("model_replay_guard.zig").Visibility,
             count: u32 = 0,
             resume_after_key: ?[]const u8 = null,
 
             pub fn deinit(state: *@This()) void {
+                if (state.replay) |*replay| replay.deinit();
                 state.privacy_row_arena.deinit();
                 if (state.transient_schema_plan) |*plan| plan.deinit();
                 state.ttl_key_scratch.deinit(state.alloc);
@@ -45940,7 +45941,14 @@ pub const DB = struct {
                 const privacy_row_arena = &state.privacy_row_arena;
                 defer _ = privacy_row_arena.reset(.retain_capacity);
                 const protected_row = !state.opts.privacy_status and if (state.privacy_policy) |configured| configured.prepared.policy.mode != .monitor else false;
-                const safe_stored = if (protected_row) privacy.project(privacy_row_arena.allocator(), state.privacy_policy.?, raw_key, stored_value, state.read_txn) catch |err| {
+                const safe_stored = if (protected_row) (if (state.replay) |*replay| blk: {
+                    // The ID cursor skips artifact tails. Bind the primary
+                    // (including any heap body) and its publication proof
+                    // to the same short-lived scope on that snapshot.
+                    const scope = try replay.nextScope();
+                    const source = try scope.get(store_key);
+                    break :blk privacy.project(privacy_row_arena.allocator(), state.privacy_policy.?, raw_key, source, scope);
+                } else privacy.project(privacy_row_arena.allocator(), state.privacy_policy.?, raw_key, stored_value, state.read_txn)) catch |err| {
                     if (privacy.pending(err)) return .@"continue";
                     return err;
                 } else stored_value;
@@ -45970,6 +45978,9 @@ pub const DB = struct {
                 else
                     null;
                 if (state.ttl_duration_ns != 0) {
+                    if (!relational) if (state.replay) |*replay| {
+                        return if (try replay.queueTimestamp(store_key, raw_key)) .@"continue" else .stop;
+                    };
                     const timestamp: ?i128 = if (relational)
                         ordinal_row.?.writeTimestampNs()
                     else blk: {
@@ -45991,7 +46002,7 @@ pub const DB = struct {
 
                 // The replay caller requests IDs only, with no query
                 // predicate. Preserve policy, range and TTL checks above.
-                if (state.replay_keys) |page| return if (try page.append(raw_key)) .@"continue" else .stop;
+                if (state.replay) |*replay| return if (try replay.page.append(raw_key)) .@"continue" else .stop;
                 if (state.opts.privacy_status) {
                     var observed = privacy.observation(privacy_row_arena.allocator(), state.privacy_policy.?, raw_key, stored_value, state.read_txn) catch |err| switch (err) {
                         error.ArtifactPublicationPending, error.EnrichmentSourceChanged, error.ArtifactCatalogDrift => @import("../../privacy/status.zig").Observation{},
@@ -46114,7 +46125,14 @@ pub const DB = struct {
             .privacy_row_arena = .init(@import("antfly_platform").allocator.reclaimingScratch(alloc)),
             .values_authenticated = self.core.store.valuesAreAuthenticated(),
             .visitor = visitor,
-            .replay_keys = replay_keys,
+            .replay = if (replay_keys) |page| .{
+                .page = page,
+                .txn = &read_txn,
+                .alloc = @import("antfly_platform").allocator.reclaimingScratch(alloc),
+                .duration = ttl_duration_ns,
+                .now = scan_now_ns,
+                .keys_only = !protected,
+            } else null,
             .count = columnar_progress.delivered,
             .resume_after_key = if (columnar_progress.delivered != 0) columnar_progress.last_key.items else null,
         };
@@ -46133,12 +46151,9 @@ pub const DB = struct {
             };
             return self.core.store.scanRelationalRowsReadTxnWithContext(&read_txn, resume_lower orelse lower, upper orelse "", &state, Check.owner, ScanState.scanEntry);
         };
-        if (replay_keys != null and !protected) {
+        if (replay_keys != null) {
             try self.core.store.scanDocumentKeysReadTxnWithContext(&read_txn, lower, upper orelse "", &state, ScanState.scanEntry);
-            try row_policy_lease.checkAt(@intCast(platform_time.realtimeNs() / std.time.ns_per_s));
-            return;
-        }
-        try self.core.store.scanReadTxnWithContext(
+        } else try self.core.store.scanReadTxnWithContext(
             &read_txn,
             resume_lower orelse lower,
             if (upper) |buf| buf else "",
@@ -46149,6 +46164,7 @@ pub const DB = struct {
             &state,
             ScanState.scanEntry,
         );
+        if (state.replay) |*replay| _ = try replay.flush();
         try row_policy_lease.checkAt(@intCast(platform_time.realtimeNs() / std.time.ns_per_s));
     }
 
@@ -95276,6 +95292,110 @@ test "content aware OCR model rotation can be superseded before any publication"
     try t.expectEqual(.superseded, retired.status);
     try t.expectEqual(pending.accepted_sequence, retired.accepted_sequence);
     try t.expect(retired.worker == null and next.generation == 0 and next.manifest_json.len == 0);
+}
+
+test "content aware OCR model replay skips private pending rows and artifact tails" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("protected-replay");
+    defer directory.cleanup();
+    var producer: PrivacyAbsentFieldProducer = .{};
+    var db = try DB.open(a, directory.path(), .{ .start_index_workers = false, .start_optional_runtime_workers = false, .enrichment = .{ .asset_producer = producer.interface() } });
+    defer db.close();
+    try db.setSchema(.{ .version = 1, .default_type = "_default", .ttl_duration_ns = 3600 * std.time.ns_per_s });
+    try addPrivacyAbsentFieldProducer(a, &db, "");
+    try db.batch(.{ .writes = &.{
+        .{ .key = "a", .value = "{\"ordinal\":1}" },
+        .{ .key = "z", .value = "{\"ordinal\":3}" },
+    }, .sync_level = .write });
+    try db.runEnrichmentUntil(db.core.nextEnrichmentSequence());
+    try db.batch(.{ .writes = &.{.{ .key = "pending", .value = "{\"ordinal\":2}" }}, .sync_level = .write });
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    {
+        var txn = try db.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        for (0..64) |i| {
+            const name = try std.fmt.allocPrint(scratch, "other-{d}", .{i});
+            try txn.put(try internal_keys.artifactNamedPrefixAlloc(scratch, "a", "asset", name), "unrelated");
+        }
+        try txn.commit();
+    }
+    const backend = db.core.primary_store_owner.lsmBackend().?;
+    try backend.sync(true);
+    const before = backend.snapshotReadStats();
+    var page: DB.ReplayKeys = .{ .arena = scratch, .name = "units", .limit = 2 };
+    try db.scanVisitNative(a, "", "", .{ .limit = 3 }, .{ .context = &page, .visit = DB.ReplayKeys.visit }, null, &page);
+    const after = backend.snapshotReadStats();
+    try std.testing.expect(!page.more and page.keys.items.len == 2);
+    try std.testing.expectEqualStrings("a", page.keys.items[0]);
+    try std.testing.expectEqualStrings("z", page.keys.items[1]);
+    const visited = (after.cursor_value_borrows - before.cursor_value_borrows) + (after.cursor_value_copies - before.cursor_value_copies);
+    try std.testing.expect(visited < 64);
+}
+
+test "content aware OCR model replay bounds visibility reads across a long expired prefix" {
+    const t = std.testing;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    var db = try DB.open(t.allocator, path_tmp.path(), .{
+        .start_optional_runtimes = false,
+        .start_index_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    const duration = 60 * std.time.ns_per_s;
+    try db.setSchema(.{ .version = 1, .default_type = "_default", .ttl_duration_ns = duration });
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var expired: [193]types.BatchWrite = undefined;
+    for (&expired, 0..) |*row, i| row.* = .{ .key = try std.fmt.allocPrint(a, "old:{d}", .{i}), .value = "{}" };
+    try db.batch(.{ .writes = &expired, .timestamp_ns = currentTimeNs() - 2 * duration });
+    try db.batch(.{ .writes = &.{
+        .{ .key = "z", .value = "{}" },
+        .{ .key = "z\x00", .value = "{}" },
+        .{ .key = "z\x00b", .value = "{}" },
+    } });
+    const backend = db.core.primary_store_owner.lsmBackend().?;
+    try backend.sync(true);
+    const before = backend.snapshotReadStats();
+    var page: DB.ReplayKeys = .{ .arena = a, .name = "units", .limit = 64 };
+    try db.scanVisitNative(t.allocator, "", "", .{ .limit = page.limit + 1 }, .{ .context = &page, .visit = DB.ReplayKeys.visit }, null, &page);
+    const after = backend.snapshotReadStats();
+    try t.expectEqual(@as(usize, 3), page.keys.items.len);
+    try t.expect(!page.more);
+    try t.expectEqualStrings("z", page.keys.items[0]);
+    try t.expectEqualStrings("z\x00", page.keys.items[1]);
+    try t.expectEqualStrings("z\x00b", page.keys.items[2]);
+    // Expired documents do not consume slots. Their timestamps still
+    // need bounded, ordered reads, including the final partial group.
+    try t.expectEqual(@as(u64, expired.len + 3), after.get_many_sorted_keys - before.get_many_sorted_keys);
+    const batches = after.get_many_sorted_calls - before.get_many_sorted_calls;
+    try t.expect(batches >= 4 and batches <= 8);
+    try t.expectEqual(before.get_many_sorted_out_of_order_pairs, after.get_many_sorted_out_of_order_pairs);
+    var next: DB.ReplayKeys = .{ .arena = a, .name = "units", .limit = 1 };
+    try db.scanVisitNative(t.allocator, "z", "", .{ .resume_from_key = true, .limit = 2 }, .{ .context = &next, .visit = DB.ReplayKeys.visit }, null, &next);
+    try t.expect(next.more and next.keys.items.len == 1);
+    try t.expectEqualStrings("z\x00", next.keys.items[0]);
+
+    var sparse: DB.ReplayKeys = .{ .arena = a, .name = "units", .limit = 1 };
+    const start = backend.snapshotReadStats();
+    try db.scanVisitNative(t.allocator, "", "", .{ .limit = 2 }, .{ .context = &sparse, .visit = DB.ReplayKeys.visit }, null, &sparse);
+    try t.expect(sparse.more and sparse.keys.items.len == 1);
+    try t.expectEqualStrings("z", sparse.keys.items[0]);
+    try t.expect(backend.snapshotReadStats().get_many_sorted_calls - start.get_many_sorted_calls <= 10);
+
+    var live: [128]types.BatchWrite = undefined;
+    for (&live, 0..) |*row, i| row.* = .{ .key = try std.fmt.allocPrint(a, "live:{d}", .{i}), .value = "{}" };
+    try db.batch(.{ .writes = &live });
+    try backend.sync(true);
+    const dense_start = backend.snapshotReadStats();
+    var dense: DB.ReplayKeys = .{ .arena = a, .name = "units", .limit = 64 };
+    try db.scanVisitNative(t.allocator, "", "", .{ .limit = 65 }, .{ .context = &dense, .visit = DB.ReplayKeys.visit }, null, &dense);
+    try t.expect(dense.more and dense.keys.items.len == 64);
+    try t.expectEqual(@as(u64, 65), backend.snapshotReadStats().get_many_sorted_keys - dense_start.get_many_sorted_keys);
 }
 
 test "content aware OCR model replay isolates malformed rows and releases page borrows" {
