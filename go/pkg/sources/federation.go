@@ -237,25 +237,24 @@ func (f Federation) RankedSearch(ctx context.Context, r management.RankedRequest
 	rankedWorkers(len(selected), func(i int) {
 		pages[i], out.Outcomes[i] = runRanked(work, selected[i], q)
 	})
-	current, _, err := f.resolve(ctx)
+	failures, err := f.verifyPages(ctx, pages, func(current []SearchTarget, _ string) error {
+		for i, t := range selected {
+			j, ok := slices.BinarySearchFunc(current, t.Source.Id, compareID)
+			o := &out.Outcomes[i]
+			if !ok || current[j].Fence != t.Fence || current[j].Source.Status != t.Source.Status || current[j].Source.Mode != t.Source.Mode || current[j].Source.Provider != t.Source.Provider {
+				*o = management.RankedOutcome{SourceId: t.Source.Id, Status: "access_changed", ObservedAt: int(time.Now().Unix())}
+			}
+			if o.Status != "ok" {
+				pages[i] = RankedPage{}
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return management.RankedResponse{}, err
 	}
-	if ctx.Err() != nil {
-		return management.RankedResponse{}, management.Failure(503, "search_timeout")
-	}
-	for i, t := range selected {
-		j, ok := slices.BinarySearchFunc(current, t.Source.Id, compareID)
-		o := &out.Outcomes[i]
-		if !ok || current[j].Fence != t.Fence || current[j].Source.Status != t.Source.Status || current[j].Source.Mode != t.Source.Mode || current[j].Source.Provider != t.Source.Provider {
-			*o = management.RankedOutcome{SourceId: t.Source.Id, Status: "access_changed", ObservedAt: int(time.Now().Unix())}
-		}
-		if o.Status != "ok" {
-			pages[i] = RankedPage{}
-		}
-	}
-	for i, failure := range verifyPages(ctx, pages) {
-		if failure != nil {
+	for i, failure := range failures {
+		if failure != nil && out.Outcomes[i].Status == "ok" {
 			out.Outcomes[i] = management.RankedOutcome{SourceId: selected[i].Source.Id, Status: failure.Code, RetryAfter: failure.RetryAfter, ObservedAt: int(time.Now().Unix())}
 		}
 	}
@@ -322,7 +321,26 @@ func rankedWorkers(n int, run func(int)) {
 	wg.Wait()
 }
 
-func verifyPages(ctx context.Context, pages []RankedPage) []*SearchFailure {
+// Check source grants before disclosing file identities to a viewer provider.
+// Its reply can arrive after a source grant was revoked, including a grant
+// for a different page in the same request. Recheck the whole selection then.
+func (f Federation) verifyPages(ctx context.Context, pages []RankedPage, check func([]SearchTarget, string) error) ([]*SearchFailure, error) {
+	checkGrants := func() error {
+		if ctx.Err() != nil {
+			return management.Failure(503, "search_timeout")
+		}
+		current, revision, err := f.resolve(ctx)
+		if err != nil {
+			return err
+		}
+		if ctx.Err() != nil {
+			return management.Failure(503, "search_timeout")
+		}
+		return check(current, revision)
+	}
+	if err := checkGrants(); err != nil {
+		return nil, err
+	}
 	var pending []int
 	for i, p := range pages {
 		if len(p.proofs) > 0 {
@@ -330,14 +348,14 @@ func verifyPages(ctx context.Context, pages []RankedPage) []*SearchFailure {
 		}
 	}
 	if len(pending) == 0 {
-		return nil
+		return nil, nil
 	}
 	failures := make([]*SearchFailure, len(pages))
 	rankedWorkers(len(pending), func(j int) {
 		i := pending[j]
 		failures[i] = pages[i].verifyViewers(ctx)
 	})
-	return failures
+	return failures, checkGrants()
 }
 
 func compareID(t SearchTarget, id string) int { return strings.Compare(t.Source.Id, id) }

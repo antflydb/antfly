@@ -851,6 +851,98 @@ func TestViewerRevocationAtFederatedDelivery(t *testing.T) {
 	}
 }
 
+func TestRankedGrantRevokedDuringViewerRecheck(t *testing.T) {
+	plan, stream, _, err := BuildTextProcessing(TextProcessingPreset{Name: "content", Field: "content.text"})
+	require.NoError(t, err)
+	until := time.Now().Add(time.Minute).Unix()
+	b := Binding{ID: testSourceID, Table: "docs", Filter: SourceFilter(testSourceID), SearchVersion: 2, Streams: []SearchStream{stream}, Status: "searchable", ValidUntil: &until}
+	rec := NewCatalogRecord(b, ProviderGoogleWorkspace, "r1", Permissions{Mode: "provider"})
+	for _, tc := range []struct {
+		name, task                       string
+		revokeAt, decisions, generations int32
+	}{
+		{"delivery", "", 2, 0, 0},
+		{"before_decision", "answer", 2, 0, 0},
+		{"before_generation", "answer", 3, 1, 0},
+		{"after_generation", "answer", 4, 1, 1},
+		{"unchanged", "answer", 0, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var revoked atomic.Bool
+			var queries, checks, decisions, generations atomic.Int32
+			native := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/tables/docs/query":
+					queries.Add(1)
+					var q map[string]json.RawMessage
+					if r.Method != http.MethodPost || json.NewDecoder(r.Body).Decode(&q) != nil || string(q["consistency"]) != `{"mode":"published"}` || !strings.Contains(string(q["filter_query"]), testSourceID) {
+						t.Error("expected one scoped published query")
+					}
+					json.NewEncoder(w).Encode(map[string]any{
+						"status":      200,
+						"consistency": map[string]any{"mode": "published", "index": stream.Retrieval.FullText.Index, "config": plan.Indexes[0].Config, "read_revision": 3},
+						"freshness":   map[string]any{"target_revision": 4, "caught_up": false},
+						"hits":        json.RawMessage(`{"hits":[{"_id":"secret","_source":{"source":{"revision":"1","path":"private"},"metadata":{"provider":"google_workspace","resource":"drive","file_id":"file"}}}]}`),
+					})
+				case "/decisions":
+					decisions.Add(1)
+					fmt.Fprint(w, `{"data":[{"input_index":0,"id":"1","answers":[{"name":"relevant","type":"predicate","decision_method":"typed","probability":0.9}]}]}`)
+				case "/generate":
+					generations.Add(1)
+					fmt.Fprint(w, `{"generation":"Private [1]"}`)
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer native.Close()
+			viewer := func(_ context.Context, items []ViewerItem) ([]bool, error) {
+				if len(items) != 1 || items[0].FileID != "file" {
+					return nil, errors.New("unexpected viewer input")
+				}
+				// The file remains readable while the containing source loses
+				// its grant during a provider call. The first call admits the hit.
+				if checks.Add(1) == tc.revokeAt {
+					revoked.Store(true)
+				}
+				return []bool{true}, nil
+			}
+			client := PublishedTextClient{&Publisher{Endpoint: native.URL}}
+			f := Federation{Scope: "reader", RequiredSource: testSourceID,
+				Inference: &SourceInference{DecisionModel: "fixture", DecisionsURL: native.URL + "/decisions", AgentURL: native.URL + "/generate", Generator: json.RawMessage(`{"model":"fixture"}`)},
+				Resolve: func(context.Context) ([]SearchTarget, error) {
+					if revoked.Load() {
+						return nil, nil
+					}
+					return []SearchTarget{ViewerIndexedTarget(rec, client, "grant", viewer)}, nil
+				},
+			}
+			catalog, err := f.RankedCatalog(t.Context(), 10, "")
+			require.NoError(t, err)
+			out, err := f.RankedSearch(t.Context(), management.RankedRequest{Revision: catalog.Revision, Sources: []string{testSourceID}, Text: "private", Task: tc.task})
+			require.Equal(t, int32(1), queries.Load())
+			require.Equal(t, tc.decisions, decisions.Load())
+			require.Equal(t, tc.generations, generations.Load())
+			if tc.revokeAt == 0 {
+				require.NoError(t, err)
+				require.Equal(t, "Private [1]", out.Answer)
+				require.Len(t, out.Hits, 1)
+				return
+			}
+			require.True(t, revoked.Load())
+			require.Equal(t, tc.revokeAt, checks.Load())
+			if tc.revokeAt == 2 {
+				require.Equal(t, management.Failure(403, "required_source_failed"), err)
+			} else {
+				require.Equal(t, management.Failure(409, "access_changed"), err)
+			}
+			require.Empty(t, out.Hits)
+			require.Empty(t, out.Answer)
+			require.Empty(t, out.Outcomes)
+		})
+	}
+}
+
 func TestStandalonePublishedTextPolicy(t *testing.T) {
 	_, stream, _, err := BuildTextProcessing(TextProcessingPreset{Name: "content", Field: "content.text"})
 	require.NoError(t, err)
