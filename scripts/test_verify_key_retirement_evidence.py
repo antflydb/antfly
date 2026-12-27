@@ -366,6 +366,40 @@ def test_restore_access_requires_owning_scope_to_cover_same_keys(retirement):
     assert view["source_vaults"] == [reports["view"]["vaults"][0]["source_vault_arn"]]
 
 
+@pytest.mark.parametrize("boundary", ["ebs", "vaults", "view", "s3"])
+def test_cancelled_aws_retirement_rechecks_every_scope(
+    retirement, monkeypatch, boundary
+):
+    plan, reports, write, now = retirement
+    path = write()
+    expected = hashlib.sha256(path.read_bytes()).hexdigest()
+    order = [entry["id"] for entry in plan["scopes"]]
+    audits = []
+    report = evidence.match_report
+
+    def audit(entry, *args):
+        audits.append(entry["id"])
+        return report(entry, *args)
+
+    def cancel():
+        if boundary in audits:
+            raise InterruptedError("withdrawn")
+
+    monkeypatch.setattr(evidence, "match_report", audit)
+    with pytest.raises(InterruptedError, match="withdrawn"):
+        evidence.reconcile(
+            path, lambda: now, check_current=cancel, expect_plan_sha256=expected
+        )
+    assert audits == order[: order.index(boundary) + 1]
+
+    # The plan digest can remain valid while a previously checked audit goes stale.
+    audits.clear()
+    reports[boundary]["completed_at"] = "2000-01-01T00:00:00Z"
+    retry = evidence.reconcile(write(), lambda: now, expect_plan_sha256=expected)
+    assert retry["status"] == evidence.UNVERIFIED
+    assert audits == order
+
+
 def test_report_cannot_change_between_scans(retirement, monkeypatch):
     _, _, write, now = retirement
     path = write()
@@ -9820,6 +9854,211 @@ def test_rotation_progress_cli_never_clears_a_retained_dependency(
     checkpoint.write_text(json.dumps(progress))
     assert evidence.main(["--resume-from", str(checkpoint), str(path)]) == 2
     assert json.loads(capsys.readouterr().out)["status"] == evidence.UNVERIFIED
+
+
+@pytest.mark.parametrize(
+    "boundary", ["provider", "quorum", "file", "directory", "retry", "retirement"]
+)
+def test_cancelled_fleet_verification_resumes_only_after_fresh_audits(
+    voter_plan, rolling_plan, tmp_path, monkeypatch, boundary
+):
+    _, _, document, _ = rolling_plan
+    plan = voter_plan[4](document)
+    prior, output = tmp_path / "prior", tmp_path / "next"
+
+    def clock():
+        return voter_plan[5]
+
+    approved = evidence.reconcile(
+        plan, clock, rotation_progress=True, checkpoint_out=prior
+    )
+    acknowledged = prior.read_bytes()
+    progress = boundary != "retirement"
+    options = {"resume_from": prior}
+    if progress:
+        options.update(rotation_progress=True, checkpoint_out=output)
+    if boundary == "retry":
+        evidence.reconcile(plan, clock, **options)
+        options["retry_checkpoint"] = True
+    observed = []
+    report = evidence.match_report
+    quorum = evidence.match_voter_recovery
+    sync = os.fsync
+
+    def audit(entry, *args):
+        result = report(entry, *args)
+        observed.append("provider" if entry["audit"] == evidence.GCS else "local")
+        return result
+
+    def verify(*args, **kwargs):
+        result = quorum(*args, **kwargs)
+        observed.append("quorum")
+        return result
+
+    def barrier(fd):
+        sync(fd)
+        observed.append("directory" if "file" in observed else "file")
+
+    def check_current():
+        cut = {"retry": "directory", "retirement": "quorum"}.get(boundary, boundary)
+        if cut in observed:
+            raise InterruptedError("operator cancelled")
+
+    monkeypatch.setattr(evidence, "match_report", audit)
+    monkeypatch.setattr(evidence, "match_voter_recovery", verify)
+    monkeypatch.setattr(os, "fsync", barrier)
+    with pytest.raises(InterruptedError, match="operator cancelled"):
+        evidence.reconcile(plan, clock, check_current=check_current, **options)
+    assert prior.read_bytes() == acknowledged
+    assert ("quorum" in observed) == (boundary != "provider")
+    assert ("file" in observed) == (boundary in {"file", "directory", "retry"})
+    assert not list(tmp_path.glob(".rotation-*"))
+    assert output.exists() == (boundary in {"directory", "retry"})
+    if output.exists():
+        original = output.stat()
+        options["retry_checkpoint"] = True
+    observed.clear()
+    result = evidence.reconcile(plan, clock, **options)
+    assert {"local", "provider", "quorum"} <= set(observed)
+    assert prior.read_bytes() == acknowledged
+    if progress:
+        assert result == approved and output.read_bytes() == acknowledged
+        if boundary in {"directory", "retry"}:
+            assert os.path.samestat(original, output.stat())
+    else:
+        assert result["status"] == evidence.CLEAR
+
+
+def test_cancelled_quorum_wait_keeps_last_checkpoint_until_verified_rejoin(
+    rolling_plan, tmp_path, monkeypatch
+):
+    _, _, document, reconcile = rolling_plan
+    first = document["voters"][0]
+    document.update(voters=[], final={})
+    prior, output = tmp_path / "prior", tmp_path / "next"
+    before = reconcile(rotation_progress=True, checkpoint_out=prior)
+    assert before["clusters"]["cluster-1"]["voter"] == "1"
+    acknowledged = prior.read_bytes()
+    document["voters"].append(first)
+    first["restart"]["ready_during"] = ["2"]
+    options = dict(rotation_progress=True, resume_from=prior, checkpoint_out=output)
+    quorum = evidence.match_voter_recovery
+    waiting = False
+
+    def verify(*args, **kwargs):
+        nonlocal waiting
+        waiting = True
+        return quorum(*args, **kwargs)
+
+    def cancel():
+        if waiting:
+            raise InterruptedError("operator cancelled")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(evidence, "match_voter_recovery", verify)
+        with pytest.raises(InterruptedError, match="operator cancelled"):
+            reconcile(**options, check_current=cancel)
+    assert prior.read_bytes() == acknowledged and not output.exists()
+
+    # Reapproval alone cannot turn the lost quorum into a restart decision.
+    failed = reconcile(**options)
+    assert failed["status"] == evidence.UNVERIFIED and "clusters" not in failed
+    assert not output.exists()
+    first["restart"]["ready_during"] = ["2", "3"]
+    after = reconcile(**options)
+    assert after["clusters"]["cluster-1"]["voter"] == "2"
+    assert (
+        prior.read_bytes() == acknowledged and json.loads(output.read_bytes()) == after
+    )
+
+
+def test_rotation_rechecks_provider_after_lease_renewal(
+    voter_plan, rolling_plan, tmp_path, monkeypatch
+):
+    plan, _, document, _ = rolling_plan
+    path = voter_plan[4](document)
+    report = next(row["report"] for row in plan["scopes"] if row["id"] == "gcs")
+    output = tmp_path / "progress"
+    quorum = evidence.match_voter_recovery
+    verified = False
+
+    def verify(*args, **kwargs):
+        nonlocal verified
+        result = quorum(*args, **kwargs)
+        verified = True
+        return result
+
+    def renew():
+        if verified:
+            replace_identical(tmp_path / report)
+
+    monkeypatch.setattr(evidence, "match_voter_recovery", verify)
+    with pytest.raises(ValueError, match="evidence changed"):
+        evidence.reconcile(
+            path,
+            lambda: voter_plan[5],
+            rotation_progress=True,
+            checkpoint_out=output,
+            check_current=renew,
+        )
+    assert not output.exists()
+
+
+def test_rotation_cli_binds_retry_to_approved_plan(
+    voter_plan, rolling_plan, tmp_path, capsys, monkeypatch
+):
+    _, _, document, _ = rolling_plan
+    path = voter_plan[4](document)
+    approved = path.read_bytes()
+    expected = hashlib.sha256(approved).hexdigest()
+    prior, output = tmp_path / "prior", tmp_path / "next"
+    assert (
+        evidence.main(
+            ["--rotation-progress", "--checkpoint-out", str(prior), str(path)]
+        )
+        == 3
+    )
+    capsys.readouterr()
+    args = [
+        "--rotation-progress",
+        "--resume-from",
+        str(prior),
+        "--checkpoint-out",
+        str(output),
+        "--retry-checkpoint",
+        "--expect-plan-sha256",
+        expected,
+        str(path),
+    ]
+    report = evidence.match_report
+    seen = []
+
+    def revoke(entry, *args):
+        result = report(entry, *args)
+        seen.append(entry["id"])
+        if entry["audit"] == evidence.GCS:
+            path.write_bytes(approved + b" ")
+        return result
+
+    with monkeypatch.context() as fault:
+        fault.setattr(evidence, "match_report", revoke)
+        fault.setattr(
+            evidence,
+            "match_voter_recovery",
+            lambda *a, **kw: pytest.fail(
+                "withdrawn approval reached voter verification"
+            ),
+        )
+        assert evidence.main(args) == 2
+        assert "changed" in json.loads(capsys.readouterr().out)["reason"]
+        assert "gcs" in seen
+        seen.clear()
+        assert evidence.main(args) == 2
+        assert "unapproved" in json.loads(capsys.readouterr().out)["reason"]
+        assert not seen and not output.exists()
+    path.write_bytes(approved)
+    assert evidence.main(args) == 3
+    assert output.read_bytes() == prior.read_bytes() == capsys.readouterr().out.encode()
 
 
 def test_retry_checkpoint_revalidates_ambiguous_publication(

@@ -1483,11 +1483,12 @@ fresh check.
 Pass a `check_current` callback when the rollout has an approval deadline
 or can be cancelled. Raise an exception when the approval expires, the plan
 changes or the operator cancels. The gate calls it before hashing files,
-before sampling the live cluster and after checking file generations. It
-rechecks those generations after the last callback. On interruption, leave
-the voter running and retry from the verified checkpoint with a fresh
-observation. Serialize the stop with the operator's approval and cancellation
-handling so a withdrawn decision cannot be used after the gate returns.
+before sampling the live cluster, after each quorum observation and after
+checking file generations. It rechecks those generations after the last
+callback. On interruption, leave the voter running and retry from the
+verified checkpoint with a fresh observation. Serialize the stop with the
+operator's approval and cancellation handling so a withdrawn decision
+cannot be used after the gate returns.
 
 Pass the entire `voter_key_index` from
 the same verified checkpoint, including dependencies on other clusters.
@@ -1577,6 +1578,20 @@ After rewrapping and auditing **all** planned voter stores, use
 `--rotation-progress` to verify the recovery sequence one restart at a time.
 The verifier reads evidence offline. The operator owns live membership
 and readiness checks, restart scheduling, durable checkpoints and cancellation.
+
+Pass `--expect-plan-sha256 "$APPROVED_PLAN_SHA256"` to pin the exact plan
+bytes approved for this invocation. Read the digest from the approval record,
+keep it with the job and reuse it on retries. Computing it again from the
+current mount would allow a replacement plan. When the voter report
+advances, approve the updated plan digest before extending the checkpoint.
+
+The verifier checks the plan between scopes and recovery jobs and during
+checkpoint publication. An operator calling `reconcile` in Python can also
+pass `check_current` to raise on cancellation or lease expiry. The verifier
+rechecks the evidence after that callback at each publication barrier.
+An interruption can leave a published file without an acknowledgement.
+Keep the previous checkpoint and use the retry procedure below. The
+operator must still serialize restarts and retirement with cancellation.
 
 The first restart must follow the last voter audit across the whole plan,
 including clusters whose rollout has yet to start. This applies to fixed

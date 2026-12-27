@@ -3458,13 +3458,35 @@ def reconcile(
     antfly=None,
     checkpoint_out=None,
     retry_checkpoint=False,
+    expect_plan_sha256=None,
+    check_current=None,
 ):
+    """Reconcile one cut. The operator callback raises if approval lapses.
+
+    Check between audit and recovery jobs and at the publication barriers.
+    A cancelled invocation cannot acknowledge a new checkpoint. Resume from
+    the last acknowledged cut and revalidate any uncertain publication.
+    """
     if retry_checkpoint and checkpoint_out is None:
         raise ValueError("--retry-checkpoint requires --checkpoint-out")
     if checkpoint_out is not None and not rotation_progress:
         raise ValueError("--checkpoint-out requires --rotation-progress")
     plan_sources = pin_file(plan_path)
     raw = read_bytes(plan_sources)
+    plan_digest = hashlib.sha256(raw).hexdigest()
+    if expect_plan_sha256 is not None and plan_digest != expect_plan_sha256:
+        raise ValueError("unapproved retirement plan")
+
+    def require_plan():
+        if not current_generations(plan_sources):
+            raise ValueError("retirement plan changed during fleet reconciliation")
+
+    def check_approval():
+        if check_current is not None:
+            check_current()
+        require_plan()
+
+    check_approval()
     entries, start, end, targets, fleet_ciphers, recoveries = read_plan(
         raw, plan_path.parent
     )
@@ -3511,6 +3533,8 @@ def reconcile(
     index_archives = any("native_copy_checks" in entry for entry in entries)
     retiring = RetirementTargets(targets) if has_fleet else None
     for entry in entries:
+        # Let cancellation propagate outside the per-scope error handler.
+        check_approval()
         identity = entry["id"]
         result = {"id": identity, "audit": entry["audit"], "status": UNVERIFIED}
         results[identity] = result
@@ -3721,6 +3745,7 @@ def reconcile(
             observed[identity] = sources
         except (OSError, ValueError, TypeError, KeyError, VerificationError) as error:
             result.update(status=UNVERIFIED, reason=str(error))
+    check_approval()
     for identity, sources in observed.items():
         try:
             if current_generations(sources):
@@ -3789,6 +3814,7 @@ def reconcile(
         return roster.observe_file(path, recovery_sources)
 
     for name, recovery in recoveries.items():
+        check_approval()
         try:
             evidence = roster.read(recovery["path"], recovery_sources)
             roster.observe_supplements(recovery, recovery_sources)
@@ -3950,7 +3976,6 @@ def reconcile(
         if DEPENDENCY in statuses
         else CLEAR
     )
-    plan_digest = hashlib.sha256(raw).hexdigest()
     manifest = None
     if dependency_manifest and status != UNVERIFIED:
         manifest = {
@@ -4015,18 +4040,23 @@ def reconcile(
         if fleet_ciphers:
             manifest["archive_cipher_index"] = archive_cipher_index(manifest["scopes"])
 
-    def check_current(*, failures=None):
+    def check_generations():
         if any("mounted_files" in fleet_result[name] for name in recoveries):
             mounts.check()
         if not current_generations(
             [source for key in reports for source in observed[key]] + recovery_sources
         ):
             raise ValueError("retirement evidence changed during fleet reconciliation")
-        if not current_generations(plan_sources):
-            raise ValueError("retirement plan changed during fleet reconciliation")
-        cursors_current = not checkpoint_sources or current_generations(
-            checkpoint_sources
-        )
+        return not checkpoint_sources or current_generations(checkpoint_sources)
+
+    def check_evidence(*, failures=None):
+        cursors_current = check_generations()
+        check_approval()
+        if check_current is not None:
+            # Lease renewal can block or refresh a mounted generation.
+            # Preserve a cursor race observed on either side of the callback.
+            cursors_current = check_generations() and cursors_current
+            require_plan()
         verified_at = verification_time()
         for result in results.values():
             if "recovery_transport" in result and result["status"] != UNVERIFIED:
@@ -4055,7 +4085,7 @@ def reconcile(
                 ]
                 if row["status"] == UNVERIFIED
             ]
-            check_current(failures=failures)
+            check_evidence(failures=failures)
             return {
                 "status": UNVERIFIED,
                 "plan_sha256": plan_digest,
@@ -4080,14 +4110,14 @@ def reconcile(
                 require_continuation(previous, progress, recoveries["voter_recovery"])
             if mounted_checkpoints is not None:
                 mounted_checkpoints.attach(progress)
-            check_current()
+            check_evidence()
             if checkpoint_out is not None:
                 publish_checkpoint(
                     checkpoint_out,
                     progress,
                     retry=retry_checkpoint,
                     resume_from=resume_from,
-                    check_current=check_current,
+                    check_current=check_evidence,
                 )
             return progress
         # The ordinary verifier already required the entire roster and final
@@ -4096,7 +4126,7 @@ def reconcile(
             raise ValueError(
                 "final verification requires the matching completed checkpoint"
             )
-    check_current()
+    check_evidence()
     return {
         "status": status,
         "plan_sha256": plan_digest,
@@ -4109,6 +4139,10 @@ def reconcile(
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("plan", type=Path)
+    parser.add_argument(
+        "--expect-plan-sha256",
+        help="require the approved plan digest for this invocation, including a retry after interruption",
+    )
     parser.add_argument(
         "--antfly",
         type=Path,
@@ -4150,6 +4184,7 @@ def main(argv=None):
             resume_from=args.resume_from,
             checkpoint_out=args.checkpoint_out,
             retry_checkpoint=args.retry_checkpoint,
+            expect_plan_sha256=args.expect_plan_sha256,
         )
     except (OSError, ValueError, TypeError, KeyError, RuntimeError) as error:
         report = {"status": UNVERIFIED, "reason": str(error)}

@@ -937,7 +937,10 @@ def test_live_restart_gate_reconstructs_joint_and_stable_stages(handoff, count, 
             require_restart_ready(step | change, pin, **gate)
 
 
-@pytest.mark.parametrize("boundary", ["start", "scan", "recheck", "confirmation"])
+@pytest.mark.parametrize(
+    "boundary",
+    ["start", "scan", "observe", "recheck", "confirm_observation", "confirmation"],
+)
 def test_restart_cancellation_rechecks_the_live_quorum_on_retry(
     handoff, boundary, monkeypatch
 ):
@@ -963,7 +966,14 @@ def test_restart_cancellation_rechecks_the_live_quorum_on_retry(
         return []
 
     def observe():
-        events.append("observe")
+        events.append(
+            "confirm_observation"
+            if boundary == "confirm_observation" and "observe" in events
+            else "observe"
+        )
+        if boundary == "confirm_observation" and events[-1] == boundary:
+            # A cancelled wait can also return an incomplete quorum.
+            return None
         return dict(
             membership_sha256=proof["membership_sha256"],
             processes=proof["processes"],

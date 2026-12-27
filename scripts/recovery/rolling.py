@@ -965,6 +965,11 @@ def prepare_restart(
     # across both calls. A cancellation or changed quorum forces a fresh retry.
     for confirming in (False, True):
         sample = observe()
+        # Either observation can wait on quorum. Check for withdrawn approval
+        # before using even an incomplete reply or reading mounted cursors.
+        observed = digest(sample) if isinstance(sample, dict) else None
+        if check_current is not None:
+            check_current()
         if (
             not isinstance(sample, dict)
             or sample.keys()
@@ -976,7 +981,6 @@ def prepare_restart(
             or string_set(sample["ready"]) != string_set(step["required_ready"])
         ):
             raise ValueError("restart decision no longer matches the live roster")
-        observed = digest(sample)
         processes = sample["processes"]
         keyrings = sample["keyrings"]
         if (
