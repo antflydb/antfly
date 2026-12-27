@@ -123,6 +123,33 @@ func TestNativeSourceSearchStreams(t *testing.T) {
 	require.Equal(t, "text", wire.Responses[0].Hits.Hits[0].ID)
 	require.NotEmpty(t, wire.Responses[0].Hits.Hits[0].Hierarchy.Matches)
 	require.Equal(t, "launch at 04:12", wire.Responses[0].Hits.Hits[0].Hierarchy.Matches[0].Source["$"])
+	t.Run("published text preserves scope and reports freshness", func(t *testing.T) {
+		profile := Profile{RequirePublishedText: true}
+		req := SearchRequest{Stream: text.Name, Mode: "full_text", Text: "launch", Limit: 5, Matches: 1}
+		for _, allowed := range []bool{true, false} {
+			scoped := binding
+			if !allowed {
+				scoped.Filter = SourceFilter("00000000-0000-4000-8000-000000000099")
+			}
+			target := profile.indexedTarget(NewCatalogRecord(scoped, "google_workspace", "r1", Permissions{}), p, "policy")
+			result, err := SearchIndexed(ctx, target.Provider.(indexedProvider).client, scoped, req)
+			require.NoError(t, err)
+			page, err := indexedPage(result, req, nil, "")
+			require.NoError(t, err)
+			require.Equal(t, "published", page.Consistency)
+			require.True(t, page.Freshness != nil || len(page.ShardFreshness) > 0)
+			wire.Responses = nil
+			require.NoError(t, json.Unmarshal(result, &wire))
+			require.Len(t, wire.Responses, 1)
+			hits := wire.Responses[0].Hits.Hits
+			if allowed {
+				require.Len(t, hits, 1)
+				require.Equal(t, "text", hits[0].ID)
+			} else {
+				require.Empty(t, hits)
+			}
+		}
+	})
 	chunkStream := text
 	chunkStream.Name, chunkStream.Artifact, chunkStream.Field = "chunks", chunkArtifact, "text"
 	chunkStream.Retrieval = &RetrievalBindings{FullText: &management.FullTextRetrieval{Index: chunkIndex.Name}}

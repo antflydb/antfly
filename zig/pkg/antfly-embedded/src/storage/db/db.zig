@@ -66047,6 +66047,8 @@ pub const DB = struct {
             const filters = try db_query_graph.PreparedPatternFilter.RowFilters.init(plan.allocator(), null, null);
             var projected_rows = if (requests.len > 1) try Metric.Batch.init(a, plan.allocator(), requests, &filters) else null;
             defer if (projected_rows) |*rows| rows.deinit();
+            var projection_scratch = std.heap.ArenaAllocator.init(a);
+            defer projection_scratch.deinit();
             var keys: [32][]const u8 = undefined;
             var offset: usize = 0;
             while (offset < candidates.len) {
@@ -66068,7 +66070,9 @@ pub const DB = struct {
                     const stored = row orelse return error.IndexRebuilding;
                     if (page) |shared| try shared.retain(req, keys[i], stored);
                     if (projected_rows) |*projected| {
-                        if (try projected.project(&filters, body_alloc, keys[i], stored) != null) continue;
+                        const accepted = try projected.project(&filters, projection_scratch.allocator(), keys[i], stored);
+                        _ = projection_scratch.reset(if (accepted == null) .free_all else .retain_capacity);
+                        if (accepted != null) continue;
                         // Preserve floating point order across array and scalar rows.
                         Metric.drain(projected, metrics);
                     }
@@ -68053,7 +68057,14 @@ pub const DB = struct {
         if (multi_text and ((hybrid and background) or ((req.list_filters.len != 0 or req.doc_filter_bindings.len != 0) and req.primary_text_index_name != null))) {
             if (!RankedStatement.hasUniqueHybridPrimary(req)) return error.UnsupportedQueryRequest;
         } else if (req.index_name) |explicit| {
-            if (explicit.len > 0 and !std.mem.eql(u8, explicit, selected.?)) return error.UnsupportedQueryRequest;
+            if (explicit.len > 0 and !std.mem.eql(u8, explicit, selected.?)) {
+                // Catalog routing binds the primary for document predicates.
+                // A named artifact list ranks on its own index. The locked
+                // capture verifies parent coverage and a common generation.
+                if (req.full_text_queries.len != 1 or !needsStatementParent(req, background) or
+                    !std.mem.eql(u8, explicit, req.primary_text_index_name orelse return error.UnsupportedQueryRequest))
+                    return error.UnsupportedQueryRequest;
+            }
         }
         if (fence != null) {
             // Never park behind an apply owner while holding other shards.
@@ -68393,6 +68404,10 @@ pub const DB = struct {
         return .{ .request = request, .result = result };
     }
 
+    fn needsStatementParent(req: types.SearchRequest, background: bool) bool {
+        return background or req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0 or req.list_filters.len != 0 or req.doc_filter_bindings.len != 0;
+    }
+
     fn beginTextStatementLocked(self: *DB, a: Allocator, arena: *std.heap.ArenaAllocator, req: types.SearchRequest, selected: ?[]const u8, term: types.TextQuery, background: bool) !TextStatement {
         if (builtin.is_test) if (statement_trace) |trace| {
             trace.admitted = platform_time.monotonicNs();
@@ -68426,12 +68441,12 @@ pub const DB = struct {
             defer producer.deinit(arena.allocator());
             if (!asset_producer_mod.supportsScalarTextProjection(producer.type, config.content_type)) return error.UnsupportedQueryRequest;
         }
-        const runtime = self.enrichment_runtime orelse return error.UnsupportedQueryRequest;
-        var statement = try self.captureTextReaderLocked(a, arena, req, name, term, .{ .asset = runtime.appliedSequence() });
+        if (self.enrichment_runtime == null) return error.UnsupportedQueryRequest;
+        var statement = try self.captureTextReaderLocked(a, arena, req, name, term, .asset);
         errdefer statement.release();
         statement.asset = try arena.allocator().dupe(u8, asset);
         statement.passages = passages;
-        if (background or req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0 or req.list_filters.len != 0 or req.doc_filter_bindings.len != 0) {
+        if (needsStatementParent(req, background)) {
             var primary = req.primary_text_index_name;
             if (primary == null) {
                 for (self.core.index_manager.text_indexes.items) |*candidate| {
@@ -68453,9 +68468,20 @@ pub const DB = struct {
     const TextReaderFrontier = union(enum) {
         primary,
         hybrid: *index_manager_mod.IndexManager.TextCut,
-        asset: u64,
+        asset,
         parent: u64,
     };
+
+    // The worker cursor is a scheduling hint. Only a checkpoint in the
+    // pinned primary transaction can certify that its generated payloads
+    // are present. A newer live checkpoint cannot repair an older pin.
+    fn assetCutCovered(a: Allocator, txn: *docstore_mod.DocStore.Txn, through: u64) !bool {
+        const checkpoint = try enrichment_state.loadProjectionCheckpointTxn(a, txn, enrichment_runtime_mod.scope_name);
+        if (checkpoint.applied_sequence >= through) return true;
+        const pending = try docstore_mod.DocStore.replayHintRecordBetweenAtCut(txn, .enrichment, checkpoint.applied_sequence, through);
+        if (benchQueryProfileEnabled()) std.log.info("antfly_bench_ranked phase=asset_coverage applied={} through={} pending={any}", .{ checkpoint.applied_sequence, through, pending });
+        return !(pending orelse true);
+    }
 
     fn textCutCovered(entry: *const index_manager_mod.IndexManager.TextIndex, txn: *docstore_mod.DocStore.Txn, applied: u64, through: u64) !bool {
         if (applied >= through) return true;
@@ -68516,7 +68542,7 @@ pub const DB = struct {
         const can_refresh = switch (frontier) {
             .primary => true,
             .hybrid => false,
-            .asset => |through| through >= seq,
+            .asset => true,
             .parent => |wanted| wanted == seq,
         };
         if (!backfilling and frontier == .primary and applied < seq and !pressured)
@@ -68537,17 +68563,20 @@ pub const DB = struct {
             // A non-text journal entry can advance primary visibility
             // without changing a single posting. Prove that gap on the
             // pinned transaction without advancing the replay cursor.
-            const covered = actual == seq and try textCutCovered(entry, &fresh.?, applied, seq);
+            const covered = actual == seq and try textCutCovered(entry, &fresh.?, applied, seq) and
+                (frontier != .asset or try assetCutCovered(a, &fresh.?, seq));
             if (!covered) {
                 seq = @max(seq, actual);
                 fresh.?.abort();
                 fresh = null;
             }
         }
-        const previous = if (fresh == null) cached orelse return error.IndexRebuilding else null;
+        const previous = if (fresh == null) cached orelse {
+            if (benchQueryProfileEnabled()) std.log.info("antfly_bench_ranked phase=missing_cut reader={s} target={} applied={} acquired={} backfilling={}", .{ @tagName(frontier), seq, applied, acquired, backfilling });
+            return error.IndexRebuilding;
+        } else null;
         var resolved = request;
         if (previous) |cut| {
-            if (frontier == .asset and cut.revision > frontier.asset) return error.IndexRebuilding;
             if (frontier == .parent and cut.revision != frontier.parent) return error.IndexRebuilding;
             if (seq -| cut.revision > index_manager_mod.IndexManager.max_text_cut_lag or pressured) {
                 entry.retireCutBefore(cut.revision +| 1);
@@ -68563,6 +68592,7 @@ pub const DB = struct {
         errdefer txn.abort();
         if (previous) |cut| {
             if (!try textCutCovered(entry, &txn, applied, cut.revision)) return error.IndexRebuilding;
+            if (frontier == .asset and !try assetCutCovered(a, &txn, cut.revision)) return error.IndexRebuilding;
         }
         const source: db_query_search.PinnedTextSource = blk: {
             var analysis = entry.text_analysis;
@@ -150193,6 +150223,38 @@ test "published text query pins no readers after admission timeout or cancellati
     }
 }
 
+test "storage.db snapshot admission checks pending enrichment at the pinned checkpoint" {
+    const a = std.testing.allocator;
+    inline for (.{ false, true }) |lite| {
+        var directory = try TestDirectory.init(if (lite) "asset-coverage.aflite" else "asset-coverage");
+        defer directory.cleanup();
+        var handle = if (lite) try @import("../lite/backend.zig").Handle.createWithOptions(a, directory.path(), .{ .no_sync = true, .io = std.testing.io, .reclamation = .{ .enabled = false } }) else {};
+        defer if (lite) handle.deinit();
+        var options = OpenOptions{ .start_index_workers = false, .start_optional_runtimes = false };
+        if (lite) try handle.configureDbOpenOptions(&options);
+        var db = try DB.open(a, directory.path(), options);
+        defer db.close();
+        const scope = enrichment_runtime_mod.scope_name;
+        const first = db.core.nextDerivedSequence() + 1;
+        try enrichment_state.saveAppliedSequence(db.core.store, scope, first - 1);
+        // A text-only entry requires no enrichment. The following entry
+        // explicitly schedules work, independent of precomputation policy.
+        inline for (.{ change_journal_mod.TargetHint.full_text, change_journal_mod.TargetHint.enrichment }, 0..) |hint, offset| {
+            const bytes = try change_journal_mod.encodeRecord(a, .{ .sequence = first + offset, .changed_doc_keys = &.{"doc"}, .target_hints = &.{hint} });
+            defer a.free(bytes);
+            try db.core.store.appendReplayOpaque(a, first + offset, bytes);
+        }
+        var before = try db.core.store.beginReadTxn();
+        defer before.abort();
+        try enrichment_state.saveAppliedSequence(db.core.store, scope, first + 1);
+        var after = try db.core.store.beginReadTxn();
+        defer after.abort();
+        try std.testing.expect(try DB.assetCutCovered(a, &before, first));
+        try std.testing.expect(!try DB.assetCutCovered(a, &before, first + 1));
+        try std.testing.expect(try DB.assetCutCovered(a, &after, first + 1));
+    }
+}
+
 test "published text query pins artifact source and parent scope" {
     try checkPublishedSource(false, false);
 }
@@ -150257,6 +150319,13 @@ fn checkPublishedSource(comptime chunks: bool, comptime lite: bool) !void {
     );
     defer public.deinit(a);
     const request = public.req;
+    // Catalog routing binds a parent only for the scoped request. The
+    // unfiltered variants below start from the unbound public request.
+    var routed = request;
+    routed.primary_text_index_name = "parents";
+    routed.index_name = "unrelated";
+    try std.testing.expectError(error.UnsupportedQueryRequest, db.search(a, routed));
+    routed.index_name = "parents";
     for ([_][]const u8{ "_all", "text" }) |field| {
         var baseline = try db.search(a, .{ .index_name = "unit_text", .full_text = .{ .match = .{ .field = field, .text = "alpha" } }, .limit = 10, .include_stored = false });
         defer baseline.deinit();
@@ -150328,7 +150397,16 @@ fn checkPublishedSource(comptime chunks: bool, comptime lite: bool) !void {
             } else try std.testing.expectEqualStrings("text/plain", projection.get("enrichments").?.array.items[0].object.get("content_type").?.string);
         }
     };
-    const wire = try @import("../../api/query_execution_contract.zig").encodeQueryRequest(a, request);
+    try Scenario.verify(&db, routed, "amber", "alpha launch");
+    var scoped_only = routed;
+    scoped_only.aggregations_json = "";
+    {
+        var scoped_result = try db.search(a, scoped_only);
+        defer scoped_result.deinit();
+        try std.testing.expectEqual(1, scoped_result.total_hits);
+        try std.testing.expectEqualStrings("doc:keep", scoped_result.hits[0].id);
+    }
+    const wire = try @import("../../api/query_execution_contract.zig").encodeQueryRequest(a, routed);
     defer a.free(wire);
     var worker = try contract.parseQueryRequest(a, null, "docs", wire);
     defer worker.deinit(a);

@@ -8553,6 +8553,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "published text query pins documents across filter resolution and partial replay",
             "published text query pins multiple vector lists",
             "published text query pins aggregation rows",
+            "published text query pins artifact source and parent scope",
+            "published text query pins multiple chunks and parent scope",
             "published text query pins standalone multiple vector lists",
             "db query capture per-index distances gate votes and grouped evidence before fusion",
             "db lookup includes filtered relational fields from the logical row",

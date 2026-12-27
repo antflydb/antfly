@@ -19,7 +19,7 @@ const Allocator = std.mem.Allocator;
 /// One typed column per distinct field of an already visible page.
 /// The plan and columns live in the statement arena. No row data or
 /// borrowed views survive project(), so callers can reset row scratch.
-pub fn ScalarBatch(comptime Scalar: type, comptime decode: fn (std.json.Value) ?Scalar) type {
+pub fn ScalarBatch(comptime Scalar: type, comptime decode: fn (std.json.Value) ?Scalar, comptime arrays: enum { skip, decline }) type {
     return struct {
         const View = @import("json_view.zig").View;
         const Selector = @import("json_projection_plan.zig").Selector;
@@ -79,9 +79,13 @@ pub fn ScalarBatch(comptime Scalar: type, comptime decode: fn (std.json.Value) ?
                     column[self.used] = null;
                     continue;
                 };
-                const value = try view.materialize(node);
-                if (value == .array) return null;
-                column[self.used] = decode(value);
+                // Numeric arrays require recursive reduction. Decline
+                // before constructing a duplicate DOM in projection scratch.
+                column[self.used] = switch (node.kind()) {
+                    '[' => if (arrays == .decline) return null else null,
+                    '{' => null,
+                    else => decode(try view.materialize(node)),
+                };
             }
             self.used += 1;
             return true;

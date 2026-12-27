@@ -7205,7 +7205,7 @@ pub const NumericMetric = struct {
         accumulateNumericJsonValue(field.value, &self.sum, &self.sum_squares, &self.count, &self.min_value, &self.max_value);
     }
 
-    pub const Batch = @import("query/projected_batch.zig").ScalarBatch(f64, jsonValueToF64);
+    pub const Batch = @import("query/projected_batch.zig").ScalarBatch(f64, jsonValueToF64, .decline);
 
     pub fn drain(batch: *Batch, metrics: []NumericMetric) void {
         for (metrics, batch.slots) |*metric, slot| {
@@ -8033,7 +8033,7 @@ pub const ExactDateHistograms = struct {
     /// visible page. The row arena and borrowed documents can be released
     /// immediately after projection, including for repeated intervals.
     pub const ProjectedBatch = struct {
-        const Rows = @import("query/projected_batch.zig").ScalarBatch(i128, timestampFromValue);
+        const Rows = @import("query/projected_batch.zig").ScalarBatch(i128, timestampFromValue, .skip);
         pub const capacity = Rows.capacity;
         rows: Rows,
 
@@ -17978,4 +17978,32 @@ test "time series projected numeric metrics preserve exact row order on partial 
     }
     NumericMetric.drain(&batch, &actual);
     try std.testing.expectEqualDeep(expected, actual);
+}
+
+test "time series projected numeric array declines before materializing a large DOM" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const filters = try @import("query/graph_exec.zig").PreparedPatternFilter.RowFilters.init(arena.allocator(), null, null);
+    const requests = [_]SearchAggregationRequest{
+        .{ .name = "scalar", .type = "sum", .field = "s" },
+        .{ .name = "array", .type = "sum", .field = "v" },
+    };
+    var batch = (try NumericMetric.Batch.init(a, arena.allocator(), &requests, &filters)).?;
+    defer batch.deinit();
+    var storage: [16384]u8 = undefined;
+    var doc: std.ArrayList(u8) = .empty;
+    defer doc.deinit(a);
+    try doc.appendSlice(a, "{\"s\":1,\"v\":[");
+    for (0..4095) |_| try doc.appendSlice(a, "1,");
+    try doc.appendSlice(a, "1]}");
+    var metrics: [2]NumericMetric = @splat(.{});
+    for (0..32) |_| {
+        var row = std.heap.FixedBufferAllocator.init(&storage);
+        try std.testing.expect(try batch.project(&filters, row.allocator(), "key", doc.items) == null);
+        try std.testing.expectEqual(0, batch.used);
+        for (&metrics, requests) |*metric, request| try metric.add(a, request.field, doc.items);
+    }
+    try std.testing.expectEqual(@as(f64, 32), metrics[0].sum);
+    try std.testing.expectEqual(@as(f64, 32 * 4096), metrics[1].sum);
 }

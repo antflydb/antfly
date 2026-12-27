@@ -298,7 +298,7 @@ pub fn loadAuthoritativeCheckpoint(alloc: Allocator, store: backend_erased.Store
     return loadProjectionCheckpointTxn(alloc, &txn, scope);
 }
 
-fn loadProjectionCheckpointTxn(alloc: Allocator, txn: anytype, scope: []const u8) !ProjectionCheckpoint {
+pub fn loadProjectionCheckpointTxn(alloc: Allocator, txn: anytype, scope: []const u8) !ProjectionCheckpoint {
     const key = try appliedSequenceKey(alloc, scope);
     defer alloc.free(key);
     const raw = txn.get(key) catch |err| if (err == error.NotFound) return .{} else return err;
