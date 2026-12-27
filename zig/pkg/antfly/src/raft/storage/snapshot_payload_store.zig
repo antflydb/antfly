@@ -483,6 +483,31 @@ pub fn writeArtifact(
     source: anytype,
     keyring: ?Keyring,
 ) !PayloadReceipt {
+    return (try stageArtifact(alloc, io, snapshot_dir, index, term, source, keyring)).receipt;
+}
+
+/// A matching payload can already be owned by a durable snapshot. A failed
+/// staging attempt may only roll back a file it installed. The caller holds
+/// its publication reservation until WAL admission or rollback.
+pub const StagedArtifact = struct {
+    receipt: PayloadReceipt,
+    installed: bool,
+
+    pub fn discard(self: @This(), alloc: std.mem.Allocator, io: std.Io, snapshot_dir: []const u8) void {
+        if (!self.installed) return;
+        delete(alloc, io, snapshot_dir, self.receipt.identity.index, self.receipt.identity.term);
+    }
+};
+
+pub fn stageArtifact(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    snapshot_dir: []const u8,
+    index: u64,
+    term: u64,
+    source: anytype,
+    keyring: ?Keyring,
+) !StagedArtifact {
     try fs_paths.createDirPathPortable(io, snapshot_dir);
     const final_path = try pathAlloc(alloc, snapshot_dir, index, term);
     defer alloc.free(final_path);
@@ -513,8 +538,10 @@ pub fn writeArtifact(
         try file.sync(io);
         break :blk receipt;
     };
+    var installed = true;
     std.Io.Dir.renamePreserve(.cwd(), tmp_path, .cwd(), final_path, io) catch |err| switch (err) {
         error.PathAlreadyExists => {
+            installed = false;
             const existing = try validateReceipt(alloc, io, snapshot_dir, index, term, keyring);
             if (!std.meta.eql(existing, published)) return error.SnapshotPayloadIdentityConflict;
             try std.Io.Dir.cwd().deleteFile(io, tmp_path);
@@ -523,7 +550,7 @@ pub fn writeArtifact(
     };
     tmp_owned = false;
     try fs_paths.syncDirPortable(io, snapshot_dir);
-    return published;
+    return .{ .receipt = published, .installed = installed };
 }
 
 fn writeClearFile(file: std.Io.File, io: std.Io, index: u64, term: u64, source: anytype, manifest: []const u8) !PayloadReceipt {
@@ -1440,7 +1467,18 @@ test "managed consensus snapshot preserves logical receipts and authenticates re
     try std.testing.expect(std.mem.indexOf(u8, raw, source.applicationManifest()) == null);
     try std.testing.expect(std.mem.indexOf(u8, raw, &receipt.manifest_digest) == null);
     try std.testing.expect(std.mem.indexOf(u8, raw, &receipt.digest) == null);
-    try std.testing.expectEqualDeep(receipt, try writeArtifact(a, io, managed, 21, 4, source, keys));
+    // Losing authority on a retry cannot erase an earlier durable image.
+    const retry = try stageArtifact(a, io, managed, 21, 4, source, keys);
+    try std.testing.expect(!retry.installed);
+    try std.testing.expectEqualDeep(receipt, retry.receipt);
+    retry.discard(a, io, managed);
+    try std.testing.expectEqualDeep(receipt, try validateReceipt(a, io, managed, 21, 4, keys));
+    const pending = try stageArtifact(a, io, managed, 22, 4, source, keys);
+    try std.testing.expect(pending.installed);
+    pending.discard(a, io, managed);
+    const canceled_path = try pathAlloc(a, managed, 22, 4);
+    defer a.free(canceled_path);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, canceled_path, .{}));
     try std.testing.expectError(error.SnapshotPayloadIdentityConflict, writeBytes(a, io, managed, 21, 4, "different-cut", keys));
     try std.testing.expectError(error.UnsupportedSnapshotPayloadVersion, readPayload(a, io, managed, 21, 4, null));
     try std.testing.expectError(error.CorruptInput, validateReceipt(a, io, managed, 21, 4, wrong_owner));
