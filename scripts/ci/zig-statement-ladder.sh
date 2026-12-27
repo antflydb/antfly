@@ -110,6 +110,7 @@ if [[ "$stage" == release ]]; then
         "opaque read session ranked reader survives publication across the compiled boundary"
         "opaque read session document reader crosses native owner and retires bounded windows"
         "opaque read session relational snapshot pages retain exact values after close"
+        "owner descriptor admission absorbs a short registry collision but yields prolonged contention"
         "owner descriptor admission budgets scheduled repairs after the last catalog read"
         "owner descriptor admission reuses a split source and reopens its persisted namespace"
         "owner descriptor admission refreshes stale point captures once before execution"

@@ -12787,7 +12787,15 @@ pub const ProvisionedKernelOwnerSource = struct {
         // and statement_capture never waits on a conflicting transition.
         const shared_query = (controls.recovery != .serialize or controls.statement_capture) and admission == .shared;
         if (shared_query) {
-            if (!self.mutex.state.tryLock()) return error.StorageKernelOwnerRegistryContended;
+            // Concurrent capture lanes often meet only for the short
+            // registry borrow. Spend the existing lock spin budget here,
+            // before unwinding the physical descriptor and entering the
+            // owner retry queue. No transition or cold open is retried.
+            const acquired = if (controls.statement_capture)
+                platform_sync.tryLockSpinning(&self.mutex.state)
+            else
+                self.mutex.state.tryLock();
+            if (!acquired) return error.StorageKernelOwnerRegistryContended;
         } else if (!self.mutex.tryLock()) return error.StorageKernelOwnerTransitionRequired;
         defer self.mutex.unlock();
         // Holding the registry guarantees this attempt can inspect admission
@@ -19200,6 +19208,37 @@ test "owner descriptor alias swaps retain a warm leased physical owner across ca
     defer apply.deinit();
     try std.testing.expect(apply.entry == &entry);
     try std.testing.expectEqual(@as(u64, 0), source.owner_cache_misses.load(.monotonic));
+}
+
+test "owner descriptor admission absorbs a short registry collision but yields prolonged contention" {
+    const Borrow = struct {
+        registry: std.atomic.Mutex = .locked,
+        attempts: usize = 0,
+        release_at: ?usize,
+
+        pub fn tryLock(self: *@This()) bool {
+            self.attempts += 1;
+            if (self.release_at == self.attempts) self.registry.unlock();
+            return self.registry.tryLock();
+        }
+    };
+
+    // Another group finishes its borrow after our first failed attempt.
+    var brief: Borrow = .{ .release_at = 2 };
+    try std.testing.expect(platform_sync.tryLockSpinning(&brief));
+    try std.testing.expectEqual(2, brief.attempts);
+    try std.testing.expect(!brief.registry.tryLock());
+    brief.registry.unlock();
+
+    // A slow holder must retain the registry. No park or unbounded
+    // retry while the statement owns other pins.
+    var slow: Borrow = .{ .release_at = null };
+    try std.testing.expect(!platform_sync.tryLockSpinning(&slow));
+    try std.testing.expect(slow.attempts > 1 and slow.attempts <= 65);
+    try std.testing.expect(!platform_sync.tryLockSpinning(&slow.registry));
+    slow.registry.unlock();
+    try std.testing.expect(platform_sync.tryLockSpinning(&slow.registry));
+    slow.registry.unlock();
 }
 
 test "owner descriptor admission reuses a split source and reopens its persisted namespace" {
