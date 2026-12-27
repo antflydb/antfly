@@ -201,8 +201,9 @@ fn free(ctx: *anyopaque, buf: []u8, alignment: Alignment, ra: usize) void {
         } else {
             bin.mutex.unlock();
             const ptr: [*]u8 = @ptrCast(slab);
-            self.pages.rawFree(ptr[0..c.bytes()], .fromByteUnits(c.bytes()), ra);
+            // Another bin may claim these pages as soon as rawFree publishes them.
             _ = self.committed.fetchSub(c.bytes(), .monotonic);
+            self.pages.rawFree(ptr[0..c.bytes()], .fromByteUnits(c.bytes()), ra);
         }
     } else {
         if (full) bin.push(slab);
@@ -224,8 +225,8 @@ pub fn releaseSpares(self: *Self) void {
         if (unused) |spare| {
             const size = slabSize(i);
             const ptr: [*]u8 = @ptrCast(spare);
-            self.pages.rawFree(ptr[0..size], .fromByteUnits(size), @returnAddress());
             _ = self.committed.fetchSub(size, .monotonic);
+            self.pages.rawFree(ptr[0..size], .fromByteUnits(size), @returnAddress());
         }
     }
 }
