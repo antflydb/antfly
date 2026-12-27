@@ -96,6 +96,7 @@ construction: ?*ConstructionPool = null,
 bins: [class_count]Bin = @splat(.{}),
 // Count page backing only. It overlaps requested bytes in the linked probe.
 committed: std.atomic.Value(usize) = .init(0),
+construction_peak: std.atomic.Value(usize) = .init(0),
 
 const vtable: Allocator.VTable = .{ .alloc = alloc, .free = free, .remap = remap, .resize = resize };
 
@@ -135,7 +136,8 @@ fn alloc(ctx: *anyopaque, len: usize, alignment: Alignment, ra: usize) ?[*]u8 {
                 if (self.construction != null) return self.fallback.rawAlloc(len, alignment, ra);
                 return null;
             };
-            _ = self.committed.fetchAdd(c.bytes(), .monotonic);
+            const prev = self.committed.fetchAdd(c.bytes(), .monotonic);
+            if (self.construction != null) _ = self.construction_peak.fetchMax(prev + c.bytes(), .monotonic);
             break :create @as(*Slab, @ptrCast(@alignCast(raw)));
         };
         bin.spare = null;
@@ -424,4 +426,40 @@ test "construction pool respects capacity, alignment and fallback ownership" {
     const fallback = try a.realloc(@as([]align(4096) u8, @alignCast(blocks[3])), 8192);
     defer a.free(fallback);
     try std.testing.expectEqual(@as(u8, 3), fallback[0]);
+}
+
+test "construction workers recycle mixed slab sizes without retaining their pages" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    var owner: Self = .{ .pages = std.heap.page_allocator, .fallback = std.heap.page_allocator };
+    try owner.useConstructionPool(4 * 1024 * 1024, null);
+    defer owner.deinit();
+    const Worker = struct {
+        fn run(a: Allocator, tag: u8) void {
+            const scope = @import("linked_allocation_probe.zig").Probe.enter(.checkpoint);
+            defer scope.leave();
+            for (0..256) |i| {
+                const small = a.alloc(u8, 128 + i % 4 * 32) catch @panic("small allocation");
+                defer a.free(small);
+                @memset(small, tag);
+                const large = a.alloc(u8, 32 * 1024) catch @panic("large allocation");
+                defer a.free(large);
+                @memset(large, tag);
+                if (!std.mem.allEqual(u8, small, tag) or !std.mem.allEqual(u8, large, tag))
+                    @panic("overlapping construction buffers");
+            }
+        }
+    };
+    {
+        var workers: [6]std.Thread = undefined;
+        var started: usize = 0;
+        defer for (workers[0..started]) |worker| worker.join();
+        for (&workers, 1..) |*worker, tag| {
+            worker.* = try std.Thread.spawn(.{}, Worker.run, .{ owner.allocator(), @as(u8, @intCast(tag)) });
+            started += 1;
+        }
+    }
+    owner.releaseSpares();
+    try std.testing.expectEqual(0, owner.committed.load(.monotonic));
+    try std.testing.expect(owner.construction_peak.load(.monotonic) >= 128 * 1024);
+    try std.testing.expectEqual(0, owner.construction.?.misses.load(.monotonic));
 }

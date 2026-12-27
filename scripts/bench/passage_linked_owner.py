@@ -185,7 +185,11 @@ def owner_progress(log):
     return list(attempts.values())
 
 
-def checked_stop(docker, container, phase, *, profile=False, owner_slabs=None):
+def checked_stop(
+    docker, container, phase, *, profile=False, owner_slabs=None, construction=False
+):
+    if construction and not owner_slabs:
+        raise ValueError("construction check requires owner slab tracing")
     if owner_slabs is not None and not profile:
         raise ValueError("owner check requires close tracing")
     # Stop is idempotent even for a process that already crashed.
@@ -231,6 +235,25 @@ def checked_stop(docker, container, phase, *, profile=False, owner_slabs=None):
             expected.insert(expected.index("context"), 0)
         if not owners or any(events != expected for events in owners):
             raise RuntimeError(f"incomplete owner shutdown after {phase}{detail}")
+        samples = re.findall(
+            r"antfly_owner_construction peak_bytes=(\d+) pool_misses=(\d+) sequence=(\d+)",
+            logs,
+        )
+        if construction:
+            sequences = re.findall(
+                r"antfly_owner_close stage=begin sequence=(\d+)", logs
+            )
+            if sorted(s[2] for s in samples) != sorted(sequences):
+                raise RuntimeError("missing or mismatched construction pool trace")
+            peak = max(int(s[0]) for s in samples)
+            if phase == "ingestion" and not peak:
+                raise RuntimeError("construction pool unused during ingestion")
+            return {
+                "largest_owner_peak_bytes": peak,
+                "pool_misses": sum(int(s[1]) for s in samples),
+            }
+        if samples:
+            raise RuntimeError("unexpected construction pool")
 
 
 def run(args, dense):
@@ -247,6 +270,8 @@ def run(args, dense):
     transition = dense and (args.serving_transition or args.paper_io or lifecycle)
     extra = []
     if args.paper_io:
+        if args.construction_slabs:
+            extra.extend(("-e", "ANTFLY_EXPERIMENT_CONSTRUCTION_SLABS=1"))
         if not args.legacy_close_trace:
             extra.extend(("-e", "ANTFLY_BENCH_OWNER_CLOSE=1"))
         for setting in PAPER_IO:
@@ -620,17 +645,20 @@ def run(args, dense):
             if check_scope:
                 docker("exec", container, "touch", "/tmp/control")
             check_owner = (
-                args.owner_slabs
+                (args.owner_slabs or args.construction_slabs)
                 if args.paper_io and not args.legacy_close_trace
                 else None
             )
-            checked_stop(
+            usage = checked_stop(
                 docker,
                 container,
                 "ingestion",
                 profile=transition,
                 owner_slabs=check_owner,
+                construction=args.construction_slabs,
             )
+            if usage is not None:
+                timeline["construction_pool"] = usage
             for cycle in range(1, args.restarts + 1):
                 docker("start", container)
                 refresh_ports()
@@ -649,6 +677,7 @@ def run(args, dense):
                     f"recovery {cycle}",
                     profile=transition,
                     owner_slabs=check_owner,
+                    construction=args.construction_slabs,
                 )
         else:
             checked_stop(docker, container, "ingestion")
@@ -664,7 +693,9 @@ def main():
     p.add_argument("--rows", type=int, default=16384)
     p.add_argument("--polls", type=int, default=64)
     p.add_argument("--timeout", type=int, default=180)
-    p.add_argument("--owner-slabs", action="store_true")
+    slabs = p.add_mutually_exclusive_group()
+    slabs.add_argument("--owner-slabs", action="store_true")
+    slabs.add_argument("--construction-slabs", action="store_true")
     p.add_argument(
         "--legacy-close-trace",
         action="store_true",
@@ -720,6 +751,8 @@ def main():
     )
     p.add_argument("--require-attribution", action="store_true")
     args = p.parse_args()
+    if args.construction_slabs and (not args.paper_io or args.legacy_close_trace):
+        p.error("--construction-slabs requires --paper-io and current close tracing")
     if args.legacy_close_trace and not args.paper_io:
         p.error("--legacy-close-trace requires --paper-io")
     if args.paper_io and (
@@ -783,6 +816,7 @@ def main():
                     "sha256": digest,
                     "rows": args.rows,
                     "owner_slabs": args.owner_slabs,
+                    "construction_slabs": args.construction_slabs,
                     "serving_transition": args.serving_transition and dense,
                     **(
                         {

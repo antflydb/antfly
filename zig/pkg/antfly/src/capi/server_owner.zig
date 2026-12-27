@@ -256,6 +256,11 @@ pub const StorageOwnerContext = struct {
             std.heap.page_allocator.destroy(probe);
         }
         if (self.owner_slabs) |slabs| {
+            if (trace_id != 0) {
+                if (slabs.construction) |pool| {
+                    std.log.info("antfly_owner_construction peak_bytes={d} pool_misses={d} sequence={d}", .{ slabs.construction_peak.load(.monotonic), pool.misses.load(.monotonic), trace_id });
+                }
+            }
             slabs.deinit();
             if (trace_id != 0) {
                 std.log.info("antfly_owner_slabs remaining_bytes={d} sequence={d}", .{ slabs.committed.load(.monotonic), trace_id });
@@ -952,10 +957,18 @@ pub fn createStorageOwnerContext(services: kernel_runtime_services.Request) !*St
     };
     // Only the built-in Linux owner opts in. A caller-supplied allocator
     // remains authoritative for every byte and for fault injection.
-    if (builtin.os.tag == .linux and bridge == null and @import("antfly_platform").env.getenvBool("ANTFLY_EXPERIMENT_OWNER_SLABS")) {
-        const slabs = try std.heap.page_allocator.create(OwnerSlabs);
-        slabs.* = .{ .pages = std.heap.page_allocator, .fallback = std.heap.c_allocator };
-        context.owner_slabs = slabs;
+    if (builtin.os.tag == .linux and bridge == null) {
+        const env = @import("antfly_platform").env;
+        const all_scopes = env.getenvBool("ANTFLY_EXPERIMENT_OWNER_SLABS");
+        const construction = env.getenvBool("ANTFLY_EXPERIMENT_CONSTRUCTION_SLABS");
+        if (all_scopes and construction) return error.InvalidArgument;
+        if (all_scopes or construction) {
+            const slabs = try std.heap.page_allocator.create(OwnerSlabs);
+            errdefer std.heap.page_allocator.destroy(slabs);
+            slabs.* = .{ .pages = std.heap.page_allocator, .fallback = std.heap.c_allocator };
+            if (construction) try slabs.useConstructionPool(OwnerSlabs.ConstructionPool.capacity, db_mod.DB.physicalAllocationScope());
+            context.owner_slabs = slabs;
+        }
     }
     errdefer if (context.owner_slabs) |slabs| {
         slabs.deinit();
