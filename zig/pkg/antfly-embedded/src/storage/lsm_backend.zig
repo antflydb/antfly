@@ -2087,8 +2087,17 @@ pub const Backend = struct {
     }
 
     pub fn open(allocator: Allocator, root_dir: []const u8, options: Options) !Backend {
-        const normalized_options = normalizeOptionsForDurability(options);
-        return try recovery_mod.open(Backend, allocator, root_dir, normalized_options.backend, normalized_options);
+        // Until open returns, this backend can move. The final recovery
+        // unlock can schedule residual memtable reclamation even after WAL
+        // replay completes. Never let that job or a retry probe capture the
+        // address of the temporary backend. openInto owns a stable location.
+        var opening = normalizeOptionsForDurability(options);
+        const executor = opening.background_executor;
+        opening.background_executor = null;
+        var backend = try recovery_mod.open(Backend, allocator, root_dir, opening.backend, opening);
+        backend.options.background_executor = executor;
+        backend.background_executor = resolveBackgroundExecutor(executor);
+        return backend;
     }
 
     /// Rotate one live directory's wrapping key while the writer is stopped.
@@ -9886,9 +9895,17 @@ pub const Backend = struct {
     }
 
     fn scheduleMaintenanceAfterBulkIngestLocked(self: *Backend) void {
-        if (self.active_bulk_ingest_batches == 0) {
-            self.scheduleMaintenanceJobIfNeededLocked();
+        if (self.active_bulk_ingest_batches != 0) return;
+        // Bulk mode hides routine deadlines. The worker may already have
+        // consumed the write wake and parked. A future flush scores zero,
+        // so notify the timer owner even when no work is due yet.
+        if (self.options.maintenance_waker != null and
+            (self.immutable_idle_flush_deadline_ns != 0 or self.mutable_idle_flush_deadline_ns != 0))
+        {
+            self.wakeMaintenanceWorker();
+            return;
         }
+        self.scheduleMaintenanceJobIfNeededLocked();
     }
 
     fn shouldFlushMemtablesOnLastBulkIngestFinish(self: *const Backend) bool {
@@ -12958,6 +12975,50 @@ fn implementationTests() type {
             try std.testing.expectEqual(@as(usize, 0), backend.activeImmutableMemtableCount());
             try std.testing.expectEqual(@as(u64, 0), backend.immutable_idle_flush_deadline_ns);
             try std.testing.expectEqualStrings("value", try backend.getMergedWithMutable(&backend.mutable, .{}, "key"));
+        }
+
+        test "lsm backend sealed idle window rearms sleeping worker on final bulk exit" {
+            const Worker = struct {
+                fn wake(ptr: *anyopaque) void {
+                    const calls: *usize = @ptrCast(@alignCast(ptr));
+                    calls.* += 1;
+                }
+            };
+            for ([_]bool{ false, true }) |abort| {
+                var storage = storage_io.MemoryStorage.init(std.testing.allocator);
+                defer storage.deinit();
+                var wakes: usize = 0;
+                var backend = try Backend.open(std.testing.allocator, "/bulk-window", .{
+                    .storage = storage.storage(),
+                    .maintenance_waker = .{ .ptr = &wakes, .wake_fn = Worker.wake },
+                    .flush_threshold = 1,
+                    .defer_flush_on_commit = true,
+                    .immutable_flush_window_bytes = std.math.maxInt(u64),
+                    .immutable_flush_window_max_memtables = 8,
+                    .mutable_idle_flush_after_ns = 10_000,
+                    .immutable_idle_flush_cap_ns = 5_000,
+                    .mutable_idle_flush_max_age_ns = 7_500,
+                });
+                defer backend.close();
+                var txn = try backend.beginWrite();
+                try txn.put(.{}, "sealed", "pending");
+                try txn.commit();
+                const due = backend.immutable_idle_flush_deadline_ns;
+                try std.testing.expect(due > storage.tick);
+                try backend.beginBulkIngestSession();
+                try std.testing.expect(backend.nextMaintenanceWakeDelayNsBestEffort() == null);
+                wakes = 0;
+                if (abort) backend.abortBulkIngestSession() else try backend.finishBulkIngestSessionWithOptions(.{ .compact = false, .flush = false });
+                try std.testing.expect(wakes > 0);
+                // MemoryStorage advances its clock on each observation.
+                // The worker computes the delay at a tick inside this poll.
+                const before = storage.tick;
+                const delay = backend.nextMaintenanceWakeDelayNsBestEffort() orelse return error.MissingMaintenance;
+                try std.testing.expect(delay > 0);
+                try std.testing.expect(before + delay <= due and storage.tick + delay > due);
+                storage.tick = due;
+                try std.testing.expectEqual(@as(?u64, 0), backend.nextMaintenanceWakeDelayNsBestEffort());
+            }
         }
 
         test "lsm backend sealed idle window leaves new mutable and older deadline independent" {
@@ -26985,6 +27046,45 @@ fn implementationTests() type {
             try std.testing.expectEqualStrings(large_value, try txn.get(.{ .name = "docs" }, "doc:a"));
             try std.testing.expectEqualStrings(large_value, try txn.get(.{ .name = "docs" }, "doc:b"));
             try std.testing.expectEqualStrings(large_value, try txn.get(.{ .name = "docs" }, "doc:c"));
+        }
+
+        test "lsm backend sealed idle window keeps large WAL replay off the detached lane until open returns" {
+            const alloc = std.testing.allocator;
+            var storage = storage_io.MemoryStorage.init(alloc);
+            defer storage.deinit();
+            const root = "/memory/recovery-large-detached";
+            try storage.storage().createDirPath(root);
+            // Several reclamation slices in one WAL record.
+            {
+                var state: State = .{};
+                defer state.deinit(alloc);
+                for (0..16_384) |i| {
+                    var key: [8]u8 = undefined;
+                    std.mem.writeInt(u64, &key, i, .big);
+                    try state.upsert(alloc, .{}, &key, "value", false);
+                }
+                _ = try wal_mod.appendStateWithOptions(storage.storage(), alloc, root, &state, false, .{});
+            }
+            var handle = try background_runtime_mod.BackendRuntimeHandle.init(alloc, .{ .backend = .manual });
+            defer handle.deinit();
+            const runtime = handle.ptr();
+            const owner = try runtime.allocOwnerId();
+            defer runtime.durable_jobs.closeOwner(owner);
+            var lane = WindowFlushLane{ .separate_maintenance = true };
+            var executor = BackgroundExecutor.initLane(lane.lane(), owner);
+            executor.probe_runtime = runtime;
+            var backend = try Backend.open(alloc, root, .{
+                .storage = storage.storage(),
+                .background_executor = &executor,
+                .recovery_replay_flush_threshold = 8192,
+                .flush_threshold = 8192,
+                .mutable_idle_flush_after_ns = 1000,
+            });
+            defer backend.close();
+            try std.testing.expect(!lane.overflow and lane.maintenance == null and lane.submitted_job == null);
+            try std.testing.expectEqual(0, try runtime.durable_jobs.poll(1));
+            try std.testing.expect(backend.background_executor.canRunDetached());
+            try std.testing.expect(backend.write_stats.wal_replay_recovery_flushes > 0);
         }
 
         test "lsm backend recovery batches large tombstone wal record and checkpoints replay" {

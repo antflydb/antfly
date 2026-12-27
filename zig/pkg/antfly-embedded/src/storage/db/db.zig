@@ -3621,6 +3621,9 @@ pub const DB = struct {
     index_repair_clock: ?platform_clock.Clock = null,
     repair_pacing_clock: ?platform_clock.Clock = null,
     backend_owner_id: u64,
+    // The primary LSM and activation can both need a retry while the
+    // durable lane is saturated. Each owner has only one probe slot.
+    portable_activation_owner_id: u64,
     status_owner_epoch: u64 = 0,
     status_publication_mutex: std.atomic.Mutex = .unlocked,
     status_publication_revision: u64 = 0,
@@ -4671,6 +4674,9 @@ pub const DB = struct {
             var backend_owner_transferred = false;
             errdefer if (!backend_owner_transferred)
                 backend_runtime.durable_jobs.closeOwner(backend_owner_id);
+            const portable_activation_owner_id = try backend_runtime.allocOwnerId();
+            errdefer if (!backend_owner_transferred)
+                backend_runtime.durable_jobs.closeOwner(portable_activation_owner_id);
             const repair_cleanup_owner_id = try backend_runtime.allocOwnerId();
             var repair_cleanup_owner_transferred = false;
             errdefer if (!repair_cleanup_owner_transferred)
@@ -4970,6 +4976,7 @@ pub const DB = struct {
                 .async_context = async_context,
                 .backend_runtime = backend_runtime,
                 .backend_owner_id = backend_owner_id,
+                .portable_activation_owner_id = portable_activation_owner_id,
                 .status_owner_epoch = @import("publication.zig").allocateOwnerEpoch(),
                 .repair_cleanup_owner_id = repair_cleanup_owner_id,
                 .publication_recovery = publication_recovery,
@@ -7678,6 +7685,8 @@ pub const DB = struct {
             self.stopArtifactRepairMetadataWorker();
             traceClose(close_id, "repair_stopped");
             self.stopPortableActivationRetryWorker();
+            // Join an already claimed probe before tearing down its DB port.
+            self.backend_runtime.durable_jobs.closeOwner(self.portable_activation_owner_id);
             self.stopQuarantineRetryWorker();
             traceClose(close_id, "source_stop");
             self.group_source_owner.stop(self.backend_runtime.io());
@@ -49619,7 +49628,7 @@ pub const DB = struct {
             .ptr = self,
             .path = self.core.path,
             .runtime = self.backend_runtime,
-            .owner_id = self.backend_owner_id,
+            .owner_id = self.portable_activation_owner_id,
             .pending = &self.async_context.portable_runtime_activation_pending,
             .retry = retryPortableActivationFromOwner,
             .before_start = if (builtin.is_test) portableActivationBeforeStartForTest else null,
@@ -69719,13 +69728,6 @@ pub const DB = struct {
             return .apply_shared;
         }
 
-        if (builtin.is_test) {
-            if (test_published_dense_catalog_lookup_hook) |hook| {
-                hook.entered.set(hook.io);
-                hook.release.waitUncancelable(hook.io);
-            }
-        }
-
         const entry = self.core.denseIndex(req.index_name) orelse {
             lockApplyShared(self);
             self.endPublishedDenseSearch();
@@ -69766,7 +69768,16 @@ pub const DB = struct {
     }
 
     fn beginPublishedDenseSearch(self: *DB) bool {
-        return self.core.index_manager.tryAcquireCatalogRead();
+        if (!self.core.index_manager.tryAcquireCatalogRead()) return false;
+        // Both native statements and the legacy fallback own this lease
+        // before the post-admission portable activation check.
+        if (builtin.is_test) {
+            if (test_published_dense_catalog_lookup_hook) |hook| {
+                hook.entered.set(hook.io);
+                hook.release.waitUncancelable(hook.io);
+            }
+        }
+        return true;
     }
 
     fn endPublishedDenseSearch(self: *DB) void {
@@ -91266,13 +91277,64 @@ test "db open borrows shared backend runtime" {
     try std.testing.expect(first.backend_owner_id != 0);
     try std.testing.expect(second.backend_owner_id != 0);
     try std.testing.expect(first.backend_owner_id != second.backend_owner_id);
-    // Each DB owns a backend lane, a repair/cleanup lane, and an algebraic HLL
-    // maintenance lane. Generation retirement uses the runtime-wide cleanup
-    // owner instead.
+    // HLL is the last per-DB owner. Generation retirement uses the
+    // runtime-wide cleanup owner instead.
     try std.testing.expectEqual(
         second.algebraic_hll_owner_id + 1,
         try runtime.ptr().allocOwnerId(),
     );
+}
+
+test "portable activation retry and primary maintenance keep independent probes" {
+    const alloc = std.testing.allocator;
+    var handle = try background_runtime_mod.BackendRuntimeHandle.init(alloc, .{
+        .backend = .manual,
+        .filesystem_io = std.testing.io,
+    });
+    defer handle.deinit();
+    const runtime = handle.ptr();
+    var dir = try TestDirectory.init("db-probe-owners");
+    defer dir.cleanup();
+    var db = try DB.open(alloc, dir.path(), .{
+        .backend_runtime = runtime,
+        .executor = .{ .backend = .manual },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+    });
+    var closed = false;
+    defer if (!closed) db.close();
+
+    const Probe = struct {
+        calls: usize = 0,
+        fn run(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+        }
+    };
+    var primary = Probe{};
+    const probe = background_runtime_mod.OwnerMaintenanceProbe{ .ptr = &primary, .run = Probe.run };
+    const owner = db.core.primary_store_owner.lsmBackend() orelse return error.TestUnexpectedResult;
+    const primary_id = owner.background_executor.owner_id;
+    try runtime.armOwnerMaintenanceProbe(primary_id, probe);
+    const port = db.portableActivationRecoveryPort();
+    try std.testing.expect(primary_id != port.owner_id);
+    // A manual runtime refuses detached launches and leaves the
+    // activation retry registered until the pending state is cleared.
+    port.pending.store(true, .release);
+    db.portable_activation_recovery.start(port);
+    try std.testing.expect(db.portable_activation_recovery.next_launch_ns != 0);
+    try std.testing.expectEqual(2, try runtime.durable_jobs.poll(2));
+    try std.testing.expectEqual(1, primary.calls);
+    port.pending.store(false, .release);
+    db.portable_activation_recovery.start(port);
+    try std.testing.expectEqual(1, try runtime.durable_jobs.poll(2));
+    try std.testing.expectEqual(2, primary.calls);
+
+    db.close();
+    closed = true;
+    try std.testing.expectEqual(0, try runtime.durable_jobs.poll(2));
+    try std.testing.expectError(error.BackgroundOwnerClosed, runtime.armOwnerMaintenanceProbe(port.owner_id, probe));
+    try std.testing.expectError(error.BackgroundOwnerClosed, runtime.armOwnerMaintenanceProbe(primary_id, probe));
 }
 
 test "db close retires runtime owners for memory primary backend" {
