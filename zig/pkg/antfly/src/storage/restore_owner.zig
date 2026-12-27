@@ -1499,6 +1499,7 @@ test "restore owner verified decoder peer rewrite certificate chunks survive reo
     const index_path = try std.fs.path.join(a, &.{ work_root, "source.verify.index" });
     const spool_mod = @import("../api/restore_spool.zig");
     const cursor_domain = "antfly/restore/spool/peer-verifier/v1";
+    const wrong_version = try a.alloc(u8, verifier_bytes.len);
     const blobs: u64 = downgraded: {
         var cursor_owner: [64]u8 = undefined;
         var spool = try spool_mod.Spool.open(a, env.io, work_root, descriptor.total_bytes, restoreSpoolKey(&target, scope, &cursor_owner));
@@ -1508,13 +1509,17 @@ test "restore owner verified decoder peer rewrite certificate chunks survive reo
         const parsed_cursor = try std.json.parseFromSliceLeaky(std.json.Value, a, cursor, .{});
         const version = std.mem.indexOf(u8, cursor, "\"version\":3") orelse return error.TestUnexpectedResult;
         cursor[version + "\"version\":".len] = '2';
-        try spool.cipher.?.sealAt(env.io, cursor_domain, 0, &scope.digest(), cursor, verifier_bytes);
+        try spool.cipher.?.sealAt(env.io, cursor_domain, 0, &scope.digest(), cursor, wrong_version);
         break :downgraded @intCast(parsed_cursor.object.get("blobs").?.integer);
     };
+    const before = try native_backup.statRegularFile(env.io, index_path);
+    _ = try native_backup.writeFileDurable(env.io, verifier_path, wrong_version);
+    try std.testing.expectError(error.SourceFileChanged, executeResident(alloc, &target, env, request, .{}));
+    const after = try native_backup.statRegularFile(env.io, index_path);
+    try std.testing.expectEqual(before.inode, after.inode);
+    try std.testing.expectEqual(before.size, after.size);
+    try std.testing.expectEqualDeep(before.mtime, after.mtime);
     _ = try native_backup.writeFileDurable(env.io, verifier_path, verifier_bytes);
-    _ = try native_backup.writeFileDurable(env.io, index_path, "old plaintext verifier index");
-    _ = try executeResident(alloc, &target, env, request, .{});
-    const rebuilt_cursor = try native_backup.readFileAlloc(a, env.io, verifier_path, 32 * 1024);
 
     {
         const index = try std.Io.Dir.cwd().openFile(env.io, index_path, .{ .mode = .read_write });
@@ -1529,7 +1534,7 @@ test "restore owner verified decoder peer rewrite certificate chunks survive reo
             };
         } else return error.TestUnexpectedResult;
         try index.writePositionalAll(env.io, &first, 0);
-        _ = try native_backup.writeFileDurable(env.io, verifier_path, rebuilt_cursor);
+        _ = try native_backup.writeFileDurable(env.io, verifier_path, verifier_bytes);
 
         // Simulate an interrupted write before the footer cursor advances.
         // The initialized blob records span 40 payload and 40 tag/nonce
@@ -2186,6 +2191,16 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool,
         defer alloc.free(path);
         const bytes = try native_backup.readFileAlloc(alloc, env.io, path, 1024 * 1024);
         defer alloc.free(bytes);
+        // Logical restore links the committed vector blocks into the
+        // decoder. Inject corruption into a private copy of this name so
+        // the test never rewrites an immutable donor through its alias.
+        if (logical_vectors and @import("builtin").os.tag != .windows) {
+            const stat = try std.Io.Dir.cwd().statFile(env.io, path, .{ .follow_symlinks = false });
+            if (stat.nlink > 1) {
+                try std.testing.expectError(error.InvalidSnapshotStagingFile, native_backup.writeFileDurable(env.io, path, "partial"));
+                try std.Io.Dir.cwd().deleteFile(env.io, path);
+            }
+        }
         bytes[bytes.len - 1] ^= 1;
         _ = try native_backup.writeFileDurable(env.io, path, bytes);
         const expected = if (unmanifested_vectors) error.InvalidRestoreSourceCheckpoint else error.SourceSnapshotCorrupt;

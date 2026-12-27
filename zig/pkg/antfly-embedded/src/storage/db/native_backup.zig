@@ -23,6 +23,7 @@
 
 const std = @import("std");
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
+const snapshot_files = @import("antfly_runtime_fs").snapshot_files;
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const native_artifact_sink = @import("../native_artifact_sink.zig");
 const lsm_backend = @import("../lsm_backend/mod.zig");
@@ -1880,7 +1881,7 @@ fn copyArtifact(
     if (initial.kind != .file) return error.UnsupportedFileType;
     if (expected) |artifact| if (initial.size != artifact.size_bytes) return error.NativeBackupArtifactIntegrityMismatch;
 
-    var destination = try fs_paths.createFilePortable(io, destination_path, .{ .truncate = true });
+    var destination = try snapshot_files.createFile(io, .cwd(), destination_path, .replace);
     errdefer if (expected != null) std.Io.Dir.cwd().deleteFile(io, destination_path) catch {};
     defer destination.close(io);
     var writer_buffer: [64 * 1024]u8 = undefined;
@@ -1955,7 +1956,7 @@ fn copyLeasedPrefixDurable(
 ) !u64 {
     if (std.fs.path.dirname(destination_path)) |parent|
         try fs_paths.createDirPathPortable(io, parent);
-    var destination = try fs_paths.createFilePortable(io, destination_path, .{ .truncate = true });
+    var destination = try snapshot_files.createFile(io, .cwd(), destination_path, .replace);
     defer destination.close(io);
     var writer_buffer: [64 * 1024]u8 = undefined;
     var writer = destination.writer(io, &writer_buffer);
@@ -2057,8 +2058,17 @@ pub fn readFileAlloc(alloc: Allocator, io: Io, path: []const u8, max_bytes: usiz
     return try reader.interface.allocRemaining(alloc, .limited(max_bytes));
 }
 
+/// A durable offset or verifier cursor already names this file. Never
+/// create an empty replacement on reopen, including after a staging rename.
+pub fn reopenStagingFile(io: Io, path: []const u8) !std.Io.File {
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write, .follow_symlinks = false, .allow_directory = false });
+    errdefer file.close(io);
+    _ = try snapshot_files.stagingSize(io, file);
+    return file;
+}
+
 pub fn writeFileDurable(io: Io, path: []const u8, body: []const u8) !u64 {
-    var file = try fs_paths.createFilePortable(io, path, .{ .truncate = true });
+    var file = try snapshot_files.createFile(io, .cwd(), path, .replace);
     defer file.close(io);
     var buffer: [16 * 1024]u8 = undefined;
     var writer = file.writer(io, &buffer);
@@ -2068,6 +2078,47 @@ pub fn writeFileDurable(io: Io, path: []const u8, body: []const u8) !u64 {
     const parent = std.fs.path.dirname(path) orelse if (std.fs.path.isAbsolute(path)) "/" else ".";
     try fs_paths.syncDirPortable(io, parent);
     return body.len;
+}
+
+test "native backup private staging resumes only an existing unaliased file" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const path = try std.fs.path.join(a, &.{ root, "source.verify.index" });
+    defer a.free(path);
+    const cursor = try std.fs.path.join(a, &.{ root, "source.verify.staging" });
+    defer a.free(cursor);
+    try std.testing.expectError(error.FileNotFound, reopenStagingFile(io, path));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "source.verify.index", .{}));
+    const content = "verified extent";
+    _ = try writeFileDurable(io, cursor, content);
+    try std.testing.expect(snapshot_files.canLink(try statRegularFile(io, cursor)));
+    _ = try copyFileDurableCancellableWithSink(io, cursor, path, .none, null);
+    {
+        const file = try tmp.dir.openFile(io, "source.verify.index", .{ .mode = .read_write });
+        defer file.close(io);
+        try std.testing.expect(snapshot_files.canLink(try file.stat(io)));
+        if (@import("builtin").os.tag != .windows) try file.setPermissions(io, .fromMode(0o644));
+    }
+    {
+        const resumed = try reopenStagingFile(io, path);
+        defer resumed.close(io);
+        try std.testing.expect(snapshot_files.canLink(try resumed.stat(io)));
+        try std.testing.expectEqual(content.len, (try resumed.stat(io)).size);
+    }
+    if (@import("builtin").os.tag == .windows) return;
+    std.Io.Dir.hardLink(tmp.dir, "source.verify.index", tmp.dir, "retained", io, .{}) catch |err| switch (err) {
+        error.OperationUnsupported, error.PermissionDenied, error.AccessDenied => return,
+        else => return err,
+    };
+    try std.testing.expectError(error.InvalidSnapshotStagingFile, reopenStagingFile(io, path));
+    try std.testing.expectError(error.InvalidSnapshotStagingFile, writeFileDurable(io, path, "replacement"));
+    try std.testing.expectError(error.InvalidSnapshotStagingFile, copyFileDurableCancellableWithSink(io, cursor, path, .none, null));
+    var bytes: [content.len]u8 = undefined;
+    try std.testing.expectEqualStrings(content, try tmp.dir.readFile(io, "retained", &bytes));
 }
 
 test "native backup inventory binds retained LEANN graph filenames to the authenticated writer" {
