@@ -317,7 +317,29 @@ def inspect(
         if store != store_identity(directory, owner):
             raise ValueError("managed store changed during inspection")
 
-    _generation(directory)
+    # A later table can take minutes to authenticate. Pin earlier files
+    # across that work and SDK close using the two existing metadata walks.
+    table_dir = os.fsencode(directory / "embedded/tables")
+    generations = {}
+
+    def observe(path, info):
+        if path.endswith(b".aflite") and os.path.dirname(path) == table_dir:
+            generations[path] = file_generation(info)
+
+    def confirm(path, info):
+        if path.endswith(b".aflite") and os.path.dirname(path) == table_dir:
+            before = generations.pop(path, None)
+            after = file_generation(info)
+            # The SDK opens active files in writer mode and can checkpoint
+            # them in place. Retained generations are strictly read-only.
+            if (
+                before is None
+                or before[:2] != after[:2]
+                or (before != after and os.path.basename(path) not in active_files)
+            ):
+                raise ValueError("managed generation changed during inspection")
+
+    _generation(directory, observe)
     reclaimed = tuple(reclaimed)
     approved = _completed_reclaims(reclaimed, secret, store, sources)
     with lifecycle.open_offline(
@@ -348,11 +370,17 @@ def inspect(
     receipt = dict(
         version=1,
         directory=str(directory),
-        generation=_generation(directory).digest.hex(),
         tables=tables,
         ordinary_tables=ordinary,
     )
-    list(_components(directory, receipt))
+    active_files = {
+        os.fsencode(resource["member"])
+        for _, resource, _ in _components(directory, receipt)
+        if resource["state"] == "active"
+    }
+    receipt["generation"] = _generation(directory, confirm).digest.hex()
+    if generations:
+        raise ValueError("managed generation changed during inspection")
     check_store()
     return receipt
 

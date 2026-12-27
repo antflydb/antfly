@@ -1218,14 +1218,17 @@ def advance(
             if before_reclaim is not None:
                 before_reclaim()
                 check()
-            # Fleet approval can involve reopening every other member.
+            # Both fleet approval and the intent read may block. Revalidate
+            # the live predecessor after both, then recheck the receipt pin
+            # and operator authority before allowing the unlink.
+            confirm_checkpoint(
+                dict(state, phase="reclaiming"), "reclaim intent changed"
+            )
             _require(
                 _predecessor_observation(table, plan, operator_secret) == observation,
                 "predecessor changed before reclaim",
             )
-            confirm_checkpoint(
-                dict(state, phase="reclaiming"), "reclaim intent changed"
-            )
+            check()
 
         def confirm_terminal():
             # Live verification may outlast a mount or authority change.

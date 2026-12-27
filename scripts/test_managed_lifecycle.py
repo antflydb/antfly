@@ -2192,6 +2192,62 @@ def test_managed_inspection_rechecks_embedded_mount(tmp_path, monkeypatch, bound
     assert db.list_tables.call_count == int(boundary == "coverage")
 
 
+@pytest.mark.parametrize(
+    "boundary", ["next_table", "close", "coverage", "retained_write"]
+)
+@pytest.mark.parametrize("member", ["1.aflite", "1-" + "ab" * 16 + ".aflite"])
+def test_managed_inspection_requires_same_files_through_receipt(
+    tmp_path, monkeypatch, boundary, member
+):
+    from recovery import managed
+
+    tables = tmp_path / "embedded/tables"
+    tables.mkdir(parents=True)
+    published = tables / member
+    published.write_bytes(b"old")
+    db = Mock()
+    db.pending_plaintext_migrations.return_value = []
+    db.list_tables.return_value = ["first", "second"]
+    af = Mock()
+    af.open.return_value.__enter__ = Mock(return_value=db)
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+
+    def replace():
+        # Preserve the name and length. The manifest of tracked paths alone
+        # cannot establish which generation the first table authenticated.
+        candidate = tmp_path / "replacement"
+        candidate.write_bytes(b"new")
+        candidate.replace(published)
+
+    def collect(name, *_):
+        if name == "second" and boundary == "next_table":
+            replace()
+        return {"table_id": 1 if name == "first" else 2, "version": None}
+
+    def close(*_):
+        if boundary == "close":
+            replace()
+
+    def coverage(*_):
+        if boundary == "coverage":
+            replace()
+        if boundary == "retained_write":
+            published.write_bytes(b"changed in place")
+            return [(None, {"member": member, "state": "retired"}, None)]
+        return [(None, {"member": "1.aflite", "state": "active"}, None)]
+
+    af.open.return_value.__exit__ = Mock(side_effect=close)
+    monkeypatch.setattr(managed, "_collect", collect)
+    monkeypatch.setattr(managed, "_components", coverage)
+    with pytest.raises(
+        ValueError, match="managed generation changed during inspection"
+    ):
+        managed.inspect(tmp_path, {}, secrets.token_bytes(32))
+    assert published.read_bytes() == (
+        b"changed in place" if boundary == "retained_write" else b"new"
+    )
+
+
 @pytest.mark.parametrize("target", ["left/embedded", "left", "state"])
 def test_fleet_rejects_aliased_embedded_roots(tmp_path, monkeypatch, target):
     import managed_fleet
@@ -2729,9 +2785,13 @@ def test_retirement_rechecks_authority_after_reading_unlink_intent(
     assert json.loads(path.read_text())["phase"] == "reclaiming"
 
 
-@pytest.mark.parametrize("boundary", ["authenticate", "approval", "reclaim"])
+@pytest.mark.parametrize("boundary", ["authenticate", "approval", "receipt", "reclaim"])
 @pytest.mark.parametrize("change", ["active", "presence", "digest"])
-def test_predecessor_stays_bound_across_lifecycle_steps(tmp_path, boundary, change):
+def test_predecessor_stays_bound_across_lifecycle_steps(
+    tmp_path, monkeypatch, boundary, change
+):
+    from recovery import lifecycle
+
     secret = secrets.token_bytes(32)
     path = tmp_path / "receipt"
     plan = dict(
@@ -2770,17 +2830,34 @@ def test_predecessor_stays_bound_across_lifecycle_steps(tmp_path, boundary, chan
     def step(**kwargs):
         return advance(db, plan, path, operator_secret=secret, **kwargs)
 
+    before_reclaim = drift if boundary == "approval" else None
     if boundary == "authenticate":
         table.verify_retired_file.side_effect = drift
     else:
         assert step()["phase"] == "verified"
         if boundary == "reclaim":
             table.reclaim_retired_file.side_effect = drift
+        elif boundary == "receipt":
+            load = lifecycle._load
+            approved = False
+
+            def read_receipt(*args, **kwargs):
+                current = load(*args, **kwargs)
+                if approved:
+                    drift()
+                return current
+
+            def approve():
+                nonlocal approved
+                approved = True
+
+            before_reclaim = approve
+            monkeypatch.setattr(lifecycle, "_load", read_receipt)
 
     with pytest.raises(ValueError, match="changed|reclaim not confirmed"):
         step(
             reclaim=boundary != "authenticate",
-            before_reclaim=drift if boundary == "approval" else None,
+            before_reclaim=before_reclaim,
         )
     if boundary != "reclaim":
         table.reclaim_retired_file.assert_not_called()
