@@ -9860,12 +9860,20 @@ which the resident decoder produces at load (`interleaveWeights`); the ops
 model uploads the checkpoint order, so every routed row runs its own
 expert matvec and reads a whole expert per route. A new backend op,
 `prepareBlockScaledExperts`, packs each bank once at load in place and
-marks the tensor so `moeRoutedExperts` takes the grouped routes. With it
-the CUDA forward fails with `CUDA_ERROR_INVALID_HANDLE` on the first image
-request (eager and planned, 640×480 and 2048×1536); the cause was not
-isolated. The packing is therefore opt-in
-(`ANTFLY_INKLING2_OPS_TILED_EXPERTS=1`) and the ops session stays slower
-than the resident one.
+marks the tensor so `moeRoutedExperts` takes the grouped routes.
+
+With it the first CUDA forward failed with `CUDA_ERROR_INVALID_HANDLE`
+(one-row steps, wide appends and images alike). `compute-sanitizer
+--report-api-errors all` put it on a `cuLaunchKernel`. Verified cause: the
+routed module's projection program (`activate`, `combine`) is loaded only
+by route selection, the quantize fallback and the checkpoint-order
+projection; routes handed in by the caller (`moeSelectRoutesTensor`, as the
+ops forward does) with tile-order banks reach `combine` with the program
+never loaded, so its function handle is null. The resident decoder selects
+its own routes and never hit it. Fix: load the program before those two
+launches. Below the prefill width, tile-order banks also take BF16
+activations on the GB10, the resident decoder's decode route. Packing is
+now on by default (`ANTFLY_INKLING2_OPS_TILED_EXPERTS=0` turns it off).
 
 ### Not done
 
