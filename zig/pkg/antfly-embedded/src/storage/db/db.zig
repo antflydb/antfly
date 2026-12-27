@@ -25400,7 +25400,7 @@ pub const DB = struct {
                                 try countDirectFieldVectorsAtCut(&shadow_ctx, completed_dense)
                             else
                                 count;
-                            if (!denseCoverageMatchesTarget(try shadowDenseSourceCount(completed_dense), expected_snapshot_coverage.?)) return error.RepairSourceCoverageIncomplete;
+                            if (!denseCoverageMatchesTarget(try denseReplaySourceCount(completed_dense), expected_snapshot_coverage.?)) return error.RepairSourceCoverageIncomplete;
                         } else if (cooperative_snapshot_build) {
                             // A count observed between slices is not a stable
                             // coverage assertion. Require the durable,
@@ -25519,7 +25519,7 @@ pub const DB = struct {
             }
             if (!cooperative_snapshot_build) {
                 if (expected_snapshot_coverage) |expected| {
-                    if (!denseCoverageMatchesTarget(try shadowDenseSourceCount(built_entry), expected)) {
+                    if (!denseCoverageMatchesTarget(try denseReplaySourceCount(built_entry), expected)) {
                         return error.RepairSourceCoverageIncomplete;
                     }
                 }
@@ -25902,7 +25902,7 @@ pub const DB = struct {
             if (denseIndexIsArtifactBacked(dense_entry)) {
                 const expected = (try denseTargetCountForIndexContext(self.async_context, cfg.name)) orelse
                     return error.RepairSourceCoverageIncomplete;
-                if (!denseCoverageMatchesTarget(try shadowDenseSourceCount(dense_entry), expected)) {
+                if (!denseCoverageMatchesTarget(try denseReplaySourceCount(dense_entry), expected)) {
                     return error.RepairSourceCoverageIncomplete;
                 }
             } else if (dense_entry.managed_direct_field) {
@@ -25910,7 +25910,7 @@ pub const DB = struct {
                 // outcome tuple. Complete snapshot + fenced journal replay is
                 // the proof in that case; a complete tuple strengthens it.
                 if (try denseTargetCountForIndexContext(self.async_context, cfg.name)) |expected| {
-                    if (!denseCoverageMatchesTarget(try shadowDenseSourceCount(dense_entry), expected)) return error.RepairSourceCoverageIncomplete;
+                    if (!denseCoverageMatchesTarget(try denseReplaySourceCount(dense_entry), expected)) return error.RepairSourceCoverageIncomplete;
                 }
             }
         }
@@ -26293,8 +26293,11 @@ pub const DB = struct {
         return estimated_pause_ns <= max_pause_ns;
     }
 
-    fn shadowDenseSourceCount(entry: *const index_manager_mod.IndexManager.DenseIndex) !u64 {
-        if (entry.index.leann) |graph| return graph.shadowSourceCount();
+    /// Count locally materialized source bindings. A committed LEANN graph
+    /// can arrive before those bindings, or lag a fully rebuilt private
+    /// generation. Query visibility still waits for committed graph coverage.
+    fn denseReplaySourceCount(entry: *const index_manager_mod.IndexManager.DenseIndex) !u64 {
+        if (entry.index.leann) |graph| return graph.replaySourceCount();
         return entry.index.stats().active_count;
     }
 
@@ -31419,7 +31422,7 @@ pub const DB = struct {
         receipt: ?OrderedApplyReceipt,
         root_generation: u64,
     ) !void {
-        return repairVerifiedPrimarySnapshotWithKeys(alloc, staged, namespace, receipt, root_generation, null);
+        return repairVerifiedPrimarySnapshotWithKeys(alloc, staged, namespace, receipt, root_generation, null, false);
     }
 
     pub fn repairVerifiedPrimarySnapshotWithKeys(
@@ -31429,14 +31432,18 @@ pub const DB = struct {
         receipt: ?OrderedApplyReceipt,
         root_generation: u64,
         keys: ?@import("native_raft_snapshot_contract.zig").ManagedCutKeys,
+        replicated_leann: bool,
     ) !void {
-        if (comptime storage_engine.enabled) return storage_engine.call("repairVerifiedPrimarySnapshotWithKeys", .{ alloc, staged, namespace, receipt, root_generation, keys });
+        if (comptime storage_engine.enabled) return storage_engine.call("repairVerifiedPrimarySnapshotWithKeys", .{ alloc, staged, namespace, receipt, root_generation, keys, replicated_leann });
         try staged.validatePath(staged.path());
         var options: OpenOptions = .{
             .staged_generation = staged,
             .open_mode = .writer_no_replay,
             .start_optional_runtimes = false,
             .start_index_workers = false,
+            // The same mode must bind the source vectors during repair and
+            // reopen their graph in the serving generation after publication.
+            .index_backends = .{ .leann_replication = replicated_leann },
             .lsm_root_generation = root_generation,
             .identity_namespace = .{
                 .table_id = std.mem.readInt(u64, namespace[0..8], .big),
@@ -31457,6 +31464,18 @@ pub const DB = struct {
         try verify.verifyTransferablePrimarySnapshot(namespace, receipt);
         try verify.core.index_manager.requireRestoreIndexLoads();
         if (verify.core.index_manager.hasRepairUnavailableIndexes()) return error.RestoreIndexAvailabilityIncomplete;
+        for (verify.core.index_manager.dense_indexes.items) |*entry| {
+            const graph = entry.index.leann orelse continue;
+            if (graph.isReplicated() != replicated_leann) return error.RestoreIndexAvailabilityIncomplete;
+            // A fresh graph can consume every committed record before its
+            // local vector IDs are bound. Recheck the restored artifact count
+            // against the reopened bindings, independently of graph position.
+            if (replicated_leann and denseIndexIsArtifactBacked(entry) and densePublicationTargetUsesArtifactCounter(entry)) {
+                const expected = (try loadDenseArtifactTargetCounter(alloc, verify.core.store, entry.config.name)) orelse
+                    return error.RestoreDenseCoverageProofIncomplete;
+                if (try graph.replaySourceCount() != expected) return error.RestoreDenseCoverageProofIncomplete;
+            }
+        }
         try verify.core.index_manager.syncAll(true);
         try verify.core.syncStore(true);
     }
@@ -50703,7 +50722,8 @@ pub const DB = struct {
                 if (status_value.kind == .dense_vector) status_value.doc_count else 0
             else
                 0;
-            const watermark_regressed = watermark_count > entry.index.stats().active_count;
+            const local_source_count = try denseReplaySourceCount(entry);
+            const watermark_regressed = watermark_count > local_source_count;
             if (!artifact_backed and !watermark_regressed and !generation_repair_pending and
                 !physical_migration_required) continue;
 
@@ -50793,7 +50813,7 @@ pub const DB = struct {
                     projection_checkpoint.status == .rebuilding and
                     applied_sequence >= target_sequence and
                     (try denseIndexSourceCoverage(self.async_context, entry)) == .complete and
-                    entry.index.stats().active_count < ((try denseTargetCountForDenseEntryContext(self.async_context, entry, .all_sources)) orelse 0);
+                    local_source_count < ((try denseTargetCountForDenseEntryContext(self.async_context, entry, .all_sources)) orelse 0);
                 if (!needs_fill) {
                     if (persisted_resume) |buf| alloc.free(buf);
                     if (applied_sequence >= target_sequence) clearTargetAdvanceMaintenanceDebt(self.async_context, entry.config.name);
@@ -50867,7 +50887,7 @@ pub const DB = struct {
         for (candidates.items) |*candidate| {
             const dense_index_idx = candidate.dense_index_idx;
             const entry = &self.core.index_manager.dense_indexes.items[dense_index_idx];
-            const active_count = entry.index.stats().active_count;
+            const active_count = try denseReplaySourceCount(entry);
             if (candidate.invalid_generation_error) |last_error| {
                 try generation_repairs.append(alloc, .{
                     .dense_index_idx = dense_index_idx,
@@ -51078,7 +51098,7 @@ pub const DB = struct {
                 },
                 applied_sequence,
             );
-            const repaired = denseCoverageMatchesTarget(entry.index.stats().active_count, target.artifact_target_count) and
+            const repaired = denseCoverageMatchesTarget(try denseReplaySourceCount(entry), target.artifact_target_count) and
                 applied_sequence >= target_sequence;
             if (repaired) {
                 try rebuild_state.clearAllWithIo(self.core.index_manager.checkpointIo());
@@ -51135,7 +51155,7 @@ pub const DB = struct {
                 try self.core.store.put(counter_key, &raw);
                 result.made_progress = true;
             }
-            const active_count = entry.index.stats().active_count;
+            const active_count = try denseReplaySourceCount(entry);
             if (active_count == expected) continue;
             if (active_count < expected) {
                 // A deficit is monotonic and can be filled in place from the
@@ -51276,7 +51296,7 @@ pub const DB = struct {
                 return error.RestoreDenseCounterProofIncomplete;
             const dense = self.core.index_manager.denseIndex(cfg.name) orelse
                 return error.RestoreDenseIndexProofIncomplete;
-            if (!denseCoverageMatchesTarget(dense.index.stats().active_count, expected)) {
+            if (!denseCoverageMatchesTarget(try denseReplaySourceCount(dense), expected)) {
                 return error.RestoreDenseCoverageProofIncomplete;
             }
 
@@ -51370,7 +51390,7 @@ pub const DB = struct {
 
             const artifact_target_count = target_counts.per_target_index.get(dense_index_idx) orelse 0;
             if (artifact_target_count == 0) continue;
-            if (entry.index.stats().active_count != artifact_target_count) continue;
+            if (try denseReplaySourceCount(entry) != artifact_target_count) continue;
 
             const applied_sequence = try self.core.loadAppliedSequence(alloc, entry.config.name);
             const checkpoint = try self.core.loadProjectionCheckpoint(alloc, entry.config.name);
@@ -81845,7 +81865,7 @@ fn canAdvanceFromReplayCoverage(ctx: *AsyncContext, index_ref: index_manager_mod
         );
         return false;
     };
-    const active_count = entry.index.stats().active_count;
+    const active_count = try DB.denseReplaySourceCount(entry);
     if (denseCoverageMatchesTarget(active_count, expected_doc_count)) {
         clearTargetAdvanceStuck(ctx, index_ref.name);
         return true;
@@ -82898,16 +82918,25 @@ fn rebuildDenseIndexSlice(
         .primary => false,
         .artifacts => true,
     };
-    if (!artifacts) return rebuildDenseIndexFromPrimaryVectorsSliceAssumeApplyLocked(ctx, index_name, entry, rebuild_chunk_size, resume_key);
-    var result = try rebuildDenseIndexFromStoredEmbeddingArtifactsSliceAssumeApplyLocked(ctx, index_name, entry, rebuild_chunk_size, resume_key, authored_coverage);
+    var result = if (artifacts)
+        try rebuildDenseIndexFromStoredEmbeddingArtifactsSliceAssumeApplyLocked(ctx, index_name, entry, rebuild_chunk_size, resume_key, authored_coverage)
+    else
+        try rebuildDenseIndexFromPrimaryVectorsSliceAssumeApplyLocked(ctx, index_name, entry, rebuild_chunk_size, resume_key);
     errdefer result.deinit(ctx.alloc);
-    if (source == .restore and densePublicationTargetUsesArtifactCounter(entry)) {
+    if (source == .restore) {
+        if (entry.index.leann) |graph| {
+            if (resume_key != null or !result.complete() or try graph.replaySourceCount() != result.rebuilt)
+                return error.RestoreDenseCoverageProofIncomplete;
+            try graph.requireShadowBindings();
+        }
+    }
+    if (source == .restore and artifacts and densePublicationTargetUsesArtifactCounter(entry)) {
         // Only a complete, unresumed scan of the private generation proves
         // the artifact total. The number of source documents is unrelated
         // for partial external vectors. Check the physical projection before
         // exposing the source count to the replay watermark guard.
         if (resume_key != null or !result.complete() or
-            !denseCoverageMatchesTarget(entry.index.stats().active_count, result.rebuilt))
+            !denseCoverageMatchesTarget(try DB.denseReplaySourceCount(entry), result.rebuilt))
             return error.RestoreDenseCoverageProofIncomplete;
         const current = try DB.loadDenseArtifactTargetCounter(ctx.alloc, ctx.store, index_name);
         if (current == null or current.? != result.rebuilt or

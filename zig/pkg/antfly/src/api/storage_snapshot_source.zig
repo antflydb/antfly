@@ -29,6 +29,8 @@ pub const PrepareRequest = struct {
     projection_store: ?*anyopaque = null,
     expected_applied_index: u64 = 0,
     import_origin: ?[32]u8 = null,
+    /// Local recipient policy. A transferred primary contains no LEANN file.
+    replicated_leann: bool = false,
     raft_bounds: ?struct { start: []const u8, end: []const u8 } = null,
     quepaxa_enrollment: ?struct {
         range_start: []const u8,

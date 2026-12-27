@@ -24281,7 +24281,7 @@ pub const ProvisionedTableWriteSource = struct {
         encoded: []const u8,
     ) !void {
         if (comptime control_only_storage_sources) {
-            return try self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, null, 0, null, false, null);
+            return try self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, null, 0, null, .raft, null);
         }
         return try self.installRaftSnapshotGroupLocalLegacy(alloc, group_id, encoded);
     }
@@ -24296,7 +24296,7 @@ pub const ProvisionedTableWriteSource = struct {
     ) !void {
         if (expected_applied_index == 0) return error.InvalidGroupStateSnapshot;
         if (comptime !control_only_storage_sources) return error.StorageKernelSnapshotUnavailable;
-        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, expected_applied_index, null, false, null);
+        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, expected_applied_index, null, .raft, null);
     }
 
     pub fn installNativeQuePaxaSnapshotGroupLocal(
@@ -24309,7 +24309,7 @@ pub const ProvisionedTableWriteSource = struct {
     ) !void {
         if (expected_applied_index == 0) return error.InvalidGroupStateSnapshot;
         if (comptime !control_only_storage_sources) return error.StorageKernelSnapshotUnavailable;
-        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, expected_applied_index, null, true, null);
+        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, expected_applied_index, null, .quepaxa, null);
     }
 
     pub const QuePaxaSnapshotWitness = struct {
@@ -24328,7 +24328,7 @@ pub const ProvisionedTableWriteSource = struct {
     ) !void {
         if (comptime !control_only_storage_sources) return error.StorageKernelSnapshotUnavailable;
         if (applied_index == 0 or witness.encoded.len == 0 or witness.committed_term == 0) return error.InvalidGroupStateSnapshot;
-        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, applied_index, null, false, witness);
+        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, applied_index, null, .quepaxa, witness);
     }
 
     pub fn installNativeRaftImportGroupLocal(
@@ -24342,7 +24342,8 @@ pub const ProvisionedTableWriteSource = struct {
     ) !void {
         if (comptime !control_only_storage_sources) return error.StorageKernelSnapshotUnavailable;
         if (cut == 0 or std.mem.allEqual(u8, &origin, 0)) return error.InvalidGroupStateSnapshot;
-        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, cut, origin, false, null);
+        // A Raft import is repaired for its new QuePaxa owner.
+        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, cut, origin, .quepaxa, null);
     }
 
     fn installRaftSnapshotGroupLocalLegacy(
@@ -24499,7 +24500,7 @@ pub const ProvisionedTableWriteSource = struct {
         projection_store: ?*anyopaque,
         expected_applied_index: u64,
         import_origin: ?[32]u8,
-        allow_missing_bounds: bool,
+        recipient: enum { raft, quepaxa },
         quepaxa_witness: ?QuePaxaSnapshotWitness,
     ) !void {
         const snapshot_source = self.storage_snapshot_source orelse return error.StorageKernelSnapshotUnavailable;
@@ -24541,7 +24542,7 @@ pub const ProvisionedTableWriteSource = struct {
         const expected_range: shard_state_store.AppliedDataRange = .{ .start = catalog_contract.range.start_key, .end = catalog_contract.range.end_key orelse "" };
         const repaired = if (plaintext) |state| repaired: {
             if (std.mem.eql(u8, state.byte_range.start, expected_range.start) and std.mem.eql(u8, state.byte_range.end, expected_range.end)) break :repaired null;
-            if (!allow_missing_bounds) return error.SnapshotRangeMismatch;
+            if (recipient != .quepaxa or import_origin != null) return error.SnapshotRangeMismatch;
             // Preserve the staged package and its durable claim. The compiled
             // installer independently checks these bounds against the native
             // checkpoint before publishing either image.
@@ -24564,6 +24565,7 @@ pub const ProvisionedTableWriteSource = struct {
             .projection_store = projection_store,
             .expected_applied_index = expected_applied_index,
             .import_origin = import_origin,
+            .replicated_leann = recipient == .quepaxa,
             .raft_bounds = if (raft_transfer) .{ .start = expected_range.start, .end = expected_range.end } else null,
             .quepaxa_enrollment = if (quepaxa_witness) |witness| .{
                 .range_start = expected_range.start,

@@ -318,9 +318,13 @@ fn emitBytes(writer: *std.Io.Writer, hash: *Sha, id: u64, bytes: []const u8) !vo
 /// The caller owns the unpublished destination capability. No source-chosen
 /// path or copied destination identity is accepted by this checkpoint writer.
 pub fn persistInstalledOrigin(alloc: std.mem.Allocator, io: std.Io, root: []const u8, expected: Identity, stream_digest: [32]u8, destination_root: u128) !void {
+    return persistInstalledOriginForRecipient(alloc, io, root, expected, stream_digest, destination_root, false);
+}
+
+pub fn persistInstalledOriginForRecipient(alloc: std.mem.Allocator, io: std.Io, root: []const u8, expected: Identity, stream_digest: [32]u8, destination_root: u128, replicated_leann: bool) !void {
     try expected.validate();
     const source_origin = expected.origin orelse return;
-    const record: InstalledOrigin = .{ .group_id = expected.group_id, .namespace = expected.namespace, .through_index = expected.through_index, .source = source_origin, .stream_digest = stream_digest, .destination_root_incarnation = destination_root };
+    const record: InstalledOrigin = .{ .group_id = expected.group_id, .namespace = expected.namespace, .through_index = expected.through_index, .source = source_origin, .stream_digest = stream_digest, .destination_root_incarnation = destination_root, .replicated_leann = replicated_leann };
     const raw = try record.encode();
     const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ root, installed_origin_file_name });
     defer alloc.free(path);
@@ -700,6 +704,8 @@ test "relational index system native Raft snapshot preserves exact typed primary
         try persistInstalledOrigin(alloc, std.testing.io, target_path, capture.identity, stream_hash, target.root_incarnation);
         try persistInstalledOrigin(alloc, std.testing.io, target_path, capture.identity, stream_hash, target.root_incarnation);
         const installed = (try loadInstalledOrigin(alloc, std.testing.io, target_path, 22, capture.identity.namespace, target.root_incarnation)) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(!installed.replicated_leann);
+        try std.testing.expectError(error.NativeBackupOriginMismatch, persistInstalledOriginForRecipient(alloc, std.testing.io, target_path, capture.identity, stream_hash, target.root_incarnation, true));
         try std.testing.expectEqualDeep(capture.identity.origin.?, installed.source);
         try std.testing.expectEqualSlices(u8, &stream_hash, &installed.stream_digest);
         try std.testing.expectError(error.NativeBackupOriginMismatch, loadInstalledOrigin(alloc, std.testing.io, target_path, 22, capture.identity.namespace, target.root_incarnation + 1));
@@ -760,6 +766,163 @@ test "relational index system native Raft snapshot preserves exact typed primary
     try extract(alloc, std.testing.io, legacy.written(), legacy_path, capture.identity, .none);
     try persistInstalledOrigin(alloc, std.testing.io, legacy_path, capture.identity, @splat(5), 99);
     try std.testing.expect(try loadInstalledOrigin(alloc, std.testing.io, legacy_path, 22, capture.identity.namespace, 99) == null);
+}
+
+test "relational index system native Raft snapshot rebuilds protected LEANN bindings in the receiving voter mode" {
+    const local = @import("antfly_local_sources");
+    const DB = local.storage_db_mod.DB;
+    const adapter = @import("../../storage/server_db_adapter.zig");
+    const receiver = @import("native_snapshot_receiver.zig");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const base = try temp.dir.realPathFileAlloc(io, ".", scratch);
+    try temp.dir.writeFile(io, .{ .sub_path = "voter.json", .data =
+        \\{"active":"voter","keys":[{"id":"voter","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    var ring = local.common_secret_keyring.Keyring{ .io = io, .alloc = a, .path = try temp.dir.realPathFileAlloc(io, "voter.json", scratch) };
+    const transfer: receiver.Managed = .{
+        .source = .{
+            .primary = .{ .io = io, .provider = ring.provider(), .owner = "source-current", .index_format = .graph },
+            .change_journal = .{ .io = io, .provider = ring.provider(), .owner = "source-journal" },
+        },
+        .destination = .{
+            .primary = .{ .io = io, .provider = ring.provider(), .owner = "destination-current", .index_format = .graph },
+            .change_journal = .{ .io = io, .provider = ring.provider(), .owner = "destination-journal" },
+        },
+        .activated_protocol = protocol.native_managed_snapshot_protocol_version,
+    };
+    var opts = local.storage_db_mod.OpenOptions{
+        .identity_namespace = .{ .table_id = 21, .shard_id = 22, .range_id = 23 },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+        .start_independent_maintenance = false,
+        .index_backends = .{ .leann_replication = true },
+        .primary_backend = .{ .lsm = .{ .directory_key = transfer.source.?.primary } },
+        .change_journal_directory_key = transfer.source.?.change_journal,
+    };
+    var source = try DB.open(a, try std.fs.path.join(scratch, &.{ base, "source" }), opts);
+    defer source.close();
+    // A cluster owner binds its namespace at admission. External vector
+    // writes alone do not create an ordinary document ordinal directory.
+    try local.storage_db_doc_identity.writeNamespaceToStore(source.core.store, source.core.identity_namespace);
+    try source.setSchemaJson(a, "{}");
+    try source.addIndex(.{ .name = "profiles", .kind = .dense_vector, .config_json =
+        \\{"field":"embedding","dims":4,"metric":"l2_squared","external":true,"embedding_name":"profiles","algorithm":"leann","leann":{"max_degree":8}}
+    });
+    const count = 300;
+    const writes = try scratch.alloc(local.storage_db_types.BatchWrite, count);
+    for (writes, 0..) |*row, i| {
+        row.* = .{
+            .key = try std.fmt.allocPrint(scratch, "private-profile-{d:0>3}", .{i}),
+            .value = try std.fmt.allocPrint(scratch, "{{\"_embeddings\":{{\"profiles\":[1,2,3,{d}]}}}}", .{i}),
+        };
+    }
+    var position: u64 = 0;
+    // Cross the graph threshold, then commit the remaining exact buffer.
+    for ([_][]const local.storage_db_types.BatchWrite{ writes[0..256], writes[256..] }) |page| {
+        position += 1;
+        try adapter.applyOrdered(&source, .{ .timestamp_ns = position, .writes = page, .sync_level = .write }, .{ .term = 1, .index = position });
+        try source.runUntilIdle();
+        for (0..32) |_| {
+            const proposals = try source.planLeannRecords(a);
+            defer @TypeOf(source.core.index_manager.*).freeLeannProposals(a, proposals);
+            if (proposals.len == 0) break;
+            for (proposals) |proposal| for (proposal.records) |record| {
+                position += 1;
+                try adapter.applyOrdered(&source, .{ .leann_record = .{ .index_name = proposal.index_name, .record = record } }, .{ .term = 1, .index = position });
+            };
+        } else return error.TestGraphDidNotSettle;
+    }
+    const original = source.core.index_manager.denseIndex("profiles").?.index.leann.?;
+    try std.testing.expectEqual(@as(u64, count), original.liveCount());
+    try std.testing.expect(original.graphCovers(original.coverageTarget().?));
+    var capture = try adapter.captureSnapshot(&source, 22, position);
+    defer capture.deinit();
+    capture.activated_protocol = transfer.activated_protocol;
+    var stream = std.Io.Writer.Allocating.init(a);
+    defer stream.deinit();
+    const receipt = try capture.writeWithReceipt(&stream.writer, .none);
+    try std.testing.expect(std.mem.indexOf(u8, stream.written(), "private-profile-") == null);
+    try std.testing.expectEqualDeep(receipt.identity, try identity(stream.written()));
+    try adapter.verifySnapshot(&source, receipt.identity);
+    opts.primary_backend.lsm.directory_key = transfer.destination.primary;
+    opts.change_journal_directory_key = transfer.destination.change_journal;
+    opts.open_mode = .writer_no_replay;
+    opts.lsm_root_generation = 3;
+    for ([_]bool{ true, false }) |replicated| {
+        const path = try std.fs.path.join(scratch, &.{ base, if (replicated) "quepaxa" else "raft" });
+        const range = source.getRange();
+        const expected: receiver.Receipt = .{
+            .namespace = receipt.identity.namespace,
+            .group_id = 22,
+            .applied_index = position,
+            .range_start = range.start,
+            .range_end = range.end,
+            .root_generation = 3,
+            .replicated_leann = replicated,
+        };
+        {
+            var preparation = try receiver.beginPreparation(a, io, path, transfer);
+            defer preparation.deinit();
+            var staged = try preparation.beginStaging();
+            defer staged.deinit();
+            {
+                var verified = try receiver.prepare(a, io, stream.written(), expected, &preparation, &staged, transfer, .none);
+                defer verified.close();
+                try adapter.verifySnapshot(&verified, receipt.identity);
+            }
+            try staged.seal();
+            var exclusive = try preparation.promote();
+            defer exclusive.deinit();
+            try std.testing.expectEqual(.durable, try staged.publish());
+        }
+        opts.index_backends.leann_replication = replicated;
+        for (0..2) |restart| {
+            var voter = try DB.open(a, path, opts);
+            defer voter.close();
+            const index = voter.core.index_manager.denseIndex("profiles").?.index;
+            const graph = index.leann.?;
+            try std.testing.expectEqual(replicated, graph.isReplicated());
+            try std.testing.expectEqual(@as(u64, count), try graph.replaySourceCount());
+            try std.testing.expectEqual(@as(u64, count), graph.liveCount());
+            try std.testing.expect(!graph.waitingForBindings());
+            if (replicated) {
+                try std.testing.expectEqual(original.appliedRaftIndex(), graph.appliedRaftIndex());
+                try std.testing.expect(graph.graphCovers(graph.coverageTarget().?));
+            }
+            var hits = try index.searchWithRequest(.{ .query = &.{ 1, 2, 3, 299 }, .k = 1 });
+            defer hits.deinit();
+            try std.testing.expectEqual(@as(usize, 1), hits.items.items.len);
+            const document = (try voter.core.index_manager.lookupDenseDocKey(voter.core.store, "profiles", hits.items.items[0].vector_id)) orelse return error.TestMissingLocalBinding;
+            defer a.free(document);
+            try std.testing.expectEqualStrings(writes[count - 1].key, document);
+            if (replicated and restart == 0) {
+                // Reconstruct the graph from the committed record lane alone,
+                // as on an interrupted follower with a current sidecar and
+                // no local bindings. No worker or planner runs in this test.
+                const state = graph.replicated.?;
+                var prior = state.*;
+                state.* = try @TypeOf(prior).init(prior.alloc, prior.opts);
+                state.loader = prior.loader;
+                prior.deinit();
+                try voter.core.index_manager.drainLeannRecords(voter.core.store);
+                try std.testing.expectEqual(@as(u64, count), graph.liveCount());
+                try std.testing.expectEqual(@as(u64, 0), try graph.replaySourceCount());
+                try std.testing.expect(graph.waitingForBindings());
+                try std.testing.expect(try voter.denseArtifactRebuildMaintenanceNeeded(a));
+                try std.testing.expect(try voter.runDenseArtifactRebuildMaintenanceWithProgress(a, null, null));
+                try std.testing.expect(!try voter.denseArtifactRebuildMaintenanceNeeded(a));
+                try std.testing.expect(graph.graphCovers(graph.coverageTarget().?));
+                try std.testing.expectEqual(@as(u64, count), try graph.replaySourceCount());
+                try voter.core.index_manager.syncAll(true);
+            }
+        }
+    }
 }
 
 test "relational index system native Raft snapshot transfers the frozen archive under the staged primary" {
@@ -865,7 +1028,7 @@ fn exerciseFrozenTransfer(mode: enum { plaintext, managed, enroll, portable }) !
         var preparation = try receiver.beginPreparation(a, io, target_path, transfer);
         defer preparation.deinit();
         const range = source.getRange();
-        const expected: receiver.Receipt = .{ .namespace = receipt.identity.namespace, .group_id = 22, .applied_index = 10, .range_start = range.start, .range_end = range.end, .root_generation = 3 };
+        const expected: receiver.Receipt = .{ .namespace = receipt.identity.namespace, .group_id = 22, .applied_index = 10, .range_start = range.start, .range_end = range.end, .root_generation = 3, .replicated_leann = mode == .enroll };
         var invalid = expected;
         invalid.range_start = "unrelated-range";
         {
@@ -894,6 +1057,9 @@ fn exerciseFrozenTransfer(mode: enum { plaintext, managed, enroll, portable }) !
             defer verified.close();
             const origin = (try loadInstalledOrigin(a, io, staged.path(), expected.group_id, expected.namespace, verified.root_incarnation)).?;
             try std.testing.expectEqual(expected.applied_index, origin.through_index);
+            try std.testing.expectEqual(expected.replicated_leann, origin.replicated_leann);
+            try persistInstalledOriginForRecipient(a, io, staged.path(), receipt.identity, receipt.footer_digest, verified.root_incarnation, expected.replicated_leann);
+            try std.testing.expectError(error.NativeBackupOriginMismatch, persistInstalledOriginForRecipient(a, io, staged.path(), receipt.identity, receipt.footer_digest, verified.root_incarnation, !expected.replicated_leann));
         }
         try staged.seal();
         var exclusive = try preparation.promote();
@@ -902,6 +1068,7 @@ fn exerciseFrozenTransfer(mode: enum { plaintext, managed, enroll, portable }) !
         read_opts.primary_backend.lsm.directory_key = transfer.destination.primary;
         read_opts.frozen_directory_key = transfer.destination.frozen;
         read_opts.change_journal_directory_key = transfer.destination.change_journal;
+        read_opts.index_backends.leann_replication = expected.replicated_leann;
         if (mode == .enroll) {
             const journal_key = try std.fs.path.join(scratch, &.{ target_path, "change_journal", "directory.key" });
             try std.Io.Dir.cwd().access(io, journal_key, .{});
@@ -941,6 +1108,7 @@ fn exerciseFrozenTransfer(mode: enum { plaintext, managed, enroll, portable }) !
         old.primary_backend.lsm.directory_key.?.provider = source_ring.provider();
         try std.testing.expectError(error.CorruptInput, DB.open(a, target_path, old));
         var follower_opts = opts;
+        follower_opts.index_backends.leann_replication = read_opts.index_backends.leann_replication;
         follower_opts.primary_backend.lsm.directory_key = transfer.destination.primary;
         follower_opts.frozen_directory_key = transfer.destination.frozen;
         follower_opts.change_journal_directory_key = transfer.destination.change_journal;

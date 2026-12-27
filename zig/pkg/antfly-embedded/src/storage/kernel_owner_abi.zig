@@ -96,7 +96,9 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 154 combines the source work authority and initial child retirement inspection with encrypted native progress.
 // Version 155 adds cache occupancy, serving WAL ownership, per-slice
 // demand, pressure and allocation origins to storage memory telemetry.
-pub const abi_version: u32 = 155;
+// Version 156 prevents older snapshot receivers from silently ignoring the
+// recipient's choice of replicated LEANN storage.
+pub const abi_version: u32 = 156;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -2449,7 +2451,8 @@ pub const NativePrimaryBackupArtifact = extern struct {
 
 pub const SnapshotPrepareRequest = extern struct {
     version: u32 = abi_version,
-    _reserved0: u32 = 0,
+    /// Formerly reserved. Zero retains the local Raft projection layout.
+    replicated_leann: u32 = 0,
     path: BorrowedBytes = .{},
     table_name: BorrowedBytes = .{},
     group_id: u64 = 0,

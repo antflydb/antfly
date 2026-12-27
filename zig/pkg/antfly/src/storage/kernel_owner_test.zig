@@ -4393,6 +4393,11 @@ test "opaque protected Raft snapshot authenticates the cut and rekeys the cold r
         try std.testing.expect(rejected == null);
         try std.testing.expect((try target.latestBatch(8181)) == null);
         request.range_end = .{};
+        request.replicated_leann = 1;
+        try std.testing.expectEqual(abi.Status.invalid_argument, abi.antfly_storage_snapshot_prepare(&request, &rejected));
+        try std.testing.expect(rejected == null);
+        try std.testing.expect((try target.latestBatch(8181)) == null);
+        request.replicated_leann = 0;
         bytes[bytes.len / 2] ^= 1;
         try std.testing.expect(abi.antfly_storage_snapshot_prepare(&request, &rejected) != .ok);
         try std.testing.expect(rejected == null);
@@ -4464,6 +4469,7 @@ test "opaque protected QuePaxa enrollment verifies the cut and publishes indepen
     var recipient = table;
     recipient.context = target_context.handle;
     recipient.path = .fromSlice(target_path);
+    recipient.replicated_leann = 1;
     var owner = try client.Owner.open(recipient);
     defer owner.deinit();
     var found = try owner.lookupJson("docs", "{\"key\":\"a\"}");

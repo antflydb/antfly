@@ -4305,6 +4305,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr));
         if (self.raft_directory_keys != (request.raft_bounds != null)) return error.LsmDirectoryKeyRequired;
         const encoded: abi.SnapshotPrepareRequest = .{
+            .replicated_leann = @intFromBool(request.replicated_leann),
             .raft_context = if (self.raft_directory_keys) (try self.storageContextHandle()) orelse return error.StorageKernelOwnerUnavailable else null,
             .range_start = if (request.raft_bounds) |bounds| .fromSlice(bounds.start) else .{},
             .range_end = if (request.raft_bounds) |bounds| .fromSlice(bounds.end) else .{},

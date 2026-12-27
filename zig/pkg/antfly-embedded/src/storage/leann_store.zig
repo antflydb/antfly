@@ -539,10 +539,10 @@ pub const LeannStore = struct {
         };
     }
 
-    /// A private shadow cannot propose records until it is installed.
-    /// Measure source replay here only. Search and projection certification
-    /// still require the committed graph and fully settled replay debt.
-    pub fn shadowSourceCount(self: *LeannStore) !u64 {
+    /// Snapshot repair and ordinary replay prove local bindings, independently
+    /// of the committed graph. The graph can arrive ahead of local replay on
+    /// a new voter, or lag the private bindings of an unpublished generation.
+    pub fn replaySourceCount(self: *LeannStore) !u64 {
         self.lock.lockSharedUncancelable(self.io);
         defer self.lock.unlockShared(self.io);
         const state = self.replicated orelse return self.statsLocked().live;
@@ -3178,7 +3178,7 @@ test "replicated LEANN shadow retains exact bindings across restart before graph
         defer candidate.deinit();
         try addAll(a, candidate, &data, 8, 0, 1);
         try candidate.requireShadowBindings();
-        try testing.expectEqual(@as(u64, 1), try candidate.shadowSourceCount());
+        try testing.expectEqual(@as(u64, 1), try candidate.replaySourceCount());
         try testing.expectEqual(@as(u64, 0), candidate.liveCount());
         const state = candidate.replicated.?;
         const reverse = state.key_of.getPtr(0).?;
@@ -3192,7 +3192,7 @@ test "replicated LEANN shadow retains exact bindings across restart before graph
     defer active.deinit();
     active.setLoader(loader.loader());
     try active.requireShadowBindings();
-    try testing.expectEqual(@as(u64, 1), try active.shadowSourceCount());
+    try testing.expectEqual(@as(u64, 1), try active.replaySourceCount());
     try testing.expectEqual(@as(u64, 0), active.liveCount());
     try testing.expect(!try active.tryValidateProjection(seal, 1));
     var record = (try active.planRecord(a)).?;
@@ -3348,7 +3348,7 @@ test "encrypted leann shadow staging binds the final source fence and remains pr
         const reopened = try LeannStore.open(a, io, root, opts);
         defer reopened.deinit();
         try testing.expectEqualDeep(seal, reopened.replaySeal().*.?);
-        try testing.expectEqual(@as(u64, 2), try reopened.shadowSourceCount());
+        try testing.expectEqual(@as(u64, 2), try reopened.replaySourceCount());
     }
 }
 

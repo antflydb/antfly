@@ -10351,6 +10351,11 @@ const NativeSnapshotProjection = union(enum) {
 
 fn prepareNativeStorageSnapshotWithContext(request: *const kernel_owner_abi.SnapshotPrepareRequest, state: shard_state_store.GroupStateSnapshotStream, projection: NativeSnapshotProjection, managed: ?snapshot_receiver.Managed, origin: ?[32]u8) !*StorageSnapshot {
     const alloc = std.heap.c_allocator;
+    if (request.replicated_leann > 1 or (request.raft_context != null and request.replicated_leann != 0)) return error.InvalidArgument;
+    // Enrollment and imports explicitly install on QuePaxa, including when
+    // called directly through the kernel. Ordinary installs carry the target
+    // selected by the local state machine, independently of donor format.
+    const replicated_leann = projection == .quepaxa_enrollment or origin != null or request.replicated_leann != 0;
     var namespace: [24]u8 = undefined;
     antfly.capi_dependencies.storage_db_doc_identity.encodeNamespace(&namespace, .{
         .table_id = request.identity_table_id,
@@ -10390,6 +10395,7 @@ fn prepareNativeStorageSnapshotWithContext(request: *const kernel_owner_abi.Snap
             .range_start = state.byte_range.start,
             .range_end = state.byte_range.end,
             .root_generation = request.lsm_root_generation,
+            .replicated_leann = replicated_leann,
         }, &preparation, &staged, managed, .none);
         defer db.close();
         if (origin) |approved| {
