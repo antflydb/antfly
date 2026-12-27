@@ -7466,6 +7466,27 @@ def test_clustered_managed_relational_range_reads(
                 prepare=True,
             ).fetchall()
 
+        def protected_percentile():
+            # The ordering expression and filter require independent grants.
+            return reads.execute(
+                "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY "
+                "CASE WHEN r.notes = %s THEN r.visits ELSE 0 END) "
+                "FILTER (WHERE l.notes = %s) " + joined,
+                (rows[0][2], label_marker),
+                prepare=True,
+            ).fetchone()
+
+        def mixed_percentiles():
+            return reads.execute(
+                "SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY "
+                "CASE WHEN l.notes = %s THEN n.score ELSE 1 END DESC), "
+                "mode() WITHIN GROUP (ORDER BY n.score) "
+                "FILTER (WHERE l.notes IS NOT NULL) FROM range_native n "
+                "JOIN range_labels l ON n.id = l._id",
+                (label_marker,),
+                prepare=True,
+            ).fetchone()
+
         def protected_ordered_text():
             # Both output IDs are public. One private column determines
             # their order and the other selects the delimiter for each row.
@@ -8160,7 +8181,9 @@ def test_clustered_managed_relational_range_reads(
             assert protected_rank() == [(rows[0][0],)]
             assert protected_cosine() == [(1.0,), (-1.0,), (-1.0,)]
             assert protected_ordered_text() == ("z-upper/0-lower",)
+            assert protected_percentile() == (3.0,)
             assert read_mixed(mixed_ordered_scores) == ([11, 9],)
+            assert read_mixed(mixed_percentiles) == (9, 9)
             assert protected_text_part() == [
                 ("second",),
                 ("first-second",),
@@ -8410,6 +8433,7 @@ def test_clustered_managed_relational_range_reads(
             protected_rank,
             protected_cosine,
             protected_ordered_text,
+            protected_percentile,
             protected_text_part,
             protected_text_slice,
             protected_padding,
@@ -8454,6 +8478,7 @@ def test_clustered_managed_relational_range_reads(
             ordered_predicate,
             mixed_predicate_order,
             mixed_ordered_scores,
+            mixed_percentiles,
             shadowed_order,
             distinct_count,
             ambiguous_key,
@@ -8548,6 +8573,7 @@ def test_clustered_managed_relational_range_reads(
             protected_rank,
             protected_cosine,
             protected_ordered_text,
+            protected_percentile,
             protected_text_part,
             protected_text_slice,
             protected_padding,
@@ -8592,6 +8618,7 @@ def test_clustered_managed_relational_range_reads(
             ordered_predicate,
             mixed_predicate_order,
             mixed_ordered_scores,
+            mixed_percentiles,
             shadowed_order,
             distinct_count,
             ambiguous_key,
@@ -9377,6 +9404,7 @@ def test_clustered_managed_relational_range_reads(
             protected_rank,
             protected_cosine,
             protected_ordered_text,
+            protected_percentile,
             protected_text_part,
             protected_text_slice,
             protected_padding,
@@ -9420,6 +9448,7 @@ def test_clustered_managed_relational_range_reads(
                 query()
         assert read_after_election(mixed_predicate_order) == [(11,), (9,)]
         assert read_after_election(mixed_ordered_scores) == ([11, 9],)
+        assert read_after_election(mixed_percentiles) == (9, 9)
         assert shadowed_order() == [(9,), (15,), (13,), (42,)]
         assert read_after_election(mixed_boolean_filter) == [(9,)]
         assert branch_residual() == [("0-lower",), ("z-upper",)]

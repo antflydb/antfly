@@ -326,13 +326,24 @@ const ScalarInputs = struct {
                 if (!allow_aggregate) return error.Forbidden;
                 if (call.star) {
                     if (call.distinct or call.within_group != null or call.args.len != 0 or !std.mem.eql(u8, call.name, "count")) return error.Forbidden;
+                } else if (call.within_group != null and !call.within_group.?.ordinary) {
+                    // Ordered-set arguments end with exactly one row-owned
+                    // sort key. The binder evaluates percentile fractions
+                    // against grouped keys, but both need the same grant walk.
+                    if (call.distinct or call.within_group.?.orders.len != 1) return error.Forbidden;
+                    if (std.mem.eql(u8, call.name, "mode")) {
+                        if (call.args.len != 1) return error.Forbidden;
+                    } else {
+                        if (call.args.len != 2 or (!std.mem.eql(u8, call.name, "percentile_cont") and
+                            !std.mem.eql(u8, call.name, "percentile_disc"))) return error.Forbidden;
+                    }
                 } else {
                     // Ordinary aggregate ORDER BY expressions are trailing
                     // arguments in the scalar IR. Count them separately when
                     // checking arity, then bind all of them along with the
                     // value, any delimiter and the independent FILTER.
                     const ordered = if (call.within_group) |clause| blk: {
-                        if (!clause.ordinary or clause.orders.len == 0) return error.Forbidden;
+                        if (clause.orders.len == 0) return error.Forbidden;
                         break :blk clause.orders.len;
                     } else 0;
                     if (ordered >= call.args.len) return error.Forbidden;
@@ -345,8 +356,8 @@ const ScalarInputs = struct {
                             if (std.mem.eql(u8, call.name, name)) break;
                         } else return error.Forbidden;
                     }
-                    for (call.args) |arg| try visit(inputs, arg, false, depth - 1);
                 }
+                for (call.args) |arg| try visit(inputs, arg, false, depth - 1);
                 if (call.filter) |filter| try visit(inputs, filter, false, depth - 1);
             },
         }
@@ -2422,5 +2433,60 @@ test "managed ordered aggregates reject malformed order metadata and nested aggr
     expr.call.name = "lower";
     expr.call.within_group = &ordinary;
     expr.call.args = &.{&value};
+    try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(null, &expr));
+}
+
+test "managed ordered sets inherit fraction, sort key and filter dependencies" {
+    const a = std.testing.allocator;
+    var compiled = try local.sql_compiler.compile(a, "SELECT percentile_cont(r.fraction) WITHIN GROUP (ORDER BY l.rank_key DESC) " ++
+        "FILTER (WHERE r.visible IS NOT NULL), percentile_disc(0.5) WITHIN GROUP (ORDER BY l.rank_key), " ++
+        "mode() WITHIN GROUP (ORDER BY l.rank_key) FROM records r JOIN labels l ON r.id = l.id GROUP BY r.fraction", .{});
+    defer compiled.deinit();
+    var adapter: Adapter = undefined;
+    try std.testing.expect(configureJoinedRead(&adapter, compiled.statement));
+    for (adapter.managed_plaintext_projections, 0..) |column, i| {
+        const expr = column.expression.?;
+        try std.testing.expect(directAggregate(expr));
+        for ([_][]const u8{ "records", "labels" }, 0..) |table, side| {
+            var selected: PrivateColumns = .empty;
+            const inputs: ScalarInputs = .{
+                .source = adapter.managed_join,
+                .target = .{ .table = table },
+                .names = &.{ "fraction", "rank_key", "visible", "id" },
+                .selected = &selected,
+            };
+            try ScalarInputs.visitProjection(inputs, expr);
+            try std.testing.expectEqual(side == 0 and i == 0, selected.isSet(0));
+            try std.testing.expectEqual(side == 1, selected.isSet(1));
+            try std.testing.expectEqual(side == 0 and i == 0, selected.isSet(2));
+            try std.testing.expect(!selected.isSet(3));
+        }
+    }
+}
+
+test "managed ordered sets reject malformed clauses and nested aggregates" {
+    const Scalar = local.sql_ast.Scalar;
+    const key: Scalar = .{ .column = "private_key" };
+    const fraction: Scalar = .{ .literal = .{ .integer = 1 } };
+    const nested: Scalar = .{ .call = .{ .name = "min", .args = &.{&key} } };
+    const clause: Scalar.WithinGroup = .{ .orders = &.{.{}} };
+    var expr: Scalar = .{ .call = .{ .name = "percentile_disc", .args = &.{ &fraction, &key }, .within_group = &clause } };
+    try ScalarInputs.visitProjection(null, &expr);
+    try std.testing.expectError(error.Forbidden, ScalarInputs.visit(null, &expr, false, 32));
+    expr.call.distinct = true;
+    try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(null, &expr));
+    expr.call.distinct = false;
+    expr.call.within_group = &.{ .orders = &.{ .{}, .{} } };
+    try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(null, &expr));
+    expr.call.within_group = &clause;
+    expr.call.args = &.{ &nested, &key };
+    try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(null, &expr));
+    expr.call.args = &.{ &fraction, &nested };
+    try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(null, &expr));
+    expr.call.args = &.{&key};
+    try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(null, &expr));
+    expr.call.name = "mode";
+    try ScalarInputs.visitProjection(null, &expr);
+    expr.call.args = &.{ &fraction, &key };
     try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(null, &expr));
 }
