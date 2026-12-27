@@ -4055,8 +4055,10 @@ def _strict_tls_enrollment_cluster(tmp_path, resources):
             )
             _write_private_json(self.config_path, config)
 
+            self.owner_tls_ca_file = ca
             control_ports, metadata_ports, data_ports, api_ports = [
-                self.port_reservations.reserve_many(3) for _ in range(4)
+                self.port_reservations.reserve_many(count)
+                for count in (3, 3, len(self.data_raft_ports), len(self.data_ports))
             ]
             self.meta_control_urls = [
                 f"https://localhost:{port}" for port in control_ports
@@ -9537,6 +9539,31 @@ def test_clustered_managed_relational_range_reads(
                 check_mixed_outer(extra_keys)
                 assert full_residual() == expected_full
                 assert wide_outer() == expected_outer
+
+                def wide_ordered():
+                    return reads.execute(
+                        "SELECT r._id, l._id FROM range_records r LEFT JOIN range_labels l "
+                        "ON r.notes = l.notes WHERE r.visits < 0 "
+                        "ORDER BY l.notes DESC NULLS LAST, r.visits DESC LIMIT 3",
+                        prepare=True,
+                    ).fetchall()
+
+                # The big-endian index orders matched keys. In sparse runs the
+                # sole match precedes the NULLs, whose visits start at -1, -2.
+                last = load_rows - 1
+                expected_top = (
+                    [
+                        (load_key(i), load_key(i, other))
+                        for i in (last, last - 1, last - 2)
+                    ]
+                    if dense_join
+                    else [
+                        (load_key(last), load_key(last, other)),
+                        (load_key(0), None),
+                        (load_key(1), None),
+                    ]
+                )
+                assert wide_ordered() == expected_top
                 # Observe the private query directory while the server owns
                 # the unlinked files. A clean directory afterward is also
                 # possible when execution stays entirely in memory.
@@ -9641,6 +9668,8 @@ def test_clustered_managed_relational_range_reads(
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     wide_outer()
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    wide_ordered()
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     mixed_outer()
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     wide_groups()
@@ -9742,6 +9771,7 @@ def test_clustered_managed_relational_range_reads(
         )
         if wide_join:
             assert wide_outer() == expected_outer
+            assert read_after_election(wide_ordered) == expected_top
             assert sorted(wide_groups()) == expected_groups
             assert wide_partition() == expected_partition
             assert wide_conditional() == expected_conditional
@@ -9821,6 +9851,8 @@ def test_clustered_managed_relational_range_reads(
                 wide_partition()
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 wide_conditional()
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                wide_ordered()
         for query in (grouped_predicate, distinct_predicate, ordered_predicate):
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 query()
