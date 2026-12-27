@@ -86,6 +86,11 @@ pub const Planner = struct {
     slots: []const Slot = &.{},
     cursor: usize = 0,
     mismatches: usize = 0,
+    /// Record a forward again after a replay that missed any place. A
+    /// backend that relaunches recordings needs every place to hit: one
+    /// that missed (a split attention's scratch after its KV grew) leaves
+    /// each later replay of the layout unrelaunchable.
+    relayout_on_miss: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, slot_alignment: usize) Planner {
         std.debug.assert(std.math.isPowerOfTwo(slot_alignment));
@@ -195,8 +200,8 @@ pub const Planner = struct {
             .idle => {},
             .recording => if (keep) self.plan() catch {},
             // A forward that no longer allocates like its recording gets a
-            // fresh one next time.
-            .replaying => if (self.mismatches * 4 > self.slots.len) {
+            // fresh one next time; with `relayout_on_miss`, after one miss.
+            .replaying => if (self.mismatches != 0 and (self.relayout_on_miss or self.mismatches * 4 > self.slots.len)) {
                 if (self.layouts.fetchRemove(self.key)) |entry| entry.value.deinit(self.allocator);
             },
         }
@@ -429,4 +434,31 @@ test "layout planner restores a checkpoint taken mid forward" {
     try std.testing.expect(planner.release(second));
     planner.end(true);
     try std.testing.expect(!planner.busy());
+}
+
+test "layout planner records a forward again after one missed place when asked to" {
+    for ([_]bool{ false, true }) |strict| {
+        var planner = Planner.init(std.testing.allocator, 256);
+        defer planner.deinit();
+        planner.relayout_on_miss = strict;
+        var owner: TestOwner = .{ .base = 1 << 40 };
+        const sizes = [_]usize{ 1024, 2048, 4096, 1024, 512 };
+        planner.begin(5, &owner);
+        for (sizes, 0..) |size, i| {
+            const address: u64 = 0x2000_0000 + i * 0x10_0000;
+            planner.record(address, size, 256);
+            try std.testing.expect(!planner.release(address));
+        }
+        planner.end(true);
+        try std.testing.expect(planner.hasLayout(5));
+        // One allocation grew (a scratch sized by a longer KV): one miss
+        // among five places.
+        planner.begin(5, &owner);
+        for (sizes, 0..) |size, i| {
+            const placed = planner.place(if (i == 2) size * 2 else size, 256);
+            if (placed) |address| try std.testing.expect(planner.release(address));
+        }
+        planner.end(true);
+        try std.testing.expectEqual(!strict, planner.hasLayout(5));
+    }
 }

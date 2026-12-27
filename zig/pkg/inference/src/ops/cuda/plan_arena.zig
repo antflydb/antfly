@@ -87,7 +87,11 @@ pub fn beginForward(ctx: *anyopaque, key: u64) bool {
     const state = &self.plan_arena;
     platform.sync.lockYielding(&state.lock);
     defer state.lock.unlock();
-    if (state.planner == null) state.planner = .init(self.allocator, buffer_mod.DeviceBuffer.allocation_alignment);
+    if (state.planner == null) {
+        state.planner = .init(self.allocator, buffer_mod.DeviceBuffer.allocation_alignment);
+        // Its layouts back relaunched CUDA graphs (`plan_frame.zig`).
+        state.planner.?.relayout_on_miss = true;
+    }
     const planner = &state.planner.?;
     planner.begin(key, Owner{ .self = self });
     if (planner.idle() and planner.hasLayout(key)) noteIdle(planner, key);
