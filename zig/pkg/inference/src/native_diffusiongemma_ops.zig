@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `diffusiongemma-ops <model dir> <prompt> [--backend cuda] [--seed N]
+//! `diffusiongemma-ops <model dir> <prompt | @file> [--backend cuda] [--seed N]
 //! [--repeat N] [--full-generate] [--max-tokens N]`: loads one
 //! DiffusionGemma checkpoint on the resident BF16 text path the server
 //! takes, then runs the same raw prompt (no chat template, no BOS) through
@@ -119,7 +119,10 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         return error.InvalidArguments;
     }
     const dir = args[0];
-    const prompt_text = args[1];
+    // `@path` reads the prompt from a file (long prompts exceed one argument).
+    const prompt_file = if (std.mem.startsWith(u8, args[1], "@")) try std.Io.Dir.cwd().readFileAlloc(io, args[1][1..], allocator, .limited(16 * 1024 * 1024)) else null;
+    defer if (prompt_file) |text| allocator.free(text);
+    const prompt_text = prompt_file orelse args[1];
     var backend: Backend = .cuda;
     var max_tokens: usize = block_diffusion.canvas_length;
     var seed: u64 = 17;
@@ -155,7 +158,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     // Raw prompt text, no chat template, no BOS: a correctness/perf harness,
     // not a chat CLI, and it keeps both paths' prompt ids trivially
     // identical without pulling in manifest/chat-template machinery.
-    const encoding = diffusion_media.PromptEncoding{ .limit = 8192, .add_bos = false, .bos = "" };
+    const encoding = diffusion_media.PromptEncoding{ .limit = 131072, .add_bos = false, .bos = "" };
     const prompt_ids = try encoding.tokens(allocator, tokenizer, prompt_text);
     defer allocator.free(prompt_ids);
     if (prompt_ids.len == 0) return error.EmptyPrompt;
