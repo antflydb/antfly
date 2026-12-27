@@ -56,7 +56,7 @@ const Source = struct {
         return .{ .term = 1, .required_version = required, .metadata_incarnation = active.incarnation, .protected_member_count = active.member_count, .protected_membership_fingerprint = active.membership_fingerprint };
     }
     pub fn validateTableTopologyProtocolReadinessWithContext(_: *@This(), _: Context, _: @import("../../../metadata/service.zig").TableTopologyProtocolReadiness) !void {}
-    pub fn proposeTopologyActivationWithReceipt(self: *@This(), bytes: []const u8, _: @import("../../../metadata/service.zig").TableTopologyProtocolReadiness) !u64 {
+    pub fn proposeTopologyActivationWithContext(self: *@This(), bytes: []const u8, _: @import("../../../metadata/service.zig").TableTopologyProtocolReadiness, _: Context) !u64 {
         try self.apply(a, .{ .activate_topology_protocol = bytes });
         return self.index;
     }

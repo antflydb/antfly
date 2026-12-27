@@ -555,6 +555,10 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
     const selector = public_server.cfg.prepared_transaction_leadership.?;
     const capture = selector.vtable.capture_metadata.?;
     const scheduled = try capture(selector.ptr, group, .{});
+    var enrollment: @import("managed_table_coordinator.zig").Sweep = .{};
+    enrollment.assign(try first.acquireCatalogWork(.{}));
+    enrollment.after_table = 42;
+    var stop_enrollment = std.atomic.Value(bool).init(false);
     const actor: locks.prepared.Actor = .{ .session_user = .bootstrap, .credential = "" };
     const probe: @import("../system_catalog/server_call.zig").Call = .{ .sql_lock_read = .{
         .incarnation = @splat(0),
@@ -622,11 +626,36 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
         .retired_slot_name = "old",
         .retired_publication_name = "old",
     };
-    for ([_]@TypeOf(scheduled){ scheduled, restored.replicated }) |stale| {
+    // Even a fresh capability probe cannot renew a paused enrollment's
+    // assignment. Check both the setup read and the activation append.
+    const protocol = @import("topology_protocol.zig");
+    const readiness = try first.ensureTableTopologyProtocolReadyWithContext(.{}, protocol.sql_notifications_version);
+    const activation = try std.json.Stringify.valueAlloc(a, protocol.Activation{
+        .version = readiness.required_version,
+        .incarnation = readiness.metadata_incarnation.?,
+        .member_count = readiness.protected_member_count,
+        .membership_fingerprint = readiness.protected_membership_fingerprint,
+    }, .{});
+    var previous_incarnation = enrollment;
+    previous_incarnation.assign(restored.replicated);
+    try std.testing.expectEqual(null, previous_incarnation.after_table);
+    try std.testing.expectEqual(scheduled, (try enrollment.workContext(&stop_enrollment)).metadata_work.?);
+    for ([_]*const @TypeOf(enrollment){ &enrollment, &previous_incarnation }) |queued| {
+        const context = try queued.workContext(&stop_enrollment);
+        const stale = context.metadata_work.?;
+        try std.testing.expectError(error.NotLeader, service.advanceManagedTableProgress(first, a, context, .{
+            .enrollment = .{ .target = .{ .table = "paused-enrollment" }, .policy_id = @splat(1) },
+        }));
+        try std.testing.expectError(error.NotLeader, first.proposeTopologyActivationWithContext(activation, readiness, context));
         try std.testing.expectError(error.NotLeader, first.upsertReplicationSourceStatusOwned(stale, cdc_status));
         try std.testing.expectError(error.NotLeader, first.claimReplicationSourceCutoverDurableOwned(stale, "[]", 1, cdc_status));
         try std.testing.expectError(error.NotLeader, first.completeReplicationSourceCutoverRetirementDurableOwned(stale, cdc_status));
     }
+    enrollment.assign(current);
+    try std.testing.expectEqual(null, enrollment.after_table);
+    enrollment.after_table = 17;
+    enrollment.assign(current);
+    try std.testing.expectEqual(@as(?u64, 17), enrollment.after_table);
     // A lock supervisor uses ordinary catalog mutations too. Its captured
     // term must reach admission even when the operation is not journal GC.
     var close = cleanup;

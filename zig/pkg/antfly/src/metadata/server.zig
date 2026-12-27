@@ -152,7 +152,6 @@ pub const MetadataServer = struct {
     restore_supervisor_stop: std.atomic.Value(bool) = .init(false),
     managed_enrollment_busy: std.atomic.Value(bool) = .init(false),
     managed_enrollment_sweep: @import("managed_table_coordinator.zig").Sweep = .{},
-    managed_enrollment_term: ?u64 = null,
     managed_enrollment_error: ?anyerror = null,
     index_reconciliation: index_worker.Coordinator = .{},
     schema_reconciliation: @import("schema_validation/coordinator.zig").Coordinator = .{},
@@ -905,9 +904,16 @@ pub const MetadataServer = struct {
 
     fn scheduleManagedEnrollment(self: *MetadataServer, jobs: @import("antfly_local_sources").storage_background_runtime.DurableJobLane) !void {
         if (self.restore_supervisor_stop.load(.acquire) or !self.managedEnrollmentEnabled()) return;
-        if (self.svc.localMetadataLeadershipTerm() == null) return;
+        if (self.managed_enrollment_busy.load(.acquire)) return;
+        const owner = self.svc.acquireCatalogWork(.{ .cancellation = .fromAtomic(&self.restore_supervisor_stop) }) catch |err| switch (err) {
+            error.NotLeader => return,
+            else => return err,
+        };
         if (self.managed_enrollment_busy.swap(true, .acq_rel)) return;
         errdefer self.managed_enrollment_busy.store(false, .release);
+        // Keep the assignment immutable until finishManagedEnrollment. A queued
+        // pass must never inherit a later term, even on the same node.
+        self.managed_enrollment_sweep.assign(owner);
         try jobs.submit(.{
             .owner_id = self.restore_supervisor_owner_id,
             .class = .maintenance,
@@ -941,16 +947,7 @@ pub const MetadataServer = struct {
 
     fn managedEnrollmentQuantum(self: *MetadataServer) !void {
         const svc = self.svc;
-        const term = svc.localMetadataLeadershipTerm() orelse return;
-        if (self.managed_enrollment_term == null or self.managed_enrollment_term.? != term) {
-            self.managed_enrollment_term = term;
-            self.managed_enrollment_sweep = .{};
-        }
-        const context: api_operation.RequestContext = .{
-            .setting_admin = true,
-            .deadline_ns = @import("antfly_platform").time.monotonicNs() +| 15 * std.time.ns_per_s,
-            .cancellation = .fromAtomic(&self.restore_supervisor_stop),
-        };
+        const context = try self.managed_enrollment_sweep.workContext(&self.restore_supervisor_stop);
         const store = svc.projectedStore() orelse return error.MissingMetadataStore;
         // The local index only selects a candidate. Advance reads the
         // reservation under ReadIndex before acting, so idle polls need no
@@ -964,7 +961,7 @@ pub const MetadataServer = struct {
         if (bytes.len > Work.max_encoded_bytes) return error.InvalidCatalogRecord;
         const parsed = try std.json.parseFromSlice(Work, self.alloc, bytes, .{});
         defer parsed.deinit();
-        if (svc.localMetadataLeadershipTerm() != term) return error.NotLeader;
+        if (!std.meta.eql(context.metadata_work.?, try svc.acquireCatalogWork(context))) return error.NotLeader;
         const request = (try self.managed_enrollment_sweep.begin(parsed.value)) orelse return;
         _ = try service.advanceManagedTableProgress(svc, self.alloc, context, request);
     }

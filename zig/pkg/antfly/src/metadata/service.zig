@@ -6646,7 +6646,7 @@ pub fn ensureDurableDecoderActivation(service: anytype, context: api_operation.R
     try service.validateTableTopologyProtocolReadinessWithContext(context, readiness);
     const bytes = try std.json.Stringify.valueAlloc(service.alloc, activation, .{});
     defer service.alloc.free(bytes);
-    const receipt = try service.proposeTopologyActivationWithReceipt(bytes, readiness);
+    const receipt = try service.proposeTopologyActivationWithContext(bytes, readiness, context);
     try service.waitForTransitionAppliedWithContext(receipt, context);
     const applied = (try store.topologyActivation(service.metadata_group_id)) orelse return error.TableTopologyProtocolUpgradeRequired;
     if (!applied.satisfies(activation)) return error.TableTopologyProtocolUpgradeRequired;
@@ -9611,7 +9611,11 @@ pub const MetadataService = struct {
     }
 
     pub fn proposeTopologyActivationWithReceipt(self: *MetadataService, bytes: []const u8, readiness: TableTopologyProtocolReadiness) !MetadataProposalReceipt {
-        return self.proposeTransitionCommandWithReceiptInExpectedTerm(.{ .activate_topology_protocol = bytes }, readiness.term, try topologyActivationAdmission(self, bytes, readiness), null);
+        return self.proposeTopologyActivationWithContext(bytes, readiness, .{});
+    }
+
+    pub fn proposeTopologyActivationWithContext(self: *MetadataService, bytes: []const u8, readiness: TableTopologyProtocolReadiness, request: api_operation.RequestContext) !MetadataProposalReceipt {
+        return self.proposeTransitionCommandWithReceiptInContext(.{ .activate_topology_protocol = bytes }, readiness.term, try topologyActivationAdmission(self, bytes, readiness), null, request);
     }
 
     pub fn proposeTransitionCommandWithReceiptObserved(self: *MetadataService, command: metadata_storage.TransitionCommand, submitted: ?*bool) !MetadataProposalReceipt {
@@ -12513,7 +12517,11 @@ pub const MetadataHttpService = struct {
     }
 
     pub fn proposeTopologyActivationWithReceipt(self: *MetadataHttpService, bytes: []const u8, readiness: TableTopologyProtocolReadiness) !MetadataProposalReceipt {
-        return self.proposeTransitionCommandWithReceiptInExpectedTerm(.{ .activate_topology_protocol = bytes }, readiness.term, try topologyActivationAdmission(self, bytes, readiness), null);
+        return self.proposeTopologyActivationWithContext(bytes, readiness, .{});
+    }
+
+    pub fn proposeTopologyActivationWithContext(self: *MetadataHttpService, bytes: []const u8, readiness: TableTopologyProtocolReadiness, request: api_operation.RequestContext) !MetadataProposalReceipt {
+        return self.proposeTransitionCommandWithReceiptInContext(.{ .activate_topology_protocol = bytes }, readiness.term, try topologyActivationAdmission(self, bytes, readiness), null, request, true, null);
     }
 
     pub fn proposeTransitionCommandWithReceiptObserved(self: *MetadataHttpService, command: metadata_storage.TransitionCommand, submitted: ?*bool) !MetadataProposalReceipt {
@@ -14615,7 +14623,7 @@ pub const MetadataHttpService = struct {
                 });
                 var activation_readiness = expected_readiness;
                 activation_readiness.required_version = activation.version;
-                break :blk (self.proposeTopologyActivationWithReceipt(bytes, activation_readiness) catch |zig017_err| {
+                break :blk (self.proposeTopologyActivationWithContext(bytes, activation_readiness, request) catch |zig017_err| {
                     zig017_return_error = zig017_err;
                     return zig017_err;
                 });
