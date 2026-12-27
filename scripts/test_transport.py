@@ -287,6 +287,24 @@ def test_post_cutover_issuer_receipt_is_scoped_to_one_hop(rotation):
     }
 
 
+def test_only_an_authenticated_active_issuer_binds_its_key_algorithm(rotation):
+    plan, data = rotation
+    ingress, backend = data["hops"]
+    ingress["server_signature"] = "Ed25519"
+    # Rejection on one leg says nothing about how this key served another.
+    for doc in rotation:
+        doc["hops"][0]["server_spki_sha256"] = "b" * 64
+    verify(plan, data, NOW)
+    # An accepted ML-DSA-87 chain does attest its active issuer's key type.
+    for doc in rotation:
+        doc["hops"][0]["server_spki_sha256"] = "a" * 64
+    with pytest.raises(ValueError, match="SPKI"):
+        verify(plan, data, NOW)
+    plan["hops"][1]["policy"] = "require_mlkem1024"
+    del backend["chain_mldsa87"]
+    verify(plan, data, NOW)
+
+
 @pytest.mark.parametrize(
     "index,field,value",
     [
@@ -618,6 +636,26 @@ def test_instance_cannot_claim_two_builds_across_channels(inputs):
         verify(*inputs, NOW)
 
 
+def test_loopback_process_names_are_scoped_to_distinct_services(inputs):
+    for doc in inputs:
+        ingress, backend = doc["hops"]
+        ingress.update(
+            endpoint="127.0.0.1:443",
+            client_instance_id="worker-1",
+            server_instance_id="worker-1",
+            client_build_sha256="a" * 64,
+            server_build_sha256="b" * 64,
+        )
+        backend.update(
+            endpoint="[::1]:8443",
+            client_instance_id="worker-1",
+            server_instance_id="worker-1",
+            client_build_sha256="b" * 64,
+            server_build_sha256="c" * 64,
+        )
+    assert len(verify(*inputs, NOW)["verified_hops"]) == 2
+
+
 @pytest.fixture
 def mutual_tls(inputs):
     plan, evidence = inputs
@@ -642,6 +680,49 @@ def test_mutual_tls_qualifies_only_the_pinned_proxy_leg(mutual_tls):
     evidence["hops"][1]["chain_mldsa87"] = False
     with pytest.raises(ValueError, match="server|authentication"):
         verify(plan, evidence, NOW)
+
+
+@pytest.mark.parametrize("role", ["server", "client"])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("signature", ["ML-DSA-44", "ML-DSA-65", "Ed25519", "RSA"])
+def test_leaf_spki_cannot_claim_incompatible_signatures(
+    mutual_tls, role, reverse, signature
+):
+    plan, evidence = mutual_tls
+    edge = evidence["hops"][0]
+    for doc in mutual_tls:
+        ingress, backend = doc["hops"]
+        backend["server_spki_sha256"] = "be" * 32
+        ingress["server_spki_sha256"] = (
+            backend["server_spki_sha256"]
+            if role == "server"
+            else backend["mutual_tls"]["client_spki_sha256"]
+        )
+        if reverse:
+            doc["hops"].reverse()
+    # Unobserved signatures confer no authentication claim on a hybrid hop.
+    assert len(verify(plan, evidence, NOW)["verified_hops"]) == 2
+    edge["server_signature"] = "ML-DSA-87"
+    assert len(verify(plan, evidence, NOW)["verified_hops"]) == 2
+    edge["server_signature"] = signature
+    with pytest.raises(ValueError, match="SPKI"):
+        verify(plan, evidence, NOW)
+
+
+def test_compatible_signature_schemes_may_share_a_leaf_key(inputs):
+    plan, evidence = inputs
+    for doc in inputs:
+        for hop in doc["hops"]:
+            hop["server_spki_sha256"] = "1a" * 32
+    plan["hops"][1]["policy"] = "require_mlkem1024"
+    edge, backend = evidence["hops"]
+    edge["server_signature"] = "rsa_pss_rsae_sha256"
+    backend.update(
+        server_signature="rsa_pss_rsae_sha384",
+        classical_signature_rejected=False,
+        chain_mldsa87=False,
+    )
+    assert len(verify(plan, evidence, NOW)["verified_hops"]) == 2
 
 
 @pytest.mark.parametrize("side", [0, 1])
@@ -1043,6 +1124,11 @@ def test_offline_service_cli_requires_pinned_operations(
     recovery_routes, tmp_path, monkeypatch, capsys
 ):
     plan, evidence = recovery_routes
+    # Two provider authorities share a leaf key. Their TLS minimums differ.
+    for doc in recovery_routes:
+        doc["hops"][1]["server_spki_sha256"] = "af" * 32
+        doc["hops"][3]["server_spki_sha256"] = "af" * 32
+    plan["hops"][1]["policy"] = "require_mlkem1024"
     at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     for hop in evidence["hops"]:
         hop["observed_at"] = at
@@ -1063,3 +1149,14 @@ def test_offline_service_cli_requires_pinned_operations(
     assert main() == 1
     output = capsys.readouterr()
     assert not output.out and "service request" in output.err
+    # Successful request IDs cannot reconcile contradictory key observations.
+    evidence["hops"][3]["server_request"]["succeeded"] = True
+    evidence["hops"][1].update(
+        server_signature="Ed25519",
+        classical_signature_rejected=False,
+        chain_mldsa87=False,
+    )
+    observed.write_text(json.dumps(evidence))
+    assert main() == 1
+    output = capsys.readouterr()
+    assert not output.out and "SPKI" in output.err

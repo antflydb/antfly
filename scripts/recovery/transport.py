@@ -24,6 +24,9 @@ controls. An endpoint is the expected TLS authority including its port.
 For virtual hosts, pin server_spki_sha256 (lowercase SHA-256 of the leaf's
 DER SubjectPublicKeyInfo) and alpn_protocol (the selected protocol, such as
 postgresql or h2). Supply independent observations on each applicable hop.
+If a pinned key authenticates with ML-DSA, all observations of that key
+must agree on its parameter set across server, mutual TLS client and
+active issuer roles.
 To qualify one request across terminating proxies, pin the same probe_id
 on every hop on its route. Use a unique ID per request. Supply the observed
 probe_id and a distinct connection_id on each leg. Without probe_id the
@@ -71,6 +74,7 @@ _GROUPS = {
     **HYBRID_GROUPS,
     "require_mlkem1024_mldsa87": HYBRID_GROUPS["require_mlkem1024"],
 }
+_MLDSA_SIGNATURES = {"ML-DSA-44", "ML-DSA-65", "ML-DSA-87"}
 _IDENTITY = {"id", "channel", "client", "server", "endpoint"}
 _DIGESTS = ("client_build_sha256", "server_build_sha256", "server_spki_sha256")
 _INSTANCES = ("client_instance_id", "server_instance_id")
@@ -156,6 +160,30 @@ def _hops(data, plan=False):
             raise ValueError("invalid hop policy")
         result[hop["id"]] = hop
     return result
+
+
+def _check_signature_keys(hops):
+    """Bind authenticated key observations after checking all independent pins."""
+    signatures = {}
+
+    def bind(spki, signature, name):
+        # The DER key identifies the ML-DSA parameter set regardless of
+        # service or role. Other keys can support several TLS schemes.
+        previous = signatures.setdefault(spki, signature)
+        if previous != signature and (
+            previous in _MLDSA_SIGNATURES or signature in _MLDSA_SIGNATURES
+        ):
+            raise ValueError(f"conflicting ML-DSA signatures for pinned SPKI on {name}")
+
+    for row in hops:
+        if "server_spki_sha256" in row and "server_signature" in row:
+            bind(row["server_spki_sha256"], row["server_signature"], row["id"])
+        if "mutual_tls" in row:
+            proof = row["mutual_tls"]
+            bind(proof["client_spki_sha256"], proof["client_signature"], row["id"])
+        # A rejected issuer control makes no positive signature claim.
+        if "issuer_rotation" in row and row.get("chain_mldsa87") is True:
+            bind(row["issuer_rotation"]["active_spki_sha256"], "ML-DSA-87", row["id"])
 
 
 def _verified_endpoints(hop, row, instances):
@@ -452,7 +480,7 @@ def verify(plan, evidence, now=None):
         if (
             row.get("classical_signature_rejected")
             and "server_signature" in row
-            and row["server_signature"] not in ("ML-DSA-44", "ML-DSA-65", "ML-DSA-87")
+            and row["server_signature"] not in _MLDSA_SIGNATURES
         ):
             raise ValueError(f"unverified non-classical signature for {name}")
         group = row.get("key_exchange")
@@ -497,6 +525,7 @@ def verify(plan, evidence, now=None):
         )
         if probe := hop.get("probe_id"):
             route_starts[probe] = max(route_starts.get(probe, observed), observed)
+    _check_signature_keys(actual.values())
     # Build and instance pins have now been validated on both plan and observation.
     proxies = string_set(plan.get("proxies", []))
     _check_paths(pinned.values(), proxies)
