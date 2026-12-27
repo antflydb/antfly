@@ -189,6 +189,83 @@ class CacheTest(unittest.TestCase):
             self.assertFalse(self.old.exists())
             self.assertTrue(self.new.exists())
 
+    def register_consumer(self):
+        consumer = self.cache / "o" / ("1" * 32)
+        consumer.mkdir()
+        (consumer / "probe.o").touch()
+        link = self.h / OTHER
+        # Only the graph records the dependency, so the manifest alone
+        # cannot protect the library if the collector forgets the consumer.
+        link.write_text("consumer")
+        self.mapping[OTHER] = consumer.name
+        gc.collect("zig", self.cache, {OTHER: {consumer.name: [OLD]}})
+        gc.collect("zig", self.cache, self.current)
+        self.assertTrue(self.old.exists())
+        return consumer, link
+
+    def test_missing_consumer_releases_library_after_manifest_disappears(self):
+        with mock.patch.object(gc, "idle", return_value=True):
+            consumer, link = self.register_consumer()
+            shutil.rmtree(consumer)
+            gc.collect("zig", self.cache, self.current)
+            self.assertTrue(self.old.exists())
+            link.unlink()
+            index = self.cache / gc.INDEX
+            before = index.read_bytes()
+            gc.collect("zig", self.cache, self.current, preview=True)
+            self.assertEqual(index.read_bytes(), before)
+            self.assertTrue(self.old.exists())
+            gc.collect("zig", self.cache, self.current)
+            self.assertFalse(self.old.exists())
+            self.assertTrue(self.new.exists())
+            _, targets, pending = gc.read_index(index)
+            self.assertNotIn(OTHER, targets)
+            self.assertNotIn(OLD, pending)
+
+    def test_missing_manifest_keeps_present_or_uncertain_consumer(self):
+        with mock.patch.object(gc, "idle", return_value=True):
+            consumer, link = self.register_consumer()
+            link.unlink()
+            gc.collect("zig", self.cache, self.current)
+            self.assertTrue(self.old.exists())
+            shutil.rmtree(consumer)
+            consumer.symlink_to(self.root / "missing")
+            gc.collect("zig", self.cache, self.current)
+            self.assertTrue(self.old.exists())
+            consumer.unlink()
+            with mock.patch.object(Path, "lstat", side_effect=PermissionError):
+                gc.collect("zig", self.cache, self.current)
+            self.assertTrue(self.old.exists())
+            self.assertIn(OTHER, gc.read_index(self.cache / gc.INDEX)[1])
+
+    def test_missing_consumer_still_referenced_by_another_target(self):
+        with mock.patch.object(gc, "idle", return_value=True):
+            consumer, link = self.register_consumer()
+            link.unlink()
+            shutil.rmtree(consumer)
+            parent = "2" * 32
+            gc.collect("zig", self.cache, {parent: {NEW: [consumer.name]}})
+            self.assertTrue(self.old.exists())
+            self.assertIn(OTHER, gc.read_index(self.cache / gc.INDEX)[1])
+            gc.collect("zig", self.cache, {parent: {NEW: []}})
+            self.assertFalse(self.old.exists())
+
+    def test_consumer_restored_during_sweep_keeps_library(self):
+        consumer, link = self.register_consumer()
+        link.unlink()
+        saved = consumer.rename(self.root / "saved")
+
+        def restore(_):
+            if saved.exists():
+                saved.rename(consumer)
+            return True
+
+        with mock.patch.object(gc, "idle", side_effect=restore):
+            gc.collect("zig", self.cache, self.current)
+        self.assertTrue(consumer.exists())
+        self.assertTrue(self.old.exists())
+        self.assertIn(OTHER, gc.read_index(self.cache / gc.INDEX)[1])
+
     def test_shared_graph_output_requires_both_replacements(self):
         with mock.patch.object(gc, "idle", return_value=True):
             gc.collect("zig", self.cache, {OTHER: {OLD: []}})

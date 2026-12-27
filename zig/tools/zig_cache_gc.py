@@ -178,6 +178,17 @@ def observations(cache: Path) -> set[Path]:
     }
 
 
+def confirmed_missing(path: Path) -> bool:
+    # A dangling symlink or an unreadable directory is still a potential owner.
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
 def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -> None:
     index = cache / INDEX
     if cache.is_symlink() or index.is_symlink() or not (cache / "h").is_dir():
@@ -221,6 +232,26 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
         pending.update(targets.get(target, {}).keys() - versions.keys())
         targets[target] = versions
 
+    # Partial cache cleanup can remove a consumer without rebuilding it.
+    # Forget only absent versions with neither a manifest nor a current record.
+    protected = set(entries) | owners.keys()
+    protected.update(d for versions in current.values() for d in versions)
+    for entry in entries.values():
+        protected.update(entry.inputs)
+    known = pending.copy()
+    for versions in targets.values():
+        known.update(versions)
+        for inputs in versions.values():
+            protected.update(inputs)
+    missing = {d for d in known - protected if confirmed_missing(objects / d)}
+    if missing:
+        for target, versions in list(targets.items()):
+            for digest in versions.keys() & missing:
+                del versions[digest]
+            if not versions:
+                del targets[target]
+        pending.difference_update(missing)
+
     # Only the graph may nominate an output. Manifests are a veto for other
     # consumers, including uninstrumented steps and builds outside the wrapper.
     roots = set(entries)
@@ -248,6 +279,9 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
         ):
             return
     if cache.is_symlink() or manifests(cache) != stamps:
+        return
+    # Recheck after the activity probe in case a consumer was restored.
+    if any(not confirmed_missing(objects / d) for d in missing):
         return
     if preview:
         for digest in sorted(candidates):

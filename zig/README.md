@@ -51,6 +51,9 @@ It checks for other active builds with `scripts/cache_gc_activity.sh` and
 uses `zig cache-cat` to check changed manifests for additional consumers.
 It retains shared inputs until all consumers release them and invalidates
 stale link manifests before deleting their files so a revert can rebuild.
+After partial cache cleanup, a missing consumer stops retaining its inputs
+only when its output directory and manifest are both gone. A dangling
+symlink or an inconclusive filesystem check keeps the inputs protected.
 
 **Why cleanup runs after Zig exits**
 
