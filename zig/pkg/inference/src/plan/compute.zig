@@ -481,6 +481,16 @@ pub const Options = struct {
     /// default: then a tensor that is not the plan's is an error, which
     /// also catches tensors of a destroyed plan.
     adopt_foreign: bool = false,
+    /// Defer an optional entry nothing has answered yet as if it will answer
+    /// (instead of ending the segment to ask it), and plan the device memory
+    /// of a key's first forward. The first forward then makes the calls and
+    /// allocations a guided one makes, so it records both the plan and the
+    /// planned memory, and the key's second forward replays them. An entry
+    /// that declines surfaces as `error.PlanDiverged` and is asked from then
+    /// on, so a caller retries the forward once. For forwards whose optional
+    /// entries the backend takes (shapes that never repeat, such as prompt
+    /// chunks, then pay one recording instead of two).
+    assume_optional_answers: bool = false,
     /// What architecture code sees of the wrapped backend's
     /// `VTable.regions`. `hidden`: nothing, so it takes its generic
     /// fallbacks (for models converted to plans). `fallback`: the regions
@@ -1019,7 +1029,7 @@ pub const PlanCompute = struct {
         self.stats.forwards += 1;
         // The arena follows guided forwards only: an unguided forward runs
         // optional operators at once and allocates in a different order.
-        if (self.guide != null) self.beginArenas(key);
+        if (self.guide != null or self.options.assume_optional_answers) self.beginArenas(key);
         if (self.guide == null) self.lifetimes.reset();
         if (self.options.capture_listing) self.listing_text.clearRetainingCapacity();
     }
@@ -2452,7 +2462,7 @@ pub const PlanCompute = struct {
     fn expectNull(self: *PlanCompute, sig: u64, shape: u64) ?bool {
         if (self.guard(sig)) |recorded| return recorded;
         if (self.key == null) return null;
-        return switch (self.outcomes.get(shape) orelse return null) {
+        return switch (self.outcomes.get(shape) orelse return if (self.options.assume_optional_answers) false else null) {
             .declined => true,
             .answered => false,
             .mixed => null,

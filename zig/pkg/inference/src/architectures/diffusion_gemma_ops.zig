@@ -208,6 +208,9 @@ pub const Planned = struct {
         }
         var options = plan_mod.optionsFor(&cb);
         options.adopt_foreign = true;
+        // Prompt shapes rarely repeat: a key's first forward records the
+        // plan and its planned memory together, so the second replays.
+        options.assume_optional_answers = true;
         self.* = .{
             .streamed = streamed,
             .allocator = allocator,
