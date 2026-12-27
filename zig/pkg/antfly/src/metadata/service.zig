@@ -17440,6 +17440,55 @@ test "metadata service reallocation barrier covers configured and transitional m
     try std.testing.expectEqualSlices(u64, &.{ 1, 2, 3, 4, 5, 6 }, required);
 }
 
+test "metadata table topology protocol preserves ML-DSA checkpoint activation through learner promotion and voter replacement" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const backend = .{ .alloc = a };
+    const protocol = metadata_topology_protocol;
+    const cluster: metadata_mod.MetadataClusterIncarnation = @splat('4');
+    var nodes = [_]u64{ 1, 2, 3, 4, 5 };
+    const initial = nodes[0..3];
+    const final = nodes[2..];
+    const all = &nodes;
+    const states = [_]raft_engine.core.ConfState{
+        .{ .voters = initial },
+        .{ .voters = initial, .learners = nodes[3..] },
+        .{ .voters = all, .voters_outgoing = initial },
+        .{ .voters = all },
+        .{ .voters = final, .voters_outgoing = all, .learners_next = nodes[0..2] },
+        .{ .voters = final, .learners = nodes[0..2] },
+        .{ .voters = final },
+    };
+    var first: ?[]const u8 = null;
+    var previous: ?[]const u8 = null;
+    for (states, 0..) |state, i| {
+        const ids = try collectReallocationBarrierNodeIds(a, state, &.{});
+        const expected: []const u64 = if (i == 0) initial else if (i == states.len - 1) final else all;
+        try std.testing.expectEqualSlices(u64, expected, ids);
+        const ready = try tableTopologyProtocolReadiness(1, protocol.managed_checkpoint_successor_version, cluster, ids);
+        var active: protocol.Activation = .{
+            .version = ready.required_version,
+            .incarnation = cluster,
+            .member_count = ready.protected_member_count,
+            .membership_fingerprint = ready.protected_membership_fingerprint,
+        };
+        const bytes = try std.json.Stringify.valueAlloc(a, active, .{});
+        _ = try topologyActivationAdmission(&backend, bytes, ready);
+        try protocol.requireRetainedProofActivation(a, previous, bytes);
+        // The original three cannot approve the final three. A joint or
+        // learner-only role change with the same protected set can reuse it.
+        if (first) |old| {
+            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, topologyActivationAdmission(&backend, old, ready));
+        } else first = bytes;
+        if (i > 1 and i < states.len - 1) _ = try topologyActivationAdmission(&backend, previous.?, ready);
+        active.version = protocol.managed_checkpoint_pq_version;
+        const lower = try std.json.Stringify.valueAlloc(a, active, .{});
+        try std.testing.expectError(error.InvalidProofActivation, protocol.requireRetainedProofActivation(a, previous orelse bytes, lower));
+        previous = bytes;
+    }
+}
+
 fn shutdownRuntimeStatusProtocolProbe(service: *MetadataHttpService) void {
     service.runtime_status_protocol_probe_shutdown.store(true, .release);
     service.runtime_status_protocol_probe_mutex.lockUncancelable(std.Options.debug_io);

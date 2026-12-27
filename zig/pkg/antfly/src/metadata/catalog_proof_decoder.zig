@@ -97,6 +97,9 @@ pub fn requireActivation(active: ?protocol.Activation, expected: protocol.Activa
 }
 
 test "catalog receipt activation binds generation retirement to the same evidence and membership" {
+    const retirement: metadata_storage.TransitionCommand = .{ .ack_initial_fk_retirement = "{}" };
+    try std.testing.expectEqual(@as(?u16, ProofPolicy.sql_binding.version()), membershipFloor(retirement, ProofPolicy.initial_fk_retirement.version()));
+    try std.testing.expect(membershipFloor(retirement, protocol.store_root_enrollment_version) == null);
     const encoded =
         \\{"ack":{"evidence":{"source":{"fk_generation_mldsa87":"signature"}}}}
     ;

@@ -19,6 +19,7 @@
 const std = @import("std");
 const provisioning = @import("catalog_provisioning.zig");
 const protocol = @import("topology_protocol.zig");
+const proof = @import("hybrid_proof.zig");
 const Command = @import("storage/mod.zig").TransitionCommand;
 const Request = @import("antfly_local_sources").api_operation.RequestContext;
 const roots = @import("catalog_store_root.zig");
@@ -89,10 +90,10 @@ pub fn supportsDecoder(version: u16) bool {
         protocol.managed_table_file_cipher_version,
         protocol.native_primary_readiness_version...protocol.native_primary_restore_cleanup_version,
         protocol.signed_native_backup_restore_version,
-        protocol.native_restore_manifest_required_version,
+        proof.GroupFloor.signed_manifest.version(),
         protocol.managed_initial_wrapping_keys_version,
         protocol.managed_file_rotation_version,
-        protocol.managed_file_rotation_cutover_pq_version...protocol.managed_file_installation_pq_version,
+        protocol.managed_file_rotation_cutover_pq_version...proof.Policy.managed_file.version(),
         => true,
         else => false,
     };
@@ -110,7 +111,7 @@ pub fn nativeRestoreJobDecoder(a: std.mem.Allocator, command: Command) error{Out
     const version = try inputs.nativeBackupVersion(a, record.value) orelse return null;
     if (version != inputs.signed_native_backup_job_version) return protocol.native_primary_restore_cleanup_version;
     return if (command == .create_restore_job)
-        @import("hybrid_proof.zig").GroupFloor.signed_manifest.version()
+        proof.GroupFloor.signed_manifest.version()
     else
         protocol.signed_native_backup_restore_version;
 }

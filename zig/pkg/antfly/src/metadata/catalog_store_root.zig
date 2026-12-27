@@ -91,9 +91,15 @@ pub fn storeRootMutation(svc: anytype, alloc: std.mem.Allocator, context: Contex
     try context.ensureActive();
     const replacement = enroll and input.store_root_enroll.replaces_root != null;
     if (enroll and input.store_root_enroll.mldsa87 == null) return error.InvalidStoreRootEnrollment;
-    const hybrid_ack = !enroll and input.fk_initial_retirement_ack.signed.mldsa87 != null;
+    if (!enroll and input.fk_initial_retirement_ack.signed.mldsa87 == null) {
+        // A released worker may observe an authenticated terminal receipt.
+        // Keep that read out of the conditional submission and activation paths.
+        try input.fk_initial_retirement_ack.validate(svc.metadata_group_id);
+        const observer = try Session.readConsistent(svc, context);
+        return observer.storeRootControlJson(alloc, svc.metadata_group_id, .{ .ack_status = input.fk_initial_retirement_ack });
+    }
     if (enroll) try activateStoreRootProofDecoders(svc, context);
-    const required = if (hybrid_ack) ProofPolicy.initial_fk_retirement.version() else if (enroll) protocol.pq_store_root_version else protocol.store_root_enrollment_version;
+    const required = if (enroll) protocol.pq_store_root_version else ProofPolicy.initial_fk_retirement.version();
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, @max(required, if (replacement) protocol.store_root_replacement_version else protocol.store_root_enrollment_version));
     return if (enroll)
         submit(svc, alloc, context, .preflight_enrollment, input.store_root_enroll, readiness)
@@ -226,6 +232,10 @@ fn submit(
 }
 
 test "catalog root control observes the original successor and checkpoint cut after admission" {
+    // The storage layer validates and decodes the command. This fixture
+    // checks that its bytes survive dispatch and lost replies unchanged.
+    const payload = "{\"checkpoint\":\"exact wire bytes\"}";
+    const reference: change.Reference = .{ .data_group = 37, .operation = @splat(8) };
     const replacement: enrollment.Request = .{
         .identity = .{
             .metadata_incarnation = "0123456789abcdef0123456789abcdef".*,
@@ -256,6 +266,7 @@ test "catalog root control observes the original successor and checkpoint cut af
         barriers: usize = 0,
         proposals: usize = 0,
         lookups: usize = 0,
+        installed: bool = false,
 
         pub fn ensureLinearizableReadWithContext(self: *Self, _: Context) !void {
             try std.testing.expect(!self.locked);
@@ -279,6 +290,11 @@ test "catalog root control observes the original successor and checkpoint cut af
         pub fn storeRootControlJson(self: *Self, a: A, group: u64, input: wire.Control) ![]u8 {
             try std.testing.expectEqual(self.metadata_group_id, group);
             if (self.locked) {
+                if (input == .preflight_checkpoint_change) {
+                    try std.testing.expectEqualStrings(payload, input.preflight_checkpoint_change);
+                    const progress: change.Progress = .{ .ref = reference, .observed = self.installed };
+                    return std.json.Stringify.valueAlloc(a, progress.bindObserved(payload), .{});
+                }
                 try std.testing.expect(input == .preflight_enrollment or input == .preflight_checkpoint_policy);
                 try std.testing.expectEqual(0, self.proposals);
                 return a.dupe(u8, "ready");
@@ -287,13 +303,17 @@ test "catalog root control observes the original successor and checkpoint cut af
             switch (input) {
                 .replacement_status => |observed| try std.testing.expectEqualDeep(replacement, observed),
                 .checkpoint_policy_status => |observed| try std.testing.expectEqualDeep(checkpoint, observed),
+                .checkpoint_change_status => |observed| try std.testing.expectEqualStrings(payload, observed),
                 else => return error.WrongObservation,
             }
             if (self.mode == .missing) return error.StoreRootEnrollmentChanged;
             return a.dupe(u8, "confirmed");
         }
         pub fn proposeTransitionCommandWithReceipt(self: *Self, command: @import("storage/mod.zig").TransitionCommand) anyerror!u64 {
-            try std.testing.expect(self.locked and (command == .apply_store_root_enrollment or command == .apply_managed_checkpoint_policy));
+            try std.testing.expect(self.locked);
+            if (command == .apply_managed_checkpoint_successor) {
+                try std.testing.expectEqualStrings(payload, command.apply_managed_checkpoint_successor);
+            } else try std.testing.expect(command == .apply_store_root_enrollment or command == .apply_managed_checkpoint_policy);
             self.proposals += 1;
             return switch (self.mode) {
                 .rejected => error.MetadataMutationNotApplied,
@@ -307,13 +327,28 @@ test "catalog root control observes the original successor and checkpoint cut af
         }
     };
     const a = std.testing.allocator;
+    {
+        var replay: Backend = .{ .mode = .applied, .installed = true };
+        const confirmed = try submit(&replay, a, .{}, .preflight_checkpoint_change, payload, {});
+        defer a.free(confirmed);
+        const result = try std.json.parseFromSlice(change.Progress, a, confirmed, .{});
+        defer result.deinit();
+        try std.testing.expect(result.value.observed);
+        try std.testing.expectEqual(change.Progress.commandDigest(payload), result.value.command_sha256.?);
+        try std.testing.expect(!replay.locked);
+        try std.testing.expectEqual(1, replay.barriers);
+        try std.testing.expectEqual(0, replay.proposals);
+        try std.testing.expectEqual(0, replay.lookups);
+    }
+    const Action = enum { begin, replace, enroll };
     for (std.enums.values(Backend.Mode)) |mode| {
-        for ([_]bool{ true, false }) |policy| {
+        for (std.enums.values(Action)) |action| {
             var backend: Backend = .{ .mode = mode };
-            const result = if (policy)
-                submit(&backend, a, .{}, .preflight_checkpoint_policy, checkpoint, {})
-            else
-                submit(&backend, a, .{}, .preflight_enrollment, replacement, @as(u16, 1));
+            const result = switch (action) {
+                .begin => submit(&backend, a, .{}, .preflight_checkpoint_policy, checkpoint, {}),
+                .replace => submit(&backend, a, .{}, .preflight_checkpoint_change, payload, {}),
+                .enroll => submit(&backend, a, .{}, .preflight_enrollment, replacement, @as(u16, 1)),
+            };
             switch (mode) {
                 .rejected => try std.testing.expectError(error.MetadataMutationNotApplied, result),
                 .missing, .unavailable => try std.testing.expectError(error.MetadataMutationOutcomeUnknown, result),
@@ -325,7 +360,7 @@ test "catalog root control observes the original successor and checkpoint cut af
             }
             try std.testing.expect(!backend.locked);
             try std.testing.expectEqual(1, backend.proposals);
-            try std.testing.expectEqual(@as(usize, if (mode == .rejected or (mode == .applied and !policy)) 1 else 2), backend.barriers);
+            try std.testing.expectEqual(@as(usize, if (mode == .rejected or (mode == .applied and action == .enroll)) 1 else 2), backend.barriers);
             try std.testing.expectEqual(@as(usize, if (mode == .rejected or mode == .unavailable) 0 else 1), backend.lookups);
         }
     }

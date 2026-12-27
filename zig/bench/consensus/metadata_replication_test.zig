@@ -312,6 +312,29 @@ test "QuePaxa HTTP managed publication requires an authorized cut and every vote
     try std.testing.expectEqualStrings("{\"grant_revision\":3}", try call(source.ptr, tmp, worker, next));
     _ = try second.readCut();
     try second_store.managedTableGrantControl(group, next.advance_managed_table_grants, true);
+
+    // The successor protocol is newer than ordinary checkpoint approval.
+    // A decoding quorum cannot activate it for a lagging third catalog voter.
+    const inspect: Call = .{ .change_managed_checkpoint = try std.json.Stringify.valueAlloc(tmp, .{
+        .inspect = .{ .ref = .{ .data_group = @as(u64, 2), .operation = @as([32]u8, @splat(8)) } },
+    }, .{}) };
+    try std.testing.expectError(error.Forbidden, call(source.ptr, tmp, .{}, inspect));
+    const lagging = &cluster.peers[2];
+    lagging.mutex.lockUncancelable(lagging.io);
+    lagging.config.decoder_version = protocol.managed_checkpoint_successor_version - 1;
+    lagging.mutex.unlock(lagging.io);
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, call(source.ptr, tmp, admin, inspect));
+    try std.testing.expectEqualDeep(first.topologyActivation(protocol.managed_document_confirmation_version), (try store.topologyActivation(group)).?);
+    lagging.mutex.lockUncancelable(lagging.io);
+    lagging.config.decoder_version = protocol.current_version;
+    lagging.mutex.unlock(lagging.io);
+    // Decoder support still cannot supply missing data owner authority. An
+    // older approval request on another proposer must preserve the new floor.
+    try std.testing.expectError(error.CheckpointActivationChanged, call(source.ptr, tmp, admin, inspect));
+    try std.testing.expectError(error.CheckpointActivationChanged, call(retry.ptr, tmp, admin, begin));
+    const successor = first.topologyActivation(protocol.managed_checkpoint_successor_version);
+    try std.testing.expectEqualDeep(successor, (try store.topologyActivation(group)).?);
+    try std.testing.expectEqualDeep(successor, (try second_store.topologyActivation(group)).?);
 }
 
 test "QuePaxa HTTP graph journal readiness certifies the current voter set and requires a live quorum" {
@@ -3855,7 +3878,7 @@ test "QuePaxa HTTP restore rebuilds a dequeued job after same-generation suspens
     var api = Api{ .jobs = restore.Store.initWithIo(a, std.testing.io) };
     defer api.jobs.deinit();
     try api.jobs.attachReplicated(worker.Store(Catalog).persistence(&mounted));
-    var dispatch: worker.Dispatch = .{};
+    var dispatch: antfly.metadata.restore_dispatch.Dispatch = .{};
     try dispatch.prepare(&api, token);
     _ = try api.jobs.start(tmp, .{
         .scope = .cluster,
@@ -4361,6 +4384,10 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
         locks[i] = try runtime.lockMetadataRoot(a, io, roots[i], .quepaxa);
         try std.testing.expectError(error.MetadataRootAlreadyOpen, runtime.lockMetadataRoot(a, io, roots[i], .raft));
         hosts[i] = try Server.Host.open(a, if (i == 0) injected else io, profile, peer.node_id, &peers, roots[i], key, null);
+        // This voter rejoins below the restore floor later in the rolling
+        // history. Advertise that capability before the enrollment probe too.
+        if (history == .rolling_upgrade and i == 0)
+            hosts[i].?.voter.catalog.peer.config.decoder_version = antfly.metadata.quepaxa_catalog.restore_activation_decoder_version - 1;
         const local: Server.Address = .{ .host = "127.0.0.1", .port = 0 };
         servers[i] = try Server.start(a, io, hosts[i].?, local, local, credentials, .control_only);
     }
@@ -4475,7 +4502,8 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
         return;
     }
     const wire = antfly.metadata.topology_protocol;
-    try std.testing.expectEqual(wire.privacy_version, try client.storeRootActivatedVersion(leader_uri));
+    const enrollment_floor = if (history == .rolling_upgrade) wire.privacy_version else wire.split_vector_bootstrap_version;
+    try std.testing.expectEqual(enrollment_floor, try client.storeRootActivatedVersion(leader_uri));
     try std.testing.expect(try client.storeRootSigningReadiness(leader_uri));
     try std.testing.expect(try client.schemaReaderReadiness(leader_uri));
     phase.* = "enrichment";
@@ -4543,7 +4571,12 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
         .root_incarnation = registration.replica_root_incarnation,
         .limit = 1,
     }, &physical_root, group, &root_pq);
-    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, client.retirementPage(follower_uri, signed_retirement_page, 5000));
+    // A completed decoder upgrade is not an enrollment. Conversely, a paired
+    // signature cannot authorize a read until the membership is ready.
+    const before_probe = try catalog.readCut();
+    const refusal = if (history == .rolling_upgrade) error.TableTopologyProtocolUpgradeRequired else error.StoreRootEnrollmentChanged;
+    try std.testing.expectError(refusal, client.retirementPage(follower_uri, signed_retirement_page, 5000));
+    try std.testing.expectEqualDeep(before_probe, try catalog.readCut());
     _ = client.withSettingAuthority(credentials.setting_authority_secret, credentials.setting_authority_issuer);
     const before_enrollment = try catalog.readCut();
     try std.testing.expectError(error.InvalidStoreRootEnrollment, client.forwardSystemCatalog(leader_uri, .{ .store_root_enroll = legacy_enrollment }, .{
@@ -4779,6 +4812,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     const capabilities = try client.fetchCapabilities(follower_uri, null);
     try std.testing.expect(capabilities.supportsCatalogRouting(antfly.metadata_api.catalog_routing_protocol_current));
     if (history == .paired_root) {
+        try std.testing.expectEqual(enrollment_floor, try client.storeRootActivatedVersion(follower_uri));
         var downgraded = signed_retirement_page;
         downgraded.mldsa87 = null;
         try std.testing.expectError(error.Forbidden, client.retirementPage(follower_uri, downgraded, 5000));
@@ -4892,7 +4926,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     defer antfly.metadata.table_manager.freeStore(a, refreshed);
     try std.testing.expectEqual(4, refreshed.group_statuses[0].raft_term);
     const readiness_cut = try hosts[1].?.voter.catalog.readCut();
-    try std.testing.expectEqual(wire.privacy_version, try client.storeRootActivatedVersion(follower_uri));
+    try std.testing.expectEqual(enrollment_floor, try client.storeRootActivatedVersion(follower_uri));
     try std.testing.expectEqual(readiness_cut.index, (try hosts[1].?.voter.catalog.readCut()).index);
     var drop = try client.forwardTableDropMutationExact(follower_uri, "signed", .{
         .remaining_ms = 5000,
@@ -5803,9 +5837,9 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
         .{ .action = "canceled", .revision = 2 },
         .{ .action = "finish_cancel", .revision = 2 },
     };
-    var restore_progress = antfly.metadata.quepaxa_restore_jobs.Progress{};
-    try restore_progress.attach(survivor.store);
-    defer restore_progress.detach(survivor.store);
+    var restore_listener: antfly.metadata.restore_dispatch.Listener = .{ .io = std.testing.io };
+    try restore_listener.attach(survivor.store);
+    defer restore_listener.detach(survivor.store);
     for (cancel_intents, 1304..) |cancel, nonce| {
         const bytes = try std.json.Stringify.valueAlloc(tmp, .{
             .id = restore_id,
@@ -5821,7 +5855,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
             else
                 null,
         }, .{});
-        const restore_epoch = &restore_progress.generation;
+        const restore_epoch = &restore_listener.progress.generation;
         const before_receipt = restore_epoch.load(.acquire);
         const ack = try survivor.propose(nonce, .{ .apply_restore_staging = bytes });
         _ = try survivor.waitForApplied(ack);
