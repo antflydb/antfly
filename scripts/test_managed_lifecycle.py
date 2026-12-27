@@ -264,6 +264,169 @@ def rotation():
     )
 
 
+def rotation_job(plan, version="ab" * 16, *, rows=None):
+    return dict(
+        operation_id=list(bytes.fromhex(plan["operation_id"])),
+        source_file_id=list(bytes.fromhex(plan["expected_file_id"])),
+        file_key_id=plan["file_key_id"],
+        field_key_id=plan["field_key_id"],
+        successor=dict(file_id=list(bytes.fromhex(version))),
+        source_fenced=True,
+        rows_copied=rows,
+    )
+
+
+def pending_rotation(table, directory=None):
+    table.policy.return_value = dict(
+        policy=dict(table_id=4), field_rekey=rotation_job(rotation())
+    )
+    if directory is not None:
+        (directory / "embedded/tables" / f"4-{'ab' * 16}.aflite").write_bytes(
+            b"pending"
+        )
+    table.file_inventory.return_value = dict(
+        file_generations=[
+            dict(role="active", version=None, presence="file"),
+            dict(role="pending", version="ab" * 16, presence="file"),
+        ]
+    )
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "version",
+        "role",
+        "active",
+        "duplicate",
+        "job",
+        "successor",
+        "fence",
+        "source",
+        "key",
+        "rows",
+    ],
+)
+def test_rotation_resume_binds_native_reservation_before_mutation(
+    tmp_path, cancel, fault
+):
+    db = Mock()
+    table = db.protected_table.return_value
+    plan = rotation()
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "receipt"
+    pending_rotation(table)
+    table.key_dependencies.return_value = dict(file_id=plan["expected_file_id"])
+    table.rekey_field.return_value = dict(
+        rows_copied=2, complete=False, cancelled=False, file_id=plan["expected_file_id"]
+    )
+    progress = advance(db, plan, path, operator_secret=secret)
+    assert progress["file_id"] == "ab" * 16
+    before = path.read_bytes()
+    files = table.file_inventory.return_value["file_generations"]
+    job = table.policy.return_value["field_rekey"]
+    other = [0xCD] * 16
+    if fault == "version":
+        files[1]["version"] = "cd" * 16
+    elif fault == "role":
+        files[1]["role"] = "retired"
+    elif fault == "active":
+        files[1]["role"] = "active"
+        job["rows_copied"] = 1
+    elif fault == "duplicate":
+        files.append(dict(files[1]))
+    elif fault == "job":
+        job["operation_id"] = other
+    elif fault == "successor":
+        job["successor"]["file_id"] = other
+    elif fault == "fence":
+        job["source_fenced"] = False
+    elif fault == "source":
+        job["source_file_id"] = other
+    elif fault == "key":
+        job["field_key_id"] = "other"
+    else:
+        job["rows_copied"] = 2
+    with pytest.raises(
+        ValueError, match="rotation (successor|reservation|publication)"
+    ):
+        advance(db, plan, path, operator_secret=secret, cancel=cancel)
+    table.rekey_field.assert_called_once()
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("fault", ["missing", "page", "close", "none"])
+def test_offline_rotation_pins_only_the_pending_writer(tmp_path, monkeypatch, fault):
+    from contextlib import contextmanager
+    from recovery import lifecycle, managed
+
+    root = tmp_path / "store"
+    tables = root / "embedded/tables"
+    tables.mkdir(parents=True)
+    db, af = Mock(), Mock()
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+    table = db.protected_table.return_value
+    pending_rotation(table, root)
+    candidate = tables / f"4-{'ab' * 16}.aflite"
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "receipt"
+    plan = rotation()
+
+    def replace():
+        replacement = tmp_path / "other"
+        replacement.write_bytes(candidate.read_bytes())
+        replacement.replace(candidate)
+
+    @contextmanager
+    def opened(*args, **kwargs):
+        yield db
+        if fault == "close" and table.rekey_field.call_count == 2:
+            replace()
+
+    def page(**kwargs):
+        rows = table.rekey_field.call_count * 2
+        if fault == "page" and rows == 4:
+            replace()
+        else:
+            candidate.write_bytes(str(rows).encode())
+        return dict(
+            rows_copied=rows,
+            complete=False,
+            cancelled=False,
+            file_id=plan["expected_file_id"],
+        )
+
+    def step():
+        pin = managed.StorePin(root, None)
+        return lifecycle.advance_offline(
+            root,
+            {},
+            {},
+            plan,
+            path,
+            operator_secret=secret,
+            store=pin.identity,
+            store_pin=pin,
+            check_current=pin.check,
+        )
+
+    af.open.side_effect = opened
+    table.rekey_field.side_effect = page
+    assert step()["rows"] == 2
+    if fault == "missing":
+        candidate.unlink()
+    if fault == "none":
+        assert step()["rows"] == 4
+    else:
+        with pytest.raises(ValueError, match="managed active generation changed"):
+            step()
+    expected = 4 if fault in ("close", "none") else 2
+    assert json.loads(path.read_bytes())["rows"] == expected
+    assert table.rekey_field.call_count == (1 if fault == "missing" else 2)
+    table.file_inventory.assert_not_called()
+
+
 @pytest.mark.parametrize("fault", ["rotate", "cancel", "reappear"])
 def test_offline_rotation_first_receipt_survives_close(tmp_path, monkeypatch, fault):
     from contextlib import contextmanager
@@ -291,6 +454,8 @@ def test_offline_rotation_first_receipt_survives_close(tmp_path, monkeypatch, fa
     }
     files = [{"role": "active", "presence": "file", "version": active}]
     policy = {"policy": {"table_id": 4}}
+    if not cancel:
+        policy["field_rekey"] = rotation_job(plan, version, rows=0)
     table.file_inventory.return_value = {"table_id": 4, "file_generations": files}
     table.policy.return_value = policy
     result = {
@@ -371,6 +536,7 @@ def test_rotate_checkpoint_and_cancel(tmp_path):
     secret = secrets.token_bytes(32)
     path = tmp_path / "state"
     plan = rotation()
+    pending_rotation(table)
 
     def run(**kwargs):
         return advance(db, plan, path, operator_secret=secret, **kwargs)
@@ -448,6 +614,15 @@ def test_rotate_checkpoint_and_cancel(tmp_path):
     )
     table.policy.return_value = dict(retired_generations=dict(files=[record]))
 
+    # A prior cleanup can leave only a signed cancellation. Its operation
+    # and keys alone cannot authorize removing a different generation.
+    table.rekey_field.reset_mock()
+    record["version"] = record["keys"]["file_id"] = [17] * 16
+    with pytest.raises(ValueError, match="missing cancellation record"):
+        run(cancel=True)
+    table.rekey_field.assert_not_called()
+    record["version"] = record["keys"]["file_id"] = list(bytes.fromhex(version))
+
     # A cancelled file may return while the signed policy is being read.
     # The active envelope is unchanged and cannot attest physical cleanup.
     def reject_reappearance(*, cancel):
@@ -455,6 +630,8 @@ def test_rotate_checkpoint_and_cancel(tmp_path):
         inventory = table.file_inventory.return_value
 
         def reappear():
+            if cancel and not table.rekey_field.called:
+                return table.policy.return_value
             active, removed = inventory["file_generations"]
             table.file_inventory.return_value = dict(
                 file_generations=[active, dict(removed, presence="file")]
@@ -472,7 +649,11 @@ def test_rotate_checkpoint_and_cancel(tmp_path):
     assert os.path.samestat(path.stat(), intent)
     # Stable envelopes and a missing candidate cannot replace a signed
     # cancellation record that disappears during the confirmation read.
-    table.policy.side_effect = [table.policy.return_value, {}]
+    table.policy.side_effect = [
+        table.policy.return_value,
+        table.policy.return_value,
+        {},
+    ]
     with pytest.raises(ValueError, match="managed policy changed"):
         run(cancel=True)
     assert os.path.samestat(path.stat(), intent)
@@ -535,6 +716,7 @@ def test_lifecycle_requires_durable_resume_before_next_page(
 ):
     db = Mock()
     table = db.protected_table.return_value
+    pending_rotation(table)
     table.rekey_field.return_value = dict(
         rows_copied=2, cancelled=False, complete=False, file_id="bb" * 16
     )
@@ -572,6 +754,7 @@ def test_lifecycle_requires_durable_resume_before_next_page(
 def test_resume_never_overwrites_changed_cursor(tmp_path, monkeypatch, during, fault):
     db = Mock()
     table = db.protected_table.return_value
+    pending_rotation(table)
     secret = secrets.token_bytes(32)
     path = tmp_path / "cursor"
     plan = rotation()
@@ -769,6 +952,19 @@ def test_embedded_lifecycle(tmp_path, monkeypatch, rewrap):
         managed.inspect(tmp_path / "db", options, secret)
     (candidate_path,) = (tmp_path / "db" / "embedded" / "tables").glob("*-*.aflite")
     candidate_bytes = candidate_path.read_bytes()
+    assert candidate_path.stem.endswith("-" + state["file_id"])
+    # Losing the pending file must not create an empty replacement at an
+    # acknowledged cursor. Cancellation can still clear the signed fence.
+    before = (tmp_path / "aborted").read_bytes()
+    missing = tmp_path / "withheld.aflite"
+    candidate_path.rename(missing)
+    with af.open(tmp_path / "db", storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        with pytest.raises(ValueError, match="rotation successor missing"):
+            advance(db, cancelled, tmp_path / "aborted", operator_secret=secret)
+    assert not candidate_path.exists() and (tmp_path / "aborted").read_bytes() == before
+    if rewrap:
+        missing.rename(candidate_path)
     with monkeypatch.context() as patch:
         patch.setattr(lifecycle, "_save", interrupted)
         with af.open(tmp_path / "db", storage=af.Storage.DIRECTORY) as db:
@@ -782,13 +978,15 @@ def test_embedded_lifecycle(tmp_path, monkeypatch, rewrap):
                     cancel=True,
                 )
     assert not candidate_path.exists()
-    assert json.loads((tmp_path / "aborted").read_bytes())["phase"] == "cancelling"
+    intent = json.loads((tmp_path / "aborted").read_bytes())
+    assert intent["phase"] == "cancelling" and intent["file_id"] == state["file_id"]
     with af.open(tmp_path / "db", storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
         state = advance(
             db, cancelled, tmp_path / "aborted", operator_secret=secret, cancel=True
         )
         assert state["phase"] == "cancelled"
+        assert state["cancelled_version"] == intent["file_id"]
     after_cancel = managed.inspect(tmp_path / "db", options, secret)
     (candidate,) = after_cancel["tables"]["docs"]["retired"]
     assert candidate["role"] == "cancelled" and candidate["presence"] == "missing"
@@ -942,6 +1140,7 @@ def test_managed_cli_rechecks_authority_at_durable_boundaries(
     af.open.return_value = nullcontext(db)
     monkeypatch.setitem(sys.modules, "antfly_embedded", af)
     page = db.protected_table.return_value.rekey_field
+    pending_rotation(db.protected_table.return_value, directory)
 
     def step():
         return managed_lifecycle.run(
@@ -1265,6 +1464,7 @@ def test_scope_binds_checkpoint_to_store(tmp_path):
         ]
     )
     assert preview["phase"] == "planned" and not checkpoint.exists()
+    pending_rotation(db.protected_table.return_value)
     db.protected_table.return_value.rekey_field.return_value = dict(
         cancelled=False,
         complete=False,
@@ -1317,6 +1517,8 @@ def test_completed_retry_rechecks_live_evidence_without_mutation(tmp_path, kind)
     )
     history = dict(version=None, keys=dict(file_envelope_sha256=[238] * 32))
     table.policy.return_value = dict(retired_generations=dict(files=[history]))
+    if kind == "rotate":
+        table.policy.return_value["field_rekey"] = rotation_job(plan, file_id, rows=42)
 
     def retry():
         return advance(db, plan, path, operator_secret=secret, reclaim=kind == "retire")
@@ -1356,6 +1558,15 @@ def test_completed_retry_rechecks_live_evidence_without_mutation(tmp_path, kind)
         with pytest.raises(ValueError, match="rotation did not publish"):
             advance(db, plan, stale, operator_secret=secret)
         keys["file_id"] = file_id
+        job = table.policy.return_value["field_rekey"]
+        job["rows_copied"] = 41
+        with pytest.raises(ValueError, match="rotation reservation changed"):
+            retry()
+        job["rows_copied"] = 42
+        job["successor"]["file_id"] = [17] * 16
+        with pytest.raises(ValueError, match="published rotation successor changed"):
+            retry()
+        job["successor"]["file_id"] = list(bytes.fromhex(file_id))
         keys["field_wrapping_key_id"] = "old"
         with pytest.raises(ValueError, match="unexpected successor key"):
             retry()
@@ -1831,8 +2042,15 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
             rotate()
     preview = rotate("--dry-run")
     assert preview["phase"] == "planned"
-    assert preview["targets"][0]["progress"] == {"phase": "copying", "rows": 2}
-    assert rotate()["step"]["rows"] == 4
+    candidate = preview["targets"][0]["progress"]["file_id"]
+    assert preview["targets"][0]["progress"] == {
+        "phase": "copying",
+        "rows": 2,
+        "file_id": candidate,
+    }
+    resumed = rotate()
+    assert resumed["step"]["rows"] == 4
+    assert resumed["pending_file_id"] == resumed["step"]["file_id"] == candidate
     first = state / "members" / "0.json"
     saved = first.read_bytes()
     first.unlink()
@@ -2272,6 +2490,8 @@ def fleet_receipt(root, store, path, **progress):
     identity = managed.store_identity(root / store, None)
     state = lifecycle._initial(rotation(), "rotate", identity)
     state.update(progress)
+    if state["phase"] in ("copying", "cancelling") and "rows" in state:
+        state.setdefault("file_id", "dd" * 16)
     if state["phase"] in ("complete", "cancelled"):
         state["active_dependencies_sha256"] = "ab" * 32
     path.write_bytes(lifecycle._checkpoint_bytes(state, (root / "secret").read_bytes()))
@@ -2329,7 +2549,7 @@ def test_fleet_pending_copy_requires_durable_member_progress(
     if fault == "missing":
         assert progress is None
     else:
-        assert progress == {"phase": "copying", "rows": 4}
+        assert progress == {"phase": "copying", "rows": 4, "file_id": "dd" * 16}
 
     # A durable member can be ahead of the coordinator after interruption.
     # Restart from the actual count, ignoring the unconfirmed reply.
@@ -2403,7 +2623,15 @@ def test_fleet_rejects_rollback_before_resume_and_cancel(tmp_path, monkeypatch, 
     monkeypatch.setattr(managed_fleet.Member, "step", step)
     assert call()["pending_rows"] == 4
     prior = (state / "fleet.json").read_bytes()
-    for progress in ({"phase": "planned"}, {"phase": "copying", "rows": 2}):
+    for progress in (
+        {"phase": "planned"},
+        {"phase": "copying", "rows": 2},
+        {"phase": "copying", "rows": 4, "file_id": "ef" * 16},
+        {"phase": "copying", "rows": 6, "file_id": "ef" * 16},
+        {"phase": "cancelling", "rows": 4, "file_id": "ef" * 16},
+        {"phase": "cancelled", "rows": 4, "cancelled_version": "ef" * 16},
+        {"phase": "complete", "rows": 6, "file_id": "ef" * 16},
+    ):
         fleet_receipt(tmp_path, "left", current, **progress)
         with pytest.raises(ValueError, match="checkpoint regressed"):
             call(*(["--cancel"] if cancel else []))
@@ -2512,9 +2740,11 @@ def test_fleet_migration_resume_checks_staged_file_and_rows(phase):
         dict(version=True),
         dict(operation="recover", phase="complete"),
         dict(phase="reclaiming"),
-        dict(phase="copying", rows=False),
-        dict(phase="copying", rows=2**64),
-        dict(phase="cancelling", rows=0),
+        dict(phase="copying", rows=2),
+        dict(phase="copying", rows=False, file_id="dd" * 16),
+        dict(phase="copying", rows=2**64, file_id="dd" * 16),
+        dict(phase="cancelling", rows=2),
+        dict(phase="cancelling", rows=0, file_id="dd" * 16),
         dict(phase="cancelled", rows=2, cancelled_version=None),
         dict(phase="cancelled", cancelled_version="not-a-file"),
         dict(phase="complete", file_id="ab" * 16),
@@ -3122,6 +3352,8 @@ def test_terminal_retry_binds_live_verification_to_checkpoint(
         complete.update(file_id=file_id, rows=6)
     if operation == "migrate":
         complete.update(staged_file_sha256="ac" * 32)
+    if operation == "rotate":
+        table.policy.return_value["field_rekey"] = rotation_job(plan, file_id, rows=6)
     publish(complete)
 
     def inspect(**kwargs):
@@ -3212,7 +3444,12 @@ def test_resume_checks_cancellation_intent_after_blocking_read(
     db = Mock()
     table = db.protected_table.return_value
     table.key_dependencies.return_value = dict(file_id=plan["expected_file_id"])
-    intent = dict(lifecycle._initial(plan, "rotate", None), phase="cancelling", rows=2)
+    intent = dict(
+        lifecycle._initial(plan, "rotate", None),
+        phase="cancelling",
+        rows=2,
+        file_id="ab" * 16,
+    )
     original = lifecycle._checkpoint_bytes(intent, secret)
     path.write_bytes(original)
     path.chmod(0o600)
@@ -3764,7 +4001,17 @@ def test_retirement_requires_native_result_to_match_preflight(tmp_path, removed)
 
 
 @pytest.mark.parametrize(
-    "fault", ["plan", "store", "operation", "phase", "rows", "regression", "terminal"]
+    "fault",
+    [
+        "plan",
+        "store",
+        "operation",
+        "phase",
+        "rows",
+        "regression",
+        "terminal",
+        "successor",
+    ],
 )
 def test_rejected_publication_keeps_last_resumable_cursor(tmp_path, fault):
     from recovery import lifecycle
@@ -3772,7 +4019,7 @@ def test_rejected_publication_keeps_last_resumable_cursor(tmp_path, fault):
     secret = secrets.token_bytes(32)
     path = tmp_path / "rotation"
     initial = lifecycle._initial(rotation(), "rotate", "left")
-    state = dict(initial, phase="copying", rows=4)
+    state = dict(initial, phase="copying", rows=4, file_id="cc" * 16)
     if fault == "terminal":
         state.update(
             phase="complete", file_id="cc" * 16, active_dependencies_sha256="ab" * 32
@@ -3784,7 +4031,7 @@ def test_rejected_publication_keeps_last_resumable_cursor(tmp_path, fault):
     try:
         fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
         cursor = lifecycle.LockedCheckpoint(path, directory, secret, initial)
-        invalid = dict(initial, phase="copying", rows=6)
+        invalid = dict(initial, phase="copying", rows=6, file_id="cc" * 16)
         invalid.update(
             {
                 "plan": dict(plan_sha256="ff" * 32),
@@ -3793,6 +4040,7 @@ def test_rejected_publication_keeps_last_resumable_cursor(tmp_path, fault):
                 "phase": dict(phase="staged"),
                 "rows": dict(rows=True),
                 "regression": dict(rows=2),
+                "successor": dict(file_id="dd" * 16),
                 "terminal": {},
             }[fault]
         )
@@ -3983,6 +4231,8 @@ def test_managed_verify_rechecks_receipt_without_progress(
             files=[dict(version=None, keys=dict(file_envelope_sha256=bytes(32)))]
         ),
     )
+    if (kind, phase) == ("rotate", "complete"):
+        table.policy.return_value["field_rekey"] = rotation_job(plan, active, rows=2)
     active_path = directory / f"embedded/tables/5-{active}.aflite"
     active_path.write_bytes(b"active")
     predecessor = directory / "embedded/tables/5.aflite"
@@ -4136,7 +4386,13 @@ def test_fleet_cancellation_must_acknowledge_pending_copy(tmp_path):
         )
         cursor.save(initial)
         pending = cursor.save(
-            dict(initial, phase="running", pending=True, pending_rows=2)
+            dict(
+                initial,
+                phase="running",
+                pending=True,
+                pending_rows=2,
+                pending_file_id="dd" * 16,
+            )
         )
         before = path.read_bytes()
         cancelled = dict(
@@ -4160,6 +4416,12 @@ def test_fleet_cancellation_must_acknowledge_pending_copy(tmp_path):
         ("rotate", "running", 1, dict(cursor=1)),
         ("rotate", "running", 1, dict(pending=True, pending_rows=3)),
         ("rotate", "running", 1, dict(pending=True, pending_rows=4)),
+        (
+            "rotate",
+            "running",
+            1,
+            dict(pending=True, pending_rows=6, pending_file_id="cc" * 16),
+        ),
         ("retire", "verifying", 3, dict(phase="complete")),
         ("retire", "verified", 0, dict(phase="reclaiming", cursor=1)),
         ("retire", "verified", 0, dict(phase="reclaiming", receipts_sha256="ad" * 32)),
@@ -4183,7 +4445,7 @@ def test_fleet_publication_preserves_last_valid_cursor(
     state = dict(initial, phase=phase, cursor=cursor, pending=False)
     state["receipts_sha256"] = "cc" * 32
     if update.get("pending"):
-        state.update(pending=True, pending_rows=4)
+        state.update(pending=True, pending_rows=4, pending_file_id="dd" * 16)
     data = lifecycle._checkpoint_bytes(state, secret)
     path.write_bytes(data)
     path.chmod(0o600)
@@ -4324,6 +4586,7 @@ def test_fleet_admits_durable_member_receipts_before_open(tmp_path, monkeypatch,
         cursor=0,
         pending=True,
         pending_rows=2,
+        pending_file_id="dd" * 16,
     )
     path = state / "fleet.json"
     original = lifecycle._checkpoint_bytes(control, (tmp_path / "secret").read_bytes())
@@ -4619,6 +4882,7 @@ def test_advance_requires_approved_cursor_before_reopening_store(tmp_path, monke
     af.open.return_value = nullcontext(db)
     monkeypatch.setitem(sys.modules, "antfly_embedded", af)
     page = db.protected_table.return_value.rekey_field
+    pending_rotation(db.protected_table.return_value, directory)
     page.side_effect = [
         dict(
             rows_copied=rows,
@@ -4741,7 +5005,7 @@ def test_checkpoint_progress_is_isolated_from_callers(tmp_path):
     try:
         fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
         cursor = lifecycle.LockedCheckpoint(path, directory, secret, initial)
-        progress = dict(initial, phase="copying", rows=4)
+        progress = dict(initial, phase="copying", rows=4, file_id="cc" * 16)
         initial["plan_sha256"] = "ff" * 32
         saved = cursor.save(progress, before_publish=lambda: progress.update(rows=1))
         assert saved["rows"] == 4
@@ -4951,6 +5215,7 @@ def test_approved_pin_only_admits_its_original_step(
     if change == "next_page":
         # A successful publisher updates the live pin for close checks.
         # That must not transfer approval to the next page.
+        pending_rotation(db.protected_table.return_value)
         db.protected_table.return_value.rekey_field.side_effect = [
             dict(
                 rows_copied=rows,

@@ -171,10 +171,11 @@ def roster(path, state, observed, targets):
     return members
 
 
-def _check_pending(progress, member):
+def _check_pending(progress, member, receipt=None):
     # A lost response can leave the member ahead of the last published
-    # cursor. It cannot undo acknowledged rows or change a staged file.
-    receipt = member.progress()
+    # cursor. It cannot undo acknowledged rows or change the successor.
+    if receipt is None:
+        receipt = member.progress()
     if member.plan["operation"] == "migrate":
         valid = (
             receipt["phase"] in ("staged", "complete")
@@ -183,7 +184,11 @@ def _check_pending(progress, member):
             and receipt["rows"] == progress["pending_rows"]
         )
     else:
-        valid = receipt.get("rows", 0) >= progress["pending_rows"]
+        valid = (
+            receipt.get("rows", 0) >= progress["pending_rows"]
+            and receipt.get("file_id", receipt.get("cancelled_version"))
+            == progress["pending_file_id"]
+        )
     if not valid:
         raise ValueError("in-progress member checkpoint regressed")
     return receipt
@@ -580,6 +585,8 @@ def run(argv=None):
                 check_roster()
                 if canonical_json_sha256(receipt) != canonical_json_sha256(step):
                     raise ValueError("fleet member publication differs from receipt")
+                if progress.get("pending"):
+                    _check_pending(progress, members[index], receipt)
                 if progress["phase"] in {"verified", "reclaiming"}:
                     # Reclaim advances a previously confirmed receipt. The same
                     # prefix digest must still be usable after a lost reply.
@@ -591,8 +598,8 @@ def run(argv=None):
             updated = dict(initial, phase=phase, cursor=cursor, pending=pending)
             if pending:
                 updated["pending_rows"] = step["rows"]
+                updated["pending_file_id"] = step["file_id"]
                 if kind == "migrate":
-                    updated["pending_file_id"] = step["file_id"]
                     updated["pending_file_sha256"] = step["staged_file_sha256"]
             if phase == "cancelled":
                 updated["cancelled_member"] = step is not None

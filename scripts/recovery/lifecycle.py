@@ -173,12 +173,10 @@ def _validate_member(state, initial):
         valid = extras == {"file_id", "rows", "staged_file_sha256"}
         _hex(state.get("staged_file_sha256"), 64)
     elif kind == "rotate":
-        if phase == "copying":
-            valid = extras == {"rows"}
-        elif phase == "complete":
+        if phase in ("copying", "complete"):
             valid = extras == {"file_id", "rows"}
         elif phase == "cancelling":
-            valid = extras <= {"rows"}
+            valid = not extras or extras == {"rows", "file_id"}
         elif phase == "cancelled":
             valid = extras in ({"cancelled_version"}, {"cancelled_version", "rows"})
             if state.get("cancelled_version") is None:
@@ -222,7 +220,7 @@ def _validate_fleet(progress, initial, kind, count):
         raise ValueError("invalid fleet checkpoint cursor")
     fields = set(initial) | {"pending"}
     if pending:
-        fields.add("pending_rows")
+        fields.update(("pending_rows", "pending_file_id"))
         rows = progress.get("pending_rows")
         if (
             phase != "running"
@@ -231,10 +229,10 @@ def _validate_fleet(progress, initial, kind, count):
             or not int(kind == "rotate") <= rows < 2**64
         ):
             raise ValueError("invalid pending fleet checkpoint")
+        _hex(progress.get("pending_file_id"), 32)
         if kind == "migrate":
-            fields.update(("pending_file_id", "pending_file_sha256"))
+            fields.add("pending_file_sha256")
             _hex(progress.get("pending_file_sha256"), 64)
-            _hex(progress.get("pending_file_id"), 32)
     if phase == "cancelled":
         fields.add("cancelled_member")
         valid = (
@@ -335,7 +333,8 @@ def _validate_transition(previous, progress):
             )
         if previous.get("pending") and progress.get("pending"):
             _require(
-                "pending_file_id" not in previous
+                "pending_file_sha256" not in previous
+                and progress["pending_file_id"] == previous["pending_file_id"]
                 and progress["pending_rows"] > previous["pending_rows"],
                 "fleet copy did not advance",
             )
@@ -351,6 +350,12 @@ def _validate_transition(previous, progress):
             progress["file_id"] == previous["file_id"]
             and progress["staged_file_sha256"] == previous["staged_file_sha256"],
             "staged file changed",
+        )
+    if previous["operation"] == "rotate" and "file_id" in previous:
+        _require(
+            progress.get("file_id", progress.get("cancelled_version"))
+            == previous["file_id"],
+            "rotation successor changed",
         )
     if phase == "copying" and target in {"copying", "complete"}:
         minimum = previous["rows"] + int(target == "copying")
@@ -897,6 +902,87 @@ def _rewrap(table, plan, state, secret, cancel, check, pin_active):
     )
 
 
+def _rotation_file(policy, plan, *, rows=None):
+    """Bind the native page result to the authenticated catalog reservation."""
+    job = policy.get("field_rekey")
+    _require(
+        policy.get("file_rewrap") is None
+        and job is not None
+        and _raw(job["operation_id"]).hex() == plan["operation_id"]
+        and _raw(job["source_file_id"]).hex() == plan["expected_file_id"]
+        and job["source_fenced"] is True
+        and job["file_key_id"] == plan["file_key_id"]
+        and job["field_key_id"] == plan["field_key_id"]
+        and type(job["rows_copied"]) is type(rows)
+        and job["rows_copied"] == rows,
+        "rotation reservation changed",
+    )
+    candidate = _hex(_raw(job["successor"]["file_id"]).hex(), 32)
+    _require(
+        candidate not in (plan["expected_file_id"], "00" * 16),
+        "invalid rotation successor",
+    )
+    return candidate
+
+
+def _require_rotation_file(table, plan, state, secret, *, cancel, pin_active=None):
+    """Check an acknowledged generation before native provisioning or cleanup."""
+    if "file_id" not in state:
+        return
+    if not cancel and pin_active is not None:
+        # The offline executor knows the physical mount. Pin the writable
+        # candidate directly instead of scanning every table on each page.
+        policy = table.policy()
+        job = policy.get("field_rekey")
+        if job is not None and job["rows_copied"] is None:
+            _require(
+                _rotation_file(policy, plan) == state["file_id"],
+                "rotation successor changed",
+            )
+            pin_active(policy["policy"]["table_id"], state["file_id"])
+            return
+    files = table.file_inventory(operator_secret=secret)["file_generations"]
+    observed = [
+        (item["role"], item["presence"])
+        for item in files
+        if item["version"] == state["file_id"]
+    ]
+    allowed = {("pending", "file")}
+    # Publication or cleanup can commit ahead of the checkpoint. A retry
+    # may confirm exactly that successor, never provision a fresh one.
+    if cancel:
+        # A lost pending file cannot be resumed, but the signed reservation
+        # still identifies the fence that native cancellation must release.
+        allowed.add(("pending", "missing"))
+        if state["phase"] == "cancelling":
+            allowed.update({("cancelled", "file"), ("cancelled", "missing")})
+    else:
+        allowed.add(("active", "file"))
+    _require(
+        len(observed) == 1 and observed[0] in allowed,
+        "rotation successor missing or changed",
+    )
+    policy = table.policy()
+    role = observed[0][0]
+    if role == "cancelled":
+        _require(
+            _cancelled_version(policy, plan) == state["file_id"],
+            "missing cancellation record for rotation successor",
+        )
+        return
+    rows = None
+    if role == "active":
+        rows = (policy.get("field_rekey") or {}).get("rows_copied")
+        _require(
+            type(rows) is int and state["rows"] <= rows < 2**64,
+            "rotation publication missing or regressed",
+        )
+    _require(
+        _rotation_file(policy, plan, rows=rows) == state["file_id"],
+        "rotation successor changed",
+    )
+
+
 def _rotate(table, plan, state, secret, cancel, pin_active, pin_predecessor):
     result = table.rekey_field(
         **{k: plan[k] for k in _FIELDS["rotate"]}, operator_secret=secret, cancel=cancel
@@ -926,9 +1012,9 @@ def _rotate(table, plan, state, secret, cancel, pin_active, pin_predecessor):
             table, plan, secret, pin_active, pin_predecessor
         )
         _require((version is None) == (cleanup is None), "missing cancellation record")
-        return dict(
-            _bind_active(state, active), phase="cancelled", cancelled_version=version
-        )
+        cancelled = _bind_active(state, active)
+        cancelled.pop("file_id", None)
+        return dict(cancelled, phase="cancelled", cancelled_version=version)
     rows = result["rows_copied"]
     file_id = _hex(result["file_id"], 32)
     _require(
@@ -942,18 +1028,23 @@ def _rotate(table, plan, state, secret, cancel, pin_active, pin_predecessor):
             file_id == plan["expected_file_id"] and rows > state.get("rows", 0),
             "rotation stalled",
         )
-        return dict(state, phase="copying", rows=rows)
-    active = _verify_successor(table, plan, file_id, secret, pin_active)
+        # The native result names the source until cutover. Record the
+        # reserved successor, which survives page retries and publication.
+        policy = table.policy()
+        candidate = _rotation_file(policy, plan)
+        if pin_active is not None:
+            # The page may have modified the candidate in place. Preserve
+            # its inode through close and the fleet receipt publication.
+            pin_active(policy["policy"]["table_id"], candidate)
+        return dict(state, phase="copying", rows=rows, file_id=candidate)
+    active = _verify_successor(table, plan, file_id, rows, secret, pin_active)
     return dict(
         _bind_active(state, active), phase="complete", file_id=file_id, rows=rows
     )
 
 
-def _cancelled_generation(table, plan, secret, pin_active, pin_predecessor):
-    """Verify the signed cancellation and physical removal without repeating cleanup."""
-    active, files, policy = _active(
-        table, plan["expected_file_id"], secret, pin_active=pin_active
-    )
+def _cancelled_version(policy, plan):
+    """Match the signed cancellation to exactly one reserved successor."""
     history = policy.get("retired_generations") or {}
     found = None
     for item in history.get("files", []):
@@ -971,6 +1062,17 @@ def _cancelled_generation(table, plan, secret, pin_active, pin_predecessor):
             and keys["field_wrapping_key_id"] == plan["field_key_id"],
             "cancelled generation identity changed",
         )
+        found = version
+    return found
+
+
+def _cancelled_generation(table, plan, secret, pin_active, pin_predecessor):
+    """Verify the signed cancellation and physical removal without repeating cleanup."""
+    active, files, policy = _active(
+        table, plan["expected_file_id"], secret, pin_active=pin_active
+    )
+    version = _cancelled_version(policy, plan)
+    if version is not None:
         matches = [f for f in files if f["version"] == version]
         _require(
             len(matches) == 1
@@ -982,8 +1084,7 @@ def _cancelled_generation(table, plan, secret, pin_active, pin_predecessor):
         # fleet publication, just like an already reclaimed predecessor.
         if pin_predecessor is not None:
             pin_predecessor(policy["policy"]["table_id"], version, "missing")
-        found = version
-    return found, active
+    return version, active
 
 
 def _raw(value):
@@ -991,9 +1092,13 @@ def _raw(value):
     return value.encode() if isinstance(value, str) else bytes(value)
 
 
-def _verify_successor(table, plan, file_id, secret, pin_active=None):
+def _verify_successor(table, plan, file_id, rows, secret, pin_active=None):
     _require(file_id != plan["expected_file_id"], "rotation did not publish")
-    keys, _, _ = _active(table, file_id, secret, pin_active=pin_active)
+    keys, _, policy = _active(table, file_id, secret, pin_active=pin_active)
+    _require(
+        _rotation_file(policy, plan, rows=rows) == file_id,
+        "published rotation successor changed",
+    )
     for scope in ("file", "field"):
         _require(
             keys[scope + "_wrapping_key_id"] == plan[scope + "_key_id"],
@@ -1500,7 +1605,12 @@ def advance(
                 )
             elif kind == "rotate":
                 active = _verify_successor(
-                    table, plan, state["file_id"], operator_secret, pin_active
+                    table,
+                    plan,
+                    state["file_id"],
+                    state["rows"],
+                    operator_secret,
+                    pin_active,
                 )
                 _bind_active(state, active)
             else:
@@ -1520,7 +1630,8 @@ def advance(
             # Publication can commit before the final checkpoint reaches disk.
             # Pinning cancellation then would prevent a normal retry from
             # collecting the native completion receipt.
-            keys = db.protected_table(plan["table"]).key_dependencies(
+            table = db.protected_table(plan["table"])
+            keys = table.key_dependencies(
                 operator_secret=operator_secret, include_descriptors=True
             )
             _require(
@@ -1528,6 +1639,7 @@ def advance(
                 "rotation source changed before cancellation",
             )
             if state["phase"] != "cancelling":
+                _require_rotation_file(table, plan, state, operator_secret, cancel=True)
                 state = save(dict(state, phase="cancelling"))
         elif cursor.generation is None:
             state = save(state)
@@ -1542,8 +1654,15 @@ def advance(
                 # Resume under the original intent, even if cleanup ran and
                 # the caller lost its response before publishing cancellation.
                 confirm_checkpoint(state, "cancellation intent changed")
-            else:
-                check()
+            _require_rotation_file(
+                table,
+                plan,
+                state,
+                operator_secret,
+                cancel=cancel,
+                pin_active=pin_active,
+            )
+            check()
             result = _rotate(
                 table, plan, state, operator_secret, cancel, pin_active, pin_predecessor
             )
