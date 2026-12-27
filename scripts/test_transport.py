@@ -87,6 +87,7 @@ def test_pinned_proxy_links(inputs):
     plan, data = inputs
     data["hops"].reverse()
     result = verify(plan, data, NOW)
+    assert "verified_requests" not in result
     assert [hop["id"] for hop in result["verified_hops"]] == ["ingress", "backend"]
     plan["hops"][1]["policy"] = "require_mlkem1024"
     del data["hops"][0]["server_signature"]
@@ -827,3 +828,210 @@ def test_probe_rejects_branch_and_merge_between_proxies(inputs):
         doc["hops"].append(duplicate)
     with pytest.raises(ValueError, match="branching transport probe"):
         verify(plan, evidence, NOW)
+
+
+@pytest.fixture
+def recovery_routes(inputs):
+    # Independent synthetic service receipts on a shared terminating proxy.
+    plan, evidence = inputs
+    services = [
+        ("storage.googleapis.com", "storage.objects.get"),
+        ("cloudkms.googleapis.com", "Decrypt"),
+        ("compute.googleapis.com", "compute.snapshots.get"),
+        ("kms.us-east-1.amazonaws.com", "Decrypt"),
+    ]
+    plan["required_service_probes"] = [host for host, _ in services]
+    for document in inputs:
+        incoming, upstream = document["hops"]
+        document["hops"] = []
+        for index, (host, operation) in enumerate(services):
+            scope = {
+                "authority": host + ":443",
+                "operation": operation,
+                "resource_sha256": f"{index + 1:064x}",
+                "principal_sha256": "ab" * 32,
+            }
+            client = dict(
+                incoming,
+                id=host + "-in",
+                probe_id=host,
+                channel="recovery",
+                client="restore-cli",
+                client_request=dict(scope),
+            )
+            server = dict(
+                upstream,
+                id=host + "-out",
+                probe_id=host,
+                channel="recovery",
+                server=host,
+                endpoint=scope["authority"],
+                server_request=dict(scope),
+            )
+            for hop, side in ((client, "client"), (server, "server")):
+                if document is evidence:
+                    hop["connection_id"] = "session-" + hop["id"]
+                    hop[side + "_request"].update(
+                        request_id=f"service-request-{index}",
+                        succeeded=True,
+                        observed_at="2026-12-17T11:59:20Z",
+                    )
+            document["hops"].extend([client, server])
+    return plan, evidence
+
+
+def test_offline_recovery_requests_bind_terminating_proxy_legs(recovery_routes):
+    plan, evidence = recovery_routes
+    evidence["hops"].reverse()
+    receipt = verify(plan, evidence, NOW)
+    assert len(receipt["verified_hops"]) == 8
+    assert receipt["verified_requests"] == [
+        {
+            **hop["client_request"],
+            "probe_id": hop["probe_id"],
+            "client_hop": hop["id"],
+            "server_hop": hop["probe_id"] + "-out",
+            "request_id": f"service-request-{i}",
+        }
+        for i, hop in enumerate(plan["hops"][::2])
+    ]
+
+
+def test_offline_direct_gcs_requires_both_observers(recovery_routes):
+    plan, evidence = recovery_routes
+    for doc in recovery_routes:
+        origin, target = doc["hops"][:2]
+        target.update(client=origin["client"], client_request=origin["client_request"])
+        doc["hops"] = [target]
+    plan["proxies"] = []
+    del plan["required_service_probes"]
+    receipt = verify(plan, evidence, NOW)["verified_requests"][0]
+    assert (
+        receipt["client_hop"] == receipt["server_hop"] == "storage.googleapis.com-out"
+    )
+    for doc in recovery_routes:
+        del doc["hops"][0]["server_request"]
+    with pytest.raises(ValueError, match="service request"):
+        verify(plan, evidence, NOW)
+
+
+@pytest.mark.parametrize("leg,side", [(0, "client_request"), (1, "server_request")])
+@pytest.mark.parametrize(
+    "field,bad",
+    [
+        ("authority", "other.example.org:443"),
+        ("principal_sha256", "cd" * 32),
+        ("operation", "storage.objects.list"),
+        ("resource_sha256", "03" * 32),
+        ("succeeded", 1),
+        ("succeeded", False),
+        ("request_id", "other-request"),
+        ("observed_at", "2026-12-17T11:58:59Z"),
+        ("observed_at", "2026-12-17T12:00:01Z"),
+    ],
+)
+def test_offline_gcs_rejects_unmatched_service_evidence(
+    recovery_routes, leg, side, field, bad
+):
+    plan, evidence = recovery_routes
+    proof = evidence["hops"][leg][side]
+    proof[field] = bad
+    with pytest.raises(ValueError):
+        verify(plan, evidence, NOW)
+    del proof[field]
+    with pytest.raises(ValueError):
+        verify(plan, evidence, NOW)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "cross_route",
+        "wrong_authority",
+        "different_principal",
+        "proxy_as_client",
+        "proxy_as_server",
+        "no_probe",
+        "one_leg",
+        "unplanned",
+        "unobserved",
+        "reused",
+        "raw_identity",
+        "raw_content",
+        "missing_required",
+        "partial_inventory",
+        "empty_inventory",
+        "duplicate_probe",
+    ],
+)
+def test_recovery_service_proof_requires_one_complete_request(recovery_routes, fault):
+    plan, evidence = recovery_routes
+    for doc in recovery_routes:
+        first, target, other, second = doc["hops"][:4]
+        if fault == "cross_route":
+            target["server_request"], second["server_request"] = (
+                second["server_request"],
+                target["server_request"],
+            )
+        elif fault == "wrong_authority":
+            target["endpoint"] = "storage.example.org:443"
+        elif fault == "different_principal":
+            target["server_request"]["principal_sha256"] = "cd" * 32
+        elif fault == "proxy_as_client":
+            target["client_request"] = first.pop("client_request")
+        elif fault == "proxy_as_server":
+            first["server_request"] = target.pop("server_request")
+        elif fault == "no_probe":
+            del first["probe_id"], target["probe_id"]
+        elif fault == "one_leg":
+            del target["server_request"]
+        elif fault == "unplanned" and doc is plan:
+            del first["client_request"]
+        elif fault == "unobserved" and doc is evidence:
+            del target["server_request"]
+        elif fault == "reused" and doc is evidence:
+            other["client_request"]["request_id"] = second["server_request"][
+                "request_id"
+            ] = first["client_request"]["request_id"]
+        elif fault == "raw_identity":
+            first["client_request"]["principal_sha256"] = target["server_request"][
+                "principal_sha256"
+            ] = "some-account"
+        elif fault == "raw_content":
+            first["client_request"]["body"] = target["server_request"]["body"] = "data"
+        elif fault == "missing_required":
+            del first["client_request"], target["server_request"]
+        elif fault == "partial_inventory" and doc is plan:
+            plan["required_service_probes"].pop()
+        elif fault == "empty_inventory" and doc is plan:
+            plan["required_service_probes"] = []
+        elif fault == "duplicate_probe" and doc is plan:
+            plan["required_service_probes"].append(first["probe_id"])
+    with pytest.raises(ValueError):
+        verify(plan, evidence, NOW)
+
+
+def test_offline_service_cli_requires_pinned_operations(
+    recovery_routes, tmp_path, monkeypatch, capsys
+):
+    plan, evidence = recovery_routes
+    at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for hop in evidence["hops"]:
+        hop["observed_at"] = at
+        for field in ("client_request", "server_request"):
+            if field in hop:
+                hop[field]["observed_at"] = at
+    inventory = tmp_path / "plan.json"
+    observed = tmp_path / "evidence.json"
+    inventory.write_text(json.dumps(plan))
+    observed.write_text(json.dumps(evidence))
+    monkeypatch.setattr(sys, "argv", ["transport", str(inventory), str(observed)])
+    assert main() == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert len(receipt["verified_requests"]) == 4
+    # A negative provider observation cannot produce a link-only success.
+    evidence["hops"][3]["server_request"]["succeeded"] = False
+    observed.write_text(json.dumps(evidence))
+    assert main() == 1
+    output = capsys.readouterr()
+    assert not output.out and "service request" in output.err

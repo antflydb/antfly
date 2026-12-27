@@ -603,7 +603,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("encrypted-raft-derived-grants", 40, {"antfly"}),
         ("encrypted-derived-grants", 26, {"antfly"}),
         ("checkpoint-verifier-archive", 15, {"antfly"}),
-        ("encrypted-replica-recovery", 52, {"antfly"}),
+        ("encrypted-replica-recovery", 54, {"antfly"}),
         ("encrypted-session-expiry", 2, {"antfly"}),
         ("encrypted-session-continuity", 2, {"antfly"}),
         ("encrypted-sql-owners", 16, {"antfly"}),
@@ -1210,6 +1210,20 @@ def test_quepaxa_detached_abort_and_rollback_deadlines(tmp_path, focus, overrun_
         with pytest.raises(ValueError, match="session expiry measurements"):
             local.verify_results(path, matrix)
     else:
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_chained_replacement_requires_both_index_layouts(tmp_path, backend):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.REPLICA_FOCUS]
+    expected = local.expected_cases(matrix)
+    case = "test_backup_restore.py::test_encrypted_chained_replacement"
+    assert f"{case}[{backend}]" in expected
+    mixed = f"{case}[{backend}-mixed]"
+    assert mixed in expected
+    results(path, expected - {mixed}, volume=True)
+    with pytest.raises(ValueError, match=f"missing required tests.*{backend}-mixed"):
         local.verify_results(path, matrix)
 
 

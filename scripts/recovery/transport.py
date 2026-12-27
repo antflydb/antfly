@@ -29,6 +29,18 @@ on every hop on its route. Use a unique ID per request. Supply the observed
 probe_id and a distinct connection_id on each leg. Without probe_id the
 receipt qualifies individual links only.
 
+For a service operation, set client_request on the originating hop and
+server_request on the terminal hop (both on one hop for a direct route).
+Pin the same authority (terminal TLS endpoint), operation, principal_sha256
+and resource_sha256 on both. Hash the UTF-8 canonical provider principal
+and fully qualified resource including any version or generation. Never
+supply tokens, request bodies or object contents. Each corresponding
+observation repeats those fields and records succeeded=true, observed_at
+and the same provider request_id from the client response and service
+audit. Pin required_service_probes in the plan to the complete nonempty
+list of probe IDs requiring such receipts. Without service pins only TLS
+is qualified.
+
 This offline check cannot authenticate unsigned telemetry, discover omitted
 paths, or establish that an untested client enforces the same policy.
 """
@@ -60,7 +72,11 @@ _GROUPS = {
 _IDENTITY = {"id", "channel", "client", "server", "endpoint"}
 _DIGESTS = ("client_build_sha256", "server_build_sha256", "server_spki_sha256")
 _INSTANCES = ("client_instance_id", "server_instance_id")
+_SERVICE_SCOPE = {"authority", "operation", "principal_sha256", "resource_sha256"}
+_SERVICE_RECEIPT = _SERVICE_SCOPE | {"succeeded", "observed_at", "request_id"}
 _OPTIONAL_PINS = {
+    "client_request",
+    "server_request",
     "issuer_rotation",
     "cipher_suite",
     "mutual_tls",
@@ -315,12 +331,80 @@ def _check_paths(hops, proxies):
             )
 
 
+def _service_requests(plan, pinned, actual, proxies, now):
+    """Join the two endpoint observations only after validating the TLS route."""
+    routes = {}
+    for name, hop in pinned.items():
+        row = actual[name]
+        for side in ("client", "server"):
+            field = side + "_request"
+            if field not in hop and field not in row:
+                continue
+            scope = hop.get(field)
+            proof = row.get(field)
+            probe = hop.get("probe_id")
+            if (
+                not probe
+                or hop[side] in proxies
+                or not isinstance(scope, dict)
+                or scope.keys() != _SERVICE_SCOPE
+                or not all(_text(value) for value in scope.values())
+                or not re.fullmatch(r"[a-zA-Z0-9_.:-]+", scope["operation"])
+                or not all(
+                    re.fullmatch("[0-9a-f]{64}", scope[key])
+                    for key in ("principal_sha256", "resource_sha256")
+                )
+                or (side == "server" and scope["authority"] != hop["endpoint"])
+                or not isinstance(proof, dict)
+                or proof.keys() != _SERVICE_RECEIPT
+                or any(proof[key] != value for key, value in scope.items())
+                or proof["succeeded"] is not True
+                or not _text(proof["request_id"])
+                or any(c.isspace() for c in proof["request_id"])
+            ):
+                raise ValueError(f"unverified service request for {name}")
+            when = timestamp(proof["observed_at"])
+            if not timestamp(row["observed_at"]) <= when <= now:
+                raise ValueError(
+                    f"service request outside TLS observation window for {name}"
+                )
+            # _check_paths already enforces a single origin and terminal.
+            routes.setdefault(probe, {})[side] = (name, scope, proof["request_id"])
+
+    if "required_service_probes" in plan:
+        required = string_set(plan["required_service_probes"])
+        if not required or required != routes.keys():
+            raise ValueError("service request inventory mismatch")
+
+    receipts = []
+    used = set()
+    for probe, pair in routes.items():
+        if pair.keys() != {"client", "server"}:
+            raise ValueError("missing service request endpoint")
+        client, scope, request_id = pair["client"]
+        server, terminal, observed_id = pair["server"]
+        if scope != terminal or request_id != observed_id or request_id in used:
+            raise ValueError("mismatched or reused service request evidence")
+        used.add(request_id)
+        receipts.append(
+            {
+                **scope,
+                "probe_id": probe,
+                "client_hop": client,
+                "server_hop": server,
+                "request_id": request_id,
+            }
+        )
+    return receipts
+
+
 def verify(plan, evidence, now=None):
     """Return a receipt only when every planned link has matching evidence."""
     pinned = _hops(plan, plan=True)
     actual = _hops(evidence)
     if (
-        plan.keys() - {"proxies"} != _SCOPE | {"max_age_seconds"}
+        plan.keys() - {"proxies", "required_service_probes"}
+        != _SCOPE | {"max_age_seconds"}
         or evidence.keys() != _SCOPE
     ):
         raise ValueError("unexpected transport fields")
@@ -409,12 +493,15 @@ def verify(plan, evidence, now=None):
             }
         )
     # Build and instance pins have now been validated on both plan and observation.
-    _check_paths(pinned.values(), string_set(plan.get("proxies", [])))
+    proxies = string_set(plan.get("proxies", []))
+    _check_paths(pinned.values(), proxies)
+    requests = _service_requests(plan, pinned, actual, proxies, now)
     return {
         "version": 1,
         "deployment": plan["deployment"],
         "run_id": plan["run_id"],
         "verified_hops": verified,
+        **({"verified_requests": requests} if requests else {}),
     }
 
 
