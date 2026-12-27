@@ -7134,46 +7134,55 @@ def _verified_managed_write(writer, statement, params, *, tag="UPDATE 1"):
             retryable += 1
             return None
 
+    # pgwire allows each statement 30 seconds. Give the read after an
+    # interrupted statement its own budget even if EXECUTE took that long.
+    read_budget_s = 35
+    max_submissions = 3
     prepared = wait_until(
-        lambda: available(lambda: receipt("PREPARE")), timeout_s=20, interval_s=0.25
+        lambda: available(lambda: receipt("PREPARE")),
+        timeout_s=read_budget_s,
+        interval_s=0.25,
     )
     assert prepared and prepared["state"] == "prepared"
     ticket = prepared["ticket"]
-    acknowledged = False
-    observe_first = False
 
-    def resolve():
-        nonlocal acknowledged, observe_first, ambiguous, unknown
-        if not observe_first:
-            observe_first = True
-            try:
-                assert command(f"EXECUTE '{ticket}'").statusmessage == tag
-            except (
-                psycopg.errors.StatementCompletionUnknown,
-                psycopg.errors.QueryCanceled,
-            ):
-                # Observe before resubmitting. Never mint a fresh ticket or
-                # replay the bare statement after an ambiguous completion.
-                ambiguous += 1
-            else:
-                acknowledged = True
-        result = receipt(f"OBSERVE '{ticket}'")
-        if result is None:
-            return None
-        if result["state"] == "unknown":
+    def observe():
+        nonlocal unknown
+        result = available(lambda: receipt(f"OBSERVE '{ticket}'"))
+        if result is not None and result["state"] == "unknown":
             unknown += 1
-            observe_first = acknowledged
-            return None
+            if acknowledged or attempts["EXECUTE"] >= max_submissions:
+                return None
+        return result
+
+    for _ in range(max_submissions):
+        acknowledged = False
+        try:
+            cursor = available(lambda: command(f"EXECUTE '{ticket}'"))
+            if cursor is not None:
+                assert cursor.statusmessage == tag
+                acknowledged = True
+        except (
+            psycopg.errors.StatementCompletionUnknown,
+            psycopg.errors.QueryCanceled,
+        ):
+            ambiguous += 1
+        result = wait_until(observe, timeout_s=read_budget_s, interval_s=0.25)
+        if result is None:
+            break
+        if result["state"] == "unknown":
+            # Only an actual unknown receipt permits another attempt with
+            # this same ticket. Failed reads never authorize re-execution.
+            time.sleep(0.25)
+            continue
         assert result["state"] == "committed" and result["outcome"] == "applied", result
         assert int(result["term"]) > 0 and int(result["index"]) > 0
         return int(result["index"])
 
-    index = wait_until(lambda: available(resolve), timeout_s=30, interval_s=0.25)
-    assert index is not None, (
+    raise AssertionError(
         f"managed write did not yield a committed receipt {attempts=} "
         f"{retryable=} {ambiguous=} {acknowledged=} {unknown=}"
     )
-    return index
 
 
 @pytest.mark.parametrize(
@@ -7191,7 +7200,7 @@ def _verified_managed_write(writer, statement, params, *, tag="UPDATE 1"):
         ),
     ],
 )
-def test_managed_update_ticket_recovery(statement, params, tag):
+def test_managed_update_ticket_recovery(monkeypatch, statement, params, tag):
     """Script lost replies and terminal outcomes independently of election timing."""
     psycopg = pytest.importorskip("psycopg")
 
@@ -7202,9 +7211,27 @@ def test_managed_update_ticket_recovery(statement, params, tag):
         cursor.fetchall.return_value = [(json.dumps({"state": state, **fields}),)]
         return cursor
 
-    def run(steps, error=None):
+    now = 0.0
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    monkeypatch.setattr(time, "sleep", advance)
+
+    def run(steps, error=None, *, statement_seconds=0):
         writer = Mock()
-        writer.execute.side_effect = [result for _, result in steps]
+        responses = iter(steps)
+
+        def execute(*args, **kwargs):
+            advance(statement_seconds)
+            _, result = next(responses)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        writer.execute.side_effect = execute
         if error is None:
             assert _verified_managed_write(writer, statement, params, tag=tag) == 7
         else:
@@ -7241,8 +7268,20 @@ def test_managed_update_ticket_recovery(statement, params, tag):
         psycopg.errors.InternalError_,
     )
     run([prepare, lost, applied])
-    run([prepare, lost, unknown, acknowledged, applied])
+    # A real catch-up lost a completion and observed unknown after the
+    # two statements consumed more than one statement's deadline together.
+    run([prepare, lost, unknown, acknowledged, applied], statement_seconds=21)
     run([prepare, acknowledged, unknown, applied])
+    run(
+        [prepare, lost, (observe, read_deadline), (observe, read_deadline)],
+        AssertionError,
+        statement_seconds=21,
+    )
+    run(
+        [prepare, lost, unknown, lost, unknown, lost, unknown, unknown],
+        AssertionError,
+        statement_seconds=21,
+    )
     for rejected in (
         receipt("expired"),
         receipt("intent_conflict"),
