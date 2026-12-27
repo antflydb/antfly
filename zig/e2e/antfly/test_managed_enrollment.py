@@ -225,22 +225,51 @@ def test_checkpoint_document_reconciles_only_explicit_unknowns_after_restart():
 
 
 def _connect_after_publication(connect, *args):
-    # libpq reports startup DETAIL in the connection error string before a
-    # session exists. Only retry that specific rejection, never a statement.
+    # The client has sent only startup/authentication frames. The owner
+    # may need a quorum read and a durable connection enrollment before
+    # ReadyForQuery, even when the TCP handshake already succeeded.
     psycopg = pytest.importorskip("psycopg")
-    deadline = time.monotonic() + 30
+    deadline = time.monotonic() + 45
+    # Authenticated enrollment has a 30s server-side budget.
+    connect_timeout = 35
     while True:
         try:
-            return connect(*args)
+            return connect(*args, connect_timeout=connect_timeout)
         except psycopg.OperationalError as exc:
-            if (
-                "A consistent SQL statement read is temporarily unavailable"
-                not in str(exc)
-                or '{"retryable":true}' not in str(exc)
-                or time.monotonic() >= deadline
-            ):
+            diagnostic = str(exc)
+            refused = '{"retryable":true}' in diagnostic and any(
+                reason in diagnostic
+                for reason in (
+                    "A consistent SQL statement read is temporarily unavailable",
+                    "The metadata group could not admit the SQL command.",
+                )
+            )
+            if not (isinstance(exc, psycopg.errors.ConnectionTimeout) or refused):
+                raise
+            # libpq enforces a two-second minimum connect timeout.
+            if deadline - time.monotonic() < 2.25:
                 raise
             time.sleep(0.25)
+            connect_timeout = min(35, int(deadline - time.monotonic()))
+            if connect_timeout < 2:
+                raise
+
+
+def test_managed_pgwire_startup_retries_only_before_a_session_exists(monkeypatch):
+    psycopg = pytest.importorskip("psycopg")
+    connection = object()
+    connect = Mock(side_effect=[psycopg.errors.ConnectionTimeout(), connection])
+    monkeypatch.setattr(time, "monotonic", Mock(side_effect=[100, 135, 135.25, 200]))
+    monkeypatch.setattr(time, "sleep", Mock())
+    assert _connect_after_publication(connect, 1) is connection
+    assert connect.call_args_list == [
+        call(1, connect_timeout=35),
+        call(1, connect_timeout=9),
+    ]
+    connect = Mock(side_effect=psycopg.OperationalError("authentication failed"))
+    with pytest.raises(psycopg.OperationalError, match="authentication failed"):
+        _connect_after_publication(connect, 1)
+    connect.assert_called_once_with(1, connect_timeout=35)
 
 
 def _binary_hex(value: str | list[int]) -> str:
@@ -4365,7 +4394,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
     primary_policy = secrets.token_hex(16)
     enrollment_id = secrets.token_hex(16)
 
-    def connect(node_id, user="admin", password=AUTH_BOOTSTRAP_PASSWORD):
+    def open_session(node_id, user, password, *, connect_timeout):
         return psycopg.connect(
             host=cluster.host,
             port=cluster.pgwire_ports[node_id - 1],
@@ -4373,8 +4402,11 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             user=user,
             password=password,
             autocommit=True,
-            connect_timeout=10,
+            connect_timeout=connect_timeout,
         )
+
+    def connect(node_id, user="admin", password=AUTH_BOOTSTRAP_PASSWORD):
+        return _connect_after_publication(open_session, node_id, user, password)
 
     origin = cluster.current_metadata_worker_id()
 
@@ -5003,24 +5035,27 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                         url.removesuffix("/db/v1") for url in cluster.data_api_urls
                     ]
                     peers.insert(0, peers.pop(replica_index))
-                    with requests.Session() as session:
+                    with requests.Session() as session, ExitStack() as connections:
+                        sql_writer = None
 
                         def write_row(key):
+                            nonlocal sql_writer
                             # Keep the long compaction load at the data owner.
                             # Use pgwire for the first compacted key and the
                             # writes that drive catch-up after the donor restarts.
                             if key == "checkpoint-compaction-0" or key.startswith(
                                 "checkpoint-after-"
                             ):
-                                with _connect_after_publication(
-                                    connect, origin, writer, password
-                                ) as conn:
-                                    _verified_managed_write(
-                                        conn,
-                                        pg_insert,
-                                        (key, 31, notes),
-                                        tag="INSERT 0 1",
+                                if sql_writer is None:
+                                    sql_writer = connections.enter_context(
+                                        connect(origin, writer, password)
                                     )
+                                _verified_managed_write(
+                                    sql_writer,
+                                    pg_insert,
+                                    (key, 31, notes),
+                                    tag="INSERT 0 1",
+                                )
                                 return
 
                             operation = {
@@ -7191,7 +7226,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         "label_decrypt",
     ]
 
-    def connect(auth):
+    def connect(auth, *, connect_timeout=10):
         connection = psycopg.connect(
             host=cluster.host,
             port=cluster.pgwire_ports[origin - 1],
@@ -7199,7 +7234,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             password=auth[1],
             dbname="default",
             autocommit=True,
-            connect_timeout=10,
+            connect_timeout=connect_timeout,
         )
         # Exercise more SQL shapes than the server's 64 named statements.
         # Let psycopg retire old plans before preparing the next one.
