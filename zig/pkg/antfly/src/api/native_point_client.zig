@@ -45,7 +45,7 @@ pub const Client = struct {
     pub const WriteOptions = struct {
         path: []const u8,
         max_bytes: usize,
-        timeout_ms: u32 = point.timeout_ms,
+        timeout_ms: u32 = point.write_timeout_ms,
         authority: ?Authority = null,
         allow_historical_receipt: bool = false,
     };
@@ -105,14 +105,20 @@ pub const Client = struct {
                     .cancellation = &cancellation,
                     .delivery_tracker = &delivery,
                 }) catch |err| {
-                    if (delivery.load() != .not_sent) return error.RaftBatchWriteOutcomeUnknown;
+                    if (delivery.load() != .not_sent) {
+                        std.log.warn("native write reply unavailable after possible delivery err={s}", .{@errorName(err)});
+                        return error.RaftBatchWriteOutcomeUnknown;
+                    }
                     switch (err) {
                         error.OutOfMemory, error.Canceled, error.Cancelled, error.DeadlineExceeded => return err,
                         else => continue,
                     }
                 };
                 defer response.deinit(a);
-                const outcome = response.header(wire.raft_mutation_outcome_header) orelse return error.RaftBatchWriteOutcomeUnknown;
+                const outcome = response.header(wire.raft_mutation_outcome_header) orelse {
+                    std.log.warn("native write response missing admission proof status={d}", .{response.status});
+                    return error.RaftBatchWriteOutcomeUnknown;
+                };
                 if (response.status == 200 and std.mem.eql(u8, outcome, wire.raft_mutation_outcome_committed)) {
                     const parsed = std.json.parseFromSlice(point.WriteReceipt, a, response.body, .{}) catch return error.RaftBatchWriteOutcomeUnknown;
                     defer parsed.deinit();

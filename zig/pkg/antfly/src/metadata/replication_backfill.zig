@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const catalog_readiness = @import("catalog_readiness.zig");
 const stored_destination_authorization = @import("antfly_local_sources").api_stored_destination_authorization;
 const table_catalog_api = @import("../api/table_catalog.zig");
 const table_router_api = @import("../api/table_router.zig");
@@ -25,7 +26,6 @@ const metadata_api = @import("api.zig");
 const metadata_mod = @import("domain.zig");
 const metadata_server = @import("server.zig");
 const metadata_table_workflow = @import("table_workflow.zig");
-const metadata_reconciler = @import("reconciler.zig");
 const metadata_table_manager = @import("table_manager.zig");
 const metadata_transition_state = @import("transition_state.zig");
 const raft_reconciler = @import("../raft/reconciler.zig");
@@ -85,23 +85,49 @@ pub const WorkKind = enum {
 const WorkContext = @import("antfly_local_sources").api_operation.RequestContext;
 
 fn workContext(permit: ?WorkPermit, deadline: ?u64) WorkContext {
-    return .{ .deadline_ns = deadline, .metadata_work = if (permit) |work| work.catalog_work else null };
+    return .{
+        .deadline_ns = deadline,
+        .metadata_work = if (permit) |work| work.catalog_work else null,
+        .cancellation = if (permit) |work| work.cancellation else .none,
+    };
 }
 
 pub const WorkPermit = struct {
-    /// Raft catalog workers retain their scheduling assignment across all
-    /// callbacks. Other engines can bind the assignment in the sink itself.
+    /// Hosted workers must use the assignment under which they were queued.
     catalog_work: ?@import("antfly_local_sources").api_operation.GroupWorkToken = null,
+    cutoff_ns: ?u64 = null,
+    cancellation: @FieldType(WorkContext, "cancellation") = .none,
     ptr: *anyopaque,
     checkpoint_fn: *const fn (ptr: *anyopaque, kind: WorkKind) anyerror!void,
     deadline_fn: *const fn (ptr: *anyopaque) anyerror!u64,
 
+    pub fn forPhase(self: @This(), request: WorkContext) !@This() {
+        const local = try request.platformDeadline();
+        const owner = self.catalog_work orelse return error.NotLeader;
+        if (!std.meta.eql(owner, request.metadata_work orelse return error.NotLeader)) return error.NotLeader;
+        var active = self;
+        const deadline = local.deadline_ns orelse return error.DeadlineExceeded;
+        active.cutoff_ns = @min(self.cutoff_ns orelse deadline, deadline);
+        active.cancellation = request.cancellation;
+        return active;
+    }
+
+    fn ensureActive(self: @This()) !void {
+        try self.cancellation.check();
+        if (self.cutoff_ns) |deadline| if (platform_time.monotonicNs() >= deadline) return error.DeadlineExceeded;
+    }
+
     pub fn checkpoint(self: @This(), kind: WorkKind) !void {
+        try self.ensureActive();
         try self.checkpoint_fn(self.ptr, kind);
+        try self.ensureActive();
     }
 
     pub fn deadlineNs(self: @This()) !u64 {
-        return try self.deadline_fn(self.ptr);
+        try self.ensureActive();
+        const deadline = try self.deadline_fn(self.ptr);
+        try self.ensureActive();
+        return @min(deadline, self.cutoff_ns orelse deadline);
     }
 };
 
@@ -1803,7 +1829,7 @@ pub const SnapshotBackfillCoordinator = struct {
         } else {
             metadata_api.freeSnapshot(self.alloc, service, &readiness_snapshot);
         };
-        var placements = try replicationPlacementEvidence(self.alloc, &readiness_snapshot);
+        var placements = try catalog_readiness.placementEvidence(self.alloc, &readiness_snapshot);
         defer if (placements) |*evidence| evidence.deinit();
         const placement_evidence = if (placements) |*evidence| evidence else null;
 
@@ -1848,7 +1874,7 @@ pub const SnapshotBackfillCoordinator = struct {
                 return summary;
             }
             const table_ready = (table.storage.engine == .object and self.runner.external_destination != null) or
-                tableReadyForReplication(&readiness_snapshot, placement_evidence, table.table_id);
+                catalog_readiness.tableReady(&readiness_snapshot, placement_evidence, table.table_id, .backfill);
             const has_existing_status = tableHasReplicationSourceStatus(statuses, table.table_id);
             if (!table_ready and !has_existing_status) {
                 if (!is_wrap) std.log.info("metadata cdc snapshot skip table not ready table={s}", .{table.name});
@@ -2631,7 +2657,7 @@ pub const StreamingReplicationCoordinator = struct {
         } else {
             metadata_api.freeSnapshot(self.alloc, service, &readiness_snapshot);
         };
-        var placements = try replicationPlacementEvidence(self.alloc, &readiness_snapshot);
+        var placements = try catalog_readiness.placementEvidence(self.alloc, &readiness_snapshot);
         defer if (placements) |*evidence| evidence.deinit();
         const placement_evidence = if (placements) |*evidence| evidence else null;
 
@@ -2671,7 +2697,7 @@ pub const StreamingReplicationCoordinator = struct {
                 return summary;
             }
             const table_ready = (table.storage.engine == .object and self.runner.external_destination != null) or
-                tableReadyForReplication(&readiness_snapshot, placement_evidence, table.table_id);
+                catalog_readiness.tableReady(&readiness_snapshot, placement_evidence, table.table_id, .backfill);
             const status_allows_streaming = tableHasStreamingEligibleStatus(statuses, table.table_id);
             if (!table_ready and !status_allows_streaming) {
                 if (!is_wrap) std.log.info("metadata cdc stream skip table not ready table={s}", .{table.name});
@@ -3794,106 +3820,6 @@ fn keyTemplateContainsField(key_template: []const u8, field: []const u8) bool {
         cursor = end + 2;
     }
     return false;
-}
-
-fn replicationPlacementEvidence(a: Allocator, snapshot: *const metadata_api.AdminSnapshot) !?metadata_reconciler.StoreEvidenceIndex {
-    for (snapshot.placement_intents) |intent| {
-        if (intent.record.bootstrap_mode == .quepaxa_genesis) return try metadata_reconciler.StoreEvidenceIndex.init(a, .{
-            .placement_intents = snapshot.placement_intents,
-            .stores = snapshot.stores,
-            .merged_group_statuses = snapshot.merged_group_statuses,
-        });
-    }
-    return null;
-}
-
-fn tableReadyForReplication(snapshot: *const metadata_api.AdminSnapshot, placements: ?*const metadata_reconciler.StoreEvidenceIndex, table_id: u64) bool {
-    if (snapshot.ranges.len == 0 and snapshot.merged_group_statuses.len == 0) return true;
-    var range_count: usize = 0;
-    for (snapshot.ranges) |range| {
-        if (range.table_id != table_id) continue;
-        range_count += 1;
-        if (!groupReadyForReplication(snapshot, placements, range.group_id)) return false;
-    }
-    return range_count > 0;
-}
-
-fn groupReadyForReplication(snapshot: *const metadata_api.AdminSnapshot, placements: ?*const metadata_reconciler.StoreEvidenceIndex, group_id: u64) bool {
-    const quepaxa = if (placements) |index| index.isQuePaxaPlacement(group_id) else false;
-    const status = findMergedGroupStatus(snapshot, group_id) orelse
-        return !quepaxa and groupReadyForReplicationWithoutHealthStatus(snapshot, group_id);
-    if (status.updated_at_millis == 0) return false;
-    if (status.joint_consensus) return false;
-    if (status.transition_pending) return false;
-    if (status.replay_required and !status.replay_caught_up) return false;
-    if (status.restore_pending) return false;
-    if (quepaxa) return placements.?.hasFreshQuePaxaPlacement(group_id, .{}, platform_time.realtimeNs() / std.time.ns_per_ms);
-    return status.leader_known and groupHasExpectedHealthyPlacement(snapshot, group_id, status);
-}
-
-fn findMergedGroupStatus(
-    snapshot: *const metadata_api.AdminSnapshot,
-    group_id: u64,
-) ?metadata_reconciler.MergedGroupStatus {
-    for (snapshot.merged_group_statuses) |status| {
-        if (status.group_id == group_id) return status;
-    }
-    return null;
-}
-
-fn groupReadyForReplicationWithoutHealthStatus(
-    snapshot: *const metadata_api.AdminSnapshot,
-    group_id: u64,
-) bool {
-    const expected = countPlacementIntentsForGroup(snapshot.placement_intents, group_id);
-    if (expected == 0) return false;
-    const readiness = metadata_transition_state.readinessForGroup(
-        group_id,
-        snapshot.split_transitions,
-        snapshot.merge_transitions,
-    );
-    if (readiness.transition_pending) return false;
-    if (readiness.replay_required and !readiness.replay_caught_up) return false;
-    for (snapshot.restore_progresses) |progress| {
-        if (progress.group_id == group_id) return false;
-    }
-    return true;
-}
-
-fn groupHasExpectedHealthyPlacement(
-    snapshot: *const metadata_api.AdminSnapshot,
-    group_id: u64,
-    status: metadata_reconciler.MergedGroupStatus,
-) bool {
-    const expected = countPlacementIntentsForGroup(snapshot.placement_intents, group_id);
-    if (status.voter_count_known) {
-        if (expected > 0 and status.voter_count != expected) return false;
-        return status.healthy_voter_reports >= status.voter_count;
-    }
-    if (expected == 0) return true;
-    return countHealthyStoresReportingGroup(snapshot.stores, group_id) >= expected;
-}
-
-fn countPlacementIntentsForGroup(intents: anytype, group_id: u64) u16 {
-    var count: u16 = 0;
-    for (intents) |intent| {
-        if (intent.record.group_id == group_id) count +|= 1;
-    }
-    return count;
-}
-
-fn countHealthyStoresReportingGroup(stores: []const metadata_table_manager.StoreRecord, group_id: u64) usize {
-    var count: usize = 0;
-    for (stores) |store| {
-        if (!store.live) continue;
-        if (!std.mem.eql(u8, store.health_class, "healthy")) continue;
-        for (store.group_statuses) |group_status| {
-            if (group_status.group_id != group_id) continue;
-            count += 1;
-            break;
-        }
-    }
-    return count;
 }
 
 fn freeTransformOpsOwned(alloc: Allocator, ops: []const db_mod.types.TransformOp) void {

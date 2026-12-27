@@ -85,24 +85,61 @@ pub fn Session(comptime Source: type) type {
             self.parsed.deinit();
         }
 
-        fn writeCheckpoint(source: Source, alloc: std.mem.Allocator, write: @import("../metadata/storage/apply_store.zig").BackupCohortWrite, request: operation.RequestContext) !void {
-            // The same job and expected revision can advance at most once.
-            // Retrying this CAS leaves owner effects and seal capture alone.
+        fn writeCheckpoint(source: Source, alloc: std.mem.Allocator, write: @import("../metadata/storage/apply_store.zig").BackupCohortWrite, request: operation.RequestContext, phase: cohort.Phase) !void {
+            // A pre-admission redirect can retry the same revision. Never
+            // refresh an assigned worker or replay a lost acknowledgement.
             const attempts = 3;
-            var possibly_applied = false;
             for (0..attempts) |attempt| {
                 try request.ensureActive();
                 source.compareAndSetBackupCohort(alloc, write, request) catch |err| {
-                    if (err == error.MetadataMutationOutcomeUnknown) possibly_applied = true;
-                    const retryable = err == error.MetadataMutationOutcomeUnknown or err == error.MetadataMutationNotApplied or
-                        @import("../metadata/authority.zig").isMutationNotAdmittedError(err);
-                    if (!retryable) return err;
-                    if (attempt + 1 < attempts) continue;
-                    return if (possibly_applied) error.MetadataMutationOutcomeUnknown else err;
+                    if (phase == .publishing or request.metadata_work != null or attempt + 1 == attempts) return err;
+                    if (err == error.MetadataMutationNotApplied or @import("../metadata/authority.zig").isMutationNotAdmittedError(err)) continue;
+                    return err;
                 };
                 return;
             }
             unreachable;
+        }
+
+        /// Wait only on the exact predecessor (absence for a new job).
+        /// An interrupted observation cannot turn a lost reply into a
+        /// definite rejection, even if the worker is no longer assigned.
+        fn observe(source: Source, alloc: std.mem.Allocator, read: reads.TableReadSource, write: writes.TableWriteSource, request: operation.RequestContext, id: u64, prior: ?*const Self, failure: anyerror) !Self {
+            for ([_]u32{ 0, 10, 25, 50, 100, 200, 250 }) |delay_ms| {
+                if (delay_ms > 0) {
+                    if (failure != error.MetadataMutationOutcomeUnknown) return failure;
+                    const remaining = request.remainingTimeoutMs() catch return failure;
+                    if ((remaining orelse std.math.maxInt(u32)) <= delay_ms) return failure;
+                    @import("antfly_platform").time.sleepNs(@as(u64, delay_ms) * std.time.ns_per_ms);
+                }
+                request.ensureActive() catch return failure;
+                var current = (load(alloc, source, read, write, request, id) catch return failure) orelse {
+                    if (prior == null) continue;
+                    return failure;
+                };
+                if (prior) |previous| {
+                    if (current.sameCheckpoint(previous)) {
+                        current.deinit();
+                        continue;
+                    }
+                }
+                return current;
+            }
+            return failure;
+        }
+
+        fn sameCheckpoint(self: *const Self, previous: *const Self) bool {
+            const lhs = self.parsed.value;
+            const rhs = previous.parsed.value;
+            return lhs.revision == rhs.revision and lhs.state.phase == rhs.state.phase and lhs.state.cursor == rhs.state.cursor and
+                std.mem.eql(u8, &self.plan_digest, &previous.plan_digest) and
+                std.meta.eql(lhs.manifest_sha256, rhs.manifest_sha256) and sameSeals(lhs.seals, rhs.seals);
+        }
+
+        fn sameSeals(lhs: []const cohort.SealReceipt, rhs: []const cohort.SealReceipt) bool {
+            if (lhs.len != rhs.len) return false;
+            for (lhs, rhs) |a, b| if (!std.meta.eql(a, b)) return false;
+            return true;
         }
 
         pub fn admit(alloc: std.mem.Allocator, io: std.Io, source: Source, read: reads.TableReadSource, write: writes.TableWriteSource, request: operation.RequestContext, router: router_api.HostedGroupRouter, catalog: catalog_api.CatalogSource, snapshot: *const metadata_api.AdminSnapshot, marker: anytype, policies: *const PolicyPins, location: []const u8, connection: []const u8) !Self {
@@ -154,16 +191,17 @@ pub fn Session(comptime Source: type) type {
             }, .location = location, .connection = connection, .tables = proofs.items, .state = .{ .phase = if (owners.items.len == 0) .exporting else .freezing, .metadata_digest = digest, .owners = owners.items } };
             try job.validate();
             const encoded = try std.json.Stringify.valueAlloc(a, job, .{});
-            const admission = writeCheckpoint(source, alloc, .{ .job_id = id, .expected_revision = 0, .value = encoded }, request);
-            admission catch |err| {
+            const result = writeCheckpoint(source, alloc, .{ .job_id = id, .expected_revision = 0, .value = encoded }, request, job.state.phase);
+            var outcome: anyerror = error.BackupCohortChanged;
+            var current = if (result) |_|
+                (load(alloc, source, read, write, request, id) catch return error.MetadataMutationOutcomeUnknown) orelse return error.MetadataMutationOutcomeUnknown
+            else |err| recovery: {
                 if (err != error.MetadataMutationOutcomeUnknown and err != error.BackupCohortChanged) return err;
-            };
-            var current = (try load(alloc, source, read, write, request, id)) orelse {
-                try admission;
-                return error.BackupCohortChanged;
+                outcome = err;
+                break :recovery try observe(source, alloc, read, write, request, id, null, err);
             };
             errdefer current.deinit();
-            if (!std.mem.eql(u8, &current.plan_digest, &try job.planDigest(a))) return error.BackupCohortChanged;
+            if (!std.mem.eql(u8, &current.plan_digest, &try job.planDigest(a))) return outcome;
             return current;
         }
 
@@ -202,9 +240,9 @@ pub fn Session(comptime Source: type) type {
                 self.seal_capacity[expected.seals.len] = value;
                 expected.seals = self.seal_capacity[0 .. expected.seals.len + 1];
             }
-            writeCheckpoint(self.source, self.alloc, .{ .job_id = self.parsed.value.id, .expected_revision = self.parsed.value.revision, .value = json, .seal = receipt }, self.request) catch |err| {
+            writeCheckpoint(self.source, self.alloc, .{ .job_id = self.parsed.value.id, .expected_revision = self.parsed.value.revision, .value = json, .seal = receipt }, self.request, phase) catch |err| {
                 if (err == error.BackupCohortChanged or err == error.MetadataMutationOutcomeUnknown) {
-                    if (try self.adoptCheckpoint(replacement, receipt)) return;
+                    if (try self.adoptCheckpoint(replacement, receipt, err)) return;
                 }
                 zig017_return_error = err;
                 return err;
@@ -219,8 +257,8 @@ pub fn Session(comptime Source: type) type {
             };
         }
 
-        fn adoptCheckpoint(self: *Self, expected: cohort.Progress, receipt: ?cohort.SealReceipt) !bool {
-            var current = (try load(self.alloc, self.source, self.read, self.write, self.request, self.parsed.value.id)) orelse return false;
+        fn adoptCheckpoint(self: *Self, expected: cohort.Progress, receipt: ?cohort.SealReceipt, failure: anyerror) !bool {
+            var current = try observe(self.source, self.alloc, self.read, self.write, self.request, self.parsed.value.id, self, failure);
             var adopted = false;
             defer if (!adopted) current.deinit();
             const job = current.parsed.value;
@@ -236,6 +274,7 @@ pub fn Session(comptime Source: type) type {
                 job.state.cursor != expected.cursor)) return false;
             const previous = self.parsed.value.seals.len;
             if (job.seals.len != previous + @intFromBool(receipt != null)) return false;
+            if (!sameSeals(job.seals[0..previous], self.parsed.value.seals)) return false;
             if (receipt) |sealed| if (!std.meta.eql(job.seals[previous], sealed)) return false;
             self.deinit();
             self.* = current;
@@ -560,7 +599,7 @@ test "backup cohort admission waits for producer drain without advancing or repl
     try std.testing.expectEqual(prior_checkpoints + 3, fake.checkpoints);
     try std.testing.expectEqual(@as(u64, 4), session.parsed.value.revision);
 
-    // Later rejections cannot disprove admission of an earlier attempt.
+    // Read the exact durable checkpoint without submitting a second write.
     var recovered = job;
     recovered.revision = 5;
     recovered.state.phase = .capturing;
@@ -569,6 +608,8 @@ test "backup cohort admission waits for producer drain without advancing or repl
     fake.checkpoint_failures = &.{ error.MetadataMutationOutcomeUnknown, error.NotLeader, error.ProposalDropped };
     try session.checkpoint(.capturing, 0, null, null);
     try std.testing.expectEqual(@as(u64, 5), session.parsed.value.revision);
+    try std.testing.expectEqual(@as(usize, 2), fake.checkpoint_failures.len);
+    fake.checkpoint_failures = &.{};
     try std.testing.expectEqual(@as(usize, failures.len + 3), fake.actions);
 
     for ([_]anyerror{ error.BackupCohortChanged, error.MetadataMutationOutcomeUnknown }) |failure| {

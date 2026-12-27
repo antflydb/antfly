@@ -60,7 +60,7 @@ pub fn lockActor(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdent
 /// Existing trusted-principal/native-service table creation remains native.
 /// Only authenticated local instances participate in SQL creator defaults.
 pub fn creator(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdentity) !?auth.Principal {
-    if (!server.source.vtable.supports_sql_authorization) return null;
+    if (!server.source.supports(.sql_authorization)) return null;
     if (!server.cfg.auth_enabled) return .bootstrap;
     const value = identity orelse return error.Forbidden;
     if (value.is_internal_service or value.live_user_manager == null or value.user_instance_id == null) return null;
@@ -124,7 +124,7 @@ pub fn recoverIfAuthorization(server: *http.ApiHttpServer, identity: ?http.Authe
     const header = std.json.parseFromSliceLeaky(struct { version: u8, kind: common.Receipt.Kind }, scratch, bytes, .{ .ignore_unknown_fields = true }) catch return error.InvalidSqlRecoveryToken;
     if (header.version != 5 and header.kind != .authorization) return null;
     if (header.version != 5 or header.kind != .authorization) return error.InvalidSqlRecoveryToken;
-    if (!server.source.vtable.supports_sql_authorization) return error.UnsupportedSqlExecution;
+    if (!server.source.supports(.sql_authorization)) return error.UnsupportedSqlExecution;
     const token = std.json.parseFromSliceLeaky(Token, scratch, bytes, .{ .allocate = .alloc_always }) catch return error.InvalidSqlRecoveryToken;
     token.request.validate() catch return error.InvalidSqlRecoveryToken;
     try context.ensureActive();

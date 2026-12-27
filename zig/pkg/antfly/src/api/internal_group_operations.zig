@@ -57,6 +57,7 @@ pub const Error = @import("external_transaction_errors.zig").Error || @import("s
     ResourceBudgetExceeded,
     RetainedEffectsFull,
     HistoryFull,
+    BackupDecoderUnavailable,
     AuthoritativeLookupMissing,
     TopologyChanged,
     IdentityReadGenerationChanged,
@@ -810,6 +811,13 @@ pub const Operations = struct {
             error.InvalidBatchRequest => return error.InvalidArgument,
             error.RelationalCheckViolation => return error.RelationalCheckViolation,
             error.HistoryFull => return if (input.transaction == null) error.HistoryFull else retainedBatchPressure(input),
+            // Only the backup begin preflight proves that the owner
+            // declined before ordering the freeze. Keep other failures ambiguous.
+            error.ApplicationDecoderUnavailable => {
+                const control = input.relational_topology orelse return error.Internal;
+                if (control.fence.role != .backup_snapshot or control.action != .begin) return error.Internal;
+                return error.BackupDecoderUnavailable;
+            },
             error.DecisionNotProposed => return error.DecisionNotProposed,
             error.InvalidIntegrityTopologyFence => return error.InvalidArgument,
             error.IntegrityTopologyBusy, error.TransactionTopologyBusy, error.ConstraintRetirementInProgress => return error.Unavailable,

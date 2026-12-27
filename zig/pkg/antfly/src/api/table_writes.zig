@@ -26642,6 +26642,7 @@ pub const HostedProvisionedTableWriteSource = struct {
     foreground_derived_progress: bool = false,
     /// Optional local physical-operation provider. Hosted routing and remote
     /// forwarding remain here while the compiled storage unit owns local DBs.
+    local_replicas: bool = true,
     local_write_source: ?TableWriteSource = null,
     index_activation_adapter: ?metadata_mod.ShardDbAdapter = null,
 
@@ -26657,6 +26658,19 @@ pub const HostedProvisionedTableWriteSource = struct {
             .router = router,
             .executor = executor,
         };
+    }
+
+    /// A catalog-only process routes to the data owners. Its own root
+    /// contains no physical groups and must never acquire cleanup intents.
+    pub fn initRoutedOnly(
+        root: []const u8,
+        catalog: table_catalog.CatalogSource,
+        router: table_router.HostedGroupRouter,
+        executor: http_common.RequestExecutor,
+    ) HostedProvisionedTableWriteSource {
+        var result = init(root, catalog, router, executor);
+        result.local_replicas = false;
+        return result;
     }
 
     pub fn withHistoryPolicyProvisioning(self: *HostedProvisionedTableWriteSource, guard: ?@import("history_policy_provisioning.zig").Guard) *HostedProvisionedTableWriteSource {
@@ -27284,20 +27298,22 @@ pub const HostedProvisionedTableWriteSource = struct {
         // Source publication is the hosted process startup boundary. Create
         // the persistent cleanup owner here so intents left by a crash are
         // recovered even when no subsequent table drop happens.
-        if (hostedManagedDbCacheForRoot(self.replica_root_dir)) |cache| {
-            if (self.persistentDropCleanupSource(cache)) |cleanup| {
-                cleanup.startDroppedTableRecovery();
+        if (self.local_replicas) {
+            if (hostedManagedDbCacheForRoot(self.replica_root_dir)) |cache| {
+                if (self.persistentDropCleanupSource(cache)) |cleanup| {
+                    cleanup.startDroppedTableRecovery();
+                } else |err| {
+                    std.log.warn(
+                        "hosted dropped-table recovery owner unavailable root={s} err={s}",
+                        .{ self.replica_root_dir, @errorName(err) },
+                    );
+                }
             } else |err| {
                 std.log.warn(
-                    "hosted dropped-table recovery owner unavailable root={s} err={s}",
+                    "hosted dropped-table cache unavailable root={s} err={s}",
                     .{ self.replica_root_dir, @errorName(err) },
                 );
             }
-        } else |err| {
-            std.log.warn(
-                "hosted dropped-table cache unavailable root={s} err={s}",
-                .{ self.replica_root_dir, @errorName(err) },
-            );
         }
         return .{
             .ptr = self,
@@ -27755,6 +27771,10 @@ pub const HostedProvisionedTableWriteSource = struct {
             const cleanup = try std.heap.page_allocator.create(ProvisionedTableWriteSource);
             errdefer std.heap.page_allocator.destroy(cleanup);
             cleanup.* = ProvisionedTableWriteSource.init(self.replica_root_dir, self.catalog);
+            // Capture the process-owned storage callback before recovery
+            // starts. Per-request reconfiguration cannot replace the owner
+            // while a durable cleanup is retiring an open group.
+            cleanup.local_write_source = self.local_write_source;
             cleanup.bindWriteCachesWithStateMutex(&cache.write_cache, null, &cache.mutex);
             cleanup.runtime_status_cache = &cache.runtime_status_cache;
             cleanup.dropped_table_cleanup_outer_mutex = &cache.write_cache.open_mutex;
@@ -27794,7 +27814,7 @@ pub const HostedProvisionedTableWriteSource = struct {
         contract: metadata_topology_protocol.DropCleanupContract,
     ) !?void {
         const self: *HostedProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        if (contract.group_ids.len == 0) return null;
+        if (!self.local_replicas or contract.group_ids.len == 0) return null;
 
         // Hosted reads and writes share this process-wide cache. A persistent
         // cleanup source owns startup scans and durable retry jobs; unlike a

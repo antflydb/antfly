@@ -577,6 +577,18 @@ pub const SnapshotRetentionOwner = struct {
         return name;
     }
 
+    /// A new admission cannot share its owner with a previously published
+    /// job. Only this path can undo activation when the repository epoch
+    /// changes between resolving the ref and installing the lease.
+    pub fn retainNew(io: std.Io, alloc: std.mem.Allocator, backend: Backend, backup_id: []const u8, now_unix_ns: i128, expires_at_unix_ns: i128) !struct { owner: SnapshotRetentionOwner, retention: SnapshotRetention } {
+        const owner = try issue(io);
+        const name = owner.leaseId();
+        return .{
+            .owner = owner,
+            .retention = try resolveRetention(alloc, backend, backup_id, &name, owner.fence, now_unix_ns, expires_at_unix_ns, .new_admission),
+        };
+    }
+
     pub fn retain(self: SnapshotRetentionOwner, alloc: std.mem.Allocator, backend: Backend, backup_id: []const u8, now_unix_ns: i128, expires_at_unix_ns: i128) !SnapshotRetention {
         if (!self.valid()) return error.InvalidBackupLease;
         const name = self.leaseId();
@@ -645,6 +657,19 @@ pub fn resolveRetainedSnapshot(
     now_unix_ns: i128,
     expires_at_unix_ns: i128,
 ) !SnapshotRetention {
+    return resolveRetention(alloc, backend, backup_id, lease_id, fencing_token, now_unix_ns, expires_at_unix_ns, .reusable);
+}
+
+fn resolveRetention(
+    alloc: std.mem.Allocator,
+    backend: Backend,
+    backup_id: []const u8,
+    lease_id: []const u8,
+    fencing_token: u64,
+    now_unix_ns: i128,
+    expires_at_unix_ns: i128,
+    ownership: enum { new_admission, reusable },
+) !SnapshotRetention {
     const previous_epoch = try backend.read_stable_epoch(backend.context);
     if (previous_epoch % 2 != 0) return error.BackupRepositoryEpochChanged;
     const next_epoch = std.math.add(u64, previous_epoch, 2) catch return error.BackupRepositoryEpochChanged;
@@ -660,10 +685,17 @@ pub fn resolveRetainedSnapshot(
     defer alloc.free(encoded);
     const path = try leasePathAlloc(alloc, lease_id);
     defer alloc.free(path);
+    // Activation itself can lose its reply. Releasing the exact fresh
+    // token is safe even then, as it has never escaped to a job. On a
+    // release failure the bounded lease remains a GC root until expiry.
+    errdefer if (ownership == .new_admission) {
+        _ = backend.release_lease(backend.context, path, fencing_token) catch |err| {
+            std.log.warn("unused restore lease release deferred class={s}", .{@errorName(err)});
+        };
+    };
     const activated = try backend.activate_lease(backend.context, path, encoded, fencing_token);
-    // An identical existing lease leaves the epoch unchanged. If the epoch
-    // advanced beyond the lease write, retain the bounded lease until expiry.
-    // It may be a previous successful admission using this same owner.
+    // An identical existing lease leaves the epoch unchanged. A reusable
+    // owner may already protect a durable restore, even on an epoch race.
     if (activated != previous_epoch and activated != next_epoch)
         return error.BackupRepositoryEpochChanged;
     return .{ .snapshot = snapshot, .lease = lease, .repository_epoch = activated };
@@ -2722,6 +2754,10 @@ test "repository publishes resolves and materializes one complete deduplicated s
     defer rejected_retention.deinit();
     try std.testing.expectEqualStrings(session.manifest_sha256, rejected_retention.value.manifest_sha256);
     _ = try releaseSnapshotRetention(alloc, backend, rejected_retention.value);
+
+    filesystem.advance_epoch_before_activation = true;
+    try std.testing.expectError(error.BackupRepositoryEpochChanged, SnapshotRetentionOwner.retainNew(io, alloc, backend, "daily", 7, 300));
+    try std.testing.expectEqual(@as(u64, 0), filesystem.active_lease_fence);
 
     const durable_owner: SnapshotRetentionOwner = .{ .id = @splat(7), .fence = 56 };
     var protected = try durable_owner.retain(alloc, strict_backend, "daily", 8, 400);

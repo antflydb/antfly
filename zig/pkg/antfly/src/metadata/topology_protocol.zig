@@ -724,6 +724,18 @@ pub const max_legacy_reconciliation_commands: usize =
 /// unbounded second allocation during apply.
 pub const max_legacy_drop_range_count: usize = max_transition_command_bytes / @sizeOf(u64);
 
+/// Physical binding captured by public name resolution before forwarding.
+pub const DropTarget = struct {
+    name: []const u8,
+    expected_table_id: ?u64 = null,
+
+    pub fn check(self: DropTarget, actual: u64) !void {
+        if (self.expected_table_id) |expected| {
+            if (expected == 0 or expected != actual) return error.TableGenerationChanged;
+        }
+    }
+};
+
 /// Exact post-commit cleanup contract returned by an in-process leader. Across
 /// HTTP the receipt is deliberately O(1), and `group_ids` is empty: every Raft
 /// replica owner independently stages a durable group-retirement intent at

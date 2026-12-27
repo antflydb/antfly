@@ -308,6 +308,12 @@ pub fn snapshot(a: A, txn: anytype, receiving: Identity, query: Query) !Snapshot
     } else if (query.effect) |effect| {
         result.receipt = try ledger.observe(a, txn, ns, effect, context);
         if (effect.action == .acquire) result.resource = try ledger.readResourceStamp(a, txn, ns, effect.action.resource());
+    } else if (result.bound_control) |effect| {
+        // Read the assignment and its receipt from one participant snapshot.
+        // A caller observing a different command must still establish its scope.
+        if (std.meta.eql(observed.command, @as(?scopes.Command, try query.admission.command()))) {
+            result.receipt = try ledger.observe(a, txn, ns, effect, context);
+        }
     }
     return result;
 }

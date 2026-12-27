@@ -16,6 +16,7 @@
 //! The result journal records each completed command, including rejections.
 //! The separately synced checkpoint determines its published prefix.
 const std = @import("std");
+const CheckpointFile = @import("checkpoint_file.zig").Kind;
 const raft = @import("raft_engine");
 const membership = @import("quepaxa").membership;
 const PrefixProof = membership.PrefixProof;
@@ -398,10 +399,10 @@ pub const Results = struct {
     pub fn pinSnapshotPrefix(self: Results, a: std.mem.Allocator, dir: std.Io.Dir, log: anytype, index: u64) !PinnedPrefix {
         try self.requireScope(log);
         if (index < self.tailBase()) return error.InvalidApplicationResult;
-        const file = try dir.openFile(self.io, filenameFor(self.format), .{ .follow_symlinks = false });
+        const file = try CheckpointFile.result.open(self.io, dir, filenameFor(self.format), .read_only);
         errdefer file.close(self.io);
         const archive: ?Archive = if (self.archive) |existing| .{
-            .file = try dir.openFile(self.io, Archive.filename, .{ .follow_symlinks = false }),
+            .file = try CheckpointFile.result.open(self.io, dir, Archive.filename, .read_only),
             .index = existing.index,
             .layout = existing.layout,
             .scope = existing.scope,
@@ -790,7 +791,7 @@ pub const Results = struct {
         };
 
         pub fn open(io: std.Io, dir: std.Io.Dir, log: anytype) !Archive {
-            const file = try dir.openFile(io, Archive.filename, .{ .follow_symlinks = false });
+            const file = try CheckpointFile.result.open(io, dir, Archive.filename, .read_only);
             errdefer file.close(io);
             var header: [header_size]u8 = undefined;
             if (try file.readPositionalAll(io, &header, 0) != header.len) return error.InvalidApplicationResult;

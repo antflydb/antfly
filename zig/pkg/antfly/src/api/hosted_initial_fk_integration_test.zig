@@ -364,8 +364,8 @@ test "mounted initial MATCH PARTIAL publication enforces constraints across rest
                 defer plan.deinit(alloc);
                 std.debug.print("linked hosted initial placement projection tables={} ranges={} hidden={} candidates={} planned_placements={} lifecycle_pending={} hook={}\n", .{
                     current.current.tables.len,                 current.current.ranges.len, current.current.initial_fk_owner_group_ids.len,
-                    diagnostic.state.placementCandidates().len, plan.placement_upserts.len, svc.lifecycle_reconcile_requested.load(.acquire),
-                    svc.lifecycle_reconcile_hook != null,
+                    diagnostic.state.placementCandidates().len, plan.placement_upserts.len, svc.lifecycle_reconcile.pending.load(.acquire),
+                    svc.lifecycle_reconcile.hook != null,
                 });
                 for (plan.placement_upserts) |intent| std.debug.print("linked hosted planned placement group={} node={} store={}\n", .{ intent.record.group_id, intent.record.local_node_id, intent.store_id });
             }

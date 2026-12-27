@@ -22,6 +22,7 @@ const fs = @import("antfly_runtime_fs").fs_paths;
 const raft = @import("raft_engine");
 const checkpoint_storage = @import("replication_checkpoint");
 const application_entry = @import("apply.zig");
+const CheckpointFile = @import("checkpoint_file.zig").Kind;
 const results_mod = @import("results.zig");
 const Snapshot = @import("application_snapshot.zig").Snapshot;
 const handoff = @import("../replication/handoff.zig");
@@ -125,12 +126,14 @@ pub const CheckpointedApply = struct {
         errdefer if (self.results) |results| results.close();
         if (mode == .create) {
             if (observer) |obs| {
-                if (dir.openFile(io, filename, .{})) |existing| {
-                    existing.close(io);
-                    return error.PathAlreadyExists;
-                } else |err| if (err != error.FileNotFound) return err;
+                if (try exists(io, dir)) return error.PathAlreadyExists;
                 const format: results_mod.JournalFormat = if (obs.compact_tags == null) .legacy else .compact;
-                const file = try dir.createFile(io, results_mod.Results.filenameFor(format), .{ .read = true, .truncate = false });
+                // Enrollment can resume with an empty, unpublished journal.
+                const name = results_mod.Results.filenameFor(format);
+                const file = CheckpointFile.result.open(io, dir, name, .read_write) catch |err| switch (err) {
+                    error.FileNotFound => try dir.createFile(io, name, .{ .read = true, .exclusive = true }),
+                    else => return err,
+                };
                 self.results = .{ .io = io, .file = file, .observer = obs, .group = self.group, .application = self.application, .base_index = base_index, .format = format };
                 if (try file.length(io) != 0) return error.ExistingApplicationResults;
                 try file.sync(io);
@@ -141,12 +144,16 @@ pub const CheckpointedApply = struct {
             if (import) |input| try input.installer(input.ptr, self.group, base_index, self.hash, input.image);
             try self.publish(self.index, self.hash, false);
         } else {
-            var buffer: [snapshot_size + 1]u8 = undefined;
-            const bytes = dir.readFile(io, filename, &buffer) catch |err| switch (err) {
+            const cursor = CheckpointFile.cursor.open(io, dir, filename, .read_only) catch |err| switch (err) {
                 error.FileNotFound => if (base_index != 0) return error.ApplicationSnapshotRecoveryRequired else return err,
                 else => return err,
             };
-            if (bytes.len != size and bytes.len != snapshot_size) return error.InvalidApplicationCheckpoint;
+            defer cursor.close(io);
+            var buffer: [snapshot_size]u8 = undefined;
+            const len = try cursor.length(io);
+            if (len != size and len != snapshot_size) return error.InvalidApplicationCheckpoint;
+            const bytes = buffer[0..@intCast(len)];
+            if (try cursor.readPositionalAll(io, bytes, 0) != bytes.len) return error.InvalidApplicationCheckpoint;
             const digest_at = bytes.len - 32;
             var digest: [32]u8 = undefined;
             std.crypto.hash.Blake3.hash(bytes[0..digest_at], &digest, .{});
@@ -180,7 +187,7 @@ pub const CheckpointedApply = struct {
             if (!std.meta.eql(self.hash, try log.prefixHash(self.index))) return error.WrongApplicationHistory;
             if (observer) |obs| {
                 if (format == .compact and obs.compact_tags == null) return error.UnsupportedApplicationResult;
-                const file = try dir.openFile(io, results_mod.Results.filenameFor(format), .{ .mode = .read_write, .follow_symlinks = false });
+                const file = try CheckpointFile.result.open(io, dir, results_mod.Results.filenameFor(format), .read_write);
                 self.results = .{ .io = io, .file = file, .observer = obs, .group = self.group, .application = self.application, .base_index = base_index, .format = format };
                 if (archived) {
                     self.results.?.archive = try results_mod.Results.Archive.open(io, dir, log);
@@ -519,11 +526,7 @@ pub const CheckpointedApply = struct {
     }
 
     pub fn exists(io: std.Io, dir: std.Io.Dir) !bool {
-        dir.access(io, filename, .{}) catch |err| switch (err) {
-            error.FileNotFound => return false,
-            else => return err,
-        };
-        return true;
+        return CheckpointFile.cursor.exists(io, dir, filename);
     }
 
     /// Called after selecting and reopening an archived generation under

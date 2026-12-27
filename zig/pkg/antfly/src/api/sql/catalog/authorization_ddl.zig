@@ -105,7 +105,7 @@ fn resolveTables(root: *execution.Adapter, a: A, names: []const ast.Name, revisi
 
 pub fn execute(root: *execution.Adapter, allocators: catalog.DdlAllocators, ddl: ast.CatalogDdl) !catalog.DdlOutcome {
     const intent = ddl.authorization orelse return error.InvalidSqlSyntax;
-    if (!root.server.source.vtable.supports_sql_authorization or root.active_transaction != null) return error.UnsupportedSqlExecution;
+    if (!root.server.source.supports(.sql_authorization) or root.active_transaction != null) return error.UnsupportedSqlExecution;
     try root.context.ensureActive();
     var region = std.heap.ArenaAllocator.init(allocators.scratch);
     defer region.deinit();

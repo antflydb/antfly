@@ -24,6 +24,8 @@ const barriers = @import("../../metadata/schema_validation/publication.zig");
 const builder = @import("plan_builder.zig");
 const catalog = local.sql_catalog;
 const operation = local.api_operation;
+const time = @import("antfly_platform").time;
+const observation_budget_ns = 2 * std.time.ns_per_s;
 const max_observation_bytes = 16 * 1024;
 
 pub const BeginAttempt = union(enum) { reply: []u8, rejected: anyerror };
@@ -43,7 +45,7 @@ pub fn beginWhenReady(source: anytype, a: std.mem.Allocator, io: std.Io, input: 
             // submitSchemaValidation wraps ALL post-proposal wait/read errors
             // in MetadataMutationOutcomeUnknown. Remote transports return
             // these names only with the explicit not-proposed disposition.
-            error.IndexOwnerReceiptChanged, error.CatalogPublicationProofPending, error.CatalogOccupancyNotReady => {
+            error.IndexOwnerReceiptChanged, error.CatalogPublicationProofPending, error.CatalogOccupancyNotReady, error.MetadataMutationNotApplied => {
                 input.ensureActive() catch |inactive| return .{ .rejected = inactive };
                 const remaining = deadline -| @import("antfly_platform").time.monotonicNs();
                 if (remaining == 0) return .{ .rejected = error.CatalogPublicationProofPending };
@@ -138,18 +140,32 @@ fn interrupted(source: anytype, a: std.mem.Allocator, io: std.Io, original: oper
 }
 
 fn awaitCompletion(source: anytype, a: std.mem.Allocator, io: std.Io, original: operation.RequestContext, lookup: ledger.Lookup, receipt: catalog.DdlReceipt, completion: catalog.DdlAllocators.Completion, initial: ?barriers.Head) !catalog.DdlOutcome {
-    var head = initial;
+    if (initial) |value| if (try terminal(receipt, value)) |outcome| return outcome;
     var known = initial != null;
-    var context = original.platformDeadline() catch return interrupted(source, a, io, original, lookup, receipt, completion, known);
-    if (completion == .bounded) context.deadline_ns = @min(context.deadline_ns orelse std.math.maxInt(u64), @import("antfly_platform").time.monotonicNs() +| 2 * std.time.ns_per_s);
+    const request = original.platformDeadline() catch return interrupted(source, a, io, original, lookup, receipt, completion, known);
+    // A read can race a submitted begin or a voter catching up. Spend a
+    // bounded window observing the original identity even for clients that
+    // wait indefinitely for an admitted job. Never submit from this loop.
+    const deadline = @min(request.deadline_ns orelse std.math.maxInt(u64), time.monotonicNs() +| observation_budget_ns);
+    var retry_ns: u64 = 20 * std.time.ns_per_ms;
     while (true) {
-        if (head) |value| if (try terminal(receipt, value)) |outcome| return outcome;
+        var context = request;
+        if (completion == .bounded or !known) context.deadline_ns = deadline;
         context.ensureActive() catch return interrupted(source, a, io, original, lookup, receipt, completion, known);
-        head = read(source, a, context, lookup) catch return interrupted(source, a, io, original, lookup, receipt, completion, known);
-        if (head == null) return unresolved(receipt, known);
-        known = true;
-        if (try terminal(receipt, head.?)) |outcome| return outcome;
-        io.sleep(.fromMilliseconds(20), .awake) catch return interrupted(source, a, io, original, lookup, receipt, completion, known);
+        const head = read(source, a, context, lookup) catch |err| blk: {
+            if (!@import("../../metadata/authority.zig").isRetryableError(err) and
+                err != error.MetadataReplicationPending and err != error.Timeout and err != error.RemoteUnavailable)
+                return interrupted(source, a, io, original, lookup, receipt, completion, known);
+            break :blk null;
+        };
+        if (head) |value| {
+            known = true;
+            if (try terminal(receipt, value)) |outcome| return outcome;
+            retry_ns = 20 * std.time.ns_per_ms;
+        } else if (known) return interrupted(source, a, io, original, lookup, receipt, completion, true);
+        const remaining = (context.deadline_ns orelse std.math.maxInt(u64)) -| time.monotonicNs();
+        if (remaining != 0) io.sleep(.fromNanoseconds(@min(remaining, retry_ns)), .awake) catch return interrupted(source, a, io, original, lookup, receipt, completion, known);
+        if (!known) retry_ns = @min(retry_ns * 2, 250 * std.time.ns_per_ms);
     }
 }
 
@@ -199,7 +215,7 @@ test "system catalog schema validation admission waits for known nonsends with o
         }
     };
     const a = std.testing.allocator;
-    for ([_]anyerror{ error.IndexOwnerReceiptChanged, error.CatalogPublicationProofPending, error.CatalogOccupancyNotReady }) |lag_error| {
+    for ([_]anyerror{ error.IndexOwnerReceiptChanged, error.CatalogPublicationProofPending, error.CatalogOccupancyNotReady, error.MetadataMutationNotApplied }) |lag_error| {
         for ([_]@FieldType(Source, "mode"){ .lag, .unknown, .lag_then_unknown }) |mode| {
             var source: Source = .{ .mode = mode, .lag_error = lag_error };
             if (mode == .lag) {
@@ -215,4 +231,49 @@ test "system catalog schema validation admission waits for known nonsends with o
     const attempt = try beginWhenReady(&expired, a, std.testing.io, .{ .deadline_ns = 0 }, "same-owned-command");
     try std.testing.expect(attempt == .rejected and attempt.rejected == error.DeadlineExceeded);
     try std.testing.expectEqual(@as(usize, 0), expired.calls);
+}
+
+test "system catalog schema validation observes late admission without replay and rejects foreign receipts" {
+    const Source = struct {
+        head: barriers.Head,
+        foreign: bool,
+        reads: usize = 0,
+
+        pub fn systemCatalog(self: *@This(), a: std.mem.Allocator, context: operation.RequestContext, call: @import("../../system_catalog/server_call.zig").Call) ![]u8 {
+            try std.testing.expect(call == .schema_validation_receipt_read);
+            const request = call.schema_validation_receipt_read;
+            try std.testing.expect(request.expected == .admission);
+            try request.lookup.require(self.head);
+            self.reads += 1;
+            if (self.reads <= 3) try std.testing.expect(context.deadline_ns != null);
+            var value: receipts.Observation = .{ .lookup = request.lookup };
+            switch (self.reads) {
+                1 => return error.MetadataSnapshotUnavailable,
+                2 => {},
+                3 => {
+                    var head = self.head;
+                    if (self.foreign) head.plan_digest[0] ^= 1;
+                    value.head = head;
+                    value.observed = .admission;
+                },
+                else => return error.Forbidden,
+            }
+            return std.json.Stringify.valueAlloc(a, value, .{});
+        }
+    };
+    const head: barriers.Head = .{ .metadata_group_id = 21, .metadata_incarnation = @splat('1'), .table_id = 7, .id = @splat(1), .plan_digest = @splat(2), .owner_count = 2 };
+    const receipt: catalog.DdlReceipt = .{ .database = "default", .namespace = "public", .table = "docs", .table_id = "7", .schema_version = 1, .state = .pending, .schema_validation_token = "original-token" };
+    for ([_]bool{ false, true }) |foreign| {
+        var source: Source = .{ .head = head, .foreign = foreign };
+        const outcome = try awaitCompletion(&source, std.testing.allocator, std.testing.io, .{}, ledger.Lookup.fromHead(head), receipt, .bounded, null);
+        try std.testing.expectEqual(@as(usize, if (foreign) 3 else 4), source.reads);
+        try std.testing.expectEqualStrings("original-token", outcome.receipt.?.schema_validation_token.?);
+        if (foreign) {
+            try std.testing.expectEqual(.admission_unknown, outcome.receipt.?.state);
+            try std.testing.expect(outcome.mutation_outcome == null);
+        } else {
+            try std.testing.expectEqual(.pending, outcome.receipt.?.state);
+            try std.testing.expectEqual(.committed_pending, outcome.mutation_outcome.?);
+        }
+    }
 }

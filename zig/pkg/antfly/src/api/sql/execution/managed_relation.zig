@@ -675,6 +675,21 @@ pub fn pointWrite(statement: local.sql_ast.Statement) ?PointWrite {
     return if (has_key) .insert else null;
 }
 
+/// PREPARE and OBSERVE take a fresh catalog cut and read the receipt. A
+/// transient quorum failure says nothing about the original write's outcome.
+pub fn receiptReadError(err: anyerror) anyerror {
+    if (err == error.QuorumUnavailable or @import("../catalog/ddl_read.zig").unavailable(err))
+        return error.SqlStatementReadUnavailable;
+    return err;
+}
+
+test "managed write recovery requires read-specific retry evidence" {
+    for ([_]anyerror{ error.QuorumUnavailable, error.MetadataSnapshotUnavailable, error.ReadUnavailable }) |err|
+        try std.testing.expectEqual(error.SqlStatementReadUnavailable, receiptReadError(err));
+    for ([_]anyerror{ error.Forbidden, error.DeadlineExceeded, error.ManagedWriteOutcomeUnknown, error.ManagedOperationIdExpired, error.InvalidCatalogRecord }) |err|
+        try std.testing.expectEqual(err, receiptReadError(err));
+}
+
 pub const TrackedWrite = struct {
     binding: catalog.Table,
     lookup: PointRouteRequest,
@@ -684,7 +699,7 @@ pub const TrackedWrite = struct {
 
     pub fn prepare(self: TrackedWrite, root: *Adapter, a: A) !ManagedOperation.Ticket.Encoded {
         const identity = if (root.identity.*) |*value| value else return error.Forbidden;
-        return root.server.prepareManagedRelationalOperation(a, identity, self.lookup, self.binding.id, self.binding.physical_name, self.binding.managed_relational.?, self.action, self.intent_digest, root.context);
+        return root.server.prepareManagedRelationalOperation(a, identity, self.lookup, self.binding.id, self.binding.physical_name, self.binding.managed_relational.?, self.action, self.intent_digest, root.context) catch |err| return receiptReadError(err);
     }
 
     pub fn observe(self: TrackedWrite, root: *Adapter, a: A, token: []const u8) !ManagedOperation.QualifiedObservation {
@@ -692,7 +707,7 @@ pub const TrackedWrite = struct {
         return root.server.readManagedRelationalOperation(a, identity, self.lookup, self.binding.id, self.binding.physical_name, self.binding.managed_relational.?, self.action, .{
             .token = token,
             .intent_digest = self.intent_digest,
-        }, root.context);
+        }, root.context) catch |err| return receiptReadError(err);
     }
 
     /// Recover an earlier result before the executor sees a changed preimage.
@@ -768,7 +783,7 @@ pub fn bindTrackedWrite(root: *Adapter, a: A, compiled: *const local.sql_compile
     root.managed_point_write = action;
     errdefer root.managed_point_write = previous;
     const backend = root.backend();
-    const binding = try backend.vtable.resolve(backend.ptr, a, name, if (action == .insert) .write else .read_write);
+    const binding = backend.vtable.resolve(backend.ptr, a, name, if (action == .insert) .write else .read_write) catch |err| return receiptReadError(err);
     if (binding.managed_relational == null) return error.UnsupportedSqlExecution;
     const scope = binding.scope orelse return error.InvalidSqlBackendResponse;
     return .{
