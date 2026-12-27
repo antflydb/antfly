@@ -93,6 +93,16 @@ def results(path, names, *, volume=False):
                 name=f"{backend}_derived_storage",
                 value="authenticated-and-scanned",
             )
+        if name in local.expected_cases(local.FOCUSED[local.ROTATION_FOCUS]):
+            props = ET.SubElement(case, "properties")
+            for observation in (
+                "[17,5,2,18,64,128]",
+                "[17,6,3,25,64,129]",
+                "[17,4,3,32,64,128]",
+            ):
+                ET.SubElement(
+                    props, "property", name="local_managed_rotation", value=observation
+                )
         if name in local.CATALOG_CASES:
             ET.SubElement(
                 ET.SubElement(case, "properties"),
@@ -364,8 +374,43 @@ def collected_cases(module, *selectors):
 
 @pytest.mark.parametrize("focus,backend", local.DERIVED_BACKENDS.items())
 def test_derived_inventory_matches_pytest_collection(focus, backend):
-    cases = collected_cases("test_context_sources_auth.py", "-k", backend)
-    assert cases == sorted(local.expected_cases(local.FOCUSED[focus]))
+    cases = []
+    for module in ("test_context_sources_auth", "test_query_builder_revocation"):
+        cases.extend(collected_cases(f"{module}.py", "-k", backend))
+    assert sorted(cases) == sorted(local.expected_cases(local.FOCUSED[focus]))
+
+
+@pytest.mark.parametrize("focus,backend", local.DERIVED_BACKENDS.items())
+def test_derived_inventory_requires_query_builder_revocation(tmp_path, focus, backend):
+    matrix = local.FOCUSED[focus]
+    names = local.expected_cases(matrix)
+    names.remove(
+        "test_query_builder_revocation.py::"
+        f"test_query_builder_revocation_across_tool_turns[{backend}]"
+    )
+    path = tmp_path / "report.xml"
+    results(path, names, volume=focus == local.DERIVED_FOCUS)
+    with pytest.raises(ValueError, match="missing required tests: .*query_builder"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize(
+    "module",
+    [
+        "test_encrypted_mixed_split",
+        "test_encrypted_mixed_merge",
+        "test_encrypted_merge_access",
+        "test_encrypted_split_access",
+    ],
+)
+def test_mixed_inventory_matches_pytest_collection(module):
+    cases = [
+        case
+        for case in collected_cases(f"{module}.py")
+        if case.split("::", 1)[1].startswith("test_encrypted_")
+    ]
+    matrix = {module: local.FOCUSED[local.REPLICA_FOCUS][module]}
+    assert cases == sorted(local.expected_cases(matrix))
 
 
 def test_remote_document_inventory_matches_pytest_collection():
@@ -634,11 +679,11 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("managed-checkpoints", 2, {"antfly", "haproxy", "openssl"}),
         ("encrypted-peer-recovery", 4, {"antfly", "haproxy", "openssl"}),
         ("consensus-peer-tls", 6, {"antfly", "haproxy", "openssl"}),
-        ("encrypted-quepaxa-derived-grants", 31, {"antfly"}),
-        ("encrypted-raft-derived-grants", 41, {"antfly"}),
-        ("encrypted-derived-grants", 26, {"antfly"}),
+        ("encrypted-quepaxa-derived-grants", 33, {"antfly"}),
+        ("encrypted-raft-derived-grants", 42, {"antfly"}),
+        ("encrypted-derived-grants", 27, {"antfly"}),
         ("checkpoint-verifier-archive", 19, {"antfly"}),
-        ("encrypted-replica-recovery", 60, {"antfly"}),
+        ("encrypted-replica-recovery", 68, {"antfly"}),
         ("encrypted-session-expiry", 2, {"antfly"}),
         ("encrypted-session-continuity", 2, {"antfly"}),
         ("encrypted-sql-owners", 16, {"antfly"}),
@@ -704,7 +749,12 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
         selectors = {arg for arg in command if ".py::" in arg}
         if focus in local.DERIVED_BACKENDS:
             backend = local.DERIVED_BACKENDS[focus]
-            assert command[-3:] == ["test_context_sources_auth.py", "-k", backend]
+            assert command[-4:] == [
+                "test_query_builder_revocation.py",
+                "test_context_sources_auth.py",
+                "-k",
+                backend,
+            ]
         else:
             assert selectors == {
                 name.split("[")[0]
@@ -785,6 +835,16 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
         assert all(row["group"] == "SecP384r1MLKEM1024" for row in rotated)
     assert len(calls) == 1
     assert report["scope"] == "local-loopback/" + focus
+    if focus == local.ROTATION_FOCUS:
+        assert report["local_managed_rotation"] == {
+            "group": 17,
+            "recovered_prefix": 64,
+            "voters": [
+                dict(voter=5, cut_term=2, cut_index=18, applied=128),
+                dict(voter=6, cut_term=3, cut_index=25, applied=129),
+                dict(voter=4, cut_term=3, cut_index=32, applied=128),
+            ],
+        }
     if focus == local.REMOTE_DOCUMENT_FOCUS:
         assert report["remote_document_grants"] == {
             backend: {
@@ -980,6 +1040,51 @@ def test_focused_binary_selection(monkeypatch, tmp_path, focus, default):
     monkeypatch.setattr(sys, "argv", [*args, "--binary", str(override)])
     local.main()
     assert calls == [(local.OUT / "bin" / default, focus), (override, focus)]
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        None,
+        "not-json",
+        "[17,6,3,25,64]",
+        "[17,6,true,25,64,129]",
+        "[18,6,3,25,64,129]",  # different group
+        "[17,4,3,25,64,129]",  # repeated voter
+        "[17,1,3,25,64,129]",  # catalog voter
+        "[17,6,1,25,64,129]",  # regressed term
+        "[17,6,3,18,64,129]",  # reused capture index
+        "[17,6,3,25,65,129]",  # different recovered prefix
+        "[17,6,3,25,64,64]",  # missing post-recovery progress
+    ],
+)
+def test_managed_rotation_requires_one_recovered_roster(tmp_path, replacement):
+    matrix = local.FOCUSED[local.ROTATION_FOCUS]
+    path = tmp_path / "results.xml"
+    suite = results(path, local.expected_cases(matrix), volume=True)
+    props = suite[0].find("properties")
+    if replacement is None:
+        props.remove(props[1])
+    else:
+        props[1].set("value", replacement)
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="invalid local managed rotation"):
+        local.verify_results(path, matrix)
+
+
+def test_managed_rotation_receipts_do_not_qualify_other_voters(tmp_path):
+    matrix = local.FOCUSED[local.PEER_DISK_FOCUS]
+    path = tmp_path / "results.xml"
+    suite = results(path, local.expected_cases(matrix), volume=True)
+    ET.SubElement(
+        suite[0].find("properties"),
+        "property",
+        name="local_managed_rotation",
+        value="[17,5,2,18,64,128]",
+    )
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="misplaced local managed rotation"):
+        local.verify_results(path, matrix)
 
 
 def volume_evidence(case):
@@ -1300,6 +1405,54 @@ def test_index_rejoin_is_required_for_replica_recovery(
     assert case in expected
     results(path, expected - {case}, volume=True)
     with pytest.raises(ValueError, match=f"missing required tests.*{case_name}"):
+        local.verify_results(path, matrix)
+
+
+def test_guarded_quepaxa_merge_cannot_be_replaced_by_rollback(tmp_path):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.REPLICA_FOCUS]
+    expected = local.expected_cases(matrix)
+    name = "test_encrypted_mixed_merge.py::test_encrypted_mixed_merge_rejoin"
+    assert f"{name}[quepaxa]" in expected
+    assert f"{name}[quepaxa-atomic]" in expected
+    results(path, expected - {f"{name}[quepaxa-atomic]"}, volume=True)
+    with pytest.raises(ValueError, match="missing required tests.*quepaxa-atomic"):
+        local.verify_results(path, matrix)
+    replay = (
+        "test_encrypted_mixed_merge.py::"
+        "test_encrypted_guarded_merge_adoption_restarts[guarded_adoption]"
+    )
+    assert replay in expected
+    results(path, expected - {replay}, volume=True)
+    with pytest.raises(ValueError, match="missing required tests.*guarded_adoption"):
+        local.verify_results(path, matrix)
+    grants = "test_encrypted_merge_access.py::test_encrypted_guarded_merge_row_grants"
+    assert grants in expected
+    results(path, expected - {grants}, volume=True)
+    with pytest.raises(
+        ValueError, match="missing required tests.*guarded_merge_row_grants"
+    ):
+        local.verify_results(path, matrix)
+    split = "test_encrypted_split_access.py::test_encrypted_split_row_grants"
+    assert split in expected
+    results(path, expected - {split}, volume=True)
+    with pytest.raises(ValueError, match="missing required tests.*split_row_grants"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize("suffix", ["", "-rejoin"])
+def test_replica_recovery_requires_each_mixed_split_cut(tmp_path, backend, suffix):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.REPLICA_FOCUS]
+    expected = local.expected_cases(matrix)
+    case = (
+        "test_encrypted_mixed_split.py::test_encrypted_mixed_split_cold_restart"
+        f"[{backend}{suffix}]"
+    )
+    assert case in expected
+    results(path, expected - {case}, volume=True)
+    with pytest.raises(ValueError, match=f"missing required tests.*{backend}{suffix}"):
         local.verify_results(path, matrix)
 
 

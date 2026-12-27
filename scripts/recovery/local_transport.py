@@ -240,6 +240,11 @@ VERIFIER_ARCHIVE = {
 
 
 def derived_matrix(backend):
+    planner = {
+        "test_query_builder_revocation": {
+            "test_query_builder_revocation_across_tool_turns": (backend,),
+        },
+    }
     variants = {
         "context_asset_point_projection_requires_source_access": (backend,),
         "context_sources_honor_auth_and_row_policies": (backend,),
@@ -276,6 +281,9 @@ def derived_matrix(backend):
     ranked_case = "ranked_snapshot_descendant_requires_unfiltered_source_access"
     inherited = ("graph", "generated_index", "generated_live", "generated_graph")
     if backend == "encrypted-quepaxa":
+        planner["test_query_builder_revocation"][
+            "test_query_builder_coordinated_revocation"
+        ] = (backend,)
         replicated[ranked_case] = tuple(f"{backend}-{source}" for source in inherited)
         for name in (
             "artifact_vector_search_requires_source_access",
@@ -283,6 +291,7 @@ def derived_matrix(backend):
         ):
             replicated[name] += (f"3-populated-{backend}",)
         return {
+            **planner,
             "test_context_sources_auth": {
                 **{f"test_{name}": values for name, values in replicated.items()},
                 "test_encrypted_write_during_producer_backfill": (backend,),
@@ -294,7 +303,7 @@ def derived_matrix(backend):
                     for mode in ("direct", "ranked")
                     for change in ("revoked", "regranted")
                 ),
-            }
+            },
         }
     variants.update(replicated)
     variants["statement_producer_uses_current_owner_and_api_key_filters"] = (
@@ -324,9 +333,10 @@ def derived_matrix(backend):
         )
     variants[ranked_case] = tuple(f"{backend}-{source}" for source in ranked)
     return {
+        **planner,
         "test_context_sources_auth": {
             f"test_{name}": values for name, values in variants.items()
-        }
+        },
     }
 
 
@@ -455,8 +465,23 @@ FOCUSED = {
         "test_encrypted_direct_merge": {
             "test_encrypted_direct_merge_cold_restart": ("raft", "quepaxa"),
         },
+        "test_encrypted_mixed_split": {
+            "test_encrypted_mixed_split_cold_restart": (
+                "raft",
+                "quepaxa",
+                "raft-rejoin",
+                "quepaxa-rejoin",
+            ),
+        },
         "test_encrypted_mixed_merge": {
-            "test_encrypted_mixed_merge_rejoin": ("raft", "quepaxa"),
+            "test_encrypted_mixed_merge_rejoin": ("raft", "quepaxa", "quepaxa-atomic"),
+            "test_encrypted_guarded_merge_adoption_restarts": ("guarded_adoption",),
+        },
+        "test_encrypted_merge_access": {
+            "test_encrypted_guarded_merge_row_grants": (None,),
+        },
+        "test_encrypted_split_access": {
+            "test_encrypted_split_row_grants": (None,),
         },
         "test_encrypted_mixed_rejoin": {
             "test_encrypted_mixed_index_rejoin": ("raft", "quepaxa"),
@@ -1092,6 +1117,45 @@ def remote_document_grants(case, backend):
     return observations
 
 
+def managed_rotation_progress(receipts):
+    """Reconcile the three local Raft captures with the cold-roster write."""
+    message = "invalid local managed rotation evidence"
+    if len(receipts) != 3 or not all(receipts):
+        raise ValueError(message)
+    voters = []
+    seen = set()
+    previous_term = previous_index = 0
+    for receipt in receipts:
+        try:
+            row = json.loads(receipt)
+        except ValueError as exc:
+            raise ValueError(message) from exc
+        if (
+            not isinstance(row, list)
+            or len(row) != 6
+            or any(type(value) is not int or not 0 < value < 2**64 for value in row)
+        ):
+            raise ValueError(message)
+        group, voter, term, index, prefix, applied = row
+        if not voters:
+            cut = (group, prefix)
+        if (
+            (group, prefix) != cut
+            or voter not in (4, 5, 6)
+            or voter in seen
+            or term < previous_term
+            or index <= previous_index
+            or applied <= max(index, prefix)
+        ):
+            raise ValueError(message)
+        voters.append(
+            dict(voter=voter, cut_term=term, cut_index=index, applied=applied)
+        )
+        seen.add(voter)
+        previous_term, previous_index = term, index
+    return dict(group=group, recovered_prefix=prefix, voters=voters)
+
+
 def verify_results(path, matrix, *, require_volume=False):
     expected = expected_cases(matrix)
     archive_marker = "encrypted_archive_destination_remount"
@@ -1178,6 +1242,15 @@ def verify_results(path, matrix, *, require_volume=False):
             for prop in case.findall("./properties/property")
             if prop.get("name") in CATALOG_CASES.values()
         ]
+        managed = [
+            prop.get("value")
+            for prop in case.findall("./properties/property")
+            if prop.get("name") == "local_managed_rotation"
+        ]
+        if matrix == FOCUSED[ROTATION_FOCUS]:
+            timings["local_managed_rotation"] = managed_rotation_progress(managed)
+        elif managed:
+            raise ValueError("misplaced local managed rotation evidence")
         if name in CATALOG_CASES or rotations:
             expected_key = CATALOG_CASES.get(name)
             backend = "Raft" if name == RAFT_CATALOG_CASE else "QuePaxa"
@@ -1260,7 +1333,7 @@ def run_suite(directory, matrix, env):
     # An unaccounted case must fail the exact evidence inventory.
     for focus, backend in DERIVED_BACKENDS.items():
         if matrix == FOCUSED[focus]:
-            selectors = ["test_context_sources_auth.py", "-k", backend]
+            selectors = [*(f"{module}.py" for module in matrix), "-k", backend]
             break
     with tempfile.TemporaryDirectory() as tmp:
         report = Path(tmp) / "results.xml"

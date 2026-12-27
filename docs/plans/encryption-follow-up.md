@@ -2929,3 +2929,25 @@ At `657b52d790` the retained backup suite passed 860 tests. It now injects
 an error at the final directory sync after a restore publishes its refs.
 Verification cannot issue a receipt until the locked root sync succeeds,
 including when the original blob store has gone offline.
+
+### Local rotation, revocation and operator recovery
+
+The stripped Debug server `12d05d779991` passed a three-voter rotation
+on a disposable encrypted volume in 185 seconds. The test interrupted
+quorum, inventoried the stopped predecessor copies and their wrapped
+directory keys, reopened the selected roster with successor-only
+keyrings and checked that writes resumed. This covers those local
+generations. Hosted backup retention and cloud recovery identities
+require separate evidence.
+
+The same binary passed four query-builder revocation cases in 56 seconds.
+They exercise Raft, QuePaxa and encrypted-volume reads between tool turns.
+The coordinated case withdraws the table grant on all three QuePaxa
+listeners using the reviewed plan and checks each listener's result.
+
+The [checkpoint replacement procedure](../operations/managed-checkpoint-replacement.md)
+uses an encrypted operator journal. On the same server, 31 prerequisites
+and 79 proof cases passed, including a cold CLI preview of the journal
+after rewrap. A separate run used the smaller CI storage contract binary.
+The operator must retain an independent generation receipt and account
+for older copies before retiring the old wrapping key.

@@ -5523,6 +5523,7 @@ def _exercise_online_document_merge(
     after_accept=None,
     before_merge=None,
     expect_online=True,
+    expected_online_version=None,
     expect_quepaxa_ineligible=False,
     reverse_merge=False,
     first_merge_range=0,
@@ -5741,6 +5742,8 @@ def _exercise_online_document_merge(
                 assert last_transition.get("rollback_reason") is None, last_transition
             if last_transition.get("online") is not None:
                 observed_online = last_transition["online"]
+                if expected_online_version is not None:
+                    assert observed_online["version"] == expected_online_version
                 phase = observed_online.get("phase")
                 if timings and phase != last_observed_phase:
                     timings.observe("merge.transition", merge_phase=phase)

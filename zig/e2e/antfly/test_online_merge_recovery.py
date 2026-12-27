@@ -1677,6 +1677,87 @@ class BackupReplyFault(OwnerLinkFault):
                         self.crashed.set()
 
 
+class GuardedAdoptionFault(OwnerLinkFault):
+    """Lose the first durable adoption reply, then hold only its certified finish."""
+
+    def __init__(self, window):
+        super().__init__(window)
+        self.finish = None
+
+    @staticmethod
+    def kind(body):
+        if body.get("_fault_path", "").endswith("/quepaxa/online-merge-write"):
+            return (body.get("_merge_checkpoint") or {}).get("kind")
+        return None
+
+    def drop_reply(self, index, body):
+        if self.kind(body) != "merge_proof_adoption_v1":
+            return False
+        with self.lock:
+            if self.healed or self.reply_dropped.is_set():
+                return False
+            self.accepted_request = (index, body["_merge_proof_adoption"])
+            self.reply_dropped.set()
+            return True
+
+    def block(self, index, body):
+        if self.kind(body) != "page_v6":
+            return False
+        page = body["_merge_page"]
+        finish = (page.get("tail") or {}).get("finish") or {}
+        if page["phase"] != "tail" or finish.get("adoption_end") is None:
+            return False
+        with self.lock:
+            if self.healed:
+                return False
+            if self.finish is None:
+                self.finish = page
+            return True
+
+    def held_finish(self):
+        with self.lock:
+            return self.finish
+
+    def forget_finish(self):
+        with self.lock:
+            self.finish = None
+
+
+def test_guarded_adoption_fault_is_scoped_to_certified_finish():
+    fault = GuardedAdoptionFault("guarded_adoption")
+
+    def control(kind, **fields):
+        return parse_owner_control(
+            json.dumps(
+                {
+                    "batch_json": json.dumps(
+                        {"_merge_checkpoint": {"kind": kind}, **fields}
+                    )
+                }
+            ),
+            "/internal/groups/4/tables/t/quepaxa/online-merge-write",
+        )
+
+    adoption = control(
+        "merge_proof_adoption_v1", _merge_proof_adoption={"transition_id": 11}
+    )
+    assert not fault.block(0, adoption)
+    assert fault.drop_reply(0, adoption)
+    assert not fault.drop_reply(1, adoption)
+    page = {"phase": "tail", "tail": {"finish": {}}}
+    assert not fault.block(0, control("page_v6", _merge_page=page))
+    page["tail"]["finish"]["adoption_end"] = [23] * 32
+    certified = control("page_v6", _merge_page=page)
+    assert not fault.block(0, {**certified, "_fault_path": "/batch"})
+    assert fault.block(0, certified)
+    assert fault.held_finish() == page
+    fault.forget_finish()
+    assert fault.held_finish() is None
+    assert fault.block(1, certified)
+    fault.heal()
+    assert not fault.block(1, certified)
+
+
 @pytest.fixture
 def owner_link_fault(request, monkeypatch):
     if request.param in (
@@ -1692,6 +1773,8 @@ def owner_link_fault(request, monkeypatch):
         fault_type = OcrPublicationFault
     elif request.param.startswith("cdc_"):
         fault_type = CdcUploadFault
+    elif request.param == "guarded_adoption":
+        fault_type = GuardedAdoptionFault
     elif request.param == "dag_activation_source_fences":
         fault_type = DagActivationFenceProbe
     else:
@@ -1834,6 +1917,10 @@ def owner_link_fault(request, monkeypatch):
                                     )
                                     == "1"
                                 )
+                            )
+                            and (
+                                fault.window != "guarded_adoption"
+                                or response.status_code == 204
                             )
                             and fault.drop_reply(index, control)
                         ):
