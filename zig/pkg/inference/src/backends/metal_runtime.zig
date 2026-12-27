@@ -58958,6 +58958,8 @@ pub const BlockDecoderBf16 = struct {
         /// Bytes the entry reads or writes from the view's start.
         bytes: usize,
         write: bool = false,
+        /// Bytes past the tensor's start where the entry's range begins.
+        offset: usize = 0,
     };
 
     const Buffer = RoutedBlockScaledProjection.Buffer;
@@ -58986,7 +58988,9 @@ pub const BlockDecoderBf16 = struct {
         for (views, 0..) |view, index| {
             if (view.write and view.tensor.isReadOnlyPhysical()) return error.ReadOnlyPhysicalStorage;
             buffers[index] = try .fromTensor(view.tensor, view.dtype);
-            if (buffers[index].bytes < view.bytes) return error.InvalidShape;
+            if (view.offset > buffers[index].bytes or buffers[index].bytes - view.offset < view.bytes) return error.InvalidShape;
+            buffers[index].offset += view.offset;
+            buffers[index].bytes -= view.offset;
             required[index] = view.bytes;
             alignments[index] = view.dtype.byteSize();
             if (view.write) mask |= @as(u32, 1) << @intCast(index);

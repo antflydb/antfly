@@ -1469,6 +1469,12 @@ pub const ElementViewRequest = struct { tensor: CT, first: usize, rows: u32, col
 /// `dst_first`, in stream order. Both tensors have the same element type.
 pub const CopyElementsRequest = struct { dst: CT, dst_first: usize, src: CT, src_first: usize, count: usize };
 
+/// `copyElements` by rows of `width` elements: rows `src_row ..` of `src`
+/// to rows `dst_row ..` of `dst`. The row indices are a plan's step
+/// operands (a cache row, a token's table row), so a recorded forward
+/// replays at the next position.
+pub const CopyRowsRequest = struct { dst: CT, dst_row: u32, src: CT, src_row: u32, rows: u32, width: u32 };
+
 /// Greedy transducer decoding on the device (`lib/tile` `transducer_step`).
 /// `state` is the F32 decode state (`transducer_step.State`), `[1, 8]`.
 /// `relu(projected[min(frame + r, frames - 1)] + p)` for `window` rows `r`,
@@ -1614,6 +1620,9 @@ pub const BlockGqaAttentionRequest = struct {
     q_heads: u32,
     kv_heads: u32,
     key_count: u32,
+    /// The keys and values start at this row of `keys`/`values` (a window's
+    /// first cached row); a plan step operand with `key_count`.
+    first_key: u32 = 0,
 };
 
 /// One step of a low-rank gated recurrence from F32 pre-activations `raw`
@@ -4461,6 +4470,8 @@ pub const ComputeBackend = struct {
         elementView: ?*const fn (ctx: *anyopaque, request: *const ElementViewRequest) anyerror!?CT = null,
         /// Device element copy (`CopyElementsRequest`); false when declined.
         copyElements: ?*const fn (ctx: *anyopaque, request: *const CopyElementsRequest) anyerror!bool = null,
+        /// Device row copy (`CopyRowsRequest`); false when declined.
+        copyRows: ?*const fn (ctx: *anyopaque, request: *const CopyRowsRequest) anyerror!bool = null,
         /// Greedy transducer joint input (`TransducerJointInputRequest`).
         transducerJointInput: ?*const fn (ctx: *anyopaque, request: *const TransducerJointInputRequest) anyerror!?CT = null,
         /// Greedy transducer walk (`TransducerAdvanceRequest`); false when declined.
@@ -9037,6 +9048,11 @@ pub const ComputeBackend = struct {
 
     pub fn lstmStepMasked(self: *const ComputeBackend, request: *const LstmStepMaskedRequest) !bool {
         const op = self.vtable.lstmStepMasked orelse return false;
+        return op(self.ptr, request);
+    }
+
+    pub fn copyRows(self: *const ComputeBackend, request: *const CopyRowsRequest) !bool {
+        const op = self.vtable.copyRows orelse return false;
         return op(self.ptr, request);
     }
 

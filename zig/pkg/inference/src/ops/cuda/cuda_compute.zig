@@ -40206,6 +40206,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .residualDepthMix = &residualDepthMixOp,
     .residualSum3 = &residualSum3Op,
     .weightedRowsRms = &@import("block_decoder_ops.zig").weightedRowsRmsOp,
+    .copyRows = &@import("block_decoder_ops.zig").copyRowsOp,
     .residualAddRms = &@import("block_decoder_ops.zig").residualAddRmsOp,
     .headRmsRope = &@import("block_decoder_ops.zig").headRmsRopeOp,
     .swigluBf16 = &@import("block_decoder_ops.zig").swigluBf16Op,

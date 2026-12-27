@@ -530,7 +530,9 @@ fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocat
                 const at: usize = d.position;
                 var attempt: usize = 0;
                 while (true) : (attempt += 1) {
-                    p.beginStepWithExtra(plan_mod.key("inkling2-dspark-propose", &.{count}), at, at + dspark.block_rows, &.{at -| d.window});
+                    // Extra step values: the local layers' first key and
+                    // the anchor's Markov table row.
+                    p.beginStepWithExtra(plan_mod.key("inkling2-dspark-propose", &.{count}), at, at + dspark.block_rows, &.{ at -| d.window, pending_token });
                     var forward = p.backend();
                     const failure: anyerror = blk: {
                         d.propose(&forward, pending_token, count) catch |err| break :blk err;

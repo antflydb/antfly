@@ -9367,6 +9367,16 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return true;
     }
 
+    fn copyRowsOp(ctx: *anyopaque, request: *const ops.CopyRowsRequest) anyerror!bool {
+        return copyElementsOp(ctx, &.{
+            .dst = request.dst,
+            .dst_first = @as(usize, request.dst_row) * request.width,
+            .src = request.src,
+            .src_first = @as(usize, request.src_row) * request.width,
+            .count = @as(usize, request.rows) * request.width,
+        });
+    }
+
     fn bf16LinearOp(ctx: *anyopaque, request: *const ops.Bf16LinearRequest) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
@@ -9570,6 +9580,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const values = metalTensorOf(request.values) orelse return null;
         const q_bytes = @as(usize, request.rows) * request.q_heads * 128 * 2;
         const kv_bytes = @as(usize, request.key_count) * request.kv_heads * 128 * 2;
+        const kv_offset = @as(usize, request.first_key) * request.kv_heads * 128 * 2;
         var output = try self.blockOutput(runtime, .i16, request.rows, @as(usize, request.q_heads) * 128);
         var live = true;
         defer if (live) self.retireTemporaryWorkspaceValue(&output);
@@ -9577,8 +9588,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         defer self.endDeviceRouteFrame(frame_owned) catch {};
         try BlockDecoder.encode(runtime, .bshd_block_gqa_d128, &.{
             .{ .tensor = query, .dtype = .i16, .bytes = q_bytes },
-            .{ .tensor = keys, .dtype = .i16, .bytes = kv_bytes },
-            .{ .tensor = values, .dtype = .i16, .bytes = kv_bytes },
+            .{ .tensor = keys, .dtype = .i16, .bytes = kv_bytes, .offset = kv_offset },
+            .{ .tensor = values, .dtype = .i16, .bytes = kv_bytes, .offset = kv_offset },
             .{ .tensor = &output, .dtype = .i16, .bytes = q_bytes, .write = true },
         }, extern struct { q_heads: u32, kv_heads: u32, key_count: u32, scale: f32 }{ .q_heads = request.q_heads, .kv_heads = request.kv_heads, .key_count = request.key_count, .scale = 0.08838834764831845 }, request.rows, request.q_heads, 128);
         live = false;
@@ -43590,6 +43601,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.residualDepthMix = residualDepthMixOp;
         vt.residualSum3 = residualSum3Op;
         vt.weightedRowsRms = weightedRowsRmsOp;
+        vt.copyRows = copyRowsOp;
         vt.residualAddRms = residualAddRmsOp;
         vt.headRmsRope = headRmsRopeOp;
         vt.swigluBf16 = swigluBf16Op;

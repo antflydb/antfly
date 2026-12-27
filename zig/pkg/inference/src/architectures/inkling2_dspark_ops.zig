@@ -342,6 +342,13 @@ pub const Draft = struct {
             return self.need(try self.cb.elementView(&.{ .tensor = tensor, .first = first * cols, .rows = @intCast(count), .cols = @intCast(cols) }));
         }
 
+        /// Rows by index, so a cache row or a token's table row is a plan
+        /// step operand rather than part of the call's identity.
+        fn copyRows(self: *Temps, dst: CT, dst_row: u32, src: CT, src_row: u32, count: u32, cols: u32) !void {
+            if (!try self.cb.copyRows(&.{ .dst = dst, .dst_row = dst_row, .src = src, .src_row = src_row, .rows = count, .width = cols }))
+                return error.UnsupportedOperation;
+        }
+
         fn copy(self: *Temps, dst: CT, dst_first: usize, src: CT, src_first: usize, count: usize) !void {
             if (!try self.cb.copyElements(&.{ .dst = dst, .dst_first = dst_first, .src = src, .src_first = src_first, .count = count }))
                 return error.UnsupportedOperation;
@@ -371,8 +378,8 @@ pub const Draft = struct {
             const k = try temps.linear(mixed, self.layerWeight(i, .context_k), count, width, kv_width);
             const v = try temps.linear(mixed, self.layerWeight(i, .context_v), count, width, kv_width);
             const k_rot = try temps.need(try cb.headRmsRope(&.{ .input = k, .gamma = self.layerWeight(i, .context_k_norm), .rows = count, .heads = kv_heads, .start = start, .theta = self.theta, .epsilon = self.eps }));
-            try temps.copy(self.kv[i][0].?, @as(usize, start) * kv_width, k_rot, 0, @as(usize, count) * kv_width);
-            try temps.copy(self.kv[i][1].?, @as(usize, start) * kv_width, v, 0, @as(usize, count) * kv_width);
+            try temps.copyRows(self.kv[i][0].?, start, k_rot, 0, count, kv_width);
+            try temps.copyRows(self.kv[i][1].?, start, v, 0, count, kv_width);
         }
         const last = try self.mix(&temps, count - 1, 1, num_layers, self.context_norm);
         try temps.copy(self.context_rnn.?, 0, last, 0, width);
@@ -401,18 +408,19 @@ pub const Draft = struct {
             const k_rot = try temps.need(try cb.headRmsRope(&.{ .input = k, .gamma = self.layerWeight(i, .k_norm), .rows = block_rows, .heads = kv_heads, .start = position, .theta = self.theta, .epsilon = self.eps }));
             const keys_plane = self.kv[i][0].?;
             const values_plane = self.kv[i][1].?;
-            try temps.copy(keys_plane, @as(usize, position) * kv_width, k_rot, 0, block_rows * kv_width);
-            try temps.copy(values_plane, @as(usize, position) * kv_width, v, 0, block_rows * kv_width);
+            try temps.copyRows(keys_plane, position, k_rot, 0, block_rows, kv_width);
+            try temps.copyRows(values_plane, position, v, 0, block_rows, kv_width);
             const first: u32 = if (self.local[i]) position -| self.window else 0;
             const keys = position + block_rows - first;
             const attended = try temps.need(try cb.blockGqaAttention(&.{
                 .query = q_rot,
-                .keys = try temps.rows(keys_plane, first, keys, kv_width),
-                .values = try temps.rows(values_plane, first, keys, kv_width),
+                .keys = keys_plane,
+                .values = values_plane,
                 .rows = block_rows,
                 .q_heads = q_heads,
                 .kv_heads = kv_heads,
                 .key_count = keys,
+                .first_key = first,
             }));
             const attention_update = try temps.linear(attended, self.layerWeight(i, .attention_out), block_rows, q_width, width);
             const after_attention = (try cb.residualAddRms(&.{ .residual = residual, .update = attention_update, .gamma = self.layerWeight(i, .post_norm), .rows = block_rows, .width = width, .epsilon = self.eps })) orelse return error.UnsupportedOperation;
@@ -432,7 +440,7 @@ pub const Draft = struct {
         // Markov head input: [state | previous token row | row hidden | context feature].
         const input = self.rnn_input.?;
         try temps.copy(input, 0, self.zero_state, 0, rank);
-        try temps.copy(input, rank, self.previous, @as(usize, anchor) * rank, rank);
+        try temps.copyRows(input, 1, self.previous, anchor, 1, rank);
         try temps.copy(input, 2 * rank + width, self.context_rnn.?, 0, width);
         const tokens = self.tokens.?;
         for (0..count) |i| {

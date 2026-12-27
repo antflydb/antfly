@@ -177,6 +177,7 @@ pub fn entry(comptime op: Op) Entry {
         .copyElements => .{ .behavior = .write },
         .encodeLogitsChoice => .{ .behavior = .write },
         .softcappedSumArgmax => .{ .behavior = .write },
+        .copyRows => .{ .behavior = .write },
         .transducerGreedyAdvance => .{ .behavior = .write },
         .lstmStepMasked => .{ .behavior = .write },
         .transducerJointInput => .{ .behavior = .pure },
@@ -245,7 +246,8 @@ pub fn stepOperands(comptime op: Op) []const []const u8 {
         .logScaledHeadNorm => &.{"position"},
         // A block drafter's position and its live key count.
         .headRmsRope => &.{"start"},
-        .blockGqaAttention => &.{"key_count"},
+        .blockGqaAttention => &.{ "key_count", "first_key" },
+        .copyRows => &.{ "dst_row", "src_row" },
         else => &.{},
     };
 }
