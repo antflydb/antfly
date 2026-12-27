@@ -196,14 +196,15 @@ fn optional(txn: anytype, key: []const u8) !?[]const u8 {
     };
 }
 
-/// Query one outstanding voter at a time so a leadership change or a retry
-/// does not recollect approvals already committed for this intent.
-pub fn nextVoter(txn: anytype, metadata_group: u64, data_group: u64, replicas: anytype) !?u64 {
+/// Restarted followers can retain their node, root, cohort and term.
+/// Only resume a receipt bound to the complete current voter identity.
+pub fn nextVoter(txn: anytype, metadata_group: u64, cut: activation.Cut, voters: []const activation.Voter) !?u64 {
     var buf: [144]u8 = undefined;
-    for (replicas) |replica| {
-        const node = replica.identity.node_id;
-        const raw = (try optional(txn, try approvalKey(&buf, metadata_group, data_group, node))) orelse return node;
-        if ((try decodeReceipt(raw)).node != node) return error.InvalidCheckpointActivation;
+    for (voters) |voter| {
+        const raw = (try optional(txn, try approvalKey(&buf, metadata_group, cut.data_group, voter.node))) orelse return voter.node;
+        const receipt = try decodeReceipt(raw);
+        if (receipt.node != voter.node) return error.InvalidCheckpointActivation;
+        if (!std.mem.eql(u8, &receipt.message, &try voter.message(cut))) return voter.node;
     }
     return null;
 }
@@ -335,7 +336,9 @@ pub fn apply(a: A, txn: anytype, metadata_group: u64, current: Current, command:
             const receipt = encodeReceipt(try activation.verify(cut, voter, public, &vote.proof));
             if (try optional(txn, key)) |stored| {
                 if (std.mem.eql(u8, stored, &receipt)) return;
-                return error.CheckpointActivationChanged;
+                // A verified signature for the current identity supersedes
+                // the pre-restart receipt. Never repair a foreign record.
+                if ((try decodeReceipt(stored)).node != voter.node) return error.InvalidCheckpointActivation;
             }
             if (observe) return error.MetadataMutationOutcomeUnknown;
             try txn.put(key, &receipt);
@@ -461,9 +464,7 @@ test "checkpoint policy activation persists each verified vote until every curre
     previous.leader_term = cut.leader_term;
     try t.expectError(error.CheckpointActivationChanged, planBegin(cut, previous));
     try t.expectEqual(cut, (try readIntent(a, &memory, 1, cut.data_group)).?);
-    const Node = struct { identity: struct { node_id: u64 } };
-    const replicas = [_]Node{ .{ .identity = .{ .node_id = voters[0].node } }, .{ .identity = .{ .node_id = voters[1].node } } };
-    try t.expectEqual(@as(?u64, voters[0].node), try nextVoter(&memory, 1, cut.data_group, &replicas));
+    try t.expectEqual(@as(?u64, voters[0].node), try nextVoter(&memory, 1, cut, &voters));
     try apply(a, &memory, 1, current, .{ .begin = cut }, true);
     try t.expectError(error.IncompleteCheckpointActivation, apply(a, &memory, 1, current, .{ .publish = cut }, false));
     // Voter three approves and then leaves. Replacing the cut must remove
@@ -490,7 +491,7 @@ test "checkpoint policy activation persists each verified vote until every curre
         try apply(a, &memory, 1, current, command, false);
         try apply(a, &memory, 1, current, command, true);
     }
-    try t.expectEqual(@as(?u64, null), try nextVoter(&memory, 1, cut.data_group, &replicas));
+    try t.expectEqual(@as(?u64, null), try nextVoter(&memory, 1, cut, &voters));
     var keys = memory.rows.iterator();
     while (keys.next()) |entry| {
         try t.expect(isRecordKey(entry.key_ptr.*));
@@ -506,7 +507,23 @@ test "checkpoint policy activation persists each verified vote until every curre
     try t.expectError(error.InvalidCheckpointActivation, validateSnapshotRow(a, 1, cut.metadata_incarnation, foreign_key, saved_receipt, &memory.rows));
     voters[1].reporter += 1;
     try t.expectError(error.InvalidCheckpointActivation, apply(a, &memory, 1, current, .{ .publish = cut }, false));
-    voters[1].reporter -= 1;
+    try t.expectEqual(@as(?u64, voters[1].node), try nextVoter(&memory, 1, cut, &voters));
+    current.approving_key = &public[1];
+    const stale: Command = .{ .approve = .{ .cut = cut, .node = voters[1].node, .proof = approvals[1] } };
+    try t.expectError(error.SignatureVerificationFailed, apply(a, &memory, 1, current, stale, false));
+    const fresh = try voters[1].message(cut);
+    const ed2 = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(2));
+    const pq2 = try signing.MLDSA87.KeyPair.generateDeterministic(@splat(5));
+    var renewed = stale;
+    renewed.approve.proof.classical = (try ed2.sign(&fresh, null)).toBytes();
+    try t.expectError(error.SignatureVerificationFailed, apply(a, &memory, 1, current, renewed, false));
+    renewed.approve.proof.pq = (try pq2.signWithContext(&fresh, null, activation.context)).toBytes();
+    try t.expectError(error.MetadataMutationOutcomeUnknown, apply(a, &memory, 1, current, renewed, true));
+    try t.expectEqual(@as(?u64, voters[1].node), try nextVoter(&memory, 1, cut, &voters));
+    try apply(a, &memory, 1, current, renewed, false);
+    try apply(a, &memory, 1, current, renewed, true);
+    try t.expectError(error.SignatureVerificationFailed, apply(a, &memory, 1, current, stale, false));
+    try t.expectEqual(@as(?u64, null), try nextVoter(&memory, 1, cut, &voters));
     // A restored pending rollout can also contain a stale receipt.
     const removed_key = try approvalKey(&snapshot_key_buf, 1, cut.data_group, 99);
     const removed = encodeReceipt(.{ .node = 99, .message = @splat(3) });

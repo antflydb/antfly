@@ -31892,6 +31892,40 @@ pub const ApplyStore = struct {
 
     const CheckpointRolloutMode = enum { preflight, commit, observe };
 
+    /// Resolve the reporter and verifier in the same transaction as the
+    /// approvals. A reboot can change the reporter without a new cohort.
+    fn checkpointVotersTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, role: []const u8, replicas: []const managed_cohort.Replica, approving_node: ?u64) !struct {
+        voters: []const checkpoint_activation.Voter,
+        approving_key: ?*const StoreRootSigning.PqPublicKey,
+    } {
+        const voters = try a.alloc(checkpoint_activation.Voter, replicas.len);
+        var approving_key: ?*const StoreRootSigning.PqPublicKey = null;
+        for (replicas, voters) |member, *voter| {
+            const identity = member.identity;
+            const store = try self.requireManagedFileStoreTxn(txn, group, identity);
+            defer metadata_table_manager.freeStore(self.alloc, store);
+            try self.requireManagedFileServingRoleTxn(txn, group, role, store);
+            const enrolled = (try self.storeRootEnrollmentTxn(txn, group, identity)) orelse return error.StoreRootEnrollmentChanged;
+            const public = (try self.storeRootPqKeyTxn(txn, group, enrolled)) orelse return error.InvalidCheckpointVerifier;
+            voter.* = .{
+                .node = identity.node_id,
+                .store = identity.store_id,
+                .physical_root = identity.root_incarnation,
+                .reporter = store.reporter_incarnation,
+                .classical_key = identity.public_key,
+                .pq_key_id = enrolled.pq_key_id.?,
+            };
+            if (approving_node == identity.node_id) {
+                // The transaction may recycle its read buffer for the next
+                // voter or catalog lookup. Retain only the approving key.
+                const pinned = try a.create(StoreRootSigning.PqPublicKey);
+                pinned.* = public.*;
+                approving_key = pinned;
+            }
+        }
+        return .{ .voters = voters, .approving_key = approving_key };
+    }
+
     fn applyManagedCheckpointRolloutTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, command: checkpoint_rollout.Command, mode: CheckpointRolloutMode) !void {
         _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.managed_checkpoint_pq_version);
         const cut = command.cut();
@@ -31903,31 +31937,7 @@ pub const ApplyStore = struct {
         var buf: [256]u8 = undefined;
         const raw = (try stagingGet(txn, try managed_cohort.key(&buf, group, cut.data_group))) orelse return error.CheckpointActivationChanged;
         const retained = try retainedManagedCohort(a, txn, group, authority, raw);
-        const voters = try a.alloc(checkpoint_activation.Voter, retained.members.replicas.len);
-        var approving_key: ?*const StoreRootSigning.PqPublicKey = null;
-        for (retained.members.replicas, voters) |member, *voter| {
-            const identity = member.identity;
-            const store = try self.requireManagedFileStoreTxn(txn, group, identity);
-            defer metadata_table_manager.freeStore(self.alloc, store);
-            try self.requireManagedFileServingRoleTxn(txn, group, authority.pending.placement.?.role, store);
-            const enrolled = (try self.storeRootEnrollmentTxn(txn, group, identity)) orelse return error.StoreRootEnrollmentChanged;
-            const public = (try self.storeRootPqKeyTxn(txn, group, enrolled)) orelse return error.InvalidCheckpointVerifier;
-            voter.* = .{
-                .node = identity.node_id,
-                .store = identity.store_id,
-                .physical_root = identity.root_incarnation,
-                .reporter = store.reporter_incarnation,
-                .classical_key = identity.public_key,
-                .pq_key_id = enrolled.pq_key_id.?,
-            };
-            if (command == .approve and command.approve.node == identity.node_id) {
-                // The transaction may recycle its read buffer for the next
-                // voter or catalog lookup. Retain only the approving key.
-                const pinned = try a.create(StoreRootSigning.PqPublicKey);
-                pinned.* = public.*;
-                approving_key = pinned;
-            }
-        }
+        const roster = try self.checkpointVotersTxn(a, txn, group, authority.pending.placement.?.role, retained.members.replicas, if (command == .approve) command.approve.node else null);
         const revision = (try stagingGet(txn, try catalogRevisionKeyForGroup(&buf, group))) orelse return error.CheckpointActivationChanged;
         if (revision.len != @sizeOf(u64)) return error.InvalidCatalogRecord;
         const catalog_revision = std.mem.readInt(u64, revision[0..8], .little);
@@ -31938,8 +31948,8 @@ pub const ApplyStore = struct {
             .cohort = retained.digest,
             .catalog_revision = catalog_revision,
             .commit_index = if (mode == .preflight) applied +| 1 else applied,
-            .voters = voters,
-            .approving_key = approving_key,
+            .voters = roster.voters,
+            .approving_key = roster.approving_key,
         }, command, mode == .observe);
     }
 
@@ -32006,10 +32016,11 @@ pub const ApplyStore = struct {
             .local = summary.local,
             .remote = summary.remote,
             .pending_activation = current_intent,
-            .next_activation_voter = if (current_intent != null)
-                try checkpoint_rollout.nextVoter(&txn, group, scope.data_group, members.value.replicas)
-            else
-                null,
+            .next_activation_voter = if (current_intent) |cut| next: {
+                const authority = (try self.managedRangeAuthorityTxn(a, &txn, group, cut.data_group)) orelse return error.CheckpointActivationChanged;
+                const roster = try self.checkpointVotersTxn(a, &txn, group, authority.pending.placement.?.role, members.value.replicas, null);
+                break :next try checkpoint_rollout.nextVoter(&txn, group, cut, roster.voters);
+            } else null,
         }, .{});
     }
 
