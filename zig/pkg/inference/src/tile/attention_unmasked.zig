@@ -240,7 +240,7 @@ pub const region_rows: attention.Attention = .{
     .mask = .{ .causal = .none },
     .bias = .additive,
     .optional_bias = true,
-    .dot = .{ .shuffle = .down },
+    .dot = .{ .shuffle = .down, .lanes = .strided },
     .scale = .{ .source = .param, .apply = .score_rn },
     .softmax = .{ .reduce = .serial, .normalize = .probabilities, .max_init = .lowest },
 };

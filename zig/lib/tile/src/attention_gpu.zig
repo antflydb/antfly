@@ -208,6 +208,24 @@ fn Exprs(comptime att: Attention, comptime d: Dialect) type {
                 .head_major => "((b * " ++ kv_heads ++ " + g) * p.tk + " ++ j ++ ") * " ++ D ++ " + " ++ e,
             };
         }
+        /// The Q and K offsets with 64-bit row bases (`Dot.lanes = .strided`).
+        fn qIdx64(comptime i: []const u8, comptime e: []const u8) []const u8 {
+            const wide = d.pick("(ulong)", "(size_t)");
+            return switch (att.layout) {
+                .token_major => wide ++ qrow(i) ++ " * p.ld_q + h * " ++ D ++ " + " ++ e,
+                .head_major => wide ++ "((b * p.heads + h) * p.tq + " ++ i ++ ") * " ++ D ++ " + " ++ e,
+            };
+        }
+        fn kIdx64(comptime j: []const u8, comptime e: []const u8) []const u8 {
+            const wide = d.pick("(ulong)", "(size_t)");
+            return switch (att.layout) {
+                .token_major => wide ++ krow(j) ++ " * p.ld_k + g * " ++ D ++ " + " ++ e,
+                .head_major => switch (att.key_order) {
+                    .rows => wide ++ "((b * " ++ kv_heads ++ " + g) * p.tk + " ++ j ++ ") * " ++ D ++ " + " ++ e,
+                    .columns => wide ++ "((b * " ++ kv_heads ++ " + g) * " ++ D ++ " + " ++ e ++ ") * p.tk + " ++ j,
+                },
+            };
+        }
         fn oIdx(comptime i: []const u8, comptime e: []const u8) []const u8 {
             return switch (att.layout) {
                 .token_major => qrow(i) ++ " * p.ld_o + h * " ++ D ++ " + " ++ e,
@@ -486,6 +504,21 @@ fn laneDotWith(comptime att: Attention, comptime d: Dialect, comptime indent: []
     return s;
 }
 
+/// `Dot.lanes = .strided`: each lane walks e = lane, lane + 32, .. and reads
+/// Q and K in place; the products and their order are the register form's.
+fn stridedLaneDot(comptime att: Attention, comptime d: Dialect, comptime indent: []const u8) []const u8 {
+    const X = Exprs(att, d);
+    const u = d.uint();
+    const qv = d.round(att.storage.operand, d.load(att.storage.q, "q[" ++ X.qIdx64("i", "e") ++ "]"));
+    const kv = d.round(att.storage.operand, d.load(att.storage.k, "k[" ++ X.kIdx64("j", "e") ++ "]"));
+    const step = switch (att.dot.accumulate) {
+        .contract => "part += " ++ qv ++ " * " ++ kv ++ ";",
+        .fma => "part = " ++ d.fma(qv, kv, "part") ++ ";",
+        .separate_rn => unreachable,
+    };
+    return indent ++ "float part = 0.0f;\n" ++ indent ++ "for (" ++ u ++ " e = lane; e < " ++ X.D ++ "; e += 32u) " ++ step ++ "\n";
+}
+
 fn loadQueryRegisters(comptime att: Attention, comptime d: Dialect) []const u8 {
     const X = Exprs(att, d);
     var s: []const u8 = fmt("    float qv[{d}];\n", .{X.lanes});
@@ -639,9 +672,9 @@ fn renderRowBlock(comptime att: Attention, comptime d: Dialect) []const u8 {
         s = s ++ fmt("        for ({s} stride = {d}u; stride > 0u; stride >>= 1u) {{\n            if (tid < stride) dot_tree[tid] = ", .{ u, T / 2 }) ++ d.add(att.dot.accumulate == .separate_rn, "dot_tree[tid]", "dot_tree[tid + stride]") ++ ";\n            " ++ d.barrier() ++ "\n        }\n";
         s = s ++ "        if (tid == 0u) {\n" ++ X.scoreInto("sc", true, "dot_tree[0]", "i", "j", "valid", "            ") ++ "            scores[j - key_begin] = sc;\n        }\n        " ++ d.barrier() ++ "\n    }\n";
     } else {
-        s = s ++ loadQueryRegisters(att, d);
+        if (att.dot.lanes == .registers) s = s ++ loadQueryRegisters(att, d);
         s = s ++ fmt("    for ({s} j = key_begin + sg; j < key_end; j += {d}u) {{\n", .{ u, r.warps });
-        s = s ++ "        const bool valid = " ++ X.keyValid("i", "j") ++ ";\n" ++ laneDot(att, d, "        ");
+        s = s ++ "        const bool valid = " ++ X.keyValid("i", "j") ++ ";\n" ++ if (att.dot.lanes == .strided) stridedLaneDot(att, d, "        ") else laneDot(att, d, "        ");
         // Masked keys keep a zero dot so every lane joins the same shuffles.
         s = s ++ "        if (!valid) part = 0.0f;\n";
         s = s ++ warpReduce(d, att.dot.shuffle, .sum, att.dot.accumulate == .separate_rn, "part", false, "        ");
@@ -779,8 +812,11 @@ fn matrixPrologue(comptime att: Attention, comptime d: Dialect) []const u8 {
     s = s ++ fmt("    for ({s} key_start = tile_begin; key_start < tile_end; key_start += {d}u) {{\n", .{ u, m.key_cols });
     s = s ++ fmt("        for ({s} x = tid; x < {d}u; x += {d}u) {{\n            const {s} n = x / {d}u, c = x % {d}u, key = key_start + n;\n", .{ u, m.key_cols * DP, T, u, DP, DP });
     s = s ++ "            const bool ok = key < k_len" ++ col_ok ++ X.keyPadding(X.krow("key")) ++ ";\n";
-    s = s ++ fmt("            kt[n * {d}u + c] = ", .{L.pitch}) ++ d.convert(att.storage.operand, "ok ? " ++ d.load(att.storage.k, "k[" ++ X.kIdx("key", "c") ++ "]") ++ " : 0.0f") ++ ";\n";
-    s = s ++ fmt("            vt[n * {d}u + c] = ", .{L.pitch}) ++ d.convert(att.storage.operand, "ok ? " ++ d.load(att.storage.v, "v[" ++ X.vIdx("key", "c") ++ "]") ++ " : 0.0f") ++ ";\n";
+    // Offsets before the selects: NVCC predicates the loads and overlaps
+    // the tile's keys instead of branching around each one.
+    s = s ++ "            const " ++ u ++ " k_at = " ++ X.kIdx("key", "c") ++ ", v_at = " ++ X.vIdx("key", "c") ++ ";\n";
+    s = s ++ fmt("            kt[n * {d}u + c] = ", .{L.pitch}) ++ d.convert(att.storage.operand, "ok ? " ++ d.load(att.storage.k, "k[k_at]") ++ " : 0.0f") ++ ";\n";
+    s = s ++ fmt("            vt[n * {d}u + c] = ", .{L.pitch}) ++ d.convert(att.storage.operand, "ok ? " ++ d.load(att.storage.v, "v[v_at]") ++ " : 0.0f") ++ ";\n";
     s = s ++ "        }\n        " ++ d.barrier() ++ "\n";
     return s;
 }
@@ -968,8 +1004,9 @@ fn renderMatrixWarpRows(comptime att: Attention, comptime d: Dialect) []const u8
     s = s ++ fmt("    for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += {d}u) {{\n        __syncthreads();\n", .{KT});
     s = s ++ fmt("        for (unsigned int i = tid; i < {d}u; i += {d}u) {{\n            const unsigned int row = i / {d}u, col = i % {d}u, key = key0 + row;\n", .{ KT * DP, T, DP, DP });
     s = s ++ "            const bool ok = key < k_len" ++ (if (pad) " && col < " ++ X.D else "") ++ X.keyPadding(X.krow("key")) ++ ";\n";
-    s = s ++ fmt("            ks[row * {d}u + col] = __float2half_rn(ok ? ", .{KP}) ++ d.load(att.storage.k, "k[" ++ X.kIdx("key", "col") ++ "]") ++ " : 0.0f);\n";
-    s = s ++ fmt("            vt[col * {d}u + row] = __float2half_rn(ok ? ", .{VP}) ++ d.load(att.storage.v, "v[" ++ X.vIdx("key", "col") ++ "]") ++ " : 0.0f);\n        }\n        __syncthreads();\n";
+    s = s ++ "            const unsigned int k_at = " ++ X.kIdx("key", "col") ++ ", v_at = " ++ X.vIdx("key", "col") ++ ";\n";
+    s = s ++ fmt("            ks[row * {d}u + col] = __float2half_rn(ok ? ", .{KP}) ++ d.load(att.storage.k, "k[k_at]") ++ " : 0.0f);\n";
+    s = s ++ fmt("            vt[col * {d}u + row] = __float2half_rn(ok ? ", .{VP}) ++ d.load(att.storage.v, "v[v_at]") ++ " : 0.0f);\n        }\n        __syncthreads();\n";
     s = s ++ fmt("        float sc[{d}][4];\n        for (unsigned int n = 0u; n < {d}u; ++n) {{\n            sc[n][0] = sc[n][1] = sc[n][2] = sc[n][3] = 0.0f;\n", .{ NS, NS });
     s = s ++ fmt("            for (unsigned int step = 0u; step < {d}u; ++step) {{\n                unsigned int frag[2];\n                const half *kp = ks + (n * 8u + lane / 4u) * {d}u + step * 16u + c;\n", .{ QS, KP });
     s = s ++ "                frag[0] = *reinterpret_cast<const unsigned int *>(kp);\n                frag[1] = *reinterpret_cast<const unsigned int *>(kp + 8);\n";

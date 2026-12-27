@@ -125,9 +125,17 @@ pub const Accumulate = enum { contract, fma, separate_rn };
 /// or halving (`down`, result in lane 0, then broadcast).
 pub const Shuffle = enum { xor, down };
 
+/// How a lane walks the head dimension in a warp's lane-split dot:
+/// `registers` stages the query in per-lane registers with tail guards;
+/// `strided` loops `e = lane; e < head_dim; e += 32`, reading Q in place
+/// through 64-bit row bases (the shape NVCC folds into immediate address
+/// offsets). The products and their order are the same.
+pub const DotLanes = enum { registers, strided };
+
 pub const Dot = struct {
     accumulate: Accumulate = .contract,
     shuffle: Shuffle = .xor,
+    lanes: DotLanes = .registers,
 };
 
 /// `precise` is `expf` / `precise::exp`; `fast` is `__expf` / `fast::exp`.
@@ -335,6 +343,9 @@ pub const ValidationError = error{
     RuntimeHeadDim,
     QueryTileShape,
     QueryTileSplit,
+    /// `Dot.lanes = .strided` serves the row-block warp dot, with the scale
+    /// on the score.
+    StridedLanes,
     OptionalBias,
     FragmentsShape,
     WarpRowsShape,
@@ -350,6 +361,10 @@ pub fn validate(att: Attention) ValidationError!void {
     if (att.mask.ragged and att.layout != .token_major) return error.RaggedLayout;
     if (att.mask.query_padding and att.mask.key_padding == null) return error.QueryPaddingWithoutMask;
     if (att.key_order == .columns and att.layout != .head_major) return error.KeyColumnsLayout;
+    if (att.dot.lanes == .strided) {
+        const row_warp = att.schedule == .row_block and att.schedule.row_block.dot == .warp_per_key;
+        if (!row_warp or att.scale.apply == .query or att.dot.accumulate == .separate_rn) return error.StridedLanes;
+    }
     if (att.split) |s| {
         if (s.keys == 0) return error.SplitKeys;
         if (att.softmax.normalize != .output) return error.SplitNormalize;

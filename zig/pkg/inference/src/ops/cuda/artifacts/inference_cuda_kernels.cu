@@ -19084,8 +19084,9 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d32
         for (unsigned int i = tid; i < 2048u; i += 128u) {
             const unsigned int row = i / 32u, col = i % 32u, key = key0 + row;
             const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
-            ks[row * 40u + col] = __float2half_rn(ok ? k[(b * p.tk + key) * p.ld_k + g * 32u + col] : 0.0f);
-            vt[col * 72u + row] = __float2half_rn(ok ? v[(b * p.tk + key) * p.ld_v + g * 32u + col] : 0.0f);
+            const unsigned int k_at = (b * p.tk + key) * p.ld_k + g * 32u + col, v_at = (b * p.tk + key) * p.ld_v + g * 32u + col;
+            ks[row * 40u + col] = __float2half_rn(ok ? k[k_at] : 0.0f);
+            vt[col * 72u + row] = __float2half_rn(ok ? v[v_at] : 0.0f);
         }
         __syncthreads();
         float sc[8][4];
@@ -19224,8 +19225,9 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d32
         for (unsigned int i = tid; i < 2048u; i += 128u) {
             const unsigned int row = i / 32u, col = i % 32u, key = key0 + row;
             const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
-            ks[row * 40u + col] = __float2half_rn(ok ? k[((b * p.heads + g) * p.tk + key) * 32u + col] : 0.0f);
-            vt[col * 72u + row] = __float2half_rn(ok ? v[((b * p.heads + g) * p.tk + key) * 32u + col] : 0.0f);
+            const unsigned int k_at = ((b * p.heads + g) * p.tk + key) * 32u + col, v_at = ((b * p.heads + g) * p.tk + key) * 32u + col;
+            ks[row * 40u + col] = __float2half_rn(ok ? k[k_at] : 0.0f);
+            vt[col * 72u + row] = __float2half_rn(ok ? v[v_at] : 0.0f);
         }
         __syncthreads();
         float sc[8][4];
@@ -19372,8 +19374,9 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d64
         for (unsigned int i = tid; i < 4096u; i += 128u) {
             const unsigned int row = i / 64u, col = i % 64u, key = key0 + row;
             const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
-            ks[row * 72u + col] = __float2half_rn(ok ? k[(b * p.tk + key) * p.ld_k + g * 64u + col] : 0.0f);
-            vt[col * 72u + row] = __float2half_rn(ok ? v[(b * p.tk + key) * p.ld_v + g * 64u + col] : 0.0f);
+            const unsigned int k_at = (b * p.tk + key) * p.ld_k + g * 64u + col, v_at = (b * p.tk + key) * p.ld_v + g * 64u + col;
+            ks[row * 72u + col] = __float2half_rn(ok ? k[k_at] : 0.0f);
+            vt[col * 72u + row] = __float2half_rn(ok ? v[v_at] : 0.0f);
         }
         __syncthreads();
         float sc[8][4];
@@ -19520,8 +19523,9 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d64
         for (unsigned int i = tid; i < 4096u; i += 128u) {
             const unsigned int row = i / 64u, col = i % 64u, key = key0 + row;
             const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
-            ks[row * 72u + col] = __float2half_rn(ok ? k[((b * p.heads + g) * p.tk + key) * 64u + col] : 0.0f);
-            vt[col * 72u + row] = __float2half_rn(ok ? v[((b * p.heads + g) * p.tk + key) * 64u + col] : 0.0f);
+            const unsigned int k_at = ((b * p.heads + g) * p.tk + key) * 64u + col, v_at = ((b * p.heads + g) * p.tk + key) * 64u + col;
+            ks[row * 72u + col] = __float2half_rn(ok ? k[k_at] : 0.0f);
+            vt[col * 72u + row] = __float2half_rn(ok ? v[v_at] : 0.0f);
         }
         __syncthreads();
         float sc[8][4];
@@ -19672,8 +19676,9 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d72
         for (unsigned int i = tid; i < 5120u; i += 128u) {
             const unsigned int row = i / 80u, col = i % 80u, key = key0 + row;
             const bool ok = key < k_len && col < 72u && (!mask || mask[(b * p.tk + key)] != 0);
-            ks[row * 88u + col] = __float2half_rn(ok ? k[(b * p.tk + key) * p.ld_k + g * 72u + col] : 0.0f);
-            vt[col * 72u + row] = __float2half_rn(ok ? v[(b * p.tk + key) * p.ld_v + g * 72u + col] : 0.0f);
+            const unsigned int k_at = (b * p.tk + key) * p.ld_k + g * 72u + col, v_at = (b * p.tk + key) * p.ld_v + g * 72u + col;
+            ks[row * 88u + col] = __float2half_rn(ok ? k[k_at] : 0.0f);
+            vt[col * 72u + row] = __float2half_rn(ok ? v[v_at] : 0.0f);
         }
         __syncthreads();
         float sc[8][4];
@@ -19824,8 +19829,9 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d72
         for (unsigned int i = tid; i < 5120u; i += 128u) {
             const unsigned int row = i / 80u, col = i % 80u, key = key0 + row;
             const bool ok = key < k_len && col < 72u && (!mask || mask[(b * p.tk + key)] != 0);
-            ks[row * 88u + col] = __float2half_rn(ok ? k[((b * p.heads + g) * p.tk + key) * 72u + col] : 0.0f);
-            vt[col * 72u + row] = __float2half_rn(ok ? v[((b * p.heads + g) * p.tk + key) * 72u + col] : 0.0f);
+            const unsigned int k_at = ((b * p.heads + g) * p.tk + key) * 72u + col, v_at = ((b * p.heads + g) * p.tk + key) * 72u + col;
+            ks[row * 88u + col] = __float2half_rn(ok ? k[k_at] : 0.0f);
+            vt[col * 72u + row] = __float2half_rn(ok ? v[v_at] : 0.0f);
         }
         __syncthreads();
         float sc[8][4];
@@ -19988,8 +19994,9 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d12
         for (unsigned int i = tid; i < 8192u; i += 128u) {
             const unsigned int row = i / 128u, col = i % 128u, key = key0 + row;
             const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
-            ks[row * 136u + col] = __float2half_rn(ok ? k[(b * p.tk + key) * p.ld_k + g * 128u + col] : 0.0f);
-            vt[col * 72u + row] = __float2half_rn(ok ? v[(b * p.tk + key) * p.ld_v + g * 128u + col] : 0.0f);
+            const unsigned int k_at = (b * p.tk + key) * p.ld_k + g * 128u + col, v_at = (b * p.tk + key) * p.ld_v + g * 128u + col;
+            ks[row * 136u + col] = __float2half_rn(ok ? k[k_at] : 0.0f);
+            vt[col * 72u + row] = __float2half_rn(ok ? v[v_at] : 0.0f);
         }
         __syncthreads();
         float sc[8][4];
@@ -20152,8 +20159,9 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d12
         for (unsigned int i = tid; i < 8192u; i += 128u) {
             const unsigned int row = i / 128u, col = i % 128u, key = key0 + row;
             const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
-            ks[row * 136u + col] = __float2half_rn(ok ? k[((b * p.heads + g) * p.tk + key) * 128u + col] : 0.0f);
-            vt[col * 72u + row] = __float2half_rn(ok ? v[((b * p.heads + g) * p.tk + key) * 128u + col] : 0.0f);
+            const unsigned int k_at = ((b * p.heads + g) * p.tk + key) * 128u + col, v_at = ((b * p.heads + g) * p.tk + key) * 128u + col;
+            ks[row * 136u + col] = __float2half_rn(ok ? k[k_at] : 0.0f);
+            vt[col * 72u + row] = __float2half_rn(ok ? v[v_at] : 0.0f);
         }
         __syncthreads();
         float sc[8][4];
@@ -20304,8 +20312,9 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_bf16_d7
         for (unsigned int i = tid; i < 5120u; i += 128u) {
             const unsigned int row = i / 80u, col = i % 80u, key = key0 + row;
             const bool ok = key < k_len && col < 72u && (!mask || mask[(b * p.tk + key)] != 0);
-            ks[row * 88u + col] = __float2half_rn(ok ? __bfloat162float(k[(b * p.tk + key) * p.ld_k + g * 72u + col]) : 0.0f);
-            vt[col * 72u + row] = __float2half_rn(ok ? __bfloat162float(v[(b * p.tk + key) * p.ld_v + g * 72u + col]) : 0.0f);
+            const unsigned int k_at = (b * p.tk + key) * p.ld_k + g * 72u + col, v_at = (b * p.tk + key) * p.ld_v + g * 72u + col;
+            ks[row * 88u + col] = __float2half_rn(ok ? __bfloat162float(k[k_at]) : 0.0f);
+            vt[col * 72u + row] = __float2half_rn(ok ? __bfloat162float(v[v_at]) : 0.0f);
         }
         __syncthreads();
         float sc[8][4];
@@ -20456,8 +20465,9 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_bf16_d7
         for (unsigned int i = tid; i < 5120u; i += 128u) {
             const unsigned int row = i / 80u, col = i % 80u, key = key0 + row;
             const bool ok = key < k_len && col < 72u && (!mask || mask[(b * p.tk + key)] != 0);
-            ks[row * 88u + col] = __float2half_rn(ok ? __bfloat162float(k[((b * p.heads + g) * p.tk + key) * 72u + col]) : 0.0f);
-            vt[col * 72u + row] = __float2half_rn(ok ? __bfloat162float(v[((b * p.heads + g) * p.tk + key) * 72u + col]) : 0.0f);
+            const unsigned int k_at = ((b * p.heads + g) * p.tk + key) * 72u + col, v_at = ((b * p.heads + g) * p.tk + key) * 72u + col;
+            ks[row * 88u + col] = __float2half_rn(ok ? __bfloat162float(k[k_at]) : 0.0f);
+            vt[col * 72u + row] = __float2half_rn(ok ? __bfloat162float(v[v_at]) : 0.0f);
         }
         __syncthreads();
         float sc[8][4];
@@ -20596,8 +20606,9 @@ extern "C" __global__ void __launch_bounds__(256) antfly_attention_window_tiles_
         for (unsigned int x = tid; x < 4096u; x += 256u) {
             const unsigned int n = x / 64u, c = x % 64u, key = key_start + n;
             const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
-            kt[n * 72u + c] = __float2half_rn(ok ? k[(b * p.tk + key) * p.ld_k + g * 64u + c] : 0.0f);
-            vt[n * 72u + c] = __float2half_rn(ok ? v[(b * p.tk + key) * p.ld_v + g * 64u + c] : 0.0f);
+            const unsigned int k_at = (b * p.tk + key) * p.ld_k + g * 64u + c, v_at = (b * p.tk + key) * p.ld_v + g * 64u + c;
+            kt[n * 72u + c] = __float2half_rn(ok ? k[k_at] : 0.0f);
+            vt[n * 72u + c] = __float2half_rn(ok ? v[v_at] : 0.0f);
         }
         __syncthreads();
         { const unsigned int t = sg;
@@ -20726,8 +20737,9 @@ extern "C" __global__ void __launch_bounds__(256) antfly_attention_window_tiles_
         for (unsigned int x = tid; x < 4096u; x += 256u) {
             const unsigned int n = x / 64u, c = x % 64u, key = key_start + n;
             const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
-            kt[n * 72u + c] = __float2half_rn(ok ? k[(b * p.tk + key) * p.ld_k + g * 64u + c] : 0.0f);
-            vt[n * 72u + c] = __float2half_rn(ok ? v[(b * p.tk + key) * p.ld_v + g * 64u + c] : 0.0f);
+            const unsigned int k_at = (b * p.tk + key) * p.ld_k + g * 64u + c, v_at = (b * p.tk + key) * p.ld_v + g * 64u + c;
+            kt[n * 72u + c] = __float2half_rn(ok ? k[k_at] : 0.0f);
+            vt[n * 72u + c] = __float2half_rn(ok ? v[v_at] : 0.0f);
         }
         __syncthreads();
         #pragma unroll
@@ -20881,8 +20893,9 @@ extern "C" __global__ void __launch_bounds__(256) antfly_attention_register_tile
         for (unsigned int x = tid; x < 4096u; x += 256u) {
             const unsigned int n = x / 64u, c = x % 64u, key = key_start + n;
             const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
-            kt[n * 72u + c] = __float2half_rn(ok ? k[(b * p.tk + key) * p.ld_k + g * 64u + c] : 0.0f);
-            vt[n * 72u + c] = __float2half_rn(ok ? v[(b * p.tk + key) * p.ld_v + g * 64u + c] : 0.0f);
+            const unsigned int k_at = (b * p.tk + key) * p.ld_k + g * 64u + c, v_at = (b * p.tk + key) * p.ld_v + g * 64u + c;
+            kt[n * 72u + c] = __float2half_rn(ok ? k[k_at] : 0.0f);
+            vt[n * 72u + c] = __float2half_rn(ok ? v[v_at] : 0.0f);
         }
         __syncthreads();
         if ((sg & 1u) == 0u) {
@@ -21389,26 +21402,10 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_region_rows_f
     if (key_end - key_begin > 1024u) return;
     extern __shared__ float scores[];
     __shared__ float row_stats[2];
-    float qv[8];
-    qv[0] = (lane + 0u < p.head_dim) ? q[((b * p.heads + h) * p.tq + i) * p.head_dim + lane + 0u] : 0.0f;
-    qv[1] = (lane + 32u < p.head_dim) ? q[((b * p.heads + h) * p.tq + i) * p.head_dim + lane + 32u] : 0.0f;
-    qv[2] = (lane + 64u < p.head_dim) ? q[((b * p.heads + h) * p.tq + i) * p.head_dim + lane + 64u] : 0.0f;
-    qv[3] = (lane + 96u < p.head_dim) ? q[((b * p.heads + h) * p.tq + i) * p.head_dim + lane + 96u] : 0.0f;
-    qv[4] = (lane + 128u < p.head_dim) ? q[((b * p.heads + h) * p.tq + i) * p.head_dim + lane + 128u] : 0.0f;
-    qv[5] = (lane + 160u < p.head_dim) ? q[((b * p.heads + h) * p.tq + i) * p.head_dim + lane + 160u] : 0.0f;
-    qv[6] = (lane + 192u < p.head_dim) ? q[((b * p.heads + h) * p.tq + i) * p.head_dim + lane + 192u] : 0.0f;
-    qv[7] = (lane + 224u < p.head_dim) ? q[((b * p.heads + h) * p.tq + i) * p.head_dim + lane + 224u] : 0.0f;
     for (unsigned int j = key_begin + sg; j < key_end; j += 4u) {
         const bool valid = (true);
         float part = 0.0f;
-        if (lane + 0u < p.head_dim) part += qv[0] * k[((b * p.heads + g) * p.tk + j) * p.head_dim + lane + 0u];
-        if (lane + 32u < p.head_dim) part += qv[1] * k[((b * p.heads + g) * p.tk + j) * p.head_dim + lane + 32u];
-        if (lane + 64u < p.head_dim) part += qv[2] * k[((b * p.heads + g) * p.tk + j) * p.head_dim + lane + 64u];
-        if (lane + 96u < p.head_dim) part += qv[3] * k[((b * p.heads + g) * p.tk + j) * p.head_dim + lane + 96u];
-        if (lane + 128u < p.head_dim) part += qv[4] * k[((b * p.heads + g) * p.tk + j) * p.head_dim + lane + 128u];
-        if (lane + 160u < p.head_dim) part += qv[5] * k[((b * p.heads + g) * p.tk + j) * p.head_dim + lane + 160u];
-        if (lane + 192u < p.head_dim) part += qv[6] * k[((b * p.heads + g) * p.tk + j) * p.head_dim + lane + 192u];
-        if (lane + 224u < p.head_dim) part += qv[7] * k[((b * p.heads + g) * p.tk + j) * p.head_dim + lane + 224u];
+        for (unsigned int e = lane; e < p.head_dim; e += 32u) part += q[(size_t)((b * p.heads + h) * p.tq + i) * p.head_dim + e] * k[(size_t)((b * p.heads + g) * p.tk + j) * p.head_dim + e];
         if (!valid) part = 0.0f;
         for (unsigned int off = 16u; off > 0u; off >>= 1u) part = (part + __shfl_down_sync(0xffffffffu, part, off));
         if (lane == 0u) {
@@ -21474,26 +21471,10 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_region_rows_f
     if (key_end - key_begin > 1024u) return;
     extern __shared__ float scores[];
     __shared__ float row_stats[2];
-    float qv[8];
-    qv[0] = (lane + 0u < p.head_dim) ? q[((b * p.heads + h) * p.tq + i) * p.head_dim + lane + 0u] : 0.0f;
-    qv[1] = (lane + 32u < p.head_dim) ? q[((b * p.heads + h) * p.tq + i) * p.head_dim + lane + 32u] : 0.0f;
-    qv[2] = (lane + 64u < p.head_dim) ? q[((b * p.heads + h) * p.tq + i) * p.head_dim + lane + 64u] : 0.0f;
-    qv[3] = (lane + 96u < p.head_dim) ? q[((b * p.heads + h) * p.tq + i) * p.head_dim + lane + 96u] : 0.0f;
-    qv[4] = (lane + 128u < p.head_dim) ? q[((b * p.heads + h) * p.tq + i) * p.head_dim + lane + 128u] : 0.0f;
-    qv[5] = (lane + 160u < p.head_dim) ? q[((b * p.heads + h) * p.tq + i) * p.head_dim + lane + 160u] : 0.0f;
-    qv[6] = (lane + 192u < p.head_dim) ? q[((b * p.heads + h) * p.tq + i) * p.head_dim + lane + 192u] : 0.0f;
-    qv[7] = (lane + 224u < p.head_dim) ? q[((b * p.heads + h) * p.tq + i) * p.head_dim + lane + 224u] : 0.0f;
     for (unsigned int j = key_begin + sg; j < key_end; j += 4u) {
         const bool valid = (true);
         float part = 0.0f;
-        if (lane + 0u < p.head_dim) part += qv[0] * k[((b * p.heads + g) * p.head_dim + lane + 0u) * p.tk + j];
-        if (lane + 32u < p.head_dim) part += qv[1] * k[((b * p.heads + g) * p.head_dim + lane + 32u) * p.tk + j];
-        if (lane + 64u < p.head_dim) part += qv[2] * k[((b * p.heads + g) * p.head_dim + lane + 64u) * p.tk + j];
-        if (lane + 96u < p.head_dim) part += qv[3] * k[((b * p.heads + g) * p.head_dim + lane + 96u) * p.tk + j];
-        if (lane + 128u < p.head_dim) part += qv[4] * k[((b * p.heads + g) * p.head_dim + lane + 128u) * p.tk + j];
-        if (lane + 160u < p.head_dim) part += qv[5] * k[((b * p.heads + g) * p.head_dim + lane + 160u) * p.tk + j];
-        if (lane + 192u < p.head_dim) part += qv[6] * k[((b * p.heads + g) * p.head_dim + lane + 192u) * p.tk + j];
-        if (lane + 224u < p.head_dim) part += qv[7] * k[((b * p.heads + g) * p.head_dim + lane + 224u) * p.tk + j];
+        for (unsigned int e = lane; e < p.head_dim; e += 32u) part += q[(size_t)((b * p.heads + h) * p.tq + i) * p.head_dim + e] * k[(size_t)((b * p.heads + g) * p.head_dim + e) * p.tk + j];
         if (!valid) part = 0.0f;
         for (unsigned int off = 16u; off > 0u; off >>= 1u) part = (part + __shfl_down_sync(0xffffffffu, part, off));
         if (lane == 0u) {
@@ -22179,8 +22160,9 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_flash_rows_f1
         for (unsigned int i = tid; i < 4096u; i += 128u) {
             const unsigned int row = i / 64u, col = i % 64u, key = key0 + row;
             const bool ok = key < k_len;
-            ks[row * 72u + col] = __float2half_rn(ok ? k[(b * p.tk + key) * p.ld_k + g * 64u + col] : 0.0f);
-            vt[col * 72u + row] = __float2half_rn(ok ? v[(b * p.tk + key) * p.ld_v + g * 64u + col] : 0.0f);
+            const unsigned int k_at = (b * p.tk + key) * p.ld_k + g * 64u + col, v_at = (b * p.tk + key) * p.ld_v + g * 64u + col;
+            ks[row * 72u + col] = __float2half_rn(ok ? k[k_at] : 0.0f);
+            vt[col * 72u + row] = __float2half_rn(ok ? v[v_at] : 0.0f);
         }
         __syncthreads();
         float sc[8][4];
@@ -22327,8 +22309,9 @@ extern "C" __global__ void __launch_bounds__(256) antfly_attention_flash_rows_f1
         for (unsigned int i = tid; i < 4096u; i += 256u) {
             const unsigned int row = i / 64u, col = i % 64u, key = key0 + row;
             const bool ok = key < k_len;
-            ks[row * 72u + col] = __float2half_rn(ok ? k[(b * p.tk + key) * p.ld_k + g * 64u + col] : 0.0f);
-            vt[col * 72u + row] = __float2half_rn(ok ? v[(b * p.tk + key) * p.ld_v + g * 64u + col] : 0.0f);
+            const unsigned int k_at = (b * p.tk + key) * p.ld_k + g * 64u + col, v_at = (b * p.tk + key) * p.ld_v + g * 64u + col;
+            ks[row * 72u + col] = __float2half_rn(ok ? k[k_at] : 0.0f);
+            vt[col * 72u + row] = __float2half_rn(ok ? v[v_at] : 0.0f);
         }
         __syncthreads();
         float sc[8][4];
