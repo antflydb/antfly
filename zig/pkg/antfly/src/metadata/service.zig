@@ -6565,10 +6565,9 @@ fn runRelationReconciliationRound(service: anytype) !void {
             // Enable only when this binary advertises complete occupancy
             // support. Each round appends at most one activation/adoption/CAS;
             // no apply wait or unbounded migration runs on this control lane.
-            if (metadata_topology_protocol.current_version >= metadata_topology_protocol.constraint_occupancy_version and
-                (work.epoch == null or work.current == null or work.current.?.coverage != .constraint_names))
-            {
-                try self.store.cancelRelationPublicationProof(self.service.metadata_group_id);
+            const action = relation_worker.publicationAction(work);
+            if (action != .prepare) try self.store.cancelRelationPublicationProof(self.service.metadata_group_id);
+            if (action == .migrate) {
                 var activation = switch (try self.prepareActivation(metadata_topology_protocol.constraint_occupancy_version, leader_cut)) {
                     .appended => |receipt| return .{ .activated = receipt },
                     .ready => |value| value,
@@ -6579,17 +6578,8 @@ fn runRelationReconciliationRound(service: anytype) !void {
                 activation.version = metadata_topology_protocol.constraint_occupancy_version;
                 return if (try relation_worker.coverageMigration(work, self.service.metadata_group_id, activation)) |command| .{ .migrate = command } else .idle;
             }
-            const state = work.current orelse {
-                try self.store.cancelRelationPublicationProof(self.service.metadata_group_id);
-                return .idle;
-            };
-            if (work.epoch == null or !state.epoch.eql(work.epoch.?) or state.phase != .ready or state.failure != .none) {
-                try self.store.cancelRelationPublicationProof(self.service.metadata_group_id);
-                return .idle;
-            }
-            const r = @import("antfly_local_sources").system_catalog_relation_reconciliation;
-            if (work.root) |root| if (root.eql(r.Generation.of(&state))) {
-                try self.store.cancelRelationPublicationProof(self.service.metadata_group_id);
+            if (action == .idle) return .idle;
+            if (action == .published) {
                 // Preserve the existing SQL catalog during rolling upgrades;
                 // optional dependency adoption waits for its own all-member
                 // decoder floor after the original live root is available.
@@ -6609,7 +6599,8 @@ fn runRelationReconciliationRound(service: anytype) !void {
                     }
                 }
                 return .idle;
-            };
+            }
+            const state = action.prepare;
             const required = @import("relation_reconciliation_command.zig").publicationVersion(state.coverage);
             const activation = switch (try self.prepareActivation(required, leader_cut)) {
                 .appended => |receipt| return .{ .activated = receipt },
