@@ -156,7 +156,7 @@ fn roundForward(
         if (embedding) |e| backend.free(e);
     };
     tokens[0] = try plan.adoptAs(newest_upload, 1);
-    embeddings[0] = (try gpt_arch.lookupScaledTokenEmbeddingsTensor(backend, allocator, config, embed_w, tokens[0].?, 1, hidden_size)) orelse return error.UnsupportedBackend;
+    embeddings[0] = (gpt_arch.lookupScaledTokenEmbeddingsTensor(backend, allocator, config, embed_w, tokens[0].?, 1, hidden_size) catch |err| return stage("newest embedding", err)) orelse return error.UnsupportedBackend;
 
     // Drafts: each queries the newest token's position over the rows before it.
     var draft_view = cache.*;
@@ -166,20 +166,20 @@ fn roundForward(
     var owns_chain = false;
     defer if (owns_chain) backend.free(chain);
     for (0..k) |i| {
-        const next = try draftStep(backend, allocator, config, assistant, embeddings[i].?, chain, &draft_ctx);
+        const next = draftStep(backend, allocator, config, assistant, embeddings[i].?, chain, &draft_ctx) catch |err| return stage("draft", err);
         if (owns_chain) backend.free(chain);
         chain = next.activation;
         owns_chain = true;
         tokens[i + 1] = next.token;
-        embeddings[i + 1] = (try gpt_arch.lookupScaledTokenEmbeddingsTensor(backend, allocator, config, embed_w, next.token, 1, hidden_size)) orelse return error.UnsupportedBackend;
+        embeddings[i + 1] = (gpt_arch.lookupScaledTokenEmbeddingsTensor(backend, allocator, config, embed_w, next.token, 1, hidden_size) catch |err| return stage("draft embedding", err)) orelse return error.UnsupportedBackend;
     }
 
     // Verify: per-row embeddings and per-layer inputs, as the greedy step
     // computes them, joined into one batch of one-row steps.
     var ples: [max_rows]?CT = @splat(null);
     defer for (ples) |ple| if (ple) |t| backend.free(t);
-    for (0..rows) |i| ples[i] = try gpt_arch.computePleVectorsFromTokenTensor(backend, allocator, config, tokens[i].?, embeddings[i].?, 1);
-    const input = try joinRows(backend, allocator, embeddings[0..rows], hidden_size);
+    for (0..rows) |i| ples[i] = gpt_arch.computePleVectorsFromTokenTensor(backend, allocator, config, tokens[i].?, embeddings[i].?, 1) catch |err| return stage("per-layer inputs", err);
+    const input = joinRows(backend, allocator, embeddings[0..rows], hidden_size) catch |err| return stage("join rows", err);
     const ple_input: ?CT = if (ples[0] != null) try joinRows(backend, allocator, ples[0..rows], config.ple_hidden_size * config.num_hidden_layers) else null;
     defer if (ple_input) |t| backend.free(t);
     var copies: [max_rows]gpt_arch.PlainKvCache = undefined;
@@ -190,7 +190,7 @@ fn roundForward(
         views[i] = &copies[i];
     }
     const verify_ctx = gpt_arch.DecodeContext{ .total_sequence_len = 1, .query_sequence_len = 1, .kv_sequence_len = 1, .plain_kv_batch = views[0..rows] };
-    const hidden = try gpt_arch.forwardFinalHiddenRowsFromEmbeddings(backend, allocator, config, input, rows, 1, &verify_ctx, ple_input);
+    const hidden = gpt_arch.forwardFinalHiddenRowsFromEmbeddings(backend, allocator, config, input, rows, 1, &verify_ctx, ple_input) catch |err| return stage("verify layers", err);
     defer backend.free(hidden);
     const lm_w = try gpt_arch.getLmHeadWeight(backend, config);
     defer backend.free(lm_w);
@@ -198,7 +198,7 @@ fn roundForward(
     defer backend.free(logits);
 
     var out = Round{ .rows = rows, .activation = undefined };
-    if (try backend.argmaxRowsSuppress(logits, 0, rows, vocab, suppress, allocator)) |picked| {
+    if (backend.argmaxRowsSuppress(logits, 0, rows, vocab, suppress, allocator) catch |err| return stage("verify argmax", err)) |picked| {
         defer allocator.free(picked);
         if (picked.len != rows) return error.UnexpectedOutputShape;
         @memcpy(out.choices[0..rows], picked);
@@ -214,15 +214,20 @@ fn roundForward(
         }
     }
     for (0..k) |i| {
-        const read = try backend.toFloat32(tokens[i + 1].?, allocator);
-        defer allocator.free(read);
-        if (read.len != 1 or !(read[0] >= 0) or read[0] >= @as(f32, @floatFromInt(vocab))) return error.InvalidModelOutput;
-        out.drafts[i] = @intFromFloat(read[0]);
+        const token = gpt_arch.resolveGreedyDeviceTokenTensor(backend, allocator, tokens[i + 1].?) catch |err| return stage("draft token read", err);
+        if (token >= vocab) return error.InvalidModelOutput;
+        out.drafts[i] = @intCast(token);
     }
     out.matched = matchedDrafts(out.drafts[0..k], out.choices[0..k]);
     const row = try backend.sliceRows2D(allocator, hidden, out.matched, 1, hidden_size);
     out.activation = try plan.detach(row);
     return out;
+}
+
+/// Name the round's failing stage in the log, then fail with its error.
+fn stage(name: []const u8, err: anyerror) anyerror {
+    if (err != error.PlanDiverged) std.log.warn("speculative round: {s} failed: {s}", .{ name, @errorName(err) });
+    return err;
 }
 
 /// Rows joined in order into a new tensor; the parts stay the caller's.
