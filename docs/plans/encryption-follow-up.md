@@ -19,6 +19,7 @@ selects 68 encrypted replica cases. This record combines focused reruns.
 | Mixed LEANN replacement | Generated and external indexes retained ownership across chained voter replacement. Rotating the wrapping key kept the predecessor dependency visible. | [Replacement and buffer loss](../../zig/e2e/antfly/test_backup_restore.py) on `98a17de3b49a` |
 | Interrupted rejoin | Raft and QuePaxa served from two cold majorities with a returning voter and no further embedding calls. | [Rejoin](../../zig/e2e/antfly/test_encrypted_mixed_rejoin.py) on `afa57497c2ff` |
 | QuePaxa recovery | Same-generation quorum loss, per-shard roster verification and all five voters reopening passed in 55 seconds. | [Three restore cases](../../zig/e2e/antfly/test_backup_restore.py) on `fbd96d0bebe2` |
+| Managed Raft replacement | Resumed a partial checkpoint, replaced one voter and verified the published successor after a cold restart. | [Four physical roots on an encrypted volume](../../zig/e2e/antfly/test_managed_checkpoint_replacement.py) on `f742eaf5cb5d` |
 | Remote grants | Both backends denied withdrawn document, graph and shuffled join permissions. | [Remote reads](../../zig/e2e/antfly/test_remote_document_revocation.py) on `98a17de3b49a` and [graph and joins](../../zig/e2e/antfly/test_context_sources_auth.py) on `afa57497c2ff` |
 | Derived data | Readers lost protected vector access during summarization and retained the expected policy on standby promotion. | [Summary and promotion reruns](#december-27-vector-grants-rewrap-and-merge-checks) on `2cef84ac806a` |
 | Managed columns | Both shared-role and separate-role replacements passed on spiderbeetle in 150 seconds. Two runs under local contention hit deadlines. | [Managed enrollment](../../zig/e2e/antfly/test_managed_enrollment.py) on `fbd96d0bebe2` |
@@ -3052,3 +3053,24 @@ in 863 seconds with 256 rows and the sparse wide join. The run included
 ordering by an unprojected protected column, leader failover and grant
 withdrawal. The dense and sparse passes are correctness checks. Use
 stripped ReleaseFast builds for throughput comparisons.
+
+### December 27 managed voter publication
+
+Stripped Debug server `f742eaf5cb5d` completed the four-root replacement
+in 152 seconds over strict hybrid TLS on an encrypted APFS image. The
+operator closed the learner's receiver after one durable frame and resumed
+from disk. After publication it cold-restarted all metadata and data
+voters, verified the archived decision and route, wrote a fourth row,
+and checked field-grant withdrawal on every successor. The run used one
+donor. It predates the added per-frame proof and alternate donor case.
+
+The portable WAL tests at `d80a17ba01` passed 35 storage cases and one
+additional driver test. Supplying directory or WAL protection to the
+flat stream fails before it opens the backing storage.
+
+The six local retirement suites passed 2,523 tests against the packaged
+CLI at `fbd96d0bebe2` with the final owner-lock checks in `b33f94fe6c`.
+The follow-up at `b0d7de9b37` passed 271 focused checks for Lite locks,
+private staging and mounted replay with the macOS embedded library.
+Keep the [maintenance fence](../operations/managed-retirement.md)
+active throughout recovery and retirement.
