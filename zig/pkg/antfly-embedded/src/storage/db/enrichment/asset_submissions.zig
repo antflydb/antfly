@@ -57,7 +57,6 @@ pub const SubmittedOutputs = struct {
         // The caller owns the claim and any deferred bytes until release.
         claimed,
         deferred: Entry,
-        unclaimed,
     };
 
     pub fn acquire(self: *SubmittedOutputs, alloc: Allocator, key: Key) !Acquired {
@@ -65,7 +64,9 @@ pub const SubmittedOutputs = struct {
         defer self.mutex.unlock();
         if (self.in_flight.contains(key)) return .busy;
         if (try self.reuseLocked(alloc, key)) |output| return .{ .output = output };
-        self.in_flight.put(alloc, key, {}) catch return .unclaimed;
+        // A missing claim is never permission to call the provider. Leave
+        // the deferred entry and its reservation intact on allocation failure.
+        try self.in_flight.put(alloc, key, {});
         if (self.takeLocked(key)) |output| return .{ .deferred = output };
         return .claimed;
     }
@@ -192,6 +193,23 @@ pub const SubmittedOutputs = struct {
         removed.deinit(alloc);
     }
 };
+
+test "content aware OCR direct asset claim failure leaves the deferred output for its owner" {
+    const a = std.testing.allocator;
+    var outputs = SubmittedOutputs{};
+    defer outputs.deinit(a);
+    const key: [32]u8 = @splat(1);
+    try outputs.deferAdmission(a, key, "result", null);
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, outputs.acquire(failing.allocator(), key));
+    try std.testing.expectEqual(0, outputs.in_flight.count());
+    try std.testing.expectEqual(6, outputs.bytes);
+    var entry = (try outputs.acquire(a, key)).deferred;
+    defer outputs.release(key);
+    defer entry.deinit(a);
+    try std.testing.expectEqualStrings("result", entry.output);
+    try std.testing.expect((try outputs.acquire(a, key)) == .busy);
+}
 
 test "content aware OCR direct asset queue refusal keeps the exact output past the rejection budget" {
     const a = std.testing.allocator;

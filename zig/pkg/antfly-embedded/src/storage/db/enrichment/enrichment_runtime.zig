@@ -21051,19 +21051,15 @@ fn resubmitPendingAssetOutputs(
     for (items, 0..) |*item, index| {
         if (!trackDirectSubmission(runtime, item)) continue;
         const key = submittedOutputKey(item) orelse continue;
+        // Reserve release bookkeeping before taking ownership of any
+        // deferred output so a growth failure cannot discard paid work.
+        try claimed.ensureUnusedCapacity(runtime.alloc, 1);
         var acquired = try runtime.submitted_outputs.acquire(runtime.alloc, key);
-        if (acquired == .claimed or acquired == .deferred) {
-            claimed.append(runtime.alloc, key) catch |err| {
-                runtime.submitted_outputs.release(key);
-                if (acquired == .deferred) acquired.deferred.deinit(runtime.alloc);
-                return err;
-            };
-        }
+        if (acquired == .claimed or acquired == .deferred) claimed.appendAssumeCapacity(key);
         if (acquired == .claimed and
             try runtime.publication_flights.awaitingDirectReceipt(runtime, logicalRequestFingerprint(item.request)))
             acquired = .busy;
         if (acquired == .claimed) continue;
-        if (acquired == .unclaimed) continue;
         std.mem.swap(AssetProducerBatchItem, &items[served], &items[index]);
         const current = &items[served];
         served += 1;
