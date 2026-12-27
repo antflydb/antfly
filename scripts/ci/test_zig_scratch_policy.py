@@ -1102,7 +1102,7 @@ class HybridProofPolicy(unittest.TestCase):
                 ("testSchemaValidationProof", "SignedPreparation", 7, 4),
                 ("testSchemaValidationProof", "SignedSnapshotParent", 6, 1),
                 ("resignSchemaReceipt", "proof", 2, 1),
-                ("testSchemaValidationProof", "proof", 2, 9),
+                ("testSchemaValidationProof", "proof", 2, 6),
                 ("testNativeClaimDelivery", "proof", 2, 7),
                 ("testIndexClaimActivation", "proof", 2, 1),
                 ("testRaftSourceAcceptance", "proof", 2, 6),
@@ -2925,6 +2925,53 @@ class HybridProofPolicy(unittest.TestCase):
             "tryrequireEnrollment(alloc,reader,group,complete.proof,incarnation,signature);",
             frozen,
         )
+
+    def test_native_index_signers_keep_classical_results_private(self):
+        root = ROOT / "antfly/src"
+        owner = (root / "api/relational_index/owner_execution.zig").read_text()
+        self.assertEqual(owner.count("pub fn signNative("), 2)
+        self.assertNotIn("pub fn signClassical(", owner)
+        for union in ("Result", "ClaimResult"):
+            with self.subTest(union=union):
+                source = owner.split(f"pub const {union} = union(", 1)[1]
+                fixture = function_flow(source, "signNative")
+                self.assertLess(
+                    fixture.index(".is_test)@compileError("),
+                    fixture.index("returnself.signClassical("),
+                )
+                signer = function_flow(source, "signNativeHybrid")
+                self.assertLess(
+                    signer.index("view.ack_pq_key_idorelsereturn"),
+                    signer.index("trynext.signClassical("),
+                )
+                self.assertNotIn("tryself.signClassical(", signer)
+        runtime = function_flow(
+            (root / "data/runtime.zig").read_text(), "signNativeIndexOwnerResult"
+        )
+        self.assertIn("result.signNativeHybrid(", runtime)
+        self.assertNotIn("result.signNative(", runtime)
+
+    def test_index_delivery_rejects_mixed_signing_policies(self):
+        path = ROOT / "antfly/src/metadata/relational_index"
+        delivery = (path / "source_delivery.zig").read_text()
+        issue = function_flow(delivery, "countersign")
+        self.assertLess(
+            issue.index("tryself.data.requireTargetPolicy(true)"),
+            issue.index("hybrid_proof.signAlloc(.index_source_closure,"),
+        )
+        stored = (
+            (path / "delivery_journal.zig")
+            .read_text()
+            .split("pub const SourceRecord = struct {", 1)[1]
+        )
+        self.assertIn(
+            "data.requireTargetPolicy(signed.closure_mldsa87!=null)",
+            function_flow(stored, "requireHead"),
+        )
+        for method in ("encode", "decode"):
+            self.assertIn("tryrequireHead(", function_flow(stored, method))
+        for method in ("peek", "completed"):
+            self.assertIn("tryrequireCompletionPolicy(", function_flow(stored, method))
 
     def test_index_delivery_requires_activation_for_new_evidence(self):
         source = (ROOT / "antfly/src/metadata/storage/apply_store.zig").read_text()
