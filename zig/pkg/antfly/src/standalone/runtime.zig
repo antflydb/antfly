@@ -7833,6 +7833,12 @@ pub fn runFromIterator(
         if (lite_backend) |*backend| node_backend_runtime.ptr().db_open_configurator = backend.dbOpenConfigurator();
     }
 
+    // The compiled Lite owner can also have filesystem work queues and
+    // document payloads. Keep those under the file keyring by default.
+    const workflow_ring = try hot_standby_wal.keyringPath("ANTFLY_STANDALONE_WORKFLOW_KEYRING") orelse lite_file_keyring;
+    var workflows = try @import("../storage/workflow_directory.zig").Standalone.init(alloc, setup_io.io(), resolved.replica_root_dir, workflow_ring);
+    defer workflows.deinit();
+
     // Restore jobs are storage-engine state. Local standalone keeps them in a
     // dedicated LSM root; Lite keeps them in its single-file reserved
     // namespace. Supplying the engine store during API construction avoids a
@@ -7843,7 +7849,7 @@ pub fn runFromIterator(
         null;
     defer if (restore_job_root) |path| alloc.free(path);
     var restore_job_backend: ?antfly.lsm_backend.BackendHandle = if (restore_job_root) |path|
-        try antfly.lsm_backend.BackendHandle.open(alloc, path, .{})
+        try antfly.lsm_backend.BackendHandle.open(alloc, path, .{ .directory_key = workflows.key(.restore) })
     else
         null;
     defer if (restore_job_backend) |*backend| backend.close();
@@ -7869,7 +7875,7 @@ pub fn runFromIterator(
         null;
     defer if (research_job_root) |path| alloc.free(path);
     var research_job_backend: ?antfly.lsm_backend.BackendHandle = if (research_job_root) |path|
-        try antfly.lsm_backend.BackendHandle.open(alloc, path, .{})
+        try antfly.lsm_backend.BackendHandle.open(alloc, path, .{ .directory_key = workflows.key(.research) })
     else
         null;
     defer if (research_job_backend) |*backend| backend.close();
@@ -7887,7 +7893,7 @@ pub fn runFromIterator(
         null;
     defer if (incoming_graph_route_root) |path| alloc.free(path);
     var incoming_graph_route_backend: ?antfly.lsm_backend.BackendHandle = if (incoming_graph_route_root) |path|
-        try antfly.lsm_backend.BackendHandle.open(alloc, path, .{})
+        try antfly.lsm_backend.BackendHandle.open(alloc, path, .{ .directory_key = workflows.key(.incoming_graph) })
     else
         null;
     defer if (incoming_graph_route_backend) |*backend| backend.close();
@@ -8298,7 +8304,7 @@ pub fn runFromIterator(
     if (restore_job_store) |jobs| try local_metadata.migrateRestoreJobs(jobs);
     const session_root = if (lite_path == null) try std.fmt.allocPrint(alloc, "{s}/api-transaction-sessions", .{resolved.replica_root_dir}) else null;
     defer if (session_root) |path| alloc.free(path);
-    var session_backend: ?antfly.lsm_backend.BackendHandle = if (session_root) |path| try antfly.lsm_backend.BackendHandle.open(alloc, path, .{}) else null;
+    var session_backend: ?antfly.lsm_backend.BackendHandle = if (session_root) |path| try antfly.lsm_backend.BackendHandle.open(alloc, path, .{ .directory_key = workflows.key(null) }) else null;
     defer if (session_backend) |*backend| backend.close();
     var native_session_store: ?antfly.storage_backend_erased.Store = if (session_backend) |*backend| try backend.backend.runtimeStore(alloc, .{ .name = "system/api-transaction-sessions" }) else null;
     defer if (native_session_store) |*store| store.deinit();
@@ -8563,6 +8569,7 @@ pub fn runFromIterator(
             .backup_staging_root = data_dir,
             .user_manager = if (user_manager) |*manager| manager else null,
             .session_store = sql_session_store,
+            .session_directory_key = workflows.key(null),
             .restore_job_store = if (local_metadata.lifecycle_store == null) restore_job_store else null,
             .research_job_store = if (research_job_store) |*store| store else null,
             .repair_job_store = lite_repair_job_store,

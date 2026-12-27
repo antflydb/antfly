@@ -1870,3 +1870,55 @@ the production local storage command handler. It does not exercise the
 packaged runtime bridge. The broader offline Python recovery run passed
 3,055 tests. Storage, scratch and query authorization policy checks
 passed 117 tests.
+
+### Standalone workflow directories
+
+Standalone native storage can mount its workflow directories with
+`ANTFLY_STANDALONE_WORKFLOW_KEYRING`. Encrypted Lite uses its file
+keyring for filesystem workflows unless this setting selects a separate
+one. This covers transaction sessions, restore, research, repair and
+incoming graph routes where the respective store lives outside Lite.
+The built-in document artifact directory inherits the same provider.
+External connections have their own configuration. This setting alone
+does not encrypt the standalone table and metadata files.
+
+For a stopped, released standalone writer, preserve a recoverable copy
+of the replica root including its identity. Enroll the native directories
+as a group with the following command.
+
+```sh
+antfly storage encrypt-standalone-workflows "$REPLICA_ROOT" "$RING"
+```
+
+The default requires all five directories. Use `--lite` for compiled
+Lite nodes whose sessions and repair store live inside Lite. The command
+checks the directory roster before enrollment and reports the session
+owner and each directory's verified envelope. Each directory publishes
+independently. If the process is interrupted, keep the service stopped
+and rerun with the same keyring. Use the reported session owner to
+migrate the separate document artifact directory as described above.
+The default standalone path is `document-artifacts` under the data
+directory. Retain the original until the migrated generation has been
+independently verified and selected. Local pgwire slots can share this
+root. Their logical spool identity survives copying while the new
+artifact namespace identifies the new payload key.
+
+For per-directory rewrap use the session owner directly for
+`api-transaction-sessions`. For the four other directories pass that
+owner and one of `--workflow restore`, `--workflow research`,
+`--workflow repair` or `--workflow incoming_graph`. Reconcile the whole
+inventory and verify the external artifacts before switching the live
+keyring. A partial rewrap needs access to both sets of keys.
+
+A digest-pinned v0.3.10 standalone writer created a repair job and
+served it after a cold restart on macOS. The stripped storage fixture
+rejected a missing directory before enrollment, enrolled all five
+directories, repeated the operation, rejected a mismatched owner role
+and verified unchanged store IDs after rewrap to a replacement key.
+Six process tests passed including migration of the released document
+directory and retained-copy reconciliation with and without a shared
+local spool. The latter also rejected a spool identity from the prior
+data key. The 37 focused Zig tests and 118 policy checks passed.
+The `serve` case in `test_released_workflow_directory_enrollment`
+requires a newly packaged server. The offline fixture cannot qualify
+live standalone startup, Lite startup or HA promotion.

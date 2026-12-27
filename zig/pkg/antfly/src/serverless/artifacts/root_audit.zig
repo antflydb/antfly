@@ -139,7 +139,7 @@ fn objectPayload(verifier: *const Verifier, io: std.Io, file: std.Io.File, path:
 }
 
 /// Document jobs share content-addressed storage with the pgwire spool.
-/// They have a distinct envelope owner and no replication incarnation.
+/// They have a distinct envelope owner and may carry a local spool.
 pub const Layout = union(enum) {
     objects,
     spool,
@@ -183,6 +183,7 @@ pub fn run(a: Allocator, io: std.Io, directory: []const u8, expected: ?Digest, k
     defer fs.deinit();
     const namespace = expected orelse if (layout == .documents) fs.objectNamespace() else return error.InvalidArguments;
     if (layout == .spool) _ = try fs.verifySpoolIdentity(io, namespace);
+    if (layout == .documents) _ = try fs.existingSpoolIdentity(io);
     var verifier: ?Verifier = if (layout != .objects) null else try Verifier.init(a, pages, &fs.mount.?.key);
     defer if (verifier) |*v| v.deinit();
     const dependency = fs.keyDependency().?;

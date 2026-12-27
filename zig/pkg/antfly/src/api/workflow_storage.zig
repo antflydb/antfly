@@ -133,9 +133,11 @@ test "api managed workflow storage migrates plaintext jobs and artifacts and rot
     const bytes = try a.alloc(u8, 1024 * 1024 + 19);
     defer a.free(bytes);
     io.random(bytes);
+    var logical: [32]u8 = undefined;
     var meta = blk: {
         var plain = try FsStore.init(a, source);
         defer plain.deinit();
+        logical = (try plain.spoolArtifactStore(.none)).namespace_identity.?;
         break :blk try plain.put(a, bytes);
     };
     defer meta.deinit(a);
@@ -162,6 +164,7 @@ test "api managed workflow storage migrates plaintext jobs and artifacts and rot
         defer files.deinit();
         try std.testing.expectEqual(i == 0, std.meta.eql(namespace, files.objectNamespace()));
         try std.testing.expectEqualStrings("b", files.keyDependency().?.key_id);
+        try std.testing.expectEqualDeep(logical, (try files.spoolArtifactStore(.none)).namespace_identity.?);
         const restored = try files.getAlloc(a, meta.artifact_id);
         defer a.free(restored);
         try std.testing.expectEqualSlices(u8, bytes, restored);

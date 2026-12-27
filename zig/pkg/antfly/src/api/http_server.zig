@@ -78107,7 +78107,8 @@ test "api managed workflow storage inherits session protection across restart" {
     };
     defer metadata.deinit(a);
     const workflow = @import("workflow_storage.zig");
-    inline for (std.meta.tags(workflow.Role)) |role| {
+    for (std.meta.tags(workflow.Role)) |role| {
+        if (role == .incoming_graph) continue; // owned by the standalone runtime
         const child = try std.fmt.allocPrint(a, "{s}.{s}_jobs", .{ path, @tagName(role) });
         defer a.free(child);
         try std.testing.expectError(error.LsmDirectoryKeyRequired, workflow.OpenedStore.open(a, child));

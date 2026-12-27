@@ -348,7 +348,7 @@ pub const FsStore = struct {
         // Keep the incarnation with the upload fence inventory. Recreating
         // the inventory, even if payload bytes survive, invalidates old slots.
         try self.durable_dirs.ensure(self.alloc, io, self.inventory_root);
-        const id = try self.spoolIdentity(io, expected, cancellation);
+        const id = try self.spoolIdentity(io, expected, cancellation, expected == null);
         try cancellation.check();
         var store = self.artifactStore();
         store.namespace_identity = id;
@@ -359,7 +359,7 @@ pub const FsStore = struct {
     /// Immutable recovery copies must not be repaired, fenced or created by
     /// an audit. A non-null expected incarnation disables provisioning.
     pub fn verifySpoolIdentity(self: *const FsStore, io: std.Io, expected: [32]u8) ![32]u8 {
-        return self.spoolIdentity(io, expected, .none);
+        return self.spoolIdentity(io, expected, .none, false);
     }
 
     /// Slot seals and upload scopes retain the logical identity across a
@@ -377,7 +377,16 @@ pub const FsStore = struct {
         return encoded;
     }
 
-    fn spoolIdentity(self: *const FsStore, io: std.Io, expected: ?[32]u8, cancellation: CancellationToken) ![32]u8 {
+    /// A standalone document root can also host a local replication spool.
+    /// Offline inspection must never provision an identity for an unused spool.
+    pub fn existingSpoolIdentity(self: *const FsStore, io: std.Io) !?[32]u8 {
+        return self.spoolIdentity(io, null, .none, false) catch |err| switch (err) {
+            error.PgSpoolStorageUnsupported => null,
+            else => return err,
+        };
+    }
+
+    fn spoolIdentity(self: *const FsStore, io: std.Io, expected: ?[32]u8, cancellation: CancellationToken, provision: bool) ![32]u8 {
         const path = try std.fs.path.join(self.alloc, &.{ self.inventory_root, ".spool-identity-v1" });
         defer self.alloc.free(path);
         var id: [32]u8 = undefined;
@@ -400,7 +409,7 @@ pub const FsStore = struct {
             if (!std.meta.eql(checksum, encoded[36..68].*) or std.mem.allEqual(u8, &id, 0)) return error.ArtifactUploadFenceCorrupt;
         } else |err| switch (err) {
             error.FileNotFound => {
-                if (expected != null) return error.PgSpoolStorageUnsupported;
+                if (!provision) return error.PgSpoolStorageUnsupported;
                 while (true) {
                     try cancellation.check();
                     io.random(&id);

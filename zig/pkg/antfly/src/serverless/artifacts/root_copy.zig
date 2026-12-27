@@ -171,7 +171,7 @@ pub fn run(a: A, io: Io, source: []const u8, origin: Source, target: Target, out
         .protected => |prior| try layout.open(a, io, source, prior.keyring, prior.namespace),
     };
     defer old.deinit();
-    const logical = if (spool_pin) |pin| try old.verifySpoolIdentity(io, pin) else null;
+    const logical = if (spool_pin) |pin| try old.verifySpoolIdentity(io, pin) else if (target == .documents) try old.existingSpoolIdentity(io) else null;
 
     var nonce: [16]u8 = undefined;
     try io.randomSecure(&nonce);
@@ -193,7 +193,9 @@ pub fn run(a: A, io: Io, source: []const u8, origin: Source, target: Target, out
             var fresh = if (target == .spool) try Fs.createProtectedSpool(a, io, root, keyring) else try Fs.createProtected(a, root, .{ .owner = &target.documents, .provider = ring.provider() });
             defer fresh.deinit();
             const identity = if (logical) |id| try fresh.successorIdentity(id) else null;
-            namespace = if (identity) |record| record[36..68].* else fresh.objectNamespace();
+            // A shared document directory keeps its artifact namespace.
+            // The local spool successor authenticates only its own slots.
+            namespace = if (target == .spool) identity.?[36..68].* else fresh.objectNamespace();
             break :blk try scan(a, io, source, limit, .{
                 .root = root,
                 .transfer = .{ .spool = .{ .source = &old, .destination = &fresh, .identity = identity } },
@@ -219,6 +221,12 @@ pub fn run(a: A, io: Io, source: []const u8, origin: Source, target: Target, out
     errdefer a.free(report);
     if (spool_pin) |pin| {
         if (!std.meta.eql(logical.?, try old.verifySpoolIdentity(io, pin))) return error.SourceFileChanged;
+    }
+    if (target == .documents) {
+        var verified = try layout.open(a, io, root, keyring, namespace);
+        defer verified.deinit();
+        if (!std.meta.eql(logical, try verified.existingSpoolIdentity(io)) or
+            !std.meta.eql(logical, try old.existingSpoolIdentity(io))) return error.SourceFileChanged;
     }
     if (!std.meta.eql(before, try scan(a, io, source, limit, null))) return error.SourceFileChanged;
     try Io.Dir.renamePreserve(.cwd(), root, .cwd(), output, io);

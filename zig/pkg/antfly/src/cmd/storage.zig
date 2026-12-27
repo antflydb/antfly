@@ -762,6 +762,17 @@ pub fn runLocalStorage(init: std.process.Init, kind: []const u8, iterator: *std.
         std.debug.print("Verified the directory primary wrapping key. Retained backups keep their original wrapping keys.\n", .{});
         return;
     }
+    if (std.mem.eql(u8, kind, "encrypt-standalone-workflows")) {
+        const root = iterator.next() orelse return error.InvalidArguments;
+        const keyring = iterator.next() orelse return error.InvalidArguments;
+        const lite = if (iterator.next()) |flag| blk: {
+            if (!std.mem.eql(u8, flag, "--lite") or iterator.next() != null) return error.InvalidArguments;
+            break :blk true;
+        } else false;
+        const report = try @import("../storage/workflow_directory.zig").encryptStandalone(init.gpa, init.io, root, keyring, lite);
+        defer init.gpa.free(report);
+        return printVerification(init.io, report);
+    }
     if (std.mem.eql(u8, kind, "encrypt-workflow-store")) {
         const workflow = @import("../storage/workflow_directory.zig");
         const path = iterator.next() orelse return error.InvalidArguments;
@@ -1029,7 +1040,8 @@ fn printUsage() void {
     std.debug.print("Usage: antfly storage export-encrypted-directory <directory> <backup.afe> <archive-keyring> [--source-keyring <owner-id> <keyring>]\n", .{});
     std.debug.print("Usage: antfly storage restore-encrypted-directory <backup.afe> <new-directory> <archive-keyring> <owner-id> <directory-keyring> [--source-sha256 HEX] [--protected-authority <config.json> < signing-secret]\n", .{});
     std.debug.print("Usage: antfly storage rewrap-directory-primary <stopped-primary-directory> <owner-id> <current-keyring> <new-keyring> [--table-id N | --workflow ROLE]\n", .{});
-    std.debug.print("Usage: antfly storage encrypt-workflow-store <stopped-directory> <session-owner> <join|artifact_reprocess|document|research|retrieval|repair|restore> <keyring>\n", .{});
+    std.debug.print("Usage: antfly storage encrypt-standalone-workflows <stopped-replica-root> <keyring> [--lite]\n", .{});
+    std.debug.print("Usage: antfly storage encrypt-workflow-store <stopped-directory> <session-owner> <join|artifact_reprocess|document|research|retrieval|repair|restore|incoming_graph> <keyring>\n", .{});
     std.debug.print("Usage: antfly storage encrypt-workflow-artifacts <plaintext-root> <session-owner> <new-root> <new-keyring> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-workflow-artifacts <directory> <session-owner> <keyring> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage rekey-workflow-artifacts <directory> <session-owner> <namespace> <current-keyring> <new-root> <new-keyring> [--max-input-bytes N]\n", .{});

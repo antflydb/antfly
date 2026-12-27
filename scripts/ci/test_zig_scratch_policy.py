@@ -5366,6 +5366,23 @@ class QueryAuthorizationPolicy(unittest.TestCase):
 
 
 class StorageKeyPolicy(unittest.TestCase):
+    def test_standalone_workflow_stores_share_the_mounted_session_policy(self):
+        source = (ROOT / "antfly/src/standalone/runtime.zig").read_text()
+        run = function_flow(source, "runFromIterator")
+        self.assertIn(
+            'keyringPath("ANTFLY_STANDALONE_WORKFLOW_KEYRING")orelselite_file_keyring',
+            run,
+        )
+        self.assertIn(".session_directory_key=workflows.key(null)", run)
+        for name, role in (
+            ("restore_job_backend", ".restore"),
+            ("research_job_backend", ".research"),
+            ("incoming_graph_route_backend", ".incoming_graph"),
+            ("session_backend", "null"),
+        ):
+            statement = run.split(f"var{name}:", 1)[1].split(";", 1)[0]
+            self.assertIn(f".directory_key=workflows.key({role})", statement)
+
     def test_api_workflow_paths_inherit_session_mount(self):
         api = ROOT / "antfly/src/api"
         server = (api / "http_server.zig").read_text()
