@@ -332,12 +332,11 @@ pub const CloseSchedule = struct {
     retry_slots: u64 = 0,
     spacing_until: u64 = 0,
     floors: [64]std.atomic.Value(u128) = @splat(.init(0)),
-    // A leader can lose an accepted, uncommitted close, or miss its
-    // final visit on a handoff. Retain just the highest timely hint per
-    // slot for ordinary sweeps. An ahead-of-clock vote in floors must
-    // never hide a second, currently attainable decision.
-    reachable: [64]std.atomic.Value(u128) = @splat(.init(0)),
-    // Only the sweep worker updates these from durable observations.
+    // The worker can sample a different clock than either publisher.
+    // Preserve a distinct lower tick when merging pending decisions.
+    // The maximum itself survives dispatch in attempted.
+    alternate: [64]std.atomic.Value(u128) = @splat(.init(0)),
+    // Only the sweep worker updates these from visits and owner progress.
     // Its sample can predate a concurrent publication or a clock rollback.
     observed: [64]Observed = @splat(.{}),
     detached: [64]u128 = @splat(0),
@@ -375,17 +374,25 @@ pub const CloseSchedule = struct {
         return @truncate(std.hash.Wyhash.hash(0, table));
     }
 
-    fn raise(cell: *std.atomic.Value(u128), floor: u128) void {
+    fn raise(cell: *std.atomic.Value(u128), floor: u128) u128 {
         var prev = cell.load(.monotonic);
         while (prev < floor) {
             prev = cell.cmpxchgWeak(prev, floor, .release, .monotonic) orelse break;
         }
+        return prev;
     }
 
-    fn request(self: *CloseSchedule, i: u6, floor: u128) void {
+    fn request(self: *CloseSchedule, i: u6, floor: u128, physical_ns: u64) void {
         // Every publisher can finish announcing the winning floor, even
         // if another producer stops between its CAS and publishing the bit.
-        raise(&self.floors[i], floor);
+        const prior = raise(&self.floors[i], floor);
+        const high: u64 = @intCast(@max(prior, floor) >> 64);
+        const lower = @min(prior, floor);
+        // Storing the maximum in both cells loses a coalesced decision
+        // if the clock rolls back before sweepTime. Logical counters in
+        // one physical tick always become eligible together.
+        if (lower != 0 and lower >> 64 < high)
+            self.remember(i, lower, @min(physical_ns, high - 1));
         _ = self.pending.fetchOr(@as(u64, 1) << i, .release);
     }
 
@@ -397,7 +404,7 @@ pub const CloseSchedule = struct {
     // observation and admission at the completed consensus prefix.
     fn remember(self: *CloseSchedule, i: u6, at: u128, physical_ns: u64) void {
         if (at == 0 or at >> 64 > physical_ns) return;
-        const cell = &self.reachable[i];
+        const cell = &self.alternate[i];
         var old = cell.load(.monotonic);
         // After a clock rollback a formerly reachable high watermark
         // must not exclude a decision at the current clock.
@@ -451,7 +458,6 @@ pub const CloseSchedule = struct {
         if (at <= @backingInt(Time.tick(sample / quantum * quantum))) return;
         const i = slot(table);
         self.observed[i].record(at, sample);
-        if (at >> 64 <= sample) raise(&self.reachable[i], at);
     }
 
     // When the rounded clock advances it covers the earlier logical
@@ -477,8 +483,7 @@ pub const CloseSchedule = struct {
             const winner = if (prior == 0) source.cmpxchgStrong(0, id, .monotonic, .monotonic) orelse id else prior;
             if (winner != id) source.store(mixed, .monotonic);
         }
-        self.remember(i, at, physical_ns);
-        self.request(i, at);
+        self.request(i, at, physical_ns);
         if (self.control) |control| {
             // Another publisher can be suspended between raising the floor
             // and setting the pending bit. Whoever announces the bit must
@@ -536,8 +541,8 @@ pub const CloseSchedule = struct {
         return .{ .physical_ns = physical_ns, .decision = @as(Time, @fromBackingInt(floor)) };
     }
 
-    fn deferFloor(self: *CloseSchedule, i: u6, floor: u128) void {
-        self.request(i, floor);
+    fn deferFloor(self: *CloseSchedule, i: u6, floor: u128, physical_ns: u64) void {
+        self.request(i, floor, physical_ns);
         _ = self.deferred.fetchOr(@as(u64, 1) << i, .release);
     }
 
@@ -546,8 +551,8 @@ pub const CloseSchedule = struct {
         const at = goal.decision orelse Time.tick(goal.physical_ns);
         if (@backingInt(at) == 0) return self.changed(table);
         const i = slot(table);
-        raise(&self.attempted[i], @backingInt(at));
-        self.deferFloor(i, @backingInt(at));
+        _ = raise(&self.attempted[i], @backingInt(at));
+        self.deferFloor(i, @backingInt(at), goal.physical_ns);
     }
 
     /// A visit has already consumed its cursor position. Retry a busy
@@ -638,7 +643,7 @@ pub const CloseSchedule = struct {
             // A publisher that raced the previous detach can leave just
             // the bit. An empty bit must never trigger a wall-clock close.
             if (self.detached[i] == 0) continue;
-            raise(&self.attempted[i], self.detached[i]);
+            _ = raise(&self.attempted[i], self.detached[i]);
             self.active |= @as(u64, 1) << i;
         }
         self.spacing_until = if (dirty != 0) now +| minimum_spacing else 0;
@@ -689,14 +694,16 @@ pub const CloseSchedule = struct {
             }
             self.visited[i] = if (exact) floor else 0;
             const observed = self.observed[i].sample(physical_ns);
-            if (!future) raise(&self.reachable[i], floor);
+            // Keep the worker's own eligible floor through a lost close
+            // or handoff without overwriting concurrently pending hints.
+            if (!future) self.observed[i].record(floor, physical_ns);
             if (!sample and !future) continue;
 
             // dispatch already retained even a future value in attempted.
             // Reconsider it on a periodic pass, without arming a timer on
             // followers that have no authority to advance the range.
             const highest = self.attempted[i].load(.acquire);
-            const prior = self.reachable[i].load(.acquire);
+            const prior = self.alternate[i].load(.acquire);
             const ready = @max(
                 if (sample and highest >> 64 <= physical_ns) highest else 0,
                 observed,
@@ -807,7 +814,7 @@ pub fn checkControlWake() !void {
     const regular = CloseSchedule.quantum + 1;
     try std.testing.expectEqual(regular, schedule.nextNotice(2, regular));
     // Also finish a publisher paused before it could raise the floor.
-    schedule.request(i, at);
+    schedule.request(i, at, 9);
     schedule.dispatch(CloseSchedule.quantum);
     _ = schedule.sweepTime(9);
     try std.testing.expect(!schedule.includes("events"));
@@ -1258,12 +1265,23 @@ fn checkStationaryClose(initial: visibility.Progress, mounted: bool) !void {
 
     // Roll back again. This late duplicate wins the maximum, but the
     // lower clock now has a distinct eligible notification to serve.
-    schedule.committed("docs", 1, later_bytes, physical);
-    schedule.committed("docs", 1, d, physical);
-    schedule.dispatch(3 * q);
-    _ = schedule.sweepTime(physical);
-    try std.testing.expect(schedule.includes("docs"));
-    try std.testing.expectEqual(decision, (try schedule.target("docs", mounted).through(idle)).?);
+    // The producers may both precede the rollback, in either order.
+    for ([_]u64{ physical, physical + 1 }) |producer_clock| {
+        for ([_]bool{ true, false }) |higher_first| {
+            var rolled = schedule;
+            rolled.committed("docs", 1, if (higher_first) later_bytes else d, producer_clock);
+            rolled.committed("docs", 1, if (higher_first) d else later_bytes, producer_clock);
+            rolled.dispatch(3 * q);
+            _ = rolled.sweepTime(physical);
+            try std.testing.expect(rolled.includes("docs"));
+            try std.testing.expectEqual(decision, (try rolled.target("docs", mounted).through(idle)).?);
+            rolled.finish(3 * q);
+            try std.testing.expect(!rolled.due(4 * q));
+            rolled.dispatch(3 * q + period);
+            _ = rolled.sweepTime(physical + 1);
+            try std.testing.expectEqual(later, (try rolled.target("docs", mounted).through(current)).?);
+        }
+    }
 
     // The only notification precedes clock catch-up and every group
     // returns NotLeader. A newly elected idle leader has no participant
