@@ -6104,8 +6104,28 @@ test "native primary startup sweep mounts only a locally prepared admitted range
     try std.testing.expectError(error.ReadUnavailable, ranges.attestNativeMount(node, authority, a, request));
     const host = ranges.native_mounts.get(group).?.host;
     try host.raft.host.campaignGroup(group);
-    for (0..16) |_| try ranges.runRound(true);
-    const observation = try ranges.attestNativeMount(node, authority, a, request);
+    // Completing a Raft turn does not imply that the WAL has finished
+    // persisting its watermark. Wait for the same durable proof as a peer.
+    const observation = mounted: {
+        const deadline = std.Io.Clock.awake.now(io).nanoseconds + 5 * std.time.ns_per_s;
+        while (std.Io.Clock.awake.now(io).nanoseconds < deadline) {
+            try ranges.runRound(true);
+            break :mounted ranges.attestNativeMount(node, authority, a, request) catch |err| switch (err) {
+                error.ReadUnavailable => {
+                    try io.sleep(.fromMilliseconds(2), .awake);
+                    continue;
+                },
+                else => return err,
+            };
+        }
+        const status = host.raft.host.raftStatus(group) orelse return error.UnknownGroup;
+        const wal = &host.replica.wal;
+        std.debug.print("native mount awaiting proof role={s} term={} leader={?} commit={} applied={} durable={} voters={any}\n", .{
+            @tagName(status.soft.role),  status.hard.current_term,           status.soft.leader_id,    status.hard.commit_index,
+            wal.completedAppliedIndex(), wal.durableCompletedAppliedIndex(), status.conf_state.voters,
+        });
+        return error.Timeout;
+    };
     try std.testing.expectEqual(node.node_id, observation.position.leader_id);
     try std.testing.expectEqual(node.node_id, observation.proof.node_id);
     try std.testing.expect(observation.position.term != 0 and observation.position.index != 0);
@@ -6236,9 +6256,11 @@ test "native primary startup sweep mounts only a locally prepared admitted range
     defer ranges.cancelRead(pending);
     try std.testing.expect((try ranges.qualifyNativePointRead(route, cut.table.name, key, &pending)) == null);
     const owner = applied: {
-        for (0..32) |_| {
+        const deadline = std.Io.Clock.awake.now(io).nanoseconds + 5 * std.time.ns_per_s;
+        while (std.Io.Clock.awake.now(io).nanoseconds < deadline) {
             try ranges.runRound(true);
             if (try ranges.qualifyNativePointRead(route, cut.table.name, key, &pending)) |ready| break :applied ready;
+            try io.sleep(.fromMilliseconds(2), .awake);
         }
         return error.TestUnexpectedResult;
     };
