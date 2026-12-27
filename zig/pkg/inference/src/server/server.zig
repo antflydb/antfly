@@ -13697,9 +13697,13 @@ pub const Node = struct {
 
     /// How many requests of a pipelined transcriber run at once: three, or
     /// `ANTFLY_TRANSCRIPTION_PIPELINED_DEPTH` (1 to 16, a measurement switch).
+    /// Pipelined transcriptions admitted at once: as many as one Parakeet
+    /// decode batch holds (`parakeet.max_tdt_batch`), so overlapping
+    /// requests' windows decode together while the next encode.
     fn pipelinedTranscriptionDepth() usize {
-        const value = platform.env.getenv("ANTFLY_TRANSCRIPTION_PIPELINED_DEPTH") orelse return 3;
-        const depth = std.fmt.parseInt(usize, value, 10) catch return 3;
+        const default_depth = @import("../architectures/parakeet.zig").max_tdt_batch;
+        const value = platform.env.getenv("ANTFLY_TRANSCRIPTION_PIPELINED_DEPTH") orelse return default_depth;
+        const depth = std.fmt.parseInt(usize, value, 10) catch return default_depth;
         return std.math.clamp(depth, 1, 16);
     }
 
@@ -39678,25 +39682,26 @@ test "transcriptions take turns and a waiting one is not refused" {
     try std.testing.expectEqual(@as(usize, 0), node.transcription_turns.snapshot().active);
 }
 
-test "pipelined transcriptions run three at a time and a fourth waits its turn" {
+test "pipelined transcriptions run a decode batch at a time and one more waits its turn" {
     const a = std.testing.allocator;
     var node = try Node.init(a, .{ .max_concurrent_requests = 4 });
     defer node.deinit();
-    const first = try node.acquireTranscriptionTurn(.{}, .pipelined);
-    // The second and third run beside the first: one encodes while the
-    // others decode.
-    const second = try node.acquireTranscriptionTurn(.{ .deadline_ns = platform.time.monotonicNs() + 50 * std.time.ns_per_ms }, .pipelined);
-    const extra = try node.acquireTranscriptionTurn(.{ .deadline_ns = platform.time.monotonicNs() + 50 * std.time.ns_per_ms }, .pipelined);
-    try std.testing.expectEqual(@as(usize, 3), node.pipelined_transcription_turns.snapshot().active);
+    const depth = @import("../architectures/parakeet.zig").max_tdt_batch;
+    var turns: [depth]@TypeOf(try node.acquireTranscriptionTurn(.{}, .pipelined)) = undefined;
+    // The others run beside the first: one encodes while the others' windows
+    // wait to decode together.
+    turns[0] = try node.acquireTranscriptionTurn(.{}, .pipelined);
+    for (turns[1..]) |*turn| turn.* = try node.acquireTranscriptionTurn(.{ .deadline_ns = platform.time.monotonicNs() + 50 * std.time.ns_per_ms }, .pipelined);
+    try std.testing.expectEqual(@as(usize, depth), node.pipelined_transcription_turns.snapshot().active);
     // A serial transcriber's lane is its own.
     const serial = try node.acquireTranscriptionTurn(.{ .deadline_ns = platform.time.monotonicNs() + 50 * std.time.ns_per_ms }, .serial);
     serial.release();
     try std.testing.expectError(error.Timeout, node.acquireTranscriptionTurn(.{ .deadline_ns = platform.time.monotonicNs() + 5 * std.time.ns_per_ms }, .pipelined));
-    second.release();
-    const third = try node.acquireTranscriptionTurn(.{ .deadline_ns = platform.time.monotonicNs() + 50 * std.time.ns_per_ms }, .pipelined);
-    third.release();
-    extra.release();
-    first.release();
+    turns[1].release();
+    const next = try node.acquireTranscriptionTurn(.{ .deadline_ns = platform.time.monotonicNs() + 50 * std.time.ns_per_ms }, .pipelined);
+    next.release();
+    for (turns[2..]) |turn| turn.release();
+    turns[0].release();
     const stats = node.pipelined_transcription_turns.snapshot();
     try std.testing.expectEqual(@as(usize, 0), stats.active);
     try std.testing.expectEqual(@as(u64, 0), stats.rejected);
