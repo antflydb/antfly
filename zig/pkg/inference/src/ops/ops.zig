@@ -1385,9 +1385,10 @@ pub const CopyElementsRequest = struct { dst: CT, dst_first: usize, src: CT, src
 
 /// Greedy transducer decoding on the device (`lib/tile` `transducer_step`).
 /// `state` is the F32 decode state (`transducer_step.State`), `[1, 8]`.
-/// `relu(projected[min(frame + r, frames - 1)] + prediction)` for `window`
-/// rows `r`: `[window, width]`.
-pub const TransducerJointInputRequest = struct { projected: CT, prediction: CT, state: CT, window: usize, width: usize };
+/// `relu(projected[min(frame + r, frames - 1)] + p)` for `window` rows `r`,
+/// with `p = projector_weight * hidden + projector_bias` (the prediction
+/// network's output): `[window, width]`.
+pub const TransducerJointInputRequest = struct { projected: CT, hidden: CT, projector_weight: CT, projector_bias: CT, state: CT, window: usize, width: usize };
 
 /// The greedy walk over a window's joint logits `[window, outputs]` (labels
 /// then durations): advances `state`, appends emitted labels to `log`
@@ -1410,11 +1411,27 @@ pub const TransducerAdvanceRequest = struct {
     durations: [8]u32,
 };
 
-/// One LSTM cell step from pre-activation gates `[1, 4 * width]` (PyTorch
-/// order: input, forget, cell, output) plus `bias`, writing `cell` and
-/// `hidden` (`[1, width]`) in place, only when `state` marks an emitted
-/// label. An ordered write.
-pub const LstmCellMaskedRequest = struct { gates: CT, bias: CT, cell: CT, hidden: CT, state: CT, width: usize };
+/// One LSTM layer step (PyTorch gate order: input, forget, cell, output):
+/// the gate products of `input` (`[1, input_width]`, through
+/// `input_weight` `[4 * width, input_width]`) and `hidden_in` (through
+/// `state_weight` `[4 * width, width]`), `bias` (`[4 * width]`), then the cell
+/// update, writing `cell` in place and `hidden_out`, when `state` marks an
+/// emitted label; else `hidden_out` is `hidden_in`. With `projected_input`
+/// the input is already the input products (`[1, 4 * width]`) and
+/// `input_weight` is not read. An ordered write.
+pub const LstmStepMaskedRequest = struct {
+    input: CT,
+    input_weight: CT,
+    state_weight: CT,
+    bias: CT,
+    cell: CT,
+    hidden_in: CT,
+    hidden_out: CT,
+    state: CT,
+    width: usize,
+    input_width: usize,
+    projected_input: bool,
+};
 
 /// `out = input @ weight^T` for BF16 rows `[rows, in_width]` and a BF16
 /// weight `[out_width, in_width]` (rows past `out_width` are ignored), as
@@ -4336,8 +4353,8 @@ pub const ComputeBackend = struct {
         transducerJointInput: ?*const fn (ctx: *anyopaque, request: *const TransducerJointInputRequest) anyerror!?CT = null,
         /// Greedy transducer walk (`TransducerAdvanceRequest`); false when declined.
         transducerGreedyAdvance: ?*const fn (ctx: *anyopaque, request: *const TransducerAdvanceRequest) anyerror!bool = null,
-        /// Masked LSTM cell step (`LstmCellMaskedRequest`); false when declined.
-        lstmCellMasked: ?*const fn (ctx: *anyopaque, request: *const LstmCellMaskedRequest) anyerror!bool = null,
+        /// Masked LSTM layer step (`LstmStepMaskedRequest`); false when declined.
+        lstmStepMasked: ?*const fn (ctx: *anyopaque, request: *const LstmStepMaskedRequest) anyerror!bool = null,
         /// BF16-weight projection (`Bf16LinearRequest`).
         bf16Linear: ?*const fn (ctx: *anyopaque, request: *const Bf16LinearRequest) anyerror!?CT = null,
         /// Causal paged relative attention step (`PagedRelativeAttentionRequest`).
@@ -8657,8 +8674,8 @@ pub const ComputeBackend = struct {
         return op(self.ptr, request);
     }
 
-    pub fn lstmCellMasked(self: *const ComputeBackend, request: *const LstmCellMaskedRequest) !bool {
-        const op = self.vtable.lstmCellMasked orelse return false;
+    pub fn lstmStepMasked(self: *const ComputeBackend, request: *const LstmStepMaskedRequest) !bool {
+        const op = self.vtable.lstmStepMasked orelse return false;
         return op(self.ptr, request);
     }
 

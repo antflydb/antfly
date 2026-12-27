@@ -156,7 +156,7 @@ pub fn entry(comptime op: Op) Entry {
         .copyElements => .{ .behavior = .write },
         .softcappedSumArgmax => .{ .behavior = .write },
         .transducerGreedyAdvance => .{ .behavior = .write },
-        .lstmCellMasked => .{ .behavior = .write },
+        .lstmStepMasked => .{ .behavior = .write },
         .transducerJointInput => .{ .behavior = .pure },
         // `ElementViewRequest` holds a tensor and three scalars, nothing
         // host-borrowed; Metal and CUDA both answer a device view that

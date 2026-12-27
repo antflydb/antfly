@@ -162,7 +162,7 @@ pub const encoder_decoder_f16 = nativeProfile("encoder_decoder_f16", "florence_f
 
 pub const stream_gates_entries = .{ .mean = "antfly_stream_gated_mean_f32", .add = "antfly_stream_gated_add_f32", .add_strided = "antfly_stream_gated_add_strided_f32" };
 pub const stream_gates = nativeProfile("gated_residual_streams_f32", "gated_residual_streams_f32.ptx", "gated_residual_streams_f32.cu", 75, stream_gates_entries, &.{ "--fmad=false", "-std=c++17" }).withThreads(128);
-pub const transducer_step_entries = .{ .joint = "antfly_transducer_joint_input_f32", .advance = "antfly_transducer_greedy_advance_f32", .cell = "antfly_lstm_cell_masked_f32" };
+pub const transducer_step_entries = .{ .step = "antfly_lstm_step_masked_f32", .joint = "antfly_transducer_joint_input_f32", .advance = "antfly_transducer_greedy_advance_f32" };
 pub const transducer_step = nativeProfile("transducer_step", "transducer_step.ptx", "transducer_step.cu", 75, transducer_step_entries, &.{ "--fmad=false", "-std=c++17" }).withThreads(256);
 pub const pooled_selection_entries = .{
     .mean = "antfly_indexed_block_mean_f32",

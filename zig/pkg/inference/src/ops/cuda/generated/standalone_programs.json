@@ -427,12 +427,12 @@
   {
     "family": "transducer_step",
     "file": "transducer_step.ptx",
-    "entry": "antfly_transducer_joint_input_f32",
+    "entry": "antfly_lstm_step_masked_f32",
     "producer": "transducer_step.cu",
     "exports": [
+      "antfly_lstm_step_masked_f32",
       "antfly_transducer_joint_input_f32",
-      "antfly_transducer_greedy_advance_f32",
-      "antfly_lstm_cell_masked_f32"
+      "antfly_transducer_greedy_advance_f32"
     ],
     "nvcc_flags": [
       "--fmad=false",

@@ -18,32 +18,61 @@
 #ifndef INFINITY
 #define INFINITY __int_as_float(0x7f800000)
 #endif
+static __device__ __forceinline__ float antfly_transducer_warp_sum(float v) {
+    for (int offset = 16; offset; offset >>= 1) v += __shfl_xor_sync(0xffffffffu, v, offset);
+    return v;
+}
 struct AntflyTransducerJointParams { unsigned int window; unsigned int width; };
 struct AntflyTransducerAdvanceParams { unsigned int window; unsigned int vocab; unsigned int outputs; unsigned int blank; unsigned int max_symbols; unsigned int duration_count; unsigned int width; unsigned int log_capacity; unsigned int durations[8]; };
-struct AntflyLstmCellParams { unsigned int width; };
-extern "C" __global__ void antfly_transducer_joint_input_f32(const float *__restrict__ projected, const float *__restrict__ prediction, const float *__restrict__ state, float *__restrict__ output, const AntflyTransducerJointParams p) {
-    const unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (gid >= p.window * p.width) return;
-    const unsigned int r = gid / p.width, j = gid - r * p.width;
-    const unsigned int frame = (unsigned int)state[0], frames = (unsigned int)state[2];
-    if (frames == 0u) { output[gid] = 0.0f; return; }
-    const unsigned int row = min(frame + r, frames - 1u);
-    const float sum = projected[row * p.width + j] + prediction[j];
-    output[gid] = fmaxf(sum, 0.0f);
-}
-extern "C" __global__ void antfly_lstm_cell_masked_f32(const float *__restrict__ gates, const float *__restrict__ bias, float *__restrict__ cell, float *__restrict__ hidden, const float *__restrict__ state, const AntflyLstmCellParams p) {
-    const unsigned int j = blockIdx.x * blockDim.x + threadIdx.x;
-    if (j >= p.width || state[4] == 0.0f) return;
-    const unsigned int h = p.width;
-    const float i_gate = 1.0f / (1.0f + expf(-(gates[j] + bias[j])));
-    const float f_gate = 1.0f / (1.0f + expf(-(gates[h + j] + bias[h + j])));
-    const float g_gate = tanhf(gates[2u * h + j] + bias[2u * h + j]);
-    const float o_gate = 1.0f / (1.0f + expf(-(gates[3u * h + j] + bias[3u * h + j])));
+struct AntflyLstmStepParams { unsigned int width; unsigned int input_width; unsigned int projected_input; };
+extern "C" __global__ void __launch_bounds__(32) antfly_lstm_step_masked_f32(const float *__restrict__ input, const float *__restrict__ input_weight, const float *__restrict__ state_weight, const float *__restrict__ bias, float *__restrict__ cell, const float *__restrict__ hidden_in, float *__restrict__ hidden_out, const float *__restrict__ state, const AntflyLstmStepParams p) {
+    const unsigned int j = blockIdx.x, lane = threadIdx.x;
+    const unsigned int h = p.width, n = p.input_width;
+    if (j >= h) return;
+    if (state[4] == 0.0f) {
+        if (lane == 0u) hidden_out[j] = hidden_in[j];
+        return;
+    }
+    float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    if (p.projected_input == 0u) {
+        for (unsigned int k = lane; k < n; k += 32u) {
+            const float x = input[k];
+            for (unsigned int g = 0u; g < 4u; ++g) acc[g] += input_weight[(g * h + j) * n + k] * x;
+        }
+    }
+    for (unsigned int k = lane; k < h; k += 32u) {
+        const float x = hidden_in[k];
+        for (unsigned int g = 0u; g < 4u; ++g) acc[g] += state_weight[(g * h + j) * h + k] * x;
+    }
+    float pre[4];
+    for (unsigned int g = 0u; g < 4u; ++g) {
+        float sum = antfly_transducer_warp_sum(acc[g]);
+        if (p.projected_input != 0u) sum += input[g * h + j];
+        pre[g] = sum + bias[g * h + j];
+    }
+    if (lane != 0u) return;
+    const float i_gate = 1.0f / (1.0f + expf(-pre[0]));
+    const float f_gate = 1.0f / (1.0f + expf(-pre[1]));
+    const float g_gate = tanhf(pre[2]);
+    const float o_gate = 1.0f / (1.0f + expf(-pre[3]));
     const float kept = f_gate * cell[j];
     const float added = i_gate * g_gate;
     const float c = kept + added;
     cell[j] = c;
-    hidden[j] = o_gate * tanhf(c);
+    hidden_out[j] = o_gate * tanhf(c);
+}
+extern "C" __global__ void __launch_bounds__(32) antfly_transducer_joint_input_f32(const float *__restrict__ projected, const float *__restrict__ hidden, const float *__restrict__ projector_weight, const float *__restrict__ projector_bias, const float *__restrict__ state, float *__restrict__ output, const AntflyTransducerJointParams p) {
+    const unsigned int j = blockIdx.x, lane = threadIdx.x;
+    if (j >= p.width) return;
+    float sum = 0.0f;
+    for (unsigned int k = lane; k < p.width; k += 32u) sum += projector_weight[j * p.width + k] * hidden[k];
+    const float prediction = antfly_transducer_warp_sum(sum) + projector_bias[j];
+    const unsigned int frame = (unsigned int)state[0], frames = (unsigned int)state[2];
+    for (unsigned int r = lane; r < p.window; r += 32u) {
+        if (frames == 0u) { output[r * p.width + j] = 0.0f; continue; }
+        const unsigned int row = min(frame + r, frames - 1u);
+        output[r * p.width + j] = fmaxf(projected[row * p.width + j] + prediction, 0.0f);
+    }
 }
 static __device__ __forceinline__ unsigned int antfly_transducer_first_max(const float *__restrict__ values, unsigned int count, float *vals, unsigned int *ids, unsigned int tid) {
     float best = -INFINITY;

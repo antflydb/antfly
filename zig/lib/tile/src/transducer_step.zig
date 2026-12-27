@@ -13,24 +13,29 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Greedy token-and-duration transducer decoding on the device: the three
-//! small programs between a transducer's matrix products, so a decode loop
-//! of any length runs without a host decision per token
-//! (`ComputeBackend.transducerJointInput`, `transducerGreedyAdvance`,
-//! `lstmCellMasked`). One schedule for the CPU, Metal and CUDA.
+//! Greedy token-and-duration transducer decoding on the device: the
+//! programs of one decode loop iteration besides the joint head product, so
+//! a loop of any length runs without a host decision per token
+//! (`ComputeBackend.lstmStepMasked`, `transducerJointInput`,
+//! `transducerGreedyAdvance`). One schedule for the CPU, Metal and CUDA.
 //!
 //! The decode state is a small F32 vector (`State`): every field is an
 //! integer below 2^24, so F32 holds it exactly and a host reads it with an
 //! ordinary readback. A loop iteration is
 //!
-//! 1. the prediction network's LSTM layers, each a gate product followed
-//!    by `lstmCellMasked`, which advances that layer's state only when the
-//!    previous iteration emitted a label (`State.emitted`);
-//! 2. its output projection, then `transducerJointInput`: `relu(e + p)` for
-//!    `window` encoder rows from the current frame;
+//! 1. the prediction network's LSTM layers, each one `lstmStepMasked`: the
+//!    four gate products of the layer input and the previous hidden state,
+//!    the bias and the cell update in one program, which advances the
+//!    layer only when the previous iteration emitted a label
+//!    (`State.emitted`). The hidden state is read from one buffer and
+//!    written to another (a layer's units read all of it), copied through
+//!    unchanged when nothing was emitted;
+//! 2. `transducerJointInput`: the prediction network's output projection
+//!    of the last hidden state, then `relu(e + p)` for `window` encoder rows
+//!    from the current frame;
 //! 3. the joint head product, then `transducerGreedyAdvance`: the greedy
 //!    walk over those rows until a label is emitted, which appends it to the
-//!    label log and gathers its embedding row as the next LSTM input.
+//!    label log and gathers its row of `table` as the next LSTM input.
 //!
 //! A blank leaves the prediction network unchanged, so every row of a
 //! window shares one prediction output; the walk follows the step loop's
@@ -43,13 +48,16 @@
 //!
 //! | kernel | buffers | grid | threads |
 //! |--------|---------|------|---------|
-//! | joint input | projected, prediction, state, output, params | `window * width` threads | any |
+//! | lstm step | input, input weight, state weight, bias, cell, hidden in, hidden out, state, params | `width` workgroups | 32 |
+//! | joint input | projected, hidden, projector weight, projector bias, state, output, params | `width` workgroups | 32 |
 //! | greedy advance | logits, table, state, log, input, params | one workgroup | `advance_threads` |
-//! | lstm cell | gates, bias, cell, hidden, state, params | `width` threads | any |
 //!
+//! `StepParams` is `{ width, input_width, projected_input }`;
 //! `JointParams` is `{ window, width }`; `AdvanceParams` is
 //! `{ window, vocab, outputs, blank, max_symbols, duration_count, width,
-//! log_capacity, durations[8] }`; `CellParams` is `{ width }` (all `uint`).
+//! log_capacity, durations[8] }` (all `uint`). With `projected_input` the
+//! input already holds the four gates' input products (`[4 * width]`) and
+//! the input weight is not read.
 
 const std = @import("std");
 
@@ -95,11 +103,11 @@ pub const AdvanceParams = extern struct {
     durations: [max_durations]u32,
 };
 
-pub const CellParams = extern struct { width: u32 };
+pub const StepParams = extern struct { width: u32, input_width: u32, projected_input: u32 };
 
 pub const joint_kernel = "antfly_transducer_joint_input_f32";
 pub const advance_kernel = "antfly_transducer_greedy_advance_f32";
-pub const cell_kernel = "antfly_lstm_cell_masked_f32";
+pub const step_kernel = "antfly_lstm_step_masked_f32";
 
 // ---------------------------------------------------------------------------
 // CPU lowering: the reference the device programs follow.
@@ -115,17 +123,30 @@ pub fn firstMaximum(values: []const f32) u32 {
     return @intCast(best);
 }
 
-pub fn jointInput(projected: []const f32, prediction: []const f32, state: []const f32, output: []f32, window: usize, width: usize) void {
+/// `a . b` in eight lanes, then the lanes and the tail in order.
+fn dot(a: []const f32, b: []const f32) f32 {
+    const V = @Vector(8, f32);
+    var acc: V = @splat(0);
+    var i: usize = 0;
+    while (i + 8 <= a.len) : (i += 8) acc += @as(V, a[i..][0..8].*) * @as(V, b[i..][0..8].*);
+    var sum = @reduce(.Add, acc);
+    while (i < a.len) : (i += 1) sum += a[i] * b[i];
+    return sum;
+}
+
+pub fn jointInput(projected: []const f32, hidden: []const f32, projector_weight: []const f32, projector_bias: []const f32, state: []const f32, output: []f32, window: usize, width: usize) void {
     const frame: usize = @intFromFloat(state[State.frame]);
     const frames: usize = @intFromFloat(state[State.frames]);
-    for (0..window) |r| {
-        const out = output[r * width ..][0..width];
-        if (frames == 0) {
-            @memset(out, 0);
-            continue;
+    for (0..width) |j| {
+        const prediction = dot(projector_weight[j * width ..][0..width], hidden[0..width]) + projector_bias[j];
+        for (0..window) |r| {
+            if (frames == 0) {
+                output[r * width + j] = 0;
+                continue;
+            }
+            const row = @min(frame + r, frames - 1);
+            output[r * width + j] = @max(projected[row * width + j] + prediction, 0);
         }
-        const row = @min(frame + r, frames - 1);
-        for (out, projected[row * width ..][0..width], prediction[0..width]) |*o, e, p| o.* = @max(e + p, 0);
     }
 }
 
@@ -174,17 +195,33 @@ fn sigmoid(x: f32) f32 {
     return 1.0 / (1.0 + @exp(-x));
 }
 
-/// PyTorch gate order: input, forget, cell, output.
-pub fn lstmCell(gates: []const f32, bias: []const f32, cell: []f32, hidden: []f32, state: []const f32, width: usize) void {
-    if (state[State.emitted] == 0) return;
-    const h = width;
+/// One LSTM layer step, PyTorch gate order (input, forget, cell, output):
+/// `hidden_out` and `cell` advance from `hidden_in` when the last iteration
+/// emitted a label, else `hidden_out` is `hidden_in`.
+pub fn lstmStep(input: []const f32, input_weight: []const f32, state_weight: []const f32, bias: []const f32, cell: []f32, hidden_in: []const f32, hidden_out: []f32, state: []const f32, p: StepParams) void {
+    const h: usize = p.width;
+    const n: usize = p.input_width;
+    if (state[State.emitted] == 0) {
+        @memcpy(hidden_out[0..h], hidden_in[0..h]);
+        return;
+    }
     for (0..h) |j| {
-        const i_gate = sigmoid(gates[j] + bias[j]);
-        const f_gate = sigmoid(gates[h + j] + bias[h + j]);
-        const g_gate = std.math.tanh(gates[2 * h + j] + bias[2 * h + j]);
-        const o_gate = sigmoid(gates[3 * h + j] + bias[3 * h + j]);
-        cell[j] = f_gate * cell[j] + i_gate * g_gate;
-        hidden[j] = o_gate * std.math.tanh(cell[j]);
+        var pre: [4]f32 = undefined;
+        for (&pre, 0..) |*gate, g| {
+            const row = g * h + j;
+            var sum: f32 = 0;
+            if (p.projected_input == 0) sum += dot(input_weight[row * n ..][0..n], input[0..n]);
+            sum += dot(state_weight[row * h ..][0..h], hidden_in[0..h]);
+            if (p.projected_input != 0) sum += input[row];
+            gate.* = sum + bias[row];
+        }
+        const i_gate = sigmoid(pre[0]);
+        const f_gate = sigmoid(pre[1]);
+        const g_gate = std.math.tanh(pre[2]);
+        const o_gate = sigmoid(pre[3]);
+        const c = f_gate * cell[j] + i_gate * g_gate;
+        cell[j] = c;
+        hidden_out[j] = o_gate * std.math.tanh(c);
     }
 }
 
@@ -206,6 +243,7 @@ fn Dialect(comptime lang: Lang) type {
         const inline_fn = if (metal) "static inline" else "static __device__ __forceinline__";
         const shared_float_ptr = if (metal) "threadgroup float" else "float";
         const shared_uint_ptr = if (metal) "threadgroup uint" else "unsigned int";
+        const lane_sum = if (metal) "simd_sum" else "antfly_transducer_warp_sum";
     };
 }
 
@@ -217,7 +255,7 @@ fn structs() []const u8 {
     return fmt(
         \\struct AntflyTransducerJointParams {{ unsigned int window; unsigned int width; }};
         \\struct AntflyTransducerAdvanceParams {{ unsigned int window; unsigned int vocab; unsigned int outputs; unsigned int blank; unsigned int max_symbols; unsigned int duration_count; unsigned int width; unsigned int log_capacity; unsigned int durations[{d}]; }};
-        \\struct AntflyLstmCellParams {{ unsigned int width; }};
+        \\struct AntflyLstmStepParams {{ unsigned int width; unsigned int input_width; unsigned int projected_input; }};
         \\
     , .{max_durations});
 }
@@ -225,47 +263,72 @@ fn structs() []const u8 {
 fn jointSource(comptime lang: Lang) []const u8 {
     const D = Dialect(lang);
     const signature = if (lang == .metal) fmt(
-        \\kernel void {s}({s}projected{s}, {s}prediction{s}, {s}state{s}, {s}output{s}, constant AntflyTransducerJointParams &p{s}, uint gid [[thread_position_in_grid]])
-    , .{ joint_kernel, D.in, bind(lang, 0), D.in, bind(lang, 1), D.in, bind(lang, 2), D.out, bind(lang, 3), bind(lang, 4) }) else fmt(
-        \\extern "C" __global__ void {s}({s}projected, {s}prediction, {s}state, {s}output, const AntflyTransducerJointParams p)
-    , .{ joint_kernel, D.in, D.in, D.in, D.out });
-    const prologue = if (lang == .metal) "" else "    const unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;\n";
+        \\kernel void {s}({s}projected{s}, {s}hidden{s}, {s}projector_weight{s}, {s}projector_bias{s}, {s}state{s}, {s}output{s}, constant AntflyTransducerJointParams &p{s}, uint j [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]])
+    , .{ joint_kernel, D.in, bind(lang, 0), D.in, bind(lang, 1), D.in, bind(lang, 2), D.in, bind(lang, 3), D.in, bind(lang, 4), D.out, bind(lang, 5), bind(lang, 6) }) else fmt(
+        \\extern "C" __global__ void __launch_bounds__(32) {s}({s}projected, {s}hidden, {s}projector_weight, {s}projector_bias, {s}state, {s}output, const AntflyTransducerJointParams p)
+    , .{ joint_kernel, D.in, D.in, D.in, D.in, D.in, D.out });
+    const prologue = if (lang == .metal) "" else "    const unsigned int j = blockIdx.x, lane = threadIdx.x;\n";
     return signature ++ " {\n" ++ prologue ++ fmt(
-        \\    if (gid >= p.window * p.width) return;
-        \\    const {0s} r = gid / p.width, j = gid - r * p.width;
+        \\    if (j >= p.width) return;
+        \\    float sum = 0.0f;
+        \\    for ({0s} k = lane; k < p.width; k += 32u) sum += projector_weight[j * p.width + k] * hidden[k];
+        \\    const float prediction = {4s}(sum) + projector_bias[j];
         \\    const {0s} frame = ({0s})state[{1d}], frames = ({0s})state[{2d}];
-        \\    if (frames == 0u) {{ output[gid] = 0.0f; return; }}
-        \\    const {0s} row = min(frame + r, frames - 1u);
-        \\    const float sum = projected[row * p.width + j] + prediction[j];
-        \\    output[gid] = {3s}(sum, 0.0f);
+        \\    for ({0s} r = lane; r < p.window; r += 32u) {{
+        \\        if (frames == 0u) {{ output[r * p.width + j] = 0.0f; continue; }}
+        \\        const {0s} row = min(frame + r, frames - 1u);
+        \\        output[r * p.width + j] = {3s}(projected[row * p.width + j] + prediction, 0.0f);
+        \\    }}
         \\}}
         \\
-    , .{ D.uint_t, State.frame, State.frames, D.fmax });
+    , .{ D.uint_t, State.frame, State.frames, D.fmax, D.lane_sum });
 }
 
-fn cellSource(comptime lang: Lang) []const u8 {
+fn stepSource(comptime lang: Lang) []const u8 {
     const D = Dialect(lang);
     const signature = if (lang == .metal) fmt(
-        \\kernel void {s}({s}gates{s}, {s}bias{s}, {s}cell{s}, {s}hidden{s}, {s}state{s}, constant AntflyLstmCellParams &p{s}, uint j [[thread_position_in_grid]])
-    , .{ cell_kernel, D.in, bind(lang, 0), D.in, bind(lang, 1), D.out, bind(lang, 2), D.out, bind(lang, 3), D.in, bind(lang, 4), bind(lang, 5) }) else fmt(
-        \\extern "C" __global__ void {s}({s}gates, {s}bias, {s}cell, {s}hidden, {s}state, const AntflyLstmCellParams p)
-    , .{ cell_kernel, D.in, D.in, D.out, D.out, D.in });
-    const prologue = if (lang == .metal) "" else "    const unsigned int j = blockIdx.x * blockDim.x + threadIdx.x;\n";
+        \\kernel void {s}({s}input{s}, {s}input_weight{s}, {s}state_weight{s}, {s}bias{s}, {s}cell{s}, {s}hidden_in{s}, {s}hidden_out{s}, {s}state{s}, constant AntflyLstmStepParams &p{s}, uint j [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]])
+    , .{ step_kernel, D.in, bind(lang, 0), D.in, bind(lang, 1), D.in, bind(lang, 2), D.in, bind(lang, 3), D.out, bind(lang, 4), D.in, bind(lang, 5), D.out, bind(lang, 6), D.in, bind(lang, 7), bind(lang, 8) }) else fmt(
+        \\extern "C" __global__ void __launch_bounds__(32) {s}({s}input, {s}input_weight, {s}state_weight, {s}bias, {s}cell, {s}hidden_in, {s}hidden_out, {s}state, const AntflyLstmStepParams p)
+    , .{ step_kernel, D.in, D.in, D.in, D.in, D.out, D.in, D.out, D.in });
+    const prologue = if (lang == .metal) "" else "    const unsigned int j = blockIdx.x, lane = threadIdx.x;\n";
     return signature ++ " {\n" ++ prologue ++ fmt(
-        \\    if (j >= p.width || state[{0d}] == 0.0f) return;
-        \\    const {1s} h = p.width;
-        \\    const float i_gate = 1.0f / (1.0f + {2s}(-(gates[j] + bias[j])));
-        \\    const float f_gate = 1.0f / (1.0f + {2s}(-(gates[h + j] + bias[h + j])));
-        \\    const float g_gate = {3s}(gates[2u * h + j] + bias[2u * h + j]);
-        \\    const float o_gate = 1.0f / (1.0f + {2s}(-(gates[3u * h + j] + bias[3u * h + j])));
+        \\    const {0s} h = p.width, n = p.input_width;
+        \\    if (j >= h) return;
+        \\    if (state[{1d}] == 0.0f) {{
+        \\        if (lane == 0u) hidden_out[j] = hidden_in[j];
+        \\        return;
+        \\    }}
+        \\    float acc[4] = {{ 0.0f, 0.0f, 0.0f, 0.0f }};
+        \\    if (p.projected_input == 0u) {{
+        \\        for ({0s} k = lane; k < n; k += 32u) {{
+        \\            const float x = input[k];
+        \\            for ({0s} g = 0u; g < 4u; ++g) acc[g] += input_weight[(g * h + j) * n + k] * x;
+        \\        }}
+        \\    }}
+        \\    for ({0s} k = lane; k < h; k += 32u) {{
+        \\        const float x = hidden_in[k];
+        \\        for ({0s} g = 0u; g < 4u; ++g) acc[g] += state_weight[(g * h + j) * h + k] * x;
+        \\    }}
+        \\    float pre[4];
+        \\    for ({0s} g = 0u; g < 4u; ++g) {{
+        \\        float sum = {4s}(acc[g]);
+        \\        if (p.projected_input != 0u) sum += input[g * h + j];
+        \\        pre[g] = sum + bias[g * h + j];
+        \\    }}
+        \\    if (lane != 0u) return;
+        \\    const float i_gate = 1.0f / (1.0f + {2s}(-pre[0]));
+        \\    const float f_gate = 1.0f / (1.0f + {2s}(-pre[1]));
+        \\    const float g_gate = {3s}(pre[2]);
+        \\    const float o_gate = 1.0f / (1.0f + {2s}(-pre[3]));
         \\    const float kept = f_gate * cell[j];
         \\    const float added = i_gate * g_gate;
         \\    const float c = kept + added;
         \\    cell[j] = c;
-        \\    hidden[j] = o_gate * {3s}(c);
+        \\    hidden_out[j] = o_gate * {3s}(c);
         \\}}
         \\
-    , .{ State.emitted, D.uint_t, D.exp, D.tanh });
+    , .{ D.uint_t, State.emitted, D.exp, D.tanh, D.lane_sum });
 }
 
 fn advanceSource(comptime lang: Lang) []const u8 {
@@ -366,8 +429,18 @@ fn advanceSource(comptime lang: Lang) []const u8 {
 pub fn render(comptime lang: Lang) []const u8 {
     comptime {
         @setEvalBranchQuota(400_000);
-        const prelude = if (lang == .cuda) "#ifndef INFINITY\n#define INFINITY __int_as_float(0x7f800000)\n#endif\n" else "";
-        return prelude ++ structs() ++ jointSource(lang) ++ cellSource(lang) ++ advanceSource(lang);
+        const prelude = if (lang == .cuda)
+            \\#ifndef INFINITY
+            \\#define INFINITY __int_as_float(0x7f800000)
+            \\#endif
+            \\static __device__ __forceinline__ float antfly_transducer_warp_sum(float v) {
+            \\    for (int offset = 16; offset; offset >>= 1) v += __shfl_xor_sync(0xffffffffu, v, offset);
+            \\    return v;
+            \\}
+            \\
+        else
+            "";
+        return prelude ++ structs() ++ stepSource(lang) ++ jointSource(lang) ++ advanceSource(lang);
     }
 }
 
@@ -396,7 +469,7 @@ pub fn renderMetalEncoded() []const u8 {
 test "transducer step renders both dialects" {
     const metal = comptime render(.metal);
     const cuda = comptime render(.cuda);
-    inline for (.{ joint_kernel, advance_kernel, cell_kernel }) |name| {
+    inline for (.{ joint_kernel, advance_kernel, step_kernel }) |name| {
         try std.testing.expect(std.mem.indexOf(u8, metal, "kernel void " ++ name ++ "(") != null);
         try std.testing.expect(std.mem.indexOf(u8, cuda, name ++ "(") != null);
     }
@@ -447,4 +520,28 @@ test "greedy advance walks a window as the step loop does" {
     try std.testing.expectEqual(@as(f32, 10), state[State.frame]);
     try std.testing.expectEqual(@as(f32, 0), state[State.emitted]);
     try std.testing.expectEqual(@as(f32, 1), state[State.count]);
+}
+
+test "lstm step advances only after an emitted label" {
+    const p = StepParams{ .width = 1, .input_width = 2, .projected_input = 0 };
+    const input = [_]f32{ 1, 2 };
+    // Rows: input, forget, cell, output gates of the one unit.
+    const input_weight = [_]f32{ 1, 0, 0, 1, 1, 1, 0, 0 };
+    const state_weight = [_]f32{ 0.5, 0, 0, 0 };
+    const bias = [_]f32{ 0, 0, 0, 0 };
+    var cell = [_]f32{0.25};
+    const hidden_in = [_]f32{2};
+    var hidden_out = [_]f32{0};
+    var state: [State.len]f32 = @splat(0);
+    lstmStep(&input, &input_weight, &state_weight, &bias, &cell, &hidden_in, &hidden_out, &state, p);
+    try std.testing.expectEqual(@as(f32, 2), hidden_out[0]);
+    try std.testing.expectEqual(@as(f32, 0.25), cell[0]);
+    state[State.emitted] = 1;
+    lstmStep(&input, &input_weight, &state_weight, &bias, &cell, &hidden_in, &hidden_out, &state, p);
+    const i_gate = sigmoid(1 + 1);
+    const f_gate = sigmoid(2);
+    const g_gate = std.math.tanh(@as(f32, 3));
+    const c = f_gate * 0.25 + i_gate * g_gate;
+    try std.testing.expectApproxEqAbs(c, cell[0], 1e-6);
+    try std.testing.expectApproxEqAbs(sigmoid(0) * std.math.tanh(c), hidden_out[0], 1e-6);
 }

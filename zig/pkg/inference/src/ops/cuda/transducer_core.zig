@@ -14,7 +14,7 @@
 // limitations under the License.
 
 //! Greedy transducer decoding (`lib/tile` `transducer_step`) on CUDA:
-//! `transducerJointInput`, `transducerGreedyAdvance` and `lstmCellMasked`
+//! `lstmStepMasked`, `transducerJointInput` and `transducerGreedyAdvance`
 //! from the standalone `transducer_step` image. Written state is the
 //! caller's F32 device tensors, updated in place.
 
@@ -41,21 +41,21 @@ fn f32Tensor(ct: CT, elements: usize) !*cuda_compute.CudaTensor {
 
 pub fn jointInputOp(ctx: *anyopaque, request: *const ops.TransducerJointInputRequest) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    if (request.window == 0 or request.width == 0) return error.InvalidTensorShape;
-    const projected = try f32Tensor(request.projected, request.width);
-    const prediction = try f32Tensor(request.prediction, request.width);
-    const state = try f32Tensor(request.state, transducer_step.State.len);
-    const total = request.window * request.width;
-    var output = try cuda_compute.OwnedF32Output.alloc2(self, request.window, request.width, total);
+    const w = request.width;
+    if (request.window == 0 or w == 0) return error.InvalidTensorShape;
+    var projected = (try f32Tensor(request.projected, w)).buffer.ptr;
+    var hidden = (try f32Tensor(request.hidden, w)).buffer.ptr;
+    var projector_weight = (try f32Tensor(request.projector_weight, w * w)).buffer.ptr;
+    var projector_bias = (try f32Tensor(request.projector_bias, w)).buffer.ptr;
+    var state = (try f32Tensor(request.state, transducer_step.State.len)).buffer.ptr;
+    const total = request.window * w;
+    var output = try cuda_compute.OwnedF32Output.alloc2(self, request.window, w, total);
     defer output.deinit();
     try self.transducer_step.init(&self.ctx);
     var dst = output.buffer.ptr;
-    var projected_ptr = projected.buffer.ptr;
-    var prediction_ptr = prediction.buffer.ptr;
-    var state_ptr = state.buffer.ptr;
-    var params = transducer_step.JointParams{ .window = @intCast(request.window), .width = @intCast(request.width) };
-    var args = [_]?*anyopaque{ &projected_ptr, &prediction_ptr, &state_ptr, &dst, &params };
-    try self.transducer_step.launch(&self.ctx, .joint, @intCast((total + 255) / 256), 1, 256, &args);
+    var params = transducer_step.JointParams{ .window = @intCast(request.window), .width = @intCast(w) };
+    var args = [_]?*anyopaque{ &projected, &hidden, &projector_weight, &projector_bias, &state, &dst, &params };
+    try self.transducer_step.launch(&self.ctx, .joint, @intCast(w), 1, 32, &args);
     return output.intoTensor();
 }
 
@@ -84,17 +84,23 @@ pub fn greedyAdvanceOp(ctx: *anyopaque, request: *const ops.TransducerAdvanceReq
     return true;
 }
 
-pub fn lstmCellMaskedOp(ctx: *anyopaque, request: *const ops.LstmCellMaskedRequest) anyerror!bool {
+pub fn lstmStepMaskedOp(ctx: *anyopaque, request: *const ops.LstmStepMaskedRequest) anyerror!bool {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    const w = request.width;
-    var gates = (try f32Tensor(request.gates, 4 * w)).buffer.ptr;
-    var bias = (try f32Tensor(request.bias, 4 * w)).buffer.ptr;
-    var cell = (try f32Tensor(request.cell, w)).buffer.ptr;
-    var hidden = (try f32Tensor(request.hidden, w)).buffer.ptr;
+    const h = request.width;
+    const n = request.input_width;
+    if (h == 0) return error.InvalidTensorShape;
+    var input = (try f32Tensor(request.input, if (request.projected_input) 4 * h else n)).buffer.ptr;
+    var input_weight = (try f32Tensor(request.input_weight, if (request.projected_input) 1 else 4 * h * n)).buffer.ptr;
+    var state_weight = (try f32Tensor(request.state_weight, 4 * h * h)).buffer.ptr;
+    var bias = (try f32Tensor(request.bias, 4 * h)).buffer.ptr;
+    var cell = (try f32Tensor(request.cell, h)).buffer.ptr;
+    var hidden_in = (try f32Tensor(request.hidden_in, h)).buffer.ptr;
+    var hidden_out = (try f32Tensor(request.hidden_out, h)).buffer.ptr;
     var state = (try f32Tensor(request.state, transducer_step.State.len)).buffer.ptr;
-    var params = transducer_step.CellParams{ .width = @intCast(w) };
+    if (hidden_in == hidden_out) return error.InvalidTensorShape;
+    var params = transducer_step.StepParams{ .width = @intCast(h), .input_width = @intCast(n), .projected_input = @intFromBool(request.projected_input) };
     try self.transducer_step.init(&self.ctx);
-    var args = [_]?*anyopaque{ &gates, &bias, &cell, &hidden, &state, &params };
-    try self.transducer_step.launch(&self.ctx, .cell, @intCast((w + 255) / 256), 1, 256, &args);
+    var args = [_]?*anyopaque{ &input, &input_weight, &state_weight, &bias, &cell, &hidden_in, &hidden_out, &state, &params };
+    try self.transducer_step.launch(&self.ctx, .step, @intCast(h), 1, 32, &args);
     return true;
 }

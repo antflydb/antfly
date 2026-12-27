@@ -14,9 +14,11 @@
 // limitations under the License.
 
 //! Greedy transducer decoding (`lib/tile` `transducer_step`) on Metal:
-//! `transducerJointInput`, `transducerGreedyAdvance` and `lstmCellMasked`.
-//! Written state (decode state, label log, LSTM state, next input) must be
-//! device tensors the caller keeps; inputs may be any F32 tensor.
+//! `lstmStepMasked`, `transducerJointInput` and `transducerGreedyAdvance`.
+//! Weights and written state (decode state, label log, LSTM state, next
+//! input) must be device tensors the caller keeps; activations may be any
+//! F32 tensor. Inside a frame the programs share the planned encoder, with
+//! their buffer ranges declared for its hazard tracking.
 
 const std = @import("std");
 const metal_runtime_mod = @import("../../backends/metal_runtime.zig");
@@ -28,46 +30,92 @@ const CT = metal_compute_mod.CT;
 const MetalTensor = metal_compute_mod.MetalTensor;
 const toBuf = MetalCompute.toBuf;
 
-const Kernel = enum(u32) { joint = 0, advance = 1, cell = 2 };
+const Kernel = enum(u32) { step = 0, joint = 1, advance = 2 };
 
-/// A tensor the kernel writes in place: the caller's device buffer itself.
-fn written(ct: CT, elements: usize) !*MetalTensor {
+/// A buffer the kernel reads or writes, and how many of its floats.
+const Binding = struct { tensor: *const MetalTensor, floats: usize, write: bool = false };
+
+/// A caller-kept device tensor: weights and state are used in place.
+fn kept(ct: CT, floats: usize, write: bool) !*MetalTensor {
     const buf = toBuf(ct);
     const tensor = if (buf.metal_tensor) |*value| value else return error.UnsupportedTensorType;
-    if (!tensor.isDevice() or tensor.dtype != .f32 or tensor.elemCount() < elements) return error.UnsupportedTensorType;
-    tensor.invalidateHostMirror();
+    if (!tensor.isDevice() or tensor.dtype != .f32 or tensor.elemCount() < floats) return error.UnsupportedTensorType;
+    if (write) tensor.invalidateHostMirror();
     return tensor;
 }
 
-fn dispatch(self: *MetalCompute, kernel: Kernel, tensors: []const *const MetalTensor, params: anytype, count: u32) !void {
+fn dispatch(self: *MetalCompute, kernel: Kernel, bindings: []const Binding, params: anytype, groups: usize, threads: u32) !void {
     var handles: [8]?*anyopaque = undefined;
     var offsets: [8]usize = undefined;
-    for (tensors, 0..) |tensor, i| {
-        if (!tensor.isDevice() or tensor.dtype != .f32) return error.UnsupportedTensorType;
+    var lengths: [8]usize = undefined;
+    var writes: [8]u8 = undefined;
+    for (bindings, 0..) |binding, i| {
+        const tensor = binding.tensor;
+        if (!tensor.isDevice() or tensor.dtype != .f32 or tensor.elemCount() < binding.floats) return error.UnsupportedTensorType;
         handles[i] = tensor.deviceHandle();
         offsets[i] = tensor.deviceByteOffset();
+        lengths[i] = binding.floats * @sizeOf(f32);
+        writes[i] = @intFromBool(binding.write);
     }
     const raw = self.provider_impl.raw_decode_runtime orelse return error.RuntimeUnavailable;
-    const rc = metal_runtime_mod.antfly_metal_decode_runtime_transducer_step(raw, @backingInt(kernel), &handles, &offsets, @intCast(tensors.len), @ptrCast(params), @sizeOf(@TypeOf(params.*)), count);
+    const rc = metal_runtime_mod.antfly_metal_decode_runtime_transducer_step(raw, @backingInt(kernel), &handles, &offsets, &lengths, &writes, @intCast(bindings.len), @ptrCast(params), @sizeOf(@TypeOf(params.*)), @intCast(groups), threads);
     if (rc != 0) return error.TransducerStepMetalFailed;
+}
+
+pub fn lstmStepMaskedOp(ctx: *anyopaque, request: *const ops.LstmStepMaskedRequest) anyerror!bool {
+    const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+    const h = request.width;
+    const n = request.input_width;
+    if (h == 0) return error.InvalidTensorShape;
+    var input = try self.ownedDeviceMetalTensorFromCt(request.input);
+    defer input.deinit();
+    const input_floats = if (request.projected_input) 4 * h else n;
+    if (input.elemCount() < input_floats) return error.InvalidTensorShape;
+    const input_weight = try kept(request.input_weight, if (request.projected_input) 1 else 4 * h * n, false);
+    const state_weight = try kept(request.state_weight, 4 * h * h, false);
+    const bias = try kept(request.bias, 4 * h, false);
+    const cell = try kept(request.cell, h, true);
+    const hidden_in = try kept(request.hidden_in, h, false);
+    const hidden_out = try kept(request.hidden_out, h, true);
+    const state = try kept(request.state, transducer_step.State.len, false);
+    if (hidden_in.deviceHandle() == hidden_out.deviceHandle() and hidden_in.deviceByteOffset() == hidden_out.deviceByteOffset()) return error.InvalidTensorShape;
+    const params = transducer_step.StepParams{ .width = @intCast(h), .input_width = @intCast(n), .projected_input = @intFromBool(request.projected_input) };
+    try dispatch(self, .step, &.{
+        .{ .tensor = &input, .floats = input_floats },
+        .{ .tensor = input_weight, .floats = if (request.projected_input) 1 else 4 * h * n },
+        .{ .tensor = state_weight, .floats = 4 * h * h },
+        .{ .tensor = bias, .floats = 4 * h },
+        .{ .tensor = cell, .floats = h, .write = true },
+        .{ .tensor = hidden_in, .floats = h },
+        .{ .tensor = hidden_out, .floats = h, .write = true },
+        .{ .tensor = state, .floats = transducer_step.State.len },
+    }, &params, h, 32);
+    return true;
 }
 
 pub fn jointInputOp(ctx: *anyopaque, request: *const ops.TransducerJointInputRequest) anyerror!?CT {
     const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-    if (request.window == 0 or request.width == 0) return error.InvalidTensorShape;
+    const w = request.width;
+    if (request.window == 0 or w == 0) return error.InvalidTensorShape;
     const runtime = self.provider_impl.raw_decode_runtime orelse return null;
-    var projected = try self.ownedDeviceMetalTensorFromCt(request.projected);
-    defer projected.deinit();
-    var prediction = try self.ownedDeviceMetalTensorFromCt(request.prediction);
-    defer prediction.deinit();
-    var state = try self.ownedDeviceMetalTensorFromCt(request.state);
-    defer state.deinit();
-    if (prediction.elemCount() < request.width or state.elemCount() < transducer_step.State.len) return error.InvalidTensorShape;
-    const total = request.window * request.width;
-    var output = try MetalTensor.deviceAllocateWithAllocator(self.allocator, @ptrCast(runtime), total * 4, .private, &.{ @intCast(request.window), @intCast(request.width) });
+    const projected = try kept(request.projected, w, false);
+    var hidden = try self.ownedDeviceMetalTensorFromCt(request.hidden);
+    defer hidden.deinit();
+    const projector_weight = try kept(request.projector_weight, w * w, false);
+    const projector_bias = try kept(request.projector_bias, w, false);
+    const state = try kept(request.state, transducer_step.State.len, false);
+    const total = request.window * w;
+    var output = try MetalTensor.deviceAllocateWithAllocator(self.allocator, @ptrCast(runtime), total * 4, .private, &.{ @intCast(request.window), @intCast(w) });
     errdefer output.deinit();
-    const params = transducer_step.JointParams{ .window = @intCast(request.window), .width = @intCast(request.width) };
-    try dispatch(self, .joint, &.{ &projected, &prediction, &state, &output }, &params, @intCast(total));
+    const params = transducer_step.JointParams{ .window = @intCast(request.window), .width = @intCast(w) };
+    try dispatch(self, .joint, &.{
+        .{ .tensor = projected, .floats = projected.elemCount() },
+        .{ .tensor = &hidden, .floats = w },
+        .{ .tensor = projector_weight, .floats = w * w },
+        .{ .tensor = projector_bias, .floats = w },
+        .{ .tensor = state, .floats = transducer_step.State.len },
+        .{ .tensor = &output, .floats = total, .write = true },
+    }, &params, w, 32);
     return try self.ctFromOwnedMetalTensor(output);
 }
 
@@ -76,12 +124,11 @@ pub fn greedyAdvanceOp(ctx: *anyopaque, request: *const ops.TransducerAdvanceReq
     if (request.duration_count == 0 or request.duration_count > transducer_step.max_durations or request.outputs != request.vocab + request.duration_count) return error.InvalidTensorShape;
     var logits = try self.ownedDeviceMetalTensorFromCt(request.logits);
     defer logits.deinit();
-    var table = try self.ownedDeviceMetalTensorFromCt(request.table);
-    defer table.deinit();
-    if (logits.elemCount() < request.window * request.outputs or table.elemCount() < request.vocab * request.width) return error.InvalidTensorShape;
-    const state = try written(request.state, transducer_step.State.len);
-    const log = try written(request.log, request.log_capacity * transducer_step.log_stride);
-    const input = try written(request.input, request.width);
+    if (logits.elemCount() < request.window * request.outputs) return error.InvalidTensorShape;
+    const table = try kept(request.table, request.vocab * request.width, false);
+    const state = try kept(request.state, transducer_step.State.len, true);
+    const log = try kept(request.log, request.log_capacity * transducer_step.log_stride, true);
+    const input = try kept(request.input, request.width, true);
     const params = transducer_step.AdvanceParams{
         .window = @intCast(request.window),
         .vocab = @intCast(request.vocab),
@@ -93,23 +140,12 @@ pub fn greedyAdvanceOp(ctx: *anyopaque, request: *const ops.TransducerAdvanceReq
         .log_capacity = @intCast(request.log_capacity),
         .durations = request.durations,
     };
-    try dispatch(self, .advance, &.{ &logits, &table, state, log, input }, &params, 0);
-    return true;
-}
-
-pub fn lstmCellMaskedOp(ctx: *anyopaque, request: *const ops.LstmCellMaskedRequest) anyerror!bool {
-    const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-    const w = request.width;
-    var gates = try self.ownedDeviceMetalTensorFromCt(request.gates);
-    defer gates.deinit();
-    var bias = try self.ownedDeviceMetalTensorFromCt(request.bias);
-    defer bias.deinit();
-    var state = try self.ownedDeviceMetalTensorFromCt(request.state);
-    defer state.deinit();
-    if (gates.elemCount() < 4 * w or bias.elemCount() < 4 * w or state.elemCount() < transducer_step.State.len) return error.InvalidTensorShape;
-    const cell = try written(request.cell, w);
-    const hidden = try written(request.hidden, w);
-    const params = transducer_step.CellParams{ .width = @intCast(w) };
-    try dispatch(self, .cell, &.{ &gates, &bias, cell, hidden, &state }, &params, @intCast(w));
+    try dispatch(self, .advance, &.{
+        .{ .tensor = &logits, .floats = request.window * request.outputs },
+        .{ .tensor = table, .floats = request.vocab * request.width },
+        .{ .tensor = state, .floats = transducer_step.State.len, .write = true },
+        .{ .tensor = log, .floats = request.log_capacity * transducer_step.log_stride, .write = true },
+        .{ .tensor = input, .floats = request.width, .write = true },
+    }, &params, 1, transducer_step.advance_threads);
     return true;
 }

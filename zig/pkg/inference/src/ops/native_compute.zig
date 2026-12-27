@@ -8285,7 +8285,7 @@ pub const vtable_impl: ComputeBackend.VTable = .{
     .argmaxOp = &primArgMaxOp,
     .transducerJointInput = &transducerJointInputOp,
     .transducerGreedyAdvance = &transducerGreedyAdvanceOp,
-    .lstmCellMasked = &lstmCellMaskedOp,
+    .lstmStepMasked = &lstmStepMaskedOp,
     .reshapeOp = &primReshapeOp,
     .transposeOp = &primTransposeOp,
     .broadcastInDimOp = &primBroadcastInDimOp,
@@ -42393,16 +42393,19 @@ const transducer_step = @import("antfly_tile").transducer_step;
 /// lowering the device programs follow.
 fn transducerJointInputOp(ctx: *anyopaque, request: *const ops.TransducerJointInputRequest) anyerror!?CT {
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    const w = request.width;
     const projected = try getDataChecked(request.projected);
-    const prediction = try getDataChecked(request.prediction);
+    const hidden = try getDataChecked(request.hidden);
+    const projector_weight = try getDataChecked(request.projector_weight);
+    const projector_bias = try getDataChecked(request.projector_bias);
     const state = try getDataChecked(request.state);
-    if (state.len < transducer_step.State.len or prediction.len < request.width or request.width == 0) return error.InvalidTensorShape;
+    if (state.len < transducer_step.State.len or hidden.len < w or projector_weight.len < w * w or projector_bias.len < w or w == 0) return error.InvalidTensorShape;
     const frames: usize = @intFromFloat(state[transducer_step.State.frames]);
-    if (projected.len < frames * request.width) return error.InvalidTensorShape;
-    var owned_output = try OwnedDenseOutput.alloc(self, request.window * request.width);
+    if (projected.len < frames * w) return error.InvalidTensorShape;
+    var owned_output = try OwnedDenseOutput.alloc(self, request.window * w);
     defer owned_output.deinit();
-    transducer_step.jointInput(projected, prediction, state, owned_output.storage.?, request.window, request.width);
-    return try owned_output.intoShape(&.{ @intCast(request.window), @intCast(request.width) });
+    transducer_step.jointInput(projected, hidden, projector_weight, projector_bias, state, owned_output.storage.?, request.window, w);
+    return try owned_output.intoShape(&.{ @intCast(request.window), @intCast(w) });
 }
 
 fn transducerGreedyAdvanceOp(_: *anyopaque, request: *const ops.TransducerAdvanceRequest) anyerror!bool {
@@ -42429,15 +42432,21 @@ fn transducerGreedyAdvanceOp(_: *anyopaque, request: *const ops.TransducerAdvanc
     return true;
 }
 
-fn lstmCellMaskedOp(_: *anyopaque, request: *const ops.LstmCellMaskedRequest) anyerror!bool {
-    const gates = try getDataChecked(request.gates);
+fn lstmStepMaskedOp(_: *anyopaque, request: *const ops.LstmStepMaskedRequest) anyerror!bool {
+    const h = request.width;
+    const n = request.input_width;
+    const input = try getDataChecked(request.input);
+    const input_weight = try getDataChecked(request.input_weight);
+    const state_weight = try getDataChecked(request.state_weight);
     const bias = try getDataChecked(request.bias);
     const cell = try getDataChecked(request.cell);
-    const hidden = try getDataChecked(request.hidden);
+    const hidden_in = try getDataChecked(request.hidden_in);
+    const hidden_out = try getDataChecked(request.hidden_out);
     const state = try getDataChecked(request.state);
-    const w = request.width;
-    if (gates.len < 4 * w or bias.len < 4 * w or cell.len < w or hidden.len < w or state.len < transducer_step.State.len) return error.InvalidTensorShape;
-    transducer_step.lstmCell(gates, bias, cell, hidden, state, w);
+    if (input.len < (if (request.projected_input) 4 * h else n) or (!request.projected_input and input_weight.len < 4 * h * n) or
+        state_weight.len < 4 * h * h or bias.len < 4 * h or cell.len < h or hidden_in.len < h or hidden_out.len < h or
+        state.len < transducer_step.State.len or hidden_in.ptr == hidden_out.ptr) return error.InvalidTensorShape;
+    transducer_step.lstmStep(input, input_weight, state_weight, bias, cell, hidden_in, hidden_out, state, .{ .width = @intCast(h), .input_width = @intCast(n), .projected_input = @intFromBool(request.projected_input) });
     return true;
 }
 

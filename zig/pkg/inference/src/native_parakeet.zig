@@ -202,31 +202,21 @@ const BackendOwner = union(Backend) {
 /// Callers whose next encoder forward a model holds at once.
 const ahead_slots = 4;
 
-/// Host decoders a model opens at most (`ANTFLY_PARAKEET_HOST_DECODERS`,
-/// default 2).
-const max_host_decoders = 4;
-
-fn hostDecoderCount() usize {
-    const value = platform.env.getenv("ANTFLY_PARAKEET_HOST_DECODERS") orelse return 2;
-    return std.math.clamp(std.fmt.parseInt(usize, value, 10) catch 2, 1, max_host_decoders);
-}
-
 /// A loaded model and its backend. Callers may transcribe concurrently:
-/// their encoder forwards take the device in turn and their host decodes
-/// a host decoder in turn (`Model.device_gate`, `Model.decoder_gates`).
+/// their encoder forwards take the device in turn and their decodes the
+/// device decoder in turn (`Model.device_gate`, `Model.decoder_gate`).
 pub const Model = struct {
     allocator: std.mem.Allocator,
     config: parakeet.Config,
     vocab: parakeet.Vocab,
     backend_owner: BackendOwner,
     compute: ops.ComputeBackend,
-    host_decoder: ?OpenedBackend = null,
     /// Metal: a second backend over the decoder weights with its own
     /// command queue, so a chunk's device decode runs beside the next
     /// chunk's encoder forward (`device_decoder` lives on it).
     decoder_lane: ?OpenedBackend = null,
     /// Greedy TDT as planned device iterations
-    /// (`parakeet_arch.DeviceDecoder`), under `decoder_gates[0]` on its own
+    /// (`parakeet_arch.DeviceDecoder`), under `decoder_gate` on its own
     /// lane, else under `device_gate`.
     device_decoder: ?parakeet_arch.DeviceDecoder = null,
     weight_bytes: usize,
@@ -234,8 +224,8 @@ pub const Model = struct {
     positions: parakeet_arch.PositionCache,
     convolutions: parakeet_arch.ConvolutionCache = .{},
     profile_sections: bool,
-    /// Plan execution for the encoder (`plan/compute.zig`). Decoding makes
-    /// a host decision per token and stays outside it.
+    /// Plan execution for the encoder (`plan/compute.zig`). The decode runs
+    /// its own planned forwards (`device_decoder`).
     session: plan_mod.Session,
     /// What the backend allocates from: `arena`, or `allocator`.
     backend_allocator: std.mem.Allocator,
@@ -251,20 +241,12 @@ pub const Model = struct {
     aheads: [ahead_slots]?Ahead = @splat(null),
     ahead_lock: std.atomic.Mutex = .unlocked,
     /// `transcribePcmWithOptions` is two stages with a gate each, so one
-    /// caller's encoder forward runs while another's host decode does: the
-    /// device (the encoder, and the decode when it runs there) and the host
-    /// decoder. A caller never waits for the decoder gate while it holds
-    /// the device gate, so the two cannot deadlock.
+    /// caller's encoder forward runs while another's decode does on the
+    /// decoder lane: the device (the encoder, and the decode when it has no
+    /// lane) and the lane. A caller never waits for the decoder gate while
+    /// it holds the device gate, so the two cannot deadlock.
     device_gate: std.atomic.Mutex = .unlocked,
-    decoder_gates: [max_host_decoders]std.atomic.Mutex = @splat(.unlocked),
-    /// Host decoders past the first (`host_decoder`), each with its own
-    /// native backend over the same mapped weights, so two callers' decodes
-    /// run at once. Under load a 30 s window's decode (83 ms) outlasts its
-    /// encoder forward (72 ms); with one decoder the decodes set the pace.
-    extra_decoders: [max_host_decoders - 1]?OpenedBackend = @splat(null),
-    /// Each host decoder's layer-0 predictor rows (`PredictorInputMemo`),
-    /// used under that decoder's gate.
-    predictor_memos: [max_host_decoders]parakeet_arch.PredictorInputMemo = @splat(parakeet_arch.PredictorInputMemo.init(std.heap.smp_allocator)),
+    decoder_gate: std.atomic.Mutex = .unlocked,
     /// Metal: while any caller transcribes, the private scratch an encoder
     /// forward releases is kept for the next one (`frameScratchMegabytes`,
     /// `enterScratch`).
@@ -313,40 +295,28 @@ pub const Model = struct {
             }
         };
         try parakeet_arch.validateWeights(config, names, WeightNames.contains);
-        const host_tdt = backend == .metal and config.head == .tdt and platform.env.getenvBoolDefault("ANTFLY_PARAKEET_HOST_TDT", false);
-        const device_lane = backend == .metal and config.head == .tdt and !host_tdt;
+        const device_lane = backend == .metal and config.head == .tdt;
         // Host tensors of a planned forward live in one planned arena.
         const planned = planEnabled() and !profile_sections;
         const arena: ?*plan_mod.Arena = if (backend == .native and planned) try plan_mod.Arena.create(allocator) else null;
         errdefer if (arena) |active| active.destroy();
         const backend_allocator = if (arena) |active| active.allocator() else allocator;
         const opened = switch (backend) {
-            .native => try openNative(backend_allocator, io, tensor_store, &source, names, .all),
-            .metal => try openMetal(allocator, io, &source, names, host_tdt or device_lane),
+            .native => try openNative(backend_allocator, io, tensor_store, &source, names),
+            .metal => try openMetal(allocator, io, &source, names, device_lane),
             .cuda => try openCuda(allocator, tensor_store, names),
         };
         errdefer opened.owner.deinit(backend_allocator, opened.compute);
-        const decoder = if (host_tdt) try openNative(allocator, io, tensor_store, null, names, .tdt_decoder) else null;
-        errdefer if (decoder) |host| host.owner.deinit(allocator, host.compute);
         const lane = if (device_lane) try openMetalDecoder(allocator, io, tensor_store, names) else null;
         errdefer if (lane) |opened_lane| closeLane(allocator, opened_lane);
-        var extra_decoders: [max_host_decoders - 1]?OpenedBackend = @splat(null);
-        errdefer for (extra_decoders) |slot| if (slot) |host| host.owner.deinit(allocator, host.compute);
-        var extra_weight_bytes: usize = 0;
-        if (host_tdt) for (extra_decoders[0 .. hostDecoderCount() - 1]) |*slot| {
-            slot.* = try openNative(allocator, io, tensor_store, null, names, .tdt_decoder);
-            extra_weight_bytes += slot.*.?.weight_bytes;
-        };
         var model: Model = .{
             .allocator = allocator,
             .config = config,
             .vocab = vocab,
             .backend_owner = opened.owner,
             .compute = opened.compute,
-            .host_decoder = decoder,
             .decoder_lane = lane,
-            .extra_decoders = extra_decoders,
-            .weight_bytes = opened.weight_bytes + extra_weight_bytes + (if (decoder) |host| host.weight_bytes else 0) + (if (lane) |opened_lane| opened_lane.weight_bytes else 0),
+            .weight_bytes = opened.weight_bytes + if (lane) |opened_lane| opened_lane.weight_bytes else 0,
             .positions = .{
                 .allocator = allocator,
                 .max_bytes = backend.positionCacheLimit(),
@@ -361,7 +331,7 @@ pub const Model = struct {
             .planned_convolutions = .{ .owner_allocator = allocator },
         };
         errdefer model.session.deinit();
-        if (config.head == .tdt and !host_tdt) {
+        if (config.head == .tdt) {
             const decoder_cb = if (model.decoder_lane) |*opened_lane| &opened_lane.compute else &model.compute;
             if (parakeet_arch.DeviceDecoder.supported(decoder_cb)) model.device_decoder = try parakeet_arch.DeviceDecoder.init(decoder_cb, allocator, config);
         }
@@ -379,27 +349,21 @@ pub const Model = struct {
 
     const OpenedBackend = struct { owner: BackendOwner, compute: ops.ComputeBackend, weight_bytes: usize };
 
-    const NativeWeights = enum { all, tdt_decoder };
-
     fn decoderWeight(name: []const u8) bool {
         return std.mem.startsWith(u8, name, "decoder.") or std.mem.startsWith(u8, name, "joint.") or
             std.mem.startsWith(u8, name, "encoder_projector.");
     }
 
-    /// A decoder borrows the mapping from the Metal encoder's WeightStore.
-    /// Model closes it first, after freeing all borrowed Native weights.
-    fn openNative(allocator: std.mem.Allocator, io: ?std.Io, tensor_store: tensor_store_mod.TensorStore, source: ?*?tensor_store_mod.TensorStore, names: [][]const u8, selection: NativeWeights) !OpenedBackend {
+    /// The native backend over every weight; it takes the tensor store.
+    fn openNative(allocator: std.mem.Allocator, io: ?std.Io, tensor_store: tensor_store_mod.TensorStore, source: *?tensor_store_mod.TensorStore, names: [][]const u8) !OpenedBackend {
         const store = try allocator.create(native.WeightStore);
         errdefer allocator.destroy(store);
         store.* = .{ .allocator = allocator, .resident_weights = .empty, .lazy_weights = .empty };
-        if (source) |owner| {
-            store.tensor_store = owner.*;
-            owner.* = null;
-        }
+        store.tensor_store = source.*;
+        source.* = null;
         errdefer store.deinitOwned();
         var weight_bytes: usize = 0;
         for (names) |name| {
-            if (selection == .tdt_decoder and !decoderWeight(name)) continue;
             var ref = try tensor_store.describeTensor(allocator, name);
             defer ref.deinit(allocator);
             weight_bytes += ref.byte_len;
@@ -424,11 +388,11 @@ pub const Model = struct {
         // the file size.
         // Prepacked matrices are the only copy linears read, so their
         // checkpoint rows leave memory as each one is packed.
-        if (selection == .all) compute.prepack_release_mapping = checkpointMapping(store);
+        compute.prepack_release_mapping = checkpointMapping(store);
         return .{ .owner = .{ .native = store }, .compute = cb, .weight_bytes = weight_bytes };
     }
 
-    fn openMetal(allocator: std.mem.Allocator, io: ?std.Io, source: *?tensor_store_mod.TensorStore, names: [][]const u8, host_tdt: bool) !OpenedBackend {
+    fn openMetal(allocator: std.mem.Allocator, io: ?std.Io, source: *?tensor_store_mod.TensorStore, names: [][]const u8, decoder_lane: bool) !OpenedBackend {
         if (comptime !build_options.enable_metal) return error.MetalNotEnabled;
         const store = try allocator.create(MetalWeights);
         errdefer allocator.destroy(store);
@@ -444,7 +408,7 @@ pub const Model = struct {
         errdefer compute_factory.closeMetalWeights(allocator, store);
         var weight_bytes: usize = 0;
         for (names) |name| {
-            if (host_tdt and decoderWeight(name)) continue;
+            if (decoder_lane and decoderWeight(name)) continue;
             var ref = try tensor_store.describeTensor(allocator, name);
             errdefer ref.deinit(allocator);
             const key = try allocator.dupe(u8, name);
@@ -489,7 +453,8 @@ pub const Model = struct {
             weight_bytes += ref.byte_len;
         }
         store.resident_weight_estimate_bytes = weight_bytes;
-        const cb = try compute_factory.createMetal(allocator, store, null, io, .{}, .{ .require_f32_linears = true });
+        const vendor = platform.env.getenvBoolDefault("ANTFLY_PARAKEET_TDT_VENDOR_F32", false);
+        const cb = try compute_factory.createMetal(allocator, store, null, io, .{}, .{ .require_f32_linears = true, .prefer_vendor_batched_f32 = vendor });
         const compute: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         compute.upload_f32_inputs = true;
         return .{ .owner = .{ .metal = store }, .compute = cb, .weight_bytes = weight_bytes };
@@ -555,9 +520,6 @@ pub const Model = struct {
         self.positions.deinit(&self.compute);
         if (self.device_decoder) |*device| device.deinit();
         if (self.decoder_lane) |lane| closeLane(self.allocator, lane);
-        if (self.host_decoder) |host| host.owner.deinit(self.allocator, host.compute);
-        for (self.extra_decoders) |slot| if (slot) |host| host.owner.deinit(self.allocator, host.compute);
-        for (&self.predictor_memos) |*memo| memo.deinit();
         if (comptime build_options.enable_metal) if (self.frame_scratch) |scope| scope.deinit();
         self.backend_owner.deinit(self.backend_allocator, self.compute);
         if (self.arena) |arena| arena.destroy();
@@ -835,26 +797,6 @@ pub const Model = struct {
         return count;
     }
 
-    /// A free host decoder and its gate, held; waits while all are busy.
-    const HeldDecoder = struct { gate: *std.atomic.Mutex, cb: *const ops.ComputeBackend, memo: *parakeet_arch.PredictorInputMemo };
-
-    fn acquireHostDecoder(self: *Model, control: ?parakeet_arch.ExecutionControl) !HeldDecoder {
-        const first = &(self.host_decoder.?);
-        var spins: usize = 0;
-        while (true) {
-            if (self.decoder_gates[0].tryLock()) return .{ .gate = &self.decoder_gates[0], .cb = &first.compute, .memo = &self.predictor_memos[0] };
-            for (&self.extra_decoders, self.decoder_gates[1..], self.predictor_memos[1..]) |*slot, *gate, *memo| {
-                const host = if (slot.*) |*value| value else continue;
-                if (gate.tryLock()) return .{ .gate = gate, .cb = &host.compute, .memo = memo };
-            }
-            if (control) |active| try active.check();
-            if (spins < 64) {
-                std.atomic.spinLoopHint();
-                spins += 1;
-            } else platform.time.sleepNs(100 * std.time.ns_per_us);
-        }
-    }
-
     fn lockGate(gate: *std.atomic.Mutex, control: ?parakeet_arch.ExecutionControl) !void {
         if (control) |active| return active.lockWithPoll(gate, 100 * std.time.ns_per_us);
         while (!gate.tryLock()) platform.time.yieldNow();
@@ -867,11 +809,11 @@ pub const Model = struct {
         return self.encodePcm(allocator, piece, control);
     }
 
-    /// Whether a chunk's host decode overlaps the next chunk's encoder
-    /// forward: when the two run on different backends.
+    /// Whether a chunk's decode overlaps the next chunk's encoder forward:
+    /// when the decode has its own lane (`decoder_lane`).
     /// `ANTFLY_PARAKEET_ENCODE_AHEAD=0` runs them in turn.
     fn encodeAhead(self: *const Model, requested: ?bool) bool {
-        return self.session.active() != null and (self.host_decoder != null or self.decoder_lane != null) and
+        return self.session.active() != null and self.decoder_lane != null and
             (requested orelse platform.env.getenvBoolDefault("ANTFLY_PARAKEET_ENCODE_AHEAD", true));
     }
 
@@ -923,7 +865,6 @@ pub const Model = struct {
             if (options.control) |active| try active.check();
             const piece = samples[start..@min(samples.len, start + chunk_len)];
             if (piece.len < min_piece) continue;
-            const decoder_cb = if (self.host_decoder) |*host| &host.compute else null;
             // The backend that holds the decoder weights when the device
             // decoder does not serve a call (dictionary biasing).
             const lane_cb = if (self.decoder_lane) |*lane| &lane.compute else null;
@@ -933,8 +874,8 @@ pub const Model = struct {
                 .dictionary_sequences = options.dictionary_sequences,
             };
             var transcript: parakeet_arch.Transcript = if (self.session.active() != null) planned: {
-                // The encoder is one planned forward; decoding runs on the
-                // backend itself (or the host decoder) from its result.
+                // The encoder is one planned forward; decoding runs planned
+                // device iterations from its result (`device_decoder`).
                 const prepared = if (ready) |encoded| encoded else if (first) self.takeAhead(options.ahead_owner, piece) else null;
                 ready = null;
                 first = false;
@@ -952,21 +893,17 @@ pub const Model = struct {
                     (if (next.len >= min_piece and next.len <= max_piece and self.aheadFree(options.ahead_owner)) next else null)
                 else
                     null;
-                // A decode on the device takes the device's turn; one on the
-                // host decoder lets other callers' encoders run meanwhile.
-                const host_decoder: ?HeldDecoder = if (decoder_cb != null) try self.acquireHostDecoder(options.control) else null;
-                // The device decoder takes its lane's gate, or the device's.
+                // A decode on its own lane lets other callers' encoders run
+                // meanwhile; without one it takes the device's turn.
                 const device = if (self.device_decoder != null and piece_options.dictionary_sequences.len == 0) &self.device_decoder.? else null;
                 const own_lane = lane_cb != null;
-                const decode_gate = if (host_decoder) |held| held.gate else if (own_lane) &self.decoder_gates[0] else &self.device_gate;
-                if (host_decoder == null) try lockGate(decode_gate, options.control);
+                const decode_gate = if (own_lane) &self.decoder_gate else &self.device_gate;
+                try lockGate(decode_gate, options.control);
                 defer decode_gate.unlock();
-                var decode_options = piece_options;
-                if (host_decoder) |held| decode_options.predictor_memo = held.memo;
-                var decode = Decode{ .cb = if (host_decoder) |held| held.cb else lane_cb orelse cb, .device = device, .allocator = allocator, .config = self.config, .hidden = encoded.hidden, .frames = encoded.frames, .options = decode_options, .timing = .{ .encoder_ns = encoded.encoder_ns, .encoder_frames = encoded.frames } };
+                var decode = Decode{ .cb = lane_cb orelse cb, .device = device, .allocator = allocator, .config = self.config, .hidden = encoded.hidden, .frames = encoded.frames, .options = piece_options, .timing = .{ .encoder_ns = encoded.encoder_ns, .encoder_frames = encoded.frames } };
                 // `overlap` needs a decoder off the device gate, so the
                 // forward below never waits for the gate this call holds.
-                const thread: ?std.Thread = if (following != null and (host_decoder != null or own_lane)) spawn: {
+                const thread: ?std.Thread = if (following != null and own_lane) spawn: {
                     // The decode thread shares no allocator with this one.
                     decode.allocator = std.heap.smp_allocator;
                     break :spawn std.Thread.spawn(.{}, Decode.run, .{&decode}) catch {
@@ -996,7 +933,7 @@ pub const Model = struct {
                 timing.features_ns += platform.time.monotonicNs() -| feature_start;
                 try lockGate(&self.device_gate, options.control);
                 defer self.device_gate.unlock();
-                break :eager try parakeet_arch.transcribeFeaturesWithOptions(cb, allocator, self.config, features.data, features.frames, &self.positions, &self.convolutions, self.profile_sections, decoder_cb orelse lane_cb, piece_options);
+                break :eager try parakeet_arch.transcribeFeaturesWithOptions(cb, allocator, self.config, features.data, features.frames, &self.positions, &self.convolutions, self.profile_sections, lane_cb, piece_options);
             };
             defer transcript.deinit(allocator);
             timing.encoder_ns += transcript.timing.encoder_ns;
@@ -1405,25 +1342,6 @@ test "parakeet export preserves its source and publishes complete output" {
     try std.testing.expectEqualStrings("ctc_head.bias", file.tensors[0].name);
 }
 
-test "parakeet windowed TDT decoding matches the step loop" {
-    const model_dir = platform.env.getenv("ANTFLY_PARAKEET_MODEL_DIR") orelse return error.SkipZigTest;
-    const a = std.testing.allocator;
-    const weights = try std.fs.path.join(a, &.{ model_dir, "model.safetensors" });
-    defer a.free(weights);
-    // On each backend this build has: the decode loop syncs with the device
-    // per joint call, so windows pay off where a sync costs.
-    var checked: usize = 0;
-    inline for (.{ Backend.native, Backend.metal, Backend.cuda }) |backend| {
-        if (Model.load(a, null, model_dir, weights, backend, false)) |loaded| {
-            var model = loaded;
-            defer model.deinit();
-            try checkWindowedTdt(a, &model, @tagName(backend));
-            checked += 1;
-        } else |err| if (!std.mem.endsWith(u8, @errorName(err), "NotEnabled")) return err;
-    }
-    if (checked == 0) return error.SkipZigTest;
-}
-
 test "parakeet encoder forward made during the previous decode gives the same transcript" {
     const model_dir = platform.env.getenv("ANTFLY_PARAKEET_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -1595,44 +1513,6 @@ fn checkConcurrentCallers(a: std.mem.Allocator, model: *Model) !void {
     }
 }
 
-fn checkWindowedTdt(a: std.mem.Allocator, model: *Model, backend: []const u8) !void {
-    // Two voices, three times over: about half a minute of speech.
-    var pcm_list: std.ArrayListUnmanaged(f32) = .empty;
-    defer pcm_list.deinit(a);
-    for (0..3) |_| {
-        inline for (.{ "aac-lc-speech-en.m4a.reference.wav", "aac-lc-music.m4a.reference.wav" }) |name| {
-            const bytes = try c_file.readFile(a, "src/testdata/video/codecs/" ++ name);
-            defer a.free(bytes);
-            var decoded = try audio.decode(a, bytes, .{});
-            defer decoded.deinit();
-            const samples = try audio.copyOrResample(a, decoded.samples, decoded.sample_rate, model.config.sampling_rate);
-            defer a.free(samples);
-            try pcm_list.appendSlice(a, samples);
-        }
-    }
-    var expected = try model.transcribePcmWithOptions(a, pcm_list.items, 30, .{ .tdt_window = 1, .tdt_device = false });
-    defer expected.deinit(a);
-    try std.testing.expect(expected.tokens > 0);
-    std.debug.print("parakeet {s} TDT window 1: {d} tokens, {d} steps, decode {d:.1} ms\n", .{ backend, expected.tokens, expected.timing.decode_steps, @as(f64, @floatFromInt(expected.timing.decode_ns)) / 1e6 });
-    // Host prediction network with windows, then the device one.
-    for ([_]struct { window: usize, device: bool }{ .{ .window = 4, .device = false }, .{ .window = 8, .device = false }, .{ .window = 16, .device = false }, .{ .window = 8, .device = true } }) |variant| {
-        const window = variant.window;
-        var actual = try model.transcribePcmWithOptions(a, pcm_list.items, 30, .{ .tdt_window = window, .tdt_device = variant.device });
-        defer actual.deinit(a);
-        try std.testing.expectEqualStrings(expected.text, actual.text);
-        try std.testing.expectEqual(expected.tokens, actual.tokens);
-        try std.testing.expectEqual(expected.timing.decode_steps, actual.timing.decode_steps);
-        std.debug.print("parakeet {s} TDT window {d}{s}: decode {d:.1} ms\n", .{ backend, window, if (variant.device) " device" else "", @as(f64, @floatFromInt(actual.timing.decode_ns)) / 1e6 });
-    }
-    // The default: on a host prediction network the window adapts.
-    var default = try model.transcribePcmWithOptions(a, pcm_list.items, 30, .{});
-    defer default.deinit(a);
-    try std.testing.expectEqualStrings(expected.text, default.text);
-    try std.testing.expectEqual(expected.tokens, default.tokens);
-    try std.testing.expectEqual(expected.timing.decode_steps, default.timing.decode_steps);
-    std.debug.print("parakeet {s} TDT default window: decode {d:.1} ms\n", .{ backend, @as(f64, @floatFromInt(default.timing.decode_ns)) / 1e6 });
-}
-
 test "parakeet device TDT decoder gives the host step loop's tokens" {
     const model_dir = platform.env.getenv("ANTFLY_PARAKEET_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -1667,7 +1547,7 @@ test "parakeet device TDT decoder gives the host step loop's tokens" {
                     const encoded = try model.encodePcm(a, piece, null);
                     defer a.free(encoded.hidden);
                     var host_timing: parakeet_arch.Timing = .{};
-                    const expected = try parakeet_arch.decodeHidden(&reference.compute, a, model.config, encoded.hidden, encoded.frames, &host_timing, .{ .tdt_window = 1, .tdt_device = false });
+                    const expected = try parakeet_arch.decodeHidden(&reference.compute, a, model.config, encoded.hidden, encoded.frames, &host_timing, .{});
                     defer a.free(expected);
                     if (range[0] == 0) try std.testing.expect(expected.len > 0);
                     // Twice: the second relaunches the recorded forwards.
@@ -1685,40 +1565,6 @@ test "parakeet device TDT decoder gives the host step loop's tokens" {
         } else |err| if (!std.mem.endsWith(u8, @errorName(err), "NotEnabled")) return err;
     }
     if (checked == 0) return error.SkipZigTest;
-}
-
-test "parakeet predictor memo decodes the tokens of the full prediction network" {
-    const model_dir = platform.env.getenv("ANTFLY_PARAKEET_MODEL_DIR") orelse return error.SkipZigTest;
-    const a = std.testing.allocator;
-    const weights = try std.fs.path.join(a, &.{ model_dir, "model.safetensors" });
-    defer a.free(weights);
-    const backend: Backend = if (build_options.enable_metal) .metal else .native;
-    var model = try Model.load(a, null, model_dir, weights, backend, false);
-    defer model.deinit();
-    const bytes = try c_file.readFile(a, "src/testdata/video/codecs/aac-lc-speech-en.m4a.reference.wav");
-    defer a.free(bytes);
-    var decoded = try audio.decode(a, bytes, .{});
-    defer decoded.deinit();
-    const pcm = try audio.copyOrResample(a, decoded.samples, decoded.sample_rate, model.config.sampling_rate);
-    defer a.free(pcm);
-    const encoded = try model.encodePcm(a, pcm[0..@min(pcm.len, 30 * @as(usize, model.config.sampling_rate))], null);
-    defer a.free(encoded.hidden);
-    // The host decoder when the model has one, else the backend's own host
-    // prediction network.
-    const cb = if (model.host_decoder) |*host| &host.compute else &model.compute;
-    var timing: parakeet_arch.Timing = .{};
-    const plain = try parakeet_arch.decodeHidden(cb, a, model.config, encoded.hidden, encoded.frames, &timing, .{ .tdt_device = false });
-    defer a.free(plain);
-    try std.testing.expect(plain.len > 4);
-    var memo = parakeet_arch.PredictorInputMemo.init(a);
-    defer memo.deinit();
-    // The first pass fills the memo, the second reads it.
-    for (0..2) |_| {
-        const memoized = try parakeet_arch.decodeHidden(cb, a, model.config, encoded.hidden, encoded.frames, &timing, .{ .tdt_device = false, .predictor_memo = &memo });
-        defer a.free(memoized);
-        try std.testing.expectEqualSlices(parakeet_arch.Token, plain, memoized);
-        try std.testing.expect(memo.rows.count() > 0 and memo.rows.count() <= plain.len + 1);
-    }
 }
 
 test "parakeet plan accelerated backends match native eager" {
