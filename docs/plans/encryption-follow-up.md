@@ -2192,3 +2192,20 @@ The backup-stream and standby verifiers use one constructor for key
 evidence. The stripped Debug stream suite passed 15 tests and all 199
 architecture checks passed. Offline storage dispatch now includes
 checkpoint archive, verification and restore for local qualification.
+
+### Same-root historical enrollment recovery
+
+The `checkpoint-verifier-archive` qualification now requires 13 cases.
+The added case uses two distinct ML-DSA-87 verifier enrollments for the
+same classical store root. Each archive must reconstruct its pinned
+checkpoint byte for byte. Substituting the other archive or surviving
+rows from the other enrollment must fail without publishing a file.
+
+The existing macOS arm64 server (SHA-256 prefix `6d7a4a1181e9`) passed
+all 13 cases, including released enrollment, missing signer and restart
+and crash checks. The stripped Debug storage fixture built with the
+offline dispatch in `7d0cc96e31` (prefix `4d0d621c5831`) passed all seven
+archive cases and the three offline credential and workflow checks.
+The archive test exercises public verifier binding. It does not prove
+signature validity for other durable proof families. The transport
+report suites passed 732 cases including missing-evidence rejection.

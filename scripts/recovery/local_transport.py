@@ -210,6 +210,7 @@ VERIFIER_ARCHIVE = {
         "test_checkpoint_verifier_archive_rejects_invalid_pairs": (None,),
         "test_checkpoint_verifier_archive_retains_both_root_generations": (None,),
         "test_checkpoint_verifier_archive_pins_one_root_across_promotion": (None,),
+        "test_checkpoint_verifier_archive_pins_same_root_pq_generation": (None,),
     },
 }
 

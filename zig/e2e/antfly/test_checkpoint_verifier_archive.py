@@ -188,10 +188,13 @@ def test_checkpoint_verifier_archive_requires_original_digest(storage, tmp_path)
     assert output.read_bytes() == original
 
 
-def _hybrid_rows(root=100):
+def _hybrid_rows(root=100, *, generation=0):
     address, encoded = _enrollment(root)
     # The archive checks the binding of encoded public bytes, without signing.
-    public = hashlib.shake_256(f"fixture verifier {root}".encode()).digest(2592)
+    label = f"fixture verifier {root}"
+    if generation:
+        label += f"/{generation}"
+    public = hashlib.shake_256(label.encode()).digest(2592)
     fingerprint = hashlib.sha256(b"antfly/root-key/v2/ml-dsa-87" + public).digest()
     identity = json.loads(encoded)
     identity["pq_key_id"] = list(fingerprint)
@@ -310,3 +313,34 @@ def test_checkpoint_verifier_archive_pins_one_root_across_promotion(storage, tmp
         report = storage(checkpoint, output, pin, archive=archive, pq_verifiers=index)
         assert report["restored_rows"] == len(generations[index])
         assert output.read_bytes() == original
+
+
+def test_checkpoint_verifier_archive_pins_same_root_pq_generation(storage, tmp_path):
+    # Both archives are internally valid and have the same classical identity,
+    # store, root incarnation and algorithms. Only the PQ enrollment differs.
+    previous = _enrollment(99)
+    checkpoint = tmp_path / "checkpoint"
+    generations = []
+    for index in range(2):
+        identity, verifier, marker = _hybrid_rows(generation=index)
+        data = _checkpoint([previous, identity, verifier, marker])
+        pin = hashlib.sha256(data).hexdigest()
+        archive = tmp_path / f"archive-{index}"
+        checkpoint.write_bytes(data)
+        storage(checkpoint, archive, pin, pq_verifiers=1)
+        generations.append((archive, pin, data, identity, verifier, marker))
+
+    for index, (archive, pin, data, _, _, marker) in enumerate(generations):
+        other, _, _, identity, verifier, activation = generations[1 - index]
+        output = tmp_path / f"recovered-{index}"
+        checkpoint.write_bytes(_checkpoint([previous, marker]))
+        storage(checkpoint, output, pin, archive=other, reject=True)
+        # Refuse to overwrite even a single surviving row from another cut.
+        for retained in ([identity, marker], [verifier, marker], [activation]):
+            checkpoint.write_bytes(_checkpoint([previous, *retained]))
+            storage(checkpoint, output, pin, archive=archive, reject=True)
+
+        checkpoint.write_bytes(_checkpoint([previous, marker]))
+        report = storage(checkpoint, output, pin, archive=archive, pq_verifiers=1)
+        assert report["restored_rows"] == 2
+        assert output.read_bytes() == data
