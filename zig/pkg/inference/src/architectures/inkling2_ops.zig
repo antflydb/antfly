@@ -1420,8 +1420,19 @@ pub fn checkRowOps(cb: *const ComputeBackend, allocator: std.mem.Allocator, mode
         break :blk core;
     };
     const layer = &model.layers[global_layer];
+    // Each row is its own tensor for the one-row calls (some backends take
+    // only whole tensors as expert inputs), and the wide input holds them
+    // in order.
+    var x_rows: [max_step_rows]CT = undefined;
+    var x_made: usize = 0;
+    defer for (x_rows[0..x_made]) |t| cb.free(t);
+    for (x_rows[0..rows], 0..) |*t, r| {
+        t.* = try seeded(cb, allocator, 1, hidden, 100 + r, 2);
+        x_made += 1;
+    }
     const x = try seeded(cb, allocator, rows, hidden, 1, 2);
     defer cb.free(x);
+    for (x_rows[0..rows], 0..) |t, r| try wide.copyRows(x, r, t, 0, 1);
     const q_width = @as(u32, text.num_attention_heads) * text.head_dim;
     const kv_width = @as(u32, text.num_key_value_heads) * text.head_dim;
 
@@ -1438,7 +1449,7 @@ pub fn checkRowOps(cb: *const ComputeBackend, allocator: std.mem.Allocator, mode
         defer allocator.free(wide_values);
         reset(allocator, &narrow_values, &narrow_count);
         for (0..rows) |r| {
-            const input = try narrow.rowsView(x, r, 1, hidden);
+            const input = x_rows[r];
             const single = (try cb.bf16Linear(&.{ .input = input, .weight = p.weight, .rows = 1, .in_width = p.in_width, .out_width = p.out_width, .f32_output = p.f32_out, .softcap = p.softcap })) orelse return error.UnsupportedOperation;
             defer cb.free(single);
             narrow_values[r] = try reader.read(single, 1, p.out_width, p.f32_out);
@@ -1527,7 +1538,7 @@ pub fn checkRowOps(cb: *const ComputeBackend, allocator: std.mem.Allocator, mode
         defer allocator.free(wide_values);
         reset(allocator, &narrow_values, &narrow_count);
         for (0..rows) |r| {
-            const single = try narrow.tapConv(0, 2, try narrow.rowsView(x, r, 1, hidden), layer.attn_taps);
+            const single = try narrow.tapConv(0, 2, x_rows[r], layer.attn_taps);
             narrow_values[r] = try reader.read(single, 1, hidden, false);
             narrow_count += 1;
             // The next row reads this row's history.
@@ -1548,7 +1559,7 @@ pub fn checkRowOps(cb: *const ComputeBackend, allocator: std.mem.Allocator, mode
         defer allocator.free(wide_values);
         reset(allocator, &narrow_values, &narrow_count);
         for (0..rows) |r| {
-            const single = try narrow.experts(index, try narrow.rowsView(x, r, 1, hidden));
+            const single = try narrow.experts(index, x_rows[r]);
             narrow_values[r] = try reader.read(single, 1, hidden, false);
             narrow_count += 1;
         }
@@ -1566,7 +1577,7 @@ pub fn checkRowOps(cb: *const ComputeBackend, allocator: std.mem.Allocator, mode
         defer allocator.free(wide_values);
         reset(allocator, &narrow_values, &narrow_count);
         for (0..rows) |r| {
-            const xr = try narrow.rowsView(x, r, 1, hidden);
+            const xr = x_rows[r];
             const single = (try cb.residualSum3(&.{ .previous = xr, .a = try narrow.rowsView(y, r, 1, hidden), .b = xr, .values = hidden })) orelse return error.UnsupportedOperation;
             defer cb.free(single);
             narrow_values[r] = try reader.read(single, 1, hidden, false);
