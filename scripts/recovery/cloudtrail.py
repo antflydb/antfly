@@ -24,7 +24,9 @@ from contextlib import closing, contextmanager
 
 from .authority import inventory_call, open_pinned, pin_file
 from .aws import complete_listing
+from .aws_inventory import kms_key_in_region, s3_version_ref
 from .evidence import VerificationError, canonical_json_sha256, unique_fields
+from .object_inventory import valid_object_text
 from .transport import HYBRID_GROUPS
 
 
@@ -190,7 +192,11 @@ def verify_cloudtrail_tls(event, label, tls_policy):
 def _transfer_scope(service, writer, recovery):
     for event_id, principal in (writer, recovery):
         if not all(
-            isinstance(field, str) and field.strip() for field in (event_id, principal)
+            isinstance(field, str)
+            and field
+            and field.isprintable()
+            and field.strip() == field
+            for field in (event_id, principal)
         ):
             raise VerificationError(f"expected {service} event ID and principal")
     if writer[0] == recovery[0]:
@@ -246,8 +252,10 @@ def verify_s3_tls(
     multipart=None,
     recovery_version=None,
 ):
-    if recovery_version in ("", "null"):
-        raise VerificationError("expected a non-null S3 recovery version ID")
+    if recovery_version is not None:
+        s3_version_ref("", key, recovery_version)
+    elif not valid_object_text(key):
+        raise VerificationError("invalid S3 recovery object key")
     event_ids = _transfer_scope("S3", writer, recovery)
     if multipart is not None:
         upload_id, part_count = multipart
@@ -459,6 +467,11 @@ def _kms_lookups(audit, writer, recovery):
 def verify_kms_tls_records(records, region, key_arn, writer, recovery, tls_policy):
     """Verify the same pinned KMS pair in a lookup stream or exported logs."""
     _transfer_scope("KMS", writer, recovery)
+    if not kms_key_in_region(key_arn, region):
+        raise VerificationError(
+            "expected an immutable KMS key ARN in the selected region"
+        )
+    key_account = key_arn.split(":", 5)[4]
     expected = {
         writer[0]: ("Encrypt", writer[1]),
         recovery[0]: ("Decrypt", recovery[1]),
@@ -473,24 +486,32 @@ def verify_kms_tls_records(records, region, key_arn, writer, recovery, tls_polic
         label = f"KMS {operation} event"
         identity = event.get("userIdentity") or {}
         resources = event.get("resources") or []
+        parameters = event.get("requestParameters") or {}
+        # Antfly sends an immutable key ARN on both direct calls. A shared
+        # key may belong to another account, but its resource must agree
+        # with that ARN and no second key can participate in this operation.
         if (
             event.get("eventSource") != "kms.amazonaws.com"
             or event.get("eventName") != operation
             or event.get("awsRegion") != region
             or event.get("eventType") != "AwsApiCall"
+            or event.get("eventCategory", "Management") != "Management"
             or "errorCode" in event
             or "errorMessage" in event
             or identity.get("arn") != principal
             or "invokedBy" in identity
             or not isinstance(resources, list)
-            or not all(isinstance(resource, dict) for resource in resources)
-            or not any(resource.get("ARN") == key_arn for resource in resources)
+            or len(resources) != 1
+            or not isinstance(resources[0], dict)
+            or resources[0].get("ARN") != key_arn
+            or resources[0].get("accountId", key_account) != key_account
+            or resources[0].get("type", "AWS::KMS::Key") != "AWS::KMS::Key"
+            or parameters.get("keyId", key_arn) != key_arn
         ):
             raise VerificationError(
                 f"{label} differs from the expected direct KMS call"
             )
 
-        parameters = event.get("requestParameters") or {}
         context = parameters.get("encryptionContext") or {}
         binding = (
             context.get("antfly-envelope-v1") if isinstance(context, dict) else None

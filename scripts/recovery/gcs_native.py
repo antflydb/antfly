@@ -24,7 +24,9 @@ from .retirement_targets import KMS_KEY, NUMBER
 
 from .authority import pin_file, read_verified_document
 from .evidence import timestamp
+from .gcs_inventory import valid_bucket_revision
 from .key_dependency import BACKUP_FORMATS
+from .object_inventory import valid_object_text
 from .native import (
     audited_stages,
     generation_digest,
@@ -79,7 +81,7 @@ def layout(plan):
     require(NUMBER.fullmatch(plan["project_number"]))
     require(re.fullmatch("[a-z0-9][a-z0-9._-]*[a-z0-9]", plan["bucket"]))
     require(
-        isinstance(plan["backup_id"], str)
+        valid_object_text(plan["backup_id"])
         and plan["backup_id"].strip()
         and "\n" not in plan["backup_id"]
     )
@@ -89,8 +91,8 @@ def layout(plan):
     require(isinstance(plan["objects"], dict) and plan["objects"])
     for name, pin in plan["objects"].items():
         require(
-            "\\" not in name
-            and "\0" not in name
+            valid_object_text(name)
+            and "\\" not in name
             and all(part not in ("", ".", "..") for part in name.split("/"))
         )
         validate_pin(pin)
@@ -104,6 +106,7 @@ def layout(plan):
 
 def copy_summary(plan, created, metageneration):
     """Receipt fields independently reproducible from the inventory and bucket audit."""
+    require(valid_bucket_revision(created, metageneration))
     pins = [*plan["objects"].values(), plan["zip"]]
     return {
         "native_objects": len(plan["objects"]),

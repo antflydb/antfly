@@ -242,13 +242,18 @@ def validate_s3_heads(report, identities):
         )
 
 
+def kms_key_in_region(arn, region):
+    """A multi-region KMS key still has a distinct ARN for each replica."""
+    return (
+        isinstance(arn, str)
+        and KMS_KEY_ARN.fullmatch(arn) is not None
+        and arn.split(":", 4)[3] == region
+    )
+
+
 def validate_s3_key(arn, region):
     """SSE-KMS uses the bucket's region, including for shared and multi-region keys."""
-    if (
-        not isinstance(arn, str)
-        or not KMS_KEY_ARN.fullmatch(arn)
-        or arn.split(":", 4)[3] != region
-    ):
+    if not kms_key_in_region(arn, region):
         raise VerificationError(
             "expected an immutable KMS key ARN in the S3 bucket region"
         )

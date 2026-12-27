@@ -1499,8 +1499,38 @@ class AwsEncryptionTest(unittest.TestCase):
                 ),
             ):
                 check(write, read_event, version="other")
-        with self.assertRaisesRegex(VerificationError, "non-null"):
-            check(write, pinned, version="null")
+        for version in ("null", " ", "v\0", "v\ud800"):
+            with (
+                self.subTest(version=version),
+                self.assertRaisesRegex(VerificationError, "non-null"),
+            ):
+                matching = dict(
+                    pinned,
+                    requestParameters=dict(
+                        pinned["requestParameters"], versionId=version
+                    ),
+                )
+                check(write, matching, version=version)
+        for key in ("", "object\0", "object\ud800"):
+            with (
+                self.subTest(key=key),
+                self.assertRaisesRegex(VerificationError, "object key"),
+            ):
+                verify_s3_tls(
+                    [
+                        dict(
+                            row,
+                            requestParameters=dict(row["requestParameters"], key=key),
+                        )
+                        for row in (write, read)
+                    ],
+                    "us-west-2",
+                    "backups",
+                    key,
+                    writer,
+                    recovery,
+                    "require_hybrid",
+                )
         with self.assertRaisesRegex(VerificationError, "required hybrid TLS"):
             check(write, read, policy="require_mlkem1024")
         with self.assertRaisesRegex(VerificationError, "missing CloudTrail record"):
@@ -1724,6 +1754,24 @@ class AwsEncryptionTest(unittest.TestCase):
             return result
 
         result = check(page(wrap), page(unwrap))
+        self.assertEqual(
+            check(
+                page(wrap),
+                page(
+                    dict(
+                        unwrap,
+                        eventCategory="Management",
+                        resources=[
+                            dict(
+                                ARN=key, accountId="123456789012", type="AWS::KMS::Key"
+                            )
+                        ],
+                        requestParameters=dict(unwrap["requestParameters"], keyId=key),
+                    )
+                ),
+            ),
+            result,
+        )
         self.assertEqual(result["wrap"]["key_exchange"], "SecP384r1MLKEM1024")
         self.assertEqual(result["unwrap"]["key_exchange"], "X25519MLKEM768")
         self.assertNotIn("a" * 64, json.dumps(result))
@@ -1755,6 +1803,34 @@ class AwsEncryptionTest(unittest.TestCase):
                 check(page(wrap), malformed)
         with self.assertRaisesRegex(VerificationError, "separate"):
             verify_kms_tls(Mock(), "us-west-2", key, writer, writer, "require_hybrid")
+        for invalid in ("writer-arn ", "writer\narn"):
+            audit = Mock()
+            with (
+                self.subTest(principal=invalid),
+                self.assertRaisesRegex(VerificationError, "principal"),
+            ):
+                verify_kms_tls(
+                    audit,
+                    "us-west-2",
+                    key,
+                    (writer[0], invalid),
+                    recovery,
+                    "require_hybrid",
+                )
+            audit.assert_not_called()
+        for invalid in (
+            key.replace("us-west-2", "us-east-1"),
+            key.replace(":key/", ":alias/"),
+        ):
+            audit = Mock()
+            with (
+                self.subTest(key=invalid),
+                self.assertRaisesRegex(VerificationError, "immutable"),
+            ):
+                verify_kms_tls(
+                    audit, "us-west-2", invalid, writer, recovery, "require_hybrid"
+                )
+            audit.assert_not_called()
         stronger_unwrap = dict(unwrap, tlsDetails=wrap["tlsDetails"])
         check(page(wrap), page(stronger_unwrap), policy="require_mlkem1024")
 
@@ -1881,10 +1957,16 @@ class AwsEncryptionTest(unittest.TestCase):
             replay(reverse=True)
             write_log(unrelated, wrap)
             replay()
+            other = key.replace("example", "different")
             for field, value in (
                 ("eventName", "Encrypt"),
                 ("eventSource", "s3.amazonaws.com"),
+                ("eventCategory", "Data"),
                 ("awsRegion", "us-east-1"),
+                ("resources", [{"ARN": key}, {"ARN": other}]),
+                ("resources", [{"ARN": key, "accountId": "999999999999"}]),
+                ("resources", [{"ARN": key, "type": "AWS::S3::Object"}]),
+                ("requestParameters", dict(unwrap["requestParameters"], keyId=other)),
                 ("errorCode", "AccessDenied"),
                 ("userIdentity", dict(arn=recovery[1], invokedBy="s3.amazonaws.com")),
                 ("tlsDetails", dict(tlsVersion="TLSv1.3", keyExchange="X25519")),

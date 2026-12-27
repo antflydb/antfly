@@ -245,6 +245,7 @@ from recovery.gcs_inventory import (
 )
 from recovery.gcs_inventory import (
     inventory_copies as gcs_inventory,
+    valid_bucket_revision,
 )
 from recovery.retained_bindings import (
     EMPTY_SHA256,
@@ -1358,15 +1359,17 @@ def cloud_status(mode, report, keys, ciphers, fleet):
     elif mode == GCS:
         if report["incomplete_reasons"] != []:
             raise ValueError("GCS generation coverage is incomplete")
+        completed_at = timestamp(report["completed_at"])
+        created = report.get("bucket_created_at")
         if "bucket_created_at" in report or "bucket_metageneration" in report:
-            if (
-                not isinstance(report.get("bucket_created_at"), str)
-                or not report["bucket_created_at"].strip()
-                or not GCS_NUMBER.fullmatch(report["bucket_metageneration"])
+            if not valid_bucket_revision(
+                created, report.get("bucket_metageneration"), completed_at=completed_at
             ):
                 raise ValueError("invalid GCS bucket revision")
         copies = evidence_rows(report["copies"])
-        gcs_generation_identities(copies, report["prefix"])
+        gcs_generation_identities(
+            copies, report["prefix"], created=created, completed_at=completed_at
+        )
         matched, unresolved = provider(
             [report["bucket_default_kms_key_name"]], default="bucket"
         )
@@ -2609,9 +2612,11 @@ def match_gcs_restore(pin, audit, copy, sources, now, roster=None):
                 "bucket_metageneration",
             )
         )
-        or not isinstance(report["bucket_created_at"], str)
-        or not report["bucket_created_at"]
-        or not GCS_NUMBER.fullmatch(report["bucket_metageneration"])
+        or not valid_bucket_revision(
+            report["bucket_created_at"],
+            report["bucket_metageneration"],
+            completed_at=timestamp(audit["completed_at"]),
+        )
         or report["object"] != copy["name"]
         or report["generation"] != copy["generation"]
         or report["state"] != copy["state"]

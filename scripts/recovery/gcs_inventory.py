@@ -16,7 +16,7 @@
 """GCS generation identity and retained copy inventory."""
 
 import re
-from datetime import datetime
+from datetime import UTC, datetime
 
 from .object_inventory import generation_key, valid_object_text
 from .retirement_targets import KMS_KEY, NUMBER
@@ -29,6 +29,7 @@ SCOPE = ("project_number", "bucket", "prefix")
 # Omitting customerEncryption would make customer-supplied keys indistinguishable
 # from provider-managed encryption when no Cloud KMS resource is present.
 OBJECT_ENCRYPTION_FIELDS = "kmsKeyName,customerEncryption"
+OBJECT_LIFECYCLE_FIELDS = "timeDeleted,softDeleteTime,restoreToken"
 
 
 def encryption_key(metadata, *, bucket_default=False):
@@ -44,33 +45,75 @@ def encryption_key(metadata, *, bucket_default=False):
     return key
 
 
-def _deletion_time(value):
-    # Keep the provider's full precision when comparing two observations.
+def _provider_time(value):
+    # Compare full provider precision even though datetime truncates to microseconds.
     if not isinstance(value, str) or not re.fullmatch(
         r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z",
         value,
     ):
+        return None
+    try:
+        return datetime.fromisoformat(value), value[:-1].partition(".")[2].ljust(9, "0")
+    except ValueError:
+        return None
+
+
+def _observed(instant, completed_at):
+    if instant is None:
+        return False
+    if completed_at is None:
+        return instant[0] <= datetime.now(UTC)
+    # The collector records its completion time only to the second.
+    return instant[0].replace(microsecond=0) <= completed_at
+
+
+def valid_bucket_revision(created, metageneration, *, completed_at=None):
+    """A bucket name can be reused. Pin its creation instant and metadata revision."""
+    return (
+        _observed(_provider_time(created), completed_at)
+        and isinstance(metageneration, str)
+        and NUMBER.fullmatch(metageneration) is not None
+    )
+
+
+def valid_bucket_identity(bucket, name, project_number):
+    return (
+        isinstance(bucket, dict)
+        and bucket.get("name") == name
+        and bucket.get("projectNumber") == project_number
+        and valid_bucket_revision(
+            bucket.get("timeCreated"), bucket.get("metageneration")
+        )
+    )
+
+
+def _deletion_time(value, *, created=None, completed_at=None):
+    instant = _provider_time(value)
+    if not _observed(instant, completed_at):
         raise ValueError("invalid GCS deletion time")
-    datetime.fromisoformat(value)
+    if created is not None:
+        start = _provider_time(created)
+        if start is None or instant < start:
+            raise ValueError("GCS deletion predates the bucket")
     return value
 
 
-def generation_state(item):
+def generation_state(item, *, created=None):
     """Preserve the deletion event that selected the provider's generation state."""
     if "softDeleteTime" in item:
         return {
             "state": "soft_deleted",
-            "deleted_at": _deletion_time(item["softDeleteTime"]),
+            "deleted_at": _deletion_time(item["softDeleteTime"], created=created),
         }
     if "timeDeleted" in item:
         return {
             "state": "noncurrent",
-            "deleted_at": _deletion_time(item["timeDeleted"]),
+            "deleted_at": _deletion_time(item["timeDeleted"], created=created),
         }
     return {"state": "live"}
 
 
-def identity(row):
+def identity(row, *, created=None, completed_at=None):
     state, name, generation, token = (
         row.get(field) for field in ("state", "name", "generation", "restore_token")
     )
@@ -88,17 +131,17 @@ def identity(row):
     if "deleted_at" in row:
         if state == "live":
             raise ValueError("live GCS generation has a deletion time")
-        _deletion_time(row["deleted_at"])
+        _deletion_time(row["deleted_at"], created=created, completed_at=completed_at)
     return generation_key(row)
 
 
-def generation_identities(rows, prefix):
+def generation_identities(rows, prefix, *, created=None, completed_at=None):
     if not valid_object_text(prefix, allow_empty=True):
         raise ValueError("invalid GCS inventory prefix")
     identities = set()
     live = set()
     for row in rows:
-        copy = identity(row)
+        copy = identity(row, created=created, completed_at=completed_at)
         name, _, _, state = copy
         if copy in identities or not name.startswith(prefix):
             raise ValueError("duplicate or out-of-scope retained GCS generation")

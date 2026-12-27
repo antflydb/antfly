@@ -27,11 +27,13 @@ from urllib.parse import quote
 
 from recovery.gcs_inventory import (
     OBJECT_ENCRYPTION_FIELDS,
+    OBJECT_LIFECYCLE_FIELDS,
     SCOPE,
     encryption_key,
     generation_state,
     identity,
     inventory_copies,
+    valid_bucket_identity,
 )
 from recovery.retirement_targets import (
     GCS as AUDIT,
@@ -45,8 +47,8 @@ from recovery.gcp import GoogleReader, pages
 from recovery.evidence import VerificationError, audit_timestamp
 
 COPY_FIELDS = (
-    "items(bucket,name,generation,metageneration,size,timeDeleted,softDeleteTime,"
-    f"restoreToken,{OBJECT_ENCRYPTION_FIELDS}),nextPageToken"
+    "items(bucket,name,generation,metageneration,size,"
+    f"{OBJECT_LIFECYCLE_FIELDS},{OBJECT_ENCRYPTION_FIELDS}),nextPageToken"
 )
 
 
@@ -54,12 +56,12 @@ def key_dependencies(key, retiring, *, bucket_default=False):
     return RetirementTargets(retiring).cloud(key, bucket_default=bucket_default)
 
 
-def scan_objects(get, path, inventory, targets, soft_deleted):
+def scan_objects(get, path, inventory, targets, soft_deleted, *, created):
     mode = {"softDeleted": "true"} if soft_deleted else {"versions": "true"}
     for item in pages(
         get, path, prefix=inventory["prefix"], fields=COPY_FIELDS, **mode
     ):
-        lifecycle = generation_state(item)
+        lifecycle = generation_state(item, created=created)
         if (
             item["bucket"] != inventory["bucket"]
             or (lifecycle["state"] == "soft_deleted") != soft_deleted
@@ -103,11 +105,8 @@ def audit(get, inventory, retiring, report):
 
     def read_bucket():
         bucket = get(path, bucket_params)
-        if (
-            bucket["name"] != inventory["bucket"]
-            or bucket["projectNumber"] != inventory["project_number"]
-            or not NUMBER.fullmatch(bucket["metageneration"])
-            or not bucket["timeCreated"]
+        if not valid_bucket_identity(
+            bucket, inventory["bucket"], inventory["project_number"]
         ):
             raise ValueError("GCS bucket identity differs from inventory")
         return bucket
@@ -136,11 +135,20 @@ def audit(get, inventory, retiring, report):
     report["bucket_default_kms_key_name"] = default_key
     report["bucket_default_required_retiring_keys"] = matched
     report["bucket_default_unresolved_retiring_keys"] = unresolved_default
+
+    def listing(soft_deleted):
+        return scan_objects(
+            get,
+            path + "/o",
+            inventory,
+            targets,
+            soft_deleted,
+            created=before["timeCreated"],
+        )
+
     for soft_deleted in (False, True):
         try:
-            for copy, row in scan_objects(
-                get, path + "/o", inventory, targets, soft_deleted
-            ):
+            for copy, row in listing(soft_deleted):
                 if copy in copies:
                     raise ValueError("duplicate GCS generation")
                 copies[copy] = row
@@ -165,9 +173,7 @@ def audit(get, inventory, retiring, report):
         # deadline. Consume the approved set to catch duplicates and missing
         # generations without keeping another copy of the metadata.
         for soft_deleted in (False, True):
-            for copy, row in scan_objects(
-                get, path + "/o", inventory, targets, soft_deleted
-            ):
+            for copy, row in listing(soft_deleted):
                 if copy not in expected or copies[copy] != row:
                     problems.append("generation_changed_during_audit")
                     break

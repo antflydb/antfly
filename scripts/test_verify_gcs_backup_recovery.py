@@ -45,6 +45,7 @@ def provider(monkeypatch):
         payload = b"test-ciphertext"
         generation = GENERATION
         project_number = "12345"
+        created = "2026-05-01T09:00:00Z"
         key = KEY_VERSION
         error = None
         changes = None
@@ -55,7 +56,7 @@ def provider(monkeypatch):
                 return {
                     "name": "tenant-backups",
                     "projectNumber": self.project_number,
-                    "timeCreated": "2026-05-01T09:00:00Z",
+                    "timeCreated": self.created,
                     "metageneration": "1",
                 }
             assert path == BUCKET + "/o/tenant%2Fcanary%20%23.afe"
@@ -485,13 +486,33 @@ def test_gcs_rechecks_object_after_scratch_cleanup(
     assert not list((tmp_path / "scratch").iterdir())
 
 
+@pytest.mark.parametrize("name", ["", "tenant/invalid\0", "tenant/invalid\ud800"])
+def test_unusable_object_name_stops_before_credentials(
+    tmp_path, capsys, provider, monkeypatch, name
+):
+    monkeypatch.setattr(
+        gcp, "access_token", lambda **_: pytest.fail("unexpected credential request")
+    )
+    args = arguments(
+        tmp_path,
+        provider.payload,
+        keyring(tmp_path, "transport"),
+        keyring(tmp_path, "file"),
+        object=name,
+    )
+    assert gcs.main(args) == 2
+    assert json.loads(capsys.readouterr().out)["reason"] == "invalid GCS object name"
+
+
 @pytest.mark.parametrize(
     "fault",
     [
         "generation",
         "project",
+        "bucket-created",
         "key",
         "soft-deleted",
+        "before-bucket",
         "restore-token",
         "invalid-deleted",
         "customer",
@@ -507,8 +528,12 @@ def test_invalid_gcs_media_never_reaches_archive_restore(
         provider.generation = "1746201600000001"
     elif fault == "project":
         provider.project_number = "56789"
+    elif fault == "bucket-created":
+        provider.created = "invalid"
     elif fault == "soft-deleted":
         provider.changes = {"softDeleteTime": "2026-05-03T12:00:00Z"}
+    elif fault == "before-bucket":
+        provider.changes = {"timeDeleted": "2026-05-01T08:59:59.999999999Z"}
     elif fault == "restore-token":
         provider.changes = {"restoreToken": "soft-deleted"}
     elif fault == "customer":

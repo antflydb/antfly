@@ -146,6 +146,32 @@ def run_audit(tmp_path, capsys, inventory, target):
     return status, report
 
 
+@pytest.mark.parametrize(
+    "created",
+    [True, " ", "2026-02-30T00:00:00Z", "9999-01-01T00:00:00Z", "2026-01-01"],
+)
+def test_invalid_bucket_incarnation_cannot_clear_retirement(
+    tmp_path, capsys, monkeypatch, provider, created
+):
+    inventory, _, soft, *_ = provider
+    soft[0]["kmsKeyName"] = NEXT
+    request = gcp.metadata_client("fixture", compute=False)
+
+    def get(path, params, *, timeout):
+        response = request(path, params, timeout=timeout)
+        if path == BUCKET:
+            response["timeCreated"] = created
+        return response
+
+    monkeypatch.setattr(gcp, "metadata_client", lambda token, *, compute: get)
+    status, report = run_audit(tmp_path, capsys, inventory, OLD)
+    assert status == 2 and report["status"] == "unverified"
+    assert report["incomplete_reasons"] == [
+        "GCS bucket identity differs from inventory"
+    ]
+    assert "copies" not in report
+
+
 @pytest.mark.parametrize("fault", ["credentials", "page", "replacement", "removed"])
 def test_gcs_budget_spans_adc_and_listing_pages(
     provider, tmp_path, capsys, monkeypatch, fault
@@ -197,6 +223,23 @@ def test_gcs_budget_spans_adc_and_listing_pages(
     else:
         assert budgets == [5, 4, 3, 2]
         assert [row["required_retiring_keys"] for row in report["copies"]] == [[OLD]]
+
+
+@pytest.mark.parametrize("soft_deleted", [False, True])
+def test_provider_deletion_must_belong_to_current_bucket(
+    tmp_path, capsys, provider, soft_deleted
+):
+    inventory, versions, soft, *_ = provider
+    soft[0]["kmsKeyName"] = NEXT
+    row = soft[0] if soft_deleted else versions[0]
+    field = "softDeleteTime" if soft_deleted else "timeDeleted"
+    row[field] = "2026-05-01T08:59:59.999999999Z"
+    status, report = run_audit(tmp_path, capsys, inventory, OLD)
+    assert status == 2 and report["status"] == "unverified"
+    failure = (
+        "soft_deleted_listing_failed" if soft_deleted else "version_listing_failed"
+    )
+    assert failure in report["incomplete_reasons"]
 
 
 @pytest.mark.parametrize("state", ["live", "noncurrent", "soft_deleted"])
@@ -550,6 +593,50 @@ def test_gcs_archive_recovery_checks_noncurrent_wrapping_keys(archive_plan):
     assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.CLEAR
     plan["scopes"][0]["archive_recoveries"].pop()
     assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.UNVERIFIED
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "malformed",
+        "creation_after_audit",
+        "deletion_after_audit",
+        "before_creation",
+    ],
+)
+def test_gcs_matching_receipts_must_fit_the_original_bucket_audit(archive_plan, fault):
+    plan, audit, reports, publish, now = archive_plan
+    reports[0]["archive"]["wrapping_key_id"] = "current"
+    # Replay occurs later. Even matching observations must have been
+    # possible when the provider audit finished, to the second recorded.
+    second = (now - timedelta(seconds=15)).strftime("%Y-%m-%dT%H:%M:%S")
+    later = (now - timedelta(seconds=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    audit["started_at"] = audit["completed_at"] = second + "Z"
+    created, deleted = second + ".123456789Z", second + ".123456790Z"
+    if fault == "malformed":
+        created = "not-a-timestamp"
+    elif fault == "creation_after_audit":
+        created = deleted = later
+    elif fault == "deletion_after_audit":
+        deleted = later
+    elif fault == "before_creation":
+        deleted = second + ".123456788Z"
+    for report in (audit, *reports):
+        report["bucket_created_at"] = created
+    audit["copies"][0]["deleted_at"] = reports[0]["deleted_at"] = deleted
+    path = publish()
+    result = evidence.reconcile(path, lambda: now, dependency_manifest=True)
+    if fault is None:
+        assert result["status"] == evidence.CLEAR
+    else:
+        assert result["status"] == evidence.UNVERIFIED
+        assert "dependency_manifest" not in result
+    if fault in ("malformed", "creation_after_audit"):
+        pin = dict(plan["scopes"][0]["archive_recoveries"][0])
+        pin["report"] = path.parent / pin["report"]
+        with pytest.raises(ValueError, match="GCS recovery differs"):
+            evidence.match_gcs_restore(pin, audit, audit["copies"][0], [], now)
 
 
 @pytest.mark.parametrize(

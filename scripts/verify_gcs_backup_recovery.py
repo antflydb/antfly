@@ -31,9 +31,12 @@ from recovery.drills import (
 from recovery.gcp import GoogleReader
 from recovery.gcs_inventory import (
     OBJECT_ENCRYPTION_FIELDS,
+    OBJECT_LIFECYCLE_FIELDS,
     encryption_key,
     generation_state,
+    valid_bucket_identity,
 )
+from recovery.object_inventory import valid_object_text
 from recovery.retirement_targets import KMS_KEY, NUMBER
 from recovery.evidence import audit_timestamp, bounded_recovery_chunks
 
@@ -54,6 +57,8 @@ def verify(args):
             raise VerificationError("expected positive decimal GCS identities")
     if not re.fullmatch(r"[a-z0-9][a-z0-9._-]*[a-z0-9]", args.bucket):
         raise VerificationError("invalid GCS bucket name")
+    if not valid_object_text(args.object):
+        raise VerificationError("invalid GCS object name")
     if not KMS_KEY.fullmatch(args.kms_key):
         raise VerificationError("expected a Cloud KMS key or key version resource name")
     recovery = ArchiveRecovery(args, managed=args.checks is not None)
@@ -65,13 +70,7 @@ def verify(args):
     bucket_path = "/storage/v1/b/" + quote(args.bucket, safe="")
     bucket_fields = {"fields": "name,projectNumber,timeCreated,metageneration"}
     bucket = meta(bucket_path, bucket_fields)
-    if (
-        bucket["name"] != args.bucket
-        or bucket["projectNumber"] != args.project_number
-        or not isinstance(bucket["timeCreated"], str)
-        or not bucket["timeCreated"].strip()
-        or not NUMBER.fullmatch(bucket["metageneration"])
-    ):
+    if not valid_bucket_identity(bucket, args.bucket, args.project_number):
         raise VerificationError(
             "GCS bucket identity differs from the retained inventory"
         )
@@ -81,7 +80,7 @@ def verify(args):
         **selector,
         "fields": (
             f"bucket,name,generation,metageneration,size,{OBJECT_ENCRYPTION_FIELDS},"
-            "timeDeleted,softDeleteTime,restoreToken"
+            f"{OBJECT_LIFECYCLE_FIELDS}"
         ),
     }
     obj = meta(path, metadata_query)
@@ -101,7 +100,7 @@ def verify(args):
             "GCS object identity, size or KMS key differs from inventory"
         )
 
-    lifecycle = generation_state(obj)
+    lifecycle = generation_state(obj, created=bucket["timeCreated"])
 
     def check_provider(_report):
         if (
