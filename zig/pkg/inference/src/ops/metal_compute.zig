@@ -9309,11 +9309,207 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .output_width = request.out_width,
             .softcap = request.softcap,
         };
+        const bias = if (request.bias) |t| metalTensorOf(t) orelse return null else null;
         const frame_owned = try self.beginDeviceRouteFrame();
         defer self.endDeviceRouteFrame(frame_owned) catch {};
-        try projection.encode(runtime, input, weight, &output);
+        try projection.encodeWithBias(runtime, input, weight, bias, &output);
         live = false;
         return self.takeTensor(output);
+    }
+
+    // BF16 block decoder ops (`decoder.block_bf16`).
+
+    const BlockDecoder = metal_runtime.BlockDecoderBf16;
+
+    fn blockOutput(self: *MetalCompute, runtime: *metal_runtime.RawMetalDecodeRuntime, dtype: metal_tensor_mod.DType, rows: usize, cols: usize) !MetalTensor {
+        return MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), dtype, .private, &.{ std.math.cast(i32, rows) orelse return error.InvalidShape, std.math.cast(i32, cols) orelse return error.InvalidShape });
+    }
+
+    fn weightedRowsRmsOp(ctx: *anyopaque, request: *const ops.WeightedRowsRmsRequest) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        if (request.width == 0 or request.width > 4096 or request.rows == 0) return null;
+        var planes: [4]*MetalTensor = undefined;
+        for (&planes, request.planes) |*slot, t| slot.* = metalTensorOf(t) orelse return null;
+        const gamma = metalTensorOf(request.gamma) orelse return null;
+        const bytes = @as(usize, request.rows) * request.width * 2;
+        var output = try self.blockOutput(runtime, .i16, request.rows, request.width);
+        var live = true;
+        defer if (live) self.retireTemporaryWorkspaceValue(&output);
+        const frame_owned = try self.beginDeviceRouteFrame();
+        defer self.endDeviceRouteFrame(frame_owned) catch {};
+        try BlockDecoder.encode(runtime, .weighted_four_rows_rms, &.{
+            .{ .tensor = &output, .dtype = .i16, .bytes = bytes, .write = true },
+            .{ .tensor = planes[0], .dtype = .i16, .bytes = bytes },
+            .{ .tensor = planes[1], .dtype = .i16, .bytes = bytes },
+            .{ .tensor = planes[2], .dtype = .i16, .bytes = bytes },
+            .{ .tensor = planes[3], .dtype = .i16, .bytes = bytes },
+            .{ .tensor = gamma, .dtype = .i16, .bytes = @as(usize, request.width) * 2 },
+        }, extern struct { width: u32, epsilon: f32, weights: [4]f32 }{ .width = request.width, .epsilon = request.epsilon, .weights = request.weights }, request.rows, 1, 128);
+        live = false;
+        return self.takeTensor(output);
+    }
+
+    fn residualAddRmsOp(ctx: *anyopaque, request: *const ops.ResidualAddRmsRequest) anyerror!?ops.ResidualAddRmsResult {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        if (request.width == 0 or request.width > 4096 or request.rows == 0) return null;
+        const residual = metalTensorOf(request.residual) orelse return null;
+        const update = metalTensorOf(request.update) orelse return null;
+        const gamma = metalTensorOf(request.gamma) orelse return null;
+        const bytes = @as(usize, request.rows) * request.width * 2;
+        var sum = try self.blockOutput(runtime, .i16, request.rows, request.width);
+        var sum_live = true;
+        defer if (sum_live) self.retireTemporaryWorkspaceValue(&sum);
+        var normed = try self.blockOutput(runtime, .i16, request.rows, request.width);
+        var normed_live = true;
+        defer if (normed_live) self.retireTemporaryWorkspaceValue(&normed);
+        const frame_owned = try self.beginDeviceRouteFrame();
+        defer self.endDeviceRouteFrame(frame_owned) catch {};
+        try BlockDecoder.encode(runtime, .residual_add_rms, &.{
+            .{ .tensor = residual, .dtype = .i16, .bytes = bytes },
+            .{ .tensor = update, .dtype = .i16, .bytes = bytes },
+            .{ .tensor = gamma, .dtype = .i16, .bytes = @as(usize, request.width) * 2 },
+            .{ .tensor = &sum, .dtype = .i16, .bytes = bytes, .write = true },
+            .{ .tensor = &normed, .dtype = .i16, .bytes = bytes, .write = true },
+        }, extern struct { width: u32, epsilon: f32, weights: [4]f32 }{ .width = request.width, .epsilon = request.epsilon, .weights = @splat(0) }, request.rows, 1, 128);
+        sum_live = false;
+        const sum_ct = try self.takeTensor(sum);
+        errdefer freeOp(@ptrCast(self), sum_ct);
+        normed_live = false;
+        return .{ .sum = sum_ct, .normed = try self.takeTensor(normed) };
+    }
+
+    fn headRmsRopeOp(ctx: *anyopaque, request: *const ops.HeadRmsRopeRequest) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        if (request.rows == 0 or request.heads == 0) return null;
+        const input = metalTensorOf(request.input) orelse return null;
+        const gamma = metalTensorOf(request.gamma) orelse return null;
+        const bytes = @as(usize, request.rows) * request.heads * 128 * 2;
+        var output = try self.blockOutput(runtime, .i16, request.rows, @as(usize, request.heads) * 128);
+        var live = true;
+        defer if (live) self.retireTemporaryWorkspaceValue(&output);
+        const frame_owned = try self.beginDeviceRouteFrame();
+        defer self.endDeviceRouteFrame(frame_owned) catch {};
+        try BlockDecoder.encode(runtime, .head_rms_neox_rope_d128, &.{
+            .{ .tensor = input, .dtype = .i16, .bytes = bytes },
+            .{ .tensor = gamma, .dtype = .i16, .bytes = 128 * 2 },
+            .{ .tensor = &output, .dtype = .i16, .bytes = bytes, .write = true },
+        }, extern struct { heads: u32, start: u32, theta: f32, epsilon: f32 }{ .heads = request.heads, .start = request.start, .theta = request.theta, .epsilon = request.epsilon }, request.rows, request.heads, 64);
+        live = false;
+        return self.takeTensor(output);
+    }
+
+    fn swigluBf16Op(ctx: *anyopaque, request: *const ops.SwigluBf16Request) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        if (request.values == 0) return null;
+        const gate = metalTensorOf(request.gate) orelse return null;
+        const up = metalTensorOf(request.up) orelse return null;
+        const bytes = @as(usize, request.values) * 2;
+        var output = try self.blockOutput(runtime, .i16, 1, request.values);
+        var live = true;
+        defer if (live) self.retireTemporaryWorkspaceValue(&output);
+        const frame_owned = try self.beginDeviceRouteFrame();
+        defer self.endDeviceRouteFrame(frame_owned) catch {};
+        try BlockDecoder.encode(runtime, .swiglu_separate, &.{
+            .{ .tensor = gate, .dtype = .i16, .bytes = bytes },
+            .{ .tensor = up, .dtype = .i16, .bytes = bytes },
+            .{ .tensor = &output, .dtype = .i16, .bytes = bytes, .write = true },
+        }, request.values, (request.values + 255) / 256, 1, 256);
+        live = false;
+        return self.takeTensor(output);
+    }
+
+    fn blockGqaAttentionOp(ctx: *anyopaque, request: *const ops.BlockGqaAttentionRequest) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        if (request.rows == 0 or request.key_count == 0 or request.kv_heads == 0 or request.q_heads % request.kv_heads != 0) return null;
+        const query = metalTensorOf(request.query) orelse return null;
+        const keys = metalTensorOf(request.keys) orelse return null;
+        const values = metalTensorOf(request.values) orelse return null;
+        const q_bytes = @as(usize, request.rows) * request.q_heads * 128 * 2;
+        const kv_bytes = @as(usize, request.key_count) * request.kv_heads * 128 * 2;
+        var output = try self.blockOutput(runtime, .i16, request.rows, @as(usize, request.q_heads) * 128);
+        var live = true;
+        defer if (live) self.retireTemporaryWorkspaceValue(&output);
+        const frame_owned = try self.beginDeviceRouteFrame();
+        defer self.endDeviceRouteFrame(frame_owned) catch {};
+        try BlockDecoder.encode(runtime, .bshd_block_gqa_d128, &.{
+            .{ .tensor = query, .dtype = .i16, .bytes = q_bytes },
+            .{ .tensor = keys, .dtype = .i16, .bytes = kv_bytes },
+            .{ .tensor = values, .dtype = .i16, .bytes = kv_bytes },
+            .{ .tensor = &output, .dtype = .i16, .bytes = q_bytes, .write = true },
+        }, extern struct { q_heads: u32, kv_heads: u32, key_count: u32, scale: f32 }{ .q_heads = request.q_heads, .kv_heads = request.kv_heads, .key_count = request.key_count, .scale = 0.08838834764831845 }, request.rows, request.q_heads, 128);
+        live = false;
+        return self.takeTensor(output);
+    }
+
+    fn lowRankRecurrentGateOp(ctx: *anyopaque, request: *const ops.LowRankRecurrentGateRequest) anyerror!?ops.LowRankRecurrentGateResult {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        if (request.rank == 0) return null;
+        const state = metalTensorOf(request.state) orelse return null;
+        const raw = metalTensorOf(request.raw) orelse return null;
+        const bytes = @as(usize, request.rank) * 2;
+        var next = try self.blockOutput(runtime, .i16, 1, request.rank);
+        var next_live = true;
+        defer if (next_live) self.retireTemporaryWorkspaceValue(&next);
+        var latent = try self.blockOutput(runtime, .i16, 1, request.rank);
+        var latent_live = true;
+        defer if (latent_live) self.retireTemporaryWorkspaceValue(&latent);
+        const frame_owned = try self.beginDeviceRouteFrame();
+        defer self.endDeviceRouteFrame(frame_owned) catch {};
+        try BlockDecoder.encode(runtime, .low_rank_recurrent_gate, &.{
+            .{ .tensor = state, .dtype = .i16, .bytes = bytes },
+            .{ .tensor = raw, .dtype = .f32, .bytes = @as(usize, request.rank) * 12 },
+            .{ .tensor = &next, .dtype = .i16, .bytes = bytes, .write = true },
+            .{ .tensor = &latent, .dtype = .i16, .bytes = bytes, .write = true },
+        }, request.rank, (request.rank + 255) / 256, 1, 256);
+        next_live = false;
+        const next_ct = try self.takeTensor(next);
+        errdefer freeOp(@ptrCast(self), next_ct);
+        latent_live = false;
+        return .{ .state = next_ct, .latent = try self.takeTensor(latent) };
+    }
+
+    fn indexedRowGatherOp(ctx: *anyopaque, request: *const ops.IndexedRowGatherRequest) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        if (request.width == 0 or request.row_count == 0) return null;
+        const table = metalTensorOf(request.table) orelse return null;
+        const index = metalTensorOf(request.index) orelse return null;
+        var output = try self.blockOutput(runtime, .i16, 1, request.width);
+        var live = true;
+        defer if (live) self.retireTemporaryWorkspaceValue(&output);
+        const frame_owned = try self.beginDeviceRouteFrame();
+        defer self.endDeviceRouteFrame(frame_owned) catch {};
+        try BlockDecoder.encode(runtime, .gather_indexed_row, &.{
+            .{ .tensor = table, .dtype = .i16, .bytes = @as(usize, request.row_count) * request.width * 2 },
+            .{ .tensor = index, .dtype = .f32, .bytes = (@as(usize, request.index_element) + 1) * 4 },
+            .{ .tensor = &output, .dtype = .i16, .bytes = @as(usize, request.width) * 2, .write = true },
+        }, extern struct { row_count: u32, width: u32, index_element: u32 }{ .row_count = request.row_count, .width = request.width, .index_element = request.index_element }, (request.width + 255) / 256, 1, 256);
+        live = false;
+        return self.takeTensor(output);
+    }
+
+    fn softcappedSumArgmaxOp(ctx: *anyopaque, request: *const ops.SoftcappedSumArgmaxRequest) anyerror!bool {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return false;
+        if (request.count == 0 or !(request.cap > 0)) return false;
+        const base = metalTensorOf(request.base) orelse return false;
+        const bias = metalTensorOf(request.bias) orelse return false;
+        const destination = metalTensorOf(request.destination) orelse return false;
+        const bytes = @as(usize, request.count) * 2;
+        const frame_owned = try self.beginDeviceRouteFrame();
+        defer self.endDeviceRouteFrame(frame_owned) catch {};
+        try BlockDecoder.encode(runtime, .softcapped_sum_argmax, &.{
+            .{ .tensor = base, .dtype = .i16, .bytes = bytes },
+            .{ .tensor = bias, .dtype = .i16, .bytes = bytes },
+            .{ .tensor = destination, .dtype = .f32, .bytes = (@as(usize, request.destination_index) + 1) * 4, .write = true },
+        }, extern struct { count: u32, cap: f32, destination: u32 }{ .count = request.count, .cap = request.cap, .destination = request.destination_index }, 1, 1, 512);
+        return true;
     }
 
     fn pagedRelativeAttentionOp(ctx: *anyopaque, request: *const ops.PagedRelativeAttentionRequest) anyerror!?ops.PagedRelativeAttentionResult {
@@ -43047,6 +43243,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.moeRoutedExperts = moeRoutedExpertsOp;
         vt.residualDepthMix = residualDepthMixOp;
         vt.residualSum3 = residualSum3Op;
+        vt.weightedRowsRms = weightedRowsRmsOp;
+        vt.residualAddRms = residualAddRmsOp;
+        vt.headRmsRope = headRmsRopeOp;
+        vt.swigluBf16 = swigluBf16Op;
+        vt.blockGqaAttention = blockGqaAttentionOp;
+        vt.lowRankRecurrentGate = lowRankRecurrentGateOp;
+        vt.indexedRowGather = indexedRowGatherOp;
+        vt.softcappedSumArgmax = softcappedSumArgmaxOp;
         vt.causalTapConv = causalTapConvOp;
         vt.gatedResidual = gatedResidualOp;
         vt.logScaledHeadNorm = logScaledHeadNormOp;

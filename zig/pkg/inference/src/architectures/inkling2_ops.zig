@@ -54,6 +54,10 @@ const visit_count = checkpoint.visit_count;
 const block_slots = checkpoint.residual_slots;
 const page_tokens = 16;
 
+/// The most input rows one `stepRows` call takes: a DSpark block (its anchor
+/// and seven proposals).
+pub const max_step_rows = 8;
+
 /// BF16 bytes as an `[rows, cols]` device tensor (`i16` elements).
 fn uploadBf16(cb: *const ComputeBackend, bytes: []const u8, rows: usize, cols: usize) !CT {
     if (bytes.len != rows * cols * 2) return error.InvalidInkling2Weight;
@@ -356,9 +360,21 @@ pub const Sequence = struct {
     /// Per visit: key, value (`[3, kv_width]`), attention and expert
     /// outputs (`[3, hidden]`); the last three inputs of each stencil.
     histories: [visit_count][4]CT,
+    /// The residual stack, prelude and bank of the step in flight, laid out
+    /// slot-major for the step's own row count (`[slots, rows, hidden]`):
+    /// every step rebuilds them from its embedding, so a step of fewer rows
+    /// reads the leading part of the same storage.
     stack: CT,
     prelude: CT,
     bank: CT,
+    /// The most input rows one step may append (`stepRows`).
+    max_rows: u32 = 1,
+    /// Sequences of several rows a step: per visit and stencil, two
+    /// alternating `[3 + max_rows, channels]` windows of the previous history
+    /// and the step's inputs. A partially committed step's histories are
+    /// views of the side it wrote, so the next step writes the other side.
+    windows: [2][visit_count][4]?CT = @splat(@splat(@splat(null))),
+    window_side: u1 = 0,
     /// Each group's device page table and the ids it holds: a table is
     /// uploaded again only when a page opens, not every step (an upload
     /// synchronizes the stream on CUDA).
@@ -366,11 +382,18 @@ pub const Sequence = struct {
     page_ids: [2]std.ArrayList(i32) = .{ .empty, .empty },
 
     pub fn init(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, max_tokens: u32) !Sequence {
+        return initRows(cb, allocator, model, max_tokens, 1);
+    }
+
+    /// A sequence whose steps may append up to `max_rows` input rows at once
+    /// (`stepRows`), for speculative verification.
+    pub fn initRows(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, max_tokens: u32, max_rows: u32) !Sequence {
+        if (max_rows == 0 or max_rows > max_step_rows) return error.InvalidInkling2Context;
         const text = model.text;
         const hidden: usize = text.hidden_size;
         const kv_width: usize = @as(usize, text.num_key_value_heads) * text.head_dim;
         const config: kv.BankConfig = .{
-            .layout = .{ .page_tokens = page_tokens, .window_tokens = text.sliding_window_size, .max_tokens = max_tokens, .max_append_tokens = 1 },
+            .layout = .{ .page_tokens = page_tokens, .window_tokens = text.sliding_window_size, .max_tokens = max_tokens, .max_append_tokens = max_rows },
             .full_slots = checkpoint.full_slot_count,
             .sliding_slots = checkpoint.sliding_slot_count,
             .kv_heads = text.num_key_value_heads,
@@ -379,6 +402,7 @@ pub const Sequence = struct {
         var self: Sequence = undefined;
         self.allocator = allocator;
         self.config = config;
+        self.max_rows = max_rows;
         self.pools = try allocator.create([2]storage.KvStorage);
         errdefer allocator.destroy(self.pools);
         for (self.pools, [_]Group{ .full, .sliding }, 0..) |*pool, group, built| {
@@ -415,11 +439,18 @@ pub const Sequence = struct {
             history.* = try zerosBf16(cb, allocator, 3, cols);
             try made.append(allocator, history.*);
         };
-        self.stack = try zerosBf16(cb, allocator, block_slots, hidden);
+        self.stack = try zerosBf16(cb, allocator, block_slots * @as(usize, max_rows), hidden);
         try made.append(allocator, self.stack);
-        self.prelude = try zerosBf16(cb, allocator, 1, hidden);
+        self.prelude = try zerosBf16(cb, allocator, max_rows, hidden);
         try made.append(allocator, self.prelude);
-        self.bank = try zerosBf16(cb, allocator, 2, hidden);
+        self.bank = try zerosBf16(cb, allocator, 2 * @as(usize, max_rows), hidden);
+        try made.append(allocator, self.bank);
+        self.windows = @splat(@splat(@splat(null)));
+        self.window_side = 0;
+        if (max_rows > 1) for (&self.windows) |*side| for (side) |*kinds| for (kinds, [_]usize{ kv_width, kv_width, hidden, hidden }) |*window, cols| {
+            window.* = try zerosBf16(cb, allocator, 3 + @as(usize, max_rows), cols);
+            try made.append(allocator, window.*.?);
+        };
         self.page_tables = .{ null, null };
         self.page_ids = .{ .empty, .empty };
         made.clearRetainingCapacity();
@@ -433,6 +464,7 @@ pub const Sequence = struct {
         }
         for (self.histories) |kinds| for (kinds) |history| cb.free(history);
         for ([_]CT{ self.stack, self.prelude, self.bank }) |t| cb.free(t);
+        for (self.windows) |side| for (side) |kinds| for (kinds) |maybe| if (maybe) |t| cb.free(t);
         for (&self.page_tables, &self.page_ids) |table, *ids| {
             if (table) |t| cb.free(t);
             ids.deinit(self.allocator);
@@ -447,6 +479,14 @@ pub const Sequence = struct {
         return self.pages.committed_tokens;
     }
 };
+
+/// Steps of several rows attend one row at a time, each row the call a
+/// one-row step at its position makes, unless
+/// `ANTFLY_INKLING2_VERIFY_ATTENTION=rows` asks for one call over all rows.
+fn attentionRowByRow() bool {
+    const chosen = @import("antfly_platform").env.getenv("ANTFLY_INKLING2_VERIFY_ATTENTION") orelse return true;
+    return !std.mem.eql(u8, chosen, "rows");
+}
 
 /// Temporaries of one step, freed together.
 const Step = struct {
@@ -465,9 +505,21 @@ const Step = struct {
     seq: *Sequence,
     append: *kv.Append,
     position: u32,
+    /// Input rows of this step (one token each).
+    rows: u32 = 1,
     temps: std.ArrayList(CT) = .empty,
     /// The step's next histories, adopted when it commits.
     next: [visit_count][4]?CT = @splat(@splat(null)),
+    /// Steps of several rows only: each stencil's previous history followed
+    /// by this step's input rows (`[3 + rows, channels]`, the sequence's
+    /// window storage), so a commit of a prefix of the rows takes its
+    /// history from rows `k .. k + 3`.
+    windows: [visit_count][4]?CT = @splat(@splat(null)),
+    /// Where the step copies the DSpark target features of its rows: the
+    /// open residual block at each tap visit, then the final normalized
+    /// hidden state (`[max_rows, hidden]` BF16 each).
+    features: ?*const Features = null,
+    tap: usize = 0,
     page_ids: [2]?CT = .{ null, null },
     depth: usize = 0,
     prelude_depth: usize = 0,
@@ -510,8 +562,29 @@ const Step = struct {
         return self.need(try self.cb.elementView(&.{ .tensor = tensor, .first = index * cols, .rows = 1, .cols = cols }));
     }
 
+    fn rowsView(self: *Step, tensor: CT, first_row: usize, count: u32, cols: u32) !CT {
+        return self.need(try self.cb.elementView(&.{ .tensor = tensor, .first = first_row * cols, .rows = count, .cols = cols }));
+    }
+
+    /// Slot `index` of the residual stack: the step's rows of that block.
     fn block(self: *Step, index: usize) !CT {
-        return self.row(self.seq.stack, index, self.hidden());
+        if (self.rows == 1) return self.row(self.seq.stack, index, self.hidden());
+        return self.rowsView(self.seq.stack, index * self.rows, self.rows, self.hidden());
+    }
+
+    /// The `[slots, rows, hidden]` stack a depth mix reads.
+    fn stackBlocks(self: *Step) !CT {
+        if (self.rows == 1) return self.seq.stack;
+        return self.rowsView(self.seq.stack, 0, block_slots * self.rows, self.hidden());
+    }
+
+    fn bankBlock(self: *Step, index: usize) !CT {
+        return self.rowsView(self.seq.bank, index * self.rows, self.rows, self.hidden());
+    }
+
+    fn copyRowsOf(self: *Step, dst: CT, dst_row: usize, src: CT, src_row: usize, rows: usize, width: usize) !void {
+        if (!try self.cb.copyElements(&.{ .dst = dst, .dst_first = dst_row * width, .src = src, .src_first = src_row * width, .count = rows * width }))
+            return error.UnsupportedOperation;
     }
 
     fn copyRows(self: *Step, dst: CT, dst_row: usize, src: CT, src_row: usize, rows: usize) !void {
@@ -523,12 +596,12 @@ const Step = struct {
     fn mix(self: *Step, last: CT, addend: ?CT, sources: usize, query: CT, gamma: ?CT) !CT {
         const text = self.model.text;
         return self.need(try self.cb.residualDepthMix(&.{
-            .blocks = if (sources > 1) self.seq.stack else null,
+            .blocks = if (sources > 1) try self.stackBlocks() else null,
             .last = last,
             .addend = addend,
             .query = query,
             .sources = @intCast(sources),
-            .rows = 1,
+            .rows = self.rows,
             .width = self.hidden(),
             .epsilon = 1e-6,
             .gamma = gamma,
@@ -555,12 +628,12 @@ const Step = struct {
             const table = if (keyed) self.model.cross_kv_queries else self.model.cross_queries;
             const loop = self.model.text.loop_config;
             const mixed = try self.cb.residualDepthMix(&.{
-                .blocks = try self.row(self.seq.bank, 0, width),
-                .last = try self.row(self.seq.bank, 1, width),
+                .blocks = try self.bankBlock(0),
+                .last = try self.bankBlock(1),
                 .query = table,
                 .query_count = 2 * @as(u32, loop.core_end - loop.core_start),
                 .sources = 2,
-                .rows = 1,
+                .rows = self.rows,
                 .width = width,
                 .epsilon = self.model.text.rms_norm_eps,
             }) orelse {
@@ -569,7 +642,9 @@ const Step = struct {
             };
             slot.* = mixed;
         }
-        return try self.row(slot.*.?, 2 * (layer - self.model.text.loop_config.core_start) + lane, width);
+        const query_index = 2 * (layer - self.model.text.loop_config.core_start) + lane;
+        if (self.rows == 1) return try self.row(slot.*.?, query_index, width);
+        return try self.rowsView(slot.*.?, query_index * self.rows, self.rows, width);
     }
 
     /// The controller blend of a later pass: `destination` (the F32 stack
@@ -579,14 +654,14 @@ const Step = struct {
         const weights_for = layer.controllers[@backingInt(stream)] orelse return error.InvalidInkling2Layer;
         return self.need(try self.cb.gatedResidual(&.{
             .destination = destination,
-            .bank_first = try self.row(self.seq.bank, 0, self.hidden()),
-            .bank_second = try self.row(self.seq.bank, 1, self.hidden()),
+            .bank_first = if (self.rows == 1) try self.row(self.seq.bank, 0, self.hidden()) else try self.bankBlock(0),
+            .bank_second = if (self.rows == 1) try self.row(self.seq.bank, 1, self.hidden()) else try self.bankBlock(1),
             .query = try self.controllerQuery(layer_index, stream),
             .message = try self.bankMessage(layer_index, stream),
             .down = weights_for.down,
             .gates = weights_for.gates,
             .gamma = gamma,
-            .rows = 1,
+            .rows = self.rows,
             .width = self.hidden(),
             .rank = self.model.text.loop_config.gate_rank,
             .epsilon = self.model.text.rms_norm_eps,
@@ -596,6 +671,20 @@ const Step = struct {
     /// One projection of `input` by a stack of matrices; `parts[i]` views
     /// the `widths[i]` outputs of the i-th, or stays null at width zero.
     fn project(self: *Step, input: CT, weight: CT, in_width: u32, widths: []const u32, parts: []?CT) !void {
+        if (self.rows > 1) {
+            // Output columns of a stacked projection are not contiguous
+            // across rows, so each part projects on its own rows of the
+            // stacked weight. Every output is the same dot product either
+            // way.
+            var first_row: usize = 0;
+            for (parts, widths) |*part, cols| {
+                if (cols == 0) continue;
+                const rows_of = try self.rowsView(weight, first_row, cols, in_width);
+                part.* = try self.linear(input, rows_of, in_width, cols, false);
+                first_row += cols;
+            }
+            return;
+        }
         var total: u32 = 0;
         for (widths) |cols| total += cols;
         const projected = try self.linear(input, weight, in_width, total, false);
@@ -608,7 +697,7 @@ const Step = struct {
     }
 
     fn linear(self: *Step, input: CT, weight: CT, in_width: u32, out_width: u32, f32_output: bool) !CT {
-        return self.need(try self.cb.bf16Linear(&.{ .input = input, .weight = weight, .rows = 1, .in_width = in_width, .out_width = out_width, .f32_output = f32_output }));
+        return self.need(try self.cb.bf16Linear(&.{ .input = input, .weight = weight, .rows = self.rows, .in_width = in_width, .out_width = out_width, .f32_output = f32_output }));
     }
 
     /// `seq.histories[ordinal][kind]`'s plan identity: a fresh tensor every
@@ -641,12 +730,25 @@ const Step = struct {
         self.next[ordinal][kind] = tensor;
     }
 
+    /// Steps of several rows keep `[history; input]` so a partial commit can
+    /// take its next history from any prefix of the rows.
+    fn keepWindow(self: *Step, ordinal: usize, kind: usize, input: CT, cols: u32) !void {
+        if (self.rows == 1) return;
+        const window = self.seq.windows[self.seq.window_side][ordinal][kind] orelse return error.InvalidInkling2Context;
+        const history_rows = self.seq.histories[ordinal][kind];
+        if (!try self.cb.copyElements(&.{ .dst = window, .dst_first = 0, .src = history_rows, .src_first = 0, .count = 3 * @as(usize, cols) }) or
+            !try self.cb.copyElements(&.{ .dst = window, .dst_first = 3 * @as(usize, cols), .src = input, .src_first = 0, .count = @as(usize, self.rows) * cols }))
+            return error.UnsupportedOperation;
+        self.windows[ordinal][kind] = window;
+    }
+
     fn tapConv(self: *Step, ordinal: usize, kind: usize, input: CT, weight: CT) !CT {
+        try self.keepWindow(ordinal, kind, input, self.hidden());
         const result = (try self.cb.causalTapConv(&.{
             .input = input,
             .weight = weight,
             .history = try self.adoptedHistory(ordinal, kind, self.seq.histories[ordinal][kind]),
-            .rows = 1,
+            .rows = self.rows,
             .channels = self.hidden(),
             .head_size = self.hidden(),
             .valid_history = @min(3, self.position),
@@ -696,16 +798,25 @@ const Step = struct {
             .none => {},
             .save => {
                 self.prelude_depth = self.depth;
-                try self.copyRows(self.seq.prelude, 0, self.seq.stack, self.depth, 1);
+                try self.copyRows(self.seq.prelude, 0, self.seq.stack, self.depth * self.rows, self.rows);
             },
             .restore => {
                 if (self.depth != self.prelude_depth + 2) return error.InvalidResidualSchedule;
-                try self.copyRows(self.seq.bank, 0, self.seq.stack, self.prelude_depth + 1, 2);
+                try self.copyRows(self.seq.bank, 0, self.seq.stack, (self.prelude_depth + 1) * self.rows, 2 * self.rows);
                 self.releaseBankMessages();
                 self.depth = self.prelude_depth;
-                try self.copyRows(self.seq.stack, self.depth, self.seq.prelude, 0, 1);
+                try self.copyRows(self.seq.stack, self.depth * self.rows, self.seq.prelude, 0, self.rows);
             },
         }
+    }
+
+    /// Copy the open residual block into the next DSpark target feature
+    /// plane when this visit is one of the drafter's taps.
+    fn captureTap(self: *Step, ordinal: usize) !void {
+        const features = self.features orelse return;
+        if (self.tap >= features.taps.len or ordinal != features.taps[self.tap]) return;
+        try self.copyRows(features.planes[self.tap], 0, self.seq.stack, self.depth * self.rows, self.rows);
+        self.tap += 1;
     }
 
     fn attention(self: *Step, visit: checkpoint.Visit, ordinal: usize) !CT {
@@ -725,7 +836,9 @@ const Step = struct {
             }
             const gamma = layer.norms[channel].?;
             if (index == 0) {
-                input.* = try self.need(try self.cb.indexedRowRms(&.{ .table = self.seq.stack, .gamma = gamma, .ids = &.{@intCast(self.depth)}, .table_rows = block_slots, .width = hidden_width, .epsilon = text.rms_norm_eps }));
+                var ids: [max_step_rows]u32 = undefined;
+                for (ids[0..self.rows], 0..) |*id, r| id.* = @intCast(self.depth * self.rows + r);
+                input.* = try self.need(try self.cb.indexedRowRms(&.{ .table = self.seq.stack, .gamma = gamma, .ids = ids[0..self.rows], .table_rows = block_slots * self.seq.max_rows, .width = hidden_width, .epsilon = text.rms_norm_eps }));
                 continue;
             }
             const query = layer.attn_query[if (layer.local) 0 else channel] orelse return error.InvalidInkling2Layer;
@@ -764,14 +877,17 @@ const Step = struct {
         const v = parts[6].?;
         const v_dynamic = parts[7];
         const log_floor: u32 = if (layer.local) 0 else text.log_scaling_n_floor;
-        const q_norm = try self.need(try self.cb.logScaledHeadNorm(&.{ .input = q, .gamma = layer.q_scale, .rows = 1, .heads = heads, .dim = text.head_dim, .position = self.position, .log_floor = log_floor, .log_alpha = text.log_scaling_alpha, .clip = text.qk_l2_clip_threshold, .epsilon = text.rms_norm_eps }));
-        const r_norm = try self.need(try self.cb.logScaledHeadNorm(&.{ .input = r, .gamma = layer.r_scale, .rows = 1, .heads = heads, .dim = text.d_rel, .position = self.position, .log_floor = log_floor, .log_alpha = text.log_scaling_alpha, .clip = text.rel_l2_clip_threshold, .epsilon = text.rms_norm_eps }));
-        const r_heads = try self.need(try self.cb.elementView(&.{ .tensor = r_norm, .first = 0, .rows = heads, .cols = text.d_rel }));
-        const relative = try self.need(try self.cb.bf16Linear(&.{ .input = r_heads, .weight = layer.relative_basis, .rows = heads, .in_width = text.d_rel, .out_width = text.rel_extent }));
+        const q_norm = try self.need(try self.cb.logScaledHeadNorm(&.{ .input = q, .gamma = layer.q_scale, .rows = self.rows, .heads = heads, .dim = text.head_dim, .position = self.position, .log_floor = log_floor, .log_alpha = text.log_scaling_alpha, .clip = text.qk_l2_clip_threshold, .epsilon = text.rms_norm_eps }));
+        const r_norm = try self.need(try self.cb.logScaledHeadNorm(&.{ .input = r, .gamma = layer.r_scale, .rows = self.rows, .heads = heads, .dim = text.d_rel, .position = self.position, .log_floor = log_floor, .log_alpha = text.log_scaling_alpha, .clip = text.rel_l2_clip_threshold, .epsilon = text.rms_norm_eps }));
+        const r_heads = try self.need(try self.cb.elementView(&.{ .tensor = r_norm, .first = 0, .rows = heads * self.rows, .cols = text.d_rel }));
+        const relative = try self.need(try self.cb.bf16Linear(&.{ .input = r_heads, .weight = layer.relative_basis, .rows = heads * self.rows, .in_width = text.d_rel, .out_width = text.rel_extent }));
 
         const group_index: usize = @intFromBool(visit.group == .sliding);
         const pair = self.seq.planes[group_index][visit.slot];
-        const result = (try self.cb.pagedRelativeAttention(&.{
+        try self.keepWindow(ordinal, 0, k, kv_width);
+        try self.keepWindow(ordinal, 1, v, kv_width);
+        const range = try self.append.stagedRange(visit.group);
+        var request: ops.PagedRelativeAttentionRequest = .{
             .query = q_norm,
             .relative = relative,
             .sinks = sink,
@@ -787,9 +903,9 @@ const Step = struct {
             .key_pages = pair[0],
             .value_pages = pair[1],
             .page_ids = try self.adoptedPageIds(group_index),
-            .range = try self.append.stagedRange(visit.group),
+            .range = range,
             .attention = .{
-                .rows = 1,
+                .rows = self.rows,
                 .start = self.position,
                 .q_heads = heads,
                 .kv_heads = text.num_key_value_heads,
@@ -800,10 +916,42 @@ const Step = struct {
             .conv_output_scale = if (layer.local) 1.0 / @sqrt(@as(f32, 5.0)) else 1.0 / 3.0,
             .key_clip = text.qk_l2_clip_threshold,
             .epsilon = text.rms_norm_eps,
-        })) orelse return error.UnsupportedOperation;
-        const heads_out = try self.keep(result.output);
-        self.adopt(ordinal, 0, result.next_key_history);
-        self.adopt(ordinal, 1, result.next_value_history);
+        };
+        if (self.rows == 1 or !attentionRowByRow()) {
+            const result = (try self.cb.pagedRelativeAttention(&request)) orelse return error.UnsupportedOperation;
+            const heads_out = try self.keep(result.output);
+            self.adopt(ordinal, 0, result.next_key_history);
+            self.adopt(ordinal, 1, result.next_value_history);
+            return self.linear(heads_out, layer.out, q_width, hidden_width, false);
+        }
+        // One attention call per row, each the call a one-row decode step at
+        // that position would make: the K/V stencil carries its history from
+        // row to row and each row sees keys through its own position.
+        const heads_out = try self.need(try zerosBf16(self.raw_cb, self.allocator, self.rows, q_width));
+        for (0..self.rows) |row_index| {
+            var one = request;
+            one.query = try self.rowsView(q_norm, row_index, 1, q_width);
+            one.relative = try self.rowsView(relative, row_index * heads, heads, text.rel_extent);
+            one.sinks = try self.rowsView(sink, row_index, 1, heads);
+            one.gates = try self.rowsView(gate, row_index, 1, q_width);
+            one.key = try self.rowsView(k, row_index, 1, kv_width);
+            one.value = try self.rowsView(v, row_index, 1, kv_width);
+            if (k_dynamic) |t| one.key_dynamic_taps = try self.rowsView(t, row_index, 1, dynamic_width);
+            if (v_dynamic) |t| one.value_dynamic_taps = try self.rowsView(t, row_index, 1, dynamic_width);
+            if (row_index != 0) {
+                one.key_history = self.next[ordinal][0];
+                one.value_history = self.next[ordinal][1];
+            }
+            one.range.visible_end = self.position + row_index + 1;
+            one.range.page_count = (one.range.visible_end - 1) / page_tokens + 1 - one.range.first_page;
+            one.attention.rows = 1;
+            one.attention.start = @intCast(self.position + row_index);
+            const result = (try self.cb.pagedRelativeAttention(&one)) orelse return error.UnsupportedOperation;
+            defer self.cb.free(result.output);
+            self.adopt(ordinal, 0, result.next_key_history);
+            self.adopt(ordinal, 1, result.next_value_history);
+            try self.copyRowsOf(heads_out, row_index, result.output, 0, 1, q_width);
+        }
         return self.linear(heads_out, layer.out, q_width, hidden_width, false);
     }
 
@@ -814,7 +962,7 @@ const Step = struct {
         const routes = (try self.cb.moeSelectRoutesTensor(&.{
             .layer_index = index,
             .router_logits = logits,
-            .total = 1,
+            .total = self.rows,
             .num_experts = text.n_routed_experts,
             .top_k = text.num_experts_per_tok,
             .scoring = .biased_sigmoid,
@@ -832,7 +980,7 @@ const Step = struct {
             .w3 = layer.gate_up.values,
             .w2 = layer.down.values,
             .expert_scale = null,
-            .total = 1,
+            .total = self.rows,
             .hidden_size = text.hidden_size,
             .inter_size = text.intermediate_size,
             .num_experts = text.n_routed_experts,
@@ -870,9 +1018,9 @@ const Step = struct {
             .previous = if (boundary) null else try self.block(completed),
             .a = attn,
             .b = mlp,
-            .values = self.hidden(),
+            .values = self.hidden() * self.rows,
         }));
-        try self.copyRows(self.seq.stack, completed, sum, 0, 1);
+        try self.copyRows(self.seq.stack, completed * self.rows, sum, 0, self.rows);
         self.depth = completed;
         // The visit's results are in the stack and the next histories, so
         // its temporaries go back now: a backend that reuses released
@@ -883,55 +1031,137 @@ const Step = struct {
     }
 };
 
-/// Run one token and return its F32 logits `[1, unpadded_vocab_size]`
-/// (soft-capped). The caller frees them.
-pub fn step(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, seq: *Sequence, token: u32) !CT {
+/// Where a step copies the DSpark drafter's target features: the open
+/// residual block entering visits `taps`, then the final normalized hidden
+/// state, each into rows `0 .. rows` of a `[max_rows, hidden]` BF16 plane.
+pub const Features = struct {
+    taps: [3]u8,
+    planes: [4]CT,
+};
+
+/// A step of one or more input rows whose KV append and histories are still
+/// pending: `commit` keeps a prefix of its rows (a speculative verification
+/// keeps the rows whose inputs the target confirmed) and `deinit` drops the
+/// rest.
+pub const Rows = struct {
+    cb: *const ComputeBackend,
+    seq: *Sequence,
+    append: kv.Append,
+    rows: u32,
+    /// F32 soft-capped logits `[rows, unpadded_vocab_size]`, owned here
+    /// until `takeLogits`.
+    logits: ?CT,
+    next: [visit_count][4]?CT,
+    windows: [visit_count][4]?CT,
+    /// Channels of each stencil kind: key, value, attention, expert.
+    widths: [4]u32,
+    committed: bool = false,
+
+    pub fn takeLogits(self: *Rows) CT {
+        const logits = self.logits.?;
+        self.logits = null;
+        return logits;
+    }
+
+    /// Keep the first `count` rows: their KV pages, and as each stencil's
+    /// history the newest three of the previous history and those rows.
+    pub fn commit(self: *Rows, count: u32) !void {
+        if (self.committed or count == 0 or count > self.rows) return error.InvalidInkling2Context;
+        const cb = self.cb;
+        const seq = self.seq;
+        if (count == self.rows) {
+            self.append.commit();
+            for (&seq.histories, &self.next) |*kinds, *next| for (kinds, next) |*history, *candidate| if (candidate.*) |tensor| {
+                cb.free(history.*);
+                history.* = tensor;
+                candidate.* = null;
+            };
+        } else {
+            try self.append.commitPrefix(count);
+            for (&seq.histories, &self.windows) |*kinds, *windows| for (kinds, windows, self.widths) |*history, window, cols| if (window) |rows| {
+                const kept = (try cb.elementView(&.{ .tensor = rows, .first = @as(usize, count) * cols, .rows = 3, .cols = cols })) orelse return error.UnsupportedOperation;
+                cb.free(history.*);
+                history.* = kept;
+            };
+            for (&self.next) |*kinds| for (kinds) |*candidate| if (candidate.*) |tensor| {
+                cb.free(tensor);
+                candidate.* = null;
+            };
+        }
+        if (self.rows > 1) seq.window_side ^= 1;
+        self.committed = true;
+    }
+
+    pub fn deinit(self: *Rows) void {
+        if (!self.committed) self.append.abort();
+        if (self.logits) |t| self.cb.free(t);
+        for (&self.next) |*kinds| for (kinds) |*candidate| if (candidate.*) |tensor| {
+            self.cb.free(tensor);
+            candidate.* = null;
+        };
+    }
+};
+
+/// Run `tokens` (at most `seq.max_rows`) as one step of that many rows at the
+/// sequence's next positions. Each row's logits equal the logits a one-row
+/// step of that token at that position returns where the backend's
+/// several-row ops compute each row as their one-row form does. Nothing is
+/// committed until `Rows.commit`.
+pub fn stepRows(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, seq: *Sequence, tokens: []const u32, features: ?*const Features) !Rows {
     const text = model.text;
-    if (token >= text.unpadded_vocab_size) return error.InvalidInkling2Token;
-    var append = try seq.pages.prepareAppend(1);
-    var committed = false;
-    defer if (!committed) append.abort();
-    var state: Step = .{ .cb = cb, .raw_cb = cb, .allocator = allocator, .model = model, .seq = seq, .append = &append, .position = @intCast(seq.position()) };
+    if (tokens.len == 0 or tokens.len > seq.max_rows) return error.InvalidInkling2Context;
+    for (tokens) |token| if (token >= text.unpadded_vocab_size) return error.InvalidInkling2Token;
+    const rows: u32 = @intCast(tokens.len);
+    var result: Rows = .{ .cb = cb, .seq = seq, .append = try seq.pages.prepareAppend(rows), .rows = rows, .logits = null, .next = @splat(@splat(null)), .windows = @splat(@splat(null)), .widths = .{
+        @as(u32, text.num_key_value_heads) * text.head_dim, @as(u32, text.num_key_value_heads) * text.head_dim, text.hidden_size, text.hidden_size,
+    } };
+    errdefer result.deinit();
+    var state: Step = .{ .cb = cb, .raw_cb = cb, .allocator = allocator, .model = model, .seq = seq, .append = &result.append, .position = @intCast(seq.position()), .rows = rows, .features = features };
     defer state.deinit();
     try state.uploadPageIds();
     // One backend frame for the step where the backend has frames (Metal):
     // the device starts each visit while the host encodes the next.
     const framed = try cb.decoderRuntimeBeginFrame();
     errdefer if (framed) cb.decoderRuntimeCancelFrame() catch {};
-    const embedded = try state.need(try cb.indexedRowRms(&.{ .table = model.embed, .gamma = model.embed_norm, .ids = &.{token}, .table_rows = text.vocab_size, .width = text.hidden_size, .epsilon = text.rms_norm_eps }));
-    try state.copyRows(seq.stack, 0, embedded, 0, 1);
+    const embedded = try state.need(try cb.indexedRowRms(&.{ .table = model.embed, .gamma = model.embed_norm, .ids = tokens, .table_rows = text.vocab_size, .width = text.hidden_size, .epsilon = text.rms_norm_eps }));
+    try state.copyRows(seq.stack, 0, embedded, 0, rows);
     for (model.schedule, 0..) |visit, ordinal| {
         // One compute encoder per visit rather than one per kernel.
         const scoped = framed and try cb.decoderRuntimeBeginPlannedComputeScope();
         {
             defer if (scoped) cb.decoderRuntimeEndPlannedComputeScope();
             try state.advance(visit);
+            try state.captureTap(ordinal);
             try state.visitLayer(visit, ordinal);
         }
         if (framed) cb.decoderRuntimeStreamFrame();
     }
     if (state.depth + 1 != block_slots) return error.InvalidResidualSchedule;
     const normalized = try state.mix(try state.block(state.depth), null, state.depth + 1, model.output_query, model.final_norm);
-    const logits = (try cb.bf16Linear(&.{
+    if (features) |f| try state.copyRows(f.planes[3], 0, normalized, 0, rows);
+    result.logits = (try cb.bf16Linear(&.{
         .input = normalized,
         .weight = model.unembed,
-        .rows = 1,
+        .rows = rows,
         .in_width = text.hidden_size,
         .out_width = text.unpadded_vocab_size,
         .f32_output = true,
         .softcap = text.final_logit_softcapping,
     })) orelse return error.UnsupportedOperation;
-    errdefer cb.free(logits);
     if (framed) try cb.decoderRuntimeSubmitAndWaitFrame();
-    append.commit();
-    committed = true;
-    // The step's histories become the committed ones.
-    for (&seq.histories, &state.next) |*kinds, *next| for (kinds, next) |*history, *candidate| if (candidate.*) |tensor| {
-        cb.free(history.*);
-        history.* = tensor;
-        candidate.* = null;
-    };
-    return logits;
+    result.next = state.next;
+    state.next = @splat(@splat(null));
+    result.windows = state.windows;
+    return result;
+}
+
+/// Run one token and return its F32 logits `[1, unpadded_vocab_size]`
+/// (soft-capped). The caller frees them.
+pub fn step(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, seq: *Sequence, token: u32) !CT {
+    var pending = try stepRows(cb, allocator, model, seq, &.{token}, null);
+    defer pending.deinit();
+    try pending.commit(1);
+    return pending.takeLogits();
 }
 
 /// The recordable part of one planned decode step: everything from the

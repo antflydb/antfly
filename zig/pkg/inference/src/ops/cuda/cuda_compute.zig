@@ -5271,6 +5271,8 @@ pub const CudaCompute = struct {
     block_scaled_experts: @import("routed_block_scaled_projection.zig").Module = .{},
     /// Residual stack depth mix and sums behind `residualDepthMix`/`residualSum3`.
     residual_mix: @import("residual_block_mix_bf16.zig").Module = .{},
+    /// BF16 block decoder ops (`weightedRowsRms` and following).
+    block_decoder: @import("block_decoder_ops.zig").State = .{},
     /// Causal four-tap convolution behind `causalTapConv`.
     tap_conv: @import("causal_depthwise4_bf16.zig").Module = .{},
     /// Paged relative attention behind `pagedRelativeAttention`.
@@ -7673,6 +7675,7 @@ pub const CudaCompute = struct {
         self.dense_q4_0_i8_tiles.deinit(&self.ctx);
         self.block_scaled_experts.deinit(&self.ctx);
         self.residual_mix.deinit(&self.ctx);
+        self.block_decoder.deinit(&self.ctx);
         self.tap_conv.deinit(&self.ctx);
         self.head_norm.deinit(&self.ctx);
         self.relative_attention.deinit(&self.ctx);
@@ -31942,7 +31945,7 @@ fn routedExpertsBlockScaled(self: *CudaCompute, request: *const ops.MoeRoutedExp
     return result;
 }
 
-fn bf16Output(self: *CudaCompute, rows: usize, width: usize, f32_values: bool) !OwnedF32Output {
+pub fn bf16Output(self: *CudaCompute, rows: usize, width: usize, f32_values: bool) !OwnedF32Output {
     const shape = try dupeShape(self.allocator, &.{ @intCast(rows), @intCast(width) });
     const count = try checkedMul(rows, width);
     return OwnedF32Output.fromOwnedShapeBytes(self, shape, count, try checkedMul(count, if (f32_values) @as(usize, 4) else 2));
@@ -32050,6 +32053,7 @@ fn bf16LinearOp(ctx: *anyopaque, request: *const ops.Bf16LinearRequest) anyerror
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const blas = if (self.cublaslt) |*value| value else return null;
     if (request.softcap > 0 and !request.f32_output) return null;
+    if (request.bias != null) return @import("block_decoder_ops.zig").biasedBf16Linear(self, request);
     var output = try bf16Output(self, request.rows, request.out_width, request.f32_output);
     defer output.deinit();
     const workspace = cublasLtWorkspace(self);
@@ -39437,6 +39441,14 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .moeRoutedExperts = &moeRoutedExpertsOp,
     .residualDepthMix = &residualDepthMixOp,
     .residualSum3 = &residualSum3Op,
+    .weightedRowsRms = &@import("block_decoder_ops.zig").weightedRowsRmsOp,
+    .residualAddRms = &@import("block_decoder_ops.zig").residualAddRmsOp,
+    .headRmsRope = &@import("block_decoder_ops.zig").headRmsRopeOp,
+    .swigluBf16 = &@import("block_decoder_ops.zig").swigluBf16Op,
+    .blockGqaAttention = &@import("block_decoder_ops.zig").blockGqaAttentionOp,
+    .lowRankRecurrentGate = &@import("block_decoder_ops.zig").lowRankRecurrentGateOp,
+    .indexedRowGather = &@import("block_decoder_ops.zig").indexedRowGatherOp,
+    .softcappedSumArgmax = &@import("block_decoder_ops.zig").softcappedSumArgmaxOp,
     .causalTapConv = &causalTapConvOp,
     .gatedResidual = &gatedResidualOp,
     .logScaledHeadNorm = &logScaledHeadNormOp,

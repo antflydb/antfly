@@ -154,6 +154,7 @@ pub fn entry(comptime op: Op) Entry {
         .backendTraits => .{ .behavior = .query },
         .cacheWrite => .{ .behavior = .write },
         .copyElements => .{ .behavior = .write },
+        .softcappedSumArgmax => .{ .behavior = .write },
         // `ElementViewRequest` holds a tensor and three scalars, nothing
         // host-borrowed; Metal and CUDA both answer a device view that
         // retains its own reference to the parent's backing (metal_tensor's
@@ -212,6 +213,9 @@ pub fn stepOperands(comptime op: Op) []const []const u8 {
         // fields move once a page, by value.
         .pagedRelativeAttention => &.{ "attention.start", "range.visible_start", "range.visible_end" },
         .logScaledHeadNorm => &.{"position"},
+        // A block drafter's position and its live key count.
+        .headRmsRope => &.{"start"},
+        .blockGqaAttention => &.{"key_count"},
         else => &.{},
     };
 }

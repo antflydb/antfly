@@ -269,6 +269,7 @@ pub const regions = r.regions(&.{
     r.metalSourceFamily("residual.sum_bf16", @import("antfly_tile").residual.metal_sum_source),
     r.metalSourceFamily("residual.mix_bf16", @import("antfly_tile").residual.metal_mix_source),
     r.metalSourceFamily("normalization.row_rms_bf16", @import("antfly_tile").row_rms_bf16.metal_source),
+    r.metalSourceFamily("decoder.block_bf16", @import("antfly_tile").block_decoder_bf16.metal_source),
     r.metalSourceFamily("residual.gated_bf16", @import("antfly_tile").residual.metal_gated_source),
     r.metalSourceFamily("normalization.head_bf16", @import("antfly_tile").head_norm.metal_source),
     r.metalSourceFamily("vision.patch_transformer_bf16", @import("antfly_tile").patch_transformer_bf16.metal_source),

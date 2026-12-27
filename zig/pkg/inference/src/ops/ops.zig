@@ -1360,6 +1360,95 @@ pub const Bf16LinearRequest = struct {
     out_width: u32,
     f32_output: bool = false,
     softcap: f32 = 0,
+    /// Optional BF16 `[out_width]` bias added to each F32 dot before the
+    /// store. A backend without it declines.
+    bias: ?CT = null,
+};
+
+// BF16 block decoder ops: a small dense decoder over a block of rows (a
+// block drafter) and a low-rank recurrent head. Kernels: `zig/lib/tile`
+// `block_decoder_bf16.zig` (Metal) and the CUDA standalone image
+// `block_decoder_bf16`. All rows are BF16.
+
+/// `rms_norm(sum_t weights[t] * planes[t][row]) * gamma` over `[rows, width]`
+/// rows (`width` at most 4096); BF16 out.
+pub const WeightedRowsRmsRequest = struct {
+    planes: [4]CT,
+    weights: [4]f32,
+    gamma: CT,
+    rows: u32,
+    width: u32,
+    epsilon: f32,
+};
+
+/// `sum = bf16(residual + update)` and `normed = rms_norm(residual + update)
+/// * gamma` over `[rows, width]` rows (`width` at most 4096).
+pub const ResidualAddRmsRequest = struct {
+    residual: CT,
+    update: CT,
+    gamma: CT,
+    rows: u32,
+    width: u32,
+    epsilon: f32,
+};
+
+pub const ResidualAddRmsResult = struct { sum: CT, normed: CT };
+
+/// Per-head RMS norm of `[rows, heads * 128]` with `gamma` (`[128]`), rounded
+/// to BF16, then NeoX rotary embedding (halves of 64) at position
+/// `start + row` with base `theta`.
+pub const HeadRmsRopeRequest = struct {
+    input: CT,
+    gamma: CT,
+    rows: u32,
+    heads: u32,
+    start: u32,
+    theta: f32,
+    epsilon: f32,
+};
+
+/// `silu(gate) * up` over `values` BF16 elements.
+pub const SwigluBf16Request = struct { gate: CT, up: CT, values: u32 };
+
+/// Unmasked grouped-query attention with head width 128: every query row of
+/// `query` (`[rows, q_heads * 128]`) attends all `key_count` rows of `keys`
+/// and `values` (`[key_count, kv_heads * 128]`) with scores scaled by
+/// `1 / sqrt(128)`; BF16 out.
+pub const BlockGqaAttentionRequest = struct {
+    query: CT,
+    keys: CT,
+    values: CT,
+    rows: u32,
+    q_heads: u32,
+    kv_heads: u32,
+    key_count: u32,
+};
+
+/// One step of a low-rank gated recurrence from F32 pre-activations `raw`
+/// (`[3 * rank]`: gate, candidate, latent): `state' = g * state + (1 - g) *
+/// tanh(c)` with `g = sigmoid`, and `latent = tanh(l)`, BF16 rounded as the
+/// published head rounds them.
+pub const LowRankRecurrentGateRequest = struct { state: CT, raw: CT, rank: u32 };
+
+pub const LowRankRecurrentGateResult = struct { state: CT, latent: CT };
+
+/// Index tensors of these ops are F32 tensors whose words hold U32 token ids
+/// bit for bit (`@bitCast` on the host), so they upload and read back
+/// through the ordinary F32 paths.
+///
+/// Row `index[index_element]` of a BF16 `[row_count, width]` table, read on
+/// the device (zeros past `row_count`); `[1, width]` out.
+pub const IndexedRowGatherRequest = struct { table: CT, index: CT, index_element: u32, row_count: u32, width: u32 };
+
+/// Write to `destination[destination_index]` (U32) the lowest index of the
+/// highest `cap * tanh(bf16(base + bias) / cap)` over `count` BF16 values.
+pub const SoftcappedSumArgmaxRequest = struct {
+    base: CT,
+    bias: CT,
+    count: u32,
+    cap: f32,
+    destination: CT,
+    destination_index: u32,
 };
 
 /// Pages one paged-attention step reads and writes: rows
@@ -4179,6 +4268,15 @@ pub const ComputeBackend = struct {
         pagedRelativeAttention: ?*const fn (ctx: *anyopaque, request: *const PagedRelativeAttentionRequest) anyerror!?PagedRelativeAttentionResult = null,
         /// Three-way BF16 residual sum (`ResidualSum3Request`).
         residualSum3: ?*const fn (ctx: *anyopaque, request: *const ResidualSum3Request) anyerror!?CT = null,
+        /// BF16 block decoder ops (`WeightedRowsRmsRequest` and following).
+        weightedRowsRms: ?*const fn (ctx: *anyopaque, request: *const WeightedRowsRmsRequest) anyerror!?CT = null,
+        residualAddRms: ?*const fn (ctx: *anyopaque, request: *const ResidualAddRmsRequest) anyerror!?ResidualAddRmsResult = null,
+        headRmsRope: ?*const fn (ctx: *anyopaque, request: *const HeadRmsRopeRequest) anyerror!?CT = null,
+        swigluBf16: ?*const fn (ctx: *anyopaque, request: *const SwigluBf16Request) anyerror!?CT = null,
+        blockGqaAttention: ?*const fn (ctx: *anyopaque, request: *const BlockGqaAttentionRequest) anyerror!?CT = null,
+        lowRankRecurrentGate: ?*const fn (ctx: *anyopaque, request: *const LowRankRecurrentGateRequest) anyerror!?LowRankRecurrentGateResult = null,
+        indexedRowGather: ?*const fn (ctx: *anyopaque, request: *const IndexedRowGatherRequest) anyerror!?CT = null,
+        softcappedSumArgmax: ?*const fn (ctx: *anyopaque, request: *const SoftcappedSumArgmaxRequest) anyerror!bool = null,
 
         /// Synchronously make the qualified layer-0 mapped expert projections
         /// GPU-visible during model preparation. Backends return null when the
@@ -8479,6 +8577,46 @@ pub const ComputeBackend = struct {
 
     pub fn residualSum3(self: *const ComputeBackend, request: *const ResidualSum3Request) !?CT {
         const op = self.vtable.residualSum3 orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn weightedRowsRms(self: *const ComputeBackend, request: *const WeightedRowsRmsRequest) !?CT {
+        const op = self.vtable.weightedRowsRms orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn residualAddRms(self: *const ComputeBackend, request: *const ResidualAddRmsRequest) !?ResidualAddRmsResult {
+        const op = self.vtable.residualAddRms orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn headRmsRope(self: *const ComputeBackend, request: *const HeadRmsRopeRequest) !?CT {
+        const op = self.vtable.headRmsRope orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn swigluBf16(self: *const ComputeBackend, request: *const SwigluBf16Request) !?CT {
+        const op = self.vtable.swigluBf16 orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn blockGqaAttention(self: *const ComputeBackend, request: *const BlockGqaAttentionRequest) !?CT {
+        const op = self.vtable.blockGqaAttention orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn lowRankRecurrentGate(self: *const ComputeBackend, request: *const LowRankRecurrentGateRequest) !?LowRankRecurrentGateResult {
+        const op = self.vtable.lowRankRecurrentGate orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn indexedRowGather(self: *const ComputeBackend, request: *const IndexedRowGatherRequest) !?CT {
+        const op = self.vtable.indexedRowGather orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn softcappedSumArgmax(self: *const ComputeBackend, request: *const SoftcappedSumArgmaxRequest) !bool {
+        const op = self.vtable.softcappedSumArgmax orelse return false;
         return op(self.ptr, request);
     }
 

@@ -29,6 +29,7 @@ const compute_factory = @import("backends/compute_factory.zig");
 const native = @import("ops/native_compute.zig");
 const checkpoint = @import("architectures/inkling2_checkpoint.zig");
 const inkling2 = @import("architectures/inkling2_ops.zig");
+const dspark = @import("architectures/inkling2_dspark_ops.zig");
 const chat = @import("architectures/inkling2_chat.zig");
 const generation = @import("pipelines/generation.zig");
 const plan_mod = @import("plan/root.zig");
@@ -92,11 +93,44 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     var backend: Backend = if (build_options.enable_cuda) .cuda else .metal;
     var max_tokens: usize = 32;
     var use_plan = false;
+    var check_rows: u32 = 0;
+    var use_dspark = false;
+    var baseline = true;
+    var speculative_k: u32 = dspark.proposal_rows;
+    var prefill_rows: u32 = 1;
+    var prompt_file: ?[]const u8 = null;
     var i: usize = 2;
     while (i < args.len) {
         if (std.mem.eql(u8, args[i], "--plan")) {
             use_plan = true;
             i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, args[i], "--dspark")) {
+            use_dspark = true;
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, args[i], "--no-baseline")) {
+            baseline = false;
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, args[i], "--speculative-k") or std.mem.eql(u8, args[i], "--prefill-rows") or std.mem.eql(u8, args[i], "--prompt-file")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            if (std.mem.eql(u8, args[i], "--prompt-file")) {
+                prompt_file = args[i + 1];
+            } else {
+                const value = try std.fmt.parseInt(u32, args[i + 1], 10);
+                if (std.mem.eql(u8, args[i], "--speculative-k")) speculative_k = value else prefill_rows = value;
+            }
+            i += 2;
+            continue;
+        }
+        if (std.mem.eql(u8, args[i], "--check-rows")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            check_rows = try std.fmt.parseInt(u32, args[i + 1], 10);
+            i += 2;
             continue;
         }
         if (i + 1 >= args.len) return error.InvalidArguments;
@@ -114,7 +148,9 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     const hf = try @import("inference_hf_tokenizer").HfTokenizer.loadFromBytes(allocator, tokenizer_bytes);
     defer hf.deinitSelf();
     const tokenizer = hf.tokenizer();
-    const messages = [_]generation.Message{.{ .role = "user", .content = prompt_text }};
+    const file_text: ?[]u8 = if (prompt_file) |path| try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .unlimited) else null;
+    defer if (file_text) |t| allocator.free(t);
+    const messages = [_]generation.Message{.{ .role = "user", .content = file_text orelse prompt_text }};
     const prompt = try chat.Prompt.init(allocator, tokenizer, &messages, .{}, false);
     defer prompt.deinit(allocator);
     if (prompt.media.len != 0) return error.InvalidArguments;
@@ -157,6 +193,42 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         }
     }
     defer model.deinit(cb);
+    if (check_rows != 0) return checkRows(cb, allocator, &model, prompt.suffix, max_tokens, check_rows);
+    if (use_dspark) {
+        if (speculative_k == 0 or speculative_k > dspark.proposal_rows or prefill_rows == 0 or prefill_rows > inkling2.max_step_rows) return error.InvalidArguments;
+        const draft_config = source.config.value.mtp_config orelse return error.MissingInkling2DraftConfig;
+        const draft_started = load_clock();
+        var draft = try dspark.Draft.load(cb, allocator, dir, draft_config, &model);
+        defer draft.deinit(cb);
+        std.log.info("inkling2 ops: dspark load={d:.2}s", .{@as(f64, @floatFromInt(load_clock() - draft_started)) / 1e9});
+        var reference: ?Generated = null;
+        defer if (reference) |*r| r.deinit(allocator);
+        if (baseline) reference = try generate(cb, allocator, &model, null, prompt.suffix, max_tokens, turn_end, prefill_rows, speculative_k);
+        var speculative = try generate(cb, allocator, &model, &draft, prompt.suffix, max_tokens, turn_end, prefill_rows, speculative_k);
+        defer speculative.deinit(allocator);
+        for ([_]?*const Generated{ if (reference) |*r| r else null, &speculative }, [_][]const u8{ "greedy", "dspark" }) |maybe, label| {
+            const g = maybe orelse continue;
+            std.debug.print("inkling2-ops: backend={s} arm={s} prompt_tokens={d} prefill_s={d:.2} generated={d} decode_s={d:.3} decode_tok_per_s={d:.3} passes={d} proposed={d} accepted={d} acceptance={d:.3} tokens_per_pass={d:.3}\nids:", .{
+                @tagName(backend), label,      prompt.suffix.len, g.prefill_s,                                                                                           g.ids.items.len,                                                                                        g.decode_s, @as(f64, @floatFromInt(g.ids.items.len)) / @max(g.decode_s, 1e-9),
+                g.passes,          g.proposed, g.accepted,        if (g.proposed == 0) 0 else @as(f64, @floatFromInt(g.accepted)) / @as(f64, @floatFromInt(g.proposed)), if (g.passes == 0) 0 else @as(f64, @floatFromInt(g.ids.items.len)) / @as(f64, @floatFromInt(g.passes)),
+            });
+            for (g.ids.items) |id| std.debug.print(" {d}", .{id});
+            std.debug.print("\n", .{});
+        }
+        if (reference) |r| {
+            const same = std.mem.eql(u32, r.ids.items, speculative.ids.items);
+            std.debug.print("inkling2-ops: dspark_matches_greedy={}\n", .{same});
+            if (!same) return error.Inkling2SpeculativeMismatch;
+        }
+        std.debug.print("text: ", .{});
+        for (speculative.ids.items, 0..) |id, index| {
+            const piece = try tokenizer.decodeToken(allocator, @intCast(id), index == 0);
+            defer allocator.free(piece);
+            std.debug.print("{s}", .{piece});
+        }
+        std.debug.print("\n", .{});
+        return;
+    }
     var seq = try inkling2.Sequence.init(cb, allocator, &model, @intCast(prompt.suffix.len + max_tokens + 1));
     defer seq.deinit(cb);
 
@@ -209,4 +281,178 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     }
     std.debug.print("\n", .{});
     if (plan) |p| if (plan_mod.stats_requested()) plan_mod.logStats(p);
+}
+
+fn hostLogits(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, logits: ops.CT) ![]f32 {
+    return cb.toFloat32(logits, allocator);
+}
+
+/// `--check-rows N`: decode greedily one row a step on one sequence, then
+/// feed the same tokens to a second sequence in steps of up to N rows that
+/// commit varying prefixes, and compare every row's logits with the one-row
+/// step's bit for bit. Prints the first mismatches and a summary.
+fn checkRows(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, model: *const inkling2.Model, prompt: []const i32, max_tokens: usize, rows: u32) !void {
+    const vocab: usize = model.text.unpadded_vocab_size;
+    const total = prompt.len + max_tokens;
+    var single = try inkling2.Sequence.init(cb, allocator, model, @intCast(total + 1));
+    defer single.deinit(cb);
+    var multi = try inkling2.Sequence.initRows(cb, allocator, model, @intCast(total + rows + 1), rows);
+    defer multi.deinit(cb);
+    // Reference: one row a step over the prompt and the greedy continuation.
+    var tokens: std.ArrayList(u32) = .empty;
+    defer tokens.deinit(allocator);
+    var reference: std.ArrayList([]f32) = .empty;
+    defer {
+        for (reference.items) |values| allocator.free(values);
+        reference.deinit(allocator);
+    }
+    for (prompt) |id| try tokens.append(allocator, @intCast(id));
+    var position: usize = 0;
+    while (position < tokens.items.len) : (position += 1) {
+        const logits = try inkling2.step(cb, allocator, model, &single, tokens.items[position]);
+        defer cb.free(logits);
+        const values = try hostLogits(cb, allocator, logits);
+        try reference.append(allocator, values);
+        if (position + 1 == tokens.items.len and tokens.items.len < total) {
+            var best: usize = 0;
+            for (values[0..vocab], 0..) |v, index| if (v > values[best]) {
+                best = index;
+            };
+            try tokens.append(allocator, @intCast(best));
+        }
+    }
+    // Several rows a step, committing a varying prefix: 1, rows, rows - 1, ...
+    var mismatched_rows: usize = 0;
+    var compared_rows: usize = 0;
+    var argmax_mismatches: usize = 0;
+    var max_diff: f32 = 0;
+    var pattern: usize = 0;
+    position = 0;
+    while (position < tokens.items.len) {
+        const take: u32 = @intCast(@min(rows, tokens.items.len - position));
+        var pending = try inkling2.stepRows(cb, allocator, model, &multi, tokens.items[position..][0..take], null);
+        defer pending.deinit();
+        const values = try hostLogits(cb, allocator, pending.logits.?);
+        defer allocator.free(values);
+        for (0..take) |r| {
+            const expected = reference.items[position + r];
+            const got = values[r * vocab ..][0..vocab];
+            compared_rows += 1;
+            var row_diff: f32 = 0;
+            var best_a: usize = 0;
+            var best_b: usize = 0;
+            for (expected[0..vocab], got, 0..) |a, b, index| {
+                row_diff = @max(row_diff, @abs(a - b));
+                if (a > expected[best_a]) best_a = index;
+                if (b > got[best_b]) best_b = index;
+            }
+            if (row_diff != 0) {
+                if (mismatched_rows < 8) std.debug.print("check-rows: position {d} (row {d} of {d}) max |diff| {e} argmax {d} vs {d}\n", .{ position + r, r, take, row_diff, best_a, best_b });
+                mismatched_rows += 1;
+            }
+            if (best_a != best_b) argmax_mismatches += 1;
+            max_diff = @max(max_diff, row_diff);
+        }
+        const keep_options = [_]u32{ 1, rows, rows -| 1, rows / 2, 2 };
+        const keep: u32 = @max(1, @min(take, keep_options[pattern % keep_options.len]));
+        pattern += 1;
+        try pending.commit(keep);
+        position += keep;
+    }
+    std.debug.print("check-rows: rows={d} compared={d} mismatched_rows={d} argmax_mismatches={d} max_abs_diff={e}\n", .{ rows, compared_rows, mismatched_rows, argmax_mismatches, max_diff });
+}
+
+const Generated = struct {
+    ids: std.ArrayList(u32) = .empty,
+    prefill_s: f64 = 0,
+    decode_s: f64 = 0,
+    passes: usize = 0,
+    proposed: usize = 0,
+    accepted: usize = 0,
+
+    fn deinit(self: *Generated, allocator: std.mem.Allocator) void {
+        self.ids.deinit(allocator);
+    }
+};
+
+fn greedyRow(values: []const f32, row: usize, vocab: usize) u32 {
+    const logits = values[row * vocab ..][0..vocab];
+    var best: usize = 0;
+    for (logits, 0..) |v, index| if (v > logits[best]) {
+        best = index;
+    };
+    return @intCast(best);
+}
+
+/// Greedy generation on the ops forward, with the DSpark drafter when
+/// `draft` is set: each pass drafts up to `k` tokens after the pending
+/// token, verifies them in one step of the target (`stepRows`), keeps the
+/// confirmed prefix and the target's own next token. Without a drafter
+/// every pass is a one-row step. The prompt runs in steps of
+/// `prefill_rows` rows on both arms.
+fn generate(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, model: *const inkling2.Model, draft: ?*dspark.Draft, prompt: []const i32, max_tokens: usize, turn_end: u32, prefill_rows: u32, k: u32) !Generated {
+    const vocab: usize = model.text.unpadded_vocab_size;
+    const max_rows: u32 = if (draft != null) inkling2.max_step_rows else prefill_rows;
+    const capacity: u32 = @intCast(prompt.len + max_tokens + inkling2.max_step_rows);
+    var seq = try inkling2.Sequence.initRows(cb, allocator, model, capacity, @max(max_rows, prefill_rows));
+    defer seq.deinit(cb);
+    if (draft) |d| try d.beginRequest(cb, capacity, @max(max_rows, prefill_rows));
+    defer if (draft) |d| d.endRequest(cb);
+    const features: ?*const inkling2.Features = if (draft) |d| &d.features.? else null;
+    const now = @import("antfly_platform").time.monotonicNs;
+    var result: Generated = .{};
+    errdefer result.deinit(allocator);
+    const started = now();
+    var tokens: [inkling2.max_step_rows]u32 = undefined;
+    var pending_token: u32 = 0;
+    var position: usize = 0;
+    while (position < prompt.len) {
+        const take: usize = @min(prefill_rows, prompt.len - position);
+        for (tokens[0..take], prompt[position..][0..take]) |*t, id| t.* = @intCast(id);
+        var step = try inkling2.stepRows(cb, allocator, model, &seq, tokens[0..take], features);
+        defer step.deinit();
+        try step.commit(@intCast(take));
+        if (draft) |d| try d.stageContext(cb, @intCast(position), @intCast(take));
+        position += take;
+        if (position == prompt.len) {
+            const values = try cb.toFloat32(step.logits.?, allocator);
+            defer allocator.free(values);
+            pending_token = greedyRow(values, take - 1, vocab);
+        }
+    }
+    const prefilled = now();
+    result.prefill_s = @as(f64, @floatFromInt(prefilled - started)) / 1e9;
+    outer: while (result.ids.items.len < max_tokens) {
+        const remaining = max_tokens - result.ids.items.len;
+        tokens[0] = pending_token;
+        var rows: usize = 1;
+        if (draft) |d| if (remaining > 1) {
+            const count: u32 = @intCast(@min(k, remaining - 1));
+            const framed = try cb.decoderRuntimeBeginFrame();
+            errdefer if (framed) cb.decoderRuntimeCancelFrame() catch {};
+            try d.propose(cb, pending_token, count);
+            if (framed) try cb.decoderRuntimeSubmitAndWaitFrame();
+            const proposal = try d.readProposal(cb, count);
+            @memcpy(tokens[1..][0..count], proposal[0..count]);
+            rows += count;
+            result.proposed += count;
+        };
+        var step = try inkling2.stepRows(cb, allocator, model, &seq, tokens[0..rows], features);
+        defer step.deinit();
+        const values = try cb.toFloat32(step.logits.?, allocator);
+        defer allocator.free(values);
+        var kept: usize = 1;
+        while (kept < rows and greedyRow(values, kept - 1, vocab) == tokens[kept]) kept += 1;
+        try step.commit(@intCast(kept));
+        result.passes += 1;
+        result.accepted += kept - 1;
+        if (draft) |d| try d.stageContext(cb, @intCast(seq.position() - kept), @intCast(kept));
+        pending_token = greedyRow(values, kept - 1, vocab);
+        for (tokens[0..kept]) |t| {
+            try result.ids.append(allocator, t);
+            if (t == turn_end or result.ids.items.len == max_tokens) break :outer;
+        }
+    }
+    result.decode_s = @as(f64, @floatFromInt(now() - prefilled)) / 1e9;
+    return result;
 }

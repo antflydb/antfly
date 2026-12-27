@@ -58513,6 +58513,67 @@ pub const DenseBf16Projection = struct {
     }
 };
 
+/// The BF16 block decoder family (`decoder.block_bf16`, `zig/lib/tile`
+/// `block_decoder_bf16.zig`): one generic dispatch per entry, with every
+/// view sized here.
+pub const BlockDecoderBf16 = struct {
+    pub const Entry = enum(u32) {
+        weighted_four_rows_rms,
+        residual_add_rms,
+        head_rms_neox_rope_d128,
+        swiglu_separate,
+        bshd_block_gqa_d128,
+        low_rank_recurrent_gate,
+        gather_indexed_row,
+        softcapped_sum_argmax,
+    };
+
+    pub const View = struct {
+        tensor: *const MetalTensor,
+        dtype: metal_tensor.DType,
+        /// Bytes the entry reads or writes from the view's start.
+        bytes: usize,
+        write: bool = false,
+    };
+
+    const Buffer = RoutedBlockScaledProjection.Buffer;
+    extern fn antfly_metal_dispatch_block_decoder_bf16(
+        runtime: *RawMetalDecodeRuntime,
+        entry: u32,
+        views: [*]const Buffer,
+        required: [*]const usize,
+        alignments: [*]const usize,
+        view_count: u32,
+        write_mask: u32,
+        params: *const anyopaque,
+        param_size: usize,
+        grid_x: u32,
+        grid_y: u32,
+        threads: u32,
+    ) c_int;
+
+    pub fn encode(runtime: *RawMetalDecodeRuntime, entry: Entry, views: []const View, params: anytype, grid_x: u32, grid_y: u32, threads: u32) !void {
+        if (!hasActiveFrame(runtime)) return error.MetalFrameRequired;
+        if (views.len > 7) return error.InvalidShape;
+        var buffers: [7]Buffer = undefined;
+        var required: [7]usize = undefined;
+        var alignments: [7]usize = undefined;
+        var mask: u32 = 0;
+        for (views, 0..) |view, index| {
+            if (view.write and view.tensor.isReadOnlyPhysical()) return error.ReadOnlyPhysicalStorage;
+            buffers[index] = try .fromTensor(view.tensor, view.dtype);
+            if (buffers[index].bytes < view.bytes) return error.InvalidShape;
+            required[index] = view.bytes;
+            alignments[index] = view.dtype.byteSize();
+            if (view.write) mask |= @as(u32, 1) << @intCast(index);
+        }
+        const value = params;
+        if (antfly_metal_dispatch_block_decoder_bf16(runtime, @backingInt(entry), &buffers, &required, &alignments, @intCast(views.len), mask, @ptrCast(&value), @sizeOf(@TypeOf(value)), grid_x, grid_y, threads) != 0)
+            return error.MetalKernelDispatchFailed;
+        for (views) |view| if (view.write) @constCast(view.tensor).invalidateHostMirror();
+    }
+};
+
 test "Metal Q8_0 projections and indexed embeddings preserve materialized BF16 weights" {
     if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
     var provider = try @import("metal_native_provider.zig").MetalNativeProvider.create();

@@ -1942,6 +1942,7 @@ typedef struct antfly_metal_decode_runtime {
     id<MTLComputePipelineState> residual_sum_bf16_pipeline;
     id<MTLComputePipelineState> row_rms_bf16_pipelines[2];
     id<MTLComputePipelineState> indexed_row_rms_bf16_pipelines[2];
+    id<MTLComputePipelineState> block_decoder_bf16_pipelines[8];
     id<MTLComputePipelineState> gated_residual_bf16_pipelines[4];
     AntflyMetalMtpHeadWorkspace *mtp_head_workspace;
     id<MTLDevice> device;
@@ -17006,6 +17007,261 @@ static NSString *antfly_metal_shader_source(void) {
            "    antfly_row_rms_round(source + first, gamma, output + ulong(row) * p.width, norm, tid, partial);\n"
            "}\n"
            // tile-codegen:end normalization.row_rms_bf16.1 family
+           // tile-codegen:begin decoder.block_bf16.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "struct BlockRowsParams { uint width; float epsilon; float weights[4]; };\n"
+           "\n"
+           "inline float antfly_block_rows_sum128(float value, uint tid, threadgroup float *partial) {\n"
+           "    value = simd_sum(value);\n"
+           "    if ((tid & 31u) == 0u) partial[tid / 32u] = value;\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    return partial[0] + partial[1] + partial[2] + partial[3];\n"
+           "}\n"
+           "\n"
+           "kernel void antfly_weighted_four_rows_rms_bf16(\n"
+           "    device bfloat *output [[buffer(0)]],\n"
+           "    device const bfloat *plane0 [[buffer(1)]],\n"
+           "    device const bfloat *plane1 [[buffer(2)]],\n"
+           "    device const bfloat *plane2 [[buffer(3)]],\n"
+           "    device const bfloat *plane3 [[buffer(4)]],\n"
+           "    device const bfloat *gamma [[buffer(5)]],\n"
+           "    constant BlockRowsParams &p [[buffer(6)]],\n"
+           "    uint row [[threadgroup_position_in_grid]],\n"
+           "    uint tid [[thread_index_in_threadgroup]]\n"
+           ") {\n"
+           "    const ulong base = ulong(row) * p.width;\n"
+           "    threadgroup float partial[4];\n"
+           "    threadgroup float mixed[4096];\n"
+           "    float squares = 0.0f;\n"
+           "    for (uint i = tid; i < p.width; i += 128u) {\n"
+           "        float x = 0.0f;\n"
+           "        x += p.weights[0] * float(plane0[base + i]);\n"
+           "        x += p.weights[1] * float(plane1[base + i]);\n"
+           "        x += p.weights[2] * float(plane2[base + i]);\n"
+           "        x += p.weights[3] * float(plane3[base + i]);\n"
+           "        mixed[i] = x;\n"
+           "        squares = fma(x, x, squares);\n"
+           "    }\n"
+           "    const float scale = rsqrt(antfly_block_rows_sum128(squares, tid, partial) / float(p.width) + p.epsilon);\n"
+           "    for (uint i = tid; i < p.width; i += 128u)\n"
+           "        output[base + i] = bfloat((mixed[i] * scale) * float(gamma[i]));\n"
+           "}\n"
+           "\n"
+           // tile-codegen:end decoder.block_bf16.0 family
+           // tile-codegen:begin decoder.block_bf16.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "kernel void antfly_residual_add_rms_bf16(\n"
+           "    device const bfloat *residual [[buffer(0)]],\n"
+           "    device const bfloat *update [[buffer(1)]],\n"
+           "    device const bfloat *gamma [[buffer(2)]],\n"
+           "    device bfloat *sum [[buffer(3)]],\n"
+           "    device bfloat *normed [[buffer(4)]],\n"
+           "    constant BlockRowsParams &p [[buffer(5)]],\n"
+           "    uint row [[threadgroup_position_in_grid]],\n"
+           "    uint tid [[thread_index_in_threadgroup]]\n"
+           ") {\n"
+           "    const ulong base = ulong(row) * p.width;\n"
+           "    threadgroup float partial[4];\n"
+           "    threadgroup float added[4096];\n"
+           "    float squares = 0.0f;\n"
+           "    for (uint i = tid; i < p.width; i += 128u) {\n"
+           "        const float x = float(residual[base + i]) + float(update[base + i]);\n"
+           "        sum[base + i] = bfloat(x);\n"
+           "        added[i] = x;\n"
+           "        squares = fma(x, x, squares);\n"
+           "    }\n"
+           "    const float scale = rsqrt(antfly_block_rows_sum128(squares, tid, partial) / float(p.width) + p.epsilon);\n"
+           "    for (uint i = tid; i < p.width; i += 128u)\n"
+           "        normed[base + i] = bfloat((added[i] * scale) * float(gamma[i]));\n"
+           "}\n"
+           "\n"
+           // tile-codegen:end decoder.block_bf16.1 family
+           // tile-codegen:begin decoder.block_bf16.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "struct HeadRmsRopeParams { uint heads, start; float theta, epsilon; };\n"
+           "\n"
+           "kernel void antfly_head_rms_neox_rope_d128_bf16(\n"
+           "    device const bfloat *input [[buffer(0)]],\n"
+           "    device const bfloat *gamma [[buffer(1)]],\n"
+           "    device bfloat *output [[buffer(2)]],\n"
+           "    constant HeadRmsRopeParams &p [[buffer(3)]],\n"
+           "    uint2 group [[threadgroup_position_in_grid]],\n"
+           "    uint lane [[thread_index_in_threadgroup]]\n"
+           ") {\n"
+           "    const ulong offset = (ulong(group.x) * p.heads + group.y) * 128u + lane;\n"
+           "    float x = float(input[offset]);\n"
+           "    float y = float(input[offset + 64u]);\n"
+           "    const float total = simd_sum(fma(x, x, y * y));\n"
+           "    threadgroup float sums[2];\n"
+           "    if ((lane & 31u) == 0u) sums[lane / 32u] = total;\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    const float scale = rsqrt((sums[0] + sums[1]) / 128.0f + p.epsilon);\n"
+           "    x = float(bfloat((x * scale) * float(gamma[lane])));\n"
+           "    y = float(bfloat((y * scale) * float(gamma[lane + 64u])));\n"
+           "    const float angle = float(p.start + group.x) * precise::pow(p.theta, -float(lane) / 64.0f);\n"
+           "    float cosine;\n"
+           "    const float sine = precise::sincos(angle, cosine);\n"
+           "    output[offset] = bfloat(x * cosine - y * sine);\n"
+           "    output[offset + 64u] = bfloat(y * cosine + x * sine);\n"
+           "}\n"
+           "\n"
+           // tile-codegen:end decoder.block_bf16.2 family
+           // tile-codegen:begin decoder.block_bf16.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "kernel void antfly_swiglu_separate_bf16(\n"
+           "    device const bfloat *gate [[buffer(0)]],\n"
+           "    device const bfloat *up [[buffer(1)]],\n"
+           "    device bfloat *output [[buffer(2)]],\n"
+           "    constant uint &values [[buffer(3)]],\n"
+           "    uint i [[thread_position_in_grid]]\n"
+           ") {\n"
+           "    if (i >= values) return;\n"
+           "    const float x = float(gate[i]);\n"
+           "    output[i] = bfloat((x / (1.0f + precise::exp(-x))) * float(up[i]));\n"
+           "}\n"
+           "\n"
+           // tile-codegen:end decoder.block_bf16.3 family
+           // tile-codegen:begin decoder.block_bf16.4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "struct BlockAttentionParams { uint query_heads, kv_heads, key_count; float scale; };\n"
+           "\n"
+           "kernel void antfly_bshd_block_gqa_d128_bf16(\n"
+           "    device const bfloat *queries [[buffer(0)]],\n"
+           "    device const bfloat *keys [[buffer(1)]],\n"
+           "    device const bfloat *values [[buffer(2)]],\n"
+           "    device bfloat *output [[buffer(3)]],\n"
+           "    constant BlockAttentionParams &p [[buffer(4)]],\n"
+           "    uint2 group [[threadgroup_position_in_grid]],\n"
+           "    uint tid [[thread_index_in_threadgroup]]\n"
+           ") {\n"
+           "    const uint lane = tid & 31u, warp = tid / 32u;\n"
+           "    const uint head = group.y, kv_head = head / (p.query_heads / p.kv_heads);\n"
+           "    const ulong qbase = (ulong(group.x) * p.query_heads + head) * 128u;\n"
+           "    const uint stride = p.kv_heads * 128u;\n"
+           "    float q[4];\n"
+           "    for (uint d = 0u; d < 4u; ++d) q[d] = float(queries[qbase + lane + 32u * d]);\n"
+           "    threadgroup float probabilities[32];\n"
+           "    threadgroup float running[3];\n"
+           "    if (tid == 0u) { running[0] = -INFINITY; running[1] = 0.0f; running[2] = 0.0f; }\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    float out = 0.0f;\n"
+           "    for (uint first = 0u; first < p.key_count; first += 32u) {\n"
+           "        const uint valid = min(32u, p.key_count - first);\n"
+           "        for (uint item = warp; item < 32u; item += 4u) {\n"
+           "            float dot = 0.0f;\n"
+           "            if (item < valid) {\n"
+           "                const ulong index = ulong(first + item) * stride + kv_head * 128u + lane;\n"
+           "                for (uint d = 0u; d < 4u; ++d) dot = fma(q[d], float(keys[index + d * 32u]), dot);\n"
+           "            }\n"
+           "            dot = simd_sum(dot);\n"
+           "            if (lane == 0u) probabilities[item] = item < valid ? dot * p.scale : -INFINITY;\n"
+           "        }\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        if (warp == 0u) {\n"
+           "            const float score = probabilities[lane];\n"
+           "            const float maximum = max(running[0], simd_max(score));\n"
+           "            const float weight = precise::exp(score - maximum);\n"
+           "            const float total = simd_sum(weight);\n"
+           "            probabilities[lane] = weight;\n"
+           "            if (lane == 0u) {\n"
+           "                const float old_scale = precise::exp(running[0] - maximum);\n"
+           "                running[1] = fma(running[1], old_scale, total);\n"
+           "                running[0] = maximum;\n"
+           "                running[2] = old_scale;\n"
+           "            }\n"
+           "        }\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        out *= running[2];\n"
+           "        for (uint item = 0u; item < valid; ++item) {\n"
+           "            const ulong index = ulong(first + item) * stride + kv_head * 128u + tid;\n"
+           "            out = fma(float(values[index]), probabilities[item], out);\n"
+           "        }\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    }\n"
+           "    output[qbase + tid] = bfloat(out / running[1]);\n"
+           "}\n"
+           "\n"
+           // tile-codegen:end decoder.block_bf16.4 family
+           // tile-codegen:begin decoder.block_bf16.5 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "kernel void antfly_low_rank_recurrent_gate_bf16(\n"
+           "    device const bfloat *state [[buffer(0)]],\n"
+           "    device const float *raw [[buffer(1)]],\n"
+           "    device bfloat *next_state [[buffer(2)]],\n"
+           "    device bfloat *latent [[buffer(3)]],\n"
+           "    constant uint &rank [[buffer(4)]],\n"
+           "    uint i [[thread_position_in_grid]]\n"
+           ") {\n"
+           "    if (i >= rank) return;\n"
+           "    const float gain = float(bfloat(1.0f / (1.0f + precise::exp(-float(bfloat(raw[i]))))));\n"
+           "    const float candidate = float(bfloat(precise::tanh(float(bfloat(raw[rank + i])))));\n"
+           "    const float keep = float(bfloat(gain * float(state[i])));\n"
+           "    const float update = float(bfloat(float(bfloat(1.0f - gain)) * candidate));\n"
+           "    next_state[i] = bfloat(keep + update);\n"
+           "    latent[i] = bfloat(precise::tanh(float(bfloat(raw[2u * rank + i]))));\n"
+           "}\n"
+           "\n"
+           // tile-codegen:end decoder.block_bf16.5 family
+           // tile-codegen:begin decoder.block_bf16.6 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "struct GatherRowParams { uint row_count, width, index_element; };\n"
+           "\n"
+           "kernel void antfly_gather_indexed_row_bf16(\n"
+           "    device const bfloat *table [[buffer(0)]],\n"
+           "    device const uint *index [[buffer(1)]],\n"
+           "    device bfloat *output [[buffer(2)]],\n"
+           "    constant GatherRowParams &p [[buffer(3)]],\n"
+           "    uint column [[thread_position_in_grid]]\n"
+           ") {\n"
+           "    if (column >= p.width) return;\n"
+           "    const uint row = index[p.index_element];\n"
+           "    output[column] = row < p.row_count ? table[ulong(row) * p.width + column] : bfloat(0.0f);\n"
+           "}\n"
+           "\n"
+           // tile-codegen:end decoder.block_bf16.6 family
+           // tile-codegen:begin decoder.block_bf16.7 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "struct SoftcappedArgmaxParams { uint count; float cap; uint destination; };\n"
+           "\n"
+           "inline bool antfly_block_argmax_better(float score, uint token, float best, uint best_token) {\n"
+           "    return score > best || (score == best && token < best_token);\n"
+           "}\n"
+           "\n"
+           "kernel void antfly_softcapped_sum_argmax_bf16(\n"
+           "    device const bfloat *base [[buffer(0)]],\n"
+           "    device const bfloat *bias [[buffer(1)]],\n"
+           "    device uint *destination [[buffer(2)]],\n"
+           "    constant SoftcappedArgmaxParams &p [[buffer(3)]],\n"
+           "    uint tid [[thread_index_in_threadgroup]]\n"
+           ") {\n"
+           "    float best = -INFINITY;\n"
+           "    uint best_token = 0xffffffffu;\n"
+           "    for (uint i = tid; i < p.count; i += 512u) {\n"
+           "        const float total = float(bfloat(float(base[i]) + float(bias[i])));\n"
+           "        const float score = float(bfloat(precise::tanh(total / p.cap) * p.cap));\n"
+           "        if (isfinite(score) && antfly_block_argmax_better(score, i, best, best_token)) {\n"
+           "            best = score;\n"
+           "            best_token = i;\n"
+           "        }\n"
+           "    }\n"
+           "    for (uint offset = 16u; offset > 0u; offset /= 2u) {\n"
+           "        const float other = simd_shuffle_down(best, offset);\n"
+           "        const uint other_token = simd_shuffle_down(best_token, offset);\n"
+           "        if (antfly_block_argmax_better(other, other_token, best, best_token)) {\n"
+           "            best = other;\n"
+           "            best_token = other_token;\n"
+           "        }\n"
+           "    }\n"
+           "    threadgroup float scores[16];\n"
+           "    threadgroup uint tokens[16];\n"
+           "    if ((tid & 31u) == 0u) {\n"
+           "        scores[tid / 32u] = best;\n"
+           "        tokens[tid / 32u] = best_token;\n"
+           "    }\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    if (tid == 0u) {\n"
+           "        for (uint w = 1u; w < 16u; ++w) {\n"
+           "            if (antfly_block_argmax_better(scores[w], tokens[w], best, best_token)) {\n"
+           "                best = scores[w];\n"
+           "                best_token = tokens[w];\n"
+           "            }\n"
+           "        }\n"
+           "        destination[p.destination] = best_token;\n"
+           "    }\n"
+           "}\n"
+           // tile-codegen:end decoder.block_bf16.7 family
            // tile-codegen:begin residual.gated_bf16.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "struct GatedResidualParams { uint width; float epsilon; uint rows, ordered; };\n"
            "\n"
@@ -44496,6 +44752,7 @@ void antfly_metal_decode_runtime_destroy(antfly_metal_decode_runtime *runtime) {
     runtime->residual_sum_bf16_pipeline = nil;
     for (size_t index = 0; index < 2; ++index) runtime->row_rms_bf16_pipelines[index] = nil;
     for (size_t index = 0; index < 2; ++index) runtime->indexed_row_rms_bf16_pipelines[index] = nil;
+    for (size_t index = 0; index < 8; ++index) runtime->block_decoder_bf16_pipelines[index] = nil;
     for (size_t index = 0; index < 4; ++index) runtime->gated_residual_bf16_pipelines[index] = nil;
     (void)antfly_metal_reap_unwaited_uploads(runtime, true);
     runtime->unwaited_upload_cbs = nil;
@@ -48448,6 +48705,26 @@ int antfly_metal_dispatch_residual_sum_bf16(
     return antfly_metal_encode_typed_stage(runtime, @"antfly_residual_sum3_bf16_pointwise",
         &runtime->residual_sum_bf16_pipeline, views, required, alignment, 4, 1u << 3,
         &params, sizeof(params), MTLSizeMake(((size_t)values + 127u) / 128u, 1, 1), MTLSizeMake(128, 1, 1));
+}
+
+// One entry of the BF16 block decoder family (`decoder.block_bf16`). The
+// Zig caller (`metal_runtime.BlockDecoderBf16`) sizes every view and the grid.
+int antfly_metal_dispatch_block_decoder_bf16(
+    antfly_metal_decode_runtime *runtime, uint32_t entry, const antfly_metal_routed_buffer *views,
+    const size_t *required, const size_t *alignments, uint32_t view_count, uint32_t write_mask,
+    const void *params, size_t param_size, uint32_t grid_x, uint32_t grid_y, uint32_t threads
+) {
+    static NSString *const names[8] = {
+        @"antfly_weighted_four_rows_rms_bf16", @"antfly_residual_add_rms_bf16",
+        @"antfly_head_rms_neox_rope_d128_bf16", @"antfly_swiglu_separate_bf16",
+        @"antfly_bshd_block_gqa_d128_bf16", @"antfly_low_rank_recurrent_gate_bf16",
+        @"antfly_gather_indexed_row_bf16", @"antfly_softcapped_sum_argmax_bf16",
+    };
+    if (!runtime || !views || !required || !alignments || entry >= 8u || view_count > 7u || !params ||
+        !grid_x || !grid_y || !threads || threads > 1024u) return -1;
+    return antfly_metal_encode_typed_stage(runtime, names[entry], &runtime->block_decoder_bf16_pipelines[entry],
+        views, required, alignments, view_count, write_mask, params, param_size,
+        MTLSizeMake(grid_x, grid_y, 1), MTLSizeMake(threads, 1, 1));
 }
 
 int antfly_metal_dispatch_row_rms_bf16(
