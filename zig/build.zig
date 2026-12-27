@@ -591,6 +591,21 @@ pub fn create(b: *std.Build) ?Artifacts {
     b.step("leann-storage-test", "Run local and replicated LEANN storage tests")
         .dependOn(&b.addRunArtifact(leann_storage_tests).step);
 
+    const leann_storage_bench_mod = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly-embedded/src/leann_storage_benchmark.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+    });
+    production_antfly_imports.configureStorage(b, leann_storage_bench_mod, true);
+    production_antfly_imports.storage_boundary.configureSources(leann_storage_bench_mod, false, false);
+    // Like the tests above this drives LeannStore directly with an in-memory
+    // primary loader. It never opens the embedded storage or inference ABI.
+    @import("build_support/embedded/source_owner.zig").registerStorageIndependent(leann_storage_bench_mod);
+    const leann_storage_bench = b.addExecutable(.{ .name = "leann-storage-bench", .root_module = leann_storage_bench_mod });
+    b.step("leann-storage-bench", "Build the paired plaintext and protected LEANN graph benchmark")
+        .dependOn(&b.addInstallArtifact(leann_storage_bench, .{}).step);
+
     const leann_bench_mod = b.createModule(.{
         .root_source_file = b.path("lib/vectorindex/src/leann_bench.zig"),
         .target = target,
