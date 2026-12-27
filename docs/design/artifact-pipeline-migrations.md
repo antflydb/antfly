@@ -234,8 +234,13 @@ with the provider entries already present in the same configuration file,
 }
 ```
 
-The registry resolves the model at configuration load. To roll back, remove
-the override and reload the original configuration. Supplying `provider` or
+The registry resolves each override at configuration load. A reader,
+transcriber, Jev decider or reranker can start with its provider default.
+Use the same `model` override for speech synthesis. It selects the ElevenLabs
+`model_id` and preserves the voice. Vertex speech selects only a voice and
+rejects model overrides.
+
+To roll back, remove the override and reload the original configuration. Supplying `provider` or
 `connection` asserts the existing value. Unknown targets, credential changes,
 embedding roles, changes to a connection embedded in the model ID,
 and replay selections other than `none` are configuration

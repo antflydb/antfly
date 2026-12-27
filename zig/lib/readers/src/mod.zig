@@ -1281,12 +1281,7 @@ fn CloudReaderState(comptime provider: Provider) type {
             errdefer state.deinitState();
             state.gateway_id = try dupOpt(alloc, cfg.gateway_id);
             state.base_url = if (provider == .cloudflare) try config.cloudflare.baseUrl(alloc, cfg.account_id, cfg.base_url orelse cfg.url) else try alloc.dupe(u8, cfg.base_url orelse (if (provider == .openai) cfg.resolvedUrl() else null) orelse defaultRemoteBaseUrl(provider).?);
-            state.model = try alloc.dupe(u8, cfg.model orelse switch (provider) {
-                .cloudflare => return error.InvalidReaderConfig,
-                .openai => "gpt-4.1-mini",
-                .vertex => "gemini-2.5-flash",
-                else => unreachable,
-            });
+            state.model = try alloc.dupe(u8, cfg.model orelse provider.defaultModel() orelse return error.InvalidReaderConfig);
             state.prompt = try dupOpt(alloc, cfg.prompt);
             state.project_id = try dupOpt(alloc, cfg.project_id);
             state.location = try dupOpt(alloc, cfg.location);
