@@ -329,6 +329,8 @@ pub const CloseSchedule = struct {
     // clock (rounded for a mounted range) is known.
     changes: std.atomic.Value(u64) = .init(0),
     sample_slots: u64 = 0,
+    retry_slots: u64 = 0,
+    spacing_until: u64 = 0,
     floors: [64]std.atomic.Value(u128) = @splat(.init(0)),
     // A leader can lose an accepted, uncommitted close, or miss its
     // final visit on a handoff. Retain just the highest timely hint per
@@ -339,6 +341,10 @@ pub const CloseSchedule = struct {
     // Its sample can predate a concurrent publication or a clock rollback.
     observed: [64]Observed = @splat(.{}),
     detached: [64]u128 = @splat(0),
+    // Only the sweep worker can identify an attainable exact visit.
+    // An attempted floor may have been in the future at sweep time.
+    visited: [64]u128 = @splat(0),
+    publisher: [64]std.atomic.Value(u64) = @splat(.init(0)),
     attempted: [64]std.atomic.Value(u128) = @splat(.init(0)),
     next_early_ns: std.atomic.Value(u64) = .init(0),
     pending: std.atomic.Value(u64) = .init(0),
@@ -457,19 +463,20 @@ pub const CloseSchedule = struct {
         return self.periodic_pass and sample / quantum <= previous / quantum;
     }
 
-    pub fn committed(self: *CloseSchedule, table: []const u8, encoded: [16]u8, physical_ns: u64) void {
+    pub fn committed(self: *CloseSchedule, table: []const u8, table_id: u64, encoded: [16]u8, physical_ns: u64) void {
         const at = std.mem.readInt(u128, &encoded, .big);
         if (at == 0 or at == std.math.maxInt(u128)) return self.changed(table);
         const i = slot(table);
-        // A participant that finishes after we detached this decision
-        // already closes itself in storage. Do not rescan every idle
-        // sibling for the same attainable timestamp. Keep older hints
-        // after clock rollback, first deliveries that have just become
-        // attainable, and the announcement of any pending floor. Busy
-        // probes use retry() independently of participant delivery.
-        if (self.attempted[i].load(.acquire) == at and
-            self.reachable[i].load(.acquire) == at and
-            self.floors[i].load(.acquire) == 0) return;
+        // A slot with multiple publishers can still coalesce in-flight
+        // notifications, but never elide a later visit on identity alone.
+        const source = &self.publisher[i];
+        const mixed = std.math.maxInt(u64);
+        const id = if (table_id == 0) mixed else table_id;
+        const prior = source.load(.monotonic);
+        if (prior != id and prior != mixed) {
+            const winner = if (prior == 0) source.cmpxchgStrong(0, id, .monotonic, .monotonic) orelse id else prior;
+            if (winner != id) source.store(mixed, .monotonic);
+        }
         self.remember(i, at, physical_ns);
         self.request(i, at);
         if (self.control) |control| {
@@ -616,7 +623,7 @@ pub const CloseSchedule = struct {
         if (regular) self.next_sweep_ns.store(now +| quantum, .release);
         const selected = if (regular) all else self.promotions();
         const dirty = self.pending.fetchAnd(~selected, .acq_rel) & selected;
-        _ = self.deferred.fetchAnd(~selected, .release);
+        self.retry_slots = self.deferred.fetchAnd(~selected, .acq_rel) & selected;
         const changes = if (regular) self.changes.swap(0, .acq_rel) else 0;
         self.periodic_pass = now >= self.periodic_ns;
         self.sample_slots = if (self.periodic_pass) all else changes;
@@ -634,7 +641,7 @@ pub const CloseSchedule = struct {
             raise(&self.attempted[i], self.detached[i]);
             self.active |= @as(u64, 1) << i;
         }
-        if (dirty != 0) self.next_early_ns.store(now +| minimum_spacing, .release);
+        self.spacing_until = if (dirty != 0) now +| minimum_spacing else 0;
     }
 
     // Yield to other maintenance after a full slice. The next control
@@ -664,8 +671,23 @@ pub const CloseSchedule = struct {
         while (slots != 0) : (slots &= slots - 1) {
             const i: u6 = @intCast(@ctz(slots));
             const floor = self.detached[i];
-            const sample = self.sample_slots & (@as(u64, 1) << i) != 0;
+            const bit = @as(u64, 1) << i;
+            const sample = self.sample_slots & bit != 0;
             const future = floor >> 64 > physical_ns;
+            // Delivery can pause across a complete sweep. Only coalesce
+            // after sampling the worker clock: a duplicate now in the
+            // future may be masking a newer attainable notification.
+            const publisher = self.publisher[i].load(.acquire);
+            // A retry may have come from a cold owner's observation
+            // without a notification. It can never earn or use a skip.
+            const exact = !sample and !future and self.retry_slots & bit == 0 and
+                publisher != 0 and publisher != std.math.maxInt(u64);
+            if (exact and floor == self.visited[i]) {
+                self.active &= ~bit;
+                self.detached[i] = 0;
+                continue;
+            }
+            self.visited[i] = if (exact) floor else 0;
             const observed = self.observed[i].sample(physical_ns);
             if (!future) raise(&self.reachable[i], floor);
             if (!sample and !future) continue;
@@ -684,6 +706,9 @@ pub const CloseSchedule = struct {
                 if (sample or ready != 0) self.detached[i] = ready;
             } else self.detached[i] = @max(floor, ready);
         }
+        // No new work started if all the hints were duplicates.
+        if (self.active != 0 and self.spacing_until != 0)
+            self.next_early_ns.store(self.spacing_until, .release);
         return physical_ns;
     }
 
@@ -765,8 +790,8 @@ pub fn checkControlWake() !void {
     const i = CloseSchedule.slot("events");
     // Suspend the first publisher just after it updates the floor.
     schedule.floors[i].store(at, .release);
-    schedule.committed("events", bytes, 9);
-    schedule.committed("events", bytes, 9);
+    schedule.committed("events", 1, bytes, 9);
+    schedule.committed("events", 1, bytes, 9);
     try std.testing.expect(try control.waitUntil(control.now() +| std.time.ns_per_s));
     try std.testing.expect(!control.take());
     try std.testing.expect(schedule.due(1));
@@ -776,20 +801,24 @@ pub fn checkControlWake() !void {
     schedule.finish(1);
     // Completing the other participants after dispatch must not send
     // all the idle siblings through another catalog lookup on the tick.
-    for (0..15) |_| schedule.committed("events", bytes, 9);
+    for (0..15) |_| schedule.committed("events", 1, bytes, 9);
     try std.testing.expect(!control.take());
-    try std.testing.expectEqual(0, schedule.pendingSlots());
     try std.testing.expect(!schedule.due(CloseSchedule.minimum_spacing + 1));
-    try std.testing.expect(!schedule.due(CloseSchedule.quantum));
     const regular = CloseSchedule.quantum + 1;
     try std.testing.expectEqual(regular, schedule.nextNotice(2, regular));
+    // Also finish a publisher paused before it could raise the floor.
+    schedule.request(i, at);
     schedule.dispatch(CloseSchedule.quantum);
+    _ = schedule.sweepTime(9);
+    try std.testing.expect(!schedule.includes("events"));
+    try std.testing.expectEqual(0, schedule.pendingSlots());
+    try std.testing.expectEqual(1 + CloseSchedule.minimum_spacing, schedule.next_early_ns.load(.acquire));
     schedule.finish(CloseSchedule.quantum);
 
     // A higher decision has claimed the floor but has not yet announced
     // the pending bit. Even the old publisher must deliver the wake.
     schedule.floors[i].store(@backingInt(Time.tick(9)), .release);
-    schedule.committed("events", bytes, 9);
+    schedule.committed("events", 1, bytes, 9);
     try std.testing.expect(control.take());
     const next = CloseSchedule.quantum + CloseSchedule.minimum_spacing;
     try std.testing.expect(schedule.due(next));
@@ -797,7 +826,7 @@ pub fn checkControlWake() !void {
     _ = schedule.sweepTime(10);
     try std.testing.expectEqual(Time.tick(9), schedule.target("events", false).decision.?);
     schedule.finish(next);
-    schedule.committed("events", bytes, 9);
+    schedule.committed("events", 1, bytes, 9);
     try std.testing.expect(!control.take());
 
     // A distinct older decision still goes to the next regular pass.
@@ -863,7 +892,7 @@ pub fn checkCloseSchedule() !void {
     try std.testing.expect(!schedule.due(tick - 1));
     var bytes: [16]u8 = undefined;
     std.mem.writeInt(u128, &bytes, @backingInt(Time.tick(7)), .big);
-    schedule.committed("docs", bytes, 7);
+    schedule.committed("docs", 1, bytes, 7);
     try std.testing.expect(schedule.due(tick));
     schedule.dispatch(tick);
     try std.testing.expectEqual(0, schedule.pendingSlots());
@@ -909,7 +938,7 @@ fn checkBusyClose(progress: visibility.Progress) !void {
     const at = try Time.tick(9).next();
     var encoded: [16]u8 = undefined;
     std.mem.writeInt(u128, &encoded, @backingInt(at), .big);
-    schedule.committed("docs", encoded, quantum);
+    schedule.committed("docs", 1, encoded, quantum);
     schedule.dispatch(1);
     _ = schedule.sweepTime(quantum);
     const goal = schedule.target("docs", true);
@@ -925,11 +954,11 @@ fn checkBusyClose(progress: visibility.Progress) !void {
     try std.testing.expect(try schedule.retryBusy("docs", goal, error.MountedOwnerPending, 1, quantum));
     try std.testing.expect(!try schedule.retryBusy("docs", goal, error.MountedOwnerPending, 2, quantum));
     schedule.finish(3 * CloseSchedule.busy_retry_ns);
-    schedule.committed("docs", encoded, quantum);
+    schedule.committed("docs", 1, encoded, quantum);
     try std.testing.expectEqual(1, schedule.pendingSlots());
     // A fresh decision for another table can run first. It cannot
     // consume the busy owner's timer or promote the owner's retry.
-    schedule.committed("idle", encoded, quantum);
+    schedule.committed("idle", 2, encoded, quantum);
     const early = CloseSchedule.minimum_spacing + 1;
     try std.testing.expectEqual(early, schedule.nextNotice(early - 1, quantum));
     schedule.dispatch(early);
@@ -964,7 +993,7 @@ fn checkPendingVisits(progress: visibility.Progress, mounted: bool, same_tick: b
     const second_clock: u64 = if (same_tick) 9 else 12;
     var hint: [16]u8 = undefined;
     std.mem.writeInt(u128, &hint, @backingInt(first), .big);
-    schedule.committed("docs", hint, second_clock);
+    schedule.committed("docs", 1, hint, second_clock);
     // A periodic pass must keep its common wall-clock sample.
     try std.testing.expect(schedule.pendingVisit("docs", 20) == null);
     schedule.finish(0);
@@ -983,8 +1012,8 @@ fn checkPendingVisits(progress: visibility.Progress, mounted: bool, same_tick: b
             ranges[0].closed = second;
             ranges[1].closed = second;
             std.mem.writeInt(u128, &hint, @backingInt(second), .big);
-            schedule.committed("docs", hint, second_clock);
-            schedule.committed("docs", hint, second_clock);
+            schedule.committed("docs", 1, hint, second_clock);
+            schedule.committed("docs", 1, hint, second_clock);
             try std.testing.expect(schedule.pendingVisit("docs", second_clock - 1) == null);
         }
         const goal = schedule.pendingVisit("docs", second_clock) orelse base;
@@ -1020,7 +1049,7 @@ fn checkPendingVisits(progress: visibility.Progress, mounted: bool, same_tick: b
     try std.testing.expectEqual(18, closes);
     schedule.finish(next);
     try std.testing.expectEqual(0, schedule.pendingSlots());
-    schedule.committed("docs", hint, second_clock);
+    schedule.committed("docs", 1, hint, second_clock);
     try std.testing.expect(!schedule.due(next + CloseSchedule.minimum_spacing));
 }
 
@@ -1045,7 +1074,7 @@ fn checkStationaryClose(initial: visibility.Progress, mounted: bool) !void {
     var schedule: CloseSchedule = .{};
     schedule.dispatch(0);
     schedule.finish(0);
-    schedule.committed("docs", d, physical);
+    schedule.committed("docs", 1, d, physical);
     schedule.dispatch(1);
     _ = schedule.sweepTime(physical);
     try std.testing.expectEqual(decision, (try schedule.target("docs", mounted).through(idle)).?);
@@ -1074,6 +1103,20 @@ fn checkStationaryClose(initial: visibility.Progress, mounted: bool) !void {
     schedule.finish(0);
     schedule.dispatch(period);
     _ = schedule.sweepTime(physical);
+    try std.testing.expectEqual(decision, (try schedule.target("docs", mounted).through(idle)).?);
+
+    // Retry a cold owner's observed assignment. The first real delivery
+    // after replacement is a new visit, even if the clocks coincide.
+    schedule.retry("docs", schedule.target("docs", mounted));
+    schedule.finish(period);
+    schedule.dispatch(period + q);
+    _ = schedule.sweepTime(physical);
+    try std.testing.expect(schedule.includes("docs"));
+    schedule.finish(period + q);
+    schedule.committed("docs", 23, d, physical);
+    schedule.dispatch(period + 2 * q);
+    _ = schedule.sweepTime(physical);
+    try std.testing.expect(schedule.includes("docs"));
     try std.testing.expectEqual(decision, (try schedule.target("docs", mounted).through(idle)).?);
 
     // Independent workers with disjoint placements. The participant
@@ -1114,7 +1157,7 @@ fn checkStationaryClose(initial: visibility.Progress, mounted: bool) !void {
     const higher_tick = try Time.tick(physical + q).next();
     var past: [16]u8 = undefined;
     std.mem.writeInt(u128, &past, @backingInt(higher_tick), .big);
-    sibling.committed("docs", past, physical + q);
+    sibling.committed("docs", 1, past, physical + q);
     sibling.observeAssignment("docs", @backingInt(higher_tick));
     sibling.finish(3 * period);
     sibling.dispatch(4 * period);
@@ -1184,6 +1227,44 @@ fn checkStationaryClose(initial: visibility.Progress, mounted: bool) !void {
         }
     }
 
+    // The worker's clock can roll back after the producer has already
+    // recorded the decision as reachable. A wall-clock sweep in between
+    // cannot certify that the future decision received a visit.
+    const later = try future.next();
+    var later_bytes: [16]u8 = undefined;
+    std.mem.writeInt(u128, &later_bytes, @backingInt(later), .big);
+    schedule = .{};
+    schedule.dispatch(0);
+    schedule.finish(0);
+    schedule.committed("docs", 1, later_bytes, physical + 1);
+    schedule.changed("docs");
+    schedule.dispatch(q);
+    _ = schedule.sweepTime(physical);
+    try std.testing.expect(schedule.target("docs", mounted).decision == null);
+    schedule.finish(q);
+    schedule.committed("docs", 1, later_bytes, physical + 1);
+    try std.testing.expect(schedule.due(2 * q));
+    schedule.dispatch(2 * q);
+    try std.testing.expect(schedule.includes("docs"));
+    _ = schedule.sweepTime(physical + 1);
+    try std.testing.expectEqual(later, (try schedule.target("docs", mounted).through(idle)).?);
+    schedule.finish(2 * q);
+    // A recreated table can have the same name and logical time.
+    var recreated = schedule;
+    recreated.committed("docs", 23, later_bytes, physical + 1);
+    recreated.dispatch(3 * q);
+    _ = recreated.sweepTime(physical + 1);
+    try std.testing.expect(recreated.includes("docs"));
+
+    // Roll back again. This late duplicate wins the maximum, but the
+    // lower clock now has a distinct eligible notification to serve.
+    schedule.committed("docs", 1, later_bytes, physical);
+    schedule.committed("docs", 1, d, physical);
+    schedule.dispatch(3 * q);
+    _ = schedule.sweepTime(physical);
+    try std.testing.expect(schedule.includes("docs"));
+    try std.testing.expectEqual(decision, (try schedule.target("docs", mounted).through(idle)).?);
+
     // The only notification precedes clock catch-up and every group
     // returns NotLeader. A newly elected idle leader has no participant
     // progress to sample. The logical suffix must survive that handoff.
@@ -1193,7 +1274,7 @@ fn checkStationaryClose(initial: visibility.Progress, mounted: bool) !void {
     schedule = .{};
     schedule.dispatch(0);
     schedule.finish(0);
-    schedule.committed("docs", higher, physical);
+    schedule.committed("docs", 1, higher, physical);
     schedule.dispatch(1);
     _ = schedule.sweepTime(physical);
     schedule.finish(1);
@@ -1207,27 +1288,30 @@ fn checkStationaryClose(initial: visibility.Progress, mounted: bool) !void {
     schedule = .{};
     schedule.dispatch(0);
     schedule.finish(0);
-    schedule.committed("docs", higher, physical);
+    schedule.committed("docs", 1, higher, physical);
     schedule.dispatch(1);
     _ = schedule.sweepTime(physical);
     schedule.finish(1);
-    schedule.committed("docs", higher, physical + 1);
+    schedule.committed("docs", 1, higher, physical + 1);
     try std.testing.expect(schedule.due(q + 1));
     schedule.dispatch(q + 1);
     _ = schedule.sweepTime(physical + 1);
     try std.testing.expectEqual(ahead, (try schedule.target("docs", mounted).through(idle)).?);
     schedule.finish(q + 1);
-    schedule.committed("docs", higher, physical + 1);
-    try std.testing.expect(!schedule.due(2 * q + 1));
+    schedule.committed("docs", 1, higher, physical + 1);
+    schedule.dispatch(2 * q + 1);
+    _ = schedule.sweepTime(physical + 1);
+    try std.testing.expect(!schedule.includes("docs"));
+    try std.testing.expectEqual(0, schedule.pendingSlots());
 
     // An older, paused sweep resumes after a publication and a still
     // higher future hint. Its frozen clock must not evict the ready one.
     schedule = .{};
     schedule.dispatch(0);
     _ = schedule.sweepTime(physical);
-    schedule.committed("docs", higher, physical + 1);
+    schedule.committed("docs", 1, higher, physical + 1);
     std.mem.writeInt(u128, &higher, @backingInt(Time.tick(physical + 2)), .big);
-    schedule.committed("docs", higher, physical + 1);
+    schedule.committed("docs", 1, higher, physical + 1);
     schedule.observeProgress("docs", current);
     schedule.finish(0);
     schedule.dispatch(1);
@@ -1242,7 +1326,7 @@ fn checkStationaryClose(initial: visibility.Progress, mounted: bool) !void {
         schedule = .{};
         schedule.dispatch(0);
         schedule.finish(0);
-        schedule.committed("docs", f, physical);
+        schedule.committed("docs", 1, f, physical);
         if (delayed) {
             schedule.dispatch(1);
             _ = schedule.sweepTime(physical);
@@ -1251,7 +1335,7 @@ fn checkStationaryClose(initial: visibility.Progress, mounted: bool) !void {
             schedule.retry("docs", early);
             schedule.finish(1);
         }
-        schedule.committed("docs", d, physical);
+        schedule.committed("docs", 1, d, physical);
         schedule.dispatch(q + 1);
         _ = schedule.sweepTime(physical);
         try std.testing.expectEqual(decision, (try schedule.target("docs", mounted).through(idle)).?);
@@ -1291,10 +1375,10 @@ fn checkDecisionSchedule(progress: visibility.Progress) !void {
     const at = try Time.tick(9).next();
     var encoded: [16]u8 = undefined;
     std.mem.writeInt(u128, &encoded, @backingInt(at), .big);
-    schedule.committed("docs", encoded, 8);
+    schedule.committed("docs", 1, encoded, 8);
     var prior: [16]u8 = undefined;
     std.mem.writeInt(u128, &prior, @backingInt(Time.tick(9)), .big);
-    schedule.committed("docs", prior, 8);
+    schedule.committed("docs", 1, prior, 8);
     try std.testing.expectEqual(1, schedule.pendingSlots());
     try std.testing.expect(schedule.due(1));
     schedule.dispatch(1);
@@ -1306,7 +1390,7 @@ fn checkDecisionSchedule(progress: visibility.Progress) !void {
     schedule.finish(1);
 
     // Duplicates and failed probes do not create an immediate retry loop.
-    schedule.committed("docs", encoded, 8);
+    schedule.committed("docs", 1, encoded, 8);
     try std.testing.expect(!schedule.due(2));
     try std.testing.expect(schedule.due(quantum + 1));
     schedule.dispatch(quantum + 1);
@@ -1321,7 +1405,7 @@ fn checkDecisionSchedule(progress: visibility.Progress) !void {
     // A higher decision while the old sweep is running gets the next
     // turn. A failed visit carries the old target and cannot lower it.
     std.mem.writeInt(u128, &encoded, @backingInt(Time.tick(12)), .big);
-    schedule.committed("docs", encoded, 12);
+    schedule.committed("docs", 1, encoded, 12);
     schedule.retry("docs", schedule.target("docs", false));
     try std.testing.expect(!schedule.due(quantum + 2));
     schedule.finish(quantum + 2);
@@ -1340,7 +1424,7 @@ fn checkDecisionSchedule(progress: visibility.Progress) !void {
     try std.testing.expectEqual(3 * quantum, schedule.nextNotice(next, 3 * quantum));
 
     // The sampled wall clock covers the earlier exact decision.
-    schedule.committed("docs", encoded, 4 * quantum);
+    schedule.committed("docs", 1, encoded, 4 * quantum);
     schedule.changed("docs");
     schedule.dispatch(3 * quantum);
     _ = schedule.sweepTime(4 * quantum + 1);
@@ -1359,7 +1443,7 @@ fn checkDecisionSchedule(progress: visibility.Progress) !void {
     const at_ns = 15 * quantum + quantum / 2;
     std.mem.writeInt(u128, &encoded, @backingInt(Time.tick(at_ns)), .big);
     schedule.changed("docs");
-    schedule.committed("docs", encoded, at_ns + 1);
+    schedule.committed("docs", 1, encoded, at_ns + 1);
     schedule.dispatch(std.time.ns_per_s);
     _ = schedule.sweepTime(at_ns + 1);
     const mounted = schedule.target("docs", true);
@@ -1382,7 +1466,7 @@ fn checkDecisionSchedule(progress: visibility.Progress) !void {
     schedule.finish(2 * std.time.ns_per_s);
 
     std.mem.writeInt(u128, &encoded, @backingInt(Time.tick(at_ns + 9)), .big);
-    schedule.committed("docs", encoded, at_ns + 2);
+    schedule.committed("docs", 1, encoded, at_ns + 2);
     schedule.dispatch(3 * std.time.ns_per_s);
     _ = schedule.sweepTime(at_ns + 2);
     const idle = schedule.target("docs", false);

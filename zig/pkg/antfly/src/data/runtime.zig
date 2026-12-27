@@ -2654,7 +2654,7 @@ pub const RaftTableApplyStateMachine = struct {
                 const target = prepared.record.value.target();
                 if (!prepared.decoded.independentStorageApply())
                     return self.applyInlineStatement(owner, group_id, entry, target, &prepared.decoded);
-                return self.finishStatementEntry(group_id, entry, target.table, &prepared.decoded);
+                return self.finishStatementEntry(group_id, entry, target.table, target.fence.table_id, &prepared.decoded);
             }
             if (!self.storage_closing and !@import("statement_route.zig").changesRoute(entry.data)) {
                 if (!workers.hasCapacity()) return error.RaftApplyWriterUnavailable;
@@ -2716,10 +2716,10 @@ pub const RaftTableApplyStateMachine = struct {
             return;
         };
         if (DataServer.trace_statement_rounds) current_apply.owner = platform_time.monotonicNs() -| owner_start;
-        return self.finishStatementEntry(group_id, entry, target.table, decoded);
+        return self.finishStatementEntry(group_id, entry, target.table, target.fence.table_id, decoded);
     }
 
-    fn finishStatementEntry(self: *RaftTableApplyStateMachine, group_id: u64, entry: raft_engine.core.Entry, table: []const u8, decoded: *const @import("statement_entry.zig").Owned) !void {
+    fn finishStatementEntry(self: *RaftTableApplyStateMachine, group_id: u64, entry: raft_engine.core.Entry, table: []const u8, table_id: u64, decoded: *const @import("statement_entry.zig").Owned) !void {
         if (decoded.backup_rejection) |err| {
             self.recordApplyFailure(group_id, entry.index, entry.term, ExpectedApplyFailure.fromError(err) orelse return err);
             return;
@@ -2727,7 +2727,7 @@ pub const RaftTableApplyStateMachine = struct {
         const invalidation_start = if (DataServer.trace_statement_rounds) platform_time.monotonicNs() else 0;
         if (self.statement_server) |server| {
             if (decoded.participant_commit) |commit| {
-                server.statement_closes.committed(table, commit, server.dataRaftRealtimeNs());
+                server.statement_closes.committed(table, table_id, commit, server.dataRaftRealtimeNs());
             } else if (decoded.rows != null) server.statement_closes.changed(table);
         }
         if (decoded.rows) |rows| self.write_source.publishStorageOwnerDataChange(table, rows.req);
@@ -12259,11 +12259,11 @@ pub const DataServer = struct {
         const dispatch_ns = self.dataRaftMonotonicNs();
         const deadline = dispatch_ns +| Schedule.quantum;
         self.statement_closes.dispatch(dispatch_ns);
+        if (self.statement_closes.active != 0) _ = self.statement_closes.sweepTime(self.dataRaftRealtimeNs());
         if (self.statement_closes.active == 0) {
             self.statement_closes.finish(dispatch_ns);
             return;
         }
-        _ = self.statement_closes.sweepTime(self.dataRaftRealtimeNs());
         defer if (self.statement_sweep.finishIfExhausted()) {
             self.statement_closes.finish(self.dataRaftMonotonicNs());
         };
@@ -31514,7 +31514,7 @@ pub const DataServer = struct {
             } else if (req.transaction.? == .resolve and req.transaction.?.resolve.status == .committed) {
                 if (input.decision) |*decision| confirmDecisionReceipt(decision_receipt, candidate, req, decision);
                 const logical = if (input.decision) |*decision| decision.logical else null;
-                if (logical) |commit| self.statement_closes.committed(table, commit, self.dataRaftRealtimeNs()) else self.statement_closes.changed(table);
+                if (logical) |commit| self.statement_closes.committed(table, fence.table_id, commit, self.dataRaftRealtimeNs()) else self.statement_closes.changed(table);
             }
             break input.probe.binding.root;
         };

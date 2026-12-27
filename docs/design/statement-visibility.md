@@ -883,7 +883,10 @@ of slots using the maximum logical value. Compare both clock and counter
 against the last attempted instant. A new decision in the same physical
 tick qualifies for early scheduling. Once a sweep takes an attainable
 decision, late participants close themselves at apply. Repeated deliveries
-of that exact decision need no new sweep. An older decision after clock
+of that exact decision need no new sweep. Check at dispatch, after taking
+the pending work. Only the sweep worker can tell whether its clock had
+reached the decision. If different table IDs publish in the same slot,
+disable this optimization for that slot. An older decision after clock
 rollback, a newly attainable time, a pending announcement or a deferred
 retry still gets a turn. Periodic recovery remains independent.
 Space new early sweeps by at least 5 ms,
