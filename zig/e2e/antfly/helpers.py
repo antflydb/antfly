@@ -20,9 +20,11 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import tempfile
 import threading
 import time
 from collections.abc import Callable
+from pathlib import Path
 from socketserver import BaseServer
 from typing import TypeVar
 
@@ -30,6 +32,28 @@ import requests
 
 HTTP_SERVER_POLL_INTERVAL_S = 0.02
 T = TypeVar("T")
+
+
+def write_private_fixture(path: Path, value: dict | str) -> None:
+    """Publish a complete owner-only file, including when replacing a public inode."""
+    pending = tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        dir=path.parent,
+        prefix=f".{path.name}.",
+        delete=False,
+    )
+    staging = Path(pending.name)
+    try:
+        with pending:
+            if isinstance(value, str):
+                pending.write(value)
+            else:
+                json.dump(value, pending)
+        staging.replace(path)
+    except BaseException:
+        staging.unlink(missing_ok=True)
+        raise
 
 
 class PhaseTimings:

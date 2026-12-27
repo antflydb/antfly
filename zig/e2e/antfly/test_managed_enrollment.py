@@ -54,6 +54,7 @@ from conftest import (
 from e2e_scheduler import e2e_resource
 from encrypted_volumes import record_volume_evidence
 from helpers import wait_until
+from helpers import write_private_fixture as _write_private_json
 from recovery_files import assert_no_cleartext, assert_same_contents, file_sha256
 from test_backup_restore import BACKUP_CONNECTION, ThreeByThreeBackupCluster
 from test_managed_raft_upgrade import record_traffic
@@ -499,19 +500,6 @@ def _setting_admin_headers(body: bytes) -> dict[str, str]:
     }
 
 
-def _write_private_json(path: Path, value: dict) -> None:
-    """Publish owner-only fixtures without exposing a partial update."""
-    pending = path.with_suffix(".tmp")
-    fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(value, stream)
-        pending.replace(path)
-    except BaseException:
-        pending.unlink(missing_ok=True)
-        raise
-
-
 def _write_keyring(path: Path, key_id: str = "test", *, staged_ids=()) -> None:
     _write_private_json(
         path,
@@ -535,13 +523,163 @@ def test_managed_fixture_publication_preserves_private_config(tmp_path):
     with pytest.raises(TypeError):
         _write_private_json(path, {"invalid": object()})
     assert json.loads(path.read_text()) == config
-    assert not path.with_suffix(".tmp").exists()
+    assert list(tmp_path.iterdir()) == [path]
     _write_keyring(path, "active", staged_ids=("next",))
     assert path.stat().st_mode & 0o777 == 0o600
     assert [row["id"] for row in json.loads(path.read_text())["keys"]] == [
         "active",
         "next",
     ]
+
+
+def _managed_log_offsets(cluster):
+    paths = (*cluster.metadata_log_paths, *cluster.data_log_paths)
+    return {path: path.stat().st_size for path in paths}
+
+
+def _managed_error_classes(offsets):
+    # The disposable volume is detached at teardown. Preserve
+    # only server error classes, never queries or row values.
+    failures = set()
+    for path, offset in offsets.items():
+        with path.open("rb") as log:
+            log.seek(offset)
+            for line in log:
+                match = re.search(
+                    rb"(?:pgwire statement failed internally err=|managed checkpoint "
+                    rb"(?:acknowledgment|publication|preparation|activation|proof rollout|compaction) deferred err=|"
+                    rb"managed_read_failure "
+                    rb"stage=(?:capture|confirm|native|owner|page|admission|endpoint) class=)[A-Za-z0-9_]+",
+                    line,
+                )
+                if match:
+                    failures.add(match.group().decode("ascii"))
+    return sorted(failures)
+
+
+class _CheckpointTraffic:
+    """Follow complete HAProxy records without retaining URLs, tokens or row data."""
+
+    _routes = (
+        ("capability", b'"POST /raft/v2/snapshot-managed-capability '),
+        ("activation", b'"POST /raft/v2/managed-cohort/checkpoint-activation '),
+        ("offer", b'"POST /raft/v2/managed-cohort/checkpoint '),
+        ("fetch", b'"GET /raft/v2/snapshot/fetch/cohort-v1-'),
+    )
+
+    def __init__(self, path, donor, voter):
+        self.path = path
+        self.offset = path.stat().st_size
+        self.listeners = {
+            f"peer{donor - 4}~".encode(): "donor",
+            f"peer{voter - 4}~".encode(): "voter",
+        }
+        self.counts = Counter()
+
+    def transferred(self):
+        with self.path.open("rb") as stream:
+            stream.seek(self.offset)
+            for line in stream:
+                if not line.endswith(b"\n"):
+                    break
+                self.offset += len(line)
+                fields = line.split(None, 6)
+                if len(fields) < 7 or not re.fullmatch(rb"[0-9]{3}", fields[5]):
+                    continue
+                listener = self.listeners.get(fields[2])
+                if listener is None:
+                    continue
+                for name, route in self._routes:
+                    if route in fields[6]:
+                        self.counts[listener, name, int(fields[5])] += 1
+                        break
+        return self.counts["voter", "offer", 202] > 0 and any(
+            role == "donor" and phase == "fetch" and 200 <= code < 300
+            for role, phase, code in self.counts
+        )
+
+
+def test_checkpoint_recovery_requires_fresh_complete_directional_tls_records(tmp_path):
+    path = tmp_path / "tls.log"
+    fetch = b'log time peer0~ server timers 206 n "GET /raft/v2/snapshot/fetch/cohort-v1-private HTTP/1.1"\n'
+    offer = b'log time peer1~ server timers 202 n "POST /raft/v2/managed-cohort/checkpoint HTTP/1.1"\n'
+    path.write_bytes(fetch + offer)
+    observed = _CheckpointTraffic(path, 4, 5)
+    assert not observed.transferred()
+    with path.open("ab") as log:
+        log.write(fetch.replace(b"206", b"503"))
+        log.write(fetch.replace(b"peer0", b"peer1") + offer + fetch[:-1])
+    assert not observed.transferred()
+    with path.open("ab") as log:
+        log.write(b"\n")
+    assert observed.transferred()
+    assert observed.transferred()
+    assert observed.counts == {
+        ("donor", "fetch", 503): 1,
+        ("voter", "fetch", 206): 1,
+        ("voter", "offer", 202): 1,
+        ("donor", "fetch", 206): 1,
+    }
+
+
+def _read_reopened_managed_row(db, key):
+    """Read a committed row while the recovered owner opens the projection."""
+    psycopg = pytest.importorskip("psycopg")
+    assert db.autocommit
+
+    def probe():
+        try:
+            return db.execute(
+                "SELECT visits, notes FROM enrolled_records WHERE _id = %s",
+                (key,),
+                prepare=True,
+            )
+        except psycopg.errors.QueryCanceled:
+            # Only this fixed read can outlive its first visibility deadline.
+            # A ticket execution must instead observe its original receipt.
+            if db.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
+                raise
+        except psycopg.errors.TooManyConnections as exc:
+            if json.loads(exc.diag.message_detail or "{}").get("retryable") is not True:
+                raise
+        return None
+
+    result = wait_until(probe, timeout_s=20, interval_s=0.25)
+    assert result is not None, "checkpoint row never became readable"
+    return result.fetchall()
+
+
+def test_reopened_managed_row_only_retries_an_idle_read():
+    psycopg = pytest.importorskip("psycopg")
+    db = Mock(autocommit=True)
+    db.info.transaction_status = psycopg.pq.TransactionStatus.IDLE
+    cursor = Mock()
+    cursor.fetchall.return_value = [(31, b"confirmed")]
+    db.execute.side_effect = [psycopg.errors.QueryCanceled(), cursor]
+    assert _read_reopened_managed_row(db, "a") == [(31, b"confirmed")]
+    assert (
+        db.execute.call_args_list
+        == [
+            call(
+                "SELECT visits, notes FROM enrolled_records WHERE _id = %s",
+                ("a",),
+                prepare=True,
+            )
+        ]
+        * 2
+    )
+    for error in (
+        psycopg.errors.InsufficientPrivilege,
+        psycopg.errors.StatementCompletionUnknown,
+        psycopg.errors.QueryCanceled,
+    ):
+        if error is psycopg.errors.QueryCanceled:
+            db.info.transaction_status = psycopg.pq.TransactionStatus.INTRANS
+        db.execute.reset_mock()
+        db.execute.side_effect = error()
+        with pytest.raises(error):
+            _read_reopened_managed_row(db, "b")
+        db.execute.assert_called_once()
 
 
 def _resolve_seed_write(propose, observe, *, rows=1):
@@ -1400,7 +1538,8 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         )
         assert applied_before is not None, self.debug_logs()
         replica = self.data_volumes[voter - 4] / f"data-{voter}-replicas"
-        offset = self.cohort_tls_log.stat().st_size
+        traffic = _CheckpointTraffic(self.cohort_tls_log, donor, voter)
+        errors_since = _managed_log_offsets(self)
         # Restoring a prior disk image invalidates the old leader's remembered
         # match index for this voter. Elect the compacted replica in a fresh
         # term with only the restored voter available to vote for it.
@@ -1435,32 +1574,24 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         trigger = "checkpoint-after-restore"
         write_row(trigger)
         selection = replica / f"group-{group}/node-{voter}/cohort-selection.afse"
+        applied = None
 
         def caught_up():
-            if not selection.is_file():
-                return None
-            with self.cohort_tls_log.open("rb") as stream:
-                stream.seek(offset)
-                traffic = stream.read().decode().splitlines()
-            offer = any(
-                f" peer{voter - 4}~ " in line
-                and '"POST /raft/v2/managed-cohort/checkpoint ' in line
-                and line.split()[5] == "202"
-                for line in traffic
-            )
-            fetch = any(
-                f" peer{donor - 4}~ " in line
-                and '"GET /raft/v2/snapshot/fetch/cohort-v1-' in line
-                and line.split()[5].startswith("2")
-                for line in traffic
-            )
-            if not (offer and fetch):
+            nonlocal applied
+            if not traffic.transferred() or not selection.is_file():
                 return None
             applied = self.checkpoint_voter_applied(group, voter)
             return applied if applied is not None and applied >= cut else None
 
         recovered = wait_until(caught_up, timeout_s=120, interval_s=0.5)
-        assert recovered is not None, self.debug_logs()
+        assert recovered is not None, {
+            "cut": cut,
+            "donor_applied_before_restart": applied_before,
+            "selection_published": selection.is_file(),
+            "voter_applied_after_transfer": applied,
+            "checkpoint_tls": dict(traffic.counts),
+            "server_errors": _managed_error_classes(errors_since),
+        }
         selected = selection.read_bytes()
         # Store reports use the durable watermark. Cross its batching interval
         # after cutover so an unchanged report cannot hide in-memory progress.
@@ -4731,15 +4862,22 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                             if key == "checkpoint-compaction-0" or key.startswith(
                                 "checkpoint-after-"
                             ):
-                                with _connect_after_publication(
-                                    connect, origin, writer, password
-                                ) as conn:
-                                    _verified_managed_write(
-                                        conn,
-                                        pg_insert,
-                                        (key, 31, notes),
-                                        tag="INSERT 0 1",
+                                offsets = _managed_log_offsets(cluster)
+                                try:
+                                    with _connect_after_publication(
+                                        connect, origin, writer, password
+                                    ) as conn:
+                                        _verified_managed_write(
+                                            conn,
+                                            pg_insert,
+                                            (key, 31, notes),
+                                            tag="INSERT 0 1",
+                                        )
+                                except psycopg.Error as exc:
+                                    exc.add_note(
+                                        f"managed checkpoint diagnostics={_managed_error_classes(offsets)}"
                                     )
+                                    raise
                                 return
 
                             operation = {
@@ -4840,12 +4978,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 )
                 admin_conn = sql_connections.enter_context(connect(origin))
                 for key in keys:
-                    assert select(
-                        reader_conn,
-                        "SELECT visits, notes FROM enrolled_records WHERE _id = %s",
-                        (key,),
-                        prepare=True,
-                    ).fetchall() == [(31, notes)]
+                    assert _read_reopened_managed_row(reader_conn, key) == [(31, notes)]
                 verify_tracked_receipt()
                 verify_http_retry()
                 verify_http_prepared_retry()
@@ -8252,33 +8385,14 @@ def test_clustered_managed_relational_range_reads(
         def read_once(query):
             return query()
 
-        def diagnostic_offsets():
-            paths = (*cluster.metadata_log_paths, *cluster.data_log_paths)
-            return {path: path.stat().st_size for path in paths}
-
-        def read_diagnostics(offsets):
-            # The disposable volume is detached at teardown. Preserve
-            # only server error classes, never queries or row values.
-            failures = set()
-            for path, offset in offsets.items():
-                with path.open("rb") as log:
-                    log.seek(offset)
-                    for line in log:
-                        match = re.search(
-                            rb"(?:pgwire statement failed internally err=|managed_read_failure "
-                            rb"stage=(?:capture|confirm|native|owner|page|admission|endpoint) class=)[A-Za-z0-9_]+",
-                            line,
-                        )
-                        if match:
-                            failures.add(match.group().decode("ascii"))
-            return sorted(failures)
-
         def check_distinct(read_mixed=read_once):
-            offsets = diagnostic_offsets()
+            offsets = _managed_log_offsets(cluster)
             try:
                 check_distinct_results(read_mixed)
             except psycopg.InternalError as exc:
-                exc.add_note(f"managed SQL diagnostics={read_diagnostics(offsets)}")
+                exc.add_note(
+                    f"managed SQL diagnostics={_managed_error_classes(offsets)}"
+                )
                 raise
 
         def check_distinct_results(read_mixed):
@@ -9562,7 +9676,7 @@ def test_clustered_managed_relational_range_reads(
         def read_after_election(query):
             last_error = None
             attempts = 0
-            offsets = diagnostic_offsets()
+            offsets = _managed_log_offsets(cluster)
             started = time.monotonic()
 
             def attempt():
@@ -9587,7 +9701,7 @@ def test_clustered_managed_relational_range_reads(
             if result is None and last_error is not None:
                 last_error.add_note(
                     f"{query.__name__} failed after {attempts} attempts in "
-                    f"{time.monotonic() - started:.1f}s, diagnostics={read_diagnostics(offsets)}"
+                    f"{time.monotonic() - started:.1f}s, diagnostics={_managed_error_classes(offsets)}"
                 )
                 raise last_error
             if attempts > 1:

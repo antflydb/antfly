@@ -34,6 +34,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -68,7 +69,12 @@ from conftest import (
 )
 from e2e_scheduler import e2e_resource
 from encrypted_volumes import record_volume_evidence
-from helpers import assert_created_index, retry_index_creation, wait_until
+from helpers import (
+    assert_created_index,
+    retry_index_creation,
+    wait_until,
+    write_private_fixture,
+)
 from native_debug import debuggable_command, native_stack_dumps
 from port_reservations import LoopbackPortReservations
 from process_lifecycle import metadata_quorum_leader_id, quepaxa_metadata_worker
@@ -2499,7 +2505,8 @@ class ThreeByThreeBackupCluster:
         self.catalog_incarnation = None
         if backend == "quepaxa":
             self.process_env["ANTFLY_QUEPAXA_PEER_KEY"] = secrets.token_hex(32)
-            self.catalog_incarnation = secrets.token_hex(16)
+            # The incarnation is a public identifier shared by the voters.
+            self.catalog_incarnation = uuid.uuid4().hex
         self.online_merge_enabled = online_merge_enabled
         self.shard_limits = shard_limits
         self.automatic_split_bytes = automatic_split_bytes
@@ -2536,14 +2543,12 @@ class ThreeByThreeBackupCluster:
                         continue
                     key_id = transfer_key_id if role == "DATA_SNAPSHOT" else "test"
                     keyring = self.root / f"{role.lower()}-keyring.json"
-                    keyring.touch(mode=0o600)
-                    keyring.write_text(
-                        json.dumps(
-                            {
-                                "active": key_id,
-                                "keys": [{"id": key_id, "key": secrets.token_hex(32)}],
-                            }
-                        )
+                    write_private_fixture(
+                        keyring,
+                        {
+                            "active": key_id,
+                            "keys": [{"id": key_id, "key": secrets.token_hex(32)}],
+                        },
                     )
                     self.process_env[setting] = str(keyring)
             self.data_volumes = (
@@ -2675,18 +2680,15 @@ class ThreeByThreeBackupCluster:
         self.data_config_path = self.config_path
         if self.native_secret_key:
             keyring = self.root / "test-keyring.json"
-            keyring.write_text(
-                json.dumps(
-                    {
-                        "active": "one",
-                        "keys": [{"id": "one", "key": os.urandom(32).hex()}],
-                    }
-                )
+            write_private_fixture(
+                keyring,
+                {
+                    "active": "one",
+                    "keys": [{"id": "one", "key": os.urandom(32).hex()}],
+                },
             )
             credential = self.root / "test-reader.key"
-            credential.write_text(os.urandom(32).hex())
-            for path in (keyring, credential):
-                path.chmod(0o600)
+            write_private_fixture(credential, os.urandom(32).hex())
             reader = {"name": "data", "credential_path": str(credential)}
             secrets = config.setdefault("secrets", {})
             secrets["native"] = {
@@ -2694,13 +2696,13 @@ class ThreeByThreeBackupCluster:
                 "reader": {**reader, "urls": self.metadata_admin_urls},
             }
             self.data_config_path = self.root / "antfly-data-cluster.json"
-            self.data_config_path.write_text(json.dumps(config), encoding="utf-8")
+            write_private_fixture(self.data_config_path, config)
             secrets["native"] = {
                 "backend": "distributed",
                 "keyring_path": str(keyring),
                 "grants": [{**reader, "keys": [self.native_secret_key]}],
             }
-        self.config_path.write_text(json.dumps(config), encoding="utf-8")
+        write_private_fixture(self.config_path, config)
 
     def _metadata_command(self, node_id: int, *, recover=False) -> list[str]:
         command = [
@@ -2736,44 +2738,37 @@ class ThreeByThreeBackupCluster:
             )
         if self.backend == "quepaxa":
             profile = self.root / f"metadata-{node_id}-quepaxa.json"
-            profile.write_text(
-                json.dumps(
-                    {
-                        "group": (1 << 63) | 1,
-                        "incarnation": self.catalog_incarnation,
-                        "mode": "recover" if recover else "provision",
-                        "initial_placement": True,
-                        **(
-                            {"voter_generation": self.voter_generation}
-                            if self.voter_generation is not None
-                            else {}
-                        ),
-                        **(
-                            {"quorum_ranked_sql": True}
-                            if self.quorum_ranked_sql
-                            else {}
-                        ),
-                        "initial_placement_backend": self.data_backend,
-                        "repair_placements": self.repair_placements,
-                        **(
-                            {
-                                "compact_after_entries": self.catalog_compact_after_entries
-                            }
-                            if self.catalog_compact_after_entries is not None
-                            else {}
-                        ),
-                        **(
-                            {"repair_failed_stores": True}
-                            if self.repair_failed_stores
-                            else {}
-                        ),
-                        **(
-                            {"five_voter_shards": True}
-                            if len(self.data_node_ids) == 5
-                            else {}
-                        ),
-                    }
-                )
+            write_private_fixture(
+                profile,
+                {
+                    "group": (1 << 63) | 1,
+                    "incarnation": self.catalog_incarnation,
+                    "mode": "recover" if recover else "provision",
+                    "initial_placement": True,
+                    **(
+                        {"voter_generation": self.voter_generation}
+                        if self.voter_generation is not None
+                        else {}
+                    ),
+                    **({"quorum_ranked_sql": True} if self.quorum_ranked_sql else {}),
+                    "initial_placement_backend": self.data_backend,
+                    "repair_placements": self.repair_placements,
+                    **(
+                        {"compact_after_entries": self.catalog_compact_after_entries}
+                        if self.catalog_compact_after_entries is not None
+                        else {}
+                    ),
+                    **(
+                        {"repair_failed_stores": True}
+                        if self.repair_failed_stores
+                        else {}
+                    ),
+                    **(
+                        {"five_voter_shards": True}
+                        if len(self.data_node_ids) == 5
+                        else {}
+                    ),
+                },
             )
             command.extend(["--quepaxa-catalog", str(profile)])
         return command

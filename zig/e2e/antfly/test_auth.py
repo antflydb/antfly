@@ -276,39 +276,18 @@ class StandaloneAuthServer:
                 binary, host=host, port=port, root=root, pgwire_port=pgwire_port
             )
             command.extend(["--auth", "true"])
+            # Keep the fixture's bootstrap material in the child's environment.
+            # A preserved test directory must never include directory credentials.
+            self.auth_env = {"ANTFLY_BOOTSTRAP_ADMIN_PASSWORD": AUTH_BOOTSTRAP_PASSWORD}
             if oauth is not None:
-                secrets = root / "oauth-secrets.json"
-                secrets.write_text(
-                    json.dumps(
-                        {
-                            "secrets": [
-                                *(
-                                    [
-                                        {
-                                            "key": "antfly.identity.config",
-                                            "value": json.dumps(identity),
-                                        }
-                                    ]
-                                    if identity is not None
-                                    else []
-                                ),
-                                {
-                                    "key": "antfly.oauth.config",
-                                    "value": json.dumps(oauth),
-                                },
-                                {
-                                    "key": "antfly.trusted_principal.secret",
-                                    "value": os.urandom(32).hex(),
-                                },
-                                {
-                                    "key": "antfly.trusted_principal.issuer",
-                                    "value": "test-gateway",
-                                },
-                            ]
-                        }
-                    )
+                self.auth_env.update(
+                    ANTFLY_OAUTH_CONFIG=json.dumps(oauth),
+                    ANTFLY_TRUSTED_PRINCIPAL_SECRET=os.urandom(32).hex(),
+                    ANTFLY_TRUSTED_PRINCIPAL_ISSUER="test-gateway",
+                    ANTFLY_IDENTITY_CONFIG=json.dumps(identity)
+                    if identity is not None
+                    else "",
                 )
-                command.extend(["--secret-store-path", str(secrets)])
             if storage_engine is not None:
                 command.extend(["--storage-engine", storage_engine])
                 if storage_engine == "lite":
@@ -323,10 +302,7 @@ class StandaloneAuthServer:
                 (port,),
                 lambda: subprocess.Popen(
                     command,
-                    env={
-                        **os.environ,
-                        "ANTFLY_BOOTSTRAP_ADMIN_PASSWORD": AUTH_BOOTSTRAP_PASSWORD,
-                    },
+                    env={**os.environ, **self.auth_env},
                     stdout=self.log_file,
                     stderr=subprocess.STDOUT,
                     cwd=root,
@@ -362,10 +338,7 @@ class StandaloneAuthServer:
         self.proc.wait(timeout=10)
         self.proc = subprocess.Popen(
             self.command,
-            env={
-                **os.environ,
-                "ANTFLY_BOOTSTRAP_ADMIN_PASSWORD": AUTH_BOOTSTRAP_PASSWORD,
-            },
+            env={**os.environ, **self.auth_env},
             stdout=self.log_file,
             stderr=subprocess.STDOUT,
             cwd=self.root,
@@ -400,6 +373,7 @@ class StandaloneAuthServer:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait()
+        self.auth_env.clear()
         self.log_file.close()
         if not maybe_preserve_tempdir(self.tempdir):
             self.tempdir.cleanup()
