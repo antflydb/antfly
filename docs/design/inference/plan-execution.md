@@ -13155,6 +13155,298 @@ attention splits" --test-filter "preserves source lease" --test-filter
 binary 184 (177 passed, 7 skipped); the failed step is `finetune-tests`
 with no matching test. `zig build check` passed on the laptop.
 
+## Whisper on CUDA: the reduced route by default, a flash encoder attention, 2026-12-26
+
+The GB10 (SM 12.1, CUDA 13.2) answered every Whisper size 3.9 to 6.1
+times slower than the fastest reference (see CUDA reference rows on the
+GB10). "Before" below is the sweep build of that section (5d7a12d0be,
+ReleaseFast, F32 default); "after" is one ReleaseFast `-Dstrip=true`
+build of this section's commits. Same host, clips, clients and
+references as the reference rows (whisper.cpp v1.9.6 `-fa`, PyTorch
+float16 with SDPA in process), plus the 600 words a minute dense clip
+(66.6 s) from the Metal sections. Every arm ran twice, alternating
+before, after, whisper.cpp, PyTorch, in one GPU-lock hold per size
+(22:08 to 22:56 UTC, GPU utilization 0 to 2% before and after every
+arm; another tenant's training job had held it at 95% until 21:59, and
+nothing was timed then). Medians of 10, 7 and 3 warm requests (5 s,
+30 s, 180 s and dense); both rounds' medians are listed.
+
+### Where the time went
+
+Verified by nsys over three warm requests of the sweep binary:
+
+- The F32 default ran every one-row decoder projection on
+  `antfly_linear_bias_f32`, one thread per output (28 to 71% of the
+  request).
+- A reduced route already existed behind
+  `ANTFLY_INFERENCE_CUDA_SEQ2SEQ_F16=1` (F16 weights, a warp row-pair
+  GEMV for one-row projections, F16 tensor-core encoder attention, F16
+  cross cache with a 128-key split schedule). On the sweep binary it took
+  tiny from 172/227/2,850 to 67/95/937 ms (5 s/30 s/180 s), small from
+  522/1,516 to 107/352, large-v3-turbo from 867/1,504/10,748 to
+  198/389/2,532, with the same transcript hash on every clip of the
+  three sizes.
+- On that route, per kernel: large-v3-turbo's encoder attention
+  (`antfly_gliner_encoder_attention_tc_f16`) was 44.6 ms of 151 ms of
+  kernels at 5 s (1.39 ms a layer: every 32-row query tile re-read and
+  re-converted the whole F32 key and value planes and staged its scores
+  in shared memory between barriers). Small at 30 s: the 768-wide one-row
+  projections 84 ms over 7,200 launches, cross attention
+  (`antfly_cross_split_hd64_f16`, scalar half loads, two of four warps on
+  P*V) 39 ms over 1,044 launches at 37.5 us, the token head 0.36 ms a
+  step at 222 GB/s. Tiny at 5 s: 14.5 ms of kernels in a 67 ms request.
+- Each window allocated and freed its cross and self caches through the
+  driver: 24 `cuMemAlloc` and 24 `cuMemFree` a window for small (6.8 and
+  2.7 ms), 64 each for large-v3.
+
+### What changed
+
+- **The reduced route is Whisper's CUDA default** (`resolveSeq2seqPolicy`,
+  `cuda_weights.zig`). The large checkpoints are published in float16,
+  so their F16 weights are exact; the float32 ones (tiny, small) gave the
+  same transcript hash on 5 s, 30 s and 180 s as F32 (table below).
+  `ANTFLY_INFERENCE_CUDA_SEQ2SEQ_F16=0` (or the older
+  `ANTFLY_CUDA_WHISPER_F16_WEIGHTS=0`) keeps everything F32.
+- **A one-pass F16 flash kernel for unmasked width-64 attention**
+  (`attention.flash_unmasked_hd64`,
+  `antfly_flash_attention_unmasked_f16_hd64_w4/_w8`, new family
+  `src/tile/families/native/cuda/flash_attention_hd64.cu`): a CTA owns 64
+  or 128 query rows of one head, each warp keeps its 16 rows' query
+  fragments (pre-scaled, F16) in registers, 64-key tiles are staged once
+  as F16 (keys row-major, values transposed) for `mma.sync` m16n8k16, the
+  online softmax and output stay F32 in registers and the probabilities
+  are rounded to F16 for P*V (the old kernel's precision). Standalone on
+  the GB10 at 1,500 rows: 89/147/200/311 us for 6/12/16/20 heads against
+  the old kernel's 801 (12 heads) and 1,394 (20 heads) in place; error
+  2 to 3e-5 against an F64 oracle. It serves the reduced encoder
+  (`denseSeq2seqF16Attention`); `ANTFLY_INFERENCE_CUDA_SEQ2SEQ_FLASH_ATTENTION=0`
+  restores the old kernel.
+- **Split cross attention**: eight lanes own a key with 16-byte loads,
+  every warp takes every fourth key for P*V and the four partials are
+  summed; same partial layout and merge. 1,500 keys: 32.7 to 16.7 us
+  (6 heads), 36.6 to 23.0 (12), 44.4 to 36.5 (20, 210 GB/s), relative
+  difference 1e-6 to the old partials. The launcher now requires 16-byte
+  aligned query, key and value rows (every caller's are).
+- **The F16 row-pair GEMV reads eight columns a lane** with one 16-byte
+  load per row (the two-accumulator order is kept), 3 to 20% faster
+  standalone on the decoder's shapes (1,536 by 384: 10.4 to 8.3 us; 5,120
+  by 1,280: 60.7 to 55.4).
+- **One-row F32 projections** of the seq2seq family take a warp row-pair
+  GEMV on F32 weights (`antfly_linear_f32_rowpair_f32` and `_gelu_f32`,
+  same family) instead of `antfly_linear_bias_f32` and `antfly_linear_f32`
+  (`ANTFLY_INFERENCE_CUDA_SEQ2SEQ_F32_ROWPAIR=0` restores them). This only
+  matters with the F32 switch: small 515/1,512/10,847 to 348/756/5,941.
+- **The encoder's FC1 bias and GELU in one pass** (`linearGelu` from the
+  Whisper encoder on CUDA; the same F32 arithmetic as the two passes) and
+  **multi-row reduced Q/K/V stage their input once** for the three F16
+  GEMMs (`reducedRowsLinearQkv`; bit-identical to three projections).
+- **Released KV banks are kept for the next window** of the same size
+  (`kv_state_pool` on the CUDA compute, exact length, at most 1 GiB, freed
+  at deinit; `ANTFLY_INFERENCE_CUDA_SEQ2SEQ_KV_REUSE=0` frees them at
+  once). The peak is unchanged; idle device memory holds one window's
+  caches (small 88 MB, large-v3 about 393 MB), as whisper.cpp and
+  PyTorch keep theirs.
+
+All of these are backend ops and native kernels. The planned decoder
+(`PlanCompute` keyed step forwards, see "Whisper's decoder writes its
+self cache through `cacheWrite`") and the eager ops forward both reach
+them; the encoder runs as an ops forward (`encoderForwardTensor`), not a
+`PlanCompute`. Nothing here is a dense decoder schedule.
+
+### Before and after, and the references
+
+ms, both rounds' medians; words where the arms disagree. "After" is the
+default path, the planned decoder (`ANTFLY_INFERENCE_PLAN` default on).
+
+| Size | Clip | Before (F32) | After (plan, default) | whisper.cpp | PyTorch f16 | After against the fastest |
+|------|------|--------------|-----------------------|-------------|-------------|---------------------------|
+| tiny | 5 s | 170.2, 169.9 | 64.1, 64.0 | 27.6, 37.3 | 46.0, 46.3 | 1.7 to 2.3 behind |
+| | 30 s | 223.9, 224.2 | 91.1, 90.9 | 50.6, 64.1 | 62.2, 61.4 | 1.4 to 1.8 behind |
+| | 180 s | 2,847.9, 2,862.5 | 875.4, 869.8 | 727.8, 738.7 | 1,109.9, 1,138.9 | 18 to 20% behind |
+| | dense | 2,468.1, 2,481.4 (411) | 1,031.7, 1,022.3 (411) | 2,072.1, 2,076.6 (548) | 2,177.7, 2,192.3 (504) | 2.0 times ahead |
+| small | 5 s | 515.4, 520.7 | 88.9, 90.5 | 98.4, 92.6 | 94.9, 94.3 | 2 to 10% ahead |
+| | 30 s | 1,511.6, 1,528.0 | 317.7, 322.1 | 272.2, 265.6 | 331.8, 333.1 | 17 to 21% behind |
+| | 180 s | 10,846.5, 10,920.1 | 2,208.7, 2,131.5 | 1,912.3, 1,901.0 | 2,518.8, 2,519.4 | 12 to 16% behind |
+| | dense | 8,833.5, 8,652.1 (403) | 2,140.3, 2,109.6 (451) | 834.5, 828.5 (24) | 2,101.0, 2,107.1 (461) | level with PyTorch |
+| large-v3-turbo | 5 s | 845.3, 854.2 | 146.9, 148.8 | 239.6, 244.7 | 157.0, 164.0 | 6 to 9% ahead |
+| | 30 s | 1,525.8, 1,508.2 | 330.1, 331.3 | 396.7, 406.6 | 357.2, 366.9 | 8 to 10% ahead |
+| | 180 s | 10,830.9, 10,678.2 | 2,086.9, 2,115.2 | 2,438.7, 2,491.1 | 2,560.1, 2,589.6 | 14 to 16% ahead |
+| | dense | 13,580.2, 13,427.9 (517) | 3,123.1, 3,153.5 (518) | 4,143.8, 4,225.9 (396) | 2,626.1, 2,687.0 (610) | 17 to 20% behind PyTorch |
+| large-v3 | 5 s | 2,196.4, 2,161.6 | 341.7, 341.0 | 441.2, 444.3 | 371.5, 371.5 | 8% ahead |
+| | 30 s | 13,477.7, 6,510.3 | 1,148.5, 1,149.7 | 1,169.3, 1,176.3 | 1,280.1, 1,279.6 | 2% ahead |
+| | 180 s | 47,809.4, 47,887.7 | 7,540.0, 7,561.1 | 10,941.4, 11,009.1 (704) | 9,253.1, 9,286.4 | 19% ahead |
+| | dense | 48,644.7, 48,230.5 (494) | 7,052.6, 7,079.2 (464) | 19,753.9, 19,856.5 (673) | 12,904.1, 12,984.6 (693) | 1.8 times ahead, 33% fewer words |
+
+Transcripts: after is the same hash as before on every 5 s, 30 s and
+180 s row of every size, and on tiny's dense clip. On the dense clip
+small gives 451 words against before's 403 (word agreement 0.86 with
+before; with PyTorch 0.33 against before's 0.29; the F32 switch on the
+new build gives 449, so the change is the summation order of the new
+GEMVs, not F16), large-v3-turbo 518 against 517 (agreement 0.92; with
+PyTorch 0.755 against 0.759), large-v3 464 against 494 (agreement 0.93;
+with PyTorch 0.66 against 0.67). On this clip every size drops the words
+past the decoder's 224-token context in its second window (see the
+Metal sections); that, not speed, is why large-v3 has a third fewer
+words than PyTorch. Large-v3's 180 s whisper.cpp text repeats a passage
+(704 words).
+
+Peak device MiB (nvidia-smi, per arm session):
+
+| Size | Before | After | whisper.cpp | PyTorch f16 |
+|------|--------|-------|-------------|-------------|
+| tiny | 393 | 334 | 528 | 406 |
+| small | 1,311 | 968 | 1,008 | 884 |
+| large-v3-turbo | 3,482 | 1,967 | 2,102 | 2,064 |
+| large-v3 | 6,800 | 3,700 | 3,784 | 3,834 |
+
+Small is 10% over PyTorch and 4% under whisper.cpp; every other size is
+under both.
+
+### Plan against non-plan
+
+The same after build with `ANTFLY_INFERENCE_PLAN=0` (eager decoder
+steps) in the same sessions:
+
+| Size | Clip | Planned (default) | Eager (`ANTFLY_INFERENCE_PLAN=0`) | Planned against eager |
+|------|------|-------------------|-----------------------------------|-----------------------|
+| tiny | 5 s | 64.1, 64.0 | 54.2, 56.3 | 14 to 18% slower |
+| | 30 s | 91.1, 90.9 | 75.3, 77.6 | 17 to 21% |
+| | 180 s | 875.4, 869.8 | 560.4, 571.3 | 52 to 56% |
+| | dense | 1,031.7, 1,022.3 | 585.3, 591.7 | 73 to 76% |
+| small | 5 s | 88.9, 90.5 | 75.4, 75.1 | 18 to 21% |
+| | 30 s | 317.7, 322.1 | 243.2, 244.2 | 31 to 32% |
+| | 180 s | 2,208.7, 2,131.5 | 1,619.1, 1,618.1 | 32 to 36% |
+| | dense | 2,140.3, 2,109.6 | 1,570.3, 1,573.0 | 34 to 36% |
+| large-v3-turbo | 5 s | 146.6, 147.6 | 136.4, 139.2 | 6 to 7% |
+| | 30 s | 327.5, 329.6 | 275.8, 281.9 | 17 to 19% |
+| | 180 s | 2,083.7, 2,084.7 | 1,759.7, 1,776.1 | 17 to 18% |
+| large-v3 | 5 s | 343.0, 342.5 | 312.0, 313.2 | 9 to 10% |
+| | 30 s | 1,156.7, 1,161.5 | 1,006.5, 1,010.4 | 15% |
+| | 180 s | 7,622.4, 7,644.6 | 6,651.0, 6,661.3 | 15% |
+
+Same transcript hash on every row in both paths. The tiny and small
+rows are from the main session; the large rows from a second session
+right after it (23:14 to 23:36 UTC, GPU 0 to 1%). The eager decoder is
+ahead of whisper.cpp at 180 s for tiny (560 against 728 ms) and small
+(1,619 against 1,901) and at 30 s for small (243 against 266).
+
+The planned decoder is the slower path now: small's 30 s request
+spends 238 ms in 87 planned decode steps against 195 eager (stage
+timing), plus 40 ms more in the window. `ANTFLY_INFERENCE_PLAN_STATS=1`
+on that request: 88 forwards (83 guided), 91 segments, none submitted
+as a graph (`last declined frame: CudaGraphCaptureUnsafeMatmulPlan at
+crossAttention`; the reduced split cross attention refuses stream
+capture), `cacheWrite` keeping segments from relaunch, a `toFloat32`
+segment break in 85 forwards (the step reads its logits row back to the
+host where the eager step chooses on the device), and 247 ms of plan
+host time over the request (2.8 ms a step against a 2.2 ms device step,
+so the planned step is host-bound). With the F32 route the planned steps
+captured graphs (the doc's tiny figures above), which the reduced cross
+attention now prevents. Nothing is made the eager path's default; the
+planned decoder stays the default and is still ahead of the fastest
+reference on turbo and large-v3 and on small's 5 s.
+
+What it takes to put the planned decoder at or ahead of the eager one
+(not done): let the reduced cross attention record inside a plan frame
+(its workspace comes from the plan arena there); read the self
+attention's live length and the cache write position from the frame's
+step words (`plan_frame.stepAttentionScalars`/`stepWriteScalars`), so a
+step's graph relaunches; and choose the token on the device inside the
+planned step (the `whisperLogitsStatsEncode` op) instead of reading the
+logits back.
+
+### Per kernel after
+
+nsys over two warm requests of the after build (default, planned
+decoder), against the reduced route on the sweep binary
+(`ANTFLY_INFERENCE_CUDA_SEQ2SEQ_F16=1`) and the F32 default before it;
+kernels and wall in ms a request:
+
+| Row | F32 before: kernels of wall | Reduced, sweep binary | After | Top kernels after |
+|-----|-----------------------------|-----------------------|-------|-------------------|
+| tiny 5 s | 116 of 171 | 14.5 of 67 | 12.8 of 65 | row-pair GEMV 52% (the token head 3.6 ms, 20 launches), cross split 9.5%, add and layer norm 6.3%, flash attention 2.9% (0.37 ms) |
+| small 30 s | 1,430 of 1,517 | 278 of 352 | 205 of 324 | row-pair GEMV 56%, its GELU form 12%, cross split 12% (was 19%), add and layer norm 5.6%, self attention 5.3% |
+| large-v3-turbo 5 s | 812 of 850 | 151 of 198 | 105 of 148 | row-pair GEMV 23%, cuBLASLt F16 GEMMs 21%, flash attention 10.5% (11.0 ms, was 44.6), `antfly_f32_to_f16` 9.1%, add and layer norm 8% |
+| large-v3 30 s | 6,344 of 6,463 | 1,055 of 1,268 | 955 of 1,160 | row-pair GEMV 54%, its GELU form 18%, cross split 11%, add and layer norm 4.7% |
+
+The decode steps are the row-pair GEMVs now: on large-v3 they read 867
+MB of F16 weights a step, so a step is at least 3.7 ms at the 236 GB/s
+the GEMV reaches standalone. Kernels are 20% (tiny) to 82% (large-v3)
+of the wall; the rest is the planned step's host time and the request
+around it.
+
+### Measured and inferred
+
+Measured: every time, transcript, agreement and memory figure above,
+the standalone kernel timings, and the plan statistics and stage times.
+Inferred: that the planned step is host-bound (plan host time per step
+against the eager step's time), and the idle memory the KV pool holds
+(from the cache geometry, not read from the ledger).
+
+The unpulled model directories on this host (tiny, large-v3-turbo and
+large-v3 have no `.antfly-download-complete.json`; small does) cost
+every request a full manifest read: 15.8 ms of `runtime_us` for tiny
+(`ANTFLY_SERVER_GENERATE_TIMING=1`) against 14 us for small, about
+10,000 `readlinkat` calls a request under strace. The references load
+once. Those rows include that cost, as the reference section's did.
+
+### Tests
+
+Debug, `-Dstrip=true`, `-Dcuda=true`, on the GB10, on this section's
+final tree: `zig build test -- --test-filter "row-pair" --test-filter
+"rowpair" --test-filter seq2seq --test-filter "split cross"
+--test-filter Whisper --test-filter whisper --test-filter transcription
+--test-filter "F16 rowpair" --test-filter "CUDA reduced" --test-filter
+"source refactor evidence" --test-filter flash`. On the tree before the last test fix: the inference binary selected
+222 tests, 198 passed, 23 were skipped (Metal, PJRT and model-file tests)
+and one failed, the new multi-row Q/K/V test, which built its slots from
+non-resident biases (slots take resident tensors; fixed in the test, the
+code was unchanged). The other binaries' selected tests all passed (904 of
+951 with 47 skipped); `finetune-tests` exits 1 with no matching test, as
+in the sections above. A rerun of the same filters with the fixed test was queued behind other
+builds on the GB10 when this was written; its result is not recorded
+here. New tests: "CUDA one-row
+F32 seq2seq projections take the row-pair GEMV and match an F64
+oracle", "CUDA dense seq2seq F16 encoder attention takes the flash kernel
+and matches an F64 oracle on tails", "CUDA reduced multi-row Q/K/V stages
+its input once and matches three separate projections bit for bit",
+"CUDA dense seq2seq KV banks go back to an exact-size pool and the next
+window reuses them", "CUDA Whisper takes the reduced seq2seq route unless
+a switch keeps F32"; the row-pair oracle test gained a 16-byte-path shape
+(1,280 inputs) and an unaligned-width one, the split cross launcher test
+the 16-byte alignment refusal. An earlier run of the same filters
+caught two faults in this section's code, both fixed: a released KV bank
+whose pool list could not grow failed the release (now freed instead),
+and the multi-row Q/K/V test built its slots from non-resident biases.
+The CUDA images were regenerated with CUDA 13.2.86 and the four Q4
+receipts rebuilt with `check_cuda_native_programs.py --strict` (no
+instruction or resource change in the qualified programs); the five
+evidence files carry the new image and receipt hashes. On the laptop:
+tile codegen twice, `zig build check` with `-Dcuda=true`, and
+`check-kernel-ownership`.
+
+### Not done (this section)
+
+- The planned decoder is 6 to 76% slower than the eager one with these
+  kernels (above); the three changes listed there would let its steps
+  relaunch as graphs.
+- Tiny is 1.4 to 2.3 times whisper.cpp at 5 s and 30 s and 18 to 20% at
+  180 s; small 12 to 21% at 30 s and 180 s. With the eager decoder small
+  and tiny's 180 s rows are ahead of whisper.cpp; the gap left there is
+  the planned step and, for tiny's short clips, about 30 ms of request
+  handling (the unpulled directory's manifest read, 15.8 ms, and the
+  window's own setup).
+- Large-v3-turbo's dense clip is 17 to 20% behind PyTorch with 518 words
+  against 610 (the context-limit cut, see the Metal sections).
+- The encoder still stages each projection's F32 input to F16 and adds
+  biases in separate passes (large-v3-turbo at 5 s: about 12 ms of
+  `antfly_f32_to_f16` and 9 ms of bias passes); an F16-output GELU
+  epilogue feeding the next GEMM directly would remove most of it.
+- One-row F32 projections of other models still take
+  `antfly_linear_bias_f32`; the row-pair GEMV is scoped to the seq2seq
+  family.
+- Unpulled model directories re-read their manifest on every request.
+
 ## Not done
 
 - **Gemma 4 multimodal and short requests on Metal** (see Gemma 4 on
@@ -13184,12 +13476,27 @@ with no matching test. `zig build check` passed on the laptop.
   prefill is still on the resident sessions, not the ops/plan forward,
   which is where further image work belongs.
 
+- **Whisper on CUDA** (see Whisper on CUDA: the reduced route by
+  default): large-v3 and large-v3-turbo are ahead of the fastest
+  reference on 5 s, 30 s and 180 s, small at 5 s; tiny is 1.4 to 2.3
+  times whisper.cpp on short clips and 18 to 20% at 180 s, small 12 to
+  21% at 30 s and 180 s, large-v3-turbo's dense clip 17 to 20% behind
+  PyTorch. The planned decoder is 6 to 76% slower than the eager one
+  (no graph relaunch: the reduced cross attention refuses capture,
+  `cacheWrite` and the self attention's live length are host values, and
+  the step reads its logits back).
 - **CUDA reference rows on the GB10** (see that section): behind the
   fastest reference are Whisper at every size and clip (3.9 to 6.1 times;
   float32 one-row projections and encoder attention), the Nemotron 3
   diarizer from 60 s (1.12 to 1.58 times PyTorch bf16 after the encoder
   attention fixes; host gaps between steps), Parakeet with 4 or 8 requests
   at once (2.7 and 3.7 times; served in turn),
+
+  fastest reference are the Nemotron 3
+  diarizer (3 to 60 times; steps above 512 rows fall to the
+  one-thread-per-output attention kernel), Parakeet with 4 or 8 requests
+  at once (2.7 and 3.7 times; served in turn), GLiNER2.5 (1.65 to 2.6
+  times PyTorch bfloat16), EmbeddingGemma 2's 896 image (1.44),
   LightOnOCR-3 0.8B (1.09 and 1.27 times vLLM) and Gemma 4 A4B's image
   request (now 1.47 to the first token, 1.19 whole, after the projector
   stopped being uploaded per request; see Gemma 4 resident memory and the
