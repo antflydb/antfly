@@ -5845,6 +5845,8 @@ def test_lake_cache_retirement_pins_and_profile(tmp_path, monkeypatch):
     "case",
     [
         "bounded_copy",
+        "cancel_pending",
+        "cancel_published",
         "interrupted_transfer",
         "interrupted_sync",
         "interrupted_corrupt",
@@ -6049,6 +6051,50 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
         str(tmp_path / "shards"),
         *extra,
     ]
+    if case.startswith("cancel_"):
+        cancel = arguments[: arguments.index("--antfly")] + ["--cancel"]
+        if case == "cancel_published":
+            assert staging.main(arguments) == 0
+            receipt = capsys.readouterr().out
+            assert staging.main(cancel) == 2
+            assert not capsys.readouterr().out
+            rechecking = True
+            assert staging.main([*arguments, "--verify-published"]) == 0
+            assert capsys.readouterr().out == receipt
+            return
+        assert staging.main([*arguments, "--max-copy-bytes", "4"]) == 3
+        assert json.loads(capsys.readouterr().out)["status"] == "pending"
+        partial = {p.name: p.read_bytes() for p in (dest / "blobs/sha256").iterdir()}
+        assert sum(map(len, partial.values())) == 4
+        for option, value in (
+            ("--max-copy-bytes", "1"),
+            ("--published-receipt-sha256", "a" * 64),
+            ("--reference-file", str(tmp_path / "other")),
+        ):
+            assert staging.main([*cancel, option, value]) == 2
+            assert not capsys.readouterr().out
+        # No source reads or key material are needed to stop publication.
+        root.rename(tmp_path / "offline")
+        assert staging.main(cancel) == 0
+        receipt = capsys.readouterr().out
+        report = json.loads(receipt)
+        assert report["status"] == "cancelled" and report["retained_workspace"] is True
+        assert report["inventory_sha256"] == pin and report["refs"] == ["daily:1"]
+        assert (
+            dest / (".antfly-stage-v1-" + report["plan_sha256"]) / "cancelled"
+        ).is_dir()
+        assert staging.main(cancel) == 0
+        assert capsys.readouterr().out == receipt
+        (tmp_path / "offline").rename(root)
+        for mode in ([], ["--resume"], ["--verify-published"]):
+            assert staging.main([*arguments, *mode]) == 2
+            assert not capsys.readouterr().out
+        assert not (dest / "refs").exists()
+        assert partial == {
+            p.name: p.read_bytes() for p in (dest / "blobs/sha256").iterdir()
+        }
+        assert not checked
+        return
     if case.startswith("recheck_"):
         assert staging.main(arguments) == 0
         receipt = capsys.readouterr().out
@@ -6296,6 +6342,88 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
             assert (dest / "preserve").read_text() == "keep"
         else:
             assert not dest.exists()
+
+
+def test_native_staging_cancellation_lost_reply(tmp_path):
+    import sys
+
+    from recovery.staging import NativeStage
+
+    root = tmp_path / "stage"
+    stage = NativeStage(root, "selection", False, None)
+    with stage.locked():
+        stage.metadata(Path("refs.pending/backup"), b"private")
+        stage.sync()
+        with pytest.raises(BlockingIOError):
+            NativeStage(root, "selection", True, None).cancel(lambda: True)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os
+import sys
+from pathlib import Path
+from recovery.staging import NativeStage
+
+make = os.mkdir
+def crash(name, *args, **kwargs):
+    make(name, *args, **kwargs)
+    if name == "cancelled":
+        os._exit(74)
+
+os.mkdir = crash
+NativeStage(Path(sys.argv[1]), "selection", True, None).cancel(lambda: True)
+""",
+            str(root),
+        ],
+        cwd=Path(__file__).resolve().parent,
+        check=False,
+        timeout=15,
+    )
+    assert result.returncode == 74
+    for _ in range(2):
+        with (
+            pytest.raises(ValueError, match="cancelled"),
+            NativeStage(root, "selection", True, None).locked(),
+        ):
+            pytest.fail("cancelled staging resumed")
+        NativeStage(root, "selection", True, None).cancel(lambda: True)
+        assert (root / "refs.pending/backup").read_bytes() == b"private"
+        assert not (root / "refs").exists()
+
+
+@pytest.mark.parametrize("fault", ["stale", "published", "linked", "extra", "replaced"])
+def test_native_staging_cancellation_checks_private_plan(tmp_path, fault):
+    from recovery.staging import NativeStage
+
+    root = tmp_path / "stage"
+    with NativeStage(root, "selection", False, None).locked():
+        pass
+    retry = NativeStage(root, "selection", True, None)
+    terminal = retry.marker / "cancelled"
+    outside = tmp_path / "other"
+    outside.mkdir(mode=0o700)
+    if fault == "linked":
+        terminal.symlink_to(outside)
+    if fault == "published":
+        # Publication may have committed just before a crash. The private
+        # marker can still exist even though the final name is present.
+        (root / "refs").mkdir(mode=0o700)
+    if fault == "extra":
+        (retry.marker / "unrelated").touch()
+
+    def validate():
+        if fault == "replaced":
+            retry.marker.rename(tmp_path / "prior")
+            retry.marker.mkdir(mode=0o700)
+        return fault != "stale"
+
+    with pytest.raises(ValueError):
+        retry.cancel(validate)
+    assert not list(outside.iterdir())
+    if fault != "linked":
+        assert not terminal.exists()
 
 
 def test_native_staging_resume_requires_durable_workspace(tmp_path, monkeypatch):

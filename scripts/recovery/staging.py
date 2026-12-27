@@ -25,6 +25,7 @@ from pathlib import Path
 
 from .authority import open_pinned
 from .evidence import file_generation
+from .generations import path_absent
 
 TRANSFER_BYTES = 1024 * 1024
 INTERRUPTED_IO = frozenset(
@@ -73,8 +74,54 @@ class NativeStage:
             raise ValueError("unsafe staging path")
         return info
 
-    @contextmanager
     def locked(self):
+        return self._locked(cancelling=False)
+
+    def cancel(self, validate):
+        """Close an unpublished plan without deleting partial recovery data."""
+        if not self.resume or self.limit is not None or self.verify_published:
+            raise ValueError("expected an existing, unbudgeted staging plan")
+        with self._locked(cancelling=True):
+
+            def check():
+                if not validate() or not path_absent(self.root / "refs"):
+                    raise ValueError(
+                        "recovery inputs changed or refs already published"
+                    )
+                for path, inode in self.directories.items():
+                    if self.check(path, stat.S_ISDIR).st_ino != inode:
+                        raise ValueError("staging directory changed")
+
+            # An empty directory gives us an atomic, plan-bound terminal
+            # marker. A lost reply can repeat the sync without opening any
+            # donor blob or removing work from another restore attempt.
+            check()
+            fd = os.open(self.marker, os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                if not os.path.samestat(
+                    os.fstat(fd), self.check(self.marker, stat.S_ISDIR)
+                ):
+                    raise ValueError("staging marker changed")
+                with os.scandir(fd) as members:
+                    if any(entry.name != "cancelled" for entry in members):
+                        raise ValueError("unexpected staging marker contents")
+                check()
+                try:
+                    os.mkdir("cancelled", mode=0o700, dir_fd=fd)
+                except FileExistsError:
+                    pass
+                terminal = self.marker / "cancelled"
+                self.directories[terminal] = self.check(terminal, stat.S_ISDIR).st_ino
+                with os.scandir(terminal) as entries:
+                    if next(entries, None) is not None:
+                        raise ValueError("unexpected cancellation marker contents")
+                os.fsync(fd)
+                check()
+            finally:
+                os.close(fd)
+
+    @contextmanager
+    def _locked(self, *, cancelling):
         creating = not self.resume and not self.verify_published
         if creating:
             self.root.mkdir(mode=0o700)
@@ -98,6 +145,8 @@ class NativeStage:
                 self.directories[self.marker] = self.check(
                     self.marker, stat.S_ISDIR
                 ).st_ino
+                if not cancelling and not path_absent(self.marker / "cancelled"):
+                    raise ValueError("native staging cancelled")
                 # A previous creator may have exited after mkdir but before
                 # either sync. Persist both names before allowing any copy.
                 sync_directory(self.root)

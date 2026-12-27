@@ -999,6 +999,24 @@ signature. It rejects unexpected entries, links and mismatched metadata.
 If publication was interrupted after the refs rename and the marker is
 still present, retrying verifies the published files in place.
 
+To cancel an **unpublished** selection, stop the active copy or wait
+until it returns `pending`. Supply the original ordered references,
+destination and inventory digest. Repeat `--reference-file` with its
+original path if you used one.
+
+```sh
+python3 scripts/stage_native_recovery.py inventory.json \
+  --inventory-sha256 "$APPROVED_INVENTORY_SHA256" --ref "$INVENTORY_REF" \
+  --destination "$RECOVERY_SCRATCH/repository" --cancel
+```
+
+Cancellation takes the exclusive workspace lock and records a terminal
+marker. The donor and recovery keys may be offline. If you lose the reply,
+repeat the cancellation command. A `cancelled` receipt leaves the partial
+files in place. Include those files in retention inventory until the
+workspace has been disposed of under your recovery policy. Start a new
+restore in a fresh directory. Once refs are published, cancellation fails.
+
 If the marker is gone and you lost the success report, repeat the
 original command with `--verify-published` before opening the repository.
 Keep the approved inventory, ordered references, source manifests,

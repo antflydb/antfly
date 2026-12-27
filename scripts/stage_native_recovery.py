@@ -102,6 +102,32 @@ def stage(args):
     ):
         raise ValueError("stage each repository independently")
     destination = args.destination.absolute()
+    plan = hashlib.sha256(
+        canonical(
+            [
+                args.inventory_sha256,
+                refs,
+                str(args.reference_file.absolute()) if args.reference_file else None,
+            ]
+        )
+    ).hexdigest()
+    if args.cancel:
+        if args.max_copy_bytes is not None or args.published_receipt_sha256 is not None:
+            raise ValueError("cancellation cannot copy or verify a published receipt")
+        # Cancellation only closes the matching private workspace. Recovery
+        # credentials and the donor may already be offline at this boundary.
+        workspace = NativeStage(destination, plan, True, None)
+        workspace.cancel(lambda: current_generations(observed))
+        return {
+            "version": 1,
+            "status": "cancelled",
+            "inventory_sha256": args.inventory_sha256,
+            "plan_sha256": plan,
+            "refs": refs,
+            "retained_workspace": True,
+        }
+    if args.antfly is None or args.manifest_openssl_library is None:
+        raise ValueError("missing native recovery verifier")
     if args.published_receipt_sha256 is not None:
         if (
             not args.verify_published
@@ -133,15 +159,6 @@ def stage(args):
         raise ValueError("missing native recovery configuration")
     for path in authorities:
         observed.extend(pin_file(path))
-    plan = hashlib.sha256(
-        canonical(
-            [
-                args.inventory_sha256,
-                refs,
-                str(args.reference_file.absolute()) if args.reference_file else None,
-            ]
-        )
-    ).hexdigest()
     workspace = NativeStage(
         destination,
         plan,
@@ -313,6 +330,11 @@ def main(argv=None):
     parser.add_argument("inventory", type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
+        "--cancel",
+        action="store_true",
+        help="Permanently stop a private unpublished staging plan and retain its files",
+    )
+    mode.add_argument(
         "--verify-published",
         action="store_true",
         help="Reissue a receipt for an intact published repository without writing it",
@@ -333,9 +355,9 @@ def main(argv=None):
         action="append",
         help="inventory reference (repeat for distinct backup IDs from one repository)",
     )
-    parser.add_argument("--antfly", required=True)
-    for field in ("destination", "manifest-openssl-library"):
-        parser.add_argument("--" + field, type=Path, required=True)
+    parser.add_argument("--antfly")
+    parser.add_argument("--destination", type=Path, required=True)
+    parser.add_argument("--manifest-openssl-library", type=Path)
     for field in (
         "reference-file",
         "archive-keyring",
