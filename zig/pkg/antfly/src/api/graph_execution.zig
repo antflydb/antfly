@@ -51,6 +51,23 @@ pub fn captureRoleRevision(identity: ?server_mod.AuthenticatedIdentity) !?u64 {
 }
 
 pub fn execute(a: std.mem.Allocator, server: *server_mod.ApiHttpServer, identity: *?server_mod.AuthenticatedIdentity, context: operation.RequestContext, name: []const u8, body: []const u8, diagnostic: *cypher.compiler.Diagnostic, write_outcome: *WriteOutcome) ![]u8 {
+    return (try executeForDelivery(a, server, identity, context, name, body, diagnostic, write_outcome)).body;
+}
+
+// Keep the reconciliation fields separate from the (potentially large)
+// encoded result. A transport can withhold RETURN data after revocation
+// without reparsing it or suggesting that an accepted write can be replayed.
+pub const Delivery = struct {
+    body: []u8,
+    receipt: ?struct {
+        transaction_id: [32]u8,
+        status: @import("graph_write_receipt.zig").Status,
+        graph_incarnation: u64,
+        graph_revision: u64,
+    } = null,
+};
+
+pub fn executeForDelivery(a: std.mem.Allocator, server: *server_mod.ApiHttpServer, identity: *?server_mod.AuthenticatedIdentity, context: operation.RequestContext, name: []const u8, body: []const u8, diagnostic: *cypher.compiler.Diagnostic, write_outcome: *WriteOutcome) !Delivery {
     try context.ensureActive();
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -177,12 +194,16 @@ pub fn execute(a: std.mem.Allocator, server: *server_mod.ApiHttpServer, identity
     if (!writes or compiled.query.explain) try channel.validateAuthority(true);
     if (writer.receipt) |write_receipt| {
         if (write_receipt.status == .unknown) result.complete = false;
-        return cypher.bounded_json.encode(a, result.withCommit(.{ .transaction_id = std.fmt.bytesToHex(writer.transaction_id.?, .lower), .status = write_receipt.status, .outcome = write_receipt.outcome }), cypher.runtime.max_response_bytes, null);
+        const id = std.fmt.bytesToHex(writer.transaction_id.?, .lower);
+        return .{
+            .body = try cypher.bounded_json.encode(a, result.withCommit(.{ .transaction_id = id, .status = write_receipt.status, .outcome = write_receipt.outcome }), cypher.runtime.max_response_bytes, null),
+            .receipt = .{ .transaction_id = id, .status = write_receipt.status, .graph_incarnation = result.graph_incarnation, .graph_revision = result.graph_revision },
+        };
     }
     const encoded = try cypher.bounded_json.encode(a, result, cypher.runtime.max_response_bytes, .{ .ptr = &channel, .call = AuthorityChannel.checkpoint });
     errdefer a.free(encoded);
     if (!writes or compiled.query.explain) try channel.validateAuthority(true);
-    return encoded;
+    return .{ .body = encoded };
 }
 pub const AuthorityChannel = struct {
     pub fn rpcChannel(self: *AuthorityChannel) cypher.rpc.Channel {

@@ -370,6 +370,9 @@ const ExtensionRuntimeBinding = struct {
 };
 
 pub const McpRequest = struct {
+    // The synchronous transport reports which authenticated requests
+    // actually executed reads. Do not classify by untrusted method headers.
+    read_reply: ?*bool = null,
     method: contextual_operations.Method,
     endpoint_path: []const u8,
     context: @import("antfly_local_sources").api_operation.RequestContext = .{},
@@ -396,6 +399,7 @@ fn executeMcpRequestFiltered(server_ptr: anytype, request: McpRequest, authentic
     const Server = @TypeOf(server_ptr);
     const ToolContext = struct {
         server: Server,
+        read_reply: ?*bool,
         authenticated_identity: @TypeOf(authenticated_identity),
         permissions: ?[]const usermgr.Permission,
         spec: McpToolSpec,
@@ -406,6 +410,9 @@ fn executeMcpRequestFiltered(server_ptr: anytype, request: McpRequest, authentic
 
         fn callWithContext(ptr: *anyopaque, alloc: std.mem.Allocator, args: std.json.Value, context: mcp.CallContext) !mcp.ToolOutcome {
             const ctx: *@This() = @ptrCast(@alignCast(ptr));
+            if (ctx.spec.permission == .read) if (ctx.read_reply) |out| {
+                out.* = true;
+            };
             if (!mcpToolInvocationAllowed(ctx.spec, args, ctx.permissions)) {
                 return .{ .complete = try mcpError(alloc, "permission denied") };
             }
@@ -424,6 +431,9 @@ fn executeMcpRequestFiltered(server_ptr: anytype, request: McpRequest, authentic
 
         fn call(ptr: *anyopaque, alloc: std.mem.Allocator, args: std.json.Value) !mcp.CallToolResult {
             const ctx: *@This() = @ptrCast(@alignCast(ptr));
+            if (ctx.spec.permission == .read) if (ctx.read_reply) |out| {
+                out.* = true;
+            };
             if (!mcpToolInvocationAllowed(ctx.spec, args, ctx.permissions)) {
                 return mcpError(alloc, "permission denied");
             }
@@ -693,6 +703,7 @@ fn executeMcpRequestFiltered(server_ptr: anytype, request: McpRequest, authentic
     for (&contexts, mcp_tool_specs) |*ctx, spec| {
         ctx.* = .{
             .server = server_ptr,
+            .read_reply = request.read_reply,
             .authenticated_identity = authenticated_identity,
             .permissions = if (authenticated_identity) |identity| identity.permissions else null,
             .spec = spec,
@@ -761,7 +772,7 @@ fn executeMcpRequestFiltered(server_ptr: anytype, request: McpRequest, authentic
         }
     };
     var catalog = SkillCatalog{ .server = server_ptr, .arena = skill_arena.allocator(), .snapshot = snapshot_opt, .identity = authenticated_identity, .extension = extension_name_filter };
-    var task_provider = AgentTaskProvider(Server, @TypeOf(authenticated_identity)){ .server = server_ptr, .identity = authenticated_identity };
+    var task_provider = AgentTaskProvider(Server, @TypeOf(authenticated_identity)){ .server = server_ptr, .identity = authenticated_identity, .read_reply = request.read_reply };
     var protocol_server = mcp.Server{
         .implementation = .{ .name = "antfly", .version = "1.0.0" },
         .instructions = if (extension_name_filter == null) mcp_server_instructions else null,
@@ -1251,6 +1262,7 @@ fn AgentTaskProvider(comptime Server: type, comptime Identity: type) type {
     return struct {
         server: Server,
         identity: Identity,
+        read_reply: ?*bool = null,
 
         const ServerType = std.meta.Child(Server);
 
@@ -1270,6 +1282,7 @@ fn AgentTaskProvider(comptime Server: type, comptime Identity: type) type {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             const parsed = ServerType.parseAgentTaskId(task_id) orelse return null;
             if (agentKind(parsed.kind)) |kind| {
+                if (self.read_reply) |out| out.* = true;
                 const record = (try self.server.loadAgentJob(kind, alloc, parsed.job_id, self.identity)) orelse return null;
                 // The poll is the owner's authenticated request: let the
                 // server run the next pass under these grants.
