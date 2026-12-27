@@ -23062,12 +23062,25 @@ pub const DB = struct {
         for (self.core.index_manager.dense_indexes.items) |*dense| {
             const name = dense.config.name;
             if (options.target_index_name) |target| if (!std.mem.eql(u8, target, name)) continue;
+            const tracker = &self.async_context.target_advance;
+            const observed = tracker.generatedRangeSurplusForRepair(name) orelse continue;
             const checkpoint = index_manager_mod.IndexManager.denseProjectionCheckpointMetadataForEntry(dense);
-            if (!targetAdvanceMaintenanceDebtPending(self.async_context, name, .{
-                .config_hash = types.indexConfigHash(dense.config),
-                .generation = if (checkpoint) |value| value.generation else 0,
-                .generated_range_surplus = true,
-            })) continue;
+            // Stable-tip publication can advance a generation without
+            // another replay handoff. Only the fenced owner may discard the
+            // obsolete wake, and never a newer one installed during sampling.
+            if (observed.config_hash != types.indexConfigHash(dense.config) or
+                (checkpoint != null and observed.generation != checkpoint.?.generation))
+            {
+                try checkArtifactRepairCancelled(options);
+                checkArtifactRepairActivationOwner(options) catch |err| switch (err) {
+                    error.RepairOwnershipLost => return false,
+                    else => return err,
+                };
+                tracker.discardObsoleteRangeSurplus(self.async_context.alloc, name, observed);
+                continue;
+            }
+            // An unavailable checkpoint cannot disprove a known generation.
+            if (checkpoint == null and observed.generation != 0) continue;
             if (try self.indexRepairIdForIndex(alloc, name) != null) continue;
             const expected = (try self.orderedGeneratedRangeTarget(alloc, dense.config)) orelse continue;
             if (try denseReplaySourceCount(dense) <= expected) {
@@ -40491,6 +40504,9 @@ pub const DB = struct {
                 };
                 if (try adoption.Receipt.read(&txn, command, active) == null) {
                     try provenance.stageAdoptedIndexed(&txn, candidate.adopted.proof, candidate.adopted.encoded, candidate.positions, .{ .raft = .{ .term = entry.term, .index = entry.index } }, &candidate.references, entry.index);
+                    // Merge pages already journaled the bytes. Record only the
+                    // selected, revalidated receiver outcomes alongside the proof.
+                    try publication.stageCoverageForSources(preparation_alloc, &txn, active, candidate.adopted.proof.sources, &.{}, candidate.coverage);
                     try (adoption.Receipt{
                         .proof_digest = candidate.adopted.proof.publication_digest,
                         .term = entry.term,
@@ -45303,13 +45319,20 @@ pub const DB = struct {
         try self.enforceReplicationWriteGate();
         try self.lockApplyForPortableRuntime();
         defer self.core.unlockApply();
-        {
+        const admission = blk: {
             var probe = try self.core.store.beginProbeTxn();
             defer probe.abort();
-            try self.requireOnlineArtifactCatalogMutableLocked(&probe);
-        }
+            break :blk self.requireOnlineArtifactCatalogMutableLocked(&probe);
+        };
         try self.enforceVectorMigrationConfigurationGate();
         try self.enforceReplicationWriteGate();
+        admission catch |err| {
+            if (err != error.IntegrityTopologyBusy) return err;
+            // Cold owner reconciliation also submits unchanged producers.
+            // Verify under the apply lock and keep the transfer fence intact.
+            try self.core.index_manager.requireUnchangedEnrichments(configs);
+            return .{};
+        };
         return try self.core.index_manager.upsertEnrichments(self.core.store, configs);
     }
 
@@ -47226,11 +47249,19 @@ pub const DB = struct {
         if (context == null) try self.enforceReplicationWriteGate();
         try self.lockApplyForPortableRuntime();
         defer self.core.unlockApply();
-        {
+        const admission = blk: {
             var probe = try self.core.store.beginProbeTxn();
             defer probe.abort();
-            try self.requireOnlineArtifactCatalogMutableWithContextLocked(&probe, context);
-        }
+            break :blk self.requireOnlineArtifactCatalogMutableWithContextLocked(&probe, context);
+        };
+        admission catch |err| {
+            // A shorthand index owns its implicit producer without listing it
+            // in the descriptor's explicit enrichment array. Catalog pruning
+            // must still recognize this live consumer while transfer is fenced.
+            if (err == error.IntegrityTopologyBusy and context == null and self.core.index_manager.hasEnrichmentConsumer(kind, name))
+                return error.EnrichmentInUse;
+            return err;
+        };
         try self.enforceVectorMigrationConfigurationGate();
         return try self.core.deleteEnrichment(kind, name);
     }
@@ -105591,6 +105622,65 @@ test "db graph artifact source lifecycle reuses and protects asset enrichments" 
     try std.testing.expectEqualStrings("relations", still_present.field);
 }
 
+test "ordered artifact inventory merge reopens only unchanged producers on both owners" {
+    const a = std.testing.allocator;
+    const reconcile = @import("../../metadata/index_reconcile.zig");
+    const retained = @import("../retained_effects.zig");
+    const configs = [_]types.EnrichmentConfig{
+        .{ .name = "parts", .kind = .chunk, .field = "body", .chunk_size = 32 },
+        .{ .name = "semantic", .kind = .embedding, .field = "title", .expected_dims = 3 },
+    };
+    const options = OpenOptions{
+        .identity_namespace = .{ .table_id = 1, .shard_id = 3, .range_id = 3 },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+    };
+    for ([_]bool{ true, false }) |donor| {
+        var tmp = try TestDirectory.init("merge-producer-reopen");
+        defer tmp.cleanup();
+        {
+            var db = try DB.open(a, tmp.path(), options);
+            defer db.close();
+            try std.testing.expectEqual(2, (try reconcile.ensureEnrichments(&db, &configs)).added);
+            try db.addIndex(.{
+                .name = "generated",
+                .kind = .dense_vector,
+                .coverage_generation = 44,
+                .config_json =
+                \\{"field":"body","dims":3,"metric":"cosine","embedding_name":"generated","publication_policy":"atomic","generator":{"kind":"dense_embedding","source_field":"body","embedding_name":"generated"}}
+                ,
+            });
+            if (donor) {
+                var txn = try db.core.store.beginWriteTxn();
+                errdefer txn.abort();
+                try doc_identity.writeNamespaceTxn(&txn, db.core.identity_namespace);
+                const namespace = @import("online_source_contract.zig").namespaceBytes(db.core.identity_namespace);
+                _ = try retained.admitWithDirectVectors(&txn, namespace, 1, @splat(9), retained.default_limit, true);
+                try txn.commit();
+            } else {
+                try db.updateRange(.{ .start = "m", .end = "" });
+                try db.batch(.{ .merge_checkpoint = .{ .kind = .accept, .transition_id = 1, .donor_group_id = 2, .receiver_group_id = 3, .receiver_base_start = "m", .receiver_base_end = "", .merged_start = "", .merged_end = "" } });
+            }
+        }
+        var reopened = try DB.open(a, tmp.path(), options);
+        defer reopened.close();
+        const generation = reopened.core.index_manager.writePlanGeneration();
+        // Metadata reconciliation runs before the cold owner can serve status.
+        try std.testing.expect(!(try reconcile.ensureEnrichments(&reopened, &configs)).changed());
+        try std.testing.expectError(error.EnrichmentInUse, reopened.deleteEnrichment(.embedding, "generated"));
+        try std.testing.expectEqual(0, try reconcile.removeMissingEnrichments(a, &reopened, &configs));
+        try std.testing.expectEqual(0, try reconcile.removeAbsentEnrichments(a, &reopened, &configs));
+        try std.testing.expectError(error.IntegrityTopologyBusy, reopened.deleteEnrichment(.chunk, "parts"));
+        var changed = configs;
+        changed[1].expected_dims = 4;
+        try std.testing.expectError(error.IntegrityTopologyBusy, reconcile.ensureEnrichments(&reopened, &changed));
+        changed[1].name = "new";
+        try std.testing.expectError(error.IntegrityTopologyBusy, reconcile.ensureEnrichments(&reopened, &changed));
+        try std.testing.expectEqual(generation, reopened.core.index_manager.writePlanGeneration());
+        try std.testing.expect(!(try reconcile.ensureEnrichments(&reopened, &configs)).changed());
+    }
+}
+
 test "ordered artifact inventory local vector bootstrap precedes source completion" {
     var counts = DerivedCoverageCounters{
         .artifact_count = null,
@@ -137778,6 +137868,32 @@ fn testProgressiveDenseSplitSurplus(role: enum { local, follower, assigned, assi
                 .complete,
                 .initial_build,
             );
+        }
+        if (role == .caught_up) {
+            // A coverage probe, another index's turn and a former owner must
+            // all leave the handoff intact. Only a current owner can retire
+            // an obsolete identity without creating an intent for its successor.
+            const tracker = &db.async_context.target_advance;
+            const cut = tracker.generatedRangeSurplusForRepair(cfg.name).?;
+            for ([_]bool{ false, true }) |changed_config| {
+                var stale = cut;
+                if (changed_config) stale.config_hash ^= 1 else stale.generation +%= 1;
+                try tracker.recordDebt(db.async_context.alloc, cfg.name, stale);
+                try t.expect(!tracker.debtPending(cfg.name, cut));
+                try t.expect(!try db.discoverGeneratedRangeRepair(a, repair_options));
+                try t.expect(tracker.generatedRangeSurplusPending());
+                owns = true;
+                repair_options.target_index_name = "other";
+                try t.expect(!try db.discoverGeneratedRangeRepair(a, repair_options));
+                try t.expect(tracker.generatedRangeSurplusPending());
+                repair_options.target_index_name = null;
+                try t.expect(!try db.discoverGeneratedRangeRepair(a, repair_options));
+                try t.expect(!tracker.generatedRangeSurplusPending());
+                try t.expect((try db.indexRepairIdForIndex(a, cfg.name)) == null);
+                owns = false;
+                try db.noteGeneratedRangeCut();
+                try t.expect(tracker.debtPending(cfg.name, cut));
+            }
         }
         owns = true;
         var injected = false;

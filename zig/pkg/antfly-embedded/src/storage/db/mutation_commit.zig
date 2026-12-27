@@ -3380,8 +3380,17 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer if (merge_existing_raw) |value| S.ownerField(self, "alloc").*.free(value);
             var merge_existing_state: ?merge_state_mod.State = if (merge_existing_raw) |value| try merge_state_mod.decodeAlloc(S.ownerField(self, "alloc").*, value) else null;
             defer if (merge_existing_state) |*state| state.deinit(S.ownerField(self, "alloc").*);
-            const merge_plan: ?merge_state_mod.ApplyPlan = if (req.merge_checkpoint) |checkpoint| try merge_state_mod.planCheckpointApply(S.ownerField(self, "alloc").*, if (merge_existing_state) |*state| state else null, S.ownerField(self, "core").*.byteRange(), checkpoint) else null;
+            var merge_plan: ?merge_state_mod.ApplyPlan = if (req.merge_checkpoint) |checkpoint| try merge_state_mod.planCheckpointApply(S.ownerField(self, "alloc").*, if (merge_existing_state) |*state| state else null, S.ownerField(self, "core").*.byteRange(), checkpoint) else null;
             defer if (merge_plan) |plan| plan.deinit(S.ownerField(self, "alloc").*);
+            var coverage_rollback: ?@import("merge_guarded_rollback.zig").Page = null;
+            defer if (coverage_rollback) |*rollback| rollback.deinit();
+            if (merge_plan) |*plan| if (plan.applies_checkpoint and req.merge_checkpoint.?.kind == .rollback) {
+                const prior = merge_existing_state orelse return error.InvalidMergeState;
+                coverage_rollback = try @import("merge_guarded_rollback.zig").prepare(S.ownerField(self, "alloc").*, S.ownerField(self, "core").*.store, prior);
+                if (coverage_rollback) |rollback| {
+                    if (rollback.next != null) plan.state.phase = .rolling_back;
+                } else if (prior.phase == .rolling_back) return error.InvalidMergeState;
+            };
             const merge_count_prepared = try @import("merge_cardinality.zig").prepare(S.ownerField(self, "alloc").*, S.ownerField(self, "core").*.store, effective_req, if (merge_plan) |plan| plan.applies_checkpoint else false, write_buffers.identity_upsert_keys.items, effective_req.deletes, identity_live_before, if (pending_identity_visibility_summary) |summary| summary.live_ordinals else identity_live_before, &write_buffers.identity_writes);
             if (!merge_count_prepared) if (pending_identity_visibility_summary) |summary| {
                 try range_cardinality.appendIdentityTransitionAlloc(
@@ -4618,6 +4627,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             } else null;
             defer if (generated_acceptance) |*acceptance| acceptance.deinit();
             var commit_participants: @import("../commit_participant.zig").List = .{};
+            if (coverage_rollback) |*rollback| try commit_participants.append(rollback.participant());
             // `generated_acceptance` wraps `authored_acceptance` as its inner
             // participant, so append whichever is outermost.
             if (generated_acceptance) |*acceptance| try commit_participants.append(acceptance.participant()) else if (authored_acceptance.vectors.len != 0) try commit_participants.append(authored_acceptance.participant());

@@ -68,3 +68,18 @@ pub const isRetired = @import("merge_contract.zig").isRetired;
 pub const retireCurrentAlloc = @import("merge_contract.zig").retireCurrentAlloc;
 pub const copyAllowed = @import("merge_contract.zig").copyAllowed;
 pub const planCheckpointApply = @import("merge_contract.zig").planCheckpointApply;
+
+/// A cancelled copy may leave physical rows and immutable proof inputs on
+/// the receiver. They cannot be enrolled by a later baseline or worker.
+/// Only the exact retired donor interval is excluded, never a live base row.
+pub fn retainedAfterRollback(alloc: std.mem.Allocator, txn: anytype, document: []const u8) !bool {
+    const ranges = @import("range_state.zig");
+    const recorded = txn.get(ranges.range_key) catch |err| if (err == error.NotFound) return false else return err;
+    if ((try ranges.decodeRangeBorrowed(recorded)).contains(document)) return false;
+    const raw = txn.get(key) catch |err| if (err == error.NotFound) return false else return err;
+    var state = try decodeAlloc(alloc, raw);
+    defer state.deinit(alloc);
+    if (state.phase != .rolling_back and state.phase != .rolled_back) return false;
+    const merged = state.merged_range orelse return false;
+    return merged.contains(document) and !state.receiver_base_range.contains(document);
+}

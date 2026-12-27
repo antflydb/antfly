@@ -25,6 +25,7 @@ const contract = @import("online_source_contract.zig");
 
 test {
     _ = @import("guarded_vector_merge.zig");
+    _ = @import("merge_guarded_rollback.zig");
 }
 
 pub const Scope = contract.Scope;

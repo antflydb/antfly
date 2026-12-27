@@ -14692,6 +14692,23 @@ pub const IndexManager = struct {
         return (try self.upsertEnrichments(store, &.{cfg})).singleResult();
     }
 
+    fn unchangedEnrichment(alloc: Allocator, current: enrichment_catalog.EnrichmentConfig, desired: enrichment_catalog.EnrichmentConfig) !bool {
+        return current.graph_inline_managed != true and try internalEnrichmentConfigsEqual(alloc, current, desired);
+    }
+
+    /// Check the same standalone producer contract as upsert without staging
+    /// changes to an owner whose catalog is pinned for transfer.
+    pub fn requireUnchangedEnrichments(self: *IndexManager, configs: []const types.EnrichmentConfig) !void {
+        self.catalog_mutex.lockShared();
+        defer self.catalog_mutex.unlockShared();
+        for (configs) |cfg| {
+            const entry = self.getEnrichmentByName(cfg.name) orelse return error.IntegrityTopologyBusy;
+            var internal = try enrichmentFromPublic(self.alloc, cfg);
+            defer internal.deinit(self.alloc);
+            if (!try unchangedEnrichment(self.alloc, entry.*, internal)) return error.IntegrityTopologyBusy;
+        }
+    }
+
     /// A hidden restore owner can already have physical consumers of several
     /// missing producers. Validate and publish the complete graph once, never
     /// an invalid prefix of the desired definitions.
@@ -14717,7 +14734,7 @@ pub const IndexManager = struct {
             errdefer internal.deinit(self.alloc);
             for (self.enrichments.items, 0..) |*entry, i| {
                 if (!std.mem.eql(u8, entry.name, internal.name)) continue;
-                if (entry.graph_inline_managed != true and try internalEnrichmentConfigsEqual(self.alloc, entry.*, internal)) {
+                if (try unchangedEnrichment(self.alloc, entry.*, internal)) {
                     internal.deinit(self.alloc);
                     break;
                 }
@@ -14735,6 +14752,12 @@ pub const IndexManager = struct {
         try self.publishEnrichmentsLocked(store, replaced.items);
         for (replaced.items) |*undo| undo.previous.deinit(self.alloc);
         return summary;
+    }
+
+    pub fn hasEnrichmentConsumer(self: *IndexManager, kind: types.EnrichmentKind, name: []const u8) bool {
+        self.catalog_mutex.lockShared();
+        defer self.catalog_mutex.unlockShared();
+        return self.enrichmentInUse(publicEnrichmentKindToInternal(kind), name);
     }
 
     pub fn removeEnrichment(self: *IndexManager, store: anytype, kind: types.EnrichmentKind, name: []const u8) !bool {

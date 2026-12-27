@@ -2560,6 +2560,73 @@ test "ordered artifact inventory completion retries survive interleaved document
     try std.testing.expectEqual(@as(u64, 5), (try rejected(&txn, next)).?.applied_index);
 }
 
+test "ordered artifact inventory guarded merge counts selected receiver outcomes once" {
+    const a = std.testing.allocator;
+    var txn: publicationTestTxn() = .{ .rows = std.StringHashMap([]u8).init(a) };
+    defer txn.deinit();
+    const configs = [_]@import("types.zig").IndexConfig{
+        .{ .name = "profiles", .kind = .dense_vector, .coverage_generation = 8, .config_json =
+        \\{"field":"embedding","dims":8,"external":true,"embedding_name":"profiles","algorithm":"leann","leann":{"vector_storage":"persistent"}}
+        },
+        .{ .name = "generated", .kind = .dense_vector, .coverage_generation = 9, .config_json =
+        \\{"field":"content","dims":3,"embedding_name":"generated","publication_policy":"atomic","generator":{"kind":"dense_embedding","source_field":"content","artifact_name":"generated_chunks","embedding_name":"generated"}}
+        },
+    };
+    const raw =
+        \\[{"kind":"embedding","name":"generated","source_field":"content","expected_dims":3}]
+    ;
+    const produced = try keys.embeddingArtifactKeyForDocumentAlloc(a, "a", "generated");
+    defer a.free(produced);
+    const skipped = try keys.embeddingArtifactKeyForDocumentAlloc(a, "b", "generated");
+    defer a.free(skipped);
+    var proof: @import("artifact_producer_provenance.zig").Proof = .{
+        .namespace = @splat(1),
+        .authority_epoch = 7,
+        .catalog_digest = @splat(2),
+        .producer_kind = .index,
+        .producer_name = "generated",
+        .producer_generation = 9,
+        .producer_artifact_name = "generated",
+        .publication_digest = undefined,
+        .input_digest = undefined,
+        .sources = &.{
+            .{ .document_key = "a", .content_digest = @splat(1), .timestamp = 1, .input_position = null },
+            .{ .document_key = "b", .content_digest = @splat(2), .timestamp = 2, .input_position = null },
+            .{ .document_key = "c", .content_digest = @splat(3), .timestamp = 3, .input_position = null },
+        },
+        .artifact_sources = &.{},
+        .effects = &.{
+            .{ .family = .base_vector, .key = produced, .source_index = 0, .value_digest = @splat(5), .value_bytes = 32 },
+            .{ .family = .base_vector, .key = skipped, .source_index = 1, .value_digest = null, .value_bytes = 0 },
+        },
+        .origin = .{ .source_pin = @splat(3), .namespace = @splat(4), .binding = .{ .epoch = 2, .digest = @splat(5), .semantic_digest = @splat(6), .effect_protocol = 17 }, .publication_digest = @splat(7), .input_digest = @splat(8), .proof_checksum = @splat(9), .selected_bitmap = &.{3} },
+    };
+    proof.input_digest = proof.inputCommand().inputDigest();
+    proof.publication_digest = proof.adoptionDigest();
+    try proof.validatePortableShape(a);
+    const epoch = @import("artifact_coverage_epoch.zig");
+    const scope = epoch.forCommand(proof.inputCommand());
+    const transitions = try @import("guarded_vector_merge.zig").adoptionCoverage(a, a, &configs, raw, proof);
+    defer a.free(transitions);
+    try std.testing.expectError(error.ArtifactCoverageBaselinePending, stageCoverageForSources(a, &txn, scope, proof.sources, &.{}, transitions));
+    const outcomes = @import("artifact_coverage_layout.zig").Layout.outcomes;
+    for (outcomes) |tag| {
+        const key = try epoch.counter(a, scope, "generated", 9, tag);
+        defer a.free(key);
+        try txn.put(key, &@as([8]u8, @splat(0)));
+    }
+    try stageCoverageForSources(a, &txn, scope, &.{}, &.{}, &.{.{ .index_name = "generated", .generation = 9, .document_key = "z", .outcome = .produced }});
+    for (0..2) |_| try stageCoverageForSources(a, &txn, scope, proof.sources, &.{}, transitions);
+    for (outcomes, [_]u64{ 2, 1, 0 }) |tag, expected| {
+        const key = try epoch.counter(a, scope, "generated", 9, tag);
+        defer a.free(key);
+        try std.testing.expectEqual(expected, try keys.decodeDerivedCoverageOutcomeCount(try txn.get(key)));
+    }
+    const unselected = try epoch.marker(a, scope, "generated", 9, "c");
+    defer a.free(unselected);
+    try std.testing.expectError(error.NotFound, txn.get(unselected));
+}
+
 test "ordered artifact inventory publication coverage is point bounded idempotent and accounts sibling streams" {
     const alloc = std.testing.allocator;
     var txn: publicationTestTxn() = .{ .rows = std.StringHashMap([]u8).init(alloc) };

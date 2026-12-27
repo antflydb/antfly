@@ -78,6 +78,42 @@ pub fn supports(alloc: std.mem.Allocator, configs: []const types.IndexConfig, ra
     return external and generated and pending.count() == 0;
 }
 
+/// The ordered receiver catalog and producer generation have already been
+/// mapped. Only a guarded, self-owned base embedding has one terminal outcome
+/// per selected effect. Other sources in this proof are input witnesses.
+pub fn adoptionCoverage(
+    alloc: std.mem.Allocator,
+    owned: std.mem.Allocator,
+    configs: []const types.IndexConfig,
+    enrichments: []const u8,
+    proof: @import("artifact_producer_provenance.zig").Proof,
+) ![]const publication.Coverage {
+    if (!try supports(alloc, configs, enrichments)) return &.{};
+    const producer = for (configs) |cfg| {
+        if (std.mem.eql(u8, cfg.name, proof.producer_name)) break cfg;
+    } else return error.ArtifactCatalogDrift;
+    if (!try indexes.onlineBaseGeneratedVectorConfig(alloc, producer, &.{})) return &.{};
+    if (proof.producer_scope_key.len != 0 or !std.mem.eql(u8, proof.producer_artifact_name, producer.name))
+        return error.ArtifactAdoptionUnsupported;
+
+    const keys = @import("../internal_keys.zig");
+    const coverage = try owned.alloc(publication.Coverage, proof.effects.len);
+    errdefer owned.free(coverage);
+    for (proof.effects, coverage) |effect, *item| {
+        const document = proof.sources[effect.source_index].document_key;
+        const key = try keys.embeddingArtifactKeyForDocumentAlloc(alloc, document, producer.name);
+        defer alloc.free(key);
+        if (effect.family != .base_vector or !std.mem.eql(u8, key, effect.key)) return error.ArtifactAdoptionUnsupported;
+        item.* = .{
+            .index_name = proof.producer_name,
+            .generation = proof.producer_generation,
+            .document_key = document,
+            .outcome = if (effect.value_digest != null) .produced else .skipped,
+        };
+    }
+    return coverage;
+}
+
 pub fn authority(txn: anytype, namespace: publication.Namespace, binding: inventory.Binding) !publication.Authority {
     const active = (try publication.authority(txn)) orelse return error.ArtifactCatalogDrift;
     if (!binding.valid() or binding.effect_protocol < 17 or active.epoch != binding.epoch or

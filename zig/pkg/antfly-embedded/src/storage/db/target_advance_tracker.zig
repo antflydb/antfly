@@ -78,6 +78,15 @@ pub const Tracker = struct {
         if (!gop.found_existing) {
             errdefer _ = self.pending.remove(index_name);
             gop.key_ptr.* = try alloc.dupe(u8, index_name);
+        } else if (gop.value_ptr.config_hash != debt.config_hash or gop.value_ptr.generation != debt.generation) {
+            // A name can outlive its projection. Its old replay observations
+            // cannot make a replacement generation runnable or time it out.
+            if (self.stuck.fetchRemove(index_name)) |old| alloc.free(@constCast(old.key));
+        } else if (debt.generated_range_surplus and gop.value_ptr.range_cut) {
+            // Observing the same surplus on replay cannot acknowledge the
+            // physical cut. An older, already applied target can clear the
+            // worker's stuck timer independently of the repair owner.
+            return;
         }
         gop.value_ptr.* = debt;
     }
@@ -99,12 +108,32 @@ pub const Tracker = struct {
         defer self.mutex.unlock();
         var entries = self.pending.iterator();
         while (entries.next()) |item| {
-            if (!item.value_ptr.generated_range_surplus) continue;
-            if (item.value_ptr.range_cut) return true;
-            const record = self.stuck.get(item.key_ptr.*) orelse continue;
-            if (record.indexed > record.expected) return true;
+            if (self.generatedRangeSurplusLocked(item.key_ptr.*, item.value_ptr.*)) return true;
         }
         return false;
+    }
+    fn generatedRangeSurplusLocked(self: *Tracker, index_name: []const u8, debt: Debt) bool {
+        if (!debt.generated_range_surplus) return false;
+        if (debt.range_cut) return true;
+        const record = self.stuck.get(index_name) orelse return false;
+        return record.indexed > record.expected;
+    }
+    /// Capture before sampling the live projection. Status probes never
+    /// discard debt, including probes using an older generation.
+    pub fn generatedRangeSurplusForRepair(self: *Tracker, index_name: []const u8) ?Debt {
+        self.lock();
+        defer self.mutex.unlock();
+        const debt = self.pending.get(index_name) orelse return null;
+        return if (self.generatedRangeSurplusLocked(index_name, debt)) debt else null;
+    }
+    pub fn discardObsoleteRangeSurplus(self: *Tracker, alloc: std.mem.Allocator, index_name: []const u8, observed: Debt) void {
+        self.lock();
+        defer self.mutex.unlock();
+        const current = self.pending.get(index_name) orelse return;
+        if (!observed.generated_range_surplus or !std.meta.eql(current, observed)) return;
+        const entry = self.pending.fetchRemove(index_name).?;
+        alloc.free(@constCast(entry.key));
+        if (self.stuck.fetchRemove(index_name)) |old| alloc.free(@constCast(old.key));
     }
     pub fn clearDebt(self: *Tracker, alloc: std.mem.Allocator, index_name: []const u8) void {
         self.lock();
@@ -146,6 +175,80 @@ pub const Tracker = struct {
         return null;
     }
 };
+
+test "target tracker preserves the split wake across replay and an older applied target" {
+    const a = std.testing.allocator;
+    var tracker: Tracker = .{};
+    defer tracker.deinit(a);
+    const replay: Debt = .{ .config_hash = 11, .generation = 7, .generated_range_surplus = true };
+    var cut = replay;
+    cut.range_cut = true;
+    try tracker.recordDebt(a, "idx", cut);
+    try tracker.recordDebt(a, "idx", replay);
+    // The owner can inspect between the replay handoff and its diagnostic.
+    try std.testing.expect(tracker.generatedRangeSurplusPending());
+    try tracker.noteStuck(a, "idx", 10, 2, 1);
+    tracker.clearStuck(a, "idx");
+    try std.testing.expect(tracker.generatedRangeSurplusPending());
+    try std.testing.expect(tracker.debtPending("idx", replay));
+
+    // The owner revalidates an equal count or persists its repair intent.
+    tracker.clearDebt(a, "idx");
+    try std.testing.expect(!tracker.generatedRangeSurplusPending());
+    try tracker.recordDebt(a, "idx", replay);
+    try std.testing.expect(!tracker.generatedRangeSurplusPending());
+    try tracker.noteStuck(a, "idx", 20, 2, 1);
+    try std.testing.expect(tracker.generatedRangeSurplusPending());
+    tracker.clearStuck(a, "idx");
+    try std.testing.expect(!tracker.generatedRangeSurplusPending());
+}
+
+test "target tracker never transfers a split wake to replacement or deficit work" {
+    const a = std.testing.allocator;
+    const cut: Debt = .{ .config_hash = 11, .generation = 7, .generated_range_surplus = true, .range_cut = true };
+    for ([_]Debt{
+        .{ .config_hash = 11, .generation = 8, .generated_range_surplus = true },
+        .{ .config_hash = 12, .generation = 7, .generated_range_surplus = true },
+        .{ .config_hash = 11, .generation = 7 },
+    }) |replacement| {
+        var tracker: Tracker = .{};
+        defer tracker.deinit(a);
+        try tracker.recordDebt(a, "idx", cut);
+        try tracker.noteStuck(a, "idx", 10, 2, 1);
+        try tracker.recordDebt(a, "idx", replacement);
+        try std.testing.expect(!tracker.generatedRangeSurplusPending());
+        try std.testing.expect(!tracker.debtPending("idx", cut));
+        try std.testing.expect(tracker.debtPending("idx", replacement));
+        if (replacement.generated_range_surplus) {
+            try tracker.noteStuck(a, "idx", 20, 4, 3);
+            try std.testing.expect(tracker.generatedRangeSurplusPending());
+            tracker.clearStuck(a, "idx");
+            try std.testing.expect(!tracker.generatedRangeSurplusPending());
+        }
+    }
+}
+
+test "target tracker discards only the obsolete split identity seen by the repair owner" {
+    const a = std.testing.allocator;
+    var tracker: Tracker = .{};
+    defer tracker.deinit(a);
+    const cut: Debt = .{ .config_hash = 11, .generation = 7, .generated_range_surplus = true, .range_cut = true };
+    try tracker.recordDebt(a, "idx", cut);
+    const seen = tracker.generatedRangeSurplusForRepair("idx").?;
+    var next = cut;
+    next.generation += 1;
+    try std.testing.expect(!tracker.debtPending("idx", next));
+    try std.testing.expect(tracker.generatedRangeSurplusForRepair("other") == null);
+    try std.testing.expect(tracker.generatedRangeSurplusPending());
+    try tracker.recordDebt(a, "idx", next);
+    try tracker.noteStuck(a, "idx", 5, 2, 1);
+    tracker.discardObsoleteRangeSurplus(a, "idx", seen);
+    try std.testing.expect(tracker.debtPending("idx", next));
+    try std.testing.expect(tracker.generatedRangeSurplusPending());
+    tracker.discardObsoleteRangeSurplus(a, "idx", next);
+    try std.testing.expect(!tracker.generatedRangeSurplusPending());
+    try std.testing.expect((try tracker.oldestStuck(a, 0, 20)) == null);
+}
 
 test "target tracker rolls back every allocation failure and owns snapshots" {
     const Check = struct {
