@@ -393,6 +393,7 @@ fn greedyRow(values: []const f32, row: usize, vocab: usize) u32 {
 /// `prefill_rows` rows on both arms.
 fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocator: std.mem.Allocator, model: *const inkling2.Model, draft: ?*dspark.Draft, prompt: []const i32, max_tokens: usize, turn_end: u32, prefill_rows: u32, k: u32) !Generated {
     const vocab: usize = model.text.unpadded_vocab_size;
+    const progress = @import("antfly_platform").env.getenvBool("ANTFLY_INKLING2_OPS_PROGRESS");
     const max_rows: u32 = if (draft != null) inkling2.max_step_rows else prefill_rows;
     const capacity: u32 = @intCast(prompt.len + max_tokens + inkling2.max_step_rows);
     var seq = try inkling2.Sequence.initRows(cb, allocator, model, capacity, @max(max_rows, prefill_rows));
@@ -449,6 +450,7 @@ fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocat
         result.accepted += kept - 1;
         if (draft) |d| try d.stageContext(cb, @intCast(seq.position() - kept), @intCast(kept));
         pending_token = greedyRow(values, kept - 1, vocab);
+        if (progress) std.debug.print("generate: arm={s} pass={d} rows={d} kept={d} generated={d}\n", .{ if (draft != null) "dspark" else "greedy", result.passes, rows, kept, result.ids.items.len + kept });
         for (tokens[0..kept]) |t| {
             try result.ids.append(allocator, t);
             if (t == turn_end or result.ids.items.len == max_tokens) break :outer;
