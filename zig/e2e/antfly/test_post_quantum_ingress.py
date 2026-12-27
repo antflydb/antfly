@@ -253,6 +253,7 @@ def test_hybrid_tls_proxy_for_http_and_pgwire(tmp_path, group, certificate_key):
     if not Path(binary).is_file():
         pytest.skip("Set ANTFLY_BIN to a built Antfly server")
     server = harness.StandaloneAntflyServer(binary, "127.0.0.1", 0, pgwire=True)
+    client_binary = os.environ.get("ANTFLY_TLS_CLIENT_BIN", binary)
     success = False
     try:
         with harness.LoopbackPortReservations("127.0.0.1") as ports:
@@ -324,7 +325,7 @@ def test_hybrid_tls_proxy_for_http_and_pgwire(tmp_path, group, certificate_key):
                         "ANTFLY_AGENT_MODE": "1",
                     }
                     cli_env.pop("ANTFLY_TOKEN", None)
-                    command = [binary, "sql", "--statement", "SELECT 4242"]
+                    command = [client_binary, "sql", "--statement", "SELECT 4242"]
                     native = subprocess.run(
                         command, env=cli_env, capture_output=True, text=True, timeout=40
                     )
@@ -1977,6 +1978,7 @@ def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path, record_pr
         f"[tls]\nGroups = {group}\nSignatureAlgorithms = mldsa87\n"
     )
     server = harness.StandaloneAntflyServer(binary, "127.0.0.1", 0, pgwire=True)
+    client_binary = os.environ.get("ANTFLY_TLS_CLIENT_BIN", binary)
     success = False
     try:
         # Keep the client-facing chain fixed. Exercise both leaves during
@@ -2097,7 +2099,13 @@ def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path, record_pr
 
                 def check(scenario, trust_bundle, session_log, allow=True):
                     start = _check_relay_clients(
-                        binary, psql, client, pg_env, trust_bundle, allow, session_log
+                        client_binary,
+                        psql,
+                        client,
+                        pg_env,
+                        trust_bundle,
+                        allow,
+                        session_log,
                     )
                     sessions = _require_relay_sessions(
                         session_log, start, accepted=allow
@@ -2146,7 +2154,7 @@ def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path, record_pr
                     )
                     check("edge-overlap-old", both, log)
                     _check_relay_clients(
-                        binary, psql, client, pg_env, next_ca, False, log
+                        client_binary, psql, client, pg_env, next_ca, False, log
                     )
                     with ExitStack() as active:
                         with _held_pg_session(psql, pg_env) as query:
@@ -2198,7 +2206,13 @@ def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path, record_pr
                             check("edge-overlap-new", both, new_log)
                             check("edge-successor-only", next_ca, new_log)
                             _check_relay_clients(
-                                binary, psql, client, pg_env, edge_ca, False, new_log
+                                client_binary,
+                                psql,
+                                client,
+                                pg_env,
+                                edge_ca,
+                                False,
+                                new_log,
                             )
                             _check_relay_minimums(openssl, next_ca, api, pg)
                             assert relay.poll() is None

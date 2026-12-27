@@ -1259,11 +1259,23 @@ def check_released_writer(builds, released_sha256):
         raise ValueError("released writer does not match the pinned SHA-256")
 
 
-def qualify_focused(binary, focus, *, released=None, released_sha256=None, proxy=None):
+def qualify_focused(
+    binary,
+    focus,
+    *,
+    released=None,
+    released_sha256=None,
+    proxy=None,
+    client_binary=None,
+):
     matrix = FOCUSED[focus]
     # The snapshot host is linked into the test driver. No server CLI is run.
     target = "managed_raft_driver" if focus == SNAPSHOT_FOCUS else "antfly"
     tools = {target: binary.resolve(strict=True)}
+    if client_binary is not None:
+        if focus != GO_TLS_FOCUS:
+            raise ValueError("separate TLS client requires go-sdk-ingress")
+        tools["antfly_client"] = client_binary.resolve(strict=True)
     if focus in RELEASE_FOCUSES:
         if not released or not released_sha256:
             raise ValueError("upgrade requires --released and --released-sha256")
@@ -1304,6 +1316,8 @@ def qualify_focused(binary, focus, *, released=None, released_sha256=None, proxy
     elif proxy is not None:
         raise ValueError("unexpected proxy for this focus")
     env = local_environment(tools, required)
+    if client_binary is not None:
+        env["ANTFLY_TLS_CLIENT_BIN"] = str(tools["antfly_client"])
     if focus == ISSUER_FOCUS:
         env["ANTFLY_ISSUER_PROXY"] = str(tools["proxy"])
     if focus in (
@@ -1332,9 +1346,10 @@ def qualify_focused(binary, focus, *, released=None, released_sha256=None, proxy
         )
     started = datetime.now(UTC)
     cases, timings = run_suite(E2E, matrix, env)
-    report = report_run(
-        f"local-loopback/{focus}", tools, builds, started, cases, timings
-    )
+    scope = f"local-loopback/{focus}"
+    if client_binary is not None:
+        scope += "/separate-client"
+    report = report_run(scope, tools, builds, started, cases, timings)
     if focus in VOLUME_FOCUSES:
         report["volume_recovery"] = {
             "profile": volume_profile(),
@@ -1434,6 +1449,11 @@ def main():
     parser.add_argument(
         "--focus", choices=sorted(FOCUSED), help="Run a scoped local check only"
     )
+    parser.add_argument(
+        "--client-binary",
+        type=Path,
+        help="Use a separately fingerprinted Antfly SQL client for go-sdk-ingress only",
+    )
     parser.add_argument("--proxy", type=Path)
     parser.add_argument("--released", type=Path)
     parser.add_argument(
@@ -1451,6 +1471,8 @@ def main():
         help="Require strict KMS recovery and rotation through this native Python SDK library",
     )
     args = parser.parse_args()
+    if args.client_binary is not None and args.focus != GO_TLS_FOCUS:
+        parser.error("--client-binary requires --focus go-sdk-ingress")
     if args.binary is None:
         name = (
             "managed-raft-recovery-tests" if args.focus == SNAPSHOT_FOCUS else "antfly"
@@ -1476,6 +1498,8 @@ def main():
                 }
             elif args.released is not None or args.released_sha256 is not None:
                 parser.error("unexpected released writer for this focus")
+            if args.client_binary is not None:
+                writer["client_binary"] = args.client_binary
             report = qualify_focused(args.binary, args.focus, **writer)
         else:
             if not args.released or not args.released_sha256:

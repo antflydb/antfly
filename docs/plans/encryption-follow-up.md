@@ -2114,3 +2114,25 @@ Focused stripped tests rejected duplicate instances before publication
 and on cold reopen, and rejected an API key attached to a recreated
 account. The v0.3.10 offline upgrade, workflow enrollment and generated
 standby credential inventory passed with the rebuilt storage fixture.
+
+### Separate-client relay qualification
+
+For a client rollout, run `python -m recovery.local_transport` with
+`PYTHONPATH=scripts`, `--focus go-sdk-ingress`, `--binary <server>` and
+`--client-binary <remote-cli>`. Supply the normal HAProxy, Go SDK probe,
+OpenSSL and psql paths. The runner isolates the client selection, checks
+both executable generations at completion and emits distinct SHA-256
+digests under `local-loopback/go-sdk-ingress/separate-client`. The
+package qualification still runs its own client and server together.
+
+The stripped Debug remote CLI fixture built from `5d0b3e8a07` on macOS
+arm64 (digest prefix `aae262df465d`) passed the three ingress profiles
+and strict relay against the existing server `6d7a4a1181e9`. The earlier
+missing HTTP ALPN observation did not recur. The relay collected HTTP and
+Pgwire sessions under all 15 profiles. Both legs of successful sessions
+selected TLS 1.3, SecP384r1MLKEM1024, TLS_AES_256_GCM_SHA384 and their
+respective http/1.1 or postgresql protocol. Rejected upstream sessions
+returned zero response bytes. The drill included the Go SDK, psql,
+mutual authentication and issuer overlap, drain and retirement. These
+are loopback observations with a previously built server. They leave
+same-package and deployed transport qualification outstanding.

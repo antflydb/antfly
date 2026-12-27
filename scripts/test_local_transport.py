@@ -1597,3 +1597,38 @@ def test_ranked_revocation_requires_both_model_checks_and_credential(tmp_path, c
     ET.ElementTree(suite).write(path)
     with pytest.raises(ValueError, match="ranked revocation"):
         local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize("change", [None, "client", "server"])
+def test_tls_client_rollout_pins_both_binaries(tools, monkeypatch, change):
+    server, client, _, digest = tools
+    monkeypatch.setenv("ANTFLY_GO_TLS_PROBE", "probe")
+    monkeypatch.setenv("ANTFLY_TLS_CLIENT_BIN", "ambient")
+
+    def run(directory, matrix, env):
+        assert directory == local.E2E
+        assert matrix == local.FOCUSED[local.GO_TLS_FOCUS]
+        assert env["ANTFLY_BIN"] == str(server.resolve())
+        assert env["ANTFLY_TLS_CLIENT_BIN"] == str(client.resolve())
+        if change:
+            (client if change == "client" else server).write_bytes(b"changed")
+        return sorted(local.expected_cases(matrix)), {}
+
+    monkeypatch.setattr(local, "run_suite", run)
+    if change:
+        with pytest.raises(ValueError, match="executable changed"):
+            local.qualify_focused(server, local.GO_TLS_FOCUS, client_binary=client)
+        return
+    report = local.qualify_focused(server, local.GO_TLS_FOCUS, client_binary=client)
+    assert report["scope"] == "local-loopback/go-sdk-ingress/separate-client"
+    assert report["sha256"]["antfly_client"] == digest
+    assert report["sha256"]["antfly"] == hashlib.sha256(b"candidate").hexdigest()
+
+
+def test_separate_client_cannot_qualify_other_channels(tools, monkeypatch):
+    monkeypatch.setenv("ANTFLY_TLS_CLIENT_BIN", str(tools[1]))
+    assert "ANTFLY_TLS_CLIENT_BIN" not in local.local_environment(
+        {"antfly": tools[0]}, ()
+    )
+    with pytest.raises(ValueError, match="separate TLS client"):
+        local.qualify_focused(tools[0], local.PEER_FOCUS, client_binary=tools[1])
