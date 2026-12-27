@@ -130601,7 +130601,12 @@ test "WS5 hosted replay retirement is leader-gated: the leader bounds the journa
 
         try db.addIndex(.{ .name = "ft_v1", .kind = .full_text, .config_json = "{}" });
         try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"title\":\"alpha\"}" }} });
-        _ = try waitForAppliedSequenceAdvance(alloc, &db, "ft_v1", 0);
+        const applied = try waitForAppliedSequenceAdvance(alloc, &db, "ft_v1", 0);
+        // The durable index checkpoint can become visible before the worker
+        // requests retirement. Wait for that handoff on both replicas so the
+        // leader and follower assertions exercise the same pending work.
+        try db.executor.waitForAll(applied);
+        try std.testing.expect(db.core.store.retirement_queue.requested() >= applied);
 
         const entries_before = try db.core.store.iterateReplayFrom(alloc, 1);
         defer {
