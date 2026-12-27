@@ -40,6 +40,10 @@ test {
     _ = @import("antfly_local_sources").storage_db_catalog_index_manager;
     _ = @import("antfly_local_sources").storage_db_derived_index_generation_manifest;
     _ = @import("antfly_local_sources").storage_leann_store;
+    _ = @import("antfly_local_sources").storage_lsm_backend_storage_io;
+    _ = @import("antfly_local_sources").storage_persistent;
+    _ = @import("antfly_local_sources").storage_vector_block_store;
+    _ = @import("antfly_local_sources").storage_vector_payload_store;
 }
 
 // Keep wire validation visible to the focused control filter as well as the

@@ -388,8 +388,28 @@ pub const RetainedCheckpoint = struct {
         const authority: Authority = .{ .scope = transfer.scope, .provider = ring.provider() };
         const keys = try authority.verifyBackendTransferKeys(self.backend, self.alloc, self.io, group, index, term, reader, witness, max_bytes);
         errdefer keys.deinit(self.alloc);
+        if (self.backend == .quepaxa and (keys.witness == null or keys.primary == null))
+            return error.InvalidApplicationSnapshot;
         try transfer.pin.check(self.io);
         self.keys = keys;
+    }
+
+    /// Borrow the verified dependencies until deinit. Even a journal without
+    /// a nested transfer must still match the verified generation at handoff.
+    pub fn report(self: *const RetainedCheckpoint, rewrapped: bool) !?TransferReport {
+        try self.requireStable(rewrapped);
+        const keys = self.keys orelse return null;
+        return .{
+            .index = keys.index,
+            .transfer_scope = std.fmt.bytesToHex(self.transfer.?.scope, .lower),
+            .transfer_ciphers = keys.ciphers,
+            .transfer_dependencies = keys.descriptors(),
+            .transfer_materialization = std.fmt.bytesToHex(keys.materialization, .lower),
+            .payload_key_id = keys.payload.key_id,
+            .witness_key_id = if (keys.witness) |dep| dep.key_id else null,
+            .primary_key_id = if (keys.primary) |dep| dep.key_id else null,
+            .frozen_key_id = if (keys.frozen) |dep| dep.key_id else null,
+        };
     }
 
     pub fn requireStable(self: *const RetainedCheckpoint, rewrapped: bool) !void {
@@ -412,7 +432,22 @@ pub const TransferCiphers = struct {
     frozen: ?CheckpointCiphers = null,
 };
 
-pub const TransferKeys = struct {
+/// The nested checkpoint has one dependency format for both consensus
+/// engines. Raft also exposes these fields on its outer snapshot report.
+pub const TransferReport = struct {
+    index: u64,
+    transfer_scope: [32]u8,
+    transfer_ciphers: TransferCiphers,
+    transfer_dependencies: TransferKeys.Dependencies,
+    transfer_materialization: [32]u8,
+    payload_key_id: []const u8,
+    witness_key_id: ?[]const u8,
+    primary_key_id: ?[]const u8,
+    frozen_key_id: ?[]const u8,
+};
+
+const TransferKeys = struct {
+    index: u64,
     ciphers: TransferCiphers,
     materialization: [16]u8,
     payload: record.KeyDependency,
@@ -617,15 +652,9 @@ pub const Authority = struct {
         return encoded;
     }
 
-    /// Audit the transfer stream independently of the outer WAL key.
-    /// The caller verifies the Raft receipt and the exact encrypted size.
-    pub fn verifyTransferKeys(self: Authority, a: Allocator, io: std.Io, group: u64, index: u64, term: u64, reader: *std.Io.Reader, witness: []const u8, max_bytes: u64) !TransferKeys {
-        return self.verifyBackendTransferKeys(.raft, a, io, group, index, term, reader, witness, max_bytes);
-    }
-
     /// Native directory identities bind the consensus backend even though
     /// the payload and witness share the same framing and key provider.
-    pub fn verifyBackendTransferKeys(self: Authority, backend: Backend, a: Allocator, io: std.Io, group: u64, index: u64, term: u64, reader: *std.Io.Reader, witness: []const u8, max_bytes: u64) !TransferKeys {
+    fn verifyBackendTransferKeys(self: Authority, backend: Backend, a: Allocator, io: std.Io, group: u64, index: u64, term: u64, reader: *std.Io.Reader, witness: []const u8, max_bytes: u64) !TransferKeys {
         if (index == 0 or term == 0 or witness.len > witness_limit) return error.InvalidSnapshot;
         var name_buf: [96]u8 = undefined;
         const expected = payloadIdentity(try self.name(&name_buf, group, index));
@@ -636,6 +665,7 @@ pub const Authority = struct {
         if (frames.manifest.bytes.len != 16) return error.InvalidGroupStateSnapshot;
         const payload: record.KeyDependency = .{ .identity = expected, .key_id = payload_id, .cipher = frames.header.envelope_cipher };
         var keys: TransferKeys = .{
+            .index = index,
             .payload = try payload.dupe(a),
             .materialization = frames.manifest.bytes[0..16].*,
             .ciphers = .{ .payload = .{ .envelope_cipher = payload.cipher.name(), .cipher = frames.header.cipher.name() } },
@@ -1054,28 +1084,35 @@ test "data raft apply store verifies transfer keys only after the complete scope
     };
     var audit = try RetainedCheckpoint.begin(a, io, .raft, options);
     defer audit.deinit();
-    try std.testing.expectError(error.InvalidSnapshot, audit.requireStable(false));
+    try std.testing.expectError(error.InvalidSnapshot, audit.report(false));
     try audit.verifyTransfer(17, 29, 3, &reader, "", encoded.len);
-    try audit.requireStable(false);
-    const keys = audit.keys.?;
-    try std.testing.expectEqualStrings("transfer", keys.payload.key_id);
-    try std.testing.expectEqualStrings("aes256-gcm", keys.ciphers.payload.cipher);
-    try std.testing.expect(keys.ciphers.primary == null and keys.ciphers.frozen == null and keys.ciphers.witness == null);
-    try std.testing.expect(keys.witness == null);
-    try std.testing.expect(keys.primary == null and keys.frozen == null);
+    const report = (try audit.report(false)).?;
+    try std.testing.expectEqual(29, report.index);
+    try std.testing.expectEqualStrings("transfer", report.payload_key_id);
+    try std.testing.expectEqualStrings("aes256-gcm", report.transfer_ciphers.payload.cipher);
+    try std.testing.expect(report.transfer_ciphers.primary == null and report.transfer_ciphers.frozen == null and report.transfer_ciphers.witness == null);
+    try std.testing.expect(report.witness_key_id == null);
+    try std.testing.expect(report.primary_key_id == null and report.frozen_key_id == null);
+    var rejected = try RetainedCheckpoint.begin(a, io, .quepaxa, options);
+    defer rejected.deinit();
     reader = .fixed(encoded);
-    try std.testing.expectError(error.CorruptInput, authority.verifyTransferKeys(a, io, 18, 29, 3, &reader, "", encoded.len));
+    try std.testing.expectError(error.InvalidApplicationSnapshot, rejected.verifyTransfer(17, 29, 3, &reader, "", encoded.len));
+    try std.testing.expectError(error.InvalidSnapshot, rejected.report(false));
+    var invalid = try RetainedCheckpoint.begin(a, io, .raft, options);
+    defer invalid.deinit();
     reader = .fixed(encoded);
-    try std.testing.expectError(error.CorruptInput, authority.verifyTransferKeys(a, io, 17, 30, 3, &reader, "", encoded.len));
+    try std.testing.expectError(error.CorruptInput, invalid.verifyTransfer(18, 29, 3, &reader, "", encoded.len));
     reader = .fixed(encoded);
-    try std.testing.expectError(error.BackupExpansionLimitExceeded, authority.verifyTransferKeys(a, io, 17, 29, 3, &reader, "", 1));
+    try std.testing.expectError(error.CorruptInput, invalid.verifyTransfer(17, 30, 3, &reader, "", encoded.len));
     reader = .fixed(encoded);
-    try std.testing.expectError(error.InvalidSnapshot, authority.verifyTransferKeys(a, io, 17, 29, 3, &reader, "extra", encoded.len));
+    try std.testing.expectError(error.BackupExpansionLimitExceeded, invalid.verifyTransfer(17, 29, 3, &reader, "", 1));
+    reader = .fixed(encoded);
+    try std.testing.expectError(error.InvalidSnapshot, invalid.verifyTransfer(17, 29, 3, &reader, "extra", encoded.len));
     reader = .fixed(encoded[0 .. encoded.len - 1]);
-    try std.testing.expectError(error.EndOfStream, authority.verifyTransferKeys(a, io, 17, 29, 3, &reader, "", encoded.len));
+    try std.testing.expectError(error.EndOfStream, invalid.verifyTransfer(17, 29, 3, &reader, "", encoded.len));
     encoded[encoded.len - 1] ^= 1;
     reader = .fixed(encoded);
-    try std.testing.expectError(error.InvalidEncryptedBackup, authority.verifyTransferKeys(a, io, 17, 29, 3, &reader, "", encoded.len));
+    try std.testing.expectError(error.InvalidEncryptedBackup, invalid.verifyTransfer(17, 29, 3, &reader, "", encoded.len));
     encoded[encoded.len - 1] ^= 1;
     // A replacement with identical material still changes the generation.
     var pending = try RetainedCheckpoint.begin(a, io, .raft, options);
@@ -1084,7 +1121,7 @@ test "data raft apply store verifies transfer keys only after the complete scope
         \\{"active":"transfer","keys":[{"id":"transfer","key":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]}
     });
     try tmp.dir.rename("replacement.json", tmp.dir, "keys.json", io);
-    try std.testing.expectError(error.SourceFileChanged, audit.requireStable(false));
+    try std.testing.expectError(error.SourceFileChanged, audit.report(false));
     reader = .fixed(encoded);
     try std.testing.expectError(error.SourceFileChanged, pending.verifyTransfer(17, 29, 3, &reader, "", encoded.len));
     try std.testing.expect(pending.keys == null);

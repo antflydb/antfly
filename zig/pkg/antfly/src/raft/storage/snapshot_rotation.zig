@@ -55,7 +55,10 @@ fn openSource(dir: Dir, io: std.Io, name: []const u8, limit: u64, original: *Fil
     return file;
 }
 
-fn encode(a: A, input: Input, result: *const encrypted.Verification, size: u64, keys: ?apply_snapshot.TransferKeys) ![]u8 {
+fn encode(a: A, input: Input, result: *const encrypted.Verification, size: u64, keys: ?apply_snapshot.TransferReport) ![]u8 {
+    if (keys) |report| {
+        if (report.index != result.receipt.identity.index) return error.SnapshotPayloadIdentityMismatch;
+    }
     const fields = .{
         .format = "raft_snapshot",
         .owner = input.owner,
@@ -67,14 +70,14 @@ fn encode(a: A, input: Input, result: *const encrypted.Verification, size: u64, 
         .ciphertext_digest = std.fmt.bytesToHex(result.ciphertext_digest, .lower),
         .cipher = result.cipher,
         .changed = result.changed,
-        .transfer_scope = if (input.transfer) |transfer| std.fmt.bytesToHex(transfer.scope, .lower) else null,
-        .transfer_ciphers = if (keys) |ids| ids.ciphers else null,
-        .transfer_dependencies = if (keys) |ids| ids.descriptors() else null,
-        .transfer_materialization = if (keys) |ids| std.fmt.bytesToHex(ids.materialization, .lower) else null,
-        .payload_key_id = if (keys) |ids| ids.payload.key_id else null,
-        .witness_key_id = if (keys != null and keys.?.witness != null) keys.?.witness.?.key_id else null,
-        .primary_key_id = if (keys != null and keys.?.primary != null) keys.?.primary.?.key_id else null,
-        .frozen_key_id = if (keys != null and keys.?.frozen != null) keys.?.frozen.?.key_id else null,
+        .transfer_scope = if (keys) |ids| ids.transfer_scope else null,
+        .transfer_ciphers = if (keys) |ids| ids.transfer_ciphers else null,
+        .transfer_dependencies = if (keys) |ids| ids.transfer_dependencies else null,
+        .transfer_materialization = if (keys) |ids| ids.transfer_materialization else null,
+        .payload_key_id = if (keys) |ids| ids.payload_key_id else null,
+        .witness_key_id = if (keys) |ids| ids.witness_key_id else null,
+        .primary_key_id = if (keys) |ids| ids.primary_key_id else null,
+        .frozen_key_id = if (keys) |ids| ids.frozen_key_id else null,
     };
     const dep = result.dependency();
     if (keys != null) return dep.reportJson(a, .raft_snapshot, fields, .{});
@@ -114,8 +117,7 @@ pub fn run(a: A, io: std.Io, input: Input) ![]u8 {
         defer file.close(io);
         const verified = try encrypted.verifyInspected(a, io, file, input.index, input.term, current, inspector);
         try requireSameFile(before, try Dir.cwd().statFile(io, input.path, .{ .follow_symlinks = false }));
-        try checkpoint.requireStable(false);
-        return encode(a, input, &verified, before.size, checkpoint.keys);
+        return encode(a, input, &verified, before.size, try checkpoint.report(false));
     };
 
     // Catalog-managed cohort snapshots have additional pinned evidence.
@@ -177,9 +179,15 @@ pub fn run(a: A, io: std.Io, input: Input) ![]u8 {
         try snapshots.deleteFile(io, tmp);
     }
     pending = false;
+    // Rename can advance ctime. Match the staged inode and contents first,
+    // then pin its installed generation across both directory barriers.
+    const installed = try dir.statFile(io, name, .{ .follow_symlinks = false });
+    var expected = if (result.changed) candidate else original;
+    if (result.changed) expected.ctime = installed.ctime;
+    try requireSameFile(expected, installed);
     // Retry both directory barriers even if a previous rename succeeded.
     if (retained) try fs.syncDirectoryHandlePortable(io, dir);
     try fs.syncDirectoryHandlePortable(io, snapshots);
-    try checkpoint.requireStable(result.changed);
-    return encode(a, input, &result, if (result.changed) candidate.size else original.size, checkpoint.keys);
+    try requireSameFile(installed, try Dir.cwd().statFile(io, input.path, .{ .follow_symlinks = false }));
+    return encode(a, input, &result, installed.size, try checkpoint.report(result.changed));
 }

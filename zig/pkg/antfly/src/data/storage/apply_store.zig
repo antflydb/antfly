@@ -4232,6 +4232,15 @@ test "data raft apply store managed snapshot seals spool and logical export for 
     try testManagedSnapshotTransfer(.quepaxa);
 }
 
+fn inspectTestTransfer(backend: @import("../../storage/replica_protection.zig").Backend, options: apply_snapshot.RetainedCheckpoint.Options, cut: u64, bytes: []const u8, witness: []const u8) !apply_snapshot.RetainedCheckpoint {
+    var checkpoint = try apply_snapshot.RetainedCheckpoint.begin(std.testing.allocator, std.testing.io, backend, options);
+    errdefer checkpoint.deinit();
+    var reader: std.Io.Reader = .fixed(bytes);
+    try checkpoint.verifyTransfer(31, cut, 2, &reader, witness, bytes.len);
+    try checkpoint.requireStable(false);
+    return checkpoint;
+}
+
 fn testManagedSnapshotTransfer(backend: @import("../../storage/replica_protection.zig").Backend) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -4422,8 +4431,11 @@ fn testManagedSnapshotTransfer(backend: @import("../../storage/replica_protectio
     try std.testing.expectError(error.InvalidSnapshot, opened.verifiedNativeWitness(a, sealed_false, 2));
 
     // A valid scoped payload alone does not qualify a donor-bound primary.
-    var donor_reader: std.Io.Reader = .fixed(wire);
-    try std.testing.expectError(error.CorruptInput, authority.verifyTransferKeys(a, io, 31, cut, 2, &donor_reader, native_file.application_manifest, wire.len));
+    const audit_options: apply_snapshot.RetainedCheckpoint.Options = .{
+        .journal = recipient_key,
+        .transfer = .{ .keyring = key_path, .scope = authority.scope },
+    };
+    try std.testing.expectError(error.CorruptInput, inspectTestTransfer(backend, audit_options, cut, wire, native_file.application_manifest));
     const donor = try sender.managed_keys.?.directory(a, 31);
     defer a.free(donor.owner);
     // Capture both physical stores under different historical transfer keys.
@@ -4462,36 +4474,36 @@ fn testManagedSnapshotTransfer(backend: @import("../../storage/replica_protectio
     defer portable.deinit();
     const proof = try with_native.writeProtectedTo(a, authority, &portable.writer);
     defer a.free(proof);
-    var reader: std.Io.Reader = .fixed(portable.written());
-    try std.testing.expectError(error.CorruptInput, authority.verifyBackendTransferKeys(if (backend == .raft) .quepaxa else .raft, a, io, 31, cut, 2, &reader, proof, portable.written().len));
-    reader = .fixed(portable.written());
-    const keys = try authority.verifyBackendTransferKeys(backend, a, io, 31, cut, 2, &reader, proof, portable.written().len);
-    defer keys.deinit(a);
-    try std.testing.expectEqualStrings("k", keys.payload.key_id);
-    try std.testing.expectEqualStrings("k", keys.witness.?.key_id);
-    const descriptors = keys.descriptors();
+    try std.testing.expectError(error.CorruptInput, inspectTestTransfer(if (backend == .raft) .quepaxa else .raft, audit_options, cut, portable.written(), proof));
+    var verified = try inspectTestTransfer(backend, audit_options, cut, portable.written(), proof);
+    defer verified.deinit();
+    const report = (try verified.report(false)).?;
+    try std.testing.expectEqual(cut, report.index);
+    try std.testing.expectEqualSlices(u8, &std.fmt.bytesToHex(authority.scope, .lower), &report.transfer_scope);
+    try std.testing.expectEqualStrings("k", report.payload_key_id);
+    try std.testing.expectEqualStrings("k", report.witness_key_id.?);
+    const descriptors = report.transfer_dependencies;
     try std.testing.expectEqualStrings(destination.primary.owner, descriptors.primary.?.member);
     try std.testing.expectEqualStrings(destination.frozen.?.owner, descriptors.frozen.?.member);
     try std.testing.expectEqualStrings("antfly/directory-primary-key/v1", descriptors.frozen.?.scope);
     try std.testing.expectEqualStrings("antfly/data-raft/apply-snapshot/v1", descriptors.payload.scope);
     try std.testing.expectEqualStrings(apply_snapshot.Authority.witness_scope, descriptors.witness.?.scope);
-    try std.testing.expect(std.mem.endsWith(u8, descriptors.witness.?.member, &std.fmt.bytesToHex(keys.materialization, .lower)));
-    try std.testing.expectEqualStrings("primary", keys.primary.?.key_id);
-    try std.testing.expectEqualStrings("frozen", keys.frozen.?.key_id);
-    try std.testing.expectEqualStrings(keys.ciphers.payload.envelope_cipher, keys.ciphers.witness.?);
+    try std.testing.expect(std.mem.endsWith(u8, descriptors.witness.?.member, &report.transfer_materialization));
+    try std.testing.expectEqualStrings("primary", report.primary_key_id.?);
+    try std.testing.expectEqualStrings("frozen", report.frozen_key_id.?);
+    try std.testing.expectEqualStrings(report.transfer_ciphers.payload.envelope_cipher, report.transfer_ciphers.witness.?);
     {
-        const suites = keys.ciphers;
+        const suites = report.transfer_ciphers;
         for ([_]@TypeOf(suites.primary.?){ suites.primary.?, suites.frozen.? }) |snapshot| {
             try std.testing.expect(snapshot.runs > 0);
             try std.testing.expectEqual(snapshot.runs, snapshot.aes256_gcm_runs);
         }
     }
-    reader = .fixed(portable.written());
-    try std.testing.expectError(error.CorruptInput, authority.verifyBackendTransferKeys(backend, a, io, 31, cut, 2, &reader, native_file.application_manifest, portable.written().len));
+    try std.testing.expectError(error.CorruptInput, inspectTestTransfer(backend, audit_options, cut, portable.written(), native_file.application_manifest));
     for ([_][]const u8{ active ++ primary_entry ++ "]}", active ++ frozen_entry ++ "]}" }) |incomplete| {
         try tmp.dir.writeFile(io, .{ .sub_path = "keys.json", .data = incomplete });
-        reader = .fixed(portable.written());
-        try std.testing.expectError(error.Unavailable, authority.verifyBackendTransferKeys(backend, a, io, 31, cut, 2, &reader, proof, portable.written().len));
+        try std.testing.expectError(error.SourceFileChanged, verified.report(false));
+        try std.testing.expectError(error.Unavailable, inspectTestTransfer(backend, audit_options, cut, portable.written(), proof));
     }
 }
 

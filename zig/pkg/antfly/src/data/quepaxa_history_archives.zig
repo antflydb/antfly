@@ -42,7 +42,6 @@ fn retainedPolicy() !Snapshot.NativePolicy {
 /// Only the offline audit opens the nested payload, witness and native stores.
 const TransferAudit = struct {
     checkpoint: *managed.RetainedCheckpoint,
-    index: u64 = 0,
 
     fn begin(a: std.mem.Allocator, io: std.Io, journal: ?[]const u8, has_package: bool) !managed.RetainedCheckpoint {
         var options: managed.RetainedCheckpoint.Options = .{ .journal = journal };
@@ -51,21 +50,6 @@ const TransferAudit = struct {
             options.transfer = .{ .keyring = transfer.keyring_path, .scope = transfer.scope };
         }
         return managed.RetainedCheckpoint.begin(a, io, .quepaxa, options);
-    }
-
-    pub fn jsonStringify(self: TransferAudit, stream: anytype) @TypeOf(stream.*).Error!void {
-        const keys = self.checkpoint.keys.?;
-        try stream.write(.{
-            .index = self.index,
-            .transfer_scope = std.fmt.bytesToHex(self.checkpoint.transfer.?.scope, .lower),
-            .transfer_ciphers = keys.ciphers,
-            .transfer_dependencies = keys.descriptors(),
-            .transfer_materialization = std.fmt.bytesToHex(keys.materialization, .lower),
-            .payload_key_id = keys.payload.key_id,
-            .primary_key_id = keys.primary.?.key_id,
-            .witness_key_id = keys.witness.?.key_id,
-            .frozen_key_id = if (keys.frozen) |dep| dep.key_id else null,
-        });
     }
 
     fn verify(self: *TransferAudit, io: std.Io, file: std.Io.File, image: Snapshot.NativeFile, epoch: u64) !void {
@@ -79,9 +63,7 @@ const TransferAudit = struct {
         var frame_buffer: [8192]u8 = undefined;
         var native = input.interface.limited(.limited(image.results_offset - image.native_offset), &frame_buffer);
         try self.checkpoint.verifyTransfer(image.cut.group, image.cut.index, epoch, &native.interface, witness, std.math.maxInt(u64));
-        const keys = self.checkpoint.keys.?;
-        if (keys.witness == null or keys.primary == null or native.remaining != .nothing or native.interface.bufferedLen() != 0) return error.InvalidApplicationSnapshot;
-        self.index = image.cut.index;
+        if (native.remaining != .nothing or native.interface.bufferedLen() != 0) return error.InvalidApplicationSnapshot;
     }
 };
 
@@ -241,7 +223,7 @@ pub fn verifyCompaction(a: std.mem.Allocator, io: std.Io, path: []const u8, inca
     const selected = if (generation) |g| try g.openDir(io, current) else current;
     defer if (generation != null) selected.close(io);
     if (!sameFile(initial, try selected.statFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false }))) return error.SourceFileChanged;
-    try checkpoint.requireStable(false);
+    const report = try checkpoint.report(false) orelse return error.InvalidApplicationSnapshot;
     return std.json.Stringify.valueAlloc(a, .{
         .version = 1,
         .incarnation = std.fmt.bytesToHex(incarnation, .lower),
@@ -253,7 +235,7 @@ pub fn verifyCompaction(a: std.mem.Allocator, io: std.Io, path: []const u8, inca
         .cut_hash = if (generation) |g| std.fmt.bytesToHex(g.cut.hash, .lower) else null,
         .snapshot_index = image.cut.index,
         .snapshot_hash = std.fmt.bytesToHex(image.cut.prefix, .lower),
-        .transfer = transfer,
+        .transfer = report,
     }, .{});
 }
 
@@ -529,7 +511,7 @@ pub fn Archive(comptime Replica: type) type {
                 !sameFile(enrolled.marker, try wal_dir.statFile(io, "wal.protection", .{ .follow_symlinks = false }))) return error.SourceFileChanged;
             const verified = try std.json.parseFromSlice(std.json.Value, a, envelope, .{});
             defer verified.deinit();
-            try checkpoint.requireStable(false);
+            const report = try checkpoint.report(false);
             return std.json.Stringify.valueAlloc(a, .{
                 .version = 1,
                 .node = config.node,
@@ -537,7 +519,7 @@ pub fn Archive(comptime Replica: type) type {
                 .manifest_sha256 = std.fmt.bytesToHex(hash, .lower)[0..],
                 .ready = ready,
                 .compacted = manifest.snapshot != null,
-                .transfer = if (checkpoint.keys != null) transfer else null,
+                .transfer = report,
                 .envelope = verified.value,
             }, .{});
         }
