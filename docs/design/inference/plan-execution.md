@@ -13403,9 +13403,10 @@ and one failed, the new multi-row Q/K/V test, which built its slots from
 non-resident biases (slots take resident tensors; fixed in the test, the
 code was unchanged). The other binaries' selected tests all passed (904 of
 951 with 47 skipped); `finetune-tests` exits 1 with no matching test, as
-in the sections above. A rerun of the same filters with the fixed test was queued behind other
-builds on the GB10 when this was written; its result is not recorded
-here. New tests: "CUDA one-row
+in the sections above. The rerun of the same filters on the final tree: the inference binary
+selected 222 tests, 199 passed and 23 were skipped, none failed; every
+other binary's selected tests passed (868 of 915, 47 skipped), and the only
+failed step is `finetune-tests` with no matching test. New tests: "CUDA one-row
 F32 seq2seq projections take the row-pair GEMV and match an F64
 oracle", "CUDA dense seq2seq F16 encoder attention takes the flash kernel
 and matches an F64 oracle on tails", "CUDA reduced multi-row Q/K/V stages
