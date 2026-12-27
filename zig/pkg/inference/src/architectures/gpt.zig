@@ -1216,6 +1216,59 @@ fn checkPlainKvSteps(cb: ComputeBackend, reference: ComputeBackend) !void {
     }
 }
 
+test "GPT greedy planned steps choose the eager argmax with and without the fused head" {
+    const helper = @import("../ops/media_residency_test.zig");
+    try helper.onNative(@import("../execution/testing/decoder.zig").populate, checkGreedyTokenSteps);
+}
+
+test "GPT greedy planned steps choose the eager argmax with and without the fused head on CUDA" {
+    const helper = @import("../ops/media_residency_test.zig");
+    try helper.onCuda(@import("../execution/testing/decoder.zig").populate, checkGreedyTokenSteps);
+}
+
+fn checkGreedyTokenSteps(cb: ComputeBackend, reference: ComputeBackend) !void {
+    _ = reference;
+    const a = std.testing.allocator;
+    const plan_mod = @import("../plan/root.zig");
+    const fixture = @import("../execution/testing/decoder.zig");
+    const cfg = fixture.config();
+    const ids = [_]i64{ 1, 0, 0, 1, 1, 0, 1, 1 };
+    const kv_width = @as(usize, cfg.effectiveKVHeads()) * @as(usize, cfg.headDim());
+    for ([_]bool{ false, true }) |fused| {
+        var cache = try PlainKvCache.init(&cb, a, @intCast(cfg.num_hidden_layers), 16, kv_width);
+        defer cache.deinit(&cb);
+        var options = plan_mod.optionsFor(&cb);
+        options.adopt_foreign = true;
+        const plan = try plan_mod.PlanCompute.create(a, cb, options);
+        defer plan.destroy();
+        const forward_cb = plan.backend();
+        {
+            const ctx = DecodeContext{ .total_sequence_len = 2, .query_sequence_len = 2, .kv_sequence_len = 2, .plain_kv = &cache };
+            plan.begin(plan_mod.key("gpt-greedy-prefill", &.{2}));
+            const logits = try forward(&forward_cb, a, cfg, ids[0..2], 1, 2, &ctx);
+            a.free(logits);
+            try plan.end();
+            cache.positions = 2;
+        }
+        for (2..ids.len) |position| {
+            const ctx = DecodeContext{ .total_sequence_len = position + 1, .query_sequence_len = 1, .kv_sequence_len = position + 1, .plain_kv = &cache };
+            plan.beginStep(plan_mod.key("gpt-greedy-step", &.{@intFromBool(fused)}), position, position + 1);
+            const chosen = (try forwardGreedyTokenTensor(&forward_cb, a, cfg, .{ .id = ids[position] }, 1, &ctx, fused)) orelse {
+                plan.abandon();
+                return error.SkipZigTest;
+            };
+            const token = try plan.detach(chosen);
+            try plan.end();
+            defer cb.free(token);
+            const got = try resolveGreedyDeviceTokenTensor(&cb, a, token);
+            const want = try fixture.eager(cb, cfg, ids[0 .. position + 1]);
+            defer a.free(want);
+            try std.testing.expectEqual(activations.argmaxSuppressedInPlace(want, cfg.suppressTokenIds()), got);
+            cache.positions += 1;
+        }
+    }
+}
+
 test "GPT plain KV caches step several sequences as one batch" {
     const helper = @import("../ops/media_residency_test.zig");
     try helper.onNative(@import("../execution/testing/decoder.zig").populate, checkPlainKvBatchSteps);
@@ -1829,7 +1882,11 @@ pub const StepInput = union(enum) { id: i64, tensor: CT };
 
 /// One greedy decode step (batch 1, one query row) that leaves its token on
 /// the device, where the next step's embedding reads it, so no host read
-/// sits between steps. Null when the backend has no device argmax.
+/// sits between steps. With `fused_head`, the head and the argmax run as
+/// one backend entry where the backend has one for the head's storage
+/// (CUDA's fused Q6_K/Q4_0 head, which A4B's eager decode takes), else as
+/// the projection then `argmaxTokenTensor`. Null when the backend has no
+/// device argmax.
 pub fn forwardGreedyTokenTensor(
     cb: *const ComputeBackend,
     allocator: std.mem.Allocator,
@@ -1837,10 +1894,25 @@ pub fn forwardGreedyTokenTensor(
     input: StepInput,
     seq_len: usize,
     decode_context: ?*const DecodeContext,
+    fused_head: bool,
 ) !?CT {
-    const logits = switch (input) {
-        .id => |id| try forwardLogitsTensor(cb, allocator, config, &[_]i64{id}, 1, seq_len, decode_context),
-        .tensor => |token| logits: {
+    const hidden_result = switch (input) {
+        .id => |id| hidden: {
+            const ids = [_]i64{id};
+            const embed_w = try getEmbeddingWeight(cb, config);
+            defer cb.free(embed_w);
+            const embedded = try cb.embeddingLookup(embed_w, &ids, 1, config.hidden_size);
+            const hidden = try maybeScaleTokenEmbeddings(cb, allocator, config, embedded, 1, config.hidden_size);
+            const ple_vectors = computePleVectors(cb, allocator, config, &ids, hidden, 1) catch |err| {
+                cb.free(hidden);
+                return err;
+            };
+            defer if (ple_vectors) |pv| cb.free(pv);
+            var deepseek_v4_decode_context_storage: DecodeContext = undefined;
+            const effective_decode_context = deepSeekV4DecodeContextWithInputIds(config, &ids, 1, seq_len, actualQuerySeqLen(seq_len, decode_context), decode_context, &deepseek_v4_decode_context_storage);
+            break :hidden try forwardFinalHiddenTensorFromEmbeddings(cb, allocator, config, hidden, 1, seq_len, effective_decode_context, ple_vectors);
+        },
+        .tensor => |token| hidden: {
             const embed_w = try getEmbeddingWeight(cb, config);
             defer cb.free(embed_w);
             const hidden = (try lookupScaledTokenEmbeddingsTensor(cb, allocator, config, embed_w, token, 1, config.hidden_size)) orelse return null;
@@ -1849,11 +1921,25 @@ pub fn forwardGreedyTokenTensor(
                 return err;
             };
             defer if (ple_vectors) |pv| cb.free(pv);
-            break :logits (try forwardLogitsTensorFromEmbeddings(cb, allocator, config, hidden, 1, seq_len, decode_context, ple_vectors)).logits;
+            break :hidden try forwardFinalHiddenTensorFromEmbeddings(cb, allocator, config, hidden, 1, seq_len, decode_context, ple_vectors);
         },
     };
+    defer cb.free(hidden_result.hidden);
+    if (fused_head and fusedGreedyHeadEnabled()) {
+        if (try tryGreedyLastTokenTensorFastPathFromFinalHidden(cb, config, hidden_result)) |token| return token;
+    }
+    const lm_w = try getLmHeadWeight(cb, config);
+    defer cb.free(lm_w);
+    const logits = try cb.linearNoBias(hidden_result.hidden, lm_w, hidden_result.total_rows, config.hidden_size, config.vocab_size);
     defer cb.free(logits);
     return cb.argmaxTokenTensor(logits, config.vocab_size, config.suppressTokenIds());
+}
+
+/// `ANTFLY_GPT_FUSED_GREEDY_HEAD=0` keeps a greedy step's head and argmax
+/// apart (`forwardGreedyTokenTensor`).
+fn fusedGreedyHeadEnabled() bool {
+    if (comptime is_freestanding) return true;
+    return platform.env.getenvBoolDefault("ANTFLY_GPT_FUSED_GREEDY_HEAD", true);
 }
 
 pub fn forwardGreedyLastTokenTensorOnlyFromTokenTensor(

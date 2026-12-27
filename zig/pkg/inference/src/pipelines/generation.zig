@@ -6808,7 +6808,7 @@ pub const NativeGenerationPipeline = struct {
             const failure: anyerror = blk: {
                 const step_input: gpt_arch.StepInput = .{ .tensor = plan.adoptAs(source, 1) catch |err| break :blk err };
                 defer forward.free(step_input.tensor);
-                const chosen = (gpt_arch.forwardGreedyTokenTensor(&forward, allocator, self.gpt_config, step_input, length, &ctx) catch |err| break :blk err) orelse {
+                const chosen = (gpt_arch.forwardGreedyTokenTensor(&forward, allocator, self.gpt_config, step_input, length, &ctx, self.plannedStepFusedHead()) catch |err| break :blk err) orelse {
                     debugGenerationStage("plain kv pipeline declined: no device token at length={d}", .{length});
                     plan.abandon();
                     _ = plan.takeTokenStaged();
@@ -6849,6 +6849,20 @@ pub const NativeGenerationPipeline = struct {
 
     fn plainKvForward(self: *NativeGenerationPipeline, forward: *const ComputeBackend, allocator: std.mem.Allocator, ids: []const i64, ctx: *const gpt_arch.DecodeContext, greedy: bool) !PlainKvOutput {
         if (!greedy) return .{ .logits = try gpt_arch.forward(forward, allocator, self.gpt_config, ids, 1, 1, ctx) };
+        // The head and argmax as the fused entry the eager decode takes,
+        // then one id read back.
+        if (ids.len == 1 and self.plannedStepFusedHead()) if (plan_mod.PlanCompute.fromBackend(forward)) |plan| {
+            if (try gpt_arch.forwardGreedyTokenTensor(forward, allocator, self.gpt_config, .{ .id = ids[0] }, 1, ctx, true)) |chosen| {
+                const token = plan.detach(chosen) catch |err| {
+                    forward.free(chosen);
+                    return err;
+                };
+                defer self.cb.free(token);
+                const value = try gpt_arch.resolveGreedyDeviceTokenTensor(&self.cb, allocator, token);
+                if (value >= self.gpt_config.vocab_size) return error.InvalidModelOutput;
+                return .{ .token = @intCast(value) };
+            }
+        };
         const logits = try gpt_arch.forwardLogitsTensor(forward, allocator, self.gpt_config, ids, 1, 1, ctx);
         defer forward.free(logits);
         const vocab = self.gpt_config.vocab_size;
@@ -8330,6 +8344,14 @@ pub const NativeGenerationPipeline = struct {
         const turn_taking = self.execution_lock == null or
             (self.cb.kind() == .metal and self.scheduler != null and self.scheduler_lease != null and self.io != null);
         return PlainKvDecode.enabled(&self.cb, self.plannedStepServes(), turn_taking);
+    }
+
+    /// Whether a greedy planned step takes the backend's fused head and
+    /// argmax (`gpt.forwardGreedyTokenTensor`): where the model's eager
+    /// decode takes the same kernel, so the step's tokens are the eager
+    /// decode's. Gemma 4 A4B on CUDA (its fused Q6_K head).
+    fn plannedStepFusedHead(self: *const NativeGenerationPipeline) bool {
+        return self.cb.kind() == .cuda and gemma4_runtime.isQualifiedA4bArchitecture(self.gpt_config);
     }
 
     /// Whether this model decodes through planned steps by default. Gemma 4's
