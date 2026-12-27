@@ -20,6 +20,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from passage_memory_cycles import (
+    POSTING_CASES,
+    POSTING_SWITCHES,
     SCRATCH_FIELDS,
     check_capacity,
     check_order,
@@ -32,6 +34,8 @@ from passage_memory_cycles import (
     merge_scratch_coverage,
     ordinal_environment,
     paired_admission,
+    posting_activity,
+    posting_environment,
     pressure_counts,
     scratch_coverage,
     scratch_environment,
@@ -82,6 +86,49 @@ class MemoryCycles(unittest.TestCase):
             merge_scratch_coverage("merge_reads", data)
         with self.assertRaisesRegex(ValueError, "missing"):
             merge_scratch_coverage("merge_both", None)
+
+    def test_posting_cases_clear_inherited_controls(self):
+        prefix = "ANTFLY_EXPERIMENT_"
+        base = {prefix + key: "1" for key in POSTING_SWITCHES}
+        base["ANTFLY_BENCH_RETAIN_SST_PAGES"] = "1"
+        base["ANTFLY_BENCH_PRIME_VECTOR_DIRECTORY"] = "1"
+        base["ANTFLY_BENCH_WIDE_POSTINGS"] = "0"
+        for name, active in POSTING_CASES.items():
+            env = posting_environment(base, name)
+            self.assertEqual(env[prefix + "LSM_MERGE_READS"], "1")
+            self.assertEqual(env[prefix + "LSM_MERGE_SCRATCH"], "0")
+            self.assertEqual(env[prefix + "COMPACT_METADATA_READS"], "1")
+            self.assertNotIn("ANTFLY_BENCH_RETAIN_SST_PAGES", env)
+            self.assertNotIn("ANTFLY_BENCH_PRIME_VECTOR_DIRECTORY", env)
+            self.assertNotIn("ANTFLY_BENCH_WIDE_POSTINGS", env)
+            self.assertEqual(
+                {k for k in POSTING_SWITCHES if env[prefix + k] == "1"}, set(active)
+            )
+        self.assertEqual(posting_environment(base, "other"), base)
+        self.assertEqual(base["ANTFLY_BENCH_RETAIN_SST_PAGES"], "1")
+
+    def test_posting_activity_counts_reads_separately_from_clean_page_advice(self):
+        self.assertFalse(any(posting_activity([]).values()))
+        result = posting_activity(
+            [
+                "passage_selected_read bytes=41",
+                "passage_output_admission kind=tables bytes=4096",
+                "passage_output_admission kind=postings bytes=8192",
+                "passage_ordered_reads calls=3 bytes=159 span=262144",
+                "passage_selected_read bytes=7",
+            ]
+        )
+        self.assertEqual(
+            result,
+            dict(
+                selected_reads=2,
+                selected_bytes=48,
+                ordered_reads=3,
+                ordered_bytes=159,
+                tables_bytes=4096,
+                postings_bytes=8192,
+            ),
+        )
 
     def test_merge_flags_are_independent_in_all_four_cases(self):
         reads = "ANTFLY_EXPERIMENT_LSM_MERGE_READS"
