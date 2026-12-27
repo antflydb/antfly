@@ -51935,10 +51935,7 @@ const RemoteMetadataSource = struct {
     fn remoteSystemCatalog(ptr: *anyopaque, alloc: std.mem.Allocator, request: antfly.public_api.operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
         try request.ensureActive();
-        if (input.isSchemaValidationCall() and !request.schema_validation_authority) return error.Forbidden;
-        // This read transport can sign a body-bound service grant. Require
-        // the private coordinator authority before the proxy signs one.
-        if ((input == .sql_publication_capture_work or input == .sql_publication_advance or input == .sql_publication_collection_ack or input == .sql_publication_slot_control) and !request.setting_admin) return error.Forbidden;
+        try input.authorizeDelegation(request);
         if (input == .write_validation) return self.readWriteValidation(alloc, request, input.write_validation);
         if (!isSystemCatalogMutation(input)) return self.readSystemCatalog(alloc, request, input);
         // Even ambiguous definition writes may have committed new topology.

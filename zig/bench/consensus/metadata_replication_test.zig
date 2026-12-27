@@ -284,7 +284,7 @@ test "QuePaxa HTTP managed publication requires an authorized cut and every vote
     sweep.after_table = 42;
     sweep.assign(returned);
     try std.testing.expectEqual(null, sweep.after_table);
-    try std.testing.expectError(error.NotLeader, adapter.reconcileManagedEnrollment(&first, &sweep, worker));
+    try std.testing.expectError(error.NotLeader, adapter.maintenanceHost(&first, null).execute(.managed_enrollment, &sweep, original));
     worker.metadata_work = returned;
     try std.testing.expectEqualStrings("{\"grant_revision\":3}", try call(source.ptr, tmp, worker, next));
     _ = try second.readCut();
@@ -952,12 +952,12 @@ test "QuePaxa HTTP catalog recovers guarded relation changes and index publicati
     try std.testing.expect(try began.isAdmitted(admission));
     const credentials: adapter.TestDriver.indexAuth = .{ .secret = "index-worker-fixture-secret-012345", .issuer = "index-worker-fixture" };
     const original_worker = try first.claimWork(0);
-    var coordinator: adapter.TestDriver.indexCoordinator = .{};
+    var coordinator: adapter.TestDriver.publicationScheduler = .{};
     defer coordinator.deinit(first.peer.io);
-    try std.testing.expect(try adapter.reconcileRelationalIndex(&first, original_worker, &coordinator, credentials));
-    try std.testing.expectEqual(original_worker.generation, coordinator.authority.?.writer_generation);
+    try std.testing.expect(try adapter.reconcilePublication(&first, original_worker, &coordinator, credentials, null, .none));
+    try std.testing.expectEqual(original_worker.generation, coordinator.indices.authority.?.writer_generation);
     var discovered = false;
-    for (coordinator.jobs) |job| discovered = discovered or job != null;
+    for (coordinator.indices.jobs) |job| discovered = discovered or job != null;
     try std.testing.expect(discovered);
     const final_cut = try first.readCut();
 
@@ -1106,8 +1106,8 @@ test "QuePaxa HTTP catalog fences SQL notification reclamation after an owner ha
         try std.testing.expect((try journal.head(tmp, &txn, scope)).used > 0);
     }
     const fresh = try second.claimWork(returned.generation);
-    var cursor: Driver.notificationCursor = .{};
-    try adapter.reclaimSqlNotifications(&second, fresh, &cursor, request);
+    var sql: Driver.SqlState = .{};
+    try adapter.maintenanceHost(&second, null).execute(.sql_notifications, &sql, fresh);
     const reclaimed = try second.readCut();
     try std.testing.expectEqual(fresh.generation + 1, reclaimed.index);
     try std.testing.expectEqual(reclaimed.index, try first.readBarrier());
@@ -1143,6 +1143,10 @@ test "QuePaxa HTTP fences privacy publication when ownership returns to the orig
     try first.activate();
     const owner = try first.claimWork(0);
     const source = antfly.metadata.quepaxa_catalog_http.restoreStatusSource(&first);
+    const features = antfly.metadata_api.catalog_capabilities;
+    const hosted = antfly.metadata.quepaxa_catalog_http.catalogStatusSource(&first, true);
+    try std.testing.expectEqual(features.hosted(true), features.advertised(hosted));
+    try std.testing.expectEqual(features.hosted(false), features.advertised(source));
     const paused = (try source.privacyAuthority()).?;
     try std.testing.expectEqualDeep(owner, paused.replicated);
     const successor = try second.claimWork(paused.generation());
@@ -1292,9 +1296,9 @@ test "QuePaxa HTTP fences abandoned temporary namespace retirement after a catal
     const before = try second.readCut();
     try std.testing.expectEqual(successor.generation, before.index);
 
-    var after: u64 = 0;
-    try adapter.retireAbandonedTemporaryNamespace(&second, successor, &after, context);
-    try std.testing.expectEqual(901, after);
+    var sql: Driver.SqlState = .{};
+    try adapter.maintenanceHost(&second, null).execute(.abandoned_namespace, &sql, successor);
+    try std.testing.expectEqual(901, sql.temporary_after);
     const reserved = try second.readCut();
     try std.testing.expectEqual(before.index + 1, reserved.index);
     try std.testing.expectEqual(reserved.index, try first.readBarrier());
@@ -1307,8 +1311,8 @@ test "QuePaxa HTTP fences abandoned temporary namespace retirement after a catal
         try std.testing.expect(head.temporary_owner.?.eql(Driver.temporaryNamespace.owner));
         try std.testing.expectEqual(null, try Driver.scopeRetirement.member(&txn, group, .namespace, 902));
     }
-    after = 0;
-    try adapter.retireAbandonedTemporaryNamespace(&second, successor, &after, context);
+    sql.temporary_after = 0;
+    try adapter.maintenanceHost(&second, null).execute(.abandoned_namespace, &sql, successor);
     try std.testing.expectEqualDeep(reserved, try second.readCut());
 }
 
@@ -3890,10 +3894,12 @@ test "QuePaxa HTTP catalog work publication fences a resumed owner after handoff
     const successor = try second.claimWork(initial.generation);
     try std.testing.expectEqual(before_handoff.index + 1, successor.generation);
     try std.testing.expectEqual(before_handoff_receipts, second.peer.log.indexedRequestCount());
-    const expire = antfly.metadata.quepaxa_catalog_http.expireChangefeeds;
-    try std.testing.expectError(error.NotLeader, expire(&first, initial, 20, null, maintenance));
+    const expiry = antfly.metadata.quepaxa_catalog_http;
+    var control_state: expiry.TestDriver.ControlState = .{};
+    try std.testing.expectError(error.NotLeader, expiry.maintenanceHost(&first, null).execute(.changefeed_expiry, &control_state, initial));
     try std.testing.expectEqualStrings(enrolling, try feed_port.read(tmp, feed_id, maintenance));
-    try std.testing.expectEqual(null, try expire(&second, successor, 20, null, maintenance));
+    try expiry.maintenanceHost(&second, null).execute(.changefeed_expiry, &control_state, successor);
+    try std.testing.expectEqual(null, control_state.expiry_after);
     const expired = try std.json.parseFromSlice(struct {
         state: struct { phase: []const u8, reset_reason: []const u8 },
     }, tmp, try feed_port.read(tmp, feed_id, maintenance), .{ .ignore_unknown_fields = true });
@@ -5371,9 +5377,9 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
         } },
     }));
     try std.testing.expectEqual(scope_owner.generation, (try scope_peer.readCut()).index);
-    var retirement_after: u64 = 0;
+    var retirement_sql: retirement_adapter.TestDriver.SqlState = .{};
     for (0..24) |_| {
-        retirement_after = try retirement_adapter.advanceScopeRetirement(scope_peer, scope_owner, retirement_after, retirement_request);
+        try retirement_adapter.maintenanceHost(scope_peer, null).execute(.scope_retirement, &retirement_sql, scope_owner);
         const state = try client.readSystemCatalog(peer_uri, query, 5000, null);
         defer state.deinit(a);
         const retirement_view = try std.json.parseFromSliceLeaky(ReceiptView, tmp, state.body, .{ .ignore_unknown_fields = true });

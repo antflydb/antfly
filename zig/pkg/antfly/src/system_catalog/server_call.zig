@@ -554,8 +554,12 @@ pub const Call = union(enum) {
         return self.policy().snapshot_capability;
     }
 
+    pub const serviceToken = operation_policy.serviceToken;
+    pub const authorizeDelegation = operation_policy.authorizeDelegation;
+    pub const bindVerifiedAuthority = operation_policy.bindVerifiedAuthority;
+
     pub fn isRelationalIndexOwnerCall(self: @This()) bool {
-        return self == .relational_index_status or self == .relational_index_prepare or self == .relational_index_begin or self == .relational_index_admission_status or self == .relational_index_owner_decision or self == .relational_index_owner_ack or self == .relational_index_owner_ack_status or self == .relational_index_publish_decide or self == .relational_index_publish_status or self == .relational_index_cancel or self == .relational_index_cancel_status or self == .relational_index_source_accept or self == .relational_index_source_accept_status or self == .relational_index_source_complete;
+        return operation_policy.authorityFor(self) == .relational_index;
     }
 
     pub fn responseContentType(self: @This()) []const u8 {
@@ -572,11 +576,7 @@ pub const Call = union(enum) {
     }
 
     pub fn isSchemaValidationCall(self: @This()) bool {
-        // Database retirement discovery crosses the same authenticated owner
-        // boundary as the retirement journal; ordinary lock reads do not.
-        if (self == .sql_lock_read and (self.sql_lock_read.database_work != null or self.sql_lock_read.abandoned_private != null)) return true;
-        if (self == .scope_retirement_prepare or self == .scope_retirement_submit or self == .scope_retirement_observation or self == .scope_retirement_work or self == .scope_retirement_manifest) return true;
-        return self == .table_retirement_submit or self == .table_retirement_receipt or self == .table_retirement_queue or self == .table_retirement_effects or self == .table_retirement_owner_work or self == .schema_validation_prepare or self == .schema_validation_submit or self == .schema_validation_discover or self == .schema_validation_work or (self == .sql_sequence_snapshot and self.sql_sequence_snapshot.prepare_retirement) or self.schemaValidationLookup() != null;
+        return operation_policy.authorityFor(self) == .schema_validation;
     }
 };
 

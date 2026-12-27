@@ -46,8 +46,7 @@ const changefeed_control = @import("changefeed_control.zig");
 const pg_publication = @import("pg_publication.zig");
 const changefeed_pressure = @import("../api/changefeed_pressure.zig");
 const AppliedCommand = @import("../common/replicated_write.zig").AppliedCommand;
-const notification_maintenance = @import("../api/sql/notifications/maintenance.zig");
-const abandoned_temporary = @import("../api/sql/recovery/abandoned_temporary.zig");
+const maintenance = @import("catalog_maintenance.zig");
 const transaction_sessions = @import("transaction_session_wire.zig");
 const source_scopes = @import("../api/source_scope_metadata.zig");
 
@@ -121,11 +120,12 @@ pub const TestDriver = if (@import("builtin").is_test) struct {
     pub const sessionRecord = @import("transaction_session_record.zig");
     pub const sessionWire = transaction_sessions;
     pub const notifications = @import("../system_catalog/sql_notifications.zig");
-    pub const notificationCursor = notification_maintenance.Cursor;
+    pub const SqlState = maintenance.SqlState;
+    pub const ControlState = maintenance.ControlState;
     pub const sqlLocks = @import("../system_catalog/lock_authority.zig");
     pub const workerSource = catalogWorkerSource;
     pub const indexPublication = @import("relational_index/publication.zig");
-    pub const indexCoordinator = @import("relational_index/worker.zig").Coordinator;
+    pub const publicationScheduler = @import("catalog_publication.zig").Scheduler;
     pub const indexWorker = makeIndexWorker;
     pub const indexAuth = @import("../api/internal_service_auth.zig").Config;
     pub const catalogCall = @import("../system_catalog/server_call.zig").Call;
@@ -135,7 +135,7 @@ pub const TestDriver = if (@import("builtin").is_test) struct {
     pub const publicationWorker = @import("../api/logical_replication_capture_worker.zig");
     pub const logicalReplication = @import("../system_catalog/replication/logical_replication.zig");
     pub const resolverSchemaFingerprint = @import("resolver_authority.zig").schemaFingerprint;
-    pub const abandonedNamespaceStep = abandoned_temporary.stepCatalog;
+    pub const abandonedNamespaceStep = @import("../api/sql/recovery/abandoned_temporary.zig").stepCatalog;
     pub const temporaryNamespace = @import("retirement/scope/temporary_namespace_fixture.zig");
     pub const scopeRetirement = @import("retirement/scope/ledger.zig");
     pub const relationBootWire = @import("sql/relation_lifecycle/boot_wire.zig");
@@ -602,6 +602,10 @@ fn AdapterFor(comptime Group: type) type {
 
             pub fn initialFkTransition(self: *@This(), a: std.mem.Allocator, context: operation.RequestContext, command: @import("fk_generation_publication.zig").InitialCommand) ![]u8 {
                 return Adapter.mutateFkInitialCreate(self, a, context, command);
+            }
+
+            pub fn prepareMaintenanceScan(self: *@This(), request: operation.RequestContext) !void {
+                try self.ensureLinearizableReadWithContext(request);
             }
 
             pub fn acquireCatalogWork(self: *@This(), request: operation.RequestContext) !WorkToken {
@@ -1168,27 +1172,12 @@ fn AdapterFor(comptime Group: type) type {
             }
 
             pub fn systemCatalog(self: *@This(), a: std.mem.Allocator, request: operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
-                const operations = @import("../system_catalog/operations.zig");
-                if (!request.index_publication_authority) return error.Forbidden;
+                if (call.policy().worker != .index) return error.UnsupportedOperation;
                 if ((try self.currentAuthority()) == null) return error.NotLeader;
                 const held = self.source.session;
                 var session = CatalogMutation.init(held.group, request);
                 session.catalog_worker = held.catalog_worker;
-                return switch (call) {
-                    .relational_index_owner_ack_status,
-                    .relational_index_publish_status,
-                    .relational_index_cancel_status,
-                    .relational_index_owner_decision,
-                    .relational_index_source_accept_status,
-                    => operations.callRelationalIndex(&session, a, request, call),
-                    .relational_index_owner_ack,
-                    .relational_index_publish_decide,
-                    .relational_index_cancel,
-                    .relational_index_source_accept,
-                    .relational_index_source_complete,
-                    => operations.call(&session, a, request, call),
-                    else => error.UnsupportedOperation,
-                };
+                return maintenance.callAssigned(&session, held.catalog_worker orelse return error.NotLeader, a, request, call);
             }
 
             fn route(self: *@This(), a: std.mem.Allocator, table: []const u8, table_id: u64, group: u64, request: operation.RequestContext) ![]const u8 {
@@ -1255,39 +1244,9 @@ fn AdapterFor(comptime Group: type) type {
             }
 
             pub fn systemCatalog(self: *@This(), a: std.mem.Allocator, request: operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
-                const operations = @import("../system_catalog/operations.zig");
-                return switch (call) {
-                    .schema_validation_work => |query| operations.schemaValidationWork(&self.session, a, request, query),
-                    .schema_validation_submit => blk: {
-                        var owned = request;
-                        owned.metadata_work = self.session.catalog_worker orelse return error.NotLeader;
-                        break :blk operations.call(&self.session, a, owned, call);
-                    },
-                    .sql_lock_read, .sql_lock_mutate => blk: {
-                        var owned = request;
-                        owned.metadata_work = self.session.catalog_worker orelse return error.NotLeader;
-                        break :blk operations.callSqlLockAuthority(&self.session, a, owned, call);
-                    },
-                    .sql_relation_boot_read => operations.callSqlRelationLifecycle(&self.session, a, request, call),
-                    .scope_retirement_prepare, .scope_retirement_work, .scope_retirement_manifest, .scope_retirement_observation => operations.callScopeRetirement(&self.session, a, request, call),
-                    .scope_retirement_submit => blk: {
-                        var owned = request;
-                        owned.metadata_work = self.session.catalog_worker orelse return error.NotLeader;
-                        break :blk operations.call(&self.session, a, owned, call);
-                    },
-                    .table_retirement_receipt, .table_retirement_owner_work => operations.callTableRetirement(&self.session, a, request, call),
-                    .table_retirement_submit => blk: {
-                        var owned = request;
-                        owned.metadata_work = self.session.catalog_worker orelse return error.NotLeader;
-                        break :blk operations.call(&self.session, a, owned, call);
-                    },
-                    else => error.UnsupportedOperation,
-                };
-            }
-
-            fn dispatch(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) anyerror![]u8 {
-                const self: *@This() = @ptrCast(@alignCast(raw));
-                return self.systemCatalog(a, request, input);
+                if (call.policy().worker != .maintenance) return error.UnsupportedOperation;
+                const owner = self.session.catalog_worker orelse return error.NotLeader;
+                return maintenance.callAssigned(&self.session, owner, a, request, call);
             }
         };
 
@@ -2346,19 +2305,13 @@ pub fn adminSource(group: anytype) http.AdminSource {
     };
 }
 
-pub fn expireChangefeeds(group: anytype, owner: WorkToken, now: u64, after: ?changefeed_control.Id, request: operation.RequestContext) !?changefeed_control.Id {
-    const Mutation = AdapterFor(@TypeOf(group.*)).CatalogMutation;
-    var session = Mutation.init(group, request);
-    session.catalog_worker = owner;
-    try session.ensureLinearizableReadWithContext(request);
-    const page = try group.store.scanChangefeedMaintenance(session.alloc, owner.group, now, after);
-    for (page.items()) |id| {
-        changefeed_control.expireOnService(&session, group.store, session.alloc, id, now, request) catch |err| switch (err) {
-            error.ChangefeedConflict => continue,
-            else => return err,
-        };
-    }
-    return page.next;
+pub fn maintenanceHost(group: anytype, stop: ?*std.atomic.Value(bool)) maintenance.Host(AdapterFor(@TypeOf(group.*)).CatalogMutation) {
+    return .{
+        .ptr = group,
+        .io = group.peer.io,
+        .stop = stop,
+        .transport = group.replica_transport != null,
+    };
 }
 
 fn catalogWorkerSource(group: anytype, owner: WorkToken, request: operation.RequestContext) AdapterFor(@TypeOf(group.*)).CatalogWorkerSource {
@@ -2543,68 +2496,24 @@ pub fn activateMaintenanceDecoder(group: anytype, owner: WorkToken, request: ope
     try source.session.ensureSubmissionDecoder(request, version);
 }
 
-pub fn reclaimSqlNotifications(group: anytype, owner: WorkToken, cursor: *notification_maintenance.Cursor, request: operation.RequestContext) !void {
-    const id = group.peer.log.config.group;
-    const activation = (try group.store.topologyActivation(id)) orelse return;
-    if (activation.version < topology_protocol.sql_notifications_version) return;
-    var source = catalogWorkerSource(group, owner, request);
-    // Share the maintenance deadline across a productive round. Leave the
-    // cursor at the last applied page when the runtime's slice expires.
-    while (try notification_maintenance.advanceCatalog(group.peer.alloc, group.peer.io, &source, request, id, false, cursor)) {
-        try request.ensureActive();
-    }
-}
-
-pub fn retireAbandonedTemporaryNamespace(group: anytype, owner: WorkToken, after: *u64, request: operation.RequestContext) !void {
-    const id = group.peer.log.config.group;
-    const activation = (try group.store.topologyActivation(id)) orelse return;
-    if (activation.version < topology_protocol.sql_relation_persistence_version) return;
-    var source = catalogWorkerSource(group, owner, request);
-    try abandoned_temporary.stepCatalog(group.peer.alloc, &source, id, after, request);
-}
-
 fn makeIndexWorker(group: anytype, owner: WorkToken, credentials: @import("../api/internal_service_auth.zig").Config, request: operation.RequestContext) AdapterFor(@TypeOf(group.*)).IndexWorker {
     var client = @import("../api/http_client.zig").ApiHttpClient.init(group.peer.alloc, group.peer.transport);
     _ = client.withInternalServiceAuth(credentials.secret, credentials.issuer);
     return .{ .source = catalogWorkerSource(group, owner, request), .client = client };
 }
 
-pub fn reconcileCanceledRestore(group: anytype, cleanup: *service.CanceledNativeRestoreCleanup, request: operation.RequestContext) void {
-    var session = AdapterFor(@TypeOf(group.*)).CatalogMutation.init(group, request);
-    session.catalog_worker = request.metadata_work orelse return;
-    cleanup.runAssigned(&session, request);
-}
-
-pub fn reconcileManagedEnrollment(group: anytype, sweep: *@import("managed_table_coordinator.zig").Sweep, request: operation.RequestContext) !void {
-    var session = AdapterFor(@TypeOf(group.*)).CatalogMutation.init(group, request);
-    session.catalog_worker = request.metadata_work orelse return error.NotLeader;
-    return @import("catalog_lifecycle.zig").enrollNext(&session, group.peer.alloc, sweep, request);
-}
-
-pub fn reconcileRelationalIndex(group: anytype, owner: WorkToken, coordinator: *@import("relational_index/worker.zig").Coordinator, credentials: @import("../api/internal_service_auth.zig").Config) !bool {
-    const now_ns = platform_time.monotonicNs();
-    const request: operation.RequestContext = .{ .deadline_ns = now_ns +| std.time.ns_per_s, .index_publication_authority = true };
-    var worker = makeIndexWorker(group, owner, credentials, request);
-    return coordinator.step(group.peer.io, group.peer.alloc, null, &worker, &worker, now_ns);
-}
-
-pub fn reconcileSchema(group: anytype, owner: WorkToken, coordinator: *@import("schema_validation/coordinator.zig").Coordinator, now_ns: u64) !void {
-    const request: operation.RequestContext = .{ .deadline_ns = now_ns +| std.time.ns_per_s, .schema_validation_authority = true };
-    var source = catalogWorkerSource(group, owner, request);
-    _ = try coordinator.step(group.peer.alloc, owner.group, &source, now_ns);
-}
-
-pub fn advanceScopeRetirement(group: anytype, owner: WorkToken, after: u64, request: operation.RequestContext) !u64 {
-    const Source = AdapterFor(@TypeOf(group.*)).CatalogWorkerSource;
-    var source = catalogWorkerSource(group, owner, request);
-    const driver: @import("../api/scope_retirement_coordinator.zig").CatalogDriver = .{
-        .alloc = group.peer.alloc,
-        .io = group.peer.io,
-        .source = &source,
-        .call = Source.dispatch,
-        .group = group.peer.log.config.group,
-    };
-    return driver.step(after, request);
+pub fn reconcilePublication(
+    group: anytype,
+    owner: WorkToken,
+    scheduler: *@import("catalog_publication.zig").Scheduler,
+    credentials: @import("../api/internal_service_auth.zig").Config,
+    resources: ?*@import("antfly_local_sources").storage_resource_manager.ResourceManager,
+    cancellation: operation.CancellationToken,
+) !bool {
+    const deadline = platform_time.monotonicNs() +| std.time.ns_per_s;
+    var worker = makeIndexWorker(group, owner, credentials, .{ .deadline_ns = deadline, .cancellation = cancellation, .index_publication_authority = true });
+    var schema_host = catalogWorkerSource(group, owner, .{ .deadline_ns = deadline, .cancellation = cancellation, .schema_validation_authority = true });
+    return scheduler.step(group.peer.io, group.peer.alloc, owner.group, resources, &schema_host, &worker, &worker);
 }
 
 /// Poll one page of candidates. Recheck the observed physical route at the
@@ -2702,15 +2611,10 @@ fn PublicationWorkerSource(comptime Group: type) type {
 
         pub fn systemCatalog(self: @This(), a: std.mem.Allocator, request: operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
             const Adapter = AdapterFor(Group);
-            const operations = @import("../system_catalog/operations.zig");
-            switch (input) {
-                .sql_publication_capture_work, .sql_publication_collection_ack, .sql_publication_advance => {},
-                else => return error.Forbidden,
-            }
-            var context = request;
-            context.metadata_work = self.owner;
-            var session = Adapter.CatalogMutation.openPublicSession(self.group, context);
-            return operations.call(&session, a, context, input);
+            if (input.policy().worker != .publication) return error.Forbidden;
+            var session = Adapter.CatalogMutation.init(self.group, request);
+            session.catalog_worker = self.owner;
+            return maintenance.callAssigned(&session, self.owner, a, request, input);
         }
     };
 }

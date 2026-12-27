@@ -5136,6 +5136,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "store-root readiness returns only an exact durable v17 activation",
             "metadata node registration distinguishes definite decoder preflight from unknown rejection",
             "extension lifecycle proposal",
+            "metadata.server.",
         },
         .test_runner = .{
             .path = b.path("pkg/antfly-embedded/src/test_runner.zig"),
@@ -5151,8 +5152,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = antfly_test_mod,
         .filters = &.{
             "every catalog operation declares",
+            "catalog delegation binds",
             "catalog admission separates",
             "catalog capabilities intersect",
+            "catalog maintenance schedules",
             "catalog convergence ",
             "catalog receipt observation ",
             "metadata lifecycle reconciles hidden generation",

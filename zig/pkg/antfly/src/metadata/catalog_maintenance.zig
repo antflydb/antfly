@@ -1,0 +1,482 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Catalog maintenance runs under a captured group assignment. A queued
+//! operation keeps the same token across admission, all reads, and every
+//! publication. A later term on the same node is a different assignment.
+//! Drivers supply the clock, cancellation and a catalog session. The plan,
+//! progression, retry and cancellation rules live here.
+const std = @import("std");
+const platform_time = @import("antfly_platform").time;
+const api_operation = @import("antfly_local_sources").api_operation;
+const Context = api_operation.RequestContext;
+const Token = api_operation.GroupWorkToken;
+const session = @import("catalog_session.zig");
+const lifecycle = @import("catalog_lifecycle.zig");
+const topology = @import("topology_protocol.zig");
+const Sweep = @import("managed_table_coordinator.zig").Sweep;
+const notification = @import("../api/sql/notifications/maintenance.zig");
+const temporary = @import("../api/sql/recovery/abandoned_temporary.zig");
+const retirement = @import("../api/scope_retirement_coordinator.zig");
+const Call = @import("../system_catalog/server_call.zig").Call;
+const feed = @import("changefeed_control.zig");
+const Stop = std.atomic.Value(bool);
+
+pub const Lane = enum { control, sql, provisioning };
+pub const Workflow = enum {
+    canceled_restore,
+    changefeed_expiry,
+    sql_notifications,
+    abandoned_namespace,
+    scope_retirement,
+    managed_enrollment,
+
+    const Policy = struct {
+        lane: Lane,
+        timeout_ms: u64,
+        requires_transport: bool = false,
+    };
+
+    fn policy(self: Workflow) Policy {
+        return switch (self) {
+            .canceled_restore => .{ .lane = .control, .timeout_ms = 2000, .requires_transport = true },
+            .changefeed_expiry => .{ .lane = .control, .timeout_ms = 250 },
+            .sql_notifications, .abandoned_namespace => .{ .lane = .sql, .timeout_ms = 250 },
+            .scope_retirement => .{ .lane = .sql, .timeout_ms = 1000 },
+            .managed_enrollment => .{ .lane = .provisioning, .timeout_ms = 15000, .requires_transport = true },
+        };
+    }
+
+    fn context(self: Workflow, owner: Token, cancel: api_operation.CancellationToken) Context {
+        var request: Context = .{
+            .metadata_work = owner,
+            .cancellation = cancel,
+            .deadline_ns = platform_time.monotonicNs() +| self.policy().timeout_ms * std.time.ns_per_ms,
+        };
+        switch (self) {
+            .canceled_restore => {
+                request.setting_admin = true;
+                request.principal = .{ .kind = .internal, .subject = "canceled-native-restore-cleanup" };
+            },
+            .changefeed_expiry => request.principal = .{ .kind = .internal, .subject = "changefeed-maintenance" },
+            .managed_enrollment, .sql_notifications => request.setting_admin = true,
+            .abandoned_namespace, .scope_retirement => {
+                request.setting_admin = true;
+                request.schema_validation_authority = true;
+                request.fk_generation_publication_authority = true;
+            },
+        }
+        return request;
+    }
+
+    fn deferred(self: Workflow, err: anyerror) bool {
+        if (self == .managed_enrollment and lifecycle.enrollmentDeferred(err)) return true;
+        if (self == .scope_retirement and @import("schema_validation/coordinator.zig").isDeferred(err)) return true;
+        return switch (err) {
+            error.NotLeader,
+            error.DeadlineExceeded,
+            error.Canceled,
+            error.Cancelled,
+            error.MetadataMutationOutcomeUnknown,
+            error.MetadataMutationNotApplied,
+            error.MetadataUnavailable,
+            error.MetadataSnapshotUnavailable,
+            error.ReadUnavailable,
+            error.StorageOwnerAdmissionPending,
+            error.StoreRootEnrollmentChanged,
+            error.CatalogGenerationChanged,
+            error.TableTopologyProtocolUpgradeRequired,
+            => true,
+            else => false,
+        };
+    }
+};
+
+pub const CanceledNativeRestoreCleanup = struct {
+    const Scope = @import("native_primary_birth.zig").CanceledRestoreRange;
+
+    after: ?Scope.WorkCursor = null,
+    continue_scan: bool = false,
+
+    /// One scheduler owns the cursor. Select work locally, then re-read
+    /// the durable intent under the original assignment before draining.
+    fn run(self: *CanceledNativeRestoreCleanup, svc: anytype, context: Context) !void {
+        const store = svc.projectedStore() orelse return;
+        const candidate = try store.nextCanceledRestoreWork(svc.alloc, svc.metadata_group_id, self.after);
+        const work = candidate orelse {
+            self.after = null;
+            return;
+        };
+        // Advance the cursor even when a reserved voter is down so pending
+        // ranges elsewhere in the repository can finish.
+        self.after = work.cursor;
+        const bytes = try @import("service.zig").advanceNativeCanceledRestoreRange(svc, svc.alloc, context, work.data_group);
+        defer svc.alloc.free(bytes);
+        const Status = struct { pending_store_ids: []const u64 };
+        const result = try std.json.parseFromSlice(?Status, svc.alloc, bytes, .{ .ignore_unknown_fields = true });
+        defer result.deinit();
+        if (result.value) |state| {
+            self.continue_scan = state.pending_store_ids.len == 0;
+        }
+    }
+};
+
+pub const ControlState = struct {
+    cleanup: CanceledNativeRestoreCleanup = .{},
+    expiry_after: ?feed.Id = null,
+};
+
+pub const SqlState = struct {
+    notifications: notification.Cursor = .{},
+    temporary_after: u64 = 0,
+    scope_after: u64 = 0,
+};
+
+fn State(comptime lane: Lane) type {
+    return switch (lane) {
+        .control => ControlState,
+        .sql => SqlState,
+        .provisioning => Sweep,
+    };
+}
+
+fn assignedContext(context: Context, owner: Token) !Context {
+    try context.ensureActive();
+    if (context.metadata_work) |previous| {
+        if (!std.meta.eql(previous, owner)) return error.NotLeader;
+    }
+    var owned = context;
+    owned.metadata_work = owner;
+    return owned;
+}
+
+/// Worker code uses the same operation definitions and decoder admission
+/// as SQL, REST and internal catalog RPCs. The caller cannot replace the
+/// assignment and the backend still verifies it at the commit boundary.
+pub fn callAssigned(svc: anytype, owner: Token, a: std.mem.Allocator, context: Context, input: Call) anyerror![]u8 {
+    switch (input.policy().worker) {
+        .none => return error.Forbidden,
+        .maintenance => {},
+        .index => if (!context.index_publication_authority) return error.Forbidden,
+        .publication => if (!context.setting_admin) return error.Forbidden,
+    }
+    const owned = try assignedContext(context, owner);
+    try session.validateWorkAuthority(svc, owned);
+    return @import("../system_catalog/operations.zig").call(svc, a, owned, input);
+}
+
+fn Source(comptime Ptr: type) type {
+    return struct {
+        svc: Ptr,
+        owner: Token,
+
+        pub fn systemCatalog(self: *@This(), a: std.mem.Allocator, request: Context, input: Call) ![]u8 {
+            return callAssigned(self.svc, self.owner, a, request, input);
+        }
+
+        fn dispatch(ptr: *anyopaque, a: std.mem.Allocator, request: Context, input: Call) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.systemCatalog(a, request, input);
+        }
+    };
+}
+
+pub fn expireChangefeeds(svc: anytype, now: u64, after: ?feed.Id, request: Context) !?feed.Id {
+    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+    const page = try store.scanChangefeedMaintenance(svc.alloc, svc.metadata_group_id, now, after);
+    for (page.items()) |id| {
+        try request.ensureActive();
+        feed.expireOnService(svc, store, svc.alloc, id, now, request) catch |err| switch (err) {
+            error.ChangefeedConflict => continue,
+            else => return err,
+        };
+    }
+    return page.next;
+}
+
+pub fn Host(comptime Session: type) type {
+    return struct {
+        const Self = @This();
+        const Public = session.PublicCall(Session);
+        ptr: *anyopaque,
+        io: std.Io,
+        transport: bool,
+        stop: ?*Stop = null,
+
+        fn cancellation(self: Self) api_operation.CancellationToken {
+            return if (self.stop) |stop| .fromAtomic(stop) else .none;
+        }
+
+        pub fn acquire(self: Self, comptime lane: Lane) !Token {
+            const request: Context = .{
+                .cancellation = self.cancellation(),
+                .deadline_ns = platform_time.monotonicNs() +| 250 * std.time.ns_per_ms,
+            };
+            try request.ensureActive();
+            var call = Public.init(self.ptr, request);
+            const svc = call.servicePtr();
+            if (comptime lane == .control and @hasDecl(Session, "tryAcquireCatalogWork")) return svc.tryAcquireCatalogWork(request);
+            return svc.acquireCatalogWork(request);
+        }
+
+        pub fn execute(self: Self, comptime job: Workflow, progress: *State(job.policy().lane), owner: Token) !void {
+            const request = job.context(owner, self.cancellation());
+            try request.ensureActive();
+            var public = Public.init(self.ptr, request);
+            const svc = public.servicePtr();
+            // Never refresh stale queued work with a new local assignment.
+            if (comptime job.policy().lane == .control and @hasDecl(Session, "tryAcquireCatalogWork")) {
+                if (!std.meta.eql(owner, try svc.tryAcquireCatalogWork(request))) return error.NotLeader;
+            } else try session.validateWorkAuthority(svc, request);
+            const group = svc.metadata_group_id;
+            if (group != owner.group) return error.NotLeader;
+            switch (job) {
+                .canceled_restore => {
+                    progress.cleanup.continue_scan = false;
+                    try progress.cleanup.run(svc, request);
+                },
+                .changefeed_expiry => {
+                    const now = platform_time.realtimeNs() / std.time.ns_per_s;
+                    if (now == 0) return;
+                    // A conditional session needs a certified cut before it
+                    // reads the expiry page. A local scan only selects work,
+                    // each destination then checks its revision and owner.
+                    if (@hasDecl(Session, "prepareMaintenanceScan")) try svc.prepareMaintenanceScan(request);
+                    progress.expiry_after = try expireChangefeeds(svc, now, progress.expiry_after, request);
+                },
+                .managed_enrollment => {
+                    progress.assign(owner);
+                    try lifecycle.enrollNext(svc, svc.alloc, progress, request);
+                },
+                .sql_notifications, .abandoned_namespace, .scope_retirement => {
+                    const SqlSource = Source(@TypeOf(svc));
+                    var source = SqlSource{ .svc = svc, .owner = owner };
+                    switch (job) {
+                        .sql_notifications, .abandoned_namespace => {
+                            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+                            const activation = (try store.topologyActivation(group)) orelse return;
+                            if (job == .sql_notifications) {
+                                if (activation.version < topology.sql_notifications_version) return;
+                                while (try notification.advanceCatalog(svc.alloc, self.io, &source, request, group, false, &progress.notifications))
+                                    try request.ensureActive();
+                            } else {
+                                if (activation.version < topology.sql_relation_persistence_version) return;
+                                try temporary.stepCatalog(svc.alloc, &source, group, &progress.temporary_after, request);
+                            }
+                        },
+                        .scope_retirement => {
+                            const driver = retirement.CatalogDriver{
+                                .alloc = svc.alloc,
+                                .io = self.io,
+                                .source = &source,
+                                .call = SqlSource.dispatch,
+                                .group = group,
+                            };
+                            progress.scope_after = try driver.step(progress.scope_after, request);
+                        },
+                        else => unreachable,
+                    }
+                },
+            }
+        }
+    };
+}
+
+/// Every workflow is scheduled from this single exhaustive registry. A
+/// cycle has one driver. An error leaves the durable intent to be observed
+/// on the next cycle, never replayed using an uncertain result.
+pub fn Cycle(comptime lane: Lane) type {
+    return struct {
+        const Self = @This();
+        const count = @typeInfo(Workflow).@"enum".field_names.len;
+        owner: ?Token = null,
+        progress: State(lane) = .{},
+        last_errors: [count]?anyerror = @splat(null),
+
+        pub fn run(self: *Self, host: anytype, owner: Token) void {
+            if (self.owner == null or !std.meta.eql(self.owner.?, owner)) {
+                self.* = .{ .owner = owner };
+            }
+            inline for (@typeInfo(Workflow).@"enum".field_names, 0..) |name, i| {
+                const job = @field(Workflow, name);
+                if (comptime job.policy().lane != lane) continue;
+                if (!job.policy().requires_transport or host.transport) {
+                    if (host.execute(job, &self.progress, owner)) {
+                        self.last_errors[i] = null;
+                    } else |err| {
+                        if (err == error.NotLeader or err == error.Canceled or err == error.Cancelled) return;
+                        if (!job.deferred(err) and (self.last_errors[i] == null or self.last_errors[i].? != err))
+                            std.log.warn("catalog maintenance deferred operation={s} err={s}", .{ name, @errorName(err) });
+                        self.last_errors[i] = err;
+                    }
+                }
+            }
+        }
+    };
+}
+
+pub const Control = struct {
+    lane: std.Io.Mutex = .init,
+    next_scan_ns: u64 = 0,
+    cycle: Cycle(.control) = .{},
+
+    pub fn tick(self: *Control, host: anytype) void {
+        if (!self.lane.tryLock()) return;
+        defer self.lane.unlock(std.Options.debug_io);
+        const now = platform_time.monotonicNs();
+        if (now < self.next_scan_ns) {
+            if (!self.cycle.progress.cleanup.continue_scan or !host.transport) return;
+            // A completed range unlocks one more drain candidate without
+            // accelerating the independent changefeed poll.
+            const owner = self.cycle.owner orelse return;
+            self.cycle.progress.cleanup.continue_scan = false;
+            host.execute(.canceled_restore, &self.cycle.progress, owner) catch return;
+            return;
+        }
+        const token = host.acquire(.control) catch return;
+        self.next_scan_ns = now +| std.time.ns_per_s;
+        self.cycle.run(host, token);
+    }
+};
+
+/// A job lane can hold this reservation while a different node takes
+/// ownership. Keep its original assignment until completion or cancellation.
+pub fn Scheduled(comptime lane: Lane) type {
+    return struct {
+        const Self = @This();
+        busy: std.atomic.Value(bool) = .init(false),
+        token: Token = undefined,
+        cycle: Cycle(lane) = .{},
+
+        pub fn reserve(self: *Self, host: anytype) !bool {
+            if (self.busy.swap(true, .acq_rel)) return false;
+            errdefer self.finish();
+            self.token = try host.acquire(lane);
+            return true;
+        }
+
+        pub fn run(self: *Self, host: anytype) void {
+            self.cycle.run(host, self.token);
+        }
+
+        pub fn finish(self: *Self) void {
+            self.busy.store(false, .release);
+        }
+    };
+}
+
+/// Local session leases can be renewed without catalog ownership. Once
+/// fenced dispatch is ready, schedule the owner-only work as well.
+pub fn scheduleSessions(api: anytype) void {
+    api.scheduleSessionMaintenance() catch |err| {
+        if (!@import("authority.zig").isRetryableError(err) and err != error.Canceled and err != error.Cancelled)
+            std.log.warn("catalog session maintenance deferred err={s}", .{@errorName(err)});
+    };
+}
+
+pub fn pollAssigned(api: anytype) !void {
+    scheduleSessions(api);
+    try api.pollRestoreJobsOnce();
+}
+
+test "catalog maintenance schedules every applicable workflow under its initial assignment" {
+    const Fixture = struct {
+        const count = @typeInfo(Workflow).@"enum".field_names.len;
+        current: Token,
+        transport: bool = true,
+        stop: Stop = .init(false),
+        calls: [count]u8 = @splat(0),
+        attempts: usize = 0,
+        transient: bool = false,
+
+        pub fn acquire(self: *@This(), comptime _: Lane) !Token {
+            if (self.stop.load(.acquire)) return error.Canceled;
+            return self.current;
+        }
+
+        pub fn acquireCatalogWork(self: *@This(), request: Context) !Token {
+            try request.ensureActive();
+            return self.current;
+        }
+
+        pub fn execute(self: *@This(), comptime job: Workflow, _: *State(job.policy().lane), owner: Token) !void {
+            self.attempts += 1;
+            const request = job.context(owner, .fromAtomic(&self.stop));
+            try std.testing.expect(request.deadline_ns != null);
+            try session.validateWorkAuthority(self, request);
+            self.calls[@backingInt(job)] += 1;
+            if (self.transient and job == .sql_notifications) return error.MetadataMutationOutcomeUnknown;
+        }
+
+        fn exercise(self: *@This(), comptime lane: Lane) !void {
+            var task: Scheduled(lane) = .{};
+            try std.testing.expect(try task.reserve(self));
+            try std.testing.expect(!try task.reserve(self));
+            task.run(self);
+            task.finish();
+        }
+    };
+
+    inline for (.{ .raft, .quepaxa }) |engine| {
+        var fixture: Fixture = .{ .current = .{
+            .engine = engine,
+            .group = 2,
+            .node = 5,
+            .generation = 1,
+            .incarnation = @splat(7),
+        } };
+        // An indeterminate step cannot replay within the same tick or
+        // starve independent cleanup that follows it.
+        fixture.transient = true;
+        try fixture.exercise(.control);
+        try fixture.exercise(.sql);
+        try fixture.exercise(.provisioning);
+        for (fixture.calls) |n| try std.testing.expectEqual(@as(u8, 1), n);
+        fixture.transient = false;
+        fixture.transport = false;
+        try fixture.exercise(.control);
+        try fixture.exercise(.sql);
+        try fixture.exercise(.provisioning);
+        inline for (@typeInfo(Workflow).@"enum".field_names, 0..) |name, i| {
+            const job = @field(Workflow, name);
+            try std.testing.expectEqual(@as(u8, if (job.policy().requires_transport) 1 else 2), fixture.calls[i]);
+        }
+        fixture.transport = true;
+        fixture.calls = @splat(0);
+        var task: Scheduled(.provisioning) = .{};
+        try std.testing.expect(try task.reserve(&fixture));
+        const stale = task.token;
+        fixture.current.node = 8;
+        fixture.current.generation += 1;
+        task.run(&fixture);
+        fixture.current.node = stale.node;
+        fixture.current.generation += 1;
+        task.run(&fixture);
+        fixture.current = stale;
+        fixture.current.incarnation = @splat(4);
+        task.run(&fixture);
+        fixture.current = stale;
+        fixture.stop.store(true, .release);
+        task.run(&fixture);
+        task.finish();
+        try std.testing.expectError(error.Canceled, task.reserve(&fixture));
+        for (fixture.calls) |n| try std.testing.expectEqual(@as(u8, 0), n);
+        fixture.stop.store(false, .release);
+        try std.testing.expect(try task.reserve(&fixture));
+        task.run(&fixture);
+        task.finish();
+        try std.testing.expectEqual(@as(u8, 1), fixture.calls[@backingInt(Workflow.managed_enrollment)]);
+    }
+}

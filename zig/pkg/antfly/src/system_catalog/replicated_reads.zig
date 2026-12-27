@@ -23,9 +23,10 @@ const metadata_api = @import("../metadata/api.zig");
 const table_manager = @import("../metadata/table_manager.zig");
 
 pub fn authorize(context: operation.RequestContext, input: Call) !void {
+    if (input.requiresAdministrativeGrant() and !context.setting_admin) return error.Forbidden;
+    try input.authorizeDelegation(context);
     switch (input) {
         .store_report_basis => |id| {
-            if (!context.setting_admin) return error.Forbidden;
             if (id == 0) return error.InvalidStoreReporterFence;
         },
         .native_primary_point_route,
@@ -60,7 +61,6 @@ pub fn authorize(context: operation.RequestContext, input: Call) !void {
             try @import("../api/tables.zig").validateInternalTableMutationName(name);
         },
         .native_primary_restore_route => |request| {
-            if (!context.setting_admin) return error.Forbidden;
             try context.ensureActive();
             try request.validate();
         },
@@ -78,28 +78,21 @@ pub fn authorize(context: operation.RequestContext, input: Call) !void {
         .managed_table_range_plan,
         .managed_table_enrollment_status,
         .managed_table_readiness,
-        => {
-            if (!context.setting_admin) return error.Forbidden;
-            try context.ensureActive();
-        },
-        .sql_catalog_outcome, .sql_population_lineage => {
-            if (!context.setting_admin) return error.Forbidden;
-        },
+        => try context.ensureActive(),
+        .sql_catalog_outcome, .sql_population_lineage => {},
         // A cast can resolve to a catalog routine, even on a read-only
         // statement. Authorize and validate before the quorum read.
         inline .sql_cast_snapshot, .sql_routine_snapshot, .sql_trigger_snapshot => |request| {
-            if (!context.setting_admin) return error.Forbidden;
             try context.ensureActive();
             try request.validate();
         },
         .sql_index_annotations => |request| {
-            if (!context.setting_admin) return error.Forbidden;
             try context.ensureActive();
             try request.validate();
         },
         .policy_publication_status => |table_id| {
             try context.ensureActive();
-            if (!context.row_policy_install_authority or table_id == 0) return error.Forbidden;
+            if (table_id == 0) return error.Forbidden;
         },
         .fk_generation_publication_status,
         .fk_generation_publication_work,
@@ -111,12 +104,9 @@ pub fn authorize(context: operation.RequestContext, input: Call) !void {
         .fk_initial_create_status,
         .fk_initial_create_work,
         .fk_initial_parent_decision,
-        => if (!context.fk_generation_publication_authority) return error.Forbidden,
+        => {},
         .quepaxa_replica_admission => |query| try query.validate(),
-        .resolve_many => |request| {
-            if (request.sql_principal != null and !context.setting_admin) return error.Forbidden;
-            if (request.cursor_bindings.len != 0 and !context.row_policy_install_authority) return error.Forbidden;
-        },
+        .resolve_many => {},
         .write_validation_revision, .write_validation, .query_definition, .table_record_read, .resolve, .table_status, .list_tables, .export_snapshot, .graph_authority, .read => {},
         else => return error.UnsupportedOperation,
     }

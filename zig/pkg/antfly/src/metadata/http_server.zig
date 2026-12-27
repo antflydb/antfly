@@ -2083,27 +2083,10 @@ pub const MetadataHttpServer = struct {
         // administrator. Never infer an admin grant from request JSON.
         const authority = @import("../system_catalog/setting_authority.zig");
         const admin_grant = input.requiresAdministrativeGrant();
-        const fk_publication_read = input == .sql_completion_ready or input == .sql_completion_reference or input == .fk_publication_completion or input == .fk_generation_publication_status or input == .fk_generation_publication_work or input == .fk_generation_publication_decision or input == .fk_generation_publication_source_decision or input == .fk_initial_create_prepare or input == .fk_initial_child_decision or input == .fk_initial_create_status or input == .fk_generation_table_locked or input == .fk_initial_create_work or input == .fk_initial_parent_decision;
-        // The status stamp contains no principal or policy body, but it still
-        // requires a real service token. In migration mode the host accepts
-        // tokenless legacy internal calls; this operation must not use that
-        // exception. A supplied token is verified by the host middleware even
-        // during migration.
-        const cursor_read = input == .resolve_many and input.resolve_many.cursor_bindings.len != 0;
-        if ((input == .native_primary_preparation_cut or input == .native_primary_writer_cut or input == .native_primary_writer_resume_cut or input == .native_primary_canceled_restore_mount) and ctx.header(@import("../api/internal_service_auth.zig").header_name) == null)
-            return ctx.status(403).text("native primary preparation requires an authenticated service");
-        if ((input == .native_primary_point_route or input == .native_primary_backup_route or input == .native_primary_backup_plan or input == .native_primary_retirement_route or input == .native_primary_canceled_restore_range or input == .advance_native_canceled_restore_range or input == .confirm_native_canceled_restore_drained_voter or input == .native_primary_drain_scope or input == .native_primary_reclaim_cut or input == .native_primary_canceled_restore_reclaim_cut or input == .verify_native_primary_retirement_support or input == .published_table_listing) and
-            ctx.header(@import("../api/internal_service_auth.zig").header_name) == null)
-            return ctx.status(403).text("native primary metadata requires an authenticated service");
-        if ((input == .managed_table_file or input == .managed_file_work_page or
-            input == .managed_file_provision_ticket or input == .managed_raft_bootstrap_ticket or input == .managed_cohort_attestation_scope or input == .managed_file_offer_assignment) and
-            ctx.header(@import("../api/internal_service_auth.zig").header_name) == null)
-            return ctx.status(403).text("managed table file enrollment requires an authenticated service");
-        if (input == .quepaxa_replica_admission and ctx.header(@import("../api/internal_service_auth.zig").header_name) == null)
-            return ctx.status(403).text("replica admission requires an authenticated service");
-        if ((input == .policy_publication_status or cursor_read) and
-            ctx.header(@import("../api/internal_service_auth.zig").header_name) == null)
-            return ctx.status(403).text("policy publication status requires an authenticated service");
+        if (input.serviceToken().rejection()) |reason| {
+            if (ctx.header(@import("../api/internal_service_auth.zig").header_name) == null)
+                return ctx.status(403).text(reason);
+        }
         if (admin_grant or input.requiresSettingAuthorityReadGrant()) {
             if (ctx.header(@import("../api/internal_service_auth.zig").header_name) == null) return ctx.status(403).text("setting authority requires an authenticated service");
             authority.verify(
@@ -2123,16 +2106,11 @@ pub const MetadataHttpServer = struct {
         ) catch return ctx.status(400).text("invalid forwarding context")) orelse return ctx.status(400).text("missing forwarding context");
         var context = systemCatalogRequestContext(ctx, forwarding.remaining_ms);
         context.setting_admin = admin_grant;
-        if (input == .native_memory_create or input == .native_memory_drop) context.native_service = .memory;
-        context.row_policy_install_authority = cursor_read or input == .policy_install_snapshot or input == .policy_publication_status or input == .policy_publication_work or input == .policy_publication_mutate or input == .policy_publication_begin or
-            (admin_grant and input == .policy_definition_mutate and input.policy_definition_mutate.enable_on_put);
-        context.fk_generation_publication_authority = fk_publication_read or input == .sql_completion_reference_mutate or input == .fk_generation_publication_begin or input == .fk_generation_publication_mutate or input == .fk_initial_create_begin or input == .fk_initial_create_mutate;
-        context.index_publication_authority = input.isRelationalIndexOwnerCall();
-        context.schema_validation_authority = input.isSchemaValidationCall();
+        input.bindVerifiedAuthority(&context);
         const callback = self.source.vtable.system_catalog orelse return ctx.status(426).text("catalog upgrade required");
         // Existing data servers read the catalog identity headers on resolver
         // mutations. Keep those headers during rolling data-server upgrades.
-        const identity_reader = if (!input.isMutation() or input == .resolver_authority_mutate)
+        const identity_reader = if (!input.isMutation() or input.policy().mutation_identity)
             self.source.vtable.catalog_identity orelse return ctx.status(426).text("catalog identity upgrade required")
         else
             null;
@@ -2144,7 +2122,7 @@ pub const MetadataHttpServer = struct {
             return ctx.status(400).text("InvalidStoreRootEnrollment");
         // An exact catalog receipt is read behind the backend's linearizable
         // read barrier. A follower can serve it without proposal authority.
-        if (input != .sql_catalog_outcome)
+        if (input.policy().consistency == .authoritative)
             self.source.preflightTableMutationAuthority() catch |err| return metadataMutationError(ctx, err);
         var submitted = false;
         context.sql_completion_submission = &submitted;

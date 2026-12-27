@@ -15,6 +15,7 @@
 
 //! Metadata process runtime for an explicitly provisioned QuePaxa catalog.
 const std = @import("std");
+const maintenance = @import("catalog_maintenance.zig");
 const httpx = @import("httpx");
 const admission = @import("catalog_admission.zig");
 const fs = @import("antfly_runtime_fs").fs_paths;
@@ -27,7 +28,8 @@ const hosted = @import("quepaxa_catalog_host.zig");
 const ranked = @import("quepaxa_ranked_sql.zig");
 const successor_reconciliation = @import("quepaxa_successor_reconciliation.zig");
 const catalog_http = @import("quepaxa_catalog_http.zig");
-const schema_coordinator = @import("schema_validation/coordinator.zig");
+const publication_scheduler = @import("catalog_publication.zig");
+const WorkToken = @import("job_state.zig").WorkToken;
 const replica_root = @import("../replication/replica_root.zig");
 
 /// Both metadata process modes hold the same lock for the configured root.
@@ -322,12 +324,12 @@ pub fn Server(comptime voters: usize) type {
             _ = writes.withInternalServiceAuth(credentials.secret, credentials.issuer);
             var cursors = [_]backfill.SourceRoundCursor{ .{}, .{} };
             const phases = [_]catalog_http.ReplicationSourceRound{ .snapshot, .streaming };
-            var generation: u64 = 0;
+            var assignment: ?WorkToken = null;
             var last_error: ?anyerror = null;
             while (!self.stopping.load(.acquire)) {
                 if (group.localWork()) |owner| {
-                    if (owner.generation != generation) {
-                        generation = owner.generation;
+                    if (assignment == null or !std.meta.eql(assignment.?, owner)) {
+                        assignment = owner;
                         cursors = .{ .{}, .{} };
                         history_policy_cache = .{};
                     }
@@ -360,24 +362,16 @@ pub fn Server(comptime voters: usize) type {
         pub fn runWorkOwnership(self: *Self, io: std.Io) void {
             const restore = self.service_auth.restore;
             defer if (restore) |worker| worker.update(worker.ptr, null) catch {};
-            var generation: ?u64 = null;
+            var assignment: ?WorkToken = null;
             var last_error: ?anyerror = null;
             var last_restore_error: ?anyerror = null;
             var last_schema_error: ?anyerror = null;
             var last_resolver_error: ?anyerror = null;
             var next_fk_activation_ns: u64 = 0;
             var last_fk_activation_error: ?anyerror = null;
-            var last_validation_error: ?anyerror = null;
-            var schema_validation: schema_coordinator.Coordinator = .{};
-            var last_expiry_error: ?anyerror = null;
-            var last_notification_error: ?anyerror = null;
-            var last_temporary_error: ?anyerror = null;
-            var last_scope_error: ?anyerror = null;
+            var sql: maintenance.Cycle(.sql) = .{};
+            const host = catalog_http.maintenanceHost(&self.host.voter.catalog, &self.stopping);
             var last_source_error: ?anyerror = null;
-            var expiry_after: ?@import("changefeed_control.zig").Id = null;
-            var notification_cursor: @import("../api/sql/notifications/maintenance.zig").Cursor = .{};
-            var temporary_after: u64 = 0;
-            var scope_after: u64 = 0;
             var source_after: u96 = 0;
             var next_source_ns: u64 = 0;
             while (!self.stopping.load(.acquire)) {
@@ -402,17 +396,13 @@ pub fn Server(comptime voters: usize) type {
                     }
                 }
                 if (owner) |token| {
-                    if (generation != token.generation) {
-                        schema_validation = .{};
-                        expiry_after = null;
-                        notification_cursor = .{};
-                        temporary_after = 0;
-                        scope_after = 0;
+                    if (assignment == null or !std.meta.eql(assignment.?, token)) {
+                        next_fk_activation_ns = 0;
                         source_after = 0;
                         next_source_ns = 0;
                         std.log.info("QuePaxa metadata work assigned node={d} generation={d}", .{ token.node, token.generation });
                     }
-                    generation = token.generation;
+                    assignment = token;
                     const now_ns = time.monotonicNs();
                     if (now_ns >= next_source_ns) {
                         next_source_ns = now_ns +| 2 * std.time.ns_per_s;
@@ -446,16 +436,6 @@ pub fn Server(comptime voters: usize) type {
                             },
                         }
                     }
-                    if (catalog_http.reconcileSchema(&self.host.voter.catalog, token, &schema_validation, time.monotonicNs())) {
-                        last_validation_error = null;
-                    } else |err| switch (err) {
-                        error.Canceled, error.Cancelled => return,
-                        error.NotLeader => {},
-                        else => if (!schema_coordinator.isDeferred(err) and (last_validation_error == null or last_validation_error.? != err)) {
-                            std.log.warn("QuePaxa schema validation reconciliation deferred err={s}", .{@errorName(err)});
-                            last_validation_error = err;
-                        },
-                    }
                     // Drain short bootstrap jobs promptly without starving
                     // the other catalog workers on a large upgrade.
                     for (0..8) |_| {
@@ -484,153 +464,44 @@ pub fn Server(comptime voters: usize) type {
                             last_schema_error = err;
                         },
                     }
-                    const request: @import("antfly_local_sources").api_operation.RequestContext = .{
-                        .cancellation = .fromAtomic(&self.stopping),
-                        .deadline_ns = time.monotonicNs() +| std.time.ns_per_s / 4,
-                        .principal = .{ .kind = .internal, .subject = "changefeed-maintenance" },
-                    };
-                    if (catalog_http.expireChangefeeds(&self.host.voter.catalog, token, time.realtimeNs() / std.time.ns_per_s, expiry_after, request)) |next| {
-                        expiry_after = next;
-                        last_expiry_error = null;
-                    } else |err| switch (err) {
-                        error.Canceled, error.Cancelled => return,
-                        error.NotLeader, error.DeadlineExceeded, error.MetadataMutationNotApplied, error.MetadataMutationOutcomeUnknown => {},
-                        else => {
-                            if (last_expiry_error == null or last_expiry_error.? != err)
-                                std.log.warn("QuePaxa changefeed expiry deferred err={s}", .{@errorName(err)});
-                            last_expiry_error = err;
-                        },
-                    }
-                    const notification_request: @import("antfly_local_sources").api_operation.RequestContext = .{
-                        .cancellation = .fromAtomic(&self.stopping),
-                        .deadline_ns = time.monotonicNs() +| std.time.ns_per_s / 4,
-                        .setting_admin = true,
-                    };
-                    if (catalog_http.reclaimSqlNotifications(&self.host.voter.catalog, token, &notification_cursor, notification_request)) {
-                        last_notification_error = null;
-                    } else |err| switch (err) {
-                        error.Canceled, error.Cancelled => return,
-                        error.NotLeader, error.DeadlineExceeded, error.MetadataMutationNotApplied, error.MetadataMutationOutcomeUnknown, error.MetadataSnapshotUnavailable => {},
-                        else => {
-                            if (last_notification_error == null or last_notification_error.? != err)
-                                std.log.warn("QuePaxa SQL notification reclamation deferred err={s}", .{@errorName(err)});
-                            last_notification_error = err;
-                        },
-                    }
-                    if (catalog_http.retireAbandonedTemporaryNamespace(&self.host.voter.catalog, token, &temporary_after, .{
-                        .deadline_ns = time.monotonicNs() +| std.time.ns_per_s / 4,
-                    })) {
-                        last_temporary_error = null;
-                    } else |err| switch (err) {
-                        error.Canceled, error.Cancelled => return,
-                        error.NotLeader, error.DeadlineExceeded, error.MetadataMutationNotApplied, error.MetadataSnapshotUnavailable => {},
-                        else => {
-                            if (last_temporary_error == null or last_temporary_error.? != err)
-                                std.log.warn("QuePaxa temporary namespace retirement deferred err={s}", .{@errorName(err)});
-                            last_temporary_error = err;
-                        },
-                    }
-                    if (catalog_http.advanceScopeRetirement(&self.host.voter.catalog, token, scope_after, .{
-                        .deadline_ns = time.monotonicNs() +| std.time.ns_per_s,
-                        .setting_admin = true,
-                        .schema_validation_authority = true,
-                    })) |next| {
-                        scope_after = next;
-                        last_scope_error = null;
-                    } else |err| switch (err) {
-                        error.Canceled, error.Cancelled => return,
-                        error.NotLeader, error.MetadataSnapshotUnavailable => {},
-                        else => {
-                            if (!@import("schema_validation/coordinator.zig").isDeferred(err) and
-                                (last_scope_error == null or last_scope_error.? != err))
-                            {
-                                std.log.warn("QuePaxa catalog scope retirement deferred err={s}", .{@errorName(err)});
-                                last_scope_error = err;
-                            }
-                        },
-                    }
-                } else if (generation) |previous| {
-                    std.log.info("QuePaxa metadata work suspended generation={d}", .{previous});
-                    generation = null;
+                    sql.run(host, token);
+                } else if (assignment) |previous| {
+                    std.log.info("QuePaxa metadata work suspended generation={d}", .{previous.generation});
+                    assignment = null;
                 }
                 std.Io.sleep(io, .fromSeconds(1), .awake) catch return;
             }
         }
 
-        pub fn runManagedEnrollment(self: *Self, io: std.Io) void {
-            const catalog = &self.host.voter.catalog;
-            var cleanup: @import("service.zig").CanceledNativeRestoreCleanup = .{};
-            var sweep: @import("managed_table_coordinator.zig").Sweep = .{};
-            var last_error: ?anyerror = null;
+        pub fn runCatalogMaintenance(self: *Self, io: std.Io) void {
+            const host = catalog_http.maintenanceHost(&self.host.voter.catalog, &self.stopping);
+            var control: maintenance.Control = .{};
+            var provision: maintenance.Scheduled(.provisioning) = .{};
             while (!self.stopping.load(.acquire)) {
                 io.sleep(.fromSeconds(1), .awake) catch return;
-                const owner = catalog.localWork() orelse continue;
-                catalog_http.reconcileCanceledRestore(catalog, &cleanup, .{
-                    .metadata_work = owner,
-                    .deadline_ns = time.monotonicNs() +| 2 * std.time.ns_per_s,
-                    .cancellation = .fromAtomic(&self.stopping),
-                });
-                sweep.assign(owner);
-                const request = sweep.workContext(&self.stopping) catch continue;
-                catalog_http.reconcileManagedEnrollment(catalog, &sweep, request) catch |err| {
-                    io.checkCancel() catch return;
-                    if (@import("catalog_lifecycle.zig").enrollmentDeferred(err)) continue;
-                    if (last_error == null or last_error.? != err)
-                        std.log.warn("managed table enrollment deferred err={s}", .{@errorName(err)});
-                    last_error = err;
-                    continue;
-                };
-                last_error = null;
+                control.tick(host);
+                if (!host.transport) continue;
+                if (!(provision.reserve(host) catch continue)) continue;
+                defer provision.finish();
+                provision.run(host);
             }
         }
 
-        pub fn runRelationalIndexPublication(self: *Self, io: std.Io) void {
-            const catalog = &self.host.voter.catalog;
-            var coordinator: @import("relational_index/worker.zig").Coordinator = .{};
-            defer coordinator.deinit(io);
-            var last_error: ?anyerror = null;
-            while (!self.stopping.load(.acquire)) {
-                const owner = catalog.localWork() orelse {
-                    // Release volatile plans when ownership leaves this node.
-                    if (coordinator.authority != null) {
-                        coordinator.deinit(io);
-                        coordinator = .{};
-                    }
-                    io.sleep(.fromSeconds(1), .awake) catch return;
-                    continue;
-                };
-                const advanced = catalog_http.reconcileRelationalIndex(catalog, owner, &coordinator, self.service_auth.primary) catch |err| failed: {
-                    if (err == error.Canceled or err == error.Cancelled) {
-                        io.checkCancel() catch return;
-                        break :failed false;
-                    }
-                    switch (err) {
-                        error.NotLeader,
-                        error.DeadlineExceeded,
-                        error.MetadataSnapshotUnavailable,
-                        error.MetadataMutationNotApplied,
-                        error.MetadataMutationOutcomeUnknown,
-                        error.TopologyChanged,
-                        error.GroupLeaderUnavailable,
-                        error.NoAvailableReplica,
-                        error.IndexOwnerReceiptChanged,
-                        error.GenerationPublicationChanged,
-                        error.PrivateIndexRootRecoveryRequired,
-                        error.TableTopologyProtocolUpgradeRequired,
-                        => {},
-                        else => if (last_error == null or last_error.? != err) {
-                            std.log.warn("QuePaxa index publication deferred err={s}", .{@errorName(err)});
-                            last_error = err;
-                        },
-                    }
-                    break :failed false;
-                };
-                if (advanced) {
-                    last_error = null;
-                    continue;
+        pub fn runCatalogPublication(self: *Self, io: std.Io, manager: ?*@import("antfly_local_sources").storage_resource_manager.ResourceManager) void {
+            var scheduler: publication_scheduler.Scheduler = .{};
+            defer scheduler.deinit(io);
+            const Driver = struct {
+                server: *Self,
+                manager: @TypeOf(manager),
+
+                fn advance(driver: @This(), work: *publication_scheduler.Scheduler, _: std.Io) !bool {
+                    const server = driver.server;
+                    const catalog = &server.host.voter.catalog;
+                    const owner = catalog.localWork() orelse return work.suspendAssignment(catalog.peer.io);
+                    return catalog_http.reconcilePublication(catalog, owner, work, server.service_auth.primary, driver.manager, .fromAtomic(&server.stopping));
                 }
-                io.sleep(.fromMilliseconds(250), .awake) catch return;
-            }
+            };
+            scheduler.run(io, &self.stopping, Driver{ .server = self, .manager = manager }, Driver.advance);
         }
 
         const PublicationWorker = @import("../api/logical_replication_capture_worker.zig");
@@ -685,7 +556,7 @@ pub fn Server(comptime voters: usize) type {
         pub fn runLogicalPublication(self: *Self, io: std.Io) void {
             const catalog = &self.host.voter.catalog;
             const driver: PublicationWorker.Driver = .{ .ptr = self, .execute = observePublicationOwner, .collect = collectPublicationOutbox };
-            var generation: u64 = 0;
+            var assignment: ?WorkToken = null;
             var after: ?@import("../system_catalog/replication/installation.zig").Address = null;
             var collection_after: ?PublicationWorker.CollectionCursor = null;
             var collection_turn = false;
@@ -694,8 +565,8 @@ pub fn Server(comptime voters: usize) type {
                 io.sleep(.fromMilliseconds(500), .awake) catch return;
                 if (self.stopping.load(.acquire)) return;
                 const owner = catalog.localWork() orelse continue;
-                if (owner.generation != generation) {
-                    generation = owner.generation;
+                if (assignment == null or !std.meta.eql(assignment.?, owner)) {
+                    assignment = owner;
                     after = null;
                     collection_after = null;
                 }
@@ -732,13 +603,13 @@ pub fn Server(comptime voters: usize) type {
         pub fn runChangefeedPressure(self: *Self, io: std.Io) void {
             const catalog = &self.host.voter.catalog;
             var after: ?@import("changefeed_control.zig").Id = null;
-            var generation: u64 = 0;
+            var assignment: ?WorkToken = null;
             var last_error: ?anyerror = null;
             while (!self.stopping.load(.acquire)) {
                 if (catalog.acquireWork()) |owner| {
-                    if (generation != owner.generation) {
+                    if (assignment == null or !std.meta.eql(assignment.?, owner)) {
                         after = null;
-                        generation = owner.generation;
+                        assignment = owner;
                     }
                     const request: @import("antfly_local_sources").api_operation.RequestContext = .{
                         .cancellation = .fromAtomic(&self.stopping),

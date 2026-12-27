@@ -50,6 +50,17 @@ pub const all: u32 = blk: {
     break :blk bits;
 };
 
+/// Advertise the actual public source, including configuration-dependent
+/// capabilities. A new feature participates in both directions automatically.
+pub fn advertised(source: anytype) u32 {
+    var bits: u32 = 0;
+    inline for (@typeInfo(Feature).@"enum".field_names) |name| {
+        const feature = @field(Feature, name);
+        if (source.supports(feature)) bits |= bit(feature);
+    }
+    return bits;
+}
+
 pub fn hosted(command_ownership: bool) u32 {
     return if (command_ownership) all else all & ~bit(.sql_command_ownership);
 }

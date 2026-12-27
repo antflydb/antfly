@@ -21,18 +21,15 @@ const catalog_runtime = @import("quepaxa_catalog_runtime.zig");
 const restore_jobs = @import("quepaxa_restore_jobs.zig");
 const WorkToken = @import("job_state.zig").WorkToken;
 const backend = @import("antfly_local_sources").storage_background_runtime;
-const kernel = @import("../api/kernel_bridge.zig");
+const hosted_catalog = @import("hosted_catalog.zig");
 const Executor = @import("../common/http/std_http_executor.zig").StdHttpExecutor;
 const router_mod = @import("../api/table_router.zig");
 const http_api = @import("../api/http_server.zig");
-const ReadSource = @import("antfly_source_root").antfly_sources.table_reads.HostedProvisionedTableReadSource;
-const WriteSource = @import("antfly_source_root").antfly_sources.table_writes.HostedProvisionedTableWriteSource;
 
 pub fn Runtime(comptime Group: type) type {
     return struct {
         const Self = @This();
         const Jobs = restore_jobs.Store(Group);
-        const Sessions = @import("catalog_sessions.zig").Owned;
         const Peer = @import("runtime.zig").MetadataClusterPeer;
 
         alloc: std.mem.Allocator,
@@ -42,11 +39,7 @@ pub fn Runtime(comptime Group: type) type {
         router: router_mod.CatalogBackedGroupRouter,
         issuers: router_mod.CatalogBackedGroupRouter,
         peers: []const Peer,
-        sessions: ?*Sessions = null,
-        reads: ReadSource,
-        writes: WriteSource,
-        api: kernel.ApiHttpServer,
-        handler: kernel.HttpxHandler,
+        app: *hosted_catalog.Application,
         dispatch: restore_jobs.Dispatch = .{},
         subscription_generation: std.atomic.Value(u64) = .init(0),
         attached: bool = false,
@@ -65,10 +58,7 @@ pub fn Runtime(comptime Group: type) type {
                 .router = router_mod.CatalogBackedGroupRouter.init(catalog, 0),
                 .issuers = router_mod.CatalogBackedGroupRouter.init(catalog, group.peer.log.config.node),
                 .peers = peers,
-                .reads = undefined,
-                .writes = undefined,
-                .api = undefined,
-                .handler = undefined,
+                .app = undefined,
             };
             errdefer self.backend_runtime.deinit();
             try self.executor.initInPlaceFallible(alloc, .{});
@@ -77,55 +67,28 @@ pub fn Runtime(comptime Group: type) type {
             const runtime = self.backend_runtime.runtime;
             const router = self.router.routerWithProjectionWork(projectionWorkRoute);
             const executor = self.executor.executor();
-            self.reads = ReadSource.init(root, catalog, @import("../raft/read_gate.zig").alreadyReadSafeBarrier(), router, executor);
-            self.writes = WriteSource.initRoutedOnly(root, catalog, router, executor);
-            _ = self.reads.withBackendRuntime(runtime);
-            _ = self.writes.withBackendRuntime(runtime);
-            _ = self.reads.withInternalServiceAuth(base.internal_service_secret, base.internal_service_issuer);
-            _ = self.writes.withInternalServiceAuth(base.internal_service_secret, base.internal_service_issuer);
-            _ = self.reads.withSecretStore(base.secret_store);
-            _ = self.writes.withSecretStore(base.secret_store);
-            _ = self.reads.withRemoteContent(base.remote_content);
-            _ = self.writes.withRemoteContent(base.remote_content);
-            _ = self.writes.withDestinationAuthorization(base.destinationAuthorizer());
-
             var cfg = base;
             cfg.deployment_mode = .distributed;
-            cfg.privacy_scan_coordinator = true;
-            cfg.session_maintenance_local_only = true;
-            cfg.prepared_transaction_group_id = group.peer.log.config.group;
-            cfg.session_store_path_only = true;
-            // The catalog can verify a command fence only when it owns
-            // both the session journal and the reserved relation generation.
-            if (cfg.session_store == null and cfg.session_store_path == null) {
-                self.sessions = try Sessions.create(alloc, group.peer.log.config.group, @import("quepaxa_sessions.zig").host(group));
-                self.sessions.?.attach(&cfg);
-                cfg.sql_catalog_session_authority = true;
-                cfg.session_cleanup_generation = &self.dispatch.ready;
-            }
-            errdefer if (self.sessions) |sessions| sessions.destroy(alloc);
-            cfg.session_router = self.issuers.withNodeResolver(issuerUri);
-            cfg.session_executor = executor;
-            cfg.backend_runtime = runtime;
+            const replicated_sessions = hosted_catalog.useCatalogSessions(&cfg);
+            if (replicated_sessions) cfg.session_cleanup_generation = &self.dispatch.ready;
             cfg.subscription_work = .{ .ptr = self, .capture = captureSubscriptionWork };
             try self.progress.attach(group.store);
             errdefer self.progress.detach(group.store);
             cfg.restore_owner_progress_generation = &self.progress.generation;
             cfg.restore_execution_guard = .{ .ptr = self, .is_current = isCurrent, .capture = capture };
             cfg.stage_independent_table_restores = true;
-            const status = if (self.sessions != null)
-                catalog_http.catalogStatusSource(group, true)
-            else
-                catalog_http.restoreStatusSource(group);
-            cfg.restore_validation = .{
-                .status = status,
-                .factory = @import("../api/restore_catalog.zig").ValidationPort.SourceFactory.hosted(&self.reads, &self.writes),
-            };
-            self.api = try kernel.ApiHttpServer.initWithConfig(alloc, cfg, status, self.reads.source(), self.writes.source());
-            errdefer self.api.deinit();
-            self.handler = try kernel.createHandler(&self.api);
-            errdefer kernel.deinitHandler(&self.handler);
-            try self.handler.initRuntime(alloc);
+            self.app = try hosted_catalog.Application.create(alloc, cfg, .{
+                .group = group.peer.log.config.group,
+                .root = root,
+                .storage = .routed,
+                .catalog = catalog,
+                .data_router = router,
+                .session_router = self.issuers.withNodeResolver(issuerUri),
+                .executor = executor,
+                .runtime = runtime,
+                .session_host = @import("quepaxa_sessions.zig").host(group),
+                .status = if (replicated_sessions) catalog_http.catalogStatusSource(group, true) else catalog_http.restoreStatusSource(group),
+            });
             group.query_population_jobs = .{ .ptr = self, .execute = executeQueryPopulationJob };
             return self;
         }
@@ -145,13 +108,12 @@ pub fn Runtime(comptime Group: type) type {
         pub fn close(self: *Self) void {
             self.subscription_generation.store(0, .release);
             self.dispatch.suspendWork();
-            kernel.deinitHandler(&self.handler);
-            self.api.deinit();
-            if (self.sessions) |sessions| sessions.destroy(self.alloc);
-            self.progress.detach(self.group.store);
             self.group.query_population_jobs = null;
+            self.app.drain();
+            self.progress.detach(self.group.store);
             self.executor.deinit();
             self.backend_runtime.deinit();
+            self.app.destroy();
             self.alloc.destroy(self);
         }
 
@@ -169,7 +131,7 @@ pub fn Runtime(comptime Group: type) type {
                 if (range.group_id == group_id) break range.table_id;
             } else return null;
             var client = @import("../api/http_client.zig").ApiHttpClient.init(alloc, self.executor.executor());
-            _ = client.withInternalServiceAuth(self.writes.internal_service_secret, self.writes.internal_service_issuer);
+            _ = client.withInternalServiceAuth(self.app.writes.internal_service_secret, self.app.writes.internal_service_issuer);
             const owner = (try @import("quepaxa_shard_work.zig").resolvePublicOwner(alloc, &snapshot, table_id, group_id, &client, .{
                 .deadline_ns = clock.deadline_ns,
                 .deadline_io = clock.io,
@@ -184,11 +146,11 @@ pub fn Runtime(comptime Group: type) type {
 
         fn resolveLake(raw: *anyopaque, a: std.mem.Allocator, request: @import("replication_backfill.zig").ExternalStreamDestination.Request) !@import("../api/lake_source_owner.zig").Options {
             const self: *Self = @ptrCast(@alignCast(raw));
-            return self.api.lakeStreamOwnerOptions(.{ .allocator = a, .table = request.table, .request = .{ .deadline_ns = request.deadline_ns } });
+            return self.app.server.lakeStreamOwnerOptions(.{ .allocator = a, .table = request.table, .request = .{ .deadline_ns = request.deadline_ns } });
         }
 
         pub fn port(self: *Self) catalog_runtime.RestorePort {
-            return .{ .ptr = self, .catalog_features = @import("catalog_capabilities.zig").hosted(self.sessions != null), .register = register, .update = update, .available = available, .require_current = requireCurrent, .native_recovery = .{ .ptr = self, .execute = recoverNative } };
+            return .{ .ptr = self, .catalog_features = self.app.features, .register = register, .update = update, .available = available, .require_current = requireCurrent, .native_recovery = .{ .ptr = self, .execute = recoverNative } };
         }
 
         fn recoverNative(ptr: *anyopaque, a: std.mem.Allocator, context: @import("antfly_local_sources").api_operation.RequestContext, request: @import("query_population_job.zig").Request) ![]u8 {
@@ -202,12 +164,12 @@ pub fn Runtime(comptime Group: type) type {
                 error.NotLeader => return error.MetadataMutationNotApplied,
                 else => return err,
             };
-            return self.api.executeQueryPopulationJob(a, context, request);
+            return self.app.server.executeQueryPopulationJob(a, context, request);
         }
 
         fn register(ptr: *anyopaque, server: *@import("httpx").Server) !void {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            try self.handler.registerGeneratedRoutesWithoutProbes(server, true);
+            try self.app.register(server, .{ .service_auth = .listener, .probes = false, .agent_mcp = true });
         }
 
         fn update(ptr: *anyopaque, token: ?WorkToken) !void {
@@ -215,27 +177,22 @@ pub fn Runtime(comptime Group: type) type {
             const generation = if (token) |owner| owner.generation else 0;
             if (!self.dispatch.current(generation)) self.dispatch.suspendWork();
             self.subscription_generation.store(generation, .release);
-            self.api.scheduleSessionMaintenance() catch |err| switch (err) {
-                error.Canceled, error.Cancelled => return err,
-                else => std.log.debug("QuePaxa subscription scheduling deferred err={s}", .{@errorName(err)}),
-            };
+            const maintenance = @import("catalog_maintenance.zig");
+            maintenance.scheduleSessions(&self.app.server);
             if (token == null) return;
             if (!self.dispatch.available()) try catalog_http.ensureRestoreAdmissionReady(self.group);
             if (!self.attached) {
-                try self.api.attachReplicatedRestoreJobStore(Jobs.persistence(self.group));
+                try self.app.server.attachReplicatedRestoreJobStore(Jobs.persistence(self.group));
                 self.attached = true;
             }
-            try self.dispatch.prepare(&self.api, generation);
-            if (self.sessions != null) self.api.scheduleSessionMaintenance() catch |err| {
-                std.log.warn("QuePaxa session cleanup deferred err={s}", .{@errorName(err)});
-            };
-            try self.api.pollRestoreJobsOnce();
+            try self.dispatch.prepare(&self.app.server, generation);
+            try maintenance.pollAssigned(&self.app.server);
         }
 
         fn executeQueryPopulationJob(ptr: *anyopaque, alloc: std.mem.Allocator, context: @import("antfly_local_sources").api_operation.RequestContext, request: @import("query_population_job.zig").Request) ![]u8 {
             const self: *Self = @ptrCast(@alignCast(ptr));
             if (!available(ptr)) return error.NotLeader;
-            return self.api.executeQueryPopulationJob(alloc, context, request);
+            return self.app.server.executeQueryPopulationJob(alloc, context, request);
         }
 
         fn isCurrent(ptr: *anyopaque, generation: u64) bool {

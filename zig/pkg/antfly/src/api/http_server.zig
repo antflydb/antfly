@@ -2733,7 +2733,7 @@ pub const StatusSource = struct {
 
     pub fn systemCatalog(self: StatusSource, alloc: std.mem.Allocator, context: api_operation.RequestContext, unbound: @import("../system_catalog/server_call.zig").Call) ![]u8 {
         const input = try unbound.requireCommandFence(context.sql_command_fence);
-        if (input.isSchemaValidationCall() and !context.schema_validation_authority) return error.Forbidden;
+        try input.authorizeDelegation(context);
         if (input == .mutate and input.mutate.mutation.action == .comment and !context.setting_admin) return error.Forbidden;
         switch (input) {
             .policy_definition_read => if (!context.setting_admin) return error.Forbidden,
@@ -3544,9 +3544,8 @@ pub const StatusSource = struct {
         // Otherwise a follower could admit a read rejected by the same leader.
         fn authorizeRead(context: api_operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) !void {
             if (input.requiresAdministrativeGrant() and !context.setting_admin) return error.Forbidden;
+            try input.authorizeDelegation(context);
             switch (input) {
-                .sql_completion_ready, .sql_completion_reference, .fk_publication_completion, .fk_generation_publication_status, .fk_generation_publication_work, .fk_generation_publication_decision, .fk_generation_publication_source_decision, .fk_initial_create_prepare, .fk_initial_child_decision, .fk_initial_create_status, .fk_generation_table_locked, .fk_initial_create_work, .fk_initial_parent_decision => if (!context.fk_generation_publication_authority) return error.Forbidden,
-                .policy_install_snapshot, .policy_publication_work => if (!context.row_policy_install_authority) return error.Forbidden,
                 .setting_snapshot => |scope| {
                     if (context.principal) |principal| {
                         if (context.setting_read_principal == null or !std.mem.eql(u8, context.setting_read_principal.?, scope.principal)) return error.Forbidden;

@@ -7339,130 +7339,28 @@ pub fn resolverNamespaceCommand(store: anytype, a: std.mem.Allocator, group: u64
     return .{ .compare_and_replace_table = .{ .expected = table, .replacement = table } };
 }
 
-pub const CanceledNativeRestoreCleanup = struct {
-    const Scope = @import("native_primary_birth.zig").CanceledRestoreRange;
+const catalog_maintenance = @import("catalog_maintenance.zig");
+const changefeed_maintenance = @import("changefeed_control.zig");
 
-    lane: std.Io.Mutex = .init,
-    next_scan_ns: u64 = 0,
-    after: ?Scope.WorkCursor = null,
+fn tryCaptureMaintenance(svc: anytype, request: api_operation.RequestContext) !api_operation.GroupWorkToken {
+    try request.ensureActive();
+    // The control round also drives replication in embedded deployments.
+    // Never wait behind a proposal that may itself depend on this round.
+    if (!svc.runtime_mutex.tryLock()) return error.NotLeader;
+    defer svc.unlockRuntime();
+    return (try captureCatalogAssignmentLocked(svc)) orelse error.NotLeader;
+}
 
-    owner: ?api_operation.GroupWorkToken = null,
-
-    fn run(self: *CanceledNativeRestoreCleanup, svc: anytype) void {
-        if (svc.internal_service_secret == null or svc.internal_service_issuer == null or !self.lane.tryLock()) return;
-        defer self.lane.unlock(std.Options.debug_io);
-        if (platform_time.monotonicNs() < self.next_scan_ns or !svc.runtime_mutex.tryLock()) return;
-        const captured = captureCatalogAssignmentLocked(svc) catch |err| {
-            svc.unlockRuntime();
-            std.log.warn("canceled restore cleanup authority unavailable err={s}", .{@errorName(err)});
-            return;
-        };
-        svc.unlockRuntime();
-        const assignment = captured orelse return;
-        self.runAssigned(svc, .{ .metadata_work = assignment });
-    }
-
-    /// One scheduler owns the cursor. Select work locally, then re-read
-    /// the durable intent under the original assignment before draining.
-    pub fn runAssigned(self: *CanceledNativeRestoreCleanup, svc: anytype, request: api_operation.RequestContext) void {
-        const assignment = request.metadata_work orelse return;
-        if (!std.meta.eql(self.owner, @as(?api_operation.GroupWorkToken, assignment))) {
-            self.after = null;
-            self.next_scan_ns = 0;
-            self.owner = assignment;
-        }
-        const now = platform_time.monotonicNs();
-        if (now < self.next_scan_ns) return;
-        self.next_scan_ns = now +| std.time.ns_per_s;
-        const store = svc.projectedStore() orelse return;
-        const candidate = store.nextCanceledRestoreWork(svc.alloc, svc.metadata_group_id, self.after) catch |err| {
-            std.log.warn("canceled restore cleanup scan failed: {s}", .{@errorName(err)});
-            return;
-        };
-        const work = candidate orelse {
-            self.after = null;
-            return;
-        };
-        // Advance the cursor even when a reserved voter is down so pending
-        // ranges elsewhere in the repository can finish.
-        self.after = work.cursor;
-        var context = request;
-        context.deadline_ns = @min(request.deadline_ns orelse std.math.maxInt(u64), now +| 2 * std.time.ns_per_s);
-        context.setting_admin = true;
-        context.principal = .{ .kind = .internal, .subject = "canceled-native-restore-cleanup" };
-        const bytes = advanceNativeCanceledRestoreRange(svc, svc.alloc, context, work.data_group) catch |err| switch (err) {
-            error.NotLeader,
-            error.Canceled,
-            error.Cancelled,
-            error.DeadlineExceeded,
-            error.MetadataMutationOutcomeUnknown,
-            error.MetadataUnavailable,
-            error.ReadUnavailable,
-            error.StorageOwnerAdmissionPending,
-            error.StoreRootEnrollmentChanged,
-            error.CatalogGenerationChanged,
-            => return,
-            else => {
-                std.log.warn("canceled restore cleanup deferred group={d} err={s}", .{ work.data_group, @errorName(err) });
-                return;
-            },
-        };
-        defer svc.alloc.free(bytes);
-        const Status = struct { pending_store_ids: []const u64 };
-        const result = std.json.parseFromSlice(?Status, svc.alloc, bytes, .{ .ignore_unknown_fields = true }) catch return;
-        defer result.deinit();
-        if (result.value) |state| {
-            if (state.pending_store_ids.len == 0) self.next_scan_ns = 0;
-        }
-    }
-};
-
-const ChangefeedExpiry = struct {
-    const feed = @import("changefeed_control.zig");
-
-    lane: std.Io.Mutex = .init,
-    next_scan_ns: u64 = 0,
-    after: ?feed.Id = null,
-
-    fn run(self: *ChangefeedExpiry, svc: anytype) void {
-        if (!self.lane.tryLock()) return;
-        defer self.lane.unlock(std.Options.debug_io);
-        const monotonic = platform_time.monotonicNs();
-        if (monotonic < self.next_scan_ns) return;
-        self.next_scan_ns = monotonic +| std.time.ns_per_s;
-        if (!svc.runtime_mutex.tryLock()) return;
-        const captured = captureCatalogAssignmentLocked(svc) catch |err| {
-            svc.unlockRuntime();
-            std.log.warn("changefeed expiry authority unavailable: {s}", .{@errorName(err)});
-            return;
-        };
-        svc.unlockRuntime();
-        const owner = captured orelse {
-            self.after = null;
-            return;
-        };
-        const store = svc.projectedStore() orelse return;
-        const now = platform_time.realtimeNs() / std.time.ns_per_s;
-        if (now == 0) return;
-        const page_result = store.scanChangefeedMaintenance(svc.alloc, svc.metadata_group_id, now, self.after) catch |err| {
-            std.log.warn("changefeed expiry scan failed: {s}", .{@errorName(err)});
-            return;
-        };
-        const request: api_operation.RequestContext = .{
-            .deadline_ns = monotonic +| std.time.ns_per_s / 4,
-            .metadata_work = owner,
-            .principal = .{ .kind = .internal, .subject = "changefeed-maintenance" },
-        };
-        for (page_result.items()) |id| {
-            feed.expireOnService(svc, store, svc.alloc, id, now, request) catch |err| switch (err) {
-                error.ChangefeedConflict => continue,
-                error.NotLeader, error.DeadlineExceeded, error.MetadataMutationOutcomeUnknown => return,
-                else => std.log.warn("changefeed expiry failed: {s}", .{@errorName(err)}),
-            };
-        }
-        self.after = page_result.next;
-    }
-};
+fn tickCatalogControl(svc: anytype) void {
+    const secret = svc.internal_service_secret orelse "";
+    const issuer = svc.internal_service_issuer orelse "";
+    const host = catalog_maintenance.Host(@TypeOf(svc.*)){
+        .ptr = svc,
+        .io = std.Options.debug_io,
+        .transport = secret.len != 0 and issuer.len != 0,
+    };
+    svc.catalog_control.tick(host);
+}
 
 fn finalizeOneNativeSchemaMigration(service: anytype) !void {
     const term = service.localMetadataLeadershipTerm() orelse return;
@@ -8970,8 +8868,7 @@ pub const MetadataService = struct {
     cdc_job_owner_id: u64 = 0,
     reconcile_lease: metadata_reconcile_lease.State,
     relation_reconciliation_worker: relation_worker.Worker = .{},
-    canceled_native_restore_cleanup: CanceledNativeRestoreCleanup = .{},
-    changefeed_expiry: ChangefeedExpiry = .{},
+    catalog_control: catalog_maintenance.Control = .{},
     relation_publication_preparation: RelationPublicationPreparation = .{},
     // Coordinate proposal progress across in-process callers just as the HTTP
     // service does: one waiter drives Raft while the others sleep on a
@@ -9232,6 +9129,10 @@ pub const MetadataService = struct {
     ) !metadata_api.CatalogRoutingChangeResult {
         try self.ensureLifecycleListenerRegistered();
         return waitForCatalogRoutingChangeImpl(self, &self.lifecycle_signal, observed_token, deadline_ns, confirm_absence);
+    }
+
+    pub fn tryAcquireCatalogWork(self: *MetadataService, request: api_operation.RequestContext) !api_operation.GroupWorkToken {
+        return tryCaptureMaintenance(self, request);
     }
 
     pub fn requestLifecycleReconcile(self: *MetadataService) void {
@@ -10138,7 +10039,7 @@ pub const MetadataService = struct {
         return @import("source_control.zig").mutateOnService(self, a, write, request);
     }
 
-    pub fn proposeChangefeedControl(self: *MetadataService, a: std.mem.Allocator, state: ChangefeedExpiry.feed.State, mutation: ChangefeedExpiry.feed.Mutation, command: []const u8, request: api_operation.RequestContext) !MetadataProposalReceipt {
+    pub fn proposeChangefeedControl(self: *MetadataService, a: std.mem.Allocator, state: changefeed_maintenance.State, mutation: changefeed_maintenance.Mutation, command: []const u8, request: api_operation.RequestContext) !MetadataProposalReceipt {
         _ = a;
         _ = state;
         _ = mutation;
@@ -10484,8 +10385,7 @@ pub const MetadataService = struct {
         if (!try self.ensureMetadataIncarnation()) return;
         try runRelationReconciliationRound(self);
         try runResolverNamespaceRound(self);
-        self.canceled_native_restore_cleanup.run(self);
-        self.changefeed_expiry.run(self);
+        tickCatalogControl(self);
         if (!self.observe_local_replica_root) return;
         const backfill_markers = try self.refreshStoreStatusBackfillMarkersForRound();
         if ((self.store_status_ticks >= 40 or backfill_markers.len > 0) and shouldRefreshLocalStoreStatus(self, backfill_markers)) {
@@ -10524,8 +10424,7 @@ pub const MetadataService = struct {
         if (!try self.ensureMetadataIncarnation()) return;
         try runRelationReconciliationRound(self);
         try runResolverNamespaceRound(self);
-        self.canceled_native_restore_cleanup.run(self);
-        self.changefeed_expiry.run(self);
+        tickCatalogControl(self);
         if (!self.observe_local_replica_root) return;
 
         const backfill_markers = try self.refreshStoreStatusBackfillMarkersForLifecycleRound();
@@ -11820,8 +11719,7 @@ pub const MetadataHttpService = struct {
     cdc_job_owner_id: u64 = 0,
     reconcile_lease: metadata_reconcile_lease.State,
     relation_reconciliation_worker: relation_worker.Worker = .{},
-    canceled_native_restore_cleanup: CanceledNativeRestoreCleanup = .{},
-    changefeed_expiry: ChangefeedExpiry = .{},
+    catalog_control: catalog_maintenance.Control = .{},
     relation_publication_preparation: RelationPublicationPreparation = .{},
     runtime_mutex: std.Io.Mutex = .init,
     catalog_mutation_mutex: std.Io.RwLock = .init,
@@ -12051,6 +11949,10 @@ pub const MetadataHttpService = struct {
     ) !metadata_api.CatalogRoutingChangeResult {
         try self.ensureLifecycleListenerRegistered();
         return waitForCatalogRoutingChangeImpl(self, &self.lifecycle_signal, observed_token, deadline_ns, confirm_absence);
+    }
+
+    pub fn tryAcquireCatalogWork(self: *MetadataHttpService, request: api_operation.RequestContext) !api_operation.GroupWorkToken {
+        return tryCaptureMaintenance(self, request);
     }
 
     pub fn requestLifecycleReconcile(self: *MetadataHttpService) void {
@@ -13558,7 +13460,7 @@ pub const MetadataHttpService = struct {
         try syncRestoreProgressBatch(self, sync);
     }
 
-    pub fn proposeChangefeedControl(self: *MetadataHttpService, a: std.mem.Allocator, state: ChangefeedExpiry.feed.State, mutation: ChangefeedExpiry.feed.Mutation, command: []const u8, request: api_operation.RequestContext) !MetadataProposalReceipt {
+    pub fn proposeChangefeedControl(self: *MetadataHttpService, a: std.mem.Allocator, state: changefeed_maintenance.State, mutation: changefeed_maintenance.Mutation, command: []const u8, request: api_operation.RequestContext) !MetadataProposalReceipt {
         var context = request;
         // A data worker's quota report is a hint. A leader transfer, grant
         // release or route replacement may have invalidated the observation.
@@ -14915,8 +14817,7 @@ pub const MetadataHttpService = struct {
         if (raft_diagnostics_snapshot.last_runtime_round) |round| logMetadataRaftRoundDiagnostics(round);
         try runRelationReconciliationRound(self);
         try runResolverNamespaceRound(self);
-        self.canceled_native_restore_cleanup.run(self);
-        self.changefeed_expiry.run(self);
+        tickCatalogControl(self);
         if (skip_local_replica_root or !self.observe_local_replica_root) return;
 
         phase_start_ns = platform_time.monotonicNs();
@@ -15022,8 +14923,7 @@ pub const MetadataHttpService = struct {
         self.refreshProbeReady();
         try runRelationReconciliationRound(self);
         try runResolverNamespaceRound(self);
-        self.canceled_native_restore_cleanup.run(self);
-        self.changefeed_expiry.run(self);
+        tickCatalogControl(self);
         if (!self.observe_local_replica_root) return;
 
         var local_transition_inputs = try captureLocalTransitionInputs(self);
@@ -28147,7 +28047,7 @@ test "changefeed control requires its coordinated decoder floor before metadata 
 
 test "changefeed control expiry applies a fenced reset only when the lease is due" {
     const a = std.testing.allocator;
-    const feed = ChangefeedExpiry.feed;
+    const feed = changefeed_maintenance;
     const Client = struct {
         alloc: std.mem.Allocator,
         metadata_group_id: u64 = 1,

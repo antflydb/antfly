@@ -730,6 +730,15 @@ pub const Coordinator = struct {
             slot.* = null;
         };
     }
+    /// Invalidate discovery and resident jobs when the scheduling lease
+    /// changes, including a handoff that is first noticed during an RPC.
+    pub fn clearAssignment(self: *Coordinator, io: std.Io) void {
+        self.lane.lockUncancelable(io);
+        defer self.lane.unlock(io);
+        self.cancel();
+        self.authority = null;
+    }
+
     fn cancel(self: *Coordinator) void {
         for (&self.jobs) |*slot| if (slot.*) |job| {
             job.canceled.store(true, .release);
@@ -739,6 +748,8 @@ pub const Coordinator = struct {
             }
         };
         self.after_table = 0;
+        self.prefer_discovery = true;
+        self.discover_at_ns = 0;
     }
 
     /// Lease one quantum under the pool lane, execute outside it, then release.
