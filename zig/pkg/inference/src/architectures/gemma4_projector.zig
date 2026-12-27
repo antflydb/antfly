@@ -10014,11 +10014,16 @@ fn loadProjectorLinearWeight(
                     const use_projector_weight = compute.gemma4.e4b_sm89_qualified or compute.gemma4.projector_precision != .standard or compute.gemma4.projector_lossless_f16;
                     if (use_projector_weight and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_PROJECTOR_COMPACT", true))
                         return compute.uploadProjectorWeight(&loaded.tensor);
-                    // The resident A4B tower's linears take the vendor GEMM on the
-                    // stored 16-bit weights instead of a widened F32 copy.
-                    if (std.mem.startsWith(u8, name, "v.blk.") and platform.env.getenvBoolDefault(
+                    // The tower's linears take the vendor GEMM on the stored
+                    // 16-bit weights instead of a widened F32 copy: the resident
+                    // A4B tower's, and every tower stored as BF16 (a BF16 GEMM
+                    // reads the weight as stored; widening it bought only an F32
+                    // input, at twice the weight bytes; DiffusionGemma's invoice
+                    // projection 737 to 578 ms on the GB10).
+                    // (The source tower, `compact`, keeps its own matrices.)
+                    if (!compact and std.mem.startsWith(u8, name, "v.blk.") and platform.env.getenvBoolDefault(
                         "ANTFLY_INFERENCE_CUDA_GEMMA4_VISION_COMPACT_WEIGHTS",
-                        @import("../ops/cuda/families/gemma4/compute.zig").residentA4bHd72VisionDefaults(compute),
+                        @import("../ops/cuda/families/gemma4/compute.zig").residentA4bHd72VisionDefaults(compute) or loaded.tensor.dtype == .bf16,
                     )) {
                         const kept = try compute.uploadProjectorWeight(&loaded.tensor);
                         @import("../ops/cuda/cuda_compute.zig").tensorFromCt(kept).gemma4_projector_weight = false;
