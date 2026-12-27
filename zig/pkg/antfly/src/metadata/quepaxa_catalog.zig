@@ -581,8 +581,59 @@ pub fn Group(comptime Peer: type) type {
             try self.applyObservedAfterInContext(cut, command, request);
         }
 
-        pub fn reconcileInitialPlacements(self: *Self, previous: ?u64, backend: @import("initial_placement.zig").Backend) !?u64 {
-            return @import("quepaxa_initial_placement.zig").run(self, previous, backend, self.tenant_profile, applyObservedAfter);
+        /// Observe the assignment and the work in the same applied read.
+        /// A handoff, including a handback to this voter, changes the prefix.
+        /// Every effect below is conditional on that exact prefix.
+        fn captureAssignedCut(self: *Self, request: RequestContext, capture: anytype) !ReadCut {
+            try request.ensureActive();
+            const scheduled = request.metadata_work orelse return error.NotLeader;
+            const Capture = struct {
+                ownership: Ownership,
+                expected: jobs.WorkToken,
+                work: @TypeOf(capture),
+
+                pub fn open(observation: *@This(), index: u64) !void {
+                    try observation.ownership.open(index);
+                    const actual = try observation.ownership.group.requireWork(observation.ownership);
+                    if (!std.meta.eql(observation.expected, actual)) return error.NotLeader;
+                    try observation.work.open(index);
+                }
+            };
+            var combined = Capture{ .ownership = .{ .group = self }, .expected = scheduled, .work = capture };
+            const cut = try self.captureReadCut(&combined);
+            try request.ensureActive();
+            return cut;
+        }
+
+        pub fn reconcileInitialPlacements(self: *Self, previous: ?u64, backend: placement.Backend, request: RequestContext) !?u64 {
+            const Driver = struct {
+                group: *Self,
+                peer: *Peer,
+                store: *storage.ApplyStore,
+                allow_five_voter_shards: bool,
+                context: RequestContext,
+
+                pub fn captureReadCut(driver: *@This(), capture: anytype) !ReadCut {
+                    return driver.group.captureAssignedCut(driver.context, capture);
+                }
+
+                pub fn enrollRaftRestorePlacementAt(driver: *@This(), cut: ReadCut) !bool {
+                    try driver.context.ensureActive();
+                    return driver.group.enrollRaftRestorePlacementAt(cut);
+                }
+
+                fn publish(driver: *@This(), cut: ReadCut, command: storage.TransitionCommand) !void {
+                    return driver.group.applyObservedAfterInContext(cut, command, driver.context);
+                }
+            };
+            var driver = Driver{
+                .group = self,
+                .peer = self.peer,
+                .store = self.store,
+                .allow_five_voter_shards = self.allow_five_voter_shards,
+                .context = request,
+            };
+            return @import("quepaxa_initial_placement.zig").run(&driver, previous, backend, self.tenant_profile, Driver.publish);
         }
 
         // Check only newly admitted roots. A repair may retain a healthy
@@ -803,9 +854,9 @@ pub fn Group(comptime Peer: type) type {
             return true;
         }
 
-        /// One bounded reconciliation round. Multiple voters may compute a
-        /// plan, and only a proposal at the observed committed prefix can win.
-        pub fn reconcileRelations(self: *Self, prefer_gc: *bool, now_ns: u64) !enum { idle, scanning, advanced } {
+        /// Advance one durable cursor. The scheduler retains the original
+        /// token across the burst, even when another voter takes over.
+        pub fn reconcileRelations(self: *Self, prefer_gc: *bool, now_ns: u64, request: RequestContext) !@import("relation_reconciliation_worker.zig").Progress {
             const worker = @import("relation_reconciliation_worker.zig");
             const Capture = struct {
                 store: *storage.ApplyStore,
@@ -819,9 +870,8 @@ pub fn Group(comptime Peer: type) type {
                 }
             };
             const group = self.peer.log.config.group;
-            try self.store.expireRelationPublicationProofs(now_ns);
             var capture: Capture = .{ .store = self.store, .group = group };
-            const cut = try self.captureReadCut(&capture);
+            const cut = try self.captureAssignedCut(request, &capture);
             const current = capture.activation;
             if (current) |activation| if (catalogDecoderVersion(activation.version) == null)
                 return error.TableTopologyProtocolUpgradeRequired;
@@ -830,7 +880,7 @@ pub fn Group(comptime Peer: type) type {
             if (current == null or !current.?.satisfies(required)) {
                 const bytes = try std.json.Stringify.valueAlloc(a, required, .{});
                 defer a.free(bytes);
-                try self.applyObservedAfter(cut, .{ .activate_topology_protocol = bytes });
+                try self.applyObservedAfterInContext(cut, .{ .activate_topology_protocol = bytes }, request);
                 return .advanced;
             }
             const command = switch (try worker.plan(self.store, capture.work, group, required, prefer_gc.*, now_ns)) {
@@ -840,7 +890,7 @@ pub fn Group(comptime Peer: type) type {
             };
             const bytes = try command.encodeAlloc(a);
             defer a.free(bytes);
-            try self.applyObservedAfter(cut, .{ .apply_relation_reconciliation = bytes });
+            try self.applyObservedAfterInContext(cut, .{ .apply_relation_reconciliation = bytes }, request);
             prefer_gc.* = command != .garbage;
             return .advanced;
         }
@@ -1115,6 +1165,8 @@ pub fn Group(comptime Peer: type) type {
                 .remove_job_state_if_matches => |mutation| if (reservedJobAuthorityKey(mutation.key)) return error.ReservedCatalogOwner,
                 .apply_schema_validation => |bytes| if (!owns_work and
                     try @import("schema_validation/ledger.zig").requiresCoordinatorAuthority(self.peer.alloc, bytes)) return error.NotLeader,
+                .apply_initial_placements,
+                .apply_relation_reconciliation,
                 .create_restore_job,
                 .upsert_restore_job,
                 .create_restore_job_with_staging,
@@ -1503,6 +1555,9 @@ pub fn Group(comptime Peer: type) type {
         pub fn proposeJournaledAfterObserved(self: *Self, cut: ReadCut, command: storage.TransitionCommand, submitted: ?*bool) !CommittedReceipt {
             try self.requireReadCut(cut, .current);
             if (command == .apply_transaction_sessions) return error.NotLeader;
+            // Journaled proposals have a request identity but no worker
+            // assignment. Enforce the same admission rules before sending.
+            try self.validateUserProposal(cut.index, command, false);
             const encoded = try self.encodeProposalAt(cut.index, command);
             defer self.peer.alloc.free(encoded);
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };

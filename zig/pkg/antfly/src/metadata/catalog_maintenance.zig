@@ -40,6 +40,7 @@ pub const Lane = enum {
     sql,
     provisioning,
     pressure,
+    reconciliation,
     certification,
     publication,
     subscriptions,
@@ -58,9 +59,13 @@ pub const Lane = enum {
         return true;
     }
 
+    fn needsPrefix(self: Lane) bool {
+        return self == .certification or self == .reconciliation;
+    }
+
     fn needsApi(self: Lane) bool {
         return switch (self) {
-            .control, .sql, .provisioning, .pressure, .certification => false,
+            .control, .sql, .provisioning, .pressure, .reconciliation, .certification => false,
             .publication, .subscriptions, .backups => true,
         };
     }
@@ -73,6 +78,8 @@ pub const Workflow = enum {
     abandoned_namespace,
     scope_retirement,
     managed_enrollment,
+    relation_catalog,
+    initial_placement,
     prepared_source,
     publication_decoders,
     resolver_namespace,
@@ -99,6 +106,8 @@ pub const Workflow = enum {
             .logical_publication => .{ .lane = .publication, .timeout_ms = 5000 },
             .subscription_apply => .{ .lane = .subscriptions, .timeout_ms = 5000, .interval_ms = 1000 },
             .backup_cohort => .{ .lane = .backups, .timeout_ms = 5000, .interval_ms = 1000 },
+            .relation_catalog => .{ .lane = .reconciliation, .timeout_ms = 2000 },
+            .initial_placement => .{ .lane = .reconciliation, .timeout_ms = 2000, .interval_ms = 1000 },
             .prepared_source => .{ .lane = .certification, .timeout_ms = 1000, .interval_ms = 2000, .requires_transport = true },
             .publication_decoders => .{ .lane = .certification, .timeout_ms = 1000, .interval_ms = 5000 },
             .resolver_namespace, .schema_migration => .{ .lane = .certification, .timeout_ms = 2000, .interval_ms = 1000 },
@@ -118,7 +127,7 @@ pub const Workflow = enum {
             },
             .changefeed_expiry, .changefeed_pressure => request.principal = .{ .kind = .internal, .subject = "changefeed-maintenance" },
             .managed_enrollment, .sql_notifications, .logical_publication, .subscription_apply, .backup_cohort => request.setting_admin = true,
-            .prepared_source, .publication_decoders, .resolver_namespace, .schema_migration => {
+            .relation_catalog, .initial_placement, .prepared_source, .publication_decoders, .resolver_namespace, .schema_migration => {
                 request.principal = .{ .kind = .internal, .subject = "catalog-recovery" };
             },
             .abandoned_namespace, .scope_retirement => {
@@ -140,7 +149,11 @@ pub const Workflow = enum {
             error.LogicalCaptureControlChanged, error.LogicalCaptureControlMissing, error.GroupLeaderUnavailable, error.TableNotFound, error.ExternalTransactionDecisionChanged, error.QuorumUnavailable, error.PrefixChanged => return true,
             else => {},
         };
-        if (self.policy().lane == .certification) switch (err) {
+        if (self.policy().lane == .reconciliation) switch (err) {
+            error.CatalogPublicationProofPending, error.ApplyBudgetExhausted, error.ResourceTemporarilyUnavailable, error.ApplicationDecoderUnavailable => return true,
+            else => {},
+        };
+        if (self.policy().lane.needsPrefix()) switch (err) {
             error.PrefixChanged, error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted => return true,
             else => {},
         };
@@ -209,11 +222,55 @@ pub const SqlState = struct {
 /// A log-based catalog advances these projections in its normal control,
 /// replication-source and reconciliation rounds. Only one driver may do so.
 pub const PrefixRecovery = struct {
+    relations: *const fn (*anyopaque, *bool, Context) anyerror!@import("relation_reconciliation_worker.zig").Progress,
+    placement: *const fn (*anyopaque, ?u64, Context) anyerror!?u64,
     prepare_source: *const fn (*anyopaque, Token, *u96, Context) anyerror!void,
     activate_decoders: *const fn (*anyopaque, Token, Context) anyerror!void,
     resolver_page: *const fn (*anyopaque, Token, Context) anyerror!bool,
     finalize_migration: *const fn (*anyopaque, Token, Context) anyerror!void,
 };
+
+pub const ReconciliationState = struct {
+    prefer_gc: bool = false,
+    next_relation_ns: u64 = 0,
+    placement_cursor: ?u64 = null,
+
+    fn run(self: *ReconciliationState, comptime job: Workflow, ptr: *anyopaque, prefix: PrefixRecovery, request: Context) !void {
+        switch (job) {
+            .relation_catalog => {
+                if (platform_time.monotonicNs() < self.next_relation_ns) return;
+                // Bound a run of immediate successors by one assignment, one
+                // deadline and a page budget. Leave time for placement.
+                for (0..8) |_| {
+                    try request.ensureActive();
+                    switch (try prefix.relations(ptr, &self.prefer_gc, request)) {
+                        .advanced => continue,
+                        .scanning => break,
+                        .idle => {
+                            self.next_relation_ns = platform_time.monotonicNs() +| std.time.ns_per_s;
+                            break;
+                        },
+                    }
+                }
+            },
+            .initial_placement => {
+                const previous = self.placement_cursor;
+                self.placement_cursor = null;
+                self.placement_cursor = try prefix.placement(ptr, previous, request);
+            },
+            else => unreachable,
+        }
+    }
+};
+
+/// A failed WAL can be recovered by the mounted checkpoint worker. Reports
+/// and peer catch-up must stay available while that recovery is in progress.
+pub fn deferStorageFailure(err: anyerror) bool {
+    return switch (err) {
+        error.NoSpaceLeft, error.DiskQuota, error.RecoveryRequired, error.ApplicationRecoveryRequired => true,
+        else => false,
+    };
+}
 
 pub const CertificationState = struct { source_after: u96 = 0 };
 
@@ -224,6 +281,7 @@ fn State(comptime lane: Lane) type {
         .provisioning => Sweep,
         .pressure => @import("catalog_pressure.zig").Scan,
         .publication, .subscriptions, .backups => struct {},
+        .reconciliation => ReconciliationState,
         .certification => CertificationState,
     };
 }
@@ -280,6 +338,7 @@ pub fn Host(comptime Session: type) type {
         io: std.Io,
         transport: bool,
         prefix: ?PrefixRecovery = null,
+        failure: ?*std.atomic.Value(u16) = null,
         recovery: ?hosted.Driver = null,
         stop: ?*Stop = null,
 
@@ -330,6 +389,15 @@ pub fn Host(comptime Session: type) type {
                 .logical_publication, .subscription_apply, .backup_cohort => {
                     const driver = self.recovery orelse return error.MissingCatalogRecovery;
                     try driver.run(driver.ptr, .{ .kind = @field(hosted.Kind, @tagName(job)), .context = request });
+                },
+                .relation_catalog, .initial_placement => {
+                    const prefix = self.prefix orelse return error.MissingCatalogRecovery;
+                    progress.run(job, self.ptr, prefix, request) catch |err| {
+                        if (!job.deferred(err) and !deferStorageFailure(err)) {
+                            if (self.failure) |failure| _ = failure.cmpxchgStrong(0, @intFromError(err), .acq_rel, .acquire);
+                        }
+                        return err;
+                    };
                 },
                 .prepared_source, .publication_decoders, .resolver_namespace, .schema_migration => {
                     const prefix = self.prefix orelse return error.MissingCatalogRecovery;
@@ -509,6 +577,7 @@ pub fn Background(comptime Driver: type) type {
         publication: Queue(.publication) = .{},
         subscriptions: Queue(.subscriptions) = .{},
         backups: Queue(.backups) = .{},
+        reconciliation: Queue(.reconciliation) = .{},
         certification: Queue(.certification) = .{},
 
         fn Queue(comptime lane: Lane) type {
@@ -519,7 +588,7 @@ pub fn Background(comptime Driver: type) type {
                 fn submit(self: *@This(), driver: Driver, jobs: anytype, owner_id: u64, admission: *Admission) !void {
                     if ((comptime lane.needsTransport()) and !driver.transport) return;
                     if (lane.needsApi() and driver.recovery == null) return;
-                    if (lane == .certification and driver.prefix == null) return;
+                    if (lane.needsPrefix() and driver.prefix == null) return;
                     if (!try self.scheduled.reserve(driver, admission)) return;
                     errdefer self.scheduled.finish();
                     self.driver = driver;
@@ -566,6 +635,91 @@ pub fn scheduleSessions(api: anytype) void {
         if (!@import("authority.zig").isRetryableError(err) and err != error.Canceled and err != error.Cancelled)
             std.log.warn("catalog session maintenance deferred err={s}", .{@errorName(err)});
     };
+}
+
+test "catalog maintenance bounds reconciliation, yields to placement and clears cursors on handback" {
+    const Fixture = struct {
+        transport: bool = true,
+        stopping: Stop = .init(false),
+        relations_seen: usize = 0,
+        placements_seen: usize = 0,
+        cut: ?u64 = null,
+        generation: u64 = 0,
+        reject: bool = false,
+        cancel_at: ?usize = null,
+
+        pub fn execute(self: *@This(), comptime job: Workflow, state: *ReconciliationState, owner: Token) !void {
+            const request = job.context(owner, .fromAtomic(&self.stopping));
+            try request.ensureActive();
+            try state.run(job, self, .{
+                .relations = relations,
+                .placement = placement,
+                .prepare_source = noSource,
+                .activate_decoders = noActivation,
+                .resolver_page = noPage,
+                .finalize_migration = noActivation,
+            }, request);
+        }
+
+        fn relations(raw: *anyopaque, prefer_gc: *bool, request: Context) !@import("relation_reconciliation_worker.zig").Progress {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.relations_seen += 1;
+            self.generation = request.metadata_work.?.generation;
+            if (self.cancel_at == self.relations_seen) self.stopping.store(true, .release);
+            if (self.reject) return error.PrefixChanged;
+            prefer_gc.* = true;
+            return .advanced;
+        }
+
+        fn placement(raw: *anyopaque, cursor: ?u64, request: Context) !?u64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.placements_seen += 1;
+            self.cut = cursor;
+            if (request.metadata_work.?.generation != self.generation) return error.NotLeader;
+            return self.generation;
+        }
+
+        fn noSource(_: *anyopaque, _: Token, _: *u96, _: Context) !void {
+            return error.UnexpectedWorkflow;
+        }
+
+        fn noActivation(_: *anyopaque, _: Token, _: Context) !void {
+            return error.UnexpectedWorkflow;
+        }
+
+        fn noPage(_: *anyopaque, _: Token, _: Context) !bool {
+            return error.UnexpectedWorkflow;
+        }
+    };
+    var fixture: Fixture = .{};
+    var cycle: Cycle(.reconciliation) = .{};
+    var assignment = Token{ .engine = .quepaxa, .group = 2, .node = 5, .generation = 1, .incarnation = @splat(7) };
+    cycle.run(&fixture, assignment);
+    try std.testing.expectEqual(8, fixture.relations_seen);
+    try std.testing.expectEqual(1, fixture.placements_seen);
+    try std.testing.expectEqual(assignment.generation, cycle.progress.placement_cursor.?);
+    try std.testing.expect(cycle.progress.prefer_gc);
+
+    // The same owner can see a competing proposal before placing its page.
+    // Resume from its cut, with no blind resubmission of the first command.
+    cycle.next_ns = @splat(0);
+    fixture.reject = true;
+    cycle.run(&fixture, assignment);
+    try std.testing.expectEqual(9, fixture.relations_seen);
+    try std.testing.expectEqual(assignment.generation, fixture.cut.?);
+    assignment.generation += 2;
+    cycle.run(&fixture, assignment);
+    try std.testing.expectEqual(3, fixture.placements_seen);
+    try std.testing.expect(fixture.cut == null);
+    try std.testing.expect(!cycle.progress.prefer_gc);
+    try std.testing.expectEqual(assignment.generation, cycle.progress.placement_cursor.?);
+
+    fixture.reject = false;
+    fixture.cancel_at = fixture.relations_seen + 1;
+    cycle.next_ns = @splat(0);
+    cycle.run(&fixture, assignment);
+    try std.testing.expectEqual(fixture.cancel_at.?, fixture.relations_seen);
+    try std.testing.expectEqual(3, fixture.placements_seen);
 }
 
 test "catalog maintenance schedules every applicable workflow under its initial assignment" {
@@ -658,21 +812,21 @@ test "catalog maintenance schedules every applicable workflow under its initial 
         fixture.transient = true;
         inline for (@typeInfo(Lane).@"enum".field_names) |name| {
             const lane = @field(Lane, name);
-            if (lane != .certification or certifies) try fixture.exercise(lane);
+            if (!lane.needsPrefix() or certifies) try fixture.exercise(lane);
         }
         inline for (@typeInfo(Workflow).@"enum".field_names, 0..) |name, i| {
             const job = @field(Workflow, name);
-            try std.testing.expectEqual(@as(u8, if (!certifies and job.policy().lane == .certification) 0 else 1), fixture.calls[i]);
+            try std.testing.expectEqual(@as(u8, if (!certifies and job.policy().lane.needsPrefix()) 0 else 1), fixture.calls[i]);
         }
         fixture.transient = false;
         fixture.transport = false;
         inline for (@typeInfo(Lane).@"enum".field_names) |name| {
             const lane = @field(Lane, name);
-            if (lane != .certification or certifies) try fixture.exercise(lane);
+            if (!lane.needsPrefix() or certifies) try fixture.exercise(lane);
         }
         inline for (@typeInfo(Workflow).@"enum".field_names, 0..) |name, i| {
             const job = @field(Workflow, name);
-            try std.testing.expectEqual(@as(u8, if (!certifies and job.policy().lane == .certification) 0 else if (job.policy().requires_transport) 1 else 2), fixture.calls[i]);
+            try std.testing.expectEqual(@as(u8, if (!certifies and job.policy().lane.needsPrefix()) 0 else if (job.policy().requires_transport) 1 else 2), fixture.calls[i]);
         }
         fixture.transport = true;
         fixture.calls = @splat(0);
@@ -722,7 +876,12 @@ test "catalog maintenance schedules every applicable workflow under its initial 
         try std.testing.expectEqual(@as(usize, 3), fixture.captures);
         tasks.tick(&fixture, &jobs, 9, 2 * std.time.ns_per_s);
         try std.testing.expectEqual(@as(usize, 3), fixture.captures);
-        try std.testing.expectEqual(jobs.pending.len - @as(usize, @intFromBool(!certifies)), jobs.submissions);
+        var expected_jobs: usize = 0;
+        inline for (@typeInfo(Lane).@"enum".field_names) |name| {
+            const lane = @field(Lane, name);
+            if (lane != .control and (!lane.needsPrefix() or certifies)) expected_jobs += 1;
+        }
+        try std.testing.expectEqual(expected_jobs, jobs.submissions);
         fixture.current.generation += 2;
         try jobs.drain(true);
         for (fixture.calls) |n| try std.testing.expectEqual(@as(u8, 0), n);
@@ -734,7 +893,7 @@ test "catalog maintenance schedules every applicable workflow under its initial 
         try jobs.drain(true);
         inline for (@typeInfo(Workflow).@"enum".field_names, 0..) |name, i| {
             const job = @field(Workflow, name);
-            try std.testing.expectEqual(@as(u8, if (job.policy().lane == .control or (!certifies and job.policy().lane == .certification)) 0 else 1), fixture.calls[i]);
+            try std.testing.expectEqual(@as(u8, if (job.policy().lane == .control or (!certifies and job.policy().lane.needsPrefix())) 0 else 1), fixture.calls[i]);
         }
         // The API can be absent on a control-only replica. Suppress its
         // work at admission without disturbing SQL or storage maintenance.
@@ -744,7 +903,7 @@ test "catalog maintenance schedules every applicable workflow under its initial 
         inline for (@typeInfo(Lane).@"enum".field_names) |name| {
             const lane = @field(Lane, name);
             if (comptime lane == .control) continue;
-            const expected = !lane.needsApi() and (lane != .certification or certifies);
+            const expected = !lane.needsApi() and (!lane.needsPrefix() or certifies);
             try std.testing.expectEqual(expected, @field(tasks, name).scheduled.busy.load(.acquire));
         }
         try jobs.drain(false);
@@ -754,6 +913,7 @@ test "catalog maintenance schedules every applicable workflow under its initial 
         try std.testing.expect(!tasks.pressure.scheduled.busy.load(.acquire));
         try std.testing.expect(tasks.sql.scheduled.busy.load(.acquire));
         try std.testing.expectEqual(certifies, tasks.certification.scheduled.busy.load(.acquire));
+        try std.testing.expectEqual(certifies, tasks.reconciliation.scheduled.busy.load(.acquire));
         try jobs.drain(false);
     }
 }

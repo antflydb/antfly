@@ -88,6 +88,10 @@ routers, catalog sessions, authentication, the public handler and the
 background runtime. The attached session journal determines whether the
 host can advertise SQL command ownership. The local API, restore validation
 and capability negotiation all use the same restricted source.
+A dedicated PostgreSQL replication spool belongs to the host. The public
+handler and replication source worker borrow the same opened store. Both
+hosts size their HTTP executors for routed index replies and use the host
+transport for SQL peers unless the operator supplies an override.
 
 Both hosts bind scheduling and assignment capture together for catalog
 and restore work. [QuePaxa's hosted mount](quepaxa_hosted_catalog.zig) supplies
@@ -107,12 +111,25 @@ and dependencies. A saturated queue or a lost reply leaves the next pass
 to read durable progress. Control and lease renewal run independently of
 remote provisioning and recovery.
 
+[Relation reconciliation](relation_reconciliation_worker.zig) selects the
+generation to migrate, prepare or publish from a single applied observation.
+Raft drives one nonblocking step during service progress so it can apply its
+own pending receipts. QuePaxa queues a bounded burst and placement scan under
+one assignment. The certified prefix covers both the assignment and the work.
+A transfer, including a return to the original node, invalidates this prefix.
+Every replica expires local publication proofs even without an assignment.
+
 [Changefeed pressure recovery](catalog_pressure.zig) runs on its own queue.
 The assigned catalog worker scans bounded pages. A candidate needs a fresh
 signed observation from the serving data replica before a reset. The same
 deadline and assignment cover the probe and the conditional write. Gateways
 retain the data-side trigger until all configured metadata peers advertise
 the recovery worker. Triggers carry no permission to change a grant.
+
+The [backup cohort client](../api/backup_cohort_catalog.zig) carries the
+checkpoint grant on the conditional write and on the reads used to resolve
+lost replies. The same three operations are available through a remote
+gateway and a colocated API.
 
 The [API recovery driver](../api/catalog_recovery.zig) advances logical
 publication, subscription apply and backup cohorts in separate queues. It
@@ -145,10 +162,11 @@ trigger a repair against the wrong table. An extension that committed before
 observation failed returns a pending result. Dry runs skip observation.
 
 [Placement readiness](catalog_readiness.zig) is shared by lifecycle waits,
-write quorum checks and replication backfill. A routed Raft table requires
-leader evidence. QuePaxa checks fresh data-voter reports against the roster
-and relocation generation. Transition, restore and replay state can block
-both paths. Every range needs a placed quorum for write readiness.
+write quorum checks and replication backfill. Each engine checks fresh
+data-voter reports against the roster and relocation generation. A routed
+Raft table also requires leader evidence. Transition, restore and replay
+state can block both paths. Every range needs a placed quorum for write
+readiness.
 
 After an ambiguous submission, recover the exact outcome from the durable
 journal or report it as unknown. [Restore control](../api/restore_job_control.zig)

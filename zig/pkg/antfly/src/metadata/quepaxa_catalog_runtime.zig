@@ -134,6 +134,7 @@ pub fn Server(comptime voters: usize) type {
         ready: std.atomic.Value(bool) = .init(false),
         stopping: std.atomic.Value(bool) = .init(false),
         wal_recovery_required: std.atomic.Value(bool) = .init(false),
+        maintenance_failure: std.atomic.Value(u16) = .init(0),
         work_coordinator: @import("quepaxa_catalog.zig").WorkCoordinator = .{},
 
         fn enforce(self: *Self, ctx: *httpx.Context, next: *httpx.Next) !httpx.Response {
@@ -253,6 +254,8 @@ pub fn Server(comptime voters: usize) type {
 
         pub fn runtimeFailure(self: *Self) ?anyerror {
             if (self.wal_recovery_required.load(.acquire)) return error.RecoveryRequired;
+            const failure = self.maintenance_failure.load(.acquire);
+            if (failure != 0) return @errorFromInt(failure);
             return self.admin_listener.runtimeFailure() orelse self.peer_listener.listener.runtimeFailure();
         }
 
@@ -405,11 +408,19 @@ pub fn Server(comptime voters: usize) type {
         pub fn runCatalogMaintenance(self: *Self, io: std.Io, jobs: @import("antfly_local_sources").storage_background_runtime.DurableJobLane, owner_id: u64) void {
             var host = catalog_http.maintenanceHost(&self.host.voter.catalog, &self.stopping);
             if (self.application) |app| host.recovery = app.recovery;
+            host.failure = &self.maintenance_failure;
             var control: maintenance.Control = .{};
             var background: maintenance.Background(@TypeOf(host)) = .{};
             defer jobs.closeOwner(owner_id);
             while (!self.stopping.load(.acquire)) {
-                background.tick(host, jobs, owner_id, time.monotonicNs());
+                // All replicas prepare apply proofs. Expiry must continue
+                // without an assignment and while the work queues are full.
+                const now = time.monotonicNs();
+                self.host.voter.catalog.store.expireRelationPublicationProofs(now) catch |err| {
+                    if (!maintenance.deferStorageFailure(err) and err != error.ResourceTemporarilyUnavailable and err != error.Canceled)
+                        _ = self.maintenance_failure.cmpxchgStrong(0, @intFromError(err), .acq_rel, .acquire);
+                };
+                background.tick(host, jobs, owner_id, now);
                 control.tick(host);
                 io.sleep(.fromMilliseconds(500), .awake) catch return;
             }

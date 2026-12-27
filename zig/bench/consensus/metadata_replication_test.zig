@@ -891,10 +891,11 @@ test "QuePaxa HTTP catalog recovers guarded relation changes and index publicati
     } } });
     _ = try first.waitForApplied(indexed);
 
+    const original_worker = try first.claimWork(0);
     const receipt_count = first.peer.log.indexedRequestCount();
     var prefer_gc = false;
     for (0..32) |_| {
-        const result = first.reconcileRelations(&prefer_gc, antfly.platform_time.monotonicNs()) catch |err| switch (err) {
+        const result = first.reconcileRelations(&prefer_gc, antfly.platform_time.monotonicNs(), .{ .metadata_work = original_worker }) catch |err| switch (err) {
             error.CatalogPublicationProofPending, error.ResourceTemporarilyUnavailable => continue,
             else => return err,
         };
@@ -952,7 +953,7 @@ test "QuePaxa HTTP catalog recovers guarded relation changes and index publicati
     const began = try std.json.parseFromSliceLeaky(publication.AdmissionStatus, tmp, began_bytes, .{});
     try std.testing.expect(try began.isAdmitted(admission));
     const credentials: adapter.TestDriver.indexAuth = .{ .secret = "index-worker-fixture-secret-012345", .issuer = "index-worker-fixture" };
-    const original_worker = try first.claimWork(0);
+
     var coordinator: adapter.TestDriver.publicationScheduler = .{};
     defer coordinator.deinit(first.peer.io);
     try std.testing.expect(try adapter.reconcilePublication(&first, original_worker, &coordinator, credentials, null, .none));
@@ -1797,7 +1798,8 @@ test "QuePaxa HTTP private placement requires every catalog voter to decode it" 
     defer store.deinit();
     var mounted = try Catalog.open(&cluster.peers[0], &store, .enroll);
     try mounted.activate();
-    const cut = try mounted.readCut();
+    const assignment = try mounted.claimWork(0);
+    const cut = try mounted.readWorkCut(assignment);
     const placements = try a.alloc(antfly.raft.reconciler.PlacementIntent, fixture.members.len);
     defer a.free(placements);
     for (fixture.members, placements, 1..) |node, *item, replica| {
@@ -1820,7 +1822,13 @@ test "QuePaxa HTTP private placement requires every catalog voter to decode it" 
     }, .{});
     defer a.free(bytes);
     const command: antfly.metadata.TransitionCommand = .{ .apply_initial_placements = bytes };
-    try std.testing.expectError(error.WrongCatalogCut, mounted.propose(1, command));
+    try std.testing.expectError(error.NotLeader, mounted.propose(1, command));
+    try std.testing.expectError(error.NotLeader, mounted.proposeAfter(cut, 1, command));
+    var submitted = false;
+    try std.testing.expectError(error.NotLeader, mounted.proposeJournaledAfterObserved(cut, command, &submitted));
+    try std.testing.expectError(error.NotLeader, mounted.proposeJournaledAfterObserved(cut, .{ .apply_relation_reconciliation = "" }, &submitted));
+    try std.testing.expect(!submitted);
+    try std.testing.expectEqualDeep(cut, try mounted.readCut());
     const Set = struct {
         fn decoder(peer: *fixture.Group, version: u16) void {
             peer.mutex.lockUncancelable(peer.io);
@@ -1829,11 +1837,11 @@ test "QuePaxa HTTP private placement requires every catalog voter to decode it" 
         }
     };
     for (cluster.peers[0..2]) |*peer| Set.decoder(peer, catalog.hidden_placement_decoder_version);
-    try std.testing.expectError(error.ApplicationDecoderUnavailable, mounted.proposeAfter(cut, 1, command));
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, mounted.publishWorkAfter(assignment, cut, 1, command));
     try std.testing.expectEqualDeep(cut, try mounted.readCut());
 
     Set.decoder(&cluster.peers[2], catalog.hidden_placement_decoder_version);
-    const receipt = try mounted.proposeAfter(cut, 1, command);
+    const receipt = try mounted.publishWorkAfter(assignment, cut, 1, command);
     _ = try mounted.waitForApplied(receipt);
     // A decoder quorum grants no placement authority by itself.
     try std.testing.expect((try store.quepaxaPlacementGenesis(a, group, shard)) == null);
@@ -1851,12 +1859,12 @@ test "QuePaxa HTTP private placement requires every catalog voter to decode it" 
     for (cluster.peers[0..2]) |*peer| Set.decoder(peer, decoder);
     const before_enrollment = try mounted.readCut();
     try std.testing.expectError(error.ApplicationDecoderUnavailable, mounted.enrollRaftRestorePlacementAt(before_enrollment));
-    try std.testing.expectError(error.ApplicationDecoderUnavailable, mounted.proposeAfter(before_enrollment, 2, restore_command));
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, mounted.publishWorkAfter(assignment, before_enrollment, 2, restore_command));
 
     Set.decoder(&cluster.peers[2], decoder);
     try std.testing.expect(try mounted.enrollRaftRestorePlacementAt(before_enrollment));
     cluster.stop(2);
-    const applied = try mounted.proposeAfter(try mounted.readCut(), 2, restore_command);
+    const applied = try mounted.publishWorkAfter(assignment, try mounted.readCut(), 2, restore_command);
     _ = try mounted.waitForApplied(applied);
     const intents = try store.listShardPlacementIntents(a, group, shard);
     defer store.freePlacementIntents(a, intents);
@@ -2242,6 +2250,7 @@ test "QuePaxa HTTP catalog reserves hidden split voters and revokes them after r
     const second_path = try std.fmt.allocPrint(temp, ".zig-cache/tmp/{s}/split-catalog-recovered", .{cluster.dir.sub_path});
     var record: metadata.SplitTransitionRecord = undefined;
     var destination: u64 = undefined;
+    var placement_generation: u64 = 0;
     {
         var store = try MetadataStore.init(a, .{ .root_dir = first_path });
         defer store.deinit();
@@ -2265,7 +2274,9 @@ test "QuePaxa HTTP catalog reserves hidden split voters and revokes them after r
                 .live = true,
             } });
         }
-        try std.testing.expectEqual(null, try mounted.reconcileInitialPlacements(null, .quepaxa));
+        const assignment = try mounted.claimWork(0);
+        placement_generation = assignment.generation;
+        try std.testing.expectEqual(null, try mounted.reconcileInitialPlacements(null, .quepaxa, .{ .metadata_work = assignment }));
         try std.testing.expect((try store.quepaxaPlacementGenesis(temp, group, source)) != null);
         for (&cluster.peers) |*peer| Fixture.advertise(peer, metadata.topology_protocol.consensus_proof_version);
         try metadata.quepaxa_catalog_http.adminSource(&mounted).requestSplit(a, "docs", request);
@@ -2290,7 +2301,7 @@ test "QuePaxa HTTP catalog reserves hidden split voters and revokes them after r
         for (cluster.peers[0..2]) |*peer| Fixture.advertise(peer, decoder);
         Fixture.advertise(&cluster.peers[2], decoder - 1);
         const cut = try mounted.readCut();
-        try std.testing.expectError(error.ApplicationDecoderUnavailable, mounted.proposeAfter(cut, @as(u128, cut.index) + 1, .{ .apply_initial_placements = bytes }));
+        try std.testing.expectError(error.ApplicationDecoderUnavailable, mounted.publishWorkAfter(assignment, cut, @as(u128, cut.index) + 1, .{ .apply_initial_placements = bytes }));
         try std.testing.expectEqualDeep(cut, try mounted.readCut());
         try std.testing.expect((try store.quepaxaPlacementGenesis(temp, group, destination)) == null);
 
@@ -2303,9 +2314,9 @@ test "QuePaxa HTTP catalog reserves hidden split voters and revokes them after r
             .placements = destination_intents,
             .split_reservation = stale,
         }, .{});
-        try Fixture.apply(&mounted, .{ .apply_initial_placements = stale_bytes });
+        try mounted.applyObservedWork(assignment, cut, .{ .apply_initial_placements = stale_bytes });
         try std.testing.expect((try store.quepaxaPlacementGenesis(temp, group, destination)) == null);
-        try std.testing.expectEqual(null, try mounted.reconcileInitialPlacements(null, .quepaxa));
+        try std.testing.expectEqual(null, try mounted.reconcileInitialPlacements(null, .quepaxa, .{ .metadata_work = assignment }));
         const placements = try store.listPlacementIntents(temp, group);
         try std.testing.expectEqual(@as(usize, 6), placements.len);
         try Fixture.apply(&mounted, .{ .upsert_range = .{ .group_id = destination, .table_id = table_id, .start_key = "doc:m" } });
@@ -2415,7 +2426,7 @@ test "QuePaxa HTTP catalog reserves hidden split voters and revokes them after r
     };
     var data: Data = .{};
     var worker: metadata.quepaxa_split_reconciliation.Reconciler = .{};
-    const work = try survivor.claimWork(0);
+    const work = try survivor.claimWork(placement_generation);
     try worker.step(&survivor, work, &data);
     try std.testing.expect(!data.observed);
     const rollback = (try recovered.nextActiveSplitTransition(temp, group, 0)).?;
@@ -2635,7 +2646,8 @@ test "QuePaxa HTTP catalog publishes both split ranges only with matching durabl
                 .live = true,
             } });
         }
-        try std.testing.expectEqual(null, try mounted.reconcileInitialPlacements(null, .quepaxa));
+        original_work = try mounted.claimWork(0);
+        try std.testing.expectEqual(null, try mounted.reconcileInitialPlacements(null, .quepaxa, .{ .metadata_work = original_work }));
         const parent = (try store.quepaxaPlacementGenesis(temp, group, source)) orelse return error.MissingSplitSourcePlacement;
         try Fixture.apply(&mounted, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(temp, mounted.topologyActivation(metadata.topology_protocol.sql_binding_pq_version), .{}) });
         try std.testing.expect(!try store.consensusQuorumEnrolled(group, incarnation, parent.value.members));
@@ -2691,7 +2703,7 @@ test "QuePaxa HTTP catalog publishes both split ranges only with matching durabl
         };
         try Fixture.apply(&mounted, .{ .admit_split_transition = .{ .expected_source_epoch = 0, .record = record } });
         data.proof = publication;
-        original_work = try mounted.claimWork(0);
+
         try worker.step(&mounted, original_work, &data);
         try std.testing.expect(data.stage == .prepared);
         try worker.step(&mounted, original_work, &data);
@@ -2703,8 +2715,8 @@ test "QuePaxa HTTP catalog publishes both split ranges only with matching durabl
         try std.testing.expect(data.stage == .started);
         // Activating the proof decoder also schedules the FK directory backfill.
         if ((try store.relationReconciliationWork(group)).foreign_key_backfill != null)
-            try std.testing.expectEqual(null, try mounted.reconcileInitialPlacements(null, .quepaxa));
-        try std.testing.expectEqual(null, try mounted.reconcileInitialPlacements(null, .quepaxa));
+            try std.testing.expectEqual(null, try mounted.reconcileInitialPlacements(null, .quepaxa, .{ .metadata_work = original_work }));
+        try std.testing.expectEqual(null, try mounted.reconcileInitialPlacements(null, .quepaxa, .{ .metadata_work = original_work }));
         const child = (try store.quepaxaPlacementGenesis(temp, group, destination)) orelse return error.MissingSplitDestinationPlacement;
         try std.testing.expectEqualDeep(parent.value.members, child.value.members);
         try worker.step(&mounted, original_work, &data);
@@ -2919,7 +2931,7 @@ test "QuePaxa HTTP catalog publishes a native return through the authenticated c
     }
     const bytes = try std.json.Stringify.valueAlloc(a, .{ .table_id = table_id, .group_id = shard, .placements = initial }, .{});
     defer a.free(bytes);
-    try Fixture.apply(&mounted, .{ .apply_initial_placements = bytes });
+    try mounted.applyObservedWork(try mounted.claimWork(0), null, .{ .apply_initial_placements = bytes });
     const scope_binding: antfly.data.quepaxa_table.Binding = .{ .table = "docs", .table_id = table_id, .metadata_group = group, .metadata_incarnation = incarnation };
     var ready: [3]cutover.readiness.Receipt = undefined;
     const command: cutover.Command = blk: {
@@ -3061,7 +3073,8 @@ test "QuePaxa HTTP catalog preserves successive voter replacements across propos
         };
     }
     const placement_bytes = try std.json.Stringify.valueAlloc(tmp, .{ .table_id = table_id, .group_id = shard, .placements = placement }, .{});
-    try Fixture.apply(&mounted, .{ .apply_initial_placements = placement_bytes });
+    const work = try mounted.claimWork(0);
+    try mounted.applyObservedWork(work, null, .{ .apply_initial_placements = placement_bytes });
     const binding: antfly.data.quepaxa_table.Binding = .{ .table = table_name, .table_id = table_id, .metadata_group = group, .metadata_incarnation = incarnation };
     const plan: metadata.QuePaxaSuccessorPlan = .{
         .metadata_group = group,
@@ -3286,7 +3299,6 @@ test "QuePaxa HTTP catalog preserves successive voter replacements across propos
     const second_selected = try metadata.QuePaxaSuccessorPlan.decode(tmp, second_candidate);
     defer second_selected.deinit();
     try std.testing.expectEqual(try next.digest(), try second_selected.value.digest());
-    const work = try mounted.claimWork(0);
     const canceled_cut = try mounted.readWorkCut(work);
     const candidate_page = try std.json.parseFromSliceLeaky(PlanPage, tmp, try store.quepaxaRepairCandidatePageJson(tmp, group, .{}), .{});
     const repair = candidate_page.plan orelse return error.MissingSuccessorPlan;
@@ -3612,8 +3624,9 @@ test "QuePaxa HTTP online merge catalog mutations require the current worker and
         } });
     }
     const before_placement_receipts = first.peer.log.indexedRequestCount();
-    try std.testing.expectEqual(null, try first.reconcileInitialPlacements(null, .quepaxa));
-    try std.testing.expectEqual(null, try first.reconcileInitialPlacements(null, .quepaxa));
+    const original_work = try first.claimWork(0);
+    try std.testing.expectEqual(null, try first.reconcileInitialPlacements(null, .quepaxa, .{ .metadata_work = original_work }));
+    try std.testing.expectEqual(null, try first.reconcileInitialPlacements(null, .quepaxa, .{ .metadata_work = original_work }));
     try std.testing.expectEqual(before_placement_receipts, first.peer.log.indexedRequestCount());
     const donor = record.donor_group_id;
     try std.testing.expect((try first_store.quepaxaPlacementGenesis(temp, group, donor)) != null);
@@ -3628,7 +3641,7 @@ test "QuePaxa HTTP online merge catalog mutations require the current worker and
     public_request.retained_merge = null;
     try std.testing.expect(!std.mem.eql(u8, "null", try first_store.quepaxaReplicaAdmissionJson(temp, group, public_request)));
     try Fixture.apply(&first, .{ .upsert_merge_transition = record });
-    const original_work = try first.claimWork(0);
+
     const initial = metadata.TransitionCommand{ .admit_online_merge = .{
         .expected_record_digest = try metadata.storage.raft_apply_store.onlineMergeAdmissionDigest(temp, record),
         .work = original_work,
@@ -3954,6 +3967,13 @@ test "QuePaxa HTTP catalog work publication fences a resumed owner after handoff
     try std.testing.expectEqualStrings(queued, try second_jobs.create(tmp, key, running, successor.generation));
     try second_jobs.put(key, running, successor.generation);
     const handback = try first.claimWork(successor.generation);
+    // Publication and planning must reject a queued assignment even
+    // after the same node has regained authority.
+    var relation_gc = false;
+    const handback_cut = try first.readCut();
+    try std.testing.expectError(error.NotLeader, first.reconcileRelations(&relation_gc, 1, .{ .metadata_work = initial }));
+    try std.testing.expectError(error.NotLeader, first.reconcileInitialPlacements(null, .quepaxa, .{ .metadata_work = initial }));
+    try std.testing.expectEqualDeep(handback_cut, try first.readCut());
     try std.testing.expect(!guard.is_current(guard.ptr, initial.generation));
     try std.testing.expectError(error.NotLeader, guard.capture.?(guard.ptr, initial.generation));
     try std.testing.expectEqualDeep(handback, try guard.capture.?(guard.ptr, handback.generation));
@@ -4446,6 +4466,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     const catalog = &hosts[0].?.voter.catalog;
     var conflict = registration;
     conflict.replica_root_public_key[0] ^= 1;
+    const boot_assignment = try catalog.claimWork(0);
     const before_conflict = try catalog.readCut();
     try std.testing.expectError(error.InvalidNodeRegistrationRequest, client.upsertNode(leader_uri, try std.json.Stringify.valueAlloc(tmp, conflict, .{})));
     try std.testing.expectEqual(before_conflict.index, (try catalog.readCut()).index);
@@ -4513,7 +4534,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
             // path before admitting DDL under the upgraded proof floor.
             var prefer_gc = false;
             for (0..64) |_| {
-                _ = catalog.reconcileRelations(&prefer_gc, antfly.platform_time.monotonicNs()) catch |err| switch (err) {
+                _ = catalog.reconcileRelations(&prefer_gc, antfly.platform_time.monotonicNs(), .{ .metadata_work = boot_assignment }) catch |err| switch (err) {
                     error.CatalogPublicationProofPending => continue,
                     else => return err,
                 };
@@ -4830,6 +4851,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     phase.* = "initial placement";
     try client.createTable(follower_uri, "placed", "{}");
     const survivor = &hosts[1].?.voter.catalog;
+    const survivor_assignment = try survivor.claimWork(boot_assignment.generation);
     for ([_]u64{ 100, 101, 102 }) |id| {
         const candidate: antfly.metadata.table_manager.StoreRecord = .{
             .store_id = id,
@@ -4845,8 +4867,8 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
         if (id == 101) {
             // The first round may publish the existing bounded FK-directory
             // backfill before considering an initial voter set.
-            if ((try survivor.reconcileInitialPlacements(null, .quepaxa)) == null)
-                try std.testing.expect((try survivor.reconcileInitialPlacements(null, .quepaxa)) != null);
+            if ((try survivor.reconcileInitialPlacements(null, .quepaxa, .{ .metadata_work = survivor_assignment })) == null)
+                try std.testing.expect((try survivor.reconcileInitialPlacements(null, .quepaxa, .{ .metadata_work = survivor_assignment })) != null);
             try std.testing.expect((try survivor.store.relationReconciliationWork(group)).foreign_key_backfill == null);
             var unplaced = try client.fetchLinearizableSnapshot(follower_uri, null);
             defer unplaced.deinit();
@@ -4854,7 +4876,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
         }
     }
     const before_placement = try survivor.readCut();
-    try std.testing.expectEqual(null, try survivor.reconcileInitialPlacements(null, .quepaxa));
+    try std.testing.expectEqual(null, try survivor.reconcileInitialPlacements(null, .quepaxa, .{ .metadata_work = survivor_assignment }));
     const after_placement = try survivor.readCut();
     try std.testing.expectEqual(before_placement.index + 1, after_placement.index);
     const peer_uri = try servers[2].?.baseUri(tmp);
@@ -4902,7 +4924,8 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
             try std.testing.expect(std.mem.indexOfScalar(u64, intent.peer_node_ids, id) != null);
         }
     }
-    try std.testing.expectEqual(after_placement.index, (try hosts[2].?.voter.catalog.reconcileInitialPlacements(null, .quepaxa)).?);
+    try std.testing.expectError(error.NotLeader, hosts[2].?.voter.catalog.reconcileInitialPlacements(null, .quepaxa, .{ .metadata_work = survivor_assignment }));
+    try std.testing.expectEqual(after_placement.index, (try survivor.reconcileInitialPlacements(null, .quepaxa, .{ .metadata_work = survivor_assignment })).?);
     try std.testing.expectEqual(after_placement.index, (try survivor.readCut()).index);
 
     // Removing the last visible intent must not make an old shard eligible
@@ -4930,7 +4953,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     defer retired.deinit();
     try std.testing.expectEqual(0, retired.value.placement_intents.len);
     const after_removals = try survivor.readCut();
-    try std.testing.expectEqual(after_removals.index, (try survivor.reconcileInitialPlacements(null, .raft)).?);
+    try std.testing.expectEqual(after_removals.index, (try survivor.reconcileInitialPlacements(null, .raft, .{ .metadata_work = survivor_assignment })).?);
     try std.testing.expectEqual(after_removals.index, (try survivor.readCut()).index);
     var removed_admission = try client.readSystemCatalog(follower_uri, .{ .quepaxa_replica_admission = .{ .group_id = shard, .node_id = 100, .store_id = 100 } }, 5000, null);
     defer removed_admission.deinit(a);
@@ -4944,20 +4967,20 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     defer recovered.deinit();
     try std.testing.expectEqualDeep(genesis, recovered.value);
 
-    // Reconcile from either survivor after the original voter has stopped.
+    // The new worker reconciles after loss of the original voter.
     // The receiving voter may need several bounded local proof slices before
     // it can durably apply the same publication.
     phase.* = "relation reconciliation";
     var prefer_gc = false;
     const live_peer = &hosts[2].?.voter.catalog;
-    for (0..64) |round| {
+    for (0..64) |_| {
         const now = @as(u64, @intCast(std.Io.Clock.awake.now(io).nanoseconds));
-        const worker = if (round % 2 == 0) survivor else live_peer;
-        _ = worker.reconcileRelations(&prefer_gc, now) catch |err| switch (err) {
+
+        _ = survivor.reconcileRelations(&prefer_gc, now, .{ .metadata_work = survivor_assignment }) catch |err| switch (err) {
             error.CatalogPublicationProofPending => continue,
             else => return err,
         };
-        const work = try worker.store.relationReconciliationWork(group);
+        const work = try survivor.store.relationReconciliationWork(group);
         if (work.published_coverage == .constraint_names) break;
     } else return error.RelationCatalogPublicationPending;
     for (0..64) |_| {
@@ -5361,7 +5384,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     const query: CatalogCall = .{ .scope_retirement_observation = reserved_view.outcome.?.query };
     const retirement_adapter = antfly.metadata.quepaxa_catalog_http;
     const retirement_request: antfly.public_api.operation.RequestContext = .{ .setting_admin = true, .schema_validation_authority = true };
-    const previous_scope_owner = try survivor.claimWork(0);
+    const previous_scope_owner = survivor_assignment;
     var previous_scope_source = retirement_adapter.TestDriver.workerSource(survivor, previous_scope_owner, retirement_request);
     const work_bytes = try previous_scope_source.systemCatalog(tmp, retirement_request, .{ .scope_retirement_work = 0 });
     const scope_work = (try std.json.parseFromSliceLeaky(?retirement_adapter.TestDriver.scopeRetirement.Work, tmp, work_bytes, .{})) orelse
@@ -5559,7 +5582,8 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     }
 
     try std.testing.expectError(error.RestoreStagingScopeChanged, client.fetchRestoreStagingAuthority(peer_uri, restore_authority, null));
-    try std.testing.expectEqual(null, try survivor.reconcileInitialPlacements(null, .quepaxa));
+    try std.testing.expectEqual(null, try restore_peer.reconcileInitialPlacements(null, .quepaxa, .{ .metadata_work = restore_owner }));
+    _ = try survivor.readCut();
     try std.testing.expect((try survivor.store.quepaxaPlacementGenesis(tmp, group, restore_group)) == null);
     {
         recovered_voter.peer.mutex.lockUncancelable(io);
@@ -5586,9 +5610,10 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
         .placements = &forged_placements,
         .restore_reservation = .{ .plan_id = restore_id, .plan_digest = forged_digest },
     }, .{});
-    const forged_cut = try survivor.readCut();
-    const forged_receipt = try survivor.proposeAfter(forged_cut, 1301, .{ .apply_initial_placements = forged });
-    _ = try survivor.waitForApplied(forged_receipt);
+    const forged_cut = try restore_peer.readWorkCut(restore_owner);
+    const forged_receipt = try restore_peer.publishWorkAfter(restore_owner, forged_cut, 1301, .{ .apply_initial_placements = forged });
+    _ = try restore_peer.waitForApplied(forged_receipt);
+    _ = try survivor.readCut();
     try std.testing.expect((try survivor.store.quepaxaPlacementGenesis(tmp, group, restore_group)) == null);
     try survivor.ensureRestorePlacementReady();
     servers[0].?.deinit(shutdown.afterMilliseconds(5000));
@@ -5606,7 +5631,8 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     }
     try survivor.ensureRestorePlacementReady();
     for (0..8) |_| {
-        _ = try survivor.reconcileInitialPlacements(null, .quepaxa);
+        _ = try restore_peer.reconcileInitialPlacements(null, .quepaxa, .{ .metadata_work = restore_owner });
+        _ = try survivor.readCut();
         if (try survivor.store.quepaxaPlacementGenesis(tmp, group, restore_group)) |found| {
             var restore_genesis = found;
             defer restore_genesis.deinit();
@@ -5757,7 +5783,8 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     const canceled_restore = (try survivor.store.loadRestoreStagingProgress(tmp, group, restore_id)) orelse
         return error.RestoreAuthorityFixtureNotAdmitted;
     try std.testing.expectEqual(.canceled, canceled_restore.state);
-    _ = try survivor.reconcileInitialPlacements(null, .quepaxa);
+    _ = try restore_peer.reconcileInitialPlacements(null, .quepaxa, .{ .metadata_work = restore_owner });
+    _ = try survivor.readCut();
     for (restore_voters) |node| {
         const remaining = try survivor.store.listLocalPlacementIntents(tmp, group, node);
         for (remaining) |intent| try std.testing.expect(intent.record.group_id != restore_group);
@@ -5780,7 +5807,8 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     _ = try survivor.waitForApplied(source_create);
     const source_placement = placement: {
         for (0..20) |_| {
-            _ = try survivor.reconcileInitialPlacements(null, .quepaxa);
+            _ = try restore_peer.reconcileInitialPlacements(null, .quepaxa, .{ .metadata_work = restore_owner });
+            _ = try survivor.readCut();
             const intents = try survivor.store.listPlacementIntents(tmp, group);
             for (intents) |intent| {
                 if (intent.record.group_id == source_range.group_id) break :placement intent;

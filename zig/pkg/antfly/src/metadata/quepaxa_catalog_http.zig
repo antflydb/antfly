@@ -2215,6 +2215,16 @@ pub fn maintenanceHost(group: anytype, stop: ?*std.atomic.Value(bool)) maintenan
             return @ptrCast(@alignCast(raw));
         }
 
+        fn relations(raw: *anyopaque, prefer_gc: *bool, request: operation.RequestContext) !@import("relation_reconciliation_worker.zig").Progress {
+            return catalog(raw).reconcileRelations(prefer_gc, @import("antfly_platform").time.monotonicNs(), request);
+        }
+
+        fn placement(raw: *anyopaque, cursor: ?u64, request: operation.RequestContext) !?u64 {
+            const mounted = catalog(raw);
+            const backend = mounted.initial_placement_backend orelse return null;
+            return mounted.reconcileInitialPlacements(cursor, backend, request);
+        }
+
         fn prepareSource(raw: *anyopaque, owner: WorkToken, after: *u96, request: operation.RequestContext) !void {
             const transport = catalog(raw).replica_transport orelse return error.MetadataSnapshotUnavailable;
             try reconcilePreparedReplicationSource(catalog(raw), owner, .{
@@ -2244,6 +2254,8 @@ pub fn maintenanceHost(group: anytype, stop: ?*std.atomic.Value(bool)) maintenan
         else
             false,
         .prefix = .{
+            .relations = Recovery.relations,
+            .placement = Recovery.placement,
             .prepare_source = Recovery.prepareSource,
             .activate_decoders = Recovery.activateDecoders,
             .resolver_page = Recovery.resolverPage,

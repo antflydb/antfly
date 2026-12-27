@@ -1803,11 +1803,6 @@ fn mountCatalog(comptime voters: usize, alloc: std.mem.Allocator, io: std.Io, su
 fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_lifecycle.RuntimeSupervisor, signals: *const antfly.common.runtime_lifecycle.ProcessSignalScope, options: CatalogOptions, backend: *backend_runtime_mod.BackendRuntime, cdc_payload: ?@import("../api/source_payload_retention.zig").Store, lake_resolver: ?@import("quepaxa_replication_source_worker.zig").LakeResolver) !void {
     const Runtime = @TypeOf(server.*);
     var active = false;
-    var relation_at_ns: u64 = 0;
-    var prefer_relation_gc = false;
-    var placement_cursor: ?u64 = null;
-    var placement_at_ms: u64 = 0;
-    var last_catalog_storage_error: ?anyerror = null;
     var workers: std.Io.Group = .init;
     defer {
         server.stopWorkers();
@@ -1841,51 +1836,6 @@ fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_li
             }
             try supervisor.publishReady();
             active = true;
-        }
-        const now_ns = platform_time.monotonicNs();
-        if (now_ns >= relation_at_ns) {
-            relation_at_ns = now_ns +| @import("relation_reconciliation_worker.zig").round_interval_ns;
-            // A published cursor can unlock the next step immediately.
-            // Bound the burst so initial placement and shutdown get a turn.
-            for (0..8) |_| {
-                if (supervisor.shouldStop(signals.cancellationRequested())) break;
-                const result = if (server.host.voter.catalog.reconcileRelations(&prefer_relation_gc, platform_time.monotonicNs())) |result| ready: {
-                    last_catalog_storage_error = null;
-                    break :ready result;
-                } else |err| switch (err) {
-                    // The local WAL/apply fence remains authoritative. Keep the
-                    // listeners available to report loss of catalog authority.
-                    error.NoSpaceLeft, error.DiskQuota, error.RecoveryRequired, error.ApplicationRecoveryRequired => {
-                        if (last_catalog_storage_error == null or last_catalog_storage_error.? != err) {
-                            std.log.warn("QuePaxa relation catalog reconciliation deferred err={s}", .{@errorName(err)});
-                            last_catalog_storage_error = err;
-                        }
-                        relation_at_ns = platform_time.monotonicNs() +| std.time.ns_per_s;
-                        break;
-                    },
-                    error.QuorumUnavailable, error.PrefixChanged, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.ApplyBudgetExhausted, error.CatalogGenerationChanged, error.CatalogPublicationProofPending, error.ResourceTemporarilyUnavailable => break,
-                    else => return supervisor.fail("metadata", "quepaxa-relation-catalog", err),
-                };
-                switch (result) {
-                    .advanced => continue,
-                    .scanning => break,
-                    .idle => {
-                        relation_at_ns = platform_time.monotonicNs() +| std.time.ns_per_s;
-                        break;
-                    },
-                }
-            }
-        }
-        const now_ms = now_ns / std.time.ns_per_ms;
-        if (server.host.profile.initial_placement and now_ms >= placement_at_ms) {
-            placement_at_ms = now_ms +| 1000;
-            placement_cursor = server.host.voter.catalog.reconcileInitialPlacements(placement_cursor, server.host.profile.initial_placement_backend) catch |err| switch (err) {
-                // A hidden placement requires every metadata voter to advertise
-                // the decoder. A missing voter delays placement without taking
-                // the serving quorum down.
-                error.QuorumUnavailable, error.PrefixChanged, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.CatalogGenerationChanged, error.CatalogPublicationProofPending, error.ApplicationDecoderUnavailable, error.NoSpaceLeft, error.DiskQuota, error.RecoveryRequired, error.ApplicationRecoveryRequired => null,
-                else => return supervisor.fail("metadata", "quepaxa-initial-placement", err),
-            };
         }
         try std.Io.sleep(io, .fromMilliseconds(100), .awake);
     }

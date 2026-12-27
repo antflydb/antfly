@@ -180,6 +180,24 @@ The losing caller may help the existing job. It keeps its original nonce and wai
 
 The stripped Debug server passed both TEMP cases on each engine after the change, including the repeat with the registration incarnation check. The fault injection kills the metadata owner at reservation. It does not control which cleanup caller wins the reservation. The ledger tests force that ordering separately. The earlier unknown outcome on a QuePaxa session compare remains open.
 
+## Relation publication and initial placement
+
+The [hosted scheduler](../../pkg/antfly/src/metadata/catalog_maintenance.zig)
+captures the committed assignment before queuing either scan. The
+[QuePaxa catalog](../../pkg/antfly/src/metadata/quepaxa_catalog.zig) reads
+that assignment and the page to process under the same applied cut. A
+conditional proposal can advance only the observed prefix. The ordinary
+and journaled proposal entry points reject relation and placement commands
+that lack work authority. A committed cursor survives loss of the owner.
+Per-worker scan hints reset when the assignment changes.
+
+The [HTTP suite](../../bench/consensus/metadata_replication_test.zig)
+exercises ownership moving away and back, attempts both scans with the
+original token, and checks that the prefix stayed unchanged. Its private
+placement case submits an unauthorized journaled proposal and checks that
+the submission marker stays clear. Decoder activation tests use the current
+worker and still require all voters to support the new command.
+
 ## Regression evidence and remaining release checks
 
 The following are existing scenarios located in source. Their names identify the scope of the assertions. They are not results of a test run.
