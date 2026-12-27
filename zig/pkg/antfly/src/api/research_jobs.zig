@@ -55,9 +55,12 @@ pub const Attribution = struct {
     principal: []const u8,
     tenant: ?[]const u8 = null,
     project: ?[]const u8 = null,
+    /// Absent on records written before authenticated results carried
+    /// evidence of the permissions that produced them.
+    read_scope: ?[32]u8 = null,
 
     pub fn matches(self: Attribution, other: Attribution) bool {
-        return std.mem.eql(u8, self.principal, other.principal) and
+        return std.meta.eql(self.read_scope, other.read_scope) and std.mem.eql(u8, self.principal, other.principal) and
             sameOptionalString(self.tenant, other.tenant) and sameOptionalString(self.project, other.project);
     }
 
@@ -1536,7 +1539,7 @@ test "research job store survives reopen and recovers interrupted attempts" {
         const opened = try alloc.create(OpenedStore);
         opened.* = try OpenedStore.open(alloc, db_path);
         try store.attachOpenedStore(opened);
-        alloc.free(try store.createWithAttribution(alloc, "rsj_x", "alice", "q", "{\"query\":\"q\"}", .{ .principal = "alice", .tenant = "acme", .project = "search" }));
+        alloc.free(try store.createWithAttribution(alloc, "rsj_x", "alice", "q", "{\"query\":\"q\"}", .{ .principal = "alice", .tenant = "acme", .project = "search", .read_scope = @as([32]u8, @splat(7)) }));
         _ = (try store.begin(arena, "rsj_x", "alice", 60_000)).?.started;
     }
     var store = Store.init(alloc, .{});
@@ -1547,8 +1550,10 @@ test "research job store survives reopen and recovers interrupted attempts" {
     const recovered = (try store.load(arena, "rsj_x", "alice")).?;
     try std.testing.expectEqual(JobState.queued, recovered.state);
     try std.testing.expectEqualStrings("recovered_interrupted_attempt", recovered.last_error.?);
-    try std.testing.expect(recovered.attribution.?.matches(.{ .principal = "alice", .tenant = "acme", .project = "search" }));
-    try std.testing.expect(!recovered.attribution.?.matches(.{ .principal = "alice", .tenant = "other", .project = "search" }));
+    try std.testing.expect(recovered.attribution.?.matches(.{ .principal = "alice", .tenant = "acme", .project = "search", .read_scope = @as([32]u8, @splat(7)) }));
+    try std.testing.expect(!recovered.attribution.?.matches(.{ .principal = "alice", .tenant = "other", .project = "search", .read_scope = @as([32]u8, @splat(7)) }));
+    try std.testing.expect(!recovered.attribution.?.matches(.{ .principal = "alice", .tenant = "acme", .project = "search", .read_scope = @as([32]u8, @splat(8)) }));
+    try std.testing.expect(!recovered.attribution.?.matches(.{ .principal = "alice", .tenant = "acme", .project = "search" }));
     try std.testing.expectEqual(@as(u64, 1), recovered.attempt);
 }
 

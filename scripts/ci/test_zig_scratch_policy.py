@@ -3392,6 +3392,41 @@ def function_flow(source, name):
 
 
 class QueryAuthorizationPolicy(unittest.TestCase):
+    def test_agent_tool_dispatch_rechecks_live_authorization(self):
+        api = ROOT / "antfly/src/api"
+        runner = (
+            (api / "retrieval_agent.zig")
+            .read_text()
+            .split("pub const QueryRunner = struct {", 1)[1]
+            .split("pub const GenerationRunner", 1)[0]
+        )
+        tools = {
+            "run_query": ("runQuery", "self.vtable.run_query("),
+            "build_query": ("buildQuery", "build(self.ptr,"),
+            "scan_key_page": ("scanKeyPage", "fn_ptr("),
+            "probe_incoming_edges": ("probeIncomingEdges", "fn_ptr("),
+            "prepare_web_search": ("prepareWebSearch", "prepare(self.ptr,"),
+            "web_search": ("searchWeb", "search(self.ptr,"),
+            "fetch_url": ("fetchUrl", "fetch(self.ptr,"),
+        }
+        vtable = runner.split("pub const VTable = struct {", 1)[1].split("};", 1)[0]
+        fields = re.findall(r"(?m)^        (\w+):", vtable)
+        self.assertCountEqual(fields, [*tools, "authorize_query"])
+        self.assertIn(
+            "tryself.authorization.check()", function_flow(runner, "authorizeQuery")
+        )
+        for field, (method, dispatch) in tools.items():
+            with self.subTest(method=method):
+                flow = function_flow(runner, method)
+                self.assertIn("self.vtable." + field, flow)
+                before, after = flow.split(dispatch)
+                self.assertIn("tryself.authorization.check()", before)
+                self.assertIn("tryself.authorization.check()", after)
+        for name in ("http_server.zig", "httpx_handler.zig"):
+            serving = (api / name).read_text()
+            self.assertIn("ManagedReadFence.generationControl(admission)", serving)
+            self.assertIn("agentJobReadable(", serving)
+
     def test_ha_key_withdrawal_requires_local_and_remote_apply(self):
         runtime = (ROOT / "antfly/src/standalone/runtime.zig").read_text()
         replay = function_flow(runtime, "applyHotStandbyMetadata")

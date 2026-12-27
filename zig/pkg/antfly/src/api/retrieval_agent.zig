@@ -240,6 +240,10 @@ const TestStepProgressEvent = struct {
 };
 
 pub const QueryRunner = struct {
+    /// Borrow the same admission as model generation for the whole run.
+    /// Check both sides of remote calls, including tree probes which do
+    /// not pass through the ordinary query response release gate.
+    authorization: generating.ChainControl = .{},
     ptr: *anyopaque,
     vtable: *const VTable,
     /// Server-owned runtime for bounded concurrent agent work (research
@@ -308,6 +312,7 @@ pub const QueryRunner = struct {
         table_name: []const u8,
         discovers_tree_roots: bool,
     ) !void {
+        try self.authorization.check();
         const fn_ptr = self.vtable.authorize_query orelse return;
         return try fn_ptr(self.ptr, table_name, discovers_tree_roots);
     }
@@ -318,12 +323,19 @@ pub const QueryRunner = struct {
         table_name: []const u8,
         query_json: []const u8,
     ) !query_api.QueryResponse {
-        return try self.vtable.run_query(self.ptr, alloc, table_name, query_json);
+        try self.authorization.check();
+        var response = try self.vtable.run_query(self.ptr, alloc, table_name, query_json);
+        errdefer response.deinit(alloc);
+        try self.authorization.check();
+        return response;
     }
 
     pub fn buildQuery(self: QueryRunner, alloc: std.mem.Allocator, request: metadata_openapi.QueryBuilderRequest, generator: query_builder_agent.GenerationRunner) !metadata_openapi.QueryBuilderResult {
         const build = self.vtable.build_query orelse return error.UnsupportedRetrievalAgentRequest;
-        return build(self.ptr, alloc, request, generator);
+        try self.authorization.check();
+        const plan = try build(self.ptr, alloc, request, generator);
+        try self.authorization.check();
+        return plan;
     }
 
     pub fn scanKeyPage(
@@ -336,7 +348,8 @@ pub const QueryRunner = struct {
         exclusion_query_json: ?[]const u8,
     ) !KeyPage {
         const fn_ptr = self.vtable.scan_key_page orelse return error.UnsupportedRetrievalAgentRequest;
-        return try fn_ptr(
+        try self.authorization.check();
+        var page = try fn_ptr(
             self.ptr,
             alloc,
             table_name,
@@ -345,6 +358,9 @@ pub const QueryRunner = struct {
             filter_query_json,
             exclusion_query_json,
         );
+        errdefer page.deinit(alloc);
+        try self.authorization.check();
+        return page;
     }
 
     pub fn probeIncomingEdges(
@@ -356,7 +372,36 @@ pub const QueryRunner = struct {
     ) ![]bool {
         const fn_ptr = self.vtable.probe_incoming_edges orelse
             return error.UnsupportedRetrievalAgentRequest;
-        return try fn_ptr(self.ptr, alloc, table_name, index_name, keys);
+        try self.authorization.check();
+        const incoming = try fn_ptr(self.ptr, alloc, table_name, index_name, keys);
+        errdefer alloc.free(incoming);
+        try self.authorization.check();
+        return incoming;
+    }
+
+    fn prepareWebSearch(self: QueryRunner, arena: std.mem.Allocator, options: web_search.Options) !web_search.Config {
+        const prepare = self.vtable.prepare_web_search orelse return error.UnsupportedRetrievalAgentRequest;
+        if (self.vtable.web_search == null) return error.UnsupportedRetrievalAgentRequest;
+        try self.authorization.check();
+        const config = prepare(self.ptr, arena, options);
+        try self.authorization.check();
+        return config;
+    }
+
+    fn searchWeb(self: QueryRunner, arena: std.mem.Allocator, config: web_search.Config, query: []const u8) ![]const QueryHit {
+        const search = self.vtable.web_search orelse return error.UnsupportedRetrievalAgentRequest;
+        try self.authorization.check();
+        const hits = search(self.ptr, arena, config, query);
+        try self.authorization.check();
+        return hits;
+    }
+
+    fn fetchUrl(self: QueryRunner, arena: std.mem.Allocator, config: web_fetch.Config, url: []const u8) !web_fetch.Download {
+        const fetch = self.vtable.fetch_url orelse return error.UnsupportedRetrievalAgentRequest;
+        try self.authorization.check();
+        const download = fetch(self.ptr, arena, config, url);
+        try self.authorization.check();
+        return download;
     }
 };
 
@@ -898,11 +943,7 @@ fn executeLowered(
             (if (tool_policy.retrievalEnabledTools()) |tools| ToolPolicy.hasTool(tools, .web_search) else false);
         if (explicitly_enabled) return error.InvalidRetrievalAgentRequest;
     }
-    const web_config = if (web_options) |options| blk: {
-        const prepare = runner.vtable.prepare_web_search orelse return error.UnsupportedRetrievalAgentRequest;
-        if (runner.vtable.web_search == null) return error.UnsupportedRetrievalAgentRequest;
-        break :blk try prepare(runner.ptr, arena, options);
-    } else null;
+    const web_config = if (web_options) |options| try runner.prepareWebSearch(arena, options) else null;
     const fetch_config = if (tool_policy.isEnabled(.fetch)) try web_fetch.resolve(request.tools, if (request.steps) |steps| if (steps.retrieval) |retrieval| retrieval.tools else null else null) else null;
     if (fetch_config) |config| {
         if (runner.vtable.fetch_url == null) return error.UnsupportedRetrievalAgentRequest;
@@ -2374,8 +2415,8 @@ fn executeModelTools(
                     try rejectModelToolCall(arena, steps, live, &history, call, "Use a nonempty query of at most 8192 bytes.");
                     continue;
                 }
-                const found = runner.vtable.web_search.?(runner.ptr, arena, config, args.value.query) catch |err| switch (err) {
-                    error.OutOfMemory, error.Canceled, error.Cancelled => return err,
+                const found = runner.searchWeb(arena, config, args.value.query) catch |err| switch (err) {
+                    error.Forbidden, error.OutOfMemory, error.Canceled, error.Cancelled => return err,
                     else => {
                         // Never forward provider response bodies or request config.
                         const feedback = try std.json.Stringify.valueAlloc(arena, .{ .error_message = @errorName(err), .provider = @tagName(config.provider) }, .{});
@@ -2430,7 +2471,7 @@ fn executeModelTools(
                     },
                 };
                 const page_hit = fetchPage(arena, runner, config, admitted.url) catch |err| switch (err) {
-                    error.OutOfMemory, error.Canceled, error.Cancelled => return err,
+                    error.Forbidden, error.OutOfMemory, error.Canceled, error.Cancelled => return err,
                     else => {
                         // Never forward remote response bodies.
                         const feedback = try std.json.Stringify.valueAlloc(arena, .{ .error_message = @errorName(err), .url = admitted.url }, .{});
@@ -2720,7 +2761,7 @@ fn rememberSearchUrls(arena: std.mem.Allocator, known: *std.StringHashMapUnmanag
 }
 
 fn fetchPage(arena: std.mem.Allocator, runner: QueryRunner, config: web_fetch.Config, url: []const u8) !QueryHit {
-    const download = try runner.vtable.fetch_url.?(runner.ptr, arena, config, url);
+    const download = try runner.fetchUrl(arena, config, url);
     const page = try web_fetch.extract(arena, download, config.max_content_chars);
     return web_fetch.toHit(arena, url, download.content_type, page);
 }
@@ -5906,7 +5947,10 @@ fn maybeProbeAgenticSelection(
             alloc,
             retrieval_query.table orelse return error.InvalidRetrievalAgentRequest,
             query_json,
-        ) catch continue;
+        ) catch |err| switch (err) {
+            error.Forbidden => return err,
+            else => continue,
+        };
         defer query_response.deinit(alloc);
 
         const parsed_query = std.json.parseFromSliceLeaky(QueryResponses, arena, query_response.json, .{
@@ -6072,7 +6116,10 @@ fn probeAgenticFallbackCandidates(
             alloc,
             retrieval_query.table orelse return error.InvalidRetrievalAgentRequest,
             query_json,
-        ) catch continue;
+        ) catch |err| switch (err) {
+            error.Forbidden => return err,
+            else => continue,
+        };
         defer query_response.deinit(alloc);
 
         const parsed_query = std.json.parseFromSliceLeaky(QueryResponses, arena, query_response.json, .{
@@ -8398,6 +8445,72 @@ test "retrieval agent supports pipeline tree search from previous hits" {
     try std.testing.expectEqual(@as(usize, 2), parsed.value.hits.len);
     try std.testing.expectEqualStrings("doc:a", parsed.value.hits[0]._id);
     try std.testing.expectEqualStrings("doc:b", parsed.value.hits[1]._id);
+}
+
+test "retrieval agent revocation stops remote query, tree and web tools before handoff" {
+    const Fixture = struct {
+        revoked: bool = false,
+        calls: usize = 0,
+
+        fn check(ptr: *const anyopaque) !void {
+            const self: *const @This() = @ptrCast(@alignCast(ptr));
+            if (self.revoked) return error.Forbidden;
+        }
+        fn withdraw(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            self.revoked = true;
+        }
+        fn query(ptr: *anyopaque, a: std.mem.Allocator, _: []const u8, _: []const u8) !query_api.QueryResponse {
+            withdraw(ptr);
+            return .{ .json = try a.dupe(u8, "private result") };
+        }
+        fn scan(ptr: *anyopaque, a: std.mem.Allocator, _: []const u8, _: []const u8, _: u32, _: ?[]const u8, _: ?[]const u8) !QueryRunner.KeyPage {
+            withdraw(ptr);
+            const keys = try a.alloc([]const u8, 1);
+            errdefer a.free(keys);
+            keys[0] = try a.dupe(u8, "private root");
+            return .{ .keys = keys, .exhausted = true };
+        }
+        fn probe(ptr: *anyopaque, a: std.mem.Allocator, _: []const u8, _: []const u8, _: []const []const u8) ![]bool {
+            withdraw(ptr);
+            return try a.dupe(bool, &.{true});
+        }
+        fn prepare(ptr: *anyopaque, _: std.mem.Allocator, _: web_search.Options) !web_search.Config {
+            withdraw(ptr);
+            return .{};
+        }
+        fn search(ptr: *anyopaque, _: std.mem.Allocator, _: web_search.Config, _: []const u8) ![]const QueryHit {
+            withdraw(ptr);
+            return error.Timeout;
+        }
+        fn fetch(ptr: *anyopaque, _: std.mem.Allocator, _: web_fetch.Config, _: []const u8) !web_fetch.Download {
+            withdraw(ptr);
+            return .{ .content_type = "text/plain", .data = "sensitive" };
+        }
+    };
+    var fixture: Fixture = .{};
+    const runner: QueryRunner = .{
+        .ptr = &fixture,
+        .authorization = .{ .context = &fixture, .check_fn = Fixture.check },
+        .vtable = &.{ .run_query = Fixture.query, .scan_key_page = Fixture.scan, .probe_incoming_edges = Fixture.probe, .prepare_web_search = Fixture.prepare, .web_search = Fixture.search, .fetch_url = Fixture.fetch },
+    };
+    const t = std.testing;
+    // Each first call revokes access during the remote read. Subsequent
+    // calls must stop before dispatch, including after provider errors.
+    for (0..2) |_| try t.expectError(error.Forbidden, runner.runQuery(t.allocator, "docs", "{}"));
+    fixture.revoked = false;
+    for (0..2) |_| try t.expectError(error.Forbidden, runner.scanKeyPage(t.allocator, "docs", "", 1, null, null));
+    fixture.revoked = false;
+    for (0..2) |_| try t.expectError(error.Forbidden, runner.probeIncomingEdges(t.allocator, "docs", "links", &.{"doc"}));
+    fixture.revoked = false;
+    for (0..2) |_| try t.expectError(error.Forbidden, runner.prepareWebSearch(t.allocator, .{}));
+    fixture.revoked = false;
+    for (0..2) |_| try t.expectError(error.Forbidden, runner.searchWeb(t.allocator, .{}, "query"));
+    fixture.revoked = false;
+    for (0..2) |_| try t.expectError(error.Forbidden, runner.fetchUrl(t.allocator, .{}, "https://example.com"));
+    try t.expectError(error.Forbidden, runner.authorizeQuery("docs", true));
+    try t.expectEqual(@as(usize, 6), fixture.calls);
 }
 
 test "retrieval agent supports roots tree search" {

@@ -534,6 +534,65 @@ def test_standalone_auth_user_and_api_key_flow(auth_api: AuthApi):
     )
 
 
+def test_research_jobs_recheck_credential_and_row_scope(auth_api: AuthApi):
+    admin = _basic_auth("admin", AUTH_BOOTSTRAP_PASSWORD)
+    reader = _basic_auth("researcher", "reader-password")
+    user = "/auth/v1/users/researcher"
+    auth_api.s.headers["Authorization"] = admin
+    auth_api.post(
+        user,
+        {
+            "password": "reader-password",
+            "initial_policies": [
+                {"resource": "docs", "resource_type": "table", "type": "read"}
+            ],
+        },
+    )
+    other = auth_api.post(f"{user}/api-keys", {"name": "same-owner"})
+    marker = "restricted research checkpoint"
+    jobs = "/agents/research/jobs"
+    auth_api.s.headers["Authorization"] = reader
+    created = auth_api.post(
+        jobs,
+        {
+            "request": {
+                "query": marker,
+                "queries": [{"table": "docs"}],
+                "generator": {
+                    "provider": "ollama",
+                    "model": "unused",
+                    "url": "http://127.0.0.1:1",
+                },
+            },
+            "advance": 0,
+        },
+    )
+    path = f"{jobs}/{created['job_id']}"
+    assert auth_api.get(path)["query"] == marker
+
+    def denied(method, suffix=""):
+        response = auth_api.request_raw(method, path + suffix, timeout=10)
+        assert response.status_code == 404, response.text
+        assert marker not in response.text
+
+    # An API key must not inherit its owner's password-session results.
+    auth_api.s.headers["Authorization"] = f"Bearer {other['encoded']}"
+    denied("GET")
+    auth_api.s.headers["Authorization"] = admin
+    auth_api.put(f"{user}/row-filters/docs", {"term": {"team": "sales"}})
+    auth_api.s.headers["Authorization"] = reader
+    denied("GET")
+    denied("POST", "/advance")
+    denied("POST", "/cancel")
+
+    # Once the original scope is restored, the job is still untouched.
+    auth_api.s.headers["Authorization"] = admin
+    auth_api.delete(f"{user}/row-filters/docs")
+    auth_api.s.headers["Authorization"] = reader
+    assert auth_api.get(path)["query"] == marker
+    assert auth_api.post(f"{path}/cancel", {})["cancel_requested"] is True
+
+
 def test_authenticated_cli_backup_restore(auth_api: AuthApi, tmp_path: Path):
     auth_api.s.headers["Authorization"] = _basic_auth("admin", AUTH_BOOTSTRAP_PASSWORD)
     token = auth_api.post("/auth/v1/users/admin/api-keys", {"name": "archive"})[
@@ -3197,7 +3256,7 @@ def test_released_auth_directory_enrollment(
 
         def storage(*args, reject=False):
             result = subprocess.run(
-                [binary, "storage", *args], capture_output=True, timeout=60
+                [binary, "storage", *args], check=False, capture_output=True, timeout=60
             )
             assert (result.returncode == 0) != reject, (args, result.stderr)
             if not reject and result.stdout:

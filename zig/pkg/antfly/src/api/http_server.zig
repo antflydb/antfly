@@ -5224,11 +5224,11 @@ pub const ApiHttpServer = struct {
         return platform_time.monotonicNs();
     }
 
-    /// Key that signs client-carried research checkpoints. Derived from the
+    /// Root key for research checkpoints and MCP request state. Derived from the
     /// internal service secret so every node of a cluster verifies every
     /// other node's checkpoints; otherwise random per process, so standalone
     /// checkpoints stop verifying after a restart (durable jobs do not).
-    pub fn researchStateKey(self: *ApiHttpServer, io: std.Io) ![32]u8 {
+    fn researchRootKey(self: *ApiHttpServer, io: std.Io) ![32]u8 {
         if (self.research_state_key_ready.load(.acquire)) return self.research_state_key;
         @import("antfly_platform").sync.lockYielding(&self.research_state_key_mutex);
         defer self.research_state_key_mutex.unlock();
@@ -5239,6 +5239,18 @@ pub const ApiHttpServer = struct {
             self.research_state_key_ready.store(true, .release);
         }
         return self.research_state_key;
+    }
+
+    /// Client-carried research state can become durable job state. Only
+    /// accept it under the same read scope that produced the evidence.
+    pub fn researchStateKey(self: *ApiHttpServer, io: std.Io, identity: ?AuthenticatedIdentity) ![32]u8 {
+        const base = try self.researchRootKey(io);
+        const user = identity orelse return base;
+        const scope = try agentJobReadScope(self.alloc, user);
+        var key: [32]u8 = undefined;
+        const message = "antfly:research-state-read-scope:v1".* ++ scope;
+        std.crypto.auth.hmac.sha2.HmacSha256.create(&key, &message, &base);
+        return key;
     }
 
     /// Multi-threaded runtime for bounded agent fan-out (parallel tool calls
@@ -13044,21 +13056,73 @@ pub const ApiHttpServer = struct {
         return if (identity) |value| value.username else "";
     }
 
-    pub fn agentJobAttribution(arena: std.mem.Allocator, scope: QueryEmbeddingSecurityScope) !?research_jobs.Attribution {
-        const principal = scope.attribution_principal orelse return null;
-        const attribution = try common_config.inferenceScopeFromAuthenticatedMetadata(arena, scope.attribution_metadata_json);
+    /// Stored answers and research checkpoints can contain joined and
+    /// graph-derived data beyond the named seed tables. Bind the complete
+    /// admitted authority. Local revision counters do not survive promotion,
+    /// and equivalent permissions can arrive in a different order on restart.
+    fn agentJobReadScope(a: std.mem.Allocator, identity: AuthenticatedIdentity) ![32]u8 {
+        const Order = struct {
+            fn permission(_: void, x: usermgr.Permission, y: usermgr.Permission) bool {
+                if (x.resource_type != y.resource_type) return @backingInt(x.resource_type) < @backingInt(y.resource_type);
+                if (x.type != y.type) return @backingInt(x.type) < @backingInt(y.type);
+                if (x.deny_mutation != y.deny_mutation) return x.deny_mutation;
+                return std.mem.lessThan(u8, x.resource, y.resource);
+            }
+            fn filter(_: void, x: usermgr.RowFilterEntry, y: usermgr.RowFilterEntry) bool {
+                if (!std.mem.eql(u8, x.table, y.table)) return std.mem.lessThan(u8, x.table, y.table);
+                return std.mem.lessThan(u8, x.filter, y.filter);
+            }
+        };
+        const permissions = try a.dupe(usermgr.Permission, identity.permissions);
+        defer a.free(permissions);
+        const filters = try a.dupe(usermgr.RowFilterEntry, identity.row_filter);
+        defer a.free(filters);
+        std.mem.sort(usermgr.Permission, permissions, {}, Order.permission);
+        std.mem.sort(usermgr.RowFilterEntry, filters, {}, Order.filter);
+        var output = std.Io.Writer.Hashing(std.crypto.hash.sha2.Sha256).initHasher(std.crypto.hash.sha2.Sha256.init(.{}), &.{});
+        try std.json.Stringify.value(.{
+            .domain = "antfly:agent-job-read-scope:v1",
+            .principal = identity.username,
+            .username = identity.username,
+            .credential = identity.credential_principal,
+            .instance = identity.user_instance_id,
+            .trusted_owner = identity.trusted_changefeed_owner,
+            .gateway_revision = if (identity.gateway_policy) |policy| policy.revision else @as(?u64, null),
+            .internal = identity.is_internal_service,
+            .permissions = permissions,
+            .filters = filters,
+            .roles = try usermgr.UserManager.roleDigest(a, identity.roles),
+            .metadata = identity.metadata_json,
+        }, .{}, &output.writer);
+        return output.hasher.finalResult();
+    }
+
+    pub fn agentJobAttribution(arena: std.mem.Allocator, identity: ?AuthenticatedIdentity) !?research_jobs.Attribution {
+        const user = identity orelse return null;
+        const attribution = try common_config.inferenceScopeFromAuthenticatedMetadata(arena, user.metadata_json);
         return .{
-            .principal = principal,
+            .principal = user.username,
             .tenant = if (attribution) |value| value.tenant else null,
             .project = if (attribution) |value| value.project else null,
+            .read_scope = try agentJobReadScope(arena, user),
         };
+    }
+
+    /// A legacy anonymous job remains available in an auth-disabled store.
+    /// Never infer an authenticated job's historical scope from today's grants.
+    pub fn agentJobReadable(self: *ApiHttpServer, arena: std.mem.Allocator, record: research_jobs.Record, identity: ?AuthenticatedIdentity) !bool {
+        const expected = record.attribution orelse return identity == null and !self.cfg.auth_enabled and self.cfg.trusted_principal_secret == null;
+        const current = (try agentJobAttribution(arena, identity)) orelse return false;
+        if (!expected.matches(current)) return false;
+        if (ManagedReadFence.agent(identity)) |live| live.checkAgent() catch return false;
+        return true;
     }
 
     /// HMAC key for MCP multi round-trip `requestState`. It derives from the
     /// research state key, so a cluster with an internal service secret
     /// shares it and a retry may land on any node.
     pub fn mcpRequestStateKey(self: *ApiHttpServer, io: std.Io) ![32]u8 {
-        const base = try self.researchStateKey(io);
+        const base = try self.researchRootKey(io);
         var key: [32]u8 = undefined;
         std.crypto.auth.hmac.sha2.HmacSha256.create(&key, "antfly mcp request_state v1", &base);
         return key;
@@ -13139,7 +13203,7 @@ pub const ApiHttpServer = struct {
                 const normalized = try research_jobs.normalizeRequest(arena, request);
                 const parsed = try research_agent.parseRequest(arena, normalized);
                 _ = try research_agent.Budget.fromRequest(parsed.request.budget);
-                try research_agent.verifyRequestState(arena, parsed, try self.researchStateKey(self.inferenceIo()));
+                if (parsed.request.research_state != null) try research_agent.verifyRequestState(arena, parsed, try self.researchStateKey(self.inferenceIo(), identity));
                 for (parsed.request.queries) |query| {
                     const table = query.table orelse return error.InvalidResearchAgentRequest;
                     try authorizeAgentJobTable(identity, table);
@@ -13172,7 +13236,7 @@ pub const ApiHttpServer = struct {
         const id_buf = try arena.create([36]u8);
         const job_id = research_jobs.formatJobId(id_buf, entropy);
         const owner = agentJobOwner(identity);
-        const attribution = try agentJobAttribution(arena, queryEmbeddingSecurityScope(identity));
+        const attribution = try agentJobAttribution(arena, identity);
         var delegation = try self.agentJobDelegation(arena, identity, tables.items);
         if (delegation) |*value| value.background = background;
         const store = self.agentJobStore(kind);
@@ -13184,10 +13248,7 @@ pub const ApiHttpServer = struct {
     pub fn loadAgentJob(self: *ApiHttpServer, kind: AgentJobKind, arena: std.mem.Allocator, job_id: []const u8, identity: ?AuthenticatedIdentity) !?research_jobs.Record {
         if (!research_jobs.validJobId(job_id)) return null;
         const record = (try self.agentJobStore(kind).load(arena, job_id, agentJobOwner(identity))) orelse return null;
-        if (record.attribution) |expected| {
-            const current = (try agentJobAttribution(arena, queryEmbeddingSecurityScope(identity))) orelse return null;
-            if (!expected.matches(current)) return null;
-        }
+        if (!try self.agentJobReadable(arena, record, identity)) return null;
         if (record.delegation) |delegation| {
             if (identity) |caller| {
                 if (!std.mem.eql(u8, caller.credential_principal, delegation.principal)) return null;
@@ -13448,12 +13509,9 @@ pub const ApiHttpServer = struct {
             break :blk poll_identity;
         };
         const scope = queryEmbeddingSecurityScope(identity);
-        if (stored.attribution) |expected| {
-            const current = try agentJobAttribution(arena, scope);
-            if (current == null or !expected.matches(current.?)) {
-                if (stored.delegation != null) try self.failAgentJob(store, arena, stored, "authorization_revoked");
-                return;
-            }
+        if (!try self.agentJobReadable(arena, stored, identity)) {
+            if (stored.delegation != null) try self.failAgentJob(store, arena, stored, "authorization_revoked");
+            return;
         }
         if (!self.tryAcquireQuery()) return;
         defer self.releaseQuery();
@@ -13491,8 +13549,8 @@ pub const ApiHttpServer = struct {
         defer diagnostic_scope.deinit();
         query_request_diagnostics.reset();
         _ = switch (kind) {
-            .research => try research_jobs.advanceClaimed(store, arena, query_runner.iface(), generation_runner.iface(), claimed, max_phases, generation_runner.deadline_ns, lease_ms),
-            .retrieval => try research_jobs.advanceRetrievalClaimed(store, arena, query_runner.iface(), generation_runner.iface(), claimed),
+            .research => try research_jobs.advanceClaimed(store, arena, query_runner.iface(&generation_runner.admission), generation_runner.iface(), claimed, max_phases, generation_runner.deadline_ns, lease_ms),
+            .retrieval => try research_jobs.advanceRetrievalClaimed(store, arena, query_runner.iface(&generation_runner.admission), generation_runner.iface(), claimed),
         };
     }
 
@@ -13560,8 +13618,9 @@ pub const ApiHttpServer = struct {
             return containsTable(tables, table_name);
         }
 
-        pub fn iface(runner: *@This()) retrieval_agent.QueryRunner {
+        pub fn iface(runner: *@This(), admission: *const ?ManagedReadFence) retrieval_agent.QueryRunner {
             return .{
+                .authorization = ManagedReadFence.generationControl(admission),
                 .ptr = runner,
                 .vtable = &.{
                     .authorize_query = authorizeQuery,
@@ -13818,10 +13877,10 @@ pub const ApiHttpServer = struct {
         };
         try queue.status(alloc, task_id, context_id, "working", @tagName(kind) ++ " started");
         const retrieval_resp = (switch (kind) {
-            .retrieval => retrieval_agent.executeWithEventSink(alloc, query_runner.iface(), generation_runner.iface(), body, sink.iface()),
-            .research => research_agent.execute(alloc, query_runner.iface(), generation_runner.iface(), body, sink.iface(), .{
+            .retrieval => retrieval_agent.executeWithEventSink(alloc, query_runner.iface(&generation_runner.admission), generation_runner.iface(), body, sink.iface()),
+            .research => research_agent.execute(alloc, query_runner.iface(&generation_runner.admission), generation_runner.iface(), body, sink.iface(), .{
                 .deadline_ns = generation_runner.deadline_ns,
-                .state_key = try self.researchStateKey(self.inferenceIo()),
+                .state_key = try self.researchStateKey(self.inferenceIo(), authenticated_identity),
             }),
         }) catch |err| switch (err) {
             error.InvalidResearchAgentRequest => {
@@ -77058,7 +77117,7 @@ test "api agent jobs delegate only rebuildable credentials and stop when they ar
 
     const key_principal = try std.fmt.allocPrint(arena, "api-key:{s}", .{key.key.key_id});
     var permissions = [_]usermgr.Permission{read_docs};
-    const api_key_identity: ?AuthenticatedIdentity = .{ .username = @constCast("alice"), .credential_principal = key_principal, .permissions = &permissions, .live_user_manager = &auth.manager, .user_instance_id = user.instance_id };
+    const api_key_identity: ?AuthenticatedIdentity = .{ .metadata_json = @constCast(user_metadata), .username = @constCast("alice"), .credential_principal = key_principal, .permissions = &permissions, .live_user_manager = &auth.manager, .user_instance_id = user.instance_id };
     const body = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"query\":\"hello\",\"queries\":[{\"table\":\"docs\",\"full_text_search\":{\"query\":\"hello\"}}]}", .{});
 
     // A database credential is delegated by name, limited to the named tables.
@@ -77070,7 +77129,28 @@ test "api agent jobs delegate only rebuildable credentials and stop when they ar
     var rebuilt = (try server.delegatedAgentIdentity(delegation)).?;
     try std.testing.expect(permissionsAllow(rebuilt.permissions, .table, "docs", .read));
     try std.testing.expectEqualStrings(user_metadata, rebuilt.metadata_json);
-    rebuilt.deinit(a);
+    defer rebuilt.deinit(a);
+    try std.testing.expect((try server.loadAgentJob(.retrieval, arena, job.job_id, rebuilt)) != null);
+    const checkpoint_key = try server.researchStateKey(std.testing.io, api_key_identity);
+    try std.testing.expectEqual(checkpoint_key, try server.researchStateKey(std.testing.io, rebuilt));
+    var narrowed = rebuilt;
+    narrowed.username = @constCast("another-user");
+    try std.testing.expect(!std.meta.eql(checkpoint_key, try server.researchStateKey(std.testing.io, narrowed)));
+    narrowed = rebuilt;
+    narrowed.permissions = &.{};
+    try std.testing.expect((try server.loadAgentJob(.retrieval, arena, job.job_id, narrowed)) == null);
+    var filters = [_]usermgr.RowFilterEntry{.{ .table = @constCast("docs"), .filter = @constCast("{}") }};
+    narrowed = rebuilt;
+    narrowed.row_filter = &filters;
+    try std.testing.expect(!std.meta.eql(checkpoint_key, try server.researchStateKey(std.testing.io, narrowed)));
+    try std.testing.expect((try server.loadAgentJob(.retrieval, arena, job.job_id, narrowed)) == null);
+    var roles = [_][]u8{@constCast("private-fields")};
+    narrowed = rebuilt;
+    narrowed.roles = &roles;
+    try std.testing.expect((try server.loadAgentJob(.retrieval, arena, job.job_id, narrowed)) == null);
+    var unbound = job;
+    unbound.attribution.?.read_scope = null;
+    try std.testing.expect(!try server.agentJobReadable(arena, unbound, rebuilt));
 
     // The background runner cannot leave the admitted tables.
     const runner: ApiHttpServer.ServerAgentQueryRunner = .{ .server = &server, .deadline_ns = 0, .source = table_source.source(), .query_embedding_security_scope = queryEmbeddingSecurityScopeForTest(), .authenticated_identity = null, .scope_tables = delegation.tables };
@@ -77084,7 +77164,15 @@ test "api agent jobs delegate only rebuildable credentials and stop when they ar
 
     // An upstream token cannot be rebuilt: its jobs stay request-driven.
     const token_identity: ?AuthenticatedIdentity = .{ .username = @constCast("bob"), .credential_principal = @constCast("trusted:bob"), .permissions = &permissions };
-    try std.testing.expect((try server.createAgentJob(.retrieval, arena, body, token_identity, true)).delegation == null);
+    const upstream = try server.createAgentJob(.retrieval, arena, body, token_identity, true);
+    try std.testing.expect(upstream.delegation == null);
+    try std.testing.expect((try server.loadAgentJob(.retrieval, arena, upstream.job_id, token_identity)) != null);
+    var restricted = token_identity.?;
+    restricted.row_filter = &filters;
+    try std.testing.expect((try server.loadAgentJob(.retrieval, arena, upstream.job_id, restricted)) == null);
+    restricted = token_identity.?;
+    restricted.credential_principal = @constCast("trusted:another-subject");
+    try std.testing.expect((try server.loadAgentJob(.retrieval, arena, upstream.job_id, restricted)) == null);
 
     // Deleting the key fails the job at its next pass instead of retrying.
     try auth.manager.deleteApiKey("alice", key.key.key_id);
@@ -77094,8 +77182,17 @@ test "api agent jobs delegate only rebuildable credentials and stop when they ar
     try std.testing.expectEqual(research_jobs.JobState.failed, failed.state);
     try std.testing.expectEqualStrings("authorization_revoked", failed.last_error.?);
 
+    // A worker must not resume old research state after row access changes,
+    // even when the same credential still has permission to read the table.
+    const basic_identity: ?AuthenticatedIdentity = .{ .metadata_json = @constCast(user_metadata), .username = @constCast("alice"), .credential_principal = @constCast("basic:alice"), .permissions = &permissions, .live_user_manager = &auth.manager, .user_instance_id = user.instance_id };
+    const pending = try server.createAgentJob(.retrieval, arena, body, basic_identity, true);
+    try auth.manager.setRowFilter("alice", "docs", "{}");
+    try server.runAgentJobPass(.retrieval, pending.job_id, null, 1);
+    const stopped = (try server.retrieval_job_store.loadForDriver(arena, pending.job_id)).?;
+    try std.testing.expectEqualStrings("authorization_revoked", stopped.last_error.?);
+    try auth.manager.removeRowFilter("alice", "docs");
+
     // A user deleted and recreated under the same name is a new incarnation.
-    const basic_identity: ?AuthenticatedIdentity = .{ .username = @constCast("alice"), .credential_principal = @constCast("basic:alice"), .permissions = &permissions, .live_user_manager = &auth.manager, .user_instance_id = user.instance_id };
     const basic_job = try server.createAgentJob(.retrieval, arena, body, basic_identity, true);
     try auth.manager.deleteUser("alice");
     var recreated = try auth.manager.createUser("alice", "password", &.{read_docs});

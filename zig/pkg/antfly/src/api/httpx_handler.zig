@@ -1062,8 +1062,9 @@ const AgentQueryRunner = struct {
     authenticated_identity: ?AuthenticatedIdentity,
     request_context: managed_embedder.RequestContext,
 
-    fn iface(runner: *@This()) retrieval_agent.QueryRunner {
+    fn iface(runner: *@This(), admission: *const ?ApiHttpServer.ManagedReadFence) retrieval_agent.QueryRunner {
         return .{
+            .authorization = ApiHttpServer.ManagedReadFence.generationControl(admission),
             .ptr = runner,
             .vtable = &.{
                 .build_query = buildQuery,
@@ -12010,7 +12011,7 @@ pub const AntflyApiHandler = struct {
             .request_context = generation_runner.request_context,
         };
         var sink = RetrievalSseSink{ .context = ctx, .admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity) };
-        const retrieval_resp = retrieval_agent.executeWithEventSink(alloc, query_runner.iface(), generation_runner.iface(), body_data, sink.iface()) catch |err| {
+        const retrieval_resp = retrieval_agent.executeWithEventSink(alloc, query_runner.iface(&generation_runner.admission), generation_runner.iface(), body_data, sink.iface()) catch |err| {
             if (sink.writer != null) {
                 // Headers are committed. Report application errors in-band;
                 // transport/cancellation failures must close the connection,
@@ -12186,18 +12187,9 @@ pub const AntflyApiHandler = struct {
         return if (identity) |value| value.username else "";
     }
 
-    fn researchAttribution(a: std.mem.Allocator, scope: ApiHttpServer.QueryEmbeddingSecurityScope) !?research_jobs.Attribution {
-        const principal = scope.attribution_principal orelse return null;
-        const attribution = try @import("antfly_local_sources").common_config.inferenceScopeFromAuthenticatedMetadata(a, scope.attribution_metadata_json);
-        return .{
-            .principal = principal,
-            .tenant = if (attribution) |value| value.tenant else null,
-            .project = if (attribution) |value| value.project else null,
-        };
-    }
-
-    fn researchJobResponse(ctx: *httpx.Context, arena: std.mem.Allocator, status: u16, record: research_jobs.Record) !httpx.Response {
+    fn researchJobResponse(ctx: *httpx.Context, arena: std.mem.Allocator, identity: ?AuthenticatedIdentity, status: u16, record: research_jobs.Record) !httpx.Response {
         const encoded = try research_jobs.jobJson(arena, record);
+        if (ApiHttpServer.ManagedReadFence.agent(identity)) |live| live.checkAgent() catch return jsonErrorResponse(ctx, 404, "not found");
         if (status == 202) {
             try ctx.setHeader("Location", try std.fmt.allocPrint(arena, "/db/v1/agents/research/jobs/{s}", .{record.job_id}));
             try ctx.setHeader("Retry-After", "1");
@@ -12225,9 +12217,9 @@ pub const AntflyApiHandler = struct {
 
         var runners = self.agentRunners(ctx, source, authenticated_identity, research_agent.deadlineMs(alloc, body_data));
         var sink = RetrievalSseSink{ .context = ctx, .admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity) };
-        const response = research_agent.execute(alloc, runners.query.iface(), runners.generation.iface(), body_data, sink.iface(), .{
+        const response = research_agent.execute(alloc, runners.query.iface(&runners.generation.admission), runners.generation.iface(), body_data, sink.iface(), .{
             .deadline_ns = runners.generation.request_context.deadline_ns,
-            .state_key = try self.api_server.researchStateKey(ctx.io),
+            .state_key = try self.api_server.researchStateKey(ctx.io, authenticated_identity),
         }) catch |err| {
             if (sink.writer != null) {
                 if (sink.revoked) return ctx.response.build();
@@ -12315,11 +12307,11 @@ pub const AntflyApiHandler = struct {
         _ = research_agent.Budget.fromRequest(parsed.request.budget) catch |err| return researchErrorResponse(ctx, err);
         // A job's stored state is trusted from here on, so a client-carried
         // checkpoint must verify before it is stored.
-        research_agent.verifyRequestState(arena, parsed, try self.api_server.researchStateKey(ctx.io)) catch |err| return researchErrorResponse(ctx, err);
+        if (parsed.request.research_state != null) research_agent.verifyRequestState(arena, parsed, try self.api_server.researchStateKey(ctx.io, authenticated_identity)) catch |err| return researchErrorResponse(ctx, err);
         var runners = self.agentRunners(ctx, source, authenticated_identity, research_agent.deadlineMs(arena, request_json));
         for (parsed.request.queries) |query| {
             const table = query.table orelse return jsonErrorResponse(ctx, 400, "invalid research job request");
-            runners.query.iface().authorizeQuery(table, false) catch |err| return researchErrorResponse(ctx, err);
+            runners.query.iface(&runners.generation.admission).authorizeQuery(table, false) catch |err| return researchErrorResponse(ctx, err);
         }
 
         var entropy: [16]u8 = undefined;
@@ -12327,7 +12319,7 @@ pub const AntflyApiHandler = struct {
         var id_buf: [36]u8 = undefined;
         const job_id = research_jobs.formatJobId(&id_buf, entropy);
         const owner = researchOwner(authenticated_identity);
-        const attribution = try researchAttribution(arena, runners.query.query_embedding_security_scope);
+        const attribution = try ApiHttpServer.agentJobAttribution(arena, authenticated_identity);
         const created = self.api_server.research_job_store.createWithAttribution(alloc, job_id, owner, start.request.query, request_json, attribution) catch |err| return researchErrorResponse(ctx, err);
         alloc.free(created);
         const phases: usize = @intCast(std.math.clamp(start.advance orelse 0, 0, 10));
@@ -12335,7 +12327,7 @@ pub const AntflyApiHandler = struct {
             self.advanceStoredResearchJob(ctx, arena, &runners, job_id, owner, phases) catch |err| return researchErrorResponse(ctx, err)
         else
             (self.api_server.research_job_store.load(arena, job_id, owner) catch |err| return researchErrorResponse(ctx, err)) orelse return jsonErrorResponse(ctx, 404, "not found");
-        return researchJobResponse(ctx, arena, 202, record);
+        return researchJobResponse(ctx, arena, authenticated_identity, 202, record);
     }
 
     /// Claim, run and checkpoint up to `phases` phases. The lease covers the
@@ -12344,10 +12336,7 @@ pub const AntflyApiHandler = struct {
     fn advanceStoredResearchJob(self: *AntflyApiHandler, ctx: *httpx.Context, arena: std.mem.Allocator, runners: *AgentRunners, job_id: []const u8, owner: []const u8, phases: usize) !research_jobs.Record {
         const store = &self.api_server.research_job_store;
         const stored = (try store.load(arena, job_id, owner)) orelse return error.NotFound;
-        if (stored.attribution) |expected| {
-            const current = (try researchAttribution(arena, runners.query.query_embedding_security_scope)) orelse return error.InferenceAttributionDenied;
-            if (!expected.matches(current)) return error.InferenceAttributionDenied;
-        }
+        if (!try self.api_server.agentJobReadable(arena, stored, runners.query.authenticated_identity)) return error.InferenceAttributionDenied;
         const lease_ms = research_agent.max_deadline_ms + 60_000;
         const claim = (try store.begin(arena, job_id, owner, lease_ms)) orelse return error.NotFound;
         const claimed = switch (claim) {
@@ -12356,7 +12345,7 @@ pub const AntflyApiHandler = struct {
         };
         const deadline_ms = research_agent.deadlineMs(arena, claimed.request);
         runners.setContext(self.agentRequestContextWithTimeout(ctx, deadline_ms));
-        return research_jobs.advanceClaimed(store, arena, runners.query.iface(), runners.generation.iface(), claimed, phases, runners.query.request_context.deadline_ns, lease_ms);
+        return research_jobs.advanceClaimed(store, arena, runners.query.iface(&runners.generation.admission), runners.generation.iface(), claimed, phases, runners.query.request_context.deadline_ns, lease_ms);
     }
 
     pub fn getResearchJob(self: *AntflyApiHandler, ctx: *httpx.Context, job_id: []const u8) !httpx.Response {
@@ -12368,7 +12357,7 @@ pub const AntflyApiHandler = struct {
         defer arena_impl.deinit();
         const record = (self.api_server.loadAgentJob(.research, arena_impl.allocator(), job_id, authenticated_identity) catch |err| return researchErrorResponse(ctx, err)) orelse
             return jsonErrorResponse(ctx, 404, "not found");
-        return researchJobResponse(ctx, arena_impl.allocator(), 200, record);
+        return researchJobResponse(ctx, arena_impl.allocator(), authenticated_identity, 200, record);
     }
 
     pub fn advanceResearchJob(self: *AntflyApiHandler, ctx: *httpx.Context, job_id: []const u8) !httpx.Response {
@@ -12393,14 +12382,14 @@ pub const AntflyApiHandler = struct {
         };
         const owner = researchOwner(authenticated_identity);
         const existing = (self.api_server.loadAgentJob(.research, arena, job_id, authenticated_identity) catch |err| return researchErrorResponse(ctx, err)) orelse return jsonErrorResponse(ctx, 404, "not found");
-        if (existing.terminal()) return researchJobResponse(ctx, arena, 200, existing);
-        if (self.api_server.research_job_store.hasActiveLease(existing, research_jobs.nowMillis()) catch |err| return researchErrorResponse(ctx, err)) return researchJobResponse(ctx, arena, 409, existing);
+        if (existing.terminal()) return researchJobResponse(ctx, arena, authenticated_identity, 200, existing);
+        if (self.api_server.research_job_store.hasActiveLease(existing, research_jobs.nowMillis()) catch |err| return researchErrorResponse(ctx, err)) return researchJobResponse(ctx, arena, authenticated_identity, 409, existing);
         if (existing.delegation != null) {
             // MCP and REST address the same job. Every delegated advance must
             // reconstitute its stored credential and admitted table scope.
             self.api_server.runAgentJobPass(.research, job_id, authenticated_identity, phases) catch |err| return researchErrorResponse(ctx, err);
             const current = (try self.api_server.research_job_store.load(arena, job_id, owner)) orelse return jsonErrorResponse(ctx, 404, "not found");
-            return researchJobResponse(ctx, arena, if (current.terminal()) 200 else if (current.state == .running) 409 else 202, current);
+            return researchJobResponse(ctx, arena, authenticated_identity, if (current.terminal()) 200 else if (current.state == .running) 409 else 202, current);
         }
         if (try self.acquirePublicOperation(ctx, "advanceResearchJob")) |response| return response;
         defer self.releasePublicOperation("advanceResearchJob");
@@ -12411,8 +12400,8 @@ pub const AntflyApiHandler = struct {
             else => return err,
         };
         // Lost a race with another advance that holds the lease.
-        if (record.state == .running) return researchJobResponse(ctx, arena, 409, record);
-        return researchJobResponse(ctx, arena, if (record.terminal()) 200 else 202, record);
+        if (record.state == .running) return researchJobResponse(ctx, arena, authenticated_identity, 409, record);
+        return researchJobResponse(ctx, arena, authenticated_identity, if (record.terminal()) 200 else 202, record);
     }
 
     pub fn cancelResearchJob(self: *AntflyApiHandler, ctx: *httpx.Context, job_id: []const u8) !httpx.Response {
@@ -12425,7 +12414,7 @@ pub const AntflyApiHandler = struct {
         defer arena_impl.deinit();
         const record = (self.api_server.cancelAgentJob(.research, arena_impl.allocator(), job_id, authenticated_identity) catch |err| return researchErrorResponse(ctx, err)) orelse
             return jsonErrorResponse(ctx, 404, "not found");
-        return researchJobResponse(ctx, arena_impl.allocator(), 200, record);
+        return researchJobResponse(ctx, arena_impl.allocator(), authenticated_identity, 200, record);
     }
 
     fn catalogResource(self: *AntflyApiHandler, ctx: *httpx.Context, action: ?system_catalog.Action) !httpx.Response {
