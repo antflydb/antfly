@@ -221,6 +221,16 @@ fn runSinglePass(allocator: std.mem.Allocator, cb: *const ops.ComputeBackend, we
     try cb.synchronize();
     const planned_ns = now() - planned_started;
     std.debug.print("diffusiongemma-ops: prefill_s hand={d:.3} planned={d:.3}\n", .{ @as(f64, @floatFromInt(prefill_ns)) / 1e9, @as(f64, @floatFromInt(planned_ns)) / 1e9 });
+    // The same prompt again: the planned prefill replays its recording, so
+    // this separates host recording and dispatch from device time.
+    for (0..repeat) |again| {
+        var replay = try diffusion_ops.Cache.init(allocator, weights.layers.len);
+        defer replay.deinit(allocator, cb);
+        const replay_started = now();
+        try planned.encode(prompt_ids, &replay, null);
+        try cb.synchronize();
+        std.debug.print("diffusiongemma-ops: planned prefill replay={d} s={d:.3}\n", .{ again, @as(f64, @floatFromInt(now() - replay_started)) / 1e9 });
+    }
 
     var canvas: [block_diffusion.canvas_length]i64 = undefined;
     var rng = std.Random.DefaultPrng.init(seed);
