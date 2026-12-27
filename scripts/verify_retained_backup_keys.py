@@ -108,6 +108,7 @@ from recovery.key_dependency import (
 from recovery.key_dependency import (
     RAFT_COHORT_ROLES as RAFT_COHORT_ROLES,
 )
+from recovery import managed_generations
 from recovery.native import native_report
 from recovery.quepaxa import native_ready_cut
 from recovery.quepaxa_compaction import verify_compaction
@@ -642,6 +643,13 @@ def verify_raft_retention_artifact(
             if report["phase"] not in ("selected", "fenced"):
                 return {"status": "unverified", "reason": "invalid_identity"}
             detail["phase"] = report["phase"]
+            if managed_generations.selector_name(
+                source.name
+            ) and managed_generations.node_group(source.parent):
+                detail.update(
+                    (field, report[field])
+                    for field in managed_generations.SELECTOR_FIELDS
+                )
         wrappers = []
         for role in RAFT_WRAPPER_ROLES[fmt]:
             validate_wrapper_layers(report[role], role)
@@ -680,6 +688,7 @@ def verify_raft_retention_artifact(
 
 
 def physical_generations(source, *, ordinary=False):
+    root_lock = source / managed_generations.REPLICA_ROOT_LOCK
     pending = [source]
     observed = []
     if ordinary:
@@ -687,17 +696,29 @@ def physical_generations(source, *, ordinary=False):
         if not stat.S_ISDIR(root.st_mode):
             raise ValueError("expected an ordinary Raft node directory")
         observed.append((source, file_generation(root)))
+        if source.parent.name in managed_generations.GENERATION_DIRS or os.path.lexists(
+            source / "cohort.manifest"
+        ):
+            raise managed_generations.ManagedCoverageError(
+                "managed_physical_generation_required"
+            )
         pending = [source / name for name in ORDINARY_STATE_TREES]
+        if os.path.lexists(root_lock):
+            pending.append(root_lock)
     while pending:
         path = pending.pop()
         info = path.lstat()
-        if stat.S_ISDIR(info.st_mode):
+        if path == root_lock:
+            managed_generations.require_idle(path, file_generation(info))
+        elif stat.S_ISDIR(info.st_mode):
             for child in path.iterdir():
                 if len(observed) + len(pending) >= 65_536:
                     raise ValueError("too many physical generation members")
                 pending.append(child)
         elif path == source or not stat.S_ISREG(info.st_mode):
             raise ValueError("unexpected physical generation file type")
+        elif path.name in managed_generations.OWNER_LOCKS:
+            managed_generations.require_idle(path, file_generation(info))
         observed.append((path, file_generation(info)))
     return observed
 
@@ -786,6 +807,8 @@ def verify_physical_generation(
             locations.remove(candidate)
         if locations or type(report["files"]) is not int or report["files"] <= 0:
             return {"status": "unverified", "reason": "incomplete_scan"}
+    except managed_generations.ManagedCoverageError as exc:
+        return {"status": "unverified", "reason": str(exc)}
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return {"status": "unverified", "reason": "verification_failed"}
     verified_sources[copy["ref"]] = observed
@@ -1798,6 +1821,18 @@ def reconcile_directory_envelopes(
             continue
         envelopes, required, generations, snapshot_files = snapshot
         members = scopes[root]
+        try:
+            managed_generations.check_directory(
+                generations, inventory_dir, members, by_ref
+            )
+        except managed_generations.ManagedCoverageError as exc:
+            report.update(status="unverified", reason=str(exc))
+            continue
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            report.update(
+                status="unverified", reason="invalid_managed_generation_layout"
+            )
+            continue
         seed_paths = {
             Path(os.path.abspath(inventory_dir / item["path"]))
             for item in members
@@ -1935,7 +1970,13 @@ def reconcile_directory_envelopes(
             report.update(status="unverified", reason="incomplete_secondary_inventory")
             continue
         try:
-            voters, payloads = raft_snapshot_members(root, members, inventory_dir)
+            voters, payloads = raft_snapshot_members(
+                root,
+                members,
+                inventory_dir,
+                receipts=by_ref,
+                snapshot_files=snapshot_files,
+            )
             # Each retained name needs its own receipt even if it is still
             # hard-linked to the current file. Rewrap can split those links.
             required_files = {
@@ -2227,6 +2268,12 @@ def main(argv=None):
                 siblings=siblings,
                 require_voter_controls=args.require_key_descriptors,
             )
+        coverage = (
+            report.get("directory_envelope_coverage", []) if directory_snapshots else []
+        )
+        managed_generations.record_coverage(args.inventory.parent, copies, coverage)
+        if coverage:
+            report["directory_envelope_coverage"] = coverage
 
     # Exhaustive root walks can outlive an input keyring, signature or
     # recovery policy. Check all sources after those walks, including

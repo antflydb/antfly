@@ -18,6 +18,7 @@
 const std = @import("std");
 const local = @import("antfly_local_sources");
 const cohort = @import("retained_cohort_evidence.zig");
+const replica_root = @import("../../replication/replica_root.zig");
 const checkpoint = @import("../../data/storage/managed_apply_snapshot.zig");
 const projection = @import("../../data/storage/apply_store.zig");
 const record = local.common_secret_record;
@@ -262,6 +263,7 @@ pub fn verify(alloc: A, io: std.Io, input: Input) ![]u8 {
         .run_ciphers = if (input.audit_run_ciphers) .{} else null,
     };
     defer scan.deinit();
+    try scan.pinReplicaRoot(root);
     try scan.pinHistoricalCheckpoints(desc.historical_checkpoints);
     try scan.auditOwnerDirectories(root, desc.group, desc.wal_owner, apply_scope, directories.provider());
     try scan.auditManifest(root, desc.base_cut.cut(desc.group, cohort_digest), .{ .scope = transfer_scope, .provider = transfer.provider() });
@@ -321,6 +323,12 @@ pub fn verifyOrdinary(alloc: A, io: std.Io, input: OrdinaryInput) ![]u8 {
     const root = try std.Io.Dir.cwd().openDir(io, input.path, .{ .follow_symlinks = false });
     defer root.close(io);
     const before = try root.stat(io);
+    // Learner, pending successor and selected generations co-locate their
+    // primary and manifest with the three Raft trees. A scoped ordinary
+    // receipt would silently omit both primary keys and the transfer key.
+    if (root.statFile(io, Paths.manifest, .{ .follow_symlinks = false })) |_| {
+        return error.RetainedPhysicalGenerationRequired;
+    } else |err| if (err != error.FileNotFound) return err;
     var directories: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = input.directory_keyring };
     var scan: Scan = .{
         .a = a,
@@ -336,6 +344,7 @@ pub fn verifyOrdinary(alloc: A, io: std.Io, input: OrdinaryInput) ![]u8 {
         .run_ciphers = if (input.audit_run_ciphers) .{} else null,
     };
     defer scan.deinit();
+    try scan.pinReplicaRoot(root);
     try scan.pinHistoricalCheckpoints(desc.historical_checkpoints);
     const inspect_members = input.audit_wal_ciphers or scan.manifest_ciphers != null or input.audit_run_ciphers;
     if (inspect_members) try scan.auditOwnerDirectories(root, desc.group, desc.wal_owner, apply_scope, directories.provider());
@@ -394,6 +403,10 @@ const Scan = struct {
     wrappers: std.ArrayList(Wrapper) = .empty,
     members: std.ArrayList(Member) = .empty,
     directories: std.ArrayList(struct { path: []const u8, stat: std.Io.Dir.Stat }) = .empty,
+    // Operational locks stay outside the immutable digest. Keep existing
+    // locks until verification completes without creating files on a copy.
+    locks: std.ArrayList(std.Io.File) = .empty,
+    replica_lock: ?std.Io.File.Stat = null,
     visited: usize = 0,
     historical: std.StringHashMapUnmanaged(u64) = .{},
     wal_ciphers: ?WalCipherEvidence = null,
@@ -413,6 +426,7 @@ const Scan = struct {
     }
 
     fn deinit(self: *Scan) void {
+        for (self.locks.items) |lock| lock.close(self.io);
         if (self.run_buffer) |buffer| self.scratch.free(buffer);
         for (&self.owner_keys) |*owner| if (owner.*) |*key| {
             key.deinit();
@@ -475,6 +489,10 @@ const Scan = struct {
         }
         for (self.directories.items) |dir| {
             if (!sameVersion(dir.stat, try root.statFile(self.io, dir.path, .{ .follow_symlinks = false }))) return error.SourceFileChanged;
+        }
+        if (self.replica_lock) |held| {
+            const named = try root.statFile(self.io, replica_root.lock_name, .{ .follow_symlinks = false });
+            if (named.nlink != 1 or !sameVersion(held, named)) return error.SourceFileChanged;
         }
         const root_after = try std.Io.Dir.cwd().statFile(self.io, self.path, .{ .follow_symlinks = false });
         if (!sameVersion(before, root_after)) return error.SourceFileChanged;
@@ -565,8 +583,44 @@ const Scan = struct {
         return false;
     }
 
+    // Raft and QuePaxa share one empty owner lock at the replica root.
+    // A detached copy may omit it. Never call lockRaftRoot here, since that
+    // writer path creates a missing lock and would mutate the retained cut.
+    fn pinReplicaRoot(self: *Scan, root: std.Io.Dir) !void {
+        const named = root.statFile(self.io, replica_root.lock_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+        if (named.kind != .file or named.size != 0 or named.nlink != 1) return error.UnsupportedSnapshotFormat;
+        const held = try self.pinClosedOwner(root, replica_root.lock_name);
+        if (held.nlink != 1 or !sameVersion(named, held)) return error.SourceFileChanged;
+        self.replica_lock = held;
+    }
+
+    fn pinClosedOwner(self: *Scan, dir: std.Io.Dir, name: []const u8) !std.Io.File.Stat {
+        const lock = dir.openFile(self.io, name, .{
+            .mode = .read_only,
+            .follow_symlinks = false,
+            .allow_directory = false,
+            .lock = .exclusive,
+            .lock_nonblocking = true,
+        }) catch |err| switch (err) {
+            error.WouldBlock, error.FileBusy => return error.RetainedGenerationInUse,
+            else => return err,
+        };
+        errdefer lock.close(self.io);
+        const stat = try lock.stat(self.io);
+        if (stat.kind != .file) return error.UnsupportedSnapshotFormat;
+        try self.locks.append(self.a, lock);
+        return stat;
+    }
+
     fn auditMember(self: *Scan, dir: std.Io.Dir, name: []const u8, path: []const u8) !void {
-        if (oneOf(path, &.{ ".aflite-lease-publication.lock", "primary.aflite.aflite-lock", "primary.aflite.lock" })) return;
+        if (self.replica_lock != null and std.mem.eql(u8, path, replica_root.lock_name)) return;
+        if (oneOf(path, &.{ ".aflite-lease-publication.lock", "primary.aflite.aflite-lock", "primary.aflite.lock" })) {
+            _ = try self.pinClosedOwner(dir, name);
+            return;
+        }
         if (std.mem.eql(u8, path, Paths.manifest)) return;
 
         const cut = self.expected_snapshots.fetchRemove(path);
@@ -576,7 +630,9 @@ const Scan = struct {
         if (cut == null and !std.mem.eql(u8, path, Paths.primary)) {
             for (self.paths.owners(), 0..) |base, owner| {
                 if (childOf(path, base)) |child| {
-                    if (oneOf(child, &.{ "writer.lock", "wal.lock", directory_key.basename })) {
+                    if (std.mem.eql(u8, child, directory_key.basename)) return;
+                    if (oneOf(child, &.{ "writer.lock", "wal.lock" })) {
+                        _ = try self.pinClosedOwner(dir, name);
                         return;
                     }
                     if (self.manifest_ciphers != null and std.mem.eql(u8, child, "manifest.bin")) return;
@@ -807,6 +863,48 @@ fn sameVersion(before: std.Io.File.Stat, after: std.Io.File.Stat) bool {
         std.meta.eql(before.mtime, after.mtime) and std.meta.eql(before.ctime, after.ctime);
 }
 
+test "retained physical Raft generation pins only the idle replica root lock without writing" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var scan: Scan = .{
+        .a = a,
+        .scratch = t.allocator,
+        .io = io,
+        .path = path,
+        .paths = try Paths.init(a, 31),
+        .expected_snapshots = .{},
+        .snapshot_keys = null,
+        .remaining = 1024,
+    };
+    defer scan.deinit();
+
+    try scan.pinReplicaRoot(tmp.dir);
+    try t.expectError(error.FileNotFound, tmp.dir.access(io, replica_root.lock_name, .{}));
+    {
+        const writer = try replica_root.lockRaftRoot(io, path);
+        defer writer.close(io);
+        try t.expectError(error.RetainedGenerationInUse, scan.pinReplicaRoot(tmp.dir));
+    }
+    const before = try tmp.dir.stat(io);
+    try scan.pinReplicaRoot(tmp.dir);
+    try scan.walk(tmp.dir, "");
+    try t.expectEqual(@as(usize, 0), scan.members.items.len);
+    _ = try scan.finishDigest(tmp.dir, before, "test");
+    try t.expectError(error.ReplicaAlreadyOpen, replica_root.lockReplica(io, tmp.dir));
+
+    try t.expectError(error.UnsupportedSnapshotFormat, scan.auditMember(tmp.dir, "other.lock", "other.lock"));
+    try t.expectError(error.UnsupportedSnapshotFormat, scan.auditMember(tmp.dir, replica_root.lock_name, Paths.wal ++ "/" ++ replica_root.lock_name));
+    try tmp.dir.writeFile(io, .{ .sub_path = replica_root.lock_name, .data = "not an empty lock" });
+    try t.expectError(error.SourceFileChanged, scan.finishDigest(tmp.dir, before, "test"));
+    try t.expectError(error.UnsupportedSnapshotFormat, scan.pinReplicaRoot(tmp.dir));
+}
+
 test "retained ordinary Raft state audits all three owners and rejects unlisted files" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -867,6 +965,20 @@ test "retained ordinary Raft state audits all three owners and rejects unlisted 
     try tmp.dir.createDirPath(io, "node-4/snapshots");
     try tmp.dir.createDirPath(io, "node-4/cohort-rotation");
     try tmp.dir.writeFile(io, .{ .sub_path = "node-4/cohort-rotation/independent", .data = "separate copy" });
+
+    {
+        const held = try replica_root.lockRaftRoot(io, node);
+        defer held.close(io);
+        try std.testing.expectError(error.RetainedGenerationInUse, verifyOrdinary(a, io, input));
+    }
+    {
+        const held = try tmp.dir.createFile(io, "node-4/raft-log/state-wal/writer.lock", .{ .lock = .exclusive });
+        defer held.close(io);
+        try std.testing.expectError(error.RetainedGenerationInUse, verifyOrdinary(a, io, input));
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "node-4/cohort.manifest", .data = "sealed physical generation" });
+    try std.testing.expectError(error.RetainedPhysicalGenerationRequired, verifyOrdinary(a, io, input));
+    try tmp.dir.deleteFile(io, "node-4/cohort.manifest");
 
     const report = try verifyOrdinary(a, io, input);
     defer a.free(report);
@@ -1096,3 +1208,156 @@ test "retained ordinary Raft state audits all three owners and rejects unlisted 
     try tmp.dir.deleteFile(io, "node-4/managed-apply/data-apply-groups/group-31/directory.key");
     try std.testing.expectError(error.FileNotFound, verifyOrdinary(a, io, input));
 }
+
+/// Run against the actual stopped owners in the linked replacement test, before
+/// publishing the new selection. Both primaries belong to the incoming slot,
+/// but the learner snapshot still authenticates the predecessor cohort.
+pub const qualification = if (@import("builtin").is_test) struct {
+    const t = std.testing;
+    const policy = local.common_config.primary_key_policy;
+    const Seal = @import("../../metadata/managed_checkpoint_successor.zig").Seal;
+
+    pub fn checkStoppedHandoff(
+        node: @import("../../data/managed_replica.zig").Node,
+        plan: @import("../../metadata/managed_table_file.zig").Plan,
+        field_keyring: []const u8,
+        previous: Seal,
+        successor: Seal,
+    ) !void {
+        const a = t.allocator;
+        const io = t.io;
+        const group = plan.group.group_id;
+        try t.expectEqual(node.node_id, plan.identity.node_id);
+        try t.expectEqual(group, previous.cut.group);
+        try t.expectEqual(group, successor.cut.group);
+        try t.expect(previous.cut.index < successor.cut.index);
+        try t.expect(!std.meta.eql(previous.cut.cohort, successor.cut.cohort));
+        try t.expectEqual(plan.cohort_digest.?, successor.cut.cohort);
+
+        // Derive owner IDs from the enrollment. Never borrow identities from
+        // directory.key, the primary header, or the snapshot being audited.
+        const id: policy.PolicyId = .{ .bytes = plan.primary_policy };
+        var binding: policy.Binding = .{
+            .metadata_incarnation = plan.group.metadata_incarnation,
+            .replica_root_incarnation = plan.identity.root_incarnation,
+            .group_id = group,
+            .role = .{ .consensus_wal = .{ .raft_node_id = node.node_id, .namespace = plan.group.namespace } },
+        };
+        var directory = try node.registry.resolve(a, io, id, binding);
+        defer directory.deinit(a);
+        binding.role = .{ .data_apply = .{ .raft_node_id = node.node_id, .namespace = plan.group.namespace } };
+        const apply_owner = try binding.owner(id);
+        var transfer = try node.snapshot_registry.resolve(a, io, id, plan.group);
+        defer transfer.deinit(a);
+        const incoming = try std.fmt.allocPrint(a, "{s}/managed-incoming/group-{d}", .{ node.replica_root_dir, group });
+        defer a.free(incoming);
+        const pending = try std.fmt.allocPrint(a, "{s}/managed-successors/group-{d}-{x}-{x}", .{
+            node.replica_root_dir, group, &successor.manifest_sha256, &plan.expected.file_id,
+        });
+        defer a.free(pending);
+
+        var reports: [2]?[]u8 = @splat(null);
+        defer for (reports) |report| {
+            if (report) |bytes| a.free(bytes);
+        };
+        for ([_][]const u8{ incoming, pending }, [_]Seal{ previous, successor }, &reports, 0..) |path, seal, *report, i| {
+            const manifest_path = try std.fs.path.join(a, &.{ path, Paths.manifest });
+            defer a.free(manifest_path);
+            const manifest = try std.Io.Dir.cwd().readFileAlloc(io, manifest_path, a, .limited(@import("snapshot_payload_store.zig").max_application_manifest_bytes));
+            defer a.free(manifest);
+            var digest: [32]u8 = undefined;
+            Sha256.hash(manifest, &digest, .{});
+            try t.expectEqual(seal.manifest_sha256, digest);
+            const cut: CutIdentity = .{ .index = seal.cut.index, .term = seal.cut.term, .donor = seal.cut.donor };
+            const snapshot_path = try std.fmt.allocPrint(a, "snapshots/state-{d}-{d}.snap", .{ cut.index, cut.term });
+            defer a.free(snapshot_path);
+            var input: Input = .{
+                .path = path,
+                .directory_keyring = directory.keyring_path,
+                .field_keyring = field_keyring,
+                .transfer_keyring = transfer.keyring_path,
+                .max_bytes = 128 * 1024 * 1024,
+                .descriptor = .{
+                    .group = group,
+                    .wal_owner = &directory.owner,
+                    .apply_scope = apply_owner[0..32],
+                    .primary_binding = &std.fmt.bytesToHex(plan.expected.owner_binding, .lower),
+                    .file_id = &std.fmt.bytesToHex(plan.expected.file_id, .lower),
+                    .kind = .document,
+                    .cohort = &std.fmt.bytesToHex(seal.cut.cohort, .lower),
+                    .scope = &std.fmt.bytesToHex(transfer.scope, .lower),
+                    .base_cut = cut,
+                    .snapshots = &.{.{ .path = snapshot_path, .cut = cut }},
+                },
+            };
+            report.* = try verify(a, io, input);
+            try checkDependencies(report.*.?, input.descriptor);
+
+            // The node-local apply scope and the portable transfer scope
+            // have the same width, but are not interchangeable.
+            var wrong_scope = input;
+            wrong_scope.descriptor.scope = input.descriptor.apply_scope;
+            try t.expectError(error.CorruptInput, verify(a, io, wrong_scope));
+
+            // The recipient owner and both wrapping providers match. This is
+            // still the wrong authorization for this particular snapshot.
+            input.descriptor.cohort = &std.fmt.bytesToHex(if (i == 0) successor.cut.cohort else previous.cut.cohort, .lower);
+            try t.expectError(error.InvalidSnapshot, verify(a, io, input));
+        }
+        try checkPackaged(node.replica_root_dir, directory.keyring_path, field_keyring, transfer.keyring_path, reports[0].?, reports[1].?);
+    }
+
+    fn checkDependencies(bytes: []const u8, expected: Descriptor) !void {
+        @setEvalBranchQuota(4000);
+        const Row = struct { role: []const u8, wrapping_key_id: []const u8, key_dependency: record.KeyDependency.Descriptor };
+        const Report = struct { format: []const u8, sha256: []const u8, descriptor: Descriptor, wrappers: []const Row };
+        const parsed = try std.json.parseFromSlice(Report, t.allocator, bytes, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        const report = parsed.value;
+        try t.expectEqualStrings("raft_physical_generation", report.format);
+        _ = try decodeHex(32, report.sha256);
+        try t.expectEqualDeep(expected, report.descriptor);
+        const roles = [_][]const u8{
+            "consensus_wal", "apply_sentinel", "apply_group", "cohort_manifest",
+            "snapshot",      "manifest",       "projection",  "primary",
+            "primary_file",  "primary_field",
+        };
+        try t.expectEqual(roles.len, report.wrappers.len);
+        for (roles) |role| {
+            var seen = false;
+            for (report.wrappers) |row| {
+                if (!std.mem.eql(u8, role, row.role)) continue;
+                try t.expect(!seen);
+                seen = true;
+                try t.expectEqualStrings(if (std.mem.eql(u8, role, "primary_field")) "field" else "k", row.wrapping_key_id);
+                try t.expectEqualStrings(row.wrapping_key_id, row.key_dependency.key_reference);
+                try t.expectEqual(.cold_reopen_and_read, row.key_dependency.recovery);
+            }
+            try t.expect(seen);
+        }
+    }
+
+    // Use the same optional CLI opt-in as retained_cohort_evidence.zig.
+    // The Python collector sends each descriptor over stdin while the real
+    // owner files still exist and compares the receipts to the in-process scan.
+    fn checkPackaged(root: []const u8, directory: []const u8, field: []const u8, transfer: []const u8, incoming: []const u8, pending: []const u8) !void {
+        const env = @import("antfly_platform").env;
+        const cli = env.getenvSlice("ANTFLY_RETAINED_TEST_CLI") orelse return;
+        const python = env.getenvSlice("ANTFLY_RETAINED_TEST_PYTHON") orelse "python3";
+        const script = "scripts/test_managed_generations.py";
+        const driver: []const u8 = if (std.Io.Dir.cwd().statFile(t.io, script, .{})) |_| script else |err| switch (err) {
+            error.FileNotFound => "../" ++ script,
+            else => return err,
+        };
+        const result = try std.process.run(t.allocator, t.io, .{
+            .argv = &.{ python, "-E", "-B", driver, cli, root, directory, field, transfer, incoming, pending },
+            .timeout = .{ .duration = .{ .raw = .fromSeconds(120), .clock = .awake } },
+        });
+        defer t.allocator.free(result.stdout);
+        defer t.allocator.free(result.stderr);
+        if (result.term != .exited or result.term.exited != 0)
+            std.debug.print("stopped managed handoff retirement failed: {s}\n", .{result.stderr});
+        try t.expect(result.term == .exited and result.term.exited == 0);
+        try t.expectEqualStrings("verified stopped managed handoff", std.mem.trimEnd(u8, result.stdout, "\r\n"));
+    }
+} else struct {};

@@ -23,6 +23,7 @@ from pathlib import Path
 
 from recovery.authority import open_pinned, read_bytes
 from recovery.standby_inventory import credential_member, validate_captures
+from recovery.envelope_rotation import validate_checkpoint_journal
 from recovery.manifest_trust import policy_binding, trust_pin
 from recovery.replica_directories import (
     WORKFLOW_ROLES,
@@ -65,6 +66,11 @@ from recovery.index_controls import (
     secondary_envelopes,
     validate_authority_pin,
     SOURCE_CONTROL_NAMES,
+)
+from recovery.managed_generations import (
+    check_voter_binding,
+    managed_snapshot_owners,
+    track_managed_member,
 )
 from recovery.key_dependency import (
     valid_source_pin,
@@ -439,6 +445,8 @@ def inventory(raw, *, key_descriptors=None, mount_pins=None):
         ):
             raise ValueError(f"invalid format or SHA-256 at index {i}")
         validate_authority_pin(copy)
+        if "managed_checkpoint_journal" in copy:
+            validate_checkpoint_journal(copy, key_descriptors=key_descriptors)
         if "quepaxa_generation" in copy:
             if (
                 fmt != "directory_key"
@@ -525,6 +533,14 @@ def inventory(raw, *, key_descriptors=None, mount_pins=None):
                 or not copy[key].strip()
             ):
                 raise ValueError(f"invalid {key} at index {i}")
+        if fmt in RAFT_DIRECTORY_FORMATS and "disposition" not in copy:
+            physical_wrapper_locations(
+                copy.get("descriptor"), ordinary=fmt == ORDINARY_STATE_FORMAT
+            )
+        if "managed_raft_binding" in copy:
+            if key_descriptors is False:
+                raise ValueError("managed Raft binding requires key descriptors")
+            check_voter_binding(copy, Path(copy["path"]))
         if "disposition" in copy:
             if copy["disposition"] != "destroyed" or "recovery_profile" in copy:
                 raise ValueError(f"invalid destruction disposition at index {i}")
@@ -598,10 +614,6 @@ def inventory(raw, *, key_descriptors=None, mount_pins=None):
                 require_history_pin(copy)
             elif "quepaxa_history" in copy:
                 raise ValueError("unexpected QuePaxa history owner")
-        if fmt in RAFT_DIRECTORY_FORMATS:
-            physical_wrapper_locations(
-                copy.get("descriptor"), ordinary=fmt == ORDINARY_STATE_FORMAT
-            )
         if fmt == MANAGED_PRIMARY_FORMAT and (
             copy["kind"] not in ("document", "relational")
             or not re.fullmatch("[0-9a-f]{64}", copy["primary_binding"])
@@ -1218,6 +1230,7 @@ def directory_envelope_members(
                 elif (
                     snapshot_entry
                     or track_payloads
+                    or track_managed_member(member)
                     # Auth migrations can publish to an operator-selected name.
                     # Pin WAL markers even outside canonical replica paths.
                     or item.name == "wal.protection"
@@ -1291,9 +1304,16 @@ class RaftSnapshotIndex:
                 raise ValueError("Raft snapshot outside its voter WAL audit")
 
 
-def raft_snapshot_members(root, copies, inventory_dir, *, by_wal=None):
+def raft_snapshot_members(
+    root, copies, inventory_dir, *, by_wal=None, receipts=None, snapshot_files=None
+):
     """Bind physical snapshot paths to the ordinary voter WAL owner."""
     root = Path(os.path.abspath(root))
+    if not isinstance(copies, (list, tuple)):
+        copies = tuple(copies)
+    managed = managed_snapshot_owners(
+        root, copies, inventory_dir, receipts, snapshot_files
+    )
     voters = {}
     wal_refs = {}
     declared = {}
@@ -1315,6 +1335,10 @@ def raft_snapshot_members(root, copies, inventory_dir, *, by_wal=None):
             owner = validate_wal_owner(item["owner"])
             voter = path.parents[2]
             catalog = raft_catalog_location(path.parent, item["owner"])
+            if voter in managed:
+                # The native aggregate authenticates every sibling snapshot,
+                # including its cohort manifest and transferred primary.
+                continue
             if (
                 catalog is None
                 and replica_wal_path(path.parent)
@@ -1340,6 +1364,8 @@ def raft_snapshot_members(root, copies, inventory_dir, *, by_wal=None):
     for path, item in declared.items():
         retained = path.parent.name == "retained"
         directory = path.parent.parent if retained else path.parent
+        if directory.name == "snapshots" and directory.parent in managed:
+            raise ValueError("ordinary snapshot overlaps managed aggregate")
         if directory not in voters:
             continue
         if voters[directory].startswith("antfly/metadata-raft/"):

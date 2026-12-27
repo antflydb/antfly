@@ -204,6 +204,7 @@ from recovery.rolling import (
 from recovery.rolling import (
     digest as checkpoint_digest,
 )
+from recovery import managed_generations
 from recovery.snapshots import (
     EBS,
     GCP_DISK,
@@ -1863,6 +1864,7 @@ def match_local_inventory(
     if inventory_dir is not None:
         coverage_rows = report.get("directory_envelope_coverage", [])
         roots = [Path(row["path"]) for row in coverage_rows]
+        managed_generations.require_coverage(inventory_dir, expected, coverage_rows)
         require_secondary_roots(expected, inventory_dir, roots)
         if require_voter_controls:
             require_voter_roots(expected, inventory_dir, roots)
@@ -1914,7 +1916,11 @@ def match_local_inventory(
             if coverage.get("secondary_index_sha256") != digest:
                 raise ValueError("secondary index coverage differs from inventory")
             voters, payloads = raft_snapshot_members(
-                root, members_in_root, inventory_dir, by_wal=packages_by_wal
+                root,
+                members_in_root,
+                inventory_dir,
+                by_wal=packages_by_wal,
+                receipts=copies,
             )
             if snapshot_paths is not None:
                 snapshot_paths.register_raft_snapshots(voters, payloads)

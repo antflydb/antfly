@@ -33,6 +33,7 @@ from .evidence import (
 )
 from .generations import recovery_generation
 from .index_controls import WAL_CONTROLS, WAL_RECEIPTS, wal_store
+from .managed_generations import require_idle
 from .native import verify_directory_control
 from .staging import sync_directory
 from .quepaxa import (
@@ -41,7 +42,12 @@ from .quepaxa import (
     metadata_role,
     parse_consensus_owner,
 )
-from .replica_directories import WORKFLOW_ROLES, raft_catalog_location, replica_wal_path
+from .replica_directories import (
+    WORKFLOW_ROLES,
+    managed_wal_path,
+    raft_catalog_location,
+    replica_wal_path,
+)
 from .key_dependency import DIRECTORY_POLICY_FIELDS, EnvelopeDependency, valid_name
 
 
@@ -463,7 +469,77 @@ def check_store_controls(store, kind, key, members, receipts, *, pins=None):
     return members[store / "wal.protection"]["sha256"]
 
 
-VOTER_CONTROL_FAMILIES = ("metadata", "primary", "replica")
+VOTER_CONTROL_FAMILIES = ("metadata", "primary", "replica", "operator")
+
+
+def validate_checkpoint_journal(item, *, key_descriptors):
+    """Use the approved inventory owner, never an identity supplied by the receipt."""
+    receipt = item["managed_checkpoint_journal"]
+    path = Path(item["path"])
+    require(
+        key_descriptors is not False
+        and item["format"] == "directory_key"
+        and "disposition" not in item
+        and "inherited_journal_marker_sha256" not in item
+        and "secondary_index_version" not in item
+        and valid_name(item.get("owner"))
+        and path.name == "directory.key"
+        and ".." not in path.parts
+        and voter_control_family(Path(), item) == "operator"
+        and isinstance(receipt, dict)
+        and receipt.get("index_format") == "primary"
+        and receipt.get("sha256") == item["sha256"]
+        and type(receipt.get("size_bytes")) is int
+        and receipt["size_bytes"] > 0
+        and valid_name(receipt.get("wrapping_key_id")),
+        "invalid managed checkpoint journal pin",
+    )
+    return EnvelopeDependency.directory_receipt(
+        receipt, owner=item["owner"], path=path.parent
+    )
+
+
+def _check_journal_file(path, generation, receipt):
+    require(
+        generation[2] == receipt["size_bytes"]
+        and pin_inventory_file(path, generation, {})[1] == receipt["sha256"],
+        "managed checkpoint journal differs from retained envelope",
+    )
+    for name in ("writer.lock", "wal.lock"):
+        lock = path.parent / name
+        try:
+            info = lock.lstat()
+        except FileNotFoundError:
+            continue
+        require_idle(lock, file_generation(info))
+
+
+def checkpoint_journal_inventory(
+    directory, owner, journal, *, ref, recovery_profile=None
+):
+    """Return ordinary inventory rows for one stopped operator journal.
+
+    Pass the approved --journal and --owner arguments and the command's
+    report["journal"]. Include the directory in --directory-envelope-root
+    and require key descriptors. Keep the binding and cursor generation
+    separately for authenticated workflow recovery.
+    """
+    store = Path(directory).absolute()
+    require(store.resolve(strict=True) == store, "expected a physical operator journal")
+    key = store / "directory.key"
+    item = dict(
+        ref=ref,
+        path=str(key),
+        format="directory_key",
+        owner=owner,
+        sha256=journal.get("sha256") if isinstance(journal, dict) else None,
+        managed_checkpoint_journal=journal,
+    )
+    if recovery_profile is not None:
+        item["recovery_profile"] = recovery_profile
+    validate_checkpoint_journal(item, key_descriptors=True)
+    _check_journal_file(key, file_generation(key.lstat()), journal)
+    return [item, *standalone_control_inventory(item)]
 
 
 def standalone_control_inventory(envelope, authenticated_controls=None):
@@ -503,6 +579,7 @@ def voter_control_family(base, item):
             ("antfly/data-raft/apply/v1/", "antfly/data-raft/wal/v1/", "quepaxa-wal/")
         )
         or replica_wal_path(store)
+        or managed_wal_path(store)
         or store.name == "data-apply-store"
         or (
             store.parent.name == "data-apply-groups"
@@ -510,6 +587,8 @@ def voter_control_family(base, item):
         )
     ):
         return "replica"
+    if "managed_checkpoint_journal" in item:
+        return "operator"
     return None
 
 
@@ -575,7 +654,12 @@ def _check_metadata_pairs(base, items):
 def check_voter_controls(base, items, receipts, *, family, generations=None):
     """Bind each live control to its physical store, key and audited generation."""
     require(family in VOTER_CONTROL_FAMILIES, "invalid voter control family")
-    keys = [item for item in items if voter_control_family(base, item) == family]
+    keys = [
+        item
+        for item in items
+        if (family != "operator" or "managed_checkpoint_journal" in item)
+        and voter_control_family(base, item) == family
+    ]
     if family == "metadata":
         _check_metadata_pairs(base, items)
     if not keys:
@@ -597,6 +681,16 @@ def check_voter_controls(base, items, receipts, *, family, generations=None):
         controls[path] = item
     for key in keys:
         store = Path(os.path.abspath(base / key["path"])).parent
+        if "managed_checkpoint_journal" in key:
+            require(family == "operator", "operator journal overlaps a voter store")
+            receipt = key["managed_checkpoint_journal"]
+            approved = validate_checkpoint_journal(key, key_descriptors=True)
+            audit_envelope(
+                key, receipts[key["ref"]], key["owner"], receipt, approved.key_reference
+            )
+            if generations is not None:
+                path = store / "directory.key"
+                _check_journal_file(path, generations[path], receipt)
         kind = "wal_protection"
         if (
             family == "primary"

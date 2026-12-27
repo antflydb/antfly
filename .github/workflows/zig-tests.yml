@@ -454,6 +454,8 @@ jobs:
             scripts/bench/test_directory_primary_encryption.py \
             scripts/bench/directory_primary_encryption.py \
             scripts/test_key_dependency.py \
+            scripts/test_managed_generations.py \
+            scripts/test_checkpoint_journal_retention.py \
             scripts/collect_quepaxa_catalog_inventory.py \
             scripts/verify_quepaxa_activation.py \
             scripts/collect_quepaxa_data_inventory.py \
@@ -2408,6 +2410,8 @@ jobs:
           scripts/bench/test_embedded_archive_restore.py
           scripts/bench/test_embedded_volume_recovery.py
           scripts/test_key_dependency.py
+          scripts/test_managed_generations.py
+          scripts/test_checkpoint_journal_retention.py
           scripts/test_kind_recovery.py
           scripts/test_kind_receipts.py
           zig/bench/consensus/test_packaged_voter_recovery.py

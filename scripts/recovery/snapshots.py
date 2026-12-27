@@ -24,6 +24,7 @@ from collections import Counter, OrderedDict
 from itertools import chain
 from pathlib import Path
 
+from recovery import managed_generations
 from recovery.standby_inventory import credential_member
 from recovery.archives import repository_member_digest
 from recovery.index_controls import (
@@ -422,6 +423,7 @@ class MountedRaft:
             self.locks.update(
                 root / name
                 for name in (
+                    managed_generations.REPLICA_ROOT_LOCK,
                     ".aflite-lease-publication.lock",
                     "primary.aflite.aflite-lock",
                     "primary.aflite.lock",
@@ -474,6 +476,7 @@ class SnapshotPaths:
         self.inherited_journals = {}
         self.history_packages = {}
         self.generation_selectors = {}
+        self.managed_receipts = {}
         self.restore_spools = {}
         self.restore_owners = {}
         self.checkpoints = {}
@@ -494,6 +497,7 @@ class SnapshotPaths:
             (self.inherited_journals, inventory.inherited_journals),
             (self.history_packages, inventory.history_packages),
             (self.generation_selectors, inventory.generation_selectors),
+            (self.managed_receipts, inventory.managed_receipts),
             (self.restore_spools, inventory.restore_spools),
             (self.restore_owners, inventory.restore_owners),
             (self.envelopes, inventory.envelopes),
@@ -669,6 +673,13 @@ class SnapshotPaths:
 
     def register(self, base, item, audit):
         path = base / item["path"]
+        managed_generations.register(self.managed_receipts, path, item, audit)
+        if "managed_raft_binding" in item:
+            identity = path.parent.parent / "root_identity.checkpoint"
+            digest = root_checkpoint_digest(item["managed_raft_binding"]["root_id"])
+            if self.payloads.setdefault(identity, digest) != digest:
+                raise ValueError("conflicting mounted managed root identity")
+            self.paths.add(identity)
         if identity := native_member(path):
             self.vectors.register(path, identity, item, audit)
             if "authority_sha256" in item:
@@ -1084,6 +1095,7 @@ def verify_mounted_files(
                 aggregate.observe(path, info.st_size, digest)
     checkpoints.verify()
     inventory.verify_generations(observed)
+    managed_generations.check_managed_generations(observed, inventory.managed_receipts)
     if any(
         key not in envelopes for key in restore_source_envelopes(None, restore_sources)
     ):

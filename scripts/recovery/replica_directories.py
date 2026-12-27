@@ -33,6 +33,25 @@ def replica_wal_path(directory):
     return _WAL_PATH.search(str(directory))
 
 
+MANAGED_GENERATION_DIRS = {
+    "managed-incoming",
+    "managed-successors",
+    "cohort-rotation",
+    "cohort-rotation-input",
+    "cohort-recovery",
+}
+
+
+def managed_wal_path(directory):
+    """Private and selected generations retain a logged Raft WAL under an opaque owner."""
+    parts = Path(directory).parts
+    return (
+        len(parts) >= 4
+        and parts[-4] in MANAGED_GENERATION_DIRS
+        and parts[-2:] == ("raft-log", "state-wal")
+    )
+
+
 _TABLE_PATH = re.compile(
     r"(?:^|/)group-[1-9][0-9]*/(?P<table>table-db"
     r"(?P<frozen>\.frozen-import-[0-9a-f]{64}(?:\.generation-images/[0-9a-f]{64})?"

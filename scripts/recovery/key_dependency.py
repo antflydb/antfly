@@ -24,6 +24,7 @@ from .replica_directories import (
     WORKFLOW_ROLES,
     workflow_owner,
     group_projection,
+    managed_wal_path,
     replica_table_path,
     replica_wal_path,
     root_projection,
@@ -460,6 +461,7 @@ class EnvelopeDependency:
             or directory.rsplit("/", 1)[-1] in WORKFLOW_ROLES
             or directory == "wal"
             or replica_wal_path(directory)
+            or managed_wal_path(directory)
             or re.search(
                 r"(?:^|/)(?:data-apply-store|"
                 r"data-apply-groups/group-[1-9][0-9]*|metadata-apply-store|"
