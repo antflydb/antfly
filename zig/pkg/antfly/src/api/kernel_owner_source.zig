@@ -168,7 +168,7 @@ test "retained read client search cohort keeps one pin when its completed prefix
     const Source = ProvisionedKernelOwnerSource;
     const Native = @import("antfly_local_sources").storage_statement_read_fence;
     const Proof = read_gate.ReadSafetyBarrier.FrozenProof;
-    const Mode = enum { completed, behind, remount };
+    const Mode = enum { completed, behind, remount, busy, busy_remount };
     const Probe = struct {
         const initial = Proof{ .incarnation = 3, .term = 4, .local_mount = 2, .applied_index = 81 };
         route: metadata_api.CatalogRouteFence,
@@ -202,10 +202,12 @@ test "retained read client search cohort keeps one pin when its completed prefix
             try std.testing.expectEqual(1, self.pins);
             // The second call validates the retained reader after the short
             // fence has closed. It must carry the refreshed proof.
-            try std.testing.expectEqual(self.checks, self.fences_closed);
+            try std.testing.expectEqual(@min(self.checks, 1), self.fences_closed);
             const expected = if (self.checks == 0) initial else self.latest;
             try std.testing.expectEqual(expected, prior orelse return error.MissingPriorPrefix);
             self.checks += 1;
+            if (self.checks == 2 and (self.mode == .busy or self.mode == .busy_remount)) return error.PublishedPrefixBusy;
+            if (self.checks == 3 and self.mode == .busy_remount) return error.SqlRelationOwnerChanged;
             return self.latest;
         }
         fn capture(raw: *anyopaque, _: std.mem.Allocator, _: Native.RankedInput) !Native.RankedRead {
@@ -246,7 +248,7 @@ test "retained read client search cohort keeps one pin when its completed prefix
         .statement_timeline = try @import("antfly_local_sources").common_topology_records.TableRecord.StatementTimeline.derive(realm, 7, 3),
         .route = .{ .group_id = 21, .range_id = 21, .identity_namespace = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } },
     };
-    for ([_]Mode{ .completed, .behind, .remount }) |mode| {
+    for ([_]Mode{ .completed, .behind, .remount, .busy, .busy_remount }) |mode| {
         var probe = Probe{ .route = route, .mode = mode };
         var source = Source.init(a, "unused", .{
             .ptr = &probe,
@@ -284,13 +286,16 @@ test "retained read client search cohort keeps one pin when its completed prefix
             defer Source.RetainedStatementFence.release(held);
             break :capture Source.RetainedStatementFence.captureRanked(held, a, .{ .table = "docs", .table_id = 7, .schema_version = null, .request = .{} });
         };
-        if (mode == .completed) {
+        if (mode == .completed or mode == .busy or mode == .busy_remount) {
             const reader = try result;
             defer reader.deinit();
             try std.testing.expectEqual(1, entry.active_users);
             try std.testing.expectEqual(82, reader.visibility_window.?.applied_position);
-            try reader.validateAdmission(std.math.maxInt(u64), false);
-            try std.testing.expectEqual(2, probe.checks);
+            const validated = reader.validateAdmission(platform_time.monotonicNs() +| std.time.ns_per_s, false);
+            if (mode == .busy_remount) {
+                try std.testing.expectError(error.SqlRelationOwnerChanged, validated);
+            } else try validated;
+            try std.testing.expectEqual(@as(usize, if (mode == .completed) 2 else 3), probe.checks);
         } else {
             try std.testing.expectError(if (mode == .behind) error.ReadUnavailable else error.NotLeader, result);
             try std.testing.expectEqual(1, probe.checks);

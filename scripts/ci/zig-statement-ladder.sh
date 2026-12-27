@@ -238,6 +238,7 @@ for required in \
     "rejects an advanced physical interval before apply" \
     "catalog backed router routes metadata-owned writes to placement leader api url" \
     "storage.db snapshot admission VOPR ranked captures yield to queued primary and replay writers" \
+    "retained read owner owns controls across capture release and cursor expiry" \
     "retained read client search cohort ranked captures share exclusion until the last release" \
     "retained read client search cohort ranked captures bound each group and validate debt on join" \
     "retained read client search cohort attributes each lane visit to its current owner" \

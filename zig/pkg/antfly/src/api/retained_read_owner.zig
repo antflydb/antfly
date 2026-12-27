@@ -256,7 +256,7 @@ pub const Owner = struct {
         defer lease.deinit();
         const value: *Ranked = @ptrCast(@alignCast(lease.resource.ptr));
         if (value.read != null) return error.RetainedReadSequenceMismatch;
-        return self.pinWithCapture(scope, &lease, value, capture_token);
+        return self.pinWithCapture(scope, &lease, value, capture_token, null);
     }
 
     // Keep the existing native capture and ranked lease lifetimes. Only
@@ -270,26 +270,39 @@ pub const Owner = struct {
         if (value.connection != connection) return error.RetainedReadScopeChanged;
         if (value.read != null or value.scope_pending) return error.RetainedReadSequenceMismatch;
         const short = try self.captureRankedMode(scope, connection, route, value.table, deadline, true, true) orelse return error.Backpressured;
-        defer self.registry.close(short, scope) catch {};
-        return self.pinWithCapture(scope, &lease, value, short);
+        return self.pinWithCapture(scope, &lease, value, short, deadline);
     }
 
-    fn pinWithCapture(self: Owner, scope: registry_mod.Scope, lease: *const registry_mod.Registry.Borrow, value: *Ranked, capture_token: registry_mod.Token) !RankedRevision {
-        var short = try self.borrowIssued(capture_token, scope, .capture);
-        defer short.deinit();
-        const captured: *Capture = @ptrCast(@alignCast(short.resource.ptr));
-        try captured.fence.validate();
-        // The ranked lease outlives capture. Charge its reader allocations
-        // to the same stable budget as the immutable request it borrows.
-        const read = captured.fence.captureRanked(value.budget.allocator(), .{ .table = value.table, .table_id = scope.table_id, .schema_version = if (scope.schema_version == 0) null else scope.schema_version, .request = value.query.req }) catch |err| {
-            if (err == error.OutOfMemory and value.budget.allocationFailureIsLocal()) return error.RetainedReadAdmissionExceeded;
-            return err;
+    fn pinWithCapture(self: Owner, scope: registry_mod.Scope, lease: *const registry_mod.Registry.Borrow, value: *Ranked, capture_token: registry_mod.Token, published_deadline: ?u64) !RankedRevision {
+        // Only the single-RPC published path owns its short capture. An
+        // overlapping physical cut still belongs to the caller and must
+        // keep its original validation and release order.
+        const retained = acquire: {
+            defer if (published_deadline != null) self.registry.close(capture_token, scope) catch {};
+            var short = try self.borrowIssued(capture_token, scope, .capture);
+            defer short.deinit();
+            const captured: *Capture = @ptrCast(@alignCast(short.resource.ptr));
+            try captured.fence.validate();
+            // The ranked lease outlives capture. Charge its reader allocations
+            // to the same stable budget as the immutable request it borrows.
+            const pinned = captured.fence.captureRanked(value.budget.allocator(), .{ .table = value.table, .table_id = scope.table_id, .schema_version = if (scope.schema_version == 0) null else scope.schema_version, .request = value.query.req }) catch |err| {
+                if (err == error.OutOfMemory and value.budget.allocationFailureIsLocal()) return error.RetainedReadAdmissionExceeded;
+                return err;
+            };
+            errdefer pinned.deinit();
+            if (scope.schema_version != 0 and pinned.schema_version != scope.schema_version) return error.SchemaVersionChanged;
+            if (pinned.read_revision > pinned.target_revision or (pinned.read_revision < pinned.target_revision and pinned.publication == null)) return error.CatalogGenerationChanged;
+            const after_release = published_deadline != null and pinned.visibility_window != null and pinned.vtable.validate_admission != null;
+            if (!after_release) try captured.fence.validate();
+            try short.validate(time.monotonicNs());
+            break :acquire .{ .reader = pinned, .after_release = after_release };
         };
+        const read = retained.reader;
         errdefer read.deinit();
-        if (scope.schema_version != 0 and read.schema_version != scope.schema_version) return error.SchemaVersionChanged;
-        if (read.read_revision > read.target_revision or (read.read_revision < read.target_revision and read.publication == null)) return error.CatalogGenerationChanged;
-        try captured.fence.validate();
-        try short.validate(time.monotonicNs());
+        // Retry only the occupied prefix check through the same native
+        // admission as a local read. The independent ranked lease owns
+        // cancellation and the original immutable root throughout.
+        if (retained.after_release) try read.validateAdmission(published_deadline.?, false);
         try lease.validate(time.monotonicNs());
         value.read = read;
         return .{ .reserved = read.reserved, .schema_version = read.schema_version, .read_revision = read.read_revision, .target_revision = read.target_revision, .identity_generation = read.identity_generation, .target_identity_generation = read.target_identity_generation, .projection_ready = read.projection_ready, .publication = read.publication, .sequence_domain = read.sequence_domain, .visibility_window = read.visibility_window, .range_digest = read.range_digest };
@@ -876,6 +889,10 @@ fn consumerTests() type {
                 cursor_token: CancellationToken = .none,
                 captures_closed: usize = 0,
                 published_captures: usize = 0,
+                admission_lineage: ?[16]u8 = null,
+                admission_closes: usize = 0,
+                admissions: usize = 0,
+                lose_authority: bool = false,
                 displace_published: bool = false,
                 ranked_token: CancellationToken = .none,
                 ranked_closed: usize = 0,
@@ -909,7 +926,10 @@ fn consumerTests() type {
                     try std.testing.expectEqualStrings("needle", input.request.full_text.?.match.text);
                     self.ranked_token = input.request.cancellation.?;
                     try std.testing.expect(self.ranked_token.ptr != self.capture_token.ptr);
-                    return .{ .ptr = self, .vtable = &.{ .bind_scope = bindScope, .authorize_graph_keys = authorizeGraphKeys, .align_reserved = changePolicyDuringPoll, .validate = validateRankedFixture, .field = field, .stats = stats, .search = search, .temporal = temporal, .release = releaseRanked }, .read_revision = 6, .target_revision = 6, .identity_generation = 9, .range_digest = Read.rangeDigest("", ""), .schema_version = input.schema_version };
+                    self.admission_closes = self.captures_closed;
+                    const T = Owner.Native.timeline.Time;
+                    const window: ?Owner.Native.timeline.Window = if (self.admission_lineage) |lineage| Owner.Native.timeline.Window.init(lineage, @splat(7), .{ .since = T.tick(3), .upper = T.tick(9) }, 82, 82) else null;
+                    return .{ .ptr = self, .sequence_domain = if (window != null) @splat(7) else null, .visibility_window = window, .vtable = &.{ .validate_admission = validatePublishedFixture, .bind_scope = bindScope, .authorize_graph_keys = authorizeGraphKeys, .align_reserved = changePolicyDuringPoll, .validate = validateRankedFixture, .field = field, .stats = stats, .search = search, .temporal = temporal, .release = releaseRanked }, .read_revision = 6, .target_revision = 6, .identity_generation = 9, .range_digest = Read.rangeDigest("", ""), .schema_version = input.schema_version };
                 }
                 fn temporal(ptr: *anyopaque, a: std.mem.Allocator, _: ?[]const u8, _: Read.TraceContext) ![]u8 {
                     try validateRankedFixture(ptr);
@@ -934,6 +954,14 @@ fn consumerTests() type {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     self.policy_changed = true;
                     return null;
+                }
+                fn validatePublishedFixture(ptr: *anyopaque, until: u64, unchanged: bool) !void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try std.testing.expect(!unchanged and time.monotonicNs() < until);
+                    try std.testing.expectEqual(self.admission_closes + 1, self.captures_closed);
+                    try validateRankedFixture(ptr);
+                    self.admissions += 1;
+                    if (self.lose_authority) return error.SqlRelationOwnerChanged;
                 }
                 fn validateRankedFixture(ptr: *anyopaque) !void {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -1255,16 +1283,26 @@ fn consumerTests() type {
                     try std.testing.expect(ready.read == null);
                     ready.budget.limit = limit;
                 }
-                try negotiated.pinPublished();
+                // A failed retained proof must leave the negotiated lease
+                // unpinned and release both the fence and the rejected reader.
+                fixture.admission_lineage = active_route.statement_timeline.?.lineage;
+                fixture.lose_authority = true;
+                const before_rejection = fixture.ranked_closed;
+                try std.testing.expectError(error.SqlRelationOwnerChanged, peer.local.pinPublished(scope, negotiated.client.token, negotiated.client.connection, deadline));
+                try std.testing.expectEqual(before_rejection + 1, fixture.ranked_closed);
                 try std.testing.expectEqual(released + 2, fixture.captures_closed);
-                try std.testing.expectEqual(3, fixture.published_captures);
+                fixture.lose_authority = false;
+                try negotiated.pinPublished();
+                try std.testing.expectEqual(released + 3, fixture.captures_closed);
+                try std.testing.expectEqual(4, fixture.published_captures);
+                try std.testing.expectEqual(2, fixture.admissions);
                 try negotiated.validateCurrent();
                 try std.testing.expectEqual(statement_id, peer.last_statement);
                 try std.testing.expectError(error.RetainedReadSequenceMismatch, negotiated.pinPublished());
                 try std.testing.expectError(error.InvalidRetainedReadQuery, owner.captureSnapshot(scope, restricted, 8, deadline));
                 try std.testing.expectError(error.InvalidRetainedReadQuery, owner.open(scope, restricted, 8, "", "", .{}, deadline));
             }
-            try std.testing.expectEqual(4, fixture.ranked_closed);
+            try std.testing.expectEqual(5, fixture.ranked_closed);
         }
 
         test "retained read owner expiry runtime joins maintenance before freeing registry" {
