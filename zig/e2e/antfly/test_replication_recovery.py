@@ -18,6 +18,8 @@
 import hashlib
 import json
 import os
+import socket
+import subprocess
 import time
 from pathlib import Path
 from urllib.parse import quote
@@ -221,6 +223,61 @@ def test_public_metadata_catalog_dispatch(
         assert wait_until(lambda: observe("", 404), timeout_s=30), cluster.debug_logs()
         assert retired.status_code == 204, (retired.text, cluster.debug_logs())
     cluster.assert_processes_alive()
+
+
+@backups.both_replication_backends
+def test_catalog_reopens_after_admin_listener_conflict(three_by_three_backup_cluster):
+    """A failed public bind must leave the same peer, roots and journal usable."""
+    cluster = three_by_three_backup_cluster
+    cluster._enroll_store_roots()
+    with requests.Session() as session:
+        before = backups._create_cluster_table_when_admitted(
+            cluster, session, "before_bind_failure", {"num_shards": 1}
+        )
+        owner = cluster.wait_for_metadata_work_owner()
+        process = cluster.metadata_procs[owner]
+        process.kill()
+        process.wait(timeout=10)
+        peer, admin = cluster._metadata_listener_ports(owner)
+        ports = cluster.port_reservations
+        # Keep the sibling peer port available. Fail the later admin bind
+        # when recovery has already opened the original catalog directory.
+        with ports.handoff_to(
+            (admin,), lambda: socket.create_server((cluster.host, admin))
+        ):
+            command = cluster._metadata_command(owner + 1, recover=True)
+            rejected = ports.handoff_to(
+                (peer,),
+                lambda: subprocess.run(
+                    backups.debuggable_command(command),
+                    env=cluster.process_env,
+                    cwd=backups.REPO_ROOT,
+                    capture_output=True,
+                    timeout=45,
+                    check=False,
+                ),
+            )
+        assert rejected.returncode == 1, rejected.stderr[-2000:]
+        assert b"error.AddressInUse" in rejected.stderr, rejected.stderr[-2000:]
+
+        # Neither a surviving warm voter nor the two other disks alone can
+        # satisfy the next write. The failed owner must reopen for a quorum.
+        cluster.restart_cold_majority(metadata=True, voters=(owner, (owner + 1) % 3))
+        after = backups._create_cluster_table_when_admitted(
+            cluster,
+            session,
+            "after_bind_failure",
+            {"num_shards": 1},
+            offline_metadata=(owner + 2) % 3,
+        )
+        required = {int(before["table_id"]), int(after["table_id"])}
+        assert len(required) == 2
+
+        def has_both_tables():
+            snapshot = cluster.metadata_snapshot(owner, request_timeout_s=5)
+            return required <= {int(row["table_id"]) for row in snapshot["ranges"]}
+
+        assert wait_until(has_both_tables, timeout_s=45), cluster.debug_logs()
 
 
 @pytest.fixture

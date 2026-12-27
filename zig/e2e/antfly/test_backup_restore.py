@@ -1528,10 +1528,14 @@ def _create_cluster_table_when_admitted(
     *,
     timeout_s=30.0,
     namespace_path="",
+    offline_metadata: int | None = None,
 ) -> dict:
     # Leader observations do not reserve mutation authority. Replay only an
     # explicit pre-admission rejection; an unknown outcome may have committed.
     deadline = time.monotonic() + timeout_s
+    assert_survivors = cluster.assert_processes_alive
+    if offline_metadata is not None:
+        assert_survivors = partial(assert_survivors, offline_metadata=offline_metadata)
     attempts = 0
     last_response: requests.Response | None = None
     last_observation: requests.Response | None = None
@@ -1642,11 +1646,11 @@ def _create_cluster_table_when_admitted(
 
     def observe_table():
         nonlocal last_observation
-        cluster.assert_processes_alive()
+        assert_survivors()
         remaining = deadline - time.monotonic()
         assert remaining > 0, "table create observation deadline exceeded"
         last_observation = session.get(table_url, timeout=remaining)
-        cluster.assert_processes_alive()
+        assert_survivors()
         return last_observation
 
     def await_observed_create(*, verify_definition, expected_table_id=None):
@@ -1687,7 +1691,7 @@ def _create_cluster_table_when_admitted(
                 raise AssertionError("unexpected table absence observation")
             time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
         while True:
-            cluster.assert_processes_alive()
+            assert_survivors()
             remaining = deadline - time.monotonic()
             assert remaining > 0, "table create admission deadline exceeded"
             attempts += 1
@@ -1696,7 +1700,7 @@ def _create_cluster_table_when_admitted(
                 json=definition,
                 timeout=remaining,
             )
-            cluster.assert_processes_alive()
+            assert_survivors()
             outcome = last_response.headers.get("X-Antfly-Raft-Mutation-Outcome")
             unknown = (
                 last_response.status_code == 409
