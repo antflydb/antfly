@@ -2523,8 +2523,8 @@ test "SQL transaction timestamp pgwire pages preserve exact native values and re
 /// identity, authority, schema binding or temporary request context.
 const max_managed_private_projections = @import("antfly_local_sources").storage_lite_protected_documents.definition.max_protected_fields;
 
-fn managedPolicyProjections(names: []const []const u8, projections: *[max_managed_private_projections]ast.Projection) ![]const ast.Projection {
-    if (names.len > projections.len) return error.InvalidSqlBackendResponse;
+fn managedPolicyProjections(names: []const []const u8, projections: []ast.Projection) ![]const ast.Projection {
+    if (names.len > max_managed_private_projections or names.len > projections.len) return error.InvalidSqlBackendResponse;
     const populated = projections[0..names.len];
     for (populated, names) |*projection, name| projection.* = .{ .field = name };
     return populated;
@@ -3229,9 +3229,8 @@ const RetainedRead = struct {
             if (name == null and policy.graph_revision == null) return error.InvalidSqlBackendResponse;
             target.* = .{ .target = if (name) |n| .{ .database = n.database.?, .namespace = n.namespace.?, .table = n.table } else null, .physical = policy.resource, .id = policy.id, .version = policy.graph_revision orelse policy.schema_version };
         }
-        // For a joined statement, readCut pins the native subset while
-        // validateManaged re-resolves each managed input on every delivery.
-        // The execution adapter captures both under one retention barrier.
+        // Each delivery rebinds the managed projections together and checks
+        // the native subset against that same catalog revision.
         if (binding_count != 0 and binding_count != policies.len and binding.relation == null)
             return error.SqlStatementSnapshotRequired;
         var result: RetainedRead = .{ .adapter = adapter, .policies = policies, .bindings = bindings[0..binding_count], .validated = admitted, .cut = undefined };
@@ -3346,30 +3345,50 @@ const RetainedRead = struct {
         return revision;
     }
 
-    fn validateManaged(self: *RetainedRead, alloc: std.mem.Allocator, credential: *Credential, context: operation.RequestContext) !void {
+    fn validateManaged(self: *const RetainedRead, alloc: std.mem.Allocator, credential: *Credential, context: operation.RequestContext) !?u64 {
+        var count: usize = 0;
         for (self.policies) |policy| {
-            const expected = policy.managed_relational orelse continue;
-            var region = std.heap.ArenaAllocator.init(alloc);
-            defer region.deinit();
-            const a = region.allocator();
-            var fresh: ?http.AuthenticatedIdentity = try credential.identity(a);
-            defer fresh.?.deinit(a);
+            if (policy.managed_relational != null) count += 1;
+        }
+        if (count == 0) return null;
+        var region = std.heap.ArenaAllocator.init(alloc);
+        defer region.deinit();
+        const a = region.allocator();
+        var fresh: ?http.AuthenticatedIdentity = try credential.identity(a);
+        defer fresh.?.deinit(a);
+        var adapter: execution.Adapter = .{ .server = self.adapter.server, .identity = &fresh, .context = context };
+        const policies = try a.alloc(*const OwnedRead.Policy, count);
+        const targets = try a.alloc(Domain.Target, count);
+        const projections = try a.alloc([]const ast.Projection, count);
+        var index: usize = 0;
+        for (self.policies) |*policy| {
+            if (policy.managed_relational == null) continue;
             const name = policy.name orelse return error.InvalidSqlBackendResponse;
-            var adapter: execution.Adapter = .{
-                .server = self.adapter.server,
-                .identity = &fresh,
-                .context = context,
+            policies[index] = policy;
+            targets[index] = .{
                 .database = name.database orelse return error.InvalidSqlBackendResponse,
                 .namespace = name.namespace orelse return error.InvalidSqlBackendResponse,
+                .table = name.table,
             };
-            var projections: [max_managed_private_projections]ast.Projection = undefined;
-            adapter.managed_plaintext_projections = try managedPolicyProjections(policy.managed_private_projections, &projections);
-            const backend = adapter.backend();
-            const table = try backend.vtable.resolve(backend.ptr, a, name, .read);
-            if (table.id != policy.id or !std.mem.eql(u8, table.physical_name, policy.resource) or
-                !equalProjectionNames(table.managed_private_projections, policy.managed_private_projections) or
-                !std.meta.eql(table.managed_relational, @as(?@TypeOf(expected), expected))) return error.CatalogGenerationChanged;
+            const names = policy.managed_private_projections;
+            projections[index] = try managedPolicyProjections(names, try a.alloc(ast.Projection, names.len));
+            index += 1;
         }
+        // The normal join fits in one request. Larger dependency sets keep
+        // the adapter's expected revision across catalog batches.
+        var offset: usize = 0;
+        while (offset < count) {
+            try context.ensureActive();
+            const end = @min(offset + 256, count);
+            const tables = try adapter.resolveManagedReads(a, targets[offset..end], projections[offset..end]);
+            for (tables, policies[offset..end]) |table, policy| {
+                if (table.id != policy.id or !std.mem.eql(u8, table.physical_name, policy.resource) or
+                    !equalProjectionNames(table.managed_private_projections, policy.managed_private_projections) or
+                    !std.meta.eql(table.managed_relational, policy.managed_relational)) return error.CatalogGenerationChanged;
+            }
+            offset = end;
+        }
+        return adapter.revision orelse return error.InvalidSqlBackendResponse;
     }
 
     fn check(self: *RetainedRead, a: std.mem.Allocator, credential: *Credential, request: wire.Request, materialized: bool) !void {
@@ -3384,8 +3403,11 @@ const RetainedRead = struct {
         const revision = try self.validateAccess(a, credential);
         var context = try requestContext(credential, &request).platformDeadline();
         if (self.validated_stamp orelse self.cut.stamp) |stamp| context.bound_catalog_incarnation = stamp.relation_epoch.incarnation;
-        try self.validateManaged(a, credential, context);
-        const cut = try self.readCut(a, context, if (materialized) self.cut.revision else null, self.validated_stamp orelse self.cut.stamp);
+        const managed_revision = try self.validateManaged(a, credential, context);
+        const expected = if (materialized) self.cut.revision else null;
+        if (self.bindings.len != 0 and expected != null and managed_revision != null and expected.? != managed_revision.?)
+            return error.CatalogGenerationChanged;
+        const cut = try self.readCut(a, context, managed_revision orelse expected, self.validated_stamp orelse self.cut.stamp);
         if (!std.meta.eql(cut.policies, self.cut.policies)) return error.RowPolicyCatalogChanged;
         if (materialized and !std.meta.eql(self.cut.stamp, cut.stamp)) return error.CatalogGenerationChanged;
         // Advance both hints only after the complete check. The original cut
@@ -3402,6 +3424,12 @@ const RetainedRead = struct {
                 try policies.validate(&root);
             }
             try before.recheck(try tenant_grants.capture(a, self.adapter.server, caller.?, context));
+        }
+        if (managed_revision != null) {
+            // Native credential withdrawal can race either catalog read.
+            // Do not advance a portal to a new grant generation mid-page.
+            try credential.validate();
+            if (!std.meta.eql(revision, credential.readRevision())) return error.Forbidden;
         }
         self.validated = revision;
         self.validated_stamp = cut.stamp;
@@ -6379,10 +6407,50 @@ const BindingEntryContext = struct {
 };
 const BindingEntries = std.ArrayHashMapUnmanaged(BindingEntry, void, BindingEntryContext, true);
 
+// Aliases and nested operators can revisit the same physical table. The
+// binding guard needs its identity once, but buffered rows depend on the
+// union of private inputs, in the declaration order used by the owner.
+fn retainManagedInputs(alloc: std.mem.Allocator, prior: *catalog.Table, table: catalog.Table) !void {
+    if (prior.managed_relational == null and table.managed_relational == null) return;
+    const left = prior.scope orelse return error.InvalidSqlBackendResponse;
+    const right = table.scope orelse return error.InvalidSqlBackendResponse;
+    const names = prior.managed_private_columns;
+    if (!std.meta.eql(prior.managed_relational, table.managed_relational) or
+        left.revision != right.revision or !std.mem.eql(u8, left.database, right.database) or
+        !std.mem.eql(u8, left.namespace, right.namespace) or !std.mem.eql(u8, left.name, right.name) or
+        !equalProjectionNames(names, table.managed_private_columns)) return error.CatalogGenerationChanged;
+    const previous = prior.managed_private_projections;
+    const additional = table.managed_private_projections;
+    if (additional.len == 0 or equalProjectionNames(previous, additional)) return;
+    if (previous.len == 0) {
+        prior.managed_private_projections = additional;
+        return;
+    }
+    if (names.len > max_managed_private_projections) return error.InvalidSqlBackendResponse;
+    var selected = std.StaticBitSet(max_managed_private_projections).empty;
+    for ([_][]const []const u8{ previous, additional }) |inputs| {
+        for (inputs) |input| {
+            for (names, 0..) |name, i| {
+                if (std.mem.eql(u8, name, input)) {
+                    selected.set(i);
+                    break;
+                }
+            } else return error.InvalidSqlBackendResponse;
+        }
+    }
+    const merged = try alloc.alloc([]const u8, selected.count());
+    var iterator = selected.iterator(.{});
+    for (merged) |*name| name.* = names[iterator.next().?];
+    prior.managed_private_projections = merged;
+}
+
 fn collectBindingTable(alloc: std.mem.Allocator, table: catalog.Table, entries: anytype) !void {
     if (table.id == 0 or GuardedCatalog.system.owns(table)) return;
     const entry = try entries.getOrPut(alloc, BindingEntry.of(table));
-    if (entry.found_existing) return;
+    if (entry.found_existing) {
+        if (@TypeOf(entry.value_ptr.*) == catalog.Table) try retainManagedInputs(alloc, entry.value_ptr, table);
+        return;
+    }
     if (@TypeOf(entry.value_ptr.*) == catalog.Table) entry.value_ptr.* = table;
     if (entries.count() > max_binding_entries) return error.SqlProgramLimitExceeded;
     if (table.graph) |binding| for (binding.dependencies) |dependency| {
@@ -7591,6 +7659,147 @@ test "SQL pgwire native trusted-only renewal preserves owners without native boo
     try std.testing.expectEqualStrings("trusted:cloudaf:key-1", credential.sessionPrincipal());
     server.cfg.trusted_principal_issuer = "rotated";
     try std.testing.expectError(error.Unauthorized, credential.validate());
+}
+
+test "SQL pgwire retained reads track the serving policy of repeated managed inputs" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bindings: std.ArrayHashMapUnmanaged(BindingEntry, catalog.Table, BindingEntryContext, true) = .empty;
+    var table: catalog.Table = .{
+        .id = 7,
+        .physical_name = "table:7",
+        .schema_version = 1,
+        .columns = &.{},
+        .scope = .{ .database = "default", .namespace = "public", .name = "records", .revision = 10 },
+        .managed_relational = .{ .policy_id = @splat(7), .generation = 1, .catalog_epoch = 1 },
+        .managed_private_columns = &.{ "notes", "tags", "unused" },
+    };
+    try collectBindingTable(a, table, &bindings);
+    table.managed_private_projections = &.{"tags"};
+    try collectBindingTable(a, table, &bindings);
+    table.managed_private_projections = &.{"notes"};
+    try collectBindingTable(a, table, &bindings);
+    try t.expectEqual(@as(usize, 1), bindings.count());
+    try t.expect(equalProjectionNames(&.{ "notes", "tags" }, bindings.values()[0].managed_private_projections));
+    table.managed_relational.?.generation += 1;
+    try t.expectError(error.CatalogGenerationChanged, collectBindingTable(a, table, &bindings));
+}
+
+test "SQL pgwire retained reads track the serving policy of hidden join keys in one catalog cut" {
+    const t = std.testing;
+    const Domain = RetainedRead.Domain;
+    const sql = @import("antfly_local_sources").system_catalog_privileges;
+    const Fake = struct {
+        const schema =
+            \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"visits":{"type":"integer"},"notes":{"type":"blob"},"tags":{"type":"blob"}},"required":["visits","notes","tags"],"additionalProperties":false}}}}
+        ;
+        const first: Domain.ManagedRelationalVersion = .{ .policy_id = @splat(7), .generation = 1, .catalog_epoch = 1 };
+        const second: Domain.ManagedRelationalVersion = .{ .policy_id = @splat(8), .generation = 2, .catalog_epoch = 2 };
+        const reader: sql.Role = .{ .id = 1, .instance = @splat(17), .name = "reader", .creator = .bootstrap };
+        const notes: sql.Role = .{ .id = 2, .instance = @splat(51), .name = "notes", .creator = .bootstrap };
+        const tags: sql.Role = .{ .id = 3, .instance = @splat(85), .name = "tags", .creator = .bootstrap };
+
+        grants: enum { both, left, right } = .both,
+        revision: u64 = 10,
+        changed_native: bool = false,
+        withdraw: ?*usermgr.UserManager = null,
+        managed_calls: usize = 0,
+
+        fn call(raw: *anyopaque, a: std.mem.Allocator, ctx: operation.RequestContext, input: @import("../../../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (input != .resolve_many) return error.UnexpectedCatalogCall;
+            const request = input.resolve_many;
+            if (request.cursor_bindings.len != 0) {
+                try t.expect(ctx.row_policy_install_authority);
+                try t.expectEqual(@as(?u64, self.revision), request.expected_revision);
+                if (self.withdraw) |manager| try manager.removePermissionFromUser("alice", "peer", .table);
+                return std.json.Stringify.valueAlloc(a, Domain.ResolvedMany{
+                    .revision = if (self.changed_native) self.revision + 1 else self.revision,
+                    .tables = &.{},
+                    .cursor_policies = .{ .digest = @splat(1), .protected = false },
+                }, .{});
+            }
+            try t.expect(ctx.setting_admin and request.include_query_definitions);
+            try t.expectEqual(@as(usize, 2), request.targets.len);
+            try t.expectEqualStrings("records", request.targets[0].table);
+            try t.expectEqualStrings("labels", request.targets[1].table);
+            self.managed_calls += 1;
+            const roles: []const sql.Role = switch (self.grants) {
+                .both => &.{ reader, notes, tags },
+                .left => &.{ reader, notes },
+                .right => &.{ reader, tags },
+            };
+            // The reader never has authority over the other column on
+            // either table. Joining indiscriminate projections would fail.
+            return std.json.Stringify.valueAlloc(a, Domain.ResolvedMany{
+                .revision = self.revision,
+                .tables = &.{
+                    .{ .table_id = 7, .name = "table:7", .sql_access = .{}, .managed_relational = .{
+                        .version = first,
+                        .schema_json = schema,
+                        .protected_column = "notes",
+                        .protected_columns = &.{ "notes", "tags" },
+                        .reader = reader.instance,
+                        .column_decryptors = &.{ notes.instance, @splat(119) },
+                    } },
+                    .{ .table_id = 8, .name = "table:8", .sql_access = .{}, .managed_relational = .{
+                        .version = second,
+                        .schema_json = schema,
+                        .protected_column = "notes",
+                        .protected_columns = &.{ "notes", "tags" },
+                        .reader = reader.instance,
+                        .column_decryptors = &.{ @splat(119), tags.instance },
+                    } },
+                },
+                .sql_authority = .{ .principal = request.sql_principal orelse return error.UnexpectedCatalogCall, .roles = roles },
+            }, .{});
+        }
+    };
+    const a = t.allocator;
+    var store = usermgr.MemoryStore.init(a);
+    defer store.deinit();
+    var rules = @import("antfly_casbin").MemoryAdapter.init(a);
+    defer rules.deinit();
+    var manager = try usermgr.UserManager.init(a, store.iface(), try usermgr.initDefaultEnforcer(a, rules.iface()));
+    defer manager.deinit();
+    var grant = try usermgr.Permission.initOwned(a, .table, "peer", .read);
+    defer grant.deinit(a);
+    var user = try manager.createUser("alice", "secret", &.{grant});
+    defer user.deinit(a);
+    const credential = try Credential.authenticate(a, &manager, "alice", "secret");
+    defer Credential.release(credential, a);
+    var fake: Fake = .{};
+    var api = http.ApiHttpServer.init(a, .{ .auth_enabled = true, .user_manager = &manager }, .{ .ptr = &fake, .vtable = &.{ .status = undefined, .system_catalog = Fake.call, .supports_sql_authorization = true, .supports_query_definitions = true } }, null, null);
+    defer api.deinit();
+    var adapter: Adapter = .{ .server = &api };
+    const policies = [_]OwnedRead.Policy{
+        .{ .resource = "table:7", .id = 7, .name = .{ .database = "default", .namespace = "public", .table = "records" }, .filter = null, .managed_relational = Fake.first, .managed_private_projections = &.{"notes"} },
+        .{ .resource = "physical", .filter = null },
+        .{ .resource = "table:8", .id = 8, .name = .{ .database = "default", .namespace = "public", .table = "labels" }, .filter = null, .managed_relational = Fake.second, .managed_private_projections = &.{"tags"} },
+    };
+    const bindings = [_]Domain.CursorBinding{.{ .id = 9, .physical = "physical", .version = 1, .target = .{ .database = "default", .namespace = "public", .table = "peer" } }};
+    var retained: RetainedRead = .{ .adapter = &adapter, .validated = credential.readRevision(), .policies = &policies, .bindings = &bindings, .cut = undefined };
+    retained.cut = try retained.readCut(a, .{}, fake.revision, null);
+    var cancel = std.atomic.Value(bool).init(false);
+    const req: wire.Request = .{ .statement = "", .limit = 1, .io = t.io, .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = std.math.maxInt(i96) } }, .cancel_requested = &cancel };
+    try retained.check(a, credential, req, true);
+    try t.expectEqual(@as(usize, 1), fake.managed_calls);
+    // The next page may be entirely buffered. No data cursor has to run.
+    fake.revision += 1;
+    fake.grants = .left;
+    try t.expectError(error.Forbidden, retained.check(a, credential, req, false));
+    fake.grants = .right;
+    try t.expectError(error.Forbidden, retained.check(a, credential, req, false));
+    fake.grants = .both;
+    try retained.check(a, credential, req, false);
+    fake.changed_native = true;
+    try t.expectError(error.CatalogGenerationChanged, retained.check(a, credential, req, false));
+    fake.changed_native = false;
+    fake.withdraw = &manager;
+    try t.expectError(error.Forbidden, retained.check(a, credential, req, false));
+    try t.expect(!std.meta.eql(retained.validated, credential.readRevision()));
 }
 
 test "SQL pgwire retained reads track the serving policy even without a catalog revision change on older owners" {
