@@ -8958,6 +8958,177 @@ finetune-tests binary exits 1 on filters it does not match); on wolfspider
 and skipped 24. The new projector, clip and discovery tests ran and passed
 on both.
 
+#### Metal: 4 and 8 images, 32 frames and image budgets up to 1,120 tokens, 2026-12-26
+
+Every row below ran on DiffusionGemma's **non-plan** serving path: the
+resident session (`diffusion_gemma_session.Runtime`), the hand-built text
+forward in `diffusion_gemma.zig`, and the Metal BF16 source-arithmetic
+provider (`diffusion_gemma_mps_reference.zig`) in both the text forward and the
+vision tower. No DiffusionGemma media request runs on plan execution today
+(see Plan status below). "Measured" means run in this round, and
+"inferred" means derived without a direct test.
+
+Hosts: Debug tests and the PyTorch MPS reference ran on stinkbug. The served
+requests ran on the laptop (M4 Max, 36 GB), which now holds the store's
+only Metal copy of the BF16 GGUF and projector, copied from the GB10.
+stinkbug's disk could not hold the 50.5 GB checkpoint, and wolfspider was
+reserved for the gate. The laptop was shared with other sessions' builds
+throughout, so identical requests varied by up to 5x (video4 84 to 454 s)
+and their times are not speed results (see Not done).
+
+**What failed, verified causes:**
+
+- **4 and 8 images.** A request charged one tower workspace per image
+  (`MediaRequest.prepare` summed `imagePlan.workspace`). The source tower
+  runs one 280-token image per pass: its 768 MiB cohort bound holds one
+  676 MB image. It frees each pass before the next, so 8 equal images need
+  one pass, not eight. The fix: `gemma4_projector.imageCohortPlan` forms the
+  passes as `encodeProjectedImagesWithResample` forms them (groups of four in
+  request order, equal-geometry cohorts under the budget's bounds) and returns
+  the largest pass's device workspace and staging. Metal charges that once,
+  plus every image's encoded and prepared pixels. CUDA keeps the per-image sum.
+  The CLI (`native_generate`'s DiffusionGemma media inputs) charges the same
+  way.
+- **That alone still refused 8 images, and 32 frames were refused too.**
+  Earlier notes said the 32-frame refusal was not logged. It is logged (one
+  denial a second, so a burst shows only the first): scratch 8.36 GB against
+  the 7.25 GB cap. The admission's scratch limit counts host scratch too.
+  Two over-charges remained:
+  - The source-arithmetic reservation (`mps.reserveWorkspace`) packed a
+    vocabulary-wide output for every prompt row. Prefill
+    (`TextModel.encode`) stops at the last layer's hidden rows, and only a
+    256-row canvas is projected onto the vocabulary. The over-charge was
+    1.1 GB at 2,370 prompt tokens. The output term is now the canvas's.
+  - The media workspace was added to the text request's. The tower, or a
+    clip's decode and frame projection, runs and frees its workspace before
+    `TextRequest.init` allocates KV, prefill and refinement scratch. Metal now
+    charges each component the larger of the two phases, plus the encoded
+    media that outlive the tower. With only the first two fixes, 8 images were
+    still refused at 7.29 GB (device 5.73 plus host 1.56) against 7.25.
+- **The 280-token cap.** The image budget was the projector default.
+  `ProjectorStore.max_image_tokens` now carries the model's budget into
+  geometry, the cohort bounds and the tower's padded key width. The session
+  reads it from `ANTFLY_DIFFUSIONGEMMA_MAX_IMAGE_TOKENS`, else from the
+  checkpoint processor's `image_processor.max_soft_tokens`
+  (`processor_config.json` beside the GGUF, where Transformers and vLLM read
+  their default), else 280. Only the processor's budgets are accepted (70,
+  140, 280, 560, 1,120). **Default: 280**, the checkpoint processor's own
+  default and the one vLLM and Transformers use without overrides. A budget
+  over 280 changes two things:
+  - The Metal source attention splits a call's heads so its F32 score planes
+    stay under 512 MB (`diffusion_gemma_vision.scorePlaneChunk`: five of
+    sixteen heads at 560, one at 1,120). Sixteen 10,080-key planes plus their
+    probabilities would be about 13 GB on the device. Every 280-token image
+    keeps the single call (sixteen 2,520-key planes, 406 MB).
+  - One image may exceed the ordinary 768 MiB cohort bound and run alone.
+  CUDA still serves 280: its padded source planes and workspace were not
+  qualified at larger budgets.
+
+Scratch the session asked for (measured, from the
+`ANTFLY_DIFFUSIONGEMMA_TRACE_PHASES` admission line; device scratch, then host
+scratch, against the 7.25 GB cap that counts both):
+
+| Case | Prompt rows | Before | Group charge + canvas vocabulary | + phase peaks (now) |
+| --- | ---: | --- | --- | --- |
+| 4 images | 1,081 | 12.5 GB, refused | 4.61 + 1.41 = 6.02 GB | 3.30 + 0.75 = 4.05 GB |
+| 8 images | 2,129 | 22.3 GB, refused | 5.73 + 1.56 = 7.29 GB, refused | 4.43 + 0.80 = 5.22 GB |
+| video, 32 frames | 2,564 reserved | 8.36 GB device, refused | 5.44 + 1.72 = 7.16 GB | 5.06 + 0.92 = 5.98 GB |
+
+**Outputs.**
+
+- 280-token images give the same bits as before (measured, Debug Metal on
+  stinkbug, the committed invoice through the source tower with the qualified
+  MPS profile): the base tree and this branch both give embeddings SHA-256
+  `191317d2…027a996f`. The base tree carried a test-only probe.
+- The tower at larger budgets matches the reference as closely as the
+  qualified 280 does (measured, the invoice, our Metal embeddings against
+  Transformers eager BF16 of the same vision weights). Rows equal the
+  processor's at every budget: 270, 516, 1,098.
+
+  | Budget | Ours vs PyTorch MPS: rel. L2 / min. row cosine | Ours vs Transformers CUDA: rel. L2 | MPS vs CUDA rel. L2 |
+  | ---: | --- | ---: | ---: |
+  | 280 (qualified) | 0.048 / 0.923 | 0.063 | 0.064 |
+  | 560 | 0.039 / 0.981 | 0.054 | 0.057 |
+  | 1,120 | 0.038 / 0.971 | 0.055 | 0.052 |
+
+- Served answers (measured, the laptop, ReleaseFast `r3` from 0d9e60a638,
+  checkpoint sampler, EOS allowed). Every new case gives the expected answer.
+  Prompt token counts equal Transformers' rows plus the question, the same
+  accounting as the earlier vLLM rows. vLLM was not run at the larger
+  budgets: the GB10's GPU lock was not free in five hours (see Not done).
+
+  | Case | Path | Answer | Expected | Prompt tokens | Footprint peak MiB |
+  | --- | --- | --- | --- | ---: | ---: |
+  | 4 images | non-plan | 10 17 24 31 | same | 1,081 | 15,364 |
+  | 8 images | non-plan | 10 17 24 31 38 45 52 59 | same | 2,129 | 15,364 |
+  | video, 32 frames | non-plan | 1 .. 32 | same | 2,370 | 14,340 |
+  | invoice, 560 | non-plan | The invoice number is 12345. | 12345 | 543 | 15,364 |
+  | 4,032 x 3,024 card, 560 | non-plan | The number 58 is shown in the image. | 58 | 569 | 15,364 |
+  | invoice, 1,120 | non-plan | 12345 | 12345 | 1,125 | 15,364 |
+  | 4,032 x 3,024 card, 1,120 | non-plan | The number shown in the image is 58. | 58 | 1,093 | 16,388 |
+  | invoice, 280 (also base) | non-plan | The invoice number is 12345. | 12345 | 297 | 14,340 to 15,364 |
+  | card, video 4 and 16, 280 (also base) | non-plan | 58; 1..4; 1..16 | same | 295, 326, 1,202 | 13,316 to 15,364 |
+
+**Speed against the reference.** No reference runs the whole model on a
+36 GB Mac: the BF16 checkpoint is 50.5 GB, PyTorch MPS cannot hold it,
+vllm-metal's DiffusionGemma support is unmerged, and the llama.cpp fork
+cannot condition on media. The vision tower is the part PyTorch MPS runs.
+Measured on stinkbug, median of three warm passes, Transformers eager BF16:
+0.64, 1.93 and 6.7 s at 280, 560 and 1,120 tokens (driver memory up to
+25–31 GB at 1,120). Our tower in a **Debug** test took 5.4, 9.7 and 28.5 s,
+which is not a speed figure. In the ReleaseFast server on the contended
+laptop, `media_projection` spanned 30–36 s for one to four images and 65 s
+for 8, but those phases include the projector weights' first upload and
+the other tenants' load, so they are not attributable either. Request times
+on the laptop were 111–694 s and are dominated by expert streaming and
+contention, so they are not reported as results.
+
+**Plan status.** DiffusionGemma's media path is non-plan end to end.
+`diffusion_gemma_ops.zig` is phase 1 of an ops forward and covers only one
+refinement pass for a Q4_0 checkpoint. It is reached from its own CLI, not the
+server. Where this round's fixes live:
+
+- **Shared ops-level code, which a planned forward would reuse unchanged:**
+  - the image budget on `ProjectorStore` and its geometry and cohort bounds;
+  - `imageCohortPlan` / `diffusion_media.imagesWorkspace`;
+  - the Gemma 4 projector tower's cohort logic.
+- **Non-plan only:**
+  - the session's phase-peak admission and budget resolution;
+  - the canvas-only vocabulary term in `mps.reserveWorkspace`;
+  - the head-split score planes, which sit inside the MPS source-arithmetic
+    branch of `diffusion_gemma_vision.attend`.
+
+Moving the media path onto the plan would take:
+
+1. `diffusion_gemma_ops.zig` growing a prompt prefill with bidirectional
+   image spans (the `PrefillRequest.visible_spans` mechanism A4B uses on
+   Metal) and soft-embedding injection of projected rows.
+2. A serving pipeline on that forward in place of
+   `diffusion_gemma_session.Runtime`.
+3. The source-arithmetic provider's calls (`mps.linear`, `attentionDot`,
+   `softmaxPaddedWidth`, the resident BF16 BMM/softmax/RMS) becoming backend
+   ops or plan rewrites with tile descriptions, qualified against the frozen
+   provider for identical bits.
+4. The vision tower's source branch calling those ops, so the head split
+   becomes a planner decision on a score-plane budget.
+5. The text and media admission moving into the plan's workspace accounting,
+   which already sizes per-phase buffers.
+
+None of this was started this round.
+
+Tests (Debug, `-Dstrip=true`, Metal, stinkbug, final tree 0d9e60a638):
+
+- Filters `DiffusionGemma Metal source tower`, `DiffusionGemma reads its
+  image budget`, `Metal source attention keeps one call`, `DiffusionGemma
+  resident video` (with `ANTFLY_GEMMA4_VIDEO_TEST_CLIP` set to the 32-frame
+  clip), `DiffusionGemma projects the committed`, `DiffusionGemma Metal
+  reference scratch` and `manifest gguf discovery`.
+- The main binary passed all 14 it selected, and the other binaries passed
+  what they matched. finetune-tests exits 1 on filters it does not match.
+- `zig build check -Dstrip=true` passed, with and without `-Dcuda=true`, on
+  the laptop. No shader source changed, so no codegen or artifact
+  regeneration was needed.
+
 #### Not done (this section)
 
 - (Done in Allocation churn and memory on the GB10: the tower is about
@@ -8966,16 +9137,23 @@ on both.
   on the GB10, most of it the vision tower in the CUDA source arithmetic
   (allocation churn, F32 widening, padded score planes), and image requests
   peaked 33 to 34% over vLLM's derived memory.
-- On Metal, 4 and 8 images exceed the default scratch cap and 32 frames
-  are refused for a reason not traced. Charging the image workspace for
-  the largest group of four instead of every image would halve the 8-image
-  request; the Metal tower's per-image workspace (about 3.1 GB charged) is
-  what keeps 4 images over the cap.
+- (Done in Metal: 4 and 8 images, 32 frames and image budgets: all three
+  run and answer correctly; the 32-frame refusal was the same scratch cap.)
+  On Metal, 4 and 8 images exceeded the default scratch cap and 32 frames
+  were refused.
+- Metal speed for media has no whole-model reference, and this round's
+  served times come from a contended laptop. The Metal tower in the source
+  arithmetic needs a release timing against PyTorch MPS's 0.64, 1.93 and
+  6.7 s on an idle host. DiffusionGemma's media path must also move onto the
+  plan (see Plan status above).
+- vLLM answers at 560 and 1,120 tokens were not collected (the GB10's GPU
+  lock); answers were checked against the known content and the tower
+  against Transformers instead. CUDA still serves 280 tokens.
 - There is no Metal speed or memory reference for media (see above), and
   the Metal rows are single runs from an external SSD.
-- Our image budget is fixed at 280 tokens; the checkpoint and vLLM serve
-  560 and 1,120. Images over 280 tokens, more than 8 media parts, and a
-  video mixed with images were not run on either engine.
+- (Metal now serves 560 and 1,120 tokens; see above.) Our image budget was
+  fixed at 280 tokens. More than 8 media parts and a video mixed with images
+  were not run on either engine.
 - vLLM's handling of bidirectional image spans in its diffusion encoder
   under TRITON_ATTN was not checked; answers agreed on every case.
 
