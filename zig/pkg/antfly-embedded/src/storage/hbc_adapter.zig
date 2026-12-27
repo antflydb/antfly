@@ -4997,6 +4997,10 @@ const RewriteWindow = @import("posting_rewrite_window.zig");
 const RowCheckpointSchedule = struct {
     const quiet_ns = 2 * std.time.ns_per_s;
     const Phase = enum { ingest, idle };
+    // One fixed backstop per WAL generation, never a delay on required
+    // checkpoints. The next quiet maintenance turn can run immediately.
+    const max_reader_hold_ns = 5 * std.time.ns_per_min;
+    reader_hold: struct { generation: u64 = 0, until_ns: u64 = 0 } = .{},
     last_commit: AtomicU64 = .init(0),
     last_checkpoint_activity: AtomicU64 = .init(0),
 
@@ -14143,6 +14147,23 @@ pub const HBCIndex = struct {
         return at -| last < wait;
     }
 
+    // A repair on a serving base can exhaust the patch chain and turn a
+    // small maintenance turn into a whole-tree read. Do not start one in
+    // the gap between consecutive queries. Record the first deferral only,
+    // under the builder mutex. New queries cannot move the deadline.
+    fn deferFullForReaders(schedule: *RowCheckpointSchedule, manager: *const resource_manager_mod.ResourceManager, trigger: CheckpointTrigger, generation: u64, wal: u64, depth: usize, at: u64) bool {
+        if ((trigger != .acceleration and trigger != .idle_wal) or
+            depth != managedPostingMaxDeltaSegments or
+            shouldStartExperimentalPostingCheckpoint(wal, depth)) return false;
+        if (!manager.recentReadDemand(at, RowCheckpointSchedule.quiet_ns)) return false;
+        const hold = &schedule.reader_hold;
+        if (hold.until_ns == 0 or hold.generation != generation) {
+            hold.* = .{ .generation = generation, .until_ns = at +| RowCheckpointSchedule.max_reader_hold_ns };
+            std.log.info("dense optional full checkpoint deferred for serving readers trigger={s} depth={} wal_bytes={}", .{ @tagName(trigger), depth, wal });
+        }
+        return at < hold.until_ns;
+    }
+
     fn startPostingCheckpointFor(
         self: *HBCIndex,
         posting_store: *posting_segment_store_mod.Store,
@@ -14267,6 +14288,24 @@ pub const HBCIndex = struct {
             ExperimentalPostingCheckpointKind.compact_deltas
         else
             ExperimentalPostingCheckpointKind.full;
+        // Restrict the experiment to discretionary rewrites of an
+        // already searchable, healthy generation. Use the live WAL,
+        // which can be ahead of the immutable prefix we would capture.
+        if (kind == .full and kind_override == null and
+            (trigger == .acceleration or trigger == .idle_wal) and
+            experiments.enabled("ANTFLY_EXPERIMENT_DEFER_SERVING_REWRITE") and
+            !compact_obsolete_scans and root != null and root.?.vector_directory != null and
+            root.?.vector_directory.?.entryCount() != 0 and
+            !self.external_vector_projection_build_required and
+            !self.generationRepairPending() and !self.treeLinkRepairPending())
+        {
+            if (self.resource_manager) |rm| {
+                if (deferFullForReaders(&self.row_checkpoint_schedule, rm, trigger, source_wal_generation, posting_store.wal_committed_bytes, checkpoint.delta_segment_count, nowNs())) {
+                    source_generation.release();
+                    return false;
+                }
+            }
+        }
         const projection_revision = self.nativeProjectionBuildRevision();
         const scan_only = trigger == .acceleration and kind == .delta and source_wal_bytes == 0;
         // Row debt can mature while the projection revision stays unchanged.
@@ -36597,6 +36636,39 @@ test "checkpoint patch window coalesces a late obsolete threshold crossing once"
     try std.testing.expect(!schedule.deferRewriteLocked(54, prefix, .obsolete, crossed + 62 * sec));
 }
 
+test "checkpoint patch window waits for a real query gap before optional full scan repair" {
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    const deferFull = HBCIndex.deferFullForReaders;
+    const wal = managedPostingFullCheckpointWalBytes - 1;
+    const depth = managedPostingMaxDeltaSegments;
+    const quiet = RowCheckpointSchedule.quiet_ns;
+    var schedule: RowCheckpointSchedule = .{};
+    try std.testing.expect(!deferFull(&schedule, &manager, .acceleration, 1, wal, depth, nowNs()));
+    manager.beginForegroundQuery();
+    const start = nowNs();
+    const deadline = start + RowCheckpointSchedule.max_reader_hold_ns;
+    try std.testing.expect(!deferFull(&schedule, &manager, .acceleration, 1, wal, depth - 1, start));
+    try std.testing.expect(!deferFull(&schedule, &manager, .idle_wal, 1, wal + 1, depth, start));
+    try std.testing.expectEqual(0, schedule.reader_hold.until_ns);
+    try std.testing.expect(deferFull(&schedule, &manager, .acceleration, 1, wal, depth, start));
+    manager.finishForegroundQuery();
+    const after = nowNs();
+    try std.testing.expect(deferFull(&schedule, &manager, .idle_wal, 1, wal, depth, after + quiet / 2));
+    try std.testing.expect(!deferFull(&schedule, &manager, .acceleration, 1, wal, depth, after + quiet));
+
+    manager.beginForegroundQuery();
+    defer manager.finishForegroundQuery();
+    for (std.meta.tags(HBCIndex.CheckpointTrigger)) |trigger| {
+        const optional = trigger == .acceleration or trigger == .idle_wal;
+        try std.testing.expectEqual(optional, deferFull(&schedule, &manager, trigger, 1, wal, depth, deadline - 1));
+        try std.testing.expect(!deferFull(&schedule, &manager, trigger, 1, wal + 1, depth, deadline - 1));
+        try std.testing.expect(!deferFull(&schedule, &manager, trigger, 1, wal, depth, deadline));
+    }
+    try std.testing.expectEqual(deadline, schedule.reader_hold.until_ns);
+    try std.testing.expect(deferFull(&schedule, &manager, .acceleration, 2, wal, depth, deadline + 1));
+}
+
 test "checkpoint patch window defers only optional wide seals between source batches" {
     const sec = std.time.ns_per_s;
     const wal = managedPostingIdleCheckpointWalBytes;
@@ -37570,6 +37642,26 @@ test "native posting initial acceleration is distinct from later consolidation" 
     }
     try std.testing.expect(!idx.servingCheckpointDue());
     try std.testing.expect(!try idx.advanceServingCheckpoint());
+    if (@import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DEFER_SERVING_REWRITE") and
+        !@import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_COMPACT_POSTING_DELTAS"))
+    {
+        // Model a full patch chain on the serving base. No worker or
+        // capture owns it. Deferral must happen before sealing the WAL.
+        const store = &idx.experimental_posting_write_store.?;
+        const prior_depth = store.checkpoint.?.delta_segment_count;
+        const wal = store.wal_generation;
+        const committed = store.wal_committed_bytes;
+        store.checkpoint.?.delta_segment_count = managedPostingMaxDeltaSegments;
+        defer store.checkpoint.?.delta_segment_count = prior_depth;
+        defer idx.row_checkpoint_schedule.reader_hold = .{};
+        manager.beginForegroundQuery();
+        defer manager.finishForegroundQuery();
+        try std.testing.expect(!try idx.requestNativePostingAcceleration());
+        try std.testing.expect(idx.row_checkpoint_schedule.reader_hold.until_ns != 0);
+        try std.testing.expect(idx.experimental_posting_checkpoint_build == null);
+        try std.testing.expectEqual(wal, store.wal_generation);
+        try std.testing.expectEqual(committed, store.wal_committed_bytes);
+    }
     {
         // Exercise the real admission path at a broad WAL boundary.
         // No worker owns this generation. Restore the synthetic accounting

@@ -746,6 +746,25 @@ quiet time and the following search together to catch I/O shifted to earlier
 phases. Check the first request, p95, p99, warm pass, bytes, memory and exact
 order separately. The measured I/O includes concurrent work on the device.
 
+### Optional full rewrites while serving
+
+`ANTFLY_EXPERIMENT_DEFER_SERVING_REWRITE=1` lets a full rewrite for
+scan acceleration or idle WAL cleanup wait for a two-second gap in
+foreground reads. The candidate must have a healthy searchable base and
+a full chain of deltas. Waiting can retain more WAL and raise the cost
+of reads and restart. The first deferral sets a five-minute backstop
+for the WAL generation. Further probes cannot move it. Publication
+still uses the normal worker and WAL coverage checks.
+
+Required checkpoints bypass the policy. Test with the option disabled
+and enabled using `install-checkpoint-layout-bench`, filtering for
+`checkpoint patch window waits for a real query gap` and
+`native posting initial acceleration is distinct`. The latter exercises
+the builder with a simulated full chain and checks that deferral leaves
+the current WAL open. Compare otherwise identical ingestion runs and
+count the actual deferral log events. A run that never reaches this
+condition cannot qualify the scheduling change.
+
 ### Page-backed merge scratch and idle attribution
 
 `ANTFLY_EXPERIMENT_LSM_MERGE_SCRATCH=1` independently requests up to

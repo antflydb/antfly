@@ -2854,6 +2854,17 @@ pub const ResourceManager = struct {
         };
     }
 
+    /// Expensive optional rewrites need a longer idle interval than a
+    /// short maintenance turn. Use the same session handoff and timestamp
+    /// without extending the quiet period for other maintenance.
+    pub fn recentReadDemand(self: *const ResourceManager, at: u64, interval_ns: u64) bool {
+        if (self.storage_io.readPressure() or self.foreground_query_sessions.load(.acquire) != 0) return true;
+        const until = self.foreground_query_quiet_until_ns.load(.acquire);
+        if (until == 0) return false;
+        const last = until -| foreground_query_maintenance_quiet_ns;
+        return at -| last < interval_ns;
+    }
+
     pub fn shouldDeferOptionalMaintenanceForForegroundTraffic(self: *const ResourceManager) bool {
         return self.maintenancePressure() != .idle;
     }
