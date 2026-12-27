@@ -20,6 +20,7 @@ const source = @import("command_producer.zig");
 const authority = @import("../../../system_catalog/lock_authority.zig");
 const admission = @import("connection_admission.zig");
 const A = std.mem.Allocator;
+const RequestContext = @import("antfly_local_sources").api_operation.RequestContext;
 pub const Runtime = @import("advisory_execution.zig").Runtime;
 
 pub const Controller = struct {
@@ -35,7 +36,11 @@ pub const Controller = struct {
     /// Borrowed only by a request-local Native port. Connection validation
     /// publishes its authenticated capsule before assisting earlier controls,
     /// which can precede the new SQL body's Request.attach call.
-    relation_owner_context: ?*?@import("../catalog/relation_lifetimes.zig").Owner = null,
+    request_context: ?*RequestContext = null,
+
+    fn readRecord(self: Controller, a: A) !?std.json.Parsed(source.Record) {
+        return source.loadControlled(self.store, a, self.connection, if (self.request_context) |context| context.* else .{});
+    }
 
     fn nonce(self: Controller) ![16]u8 {
         return self.runtime.nonce(self.runtime.ptr);
@@ -47,7 +52,10 @@ pub const Controller = struct {
         try self.runtime.active(self.runtime.ptr);
     }
     fn load(self: Controller, a: A) !std.json.Parsed(source.Record) {
-        var owned = (try source.load(self.store, a, self.connection)) orelse return error.SqlConnectionNotFound;
+        return self.loadWithContext(a, if (self.request_context) |context| context.* else .{});
+    }
+    fn loadWithContext(self: Controller, a: A, context: RequestContext) !std.json.Parsed(source.Record) {
+        var owned = (try source.loadControlled(self.store, a, self.connection, context)) orelse return error.SqlConnectionNotFound;
         errdefer owned.deinit();
         const record = owned.value;
         if (record.registration.lease.node != self.node or record.registration.standalone != self.standalone or
@@ -56,7 +64,7 @@ pub const Controller = struct {
         return owned;
     }
     fn validateConnection(self: Controller, a: A, database: ?[]const u8) !?@import("../catalog/relation_lifetimes.zig").Owner {
-        if (self.relation_owner_context) |slot| slot.* = null;
+        if (self.request_context) |context| context.sql_relation_owner = null;
         var connection = try @import("connections.zig").load(self.store, a, self.connection, self.principal, self.node, self.now());
         defer connection.deinit();
         if (database) |name| if (!std.mem.eql(u8, connection.value.database, name)) return error.SqlConnectionChanged;
@@ -65,7 +73,7 @@ pub const Controller = struct {
         // ordinary SQL behavior, but cannot lend authority for TEMP storage.
         if (connection.value.wire_epoch == null) return null;
         const owner = try @import("../catalog/relation_lifetimes.zig").ownerFromConnection(connection.value, self.instance, self.node);
-        if (self.relation_owner_context) |slot| slot.* = owner;
+        if (self.request_context) |context| context.sql_relation_owner = owner;
         return owner;
     }
     fn advance(self: Controller, a: A, record: source.Record) !void {
@@ -80,7 +88,7 @@ pub const Controller = struct {
         try self.check();
         _ = try self.validateConnection(a, database);
         if (!self.store.supportsSharedMutations()) return error.SqlConnectionUnavailable;
-        var existing = try source.load(self.store, a, self.connection);
+        var existing = try self.readRecord(a);
         defer if (existing) |*owned| owned.deinit();
         const now_ms = self.now();
         if (existing) |owned| {
@@ -95,7 +103,7 @@ pub const Controller = struct {
                 }
                 existing.?.deinit();
                 existing = null;
-                existing = try source.load(self.store, a, self.connection);
+                existing = try self.readRecord(a);
             }
         }
         const predecessor = if (existing) |owned| if (owned.value.phase == .retired) owned.value else null else null;
@@ -344,7 +352,7 @@ pub const Loan = struct {
     /// never retire a newer command or a replacement backend.
     fn retire(self: *Loan, a: A) !bool {
         for (0..8) |_| {
-            var owned = try self.controller.load(a);
+            var owned = try self.controller.loadWithContext(a, .{});
             defer owned.deinit();
             const prior = owned.value;
             if (!prior.registration.lease.backend.eql(self.fence.backend)) return error.SqlConnectionChanged;
@@ -366,7 +374,7 @@ pub const Loan = struct {
     pub fn finish(self: *Loan, a: A) !void {
         if (self.finished.load(.acquire)) return;
         for (0..8) |_| {
-            var owned = try self.controller.load(a);
+            var owned = try self.controller.loadWithContext(a, .{});
             defer owned.deinit();
             const prior = owned.value;
             if (!prior.registration.lease.backend.eql(self.fence.backend)) return error.SqlConnectionChanged;
@@ -426,9 +434,15 @@ pub const Native = struct {
     pub fn controller(self: *Native, connection: [32]u8, identity: ?@import("../../http_server.zig").AuthenticatedIdentity) !Controller {
         const server = self.server;
         const store = server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
-        var owned = try source.load(store, server.alloc, connection);
+        var owned = try source.loadControlled(store, server.alloc, connection, self.context);
         defer if (owned) |*value| value.deinit();
-        return .{ .store = store, .connection = connection, .principal = @import("../../http_server.zig").transactionPrincipal(identity) orelse "", .actor = try @import("../recovery/authorization_recovery.zig").lockActor(server, identity), .instance = try server.sql_connection_admission.executionInstance(server.embedding_provider_runtime.io), .node = server.localSessionNodeId(), .standalone = if (owned) |value| value.value.registration.standalone else server.cfg.deployment_mode == .standalone, .port = .{ .ptr = self, .call = call, .retire_temporary = retireTemporary }, .runtime = .{ .ptr = self, .now_ms = now, .nonce = nonce, .active = active, .pause = pause }, .relation_owner_context = &self.context.sql_relation_owner };
+        return self.controllerForRegistration(connection, identity, if (owned) |value| value.value.registration.standalone else server.cfg.deployment_mode == .standalone);
+    }
+
+    pub fn controllerForRegistration(self: *Native, connection: [32]u8, identity: ?@import("../../http_server.zig").AuthenticatedIdentity, standalone: bool) !Controller {
+        const server = self.server;
+        const store = server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
+        return .{ .store = store, .connection = connection, .principal = @import("../../http_server.zig").transactionPrincipal(identity) orelse "", .actor = try @import("../recovery/authorization_recovery.zig").lockActor(server, identity), .instance = try server.sql_connection_admission.executionInstance(server.embedding_provider_runtime.io), .node = server.localSessionNodeId(), .standalone = standalone, .port = .{ .ptr = self, .call = call, .retire_temporary = retireTemporary }, .runtime = .{ .ptr = self, .now_ms = now, .nonce = nonce, .active = active, .pause = pause }, .request_context = &self.context };
     }
     fn call(raw: *anyopaque, a: A, input: @import("../../../system_catalog/server_call.zig").Call) anyerror![]u8 {
         const self: *Native = @ptrCast(@alignCast(raw));
@@ -498,11 +512,11 @@ pub const Request = struct {
     fn startBeforeExecution(self: *Request, server: *@import("../../http_server.zig").ApiHttpServer, context: @import("antfly_local_sources").api_operation.RequestContext, identity: ?@import("../../http_server.zig").AuthenticatedIdentity, lease: *admission.Lease, body: anytype) !bool {
         if (self.loan != null) return error.InvalidSqlConnection;
         const store = server.txn_sessions.durable orelse return false;
-        var enrolled = try source.load(store, server.alloc, lease.key.connection);
+        var enrolled = try source.loadControlled(store, server.alloc, lease.key.connection, context);
         defer if (enrolled) |*value| value.deinit();
         if (enrolled == null and !server.source.supports(.sql_command_ownership)) return false;
         self.native = .{ .server = server, .context = context };
-        const owner = try self.native.controller(lease.key.connection, identity);
+        const owner = try self.native.controllerForRegistration(lease.key.connection, identity, if (enrolled) |value| value.value.registration.standalone else server.cfg.deployment_mode == .standalone);
         if (enrolled == null or enrolled.?.value.phase == .registering or enrolled.?.value.phase == .retired or enrolled.?.value.registration.lease.expires_at_ms <= owner.now()) {
             var connection = try @import("connections.zig").load(store, server.alloc, lease.key.connection, owner.principal, server.localSessionNodeId(), owner.now());
             defer connection.deinit();

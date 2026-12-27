@@ -11102,22 +11102,18 @@ pub const AntflyApiHandler = struct {
         return ctx.status(200).json(struct {}{});
     }
 
-    fn checkLocalSQLConnectionClose(server: *ApiHttpServer, store: *transactions_api.DurableSessionStore, connection_id: [32]u8, principal: []const u8, identity: ?AuthenticatedIdentity, control: operation_contract.RequestContext) !bool {
+    fn closeLocalSQLConnection(server: *ApiHttpServer, store: *transactions_api.DurableSessionStore, connection_id: [32]u8, principal: []const u8, identity: ?AuthenticatedIdentity, control: operation_contract.RequestContext) !void {
         try control.ensureActive();
         const connections = @import("sql/session/connections.zig");
-        const now_ms = platform_time.realtimeNs() / std.time.ns_per_ms;
-        var connection = try connections.loadReconciledWithAdmission(store, &server.txn_sessions, server.alloc, connection_id, principal, server.localSessionNodeId(), now_ms, &server.query_admission, .reconcile);
+        const admission_ms = platform_time.realtimeNs() / std.time.ns_per_ms;
+        var connection = try connections.loadReconciledWithAdmission(store, &server.txn_sessions, server.alloc, connection_id, principal, server.localSessionNodeId(), admission_ms, &server.query_admission, .reconcile);
         defer connection.deinit();
         try http_server_mod.requireSqlPrincipalInstance(server, identity, connection.value.principal_instance);
-        var enrolled = try @import("sql/session/command_producer.zig").load(store, server.alloc, connection_id);
+        var enrolled = try @import("sql/session/command_producer.zig").loadControlled(store, server.alloc, connection_id, control);
         defer if (enrolled) |*value| value.deinit();
-        return enrolled != null;
-    }
-
-    fn closeLocalSQLConnection(server: *ApiHttpServer, store: *transactions_api.DurableSessionStore, connection_id: [32]u8, principal: []const u8, identity: ?AuthenticatedIdentity, control: operation_contract.RequestContext) !void {
-        if (try checkLocalSQLConnectionClose(server, store, connection_id, principal, identity, control)) {
+        if (enrolled) |value| {
             var native: @import("sql/session/command_execution.zig").Native = .{ .server = server, .context = control };
-            const controller = try native.controller(connection_id, identity);
+            const controller = try native.controllerForRegistration(connection_id, identity, value.value.registration.standalone);
             try native.awaitRetirement(server.alloc, controller);
         }
         try control.ensureActive();
