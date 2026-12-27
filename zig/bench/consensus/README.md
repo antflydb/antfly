@@ -782,9 +782,11 @@ Use `--voter-log-loss --quepaxa-data` in place of
 `--voter-rejoin --quepaxa-data` to replace the lagging voter's replica and
 journal directories with regular files in separate restarts. A malformed
 replica directory used to stop the data server with `NotDir`. The fixture removes
-the journal alone, removes it with the local serving marker and flips one
-bit in the application cursor checksum in separate runs. The durable admission
-marker remains in place. During each fault the voter must preserve the
+the journal alone and with the serving marker. It also tests a missing or
+malformed enrollment claim, a valid cursor from a different shard, a broken
+checksum, an oversized cursor and a directory or symlink at the cursor path.
+On platforms with named pipes it also tests a FIFO with no writer. The
+durable admission marker remains in place. During each fault the voter must preserve the
 affected files in their observed state and serve a strong read on a separate
 shard. Finally, the fixture takes the entire shard directory offline and
 checks that the missing log cannot supply a vote.
@@ -792,6 +794,16 @@ With just one healthy voter left for that shard, a strong read must fail.
 A separate shard on the same servers must still serve strong reads and
 acknowledge a write. The fixture returns the original shard directory and
 verifies catch-up.
+
+The December 26 macOS arm64 stripped Debug server (SHA-256
+`7485cb95435ff452be5ae57328ad6ea6bffb734e024f81b956b2b2b02df9d69a`)
+passed two runs of 13 two-shard restart faults and two runs of 20 mounted
+compaction faults. Cold majorities recovered 82 and 104 acknowledged
+increments. Before the fix, a directory at the cursor or journal path
+stopped the data process with `IsDir`. A valid cursor copied from the
+companion shard stopped it with `WrongApplicationCheckpoint`. In both
+cases the affected voter now stays unmounted while its companion serves
+strong reads.
 
 On December 26 the macOS arm64 stripped Debug server (SHA-256
 `540a5bdec3299f702ee2d7413fb6ad61932a3d81c5b238037f1a540ba293adad`)
@@ -3340,8 +3352,10 @@ with regular files in separate runs. It removes the selector, selected WAL,
 snapshot, application cursor, result journal and receipt archive individually.
 It also tests a bad selector checksum, truncation of the selector, cursor,
 archive and snapshot, and extra frames appended to the result journal.
-Each restart must leave the shard
-unavailable, preserve the on-disk evidence and avoid creating a fallback WAL.
+The cursor, journal and archive must reject symlinks even when they point
+to the original files. Directory and FIFO faults check that the server
+continues to run without blocking on file open. Each restart must leave
+the shard unavailable, preserve the evidence and avoid a fallback WAL.
 After restoring the files and cold-starting a data majority, the harness
 retries every client increment and checks both voters' counters and the
 original seeded documents.

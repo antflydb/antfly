@@ -40365,8 +40365,13 @@ pub const DataServer = struct {
                         std.log.warn("QuePaxa replica open deferred group_id={d} err={s}", .{ id.*, @errorName(err) });
                     continue;
                 },
+                // An admitted voter may have a missing claim or files from
+                // another replica. Never reseed it or publish a route for it.
                 error.MissingReplicaLog,
+                error.MissingReplicaEnrollment,
+                error.ReplicaManifestMismatch,
                 error.InvalidReplicaEnrollment,
+                error.WrongApplicationCheckpoint,
                 error.InvalidVoterWalGeneration,
                 error.ApplicationSnapshotRecoveryRequired,
                 error.InvalidApplicationCheckpoint,

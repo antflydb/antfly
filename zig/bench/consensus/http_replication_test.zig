@@ -2549,6 +2549,16 @@ test "QuePaxa HTTP application checkpoint verifies the recovered history and fen
     }
     var bytes: [256]u8 = undefined;
     const frame = try dir.readFile(io, "quepaxa-applied.v1", &bytes);
+    try dir.rename("quepaxa-applied.v1", dir, "valid-cursor", io);
+    try dir.symLink(io, "valid-cursor", "quepaxa-applied.v1", .{});
+    try std.testing.expectError(error.InvalidApplicationCheckpoint, Cursor.exists(io, dir));
+    try std.testing.expectError(error.InvalidApplicationCheckpoint, Cursor.open(io, dir, p.log, destination, .recover));
+    try dir.deleteFile(io, "quepaxa-applied.v1");
+    try dir.createDir(io, "quepaxa-applied.v1", .default_dir);
+    try std.testing.expectError(error.InvalidApplicationCheckpoint, Cursor.open(io, dir, p.log, destination, .recover));
+    try dir.deleteDir(io, "quepaxa-applied.v1");
+    try dir.writeFile(io, .{ .sub_path = "quepaxa-applied.v1", .data = &@as([4096]u8, @splat(0)) });
+    try std.testing.expectError(error.InvalidApplicationCheckpoint, Cursor.open(io, dir, p.log, destination, .recover));
     // A valid frame with trailing bytes must fail as well as a torn frame.
     bytes[frame.len] = 0;
     try dir.writeFile(io, .{ .sub_path = "quepaxa-applied.v1", .data = bytes[0 .. frame.len + 1] });
@@ -2609,6 +2619,15 @@ fn exerciseTypedOutcome(compact: bool) !void {
         try dir.deleteDir(io, cp);
         try dir.rename("previous", dir, cp, io);
     }
+    // Recovery must reject even an alias to the correct unpublished tail.
+    try dir.rename(journal, dir, "saved-journal", io);
+    try dir.symLink(io, "saved-journal", journal, .{});
+    try std.testing.expectError(error.InvalidApplicationResult, Cursor.openWithResults(io, dir, p.log, dst, .recover, observer));
+    try dir.deleteFile(io, journal);
+    try dir.createDir(io, journal, .default_dir);
+    try std.testing.expectError(error.InvalidApplicationResult, Cursor.openWithResults(io, dir, p.log, dst, .recover, observer));
+    try dir.deleteDir(io, journal);
+    try dir.rename("saved-journal", dir, journal, io);
     // The replacement binary can write compact receipts on fresh roots and
     // still reopen voters whose checkpoints select the original journal.
     observer.compact_tags = tags;

@@ -8280,6 +8280,10 @@ def assert_initial_placement(
                 flush=True,
             )
 
+    directory_fault = object()
+    symlink_fault = object()
+    fifo_fault = object()
+
     @contextmanager
     def unavailable_voter(voter, group, missing, expected, *, replacement=None):
         # Only move files while the voter is offline. Keep the admission
@@ -8294,8 +8298,16 @@ def assert_initial_placement(
                 parked.append((path, saved))
             if replacement is not None:
                 (path,) = missing
-                with path.open("xb") as f:
-                    f.write(replacement)
+                if replacement is directory_fault:
+                    path.mkdir()
+                elif replacement is symlink_fault:
+                    target_digest = hashlib.sha256(saved.read_bytes()).digest()
+                    path.symlink_to(saved.resolve())
+                elif replacement is fifo_fault:
+                    os.mkfifo(path)
+                else:
+                    with path.open("xb") as f:
+                        f.write(replacement)
             offset = logs[voter].stat().st_size
             start_data(voter)
             message = (
@@ -8318,7 +8330,16 @@ def assert_initial_placement(
             processes[voter].wait(timeout=15)
             for path, saved in reversed(parked):
                 if replacement is None:
-                    assert not path.exists(), path
+                    assert not path.exists() and not path.is_symlink(), path
+                elif replacement is directory_fault:
+                    path.rmdir()  # Also verifies the voter left the directory empty.
+                elif replacement is symlink_fault:
+                    assert path.readlink() == saved.resolve(), path
+                    assert hashlib.sha256(saved.read_bytes()).digest() == target_digest
+                    path.unlink()
+                elif replacement is fifo_fault:
+                    assert path.is_fifo(), path
+                    path.unlink()
                 else:
                     assert path.read_bytes() == replacement, path
                     # A directory cannot atomically replace a regular file.
@@ -8559,6 +8580,12 @@ def assert_initial_placement(
             # Preserve every original file for the subsequent cold quorum.
             damaged = selection[:-1] + bytes([selection[-1] ^ 1])
             for path, expected_error, replacement in (
+                (results, "InvalidApplicationResult", directory_fault),
+                (archive, "InvalidApplicationResult", directory_fault),
+                (archive, "InvalidApplicationResult", fifo_fault),
+                (cursor, "InvalidApplicationCheckpoint", symlink_fault),
+                (results, "InvalidApplicationResult", symlink_fault),
+                (archive, "InvalidApplicationResult", symlink_fault),
                 (selected / "wal", "InvalidVoterWalGeneration", b"not a WAL directory"),
                 (selected, "InvalidVoterWalGeneration", b"not a generation directory"),
                 (selector, "MissingReplicaLog", None),
@@ -8578,6 +8605,8 @@ def assert_initial_placement(
                 ),
                 (snapshot, "InvalidApplicationSnapshot", b"truncated"),
             ):
+                if replacement is fifo_fault and not hasattr(os, "mkfifo"):
+                    continue
                 with unavailable_voter(
                     local, group, (path,), expected_error, replacement=replacement
                 ):
@@ -11890,7 +11919,23 @@ def assert_initial_placement(
             original = cursor.read_bytes()
             damaged = original[:-1] + bytes([original[-1] ^ 1])
             journal = replica / "wal"
+            (claim,) = replica.glob("quepaxa-genesis-v1-*")
+            sibling_replica = replica_root / f"group-{sibling}" / f"node-{lagging}"
+            sibling_cursor = (
+                selected_checkpoint_dir(sibling_replica) / "quepaxa-applied.v1"
+            )
             for paths, expected_error, replacement in (
+                ((cursor,), "WrongApplicationCheckpoint", sibling_cursor.read_bytes()),
+                ((claim,), "ReplicaManifestMismatch", directory_fault),
+                (
+                    (claim, replica / "quepaxa-serving.v1"),
+                    "MissingReplicaEnrollment",
+                    None,
+                ),
+                ((cursor,), "InvalidApplicationCheckpoint", directory_fault),
+                ((cursor,), "InvalidApplicationCheckpoint", fifo_fault),
+                ((cursor,), "InvalidApplicationCheckpoint", bytes(4096)),
+                ((cursor,), "InvalidApplicationCheckpoint", symlink_fault),
                 ((replica,), "InvalidReplicaEnrollment", b"not a replica directory"),
                 ((journal,), "InvalidVoterWalGeneration", b"not a WAL directory"),
                 ((journal,), "MissingReplicaLog", None),
@@ -11901,6 +11946,8 @@ def assert_initial_placement(
                 ),
                 ((cursor,), "InvalidApplicationCheckpoint", damaged),
             ):
+                if replacement is fifo_fault and not hasattr(os, "mkfifo"):
+                    continue
                 with unavailable_voter(
                     lagging, group, paths, expected_error, replacement=replacement
                 ):
