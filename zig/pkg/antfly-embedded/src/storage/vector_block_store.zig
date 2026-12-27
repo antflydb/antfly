@@ -506,6 +506,21 @@ const BuildSpools = struct {
         return .{ .store = store, .paths = paths, .lengths = lengths, .scope = scope };
     }
 
+    fn ownsName(name: []const u8) bool {
+        if (!std.mem.endsWith(u8, name, ".tmp")) return false;
+        var parts = std.mem.splitScalar(u8, name[0 .. name.len - ".tmp".len], '-');
+        const prefix = parts.next() orelse return false;
+        const first = parts.next() orelse return false;
+        const shard = parts.next();
+        if (parts.next() != null or generation_publication.fileNumber(u32, shard orelse first, 0) == null) return false;
+        if (std.mem.eql(u8, prefix, "compact")) return shard != null and generation_publication.fileNumber(u64, first, 1) != null;
+        if (!std.mem.eql(u8, prefix, "spool")) return false;
+        if (shard == null) return true;
+        if (first.len != 32) return false;
+        for (first) |byte| if (!std.ascii.isDigit(byte) and (byte < 'a' or byte > 'f')) return false;
+        return true;
+    }
+
     fn deinit(self: *BuildSpools) void {
         if (self.scope) |*scope| scope.deinit();
         for (self.paths) |path| {
@@ -546,6 +561,8 @@ const BuildSpools = struct {
         self.store.alloc.free(bytes);
     }
 };
+
+pub const StartupOwner = enum { exact, source };
 
 pub const Store = struct {
     alloc: Allocator,
@@ -1796,28 +1813,33 @@ pub const Store = struct {
     /// The caller must own startup/publication exclusion from unpublished
     /// block builders; observational Store.open calls never invoke this.
     pub fn reclaimUnreferencedFiles(self: *const Store) !ReclaimStats {
-        return self.reclaimFiles(false);
+        return self.reclaimFiles(null);
     }
 
     /// The exclusive startup owner can also reclaim unpublished temporary files.
-    pub fn reclaimStartupFiles(self: *const Store) !ReclaimStats {
-        return self.reclaimFiles(true);
+    pub fn reclaimStartupFiles(self: *const Store, owner: StartupOwner) !ReclaimStats {
+        return self.reclaimFiles(owner);
     }
 
-    fn reclaimFiles(self: *const Store, include_temporary: bool) !ReclaimStats {
+    fn reclaimFiles(self: *const Store, startup: ?StartupOwner) !ReclaimStats {
         const names = try self.storage.listFileNamesAlloc(self.alloc, self.root_dir);
         defer lsm_backend.Storage.freeFileNames(self.alloc, names);
         var stats: ReclaimStats = .{};
         for (names) |name| {
-            const temporary = include_temporary and isTemporaryArtifactName(name);
-            if (!temporary and (!isManagedArtifactName(name) or self.artifactNameIsLive(name))) continue;
+            // No protected reader can use the optional plaintext mapping
+            // cache, even when its generation is still named by CURRENT.
+            const disposable = if (startup) |owner|
+                isTemporaryArtifactName(name, owner) or (self.requiresAuthenticatedBlockReads() and parseMetadataGeneration(name) != null)
+            else
+                false;
+            if (!disposable and (!isManagedArtifactName(name) or self.artifactNameIsLive(name))) continue;
             stats.observed_debt += 1;
             const path = try std.fs.path.join(self.alloc, &.{ self.root_dir, name });
             defer self.alloc.free(path);
             self.storage.deleteFileAbsolute(path) catch |err| switch (err) {
                 error.FileNotFound => {},
                 else => |cause| {
-                    if (temporary) return cause;
+                    if (disposable) return cause;
                     stats.remaining_debt += 1;
                     continue;
                 },
@@ -6626,18 +6648,15 @@ fn isManagedArtifactName(name: []const u8) bool {
 
 /// Only a startup owner with no active builders may remove these names.
 /// Ordinary publication reclamation deliberately excludes temporary outputs.
-pub fn isTemporaryArtifactName(name: []const u8) bool {
-    const separator = std.mem.lastIndexOf(u8, name, ".tmp-") orelse return false;
-    const nonce = name[separator + 5 ..];
-    if (nonce.len == 0) return false;
-    _ = std.fmt.parseInt(u64, nonce, 10) catch return false;
-    const base = name[0..separator];
+pub fn isTemporaryArtifactName(name: []const u8, owner: StartupOwner) bool {
+    const base = lsm_backend.storage_io.atomicSiblingTarget(name) orelse return BuildSpools.ownsName(name);
     return std.mem.eql(u8, base, current_name) or
-        std.mem.eql(u8, base, "SOURCE_CHECKPOINT") or isManagedArtifactName(base);
+        (owner == .source and std.meta.stringToEnum(@import("source_vector_control.zig").Name, base) != null) or
+        isManagedArtifactName(base) or BuildSpools.ownsName(base);
 }
 
 fn parseWalGeneration(name: []const u8) ?u64 {
-    return parseSingleNumberName(name, "wal-", ".afvw");
+    return generation_publication.fileGeneration(name, "wal-", ".afvw", 1);
 }
 
 fn parseBlockIdentity(name: []const u8) ?BlockIdentity {
@@ -6649,16 +6668,41 @@ fn parseBlockIdentity(name: []const u8) ?BlockIdentity {
     if (separator == 0 or separator + 1 == body.len or std.mem.indexOfScalar(u8, body[separator + 1 ..], '-') != null)
         return null;
     return .{
-        .generation = std.fmt.parseInt(u64, body[0..separator], 10) catch return null,
-        .shard_id = std.fmt.parseInt(u32, body[separator + 1 ..], 10) catch return null,
+        .generation = generation_publication.fileNumber(u64, body[0..separator], 1) orelse return null,
+        .shard_id = generation_publication.fileNumber(u32, body[separator + 1 ..], 0) orelse return null,
     };
 }
 
-fn parseSingleNumberName(name: []const u8, prefix: []const u8, suffix: []const u8) ?u64 {
-    if (!std.mem.startsWith(u8, name, prefix) or !std.mem.endsWith(u8, name, suffix)) return null;
-    const digits = name[prefix.len .. name.len - suffix.len];
-    if (digits.len == 0) return null;
-    return std.fmt.parseInt(u64, digits, 10) catch null;
+test "vector block startup recognizes only its own unpublished files" {
+    for ([_][]const u8{
+        "spool-0.tmp",
+        "compact-31-7.tmp",
+        "spool-1234567890abcdef1234567890abcdef-1.tmp",
+        "spool-1234567890abcdef1234567890abcdef-1.tmp.tmp-0",
+        "metadata-8.afvmeta.tmp-7",
+        "SOURCE_DIRECTORY.tmp-8",
+        "GC_DEADLINE.tmp-9",
+    }) |name| try std.testing.expect(isTemporaryArtifactName(name, .source));
+    try std.testing.expect(!isTemporaryArtifactName("GC_DEADLINE.tmp-9", .exact));
+    try std.testing.expect(!isTemporaryArtifactName("SOURCE_CHECKPOINT.tmp-2", .exact));
+    for ([_][]const u8{
+        "CURRENT",
+        "CURRENT.tmp-01",
+        "CURRENT.tmp-18446744073709551616",
+        "SOURCE_CHECKPOINT.tmp-1x",
+        "wal-007.afvw.tmp-2",
+        "wal-0.afvw.tmp-2",
+        "block-0-7.afvb.tmp-4",
+        "metadata-0.afvmeta.tmp-1",
+        "compact-0-1.tmp",
+        "metadata-1.afvmeta",
+        "spool-123-1.tmp",
+        "spool-z234567890abcdef1234567890abcdef-1.tmp",
+        "spool-4294967296.tmp",
+        "compact-2.tmp",
+        "compact-1-2-3.tmp",
+        "other-1.tmp",
+    }) |name| try std.testing.expect(!isTemporaryArtifactName(name, .source));
 }
 
 test "vector block store reclaims crash orphans from CURRENT" {
@@ -6680,7 +6724,7 @@ test "vector block store reclaims crash orphans from CURRENT" {
     try std.testing.expectEqual(@as(u64, 0), try storage.fileSize("/vector-gc/wal-1.afvw"));
     try std.testing.expectEqual(@as(u64, "keep".len), try storage.fileSize("/vector-gc/unmanaged"));
     try std.testing.expectEqual(@as(u64, "staged".len), try storage.fileSize("/vector-gc/block-88-0.afvb.tmp-7"));
-    _ = try store.reclaimStartupFiles();
+    _ = try store.reclaimStartupFiles(.exact);
     try std.testing.expectError(error.FileNotFound, storage.fileSize("/vector-gc/block-88-0.afvb.tmp-7"));
 }
 
@@ -6892,7 +6936,7 @@ pub fn metadataEnabled() bool {
 }
 
 fn parseMetadataGeneration(name: []const u8) ?u64 {
-    return parseSingleNumberName(name, "metadata-", ".afvmeta");
+    return generation_publication.fileGeneration(name, "metadata-", ".afvmeta", 1);
 }
 fn metadataPath(store: *const Store, generation: u64) ![]u8 {
     const name = try std.fmt.allocPrint(store.alloc, "metadata-{d}.afvmeta", .{generation});
@@ -7722,7 +7766,7 @@ test "cold mapped vector blocks validate every shard before admission" {
     const orphan = try metadataPath(&store, 99);
     defer alloc.free(orphan);
     try atomicReplace(alloc, storage, orphan, original);
-    _ = try store.reclaimStartupFiles();
+    _ = try store.reclaimStartupFiles(.exact);
     try std.testing.expectError(error.FileNotFound, storage.fileSize(orphan));
     try std.testing.expectEqual(original.len, try storage.fileSize(cache_path));
     const path = try store.blockPathAlloc(1, 63);

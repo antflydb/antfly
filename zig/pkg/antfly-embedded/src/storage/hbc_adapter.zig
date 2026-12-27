@@ -10850,7 +10850,7 @@ pub const HBCIndex = struct {
         const posting_root = try std.fs.path.join(alloc, &.{ backend.root_dir, "posting-segments" });
         defer alloc.free(posting_root);
         var opened = try posting_segment_store_mod.Store.openScopedWithSegments(alloc, backend.storage, posting_root, backend.read_only, authoritative, scope);
-        if (!backend.read_only) _ = opened.store.reclaimUnreferencedFiles() catch |err| {
+        if (!backend.read_only) _ = opened.store.reclaimStartupFiles() catch |err| {
             std.log.warn("posting startup cleanup deferred root={s} err={s}", .{ posting_root, @errorName(err) });
         };
         return opened;

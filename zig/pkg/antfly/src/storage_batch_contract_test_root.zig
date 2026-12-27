@@ -42,6 +42,7 @@ test {
     _ = @import("antfly_local_sources").storage_leann_store;
     _ = @import("antfly_local_sources").storage_lsm_backend_storage_io;
     _ = @import("antfly_local_sources").storage_persistent;
+    _ = @import("antfly_local_sources").storage_posting_segment_store;
     _ = @import("antfly_local_sources").storage_vector_block_store;
     _ = @import("antfly_local_sources").storage_vector_payload_store;
 }

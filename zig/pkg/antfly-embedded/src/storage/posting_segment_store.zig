@@ -1869,18 +1869,30 @@ pub const Store = struct {
     /// The caller must own startup/publication exclusion from unpublished
     /// checkpoint builders; observational Store.open calls never invoke this.
     pub fn reclaimUnreferencedFiles(self: *const Store) !ReclaimStats {
+        return self.reclaimFiles(false);
+    }
+
+    /// Called by the startup writer before any off-lock builder can have
+    /// an atomic sibling in flight. Published generations follow CURRENT.
+    pub fn reclaimStartupFiles(self: *const Store) !ReclaimStats {
+        return self.reclaimFiles(true);
+    }
+
+    fn reclaimFiles(self: *const Store, startup: bool) !ReclaimStats {
         if (self.read_only) return error.ReadOnly;
         const names = try self.storage.listFileNamesAlloc(self.alloc, self.root_dir);
         defer lsm_backend.Storage.freeFileNames(self.alloc, names);
         var stats: ReclaimStats = .{};
         for (names) |name| {
-            if (!isManagedArtifactName(name) or self.artifactNameIsLive(name)) continue;
+            const temporary = startup and isTemporaryArtifactName(name);
+            if (!temporary and (!isManagedArtifactName(name) or self.artifactNameIsLive(name))) continue;
             stats.observed_debt += 1;
             const path = try std.fs.path.join(self.alloc, &.{ self.root_dir, name });
             defer self.alloc.free(path);
             self.storage.deleteFileAbsolute(path) catch |err| switch (err) {
                 error.FileNotFound => {},
-                else => {
+                else => |cause| {
+                    if (temporary) return cause;
                     stats.remaining_debt += 1;
                     continue;
                 },
@@ -1905,9 +1917,9 @@ pub const Store = struct {
     }
 
     fn artifactNameIsLive(self: *const Store, name: []const u8) bool {
-        if (parseManagedGeneration(name, "wal-", ".afpw")) |generation|
+        if (generation_publication.fileGeneration(name, "wal-", ".afpw", 1)) |generation|
             return if (self.checkpoint) |checkpoint| checkpoint.retainsWal(generation) else generation == self.wal_generation;
-        if (parseManagedGeneration(name, "segment-", ".afps")) |generation| {
+        if (generation_publication.fileGeneration(name, "segment-", ".afps", 0)) |generation| {
             const checkpoint = self.checkpoint orelse return false;
             for (0..checkpoint.segmentCount()) |index| {
                 if (checkpoint.segment(index).generation == generation) return true;
@@ -2083,15 +2095,42 @@ fn atomicReplace(alloc: Allocator, storage: lsm_backend.Storage, path: []const u
 }
 
 fn isManagedArtifactName(name: []const u8) bool {
-    return parseManagedGeneration(name, "wal-", ".afpw") != null or
-        parseManagedGeneration(name, "segment-", ".afps") != null;
+    return generation_publication.fileGeneration(name, "wal-", ".afpw", 1) != null or
+        generation_publication.fileGeneration(name, "segment-", ".afps", 0) != null;
 }
 
-fn parseManagedGeneration(name: []const u8, prefix: []const u8, suffix: []const u8) ?u64 {
-    if (!std.mem.startsWith(u8, name, prefix) or !std.mem.endsWith(u8, name, suffix)) return null;
-    const digits = name[prefix.len .. name.len - suffix.len];
-    if (digits.len == 0) return null;
-    return std.fmt.parseInt(u64, digits, 10) catch null;
+fn isTemporaryArtifactName(name: []const u8) bool {
+    const base = lsm_backend.storage_io.atomicSiblingTarget(name) orelse return false;
+    return std.mem.eql(u8, base, current_name) or std.mem.eql(u8, base, authority_name) or isManagedArtifactName(base);
+}
+
+test "storage.posting startup preserves live controls and removes only unpublished siblings" {
+    const alloc = std.testing.allocator;
+    var memory = lsm_backend.MemoryStorage.init(alloc);
+    defer memory.deinit();
+    const storage = memory.storage();
+    var store = try Store.open(alloc, storage, "/posting-startup");
+    defer store.deinit();
+    const abandoned = [_][]const u8{ "CURRENT.tmp-0", "AUTHORITY.tmp-7", "segment-0.afps.tmp-9", "wal-1.afpw.tmp-2" };
+    const preserved = [_][]const u8{ "AUTHORITY", "AUTHORITY.tmp-007", "wal-0.afpw.tmp-1", "segment-01.afps.tmp-9", "notes.tmp-1" };
+    for (abandoned ++ preserved) |name| {
+        const path = try std.fs.path.join(alloc, &.{ store.root_dir, name });
+        defer alloc.free(path);
+        try storage.writeFileAbsolute(path, "fixture");
+    }
+    _ = try store.reclaimUnreferencedFiles();
+    const stats = try store.reclaimStartupFiles();
+    try std.testing.expectEqual(abandoned.len, stats.removed);
+    for (abandoned) |name| {
+        const path = try std.fs.path.join(alloc, &.{ store.root_dir, name });
+        defer alloc.free(path);
+        try std.testing.expectError(error.FileNotFound, storage.fileSize(path));
+    }
+    for (preserved) |name| {
+        const path = try std.fs.path.join(alloc, &.{ store.root_dir, name });
+        defer alloc.free(path);
+        try std.testing.expectEqual(@as(u64, 7), try storage.fileSize(path));
+    }
 }
 
 test "storage.posting segment store reclaims crash orphans from CURRENT" {

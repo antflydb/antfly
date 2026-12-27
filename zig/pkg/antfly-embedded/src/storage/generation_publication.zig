@@ -30,6 +30,20 @@ const lsm_backend = @import("lsm_backend/mod.zig");
 
 var test_post_publish_failures: std.atomic.Value(u32) = .init(0);
 
+/// Only canonical decimal components emitted by generation writers may
+/// identify a disposable file. Leave similar names to an explicit audit.
+pub fn fileNumber(comptime T: type, digits: []const u8, comptime minimum: T) ?T {
+    if (digits.len == 0 or (digits.len > 1 and digits[0] == '0')) return null;
+    for (digits) |byte| if (!std.ascii.isDigit(byte)) return null;
+    const value = std.fmt.parseUnsigned(T, digits, 10) catch return null;
+    return if (value >= minimum) value else null;
+}
+
+pub fn fileGeneration(name: []const u8, prefix: []const u8, suffix: []const u8, comptime minimum: u64) ?u64 {
+    if (name.len <= prefix.len + suffix.len or !std.mem.startsWith(u8, name, prefix) or !std.mem.endsWith(u8, name, suffix)) return null;
+    return fileNumber(u64, name[prefix.len .. name.len - suffix.len], minimum);
+}
+
 pub fn replaceImmutable(
     alloc: Allocator,
     storage: lsm_backend.Storage,

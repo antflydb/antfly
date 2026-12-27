@@ -1583,7 +1583,7 @@ pub const Store = struct {
         // This is the table's writable startup owner, before any builder can
         // reserve a generation. A clean liveness receipt must not hide files
         // left by a crash during an unpublished incremental copy.
-        _ = try result.opened.store.reclaimStartupFiles();
+        _ = try result.opened.store.reclaimStartupFiles(.source);
         const reclaim_end = if (profile_open) time.monotonicNs() else 0;
         if (restart_trace) |*trace| trace.mark("source_reclaim");
         try result.configureLocationCache();
@@ -5399,7 +5399,17 @@ test "source vector payloads writable startup reclaims abandoned temporary outpu
         var source = try Store.open(alloc, memory.storage(), "/temporary-outputs", false);
         defer source.deinit();
     }
-    for ([_][]const u8{ "block-2-0.afvb.tmp-123", "wal-2.afvw.tmp-456", "SOURCE_CHECKPOINT.tmp-9", "CURRENT.tmp-7" }) |name| {
+    const abandoned = [_][]const u8{
+        "block-2-0.afvb.tmp-123",
+        "wal-2.afvw.tmp-456",
+        "SOURCE_CHECKPOINT.tmp-9",
+        "SOURCE_DIRECTORY.tmp-8",
+        "GC_DEADLINE.tmp-6",
+        "CURRENT.tmp-7",
+        "spool-1234567890abcdef1234567890abcdef-7.tmp",
+        "compact-9-3.tmp.tmp-0",
+    };
+    for (abandoned) |name| {
         const path = try std.fs.path.join(alloc, &.{ "/temporary-outputs", name });
         defer alloc.free(path);
         try memory.storage().writeFileAbsolute(path, "unpublished bytes");
@@ -5408,11 +5418,15 @@ test "source vector payloads writable startup reclaims abandoned temporary outpu
     {
         var readonly = try Store.open(alloc, memory.storage(), "/temporary-outputs", true);
         defer readonly.deinit();
-        try std.testing.expectEqual(@as(u64, 17), try memory.storage().fileSize("/temporary-outputs/block-2-0.afvb.tmp-123"));
+        for (abandoned) |name| {
+            const path = try std.fs.path.join(alloc, &.{ "/temporary-outputs", name });
+            defer alloc.free(path);
+            try std.testing.expectEqual(@as(u64, 17), try memory.storage().fileSize(path));
+        }
     }
     var reopened = try Store.open(alloc, memory.storage(), "/temporary-outputs", false);
     defer reopened.deinit();
-    for ([_][]const u8{ "block-2-0.afvb.tmp-123", "wal-2.afvw.tmp-456", "SOURCE_CHECKPOINT.tmp-9", "CURRENT.tmp-7" }) |name| {
+    for (abandoned) |name| {
         const path = try std.fs.path.join(alloc, &.{ "/temporary-outputs", name });
         defer alloc.free(path);
         try std.testing.expectError(error.FileNotFound, memory.storage().fileSize(path));
@@ -8549,6 +8563,7 @@ test "enrolled source vector payloads reopen encrypted maintenance controls and 
         }
     };
     var refs: [3]payload.Reference = undefined;
+    var cache_generation: u64 = undefined;
     {
         var live = try Store.openWithPolicy(a, storage, root, false, .float32, opts);
         defer live.deinit();
@@ -8611,6 +8626,8 @@ test "enrolled source vector payloads reopen encrypted maintenance controls and 
             try std.testing.expect(std.mem.indexOf(u8, data, &refs[0].digest) == null);
         }
         try std.testing.expect(saw_block and saw_wal);
+        try std.testing.expect(live.opened.store.manifest_segments.len != 0);
+        cache_generation = live.opened.store.manifest_segments[0].generation;
         inline for (.{ "SOURCE_CHECKPOINT", "SOURCE_DIRECTORY", "GC_DEADLINE" }) |name| {
             const data = try dir.readFileAlloc(io, name, a, .limited(65536));
             defer a.free(data);
@@ -8624,8 +8641,19 @@ test "enrolled source vector payloads reopen encrypted maintenance controls and 
         try Put.check(a, &restored, key, refs[1], second);
         try std.testing.expectError(error.MissingCommittedVectorPayload, Put.check(a, &restored, key, refs[2], third));
     }
+    // A leftover mapping cache names a live block generation. A reader
+    // must leave it alone, then the protected startup owner must discard it.
+    const cache = try std.fmt.allocPrint(a, "{s}/metadata-{d}.afvmeta", .{ root, cache_generation });
+    defer a.free(cache);
+    try storage.writeFileAbsolute(cache, "obsolete metadata");
+    {
+        var reader = try Store.openWithPolicy(a, storage, root, true, .float32, opts);
+        defer reader.deinit();
+        try std.testing.expectEqual(@as(u64, 17), try storage.fileSize(cache));
+    }
     var cold = try Store.openWithPolicy(a, storage, root, false, .float32, opts);
     defer cold.deinit();
+    try std.testing.expectError(error.FileNotFound, storage.fileSize(cache));
     try std.testing.expectEqual(1, cold.stats.checkpoint_inventory_restores);
     try Put.check(a, &cold, key, refs[2], third);
     try std.testing.expect(try cold.loadCheckpointReceipt());

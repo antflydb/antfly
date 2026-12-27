@@ -4178,8 +4178,11 @@ pub const IndexManager = struct {
     fn bindPrimaryStore(self: *IndexManager, store: anytype, read_only: bool) void {
         const Store = @TypeOf(store);
         if (comptime Store == *docstore_mod.DocStore) {
+            // Only the first writable bind precedes every builder. Catalog
+            // rebinds can run while a new generation is still being staged.
+            const mode: VectorOpen = if (read_only) .read_only else if (self.primary_store == null) .startup else .refresh;
             self.primary_store = store;
-            self.loadVectorBlockGenerationIfPresent(read_only) catch |err| {
+            self.loadVectorBlockGenerationIfPresent(mode) catch |err| {
                 std.log.warn("shared vector-block generation open failed; primary artifact fallback remains active err={s}", .{@errorName(err)});
             };
         }
@@ -5583,7 +5586,10 @@ pub const IndexManager = struct {
         return error.VectorBlockSnapshotAdvancedWithoutWal;
     }
 
-    fn loadVectorBlockGenerationIfPresent(self: *IndexManager, read_only: bool) !void {
+    const VectorOpen = enum { read_only, startup, refresh };
+
+    fn loadVectorBlockGenerationIfPresent(self: *IndexManager, mode: VectorOpen) !void {
+        const read_only = mode == .read_only;
         // Catalog changes rebind an already-open primary too. A previous
         // capture failure still requires a primary snapshot in that case.
         if (self.vector_block_storage == null or self.vector_block_projection_dirty.load(.acquire)) return;
@@ -5605,7 +5611,7 @@ pub const IndexManager = struct {
         if (!current_exists) {
             // A reader may open while the writer is staging its first base.
             // Only the writer can distinguish live staging from crash debt.
-            if (read_only) return;
+            if (mode != .startup) return;
             // A crash may leave first-generation blocks before CURRENT. Avoid
             // creating vector state for tables that have never staged it, but
             // still enter recovery when the native root contains debt.
@@ -5625,8 +5631,8 @@ pub const IndexManager = struct {
         };
         var opened_owned = true;
         errdefer if (opened_owned) opened.deinit();
-        if (!read_only) {
-            _ = opened.store.reclaimUnreferencedFiles() catch |err| {
+        if (mode == .startup) {
+            _ = opened.store.reclaimStartupFiles(.exact) catch |err| {
                 std.log.warn("shared vector-block startup cleanup deferred root={s} err={s}", .{ root, @errorName(err) });
             };
         }
@@ -5864,7 +5870,7 @@ pub const IndexManager = struct {
         if (!self.vector_block_projection_dirty.load(.acquire) and
             store.manifest != null and store.covered_source_sequence == applied_sequence)
         {
-            try self.loadVectorBlockGenerationIfPresent(false);
+            try self.loadVectorBlockGenerationIfPresent(.refresh);
             if (!converting and self.vectorBlockReadyAtSequenceAndCount(
                 applied_sequence,
                 entry,
@@ -60228,6 +60234,32 @@ test "read-only vector generation load preserves unpublished writer files" {
     }
 }
 
+test "vector generation startup alone discards a crashed builder spool" {
+    const alloc = std.testing.allocator;
+    var path_buf: [256]u8 = undefined;
+    const path = indexManagerTmpPathWithSuffix(&path_buf, "vector-build-startup");
+    defer cleanupIndexManagerDir(path);
+    var store = try docstore_mod.DocStore.open(alloc, path, .{});
+    defer store.close();
+    var writer = try IndexManager.init(alloc, std.mem.span(path));
+    defer writer.deinit();
+    const storage = writer.vector_block_storage.?;
+    const root = try writer.vectorBlockRootAlloc();
+    defer alloc.free(root);
+    try storage.createDirPath(root);
+    const spool = try std.fs.path.join(alloc, &.{ root, "spool-1234567890abcdef1234567890abcdef-5.tmp" });
+    defer alloc.free(spool);
+    try storage.writeFileAbsolute(spool, "stale");
+    writer.bindPrimaryStore(&store, false);
+    try std.testing.expectError(error.FileNotFound, storage.fileSize(spool));
+    try storage.writeFileAbsolute(spool, "building");
+    writer.bindPrimaryStore(&store, false);
+    var reader = try IndexManager.init(alloc, std.mem.span(path));
+    defer reader.deinit();
+    reader.bindPrimaryStore(&store, true);
+    try std.testing.expectEqual(@as(u64, 8), try storage.fileSize(spool));
+}
+
 test "stable native finalization certifies an empty dense index" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -61386,10 +61418,10 @@ test "ANN base publication serves exact source references before source consolid
     // request on a writer, even if the original process stopped first.
     try std.testing.expect(source.consolidation_requested.swap(false, .acq_rel));
     manager.clearVectorBlockGeneration();
-    try manager.loadVectorBlockGenerationIfPresent(true);
+    try manager.loadVectorBlockGenerationIfPresent(.read_only);
     try std.testing.expect(!source.consolidation_requested.load(.acquire));
     manager.clearVectorBlockGeneration();
-    try manager.loadVectorBlockGenerationIfPresent(false);
+    try manager.loadVectorBlockGenerationIfPresent(.startup);
     var stopping = std.atomic.Value(bool).init(true);
     try std.testing.expectError(error.Canceled, source.runRequestedConsolidation(&stopping));
     stopping.store(false, .release);
