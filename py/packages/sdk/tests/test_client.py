@@ -1149,6 +1149,53 @@ def test_transaction_models_preserve_commit_requirement_defaults(requirement):
         assert encoded["tables"]["audit"]["commit_requires"] == "none"
 
 
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (200, b'{"job_id":23}'),
+        (200, b"null"),
+        (204, b""),
+        (202, b'{"job_id":true}'),
+        (202, b'{"job_id":18446744073709551616}'),
+        (202, b'{"job_id":23}' + b" " * (1 << 20)),
+    ],
+    ids=["job-on-200", "null", "no-content", "boolean-id", "overflow", "oversize"],
+)
+def test_replace_artifact_model_rejects_invalid_success(status: int, body: bytes) -> None:
+    client = AntflyClient(base_url="http://localhost:8080")
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(status, content=body)
+
+    install_transport(client, httpx.MockTransport(handler))
+    with client, pytest.raises(AntflyException):
+        client.replace_artifact_model("docs", "advice", {"provider": "openai", "model": "next"})
+    assert calls == 1
+
+
+def test_replace_artifact_model_ignores_transport_redirect_default() -> None:
+    client = AntflyClient(base_url="http://localhost:8080")
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(307, headers={"Location": "/again"})
+        return httpx.Response(200, json={})
+
+    install_transport(client, httpx.MockTransport(handler))
+    transport = client._client.get_httpx_client()
+    transport.follow_redirects = True
+    with client, pytest.raises(AntflyException):
+        client.replace_artifact_model("docs", "advice", {"provider": "openai", "model": "next"})
+    assert calls == 1
+    assert transport.follow_redirects
+
+
 def test_replace_artifact_model_uses_one_patch_per_change() -> None:
     client = AntflyClient(base_url="http://localhost:8080")
     replacement = {"role": "reviewer", "provider": "openai", "model": "next"}

@@ -15,7 +15,7 @@ import {
  * Provides a high-level interface for interacting with the Antfly API
  */
 
-import createClient, { type Client } from "openapi-fetch";
+import createClient, { type Client, type Middleware } from "openapi-fetch";
 import { validateGraphQueryIdentifiers } from "./graph-identifiers.js";
 import { validateGraphQueryResponses } from "./graph-results.js";
 import { validateCreateIndexRequestRelationships } from "./index-config.js";
@@ -363,6 +363,8 @@ const MAX_PRIVACY_FINDINGS_RESPONSE_BYTES =
 
 export const DEFAULT_WRITE_MAX_RESPONSE_BYTES = 1 << 20;
 const MAX_ERROR_RESPONSE_BYTES = 1 << 20;
+const MODEL_REPLACEMENT_PATH = "/db/v1/tables/{tableName}/artifacts/{artifactName}/enrichment";
+const MODEL_REPLACEMENT_MAX_BYTES = 1 << 20;
 
 export function authorizationHeader(auth: AntflyAuth | undefined): string | undefined {
   if (!auth) return undefined;
@@ -608,6 +610,106 @@ export async function readLimitedResponseText(
   return { text: new TextDecoder().decode(bytes), truncated };
 }
 
+// openapi-fetch buffers refusals even in stream mode. Bound them and
+// explicit non-stream formats before automatic parsing. Install this only
+// for replacement calls so ordinary reads pay no extra middleware cost.
+const modelResponseLimit: Middleware = {
+  async onResponse({ request, response, options }) {
+    if (!response.body || (response.ok && options.parseAs === "stream")) return;
+    const { bytes, truncated } = await readLimitedResponseBytes(
+      response,
+      MODEL_REPLACEMENT_MAX_BYTES,
+      request.signal
+    );
+    if (truncated) {
+      const message = "Artifact replacement response exceeded 1 MiB";
+      if (response.ok) throw new AntflyResponseError(message);
+      throw new AntflyHTTPError(message, response.status, undefined, response.headers);
+    }
+    const bounded = new Response(bytes, response);
+    Object.defineProperties(bounded, {
+      url: { value: response.url },
+      redirected: { value: response.redirected },
+      type: { value: response.type },
+    });
+    return bounded;
+  },
+};
+
+// Preserve openapi-fetch's public path-dependent types. Both JSON entry
+// points consume the body exactly once, before returning typed success.
+function installArtifactModelTransport(client: Client<paths>): void {
+  type Options = {
+    parseAs?: string;
+    signal?: AbortSignal;
+    middleware?: Middleware[];
+    [key: string]: unknown;
+  };
+  type Result = { data?: unknown; error?: unknown; response: Response };
+  type Send = (options: Options) => Promise<Result>;
+  const send = async (invoke: Send, options?: Options): Promise<Result> => {
+    const json = options?.parseAs === undefined || options.parseAs === "json";
+    const result = await invoke({
+      ...options,
+      redirect: "error",
+      ...(json ? { parseAs: "stream" } : {}),
+      middleware: [...(options?.middleware ?? []), modelResponseLimit],
+    });
+    const { response } = result;
+    if (!json || !response.ok) return result;
+    const { text, truncated } = await readLimitedResponseText(
+      response,
+      MODEL_REPLACEMENT_MAX_BYTES,
+      options?.signal
+    );
+    if (truncated) throw new AntflyResponseError("Artifact replacement response exceeded 1 MiB");
+    let data: unknown;
+    try {
+      data = parseJSON<unknown>(text);
+    } catch {
+      throw new AntflyResponseError("Expected a JSON artifact replacement response");
+    }
+    if (response.status === 200) {
+      if (
+        !data ||
+        typeof data !== "object" ||
+        Array.isArray(data) ||
+        Object.keys(data).length !== 0
+      )
+        throw new AntflyResponseError("Expected an empty artifact replacement object");
+    } else if (
+      response.status !== 202 ||
+      !data ||
+      typeof data !== "object" ||
+      !("job_id" in data) ||
+      typeof data.job_id !== "number" ||
+      !Number.isSafeInteger(data.job_id) ||
+      data.job_id <= 0
+    ) {
+      throw new AntflyResponseError("Expected an artifact reprocess job with a valid ID");
+    }
+    return { ...result, data };
+  };
+  const patch = client.PATCH as unknown as (path: string, options?: Options) => Promise<Result>;
+  const request = client.request as unknown as (
+    method: string,
+    path: string,
+    options?: Options
+  ) => Promise<Result>;
+  Object.assign(client, {
+    PATCH(path: string, options?: Options) {
+      return path === MODEL_REPLACEMENT_PATH
+        ? send((init) => patch(path, init), options)
+        : patch(path, options);
+    },
+    request(method: string, path: string, options?: Options) {
+      return path === MODEL_REPLACEMENT_PATH && method.toUpperCase() === "PATCH"
+        ? send((init) => request(method, path, init), options)
+        : request(method, path, options);
+    },
+  });
+}
+
 function parseJSON<T>(text: string): T {
   return JSON.parse(text) as T;
 }
@@ -746,6 +848,7 @@ export class AntflyClient {
           return new Request(request, { redirect: "error" });
       },
     });
+    installArtifactModelTransport(client);
     return client;
   }
 
@@ -3276,28 +3379,19 @@ export class AntflyClient {
         artifactName: string,
         request: ArtifactModelReplacement
       ): Promise<DocumentArtifactReprocessJob | undefined> => {
-        const { data, error, response } = await this.client.PATCH(
-          "/db/v1/tables/{tableName}/artifacts/{artifactName}/enrichment",
-          {
-            params: { path: { tableName, artifactName } },
-            body: request,
-          }
-        );
+        const { data, error, response } = await this.client.PATCH(MODEL_REPLACEMENT_PATH, {
+          params: { path: { tableName, artifactName } },
+          body: request,
+        });
         if (!response.ok || error) {
-          throw new Error(`Failed to replace artifact model: ${apiErrorMessage(error)}`);
+          throw new AntflyHTTPError(
+            `Failed to replace artifact model: ${apiErrorMessage(error)}`,
+            response.status,
+            error,
+            response.headers
+          );
         }
-        if (response.status === 200) return undefined;
-        if (
-          response.status !== 202 ||
-          !data ||
-          typeof data !== "object" ||
-          !("job_id" in data) ||
-          !Number.isSafeInteger(data.job_id) ||
-          data.job_id <= 0
-        ) {
-          throw new Error("Expected an artifact reprocess job with a valid ID");
-        }
-        return data;
+        return response.status === 202 ? (data as DocumentArtifactReprocessJob) : undefined;
       },
 
       /**

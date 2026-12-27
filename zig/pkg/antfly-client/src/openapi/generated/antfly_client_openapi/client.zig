@@ -469,7 +469,7 @@ pub const ReplaceArtifactModelResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            200 => .{ .status_200 = try std.json.parseFromSliceLeaky(types.OpenApiReplaceArtifactModelResponse200, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            200 => .{ .status_200 = try std.json.parseFromSliceLeaky(types.OpenApiReplaceArtifactModelResponse200, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = false }) },
             202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.DocumentArtifactReprocessJob, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
@@ -4040,7 +4040,7 @@ pub const Client = struct {
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
-        var resp = try self.http.patch(url, .{ .json = json_body, .headers = self.authHeaders(), .max_retries = 0 });
+        var resp = try self.http.patch(url, .{ .json = json_body, .headers = self.authHeaders(), .max_retries = 0, .follow_redirects = false, .max_response_size = 1048576 });
         return ApiResponse(ReplaceArtifactModelResponse).fromResponse(self.allocator, &resp);
     }
 

@@ -74,6 +74,7 @@ from antfly.client_generated.models import (
 )
 from antfly.client_generated.types import UNSET, Unset
 
+from ._artifact_model import ARTIFACT_MODEL_MAX_RESPONSE_BYTES, artifact_model_reply
 from .exceptions import (
     AntflyException,
     AntflyHTTPError,
@@ -1700,13 +1701,10 @@ class AntflyClient:
             f"/db/v1/tables/{quote(table, safe='')}/artifacts/{quote(artifact, safe='')}/enrichment",
             json=request,
             _include_status=True,
+            _max_response_bytes=ARTIFACT_MODEL_MAX_RESPONSE_BYTES,
+            follow_redirects=False,
         )
-        if status == 200 and body == {}:
-            return {}
-        job_id = body.get("job_id") if isinstance(body, dict) else None
-        if status != 202 or type(job_id) is not int or job_id <= 0:
-            raise AntflyResponseError("Expected an artifact reprocess job with a valid ID", status)
-        return body
+        return artifact_model_reply(status, body)
 
     def delete_artifact_enrichment(self, table: str, artifact: str) -> dict[str, Any]:
         """

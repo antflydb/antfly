@@ -79,7 +79,10 @@ test "artifact model client distinguishes immediate and queued changes without r
     const cases = [_]struct { status: u16, body: []const u8, invalid: bool = false }{
         .{ .status = 200, .body = "{}" },
         .{ .status = 202, .body = queued },
+        .{ .status = 200, .body = queued, .invalid = true },
+        .{ .status = 202, .body = "{}", .invalid = true },
         .{ .status = 202, .body = malformed, .invalid = true },
+        .{ .status = 204, .body = "", .invalid = true },
         .{ .status = 503, .body = "{\"message\":\"unknown commit\"}" },
     };
     for (cases) |case| {

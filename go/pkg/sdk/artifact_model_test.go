@@ -18,13 +18,114 @@ package sdk
 import (
 	"context"
 	stdjson "encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/antflydb/antfly/go/pkg/sdk/oapi"
 )
+
+func TestReplaceArtifactModelNeverFollowsRedirects(t *testing.T) {
+	for _, status := range []int{301, 302, 303, 307, 308} {
+		var calls atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) == 1 {
+				w.Header().Set("Location", "/redirected")
+				w.WriteHeader(status)
+				return
+			}
+			_, _ = w.Write([]byte("{}"))
+		}))
+		borrowed := server.Client()
+		redirects := 0
+		borrowed.CheckRedirect = func(*http.Request, []*http.Request) error { redirects++; return nil }
+		client, err := NewAntflyClient(server.URL, borrowed)
+		if err != nil {
+			server.Close()
+			t.Fatal(err)
+		}
+		body := ArtifactModelReplacement{Provider: "openai", Role: "reviewer", Model: "next"}
+		_, err = client.ReplaceArtifactModel(context.Background(), "records", "advice", body)
+		server.Close()
+		if err == nil || calls.Load() != 1 || redirects != 0 {
+			t.Errorf("HTTP %d: error %v, attempts %d, redirects %d", status, err, calls.Load(), redirects)
+		}
+		redirects = 0
+		_ = borrowed.CheckRedirect(nil, nil)
+		if redirects != 1 {
+			t.Fatal("client changed caller's redirect policy")
+		}
+	}
+}
+
+func TestReplaceArtifactModelRejectsInvalidSuccess(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"wrong status for job", 200, "{\"job_id\":23}"},
+		{"array", 200, "[]"},
+		{"null", 200, "null"},
+		{"html", 200, "<html/>"},
+		{"trailing", 200, "{} {}"},
+		{"large", 200, "{}" + strings.Repeat(" ", 1<<20)},
+		{"empty", 204, ""},
+		{"missing job", 202, "{}"},
+		{"zero ID", 202, "{\"job_id\":0}"},
+		{"trailing job", 202, "{\"job_id\":23} {}"},
+		{"large job", 202, "{\"job_id\":23}" + strings.Repeat(" ", 1<<20)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+			client, err := NewAntflyClientWithOptions(server.URL, oapi.WithHTTPClient(server.Client()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			body := ArtifactModelReplacement{Provider: "openai", Role: "reviewer", Model: "next"}
+			job, err := client.ReplaceArtifactModel(context.Background(), "records", "advice", body)
+			if job != nil || err == nil || calls.Load() != 1 {
+				t.Fatalf("job %v, error %v, attempts %d", job, err, calls.Load())
+			}
+		})
+	}
+}
+
+func TestReplaceArtifactModelGeneratedParser(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+		valid  bool
+	}{
+		{200, "{}", true},
+		{202, "{\"job_id\":23}", true},
+		{200, "null", false},
+		{200, "{\"job_id\":23}", false},
+		{202, "{}", false},
+		{202, "{\"job_id\":0}", false},
+		{204, "", false},
+		{200, "{}" + strings.Repeat(" ", 1<<20), false},
+		{503, "busy", true},
+	} {
+		reply := &http.Response{StatusCode: tc.status, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(tc.body))}
+		got, err := oapi.ParseReplaceArtifactModelResponse(reply)
+		if (err == nil) != tc.valid {
+			t.Errorf("HTTP %d, %d bytes: error %v, valid %t", tc.status, len(tc.body), err, tc.valid)
+		} else if tc.valid && (got.StatusCode() != tc.status || string(got.Body) != tc.body) {
+			t.Errorf("lost response for status %d", tc.status)
+		}
+	}
+}
 
 func TestReplaceArtifactModel(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

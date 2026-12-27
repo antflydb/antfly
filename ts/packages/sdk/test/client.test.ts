@@ -87,14 +87,22 @@ describe("AntflyClient", () => {
 
   it("only returns a model replacement job for an explicitly queued replay", async () => {
     const change = { provider: "openai", role: "reviewer", model: "next" } as const;
-    mockPatch.mockResolvedValueOnce({ data: {}, response: new Response("{}", { status: 200 }) });
+    mockPatch.mockResolvedValueOnce({ response: new Response(" { } ", { status: 200 }) });
     expect(await client.tables.artifacts.replaceModel("t", "a", change)).toBeUndefined();
     expect(mockPatch).toHaveBeenCalledWith(
       "/db/v1/tables/{tableName}/artifacts/{artifactName}/enrichment",
-      { params: { path: { tableName: "t", artifactName: "a" } }, body: change }
+      {
+        params: { path: { tableName: "t", artifactName: "a" } },
+        body: change,
+        parseAs: "stream",
+        redirect: "error",
+        middleware: [expect.objectContaining({ onResponse: expect.any(Function) })],
+      }
     );
     const job = { job_id: 23, phase: "queued" };
-    mockPatch.mockResolvedValueOnce({ data: job, response: new Response(null, { status: 202 }) });
+    mockPatch.mockResolvedValueOnce({
+      response: new Response(JSON.stringify(job), { status: 202 }),
+    });
     expect(
       await client.tables.artifacts.replaceModel("t", "a", {
         ...change,
@@ -102,10 +110,42 @@ describe("AntflyClient", () => {
       })
     ).toEqual(job);
 
-    mockPatch.mockResolvedValueOnce({ data: {}, response: new Response("{}", { status: 202 }) });
+    mockPatch.mockResolvedValueOnce({ response: new Response("{}", { status: 202 }) });
     await expect(client.tables.artifacts.replaceModel("t", "a", change)).rejects.toThrow(
       "Expected an artifact reprocess job"
     );
+  });
+
+  it("rejects malformed replacement replies without retrying the mutation", async () => {
+    const change = { provider: "openai", role: "reviewer", model: "next" } as const;
+    for (const [status, body] of [
+      [200, '{"job_id":23}'],
+      [200, "null"],
+      [200, "[]"],
+      [200, "{} {}"],
+      [204, null],
+      [202, '{"job_id":0}'],
+      [202, '{"job_id":9007199254740992}'],
+      [202, '{"job_id":23} {}'],
+    ] as const) {
+      mockPatch.mockClear();
+      mockPatch.mockResolvedValueOnce({ response: new Response(body, { status }) });
+      await expect(client.tables.artifacts.replaceModel("t", "a", change)).rejects.toThrow();
+      expect(mockPatch).toHaveBeenCalledTimes(1);
+    }
+    const cancel = vi.fn();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array((1 << 20) + 1));
+      },
+      cancel,
+    });
+    mockPatch.mockResolvedValueOnce({ response: new Response(body, { status: 202 }) });
+    await expect(client.tables.artifacts.replaceModel("t", "a", change)).rejects.toThrow(
+      "exceeded"
+    );
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(body.locked).toBe(false);
   });
 
   describe("constructor", () => {
