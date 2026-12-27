@@ -1468,7 +1468,7 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     }
     if (slabs.construction) |pool| {
         std.debug.print("memory_construction_slabs {f}\n", .{std.json.fmt(.{
-            .peak = pages.peak.load(.monotonic),
+            .peak = slabs.construction_peak.load(.monotonic),
             .fallbacks = pool.misses.load(.monotonic),
         }, .{})});
     }

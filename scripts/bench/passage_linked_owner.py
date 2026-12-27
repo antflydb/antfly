@@ -245,7 +245,10 @@ def checked_stop(
             )
             if sorted(s[2] for s in samples) != sorted(sequences):
                 raise RuntimeError("missing or mismatched construction pool trace")
-            peak = max(int(s[0]) for s in samples)
+            peaks = [int(s[0]) for s in samples]
+            if any(n > 512 * 1024**2 or n % 32768 for n in peaks):
+                raise RuntimeError("invalid construction pool peak")
+            peak = max(peaks)
             if phase == "ingestion" and not peak:
                 raise RuntimeError("construction pool unused during ingestion")
             return {

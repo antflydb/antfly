@@ -148,6 +148,9 @@ class LinkedOwnerTest(unittest.TestCase):
         self.assertEqual(
             check_construction("recovery 1")["largest_owner_peak_bytes"], 0
         )
+        extra[-4] = "antfly_owner_construction peak_bytes=9999 pool_misses=0 sequence=4"
+        with self.assertRaisesRegex(RuntimeError, "invalid construction"):
+            check_construction()
         extra[-4] = (
             "antfly_owner_construction peak_bytes=32768 pool_misses=3 sequence=4"
         )
