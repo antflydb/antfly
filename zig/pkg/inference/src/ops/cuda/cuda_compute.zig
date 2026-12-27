@@ -5211,6 +5211,8 @@ pub const CudaCompute = struct {
     block_scaled_experts: @import("routed_block_scaled_projection.zig").Module = .{},
     /// Residual stack depth mix and sums behind `residualDepthMix`/`residualSum3`.
     residual_mix: @import("residual_block_mix_bf16.zig").Module = .{},
+    /// Row-count-invariant BF16 projections of one to eight rows.
+    rows_projection: @import("bf16_rows_projection.zig").Module = .{},
     /// BF16 block decoder ops (`weightedRowsRms` and following).
     block_decoder: @import("block_decoder_ops.zig").State = .{},
     /// Causal four-tap convolution behind `causalTapConv`.
@@ -7607,6 +7609,7 @@ pub const CudaCompute = struct {
         self.block_scaled_experts.deinit(&self.ctx);
         self.residual_mix.deinit(&self.ctx);
         self.block_decoder.deinit(&self.ctx);
+        self.rows_projection.deinit(&self.ctx);
         self.tap_conv.deinit(&self.ctx);
         self.head_norm.deinit(&self.ctx);
         self.relative_attention.deinit(&self.ctx);
@@ -32113,6 +32116,12 @@ fn bf16LinearOp(ctx: *anyopaque, request: *const ops.Bf16LinearRequest) anyerror
 /// row's outputs then equal a one-row projection's bit for bit (speculative
 /// verification), at the cost of reading the weight once per row.
 fn rowConsistentBf16Matmul(self: *CudaCompute, blas: anytype, dst: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, weight: buffer_mod.DeviceBuffer, workspace: buffer_mod.DeviceBuffer, rows: usize, in_width: usize, out_width: usize, f32_output: bool) !void {
+    // One to eight rows take the row-count-invariant projection by default
+    // (`ANTFLY_CUDA_BF16_ROWS_PROJECTION=0` keeps cuBLASLt), so a decode
+    // step and a speculative verifier's row compute the same bits.
+    const rows_projection = @import("bf16_rows_projection.zig");
+    if (rows_projection.Module.admits(rows, in_width, input, weight) and platform.env.getenvBoolDefault("ANTFLY_CUDA_BF16_ROWS_PROJECTION", true))
+        return self.rows_projection.project(&self.ctx, dst, input, weight, null, rows, in_width, out_width, f32_output);
     const per_row = rows > 1 and rows <= 8 and platform.env.getenvBool("ANTFLY_CUDA_BF16_LINEAR_ROW_INVARIANT");
     const out_size: usize = if (f32_output) 4 else 2;
     const passes: usize = if (per_row) rows else 1;

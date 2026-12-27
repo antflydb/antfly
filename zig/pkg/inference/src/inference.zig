@@ -403,6 +403,7 @@ test {
     _ = native_inkling2_ops;
     _ = @import("architectures/inkling2_ops.zig");
     _ = @import("architectures/inkling2_dspark_ops.zig");
+    if (build_options.enable_cuda) _ = @import("ops/cuda/bf16_rows_projection.zig");
     _ = native_diffusiongemma_ops;
     _ = @import("architectures/diffusion_gemma_ops.zig");
     _ = native_parakeet;
