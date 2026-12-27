@@ -96,6 +96,7 @@ def covered_metrics(run):
     if (
         run.get("exit_code") != 0
         or run.get("compiler_overlap") is not False
+        or metrics.get("competing_antfly_by_batch")
         or not reads
         or metrics.get("outcomes") != {"ok": reads}
         or not writes
@@ -455,8 +456,11 @@ def main():
                 or after["zig_processes"]
                 or sample["zig_processes"]
             )
-            if args.size == "release" and run["compiler_overlap"]:
-                print("Competing Zig processes during", arm, flush=True)
+            run["antfly_overlap"] = bool(metrics.get("competing_antfly_by_batch"))
+            if args.size == "release" and (
+                run["compiler_overlap"] or run["antfly_overlap"]
+            ):
+                print("Competing Zig or Antfly workload during", arm, flush=True)
                 failed = True
             if arm == "fresh":
                 run["unmet_targets"] = unmet_targets(metrics)

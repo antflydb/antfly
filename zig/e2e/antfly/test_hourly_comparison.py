@@ -66,19 +66,73 @@ from test_hourly_statement import (
 )
 
 
-def competing_zig_processes():
-    # Sample executable names only. Never capture command arguments in reports.
-    names = subprocess.check_output(["ps", "-A", "-o", "comm="], text=True)
-    return sum(Path(name.strip()).name == "zig" for name in names.splitlines())
+class HostActivity:
+    """Reject overlapping compilers and active Antfly workloads, excluding the fixture."""
+
+    def __init__(self, server):
+        self.fixture = {server.data_proc.pid, server.metadata_proc.pid}
+        self.previous = None
+        self.compilers = {}
+        self.competitors = {}
+
+    def sample(self, batch):
+        # Never collect command arguments or persist process identifiers.
+        rows = subprocess.check_output(
+            ["ps", "-A", "-o", "pid=,time=,comm="], text=True, timeout=10
+        )
+        now = time.monotonic_ns()
+        compilers = 0
+        others = {}
+        for line in rows.splitlines():
+            fields = line.split(None, 2)
+            if len(fields) != 3:
+                continue
+            pid, clock, path = fields
+            name = Path(path.strip()).name
+            if name == "zig":
+                compilers += 1
+            elif name == "antfly" and int(pid) not in self.fixture:
+                others[pid] = cpu_seconds(clock)
+        if compilers:
+            self.compilers[batch] = compilers
+
+        if self.previous is not None:
+            start, before = self.previous
+            seconds = (now - start) / 1e9
+            # Idle local servers are common. Require a measured CPU increase
+            # totaling at least a quarter core, with a floor for short samples.
+            cpu = sum(
+                max(value - before.get(pid, value), 0) for pid, value in others.items()
+            )
+            if cpu >= max(0.05, seconds / 4):
+                self.competitors[batch] = dict(cpu_seconds=cpu, wall_seconds=seconds)
+        self.previous = now, others
 
 
-def test_comparison_detects_competing_compilers(monkeypatch):
-    def processes(args, *, text):
-        assert args == ["ps", "-A", "-o", "comm="] and text
-        return "  zig\n/nix/store/a/bin/zig\nzig-out/bin/antfly\nziggy\n"
+def test_comparison_detects_competing_workloads(monkeypatch):
+    from types import SimpleNamespace
+
+    def processes(args, *, text, timeout):
+        assert args == ["ps", "-A", "-o", "pid=,time=,comm="] and text and timeout
+        return (
+            "  1 00:11.00 zig\n2 0:00 /nix/store/a/bin/zig\n3 0:01 ziggy\n"
+            f"4 00:{batch * 9} zig-out/bin/antfly\n"
+            f"5 00:{batch * 7} antfly\n"
+            "6 2-02:05:40 /idle server/antfly\n"
+            f"7 00:0{batch // 2} /other/antfly\n"
+        )
 
     monkeypatch.setattr(subprocess, "check_output", processes)
-    assert competing_zig_processes() == 2
+    monkeypatch.setattr(time, "monotonic_ns", lambda: batch * 2_000_000_000)
+    activity = HostActivity(
+        SimpleNamespace(
+            data_proc=SimpleNamespace(pid=4), metadata_proc=SimpleNamespace(pid=5)
+        )
+    )
+    for batch in range(3):
+        activity.sample(batch)
+    assert activity.compilers == {0: 2, 1: 2, 2: 2}
+    assert activity.competitors == {2: dict(cpu_seconds=1, wall_seconds=2)}
 
 
 def require_disk_headroom(root):
@@ -433,13 +487,26 @@ def delivery_breakdown(windows):
         # Confirmation includes the leader read barrier and owner check.
         # It is nested in admission, never an extra delivery phase.
         confirmation = tail.get("terminal_confirmation_ns")
+        admission_parts = None
         if confirmation is not None:
-            assert 0 <= confirmation <= admission
-            admission_detail.update(
-                samples=1,
-                terminal_confirmation_ns=confirmation,
-                remaining_admission_ns=admission - confirmation,
+            admission_parts = {"terminal_confirmation_ns": confirmation}
+            # The initial local probe and the post-fanout refresh are
+            # disjoint from decision collection and a terminal read.
+            # Older workers attribute only confirmation. Keep the rest
+            # unclassified if any subphase is missing.
+            probes = (
+                "admission_probe_ns",
+                "decision_collect_ns",
+                "admission_refresh_ns",
             )
+            if all(name in tail for name in probes):
+                admission_parts.update((name, tail[name]) for name in probes)
+                admission_detail["probe_samples"] += 1
+            remainder = admission - sum(admission_parts.values())
+            assert remainder >= 0 and min(admission_parts.values()) >= 0
+            admission_parts["remaining_admission_ns"] = remainder
+            admission_detail.update(admission_parts)
+            admission_detail["samples"] += 1
         wait = tail["proposal_wait_ns"]
         hold = tail["proposal_hold_ns"]
         assert queued + worker <= critical <= elapsed - ack - rediscovery
@@ -522,6 +589,7 @@ def delivery_breakdown(windows):
                 phases=phases,
                 boundaries=stages,
                 index_detail=index_parts,
+                admission_detail=admission_parts,
                 terminal_confirmation_ns=confirmation,
                 projection_critical=event.get("commit_delivery_tail_is_projection")
                 if stages
@@ -609,6 +677,32 @@ def test_delivery_breakdown_keeps_nested_cpu_and_sync_out_of_phase_totals():
         samples=1, terminal_confirmation_ns=1, remaining_admission_ns=0
     )
     assert sum(measured["worst"]["phases"].values()) == 100
+    # A partially instrumented worker never gets invented zero-cost probes.
+    commit["delivery_tail"].update(
+        local_apply_ns=31, statement_admission_ns=15, admission_probe_ns=2
+    )
+    partial = slow_operation_summary([json.dumps(base)])
+    partial["transaction_commit"]["matched_write"] = True
+    assert delivery_breakdown([{"overlap": partial}])["admission_detail"] == dict(
+        samples=1, terminal_confirmation_ns=1, remaining_admission_ns=14
+    )
+    commit["delivery_tail"].update(decision_collect_ns=4, admission_refresh_ns=7)
+    probes = slow_operation_summary([json.dumps(base)])
+    probes["transaction_commit"]["matched_write"] = True
+    detail = delivery_breakdown([{"overlap": probes}])
+    parts = detail["worst"]["admission_detail"]
+    assert parts == dict(
+        terminal_confirmation_ns=1,
+        admission_probe_ns=2,
+        decision_collect_ns=4,
+        admission_refresh_ns=7,
+        remaining_admission_ns=1,
+    )
+    assert detail["admission_detail"] == dict(parts, samples=1, probe_samples=1)
+    assert sum(detail["worst"]["phases"].values()) == 100
+    probes["transaction_commit"]["delivery_tail"]["admission_refresh_ns"] += 2
+    with pytest.raises(AssertionError):
+        delivery_breakdown([{"overlap": probes}])
     traced["transaction_commit"]["delivery_tail"]["terminal_confirmation_ns"] = 2
     with pytest.raises(AssertionError):
         delivery_breakdown([{"overlap": traced}])
@@ -2906,6 +3000,9 @@ def test_control_coverage_rejects_missing_failed_and_overlapped_repeats():
         for change in (
             dict(exit_code=1),
             dict(compiler_overlap=True),
+            dict(
+                metrics=dict(runs[index]["metrics"], competing_antfly_by_batch={2: {}})
+            ),
             dict(metrics={}),
         ):
             original = runs[index]
@@ -3595,7 +3692,7 @@ def test_hourly_comparison(stateful_api):
         reader_window.record_reader(completions)
         return times, outcomes, routes, completions, phases, admissions
 
-    compiler_overlap = {}
+    host_activity = HostActivity(api._server)
     sampler_ns = []
 
     snapshots = []
@@ -3606,9 +3703,7 @@ def test_hourly_comparison(stateful_api):
     def sample(batch, after_pause=False):
         begin = time.monotonic_ns()
         if os.environ["ANTFLY_COMPARISON_SIZE"] in ("medium", "release"):
-            count = competing_zig_processes()
-            if count:
-                compiler_overlap[batch] = count
+            host_activity.sample(batch)
         available.append(require_disk_headroom(api._server.root))
         usage = hourly_resources(api._server, batch)
         if diagnostic:
@@ -3915,7 +4010,8 @@ def test_hourly_comparison(stateful_api):
         normal_p99_ms=clients["attempts"]["normal"]["p99_ms"],
         scan_p99_ms=clients["attempts"]["forced"]["p99_ms"],
         load1=loads,
-        competing_zig_by_batch=compiler_overlap,
+        competing_zig_by_batch=host_activity.compilers,
+        competing_antfly_by_batch=host_activity.competitors,
         peak_rss_kib=max(rss),
         peak_disk_kib=max(disk),
         min_free_bytes=min(available),
@@ -3999,8 +4095,11 @@ def test_hourly_comparison(stateful_api):
         ]
     if check_drain:
         assert report["drain"]["state"] == "drained", report["drain"]
-    assert not compiler_overlap, (
-        f"Zig overlap invalidates timing comparison {compiler_overlap}"
+    assert not host_activity.compilers, (
+        f"Zig overlap invalidates timing comparison {host_activity.compilers}"
+    )
+    assert not host_activity.competitors, (
+        f"Antfly overlap invalidates timing comparison {host_activity.competitors}"
     )
 
 
