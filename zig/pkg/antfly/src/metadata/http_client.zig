@@ -6324,7 +6324,10 @@ fn catalogResponseLimit(input: @import("../system_catalog/server_call.zig").Call
         .managed_file_provision_ticket => @import("managed_table_file.zig").max_ticket_bytes,
         .managed_raft_bootstrap_ticket => @import("managed_table_file.zig").max_bootstrap_ticket_bytes,
         .start_managed_checkpoint_policy => @import("managed_checkpoint_rollout.zig").StartResult.max_wire_bytes,
-        .managed_checkpoint_authority => @import("managed_checkpoint_policy.zig").Authority.max_wire_bytes,
+        .managed_checkpoint_authority => |query| if (query.include_transfer_binding == true)
+            @import("managed_checkpoint_policy.zig").TransferAuthority.max_wire_bytes
+        else
+            @import("managed_checkpoint_policy.zig").Authority.max_wire_bytes,
         .managed_table_file, .managed_table_readiness, .seal_managed_table, .advance_managed_table_grants, .publish_managed_table => 768,
         .managed_table_enrollment_status => @import("managed_table_birth.zig").EnrollmentStatus.max_encoded_bytes,
         .managed_table_point_route => @import("managed_table_birth.zig").PointRoute.max_encoded_bytes,
@@ -7250,12 +7253,14 @@ test "managed checkpoint authority retains the ordinary wire shape and rejects f
         metadata_group: []const u8 = "21",
         incarnation: []const u8 = "0123456789abcdef0123456789abcdef",
         discovery: bool = false,
+        transfer: bool = false,
 
         fn execute(raw: *anyopaque, alloc: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
             const self: *@This() = @ptrCast(@alignCast(raw));
             const now = @divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s);
             try authority.verify("checkpoint-secret", "checkpoint-issuer", .admin, request.body, @intCast(now), request.header(authority.header_name) orelse return error.TestUnexpectedResult);
             try std.testing.expectEqual(self.discovery, std.mem.indexOf(u8, request.body, "include_activation_intent") != null);
+            try std.testing.expectEqual(self.transfer, std.mem.indexOf(u8, request.body, "include_transfer_binding") != null);
             try std.testing.expect(std.mem.indexOf(u8, request.body, "\"activation\"") == null);
 
             const headers = try alloc.alloc(http_common.Header, 2);
@@ -7281,6 +7286,15 @@ test "managed checkpoint authority retains the ordinary wire shape and rejects f
     } };
     const reply = try client.readSystemCatalog("http://metadata.invalid", input, 25, null);
     reply.deinit(a);
+    const policy = @import("managed_checkpoint_policy.zig");
+    try std.testing.expectEqual(@as(?usize, policy.Authority.max_wire_bytes), catalogResponseLimit(input));
+    executor.transfer = true;
+    input.managed_checkpoint_authority.include_transfer_binding = true;
+    try std.testing.expectEqual(@as(?usize, policy.TransferAuthority.max_wire_bytes), catalogResponseLimit(input));
+    const transfer_reply = try client.readSystemCatalog("http://metadata.invalid", input, 25, null);
+    transfer_reply.deinit(a);
+    executor.transfer = false;
+    input.managed_checkpoint_authority.include_transfer_binding = null;
     executor.discovery = true;
     input.managed_checkpoint_authority.include_activation_intent = true;
     executor.metadata_group = "22";

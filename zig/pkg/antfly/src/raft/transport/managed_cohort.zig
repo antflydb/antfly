@@ -1015,6 +1015,18 @@ pub const Link = struct {
         }, self.executor, 1_000);
     }
 
+    /// init authenticated these identities against the exact cohort bytes.
+    /// The returned voter IDs are borrowed until the mount is released.
+    pub fn checkpointVoters(self: *const Link, group: u64, commitment: [32]u8, local_identity: Identity, remote_identity: Identity) ![]const u64 {
+        if (self.group != group or self.local_node != local_identity.node_id or remote_identity.node_id == self.local_node or
+            !std.crypto.timing_safe.eql([32]u8, self.commitment, commitment)) return error.StoreRootEnrollmentChanged;
+        for ([_]Identity{ local_identity, remote_identity }) |identity| {
+            const index = findPeer(self.voter_ids, identity.node_id) orelse return error.StoreRootEnrollmentChanged;
+            if (!std.meta.eql(self.peers[index].identity, identity)) return error.StoreRootEnrollmentChanged;
+        }
+        return self.voter_ids;
+    }
+
     pub fn checkpointDonorBase(self: *const Link, node: u64) ![]const u8 {
         const index = findPeer(self.voter_ids, node) orelse return error.Forbidden;
         return self.peers[index].endpoint orelse error.MissingPeerEndpoint;
@@ -1509,6 +1521,13 @@ test "managed cohort checkpoint offers bind the enrolled sender channel and mess
     follower.local_node = 5;
     follower.signer.root_incarnation = 5;
     follower.activation_signer = receiver_pq;
+    try std.testing.expectEqualSlices(u64, &voters, try leader.checkpointVoters(42, leader.commitment, peers[0].identity, peers[1].identity));
+    try std.testing.expectEqualSlices(u64, &voters, try follower.checkpointVoters(42, leader.commitment, peers[1].identity, peers[0].identity));
+    var replaced = peers[0].identity;
+    replaced.root_incarnation += 1;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, follower.checkpointVoters(42, follower.commitment, peers[1].identity, replaced));
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, leader.checkpointVoters(42, @splat(23), peers[0].identity, peers[1].identity));
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, leader.checkpointVoters(42, leader.commitment, peers[0].identity, peers[0].identity));
     defer if (peers[0].inbound_public) |key_bytes| a.destroy(key_bytes);
     var router = Router.init(a, io, follower.local_node);
     defer router.deinit();

@@ -29,6 +29,8 @@ pub const Query = struct {
     ticket: @import("managed_table_file.zig").TicketRequest,
     peer: u64,
     cohort: [32]u8,
+    /// Only snapshot transfer needs the exact, current file reservation.
+    include_transfer_binding: ?bool = null,
     include_activation_intent: ?bool = null,
     activation: ?@import("../raft/transport/managed_checkpoint_activation.zig").Cut = null,
 };
@@ -42,6 +44,25 @@ pub const Authority = struct {
     pending_activation: ?@import("../raft/transport/managed_checkpoint_activation.zig").Cut = null,
     local: ?@import("store_root_enrollment.zig").PqPin,
     remote: ?@import("store_root_enrollment.zig").PqPin,
+};
+
+/// A single linearizable read binds the pins and activation to the same
+/// verified bootstrap ticket. Never accept an ordinary authority reply in
+/// its place. In particular, the cohort alone does not bind the file ID.
+pub const TransferAuthority = struct {
+    pub const max_wire_bytes = Authority.max_wire_bytes + 8 * 1024;
+
+    policy: Authority,
+    plan: @import("managed_table_file.zig").Plan,
+    reporter: u64,
+    peer: @import("store_root_enrollment.zig").Identity,
+
+    pub fn requireCurrent(self: *const TransferAuthority, plan: @import("managed_table_file.zig").Plan, reporter: u64, peer: u64) !void {
+        const commitment = plan.cohort_digest orelse return error.StoreRootEnrollmentChanged;
+        if (!std.meta.eql(self.plan, plan) or self.reporter != reporter or self.peer.node_id != peer or
+            peer == plan.identity.node_id or !std.crypto.timing_safe.eql([32]u8, self.policy.cohort, commitment))
+            return error.StoreRootEnrollmentChanged;
+    }
 };
 
 pub const Scope = struct {
@@ -213,6 +234,58 @@ pub fn requireSnapshotRetains(
         if (old != null) remaining -= 1;
     }
     if (remaining != 0) return error.CheckpointProofDowngrade;
+}
+
+test "managed checkpoint activation transfer requires the current reservation and bounded pin pair" {
+    const a = std.testing.allocator;
+    const enrollment = @import("store_root_enrollment.zig");
+    const wide = std.math.maxInt(u64);
+    const local_identity: enrollment.Identity = .{
+        .metadata_incarnation = @splat(255),
+        .node_id = wide,
+        .store_id = wide,
+        .root_incarnation = std.math.maxInt(u128),
+        .public_key = @splat(255),
+        .pq_key_id = @splat(255),
+    };
+    var remote = local_identity;
+    remote.node_id -= 1;
+    remote.store_id -= 1;
+    const pin: enrollment.PqPin = .{ .key_id = @splat(255), .public_key = @splat(255) };
+    const reply: TransferAuthority = .{
+        .policy = .{ .cohort = @splat(255), .policy_revision = wide, .local = pin, .remote = pin },
+        .reporter = wide,
+        .peer = remote,
+        .plan = .{
+            .identity = local_identity,
+            .group = .{
+                .metadata_incarnation = local_identity.metadata_incarnation,
+                .metadata_group_id = wide,
+                .group_id = wide - 1,
+                .namespace = .{ .table_id = wide, .shard_id = wide, .range_id = wide },
+            },
+            .replica_id = wide,
+            .primary_policy = @splat(255),
+            .policy_id = @splat(255),
+            .policy_digest = @splat(255),
+            .expected = .{ .file_id = @splat(255), .owner_binding = @splat(255), .installed_digest = @splat(255) },
+            .cohort_digest = @splat(255),
+        },
+    };
+    const bytes = try std.json.Stringify.valueAlloc(a, reply, .{});
+    defer a.free(bytes);
+    try std.testing.expect(bytes.len <= TransferAuthority.max_wire_bytes);
+    const parsed = try std.json.parseFromSlice(TransferAuthority, a, bytes, .{});
+    defer parsed.deinit();
+    try parsed.value.requireCurrent(reply.plan, wide, remote.node_id);
+    var other = reply.plan;
+    other.expected.file_id[0] ^= 1;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, parsed.value.requireCurrent(other, wide, remote.node_id));
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, parsed.value.requireCurrent(reply.plan, wide - 1, remote.node_id));
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, parsed.value.requireCurrent(reply.plan, wide, local_identity.node_id));
+    const ordinary = try std.json.Stringify.valueAlloc(a, reply.policy, .{});
+    defer a.free(ordinary);
+    try std.testing.expectError(error.UnknownField, std.json.parseFromSlice(TransferAuthority, a, ordinary, .{}));
 }
 
 test "managed checkpoint activation survives cold decode and rejects policy rewind" {

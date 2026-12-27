@@ -21313,43 +21313,35 @@ pub const DataServer = struct {
             .reporter = mounted.reporter,
         }).sign(root, .bootstrap);
         const context: antfly.public_api.operation.RequestContext = .{ .setting_admin = true, .deadline_ns = platform_time.monotonicNs() +| std.time.ns_per_s, .cancellation = .fromAtomic(&self.background_jobs_shutdown) };
-        const bytes = try callManagedFileCatalog(self, a, context, .{ .managed_raft_bootstrap_ticket = request });
-        defer a.free(bytes);
-        if (bytes.len > wire.max_bootstrap_ticket_bytes) return error.CatalogCommandTooLarge;
-        const ticket = try std.json.parseFromSlice(wire.BootstrapTicket, a, bytes, .{});
-        defer ticket.deinit();
-        if (!std.meta.eql(mounted.plan, ticket.value.file.entry.plan)) return error.StoreRootEnrollmentChanged;
-        const cohort = try ticket.value.verifiedCohort(a, request);
-        defer cohort.deinit();
+        // Metadata authenticates the bootstrap ticket and resolves both pins
+        // in one read transaction. Do not download the full bootstrap image
+        // for each transfer request, or combine two different catalog cuts.
         const checkpoint_policy = @import("../metadata/managed_checkpoint_policy.zig");
+        const peer = if (role == .source) transfer.to else transfer.from;
         const authority_bytes = try callManagedFileCatalog(self, a, context, .{ .managed_checkpoint_authority = .{
             .ticket = request,
-            .peer = if (role == .source) transfer.to else transfer.from,
+            .peer = peer,
             .cohort = commitment,
+            .include_transfer_binding = true,
         } });
         defer a.free(authority_bytes);
-        if (authority_bytes.len == 0 or authority_bytes.len > checkpoint_policy.Authority.max_wire_bytes) return error.InvalidCheckpointVerifier;
-        const policy = try std.json.parseFromSlice(checkpoint_policy.Authority, a, authority_bytes, .{});
+        if (authority_bytes.len == 0 or authority_bytes.len > checkpoint_policy.TransferAuthority.max_wire_bytes) return error.InvalidCheckpointVerifier;
+        const policy = try std.json.parseFromSlice(checkpoint_policy.TransferAuthority, a, authority_bytes, .{});
         defer policy.deinit();
-        const verified = policy.value;
-        if (!std.crypto.timing_safe.eql([32]u8, verified.cohort, commitment)) return error.StoreRootEnrollmentChanged;
+        try policy.value.requireCurrent(mounted.plan, mounted.reporter, peer);
+        const verified = &policy.value.policy;
         const revision = verified.policy_revision orelse return error.CheckpointProofDowngrade;
-        var peers: [2]Retention.Enrollment = undefined;
-        for ([_]u64{ transfer.from, transfer.to }, &peers) |id, *identity| {
-            for (cohort.value.replicas) |replica| {
-                if (replica.identity.node_id == id) {
-                    identity.* = replica.identity;
-                    break;
-                }
-            } else return error.ManagedSnapshotPeerRejected;
-        }
-        const voters = try cohort.value.voterIds(a);
-        defer a.free(voters);
+        const peers: [2]Retention.Enrollment = if (role == .source)
+            .{ mounted.plan.identity, policy.value.peer }
+        else
+            .{ policy.value.peer, mounted.plan.identity };
         const membership = check: {
             if (!ranges.mutex.tryLock()) return error.ReadUnavailable;
             defer ranges.mutex.unlock(io);
             const mount = ranges.mounts.get(transfer.group) orelse return error.UnknownGroup;
-            if (mount.owner_epoch != mounted.epoch or mount.physical_file == null or mount.selection_uncertain.load(.acquire) or mount.compaction_failed) return error.StoreRootEnrollmentChanged;
+            if (mount.owner_epoch != mounted.epoch or mount.reporter != mounted.reporter or !std.meta.eql(mount.plan, mounted.plan) or
+                mount.physical_file == null or mount.selection_uncertain.load(.acquire) or mount.compaction_failed) return error.StoreRootEnrollmentChanged;
+            const voters = try mount.link.checkpointVoters(transfer.group, commitment, mounted.plan.identity, policy.value.peer);
             _ = try mount.checkpoint_floor.observe(revision);
             const status = mount.host.raft.host.raftStatus(transfer.group) orelse return error.UnknownGroup;
             break :check try ManagedPeer.cohortMembership(transfer, role, voters, status);

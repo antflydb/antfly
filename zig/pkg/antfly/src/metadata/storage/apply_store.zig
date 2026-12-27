@@ -32003,6 +32003,9 @@ pub const ApplyStore = struct {
     fn managedCheckpointAuthorityJson(self: *ApplyStore, alloc: std.mem.Allocator, group: u64, query: checkpoint_policy.Query) ![]u8 {
         try query.ticket.verify(.bootstrap);
         const include_intent = query.include_activation_intent == true;
+        const transfer = query.include_transfer_binding == true;
+        if (transfer and (include_intent or query.activation != null or query.peer == query.ticket.identity.node_id))
+            return error.StoreRootEnrollmentChanged;
         if (query.peer == 0) return error.StoreRootEnrollmentChanged;
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
@@ -32056,6 +32059,17 @@ pub const ApplyStore = struct {
             .local = pins[0],
             .remote = pins[1],
         };
+        if (transfer) return std.json.Stringify.valueAlloc(alloc, checkpoint_policy.TransferAuthority{
+            .plan = ticket.file.entry.plan,
+            .reporter = ticket.file.reporter,
+            .peer = peer,
+            .policy = .{
+                .cohort = summary.cohort,
+                .policy_revision = summary.policy_revision,
+                .local = summary.local,
+                .remote = summary.remote,
+            },
+        }, .{});
         if (!include_intent) return std.json.Stringify.valueAlloc(alloc, summary, .{});
         return std.json.Stringify.valueAlloc(alloc, checkpoint_policy.Authority{
             .cohort = summary.cohort,
@@ -106219,7 +106233,10 @@ fn runManagedHiddenTableRecovery() !void {
         const start: checkpoint_rollout.Start = .{ .metadata_incarnation = cluster, .data_group = second_group, .nonce = @splat(1) };
         var address: [112]u8 = undefined;
         const floor_key = try checkpoint_policy.key(&address, group, second_group);
-        const revision = try store.durableAppliedIndex(group);
+        // This fixture applies metadata through applyStandaloneCommand.
+        // Its durable revision advances independently of the data Raft log.
+        const revision = (try store.standaloneRevisionState()).revision;
+        try std.testing.expect(revision != 0);
         for ([_][32]u8{ file_plan.cohort_digest.?, proof_query.cohort }) |digest| {
             const floor: checkpoint_policy.Activation = .{ .scope = .{ .metadata_incarnation = cluster, .data_group = second_group }, .revision = revision, .cohort = digest };
             {
@@ -106239,6 +106256,21 @@ fn runManagedHiddenTableRecovery() !void {
             const active_json = try store.storeRootControlJson(scratch, group, .{ .managed_checkpoint_authority = proof_query });
             const active = try std.json.parseFromSliceLeaky(checkpoint_policy.Authority, scratch, active_json, .{});
             try std.testing.expectEqual(@as(?u64, revision), active.policy_revision);
+            var transfer_query = proof_query;
+            transfer_query.include_transfer_binding = true;
+            const reply = try store.storeRootControlJson(scratch, group, .{ .managed_checkpoint_authority = transfer_query });
+            try std.testing.expect(reply.len <= checkpoint_policy.TransferAuthority.max_wire_bytes);
+            const binding = try std.json.parseFromSliceLeaky(checkpoint_policy.TransferAuthority, scratch, reply, .{});
+            try binding.requireCurrent(tickets[0].file.entry.plan, requests[0].reporter, proof_query.peer);
+            try std.testing.expectEqual(active, binding.policy);
+            try std.testing.expectEqual(tickets[1].file.entry.plan.identity, binding.peer);
+            var stale_file_plan = binding.plan;
+            stale_file_plan.expected.file_id[0] ^= 1;
+            try std.testing.expectError(error.StoreRootEnrollmentChanged, binding.requireCurrent(stale_file_plan, binding.reporter, proof_query.peer));
+            try std.testing.expectError(error.StoreRootEnrollmentChanged, binding.requireCurrent(binding.plan, binding.reporter + 1, proof_query.peer));
+            try std.testing.expectError(error.StoreRootEnrollmentChanged, binding.requireCurrent(binding.plan, binding.reporter, requests[2].identity.node_id));
+            transfer_query.include_activation_intent = true;
+            try std.testing.expectError(error.StoreRootEnrollmentChanged, store.storeRootControlJson(scratch, group, .{ .managed_checkpoint_authority = transfer_query }));
         }
         var writer = try store.store.beginWriteTxn();
         errdefer writer.abort();
