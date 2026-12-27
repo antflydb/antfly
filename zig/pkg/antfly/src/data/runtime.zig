@@ -47357,11 +47357,8 @@ fn catalogRoutingProbeDeadline(now_ns: u64, deadline_ns: u64, probe_interval_ns:
     );
 }
 
-fn catalogRoutingAttemptDeadline(now_ns: u64, deadline_ns: u64, attempts_remaining: usize) u64 {
-    if (now_ns >= deadline_ns) return deadline_ns;
-    const divisor: u64 = @intCast(@max(attempts_remaining, 1));
-    return now_ns +| @max(@as(u64, 1), (deadline_ns - now_ns) / divisor);
-}
+const catalog_delivery = @import("remote_catalog_delivery.zig");
+const catalogRoutingAttemptDeadline = catalog_delivery.attemptDeadline;
 
 fn isCatalogRoutingTimeout(err: anyerror) bool {
     return switch (err) {
@@ -49438,11 +49435,8 @@ const RemoteMetadataSource = struct {
         return last_err;
     }
 
-    /// Mutation failover is deliberately narrower than ordinary metadata API
-    /// failover. Once a request may have crossed an admission boundary, only
-    /// non-admission or exact atomic-command non-application proves replay is
-    /// safe. Every unresolved result, especially MetadataMutationOutcomeUnknown,
-    /// must reach the public caller unchanged.
+    /// Name-based requests can move to a new endpoint before admission.
+    /// Replaying a conditional transition also requires the original target.
     pub fn withMetadataMutationApiClient(
         self: *RemoteMetadataSource,
         comptime T: type,
@@ -49452,210 +49446,15 @@ const RemoteMetadataSource = struct {
         return self.withMetadataMutationApiClientControlled(T, callFn, ctx, null, .{});
     }
 
-    const MetadataMutationDelivery = struct {
-        routing: enum { forwardable, direct } = .forwardable,
-        // Catalog-aware callers fence definition changes on all exits.
-        // Other callers need a conservative fence on a lost reply.
-        invalidation: enum { on_unknown, caller_managed } = .on_unknown,
-    };
-
     pub fn withMetadataMutationApiClientControlled(
         self: *RemoteMetadataSource,
         comptime T: type,
         comptime callFn: anytype,
         ctx: anytype,
         request: ?antfly.public_api.operation.RequestContext,
-        delivery: MetadataMutationDelivery,
+        delivery: catalog_delivery.Options,
     ) !T {
-        const max_ns = @as(u64, antfly.public_api.raft_mutation_forwarding.max_remaining_ms) * std.time.ns_per_ms;
-        const now = self.awakeNs();
-        const deadline_ns = if (request) |control| try requestDeadlineOnClock(control, now, max_ns) else now +| max_ns;
-        var signal = if (request) |control| antfly.raft.transport.http_common.RequestCancellation.fromToken(control.cancellation) else antfly.raft.transport.http_common.RequestCancellation{};
-        var mutation_driver = antfly.public_api.raft_mutation_forwarding.AbsoluteDriver.init(deadline_ns);
-        var replay_proof_error: anyerror = error.NotLeader;
-        var last_pre_admission_err: anyerror = error.MissingMetadataApi;
-        const fallback_indices = try std.heap.page_allocator.alloc(usize, self.base_uris.len);
-        defer std.heap.page_allocator.free(fallback_indices);
-        var endpoint_discovery = MetadataMutationEndpointDiscovery.init(fallback_indices);
-        // Snapshot the starting preference once. Other metadata requests can
-        // update affinity while this discovery is in flight; they must not
-        // make it skip an endpoint or probe the same endpoint twice.
-        const endpoints = self.metadataAuthorityOrder();
-        for (0..self.base_uris.len) |attempt| {
-            if (request) |control| try control.ensureActive();
-            const now_ns = self.awakeNs();
-            if (now_ns >= deadline_ns)
-                return replay_proof_error;
-            const index = endpoints.index(attempt);
-            // A slow or unavailable topology endpoint cannot consume the whole
-            // mutation budget. Give every remaining endpoint a turn and
-            // reserve one share for delivery to the discovered authority.
-            const discovery_budget = antfly.metadata_http_client.RequestBudget{
-                .deadline_ns = catalogRoutingAttemptDeadline(now_ns, deadline_ns, self.base_uris.len - attempt + 1),
-                .io = self.io,
-                .cancellation = if (request != null) &signal else null,
-            };
-            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-            defer arena.deinit();
-            const scratch = arena.allocator();
-            var metadata_client = self.metadataClient(scratch);
-            const status = metadata_client.fetchMutationTopologyWithBudget(self.base_uris[index], discovery_budget) catch |err| {
-                if (self.awakeNs() >= deadline_ns)
-                    return replay_proof_error;
-                last_pre_admission_err = if (err == error.Timeout) error.NotLeader else err;
-                continue;
-            };
-            self.acceptMetadataIdentity(status.metadata_group_id, status.metadata_incarnation) catch |err| {
-                last_pre_admission_err = err;
-                continue;
-            };
-            // Configured endpoint discovery is not a forwarding hop. Search
-            // every reachable endpoint for the reported leader before
-            // delivering the mutation to a follower: otherwise two followers
-            // can spend the bounded forwarding budget before a later
-            // configured leader is reached. Keep non-leaders as fallbacks so
-            // follower-only discovery and leaderless recovery still work.
-            const leader_index = endpoint_discovery.observe(index, status) orelse {
-                last_pre_admission_err = error.NotLeader;
-                continue;
-            };
-            const result = self.deliverMetadataMutation(
-                T,
-                callFn,
-                &metadata_client,
-                leader_index,
-                &mutation_driver,
-                delivery,
-                ctx,
-            ) catch |err| {
-                if (!remoteMetadataMutationRetryable(err)) return err;
-                if (err == error.MetadataMutationNotApplied) replay_proof_error = err;
-                last_pre_admission_err = if (err == error.RaftMutationRequestNotSent)
-                    error.NotLeader
-                else
-                    err;
-                continue;
-            };
-            self.noteMetadataAuthoritySuccess(leader_index);
-            return result;
-        }
-        for (endpoint_discovery.fallbacks()) |index| {
-            if (request) |control| try control.ensureActive();
-            if (self.awakeNs() >= deadline_ns)
-                return replay_proof_error;
-            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-            defer arena.deinit();
-            const scratch = arena.allocator();
-            var metadata_client = self.metadataClient(scratch);
-            const result = self.deliverMetadataMutation(
-                T,
-                callFn,
-                &metadata_client,
-                index,
-                &mutation_driver,
-                delivery,
-                ctx,
-            ) catch |err| {
-                if (!remoteMetadataMutationRetryable(err)) return err;
-                if (err == error.MetadataMutationNotApplied) replay_proof_error = err;
-                last_pre_admission_err = if (err == error.RaftMutationRequestNotSent)
-                    error.NotLeader
-                else
-                    err;
-                continue;
-            };
-            self.noteMetadataAuthoritySuccess(index);
-            return result;
-        }
-        return if (replay_proof_error == error.MetadataMutationNotApplied) replay_proof_error else last_pre_admission_err;
-    }
-
-    const MetadataMutationEndpointDiscovery = struct {
-        fallback_indices: []usize,
-        fallback_count: usize = 0,
-
-        fn init(fallback_storage: []usize) MetadataMutationEndpointDiscovery {
-            return .{ .fallback_indices = fallback_storage };
-        }
-
-        /// Return a directly usable leader immediately and retain every other
-        /// reachable endpoint in discovery order for bounded fallback after
-        /// all possible leaders have been inspected.
-        fn observe(
-            self: *MetadataMutationEndpointDiscovery,
-            index: usize,
-            status: anytype,
-        ) ?usize {
-            if (metadataMutationEndpointReportsLocalLeader(status)) return index;
-            std.debug.assert(self.fallback_count < self.fallback_indices.len);
-            self.fallback_indices[self.fallback_count] = index;
-            self.fallback_count += 1;
-            return null;
-        }
-
-        fn fallbacks(self: *const MetadataMutationEndpointDiscovery) []const usize {
-            return self.fallback_indices[0..self.fallback_count];
-        }
-    };
-
-    fn metadataMutationEndpointReportsLocalLeader(status: anytype) bool {
-        const leader_id = status.metadata_raft_leader_id orelse return false;
-        return leader_id == status.metadata_raft_local_node_id and
-            std.mem.eql(u8, status.metadata_raft_role, "leader");
-    }
-
-    fn deliverMetadataMutation(
-        self: *RemoteMetadataSource,
-        comptime T: type,
-        comptime callFn: anytype,
-        metadata_client: *antfly.metadata_http_client.MetadataHttpClient,
-        index: usize,
-        mutation_driver: *antfly.public_api.raft_mutation_forwarding.AbsoluteDriver,
-        delivery: MetadataMutationDelivery,
-        ctx: anytype,
-    ) !T {
-        if (mutation_driver.forwards_remaining == 0)
-            return error.NotLeader;
-        var forwarding = mutation_driver.nextContext(
-            self.awakeNs(),
-            50 * std.time.ns_per_ms,
-        ) orelse return error.NotLeader;
-        if (delivery.routing == .direct) {
-            // Direct owner RPCs use the same absolute deadline, but a peer
-            // may not forward them. An explicit rejection can try the next
-            // configured endpoint without consuming a forwarding hop.
-            forwarding.forwards_remaining = 0;
-            forwarding.campaign_allowed = false;
-        }
-        const result = callFn(
-            self,
-            metadata_client,
-            self.base_uris[index],
-            forwarding,
-            ctx,
-        ) catch |err| {
-            // A lost response can follow a committed write. Fence both
-            // cached snapshots and refreshes begun before this observation.
-            if (delivery.invalidation == .on_unknown and @as(anyerror, err) == error.MetadataMutationOutcomeUnknown) self.invalidateCache();
-            // The executor proved that no peer observed the child context, so
-            // preserve its hop and the single campaign privilege for the next
-            // configured endpoint. Every other result crossed the process
-            // boundary and consumes the delivery.
-            if (delivery.routing == .forwardable and err != error.RaftMutationRequestNotSent)
-                mutation_driver.recordDelivered(forwarding);
-            return err;
-        };
-        if (delivery.routing == .forwardable) mutation_driver.recordDelivered(forwarding);
-        return result;
-    }
-
-    fn remoteMetadataMutationRetryable(err: anyerror) bool {
-        // The authenticated forwarding endpoint emits NotLeader only with its
-        // explicit not-proposed outcome, or MetadataMutationNotApplied after
-        // an applied replacement proves the atomic command lost. Transport
-        // ambiguity, catalog results, and allocation failures must never be hidden
-        // by endpoint failover.
-        return err == error.NotLeader or err == error.RaftMutationRequestNotSent or err == error.MetadataMutationNotApplied;
+        return catalog_delivery.execute(self, T, callFn, ctx, request, delivery);
     }
 
     fn remoteHead(ptr: *anyopaque) !antfly.metadata_api.MetadataHead {
@@ -74856,16 +74655,6 @@ fn consumerTests() type {
             try std.testing.expect(source.statusSource().vtable.drop_table_exact != null);
         }
 
-        test "remote metadata mutation failover preserves ambiguous and deterministic outcomes" {
-            try std.testing.expect(RemoteMetadataSource.remoteMetadataMutationRetryable(error.NotLeader));
-            try std.testing.expect(RemoteMetadataSource.remoteMetadataMutationRetryable(error.RaftMutationRequestNotSent));
-            try std.testing.expect(RemoteMetadataSource.remoteMetadataMutationRetryable(error.MetadataMutationNotApplied));
-            try std.testing.expect(!RemoteMetadataSource.remoteMetadataMutationRetryable(error.MetadataMutationOutcomeUnknown));
-            try std.testing.expect(!RemoteMetadataSource.remoteMetadataMutationRetryable(error.TableNotFound));
-            try std.testing.expect(!RemoteMetadataSource.remoteMetadataMutationRetryable(error.TableAlreadyExists));
-            try std.testing.expect(!RemoteMetadataSource.remoteMetadataMutationRetryable(error.OutOfMemory));
-        }
-
         test "remote policy publication calls use mutation transport rather than read retry" {
             const catalog = @import("../system_catalog/server_call.zig");
             try std.testing.expect(RemoteMetadataSource.isSystemCatalogMutation(catalog.Call{ .policy_publication_begin = .{
@@ -74877,81 +74666,47 @@ fn consumerTests() type {
             try std.testing.expect(!RemoteMetadataSource.isSystemCatalogMutation(catalog.Call{ .policy_publication_work = 7 }));
         }
 
-        test "remote metadata mutation discovery preserves forwarding budget for the configured leader" {
-            const follower_one = antfly.metadata_api.MetadataStatus{
-                .metadata_group_id = 9,
-                .metadata_raft_local_node_id = 1,
-                .metadata_raft_role = "follower",
-                .metadata_raft_leader_id = 3,
-                .metrics = .{},
-            };
-            const follower_two = antfly.metadata_api.MetadataStatus{
-                .metadata_group_id = 9,
-                .metadata_raft_local_node_id = 2,
-                .metadata_raft_role = "follower",
-                .metadata_raft_leader_id = 3,
-                .metrics = .{},
-            };
-            const leader = antfly.metadata_api.MetadataStatus{
-                .metadata_group_id = 9,
-                .metadata_raft_local_node_id = 3,
-                .metadata_raft_role = "leader",
-                .metadata_raft_leader_id = 3,
-                .metrics = .{},
-            };
-            const leaderless = antfly.metadata_api.MetadataStatus{
-                .metadata_group_id = 9,
-                .metadata_raft_local_node_id = 1,
-                .metadata_raft_role = "candidate",
-                .metadata_raft_leader_id = null,
-                .metrics = .{},
-            };
-
-            var fallback_storage: [3]usize = undefined;
-            var discovery = RemoteMetadataSource.MetadataMutationEndpointDiscovery.init(&fallback_storage);
-            var delivery_order: [3]usize = undefined;
-            var delivery_count: usize = 0;
-            for ([_]antfly.metadata_api.MetadataStatus{ follower_one, follower_two, leader }, 0..) |status, index| {
-                if (discovery.observe(index, status)) |leader_index| {
-                    delivery_order[delivery_count] = leader_index;
-                    delivery_count += 1;
-                }
-            }
-            for (discovery.fallbacks()) |fallback_index| {
-                delivery_order[delivery_count] = fallback_index;
-                delivery_count += 1;
-            }
-            try std.testing.expectEqualSlices(usize, &[_]usize{ 2, 0, 1 }, delivery_order[0..delivery_count]);
-
-            var driver = antfly.public_api.raft_mutation_forwarding.AbsoluteDriver.init(2_000 * std.time.ns_per_ms);
-            const forwarding = driver.nextContext(1_000 * std.time.ns_per_ms, 50 * std.time.ns_per_ms).?;
-            driver.recordDelivered(forwarding);
-            try std.testing.expectEqual(@as(u8, 1), driver.forwards_remaining);
-
-            var follower_only_storage: [2]usize = undefined;
-            var follower_only = RemoteMetadataSource.MetadataMutationEndpointDiscovery.init(&follower_only_storage);
-            try std.testing.expect(follower_only.observe(7, follower_one) == null);
-            try std.testing.expect(follower_only.observe(8, follower_two) == null);
-            try std.testing.expectEqualSlices(usize, &[_]usize{ 7, 8 }, follower_only.fallbacks());
-
-            var leaderless_storage: [1]usize = undefined;
-            var leaderless_discovery = RemoteMetadataSource.MetadataMutationEndpointDiscovery.init(&leaderless_storage);
-            try std.testing.expect(leaderless_discovery.observe(9, leaderless) == null);
-            try std.testing.expectEqualSlices(usize, &[_]usize{9}, leaderless_discovery.fallbacks());
-
+        test "remote metadata mutation retains the operation retry contract at every gateway" {
             const Direct = struct {
                 calls: usize = 0,
-                unknown_on_second: bool = false,
+                probes: usize = 0,
+                second_error: ?anyerror = null,
+                committed: bool = false,
 
-                fn topology(_: *anyopaque, a: std.mem.Allocator, request: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
+                fn topology(ptr: *anyopaque, a: std.mem.Allocator, request: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
+                    if (request.method == .POST) {
+                        const fixture: *@This() = @ptrCast(@alignCast(ptr));
+                        fixture.calls += 1;
+                        const wire = @import("../metadata/http_routes.zig").Routes;
+                        try std.testing.expect(std.mem.endsWith(u8, request.uri, wire.internal_table_schema_mutation_suffix));
+                        const headers = try a.alloc(antfly.common.http.Header, 1);
+                        errdefer a.free(headers);
+                        const name = try a.dupe(u8, wire.raft_mutation_outcome_header);
+                        errdefer a.free(name);
+                        const marker = if (fixture.committed) wire.raft_mutation_outcome_committed else wire.raft_mutation_outcome_not_applied;
+                        headers[0] = .{ .name = name, .value = try a.dupe(u8, marker) };
+                        errdefer a.free(headers[0].value);
+                        if (!fixture.committed) return .{ .status = 503, .headers = headers };
+                        return .{ .status = 200, .headers = headers, .body = try a.dupe(u8, "{\"version\":2,\"schema_json\":\"{}\"}") };
+                    }
                     try std.testing.expectEqual(.GET, request.method);
+                    const probe: *@This() = @ptrCast(@alignCast(ptr));
+                    probe.probes += 1;
                     return .{
                         .status = 200,
                         .body = try std.json.Stringify.valueAlloc(a, antfly.metadata_api.MetadataRuntimeTopology{
                             .metadata_group_id = 9,
                             .metadata_incarnation = @splat('1'),
+                            .catalog_endpoint = if (std.mem.startsWith(u8, request.uri, "http://owner.test/")) .worker else .command,
                         }, .{}),
                     };
+                }
+
+                fn worker(_: *RemoteMetadataSource, _: *antfly.metadata_http_client.MetadataHttpClient, uri: []const u8, delivery: antfly.public_api.raft_mutation_forwarding.Context, self: *@This()) !void {
+                    try std.testing.expectEqualStrings("http://owner.test", uri);
+                    try std.testing.expectEqual(@as(u8, 0), delivery.forwards_remaining);
+                    try std.testing.expect(!delivery.campaign_allowed);
+                    self.calls += 1;
                 }
 
                 fn deliver(_: *RemoteMetadataSource, _: *antfly.metadata_http_client.MetadataHttpClient, uri: []const u8, delivery: antfly.public_api.raft_mutation_forwarding.Context, self: *@This()) !void {
@@ -74960,7 +74715,7 @@ fn consumerTests() type {
                     try std.testing.expectEqual(@as(u8, 0), delivery.forwards_remaining);
                     try std.testing.expect(!delivery.campaign_allowed);
                     self.calls += 1;
-                    if (self.unknown_on_second and self.calls == 2) return error.MetadataMutationOutcomeUnknown;
+                    if (self.calls == 2) if (self.second_error) |err| return err;
                     if (self.calls < expected.len) return error.NotLeader;
                 }
             };
@@ -74979,9 +74734,46 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 3), direct.calls);
 
             source.noteMetadataAuthoritySuccess(0);
-            direct = .{ .unknown_on_second = true };
+            direct = .{ .second_error = error.MetadataMutationOutcomeUnknown };
             try std.testing.expectError(error.MetadataMutationOutcomeUnknown, source.withMetadataMutationApiClientControlled(void, Direct.deliver, &direct, null, .{ .routing = .direct }));
             try std.testing.expectEqual(@as(usize, 2), direct.calls);
+
+            // A name-only mutation cannot reacquire a potentially new table
+            // after the original owner used up its compare-and-set retries.
+            source.noteMetadataAuthoritySuccess(0);
+            direct = .{ .second_error = error.MetadataMutationNotApplied };
+            try std.testing.expectError(error.MetadataMutationNotApplied, source.withMetadataMutationApiClientControlled(void, Direct.deliver, &direct, null, .{ .routing = .direct }));
+            try std.testing.expectEqual(@as(usize, 2), direct.calls);
+
+            source.noteMetadataAuthoritySuccess(0);
+            direct = .{ .second_error = error.MetadataMutationNotApplied };
+            try source.withMetadataMutationApiClientControlled(void, Direct.deliver, &direct, null, .{ .routing = .direct, .retry = .conditional });
+            try std.testing.expectEqual(@as(usize, 3), direct.calls);
+
+            // Exercise the real gateway port and HTTP outcome decoder too.
+            source.noteMetadataAuthoritySuccess(0);
+            direct = .{};
+            try std.testing.expectError(error.MetadataMutationNotApplied, source.statusSource().mutateSchema(a, "docs", .merge_patch, "{}", null));
+            try std.testing.expectEqual(@as(usize, 1), direct.calls);
+
+            try std.testing.expectEqual(1, direct.probes);
+
+            // Worker-only operations skip ordinary coordinators before
+            // consuming a delivery. The selected node must still fence it.
+            source.noteMetadataAuthoritySuccess(0);
+            direct = .{};
+            try source.withMetadataMutationApiClientControlled(void, Direct.worker, &direct, null, .{ .routing = .assigned_worker });
+            try std.testing.expectEqual(1, direct.calls);
+            try std.testing.expectEqual(3, direct.probes);
+
+            // A successful response can still fail while copying the owned
+            // result to the caller. Fence stale reads without another POST.
+            const before = source.snapshot_fence_generation;
+            direct = .{ .committed = true };
+            var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, source.statusSource().mutateSchema(failing.allocator(), "docs", .merge_patch, "{}", null));
+            try std.testing.expectEqual(1, direct.calls);
+            try std.testing.expectEqual(before + 1, source.snapshot_fence_generation);
         }
 
         test "remote metadata source pins read affinity for a whole pass" {
@@ -75054,7 +74846,7 @@ fn consumerTests() type {
             };
             var client = source.metadataClient(std.testing.allocator);
             var driver = antfly.public_api.raft_mutation_forwarding.AbsoluteDriver.init(source.awakeNs() +| std.time.ns_per_s);
-            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, source.deliverMetadataMutation(void, LostReply.call, &client, 2, &driver, .{ .routing = .direct }, {}));
+            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, catalog_delivery.deliver(&source, void, LostReply.call, &client, 2, &driver, .{ .routing = .direct }, {}));
             try std.testing.expect(source.cached_head == null);
             try std.testing.expectEqual(@as(u64, 1), source.snapshot_fence_generation);
             try std.testing.expectEqual(@as(usize, 2), source.metadataAuthorityOrder().first);

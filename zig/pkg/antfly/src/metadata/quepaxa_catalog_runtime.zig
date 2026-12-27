@@ -222,6 +222,7 @@ pub fn Server(comptime voters: usize) type {
             try routes.MetadataHttpServer.registerNodeRegistrationBackend(&self.http_server, &self.registration);
             const features = @import("catalog_capabilities.zig");
             self.admin.catalog_features = if (application) |app| app.catalog_features else features.forPeerMaintenance(features.hosted(false), false);
+            if (application) |app| self.admin.worker_hint = .{ .ptr = app.ptr, .available = app.available };
             self.admin.pg_publications = catalog_http.pgPublicationPort(&host.voter.catalog);
             self.admin.changefeed_scan = catalog_http.changefeedScan(&host.voter.catalog);
             try self.admin.registerCatalogRoutes(&self.http_server);

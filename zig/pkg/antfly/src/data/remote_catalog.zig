@@ -388,8 +388,9 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
                     return ctx.alloc.dupe(u8, bytes) catch return error.MetadataMutationOutcomeUnknown;
                 }
             }.call, .{ .alloc = alloc, .request = request, .input = input }, request, .{
-                .routing = if (direct_owner) .direct else .forwardable,
+                .routing = if (direct_owner) .assigned_worker else .forwardable,
                 .invalidation = .caller_managed,
+                .retry = input.policy().retry,
             }) catch |err| return input.routedMutationError(err);
         }
 
@@ -443,7 +444,7 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
             defer self.alloc.free(body);
             errdefer if (zig017_return_error) |err| if (invalidates_catalog and err == error.MetadataMutationOutcomeUnknown)
                 self.invalidateCache();
-            (self.withMetadataMutationApiClient(void, struct {
+            (self.withMetadataMutationApiClientControlled(void, struct {
                 fn call(
                     source: *RemoteMetadataSource,
                     client: *antfly.metadata_http_client.MetadataHttpClient,
@@ -456,7 +457,7 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
                         .io = source.io,
                     });
                 }
-            }.call, .{ .table_name = replacement.name, .body = body }) catch |zig017_err| {
+            }.call, .{ .table_name = replacement.name, .body = body }, null, .{ .retry = .conditional }) catch |zig017_err| {
                 zig017_return_error = zig017_err;
                 return zig017_err;
             });
@@ -477,7 +478,7 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
             defer self.alloc.free(body);
             errdefer if (zig017_return_error) |err| if (invalidates_catalog and err == error.MetadataMutationOutcomeUnknown)
                 self.invalidateCache();
-            const stamp = (self.withMetadataMutationApiClient(?antfly.metadata_api.CatalogMutationStamp, struct {
+            const stamp = (self.withMetadataMutationApiClientControlled(?antfly.metadata_api.CatalogMutationStamp, struct {
                 fn call(
                     source: *RemoteMetadataSource,
                     client: *antfly.metadata_http_client.MetadataHttpClient,
@@ -490,7 +491,7 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
                         .io = source.io,
                     });
                 }
-            }.call, .{ .table_name = replacement.name, .body = body }) catch |zig017_err| {
+            }.call, .{ .table_name = replacement.name, .body = body }, null, .{ .retry = .conditional }) catch |zig017_err| {
                 zig017_return_error = zig017_err;
                 return zig017_err;
             });
@@ -620,7 +621,7 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
                         defer remote.deinit(client.alloc);
                         return .{
                             .version = remote.version,
-                            .schema_json = try ctx.alloc.dupe(u8, remote.schema_json),
+                            .schema_json = ctx.alloc.dupe(u8, remote.schema_json) catch return error.MetadataMutationOutcomeUnknown,
                         };
                     }
                 }.call,

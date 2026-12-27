@@ -82,8 +82,13 @@ every configured metadata endpoint supports them. Older peers contribute
 only the released feature mask.
 
 [Gateway delivery](../data/remote_catalog_delivery.zig) pins the endpoint
-order and spends one request budget across discovery and delivery. A
-request that never reached admission can try another endpoint. A rejected
+order and spends one request budget across discovery and delivery.
+A compact topology response identifies ordinary coordinators and assigned
+workers. A gateway can stop probing at the first suitable endpoint. The hint
+grants no authority. The destination still checks the current assignment
+before accepting worker commands. An endpoint exposing only Raft topology
+retains the elected-leader preference.
+A request that never reached admission can try another endpoint. A rejected
 conditional proposal can be rebuilt only when the next attempt carries
 the same precondition. A coordinator must consult its own durable step.
 Losing a response or failing to copy an applied result invalidates the

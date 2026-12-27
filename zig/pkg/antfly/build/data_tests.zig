@@ -181,6 +181,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "privacy remote mutation forwarding retains response metadata through the status source",
         "privacy remote read bindings pin metadata identity and never fall back to full catalogs",
         "remote metadata mutation discovery preserves forwarding budget for the configured leader",
+        "remote metadata mutation retains the operation retry contract at every gateway",
         "remote metadata mutation discovery preserves endpoint coverage and delivery time",
         "remote metadata source pins read affinity for a whole pass",
         "remote metadata source retains mutation authority across cache invalidation",

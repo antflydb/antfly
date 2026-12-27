@@ -82,6 +82,23 @@ pub const Authority = enum {
 
 pub const Wire = enum { catalog, schema_validation, table_retirement, scope_retirement, population_job, store_bound };
 
+pub const Retry = enum {
+    never,
+    conditional,
+    contended,
+    coordinator,
+
+    /// Only the holder of the original precondition can retry a rejected
+    /// command. A workflow coordinator must first recover its durable step.
+    /// This says nothing about ambiguous submissions or unread replies.
+    pub fn permitsConditionalReplay(self: Retry) bool {
+        return switch (self) {
+            .conditional, .contended => true,
+            .never, .coordinator => false,
+        };
+    }
+};
+
 pub const Policy = struct {
     wire: Wire = .catalog,
     route: enum { forwardable, assigned_worker } = .forwardable,
@@ -116,7 +133,7 @@ pub const Policy = struct {
     setting_read: bool = false,
     snapshot_capability: bool = false,
     submission: enum { transport, handler, file } = .transport,
-    retry: enum { never, conditional, contended, coordinator } = .never,
+    retry: Retry = .never,
     decoder: Decoder = .transition,
     protocol: ProtocolRequirement = .application,
     projection: enum { invalidate, independent, publication, relation_boot } = .invalidate,

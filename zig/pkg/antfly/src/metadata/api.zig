@@ -248,6 +248,11 @@ pub const MetadataCapabilities = struct {
 /// Keep this separate from MetadataStatus so frequent topology probes never
 /// walk or clone the projected catalog.
 pub const MetadataRuntimeTopology = struct {
+    /// Discovery is advisory. The destination still verifies its own quorum
+    /// and any worker assignment on every request. A missing hint retains
+    /// election-based discovery for peers that only expose Raft topology.
+    catalog_endpoint: ?enum { command, worker } = null,
+
     metadata_group_id: u64,
     metadata_incarnation: ?MetadataClusterIncarnation = null,
     metadata_raft_local_node_id: u64 = 0,
@@ -260,6 +265,13 @@ pub const MetadataRuntimeTopology = struct {
     metadata_raft_joint_consensus: bool = false,
     /// Includes both stable and staged learners (`learners_next`).
     metadata_raft_learner_count: usize = 0,
+
+    pub fn preferred(self: MetadataRuntimeTopology, needs_worker: bool) bool {
+        if (self.catalog_endpoint) |endpoint| return !needs_worker or endpoint == .worker;
+        const leader = self.metadata_raft_leader_id orelse return false;
+        return leader == self.metadata_raft_local_node_id and
+            std.mem.eql(u8, self.metadata_raft_role, "leader");
+    }
 };
 
 pub const ReplicationSourceActionHint = struct {

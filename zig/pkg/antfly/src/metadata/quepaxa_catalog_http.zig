@@ -1991,7 +1991,7 @@ fn AdapterFor(comptime Group: type) type {
         fn runtimeTopology(raw: *anyopaque) !api.MetadataRuntimeTopology {
             const self: *Group = @ptrCast(@alignCast(raw));
             const cfg = self.peer.log.config;
-            return .{ .metadata_group_id = cfg.group, .metadata_incarnation = cfg.incarnation };
+            return .{ .metadata_group_id = cfg.group, .metadata_incarnation = cfg.incarnation, .catalog_endpoint = .command };
         }
         fn snapshotSource(self: *Group, index: u64) AdminSnapshotSource {
             const cfg = self.peer.log.config;

@@ -1520,6 +1520,7 @@ pub const MetadataHttpServer = struct {
     /// timeout while still honoring any shorter ingress or forwarded budget.
     const max_routing_request_budget_ms: u64 = @import("../replication/read_admission.zig").LookupBudget.catalog_timeout_ms;
 
+    worker_hint: ?struct { ptr: *anyopaque, available: *const fn (*anyopaque) bool } = null,
     catalog_features: u32 = metadata_api.catalog_capabilities.forPeerMaintenance(metadata_api.catalog_capabilities.hosted(true), false),
     alloc: std.mem.Allocator = std.heap.page_allocator,
     transfers: snapshot_transfer.Transfers = .{},
@@ -2466,7 +2467,10 @@ pub const MetadataHttpServer = struct {
     }
 
     fn metadataRuntimeTopology(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
-        const result = self.source.runtimeTopology() catch |err| return metadataReadError(ctx, err);
+        var result = self.source.runtimeTopology() catch |err| return metadataReadError(ctx, err);
+        if (self.worker_hint) |hint| {
+            if (hint.available(hint.ptr)) result.catalog_endpoint = .worker;
+        }
         if (self.internal_service_auth_capability) |capability| {
             try ctx.setHeader("X-Antfly-Internal-Service-Auth", capability);
         }

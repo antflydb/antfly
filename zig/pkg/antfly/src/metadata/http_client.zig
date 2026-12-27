@@ -2296,7 +2296,7 @@ pub const MetadataHttpClient = struct {
         defer parsed.deinit();
         return .{
             .version = parsed.value.version,
-            .schema_json = try self.alloc.dupe(u8, parsed.value.schema_json),
+            .schema_json = self.alloc.dupe(u8, parsed.value.schema_json) catch return error.MetadataMutationOutcomeUnknown,
         };
     }
 
