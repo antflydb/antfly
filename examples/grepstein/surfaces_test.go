@@ -1219,7 +1219,7 @@ func TestDiscoveryChecksScanProofAndRetiresPrivateFields(t *testing.T) {
 		calls := 0
 		rows, err := inventoryUnits(map[string]any{"fields": []string{"provenance.method"}}, true, func(body map[string]any) ([]map[string]any, error) {
 			calls++
-			row := scanPageForTest()
+			row := scanPageWithReader("connections/models/models/org/reader@" + strings.Repeat("b", 40))
 			if changed {
 				row["text"] = "different text"
 			}

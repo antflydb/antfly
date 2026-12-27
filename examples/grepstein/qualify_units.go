@@ -606,6 +606,22 @@ func needsScanProof(method, quality, trigger string) bool {
 	return method == "pdf_text" && quality == "accepted" && trigger == "unverified_text_layer"
 }
 
+// Match the provider pin used by PDF corroboration. The grounding and
+// receipt must still agree on the entire connection-qualified name.
+func pinnedScanReader(name string) bool {
+	if len(name) > 512 {
+		return false
+	}
+	if route, ok := strings.CutPrefix(name, "connections/"); ok {
+		connection, model, found := strings.Cut(route, "/models/")
+		if !found || connection == "" || strings.Contains(connection, "/") {
+			return false
+		}
+		name = model
+	}
+	return pinnedReader(name)
+}
+
 // A successful read is not sufficient by itself. The producer compares the
 // independent whole-page literal before any stamp repair or numeric merge.
 // Verify its fingerprinted receipt against this page, without fetching the
@@ -631,7 +647,7 @@ func (g alternateEvidence) scanConfirmed(raw string, page int, pdf, text string)
 	}
 	p := envelope.Proof
 	if p.Version != 1 || p.Page != page || p.PDF != pdf || p.Text != reviewHash([]byte(text)) ||
-		!reviewDigest.MatchString(p.Reading) || p.Grounding != reviewHash([]byte(g.Grounding)) || len(p.Reader) > 512 || !pinnedReader(p.Reader) {
+		!reviewDigest.MatchString(p.Reading) || p.Grounding != reviewHash([]byte(g.Grounding)) || !pinnedScanReader(p.Reader) {
 		return false
 	}
 	var frame struct {

@@ -598,9 +598,12 @@ func TestLegacyPartialOCRProjectsOnlySyntheticMarkers(t *testing.T) {
 }
 
 func scanPageForTest() map[string]any {
+	return scanPageWithReader("org/reader@" + strings.Repeat("b", 40))
+}
+
+func scanPageWithReader(reader string) map[string]any {
 	const text = "The original owner's copy is unchanged and includes every word."
 	pdf := strings.Repeat("a", 64)
-	reader := "org/reader@" + strings.Repeat("b", 40)
 	frame := fmt.Sprintf(`{"version":1,"reader":%q,"width":800,"height":1000,"candidates":[],"missing":[],"ambiguous_table":[]}`, reader)
 	receipt := fmt.Sprintf(`{"embedded_text_proof":{"version":1,"pdf_sha256":%q,"page":1,"reader":%q,"text_sha256":%q,"reading_sha256":%q,"grounding_sha256":%q}}`, pdf, reader, reviewHash([]byte(text)), reviewHash([]byte(strings.ReplaceAll(text, "'", "’"))), reviewHash([]byte(frame)))
 	return map[string]any{"text": text, "provenance": map[string]any{
@@ -613,13 +616,28 @@ func scanPageForTest() map[string]any {
 }
 
 func TestScanConfirmationIsBoundToThePublishedPage(t *testing.T) {
-	for _, tc := range []string{"match", "hybrid", "clean OCR", "old", "stale", "other source", "other page", "mutable", "crop", "conflict", "missing", "wrong reader", "warning", "incomplete", "changed task", "no diagnostics", "altered frame", "malformed"} {
+	for _, tc := range []string{"match", "managed", "managed alias", "managed mutable", "empty connection", "invalid route", "different connection", "hybrid", "clean OCR", "old", "stale", "other source", "other page", "mutable", "crop", "conflict", "missing", "wrong reader", "warning", "incomplete", "changed task", "no diagnostics", "altered frame", "malformed"} {
 		t.Run(tc, func(t *testing.T) {
 			row := scanPageForTest()
+			model := "hf:org/reader:variant@" + strings.Repeat("b", 40)
+			switch tc {
+			case "managed", "different connection":
+				row = scanPageWithReader("connections/vision/models/" + model)
+			case "managed alias":
+				row = scanPageWithReader("connections/vision/models/reader@" + strings.Repeat("b", 40))
+			case "managed mutable":
+				row = scanPageWithReader("connections/vision/models/org/reader@latest")
+			case "empty connection":
+				row = scanPageWithReader("connections//models/" + model)
+			case "invalid route":
+				row = scanPageWithReader("connections/one/two/models/" + model)
+			}
 			p := row["provenance"].(map[string]any)
 			receipt := p["ocr_output_quality"].(string)
 			frame := p["grounded_page_json"].(string)
 			switch tc {
+			case "different connection":
+				p["ocr_output_quality"] = strings.Replace(receipt, "/vision/", "/other/", 1)
 			case "hybrid", "clean OCR":
 				p["method"], p["ocr_used"], p["extraction_status"] = "ocr_text", true, "completed"
 				p["ocr_trigger_reasons"] = "garbled"
@@ -674,7 +692,7 @@ func TestScanConfirmationIsBoundToThePublishedPage(t *testing.T) {
 			}))
 			defer srv.Close()
 			_, err := walkLiteralPages(t.Context(), srv.Client(), srv.URL+"/tables/source", "doc", p["source_url"].(string), 1, corpusProfile{Evidence: pdfPageEvidence}, correctedUnits, nil, 1, true, nil, nil, nil, nil)
-			if (err == nil) != (tc == "match" || tc == "clean OCR") {
+			if (err == nil) != (tc == "match" || tc == "managed" || tc == "clean OCR") {
 				t.Fatalf("unexpected qualification: %v", err)
 			}
 		})
