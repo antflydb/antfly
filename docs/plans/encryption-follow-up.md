@@ -19,14 +19,33 @@ selects 68 encrypted replica cases. This record combines focused reruns.
 | Mixed LEANN replacement | Generated and external indexes retained ownership across chained voter replacement. Rotating the wrapping key kept the predecessor dependency visible. | [Replacement and buffer loss](../../zig/e2e/antfly/test_backup_restore.py) on `98a17de3b49a` |
 | Interrupted rejoin | Raft and QuePaxa served from two cold majorities with a returning voter and no further embedding calls. | [Rejoin](../../zig/e2e/antfly/test_encrypted_mixed_rejoin.py) on `afa57497c2ff` |
 | QuePaxa recovery | Same-generation quorum loss, per-shard roster verification and all five voters reopening passed in 55 seconds. | [Three restore cases](../../zig/e2e/antfly/test_backup_restore.py) on `fbd96d0bebe2` |
-| Managed Raft replacement | Resumed a partial checkpoint, replaced one voter and verified the published successor after a cold restart. | [Four physical roots on an encrypted volume](../../zig/e2e/antfly/test_managed_checkpoint_replacement.py) on `f742eaf5cb5d` |
+| Managed checkpoint replacement | Both Raft and QuePaxa replaced a voter, reopened twice and retained four rows and the revoked field grant. | [Four physical roots on an encrypted volume](../../zig/e2e/antfly/test_managed_checkpoint_replacement.py) on `16f4e28430b5` |
 | Remote grants | Both backends denied withdrawn document, graph and shuffled join permissions. | [Remote reads](../../zig/e2e/antfly/test_remote_document_revocation.py) on `98a17de3b49a` and [graph and joins](../../zig/e2e/antfly/test_context_sources_auth.py) on `afa57497c2ff` |
 | Derived data | Readers lost protected vector access during summarization and retained the expected policy on standby promotion. | [Summary and promotion reruns](#december-27-vector-grants-rewrap-and-merge-checks) on `2cef84ac806a` |
-| Managed columns | Both role layouts, a 256-row sparse join, failover and prepared reads after revocation passed in 789 seconds. | [Managed SQL qualification](#december-27-managed-sql-after-the-catalog-merge) on `d2ce1f90da19` |
+| Managed columns | Both role layouts, a 256-row sparse join, failover and prepared reads after revocation passed in 793 seconds. | [Managed SQL on the checkpoint build](#december-27-managed-sql-on-the-checkpoint-build) on `16f4e28430b5` |
 | File lifecycle | Stopping a migration verifies the published prefix. Cancelling a verified retirement preserves the files and excludes reclaim under the cancelled receipts. | [Migration](../../scripts/managed_fleet.py) at `003695ad2a` and [retirement](../operations/managed-retirement.md) at `d889e35706` |
+| Standby authorization | The encrypted metadata seed, context vectors, artifact sources and ranked graph grants passed together on a second host. One local withdrawal returned an uncertain acknowledgement. | [Standby and receipt evidence](#december-27-standby-and-receipt-evidence) on `d2abce32926e` |
 | Cluster admission and recovery | Voters must finish replay before contributing to readiness. An interrupted recovery discards scratch references while retaining observations of external files and permissions. | [Catalog merge and recovery retries](#december-27-catalog-merge-and-recovery-retries) |
 
 ## Local correctness and architecture
+
+For a change to one recovery scenario, list its exact pytest IDs, then
+run just the affected case. From the repository root on a host equipped
+for the encrypted standby fixture, use the E2E Python environment.
+
+```sh
+zig/e2e/antfly/.venv/bin/python -m scripts.recovery.local_transport \
+  --focus encrypted-standby-recovery --list-cases
+zig/e2e/antfly/.venv/bin/python -m scripts.recovery.local_transport \
+  --focus encrypted-standby-recovery --binary zig/zig-out/bin/antfly \
+  --case test_standby.py::test_standby_metadata_seed_activation_and_retirement
+```
+
+Repeat `--case` for more IDs. Quote IDs containing brackets. Selected
+runs check the original case evidence and emit a separate
+`local-loopback/selected-cases/` scope. Omit `--case` to qualify the
+entire focus. Keep the full focus for changes to shared fixtures or
+suite membership.
 
 - [ ] Review the outstanding CI results for the merged head and resolve failures
   on the follow-up branch.
@@ -3125,3 +3144,205 @@ The suite took 788.92 seconds including setup and teardown. This run
 used the local Antfly cluster without the optional PostgreSQL oracle.
 The timings describe correctness tests. Production measurements use
 stripped ReleaseFast builds.
+
+### December 27 protected startup, receipts and buffer ownership
+
+At `7052ed9e12`, branch history included `origin/main` through
+`2070d57fa3`. On macOS arm64, the architecture checks passed 253 tests
+and 1,011 subtests. The local transport runner and simulated index owners
+passed 854 tests. The three kind test files passed 446 tests with the
+packaged CLI and embedded library, including interrupted rewrap. These
+were local tests without a Kubernetes deployment.
+
+The following changes were checked in focused Zig 0.17.0 suites during
+integration, using Debug, `-Dstrip=true` and one build job per host.
+
+| Area | Checks |
+|---|---|
+| Storage startup | All 34 protected storage tests passed. Writers reclaim abandoned vector output while retaining published controls and generations. |
+| Retrieval | All 197 retrieval tests and 39 artifact HTTP tests passed, including revocation during a blocked event and in real reranking callbacks. |
+| Checkpoint ownership | The two proof suites passed 31 and 90 cases. After registration renews a receipt, verification authenticates the original and renewed installation against the historical verifier. The archive remains immutable. |
+| Backups and SQL values | The portable backup and pgcrypto suites passed 162 cases. A multi-chunk AFB2 object fits in one object allocation with bounded metadata. A pgcrypto import can reuse a private authenticated buffer and preserve the caller's input. |
+
+The combined server `e0930f0a51d5` passed the donor seal tests with both
+catalogs. Both full replacement runs passed the first cold restart, a new
+write, role withdrawal and archive checks. On the second restart the
+reported applied position remained at 6, the same as the first. The
+replacement drill requires a strictly later durable position. The same
+server passed artifact-source promotion but the local metadata fixture
+selected a table format incompatible with high availability. Two other
+standby cases returned a generic stream error after a read denial. These
+results apply to that server and the test definitions at the time.
+
+### December 27 retained copies and fleet retries
+
+The Python tests used the macOS arm64 embedded library `2abe8d0851a4`
+and stripped Debug executable `e0930f0a51d5`. The IDs are SHA-256 prefixes.
+The retained inventory fixtures use local copies and offline provider data.
+
+| Change | Checks | Result |
+|---|---|---|
+| `01c96bcc36` | Frozen inventory, key dependencies, retained backups, retirement evidence and rolling recovery. Logical restore inputs and staged and published vector output can depend on different keys. | 4,276 passed |
+| `206e7171e1` | Stopped voter rewrap, including both releases of a completed restore, leftover payloads and changed scope markers | 341 passed |
+| `acce234068` | Single-store and fleet lifecycle, including cancellation before a resumed member whose source disappeared, changed or was replaced | 425 passed |
+
+The coordinator checks the current export before recording an intent on a
+new member. It can finish publishing an already staged copy after removal
+of its plaintext input. A local verification receipt cannot establish that
+every retained copy in another environment has been rotated.
+
+The packaged PostgreSQL wire test for symmetric pgcrypto values passed
+in 90.89 seconds on `e0930f0a51d5` with PostgreSQL 18.7. This check covers
+the [functions and encodings in the fixture](../../zig/e2e/antfly/test_pgcrypto.py).
+
+At `9b92c02c79`, 43 selected snapshot and vault tests passed with local
+fixtures. The retirement verifier compares membership, parentage, keys,
+status and restore provenance for both supported ARN spellings of the
+same EC2 snapshot. A vault cannot list both spellings as separate copies.
+The owning account remains part of the identity.
+
+At `0ae2a4d656` all 81 selected Compute Engine and retirement tests
+passed. Both inventory passes require the corresponding regional
+snapshot scan for a zonal disk or instant snapshot group, even when
+the group is empty. Fleet replay checks the regions named by the
+retained resources. These checks used fixtures, with no GCP credentials.
+
+### December 27 standby and receipt evidence
+
+The stripped Debug server `d2abce32926e` ran the
+[standby tests](../../zig/e2e/antfly/test_standby.py) from `d6a98dfe9e`
+on disposable encrypted APFS volumes. All four tests passed in 175.67
+seconds on the second macOS arm64 host. The local transport verifier
+checked the XML with the encrypted standby matrix and volume evidence
+required. It checked denials during generation and research, the final
+event on an open stream, revoked credentials on retry and promoted reads.
+
+On the first host the seed, artifact and ranked graph cases passed.
+The context-vector test stopped at HTTP 503 with
+`key_withdrawal_outcome_unknown` during a synchronous withdrawal. This
+reply does not confirm replication. The second host started with fresh
+stores. Its pass does not resolve the state of the previous operation.
+
+The same server passed the 15 [public-recipient pgcrypto cases](../../zig/e2e/antfly/test_pgcrypto.py)
+in 247.85 seconds against PostgreSQL 18.7. Antfly received public
+recipient certificates. Only the local PostgreSQL oracle received
+the corresponding private keys. This SQL compatibility check does
+not change the database's storage key policy.
+
+At `25423edf35`, a separate ranked-graph run stopped the receiver
+before deleting a working credential. The primary returned 503 and
+denied a ranked read with 401 before invoking the reranker. A second
+deletion still returned 503. After both sides observed the committed
+LSN, confirmation returned 404. Neither confirmation appended another
+record. The promoted receiver denied the credential with 401. This
+focused run passed in 241.05 seconds on `d2abce32926e`. All 841 local
+transport tests passed, including refusal of a generic volume marker
+for a focused standby rerun.
+
+### December 27 recovery transport checks
+
+At `c7138a99c1` ten suites passed 3,269 tests and 323 subtests with
+the same package and embedded library `2abe8d0851a4`. This run combined
+the transport and fleet verifiers with AWS storage, Compute Engine,
+GCS recovery, native copies, GCS retirement and the three kind suites.
+It used offline inventories and local binaries. Recovery GET retries
+and HEAD attempts must match the approved S3 endpoint and role.
+Overlapping fleet inventories must agree about the negotiated parameters
+of a shared connection. The [transport verifier](../../scripts/recovery/transport.py)
+checks submitted evidence. No hosted recovery or deployed TLS session
+was observed in this run.
+
+### December 27 consensus and storage checks
+
+On the macOS arm64 build host, stripped Debug `vector-block-store-test`
+passed both protected scratch tests, including reader reuse and repair.
+The storage run passed 109 cases and skipped three benchmarks plus a
+Linux-only WAL extent test. The binding suite passed one test and skipped
+a microbenchmark. The linked schema publication and metadata proof suites
+verified the consensus proof decoder on QuePaxa replay assignments and
+retained epochs. The combined build completed 105 of 105 steps.
+
+A second stripped Debug build completed 68 of 68 steps. The Raft snapshot
+storage, managed relation and two checkpoint proof suites passed 37, 31,
+31 and 92 tests respectively. This included a runtime-only report between
+preflight and ordered apply, a protected join using database and schema
+qualifiers, per-alias selection of private values and rejection of
+noncanonical retained snapshot names.
+
+The first host passed all 21 selected managed Raft recovery cases
+(71 of 71 build steps). These covered interrupted successor selection,
+authenticated table file acknowledgements, retained physical generations
+and rolling three-voter key changes. This run used the tree at
+`7052ed9e12`. It preceded the report scheduling changes in
+`dce555d617`.
+
+The second host built the server `16f4e28430b5` and ran its checkpoint
+proof and standalone tests (136 of 136 build steps). The two checkpoint
+suites passed 31 and 92 tests. The standalone tests passed 15, including
+startup with a protected metadata seed. The build skipped six unrelated
+CUDA or model-dependent provider tests. Both hosts used
+`-Doptimize=Debug -Dstrip=true -Dcuda=false -Dmetal=false -j1`.
+
+The exact-case runner passed 852 Python tests. On `d2abce32926e`,
+selecting only the standby metadata seed case passed in 12.89 seconds
+and reported one APFS remount for one of four cases.
+
+### December 27 checkpoint approval and cold reopen
+
+On the second host, all four managed replacement cases passed in
+334.10 seconds on `16f4e28430b5` with disposable encrypted APFS storage.
+The server included `dce555d617` and `ae5576497b`. A voter that is busy
+installing its private mount defers reporting until it can supply its
+Raft state. A runtime-only report cannot count as a Raft vote. This
+change followed an earlier run on `d2abce32926e` where the Raft
+successor did not obtain approval.
+
+The local verifier checked each replacement receipt and required the
+volume marker on all four cases. Both catalogs replaced voter 5 with
+voter 4. Voter 7 supplied the selected checkpoint at log position 2.
+Voter 5 held the alternate seal. The successor group reported applied
+positions 7 and 9 across two cold starts. All three successors retained
+the four rows and enforced the field revocation after restart. The two
+surviving-voter seal cases also passed. These were selected cases from
+the managed encrypted checkpoint focus.
+
+### December 27 lifecycle and standby retries
+
+At `c316215309`, all 1,015 managed lifecycle and rolling recovery
+tests passed in 142.27 seconds. The macOS arm64 run used the stripped
+Debug executable `d2abce32926e` and native library `2abe8d0851a4`.
+Fleet preflight rejected a reserved generation suffix on a later
+voter before the first voter acquired a durable intent. Supplying
+`null` for the unsuffixed predecessor allowed the corrected recovery
+and retirement plans to finish. The migration tests rejected reserved
+and oversized table names and paths containing a NUL byte.
+
+At `9db1f584e8`, the same server passed the two selected standby promotion
+cases for context vectors and ranked graphs in 411.42 seconds. Both
+verified APFS remounts. Generated results were withheld on withdrawal,
+and retries on the promoted receiver returned 401. A pending withdrawal
+can be confirmed only after the original read is denied, the key is
+absent locally and both replica and slot acknowledge the committed log
+position. Confirmation must return 404 without another log append.
+The [startup tests](../../zig/e2e/antfly/test_standby_replication_startup.py),
+empty bootstrap and index alias promotion passed 19 cases in 41.73 seconds,
+including refusal of an uncertain confirmation and a second mutation.
+The remaining metadata seed and artifact source cases passed as a
+separate selection in 222.36 seconds on the same executable. The
+verifier checked a separate remount for each case. The two selections
+covered all four IDs in `encrypted-standby-recovery`.
+
+The 155 offline benchmark tests passed at `65e3055f3a`. They cover
+input replacement between samples, checking the main archive's size
+separately from companions and enforcing the worst measured restore
+peak. These tests exercise measurement logic only.
+
+### December 27 managed SQL on the checkpoint build
+
+The complete `encrypted-managed-sql` focus passed in 793.29 seconds
+on `16f4e28430b5` with macOS arm64, encrypted APFS and stripped Debug.
+The shared-role and separate-role cases reopened cold, revoked private
+access and kept the public columns readable. The 256-row sparse join
+case also verified leader failover and spill cleanup. The server included
+the per-alias projections in `2ac6355345`. These are correctness timings.
+They exclude subsequent changes to name resolution and join planning.
