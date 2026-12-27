@@ -969,7 +969,6 @@ fn reprocessArtifactPages(
         shard_cursors.deinit(alloc);
     }
 
-    var handled_any = false;
     const group_ids = if (req.shard_cursors.len > 0) blk: {
         const ids = try alloc.alloc(u64, req.shard_cursors.len);
         errdefer alloc.free(ids);
@@ -981,6 +980,8 @@ fn reprocessArtifactPages(
     defer alloc.free(group_ids);
     if (group_ids.len == 0) return null;
 
+    // Once routed, every selected shard must contribute a page or a
+    // continuation. A missing page cannot prove the shard was empty.
     for (group_ids, 0..) |group_id, i| {
         const group_req = if (req.shard_cursors.len > 0)
             documentArtifactReprocessRequestForCursor(req, req.shard_cursors[i])
@@ -999,18 +1000,12 @@ fn reprocessArtifactPages(
                 .limit = group_req.limit,
             });
             result.limit +|= group_req.limit;
-            handled_any = true;
             continue;
-        }) orelse {
-            if (req.model_binding != null) return error.NotFound;
-            continue;
-        };
+        }) orelse return error.NotFound;
         defer group_result.deinit(alloc);
         if (req.selection == .preview_review and group_result.review_preview == null) return error.InvalidDocumentExtractionManifest;
-        handled_any = true;
         try mergeDocumentArtifactTableReprocessResult(alloc, &result, &failures, &shard_cursors, group_id, group_result);
     }
-    if (!handled_any) return null;
     result.failures = try failures.toOwnedSlice(alloc);
     result.shard_cursors = try shard_cursors.toOwnedSlice(alloc);
     return result;
@@ -27573,12 +27568,7 @@ pub const HostedProvisionedTableWriteSource = struct {
                     const body = try std.json.Stringify.valueAlloc(alloc, req, .{});
                     defer alloc.free(body);
                     var client = self.httpClient(alloc);
-                    var response = client.fetchGroupDocumentArtifactRangeReprocess(remote.base_uri, group_id, table_name, artifact_name, body) catch |err| switch (err) {
-                        // Preserve the legacy behavior for ordinary full
-                        // scans. A model job must account for every shard.
-                        error.NotFound, error.UnexpectedHttpStatus => if (req.selection == .all and req.model_binding == null) return null else return err,
-                        else => return err,
-                    };
+                    var response = try client.fetchGroupDocumentArtifactRangeReprocess(remote.base_uri, group_id, table_name, artifact_name, body);
                     defer response.deinit(alloc);
                     return try parseStorageKernelDocumentArtifactTableReprocessResult(alloc, response.body);
                 },
@@ -40989,14 +40979,77 @@ pub const implementation_tests = implementationTests();
 fn implementationTests() type {
     if (!(@import("builtin").is_test and !control_only_storage_sources)) return struct {};
     const Suite = struct {
+        test "artifact replay defers only certified refusals after another remote shard finished" {
+            const alloc = std.testing.allocator;
+            const Fake = struct {
+                calls: usize = 0,
+                status: u16,
+                pending: bool = false,
+
+                fn routes(_: *anyopaque, inner: std.mem.Allocator, ids: []const u64, _: table_router.RoutePolicy, _: table_router.RouteBudget) !?[]table_router.GroupRoute {
+                    const out = try inner.alloc(table_router.GroupRoute, ids.len);
+                    var initialized: usize = 0;
+                    errdefer {
+                        for (out[0..initialized]) |*route| route.deinit(inner);
+                        inner.free(out);
+                    }
+                    for (out, ids) |*route, id| {
+                        route.* = .{ .remote = .{ .node_id = id, .base_uri = try inner.dupe(u8, "http://replay.test") } };
+                        initialized += 1;
+                    }
+                    return out;
+                }
+
+                fn execute(ptr: *anyopaque, inner: std.mem.Allocator, _: http_common.HttpRequest) !http_common.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.calls += 1;
+                    if (self.calls == 1) return .{ .status = 202, .body = try inner.dupe(u8, "{\"scanned\":1,\"reprocessed\":1,\"limit\":1}") };
+                    return .{ .status = self.status, .body = try inner.dupe(u8, if (self.pending) "artifact publication pending" else "upstream failure") };
+                }
+            };
+            var fake: Fake = undefined;
+            var source = HostedProvisionedTableWriteSource.init("unused", table_catalog.emptyCatalogSource(), .{
+                .ptr = &fake,
+                .vtable = &.{ .local_node_id = undefined, .local_status = undefined, .node_base_uri = undefined, .resolve_group_routes = Fake.routes },
+            }, .{ .ptr = &fake, .vtable = &.{ .execute = Fake.execute } });
+            const req = db_mod.types.DocumentArtifactTableReprocessRequest{
+                .defer_unassigned = true,
+                .shard_cursors = &.{
+                    .{ .group_id = 1, .next_key = "a", .limit = 1 },
+                    .{ .group_id = 2, .next_key = "b", .limit = 1 },
+                },
+            };
+            for ([_]u16{ 500, 404, 503 }) |status| {
+                fake = .{ .status = status };
+                if (reprocessArtifactPages(&source, alloc, "docs", "asset", req)) |result| {
+                    var invalid = result.?;
+                    defer invalid.deinit(alloc);
+                    return error.TestFalseSuccess;
+                } else |err| {
+                    const expected: anyerror = if (status == 404) error.NotFound else error.UnexpectedHttpStatus;
+                    try std.testing.expectEqual(expected, err);
+                }
+                try std.testing.expectEqual(2, fake.calls);
+            }
+
+            fake = .{ .status = 503, .pending = true };
+            var pass = (try reprocessArtifactPages(&source, alloc, "docs", "asset", req)).?;
+            defer pass.deinit(alloc);
+            try std.testing.expectEqual(2, fake.calls);
+            try std.testing.expectEqual(1, pass.reprocessed);
+            try std.testing.expectEqual(1, pass.shard_cursors.len);
+            try std.testing.expectEqual(2, pass.shard_cursors[0].group_id.?);
+            try std.testing.expectEqualStrings("b", pass.shard_cursors[0].next_key);
+        }
+
         test "artifact replay defers only unassigned shards and preserves empty bounds" {
             const a = std.testing.allocator;
             const Fake = struct {
                 catalog: table_catalog.CatalogSource = undefined, // Resuming uses the pinned shard set.
-                failure: anyerror = error.ArtifactPublicationPending,
+                failure: ?anyerror = error.ArtifactPublicationPending,
 
                 fn reprocessArtifactPage(self: *@This(), _: std.mem.Allocator, group: u64, _: []const u8, _: []const u8, req: db_mod.types.DocumentArtifactTableReprocessRequest) anyerror!?db_mod.types.DocumentArtifactTableReprocessResult {
-                    if (group != 1) return self.failure;
+                    if (group != 1) return self.failure orelse return null;
                     return .{ .scanned = 1, .reprocessed = 1, .limit = req.limit };
                 }
             };
@@ -41049,6 +41102,8 @@ fn implementationTests() type {
             defer busy.deinit(a);
             try std.testing.expectEqual(1, busy.reprocessed);
             try std.testing.expectEqualDeep(pass.shard_cursors, busy.shard_cursors);
+            source.failure = null;
+            try std.testing.expectError(error.NotFound, reprocessArtifactPages(&source, a, "docs", "asset", req));
             for ([_]anyerror{ error.ConnectionResetByPeer, error.ConcurrencyUnavailable }) |err| {
                 source.failure = err;
                 try std.testing.expectError(err, reprocessArtifactPages(&source, a, "docs", "asset", req));
