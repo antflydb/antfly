@@ -251,11 +251,12 @@ def _validate_fleet(progress, initial, kind, count):
             _hex(progress.get("pending_file_sha256"), 64)
     if phase == "cancelled":
         fields.add("cancelled_member")
+        # A stopped fleet may leave the entire suffix untouched. A pending
+        # migration already has a verified copy and cannot make this transition.
         valid = (
             kind in ("migrate", "rotate", "rewrap")
             and cursor < count
             and type(progress.get("cancelled_member")) is bool
-            and (kind != "migrate" or progress["cancelled_member"])
         )
     elif phase == "running":
         valid = cursor < count and (cursor > 0 or pending)

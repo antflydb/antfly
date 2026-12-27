@@ -2297,6 +2297,8 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
     first_stage = preview["targets"][0]["progress"]
     assert first_stage["phase"] == "staged" and first_stage["rows"] == 5
     assert preview["targets"][1]["progress"] is None
+    with pytest.raises(ValueError, match="cannot skip a migration"):
+        migrate("--dry-run", "--cancel")
     resumed = migrate()
     assert resumed["cursor"] == 1
     assert resumed["step"]["file_id"] == first_stage["file_id"]
@@ -2311,6 +2313,8 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
     later.write_bytes(original[:-1])
     with pytest.raises(ValueError, match="fleet migration source changed"):
         migrate("--dry-run")
+    stop = migrate("--dry-run", "--cancel")
+    assert stop["cursor"] == 1 and stop["targets"][1]["progress"] is None
     assert not (state / "members" / "1.json").exists()
     later.write_bytes(original)
     assert migrate("--dry-run")["cursor"] == 1
@@ -3044,10 +3048,7 @@ def test_fleet_rejects_rollback_before_resume_and_cancel(tmp_path, monkeypatch, 
     assert "pending_rows" not in resumed
 
 
-@pytest.mark.parametrize("fault", ["rows", "file_id", "staged_file_sha256"])
-def test_fleet_staging_reply_matches_durable_member(tmp_path, monkeypatch, fault):
-    import managed_fleet
-
+def mock_migration_fleet(tmp_path):
     call, _, state = mock_fleet(tmp_path)
     source = tmp_path / "source"
     source.write_bytes(b"fixture")
@@ -3059,6 +3060,14 @@ def test_fleet_staging_reply_matches_durable_member(tmp_path, monkeypatch, fault
         source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
     )
     (tmp_path / "rotate").write_text(json.dumps(plan))
+    return call, state, source
+
+
+@pytest.mark.parametrize("fault", ["rows", "file_id", "staged_file_sha256"])
+def test_fleet_staging_reply_matches_durable_member(tmp_path, monkeypatch, fault):
+    import managed_fleet
+
+    call, state, _ = mock_migration_fleet(tmp_path)
     stage = dict(
         phase="staged", rows=5, file_id="ab" * 16, staged_file_sha256="cd" * 32
     )
@@ -3074,6 +3083,121 @@ def test_fleet_staging_reply_matches_durable_member(tmp_path, monkeypatch, fault
     preview = call("--dry-run")
     assert preview["phase"] == "planned"
     assert preview["targets"][0]["progress"] == stage
+
+
+def test_fleet_stop_before_first_migration_intent(tmp_path, monkeypatch):
+    import managed_fleet
+
+    call, state, source = mock_migration_fleet(tmp_path)
+    step = Mock(side_effect=OSError("before first member"))
+    monkeypatch.setattr(managed_fleet.Member, "step", step)
+    with pytest.raises(OSError, match="before first member"):
+        call()
+    source.unlink()
+    assert call("--dry-run", "--cancel")["phase"] == "planned"
+    result = call("--cancel")
+    assert result["phase"] == "cancelled" and not result["cancelled_member"]
+    assert call("--verify-phase", "cancelled")["verified_members"] == 0
+    assert not list((state / "members").iterdir())
+    step.assert_called_once()
+
+
+@pytest.mark.parametrize("race", ["lost_reply", "member_started"])
+def test_fleet_stop_between_migrations(tmp_path, monkeypatch, race):
+    import managed_fleet
+    from recovery import lifecycle, managed
+
+    call, state, source = mock_migration_fleet(tmp_path)
+    first = state / "members/0.json"
+    second = state / "members/1.json"
+    control = state / "fleet.json"
+    verified = []
+
+    def step(member, *, checkpoint_pin=None, verify_phase=None, **kwargs):
+        assert member.checkpoint == first
+        if verify_phase is not None:
+            assert verify_phase == "complete"
+            verified.append(member.checkpoint)
+            return member.progress()
+        stage = dict(rows=2, file_id="ab" * 16, staged_file_sha256="cd" * 32)
+        if first.exists():
+            return publish_member_receipt(
+                member,
+                checkpoint_pin,
+                **stage,
+                phase="complete",
+                active_dependencies_sha256="ef" * 32,
+            )
+        return publish_member_receipt(member, checkpoint_pin, **stage, phase="staged")
+
+    monkeypatch.setattr(managed_fleet.Member, "step", step)
+    with pytest.raises(ValueError, match="existing fleet"):
+        call("--cancel")
+    assert not list(state.iterdir())
+    assert call()["pending"]
+    with pytest.raises(ValueError, match="cannot skip a migration"):
+        call("--cancel")
+    with pytest.raises(ValueError, match="matching interrupted migration"):
+        call("--cancel", "--copy-file-id", "ab" * 16)
+    assert call()["cursor"] == 1
+    source.unlink()
+    before = control.read_bytes()
+    approval = tmp_path / "approval"
+    preview = call("--dry-run", "--cancel")
+    assert preview["requested_action"] == "cancel"
+    assert preview["targets"][1]["progress"] is None
+    approval.write_text(json.dumps(preview))
+    flags = ("--cancel", "--expect-progress", str(approval))
+    with pytest.raises(ValueError, match="matching interrupted migration"):
+        call("--cancel", "--copy-file-id", "ab" * 16)
+
+    if race == "member_started":
+        # A writer obtained the member lock during the slow prefix reopen.
+        # Its planned receipt can already have an unacknowledged native copy.
+        def concurrent_writer(member, **kwargs):
+            result = step(member, **kwargs)
+            pin = lifecycle.CheckpointPin(second)
+            instance = managed_fleet.Member(
+                managed.StorePin(tmp_path / "right", None, migration=True),
+                member.plan,
+                member.options,
+                member.operator,
+                {},
+                second,
+            )
+            publish_member_receipt(instance, pin, phase="planned")
+            return result
+
+        monkeypatch.setattr(managed_fleet.Member, "step", concurrent_writer)
+        with pytest.raises(ValueError, match="checkpoint changed during rollout"):
+            call(*flags)
+        with pytest.raises(ValueError, match="cannot skip a migration"):
+            call("--dry-run", "--cancel")
+        assert control.read_bytes() == before
+        return
+
+    save = lifecycle.LockedCheckpoint.save
+
+    def lose_reply(checkpoint, progress, **kwargs):
+        fd = os.open(second.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            save(checkpoint, progress, **kwargs)
+        finally:
+            os.close(fd)
+        raise OSError("lost stop reply")
+
+    with monkeypatch.context() as lost:
+        lost.setattr(lifecycle.LockedCheckpoint, "save", lose_reply)
+        with pytest.raises(OSError, match="lost stop reply"):
+            call(*flags)
+    result = call("--cancel")
+    assert result["phase"] == "cancelled" and not result["cancelled_member"]
+    assert result["cursor"] == 1
+    assert call("--verify-phase", "cancelled")["verified_members"] == 1
+    assert verified == [first, first, first]
+    assert not second.exists()
 
 
 @pytest.mark.parametrize("phase", ["staged", "complete"])

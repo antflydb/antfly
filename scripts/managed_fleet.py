@@ -300,10 +300,17 @@ def run(argv=None):
     )
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--reclaim", action="store_true")
-    actions.add_argument("--cancel", action="store_true")
+    actions.add_argument(
+        "--cancel",
+        action="store_true",
+        help=(
+            "stop after verifying the published prefix. For a resumed migration, "
+            "omit --copy-file-id only between members when the next has no receipt"
+        ),
+    )
     parser.add_argument(
         "--copy-file-id",
-        help="required with --cancel for an interrupted migration on the current member",
+        help="required with --cancel for an interrupted unverified migration copy",
     )
     actions.add_argument(
         "--verify-phase",
@@ -326,7 +333,13 @@ def run(argv=None):
     targets = [*operator_pins[1:], *plan_pins]
     members = roster(plan_pins[-1][0], state, observed, targets)
     kind = members[0].plan["operation"]
-    lifecycle.require_copy_action(members[0].plan, args.cancel, args.copy_file_id)
+    # Only a pinned, absent member in an existing fleet can be skipped. An
+    # interrupted native import still needs the exact reservation to cancel.
+    stop_between_migrations = (
+        kind == "migrate" and args.cancel and args.copy_file_id is None
+    )
+    if not stop_between_migrations:
+        lifecycle.require_copy_action(members[0].plan, args.cancel, args.copy_file_id)
     if (args.reclaim and kind != "retire") or (
         args.cancel and not lifecycle.can_cancel(members[0].plan)
     ):
@@ -393,6 +406,8 @@ def run(argv=None):
         progress = checkpoint.state
         resuming = checkpoint.generation is not None
         if not resuming:
+            if stop_between_migrations:
+                raise ValueError("migration cancellation requires an existing fleet")
             lifecycle.require_copy_intent(None, args.copy_file_id)
         if args.verify_phase and (
             not resuming or progress["phase"] != args.verify_phase
@@ -506,6 +521,8 @@ def run(argv=None):
         with lifecycle.admit_checkpoint_set(child, info, dry_run=args.dry_run):
             peers, receipts = _admit_members(members, progress, cancel=args.cancel)
         current = receipts[cursor] if cursor < len(members) else None
+        if stop_between_migrations and current is not None:
+            raise ValueError("cannot skip a migration member with a checkpoint")
         lifecycle.require_copy_intent(current, args.copy_file_id)
         if (
             kind == "migrate"
@@ -642,7 +659,11 @@ def run(argv=None):
             verify_published_prefix()
             target = members[cursor]
             if active.generation is None:
-                return publish("cancelled", cursor)
+                # Reacquire the member lock after the blocking cold opens.
+                # Recheck the entire pinned cut under it and keep publishers
+                # excluded until the terminal coordinator receipt is durable.
+                with lifecycle.admit_checkpoint_set(child, info, dry_run=False):
+                    return publish("cancelled", cursor)
             receipt = target.step(
                 cancel=True,
                 copy_file_id=args.copy_file_id,
