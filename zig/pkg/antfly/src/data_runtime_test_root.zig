@@ -6278,12 +6278,48 @@ const QuePaxaWorkHandoff = struct {
             const mutated = try successor.observeStatement(request);
             try std.testing.expectEqual(written, mutated.proof.applied_index);
             try voters[1].expectRow(io, "{\"count\":2}");
-            const closed = try successor.submitStatement(request, mutated, .{ .close = .{ .physical_ns = 1235 } });
-            try std.testing.expectEqual(written + 1, closed);
+            const physical = try successor.submitStatement(request, mutated, .{ .close = .{ .physical_ns = 1235 } });
+            try std.testing.expectEqual(written + 1, physical);
+            const frozen = try successor.observeStatement(request);
+            try std.testing.expectEqual(physical, frozen.observed.progress.progress.position.index);
+            try std.testing.expectEqual(local.storage_statement_read_fence.timeline.Time.tick(1235), frozen.observed.progress.progress.closed);
+            try std.testing.expectError(error.ReadUnavailable, successor.submitStatement(request, frozen, .{ .close = .{ .physical_ns = 1235 } }));
+
+            // A mount change on the last visit must not silently discard
+            // a logical counter that a clock-driven close cannot recreate.
+            const Schedule = @import("data/statement_close.zig").CloseSchedule;
+            var schedule: Schedule = .{};
+            schedule.dispatch(0);
+            schedule.finish(0);
+            const floor = try frozen.observed.progress.progress.closed.next();
+            var encoded_floor: [16]u8 = undefined;
+            std.mem.writeInt(u128, &encoded_floor, @backingInt(floor), .big);
+            schedule.committed(binding.table, encoded_floor);
+            schedule.dispatch(1);
+            _ = schedule.sweepTime(1235);
+            const detached = schedule.target(binding.table, true);
+            stale = frozen;
+            stale.proof.quepaxa.?.mount_generation += 1;
+            if (successor.submitStatement(request, stale, .{ .close = detached })) |_| {
+                return error.AcceptedStaleMount;
+            } else |err| {
+                try std.testing.expectEqual(error.SqlRelationOwnerChanged, err);
+                try std.testing.expect(!try schedule.retryBusy(binding.table, detached, err, 0, Schedule.quantum));
+            }
+            schedule.finish(1);
+            try std.testing.expectEqual(1, schedule.pendingSlots());
+            try std.testing.expect(!schedule.due(2));
+            try std.testing.expect(schedule.due(Schedule.quantum));
+            schedule.dispatch(Schedule.quantum);
+            _ = schedule.sweepTime(1235);
+            const fresh = try successor.observeStatement(request);
+            try std.testing.expectEqual(physical, fresh.proof.applied_index);
+            const closed = try successor.submitStatement(request, fresh, .{ .close = schedule.target(binding.table, true) });
+            schedule.finish(Schedule.quantum);
+            try std.testing.expectEqual(0, schedule.pendingSlots());
+            try std.testing.expectEqual(physical + 1, closed);
             const advanced = try successor.observeStatement(request);
-            try std.testing.expectEqual(closed, advanced.observed.progress.progress.position.index);
-            try std.testing.expectEqual(local.storage_statement_read_fence.timeline.Time.tick(1235), advanced.observed.progress.progress.closed);
-            try std.testing.expectError(error.ReadUnavailable, successor.submitStatement(request, advanced, .{ .close = .{ .physical_ns = 1235 } }));
+            try std.testing.expectEqual(floor, advanced.observed.progress.progress.closed);
             // An identified retry after a close uses the original command
             // result without assigning a second timestamp or slot.
             var retry = action;

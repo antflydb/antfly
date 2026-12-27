@@ -452,6 +452,13 @@ pub const CloseSchedule = struct {
     /// owner briefly, then retain the same target for the next sweep.
     pub fn retryBusy(self: *CloseSchedule, table: []const u8, goal: Target, err: anyerror, attempt: usize, remaining_ns: u64) !bool {
         switch (err) {
+            // A remount invalidates this visit's proof. Even the last
+            // range must keep its exact floor for the next sweep. Never
+            // reuse the proof or try to dispatch on the old mount.
+            error.SqlRelationOwnerChanged => {
+                self.retry(table, goal);
+                return false;
+            },
             error.MountedOwnerPending, error.ReadUnavailable, error.StorageBusy, error.RaftApplyWriterUnavailable => {},
             else => return err,
         }
