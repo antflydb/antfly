@@ -638,7 +638,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("encrypted-raft-derived-grants", 41, {"antfly"}),
         ("encrypted-derived-grants", 26, {"antfly"}),
         ("checkpoint-verifier-archive", 19, {"antfly"}),
-        ("encrypted-replica-recovery", 54, {"antfly"}),
+        ("encrypted-replica-recovery", 56, {"antfly"}),
         ("encrypted-session-expiry", 2, {"antfly"}),
         ("encrypted-session-continuity", 2, {"antfly"}),
         ("encrypted-sql-owners", 16, {"antfly"}),
@@ -1278,6 +1278,20 @@ def test_chained_replacement_requires_both_index_layouts(tmp_path, backend):
     assert mixed in expected
     results(path, expected - {mixed}, volume=True)
     with pytest.raises(ValueError, match=f"missing required tests.*{backend}-mixed"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_mixed_index_rejoin_is_required_for_replica_recovery(tmp_path, backend):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.REPLICA_FOCUS]
+    expected = local.expected_cases(matrix)
+    case = (
+        f"test_encrypted_mixed_rejoin.py::test_encrypted_mixed_index_rejoin[{backend}]"
+    )
+    assert case in expected
+    results(path, expected - {case}, volume=True)
+    with pytest.raises(ValueError, match="missing required tests.*mixed_index_rejoin"):
         local.verify_results(path, matrix)
 
 

@@ -452,6 +452,9 @@ FOCUSED = {
         },
     },
     REPLICA_FOCUS: {
+        "test_encrypted_mixed_rejoin": {
+            "test_encrypted_mixed_index_rejoin": ("raft", "quepaxa"),
+        },
         "test_tenant_failover": {
             "test_encrypted_tenant_document_grant_withdrawal": (None,),
             "test_encrypted_tenant_policy_transfer": (
