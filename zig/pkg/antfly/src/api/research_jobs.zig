@@ -194,6 +194,19 @@ pub const Outcome = struct {
     request: []const u8,
     result: []const u8,
     last_error: ?[]const u8 = null,
+
+    pub fn denied(phase: []const u8, reason: []const u8) Outcome {
+        // The request itself can contain evidence in a research checkpoint.
+        return .{ .state = .failed, .phase = phase, .request = "{}", .result = "{}", .last_error = reason };
+    }
+
+    fn forRelease(self: Outcome, runner: research_agent.QueryRunner) !Outcome {
+        runner.authorization.check() catch |err| {
+            if (!retrieval_agent.isReadPolicyError(err)) return err;
+            return denied(self.phase, "authorization_revoked");
+        };
+        return self;
+    }
 };
 
 const key_prefix = "__api_research_jobs__:";
@@ -1335,7 +1348,7 @@ pub fn advance(
         .retry_connection_refusal = true,
     }) catch |err| switch (err) {
         error.OutOfMemory => return err,
-        else => return .{
+        else => return if (retrieval_agent.isReadPolicyError(err)) Outcome.denied(current_phase, @errorName(err)) else .{
             .state = if (transient(err)) .queued else .failed,
             .phase = current_phase,
             .request = request_json,
@@ -1382,7 +1395,8 @@ pub fn advanceClaimed(
     var current = claimed;
     var phase: usize = 0;
     while (true) : (phase += 1) {
-        var outcome = try advance(arena, query_runner, generator, current.request, 1, deadline_ns);
+        const completed = try advance(arena, query_runner, generator, current.request, 1, deadline_ns);
+        var outcome = try completed.forRelease(query_runner);
         if (outcome.state == .queued and outcome.last_error != null) {
             // A failed phase produced no result. Release the lease and keep
             // the last completed checkpoint for the next explicit advance.
@@ -1393,7 +1407,7 @@ pub fn advanceClaimed(
         const last = phase + 1 >= max_phases or outcome.state != .queued or expired;
         if (last) return store.finish(arena, claimed, outcome);
         current = (try store.checkpoint(arena, claimed, outcome, lease_ms)) orelse
-            return store.finish(arena, claimed, outcome);
+            return store.finish(arena, claimed, try outcome.forRelease(query_runner));
         if (current.terminal()) return current;
     }
 }
@@ -1413,26 +1427,26 @@ pub fn advanceRetrievalClaimed(
         fn emit(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8) anyerror!void {}
     };
     var token: u8 = 0;
-    const response = retrieval_agent.executeWithEventSink(arena, query_runner, generator, claimed.request, .{
+    const outcome: Outcome = if (retrieval_agent.executeWithEventSink(arena, query_runner, generator, claimed.request, .{
         .sse_only = true,
         .ptr = &token,
         .emit_json_fn = Silent.emit,
-    }) catch |err| switch (err) {
+    })) |response| .{
+        .state = .succeeded,
+        .phase = "done",
+        .request = claimed.request,
+        .result = response.body,
+    } else |err| switch (err) {
         error.OutOfMemory => return err,
-        else => return store.finish(arena, claimed, .{
+        else => if (retrieval_agent.isReadPolicyError(err)) Outcome.denied("retrieve", @errorName(err)) else .{
             .state = if (transient(err)) .queued else .failed,
             .phase = "retrieve",
             .request = claimed.request,
             .result = claimed.result orelse "{}",
             .last_error = @errorName(err),
-        }),
+        },
     };
-    return store.finish(arena, claimed, .{
-        .state = .succeeded,
-        .phase = "done",
-        .request = claimed.request,
-        .result = response.body,
-    });
+    return store.finish(arena, claimed, try outcome.forRelease(query_runner));
 }
 
 /// Public ResearchJob JSON for a record. The stored request is not exposed.

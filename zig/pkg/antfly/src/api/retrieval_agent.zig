@@ -122,14 +122,15 @@ pub const EventSink = struct {
     ptr: *anyopaque,
     emit_json_fn: *const fn (*anyopaque, std.mem.Allocator, []const u8, []const u8) anyerror!void,
 
-    pub fn emitJson(self: EventSink, alloc: std.mem.Allocator, event_name: []const u8, json: []const u8) !void {
-        try self.emit_json_fn(self.ptr, alloc, event_name, json);
-    }
-
-    pub fn emitValue(self: EventSink, alloc: std.mem.Allocator, event_name: []const u8, value: anytype) !void {
+    /// The same sink contract serves HTTP, A2A, and buffered transcripts.
+    /// A write can block or fail while the admitted credential is withdrawn.
+    pub fn emitValue(self: EventSink, alloc: std.mem.Allocator, authorization: generating.ChainControl, event_name: []const u8, value: anytype) !void {
         const encoded = try std.json.Stringify.valueAlloc(alloc, value, .{});
         defer alloc.free(encoded);
-        try self.emitJson(alloc, event_name, encoded);
+        try authorization.check();
+        const emitted = self.emit_json_fn(self.ptr, alloc, event_name, encoded);
+        try authorization.check();
+        return emitted;
     }
 };
 
@@ -340,6 +341,14 @@ pub const QueryRunner = struct {
         return response;
     }
 
+    /// Buffered JSON and SSE transcripts are handed off after the final
+    /// model call and serialization, including runs resumed from a checkpoint.
+    pub fn releaseResponse(self: QueryRunner, alloc: std.mem.Allocator, response: EncodedResponse) !EncodedResponse {
+        errdefer alloc.free(response.body);
+        try self.authorization.check();
+        return response;
+    }
+
     pub fn buildQuery(self: QueryRunner, alloc: std.mem.Allocator, request: metadata_openapi.QueryBuilderRequest, generator: query_builder_agent.GenerationRunner) !metadata_openapi.QueryBuilderResult {
         const build = self.vtable.build_query orelse return error.UnsupportedRetrievalAgentRequest;
         try self.authorization.check();
@@ -459,6 +468,7 @@ const ResponseFormat = enum {
 };
 
 const LiveEmitter = struct {
+    authorization: generating.ChainControl,
     sink: ?EventSink = null,
     alloc: std.mem.Allocator,
     next_step_index: usize = 0,
@@ -467,7 +477,7 @@ const LiveEmitter = struct {
     replay_result: ?RetrievalAgentResult = null,
 
     fn emitValue(self: *LiveEmitter, event_name: []const u8, value: anytype) !void {
-        if (self.sink) |sink| try sink.emitValue(self.alloc, event_name, value);
+        if (self.sink) |sink| try sink.emitValue(self.alloc, self.authorization, event_name, value);
     }
 
     fn emitTextChunks(self: *LiveEmitter, event_name: []const u8, text: []const u8) !void {
@@ -714,7 +724,7 @@ fn finishAgentResult(
         // serialize a second full transcript after terminal completion.
         return .{ .content_type = "text/event-stream", .body = try alloc.dupe(u8, "") };
     }
-    return try encodeAgentResult(alloc, format, result);
+    return try encodeAgentResult(alloc, live.authorization, format, result);
 }
 
 /// Optional retrieval probes and research retries may discard operational
@@ -763,6 +773,7 @@ fn failAgentResult(
     err: anyerror,
     kind: enum { retrieval, generation },
 ) !EncodedResponse {
+    if (isReadPolicyError(err)) return err;
     try live.finishPipeline(true);
     if (format == .json) return err;
     if (agent_context.failure(err)) |detail| return sseFailureResult(alloc, live, detail.payload(err));
@@ -871,7 +882,15 @@ fn executeInternal(
     // refines with, exactly as `/query` lowers them.
     const lowered_body = try lowerStageShapedQueriesAlloc(alloc, body);
     defer if (lowered_body) |owned| alloc.free(owned);
-    return executeLowered(alloc, runner, generation_runner, lowered_body orelse body, event_sink, exec_options);
+    // Research callers collect the source table for each snippet separately.
+    // Roll back only this pass if terminal delivery or authorization fails.
+    const prior_tables = if (exec_options.hit_tables) |out| out.items.len else 0;
+    errdefer if (exec_options.hit_tables) |out| {
+        for (out.items[prior_tables..]) |table| if (table) |name| alloc.free(name);
+        out.shrinkRetainingCapacity(prior_tables);
+    };
+    const response = executeLowered(alloc, runner, generation_runner, lowered_body orelse body, event_sink, exec_options) catch |err| return runner.failedRead(err);
+    return runner.releaseResponse(alloc, response);
 }
 
 /// Lowers each `queries[i]` written in the stage shape (`text`, `vector`,
@@ -965,6 +984,7 @@ fn executeLowered(
 
     const format: ResponseFormat = if (request.stream orelse true) .sse else .json;
     var live = LiveEmitter{
+        .authorization = runner.authorization,
         .sink = if (event_sink) |sink| if (!sink.sse_only or format == .sse) sink else null else null,
         .alloc = alloc,
     };
@@ -1867,7 +1887,8 @@ fn executeLowered(
     }
 
     if (exec_options.hit_tables) |out| {
-        for (hit_tables.items) |table| try out.append(alloc, if (table) |name| try alloc.dupe(u8, name) else null);
+        try out.ensureUnusedCapacity(alloc, hit_tables.items.len);
+        for (hit_tables.items) |table| out.appendAssumeCapacity(if (table) |name| try alloc.dupe(u8, name) else null);
     }
     const steps = try steps_list.toOwnedSlice(arena);
     const result = RetrievalAgentResult{
@@ -1905,8 +1926,17 @@ test "model-directed retrieval executes authorized tools and returns results to 
         searches: usize = 0,
         search_step_started: bool = false,
         search_step_completed: bool = false,
+        sent_answer: bool = false,
 
+        fn check(ptr: *const anyopaque) !void {
+            const self: *const @This() = @ptrCast(@alignCast(ptr));
+            if (self.turn == 2) return error.Forbidden;
+        }
         fn emit(ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8, json: []const u8) !void {
+            if (std.mem.eql(u8, name, "generation") or std.mem.eql(u8, name, "done")) {
+                const sink: *@This() = @ptrCast(@alignCast(ptr));
+                sink.sent_answer = true;
+            }
             const start = std.mem.eql(u8, name, "step_started");
             const complete = std.mem.eql(u8, name, "step_completed");
             if (!start and !complete) return;
@@ -1968,6 +1998,23 @@ test "model-directed retrieval executes authorized tools and returns results to 
     try std.testing.expectEqualStrings("AZURE-731", result.value.generation.?);
     try std.testing.expectEqual(AgentStatus.completed, result.value.status);
     try std.testing.expect(std.mem.indexOf(u8, encoded, "model_tool_call") != null);
+    try std.testing.expect(fake.sent_answer);
+
+    // A non-HTTP observer receives the same release check. Revoke after
+    // the last model turn, when there will be no more tool calls.
+    fake = .{};
+    const guarded: QueryRunner = .{
+        .ptr = &fake,
+        .vtable = &.{ .run_query = Fake.query },
+        .authorization = .{ .context = &fake, .check_fn = Fake.check },
+    };
+    try std.testing.expectError(error.Forbidden, executeWithEventSink(std.testing.allocator, guarded, .{ .ptr = &fake, .vtable = &.{ .execute_chain = Fake.generate } }, body, .{ .ptr = &fake, .emit_json_fn = Fake.emit }));
+    try std.testing.expectEqual(@as(usize, 2), fake.turn);
+    try std.testing.expect(!fake.sent_answer);
+    try std.testing.expectError(error.Forbidden, guarded.releaseResponse(std.testing.allocator, .{
+        .content_type = "application/json",
+        .body = try std.testing.allocator.dupe(u8, encoded),
+    }));
 }
 
 test "model-directed retrieval rejects authority arguments and exhausts its budget without querying" {
@@ -3206,6 +3253,7 @@ test "model-directed retrieval exposes search only for executable query IDs" {
 
 fn encodeAgentResult(
     alloc: std.mem.Allocator,
+    authorization: generating.ChainControl,
     format: ResponseFormat,
     result: RetrievalAgentResult,
 ) !EncodedResponse {
@@ -3216,7 +3264,7 @@ fn encodeAgentResult(
         },
         .sse => .{
             .content_type = "text/event-stream",
-            .body = try encodeSse(alloc, result),
+            .body = try encodeSse(alloc, authorization, result),
         },
     };
 }
@@ -7097,11 +7145,13 @@ const SseTranscript = struct {
 
 fn encodeSse(
     alloc: std.mem.Allocator,
+    authorization: generating.ChainControl,
     result: RetrievalAgentResult,
 ) ![]u8 {
     var transcript = SseTranscript{};
     defer transcript.bytes.deinit(alloc);
     var emitter = LiveEmitter{
+        .authorization = authorization,
         .alloc = alloc,
         .sink = .{ .ptr = &transcript, .emit_json_fn = SseTranscript.emit },
         .replay_result = result,
@@ -8502,6 +8552,28 @@ test "retrieval agent supports pipeline tree search from previous hits" {
     try std.testing.expectEqual(@as(usize, 2), parsed.value.hits.len);
     try std.testing.expectEqualStrings("doc:a", parsed.value.hits[0]._id);
     try std.testing.expectEqualStrings("doc:b", parsed.value.hits[1]._id);
+}
+
+test "retrieval agent revocation while a sink blocks stops further events" {
+    const Observer = struct {
+        calls: usize = 0,
+
+        fn check(ptr: *const anyopaque) !void {
+            const self: *const @This() = @ptrCast(@alignCast(ptr));
+            if (self.calls != 0) return error.Forbidden;
+        }
+        fn emit(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            return error.Cancelled;
+        }
+    };
+    var observer = Observer{};
+    const sink: EventSink = .{ .ptr = &observer, .emit_json_fn = Observer.emit };
+    const admission: generating.ChainControl = .{ .context = &observer, .check_fn = Observer.check };
+    try std.testing.expectError(error.Forbidden, sink.emitValue(std.testing.allocator, admission, "hit", .{ ._id = "a" }));
+    try std.testing.expectError(error.Forbidden, sink.emitValue(std.testing.allocator, admission, "done", .{ .generation = "summary" }));
+    try std.testing.expectEqual(@as(usize, 1), observer.calls);
 }
 
 test "retrieval agent revocation stops remote query, tree and web tools before handoff" {
@@ -11424,6 +11496,32 @@ test "retrieval agent supports fixed-body sse streaming" {
     var parsed_done = try parseJsonBody(RetrievalAgentResult, std.testing.allocator, firstSseEventData(events, "done").?);
     defer parsed_done.deinit();
     try std.testing.expect(std.mem.indexOf(u8, parsed_done.value.generation.?, "Generated answer citing doc:a") != null);
+
+    const Observer = struct {
+        revoked: bool = false,
+
+        fn check(ptr: *const anyopaque) !void {
+            const self: *const @This() = @ptrCast(@alignCast(ptr));
+            if (self.revoked) return error.Forbidden;
+        }
+        fn emit(ptr: *anyopaque, _: std.mem.Allocator, event: []const u8, _: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (std.mem.eql(u8, event, "done")) self.revoked = true;
+        }
+    };
+    var observer = Observer{};
+    var runner = FakeRunner.iface();
+    runner.authorization = .{ .context = &observer, .check_fn = Observer.check };
+    var tables: std.ArrayListUnmanaged(?[]const u8) = .empty;
+    defer tables.deinit(std.testing.allocator);
+    try tables.append(std.testing.allocator, "prior");
+    try std.testing.expectError(error.Forbidden, executeWithOptions(std.testing.allocator, runner, FakeGeneration.iface(), body, .{
+        .ptr = &observer,
+        .emit_json_fn = Observer.emit,
+    }, .{ .hit_tables = &tables }));
+    try std.testing.expect(observer.revoked);
+    try std.testing.expectEqual(@as(usize, 1), tables.items.len);
+    try std.testing.expectEqualStrings("prior", tables.items[0].?);
 }
 
 test "retrieval agent sse uses a stable generation failure name" {
@@ -11861,11 +11959,12 @@ test "retrieval agent sse emits evaluation refinement progress" {
         .hits = &.{},
         .steps = &.{step},
     };
-    const buffered = try encodeSse(alloc, result);
+    const buffered = try encodeSse(alloc, .{}, result);
     defer alloc.free(buffered);
     var transcript = SseTranscript{};
     defer transcript.bytes.deinit(alloc);
     var live = LiveEmitter{
+        .authorization = .{},
         .alloc = alloc,
         .sink = .{ .ptr = &transcript, .emit_json_fn = SseTranscript.emit },
     };
@@ -11906,11 +12005,12 @@ test "retrieval agent sse emits fallback consensus ambiguity progress" {
         .hits = &.{},
         .steps = &.{step},
     };
-    const buffered = try encodeSse(alloc, result);
+    const buffered = try encodeSse(alloc, .{}, result);
     defer alloc.free(buffered);
     var transcript = SseTranscript{};
     defer transcript.bytes.deinit(alloc);
     var live = LiveEmitter{
+        .authorization = .{},
         .alloc = alloc,
         .sink = .{ .ptr = &transcript, .emit_json_fn = SseTranscript.emit },
     };
@@ -12402,7 +12502,7 @@ test "retrieval graph navigation fills candidate slots and bounds lookahead" {
         var hits = std.ArrayListUnmanaged(QueryHit).empty;
         var seen = std.StringHashMapUnmanaged(void).empty;
         var hit_tables = std.ArrayListUnmanaged(?[]const u8).empty;
-        var live = LiveEmitter{ .alloc = alloc };
+        var live = LiveEmitter{ .authorization = .{}, .alloc = alloc };
         var fake = Fake{ .exhausted = exhausted };
         const payload = try executeNavigationRead(alloc, arena, .{ .ptr = &fake, .vtable = &.{ .run_query = Fake.run } }, parsed.value, parsed.value.queries[0], retrievalNavigation(parsed.value).?, .{}, "b", &state, &context_bytes, &hits, &seen, &hit_tables, &live);
         const result = try std.json.parseFromSlice(std.json.Value, arena, payload, .{});
@@ -12501,7 +12601,7 @@ test "retrieval graph navigation pruning uses memory proportional to candidates"
         var hits = std.ArrayListUnmanaged(QueryHit).empty;
         var seen = std.StringHashMapUnmanaged(void).empty;
         var hit_tables = std.ArrayListUnmanaged(?[]const u8).empty;
-        var live = LiveEmitter{ .alloc = alloc };
+        var live = LiveEmitter{ .authorization = .{}, .alloc = alloc };
         const payload = try executeNavigationRead(alloc, arena, .{ .ptr = undefined, .vtable = &.{ .run_query = Fake.query } }, parsed.value, parsed.value.queries[0], retrievalNavigation(parsed.value).?, .{}, "a", &state, &context_bytes, &hits, &seen, &hit_tables, &live);
         try std.testing.expect(payload.len <= @as(usize, @intCast(tokens * 4)));
         try std.testing.expectEqual(@as(usize, if (tokens == 256) 0 else 1), state.neighbors.len);
@@ -12687,7 +12787,7 @@ test "retrieval tree navigation retains siblings when a selected node disappears
     var hits = std.ArrayListUnmanaged(QueryHit).empty;
     var seen = std.StringHashMapUnmanaged(void).empty;
     var hit_tables = std.ArrayListUnmanaged(?[]const u8).empty;
-    var live = LiveEmitter{ .alloc = alloc };
+    var live = LiveEmitter{ .authorization = .{}, .alloc = alloc };
     var context_bytes: usize = 0;
     _ = try executeNavigationRead(alloc, arena, .{ .ptr = undefined, .vtable = &.{ .run_query = Fake.run } }, parsed.value, parsed.value.queries[1], config, .{}, "a", &state, &context_bytes, &hits, &seen, &hit_tables, &live);
     try std.testing.expect(state.current_key == null);

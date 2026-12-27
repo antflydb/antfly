@@ -24348,6 +24348,17 @@ fn consumerTests() type {
             const State = struct {
                 text_calls: usize = 0,
                 document_calls: usize = 0,
+                capability_calls: usize = 0,
+                revoke_during: enum { never, discovery, scoring } = .never,
+                remaining_checks: ?usize = null,
+
+                fn check(ptr: *anyopaque) !void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    if (self.remaining_checks) |*remaining| {
+                        if (remaining.* == 0) return error.Forbidden;
+                        remaining.* -= 1;
+                    }
+                }
 
                 fn dense(_: *anyopaque, a: std.mem.Allocator, _: []const u8, _: []const []const u8) anyerror![][]f32 {
                     return try a.alloc([]f32, 0);
@@ -24366,6 +24377,7 @@ fn consumerTests() type {
                 pub fn rerankDocuments(ptr: *anyopaque, a: std.mem.Allocator, _: []const u8, _: []const u8, documents: []const []const template_mod.ContentPart, _: inference_request_context.RequestContext) anyerror![]f32 {
                     const state: *@This() = @ptrCast(@alignCast(ptr));
                     state.document_calls += 1;
+                    if (state.revoke_during == .scoring) state.remaining_checks = 0;
                     try std.testing.expectEqual(@as(usize, 2), documents.len);
                     // Hit with an image: its text, then the decoded data URI.
                     try std.testing.expectEqualStrings("scanned invoice", documents[0][0].text);
@@ -24379,7 +24391,10 @@ fn consumerTests() type {
                     scores[1] = 0.9;
                     return scores;
                 }
-                fn capabilities(_: *anyopaque, _: std.mem.Allocator, _: []const u8, task: @import("antfly_inference_work").Task) anyerror!@import("antfly_inference_work").InferenceCapabilities {
+                fn capabilities(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, task: @import("antfly_inference_work").Task) anyerror!@import("antfly_inference_work").InferenceCapabilities {
+                    const state: *@This() = @ptrCast(@alignCast(ptr));
+                    state.capability_calls += 1;
+                    if (state.revoke_during == .discovery) state.remaining_checks = 0;
                     return .{ .task = task, .input_modalities = .{ .text = true, .image = true }, .input_granularity = .item, .output = .ranked_items, .result_cardinality = .one_per_request };
                 }
             };
@@ -24398,40 +24413,49 @@ fn consumerTests() type {
             };
             var result = db_mod.types.SearchResult{ .alloc = alloc, .hits = &hits, .total_hits = 2 };
             var meta = query_api.QueryResponseMeta{};
-            const Gate = struct {
-                remaining: usize,
-                fn check(ptr: *anyopaque) !void {
-                    const self: *@This() = @ptrCast(@alignCast(ptr));
-                    if (self.remaining == 0) return error.Forbidden;
-                    self.remaining -= 1;
-                }
-            };
-            var gate = Gate{ .remaining = hits.len };
+            state.remaining_checks = hits.len;
             const request = db_mod.types.SearchRequest{
                 .reranker = .{ .provider = .antfly, .model = "colqwen", .template = "{{body}}{{#if page}}{{media url=page}}{{/if}}" },
                 .reranker_query_text = "invoice total",
                 .limit = 2,
-                .derived_release = db_mod.types.SearchRequest.DerivedRelease.init(&gate, Gate.check),
+                .derived_release = db_mod.types.SearchRequest.DerivedRelease.init(&state, State.check),
             };
-            // Both templates were authorized. Revoke before the model call.
+            // Both templates were authorized. Check the gates after
+            // rendering and before provider discovery separately.
             try std.testing.expectError(error.Forbidden, applyReranker(alloc, request, &result, &meta, .{ .antfly_provider = local }));
             try std.testing.expectEqual(@as(usize, 0), state.document_calls);
             try std.testing.expectEqual(@as(usize, 0), state.text_calls);
-            gate.remaining = hits.len + 1;
+            try std.testing.expectEqual(@as(usize, 0), state.capability_calls);
+            state.remaining_checks = hits.len + 1;
             try std.testing.expectError(error.Forbidden, applyReranker(alloc, request, &result, &meta, .{ .antfly_provider = local }));
+            try std.testing.expectEqual(@as(usize, 0), state.capability_calls);
             try std.testing.expectEqual(@as(usize, 0), state.document_calls);
+
+            // Revoke inside discovery, independent of how many checks
+            // happened before it. No document may reach the model.
+            state.remaining_checks = null;
+            state.revoke_during = .discovery;
+            try std.testing.expectError(error.Forbidden, applyReranker(alloc, request, &result, &meta, .{ .antfly_provider = local }));
+            try std.testing.expectEqual(@as(usize, 1), state.capability_calls);
+            try std.testing.expectEqual(@as(usize, 0), state.document_calls);
+            try std.testing.expectEqual(@as(usize, 0), state.text_calls);
+            try std.testing.expect(result.hits[0].score == null and result.hits[1].score == null and meta.reranker == null);
+
             // Revoke while the model is computing. Its output must never
             // become the input window for a subsequent graph/evaluation stage.
-            gate.remaining = hits.len + 2;
+            state.remaining_checks = null;
+            state.revoke_during = .scoring;
             try std.testing.expectError(error.Forbidden, applyReranker(alloc, request, &result, &meta, .{ .antfly_provider = local }));
             try std.testing.expectEqual(@as(usize, 1), state.document_calls);
             try std.testing.expectEqualStrings("doc:1", result.hits[0].id);
-            try std.testing.expect(result.hits[0].score == null and meta.reranker == null);
-            gate.remaining = hits.len + 3;
+            try std.testing.expect(result.hits[0].score == null and result.hits[1].score == null and meta.reranker == null);
+            state.remaining_checks = null;
+            state.revoke_during = .never;
             _ = try applyReranker(alloc, request, &result, &meta, .{ .antfly_provider = local });
             try std.testing.expectEqual(@as(usize, 2), state.document_calls);
             try std.testing.expectEqual(@as(usize, 0), state.text_calls);
             try std.testing.expectEqualStrings("doc:2", result.hits[0].id);
+            try std.testing.expectEqual(@as(u32, 2), meta.reranker.?.documents_reranked);
 
             // A template without media keeps the text path.
             var text_hits = [_]db_mod.types.SearchHit{.{ .id = @constCast("doc:1"), .stored_data = @constCast("{\"body\":\"scanned invoice\"}") }};

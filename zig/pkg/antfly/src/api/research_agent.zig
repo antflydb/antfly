@@ -421,12 +421,13 @@ const BufferedSse = struct {
 };
 
 const Emitter = struct {
+    authorization: generating.ChainControl,
     sink: ?EventSink,
     alloc: std.mem.Allocator,
     next_step: usize = 0,
 
     fn value(self: *Emitter, event: []const u8, payload: anytype) !void {
-        if (self.sink) |sink| try sink.emitValue(self.alloc, event, payload);
+        if (self.sink) |sink| try sink.emitValue(self.alloc, self.authorization, event, payload);
     }
 
     fn progress(self: *Emitter, phase: []const u8, payload: anytype) !void {
@@ -1704,7 +1705,7 @@ pub fn run(
             single_table = table;
         }
     }
-    var live = Emitter{ .sink = sink, .alloc = arena };
+    var live = Emitter{ .authorization = query_runner.authorization, .sink = sink, .alloc = arena };
     const started = platform_time.monotonicNs();
     var run_state = Run{
         .arena = arena,
@@ -1769,6 +1770,7 @@ pub fn run(
     if (status == .completed and run_state.incomplete != null) status = .incomplete;
     if (status == .completed and run_state.phase != .done) status = .incomplete;
 
+    try query_runner.authorization.check();
     var state = run_state.snapshot();
     if (options.state_key) |key| state.signature = try signState(arena, key, state);
     const now_s: i64 = @intCast(@divTrunc(platform_time.realtimeNs(), std.time.ns_per_s));
@@ -1814,23 +1816,32 @@ pub fn execute(
     const stream = parsed.request.stream orelse true;
     var buffered = BufferedSse{ .alloc = arena };
     const effective_sink: ?EventSink = if (!stream) null else sink orelse buffered.sink();
-    const result = run(arena, query_runner, generator, parsed, effective_sink, options) catch |err| {
-        if (!stream) return err;
-        if (effective_sink) |active| {
-            if (agent_context.failure(err)) |detail| {
-                try active.emitValue(arena, "error", detail.payload(err));
-            } else try active.emitValue(arena, "error", .{ .@"error" = @errorName(err) });
-        }
-        return .{ .content_type = "text/event-stream", .body = if (sink != null) try alloc.dupe(u8, "") else try alloc.dupe(u8, buffered.body.items) };
-    };
-    if (!stream) return .{ .content_type = "application/json", .body = try std.json.Stringify.valueAlloc(alloc, result, .{ .emit_null_optional_fields = false }) };
+    const outcome = run(arena, query_runner, generator, parsed, effective_sink, options);
+    if (!stream) {
+        const result = try outcome;
+        return query_runner.releaseResponse(alloc, .{
+            .content_type = "application/json",
+            .body = try std.json.Stringify.valueAlloc(alloc, result, .{ .emit_null_optional_fields = false }),
+        });
+    }
     const active = effective_sink.?;
-    // An incomplete run (deadline, budget, max_rounds) is a resumable result,
-    // not a failure: `done` carries its research_state and any partial report,
-    // and clients that stop at `error` would discard them.
-    if (result.status == .failed) try active.emitValue(arena, "error", .{ .@"error" = @tagName(result.status) });
-    try active.emitValue(arena, "done", result);
-    return .{ .content_type = "text/event-stream", .body = if (sink != null) try alloc.dupe(u8, "") else try alloc.dupe(u8, buffered.body.items) };
+    if (outcome) |result| {
+        // Incomplete work is resumable. Only a failed run emits an error
+        // before the final checkpoint and partial report.
+        if (result.status == .failed) try active.emitValue(arena, query_runner.authorization, "error", .{ .@"error" = @tagName(result.status) });
+        try active.emitValue(arena, query_runner.authorization, "done", result);
+    } else |err| {
+        // A buffered transcript can already contain private evidence. A
+        // denied read must drop the transcript instead of appending an error.
+        if (retrieval_agent.isReadPolicyError(err)) return err;
+        if (agent_context.failure(err)) |detail| {
+            try active.emitValue(arena, query_runner.authorization, "error", detail.payload(err));
+        } else try active.emitValue(arena, query_runner.authorization, "error", .{ .@"error" = @errorName(err) });
+    }
+    return query_runner.releaseResponse(alloc, .{
+        .content_type = "text/event-stream",
+        .body = if (sink != null) try alloc.dupe(u8, "") else try alloc.dupe(u8, buffered.body.items),
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -2231,18 +2242,22 @@ test "research agent revocation stops report generation on first pass and model 
         }
     };
     // One researcher already holds private snippets when the other loses
-    // access. The writer may not produce a partial report from that evidence.
+    // access. Neither the report nor a buffered transcript may escape.
+    const stream_request = try std.mem.replaceOwned(u8, std.testing.allocator, test_request, "\"stream\":false", "\"stream\":true");
+    defer std.testing.allocator.free(stream_request);
     for ([_]bool{ false, true }) |fallback| {
-        var fixture = Fixture{
-            .fake = .{ .fail_tool_calls = fallback },
-            .denied = if (fallback) error.Forbidden else error.RowPolicyDenied,
-        };
-        const query_runner: QueryRunner = .{ .ptr = &fixture, .vtable = &.{ .run_query = Fixture.query } };
-        const generator = fixture.fake.runners(null)[1];
-        try std.testing.expectError(fixture.denied, execute(std.testing.allocator, query_runner, generator, test_request, null, .{}));
-        try std.testing.expectEqual(@as(usize, 2), fixture.reads);
-        try std.testing.expectEqual(@as(usize, 1), fixture.fake.queries.load(.monotonic));
-        try std.testing.expectEqual(@as(i64, 0), fixture.fake.max_tokens_seen.load(.monotonic));
+        for ([_][]const u8{ test_request, stream_request }) |request| {
+            var fixture = Fixture{
+                .fake = .{ .fail_tool_calls = fallback },
+                .denied = if (fallback) error.Forbidden else error.RowPolicyDenied,
+            };
+            const query_runner: QueryRunner = .{ .ptr = &fixture, .vtable = &.{ .run_query = Fixture.query } };
+            const generator = fixture.fake.runners(null)[1];
+            try std.testing.expectError(fixture.denied, execute(std.testing.allocator, query_runner, generator, request, null, .{}));
+            try std.testing.expectEqual(@as(usize, 2), fixture.reads);
+            try std.testing.expectEqual(@as(usize, 1), fixture.fake.queries.load(.monotonic));
+            try std.testing.expectEqual(@as(i64, 0), fixture.fake.max_tokens_seen.load(.monotonic));
+        }
     }
 }
 
@@ -2346,6 +2361,51 @@ test "research keeps equal document keys from different tables apart" {
         if (std.mem.eql(u8, item.doc_id.?, "doc:rrf")) docs_tables += 1;
     }
     try std.testing.expectEqual(@as(usize, 2), docs_tables);
+}
+
+test "research job discards evidence and the report on withdrawal during writing" {
+    const jobs = @import("research_jobs.zig");
+    const Admission = struct {
+        fn check(ptr: *const anyopaque) !void {
+            const fake: *const TestFake = @ptrCast(@alignCast(ptr));
+            if (fake.max_tokens_seen.load(.monotonic) != 0) return error.Forbidden;
+        }
+    };
+    const alloc = std.testing.allocator;
+    var arena_impl = std.heap.ArenaAllocator.init(alloc);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+    var fake = TestFake{};
+    const pair = fake.runners(null);
+    var query = pair[0];
+    query.authorization = .{ .context = &fake, .check_fn = Admission.check };
+    var store = jobs.Store.init(alloc, .{});
+    defer store.deinit();
+    const request = try jobs.normalizeRequest(arena, try std.json.parseFromSliceLeaky(std.json.Value, arena, test_request, .{}));
+    alloc.free(try store.create(alloc, "rsj_withdraw", "alice", "q", request));
+    const claimed = (try store.begin(arena, "rsj_withdraw", "alice", 60_000)).?.started;
+    _ = try jobs.advanceClaimed(&store, arena, query, pair[1], claimed, 10, null, 60_000);
+    try std.testing.expect(fake.max_tokens_seen.load(.monotonic) > 0);
+    const stored = (try store.load(arena, "rsj_withdraw", "alice")).?;
+    try std.testing.expectEqual(jobs.JobState.failed, stored.state);
+    try std.testing.expectEqualStrings("authorization_revoked", stored.last_error.?);
+    try std.testing.expectEqualStrings("{}", stored.request);
+    try std.testing.expectEqualStrings("{}", stored.result.?);
+
+    // A new retrieval attempt must not copy old snippets into the terminal
+    // record when its admission is already stale.
+    var retrieval = jobs.Store.init(alloc, .{ .namespace = .retrieval });
+    defer retrieval.deinit();
+    const request_body = "{\"query\":\"q\",\"queries\":[{\"table\":\"docs\"}],\"stream\":false}";
+    alloc.free(try retrieval.create(alloc, "rsj_retrieval", "alice", "q", request_body));
+    const first = (try retrieval.begin(arena, "rsj_retrieval", "alice", 60_000)).?.started;
+    _ = try retrieval.finish(arena, first, .{ .state = .queued, .phase = "retrieve", .request = request_body, .result = "{\"snippet\":\"private\"}" });
+    const retry = (try retrieval.begin(arena, "rsj_retrieval", "alice", 60_000)).?.started;
+    const refused = try jobs.advanceRetrievalClaimed(&retrieval, arena, query, pair[1], retry);
+    try std.testing.expectEqual(jobs.JobState.failed, refused.state);
+    try std.testing.expectEqualStrings("authorization_revoked", refused.last_error.?);
+    try std.testing.expectEqualStrings("{}", refused.request);
+    try std.testing.expectEqualStrings("{}", refused.result.?);
 }
 
 test "research job advance checkpoints each phase before running the next" {

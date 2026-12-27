@@ -11680,13 +11680,7 @@ pub const ApiHttpServer = struct {
             .started => |record| record,
             .terminal, .busy => return,
         };
-        _ = try store.finish(arena, claimed, .{
-            .state = .failed,
-            .phase = claimed.phase,
-            .request = claimed.request,
-            .result = claimed.result orelse "{}",
-            .last_error = reason,
-        });
+        _ = try store.finish(arena, claimed, research_jobs.Outcome.denied(claimed.phase, reason));
     }
 
     // --- MCP task ids ------------------------------------------------------
@@ -75287,6 +75281,8 @@ test "api agent jobs delegate only rebuildable credentials and stop when they ar
     try server.runAgentJobPass(.retrieval, pending.job_id, null, 1);
     const stopped = (try server.retrieval_job_store.loadForDriver(arena, pending.job_id)).?;
     try std.testing.expectEqualStrings("authorization_revoked", stopped.last_error.?);
+    try std.testing.expectEqualStrings("{}", stopped.request);
+    try std.testing.expectEqualStrings("{}", stopped.result.?);
     try auth.manager.removeRowFilter("alice", "docs");
 
     // A user deleted and recreated under the same name is a new incarnation.
