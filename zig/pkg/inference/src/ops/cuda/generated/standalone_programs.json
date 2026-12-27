@@ -802,17 +802,13 @@
   {
     "family": "bf16_rows_projection",
     "file": "bf16_rows_projection.ptx",
-    "entry": "antfly_bf16_rows_projection_f32_c2",
+    "entry": "antfly_bf16_rows_projection_f32_split8",
     "producer": "bf16_rows_projection.cu",
     "exports": [
-      "antfly_bf16_rows_projection_f32_c2",
-      "antfly_bf16_rows_projection_f32_c4",
-      "antfly_bf16_rows_projection_f32_c8",
-      "antfly_bf16_rows_projection_f32_c2_split8",
-      "antfly_bf16_rows_projection_bf16_c2",
-      "antfly_bf16_rows_projection_bf16_c4",
-      "antfly_bf16_rows_projection_bf16_c8",
-      "antfly_bf16_rows_projection_bf16_c2_split8"
+      "antfly_bf16_rows_projection_f32_split8",
+      "antfly_bf16_rows_projection_f32_split32",
+      "antfly_bf16_rows_projection_bf16_split8",
+      "antfly_bf16_rows_projection_bf16_split32"
     ],
     "nvcc_flags": [
       "--fmad=false",

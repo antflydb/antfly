@@ -32121,7 +32121,7 @@ fn rowConsistentBf16Matmul(self: *CudaCompute, blas: anytype, dst: buffer_mod.De
     // step and a speculative verifier's row compute the same bits.
     const rows_projection = @import("bf16_rows_projection.zig");
     if (rows_projection.Module.admits(rows, in_width, input, weight) and platform.env.getenvBoolDefault("ANTFLY_CUDA_BF16_ROWS_PROJECTION", true))
-        return self.rows_projection.project(&self.ctx, dst, input, weight, null, rows, in_width, out_width, f32_output);
+        return self.rows_projection.project(&self.ctx, dst, input, weight, null, rows, in_width, out_width, f32_output, out_width);
     const per_row = rows > 1 and rows <= 8 and platform.env.getenvBool("ANTFLY_CUDA_BF16_LINEAR_ROW_INVARIANT");
     const out_size: usize = if (f32_output) 4 else 2;
     const passes: usize = if (per_row) rows else 1;

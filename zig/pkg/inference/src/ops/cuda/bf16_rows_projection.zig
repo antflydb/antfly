@@ -36,11 +36,14 @@ pub const Module = struct {
 
     /// Whether a projection of this shape and placement can run here.
     pub fn admits(rows: usize, in_width: usize, input: DeviceBuffer, weight: DeviceBuffer) bool {
-        return rows >= 1 and rows <= description.max_rows and in_width % 8 == 0 and in_width > 0 and
+        return rows >= 1 and rows <= description.max_rows and in_width % description.width_multiple == 0 and in_width > 0 and
             input.ptr % 16 == 0 and weight.ptr % 16 == 0;
     }
 
-    pub fn project(self: *Module, ctx: *Context, out: DeviceBuffer, input: DeviceBuffer, weight: DeviceBuffer, bias: ?DeviceBuffer, rows: usize, in_width: usize, out_width: usize, f32_output: bool) !void {
+    /// `schedule_width`: the whole call's output width when this projects
+    /// one plane of a stacked projection, so every plane and the unsplit
+    /// call sum in the same order; otherwise `out_width`.
+    pub fn project(self: *Module, ctx: *Context, out: DeviceBuffer, input: DeviceBuffer, weight: DeviceBuffer, bias: ?DeviceBuffer, rows: usize, in_width: usize, out_width: usize, f32_output: bool, schedule_width: usize) !void {
         if (!admits(rows, in_width, input, weight) or out_width == 0) return error.InvalidShape;
         const out_size: usize = if (f32_output) 4 else 2;
         if (out.len < rows * out_width * out_size or input.len < rows * in_width * 2 or weight.len < out_width * in_width * 2 or out.ptr % out_size != 0) return error.InvalidShape;
@@ -55,16 +58,12 @@ pub const Module = struct {
         var n: u32 = @intCast(out_width);
         var has_bias: u32 = @intFromBool(bias != null);
         var args = [_]?*anyopaque{ &dst, &x, &w, &bias_ptr, &row_count, &k, &n, &has_bias };
-        const schedule = description.Schedule.choose(rows, out_width);
-        const blocks = std.math.divCeil(u32, n, schedule.outputsPerBlock()) catch unreachable;
-        const entry: Program.Entry = if (schedule.split != 1)
-            (if (f32_output) .f32_c2_split8 else .bf16_c2_split8)
-        else switch (schedule.columns) {
-            2 => if (f32_output) .f32_c2 else .bf16_c2,
-            4 => if (f32_output) .f32_c4 else .bf16_c4,
-            else => if (f32_output) .f32_c8 else .bf16_c8,
-        };
-        try self.program.launch(ctx, entry, blocks, 1, threads, &args);
+        const schedule = description.Schedule.choose(schedule_width);
+        const blocks = std.math.divCeil(u32, n, description.Schedule.outputs_per_block) catch unreachable;
+        const entry: Program.Entry = if (schedule.split == 32)
+            (if (f32_output) .f32_split32 else .bf16_split32)
+        else if (f32_output) .f32_split8 else .bf16_split8;
+        try self.program.launch(ctx, entry, blocks, 1, schedule.threads(), &args);
     }
 
     pub fn deinit(self: *Module, ctx: *Context) void {
@@ -89,7 +88,6 @@ test "BF16 rows projection gives every row the bits of its one-row projection an
 }
 
 fn checkRows(allocator: std.mem.Allocator, ctx: *Context, module: *Module, k: usize, n: usize) !void {
-    const split = description.Schedule.choose(1, n).split;
     var prng = std.Random.DefaultPrng.init(7);
     const x = try allocator.alloc(u16, 8 * k);
     defer allocator.free(x);
@@ -118,17 +116,20 @@ fn checkRows(allocator: std.mem.Allocator, ctx: *Context, module: *Module, k: us
     const got_one = try allocator.alloc(f32, n);
     defer allocator.free(got_one);
     for (1..9) |rows| {
-        try module.project(ctx, many, dx, dw, db, rows, k, n, true);
+        try module.project(ctx, many, dx, dw, db, rows, k, n, true, n);
         try many.copyToHost(ctx, std.mem.sliceAsBytes(got_many[0 .. rows * n]));
         for (0..rows) |r| {
-            try module.project(ctx, one, try dx.borrowRange(r * k * 2, k * 2), dw, db, 1, k, n, true);
+            try module.project(ctx, one, try dx.borrowRange(r * k * 2, k * 2), dw, db, 1, k, n, true, n);
             try one.copyToHost(ctx, std.mem.sliceAsBytes(got_one));
             for (0..n) |c| {
                 try std.testing.expectEqual(@as(u32, @bitCast(got_one[c])), @as(u32, @bitCast(got_many[r * n + c])));
                 if (rows == 1) {
+                    // Tensor-core sums have no host order to predict; check
+                    // them against an f64 dot product.
                     const bias_value: f32 = @bitCast(@as(u32, bias[c]) << 16);
-                    const expected = description.referenceDot(x[r * k ..][0..k], w[c * k ..][0..k], split) + bias_value;
-                    try std.testing.expectEqual(@as(u32, @bitCast(expected)), @as(u32, @bitCast(got_one[c])));
+                    var exact: f64 = bias_value;
+                    for (0..k) |i| exact += @as(f64, @as(f32, @bitCast(@as(u32, x[r * k + i]) << 16))) * @as(f64, @as(f32, @bitCast(@as(u32, w[c * k + i]) << 16)));
+                    try std.testing.expectApproxEqAbs(exact, got_one[c], 1e-3 * @max(1, @abs(exact)));
                 }
             }
         }
@@ -183,6 +184,6 @@ test "BF16 rows projection at one row against cuBLASLt on decode shapes" {
 }
 
 fn runArm(module: *Module, blas: anytype, ctx: *Context, arm: usize, out: DeviceBuffer, x: DeviceBuffer, w: DeviceBuffer, workspace: DeviceBuffer, rows: usize, k: usize, n: usize) !void {
-    if (arm % 2 == 0) return module.project(ctx, out, x, w, null, rows, k, n, true);
+    if (arm % 2 == 0) return module.project(ctx, out, x, w, null, rows, k, n, true, n);
     try blas.matmulBf16WeightF32Out(ctx, out, x, w, workspace, rows, k, n);
 }
