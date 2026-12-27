@@ -746,6 +746,18 @@ def expected_cases(matrix):
     }
 
 
+def selected_cases(matrix, selection):
+    expected = expected_cases(matrix)
+    if selection is None:
+        return expected
+    requested = set(selection)
+    if not requested or len(requested) != len(selection):
+        raise ValueError("expected distinct, nonempty case selection")
+    if unknown := requested - expected:
+        raise ValueError(f"unknown cases for this focus: {sorted(unknown)}")
+    return requested
+
+
 CUTOVER_CASE = (
     "test_hosted_backup_signers.py::"
     "test_hosted_native_backup_round_trips_with_two_signatures[metadata]"
@@ -1497,8 +1509,10 @@ def managed_rotation_progress(receipts):
     return dict(group=group, recovered_prefix=prefix, voters=voters)
 
 
-def verify_results(path, matrix, *, require_volume=False):
-    expected = expected_cases(matrix)
+def verify_results(path, matrix, *, require_volume=False, selection=None):
+    # Keep the full focus when selecting cases. Several checks depend on
+    # the grant, backend and volume requirements of the original inventory.
+    expected = selected_cases(matrix, selection)
     archive_marker = "encrypted_archive_destination_remount"
     checkpoint_marker = "encrypted_checkpoint_volume"
     standby_marker = "encrypted_standby_verifier_remount"
@@ -1716,16 +1730,20 @@ def fingerprint(path):
     return pins[-1][1], digest_pinned(pins)
 
 
-def run_suite(directory, matrix, env):
-    selectors = [
-        f"{module}.py::{test}" for module, tests in matrix.items() for test in tests
-    ]
-    # Collect the entire fixture variant, including future operators.
-    # An unaccounted case must fail the exact evidence inventory.
-    for focus, backend in DERIVED_BACKENDS.items():
-        if matrix == FOCUSED[focus]:
-            selectors = [*(f"{module}.py" for module in matrix), "-k", backend]
-            break
+def run_suite(directory, matrix, env, *, selection=None):
+    if selection is not None:
+        # Only exact, enumerated pytest node IDs can reach the subprocess.
+        selectors = sorted(selected_cases(matrix, selection))
+    else:
+        selectors = [
+            f"{module}.py::{test}" for module, tests in matrix.items() for test in tests
+        ]
+        # Collect the entire fixture variant, including future operators.
+        # An unaccounted case must fail the exact evidence inventory.
+        for focus, backend in DERIVED_BACKENDS.items():
+            if matrix == FOCUSED[focus]:
+                selectors = [*(f"{module}.py" for module in matrix), "-k", backend]
+                break
     with tempfile.TemporaryDirectory() as tmp:
         report = Path(tmp) / "results.xml"
         subprocess.run(
@@ -1755,6 +1773,7 @@ def run_suite(directory, matrix, env):
             report,
             matrix,
             require_volume=env.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") == "1",
+            selection=selection,
         )
 
 
@@ -1829,6 +1848,7 @@ def qualify_focused(
     released_sha256=None,
     proxy=None,
     client_binary=None,
+    selection=None,
 ):
     matrix = FOCUSED[focus]
     # The snapshot host is linked into the test driver. No server CLI is run.
@@ -1914,11 +1934,21 @@ def qualify_focused(
             ANTFLY_RELEASED_RAFT_SHA256=released_sha256,
         )
     started = datetime.now(UTC)
-    cases, timings = run_suite(E2E, matrix, env)
-    scope = f"local-loopback/{focus}"
+    if selection is None:
+        cases, timings = run_suite(E2E, matrix, env)
+        scope = f"local-loopback/{focus}"
+    else:
+        cases, timings = run_suite(E2E, matrix, env, selection=selection)
+        scope = f"local-loopback/selected-cases/{focus}"
     if client_binary is not None:
         scope += "/separate-client"
     report = report_run(scope, tools, builds, started, cases, timings)
+    if selection is not None:
+        report["selection"] = {
+            "focus": focus,
+            "focus_case_count": len(expected_cases(matrix)),
+            "requested": sorted(selection),
+        }
     if focus in VOLUME_FOCUSES:
         report["volume_recovery"] = {
             "profile": volume_profile(),
@@ -1936,7 +1966,7 @@ def qualify_focused(
         elif focus == TENANT_VOLUME_FOCUS:
             observations = [
                 report[f"{source}_to_{target}_tenant_recovery"]
-                for source, target in TENANT_STORAGE_ROUTES.values()
+                for source, target in (TENANT_STORAGE_CASES[name] for name in cases)
             ]
             destination = sum(row["remounts"] for row in observations)
             archive = sum(row["archive_remounts"] for row in observations)
@@ -2018,6 +2048,17 @@ def main():
     parser.add_argument(
         "--focus", choices=sorted(FOCUSED), help="Run a scoped local check only"
     )
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument(
+        "--case",
+        action="append",
+        help="Repeat to run exact case IDs within --focus and produce a partial report",
+    )
+    selection.add_argument(
+        "--list-cases",
+        action="store_true",
+        help="List the case IDs for --focus without starting any services",
+    )
     parser.add_argument(
         "--client-binary",
         type=Path,
@@ -2040,6 +2081,11 @@ def main():
         help="Require strict KMS recovery and rotation through this native Python SDK library",
     )
     args = parser.parse_args()
+    if (args.case or args.list_cases) and not args.focus:
+        parser.error("--case and --list-cases require --focus")
+    if args.list_cases:
+        print(json.dumps(sorted(expected_cases(FOCUSED[args.focus])), indent=2))
+        return
     if args.client_binary is not None and args.focus != GO_TLS_FOCUS:
         parser.error("--client-binary requires --focus go-sdk-ingress")
     if args.binary is None:
@@ -2069,6 +2115,8 @@ def main():
                 parser.error("unexpected released writer for this focus")
             if args.client_binary is not None:
                 writer["client_binary"] = args.client_binary
+            if args.case is not None:
+                writer["selection"] = args.case
             report = qualify_focused(args.binary, args.focus, **writer)
         else:
             if not args.released or not args.released_sha256:

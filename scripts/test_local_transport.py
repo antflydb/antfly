@@ -22,6 +22,7 @@ import re
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
+from pathlib import Path
 
 import pytest
 
@@ -698,6 +699,107 @@ def tools(tmp_path, monkeypatch):
         tmp_path / "proxy",
         hashlib.sha256(b"released").hexdigest(),
     )
+
+
+@pytest.mark.parametrize(
+    "focus",
+    [
+        local.STANDBY_FOCUS,
+        local.MANAGED_SQL_FOCUS,
+        local.REPLICA_FOCUS,
+        local.TENANT_VOLUME_FOCUS,
+        "managed-encrypted-checkpoints",
+        *local.DERIVED_BACKENDS,
+    ],
+)
+def test_exact_rerun_keeps_original_evidence_and_scope(tools, monkeypatch, focus):
+    monkeypatch.setenv("ANTFLY_TENANT_SDK_PROBE", "probe")
+    all_cases = local.expected_cases(local.FOCUSED[focus])
+    selection = sorted(all_cases)[-1:]
+    if focus == "managed-encrypted-checkpoints":
+        selection = sorted(local.REPLACEMENT_CASES, reverse=True)
+    elif focus == local.REPLICA_FOCUS:
+        selection = sorted(local.MIXED_INDEX_CASES, reverse=True)[:2]
+    commands = []
+
+    def run(command, *, cwd, env, **kwargs):
+        assert cwd == local.E2E
+        commands.append(command)
+        junit = next(arg for arg in command if arg.startswith("--junitxml="))
+        assert command[command.index(junit) + 1 :] == sorted(selection)
+        assert "-k" not in command
+        volume = env.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") == "1"
+        assert volume == (focus in local.VOLUME_FOCUSES)
+        results(Path(junit.split("=", 1)[1]), selection, volume=volume)
+
+    monkeypatch.setattr(local.subprocess, "run", run)
+    report = local.qualify_focused(tools[0], focus, selection=selection)
+    assert len(commands) == 1
+    assert report["scope"] == "local-loopback/selected-cases/" + focus
+    assert report["selection"] == {
+        "focus": focus,
+        "focus_case_count": len(all_cases),
+        "requested": sorted(selection),
+    }
+    assert report["passed"] == sorted(selection)
+    if focus in local.VOLUME_FOCUSES:
+        assert report["volume_recovery"]["verified_cases"] == len(selection)
+    if focus == local.TENANT_VOLUME_FOCUS:
+        assert report["volume_recovery"]["verified_remounts"] == 3
+    elif focus == "managed-encrypted-checkpoints":
+        assert set(report["managed_checkpoint_replacement"]) == {"raft", "quepaxa"}
+    elif focus == local.REPLICA_FOCUS:
+        assert set(report["mixed_index_recovery"]) == set(selection)
+    elif focus == local.MANAGED_SQL_FOCUS:
+        assert set(report["managed_sql_grants"]) == set(selection)
+
+
+def test_selection_rejects_unknown_duplicate_and_empty_before_pytest(monkeypatch):
+    matrix = local.FOCUSED[local.STANDBY_FOCUS]
+    one = min(local.expected_cases(matrix))
+    foreign = min(local.expected_cases(local.FOCUSED[local.MANAGED_SQL_FOCUS]))
+    monkeypatch.setattr(
+        local.subprocess, "run", lambda *a, **kw: pytest.fail("unexpected subprocess")
+    )
+    for selection in ([], [one, one], [foreign], [one, "--collect-only"], [""]):
+        with pytest.raises(ValueError, match="distinct|unknown"):
+            local.run_suite(local.E2E, matrix, {}, selection=selection)
+
+
+def test_exact_rerun_requires_all_and_only_selected_evidence(tmp_path):
+    matrix = local.FOCUSED[local.MANAGED_SQL_FOCUS]
+    path = tmp_path / "results.xml"
+    names = sorted(local.expected_cases(matrix))
+    selection = names[:1]
+    results(path, names, volume=True)
+    with pytest.raises(ValueError, match="unexpected"):
+        local.verify_results(path, matrix, selection=selection)
+    suite = results(path, selection, volume=True)
+    with pytest.raises(ValueError, match="missing required tests"):
+        local.verify_results(path, matrix)
+    del suite[0].attrib["time"]
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="invalid managed SQL elapsed time"):
+        local.verify_results(path, matrix, selection=selection)
+
+
+def test_case_inventory_cli_does_not_require_binaries(monkeypatch, capsys):
+    focus = local.REPLICA_FOCUS
+    args = ["local_transport", "--focus", focus, "--list-cases"]
+    monkeypatch.setattr(sys, "argv", args)
+    local.main()
+    assert json.loads(capsys.readouterr().out) == sorted(
+        local.expected_cases(local.FOCUSED[focus])
+    )
+    for argv in (
+        args + ["--case", "case"],
+        ["local_transport", "--case", "case"],
+        ["local_transport", "--list-cases"],
+    ):
+        monkeypatch.setattr(sys, "argv", argv)
+        with pytest.raises(SystemExit) as error:
+            local.main()
+        assert error.value.code == 2
 
 
 def test_isolated_projects_and_local_identities(tools, monkeypatch):
