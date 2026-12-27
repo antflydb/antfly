@@ -1132,6 +1132,61 @@ def test_leann_inventory_requires_each_repair_graph(tmp_path, replicated):
 
 
 @pytest.mark.parametrize("replicated", [False, True])
+@pytest.mark.parametrize("frozen", [False, True])
+def test_split_graph_reconciliation_pins_each_staged_primary(
+    tmp_path, replicated, frozen
+):
+    from recovery.encrypted_indexes import verify_leann_inventory
+    from recovery.index_controls import secondary_members
+
+    group = tmp_path.resolve() / "group-12"
+    live = group / ("table-db" + (".frozen-import-" + "ac" * 32 if frozen else ""))
+    staged = live.with_name(live.name + ".restore-stage-1-a")
+    name = "leann.replica" if replicated else "leann.store"
+    # Split shadows inherit the enclosing primary. Even a byte-identical
+    # copy of the selected graph cannot stand in for the staged generation.
+    roots = {live, staged}
+    for root in roots:
+        (root / "change_journal").mkdir(parents=True)
+        (root / "change_journal/directory.key").write_bytes(b"journal")
+        (root / "directory.key").write_bytes(str(root).encode())
+        for path in (root, root / ".shadow-128"):
+            index = path / "indexes/profiles"
+            index.mkdir(parents=True)
+            (index / name).write_bytes(b"protected graph")
+
+    generations = retention.directory_envelope_members(group)[2]
+    graphs = {}
+    for owner, path, identity in secondary_members(generations, roots):
+        assert owner in roots and path.is_relative_to(owner)
+        assert identity["kind"] == "leann_graph"
+        assert identity["artifact_id"] == int(replicated)
+        graphs[path] = dict(
+            identity, path=str(path), envelope=str(owner / "directory.key")
+        )
+    assert len(graphs) == 4
+    parents = _bind_index_owners(graphs.values())
+
+    def check():
+        verify_leann_inventory(
+            roots, [*parents, *graphs.values()], "profiles", replicated=replicated
+        )
+
+    check()
+    path = staged / ".shadow-128/indexes/profiles" / name
+    original = graphs.pop(path)
+    with pytest.raises(ValueError, match="missing LEANN graph in inventory"):
+        check()
+    graphs[path] = dict(graphs[live / path.relative_to(staged)], path=str(path))
+    with pytest.raises(ValueError, match="unexpected LEANN graph or envelope"):
+        check()
+    graphs[path] = original
+    (staged / "directory.key").write_bytes(b"new generation")
+    with pytest.raises(ValueError, match="stale LEANN envelope"):
+        check()
+
+
+@pytest.mark.parametrize("replicated", [False, True])
 def test_leann_inventory_requires_frozen_owner(tmp_path, replicated):
     from recovery.encrypted_indexes import verify_leann_inventory
 
