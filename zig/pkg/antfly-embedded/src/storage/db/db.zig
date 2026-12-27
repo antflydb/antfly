@@ -23000,7 +23000,12 @@ pub const DB = struct {
     // still take the verify-only path and cannot build a replacement index.
     fn replicaRepairSourcesComplete(self: *DB, alloc: Allocator, intent: index_repair_state.IndexRepairIntent) !bool {
         switch (intent.kind) {
-            .full_text, .graph => if (intent.trigger != .catalog_admission) return false,
+            .full_text => if (intent.trigger != .catalog_admission) return false,
+            // A replica can discover missing source coverage during replay
+            // before the ordered graph publications arrive. Once complete,
+            // those publications are the same proof as for a new index.
+            // Only initial builds of the matching generation qualify below.
+            .graph => if (intent.trigger != .catalog_admission and intent.trigger != .replay_artifact_unavailable) return false,
             .dense_vector, .sparse_vector => {
                 if (intent.source_replay_state != .pending) return false;
                 if (intent.trigger != .catalog_admission and intent.trigger != .replay_artifact_unavailable) return false;
@@ -105173,6 +105178,11 @@ test "ordered artifact inventory replica cannot substitute local vector counters
 }
 
 test "db query repair gate projects inline graph sources only after ordered activation and enrollment" {
+    try expectReplicaGraphSources(.catalog_admission);
+    try expectReplicaGraphSources(.replay_artifact_unavailable);
+}
+
+fn expectReplicaGraphSources(trigger: index_repair_state.Trigger) !void {
     const alloc = std.testing.allocator;
     var directory = try TestDirectory.init("graph-follower");
     defer directory.cleanup();
@@ -105197,17 +105207,19 @@ test "db query repair gate projects inline graph sources only after ordered acti
         ,
     });
     const cfg = db.core.index_manager.get("knowledge") orelse return error.TestUnexpectedResult;
-    const id = try db.createGenerationRepairIntentAtTarget(alloc, cfg.*, .catalog_admission, 0, 0, null, null, .pending, .initial_build);
+    const id = try db.createGenerationRepairIntentAtTarget(alloc, cfg.*, trigger, 0, 0, null, null, .pending, .initial_build);
     var owner: u8 = 0;
-    const result = try db.advanceIndexRepairIntent(alloc, id, .{
+    const options: types.ArtifactRepairRunOptions = .{
         .replica_local_only = true,
         .owner_epoch = 3,
         .activation_check = .{ .ptr = &owner, .is_current_owner = struct {
-            fn current(_: *anyopaque) !bool {
-                return true;
+            fn current(ptr: *anyopaque) !bool {
+                const active: *u8 = @ptrCast(ptr);
+                return active.* == 0;
             }
         }.current },
-    });
+    };
+    const result = try db.advanceIndexRepairIntent(alloc, id, options);
     try std.testing.expect(result.deferred and !result.repaired);
     var entry = try db.loadIndexRepairEntryById(alloc, id);
     defer entry.deinit(alloc);
@@ -105260,6 +105272,22 @@ test "db query repair gate projects inline graph sources only after ordered acti
         _ = try readiness.advance(alloc, db.core.store, db.root_incarnation, plan.plan());
     }
     try std.testing.expect(try db.replicaRepairSourcesComplete(alloc, entry.intent));
+    var invalid = entry.intent;
+    invalid.work_class = .repair;
+    try std.testing.expect(!try db.replicaRepairSourcesComplete(alloc, invalid));
+    invalid = entry.intent;
+    invalid.config_hash ^= 1;
+    try std.testing.expect(!try db.replicaRepairSourcesComplete(alloc, invalid));
+    owner = 1;
+    const fenced = try db.advanceIndexRepairIntent(alloc, id, options);
+    try std.testing.expect(fenced.deferred and !fenced.attempted);
+    owner = 0;
+    const advanced = try db.advanceIndexRepairIntent(alloc, id, options);
+    try std.testing.expect(advanced.checkpoint_advanced and advanced.deferred);
+    var complete = try db.loadIndexRepairEntryById(alloc, id);
+    defer complete.deinit(alloc);
+    try std.testing.expectEqual(index_repair_state.SourceReplayState.complete, complete.intent.source_replay_state);
+    try std.testing.expectEqual(@as(u64, 0), complete.intent.source_replay_reprocessed);
     // New source debt must fence the next quantum even if the catalog
     // generation and authority have not changed.
     {
@@ -105268,7 +105296,9 @@ test "db query repair gate projects inline graph sources only after ordered acti
         try readiness.mark(alloc, &txn, active, "unsettled");
         try txn.commit();
     }
-    try std.testing.expect(!try db.replicaRepairSourcesComplete(alloc, entry.intent));
+    try std.testing.expect(!try db.replicaRepairSourcesComplete(alloc, complete.intent));
+    const deferred = try db.advanceIndexRepairIntent(alloc, id, options);
+    try std.testing.expect(deferred.deferred and !deferred.attempted);
 }
 
 test "db query repair gate rejects a resident graph awaiting validation" {
