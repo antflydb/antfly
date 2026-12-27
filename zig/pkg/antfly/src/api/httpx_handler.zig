@@ -13903,42 +13903,8 @@ pub const AntflyApiHandler = struct {
             break;
         }
         defer drop_result.deinit(alloc);
-        var repair_required = false;
-        // A forwarded metadata commit can return before this API node applies
-        // the absence locally. Observe it before destructive ownership checks
-        // so a healthy drop does not manufacture repair debt from a stale
-        // follower projection. Metadata is already committed, so every wait
-        // failure is reported as convergence debt rather than a replayable DDL
-        // failure.
-        self.api_server.waitForTableVisibility(decoded_table_name, .absent) catch |err| {
-            repair_required = true;
-            std.log.warn(
-                "public drop table committed before local absence became observable table={s} err={s}",
-                .{ decoded_table_name, @errorName(err) },
-            );
-        };
-        if (self.api_server.table_writes) |write_source| {
-            _ = write_source.dropTable(alloc, decoded_table_name, drop_result.cleanupContract()) catch |err| switch (err) {
-                error.TableNotFound => null,
-                error.DropCleanupIntentNotDurable => {
-                    std.log.err("public drop table committed but cleanup intent was not durable table={s}", .{decoded_table_name});
-                    // The metadata drop committed, so never invite an
-                    // automatic DDL replay with a generic failure status.
-                    return committedMutationOutcomeResponse(ctx, .repair_unavailable);
-                },
-                else => {
-                    // Metadata is already committed and dropTable persisted
-                    // the exact cleanup contract before local mutation. The
-                    // recovery worker owns idempotent completion, so surface
-                    // repair debt without inviting a replay of the DDL.
-                    repair_required = true;
-                    std.log.warn("public drop table committed with local cleanup repair required table={s} err={s}", .{ decoded_table_name, @errorName(err) });
-                },
-            };
-        }
-        if (repair_required) {
-            return committedMutationOutcomeResponse(ctx, .repair_required);
-        }
+        if (@import("catalog_observation.zig").afterDrop(self.api_server, alloc, decoded_table_name, drop_result.cleanupContract(), operationContext(ctx, authenticated_identity))) |outcome|
+            return committedMutationOutcomeResponse(ctx, outcome);
         _ = ctx.status(204);
         return ctx.text("");
     }

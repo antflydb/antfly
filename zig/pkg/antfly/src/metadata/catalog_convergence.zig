@@ -154,19 +154,32 @@ pub const ExtensionProjection = struct {
 
 pub const Demand = union(enum) {
     lifecycle: TableLifecycleExpectation,
+    /// A committed drop retires an identity. The name may already be in use
+    /// again by the time a gateway observes the committed projection.
+    retired_table: u64,
     projection: TableProjectionExpectation,
     committed_schema: CommittedSchema,
     extension: ExtensionProjection,
     write_quorum,
 
     pub fn matches(self: Demand, a: std.mem.Allocator, snapshot: *const metadata_api.AdminSnapshot, name: []const u8, scope: enum { local, routed }) !bool {
-        const record = if (self != .extension) findProjectedTableByName(snapshot.tables, name) else null;
+        const record = switch (self) {
+            .retired_table, .extension => null,
+            else => findProjectedTableByName(snapshot.tables, name),
+        };
         switch (self) {
             .lifecycle => |expected| {
                 if (expected == .absent) return record == null;
                 const table = record orelse return false;
                 if (table.storage.engine == .object) return true;
                 return readiness.projected(a, snapshot, table.table_id, if (scope == .routed) .routed else .local);
+            },
+            .retired_table => |id| {
+                // Observing retirement never authorizes deleting a group.
+                // Storage separately checks its current linearizable owner.
+                if (id == 0) return error.InvalidTableId;
+                for (snapshot.tables) |table| if (table.table_id == id) return false;
+                return true;
             },
             .extension => |expected| return expected.matches(snapshot.installed_extensions, snapshot.extension_packages, snapshot.extension_members),
             .projection => |expected| return expected.matches(record orelse return false),
@@ -355,6 +368,31 @@ test "catalog convergence respects the first fence and one deadline" {
     driver = .{ .fail_first = true };
     try std.testing.expectError(error.NotLeader, wait(&driver, "docs", .{ .lifecycle = .absent }, .{}));
     try std.testing.expectEqual(@as(u32, 1), driver.reads);
+}
+
+test "catalog convergence observes the dropped identity through name reuse" {
+    var tables = [_]metadata_table_manager.TableRecord{.{ .table_id = 7, .name = "docs" }};
+    var snapshot = metadata_api.AdminSnapshot{
+        .status = .{ .metadata_group_id = 1, .metadata_epoch = 1, .metrics = .{} },
+        .tables = &tables,
+        .ranges = &.{},
+        .stores = &.{},
+        .placement_intents = &.{},
+        .split_transitions = &.{},
+        .merge_transitions = &.{},
+    };
+    const demand: Demand = .{ .retired_table = 7 };
+    const by_name: Demand = .{ .lifecycle = .absent };
+    inline for (.{ .local, .routed }) |scope| {
+        tables[0].table_id = 7;
+        snapshot.tables = &tables;
+        try std.testing.expect(!try demand.matches(std.testing.allocator, &snapshot, "docs", scope));
+        tables[0].table_id = 8;
+        try std.testing.expect(try demand.matches(std.testing.allocator, &snapshot, "docs", scope));
+        try std.testing.expect(!try by_name.matches(std.testing.allocator, &snapshot, "docs", scope));
+        snapshot.tables = &.{};
+        try std.testing.expect(try demand.matches(std.testing.allocator, &snapshot, "docs", scope));
+    }
 }
 
 test "catalog convergence blocks restoring ranges locally and at the gateway" {

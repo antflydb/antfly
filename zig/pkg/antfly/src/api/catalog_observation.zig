@@ -83,6 +83,41 @@ fn observeCreate(server: *Server, request: convergence.Request, local: Server.Co
     return observeProjection(server, request, 10 * std.time.ns_per_s);
 }
 
+/// A caller losing its observation budget cannot revoke a committed drop.
+/// Always offer the exact retirement receipt to storage, even on cancellation.
+/// The storage owner journals the intent before checking group ownership.
+pub fn afterDrop(
+    server: *Server,
+    alloc: std.mem.Allocator,
+    name: []const u8,
+    contract: @import("../metadata/topology_protocol.zig").DropCleanupContract,
+    context: operation.RequestContext,
+) ?Outcome {
+    const demand: convergence.Demand = if (contract.table_id != 0)
+        .{ .retired_table = contract.table_id }
+    else
+        .{ .lifecycle = .absent };
+    var outcome: ?Outcome = null;
+    wait(server, .{ .name = name, .demand = demand, .context = context }) catch |err| {
+        std.log.warn("drop committed before retirement became visible table={s} id={d} err={s}", .{ name, contract.table_id, @errorName(err) });
+        outcome = .repair_required;
+    };
+    if (server.table_writes) |writes| {
+        _ = writes.dropTable(alloc, name, contract) catch |err| switch (err) {
+            error.TableNotFound => null,
+            error.DropCleanupIntentNotDurable => {
+                std.log.err("drop committed without durable cleanup intent table={s} id={d}", .{ name, contract.table_id });
+                return .repair_unavailable;
+            },
+            else => {
+                std.log.warn("drop committed with pending cleanup table={s} id={d} err={s}", .{ name, contract.table_id, @errorName(err) });
+                return .repair_required;
+            },
+        };
+    }
+    return outcome;
+}
+
 pub fn wait(server: *Server, request: convergence.Request) !void {
     if (try server.source.waitCatalog(request)) return;
     return observeProjection(server, request, if (request.demand == .projection or request.demand == .extension) 10 * std.time.ns_per_s else 30 * std.time.ns_per_s);

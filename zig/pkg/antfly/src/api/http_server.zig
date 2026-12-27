@@ -29141,47 +29141,8 @@ pub const ApiHttpServer = struct {
                 return err,
         };
         defer drop_result.deinit(self.alloc);
-        var repair_required = false;
-        // The metadata commit can complete on a remote leader before this
-        // node applies the resulting catalog projection. Prefer observing the
-        // absence before consulting catalog ownership for destructive cleanup;
-        // the cleanup path still persists and retains repair debt if the wait
-        // times out or ownership remains inconclusive.
-        self.waitForTableVisibility(table_name, .absent) catch |err| {
-            repair_required = true;
-            std.log.warn(
-                "MCP drop table committed before local absence became observable table={s} err={s}",
-                .{ table_name, @errorName(err) },
-            );
-        };
-        if (self.table_writes) |writes| {
-            _ = writes.dropTable(self.alloc, table_name, drop_result.cleanupContract()) catch |err| switch (err) {
-                error.TableNotFound => null,
-                error.DropCleanupIntentNotDurable => {
-                    std.log.err("MCP drop table committed but cleanup intent was not durable table={s}", .{table_name});
-                    const body = try std.json.Stringify.valueAlloc(
-                        self.alloc,
-                        .{ .status = "committed_repair_unavailable" },
-                        .{},
-                    );
-                    // The metadata mutation committed; surface operator debt
-                    // without reporting a replay-safe request failure.
-                    return contextual_operations.jsonWithStatus(202, body, false);
-                },
-                else => {
-                    repair_required = true;
-                    std.log.warn("MCP drop table committed with local cleanup repair required table={s} err={s}", .{ table_name, @errorName(err) });
-                },
-            };
-        }
-        if (repair_required) {
-            const body = try std.json.Stringify.valueAlloc(
-                self.alloc,
-                .{ .status = "committed_repair_required" },
-                .{},
-            );
-            return contextual_operations.jsonWithStatus(202, body, false);
-        }
+        if (catalog_observation.afterDrop(self, self.alloc, table_name, drop_result.cleanupContract(), .{})) |outcome|
+            return contextualCommittedMutationResponse(self.alloc, outcome);
         return try contextual_operations.textAlloc(self.alloc, 204, "");
     }
 
@@ -60956,10 +60917,10 @@ test "api http server drop table observes metadata absence before local cleanup"
 
         fn waitCatalog(ptr: *anyopaque, input: CatalogWait) !void {
             const table_name = input.name;
-            const expected = input.demand.lifecycle;
+            const retired = input.demand.retired_table;
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try std.testing.expectEqualStrings("docs", table_name);
-            try std.testing.expectEqual(TableVisibility.absent, expected);
+            try std.testing.expectEqual(@as(u64, 1), retired);
             _ = self.lifecycle_wait_calls.fetchAdd(1, .monotonic);
         }
     };
@@ -60968,7 +60929,8 @@ test "api http server drop table observes metadata absence before local cleanup"
         lifecycle_wait_calls: *std.atomic.Value(u32),
         expected_lifecycle_wait_calls: u32 = 1,
         observed_group_id: ?u64 = null,
-        fail_cleanup: bool = false,
+        cleanup_error: ?anyerror = null,
+        cleanup_calls: usize = 0,
 
         fn source(self: *@This()) table_writes.TableWriteSource {
             return .{
@@ -60997,8 +60959,11 @@ test "api http server drop table observes metadata absence before local cleanup"
                 self.expected_lifecycle_wait_calls,
                 self.lifecycle_wait_calls.load(.monotonic),
             );
+            try std.testing.expectEqual(@as(u64, 1), contract.table_id);
+            try std.testing.expectEqual(@as(u64, 4), contract.expected_transition_generation);
             self.observed_group_id = contract.group_ids[0];
-            if (self.fail_cleanup) return error.InjectedCleanupFailure;
+            self.cleanup_calls += 1;
+            if (self.cleanup_error) |err| return err;
         }
     };
 
@@ -61017,7 +60982,7 @@ test "api http server drop table observes metadata absence before local cleanup"
     try std.testing.expectEqual(@as(?u64, 10), writes.observed_group_id);
 
     source.created = true;
-    writes.fail_cleanup = true;
+    writes.cleanup_error = error.InjectedCleanupFailure;
     writes.expected_lifecycle_wait_calls = 2;
     var repair_response = try executeHttpxTestRequest(&server, .{
         .method = .DELETE,
@@ -61027,6 +60992,30 @@ test "api http server drop table observes metadata absence before local cleanup"
     try std.testing.expectEqual(@as(u16, 202), repair_response.status);
     try std.testing.expect(std.mem.indexOf(u8, repair_response.body, "committed_repair_required") != null);
     try std.testing.expectEqual(@as(u32, 2), source.lifecycle_wait_calls.load(.monotonic));
+
+    source.created = true;
+    writes.expected_lifecycle_wait_calls = 3;
+    var mcp_response = try server.executeMcpDropTable("docs");
+    defer mcp_response.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 202), mcp_response.status);
+    try std.testing.expectEqualStrings(repair_response.body, mcp_response.body);
+    try std.testing.expectEqual(@as(usize, 1), mcp_response.headers.len);
+    try std.testing.expectEqualStrings(metadata_http_routes.Routes.raft_mutation_outcome_header, mcp_response.headers[0].name);
+    try std.testing.expectEqualStrings(CommittedMutationOutcome.repair_required.headerValue(), mcp_response.headers[0].value);
+
+    // A disconnected caller still owes storage the exact cleanup contract.
+    // Never retry the DDL or start another metadata observation.
+    const Disconnected = struct {
+        fn canceled(_: *const anyopaque) bool {
+            return true;
+        }
+    };
+    const context: api_operation.RequestContext = .{ .cancellation = .{ .ptr = &source, .is_cancelled_fn = Disconnected.canceled } };
+    writes.cleanup_error = null;
+    const contract: table_writes.DropCleanupContract = .{ .table_id = 1, .expected_transition_generation = 4, .group_ids = &.{10} };
+    try std.testing.expectEqual(CommittedMutationOutcome.repair_required, catalog_observation.afterDrop(&server, alloc, "docs", contract, context).?);
+    try std.testing.expectEqual(@as(u32, 3), source.lifecycle_wait_calls.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 4), writes.cleanup_calls);
 }
 
 test "api http server get missing index returns 404 without runtime status lookup" {

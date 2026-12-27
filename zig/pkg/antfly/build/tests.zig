@@ -5241,6 +5241,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "catalog watch recognizes the three extension projections",
             "catalog convergence respects the first fence",
             "catalog convergence blocks restoring ranges",
+            "catalog convergence observes the dropped identity",
             "catalog convergence recovers transient reads",
             "catalog convergence observes progress during the read",
             "api http server dispatches extension lifecycle mutations",
