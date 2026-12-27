@@ -4423,8 +4423,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     if (self.apply_guard) |*guard| guard.unlock();
                     self.apply_guard = null;
                 }
+                @import("write_stall_trace.zig").sourcePhase("inline_algebraic_stage");
                 try self.entry.index.applyBatchWithOptionsView(view, self.batch, self.options);
                 _ = try apply_state.contributeProgressTxn(view, self.progress);
+                @import("write_stall_trace.zig").sourcePhase("inline_algebraic_staged");
             }
 
             /// `commit_participant.Participant.stage` runs before the

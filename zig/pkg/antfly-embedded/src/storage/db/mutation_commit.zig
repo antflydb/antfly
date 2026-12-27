@@ -4748,7 +4748,13 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer for (inline_algebraic_publications[0..inline_algebraic_publication_count]) |maybe_prepared| {
                 if (maybe_prepared) |prepared| prepared.abort();
             };
-            if (append_derived_replay and effective_req.sync_level == .full_index and
+            // A replicated row has a separate post-apply visibility barrier.
+            // Never charge a caught-up worker's next aggregation to that
+            // row's primary transaction. Keep the journal hint and the
+            // full_index target, just as for a worker with pending replay.
+            // Without workers the normal inline path is still required.
+            const replay_ordered_aggregates = opts.timeline_clock != null and !opts.wait_for_sync_level and inline_executor_has_workers;
+            if (!replay_ordered_aggregates and append_derived_replay and effective_req.sync_level == .full_index and
                 opts.transaction_resolution == null and materialized_derived_batch != null)
             {
                 for (sync_targets.all_indexes) |target_name| {

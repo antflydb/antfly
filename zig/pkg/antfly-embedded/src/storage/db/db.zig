@@ -208961,6 +208961,81 @@ test "highlight deferred unit expansion keeps private parent out of evidence" {
     try std.testing.expectEqualStrings("alpha bird", chunks[0].highlights[0].fragments[0].text);
 }
 
+test "time series pinned pending ordered rows preserve replay until the full index barrier" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("ordered-temporal-apply");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{
+        .ttl_cleanup = .{ .enabled = false },
+        .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
+    });
+    defer db.close();
+    const name = "hours";
+    try db.addIndex(.{ .name = name, .kind = .algebraic, .config_json =
+        \\{"version":1,"table":"docs","time_fields":[{"name":"ts","path":"ts","type":"timestamp"}],"materializations":[{"name":"rows","op":"count","time":"ts","bucket":"hour"}]}
+    });
+    const early = "{\"ts\":\"2026-11-06T12:01:00Z\"}";
+    const late = "{\"ts\":\"2026-11-06T13:02:00Z\"}";
+    const owner = apply_receipts.visibility.Owner{ .lineage = @splat(1), .incarnation = db.statementBinding().domain().? };
+    const active = db.core.byteRange();
+    const bounds = @import("../statement_read_fence.zig").RankedRead.rangeDigest(active.start, active.end);
+    _ = try db.applyOrderedTimelineBaseline(.{ .owner = owner, .term = 1, .index = 1, .predecessor = 0 }, @import("../statement_timeline.zig").Time.tick(1), bounds);
+    try db.applyOrderedTimelineMutation(.{ .timestamp_ns = 2, .writes = &.{.{ .key = "seed", .value = early }}, .sync_level = .full_index }, .{ .term = 1, .index = 2 }, .{ .lineage = owner.lineage, .physical = 2 }, false);
+    try db.waitForCurrentSyncLevel(.full_index);
+    const before = db.core.nextDerivedSequence();
+    try std.testing.expect(before != 0);
+    const receipt = types.OrderedApplyReceipt{ .term = 1, .index = 3 };
+    {
+        try std.testing.expect(try db.executor.pauseWorker(name));
+        defer db.executor.resumeWorker(name);
+        try std.testing.expectEqual(before, db.executor.appliedSequence(name).?);
+        // Apply, lose the acknowledgement, and deliver the same entry
+        // again while replay cannot advance. Both must return without
+        // staging the materialization or emitting a second replay record.
+        for (0..2) |_| try db.applyOrderedTimelineMutationWithAdmission(.{
+            .timestamp_ns = 3,
+            .writes = &.{ .{ .key = "next", .value = late }, .{ .key = "other", .value = early } },
+            .sync_level = .full_index,
+        }, receipt, .{ .lineage = owner.lineage, .physical = 3 }, false, true);
+        try std.testing.expect(try db.orderedMutationAlreadyApplied(receipt));
+        const k = try internal_keys.documentKeyAlloc(a, "next");
+        defer a.free(k);
+        var primary = try db.core.store.beginReadTxn();
+        defer primary.abort();
+        try std.testing.expectEqualStrings(late, try primary.get(k));
+        try std.testing.expectEqual(before + 1, db.core.nextDerivedSequence());
+        try std.testing.expectEqual(before, db.executor.appliedSequence(name).?);
+        const checkpoint = try apply_state.loadProjectionCheckpoint(a, db.core.store, name);
+        try std.testing.expectEqual(before, checkpoint.applied_sequence);
+        const entries = try replay_stream_mod.iterateFrom(a, db.core.store, before + 1);
+        defer {
+            for (entries) |*entry| entry.deinit(a);
+            a.free(entries);
+        }
+        try std.testing.expectEqual(1, entries.len);
+        var pending = try change_journal_mod.decodeRecord(a, entries[0].payload);
+        defer pending.deinit();
+        try std.testing.expectEqual(before + 1, pending.record.sequence);
+        try std.testing.expect(journalRecordHasHint(pending.record, .algebraic));
+    }
+    try db.waitForCurrentSyncLevel(.full_index);
+    try std.testing.expectEqual(before + 1, db.executor.appliedSequence(name).?);
+    const published = try apply_state.loadProjectionCheckpoint(a, db.core.store, name);
+    try std.testing.expectEqual(before + 1, published.applied_sequence);
+    const index = db.core.index_manager.algebraicIndex(name).?.index;
+    var txn = try db.core.store.beginReadTxn();
+    defer txn.abort();
+    var budget = algebraic_mod.index.TemporalScanBudget{};
+    const rows = (try index.scanMaterializedExpressionRowsBudgetedTxn(&txn, &.{"rows"}, &budget)).?;
+    defer {
+        for (rows) |*row| row.deinit(index.alloc);
+        index.alloc.free(rows);
+    }
+    try std.testing.expectEqual(2, rows.len);
+    try std.testing.expectEqualStrings("2", rows[0].values[0].?);
+    try std.testing.expectEqualStrings("1", rows[1].values[0].?);
+}
+
 test "time series inline algebraic commit cannot skip a paused worker's pending hour" {
     const a = std.testing.allocator;
     var tmp = try TestDirectory.init("inline-temporal-gap");
