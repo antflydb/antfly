@@ -432,6 +432,12 @@ pub const Stats = struct {
     /// Of `rewrite_ns`, resolving resident slots (`Match.linearSlot`).
     slot_ns: u64 = 0,
     submit_ns: u64 = 0,
+    /// Recording deferred calls (signature, guide check, operand copies),
+    /// running nodes (backend calls included), and freeing their tensors
+    /// on the wrapped backend.
+    record_ns: u64 = 0,
+    exec_ns: u64 = 0,
+    free_ns: u64 = 0,
 };
 
 /// What a backend adds to the generic call-by-call replay. A CUDA graph
@@ -2161,7 +2167,10 @@ pub const PlanCompute = struct {
         defer running_op = null;
         if (!self.options.profile) return node.exec(self, node);
         const start = monotonicNs();
-        defer self.noteProfile(node.op, start);
+        defer {
+            self.noteProfile(node.op, start);
+            self.stats.exec_ns += monotonicNs() -| start;
+        }
         return node.exec(self, node);
     }
 
@@ -2470,7 +2479,11 @@ pub const PlanCompute = struct {
     fn release(self: *PlanCompute, handle: *Handle, early: bool) void {
         if (handle.magic != handle_magic or handle.persistent) return;
         if (handle.inner) |tensor| {
-            if (!handle.external) self.inner.vtable.freeTensor(self.inner.ptr, tensor);
+            if (!handle.external) {
+                const free_start = if (self.options.profile) monotonicNs() else 0;
+                self.inner.vtable.freeTensor(self.inner.ptr, tensor);
+                if (self.options.profile) self.stats.free_ns += monotonicNs() -| free_start;
+            }
             if (self.guide == null) self.lifetimes.released(self.allocator, handle.id) catch {};
             if (early) self.stats.early_frees += 1;
         }
@@ -3624,6 +3637,10 @@ fn Wrapper(comptime op: Op) type {
         }
 
         fn lazy(self: *PlanCompute, args: *const Args) R {
+            const record_start = if (self.options.profile) monotonicNs() else 0;
+            defer if (self.options.profile) {
+                self.stats.record_ns += monotonicNs() -| record_start;
+            };
             if (self.deferred_error) |err| {
                 self.deferred_error = null;
                 return err;
