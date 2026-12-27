@@ -70,5 +70,11 @@ esac
 for i in $(seq 900); do curl -s -o /dev/null -f "$url$ready" && break; kill -0 "$pid" 2>/dev/null || { echo SERVER_DIED; exit 1; }; sleep 2; done
 python3 "$here/image_bench.py" "$cases" "$WORK/img-$cmd-$tag.json" "$reps" "$cmd=$cmd=$url=$model=$pid"
 # Our server forks the worker that owns the device memory: stop the whole tree.
-if [ -n "$SETSID" ]; then kill -- "-$(ps -o sid= -p "$pid" | tr -d ' ')" 2>/dev/null; else pkill -P "$pid"; kill "$pid"; fi
+# vLLM can outlive SIGTERM (and keep the caller's GPU lock open): escalate.
+sid=$(ps -o sid= -p "$pid" | tr -d ' ')
+if [ -n "$SETSID" ] && [ -n "$sid" ]; then kill -- "-$sid" 2>/dev/null; else pkill -P "$pid"; kill "$pid"; fi
+for i in $(seq 30); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+if kill -0 "$pid" 2>/dev/null; then
+  if [ -n "$SETSID" ] && [ -n "$sid" ]; then kill -9 -- "-$sid" 2>/dev/null; else pkill -9 -P "$pid"; kill -9 "$pid"; fi
+fi
 sleep 5
