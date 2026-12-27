@@ -32059,12 +32059,26 @@ fn bf16LinearOp(ctx: *anyopaque, request: *const ops.Bf16LinearRequest) anyerror
     const workspace = cublasLtWorkspace(self);
     const input = tensorFromCt(request.input).buffer;
     const weight = tensorFromCt(request.weight).buffer;
-    if (request.f32_output) {
-        try blas.matmulBf16WeightF32Out(&self.ctx, output.buffer, input, weight, workspace, request.rows, request.in_width, request.out_width);
-        if (request.softcap > 0) try self.residual_mix.softcap(&self.ctx, output.buffer, request.rows * request.out_width, request.softcap);
-    } else {
-        try blas.matmulBf16WeightBf16Out(&self.ctx, output.buffer, input, weight, workspace, request.rows, request.in_width, request.out_width);
+    // A few rows project one at a time under
+    // `ANTFLY_CUDA_BF16_LINEAR_ROW_INVARIANT=1`: cuBLASLt picks other
+    // reductions for other row counts, so each row's outputs then equal a
+    // one-row projection's bit for bit (speculative verification).
+    const row_invariant = request.rows > 1 and request.rows <= 8 and platform.env.getenvBool("ANTFLY_CUDA_BF16_LINEAR_ROW_INVARIANT");
+    const out_size: usize = if (request.f32_output) 4 else 2;
+    const passes: usize = if (row_invariant) request.rows else 1;
+    for (0..passes) |row| {
+        const rows: usize = if (row_invariant) 1 else request.rows;
+        const in_bytes = rows * request.in_width * 2;
+        const out_bytes = rows * request.out_width * out_size;
+        const input_rows = if (row_invariant) try input.borrowRange(row * in_bytes, in_bytes) else input;
+        const output_rows = if (row_invariant) try output.buffer.borrowRange(row * out_bytes, out_bytes) else output.buffer;
+        if (request.f32_output) {
+            try blas.matmulBf16WeightF32Out(&self.ctx, output_rows, input_rows, weight, workspace, rows, request.in_width, request.out_width);
+        } else {
+            try blas.matmulBf16WeightBf16Out(&self.ctx, output_rows, input_rows, weight, workspace, rows, request.in_width, request.out_width);
+        }
     }
+    if (request.f32_output and request.softcap > 0) try self.residual_mix.softcap(&self.ctx, output.buffer, request.rows * request.out_width, request.softcap);
     const result = output.intoTensor();
     if (!request.f32_output) tensorFromCt(result).dtype = .bf16;
     return result;
