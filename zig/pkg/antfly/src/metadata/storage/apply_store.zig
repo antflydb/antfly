@@ -51227,6 +51227,7 @@ pub const ApplyStore = struct {
             }) |raw| try self.removeResolverDependenciesTxn(a, txn, group_id, try decodeTableRecord(a, raw));
             try self.retireResolverNamespaceDependenciesTxn(a, txn, group_id, table_id);
             try txn.delete(try resolverRejectionKey(a, group_id, table_id));
+            try txn.delete(try scanAdmissionKey(a, group_id, table_id));
         }
         const existing_table_name = try self.lookupTableNameTxn(txn, group_id, table_id);
         defer if (existing_table_name) |name| self.alloc.free(name);
@@ -55314,8 +55315,12 @@ pub const ApplyStore = struct {
         };
         const current = try decodeTableRecord(self.alloc, encoded);
         defer metadata_table_manager.freeTable(self.alloc, current);
+        // Classify the submitted change against its own preimage. Worker
+        // progress may already have advanced the current table in another
+        // slot. A rejected scan still needs its own term/index/digest proof.
+        const privacy_change = try metadata_table_manager.privacyChange(self.alloc, expected, replacement);
         if (!metadata_table_manager.tableDefinitionsEqual(current, expected)) {
-            if (!try metadata_table_manager.privacyProgressOnly(self.alloc, expected, replacement))
+            if (privacy_change != .progress)
                 try self.recordTableDefinitionRejectionTxn(txn, group_id, expected, replacement);
             return false;
         }
@@ -55360,27 +55365,38 @@ pub const ApplyStore = struct {
             return false;
         }
         if (!try privacyKeysReady(self.alloc, txn, group_id, replacement)) {
-            if (!try metadata_table_manager.privacyProgressOnly(self.alloc, current, replacement))
+            if (privacy_change != .progress)
                 try self.recordTableDefinitionRejectionTxn(txn, group_id, expected, replacement);
             return false;
         }
-        if (try metadata_table_manager.privacyProgressOnly(self.alloc, current, replacement)) {
+        if (privacy_change != .definition) {
             // Runtime-only telemetry still changes indexes_json. A reserved
             // retirement freezes that exact source preimage, including before
             // an ancestor has materialized its table child. Reuse the existing
             // point-read exclusions in this writer before any work/stamp write.
             if (try @import("../retirement/scope/fence.zig").occupied(txn, group_id, "table", current.table_id) or
                 try table_retirement.member(txn, group_id, current.table_id) != null or
-                try @import("../table_lifecycle_lock.zig").read(txn, group_id, current.table_id) != null) return false;
-            if ((try self.loadTableTransitionFenceTxn(txn, group_id, current.table_id)).active()) return false;
+                try @import("../table_lifecycle_lock.zig").read(txn, group_id, current.table_id) != null or
+                (try self.loadTableTransitionFenceTxn(txn, group_id, current.table_id)).active())
+            {
+                if (privacy_change == .scan_submission) try self.recordTableDefinitionRejectionTxn(txn, group_id, expected, replacement);
+                return false;
+            }
             // The same writer refuses pending policy custody before writing
             // any progress/work/fingerprint byte. ACTIVE progress refreshes
             // only the live stamp; immutable install history is untouched.
             const fingerprint = policyTableSchemaRecordDigest(replacement);
-            if (!try system_catalog_storage.refreshPolicyRuntimeFingerprint(self.alloc, txn, group_id, current.table_id, policyTableSchemaRecordDigest(current), fingerprint)) return false;
+            if (!try system_catalog_storage.refreshPolicyRuntimeFingerprint(self.alloc, txn, group_id, current.table_id, policyTableSchemaRecordDigest(current), fingerprint)) {
+                if (privacy_change == .scan_submission) try self.recordTableDefinitionRejectionTxn(txn, group_id, expected, replacement);
+                return false;
+            }
             const value = try encodeTableRecord(self.alloc, replacement);
             defer self.alloc.free(value);
             try putPrivacyWork(self.alloc, txn, group_id, replacement);
+            // A scan can advance before its submitter reads this table. Retain
+            // one exact positive receipt independently of later rejections.
+            if (privacy_change == .scan_submission and self.active_resolver_apply_position.index != 0)
+                try self.recordTableDefinitionReceiptTxn(txn, group_id, expected, replacement, .accepted);
             try txn.put(key, value);
             var fingerprint_key_buf: [192]u8 = undefined;
             try txn.put(try tableSchemaFingerprintKeyForGroup(&fingerprint_key_buf, group_id, replacement.table_id), &fingerprint);
@@ -57571,16 +57587,36 @@ pub const ApplyStore = struct {
     // not erase the marker; a later authored replacement may supersede it, in
     // which case its receipt reader conservatively retains outcome-unknown.
     fn recordTableDefinitionRejectionTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, expected: metadata.TableRecord, replacement: metadata.TableRecord) !void {
+        return self.recordTableDefinitionReceiptTxn(txn, group_id, expected, replacement, .rejected);
+    }
+    const RecordedTableOutcome = enum {
+        accepted,
+        rejected,
+
+        fn key(self: @This(), a: std.mem.Allocator, group_id: u64, table_id: u64) ![]const u8 {
+            return switch (self) {
+                .rejected => resolverRejectionKey(a, group_id, table_id),
+                .accepted => scanAdmissionKey(a, group_id, table_id),
+            };
+        }
+    };
+    fn recordTableDefinitionReceiptTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, expected: metadata.TableRecord, replacement: metadata.TableRecord, outcome: RecordedTableOutcome) !void {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        try txn.put(try resolverRejectionKey(a, group_id, expected.table_id), try std.json.Stringify.valueAlloc(a, TableDefinitionRejection{
+        const key = try outcome.key(a, group_id, expected.table_id);
+        try txn.put(key, try std.json.Stringify.valueAlloc(a, TableDefinitionReceipt{
             .digest = try resolverReplacementDigest(a, expected, replacement),
             .term = self.active_resolver_apply_position.term,
             .index = self.active_resolver_apply_position.index,
         }, .{}));
     }
-    const TableDefinitionRejection = struct { digest: [32]u8, term: u64, index: u64 };
+    const TableDefinitionReceipt = struct { digest: [32]u8, term: u64, index: u64 };
+    // Both per-table receipts travel with the existing catalog snapshot
+    // namespace. Keep the rejection record and its encoding unchanged.
+    fn scanAdmissionKey(a: std.mem.Allocator, group_id: u64, table_id: u64) ![]const u8 {
+        return std.fmt.allocPrint(a, "\x00\x00__metadata__:resolver_namespaces:{d}:accepted_scan:{x:0>16}", .{ group_id, table_id });
+    }
     fn resolverRejectionKey(a: std.mem.Allocator, group_id: u64, table_id: u64) ![]const u8 {
         return std.fmt.allocPrint(a, "\x00\x00__metadata__:resolver_namespaces:{d}:rejected:{x:0>16}", .{ group_id, table_id });
     }
@@ -57595,14 +57631,26 @@ pub const ApplyStore = struct {
         return self.tableDefinitionReplacementRejected(alloc, group_id, term, index, expected, replacement);
     }
     pub fn tableDefinitionReplacementRejected(self: *ApplyStore, alloc: std.mem.Allocator, group_id: u64, term: u64, index: u64, expected: metadata.TableRecord, replacement: metadata.TableRecord) !bool {
+        return try self.tableDefinitionReplacementOutcome(alloc, group_id, term, index, expected, replacement) == .rejected;
+    }
+    pub fn tableDefinitionReplacementOutcome(self: *ApplyStore, alloc: std.mem.Allocator, group_id: u64, term: u64, index: u64, expected: metadata.TableRecord, replacement: metadata.TableRecord) !metadata_table_manager.TableDefinitionApplyOutcome {
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const a = arena.allocator();
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
-        const value = (try stagingGet(&txn, try resolverRejectionKey(a, group_id, expected.table_id))) orelse return false;
-        const receipt = try std.json.parseFromSliceLeaky(TableDefinitionRejection, a, value, .{});
-        return receipt.term == term and receipt.index == index and std.mem.eql(u8, &receipt.digest, &(try resolverReplacementDigest(a, expected, replacement)));
+        for ([_]RecordedTableOutcome{ .rejected, .accepted }) |outcome| {
+            if (index == 0 and outcome == .accepted) continue;
+            const key = try outcome.key(a, group_id, expected.table_id);
+            const value = (try stagingGet(&txn, key)) orelse continue;
+            const receipt = try std.json.parseFromSliceLeaky(TableDefinitionReceipt, a, value, .{});
+            if (receipt.term == term and receipt.index == index and std.mem.eql(u8, &receipt.digest, &(try resolverReplacementDigest(a, expected, replacement))))
+                return switch (outcome) {
+                    .accepted => .accepted,
+                    .rejected => .rejected,
+                };
+        }
+        return .unknown;
     }
     pub fn resolverNamespaceReplacementMatches(self: *ApplyStore, alloc: std.mem.Allocator, group_id: u64, current: metadata.TableRecord, replacement: metadata.TableRecord) !bool {
         if (metadata_table_manager.tableDefinitionsEqual(current, replacement)) return true;
@@ -97349,6 +97397,81 @@ test "SQL command fence guards native catalog and counter effects through cold r
             }
         }
     }
+}
+
+test "privacy scan admission retains exact rejection across coverage work and cold reopen" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/privacy-scan-admission", .{tmp.sub_path});
+    const group = 7302;
+    const privacy = @import("antfly_local_sources").privacy_catalog;
+    var resource = try privacy.next(a, null, .{ .mode = .monitor, .fields = &.{"body"} }, null);
+    _ = try privacy.startScan(a, &resource, "", "", 1);
+    const table: metadata.TableRecord = .{ .table_id = 50, .name = "private", .indexes_json = try privacy.install(a, "{}", resource) };
+    const Cas = struct {
+        fn encode(alloc: std.mem.Allocator, from: metadata.TableRecord, to: metadata.TableRecord) ![]u8 {
+            return encodeTransitionCommand(alloc, .{ .compare_and_replace_table = .{ .expected = from, .replacement = to } });
+        }
+    };
+    var scan = resource;
+    _ = try privacy.startScan(a, &scan, "a", "z", 1);
+    var requested = table;
+    requested.indexes_json = try privacy.replaceResource(a, table.indexes_json, scan);
+    var worker = table;
+    resource.coverage.updated_at_millis = 1;
+    worker.indexes_json = try privacy.replaceResource(a, table.indexes_json, resource);
+    var latest = worker;
+    resource.coverage.updated_at_millis = 2;
+    latest.indexes_json = try privacy.replaceResource(a, worker.indexes_json, resource);
+    {
+        var store = try ApplyStore.init(std.testing.allocator, .{ .root_dir = root });
+        defer store.deinit();
+        try store.applyStandaloneCommand(group, .{ .upsert_table = table });
+        const revision = try store.writeValidationRevision(group);
+        // Coverage overtakes the second scan. Both successful and stale
+        // worker updates can follow before the submitter reads its result.
+        var applied = try MetadataReplayTest.apply(&store, group, &.{
+            .{ .term = 2, .index = 1, .data = try Cas.encode(a, table, worker) },
+            .{ .term = 2, .index = 2, .data = try Cas.encode(a, table, requested) },
+            .{ .term = 2, .index = 3, .data = try Cas.encode(a, worker, latest) },
+            .{ .term = 2, .index = 4, .data = try Cas.encode(a, table, worker) },
+        });
+        applied.deinit();
+        try std.testing.expectEqual(revision, try store.writeValidationRevision(group));
+    }
+    var store = try ApplyStore.init(std.testing.allocator, .{ .root_dir = root });
+    defer store.deinit();
+    try std.testing.expectEqualStrings(latest.indexes_json, (try store.getTable(a, group, table.table_id)).?.indexes_json);
+    try std.testing.expect(try store.tableDefinitionReplacementRejected(a, group, 2, 2, table, requested));
+    try std.testing.expect(!try store.tableDefinitionReplacementRejected(a, group, 1, 2, table, requested));
+    try std.testing.expect(!try store.tableDefinitionReplacementRejected(a, group, 2, 3, table, requested));
+    try std.testing.expect(!try store.tableDefinitionReplacementRejected(a, group, 2, 2, table, worker));
+    // A fresh preimage preserves the new coverage and installs exactly one
+    // scan. The older rejection cannot describe this later transition.
+    _ = try privacy.startScan(a, &resource, "a", "z", 1);
+    var retry = latest;
+    retry.indexes_json = try privacy.replaceResource(a, latest.indexes_json, resource);
+    var applied = try MetadataReplayTest.apply(&store, group, &.{.{ .term = 3, .index = 5, .data = try Cas.encode(a, latest, retry) }});
+    applied.deinit();
+    try std.testing.expectEqualStrings(retry.indexes_json, (try store.getTable(a, group, table.table_id)).?.indexes_json);
+    try std.testing.expect(!try store.tableDefinitionReplacementRejected(a, group, 3, 5, latest, retry));
+    resource.coverage.updated_at_millis = 3;
+    var covered = retry;
+    covered.indexes_json = try privacy.replaceResource(a, retry.indexes_json, resource);
+    var advanced = try MetadataReplayTest.apply(&store, group, &.{
+        .{ .term = 3, .index = 6, .data = try Cas.encode(a, retry, covered) },
+        .{ .term = 3, .index = 7, .data = try Cas.encode(a, latest, retry) },
+    });
+    advanced.deinit();
+    try std.testing.expectEqualStrings(covered.indexes_json, (try store.getTable(a, group, table.table_id)).?.indexes_json);
+    try std.testing.expectEqual(.accepted, try store.tableDefinitionReplacementOutcome(a, group, 3, 5, latest, retry));
+    try std.testing.expectEqual(.rejected, try store.tableDefinitionReplacementOutcome(a, group, 3, 7, latest, retry));
+    try std.testing.expectEqual(.unknown, try store.tableDefinitionReplacementOutcome(a, group, 2, 5, latest, retry));
+    try std.testing.expectEqual(.unknown, try store.tableDefinitionReplacementOutcome(a, group, 3, 5, table, requested));
+    try std.testing.expectEqual(.unknown, try store.tableDefinitionReplacementOutcome(a, group, 3, 6, retry, covered));
 }
 
 test "privacy work index follows atomic table updates deletion and derived index rebuild" {
