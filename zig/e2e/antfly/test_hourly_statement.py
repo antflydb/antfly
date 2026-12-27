@@ -1742,6 +1742,8 @@ def execution_timings(result):
             "elapsed_ns",
             "attempts",
             "route_ns",
+            "route_lookup_ns",
+            "route_descriptors_ns",
             "admit_ns",
             "fence_ns",
             "pin_ns",
@@ -1774,6 +1776,20 @@ def execution_timings(result):
             if type(admission.get(key)) is int and 0 <= admission[key] <= 2**64 - 1:
                 fields["admission_" + key] = admission[key]
     return fields
+
+
+def test_execution_timings_accept_optional_numeric_route_details():
+    admission = {"route_ns": 50}
+    result = {"profile": {"execution_stats": {"admission": admission}}}
+    assert execution_timings(result) == {"admission_route_ns": 50}
+    admission.update(route_lookup_ns=0, route_descriptors_ns=31)
+    assert execution_timings(result) == {
+        "admission_route_ns": 50,
+        "admission_route_lookup_ns": 0,
+        "admission_route_descriptors_ns": 31,
+    }
+    admission.update(route_lookup_ns="secret", route_descriptors_ns=-1)
+    assert execution_timings(result) == {"admission_route_ns": 50}
 
 
 def test_execution_timings_omit_query_data_and_unmeasured_cpu():

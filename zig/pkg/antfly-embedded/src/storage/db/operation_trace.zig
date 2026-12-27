@@ -138,6 +138,10 @@ pub const Admission = struct {
     elapsed_ns: u64 = 0,
     attempts: usize = 0,
     route_ns: u64 = 0,
+    // Disjoint subsets of route_ns across all attempts. Group resolution
+    // includes peer selection. Descriptors cover the local batch load.
+    route_lookup_ns: u64 = 0,
+    route_descriptors_ns: u64 = 0,
     admit_ns: u64 = 0,
     fence_ns: u64 = 0,
     pin_ns: u64 = 0,

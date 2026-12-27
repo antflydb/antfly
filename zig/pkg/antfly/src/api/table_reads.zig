@@ -3925,6 +3925,8 @@ pub const ProvisionedTableReadSource = struct {
                 .elapsed_ns = platform_time.monotonicNs() -| start,
                 .attempts = attempts,
                 .route_ns = phases[0],
+                .route_lookup_ns = turn.route_lookup_ns,
+                .route_descriptors_ns = turn.route_descriptors_ns,
                 .admit_ns = phases[1],
                 .fence_ns = phases[2],
                 .pin_ns = phases[3],
@@ -3994,9 +3996,8 @@ pub const ProvisionedTableReadSource = struct {
                 continue;
             }
             const attempt_start = platform_time.monotonicNs();
-            turn.enter(.route, 0);
+            turn.startPhase(.route, 0, attempt_start);
             attempts += 1;
-            turn.phase_start = attempt_start;
             var candidate = self.acquireRangeCheckedCohort(local, a, table, prepared, req, consistency, ranges) catch |err| {
                 turn.stopPhase();
                 failed_phases[@backingInt(turn.phase)] +|= 1;
@@ -4125,10 +4126,11 @@ pub const ProvisionedTableReadSource = struct {
             all_raft = all_raft and fence.route.execution == .replicated;
         }
         const router = if (self.distributed_router) |r| r.withBudget(.fromRequest(opts)) else null;
-        const batch_routes = if (router != null and all_raft and router.?.vtable.resolve_group_routes != null)
-            (try table_router.resolveGroupRoutes(a, self.catalog, router.?, prepared.group_ids, .prefer_leader)) orelse return error.GroupLeaderUnavailable
-        else
-            null;
+        const batch_routes = if (router != null and all_raft and router.?.vtable.resolve_group_routes != null) blk: {
+            const timer = CaptureQueue.RouteTimer.begin(prepared.capture_turn, .lookup);
+            defer if (timer) |t| t.end();
+            break :blk (try table_router.resolveGroupRoutes(a, self.catalog, router.?, prepared.group_ids, .prefer_leader)) orelse return error.GroupLeaderUnavailable;
+        } else null;
         defer if (batch_routes) |routes| table_router.freeGroupRoutes(a, routes);
         for (groups, participants, 0..) |*state, *participant, i| {
             try checkQueryDeadline(admission);
@@ -4137,10 +4139,11 @@ pub const ProvisionedTableReadSource = struct {
                 const owned = routes[i];
                 routes[i] = .local; // The group now owns any remote URI.
                 break :blk owned;
-            } else if (router) |r|
-                (try table_router.resolveCapturedGroupRoute(a, self.catalog, r, f, .prefer_leader)) orelse return error.GroupLeaderUnavailable
-            else
-                .local;
+            } else if (router) |r| blk: {
+                const timer = CaptureQueue.RouteTimer.begin(prepared.capture_turn, .lookup);
+                defer if (timer) |t| t.end();
+                break :blk (try table_router.resolveCapturedGroupRoute(a, self.catalog, r, f, .prefer_leader)) orelse return error.GroupLeaderUnavailable;
+            } else .local;
             if (route == .local) {
                 if (router) |r| if (r.localNodeId() == 0)
                     return error.CatalogGenerationChanged;
@@ -4163,10 +4166,11 @@ pub const ProvisionedTableReadSource = struct {
         // still validates every route, proof and descriptor on each pin.
         var local_count: usize = 0;
         for (groups) |*g| local_count += @intFromBool(g.route == .local and g.catalog_fence.route.execution == .replicated);
-        const descriptors = if (local_count > 1 and prepared.statement_timeline != null)
-            try self.groupLocalSource().statementDescriptors(a, table, opts)
-        else
-            null;
+        const descriptors = if (local_count > 1 and prepared.statement_timeline != null) blk: {
+            const timer = CaptureQueue.RouteTimer.begin(prepared.capture_turn, .descriptors);
+            defer if (timer) |t| t.end();
+            break :blk try self.groupLocalSource().statementDescriptors(a, table, opts);
+        } else null;
         defer if (descriptors) |batch| batch.release(batch.ptr);
         if (descriptors) |batch| {
             for (groups) |*g| if (g.route == .local and g.catalog_fence.route.execution == .replicated) {
@@ -5269,10 +5273,11 @@ pub const ProvisionedTableReadSource = struct {
                 if (join.groups.len > owner_limit or participants.items.len + cut.prepared.group_ids.len > owner_limit - join.groups.len) return error.SqlProgramLimitExceeded;
             }
             for (cut.prepared.group_ids, 0..) |group, group_index| {
-                var route: table_router.GroupRoute = if (self.distributed_router) |router|
-                    (try table_router.resolveCapturedGroupRoute(temp, self.catalog, router.withBudget(.fromRequest(opts)), cut.prepared.fenceAt(group_index, deadline_ns, cancellation), .prefer_leader)) orelse return error.GroupLeaderUnavailable
-                else
-                    .local;
+                var route: table_router.GroupRoute = if (self.distributed_router) |router| blk: {
+                    const timer = CaptureQueue.RouteTimer.begin(if (joined) |join| join.options.capture_turn else null, .lookup);
+                    defer if (timer) |t| t.end();
+                    break :blk (try table_router.resolveCapturedGroupRoute(temp, self.catalog, router.withBudget(.fromRequest(opts)), cut.prepared.fenceAt(group_index, deadline_ns, cancellation), .prefer_leader)) orelse return error.GroupLeaderUnavailable;
+                } else .local;
                 errdefer route.deinit(temp);
                 if (consistency != .stale) try self.admitStatementParticipant(
                     alloc,

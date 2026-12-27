@@ -159,6 +159,8 @@ pub const CaptureQueue = struct {
         slowest_wave_backoff_ns: u64 = 0,
         phase_start: ?u64 = null,
         phase_ns: [@typeInfo(Phase).@"enum".field_names.len]u64 = @splat(0),
+        route_lookup_ns: u64 = 0,
+        route_descriptors_ns: u64 = 0,
 
         // Critical-path time spent backing off is neither storage
         // service time nor proof validation. Preserve the last phase
@@ -168,9 +170,21 @@ pub const CaptureQueue = struct {
         alignment_grace_ns: u64 = AlignmentPace.initial_grace,
         alignment_wait_ns: u64 = 0,
 
-        pub fn stopPhase(self: *Turn) void {
-            if (self.phase_start) |start| self.phase_ns[@backingInt(self.phase)] +|= time.monotonicNs() -| start;
+        // A new visit starts with no running phase. Select the owner
+        // before arming its clock so setup never spills into the prior visit.
+        pub fn startPhase(self: *Turn, phase: Phase, group: u64, start: ?u64) void {
+            std.debug.assert(self.phase_start == null);
+            self.enter(phase, group);
+            self.phase_start = start;
+        }
+
+        fn stopPhaseAt(self: *Turn, end: u64) void {
+            self.phase_ns[@backingInt(self.phase)] +|= end -| self.phase_start.?;
             self.phase_start = null;
+        }
+
+        pub fn stopPhase(self: *Turn) void {
+            if (self.phase_start != null) self.stopPhaseAt(time.monotonicNs());
         }
 
         pub fn enter(self: *Turn, phase: Phase, group: u64) void {
@@ -259,7 +273,70 @@ pub const CaptureQueue = struct {
             self.retried = false;
         }
     };
+
+    // The admission thread owns these disjoint measurements. Leave the
+    // route clock running across both calls, including failed attempts.
+    pub const RouteTimer = struct {
+        total: *u64,
+        start: u64,
+
+        pub fn begin(turn: ?*Turn, comptime part: enum { lookup, descriptors }) ?RouteTimer {
+            const t = turn orelse return null;
+            if (t.phase_start == null or t.phase != .route) return null;
+            return .{
+                .total = switch (part) {
+                    .lookup => &t.route_lookup_ns,
+                    .descriptors => &t.route_descriptors_ns,
+                },
+                .start = time.monotonicNs(),
+            };
+        }
+
+        fn endAt(self: RouteTimer, now: u64) void {
+            self.total.* +|= now -| self.start;
+        }
+
+        pub fn end(self: RouteTimer) void {
+            self.endAt(time.monotonicNs());
+        }
+    };
 };
+
+test "retained read client search cohort attributes each lane visit to its current owner" {
+    var turn: CaptureQueue.Turn = .{};
+    turn.startPhase(.admit, 1, 10);
+    turn.stopPhaseAt(15);
+    turn.startPhase(.fence, 1, 15);
+    turn.stopPhaseAt(18);
+    turn.startPhase(.admit, 2, 30);
+    turn.stopPhaseAt(37);
+    try std.testing.expectEqual(2, turn.group);
+    try std.testing.expectEqual(0, turn.phase_ns[@backingInt(CaptureQueue.Turn.Phase.route)]);
+    try std.testing.expectEqual(12, turn.phase_ns[@backingInt(CaptureQueue.Turn.Phase.admit)]);
+    try std.testing.expectEqual(3, turn.phase_ns[@backingInt(CaptureQueue.Turn.Phase.fence)]);
+}
+
+test "retained read client search cohort measures route lookups and descriptors inside retries" {
+    const Timer = CaptureQueue.RouteTimer;
+    var turn: CaptureQueue.Turn = .{};
+    try std.testing.expect(Timer.begin(null, .lookup) == null);
+    try std.testing.expect(Timer.begin(&turn, .lookup) == null);
+    turn.startPhase(.route, 0, 10);
+    const first = Timer.begin(&turn, .lookup).?;
+    first.endAt(first.start + 4);
+    turn.stopPhaseAt(17);
+    turn.startPhase(.route, 0, 30);
+    const second = Timer.begin(&turn, .lookup).?;
+    second.endAt(second.start + 5);
+    const descriptors = Timer.begin(&turn, .descriptors).?;
+    descriptors.endAt(descriptors.start + 8);
+    turn.stopPhaseAt(45);
+    try std.testing.expectEqual(9, turn.route_lookup_ns);
+    try std.testing.expectEqual(8, turn.route_descriptors_ns);
+    try std.testing.expectEqual(22, turn.phase_ns[@backingInt(CaptureQueue.Turn.Phase.route)]);
+    turn.startPhase(.admit, 1, 45);
+    try std.testing.expect(Timer.begin(&turn, .descriptors) == null);
+}
 
 test "retained read client search cohort preserves a single retry across concurrent writer offers" {
     var q: CaptureQueue = .{};
@@ -495,8 +572,7 @@ fn captureIndependentWindows(comptime Pin: type, selection: CaptureSet, particip
                 const cpu = if (profile) time.threadCpuNs() else null;
                 const locks = if (profile) trace.lockWaitTotal() else 0;
                 const backoff = lane.turn.capture_wait_ns;
-                if (profile) lane.turn.phase_start = start;
-                lane.turn.enter(.admit, part.group_id);
+                lane.turn.startPhase(.admit, part.group_id, if (profile) start else null);
                 const task = &work.tasks[index];
                 task.ready = capture(&task.retry, part, &work.destinations[slot], work.selected == .refresh, local, a) catch |err| failed: {
                     lane.failure = err;
@@ -512,8 +588,8 @@ fn captureIndependentWindows(comptime Pin: type, selection: CaptureSet, particip
                     break :failed false;
                 };
                 if (profile) {
-                    lane.turn.stopPhase();
                     lane.finished = time.monotonicNs();
+                    lane.turn.stopPhaseAt(lane.finished);
                     task.cost.add(.{
                         .elapsed_ns = lane.finished -| queued.?,
                         .queue_ns = start -| queued.?,

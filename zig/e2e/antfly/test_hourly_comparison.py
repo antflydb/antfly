@@ -2613,6 +2613,8 @@ class NativePhases:
                 "alignment_backoff",
                 "capture_backoff",
                 "route",
+                "route_lookup",
+                "route_descriptors",
                 "fence",
                 "pin",
                 "validate",
@@ -2653,6 +2655,8 @@ class NativePhases:
         for key in (
             "admission_elapsed_ns",
             "admission_route_ns",
+            "admission_route_lookup_ns",
+            "admission_route_descriptors_ns",
             "admission_admit_ns",
             "admission_fence_ns",
             "admission_pin_ns",
@@ -2735,6 +2739,28 @@ class NativePhases:
                 for key, bins in self.bins.items()
             },
         }
+
+
+def test_native_phases_keep_route_subsets_separate_across_profile_versions():
+    admission = {"elapsed_ns": 20_000_000, "route_ns": 17_000_000}
+    row = dict(shards=2, worker_calls=2, execution_ns=1, admission=admission)
+    result = {"profile": {"execution_stats": row}}
+    old, new = NativePhases(), NativePhases()
+    assert old.observe(result, 25_000_000, 2) == 20_000_000
+    admission.update(route_lookup_ns=12_000_000, route_descriptors_ns=3_000_000)
+    assert new.observe(result, 25_000_000, 2) == 20_000_000
+    old.merge(new)
+    report = old.report()
+    assert report["complete"] == report["samples"] == 2
+    times = report["milliseconds"]
+    assert times["admission_route"]["samples"] == 2
+    assert times["admission_route"]["p99_ms"] == 17
+    for part, ms in (("route_lookup", 12), ("route_descriptors", 3)):
+        assert times["admission_" + part]["samples"] == 1
+        assert times["admission_" + part]["p99_ms"] == ms
+        assert report["slow_admission"][part + "_measured"] == 1
+    assert report["slow_admission"]["route_lookup_at_least_half"] == 1
+    assert report["slow_admission"]["route_descriptors_at_least_half"] == 0
 
 
 def test_native_phases_merge_partial_cpu_and_slowest_sample():
