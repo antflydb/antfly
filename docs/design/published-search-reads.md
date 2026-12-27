@@ -61,7 +61,7 @@ workloads and report outliers separately from correctness failures.
 
 - [x] Main incorporates upstream `2070d57fa3` through merge
   `a0e910f105`. Eight Raft checks passed at `9ee49b07c1`.
-- [x] Run 2113py4 passed 133 offline checks. Six were skipped and
+- [x] Run 2113py6 passed 134 offline checks. Six were skipped and
   36 cluster cases excluded. The joined OpenAPI and Rust mirror
   matched. Fourteen schema tests and 16 Go package suites passed.
 - [ ] Verify decision receipts with handoff disabled, normal handoff,
@@ -223,7 +223,12 @@ skewed workload. Other cadences are diagnostic.
 The paced reader drops overdue slots. Report scheduled, issued, drained
 and missed slots per stream alongside latency for completed requests.
 The primary percentiles include connection setup. Use `latency_by_start`
-to inspect first requests separately from later requests. A slow request
+to inspect first requests separately from later requests. For successful
+requests over budget, inspect `native_phases_by_route` and its
+`client_misses` counters. They compare admission and execution on the
+same request against its full client budget. Either phase, both or
+neither can individually exceed that budget. Critical worker CPU counts
+only when every wave reports its last finisher. A slow request
 that finishes during drain still counts if it started during the run.
 Require both quiet routes to agree on the ending revision of every shard.
 Every seeded shard must advance. Empty shards can remain at zero.

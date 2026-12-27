@@ -2581,6 +2581,9 @@ def duration_bin_us(ns):
     return us - us % step
 
 
+CLIENT_TARGET_MS = {"normal": 50, "forced": 200}
+
+
 class NativePhases:
     """One reader and route. No worker clocks are added to wall time."""
 
@@ -2594,16 +2597,23 @@ class NativePhases:
         self.admission_paths = defaultdict(Counter)
         self.admission_miss_paths = defaultdict(Counter)
         self.slow_admission = Counter()
+        self.client_misses = defaultdict(Counter)
 
-    def observe(self, result, elapsed_ns, shards):
+    def observe(self, result, elapsed_ns, shards, *, forced=None):
         self.samples += 1
         row = execution_timings(result)
-        if (
-            row.get("shards") != shards
-            or not row.get("admission_elapsed_ns")
-            or not row.get("execution_ns")
-            or row.get("worker_calls", 0) < shards
-        ):
+        complete = (
+            row.get("shards") == shards
+            and row.get("admission_elapsed_ns")
+            and row.get("execution_ns")
+            and row.get("worker_calls", 0) >= shards
+        )
+        if forced is not None:
+            client = "forced" if forced else "normal"
+            limit = CLIENT_TARGET_MS[client] * 1_000_000
+            if elapsed_ns >= limit:
+                self._record_miss(client, limit, row if complete else None)
+        if not complete:
             return
         # Count each request once. A retry may include alignment, so
         # separate the joint population before comparing tail latencies.
@@ -2709,6 +2719,28 @@ class NativePhases:
             self.slowest = dict(row, client_ns=elapsed_ns)
         return elapsed
 
+    def _record_miss(self, client, limit, row):
+        """Pair each client miss with the phases on that request."""
+        missed = self.client_misses[client]
+        missed["requests"] += 1
+        if row is None:
+            missed["incomplete"] += 1
+            return
+        if row["admission_elapsed_ns"] >= limit:
+            bucket = "both" if row["execution_ns"] >= limit else "admission_only"
+        else:
+            bucket = "execution_only" if row["execution_ns"] >= limit else "neither"
+        missed[bucket] += 1
+        # Only the last finisher of each serial wave belongs to its
+        # critical path. Concurrent worker CPU is not additive.
+        if (
+            row.get("waves")
+            and row.get("wave_tail_measured") == row["waves"]
+            and "wave_tail_cpu_ns" in row
+        ):
+            missed["cpu_measured"] += 1
+            missed["tail_cpu_over_budget"] += int(row["wave_tail_cpu_ns"] >= limit)
+
     def keep_admission(self, row):
         if row and (
             self.slowest_admission is None
@@ -2721,6 +2753,8 @@ class NativePhases:
         self.keep_admission(other.slowest_admission)
         self.admission_counts.update(other.admission_counts)
         self.slow_admission.update(other.slow_admission)
+        for client, counts in other.client_misses.items():
+            self.client_misses[client].update(counts)
         for path, bins in other.admission_paths.items():
             self.admission_paths[path].update(bins)
         for path, bins in other.admission_miss_paths.items():
@@ -2752,6 +2786,7 @@ class NativePhases:
             "slowest_admission": self.slowest_admission,
             "admission_counts": dict(self.admission_counts),
             "slow_admission": dict(self.slow_admission),
+            "client_misses": {k: dict(v) for k, v in self.client_misses.items()},
             "admission_paths": paths(self.admission_paths),
             "admission_miss_paths": paths(self.admission_miss_paths),
             "milliseconds": {
@@ -2784,6 +2819,52 @@ def test_native_phases_keep_route_subsets_separate_across_profile_versions():
         assert report["slow_admission"][part + "_measured"] == 1
     assert report["slow_admission"]["route_lookup_at_least_half"] == 1
     assert report["slow_admission"]["route_descriptors_at_least_half"] == 0
+
+
+def test_client_misses_pair_each_request_with_its_own_complete_clocks():
+    total = NativePhases()
+    for forced, wall, admission, execution, measured, cpu in (
+        (False, 49, 21, 24, 2, 21),
+        (False, 50, 23, 25, 2, 23),
+        (False, 65, 50, 12, 1, 10),
+        (False, 114, 60, 51, 2, 30),
+        (True, 199, 80, 110, 2, 103),
+        (True, 244, 10, 229, 2, 220),
+        (True, 261, 15, 233, 1, 210),
+    ):
+        row = dict(
+            shards=2,
+            worker_calls=4,
+            waves=2,
+            wave_tail_measured=measured,
+            wave_tail_cpu_ns=cpu * 1_000_000,
+            worker_cpu_ns=500_000_000,
+            admission=dict(elapsed_ns=admission * 1_000_000),
+            execution_ns=execution * 1_000_000,
+        )
+        part = NativePhases()
+        part.observe(
+            {"profile": {"execution_stats": row}}, wall * 1_000_000, 2, forced=forced
+        )
+        total.merge(part)
+    total.observe({}, 200_000_000, 2, forced=True)
+    assert total.report()["client_misses"] == {
+        "normal": dict(
+            requests=3,
+            neither=1,
+            admission_only=1,
+            both=1,
+            cpu_measured=2,
+            tail_cpu_over_budget=0,
+        ),
+        "forced": dict(
+            requests=3,
+            incomplete=1,
+            execution_only=2,
+            cpu_measured=1,
+            tail_cpu_over_budget=1,
+        ),
+    }
 
 
 def test_native_phases_merge_partial_cpu_and_slowest_sample():
@@ -2954,9 +3035,9 @@ def p99_observations(report):
 
     return {
         "acquisition": observation(20, acquire),
-        "normal": observation(50, clients.get("normal", {})),
-        "materialized": observation(50, materialized),
-        "exact": observation(200, clients.get("forced", {})),
+        "normal": observation(CLIENT_TARGET_MS["normal"], clients.get("normal", {})),
+        "materialized": observation(CLIENT_TARGET_MS["normal"], materialized),
+        "exact": observation(CLIENT_TARGET_MS["forced"], clients.get("forced", {})),
         "confirmed_commit": observation(250, confirmed),
     }
 
@@ -3866,7 +3947,9 @@ def test_hourly_comparison(stateful_api):
                     (started, finished, slot, key if status == "ok" else None)
                 )
                 if status == "ok":
-                    admission_ns = phases[key].observe(sample[0], elapsed_ns, shards)
+                    admission_ns = phases[key].observe(
+                        sample[0], elapsed_ns, shards, forced=exact
+                    )
                     if admission_ns is not None:
                         admissions.append(admission_ns)
                 times[key][duration_bin_us(elapsed_ns)] += 1
