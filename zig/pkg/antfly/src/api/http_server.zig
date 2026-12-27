@@ -15382,7 +15382,7 @@ pub const ApiHttpServer = struct {
             // the exact catalog incarnation is installed instead of leaking a
             // storage-layer IndexNotFound as an internal 500.
             error.IndexNotFound => return error.WriteUnavailable,
-            error.StorageBusy, error.LeaderUnavailable, error.GenerationTransitionActive => return error.WriteUnavailable,
+            error.StorageBusy, error.LeaderUnavailable, error.GenerationTransitionActive, error.StorageReadTemporarilyUnavailable => return error.WriteUnavailable,
             error.HASyncCommitWouldBlock,
             error.HASyncCommitWaitLimitExceeded,
             error.HASyncCommitWaitMissingContext,
@@ -44316,7 +44316,11 @@ test "api http server routes table batches through the batch commit hook" {
     try std.testing.expectEqual(@as(u16, 202), legacy_pending_resp.status);
     try std.testing.expect(std.mem.indexOf(u8, legacy_pending_resp.body, "\"status\":\"committed_pending\"") != null);
     try std.testing.expectEqual(@as(usize, 11) + admission_pressures.len + descriptor_pressures.len, writes.batch_commit_calls);
-    for ([_]anyerror{ error.StorageBusy, error.GenerationTransitionActive }) |unavailable| {
+    for ([_]anyerror{
+        error.StorageBusy,
+        error.GenerationTransitionActive,
+        error.StorageReadTemporarilyUnavailable,
+    }) |unavailable| {
         writes.commit_error = unavailable;
         const calls_before = writes.batch_commit_calls;
         var busy_resp = try executeHttpxTestRequest(&server, .{

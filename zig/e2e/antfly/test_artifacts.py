@@ -1323,6 +1323,19 @@ def test_generator_rotation_admits_without_waiting_for_inference(
         if during == "same_recipe":
             # Delete/recreate can coalesce to the same ordered recipe.
             # The override has reset to zero even when the epoch survives.
+            if api.uses_stateful_raft:
+                # The metadata PUT can precede the owner's catalog refresh.
+                # Check the original row through a read barrier before
+                # issuing the next write. Never retry an ambiguous batch.
+                def source_ready():
+                    response = api._request("GET", doc + "?consistency=read_index")
+                    if response.status_code == 503:
+                        return False
+                    response.raise_for_status()
+                    assert response.headers["X-Antfly-Version"] == version
+                    return True
+
+                assert wait_until(source_ready, timeout_s=20, interval_s=0.2)
             insert("later", "f")
             later = _document_artifact_path(table, "later", "advice") + "?detail=raw"
             assert api.get(later)["manifest_json"] == "new recipe"
