@@ -2847,9 +2847,16 @@ pub const RaftTableApplyStateMachine = struct {
             }
         };
 
+        pub fn nativePolicy(table: *const RaftTableApplyStateMachine) @import("../quepaxa/application_snapshot.zig").Snapshot.NativePolicy {
+            if (comptime !linked_storage) return .allow_native;
+            const projection = table.topology_apply_store orelse return .require_protected;
+            return .forTransfer(projection.snapshot_transfer_configured);
+        }
+
         pub fn observer(self: *@This()) QuePaxaCheckpoint.Observer {
             return .{
                 .ptr = self,
+                .native_policy = nativePolicy(self.table),
                 .native_first_application = if (self.native_first) |profile| profile.application else null,
                 .apply = observe,
                 .rejection = rejection,

@@ -1601,7 +1601,7 @@ fn checkRaftReturn(comptime scenario: enum { recover, crossed_image, crossed_req
         var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() };
         const dir = try cluster.dir.dir.openDir(io, "writer", .{});
         defer dir.close(io);
-        const observer: Cursor.Observer = .{ .ptr = &machine, .apply = Observer.apply, .rejection = Observer.rejection };
+        const observer: Cursor.Observer = .{ .native_policy = .allow_native, .ptr = &machine, .apply = Observer.apply, .rejection = Observer.rejection };
         var application = try Cursor.openWithResults(io, dir, writer.log, machine.stateMachine(), .create, observer);
         defer application.deinit();
         const limits: antfly.replication.return_export.Limits = .{ .entries = 1, .snapshot_bytes = 4096 };
@@ -1670,7 +1670,7 @@ fn checkRaftReturn(comptime scenario: enum { recover, crossed_image, crossed_req
             var store = try Store.init(a, .{ .root_dir = projection });
             defer store.deinit();
             var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() };
-            const observer: Cursor.Observer = .{ .ptr = &machine, .apply = Observer.apply, .rejection = Observer.rejection };
+            const observer: Cursor.Observer = .{ .native_policy = .allow_native, .ptr = &machine, .apply = Observer.apply, .rejection = Observer.rejection };
             var application = try Cursor.openWithResults(io, dir, peer.log, machine.stateMachine(), .create, observer);
             defer application.deinit();
             try std.testing.expectError(error.ConflictingHandoff, peer.attestRaftReturn(migration, &application, snapshot, receipts, key));
@@ -1679,7 +1679,7 @@ fn checkRaftReturn(comptime scenario: enum { recover, crossed_image, crossed_req
         var store = try Store.init(a, .{ .root_dir = projection });
         defer store.deinit();
         var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() };
-        const observer: Cursor.Observer = .{ .ptr = &machine, .apply = Observer.apply, .rejection = Observer.rejection };
+        const observer: Cursor.Observer = .{ .native_policy = .allow_native, .ptr = &machine, .apply = Observer.apply, .rejection = Observer.rejection };
         var recovered = try Cursor.openWithResults(io, dir, peer.log, machine.stateMachine(), .recover, observer);
         defer recovered.deinit();
         if (scenario == .crossed_image or scenario == .crossed_request) {
@@ -2254,7 +2254,7 @@ test "QuePaxa HTTP successor disk requires an authorized cut and durable replay 
         }
     };
     var context: u8 = 0;
-    const observer: Cursor.Observer = .{ .ptr = &context, .apply = Observe.apply, .rejection = Observe.rejection };
+    const observer: Cursor.Observer = .{ .native_policy = .allow_native, .ptr = &context, .apply = Observe.apply, .rejection = Observe.rejection };
     var different_cut = config;
     different_cut.parent.?.hash[0] ^= 1;
     try std.testing.expectError(error.InvalidConfiguration, Root.open(io, disk.dir, "voter", config, .provision));
@@ -2729,7 +2729,7 @@ fn exerciseTypedOutcome(compact: bool) !void {
     };
     var watch: Watch = .{};
     const tags = Cursor.TagCodec.fromEnum(enum { conflict });
-    var observer: Cursor.Observer = .{ .ptr = &watch, .apply = Watch.apply, .rejection = Watch.rejection, .compact_tags = if (compact) tags else null };
+    var observer: Cursor.Observer = .{ .native_policy = .allow_native, .ptr = &watch, .apply = Watch.apply, .rejection = Watch.rejection, .compact_tags = if (compact) tags else null };
     var cluster: Cluster = undefined;
     try cluster.initWithApplication(group_id, 48);
     defer cluster.deinit();
@@ -2846,6 +2846,7 @@ test "QuePaxa HTTP retries receipt and checkpoint disk exhaustion without reappl
             const dir = cluster.dir.dir;
             var watch: Watch = .{};
             const observer: Cursor.Observer = .{
+                .native_policy = .allow_native,
                 .ptr = &watch,
                 .apply = Watch.apply,
                 .rejection = Watch.rejection,
@@ -2941,7 +2942,7 @@ fn exerciseTableSnapshot(incarnation: ?[32]u8) !void {
     var target = std.testing.tmpDir(.{});
     defer target.cleanup();
     var app: App = .{ .dir = target.dir };
-    const observer: Cursor.Observer = .{ .ptr = &app, .native_first_application = 48, .apply = App.apply, .rejection = App.rejection };
+    const observer: Cursor.Observer = .{ .native_policy = .allow_native, .ptr = &app, .native_first_application = 48, .apply = App.apply, .rejection = App.rejection };
     const key: [32]u8 = @splat(13);
     const limit = 8192;
     const images: Cursor.SnapshotImages = .{ .index = 2, .projection = "raw at two", .native = "native at two" };
@@ -3128,7 +3129,7 @@ test "QuePaxa HTTP native snapshots resume installation against independently re
     var target = std.testing.tmpDir(.{});
     defer target.cleanup();
     var app: Machine = .{ .dir = target.dir };
-    const observer: Cursor.Observer = .{ .ptr = &app, .apply = Machine.apply, .rejection = Machine.rejection };
+    const observer: Cursor.Observer = .{ .native_policy = .allow_native, .ptr = &app, .apply = Machine.apply, .rejection = Machine.rejection };
     const io = std.testing.io;
     const donor = &cluster.peers[0];
     const receiver = &cluster.peers[1];
@@ -3160,7 +3161,23 @@ test "QuePaxa HTTP native snapshots resume installation against independently re
         const cut = try donor.log.writeCompactedVoter(a, &donor_wal, compaction);
         var compacted = try Log.recoverCompactedVoter(a, &donor_wal, donor.log.config, cut, compaction);
         defer compacted.deinit();
-        try source.confirmCompactedVoting(&compacted);
+        {
+            // Simulate a protected owner with a producer returning a plaintext
+            // artifact. Replacing its cursor must still reject the next export
+            // before writing any bytes to a learner's staging file.
+            const policy = source.results.?.observer.native_policy;
+            source.results.?.observer.native_policy = .require_protected;
+            defer source.results.?.observer.native_policy = policy;
+            var replacement = try source.openCompactedCursor(image_dir.dir, &compacted);
+            defer replacement.deinit();
+            const pin = try replacement.pinNativeSnapshot(a, &compacted, anchor.index, limit);
+            defer pin.deinit();
+            try std.testing.expectError(error.InvalidApplicationSnapshot, pin.materialize(donor.config.key, limit));
+            const learner_file = try image_dir.dir.createFile(io, "learner", .{ .read = true });
+            defer learner_file.close(io);
+            try std.testing.expectError(error.InvalidApplicationSnapshot, pin.writeFile(io, learner_file, donor.config.key, limit));
+            try std.testing.expectEqual(0, try learner_file.length(io));
+        }
         const full_log = donor.log;
         donor.mutex.lockUncancelable(io);
         donor.log = &compacted;
@@ -3205,9 +3222,16 @@ test "QuePaxa HTTP native snapshots resume installation against independently re
         try std.testing.expectError(error.SnapshotRequired, recovered.readUpperBound());
 
         var target_app: Machine = .{ .dir = catchup.dir };
-        const target_observer: Cursor.Observer = .{ .ptr = &target_app, .apply = Machine.apply, .rejection = Machine.rejection };
+        const target_observer: Cursor.Observer = .{ .native_policy = .allow_native, .ptr = &target_app, .apply = Machine.apply, .rejection = Machine.rejection };
         var initializing = try Cursor.openWithResults(io, catchup.dir, &recovered, target_app.machine(), .create, target_observer);
         initializing.deinit();
+        // A valid package from an unprotected predecessor cannot begin a
+        // restore or leave a pending cursor on a protected destination.
+        var protected_target = target_observer;
+        protected_target.native_policy = .require_protected;
+        try std.testing.expectError(error.InvalidApplicationSnapshot, Cursor.restoreNativeSnapshot(io, catchup.dir, &recovered, target_app.machine(), protected_target, downloaded, donor.config.key, limit, offered.snapshot.index, null));
+        var unchanged = try Cursor.openWithResults(io, catchup.dir, &recovered, target_app.machine(), .recover, protected_target);
+        unchanged.deinit();
         try std.testing.expectError(error.InterruptedSnapshot, Cursor.restoreNativeSnapshot(io, catchup.dir, &recovered, target_app.machine(), target_observer, downloaded, donor.config.key, limit, offered.snapshot.index, null));
         try std.testing.expectError(error.ApplicationSnapshotRecoveryRequired, Cursor.openWithResults(io, catchup.dir, &recovered, target_app.machine(), .recover, target_observer));
         try std.testing.expectError(error.SnapshotRequired, recovered.readUpperBound());

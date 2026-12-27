@@ -638,7 +638,7 @@ test "QuePaxa streams and authenticates a native package above the legacy snapsh
     const journal: ResultJournal = .{
         .io = io,
         .file = results,
-        .observer = .{ .ptr = &native, .apply = UnusedObserver.apply, .rejection = UnusedObserver.rejection },
+        .observer = .{ .ptr = &native, .native_policy = .allow_native, .apply = UnusedObserver.apply, .rejection = UnusedObserver.rejection },
         .group = cut.group,
         .application = cut.application,
     };

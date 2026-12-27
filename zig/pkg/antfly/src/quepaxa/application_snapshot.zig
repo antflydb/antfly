@@ -79,7 +79,7 @@ pub const Snapshot = struct {
             return if (configured) .require_protected else .allow_native;
         }
 
-        fn check(self: NativePolicy, protected: bool) !void {
+        pub fn check(self: NativePolicy, protected: bool) !void {
             if (self == .require_protected and !protected) return error.InvalidApplicationSnapshot;
         }
 

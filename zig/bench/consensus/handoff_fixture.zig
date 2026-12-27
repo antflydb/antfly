@@ -613,7 +613,7 @@ fn exerciseNativeDestination(root: []const u8, plan: handoff.Plan, authorization
         .ptr = &install,
     };
     const machine: raft.runtime.storage_iface.StateMachine = .{ .ptr = &install, .vtable = &.{ .apply_ready = Install.applyReady } };
-    const observer: Checkpoint.Observer = .{ .ptr = &install, .apply = Install.apply, .rejection = Install.reject };
+    const observer: Checkpoint.Observer = .{ .native_policy = .allow_native, .ptr = &install, .apply = Install.apply, .rejection = Install.reject };
 
     for (0..3) |pass| {
         var genesis = try Genesis.open(io, parent, "destination", config, if (pass == 0) .provision else .recover);

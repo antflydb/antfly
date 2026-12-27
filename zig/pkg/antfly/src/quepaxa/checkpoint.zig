@@ -70,7 +70,6 @@ pub const CheckpointedApply = struct {
     completion_fault: if (builtin.is_test) ?CompletionFault else void = if (builtin.is_test) null else {},
     completion_failure: if (builtin.is_test) CapacityError else void = if (builtin.is_test) error.NoSpaceLeft else {},
 
-    native_policy: Snapshot.NativePolicy = .allow_native,
     snapshot_state: union(enum) { none, pending: SnapshotClaim, restored: SnapshotClaim } = .none,
 
     const PendingCompletion = struct {
@@ -211,6 +210,9 @@ pub const CheckpointedApply = struct {
         const index = try self.appliedIndex(log.config.group);
         if (index == 0 or index != images.index or self.nativeFirstApplication() != @as(?u64, log.config.application))
             return error.InvalidApplicationSnapshot;
+        // The legacy two-image format cannot carry protected native bytes.
+        const journal = self.results orelse return error.ApplicationResultsUnavailable;
+        try journal.observer.native_policy.check(false);
         const cut = try self.snapshotCut(log, index);
         const image_bytes = try std.math.add(usize, images.projection.len, images.native.len);
         const bytes = try self.readSnapshotResults(alloc, log, cut, image_bytes, limit);
@@ -303,7 +305,7 @@ pub const CheckpointedApply = struct {
         if (!std.mem.eql(u8, &self.hash, &receipts.proof.end.hash)) return error.WrongApplicationHistory;
         const cut: Snapshot.Cut = .{ .group = self.group, .application = self.application, .index = index, .prefix = self.hash };
         const source = (try self.machine.prepareSnapshot(cut.group, index)) orelse return error.ApplicationSnapshotUnavailable;
-        return .{ .native_policy = self.native_policy, .alloc = alloc, .cut = cut, .incarnation = self.incarnation, .results = receipts, .source = source };
+        return .{ .native_policy = journal.observer.native_policy, .alloc = alloc, .cut = cut, .incarnation = self.incarnation, .results = receipts, .source = source };
     }
 
     pub fn restoredSnapshotIndex(self: *const CheckpointedApply) ?u64 {
@@ -350,6 +352,7 @@ pub const CheckpointedApply = struct {
     /// are durable. Only this same authenticated package can resume a cut.
     pub fn restoreSnapshot(io: std.Io, dir: std.Io.Dir, log: anytype, machine: raft.runtime.storage_iface.StateMachine, observer: Observer, encoded: []const u8, key: [32]u8, limit: usize, installer: SnapshotInstaller) !void {
         const snapshot = try Snapshot.open(encoded, key, log.config.incarnation, limit);
+        try observer.native_policy.check(false);
         if (snapshot.images.native_manifest != null) return error.InvalidApplicationSnapshot;
         if (observer.native_first_application != @as(?u64, log.config.application)) return error.WrongApplicationCheckpoint;
         try validateRestoreCut(log, snapshot.cut);
@@ -366,6 +369,7 @@ pub const CheckpointedApply = struct {
 
     pub fn restoreNativeSnapshot(io: std.Io, dir: std.Io.Dir, log: anytype, machine: raft.runtime.storage_iface.StateMachine, observer: Observer, encoded: []const u8, key: [32]u8, limit: usize, max_index: u64, protected: ?ProtectedNativeInstaller) !void {
         const snapshot = try checkedNativeSnapshot(log, encoded, key, limit, max_index);
+        try observer.native_policy.check(snapshot.images.protected_native);
         var self = try openInternal(io, dir, log, machine, .recover, observer, snapshotClaim(snapshot.cut, snapshot.tag), null);
         defer self.deinit();
         return self.restoreOpenedNativeSnapshot(log, snapshot, protected);
@@ -375,6 +379,7 @@ pub const CheckpointedApply = struct {
     /// root. A completed claim needs only the streamed package and WAL proof.
     /// An incomplete installation borrows a read-only mapping for the native ABI.
     pub fn openNativeSnapshotFile(io: std.Io, dir: std.Io.Dir, log: anytype, machine: raft.runtime.storage_iface.StateMachine, observer: Observer, file: std.Io.File, verified: Snapshot.NativeFile, key: [32]u8, limit: usize, protected: ?ProtectedNativeInstaller) !CheckpointedApply {
+        try observer.native_policy.check(verified.protected_native);
         try validateRestoreCut(log, verified.cut);
         const claim = snapshotClaim(verified.cut, verified.tag);
         var self = try openInternal(io, dir, log, machine, .recover, observer, claim, null);
@@ -555,12 +560,20 @@ pub const CheckpointedApply = struct {
         try self.copyCursor(target, index, context);
     }
 
-    /// Stage the cursor in a private WAL generation of this same voter root.
-    /// The root remains exclusively owned. The caller must drain the source
-    /// before staging and close it after publication, before reopening the
-    /// selected generation. Both generations refer to the same projection
-    /// and may also share the result journal.
-    pub fn stageCompactedCursor(self: *const CheckpointedApply, target: std.Io.Dir, log: anytype, archived: bool) !void {
+    /// The caller holds the voter root lock and drains the source before
+    /// staging. Both generations use the same projection and may share the
+    /// result journal. Future learner and compaction pins must retain the
+    /// projection's transfer policy when this cursor replaces the source.
+    pub fn openCompactedCursor(self: *const CheckpointedApply, target: std.Io.Dir, log: anytype) !CheckpointedApply {
+        const results = self.results orelse return error.ApplicationResultsUnavailable;
+        try self.stageCompactedCursor(target, log, results);
+        var replacement = try openWithResults(self.io, target, log, self.machine, .recover, results.observer);
+        errdefer replacement.deinit();
+        try replacement.confirmCompactedVoting(log);
+        return replacement;
+    }
+
+    fn stageCompactedCursor(self: *const CheckpointedApply, target: std.Io.Dir, log: anytype, results: results_mod.Results) !void {
         const index = try self.appliedIndex(log.config.group);
         const base = if (log.config.snapshot_base) |anchor| anchor.index else 0;
         if (self.application != log.config.application or !std.meta.eql(self.incarnation, log.config.incarnation) or
@@ -569,11 +582,10 @@ pub const CheckpointedApply = struct {
             !std.meta.eql(self.hash, try log.prefixHash(index)))
             return error.WrongApplicationHistory;
         if (try exists(self.io, target)) return error.PathAlreadyExists;
-        const results = self.results orelse return error.ApplicationResultsUnavailable;
-        if (archived) {
+        if (results.format == .compact) {
             const archive = try results_mod.Results.Archive.open(self.io, target, log);
             defer archive.file.close(self.io);
-            if (results.format != .compact or archive.index < results.tailBase() or archive.index > index)
+            if (archive.index < results.tailBase() or archive.index > index)
                 return error.WrongApplicationHistory;
             const end = try results.prefixBytes(try std.math.add(u64, index, @intFromBool(self.resume_result)));
             try self.copyJournalRange(target, results.file, results_mod.Results.filenameFor(results.format), try results.prefixBytes(archive.index), end, .{});

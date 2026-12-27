@@ -83,6 +83,9 @@ pub const TagCodec = struct {
 
 pub const Observer = struct {
     ptr: *anyopaque,
+    // The projection and its result stream travel together through reopen,
+    // compaction and installation. A new observer must choose a transfer policy.
+    native_policy: @import("application_snapshot.zig").Snapshot.NativePolicy,
     native_first_application: ?u64 = null,
     // Apply the composite state machine once. Infrastructure errors propagate.
     apply: *const fn (*anyopaque, raft.runtime.storage_iface.StateMachine, u64, raft.core.Entry) anyerror!Observation,
@@ -1373,7 +1376,7 @@ test "packed receipt snapshots reconstruct original success and rejection outcom
     const compact_results: Results = .{
         .io = io,
         .file = compact_file,
-        .observer = .{ .ptr = &context, .apply = ObserverStub.apply, .rejection = Log.rejection, .compact_tags = tags },
+        .observer = .{ .ptr = &context, .native_policy = .allow_native, .apply = ObserverStub.apply, .rejection = Log.rejection, .compact_tags = tags },
         .group = 7,
         .application = 8,
         .base_index = 4,
@@ -1679,7 +1682,7 @@ test "QuePaxa sparse snapshot restores expired and retained outcomes against the
     const original: Results = .{
         .io = io,
         .file = source_file,
-        .observer = .{ .ptr = &context, .apply = ObserverStub.apply, .rejection = ObserverStub.rejection, .compact_tags = TagCodec.fromEnum(enum { Conflict }) },
+        .observer = .{ .ptr = &context, .native_policy = .allow_native, .apply = ObserverStub.apply, .rejection = ObserverStub.rejection, .compact_tags = TagCodec.fromEnum(enum { Conflict }) },
         .group = config.group,
         .application = config.application,
         .base_index = base,

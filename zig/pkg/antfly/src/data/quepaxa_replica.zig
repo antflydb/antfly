@@ -411,11 +411,7 @@ pub fn Replica(comptime voters: usize) type {
                 try self.checkpoint.confirmCompactedVoting(log);
                 return null;
             }
-            try self.checkpoint.stageCompactedCursor(dir, log, self.checkpoint.results.?.format == .compact);
-            var checkpoint = try Checkpoint.openWithResults(self.genesis.io, dir, log, self.machine.stateMachine(), .recover, self.results.observer());
-            errdefer checkpoint.deinit();
-            try checkpoint.confirmCompactedVoting(log);
-            return checkpoint;
+            return try self.checkpoint.openCompactedCursor(dir, log);
         }
 
         pub const MountedCompaction = struct {
@@ -1042,7 +1038,8 @@ pub fn Replica(comptime voters: usize) type {
         }
 
         fn openReplica(host: *table.TableHost, options: Options, incoming: ?Successor) !*Self {
-            const native_policy = Snapshot.NativePolicy.forTransfer(linked_storage and options.projection.snapshot_transfer_configured);
+            if (options.apply.topology_apply_store != options.projection) return error.WrongTableProjection;
+            const native_policy = TableApply.QuePaxaResults.nativePolicy(options.apply);
             var successor = incoming;
             if (comptime linked_storage) if (options.projection.snapshot_transfer_configured) {
                 if (successor) |*input| {
@@ -1115,8 +1112,6 @@ pub fn Replica(comptime voters: usize) type {
                 !std.meta.eql(binding.metadata_incarnation, host.metadata_incarnation) or
                 !std.meta.eql(binding.metadata_incarnation, authority.catalog.metadata_incarnation))
                 return error.WrongTableHost;
-            if (options.apply.topology_apply_store != options.projection)
-                return error.WrongTableProjection;
 
             const ready_cut = if (successor) |input| planned: {
                 const plan = input.plan;
@@ -1324,7 +1319,6 @@ pub fn Replica(comptime voters: usize) type {
                 error.FileNotFound => return error.ApplicationSnapshotRecoveryRequired,
                 else => return err,
             };
-            self.checkpoint.native_policy = self.native_policy;
             errdefer self.checkpoint.deinit();
             if (generation) |selected| if (selected.checkpoint == .copied) {
                 if (self.checkpoint.results.?.archive) |archive| {
