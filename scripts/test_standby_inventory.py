@@ -16,6 +16,7 @@
 import hashlib
 import json
 import sys
+import zlib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -409,14 +410,263 @@ def test_only_public_empty_v3_seeds_can_share_a_modern_capture_root(tmp_path, ro
         assert [row["generation"] for row in discover(root, {})] == ["current"]
 
 
-def stopped_store(root):
-    store = root / "metadata/local-state/metadata-apply-store"
+def stopped_store(root, *, auth=False):
+    store = root / (
+        "metadata/auth" if auth else "metadata/local-state/metadata-apply-store"
+    )
     (store / "wal").mkdir(parents=True)
     (store / "directory.key").write_bytes(b"wrapped directory key")
     (store / "wal.protection").write_bytes(b"m" * 64)
     (store / "wal/index").write_bytes(b"i" * 68)
     (store / "wal/replay.index").write_bytes(b"r" * 84)
+    if auth:
+        identity = b"AFROOTI1" + (1).to_bytes(4, "little") + bytes(range(16))
+        (store / "root_identity.checkpoint").write_bytes(
+            identity + zlib.crc32(identity).to_bytes(4, "little")
+        )
     return store
+
+
+def activated_seed(root, generation, **kwargs):
+    """Activation copies the contents of a capture, without the content/ wrapper."""
+    seed = capture_metadata(root, generation, **kwargs)
+    raw = seed.parent.parent
+    for member in seed.parent.iterdir():
+        member.rename(raw / member.name)
+    seed.parent.rmdir()
+    return raw / seed.name
+
+
+@pytest.mark.parametrize("include_source", [True, False])
+def test_activation_inventory_replays_all_stopped_copies(
+    tmp_path, include_source, capsys
+):
+    base = tmp_path.resolve()
+    capture_root = base / "source"
+    source = capture_metadata(capture_root, "fresh")
+    argv = [str(capture_root)] if include_source else []
+    stores = []
+    seeds = []
+    for node in ("first", "second"):
+        target = base / node
+        argv.extend(("--activation-root", str(target)))
+        for generation in ("old", "fresh"):
+            seeds.append(activated_seed(target, generation, auth=False))
+            stores.append(stopped_store(target / "live-generations" / generation))
+    # An explicit physical path in an operator's existing roster must not
+    # double-count the same stopped store discovered during activation.
+    argv.extend(("--standalone-metadata-store", str(stores[-1])))
+    main(argv)
+    raw = capsys.readouterr().out
+    pins = {}
+    copies = local.inventory(raw, key_descriptors=True, mount_pins=pins)
+    assert copies == fleet.local_inventory(raw, key_descriptors=True)
+    assert len({row["ref"] for row in copies}) == len(copies)
+    assert {
+        Path(row["path"]) for row in copies if row["format"] == "metadata_seed"
+    } == (set(seeds) | ({source} if include_source else set()))
+    assert {
+        Path(row["path"]).parent for row in copies if row["format"] == "directory_key"
+    } == set(stores)
+    for seed in seeds:
+        assert seed in pins and seed.parent / "TOPOLOGY.json" in pins
+        metadata = next(row for row in copies if row["path"] == str(seed))
+        assert metadata["generation"] == seed.parent.name
+        assert metadata["ref"].startswith("standby-activation/")
+    for store in stores:
+        assert store in pins and store / "directory.key" in pins
+        assert sum(Path(c["path"]).is_relative_to(store) for c in copies) == 4
+    for path in (seeds[0], stores[0] / "directory.key"):
+        omitted = [row for row in copies if row["path"] != str(path)]
+        with pytest.raises(ValueError):
+            local.inventory(
+                json.dumps(dict(version=1, copies=omitted)),
+                key_descriptors=True,
+                mount_pins={},
+            )
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "pending",
+        "deleting",
+        "raw",
+        "ambiguous",
+        "missing",
+        "moved",
+        "no_pin",
+        "link",
+        "busy",
+        "orphan",
+    ],
+)
+def test_activation_inventory_rejects_incomplete_generations(tmp_path, fault, capsys):
+    root = tmp_path.resolve() / "target"
+    seed = activated_seed(root, "current", auth=False)
+    live = root / "live-generations"
+    store = stopped_store(live / "current")
+    argv = ["--activation-root", str(root)]
+    main(argv)
+    document = json.loads(capsys.readouterr().out)
+    if fault == "pending":
+        (live / ".installing-next").mkdir()
+    elif fault == "deleting":
+        (live / ".gc-old").mkdir()
+    elif fault == "raw":
+        (root / "generations/.installing-next").mkdir()
+    elif fault == "ambiguous":
+        (seed.parent / "content").mkdir()
+    elif fault == "missing":
+        (store / "directory.key").unlink()
+    elif fault == "link":
+        (live / "previous").symlink_to(live / "current", target_is_directory=True)
+    elif fault == "busy":
+        (store / ".antfly-generation-publication-v2").touch()
+    elif fault == "orphan":
+        stopped_store(live / "orphan")
+    else:
+        row = next(
+            row for row in document["copies"] if row["format"] == "metadata_seed"
+        )
+        if fault == "moved":
+            row["generation"] = "other"
+        else:
+            del row["topology_sha256"]
+        with pytest.raises(ValueError):
+            fleet.local_inventory(json.dumps(document), key_descriptors=True)
+        return
+    with pytest.raises(SystemExit):
+        main(argv)
+    assert not capsys.readouterr().out
+    with pytest.raises((ValueError, OSError)):
+        local.inventory(json.dumps(document), key_descriptors=True, mount_pins={})
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_activation_binds_live_auth_and_both_seeds(tmp_path, capsys, explicit):
+    target = tmp_path.resolve() / "target"
+    raw = activated_seed(target, "retained")
+    generation = target / "live-generations/retained"
+    store = stopped_store(generation)
+    auth = stopped_store(generation, auth=True)
+    if explicit:
+        main(["--standalone-metadata-store", str(store)])
+    else:
+        main(["--activation-root", str(target)])
+    text = capsys.readouterr().out
+    pins = {}
+    copies = local.inventory(text, key_descriptors=True, mount_pins=pins)
+    assert copies == fleet.local_inventory(text, key_descriptors=True)
+    assert len(copies) == 10
+    assert raw in pins and raw.parent / "auth/auth-seed.afe" in pins
+    assert auth / "root_identity.checkpoint" in pins
+    owner = "antfly/auth-store/v1/" + bytes(range(16)).hex()
+    for row in copies:
+        if row["format"] == "directory_key":
+            assert retained_only(row, Path(row["path"]))
+    assert {
+        Path(row["path"]).parent: row["owner"]
+        for row in copies
+        if row["format"] == "directory_key"
+    } == {
+        auth: owner,
+        store: STANDALONE_METADATA_OWNER,
+    }
+    receipts = {
+        row["ref"]: dict(
+            status="verified_other_key",
+            object_id="01" * 16,
+            wrapping_key_id="account" if row.get("owner") == owner else "metadata",
+        )
+        for row in copies
+    }
+    for family in ("primary", "metadata"):
+        refs = local.check_voter_controls(target, copies, receipts, family=family)
+        assert len(refs) == 3
+    inventory = fleet.SnapshotPaths()
+    for row in copies:
+        inventory.register(target, row, receipts[row["ref"]])
+    scope = dict(directory_envelope_roots=[str(store), str(auth)], repository_roots=[])
+    owners = fleet.check_mounts([("mount", scope, inventory.paths)], {"mount"})
+    restored = fleet.verify_mounted_files(
+        owners, {"mount"}, inventory.envelopes, inventory=inventory
+    )
+    assert restored["verified_envelopes"] == 2
+    # Two seeds, their topology, the account identity and two WAL control sets.
+    assert restored["verified_payloads"] == 10
+    for keep in (
+        lambda row: row["format"] not in ("metadata_seed", "auth_seed"),
+        lambda row: row.get("owner") != owner,
+        lambda row: row.get("owner") != STANDALONE_METADATA_OWNER,
+    ):
+        missing = json.dumps(
+            dict(version=1, copies=[row for row in copies if keep(row)])
+        )
+        with pytest.raises(ValueError):
+            local.inventory(missing, key_descriptors=True, mount_pins={})
+    with pytest.raises(ValueError, match="credential owner"):
+        fleet.local_inventory(text.replace(owner, "other"), key_descriptors=True)
+    (auth / "root_identity.checkpoint").write_bytes(b"broken")
+    with pytest.raises(ValueError):
+        fleet.verify_mounted_files(
+            owners, {"mount"}, inventory.envelopes, inventory=inventory
+        )
+    with pytest.raises(ValueError):
+        local.inventory(text, key_descriptors=True, mount_pins={})
+    with pytest.raises(SystemExit):
+        main(["--activation-root", str(target)])
+    assert not capsys.readouterr().out
+
+
+@pytest.mark.parametrize("plaintext", [True, False])
+def test_mounted_activated_seed_checks_the_immutable_topology(tmp_path, plaintext):
+    root = tmp_path.resolve() / "target"
+    seed = activated_seed(root, "old", plaintext=plaintext)
+    copies = discover(root, {}, activation=True)
+    paths = fleet.SnapshotPaths()
+    for row in copies:
+        paths.register(root, row, {})
+    mounted = ({root: "mount"}, {"mount"}, {})
+    report = fleet.verify_mounted_files(*mounted, inventory=paths)
+    assert report["verified_payloads"] == len(copies) + 1
+    generations = local.directory_envelope_members(root)[2]
+    assert seed.parent / "TOPOLOGY.json" in generations
+    seed.write_bytes(b"AFENC001")
+    with pytest.raises(ValueError):
+        fleet.verify_mounted_files(*mounted, inventory=paths)
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "new_seed", "pending", "new_store", "partial", "changed"]
+)
+def test_fleet_uses_physical_activation_root_after_collection(tmp_path, fault):
+    target = tmp_path.resolve() / "target"
+    raw = activated_seed(target, "current")
+    paths = fleet.SnapshotPaths()
+    for row in discover(target, {}, activation=True):
+        paths.register(target, row, {})
+    policy = dict(directory_envelope_roots=[], repository_roots=[])
+    owners = fleet.check_mounts([("mount", policy, paths.paths)], {"mount"})
+    assert owners[target] == "mount"
+    inventory = fleet.SnapshotPaths()
+    inventory.include(paths)
+    if fault == "new_seed":
+        activated_seed(target, "new")
+    elif fault == "pending":
+        (target / "live-generations/.installing-current").mkdir(parents=True)
+    elif fault == "new_store":
+        stopped_store(target / "live-generations/current")
+    elif fault == "partial":
+        (target / "live-generations/current").mkdir(parents=True)
+    elif fault == "changed":
+        (raw.parent / "TOPOLOGY.json").write_text("{}")
+    if fault is not None:
+        with pytest.raises((ValueError, OSError)):
+            fleet.verify_mounted_files(owners, {"mount"}, {}, inventory=inventory)
+    else:
+        result = fleet.verify_mounted_files(owners, {"mount"}, {}, inventory=inventory)
+        assert result["verified_payloads"] == 3
 
 
 def test_real_catalog_projection_still_requires_a_paired_raft_wal(tmp_path):

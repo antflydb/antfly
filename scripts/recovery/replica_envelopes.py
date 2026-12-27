@@ -28,6 +28,7 @@ from .replica_directories import (
     PRIVATE_HANDOFF_DIRS,
     STANDALONE_METADATA_OWNER,
     replica_table_path,
+    standby_activation_root,
 )
 
 
@@ -47,6 +48,7 @@ def retained_only(copy, path):
     """Non-voter stores and private generations cannot attest a live voter."""
     return (
         copy.get("owner") == STANDALONE_METADATA_OWNER
+        or standby_activation_root(path.parent) is not None
         or "managed_checkpoint_journal" in copy
         or not PRIVATE_HANDOFF_DIRS.isdisjoint(path.parts)
     )

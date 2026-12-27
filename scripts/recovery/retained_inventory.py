@@ -346,9 +346,11 @@ def valid_cache_owner(owner):
 def pin_primary_root(root, pins, root_id):
     if root.resolve(strict=True) != root:
         raise ValueError("expected a physical standalone root")
-    pins[root] = file_generation(root.lstat())
     identity = root / "root_identity.checkpoint"
-    pins[identity] = file_generation(identity.lstat())
+    for path in (root, identity):
+        observed = file_generation(path.lstat())
+        if pins.setdefault(path, observed) != observed:
+            raise ValueError("standalone root changed during collection")
     validate_data_root(root, pins, {}, root_id)
 
 
@@ -1258,7 +1260,13 @@ def directory_envelope_members(
                     or item.name == "wal.protection"
                     or credential_member(member)
                     or member.name.casefold() == PLAINTEXT_METADATA
-                    or (member.name == TOPOLOGY and directory.name == "content")
+                    or (
+                        member.name == TOPOLOGY
+                        and (
+                            directory.name == "content"
+                            or directory.parent.name == "generations"
+                        )
+                    )
                     or primary_spool_member(member)
                     or item.name.startswith(("source.spool.key", "rewrite-frame."))
                     or item.name in ("restore-source.scope", "restore-source.released")

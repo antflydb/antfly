@@ -11,6 +11,7 @@ encrypted authority.
 | Object | Protection and recovery |
 |---|---|
 | `content/standalone-metadata.afe` | The native metadata checkpoint is an authenticated backup stream. Its binding includes the generation, and the catalog pins its exact size and SHA-256. |
+| `generations/<generation>/` on the standby | Activation retains the immutable metadata and credential streams here. Rewrapping a live directory leaves these copies under their original keys. |
 | `metadata/local-state/metadata-apply-store` | The activated directory uses its own scope. The materialization receipt records that scope and the imported metadata incarnation. Restart checks both, even when replay has advanced the catalog. |
 | `content/auth/auth-seed.afe` | Credential recovery has an independent stream and keyring. Configure `ANTFLY_AUTH_SEED_KEYRING` and `ANTFLY_AUTH_DIRECTORY_KEYRING` for the account store. |
 | Topology, logical catalog, replica state and work files | Keep volume encryption, access restrictions and each storage owner's protection settings in place. A metadata keyring covers the native authority only. |
@@ -38,36 +39,56 @@ reopening on a separate target to confirm recovery.
 Stop writers or mount an isolated copy. Keep recovery inputs, keyrings and
 reports outside the scanned trees. `CAPTURE_ROOT` contains
 `generations/<generation>/content/TOPOLOGY.json`. Point `STORE` at the
-physical directory ending in `metadata/local-state/metadata-apply-store`.
-Run the following from `scripts/`.
+primary's physical `metadata/local-state/metadata-apply-store` directory.
+`TARGET` is the physical activation root on a stopped standby. It contains
+`generations/<generation>/TOPOLOGY.json` and any installed
+`live-generations/<generation>/metadata` directories.
+
+This example covers one activated generation with accounts enabled.
+Set `LIVE` to `$TARGET/live-generations/$GENERATION/metadata`. Run the
+following from `scripts/`.
 
 ```sh
 umask 077
 python3 -m recovery.standby_inventory "$CAPTURE_ROOT" \
+  --activation-root "$TARGET" \
   --standalone-metadata-store "$STORE" \
   --replica-envelopes "$REGISTER" "$REGISTER_SHA256" > "$INVENTORY"
 python3 verify_retained_backup_keys.py "$INVENTORY" \
   --antfly "$ANTFLY" --require-key-descriptors \
   --directory-envelope-root "$STORE" \
+  --directory-envelope-root "$LIVE/local-state/metadata-apply-store" \
+  --directory-envelope-root "$LIVE/auth" \
+  --directory-keyring "$AUTH_DIRECTORY_RING" \
   --auth-seed-keyring "$AUTH_RING" \
   --standalone-metadata-keyring "$METADATA_RING" \
   --retiring-key "$KEY_ID" > "$REPORT"
 ```
 
-Repeat both directory options for each stopped store. Omit the capture
-root for a directory-only inventory. For a seed-only inventory, omit
-the directory and register arguments. Omit the authentication ring if
+Repeat `--activation-root` for every standby target. Discovery scans
+all retained generations, including an immutable seed awaiting activation.
+Listing an installed metadata store directly also discovers its activation
+root. Repeat `--directory-envelope-root` for every discovered protected
+directory in every generation. Include `--standalone-metadata-store` for
+each additional detached catalog. For seed-only inventories, omit the
+directory and register arguments. Omit the account directory and its
+keyring if accounts are disabled, and the authentication seed ring if
 there are no credential seeds. Use `--keyring-profiles` and a named
 `recovery_profile` to select different rings for different copies.
 Assign the same profile to a directory and its WAL controls.
 
 The version 1 register maps each absolute `directory.key` path under
-`envelopes` to its owner `antfly/standalone/metadata/v1`, the envelope
-digest in `sha256`, and `use` set to `retained`. Approve its digest
-independently. A standalone directory contributes no consensus vote.
+`envelopes` to its `owner`, the envelope digest in `sha256`, and `use`
+set to `retained`. The catalog owner is `antfly/standalone/metadata/v1`.
+Each account store uses `antfly/auth-store/v1/<root-id>` from its own
+`root_identity.checkpoint`. Approve the register digest independently.
+Activated directories contribute no consensus vote.
 Check the directory envelope, `wal.protection`, `wal/index` and any
 checkpoint and replay indexes together. Resolve pending publications,
-busy locks or changed copies before repeating verification.
+busy locks or changed copies before repeating verification. Resume
+interrupted installation or generation cleanup before collecting again.
+For mounted fleet verification include the independent inventories for
+table, index and artifact keys under the same activation root.
 
 Historical public v3 captures without metadata and v4 plaintext metadata
 files have no metadata wrapping key. Discovery checks the declared

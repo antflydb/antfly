@@ -29,6 +29,19 @@ def standalone_metadata_store(store):
     return store.parts[-3:] == ("metadata", "local-state", "metadata-apply-store")
 
 
+def standby_activation_root(store):
+    """Only installed catalogs and credentials use these physical locations."""
+    if standalone_metadata_store(store):
+        generation = store.parent.parent.parent
+    elif store.parts[-2:] == ("metadata", "auth"):
+        generation = store.parent.parent
+    else:
+        return None
+    if generation.parent.name == "live-generations":
+        return generation.parent.parent
+    return None
+
+
 _WAL_PATH = re.compile(
     r"(?:^|/)group-[1-9][0-9]*/node-(?P<node>[1-9][0-9]*)"
     r"(?:(?P<raft>/raft-log/state-wal)|(?:-quepaxa-epoch-(?P<epoch>[1-9][0-9]*))?"
