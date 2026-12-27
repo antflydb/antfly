@@ -229,12 +229,61 @@ class CacheTest(unittest.TestCase):
             gc.collect("zig", self.cache, {OTHER: {NEW: []}})
             self.assertTrue(self.old.exists())
             gc.collect("zig", self.cache, {OTHER: {consumer.name: [NEW]}})
-            _, targets, pending = gc.read_index(self.cache / gc.INDEX)
+            _, targets, pending, _ = gc.read_index(self.cache / gc.INDEX)
             self.assertNotIn(consumer.name, pending)
             self.assertEqual(targets[OTHER][consumer.name], [NEW])
             self.assertFalse(self.old.exists())
             self.assertTrue(consumer.exists())
             self.assertTrue(self.new.exists())
+
+    def test_unrelated_profile_cannot_release_pending_inputs(self):
+        with mock.patch.object(gc, "idle", return_value=True):
+            consumer, _ = self.register_consumer()
+            parent, other_profile = "2" * 32, "3" * 32
+            gc.collect("zig", self.cache, {parent: {NEW: [consumer.name]}})
+            gc.collect("zig", self.cache, {OTHER: {NEW: []}})
+            gc.collect("zig", self.cache, {other_profile: {consumer.name: []}})
+            gc.collect("zig", self.cache, self.current)
+            self.assertTrue(self.old.exists())
+            gc.collect("zig", self.cache, {other_profile: {NEW: []}})
+            self.assertTrue(self.old.exists())
+            gc.collect("zig", self.cache, {parent: {NEW: []}})
+            self.assertFalse(consumer.exists())
+            self.assertFalse(self.old.exists())
+
+    def test_committed_journals_are_not_replayed_after_unlink_failure(self):
+        with mock.patch.object(gc, "idle", return_value=True):
+            consumer, _ = self.register_consumer()
+            parent = "2" * 32
+            gc.collect("zig", self.cache, {parent: {NEW: [consumer.name]}})
+
+            def build(output, result):
+                record = Path(os.environ[gc.JOURNAL]) / "0"
+                record.write_bytes(
+                    b"\0".join([OTHER.encode(), os.fsencode(output), b"", b""])
+                )
+                return result
+
+            self.assertEqual(
+                gc.run("zig", lambda: build(consumer, 1), cache=self.cache), 1
+            )
+            unlink = Path.unlink
+
+            def interrupt(path, *args, **kwargs):
+                if path.name.startswith(gc.OBSERVED):
+                    raise OSError("journal cleanup interrupted")
+                return unlink(path, *args, **kwargs)
+
+            with mock.patch.object(Path, "unlink", interrupt):
+                self.assertEqual(
+                    gc.run("zig", lambda: build(self.new, 0), cache=self.cache), 0
+                )
+            self.assertTrue(gc.observations(self.cache))
+            self.assertTrue(self.old.exists())
+            gc.collect("zig", self.cache, {parent: {NEW: []}})
+            self.assertFalse(gc.observations(self.cache))
+            self.assertFalse(consumer.exists())
+            self.assertFalse(self.old.exists())
 
     def test_checkpoint_failure_preserves_manifest_and_outputs(self):
         with mock.patch.object(gc, "idle", return_value=True):
@@ -298,7 +347,7 @@ class CacheTest(unittest.TestCase):
         data = json.loads(index.read_text())
         data["pending"] = [OLD]
         index.write_text(json.dumps(data))
-        self.assertEqual(gc.read_index(index)[2], {OLD: []})
+        self.assertEqual(gc.read_index(index).pending, {OLD: {gc.UNOWNED: []}})
 
     def test_failed_journals_merge_inputs_until_successful_rebuild(self):
         with mock.patch.object(gc, "idle", return_value=True):
@@ -308,7 +357,13 @@ class CacheTest(unittest.TestCase):
                 record = Path(os.environ[gc.JOURNAL]) / "0"
                 record.write_bytes(
                     b"\0".join(
-                        [OTHER.encode(), os.fsencode(consumer), os.fsencode(dep), b""]
+                        [
+                            OTHER.encode(),
+                            os.fsencode(consumer),
+                            os.fsencode(dep),
+                            b"",
+                            b"",
+                        ]
                     )
                 )
                 return 1
@@ -317,7 +372,7 @@ class CacheTest(unittest.TestCase):
                 self.assertEqual(gc.run("zig", failed, cache=self.cache), 1)
             gc.collect("zig", self.cache, self.current)
             self.assertTrue(self.old.exists())
-            _, targets, _ = gc.read_index(self.cache / gc.INDEX)
+            _, targets, _, _ = gc.read_index(self.cache / gc.INDEX)
             self.assertEqual(set(targets[OTHER][consumer.name]), {OLD, NEW, dep.name})
             gc.collect("zig", self.cache, {OTHER: {consumer.name: [NEW]}})
             self.assertFalse(self.old.exists())
@@ -338,7 +393,7 @@ class CacheTest(unittest.TestCase):
             gc.collect("zig", self.cache, self.current)
             self.assertFalse(self.old.exists())
             self.assertTrue(self.new.exists())
-            _, targets, pending = gc.read_index(index)
+            _, targets, pending, _ = gc.read_index(index)
             self.assertNotIn(OTHER, targets)
             self.assertNotIn(OLD, pending)
 
@@ -394,10 +449,19 @@ class CacheTest(unittest.TestCase):
             gc.collect("zig", self.cache, {OTHER: {NEW: []}})
             self.assertFalse(self.old.exists())
 
+    def test_manifest_reference_crosses_chunk_boundary(self):
+        reference = b"o/" + OLD.encode()
+        self.manifest.write_bytes(b"x" * 65535 + reference + b"/a " + reference)
+        self.assertEqual(gc.manifest_inputs(self.manifest), [OLD])
+
     def test_foreign_and_truncated_records_are_rejected(self):
         journal = self.cache / "records"
         journal.mkdir()
-        for raw in (os.fsencode(self.old), os.fsencode(self.root / "o" / OLD) + b"\0"):
+        for raw in (
+            os.fsencode(self.old),
+            os.fsencode(self.old) + b"\0",
+            os.fsencode(self.root / "o" / OLD) + b"\0\0",
+        ):
             (journal / "0").write_bytes(KEY.encode() + b"\0" + raw)
             with self.assertRaises(ValueError):
                 gc.read_records(self.cache, journal)
@@ -410,7 +474,7 @@ class CacheTest(unittest.TestCase):
 
         def build():
             record = Path(os.environ[gc.JOURNAL]) / "0"
-            record.write_bytes(KEY.encode() + b"\0" + os.fsencode(failed) + b"\0")
+            record.write_bytes(KEY.encode() + b"\0" + os.fsencode(failed) + b"\0\0")
             return 1
 
         with mock.patch.object(gc, "idle", return_value=True):
@@ -468,7 +532,7 @@ class CacheTest(unittest.TestCase):
     def test_older_build_finishing_last_defers_both_versions(self):
         def publish(path):
             record = Path(os.environ[gc.JOURNAL]) / "0"
-            record.write_bytes(KEY.encode() + b"\0" + os.fsencode(path) + b"\0")
+            record.write_bytes(KEY.encode() + b"\0" + os.fsencode(path) + b"\0\0")
             return 0
 
         def older():
@@ -495,7 +559,7 @@ class CacheTest(unittest.TestCase):
         def completed():
             journal = Path(os.environ[gc.JOURNAL])
             (journal / "0").write_bytes(
-                KEY.encode() + b"\0" + os.fsencode(self.new) + b"\0"
+                KEY.encode() + b"\0" + os.fsencode(self.new) + b"\0\0"
             )
             return 0
 
@@ -522,7 +586,7 @@ class LauncherTest(unittest.TestCase):
         with (
             mock.patch.dict(os.environ, {"ANTFLY_ZIG_CACHE_GC": "1"}),
             mock.patch.object(Path, "cwd", return_value=ROOT),
-            mock.patch.object(launcher, "zig_version", return_value=(0, 17, 0)),
+            mock.patch.object(launcher, "zig_version", return_value="0.17.0"),
             mock.patch.object(launcher, "execute_build", return_value=0),
             mock.patch.object(gc, "run", return_value=0) as run,
         ):
@@ -536,6 +600,13 @@ class LauncherTest(unittest.TestCase):
             ):
                 with mock.patch.object(sys, "argv", ["launcher", "--", "build", *args]):
                     self.assertEqual(launcher.main(), 0)
+            with (
+                mock.patch.object(
+                    launcher, "zig_version", return_value="0.17.0-dev.100"
+                ),
+                mock.patch.object(sys, "argv", ["launcher", "--", "build", "test"]),
+            ):
+                self.assertEqual(launcher.main(), 0)
             run.assert_not_called()
             for args in (["--cache-dir", "custom"], ["--global-cache-dir=elsewhere"]):
                 with mock.patch.object(sys, "argv", ["launcher", "--", "build", *args]):
@@ -598,9 +669,12 @@ pub fn build(b: *std.Build) void {
             self.assertEqual(list(journal.iterdir()), [])
 
     def test_decoder_fails_closed(self):
-        with mock.patch.object(
-            subprocess, "check_output", return_value=b"changed format"
-        ):
+        import io
+
+        with mock.patch.object(subprocess, "Popen") as popen:
+            process = popen.return_value.__enter__.return_value
+            process.stdout = io.BytesIO(b"changed format")
+            process.wait.return_value = 0
             with self.assertRaises(ValueError):
                 gc.discover("zig", ROOT, [KEY])
 

@@ -22,6 +22,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -63,17 +64,14 @@ def manifests(cache: Path) -> dict[str, list[int]]:
     for name in ("h", "o"):
         if (cache / name).is_symlink():
             raise ValueError("redirected cache directory")
-    for entry in (cache / "h").iterdir():
-        if entry.name == "timestamp":
-            continue
-        if (
-            not DIGEST.fullmatch(entry.name)
-            or entry.is_symlink()
-            or not entry.is_file()
-        ):
-            raise ValueError(f"unexpected manifest {entry}")
-        st = entry.stat()
-        result[entry.name] = [st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+    with os.scandir(cache / "h") as entries:
+        for entry in entries:
+            if entry.name == "timestamp":
+                continue
+            st = entry.stat(follow_symlinks=False)
+            if not DIGEST.fullmatch(entry.name) or not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"unexpected manifest {entry.path}")
+            result[entry.name] = [st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
     return result
 
 
@@ -82,17 +80,42 @@ def discover(zig: str, cache: Path, changed: list[str]) -> dict[str, str]:
     result = {}
     for start in range(0, len(changed), 32):
         batch = changed[start : start + 32]
-        data = subprocess.check_output(
-            [zig, "cache-cat", *(cache / "h" / key for key in batch)],
-            stderr=subprocess.PIPE,
-        )
-        outputs = OUTPUT.findall(data)
-        if INPUT.findall(data) != [key.encode() for key in batch] or len(
-            outputs
-        ) != len(batch):
+        command = [zig, "cache-cat", *(cache / "h" / key for key in batch)]
+        # A batch can expand into many megabytes of paths. Keep only the
+        # digest lines and cap reads even for an unusually long path.
+        with subprocess.Popen(
+            command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+        ) as process:
+            assert process.stdout is not None
+            inputs, outputs = [], []
+            continuation = False
+            while chunk := process.stdout.readline(65536):
+                if not continuation and chunk.startswith(b"    ."):
+                    if match := INPUT.match(chunk):
+                        inputs.append(match[1].decode())
+                    elif match := OUTPUT.match(chunk):
+                        outputs.append(match[1].decode())
+                    if max(len(inputs), len(outputs)) > len(batch):
+                        raise ValueError("unexpected extra zig cache-cat entries")
+                continuation = not chunk.endswith(b"\n")
+            if process.wait():
+                raise subprocess.CalledProcessError(process.returncode, command)
+        if inputs != batch or len(outputs) != len(batch):
             raise ValueError("unrecognized zig cache-cat output")
-        result.update(zip(batch, (output.decode() for output in outputs)))
+        result.update(zip(batch, outputs))
     return result
+
+
+def manifest_inputs(path: Path) -> list[str]:
+    # Keep one less byte than the o/<32 hex digits> pattern across reads.
+    refs = set()
+    overlap = b""
+    with path.open("rb") as stream:
+        while chunk := stream.read(65536):
+            data = overlap + chunk
+            refs.update(match[1] for match in REF.finditer(data))
+            overlap = data[-33:]
+    return sorted(d.decode() for d in refs)
 
 
 def idle(root: Path) -> bool:
@@ -138,8 +161,8 @@ def read_records(cache: Path, journal: Path) -> Targets:
     for record in journal.iterdir():
         if not record.name.isdecimal() or record.is_symlink() or not record.is_file():
             raise ValueError("unexpected compiler record")
-        target, output, *inputs, end = record.read_bytes().split(b"\0")
-        if end:
+        target, output, *inputs, sentinel, end = record.read_bytes().split(b"\0")
+        if sentinel or end:
             raise ValueError("truncated compiler record")
         key = target.decode()
         paths = [Path(os.fsdecode(raw)) for raw in (output, *inputs)]
@@ -159,41 +182,79 @@ def validated_targets(targets: Targets) -> Targets:
     return targets
 
 
-def read_index(index: Path) -> tuple[dict[str, Entry], Targets, Outputs]:
+# Superseded output -> originating profile -> inputs. Manifest edges and
+# older v9 records have no profile and survive until the output is gone.
+Pending = dict[str, dict[str, list[str]]]
+UNOWNED = ""
+
+
+def combined_inputs(pending: Pending) -> Outputs:
+    return {
+        digest: sorted({dep for inputs in profiles.values() for dep in inputs})
+        for digest, profiles in pending.items()
+    }
+
+
+class Index(NamedTuple):
+    entries: dict[str, Entry]
+    targets: Targets
+    pending: Pending
+    applied: set[str]
+
+
+def read_index(index: Path) -> Index:
     if not index.exists():
-        return {}, {}, {}
+        return Index({}, {}, {}, set())
     data = json.loads(index.read_text())
     entries = {key: Entry(*value) for key, value in data["entries"].items()}
     targets = validated_targets(data["targets"])
-    pending = data["pending"]
-    # Earlier v9 indexes stored only digests. Preserve those nominations and
-    # continue checking manifests for any dependencies the graph didn't save.
-    if isinstance(pending, list):
-        pending = {digest: [] for digest in pending}
-    for output, inputs in pending.items():
-        validate(output, *inputs)
+    flat = data["pending"]
+    if isinstance(flat, list):
+        flat = {digest: [] for digest in flat}
+    pending = data.get("pending_profiles", {})
+    for digest, inputs in flat.items():
+        validate(digest, *inputs)
+        if digest not in pending:
+            pending[digest] = {UNOWNED: inputs}
+    for output, profiles in pending.items():
+        validate(output)
+        for profile, inputs in profiles.items():
+            if profile != UNOWNED:
+                validate(profile)
+            validate(*inputs)
     for key, entry in entries.items():
         validate(key, entry.output, *entry.inputs)
         if not isinstance(entry.tracked, bool):
             raise ValueError("invalid manifest ownership")
-    return entries, targets, pending
+    applied = set(data.get("applied", []))
+    validate(*applied)
+    return Index(entries, targets, pending, applied)
 
 
-def write_index(
-    index: Path, entries: dict[str, Entry], targets: Targets, pending: Outputs
-) -> None:
-    data = {"entries": entries, "targets": targets, "pending": pending}
+def write_index(index: Path, state: Index) -> None:
+    # Keep the flat view readable by older v9 collectors. The receipt covers
+    # only journals present in this sweep, not the lifetime of the cache.
+    data = {
+        "entries": state.entries,
+        "targets": state.targets,
+        "pending": combined_inputs(state.pending),
+        "pending_profiles": state.pending,
+        "applied": sorted(state.applied),
+    }
     with tempfile.TemporaryDirectory(dir=index.parent) as tmp:
         staged = Path(tmp) / INDEX
-        staged.write_text(json.dumps(data))
+        with staged.open("w") as stream:
+            json.dump(data, stream, separators=(",", ":"))
         staged.replace(index)
 
 
 def observations(cache: Path) -> set[Path]:
     return {
         p
-        for p in cache.glob(f"{OBSERVED}*.json")
-        if DIGEST.fullmatch(p.stem.removeprefix(OBSERVED))
+        for p in cache.iterdir()
+        if p.name.startswith(OBSERVED)
+        and p.suffix == ".json"
+        and DIGEST.fullmatch(p.stem.removeprefix(OBSERVED))
     }
 
 
@@ -238,7 +299,7 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
     index = cache / INDEX
     if cache.is_symlink() or index.is_symlink() or not (cache / "h").is_dir():
         return
-    previous, targets, pending = read_index(index)
+    previous, targets, pending, applied = read_index(index)
     stamps = manifests(cache)
     changed = [
         key
@@ -248,10 +309,15 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
     # Only accept launcher-created journals. A failed or overlapping build
     # records history without advancing the last successful target.
     backlog = observations(cache)
+    receipts = set()
     observed = {digest for versions in current.values() for digest in versions}
     for journal in backlog:
         if journal.is_symlink() or not journal.is_file():
             raise ValueError("invalid compiler journal")
+        journal_id = journal.stem.removeprefix(OBSERVED)
+        receipts.add(journal_id)
+        if journal_id in applied:
+            continue
         for target, versions in validated_targets(
             json.loads(journal.read_text())
         ).items():
@@ -264,7 +330,7 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
 
     entries = {k: previous[k] for k in stamps.keys() & previous.keys()}
     for key, output in discover(zig, cache, changed).items():
-        inputs = [d.decode() for d in REF.findall((cache / "h" / key).read_bytes())]
+        inputs = manifest_inputs(cache / "h" / key)
         entries[key] = Entry(stamps[key], output, inputs, False)
 
     # A hit can establish ownership without changing a single manifest byte.
@@ -275,21 +341,21 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
             entries[key] = entry._replace(tracked=True)
 
     objects = cache / "o"
-    confirmed = set()
     for target, versions in current.items():
         if not versions or not all(compiler_files(objects / d) for d in versions):
             continue
         for digest, inputs in targets.get(target, {}).items():
             if digest not in versions:
-                merge_inputs(pending, digest, inputs)
+                merge_inputs(pending.setdefault(digest, {}), target, inputs)
         targets[target] = versions
-        confirmed.update(versions)
+        # Only this profile can replace its own historical graph edges.
+        for digest in versions.keys() & pending.keys():
+            pending[digest].pop(target, None)
+            if not pending[digest]:
+                del pending[digest]
 
-    # A revert can make a pending output current again. Resolve this after
-    # all replacements so shared digests are independent of target order.
-    for digest in confirmed:
-        pending.pop(digest, None)
-
+    state = Index(entries, targets, pending, receipts)
+    dependencies = combined_inputs(pending)
     # Partial cache cleanup can remove a consumer without rebuilding it.
     # Forget only absent versions with neither a manifest nor a current record.
     protected = set(entries) | owners.keys()
@@ -297,7 +363,7 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
     for entry in entries.values():
         protected.update(entry.inputs)
     known = set(pending)
-    for inputs in pending.values():
+    for inputs in dependencies.values():
         protected.update(inputs)
     for versions in targets.values():
         known.update(versions)
@@ -312,6 +378,7 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
                 del targets[target]
         for digest in missing:
             pending.pop(digest, None)
+            dependencies.pop(digest, None)
 
     # Only the graph may nominate an output. Manifests are a veto for other
     # consumers, including uninstrumented steps and builds outside the wrapper.
@@ -325,7 +392,7 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
             roots.add(output)
             roots.update(inputs)
     candidates = {d for d in pending.keys() - roots if compiler_files(objects / d)}
-    order = retirement_order(candidates, pending, entries)
+    order = retirement_order(candidates, dependencies, entries)
     candidates = set(order)
     if candidates:
         if not idle(cache.parent) or (
@@ -350,9 +417,10 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
     for key, entry in entries.items():
         if entry.output in candidates:
             links[entry.output] = key
-            merge_inputs(pending, entry.output, entry.inputs)
+            if entry.inputs:
+                merge_inputs(pending[entry.output], UNOWNED, entry.inputs)
     if links:
-        write_index(index, entries, targets, pending)
+        write_index(index, state)
         if cache.is_symlink() or manifests(cache) != stamps:
             return
 
@@ -368,7 +436,7 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
         shutil.rmtree(path)
         print(f"Zig cache: retired {path}", file=sys.stderr)
         del pending[digest]
-    write_index(index, entries, targets, pending)
+    write_index(index, state)
     for journal in backlog:
         journal.unlink()
 

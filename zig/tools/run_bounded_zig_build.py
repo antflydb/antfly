@@ -107,8 +107,11 @@ def zig_lib_dir(zig: str) -> Path:
     return Path(ast.literal_eval(match.group(1)))
 
 
-def zig_version(zig: str) -> tuple[int, int, int]:
-    output = subprocess.check_output([zig, "version"], text=True).strip()
+def zig_version(zig: str) -> str:
+    return subprocess.check_output([zig, "version"], text=True).strip()
+
+
+def version_numbers(output: str) -> tuple[int, int, int]:
     match = re.match(r"^(\d+)\.(\d+)\.(\d+)", output)
     if match is None:
         raise RuntimeError(f"could not parse `zig version` output: {output!r}")
@@ -118,7 +121,7 @@ def zig_version(zig: str) -> tuple[int, int, int]:
 def prepare_build_runner(
     zig: str, destination: Path, version: tuple[int, int, int] | None = None
 ) -> Path | None:
-    version = version or zig_version(zig)
+    version = version or version_numbers(zig_version(zig))
     if version >= (0, 17, 0):
         return None
     source = zig_lib_dir(zig) / "compiler" / "build_runner.zig"
@@ -248,13 +251,13 @@ def main() -> int:
         patched_runner = prepare_build_runner(
             args.zig,
             Path(temporary) / "build_runner.zig",
-            version,
+            version_numbers(version),
         )
         command = build_command(args.zig, build_arguments, patched_runner, max_rss)
         if (
             sys.platform in ("darwin", "linux")
             and build_arguments[0] == "build"
-            and version == (0, 17, 0)
+            and version == "0.17.0"
             and os.environ.get("ANTFLY_ZIG_CACHE_GC", "1") in ("1", "dry-run")
             and not has_build_option(build_arguments, "-Drecord-compiler-outputs")
             and not has_build_option(build_arguments, "--watch")

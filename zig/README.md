@@ -45,13 +45,17 @@ Failed and overlapping builds contribute their observed inputs. Only a
 successful build of the same target can replace that input list. A
 superseded output keeps its dependencies while another consumer still
 needs it, even when the dependencies appear only in the build graph.
-When a successful build reuses a pending output, its current dependencies
-replace the pending list. Cleanup removes consumers before their inputs and
+When several profiles share an output, each keeps its own pending inputs.
+Reusing the output replaces only that profile’s inputs. Cleanup removes consumers before their inputs and
 skips dependency cycles. It saves dependencies from manifests in the index
 before unlinking them so an interrupted cleanup can safely retry.
-Existing v9 indexes remain readable. For outputs already pending in an
-older index, only dependencies still recorded in manifests or rediscovered
-by later builds are available.
+Each index update includes the IDs of the journals it consumed. A retry
+can discard those journals without replaying superseded observations.
+The next update drops IDs for journals that have already been removed.
+
+Existing v9 indexes remain readable. Pending inputs without a recorded
+profile stay protected until the output retires. Older indexes that stored
+only output IDs can recover inputs from manifests or later builds.
 
 The wrapper holds a shared lock while Zig runs. After a successful exit it
 needs exclusive access to merge the records and retire superseded outputs.

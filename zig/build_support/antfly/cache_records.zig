@@ -278,9 +278,11 @@ pub fn add(b: *std.Build) void {
         const artifact = profile.value_ptr.* orelse continue;
         // The configuration survives across builds. Resolve this invocation's
         // directory at execution time, never bake it into the cached graph.
+        // A trailing empty field distinguishes a complete record from a
+        // short write that stops at a path boundary.
         const script =
             \\test -n "$ANTFLY_ZIG_BUILD_JOURNAL" || exit 0
-            \\printf '%s\0' "$@" > "$ANTFLY_ZIG_BUILD_JOURNAL/$0" || :
+            \\printf '%s\0' "$@" "" > "$ANTFLY_ZIG_BUILD_JOURNAL/$0" || :
         ;
         const record = b.addSystemCommand(&.{ "/bin/sh", "-c", script, b.fmt("{d}", .{records.count()}) });
         record.has_side_effects = true;
