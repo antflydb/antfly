@@ -2750,6 +2750,27 @@ pub fn decoderRuntimeQuantEmbeddingLookupIdsInto(self: anytype, storage: *const 
     return true;
 }
 
+extern fn antfly_metal_decode_runtime_quant_embedding_lookup_device_token(runtime: ?*RawMetalDecodeRuntime, format: u32, token_slot: usize, dim: usize, output: ?*anyopaque, output_offset: usize) c_int;
+
+/// A quantized table's row at the token a previous step chose on the
+/// device, dequantized: a pipelined step of a quantized checkpoint.
+pub fn decoderRuntimeQuantEmbeddingLookupTokenSlot(self: anytype, storage: *const QuantizedStorage, token_slot: usize, dim: usize) !?MetalTensor {
+    const runtime = self.raw_decode_runtime orelse return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !hasActiveFrame(runtime)) return null;
+    const format = quantizedEmbeddingFormat(storage, dim) orelse return null;
+    const rows = quantizedEmbeddingRows(storage, dim) orelse return null;
+    if (!prepareQuantEmbeddingTable(self, runtime, storage, format, rows, dim, false)) return null;
+    const shape = [_]i32{ 1, std.math.cast(i32, dim) orelse return error.InvalidTensorShape };
+    var output = try MetalTensor.deviceAllocate(runtime, dim * @sizeOf(f32), .private, &shape);
+    errdefer output.deinit();
+    const rc = antfly_metal_decode_runtime_quant_embedding_lookup_device_token(runtime, @backingInt(format), token_slot, dim, output.deviceHandle(), output.deviceByteOffset());
+    if (rc != 0) {
+        output.deinit();
+        return null;
+    }
+    return output;
+}
+
 /// The device format of a quantized table's rows, when the lookup kernels
 /// read it.
 pub fn quantizedEmbeddingFormat(storage: *const QuantizedStorage, dim: usize) ?MetalQuantFormat {
@@ -8389,6 +8410,19 @@ pub fn decoderRuntimeCrossAttentionF16KvReady(self: anytype) bool {
 extern fn antfly_metal_cross_attention_f16kv_ready(runtime: ?*anyopaque) c_int;
 extern fn antfly_metal_cross_attention_f16kv_workspace(runtime: ?*anyopaque, queries: usize, keys: usize, heads: usize, dim: usize, bytes: *usize) c_int;
 extern fn antfly_metal_cross_attention_planned_f16kv(runtime: ?*anyopaque, q: ?*anyopaque, qo: usize, k: ?*anyopaque, ko: usize, v: ?*anyopaque, vo: usize, queries: usize, keys: usize, heads: usize, dim: usize, out: ?*anyopaque, oo: usize, workspace: ?*anyopaque, workspace_bytes: usize) c_int;
+
+extern fn antfly_metal_dense_linear_rows_f16_output(runtime: ?*RawMetalDecodeRuntime, slot: usize, input: ?*anyopaque, input_offset: usize, rows: usize, in_dim: usize, out_dim: usize, output: ?*anyopaque, output_offset: usize) c_int;
+
+/// Rows through a float16 dense slot written straight into a half (`.i16`)
+/// destination. False when the slot or shape has no half-store tile.
+pub fn decoderRuntimeLinearRowsHalfInto(self: anytype, slot: usize, input: MetalTensor, rows: usize, in_dim: usize, out_dim: usize, output: MetalTensor) !bool {
+    const runtime = self.raw_decode_runtime orelse return false;
+    if (!input.isDevice() or !output.isDevice() or input.dtype != .f32 or output.dtype != .i16) return false;
+    if (output.elemCount() != rows * out_dim or input.elemCount() != rows * in_dim) return false;
+    const rc = antfly_metal_dense_linear_rows_f16_output(runtime, slot, input.deviceHandle(), input.deviceByteOffset(), rows, in_dim, out_dim, output.deviceHandle(), output.deviceByteOffset());
+    if (rc < 0) return error.PreparedDenseProjectionChanged;
+    return rc == 1;
+}
 
 /// f32 to IEEE half into an existing `.i16` destination of the same count.
 pub fn decoderRuntimeCastHalfDeviceInto(self: anytype, input: MetalTensor, output: MetalTensor) !void {
@@ -28467,6 +28501,25 @@ pub fn tryApplyQuantizedRuntimeLinear(
     return tryApplyQuantizedRuntimeLinearWithOutput(self, slot, input, rows, in_dim, out_dim, null);
 }
 
+/// A quantized slot's rows into a plan's output through the same kernels
+/// the ordinary projection selects (`tryApplyQuantizedRuntimeLinear`,
+/// including its generated bias epilogues), so the values are its bits.
+pub fn tryApplyQuantizedRuntimeLinearAssigned(self: anytype, slot: usize, input: MetalTensor, rows: usize, in_dim: usize, out_dim: usize, output: MetalTensor) !bool {
+    if (output.device == null) return false;
+    // The destination is a view of the caller's tensor, which keeps its host
+    // mirror: invalidating the mirror through this copy would free it under
+    // the caller, which invalidates (frees) it again after the write.
+    var target = output;
+    target.data = @ptrFromInt(@alignOf(f32));
+    target.len = 0;
+    target.owned_by_c_allocator = false;
+    target.device.?.mirror_owned = false;
+    const destination = PreparedDecoderOutput{ .tensor = &target, .current = .{} };
+    var result = (try tryApplyQuantizedRuntimeLinearWithOutput(self, slot, input, rows, in_dim, out_dim, destination)) orelse return false;
+    retirePreparedDecoderOutput(&result, destination);
+    return true;
+}
+
 pub fn tryApplyQuantizedRuntimeLinearWithOutput(
     self: anytype,
     slot: usize,
@@ -30296,6 +30349,65 @@ fn dispatchQuantizedLinearInto(comptime strict_dispatch: bool, self: anytype, ru
 /// slots share a fused format; otherwise each projection runs on its own,
 /// still in place. Returns the freshly allocated Q, or null when the slots
 /// are not quantized or the shapes do not fit.
+/// The fused quantized Q/K/V formats of three prepared one-row slots, when
+/// they share a fused kernel.
+fn quantizedQkvFusedFormats(self: anytype, slots: [3]usize, in_dim: usize, q_out_dim: usize, kv_out_dim: usize) ?[3]MetalQuantFormat {
+    for (slots) |slot| if (slot >= decoder_runtime_linear_slot_capacity or self.raw_linear_slot_kinds[slot] != .quantized) return null;
+    if (in_dim == 0 or q_out_dim == 0 or kv_out_dim == 0 or referenceQuantizedRuntimeLinearDebug()) return null;
+    const q_kind = ensureQuantizedRuntimeLinearSlotPrepared(self, slots[0], in_dim, q_out_dim);
+    const k_kind = ensureQuantizedRuntimeLinearSlotPrepared(self, slots[1], in_dim, kv_out_dim);
+    const v_kind = ensureQuantizedRuntimeLinearSlotPrepared(self, slots[2], in_dim, kv_out_dim);
+    if (q_kind == .q4_0 and k_kind == .q4_0 and v_kind == .q4_0) return .{ .q4_0, .q4_0, .q4_0 };
+    if (q_kind == .q4_k and k_kind == .q4_k and v_kind == .q4_k) return .{ .q4_k, .q4_k, .q4_k };
+    if (q_kind == .q5_k and k_kind == .q4_k and v_kind == .q4_k) return .{ .q5_k, .q4_k, .q4_k };
+    if (q_kind == .q8_0 and k_kind == .q8_0 and v_kind == .q8_0) return .{ .q8_0, .q8_0, .q8_0 };
+    return null;
+}
+
+pub fn quantizedQkvFusedReady(self: anytype, slots: [3]usize, in_dim: usize, q_out_dim: usize, kv_out_dim: usize) bool {
+    return quantizedQkvFusedFormats(self, slots, in_dim, q_out_dim, kv_out_dim) != null;
+}
+
+/// One row through three quantized slots sharing a fused Q/K/V kernel, into
+/// the caller's Q, K and V (a plan's region; K and V may be cache rows): the
+/// kernel and biases `tryApplyQuantizedRuntimeLinearQkvInto` runs.
+pub fn tryApplyQuantizedRuntimeLinearQkvAssigned(self: anytype, slots: [3]usize, input: MetalTensor, in_dim: usize, q_out_dim: usize, kv_out_dim: usize, q_out: MetalTensor, k_out: MetalTensor, v_out: MetalTensor) !bool {
+    const runtime = self.raw_decode_runtime orelse return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
+    const formats = quantizedQkvFusedFormats(self, slots, in_dim, q_out_dim, kv_out_dim) orelse return false;
+    if (!denseRegionShape(input, 1, in_dim) or !denseRegionShape(q_out, 1, q_out_dim) or !denseRegionShape(k_out, 1, kv_out_dim) or !denseRegionShape(v_out, 1, kv_out_dim)) return false;
+    const rc = antfly_metal_decode_runtime_apply_quantized_linear_qkv_slots_device(
+        runtime,
+        @backingInt(formats[0]),
+        @backingInt(formats[1]),
+        @backingInt(formats[2]),
+        slots[0],
+        slots[1],
+        slots[2],
+        input.deviceHandle(),
+        input.deviceByteOffset(),
+        1,
+        in_dim,
+        q_out_dim,
+        kv_out_dim,
+        q_out.deviceHandle(),
+        q_out.deviceByteOffset(),
+        k_out.deviceHandle(),
+        k_out.deviceByteOffset(),
+        v_out.deviceHandle(),
+        v_out.deviceByteOffset(),
+    );
+    if (rc == -100) return error.MetalProjectionIncomplete;
+    if (rc != 0) return assignedDenseDispatch(rc);
+    var q_mut = q_out;
+    var k_mut = k_out;
+    var v_mut = v_out;
+    if (!applyRuntimeLinearBiasDevice(self, slots[0], &q_mut, 1, q_out_dim) or
+        !applyRuntimeLinearBiasDevice(self, slots[1], &k_mut, 1, kv_out_dim) or
+        !applyRuntimeLinearBiasDevice(self, slots[2], &v_mut, 1, kv_out_dim)) return error.MetalProjectionBiasDispatchFailed;
+    return true;
+}
+
 pub fn tryApplyQuantizedRuntimeLinearQkvInto(
     self: anytype,
     q_slot: usize,

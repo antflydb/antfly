@@ -2196,6 +2196,9 @@ typedef struct antfly_metal_decode_runtime {
     id<MTLComputePipelineState> lightonocr3_mpp_f32_pipeline;
     id<MTLComputePipelineState> lightonocr3_mpp_f32_two_groups_pipeline;
     id<MTLComputePipelineState> f16_encoder_mpp_pipeline;
+    // The float16 tile with a half store: rows of a float16 slot written
+    // straight into a half plane (a planned half cross-attention cache).
+    id<MTLComputePipelineState> f16_affine_f16_output_pipeline;
     id<MTLComputePipelineState> f16_affine_gelu_tanh_pipeline;
     id<MTLComputePipelineState> f16_affine_gelu_tanh_f16_output_pipeline;
     id<MTLComputePipelineState> f16_affine_f16_input_pipeline;
@@ -9227,6 +9230,9 @@ static NSString *antfly_metal_tensor_program_source(void) {
            // tile-codegen:begin projection.direct.34 family (do not edit; run: zig build tile-kernel-codegen -- --write)
         "kernel void antfly_f16_affine_f16_input_tile32x64(device half*x[[buffer(0)]],device half*w[[buffer(1)]],device float*bias[[buffer(2)]],device float*y[[buffer(3)]],constant Params&p[[buffer(4)]],uint2 group[[threadgroup_position_in_grid]]){ antfly_mpp_affine_epilogue<32,64,4,4,half,half,float>(x,w,bias,bias,y,p,group); }\n"
            // tile-codegen:end projection.direct.34 family
+           // tile-codegen:begin projection.direct.35 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+        "kernel void antfly_f16_affine_f16_output_tile32x64(device float*x[[buffer(0)]],device half*w[[buffer(1)]],device float*bias[[buffer(2)]],device half*y[[buffer(3)]],constant Params&p[[buffer(4)]],uint2 group[[threadgroup_position_in_grid]]){ antfly_mpp_affine_epilogue<32,64,4,4,float,half,half>(x,w,bias,bias,y,p,group); }\n"
+           // tile-codegen:end projection.direct.35 family
     ;
 }
 
@@ -42599,6 +42605,8 @@ static void antfly_metal_initialize_lightonocr3_mpp(antfly_metal_decode_runtime 
                 antfly_metal_make_pipeline(device, tensor_library, @"antfly_f16_affine_gelu_tanh_f16_output_tile32x64");
             runtime->f16_affine_f16_input_pipeline =
                 antfly_metal_make_pipeline(device, tensor_library, @"antfly_f16_affine_f16_input_tile32x64");
+            runtime->f16_affine_f16_output_pipeline =
+                antfly_metal_make_pipeline(device, tensor_library, @"antfly_f16_affine_f16_output_tile32x64");
             runtime->f32_affine_gelu_exact_pipeline =
                 antfly_metal_make_pipeline(device, tensor_library, @"antfly_f32_affine_gelu_exact_tile16x64");
             runtime->f32_affine_residual_pipeline =
@@ -44432,6 +44440,7 @@ void antfly_metal_decode_runtime_destroy(antfly_metal_decode_runtime *runtime) {
     runtime->lightonocr3_mpp_f32_pipeline = nil;
     runtime->lightonocr3_mpp_f32_two_groups_pipeline = nil;
     runtime->f16_encoder_mpp_pipeline = nil;
+    runtime->f16_affine_f16_output_pipeline = nil;
     runtime->f16_affine_gelu_tanh_pipeline = nil;
     runtime->f16_affine_gelu_tanh_f16_output_pipeline = nil;
     runtime->f16_affine_f16_input_pipeline = nil;
@@ -54131,6 +54140,53 @@ static int antfly_metal_try_f16_encoder_mpp(antfly_metal_decode_runtime *runtime
                                                     "f16_encoder_mpp", !owned, false, false, false, false);
     const int rc = antfly_metal_decode_runtime_finish_command_buffer(cb, owned, -12);
     return rc == 0 ? 1 : rc;
+}
+
+// Rows through a float16 slot stored as half: the float16 encoder tile's
+// product and bias in F32, rounded once at the store (the bits a separate
+// F32 store and half cast give). Returns 1 when encoded, 0 when declined
+// with nothing encoded.
+int antfly_metal_dense_linear_rows_f16_output(antfly_metal_decode_runtime *runtime, size_t slot,
+    void *input_handle, size_t input_offset, size_t rows, size_t in_dim, size_t out_dim,
+    void *output_handle, size_t output_offset) {
+    if (runtime == NULL || input_handle == NULL || output_handle == NULL || slot >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY) return -1;
+    if (antfly_metal_linear_slot_prepared(runtime, slot) == 0 ||
+        runtime->linear_in_dims[slot] != in_dim || runtime->linear_out_dims[slot] != out_dim ||
+        runtime->linear_weight_dtypes[slot] != ANTFLY_METAL_DENSE_LINEAR_DTYPE_F16 ||
+        runtime->linear_glide_tensor_ops[slot] || runtime->lighton_vision_mpp_required ||
+        !antfly_metal_f16_encoder_mpp_shape(rows, in_dim, out_dim) || out_dim % 64u != 0u ||
+        rows > UINT32_MAX || in_dim > UINT32_MAX || out_dim > UINT32_MAX ||
+        input_offset % 16 != 0 || output_offset % 2 != 0 ||
+        antfly_metal_frame_env_enabled(runtime, ANTFLY_METAL_FRAME_DISABLE_F16_ENCODER_MPP)) return 0;
+    antfly_metal_initialize_lightonocr3_mpp(runtime);
+    id<MTLComputePipelineState> pipeline = runtime->f16_affine_f16_output_pipeline;
+    if (pipeline == nil || pipeline.threadExecutionWidth != 32 || pipeline.maxTotalThreadsPerThreadgroup < 128) return 0;
+    @autoreleasepool {
+        id<MTLBuffer> input = (__bridge id<MTLBuffer>)input_handle;
+        id<MTLBuffer> output = (__bridge id<MTLBuffer>)output_handle;
+        if (input == output || input_offset > input.length || rows * in_dim * sizeof(float) > input.length - input_offset ||
+            output_offset > output.length || rows * out_dim * sizeof(uint16_t) > output.length - output_offset) return -2;
+        bool owned = true;
+        id<MTLCommandBuffer> cb = antfly_metal_decode_runtime_command_buffer(runtime, __func__, &owned);
+        if (cb == nil) return -10;
+        if (!owned && (antfly_metal_decode_runtime_retain_frame_resource(runtime, input) != 0 ||
+            antfly_metal_decode_runtime_retain_frame_resource(runtime, output) != 0)) return -10;
+        antfly_metal_decode_runtime_close_planned_compute_encoder_for_transition(runtime);
+        id<MTLComputeCommandEncoder> enc =
+            antfly_metal_tracked_compute_command_encoder_for(cb, ANTFLY_METAL_COMPUTE_SOURCE_DENSE_LINEAR);
+        if (enc == nil) return -11;
+        const antfly_metal_linear_params params = {(uint32_t)rows, (uint32_t)in_dim, (uint32_t)out_dim, 0};
+        antfly_metal_set_compute_pipeline(enc, (pipeline));
+        [enc setBuffer:input offset:input_offset atIndex:0];
+        [enc setBuffer:runtime->linear_weight_buffers[slot] offset:runtime->linear_weight_offsets[slot] atIndex:1];
+        [enc setBuffer:runtime->linear_bias_buffers[slot] offset:0 atIndex:2];
+        [enc setBuffer:output offset:output_offset atIndex:3];
+        [enc setBytes:&params length:sizeof(params) atIndex:4];
+        antfly_metal_dispatch_threadgroups(enc, MTLSizeMake(out_dim / 64, (rows + 31) / 32, 1), MTLSizeMake(128, 1, 1));
+        [enc endEncoding];
+        const int rc = antfly_metal_decode_runtime_finish_command_buffer(cb, owned, -12);
+        return rc == 0 ? 1 : rc;
+    }
 }
 
 static void antfly_metal_initialize_dense_gemv(antfly_metal_decode_runtime *runtime);
@@ -64874,6 +64930,21 @@ int antfly_metal_decode_runtime_embedding_lookup_prepared_device_token(
 
 // The same lookup from a prepared 16-bit table: `bf16` selects the BF16
 // kernel, otherwise the rows are IEEE half floats.
+// The row of the prepared quantized table at the token a previous step's
+// choice kernel left in `token_slot`, dequantized into F32 (a quantized
+// checkpoint's pipelined step).
+int antfly_metal_decode_runtime_quant_embedding_lookup_prepared_ids(antfly_metal_decode_runtime *runtime, uint32_t format,
+    void *ids_handle, size_t ids_offset, size_t total, size_t dim, float scale, void *output_handle, size_t output_offset);
+int antfly_metal_decode_runtime_quant_embedding_lookup_device_token(antfly_metal_decode_runtime *runtime, uint32_t format,
+    size_t token_slot, size_t dim, void *output_handle, size_t output_offset) {
+    if (runtime == NULL || output_handle == NULL) return -1;
+    if (runtime->active_frame_cb == nil) return -5;
+    if (antfly_metal_decode_runtime_ensure_whisper_token_buffer(runtime, token_slot + 1u) != 0) return -6;
+    if (antfly_metal_decode_runtime_retain_frame_resource(runtime, runtime->token_buffer) != 0) return -8;
+    return antfly_metal_decode_runtime_quant_embedding_lookup_prepared_ids(runtime, format, (__bridge void *)runtime->token_buffer,
+        token_slot * sizeof(uint32_t), 1, dim, 1.0f, output_handle, output_offset);
+}
+
 int antfly_metal_decode_runtime_embedding_lookup_raw16_prepared_device_token(
     antfly_metal_decode_runtime *runtime,
     int bf16,

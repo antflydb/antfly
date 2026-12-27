@@ -13131,7 +13131,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             const key = bindingKey(compute, request.descriptor, request.inputs) orelse return null;
             // A region's members must be dense; a direct route takes a
             // quantized slot too (`tryApplyQuantizedRuntimeLinearInto`).
-            const slot = (if (direct) compute.assignedAnyLinearSlot(key) else compute.assignedDenseLinearSlot(key)) orelse return null;
+            // A region decides its members' kinds (`slotsSupported`).
+            const slot = compute.assignedAnyLinearSlot(key) orelse return null;
             const linear = request.descriptor.operation.linear;
             if (compute.quantizedSlot(slot) and !directRowsReady(compute, slot, linear)) return null;
             const needs_vendor = direct and !directRowsReady(compute, slot, linear);
@@ -13462,6 +13463,11 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         fn slotsSupported(self: *@This(), rows: usize) bool {
             const runtime = self.compute.provider_impl.raw_decode_runtime;
             const first: *PreparedDenseLinear = @ptrCast(@alignCast(self.linears[0].context));
+            if (self.quantizedQkv(rows)) return true;
+            for (self.linears[0..self.count]) |linear| {
+                const owner: *PreparedDenseLinear = @ptrCast(@alignCast(linear.context));
+                if (self.compute.quantizedSlot(owner.slot)) return false;
+            }
             const dtype = metal_runtime.antfly_metal_decode_runtime_linear_slot_dtype(runtime, first.slot);
             if (dtype != @backingInt(metal_runtime.DenseLinearSlotDtype.f32) and
                 (rows != 1 or self.count != 3 or dtype != @backingInt(metal_runtime.DenseLinearSlotDtype.f16))) return false;
@@ -13474,6 +13480,20 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 }
             }
             return true;
+        }
+        /// One row of Q/K/V through quantized slots sharing a fused kernel.
+        fn quantizedQkv(self: *const @This(), rows: usize) bool {
+            if (rows != 1 or self.count != 3 or self.packed_request != null) return false;
+            var slots: [3]usize = undefined;
+            for (self.linears[0..3], &slots) |linear, *slot| {
+                const owner: *const PreparedDenseLinear = @ptrCast(@alignCast(linear.context));
+                if (!self.compute.quantizedSlot(owner.slot)) return false;
+                slot.* = owner.slot;
+            }
+            const q: *const PreparedDenseLinear = @ptrCast(@alignCast(self.linears[0].context));
+            const k: *const PreparedDenseLinear = @ptrCast(@alignCast(self.linears[1].context));
+            const q_dims = q.descriptor.operation.linear;
+            return metal_runtime.quantizedQkvFusedReady(self.compute.provider_impl, slots, q_dims.in_dim, q_dims.out_dim, k.descriptor.operation.linear.out_dim);
         }
         fn scopeValid(self: *const @This(), operation: ?operation_mod.Borrowed) bool {
             if (self.compute.projectionScopeValid()) return true;
@@ -13585,6 +13605,11 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 // before Frame output/workspace cleanup or publication.
                 try frame.finish();
                 profile.frame = null;
+                return .completed;
+            }
+            if (self.quantizedQkv(a.rows)) {
+                const second: *PreparedDenseLinear = @ptrCast(@alignCast(self.linears[1].context));
+                if (!try metal_runtime.tryApplyQuantizedRuntimeLinearQkvAssigned(self.compute.provider_impl, slots, input, a.in_dim, a.out_dim, second.descriptor.operation.linear.out_dim, outputs[0], outputs[1], outputs[2])) return error.PreparedRegionBindingChanged;
                 return .completed;
             }
             const entered = if (self.count == 2)
@@ -15666,7 +15691,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 defer self.endActivePlannedComputeScope(scope);
                 if (self.quantizedSlot(linear_slot.?)) {
                     if (request.prepared_route == null) return error.PreparedKernelBindingChanged;
-                    if (!try metal_runtime.tryApplyQuantizedCacheLinearInto(self.provider_impl, linear_slot.?, input, linear.rows, linear.in_dim, linear.out_dim, out_tensor)) break :blk false;
+                    if (!try metal_runtime.tryApplyQuantizedRuntimeLinearAssigned(self.provider_impl, linear_slot.?, input, linear.rows, linear.in_dim, linear.out_dim, out_tensor)) break :blk false;
                     if (request.epilogue_activation) |activation| {
                         break :blk (try metal_runtime.decoderRuntimeApplyActivationDeviceInto(self.provider_impl, out_tensor, activation, linear.rows, linear.out_dim, out_tensor)) != null;
                     }
@@ -26136,12 +26161,15 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return .{ .bf16 = bf16, .rows = rows, .identity = embeddingTableIdentity(weight) orelse return null };
     }
 
-    /// Whether `embeddingLookupDeviceToken` can serve `weight`: an F32 table
-    /// or 16-bit rows, never packed quantized storage.
+    /// Whether `embeddingLookupDeviceToken` can serve `weight`: an F32 table,
+    /// 16-bit rows, or a quantized table the lookup kernels dequantize.
     fn embeddingDeviceTokenTableOp(ctx: *anyopaque, weight: CT, dim: usize) bool {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const weight_buf = toBuf(weight);
-        if (!self.provider_impl.hasDecoderRuntime() or bufHasAnyQuantizedStorage(weight_buf) or disableRuntimeEmbeddingLookup()) return false;
+        if (!self.provider_impl.hasDecoderRuntime() or disableRuntimeEmbeddingLookup()) return false;
+        // A quantized table's rows are dequantized by the lookup.
+        if (weight_buf.quantized_storage orelse weight_buf.runtime_quantized_storage) |storage| return metal_runtime.quantizedEmbeddingFormat(storage, dim) != null;
+        if (bufHasAnyQuantizedStorage(weight_buf)) return false;
         if (weight_buf.native_dense_bytes != null) return deviceTokenTable16(weight_buf, dim) != null;
         const shape = weight_buf.logical_shape orelse return false;
         return shape.len == 2 and shape[0] > 0 and shape[1] == @as(i64, @intCast(dim)) and !weight_buf.integer_storage and
@@ -26151,7 +26179,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     fn embeddingLookupDeviceTokenOp(ctx: *anyopaque, weight: CT, token_slot: usize, dim: usize) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const weight_buf = toBuf(weight);
-        if (bufHasAnyQuantizedStorage(weight_buf) or disableRuntimeEmbeddingLookup()) return null;
+        if (disableRuntimeEmbeddingLookup()) return null;
+        if (weight_buf.quantized_storage orelse weight_buf.runtime_quantized_storage) |storage| {
+            const tensor = (try metal_runtime.decoderRuntimeQuantEmbeddingLookupTokenSlot(self.provider_impl, storage, token_slot, dim)) orelse return null;
+            return try self.takeTensor(tensor);
+        }
+        if (bufHasAnyQuantizedStorage(weight_buf)) return null;
         if (weight_buf.native_dense_bytes) |bytes| {
             // A 16-bit checkpoint table stays 16-bit on the device.
             const table = deviceTokenTable16(weight_buf, dim) orelse return null;
@@ -42141,12 +42174,20 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             input.shape_buf[1] = input.shape_buf[2];
         }
         if (half_output) {
+            // A float16 slot's tile stores half directly; otherwise the rows
+            // go through an F32 temporary cast into the plane.
+            if (!quantized and !getenvBool("ANTFLY_METAL_DISABLE_HALF_STORE_PROJECTION") and
+                try metal_runtime.decoderRuntimeLinearRowsHalfInto(self.provider_impl, slot, input, dims.rows, dims.in_dim, dims.out_dim, output.*))
+            {
+                output.invalidateHostMirror();
+                return true;
+            }
             const runtime = self.provider_impl.raw_decode_runtime orelse return error.PreparedDenseProjectionChanged;
             const shape = [_]i32{ output.dim(0), output.dim(1) };
             var projected = try MetalTensor.deviceAllocateTyped(std.heap.c_allocator, runtime, .f32, .private, &shape);
             defer projected.deinit();
             if (!(if (quantized)
-                try metal_runtime.tryApplyQuantizedCacheLinearInto(self.provider_impl, slot, input, dims.rows, dims.in_dim, dims.out_dim, projected)
+                try metal_runtime.tryApplyQuantizedRuntimeLinearAssigned(self.provider_impl, slot, input, dims.rows, dims.in_dim, dims.out_dim, projected)
             else
                 try metal_runtime.decoderRuntimeApplyAssignedLinearDeviceInto(self.provider_impl, slot, input, dims.rows, dims.in_dim, dims.out_dim, projected))) return error.PreparedDenseProjectionChanged;
             try metal_runtime.decoderRuntimeCastHalfDeviceInto(self.provider_impl, projected, output.*);
@@ -42154,7 +42195,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             return true;
         }
         if (!(if (quantized)
-            try metal_runtime.tryApplyQuantizedCacheLinearInto(self.provider_impl, slot, input, dims.rows, dims.in_dim, dims.out_dim, output.*)
+            try metal_runtime.tryApplyQuantizedRuntimeLinearAssigned(self.provider_impl, slot, input, dims.rows, dims.in_dim, dims.out_dim, output.*)
         else
             try metal_runtime.decoderRuntimeApplyAssignedLinearDeviceInto(self.provider_impl, slot, input, dims.rows, dims.in_dim, dims.out_dim, output.*))) return error.PreparedDenseProjectionChanged;
         output.invalidateHostMirror();
@@ -42198,6 +42239,13 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (query) |output| {
             const q = (try self.projectionDestination(output)) orelse return null;
             if (projectionRangesOverlap(q.*, input) or projectionRangesOverlap(q.*, key_bank.*) or projectionRangesOverlap(q.*, value_bank.*)) return error.InvalidAssignedAlias;
+            if (self.quantizedSlot(request.q_slot)) {
+                if (!try metal_runtime.tryApplyQuantizedRuntimeLinearQkvAssigned(self.provider_impl, .{ request.q_slot, request.k_slot, request.v_slot }, input, request.in_dim, request.q_out_dim, request.kv_out_dim, q.*, key_row, value_row)) return null;
+                q.invalidateHostMirror();
+                key_bank.invalidateHostMirror();
+                value_bank.invalidateHostMirror();
+                return output;
+            }
             if (!try metal_runtime.tryApplyDenseRuntimeLinearQkvAssigned(self.provider_impl, request.q_slot, request.k_slot, request.v_slot, input, 1, request.in_dim, request.q_out_dim, request.kv_out_dim, q.*, key_row, value_row, null)) return null;
             q.invalidateHostMirror();
             key_bank.invalidateHostMirror();
@@ -58697,6 +58745,62 @@ test "Metal exact F16 linear scope stores a round-tripping weight in F16 and any
         const slot = (try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = @ptrCast(&bufs[index]), .bias = null, .in_dim = dim, .out_dim = dim })) orelse return error.LinearSlotPreparationDeclined;
         try std.testing.expectEqual(@backingInt(case.expected), metal_runtime_mod.antfly_metal_decode_runtime_linear_slot_dtype(runtime, slot));
     }
+}
+
+test "Metal half-store projection gives the F32 projection's bits rounded to half" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var context = try @import("../backends/compute_context.zig").BackendContext.init(a, .metal, std.testing.io);
+    defer context.deinit(a);
+    const compute = context.metal_hosted.compute;
+    const cb = compute.ownedComputeBackend();
+    const runtime = compute.provider_impl.raw_decode_runtime orelse return error.SkipZigTest;
+    // A float16 encoder tile shape: 768 wide, a block of rows past 128.
+    const dim = 768;
+    const rows = 160;
+    const values = try a.alloc(f32, dim * dim);
+    defer a.free(values);
+    for (values, 0..) |*value, element| value.* = @as(f32, @floatFromInt(@as(i32, @intCast(element % 257)) - 128)) / 64.0;
+    var shape = [_]i64{ dim, dim };
+    var entry: gpu_hosted_store_mod.LazyWeightEntry = .{
+        .tensor_ref = .{ .name = "weight" },
+        .host_loaded = .{ .tensor = .{ .data = std.mem.sliceAsBytes(values), .shape = &shape, .dtype = .f32, .name = "weight", .allocator = a, .owns_data = false, .owns_shape = false } },
+    };
+    var weight = MetalCompute.Buf{ .data = values, .allocator = a, .owned = false, .lazy_entry = &entry, .owns_lazy_pin = true, .logical_shape = &shape };
+    const slot = blk: {
+        const exact = MetalCompute.beginExactF16LinearScope(&cb) orelse return error.SkipZigTest;
+        defer exact.deinit();
+        break :blk (try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = @ptrCast(&weight), .bias = null, .in_dim = dim, .out_dim = dim })) orelse return error.LinearSlotPreparationDeclined;
+    };
+    if (metal_runtime_mod.antfly_metal_decode_runtime_linear_slot_dtype(runtime, slot) != @backingInt(metal_runtime_mod.DenseLinearSlotDtype.f16)) return error.SkipZigTest;
+    var prng = std.Random.DefaultPrng.init(0x5eed_4a1f);
+    const input_values = try a.alloc(f32, rows * dim);
+    defer a.free(input_values);
+    for (input_values) |*value| value.* = prng.random().float(f32) * 2 - 1;
+    const input = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(input_values, &.{ rows, dim }));
+    defer cb.free(input);
+    const input_tensor = MetalCompute.toBuf(input).metal_tensor.?;
+    const out_shape = [_]i32{ rows, dim };
+    var projected = try metal_tensor_mod.MetalTensor.deviceAllocateTyped(a, @ptrCast(runtime), .f32, .private, &out_shape);
+    defer projected.deinit();
+    var rounded = try metal_tensor_mod.MetalTensor.deviceAllocateTyped(a, @ptrCast(runtime), .i16, .private, &out_shape);
+    defer rounded.deinit();
+    var direct = try metal_tensor_mod.MetalTensor.deviceAllocateTyped(a, @ptrCast(runtime), .i16, .private, &out_shape);
+    defer direct.deinit();
+    try std.testing.expect(try metal_runtime_mod.decoderRuntimeApplyAssignedLinearDeviceInto(compute.provider_impl, slot, input_tensor, rows, dim, dim, projected));
+    try metal_runtime_mod.decoderRuntimeCastHalfDeviceInto(compute.provider_impl, projected, rounded);
+    if (!try metal_runtime_mod.decoderRuntimeLinearRowsHalfInto(compute.provider_impl, slot, input_tensor, rows, dim, dim, direct)) return error.SkipZigTest;
+    // Widening is exact, so equal widened values are equal half bits.
+    const expected_ct = try compute.ctFromHalfDeviceTensor(&rounded);
+    defer cb.free(expected_ct);
+    const actual_ct = try compute.ctFromHalfDeviceTensor(&direct);
+    defer cb.free(actual_ct);
+    const expected = try cb.toFloat32(expected_ct, a);
+    defer a.free(expected);
+    const actual = try cb.toFloat32(actual_ct, a);
+    defer a.free(actual);
+    try std.testing.expectEqualSlices(f32, expected, actual);
 }
 
 test "Metal planned cross attention takes the split kernels with or without a rows binding" {
