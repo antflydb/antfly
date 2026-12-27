@@ -28,7 +28,7 @@ from recovery.authority import (
     read_document,
     read_verified_document,
 )
-from recovery.evidence import file_generation
+from recovery.evidence import canonical_json_sha256, file_generation
 from recovery.generations import (
     current_generations,
     root_generation,
@@ -197,7 +197,7 @@ def _completed_reclaims(pairs, secret, store, sources):
         key = (plan["table"], plan["version"], plan["envelope_sha256"])
         if key in approvals:
             raise ValueError("duplicate reclaim checkpoint")
-        approvals[key] = digest
+        approvals[key] = (digest, plan["expected_file_id"])
     return approvals
 
 
@@ -252,9 +252,10 @@ def _collect(name, table, secret, reclaimed):
             details["key_dependencies"] = report["key_dependencies"]
         elif entry["presence"] == "missing":
             if not cancelled:
-                proof = reclaimed.pop((name, v, digest), None)
-                if proof is None:
+                approval = reclaimed.pop((name, v, digest), None)
+                if approval is None:
                     raise ValueError("unverified missing predecessor")
+                proof, details["reclaim_successor_file_id"] = approval
         else:
             raise ValueError("invalid managed generation type")
         if keys["file_cipher"] != "aes256_gcm":
@@ -386,6 +387,34 @@ def inspect(
     return receipt
 
 
+def _check_reclaims(name, row):
+    # Native history is append-only. The active file at reclaim time can
+    # itself have been retired later. File rewrap preserves the file ID,
+    # whereas field rotation changes it. A cancelled file was never active.
+    successors = {row["active"]["file_id"]}
+    for item in reversed(row["retired"]):
+        if item["role"] == "retired" and item["presence"] == "missing":
+            successor = item.get("reclaim_successor_file_id")
+            if not isinstance(successor, str) or successor not in successors:
+                raise ValueError("unknown managed reclaim successor")
+            plan = {
+                "operation": "retire",
+                "table": name,
+                "expected_file_id": successor,
+                "version": item["version"],
+                "envelope_sha256": item["envelope_sha256"],
+            }
+            if canonical_json_sha256(plan) != item["reclaim_plan_sha256"]:
+                raise ValueError("managed reclaim differs from approved plan")
+        elif (
+            item["reclaim_plan_sha256"] is not None
+            or "reclaim_successor_file_id" in item
+        ):
+            raise ValueError("unexpected reclaim evidence")
+        if item["role"] == "retired":
+            successors.add(item["file_id"])
+
+
 def _components(directory, receipt):
     tables = receipt["tables"]
     descriptors = managed_descriptors(
@@ -395,6 +424,7 @@ def _components(directory, receipt):
     files = set()
     tracked = set()
     for name, row in tables.items():
+        _check_reclaims(name, row)
         active = row["active"]
         if any(active[k] != "aes256-gcm" for k in MANAGED_CIPHERS):
             raise ValueError("invalid managed cipher suite")
@@ -424,14 +454,7 @@ def _components(directory, receipt):
                         raise ValueError("invalid cancelled generation")
                 elif not HEX.fullmatch(item["envelope_sha256"]):
                     raise ValueError("invalid retired envelope")
-                proof = item["reclaim_plan_sha256"]
-                if item["presence"] == "missing" and not cancelled:
-                    if not isinstance(proof, str) or not HEX.fullmatch(proof):
-                        raise ValueError("missing reclaim evidence")
-                    continue
-                if proof is not None:
-                    raise ValueError("unexpected reclaim evidence")
-                if cancelled and item["presence"] == "missing":
+                if item["presence"] == "missing":
                     continue
                 if item["presence"] != "file":
                     raise ValueError("invalid retired file")

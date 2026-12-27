@@ -15837,6 +15837,77 @@ def test_managed_live_and_retained_fleet(inventories, tmp_path, mixed, monkeypat
     )
     result = check()
     assert result["status"] == evidence.CLEAR, result["scopes"]
+    # Re-pinning a coherent document cannot substitute a different table's
+    # completed reclaim, or turn an unrelated generation into its successor.
+    saved_receipt = receipt.read_bytes()
+    for fault in (
+        "other_table",
+        "version",
+        "envelope",
+        "unknown_successor",
+        "no_successor",
+        "cancelled_successor",
+    ):
+        replaced = deepcopy(restored)
+        prior = replaced["tables"]["reports"]["retired"][0]
+        approval = json.loads(retire.read_text())
+        if fault == "other_table":
+            approval["table"] = "unrelated"
+        elif fault == "version":
+            approval["version"] = "ff" * 16
+        elif fault == "envelope":
+            approval["envelope_sha256"] = "ff" * 32
+        elif fault == "no_successor":
+            del prior["reclaim_successor_file_id"]
+        else:
+            approval["expected_file_id"] = prior["reclaim_successor_file_id"] = (
+                "ff" * 16
+            )
+            if fault == "cancelled_successor":
+                replaced["tables"]["reports"]["retired"].append(
+                    {
+                        "file_id": "ff" * 16,
+                        "version": "ff" * 16,
+                        "role": "cancelled",
+                        "presence": "missing",
+                        "reclaim_plan_sha256": None,
+                        "envelope_sha256": None,
+                    }
+                )
+        prior["reclaim_plan_sha256"] = canonical_json_sha256(approval)
+        data = json.dumps(replaced).encode()
+        receipt.write_bytes(data)
+        local["managed_directories"][0]["sha256"] = hashlib.sha256(data).hexdigest()
+        rejected = check()
+        assert rejected["status"] == evidence.UNVERIFIED, fault
+        assert "dependency_manifest" not in rejected
+    receipt.write_bytes(saved_receipt)
+    local["managed_directories"][0]["sha256"] = hashlib.sha256(
+        saved_receipt
+    ).hexdigest()
+    assert check()["status"] == evidence.CLEAR
+    # A later rekey moves the successor into signed retirement history.
+    # The older reclaim is still bound to that file, not today's active ID.
+    with af.open(path, storage=af.Storage.DIRECTORY, **mount) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        next_file = table.rekey_field(
+            secrets.token_hex(16),
+            active["file_id"],
+            file_key_id="next",
+            field_key_id="next",
+            operator_secret=secret,
+        )
+        assert next_file["complete"] and next_file["file_id"] != active["file_id"]
+    after = publish(*proof)["tables"]["reports"]
+    missing, successor = after["retired"]
+    assert (
+        missing["reclaim_successor_file_id"]
+        == successor["file_id"]
+        == active["file_id"]
+    )
+    assert after["active"]["file_id"] == next_file["file_id"]
+    assert check()["status"] == evidence.CLEAR
     (path / "embedded/tables/900.aflite").write_bytes(b"untracked")
     assert check()["status"] == evidence.UNVERIFIED
     with pytest.raises(ValueError, match="coverage"):
