@@ -1750,7 +1750,10 @@ def test_frozen_restart_observes_sealed_index_manifest(voter, tmp_path, monkeypa
     with pytest.raises(ValueError, match="requires manifest_sha256"):
         frozen_restart_reader(tmp_path, group, document)()
     cut["manifest_sha256"] = "invalid"
-    with pytest.raises(ValueError, match="invalid index checkpoint digest"):
+    index = document["copies"].index(cut)
+    with pytest.raises(
+        ValueError, match=f"^invalid checkpoint manifest digest at index {index}$"
+    ):
         frozen_restart_reader(tmp_path, group, document)()
     cut["manifest_sha256"] = digest
     check = frozen_restart_reader(tmp_path, group, document)

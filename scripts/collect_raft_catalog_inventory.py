@@ -20,7 +20,7 @@ import argparse
 import json
 import sys
 
-from recovery import replica_envelopes
+from recovery import metadata_auth, replica_envelopes
 from recovery.evidence import pin_inventory_file
 from recovery.replica_directories import raft_catalog_stores
 from recovery.replica_inventory import collect_stopped
@@ -28,7 +28,13 @@ from recovery.retained_inventory import inventory
 
 
 def collect(
-    members, voters, retained=(), *, retired_members=(), replica_envelopes_pin=None
+    members,
+    voters,
+    retained=(),
+    *,
+    retired_members=(),
+    replica_envelopes_pin=None,
+    auth_roots=(),
 ):
     def prepare(node, root, options, generations, cache, retained):
         if len(options) not in ((1, 2) if retained else (1,)) or any(
@@ -57,6 +63,7 @@ def collect(
         pin_inventory_file,
         retired_members=retired_members,
         replica_envelopes_pin=replica_envelopes_pin,
+        auth_roots=auth_roots,
     )
 
 
@@ -78,6 +85,7 @@ def main():
             if flag == "--retained"
             else None,
         )
+    metadata_auth.add_arguments(parser)
     replica_envelopes.add_arguments(parser)
     args = parser.parse_args()
     try:
@@ -87,6 +95,7 @@ def main():
             args.retained,
             retired_members=args.retired_members,
             replica_envelopes_pin=args.replica_envelopes,
+            auth_roots=args.auth_root,
         )
     except (OSError, ValueError, RuntimeError) as error:
         parser.error(str(error))

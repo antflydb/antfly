@@ -36,6 +36,7 @@ from .evidence import (
     unique_fields,
 )
 from .key_dependency import EnvelopeDependency
+from .metadata_auth import AuthMount
 from .replica_directories import (
     raft_catalog_mount_digest,
     raft_catalog_stores,
@@ -243,6 +244,7 @@ class RotatedMetadata:
     voter_generation: str | None = None
     backend: str = "quepaxa"
     incarnation: str | None = None
+    auth: AuthMount | None = None
 
     @property
     def refs(self):
@@ -265,6 +267,8 @@ def check_rotation_mounts(rotations, observed):
             continue
         if not isinstance(voter, RotatedMetadata):
             continue
+        if voter.auth is not None:
+            voter.auth.validate(observed)
         if voter.backend == "raft":
             mount = raft_catalog_mount_digest(voter.root, observed, identity[1])
         else:
@@ -379,13 +383,20 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
     root = Path(pin["root"])
     raft = plan.get("backend") == "raft"
     roles = {"wal", "apply"} if raft else {"wal", "metadata"}
-    ring_roles = {"metadata"} if raft else roles
+    ring_roles = {"metadata"} if raft else set(roles)
+    auth = None
+    if "auth" in plan:
+        if plan.get("agent_group") is not None:
+            raise ValueError("agent cannot rotate metadata auth")
+        auth = AuthMount.parse(plan["auth"], root)
+        roles.add("auth")
+        ring_roles.add(auth.role)
     if "voter_generation" in plan:
         validate_voter_generation(plan["voter_generation"])
         if plan.get("agent_group") is not None:
             raise ValueError("unexpected catalog generation on agent rotation")
     if (
-        plan.keys() - (set() if raft else {"voter_generation"})
+        plan.keys() - {"auth"} - (set() if raft else {"voter_generation"})
         != {
             "version",
             "root",
@@ -439,6 +450,8 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
             )
         }
     )
+    if auth is not None:
+        targets["auth"] = auth.target()
     predecessors = set()
     successors = {}
     for label, target in targets.items():
@@ -491,6 +504,7 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
         plan.get("voter_generation"),
         "raft" if raft else "quepaxa",
         plan["incarnation"],
+        auth,
     )
 
 
@@ -509,6 +523,7 @@ def reconcile(entry, copies, report, read, *, bindings=None):
     fingerprints = {}
     summaries = []
     metadata_group = None
+    auth_owners = set()
     consensus_nodes = set()
     consensus_catalog = None
     lineage = DataLineage()
@@ -622,6 +637,11 @@ def reconcile(entry, copies, report, read, *, bindings=None):
             )
             if identity in rotations or (rotations and metadata_group != group):
                 raise ValueError("mixed or duplicate metadata rotation roster")
+            if rotation.auth is not None:
+                if rotation.auth.owner in auth_owners:
+                    raise ValueError("duplicate metadata auth identity")
+                auth_owners.add(rotation.auth.owner)
+                roots.add(str(rotation.auth.root))
             metadata_group = group
             rotations[identity] = rotation
             roots.add(str(pin["root"]))
@@ -631,7 +651,7 @@ def reconcile(entry, copies, report, read, *, bindings=None):
                     node=plan["node"],
                     incarnation=group[0],
                     agent_group=group[1],
-                    stores=2,
+                    stores=len(rotation.successors),
                     plan_sha256=pin["plan_sha256"],
                     completion_sha256=pin["completion_sha256"],
                 )
@@ -773,6 +793,7 @@ def reconcile(entry, copies, report, read, *, bindings=None):
             )
         else:
             bindings.roots.update((*metadata_group[:2], node) for _, node in rotations)
+            bindings.roots.update(auth_owners)
             if metadata_group[1] is None:
                 bindings.catalog_generations[metadata_group[0]] = metadata_group[2]
                 bindings.catalog_backends[metadata_group[0]] = metadata_group[3]

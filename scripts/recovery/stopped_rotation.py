@@ -64,6 +64,7 @@ def reconcile_logged(
     family,
     packages=(),
     audit_transfers=None,
+    companion=None,
 ):
     cli = pin_executable(args.antfly)
     binary = cli[-1][0]
@@ -99,8 +100,9 @@ def reconcile_logged(
     if args.plan:
         plan = approved_plan(args, pins, family)
         before = plan.pop("stores")
+    roots = (root,) if companion is None else (root, companion.root)
     require(
-        all(not p.resolve(strict=True).is_relative_to(root) for p in pins),
+        all(not p.resolve(strict=True).is_relative_to(r) for p in pins for r in roots),
         "keep inputs outside voter root",
     )
 
@@ -110,13 +112,20 @@ def reconcile_logged(
             and current_generations(pins.items()),
             "rotation inputs changed",
         )
-        envelopes, required, generations, snapshots = directory_envelope_members(
-            root, track_payloads=True
-        )
-        require(
-            required <= envelopes and not snapshots,
-            "incomplete or unexpected voter storage",
-        )
+        generations = {}
+        envelopes = set()
+        for directory in roots:
+            found, required, observed, snapshots = directory_envelope_members(
+                directory, track_payloads=True
+            )
+            require(
+                required <= found and not snapshots,
+                "incomplete or unexpected voter storage",
+            )
+            generations.update(observed)
+            envelopes.update(found)
+        if companion is not None:
+            companion.validate(generations)
         require_transfer_coverage(generations, packages)
         if family == "consensus":
             check_result_journals(root, generations, targets.values())
@@ -146,7 +155,9 @@ def reconcile_logged(
             digest.update(
                 json.dumps(
                     [
-                        str(path.relative_to(root)),
+                        str(path.relative_to(root))
+                        if path.is_relative_to(root)
+                        else str(path),
                         generation[:2] if path in parents else generation,
                     ]
                 ).encode()
@@ -184,6 +195,9 @@ def reconcile_logged(
             before[name] if args.plan else None,
             after_write=changed,
         )
+        if companion is not None and envelope.parent == companion.root:
+            ring = getattr(args, role)[0 if needs_rewrap else 1]
+            companion.verify(binary, ring, entries[name])
         if needs_rewrap:
             pending.append(name)
 

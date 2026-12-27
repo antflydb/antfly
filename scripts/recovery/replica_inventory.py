@@ -20,6 +20,7 @@ import re
 
 from recovery.envelope_rotation import standalone_control_inventory
 from recovery.replica_roster import ReplicaRoster
+from recovery.metadata_auth import AuthMount, catalog_auth_roots
 from recovery.replica_envelopes import EnvelopeRegister
 from recovery.retained_inventory import directory_envelope_members
 
@@ -37,10 +38,16 @@ def collect_stopped(
     replica_envelopes_pin=None,
     indexes=None,
     data_roots=False,
+    auth_roots=(),
 ):
     """Backend preparation resolves physical targets before any receipt is published."""
     register = EnvelopeRegister.load(replica_envelopes_pin)
     roster = ReplicaRoster(members, retired_members)
+    if data_roots and auth_roots:
+        raise ValueError("catalog auth roots require catalog replicas")
+    auth = catalog_auth_roots(auth_roots)
+    auth_nodes = {}
+    mounts = []
     roots = {}
     copies = []
     cache = {}
@@ -72,6 +79,30 @@ def collect_stopped(
             primaries = {}
             start = len(copies)
             roots[root] = snapshot
+            if root in auth:
+                directory, profile = auth.pop(root)
+                if any(
+                    directory.is_relative_to(r) or r.is_relative_to(directory)
+                    for r in roots
+                ):
+                    raise ValueError("overlapping catalog auth roots")
+                extra = directory_envelope_members(directory, track_payloads=True)
+                keys, required_auth, observed, snapshots = extra
+                if (
+                    keys != {directory / "directory.key"}
+                    or not required_auth <= keys
+                    or snapshots
+                ):
+                    raise ValueError("unexpected catalog auth directory inventory")
+                mount = AuthMount.capture(directory, directory.lstat(), "auth")
+                mount.validate(observed)
+                mount.check_publication()
+                if auth_nodes.setdefault(mount.owner, node) != node:
+                    raise ValueError("auth identity claimed by multiple voters")
+                mounts.append(mount)
+                roots[directory] = extra
+                generations = generations | observed
+                targets = [*targets, ("auth", mount.target(), profile)]
             for label, target, profile in targets:
                 envelope = root / target.path / "directory.key"
                 _, digest = pin_inventory_file(envelope, generations[envelope], cache)
@@ -96,12 +127,16 @@ def collect_stopped(
                 indexes.extend(copies, generations, primaries, envelopes=copies[start:])
             if register is not None:
                 register.disk(copies[start:], retained=kind == "retained")
+    if auth:
+        raise ValueError("auth root without a declared catalog replica")
     roster.finish()
     manifest = {"version": 1, "copies": copies}
     validate_collection(manifest)
     for root, snapshot in roots.items():
         if directory_envelope_members(root, track_payloads=True) != snapshot:
             raise ValueError(f"{backend} replica changed during collection")
+    for mount in mounts:
+        mount.check_publication()
     if indexes is not None:
         indexes.finish()
     if register is not None:

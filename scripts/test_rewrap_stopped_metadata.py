@@ -18,6 +18,8 @@ import json
 from pathlib import Path
 import shutil
 import sys
+import subprocess
+import zlib
 
 import pytest
 import rewrap_stopped_metadata as rotate
@@ -170,36 +172,51 @@ def rotated_catalog(voter):
             for t in rotate.catalog_targets(2, plan["incarnation"].encode().hex())
         }
     )
-    copies = []
-    rows = []
     final = dict(plan, pending=[], stores={})
-    member = dict(voter="2", stores={})
     for index, (role, target) in enumerate(targets.items()):
-        owner = target.owner
         for i, document in enumerate((plan, final)):
             key = plan["rings"][target.role][i]["id"]
-            row = document["stores"][role] = dict(
-                format="directory_key",
-                store_id=f"{index + 1:02x}" * 16,
-                index_format="primary",
-                envelope_cipher="aes256-gcm",
-                required_wal_cipher="aes256-gcm",
-                wrapping_key_id=key,
-                sha256=f"{2 * index + i:02x}" * 32,
-                key_dependency=dict(
-                    version=1,
-                    role="directory",
-                    scope="antfly/directory-primary-key/v1",
-                    member=owner,
-                    revision=1,
-                    key_reference=key,
-                    key_version=None,
-                    cipher="aes256-gcm",
-                    recovery="cold_reopen_and_read",
-                ),
+            document["stores"][role] = _receipt(
+                target.owner, key, f"{index + 1:02x}" * 16, f"{2 * index + i:02x}" * 32
             )
         envelope = root / target.path / "directory.key"
-        row["sha256"] = hashlib.sha256(envelope.read_bytes()).hexdigest()
+        final["stores"][role]["sha256"] = hashlib.sha256(
+            envelope.read_bytes()
+        ).hexdigest()
+    return _inventory(root, targets, plan, final)
+
+
+def _receipt(owner, key, store_id, digest):
+    return dict(
+        format="directory_key",
+        store_id=store_id,
+        index_format="primary",
+        envelope_cipher="aes256-gcm",
+        required_wal_cipher="aes256-gcm",
+        wrapping_key_id=key,
+        sha256=digest,
+        key_dependency=dict(
+            version=1,
+            role="directory",
+            scope="antfly/directory-primary-key/v1",
+            member=owner,
+            revision=1,
+            key_reference=key,
+            key_version=None,
+            cipher="aes256-gcm",
+            recovery="cold_reopen_and_read",
+        ),
+    )
+
+
+def _inventory(root, targets, plan, final):
+    copies = []
+    rows = []
+    member = dict(voter="2", stores={})
+    for role, target in targets.items():
+        owner = target.owner
+        row = final["stores"][role]
+        key = row["wrapping_key_id"]
         copies.append(
             dict(
                 path=str(root / target.path / "directory.key"),
@@ -796,3 +813,272 @@ def test_metadata_runtime_lock_replacement_blocks_rewrap(voter, monkeypatch):
     monkeypatch.setattr(stopped_rotation, "inspect_rotation", swap)
     with pytest.raises(InvalidRotation, match="lock changed"):
         rotate.run(approved + ["--advance"])
+
+
+@pytest.fixture
+def auth_voter(voter, monkeypatch, request):
+    from recovery import envelope_rotation as envelopes
+
+    root, args, _ = voter
+    raft = "raft" in args
+    targets = (
+        rotate.raft_catalog_stores(2)
+        if raft
+        else {t.role: t for t in rotate.catalog_targets(2, ("ab" * 16).encode().hex())}
+    )
+    auth = root.parent / "separate-disk" / "metadata" / "auth"
+    shutil.copytree(root / targets["wal"].path, auth)
+    identity = b"AFROOTI1" + (1).to_bytes(4, "little") + bytes.fromhex("34" * 16)
+    (auth / "root_identity.checkpoint").write_bytes(
+        identity + zlib.crc32(identity).to_bytes(4, "little")
+    )
+    args = [*args, "--auth-root", str(auth)]
+    role = getattr(request, "param", "metadata")
+    if role == "auth":
+        args.append("--auth")
+        for i in range(2):
+            ring = root.parent / f"auth-{i}"
+            ring.write_text(
+                json.dumps(
+                    dict(active=ring.name, keys=[dict(id=ring.name, key=f"8{i}" * 32)])
+                )
+            )
+            ring.chmod(0o600)
+            args.append(str(ring))
+    (auth / "directory.key").write_text(role)
+    writes = []
+    audits = []
+
+    def verify(binary, path, owner, ring, allowed):
+        active = (path / "directory.key").read_text()
+        key = active if active.endswith("-1") else active + "-0"
+        assert ring.name == key and key in allowed
+        return _receipt(
+            owner,
+            key,
+            hashlib.sha256(owner.encode()).hexdigest()[:32],
+            hashlib.sha256(active.encode()).hexdigest(),
+        )
+
+    def run(argv, **_):
+        _, _, command, path, *rest = argv
+        if command == "verify-auth-store":
+            assert path == auth
+            (ring,) = rest
+            audits.append(ring.name)
+            owner = "antfly/auth-store/v1/" + "34" * 16
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                json.dumps(
+                    dict(
+                        version=1,
+                        owner=owner,
+                        directory=verify(None, auth, owner, ring, [ring.name]),
+                        user_records=3,
+                        policy_records=2,
+                    )
+                ).encode(),
+            )
+        assert command == "verify-directory-key" and path.read_text().endswith("-1")
+        assert rest[-1].name.endswith("-0")
+        return subprocess.CompletedProcess(
+            argv, 1, b"", b"antfly storage: failed (error.Unavailable)"
+        )
+
+    def write(binary, path, owner, source, successor):
+        assert path not in writes
+        writes.append(path)
+        staged = path / "next.key"
+        staged.write_text(successor.name)
+        staged.replace(path / "directory.key")
+
+    def manifest(binary, source, envelope, owner, ring, kind, digest, envelope_digest):
+        active = envelope.read_text()
+        assert ring.name == (active if active.endswith("-1") else active + "-0")
+        assert hashlib.sha256(source.read_bytes()).hexdigest() == digest
+        assert hashlib.sha256(envelope.read_bytes()).hexdigest() == envelope_digest
+
+    monkeypatch.setattr(envelopes, "verify", verify)
+    monkeypatch.setattr(envelopes, "verify_directory_control", manifest)
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(rotate, "rewrap", write)
+    plan = rotate.run(args)
+    targets["auth"] = rotate.AuthMount.parse(plan["auth"], root).target()
+    document = root.parent / "auth-plan"
+    document.write_text(json.dumps(plan))
+    approved = [
+        *args,
+        "--plan",
+        str(document),
+        "--expect-plan-sha256",
+        hashlib.sha256(document.read_bytes()).hexdigest(),
+    ]
+    return root, auth, approved, targets, plan, writes, audits
+
+
+@pytest.mark.parametrize("voter", ["raft", "quepaxa"], indirect=True)
+@pytest.mark.parametrize("auth_voter", ["metadata", "auth"], indirect=True)
+def test_catalog_auth_advance_recover_and_reconcile(auth_voter, monkeypatch):
+    from recovery import voter_rotation as fleet
+    from recovery.retained_inventory import directory_envelope_members
+
+    root, auth, approved, targets, plan, writes, audits = auth_voter
+    advance = [*approved, "--advance"]
+    labels = list(targets)
+    assert rotate.run(approved)["pending"] == labels and not writes
+    for i in range(2):
+        assert rotate.run(advance)["pending"] == labels[i + 1 :]
+        assert len(writes) == i + 1
+    write = rotate.rewrap
+
+    def interrupted(*args):
+        write(*args)
+        raise InterruptedError()
+
+    monkeypatch.setattr(rotate, "rewrap", interrupted)
+    with pytest.raises(InterruptedError):
+        rotate.run(advance)
+    final = rotate.run(advance)
+    assert not final["pending"] and len(writes) == 3 and writes[-1] == auth
+    assert final == rotate.run(approved)
+    role = plan["auth"]["role"]
+    assert audits[0] == role + "-0" and audits[-1] == role + "-1"
+
+    _, copies, rows, member, pin, docs, final = _inventory(root, targets, plan, final)
+    member["cluster"] = plan["incarnation"]
+    docs["completion"] = json.dumps(final).encode()
+    pin["completion_sha256"] = hashlib.sha256(docs["completion"]).hexdigest()
+    roots = [str(root), str(auth)]
+    entry = dict(voter_rotations=[pin], scope=dict(directory_envelope_roots=roots))
+
+    def check():
+        return fleet.reconcile(entry, copies, dict(copies=rows), docs.__getitem__)
+
+    summary, rotations = check()
+    assert summary[0]["stores"] == 3
+    fleet.require_live_roster(rotations, [member])
+    observed = {}
+    for path in (root, auth):
+        observed.update(directory_envelope_members(path, track_payloads=True)[2])
+    fleet.check_rotation_mounts(rotations, observed)
+    del observed[auth / "root_identity.checkpoint"]
+    with pytest.raises(ValueError, match="checkpoint"):
+        fleet.check_rotation_mounts(rotations, observed)
+    del member["stores"]["auth"]
+    with pytest.raises(ValueError, match="metadata recovery"):
+        fleet.require_live_roster(rotations, [member])
+    roots.pop()
+    with pytest.raises(ValueError, match="coverage"):
+        check()
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "extra",
+        "moved",
+        "payload",
+        "identity",
+        "owner",
+        "omitted",
+        "agent",
+        "stage",
+        "publication",
+    ],
+)
+def test_auth_root_fails_before_catalog_rewrap(auth_voter, fault, monkeypatch):
+    root, auth, approved, _, plan, writes, _ = auth_voter
+    if fault == "extra":
+        (auth / "nested").mkdir()
+        (auth / "nested/directory.key").write_bytes(b"extra")
+    elif fault == "moved":
+        old = auth.rename(auth.with_name("old"))
+        shutil.copytree(old, auth)
+    elif fault == "payload":
+        (auth / "payload").write_bytes(b"other")
+    elif fault == "identity":
+        (auth / "root_identity.checkpoint").write_bytes(b"invalid")
+    elif fault == "owner":
+        original = subprocess.run
+
+        def mismatch(*args, **kwargs):
+            result = original(*args, **kwargs)
+            result.stdout = json.dumps(
+                dict(json.loads(result.stdout), owner="other")
+            ).encode()
+            return result
+
+        monkeypatch.setattr(subprocess, "run", mismatch)
+    elif fault == "stage":
+        auth.with_name("auth.restore-stage-1-2").mkdir()
+    elif fault == "publication":
+        (auth / ".antfly-generation-publication-v2").touch()
+    elif fault == "omitted":
+        i = approved.index("--auth-root")
+        del approved[i : i + 2]
+    else:
+        approved.extend(["--agent-group", "7"])
+    with pytest.raises(ValueError):
+        rotate.run([*approved, "--advance"])
+    assert not writes
+
+
+@pytest.mark.parametrize("voter", ["raft", "quepaxa"], indirect=True)
+def test_auth_inventory_follows_declared_live_and_retained_catalog_disks(auth_voter):
+    import collect_raft_catalog_inventory as raft
+    import collect_quepaxa_catalog_inventory as quepaxa
+
+    root, auth, _, targets, plan, _, _ = auth_voter
+    old = shutil.copytree(root, root.parent / "old-voter")
+    old_auth = shutil.copytree(auth, root.parent / "old-auth")
+    (old_auth / "directory.key").write_bytes(b"older")
+    bindings = [(root, auth, "live-auth"), (old, old_auth, "retained-auth")]
+    envelopes = {}
+    for disk, credentials, use in ((root, auth, "live"), (old, old_auth, "retained")):
+        for name, target in targets.items():
+            path = (
+                credentials if name == "auth" else disk / target.path
+            ) / "directory.key"
+            envelopes[str(path)] = dict(
+                owner=target.owner,
+                use=use,
+                sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+            )
+    register = root.parent / "register"
+    register.write_text(json.dumps(dict(version=1, envelopes=envelopes)))
+    pin = register, hashlib.sha256(register.read_bytes()).hexdigest()
+
+    def collect(pairs):
+        kwargs = dict(auth_roots=pairs, replica_envelopes_pin=pin)
+        if plan.get("backend") == "raft":
+            return raft.collect(
+                [2], [("2", root, "new")], [("2", old, "old")], **kwargs
+            )
+        return quepaxa.collect(
+            plan["incarnation"],
+            [2],
+            [("2", root, "new", "new")],
+            [("2", old, "old", "old")],
+            **kwargs,
+        )
+
+    copies = collect(bindings)["copies"]
+    auth_rows = [c for c in copies if c["owner"] == targets["auth"].owner]
+    assert [
+        c["recovery_profile"] for c in auth_rows if c["format"] == "directory_key"
+    ] == ["live-auth", "retained-auth"]
+    assert {c["kind"] for c in auth_rows if "kind" in c} == {
+        "wal_protection",
+        "wal_current",
+        "wal_checkpoint",
+        "wal_replay",
+    }
+    with pytest.raises(ValueError, match="missing from inventory"):
+        collect(bindings[:1])
+    with pytest.raises(ValueError, match="independent registration"):
+        collect([(root, old_auth, "live-auth"), (old, auth, "retained-auth")])
+    with pytest.raises(ValueError, match="overlapping"):
+        collect([(root, root, "live-auth")])
+    with pytest.raises(ValueError, match="without a declared"):
+        collect([*bindings, (root.parent / "other", auth, "live-auth")])
