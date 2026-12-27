@@ -792,7 +792,10 @@ fn matrixPrologue(comptime att: Attention, comptime d: Dialect) []const u8 {
     var s: []const u8 = groupIds(d);
     s = s ++ "    const " ++ u ++ " h = tg.y;\n    const " ++ u ++ " b = tg.z;\n    if (h >= p.heads || b >= p.batch) return;\n" ++ X.prologue();
     s = s ++ fmt("    const {s} start = tg.x * {d}u;\n    if (start >= q_len) return;\n", .{ u, m.query_rows });
-    if (d.cu()) s = s ++ "    extern __shared__ __align__(128) unsigned char antfly_attention_smem[];\n";
+    if (d.cu()) s = s ++ if (attention.cudaStaticShared(att))
+        fmt("    __shared__ __align__(128) unsigned char antfly_attention_smem[{d}];\n", .{L.total})
+    else
+        "    extern __shared__ __align__(128) unsigned char antfly_attention_smem[];\n";
     const Ptr = struct {
         fn f(comptime pre: []const u8, comptime ty: []const u8, comptime name: []const u8, comptime b: []const u8, comptime off: u32) []const u8 {
             return fmt("    {s}{s} *{s} = ({s}{s} *)({s} + {d});\n", .{ pre, ty, name, pre, ty, b, off });
@@ -977,7 +980,10 @@ fn renderMatrixWarpRows(comptime att: Attention, comptime d: Dialect) []const u8
     s = s ++ "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800\n" ++ groupIds(d);
     s = s ++ "    const unsigned int h = tg.y;\n    const unsigned int b = tg.z;\n    if (h >= p.heads || b >= p.batch) return;\n" ++ X.prologue();
     s = s ++ fmt("    const unsigned int start = tg.x * {d}u;\n    if (start >= q_len) return;\n", .{M});
-    s = s ++ "    extern __shared__ __align__(128) unsigned char antfly_attention_smem[];\n";
+    s = s ++ if (attention.cudaStaticShared(att))
+        fmt("    __shared__ __align__(128) unsigned char antfly_attention_smem[{d}];\n", .{L.total})
+    else
+        "    extern __shared__ __align__(128) unsigned char antfly_attention_smem[];\n";
     s = s ++ fmt("    half *ks = (half *)(antfly_attention_smem + {d});\n    half *vt = (half *)(antfly_attention_smem + {d});\n", .{ L.k, L.v });
     s = s ++ "    const unsigned int r0 = start + sg * 16u + lane / 4u, r1 = r0 + 8u, c = (lane % 4u) * 2u;\n";
     // Query fragments: rows r0/r1, columns c, c+1 and c+8, c+9 of each 16-wide step.
@@ -1175,7 +1181,10 @@ pub fn renderKernel(comptime att: Attention, comptime lang: Lang) []const u8 {
                 .warp_rows => renderMatrixWarpRows(att, d),
             },
         };
-        return preamble(att, d) ++ if (d.cu()) cudaStaticLoops(body, att.schedule == .matrix_tile) else body;
+        // Warp-row tiles keep their strided staging loops (fixed trips
+        // measured slower there).
+        const block_strided = att.schedule == .matrix_tile and att.schedule.matrix_tile.accumulate != .warp_rows;
+        return preamble(att, d) ++ if (d.cu()) cudaStaticLoops(body, block_strided) else body;
     }
 }
 

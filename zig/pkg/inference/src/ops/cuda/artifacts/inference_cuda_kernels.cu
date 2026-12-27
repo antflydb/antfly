@@ -18815,7 +18815,7 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d32
     (void)g; (void)k_len;
     const unsigned int start = tg.x * 64u;
     if (start >= q_len) return;
-    extern __shared__ __align__(128) unsigned char antfly_attention_smem[];
+    __shared__ __align__(128) unsigned char antfly_attention_smem[9728];
     half *ks = (half *)(antfly_attention_smem + 0);
     half *vt = (half *)(antfly_attention_smem + 5120);
     const unsigned int r0 = start + sg * 16u + lane / 4u, r1 = r0 + 8u, c = (lane % 4u) * 2u;
@@ -18839,8 +18839,7 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d32
     unsigned int tile_end = k_len;
     for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
         __syncthreads();
-        #pragma unroll
-        for (unsigned int i_pass = 0u; i_pass < 16u; ++i_pass) { const unsigned int i = tid + i_pass * 128u;
+        for (unsigned int i = tid; i < 2048u; i += 128u) {
             const unsigned int row = i / 32u, col = i % 32u, key = key0 + row;
             const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
             const unsigned int k_at = (b * p.tk + key) * p.ld_k + g * 32u + col, v_at = (b * p.tk + key) * p.ld_v + g * 32u + col;
@@ -18957,7 +18956,7 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d32
     (void)g; (void)k_len;
     const unsigned int start = tg.x * 64u;
     if (start >= q_len) return;
-    extern __shared__ __align__(128) unsigned char antfly_attention_smem[];
+    __shared__ __align__(128) unsigned char antfly_attention_smem[9728];
     half *ks = (half *)(antfly_attention_smem + 0);
     half *vt = (half *)(antfly_attention_smem + 5120);
     const unsigned int r0 = start + sg * 16u + lane / 4u, r1 = r0 + 8u, c = (lane % 4u) * 2u;
@@ -18981,8 +18980,7 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d32
     unsigned int tile_end = k_len;
     for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
         __syncthreads();
-        #pragma unroll
-        for (unsigned int i_pass = 0u; i_pass < 16u; ++i_pass) { const unsigned int i = tid + i_pass * 128u;
+        for (unsigned int i = tid; i < 2048u; i += 128u) {
             const unsigned int row = i / 32u, col = i % 32u, key = key0 + row;
             const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
             const unsigned int k_at = ((b * p.heads + g) * p.tk + key) * 32u + col, v_at = ((b * p.heads + g) * p.tk + key) * 32u + col;
@@ -19099,7 +19097,7 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d64
     (void)g; (void)k_len;
     const unsigned int start = tg.x * 64u;
     if (start >= q_len) return;
-    extern __shared__ __align__(128) unsigned char antfly_attention_smem[];
+    __shared__ __align__(128) unsigned char antfly_attention_smem[18432];
     half *ks = (half *)(antfly_attention_smem + 0);
     half *vt = (half *)(antfly_attention_smem + 9216);
     const unsigned int r0 = start + sg * 16u + lane / 4u, r1 = r0 + 8u, c = (lane % 4u) * 2u;
@@ -19131,8 +19129,7 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d64
     unsigned int tile_end = k_len;
     for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
         __syncthreads();
-        #pragma unroll
-        for (unsigned int i_pass = 0u; i_pass < 32u; ++i_pass) { const unsigned int i = tid + i_pass * 128u;
+        for (unsigned int i = tid; i < 4096u; i += 128u) {
             const unsigned int row = i / 64u, col = i % 64u, key = key0 + row;
             const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
             const unsigned int k_at = (b * p.tk + key) * p.ld_k + g * 64u + col, v_at = (b * p.tk + key) * p.ld_v + g * 64u + col;
@@ -19249,7 +19246,7 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d64
     (void)g; (void)k_len;
     const unsigned int start = tg.x * 64u;
     if (start >= q_len) return;
-    extern __shared__ __align__(128) unsigned char antfly_attention_smem[];
+    __shared__ __align__(128) unsigned char antfly_attention_smem[18432];
     half *ks = (half *)(antfly_attention_smem + 0);
     half *vt = (half *)(antfly_attention_smem + 9216);
     const unsigned int r0 = start + sg * 16u + lane / 4u, r1 = r0 + 8u, c = (lane % 4u) * 2u;
@@ -19281,8 +19278,7 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d64
     unsigned int tile_end = k_len;
     for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
         __syncthreads();
-        #pragma unroll
-        for (unsigned int i_pass = 0u; i_pass < 32u; ++i_pass) { const unsigned int i = tid + i_pass * 128u;
+        for (unsigned int i = tid; i < 4096u; i += 128u) {
             const unsigned int row = i / 64u, col = i % 64u, key = key0 + row;
             const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
             const unsigned int k_at = ((b * p.heads + g) * p.tk + key) * 64u + col, v_at = ((b * p.heads + g) * p.tk + key) * 64u + col;
@@ -19399,7 +19395,7 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d72
     (void)g; (void)k_len;
     const unsigned int start = tg.x * 64u;
     if (start >= q_len) return;
-    extern __shared__ __align__(128) unsigned char antfly_attention_smem[];
+    __shared__ __align__(128) unsigned char antfly_attention_smem[22784];
     half *ks = (half *)(antfly_attention_smem + 0);
     half *vt = (half *)(antfly_attention_smem + 11264);
     const unsigned int r0 = start + sg * 16u + lane / 4u, r1 = r0 + 8u, c = (lane % 4u) * 2u;
@@ -19435,8 +19431,7 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d72
     unsigned int tile_end = k_len;
     for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
         __syncthreads();
-        #pragma unroll
-        for (unsigned int i_pass = 0u; i_pass < 40u; ++i_pass) { const unsigned int i = tid + i_pass * 128u;
+        for (unsigned int i = tid; i < 5120u; i += 128u) {
             const unsigned int row = i / 80u, col = i % 80u, key = key0 + row;
             const bool ok = key < k_len && col < 72u && (!mask || mask[(b * p.tk + key)] != 0);
             const unsigned int k_at = (b * p.tk + key) * p.ld_k + g * 72u + col, v_at = (b * p.tk + key) * p.ld_v + g * 72u + col;
@@ -19553,7 +19548,7 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d72
     (void)g; (void)k_len;
     const unsigned int start = tg.x * 64u;
     if (start >= q_len) return;
-    extern __shared__ __align__(128) unsigned char antfly_attention_smem[];
+    __shared__ __align__(128) unsigned char antfly_attention_smem[22784];
     half *ks = (half *)(antfly_attention_smem + 0);
     half *vt = (half *)(antfly_attention_smem + 11264);
     const unsigned int r0 = start + sg * 16u + lane / 4u, r1 = r0 + 8u, c = (lane % 4u) * 2u;
@@ -19589,8 +19584,7 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d72
     unsigned int tile_end = k_len;
     for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
         __syncthreads();
-        #pragma unroll
-        for (unsigned int i_pass = 0u; i_pass < 40u; ++i_pass) { const unsigned int i = tid + i_pass * 128u;
+        for (unsigned int i = tid; i < 5120u; i += 128u) {
             const unsigned int row = i / 80u, col = i % 80u, key = key0 + row;
             const bool ok = key < k_len && col < 72u && (!mask || mask[(b * p.tk + key)] != 0);
             const unsigned int k_at = ((b * p.heads + g) * p.tk + key) * 72u + col, v_at = ((b * p.heads + g) * p.tk + key) * 72u + col;
@@ -19707,7 +19701,7 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d12
     (void)g; (void)k_len;
     const unsigned int start = tg.x * 64u;
     if (start >= q_len) return;
-    extern __shared__ __align__(128) unsigned char antfly_attention_smem[];
+    __shared__ __align__(128) unsigned char antfly_attention_smem[35840];
     half *ks = (half *)(antfly_attention_smem + 0);
     half *vt = (half *)(antfly_attention_smem + 17408);
     const unsigned int r0 = start + sg * 16u + lane / 4u, r1 = r0 + 8u, c = (lane % 4u) * 2u;
@@ -19755,8 +19749,7 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d12
     unsigned int tile_end = k_len;
     for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
         __syncthreads();
-        #pragma unroll
-        for (unsigned int i_pass = 0u; i_pass < 64u; ++i_pass) { const unsigned int i = tid + i_pass * 128u;
+        for (unsigned int i = tid; i < 8192u; i += 128u) {
             const unsigned int row = i / 128u, col = i % 128u, key = key0 + row;
             const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
             const unsigned int k_at = (b * p.tk + key) * p.ld_k + g * 128u + col, v_at = (b * p.tk + key) * p.ld_v + g * 128u + col;
@@ -19873,7 +19866,7 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d12
     (void)g; (void)k_len;
     const unsigned int start = tg.x * 64u;
     if (start >= q_len) return;
-    extern __shared__ __align__(128) unsigned char antfly_attention_smem[];
+    __shared__ __align__(128) unsigned char antfly_attention_smem[35840];
     half *ks = (half *)(antfly_attention_smem + 0);
     half *vt = (half *)(antfly_attention_smem + 17408);
     const unsigned int r0 = start + sg * 16u + lane / 4u, r1 = r0 + 8u, c = (lane % 4u) * 2u;
@@ -19921,8 +19914,7 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d12
     unsigned int tile_end = k_len;
     for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
         __syncthreads();
-        #pragma unroll
-        for (unsigned int i_pass = 0u; i_pass < 64u; ++i_pass) { const unsigned int i = tid + i_pass * 128u;
+        for (unsigned int i = tid; i < 8192u; i += 128u) {
             const unsigned int row = i / 128u, col = i % 128u, key = key0 + row;
             const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
             const unsigned int k_at = ((b * p.heads + g) * p.tk + key) * 128u + col, v_at = ((b * p.heads + g) * p.tk + key) * 128u + col;
@@ -20039,7 +20031,7 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_bf16_d7
     (void)g; (void)k_len;
     const unsigned int start = tg.x * 64u;
     if (start >= q_len) return;
-    extern __shared__ __align__(128) unsigned char antfly_attention_smem[];
+    __shared__ __align__(128) unsigned char antfly_attention_smem[22784];
     half *ks = (half *)(antfly_attention_smem + 0);
     half *vt = (half *)(antfly_attention_smem + 11264);
     const unsigned int r0 = start + sg * 16u + lane / 4u, r1 = r0 + 8u, c = (lane % 4u) * 2u;
@@ -20075,8 +20067,7 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_bf16_d7
     unsigned int tile_end = k_len;
     for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
         __syncthreads();
-        #pragma unroll
-        for (unsigned int i_pass = 0u; i_pass < 40u; ++i_pass) { const unsigned int i = tid + i_pass * 128u;
+        for (unsigned int i = tid; i < 5120u; i += 128u) {
             const unsigned int row = i / 80u, col = i % 80u, key = key0 + row;
             const bool ok = key < k_len && col < 72u && (!mask || mask[(b * p.tk + key)] != 0);
             const unsigned int k_at = (b * p.tk + key) * p.ld_k + g * 72u + col, v_at = (b * p.tk + key) * p.ld_v + g * 72u + col;
@@ -20193,7 +20184,7 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_bf16_d7
     (void)g; (void)k_len;
     const unsigned int start = tg.x * 64u;
     if (start >= q_len) return;
-    extern __shared__ __align__(128) unsigned char antfly_attention_smem[];
+    __shared__ __align__(128) unsigned char antfly_attention_smem[22784];
     half *ks = (half *)(antfly_attention_smem + 0);
     half *vt = (half *)(antfly_attention_smem + 11264);
     const unsigned int r0 = start + sg * 16u + lane / 4u, r1 = r0 + 8u, c = (lane % 4u) * 2u;
@@ -20229,8 +20220,7 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_bf16_d7
     unsigned int tile_end = k_len;
     for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
         __syncthreads();
-        #pragma unroll
-        for (unsigned int i_pass = 0u; i_pass < 40u; ++i_pass) { const unsigned int i = tid + i_pass * 128u;
+        for (unsigned int i = tid; i < 5120u; i += 128u) {
             const unsigned int row = i / 80u, col = i % 80u, key = key0 + row;
             const bool ok = key < k_len && col < 72u && (!mask || mask[(b * p.tk + key)] != 0);
             const unsigned int k_at = ((b * p.heads + g) * p.tk + key) * 72u + col, v_at = ((b * p.heads + g) * p.tk + key) * 72u + col;
@@ -20346,7 +20336,7 @@ extern "C" __global__ void __launch_bounds__(256) antfly_attention_window_tiles_
     (void)g; (void)k_len;
     const unsigned int start = tg.x * 32u;
     if (start >= q_len) return;
-    extern __shared__ __align__(128) unsigned char antfly_attention_smem[];
+    __shared__ __align__(128) unsigned char antfly_attention_smem[43904];
     half *qt = (half *)(antfly_attention_smem + 0);
     half *kt = (half *)(antfly_attention_smem + 4608);
     half *vt = (half *)(antfly_attention_smem + 13824);
@@ -20478,7 +20468,7 @@ extern "C" __global__ void __launch_bounds__(256) antfly_attention_window_tiles_
     (void)g; (void)k_len;
     const unsigned int start = tg.x * 64u;
     if (start >= q_len) return;
-    extern __shared__ __align__(128) unsigned char antfly_attention_smem[];
+    __shared__ __align__(128) unsigned char antfly_attention_smem[46336];
     half *qt = (half *)(antfly_attention_smem + 0);
     half *kt = (half *)(antfly_attention_smem + 9216);
     half *vt = (half *)(antfly_attention_smem + 18432);
@@ -20647,7 +20637,7 @@ extern "C" __global__ void __launch_bounds__(256) antfly_attention_register_tile
     (void)g; (void)k_len;
     const unsigned int start = tg.x * 64u;
     if (start >= q_len) return;
-    extern __shared__ __align__(128) unsigned char antfly_attention_smem[];
+    __shared__ __align__(128) unsigned char antfly_attention_smem[37632];
     half *qt = (half *)(antfly_attention_smem + 0);
     half *kt = (half *)(antfly_attention_smem + 9216);
     half *vt = (half *)(antfly_attention_smem + 18432);
@@ -21908,7 +21898,7 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_flash_rows_f1
     (void)g; (void)k_len;
     const unsigned int start = tg.x * 64u;
     if (start >= q_len) return;
-    extern __shared__ __align__(128) unsigned char antfly_attention_smem[];
+    __shared__ __align__(128) unsigned char antfly_attention_smem[18432];
     half *ks = (half *)(antfly_attention_smem + 0);
     half *vt = (half *)(antfly_attention_smem + 9216);
     const unsigned int r0 = start + sg * 16u + lane / 4u, r1 = r0 + 8u, c = (lane % 4u) * 2u;
@@ -21956,8 +21946,7 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_flash_rows_f1
     unsigned int tile_end = k_len;
     for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
         __syncthreads();
-        #pragma unroll
-        for (unsigned int i_pass = 0u; i_pass < 8u; ++i_pass) { const unsigned int i = tid + i_pass * 128u;
+        for (unsigned int i = tid; i < 1024u; i += 128u) {
             const unsigned int row = i / 16u, col = (i % 16u) * 4u, key = key0 + row;
             const bool ok = key < k_len;
             float4 kv = make_float4(0.0f, 0.0f, 0.0f, 0.0f), vv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -22080,7 +22069,7 @@ extern "C" __global__ void __launch_bounds__(256) antfly_attention_flash_rows_f1
     (void)g; (void)k_len;
     const unsigned int start = tg.x * 128u;
     if (start >= q_len) return;
-    extern __shared__ __align__(128) unsigned char antfly_attention_smem[];
+    __shared__ __align__(128) unsigned char antfly_attention_smem[18432];
     half *ks = (half *)(antfly_attention_smem + 0);
     half *vt = (half *)(antfly_attention_smem + 9216);
     const unsigned int r0 = start + sg * 16u + lane / 4u, r1 = r0 + 8u, c = (lane % 4u) * 2u;
@@ -22128,8 +22117,7 @@ extern "C" __global__ void __launch_bounds__(256) antfly_attention_flash_rows_f1
     unsigned int tile_end = k_len;
     for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
         __syncthreads();
-        #pragma unroll
-        for (unsigned int i_pass = 0u; i_pass < 4u; ++i_pass) { const unsigned int i = tid + i_pass * 256u;
+        for (unsigned int i = tid; i < 1024u; i += 256u) {
             const unsigned int row = i / 16u, col = (i % 16u) * 4u, key = key0 + row;
             const bool ok = key < k_len;
             float4 kv = make_float4(0.0f, 0.0f, 0.0f, 0.0f), vv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);

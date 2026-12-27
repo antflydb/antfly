@@ -539,6 +539,21 @@ pub fn matrixShared(comptime att: Attention) MatrixShared {
 
 /// Grid, threads and dynamic shared memory of the stage kernel. `p.splits`
 /// must be `splitCount(att, p.tk)`.
+/// A CUDA matrix tile of at most 48 KiB declares its shared memory
+/// statically, as the hand-written tiles did (NVCC schedules the fixed
+/// addresses better); larger tiles stay dynamic.
+pub fn cudaStaticShared(comptime att: Attention) bool {
+    return att.schedule == .matrix_tile and matrixShared(att).total <= 48 * 1024;
+}
+
+/// `launch` for the CUDA lowering: no dynamic shared bytes when the tile is
+/// static (`cudaStaticShared`).
+pub fn cudaLaunch(comptime att: Attention, p: Params) Launch {
+    var l = launch(att, p);
+    if (comptime cudaStaticShared(att)) l.shared_bytes = 0;
+    return l;
+}
+
 pub fn launch(comptime att: Attention, p: Params) Launch {
     return switch (att.schedule) {
         .warp_per_query => .{ .grid = .{ ceilDiv(p.tq, att.queries_per_block), p.heads, p.batch * p.splits }, .threads = 32 * att.queries_per_block, .shared_bytes = 0 },

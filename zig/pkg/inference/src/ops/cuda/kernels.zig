@@ -7991,7 +7991,7 @@ pub const KernelModule = struct {
             if (key_contract_last != columns) {
                 const desc = comptime attention_unmasked.region_rows.withLayout(.head_major, if (columns) .columns else .rows);
                 const function = @field(self, desc.name["antfly_".len..]) orelse return error.CudaKernelUnavailable;
-                const geometry = tile_attention.launch(desc, p);
+                const geometry = tile_attention.cudaLaunch(desc, p);
                 try ctx.makeCurrent();
                 try ctx.launchKernel(function, geometry.grid[0], geometry.grid[1], geometry.grid[2], geometry.threads, 1, 1, geometry.shared_bytes, ctx.stream, &params, null);
                 ctx.noteKernelLaunch();
@@ -9316,7 +9316,7 @@ pub const KernelModule = struct {
         if (mask.ptr != 0) try checkRawBytes(mask, try checkedTensorElements(batch, seq) * @sizeOf(i64));
         const width = try toU32(heads * dim);
         var p: tile_attention.Params = .{ .batch = try toU32(batch), .tq = try toU32(seq), .tk = try toU32(seq), .heads = try toU32(heads), .ld_q = width, .ld_k = width, .ld_v = width, .ld_o = width, .window = try toU32(radius), .head_dim = try toU32(dim) };
-        const geometry = tile_attention.launch(desc, p);
+        const geometry = tile_attention.cudaLaunch(desc, p);
         var q_ptr = q.ptr;
         var k_ptr = k.ptr;
         var v_ptr = v.ptr;
@@ -9359,7 +9359,7 @@ pub const KernelModule = struct {
                 const function = @field(self, desc.name["antfly_".len..]) orelse return false;
                 const row = try toU32(heads * dim);
                 var p: tile_attention.Params = .{ .batch = try toU32(batch), .tq = try toU32(seq), .tk = try toU32(seq), .heads = try toU32(heads), .ld_q = row, .ld_k = row, .ld_v = row, .ld_o = row, .scale = scale };
-                const geometry = tile_attention.launch(desc, p);
+                const geometry = tile_attention.cudaLaunch(desc, p);
                 const bit: u16 = @as(u16, 1) << @intCast((if (input == .bf16) attention_unmasked.tile_widths.len * 2 else 0) + wi * 2 + li);
                 if (geometry.shared_bytes > 48 * 1024 and self.attention_tiles_shared_ready & bit == 0) {
                     if (ctx.debug_graph_capture_active) return false;
@@ -9443,7 +9443,7 @@ pub const KernelModule = struct {
         if (mask.ptr != 0) try checkRawBytes(mask, try checkedTensorElements(batch, seq) * @sizeOf(i64));
         const row = try toU32(heads * dim);
         var p: tile_attention.Params = .{ .batch = try toU32(batch), .tq = try toU32(seq), .tk = try toU32(seq), .heads = try toU32(heads), .ld_q = row, .ld_k = row, .ld_v = row, .ld_o = row, .window = try toU32(window) };
-        const geometry = tile_attention.launch(desc, p);
+        const geometry = tile_attention.cudaLaunch(desc, p);
         var q_ptr = q.ptr;
         var k_ptr = k.ptr;
         var v_ptr = v.ptr;
@@ -9464,7 +9464,7 @@ pub const KernelModule = struct {
             if ((q.ptr | k.ptr | v.ptr | dst.ptr) % 16 != 0) return error.InvalidCudaState;
         }
         var p: tile_attention.Params = .{ .batch = try toU32(batch), .tq = try toU32(seq), .tk = try toU32(seq), .heads = try toU32(heads), .ld_q = row, .ld_k = row, .ld_v = row, .ld_o = row, .scale = 0.125 };
-        const geometry = tile_attention.launch(desc, p);
+        const geometry = tile_attention.cudaLaunch(desc, p);
         var q_ptr = q.ptr;
         var k_ptr = k.ptr;
         var v_ptr = v.ptr;
@@ -9657,7 +9657,7 @@ pub const KernelModule = struct {
     pub fn launchExactAttention(self: *KernelModule, comptime desc: tile_attention.Attention, function: driver_mod.CUfunction, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, batch: usize, heads: usize) driver_mod.Error!void {
         _ = self;
         var p: tile_attention.Params = .{ .batch = try toU32(batch), .tq = 256, .tk = 256, .heads = try toU32(heads) };
-        const geometry = tile_attention.launch(desc, p);
+        const geometry = tile_attention.cudaLaunch(desc, p);
         var q_ptr = q.ptr;
         var k_ptr = k.ptr;
         var v_ptr = v.ptr;
@@ -9712,7 +9712,7 @@ pub const KernelModule = struct {
             if (head_major == (layout == .head_major)) {
                 const desc = comptime attention_unmasked.denseLayout(base, layout);
                 const function = @field(self, desc.name["antfly_".len..]) orelse return error.CudaKernelUnavailable;
-                const geometry = tile_attention.launch(desc, p);
+                const geometry = tile_attention.cudaLaunch(desc, p);
                 try ctx.makeCurrent();
                 try ctx.launchKernel(function, geometry.grid[0], geometry.grid[1], geometry.grid[2], geometry.threads, 1, 1, geometry.shared_bytes, ctx.stream, &params, null);
                 ctx.noteKernelLaunch();
