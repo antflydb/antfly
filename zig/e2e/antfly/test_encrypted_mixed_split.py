@@ -493,6 +493,13 @@ def _split_and_recover(cluster, session, provider, *, rejoin, row_access=None):
     assert cut["total_requests"] == cut["successful_requests"] > 0
     assert cut["rate_limited_requests"] == 0
 
+    def log_positions():
+        return [path.stat().st_size for path in cluster.data_log_paths]
+
+    # Report only the current transition. In particular the initial parent's
+    # surplus before redistribution cannot describe the reopened child.
+    offsets = log_positions()
+
     # Payloads push the parent over the split threshold. No added document
     # has a content field, so every new source must have a coverage skip.
     filler = {f"m:{i:03d}": {"payload": payload(16384)} for i in range(32)}
@@ -508,6 +515,7 @@ def _split_and_recover(cluster, session, provider, *, rejoin, row_access=None):
     assert next(iter(split_ranges)) in parent[1]
 
     def check(active):
+        nonlocal offsets
         assert {
             i for i, proc in enumerate(cluster.data_procs) if proc.poll() is None
         } == set(active)
@@ -519,13 +527,20 @@ def _split_and_recover(cluster, session, provider, *, rejoin, row_access=None):
         try:
             assert_indexes(split, split_ranges, active, filler)
         except (AssertionError, pytest.fail.Exception) as exc:
+            observations = {
+                cluster.data_node_ids[i]: backups._replay_observation(
+                    cluster.data_log_paths[i], offsets[i]
+                )
+                for i in active
+            }
             exc.add_note(
                 f"backend={cluster.backend} voters={active} seed={seed} "
                 f"embedding cut={cut} observed={provider.stats()} "
-                f"replay={[backups._replay_observation(cluster.data_log_paths[i]) for i in active]}"
+                f"replay_since_last_check={observations}"
             )
             raise
         assert provider.stats() == cut
+        offsets = log_positions()
 
     check(voters)
     if rejoin:

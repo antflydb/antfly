@@ -15500,6 +15500,14 @@ pub const ProvisionedTableWriteSource = struct {
         );
         result.automatic_index_repair_discovery_pending = final_automatic_discovery_pending;
         const final_restore_repair_needed = try db.restoreRuntimeRepairNeeded();
+        // A bounded follower pass may stop before creating a durable intent,
+        // e.g. while waiting for the final skipped-document receipt. Sample the
+        // current wake under group ownership before releasing the repair route.
+        // Do not turn this replica-only work into exclusive broad catch-up.
+        const final_replica_discovery_pending = metadata.advance_index_repairs and
+            metadata.index_repair_options.replica_local_only and !final_restore_repair_needed and
+            db.pendingWorkStats().generated_range_surplus_pending;
+        if (final_replica_discovery_pending) result.cleared_debt = false;
         const final_broad_debt = metadata.advance_index_repairs and try managedDbHasNonRepairCatchUpDebt(
             alloc,
             db,
@@ -15526,9 +15534,9 @@ pub const ProvisionedTableWriteSource = struct {
             result.repair_health = .terminal_degraded;
             const terminal_status_published = try publishTerminalStartupRuntimeStatusSnapshot(self, alloc, table_name, group_id, db);
             startup_retirement_status_token = self.capturePublishedRuntimeStatusPreservation(table_name, terminal_status_published);
-            result.index_repair_pending = final_automatic_discovery_pending or !terminal_status_published;
+            result.index_repair_pending = final_automatic_discovery_pending or final_replica_discovery_pending or !terminal_status_published;
             startup_status_active = false;
-        } else if (final_broad_debt) {
+        } else if (final_broad_debt or final_replica_discovery_pending) {
             result.had_debt = true;
             result.index_repair_pending = true;
         } else {

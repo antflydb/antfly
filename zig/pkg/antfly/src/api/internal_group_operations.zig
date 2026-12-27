@@ -412,6 +412,9 @@ pub const Operations = struct {
             error.StorageOwnerAdmissionPending,
             error.StorageKernelOwnerStaleDescriptor,
             error.ConcurrencyUnavailable,
+            // Routed group-local reads can already have normalized a
+            // leadership, read-index or transport interruption.
+            error.DistributedQueryUnavailable,
             error.StorageReadTemporarilyUnavailable,
             => error.StorageReadTemporarilyUnavailable,
             // A bounded Raft quorum/apply wait is a retryable availability
@@ -2750,6 +2753,7 @@ fn consumerTests() type {
                 error.WriterLocked,
                 error.LsmRootWriterAlreadyOpen,
                 error.ResidentDbRetryRequired,
+                error.DistributedQueryUnavailable,
                 error.StorageOwnerAdmissionPending,
                 error.StorageKernelOwnerStaleDescriptor,
                 error.ConcurrencyUnavailable,

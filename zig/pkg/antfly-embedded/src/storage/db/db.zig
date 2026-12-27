@@ -23082,23 +23082,31 @@ pub const DB = struct {
             // An unavailable checkpoint cannot disprove a known generation.
             if (checkpoint == null and observed.generation != 0) continue;
             if (try self.indexRepairIdForIndex(alloc, name) != null) continue;
-            const expected = (try self.orderedGeneratedRangeTarget(alloc, dense.config)) orelse continue;
-            if (try denseReplaySourceCount(dense) <= expected) {
-                clearTargetAdvanceMaintenanceDebt(self.async_context, name);
-                continue;
-            }
+            const surplus = blk: {
+                // The catalog lease pins the index, but a split replaces the
+                // manager's borrowed range under the apply lock. Never hold
+                // that lock across owner callbacks or intent persistence.
+                if (!self.core.tryLockApplyShared()) return false;
+                defer self.core.unlockApplyShared();
+                const expected = (try self.orderedGeneratedRangeTarget(alloc, dense.config)) orelse continue;
+                break :blk try denseReplaySourceCount(dense) > expected;
+            };
             try checkArtifactRepairCancelled(options);
             checkArtifactRepairActivationOwner(options) catch |err| switch (err) {
                 error.RepairOwnershipLost => return false,
                 else => return err,
             };
+            if (!surplus) {
+                tracker.clearObservedDebt(self.async_context.alloc, name, observed);
+                continue;
+            }
             const outcome = try self.ensureAutomaticDenseGenerationRepairIntentOutcome(
                 alloc,
                 dense.config,
                 .artifact_coverage_mismatch,
                 "dense_artifact_coverage_surplus",
             );
-            clearTargetAdvanceMaintenanceDebt(self.async_context, name);
+            tracker.clearObservedDebt(self.async_context.alloc, name, observed);
             return outcome.made_progress;
         }
         return false;
@@ -23212,6 +23220,7 @@ pub const DB = struct {
         // producer owner. Restrict that owner to the same ordered artifacts
         // as its followers. Never fall back to replaying the provider if the
         // committed proof changes between shadow build and activation.
+        var range_handoff: ?TargetAdvanceMaintenanceDebt = null;
         const generated_range_repair = blk: {
             const intent = entry.intent;
             // A completed bootstrap may already own this index's sole repair
@@ -23230,6 +23239,9 @@ pub const DB = struct {
             defer lease.release();
             const dense = self.core.index_manager.denseIndex(intent.index_name) orelse break :blk false;
             if (intent.config_hash != types.indexConfigHash(dense.config)) break :blk false;
+            if (!self.core.tryLockApplyShared()) return .{ .repair_id = repair_id, .busy = true };
+            defer self.core.unlockApplyShared();
+            range_handoff = self.async_context.target_advance.generatedRangeSurplusForRepair(intent.index_name);
             const expected = (try self.orderedGeneratedRangeTarget(alloc, dense.config)) orelse break :blk false;
             break :blk (mismatch and effective_options.replica_local_only) or try denseReplaySourceCount(dense) > expected;
         };
@@ -23277,7 +23289,7 @@ pub const DB = struct {
                 },
                 else => return err,
             };
-            if (generated_range_repair) clearTargetAdvanceMaintenanceDebt(self.async_context, entry.intent.index_name);
+            if (generated_range_repair) self.async_context.target_advance.clearObservedDebt(self.async_context.alloc, entry.intent.index_name, range_handoff);
             if (verify_only) {
                 const ordered = blk: {
                     var read = try self.core.store.beginReadTxn();
@@ -50550,6 +50562,7 @@ pub const DB = struct {
 
     const DenseArtifactRebuildTarget = struct {
         dense_index_idx: usize,
+        handoff: ?TargetAdvanceMaintenanceDebt = null,
         resume_from: ?[]u8 = null,
         /// True only when resume_from came from a cursor owned by the current
         /// catalog generation. Fresh and stale-generation targets must publish
@@ -50567,6 +50580,7 @@ pub const DB = struct {
 
     const DenseGenerationRepairTarget = struct {
         dense_index_idx: usize,
+        handoff: ?TargetAdvanceMaintenanceDebt = null,
         trigger: index_repair_state.Trigger,
         last_error: []const u8,
     };
@@ -50863,6 +50877,7 @@ pub const DB = struct {
     fn collectDenseArtifactRebuildPlan(self: *DB, alloc: Allocator) !DenseArtifactRebuildPlan {
         const Candidate = struct {
             dense_index_idx: usize,
+            handoff: ?TargetAdvanceMaintenanceDebt = null,
             persisted_resume: ?[]u8 = null,
             resume_state_current: bool = false,
             applied_sequence: u64,
@@ -50938,7 +50953,8 @@ pub const DB = struct {
                 if (self.currentInitialBuildIntentMatches(state, entry.config) or
                     self.currentNonInitialRepairIntentMatches(state, entry.config))
                 {
-                    clearTargetAdvanceMaintenanceDebt(self.async_context, entry.config.name);
+                    // A readiness probe cannot acknowledge the repair owner's
+                    // handoff. The intent may still be waiting for coverage.
                     continue;
                 }
             }
@@ -50970,8 +50986,13 @@ pub const DB = struct {
                 .valid => |key| try alloc.dupe(u8, key),
             };
             errdefer if (persisted_resume) |buf| alloc.free(buf);
+            const tracker = &self.async_context.target_advance;
+            var handoff = tracker.observeDebt(entry.config.name);
             const projection_checkpoint = try self.core.loadProjectionCheckpoint(alloc, entry.config.name);
             const config_hash = types.indexConfigHash(entry.config);
+            if (handoff) |debt| {
+                if (!debt.matches(.{ .config_hash = config_hash, .generation = projection_checkpoint.generation })) handoff = null;
+            }
             const checkpoint_config_mismatch = projection_checkpoint.config_hash != config_hash;
             const applied_sequence = projection_checkpoint.applied_sequence;
             const target_sequence = try self.probeDerivedReplayTargetSequence(
@@ -50999,7 +51020,10 @@ pub const DB = struct {
                     try rebuild_state_cleanups.append(alloc, dense_index_idx);
                     alloc.free(buf);
                 }
-                clearTargetAdvanceMaintenanceDebt(self.async_context, entry.config.name);
+                // An ordered split can settle by publishing only a skipped
+                // outcome. No later vector replay is guaranteed to wake it.
+                if (handoff) |debt| if (!debt.generated_range_surplus)
+                    tracker.clearObservedDebt(self.async_context.alloc, entry.config.name, debt);
                 continue;
             }
             // Progressive managed admission owns one canonical generation.
@@ -51025,14 +51049,7 @@ pub const DB = struct {
                 )
             else
                 null;
-            const target_advance_handoff = targetAdvanceMaintenanceDebtPending(
-                self.async_context,
-                entry.config.name,
-                .{
-                    .config_hash = config_hash,
-                    .generation = projection_checkpoint.generation,
-                },
-            );
+            const target_advance_handoff = handoff != null;
             if (progressive_queryability == .queryable) {
                 // A serving certificate can outlive a split that shrinks the
                 // owned range without a vector delete in the journal.
@@ -51052,7 +51069,8 @@ pub const DB = struct {
                     local_source_count < (expected orelse 0);
                 if (!surplus and !needs_fill) {
                     if (persisted_resume) |buf| alloc.free(buf);
-                    if (applied_sequence >= target_sequence) clearTargetAdvanceMaintenanceDebt(self.async_context, entry.config.name);
+                    if (handoff) |debt| if (applied_sequence >= target_sequence and !debt.generated_range_surplus)
+                        tracker.clearObservedDebt(self.async_context.alloc, entry.config.name, debt);
                     continue;
                 }
             }
@@ -51100,6 +51118,7 @@ pub const DB = struct {
             };
             try candidates.append(alloc, .{
                 .dense_index_idx = dense_index_idx,
+                .handoff = handoff,
                 .persisted_resume = persisted_resume,
                 .resume_state_current = loaded_rebuild_state == .valid,
                 .applied_sequence = applied_sequence,
@@ -51127,6 +51146,7 @@ pub const DB = struct {
             if (candidate.invalid_generation_error) |last_error| {
                 try generation_repairs.append(alloc, .{
                     .dense_index_idx = dense_index_idx,
+                    .handoff = candidate.handoff,
                     .trigger = .projection_generation_invalid,
                     .last_error = last_error,
                 });
@@ -51138,6 +51158,7 @@ pub const DB = struct {
             {
                 try generation_repairs.append(alloc, .{
                     .dense_index_idx = dense_index_idx,
+                    .handoff = candidate.handoff,
                     .trigger = .artifact_counter_missing,
                     .last_error = "dense_artifact_counter_missing",
                 });
@@ -51159,6 +51180,7 @@ pub const DB = struct {
                 // its replacement passes the fenced activation checks.
                 try generation_repairs.append(alloc, .{
                     .dense_index_idx = dense_index_idx,
+                    .handoff = candidate.handoff,
                     .trigger = .artifact_coverage_mismatch,
                     .last_error = "dense_artifact_coverage_surplus",
                 });
@@ -51168,6 +51190,7 @@ pub const DB = struct {
             if (candidate.physical_migration_required) {
                 try generation_repairs.append(alloc, .{
                     .dense_index_idx = dense_index_idx,
+                    .handoff = candidate.handoff,
                     .trigger = .storage_format_migration,
                     .last_error = "dense_native_v2_migration",
                 });
@@ -51188,6 +51211,7 @@ pub const DB = struct {
                 }
                 try targets.append(alloc, .{
                     .dense_index_idx = dense_index_idx,
+                    .handoff = candidate.handoff,
                     .resume_from = try alloc.dupe(u8, buf),
                     .resume_state_current = candidate.resume_state_current,
                     .artifact_target_count = artifact_target_count,
@@ -51200,6 +51224,7 @@ pub const DB = struct {
 
             try targets.append(alloc, .{
                 .dense_index_idx = dense_index_idx,
+                .handoff = candidate.handoff,
                 .artifact_target_count = artifact_target_count,
             });
         }
@@ -51277,14 +51302,14 @@ pub const DB = struct {
                     if (rebuilt.yielded) return error.ShadowIndexCatchUpIncomplete;
                     outcome.made_progress = true;
                     outcome.dense_visibility_changed = true;
-                    clearTargetAdvanceMaintenanceDebt(self.async_context, entry.config.name);
+                    self.async_context.target_advance.clearObservedDebt(self.async_context.alloc, entry.config.name, repair.handoff);
                     continue;
                 },
                 else => return err,
             };
             outcome.made_progress = outcome.made_progress or repair_intent.made_progress;
             // The durable generation intent is now the recovery authority.
-            clearTargetAdvanceMaintenanceDebt(self.async_context, entry.config.name);
+            self.async_context.target_advance.clearObservedDebt(self.async_context.alloc, entry.config.name, repair.handoff);
         }
         for (plan.targets) |target| {
             const entry = &self.core.index_manager.dense_indexes.items[target.dense_index_idx];
@@ -51312,7 +51337,7 @@ pub const DB = struct {
             // The rebuilding checkpoint plus its generation-scoped cursor now
             // survive process loss. Retire the process-local discovery edge
             // only after both writes have succeeded.
-            clearTargetAdvanceMaintenanceDebt(self.async_context, entry.config.name);
+            self.async_context.target_advance.clearObservedDebt(self.async_context.alloc, entry.config.name, target.handoff);
         }
         return outcome;
     }
@@ -137600,7 +137625,7 @@ test "db rebuildDenseIndexesFromStoredEmbeddingArtifactsIfNeeded repairs externa
 }
 
 test "db range cardinality repairs progressive dense surplus from owned artifacts after split" {
-    try testProgressiveDenseSplitSurplus(.local);
+    try testProgressiveDenseSplitSurplus(.local, null);
 }
 
 test "db range cardinality dense candidates exclude stronger retained neighbours before top k" {
@@ -137689,33 +137714,57 @@ test "db range cardinality sparse replay and rebuild retain only the owned side 
 }
 
 test "db range cardinality repairs only owned ordered generated artifacts on a fenced replica" {
-    try testProgressiveDenseSplitSurplus(.follower);
+    try testProgressiveDenseSplitSurplus(.follower, null);
 }
 
 test "db range cardinality repairs ordered generated artifacts on the assigned producer owner" {
-    try testProgressiveDenseSplitSurplus(.assigned);
+    try testProgressiveDenseSplitSurplus(.assigned, null);
 }
 
 test "db range cardinality assigned producer cannot activate after a repair issue arrives" {
-    try testProgressiveDenseSplitSurplus(.assigned_issue);
+    try testProgressiveDenseSplitSurplus(.assigned_issue, null);
 }
 
 test "db range cardinality generated split with skipped outcomes wakes repair without another replay edge" {
-    try testProgressiveDenseSplitSurplus(.caught_up);
+    try testProgressiveDenseSplitSurplus(.caught_up, null);
 }
 
 test "db range cardinality generated split reuses the existing completed source intent" {
-    try testProgressiveDenseSplitSurplus(.preexisting);
+    try testProgressiveDenseSplitSurplus(.preexisting, null);
 }
 
-fn testProgressiveDenseSplitSurplus(role: enum { local, follower, assigned, assigned_issue, caught_up, preexisting }) !void {
+test "db range cardinality encrypted parent reopens before the last skipped split receipt" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "ring", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"abababababababababababababababababababababababababababababababab"}]}
+    });
+    const key_path = try tmp.dir.realPathFileAlloc(io, "ring", a);
+    defer a.free(key_path);
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = key_path };
+    try testProgressiveDenseSplitSurplus(.caught_up, .{
+        .io = io,
+        .provider = ring.provider(),
+        .owner = "split-generated-parent",
+        .index_format = .graph,
+        .minimum_index_format = .graph,
+        .required_wal_cipher = .aes256_gcm,
+    });
+}
+
+fn testProgressiveDenseSplitSurplus(
+    role: enum { local, follower, assigned, assigned_issue, caught_up, preexisting },
+    cold_parent: ?lsm_backend_mod.DirectoryKey,
+) !void {
     const ordered_replica = role != .local;
     const t = std.testing;
     const a = t.allocator;
     var directory = try TestDirectory.init("split-progressive-dense");
     defer directory.cleanup();
     var embedder = GateDenseEmbedder{ .allowed_successes = .init(8) };
-    const options: OpenOptions = .{
+    var options: OpenOptions = .{
         .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 },
         .start_index_workers = false,
         .start_optional_runtime_workers = false,
@@ -137723,6 +137772,7 @@ fn testProgressiveDenseSplitSurplus(role: enum { local, follower, assigned, assi
         .ttl_cleanup = .{ .enabled = false },
         .enrichment = .{ .dense_embedder = embedder.interface() },
     };
+    options.primary_backend.lsm.directory_key = cold_parent;
     const cfg: types.IndexConfig = .{
         .name = "generated",
         .kind = .dense_vector,
@@ -137740,7 +137790,8 @@ fn testProgressiveDenseSplitSurplus(role: enum { local, follower, assigned, assi
     var requests: usize = 0;
     {
         var db = try DB.open(a, directory.path(), options);
-        defer db.close();
+        var opened = true;
+        defer if (opened) db.close();
         try db.addIndex(cfg);
         try db.batch(.{ .writes = &.{
             .{ .key = "a", .value = "{\"body\":\"alpha\"}" },
@@ -137751,7 +137802,7 @@ fn testProgressiveDenseSplitSurplus(role: enum { local, follower, assigned, assi
         requests = embedder.snapshot().total_requests;
         try t.expect(requests > 0);
         embedder.allowed_successes.store(0, .release);
-        const manager = db.core.index_manager;
+        var manager = db.core.index_manager;
         try t.expect(manager.denseIndex(cfg.name).?.index.leann == null);
         try t.expectEqual(2, try DB.denseReplaySourceCount(manager.denseIndex(cfg.name).?));
 
@@ -137777,14 +137828,14 @@ fn testProgressiveDenseSplitSurplus(role: enum { local, follower, assigned, assi
                 const counter = try epoch.counter(a, scope, cfg.name, generation, tag);
                 defer a.free(counter);
                 var bytes: [8]u8 = undefined;
-                try txn.put(counter, internal_keys.encodeDerivedCoverageOutcomeCount(&bytes, if (i == 0) 2 else if (i == 1 and role == .caught_up) 1 else 0));
+                try txn.put(counter, internal_keys.encodeDerivedCoverageOutcomeCount(&bytes, if (i == 0) 2 else if (i == 1 and role == .caught_up and cold_parent == null) 1 else 0));
             }
             for ([_][]const u8{ "a", "m" }) |key| {
                 const marker = try epoch.marker(a, scope, cfg.name, generation, key);
                 defer a.free(marker);
                 try txn.put(marker, "produced");
             }
-            if (role == .caught_up) {
+            if (role == .caught_up and cold_parent == null) {
                 const marker = try epoch.marker(a, scope, cfg.name, generation, "b");
                 defer a.free(marker);
                 try txn.put(marker, "skipped");
@@ -137801,6 +137852,41 @@ fn testProgressiveDenseSplitSurplus(role: enum { local, follower, assigned, assi
             .destination_group_id = 7,
             .split_key = "m",
         }, null, null, null);
+        if (cold_parent != null) {
+            // Close after the physical cut but before the skipped outcome
+            // arrives. A cold replica has no resident replay edge to reuse.
+            db.close();
+            opened = false;
+            var cold = options;
+            cold.open_mode = .writer_no_replay;
+            db = try DB.open(a, directory.path(), cold);
+            opened = true;
+            manager = db.core.index_manager;
+            const mounted = db.core.primary_store_owner.lsmBackend().?.owned_directory_protection.?;
+            try t.expect(manager.protection.vectors() == mounted);
+            try t.expect(db.pendingWorkStats().generated_range_surplus_pending);
+            try t.expect(try db.generatedCoverageReplayNeeded(a));
+            try t.expect((try db.orderedGeneratedRangeTarget(a, cfg)) == null);
+            try t.expect(!try db.hasPendingDenseArtifactRebuild(a));
+            _ = try db.denseArtifactRebuildMaintenanceNeeded(a);
+            try t.expect(db.pendingWorkStats().generated_range_surplus_pending);
+            try t.expect((try db.indexRepairIdForIndex(a, cfg.name)) == null);
+
+            // Publish the missing outcome without another vector mutation.
+            const epoch = @import("artifact_coverage_epoch.zig");
+            var txn = try db.core.store.beginWriteTxn();
+            errdefer txn.abort();
+            const scope = (try @import("artifact_publication.zig").authority(&txn)).?;
+            const generation = manager.coverageGenerationForIndex(cfg.name).?;
+            const marker = try epoch.marker(a, scope, cfg.name, generation, "b");
+            defer a.free(marker);
+            try txn.put(marker, "skipped");
+            const counter = try epoch.counter(a, scope, cfg.name, generation, "skipped");
+            defer a.free(counter);
+            var bytes: [8]u8 = undefined;
+            try txn.put(counter, internal_keys.encodeDerivedCoverageOutcomeCount(&bytes, 1));
+            try txn.commit();
+        }
         try t.expectEqual(@as(?u64, 1), try denseTargetCountForIndexContext(db.async_context, cfg.name));
         try t.expectEqual(2, try DB.denseReplaySourceCount(manager.denseIndex(cfg.name).?));
         {
@@ -137868,6 +137954,8 @@ fn testProgressiveDenseSplitSurplus(role: enum { local, follower, assigned, assi
                 .complete,
                 .initial_build,
             );
+            _ = try db.denseArtifactRebuildMaintenanceNeeded(a);
+            try t.expect(db.pendingWorkStats().generated_range_surplus_pending);
         }
         if (role == .caught_up) {
             // A coverage probe, another index's turn and a former owner must
