@@ -861,6 +861,24 @@ jobs:
         working-directory: zig
         run: zig build antfly-usermgr-storage-test antfly-auth-directory-test -Doptimize=Debug -Dcpu=baseline -Dstrip=true -j1 --summary all
 
+      - name: Verify protected SQL operands and checkpoint activation
+        if: needs.changes.outputs.zig_tests == 'true'
+        working-directory: zig
+        run: >-
+          zig build antfly-sql-managed-relation-test antfly-managed-raft-proof-test
+          antfly-storage-contract-bin -Doptimize=Debug -Dcpu=baseline -Dstrip=true -j1 --summary all
+
+      - name: Check offline standby recovery and verifier archive admission
+        if: needs.changes.outputs.zig_tests == 'true'
+        env:
+          ANTFLY_BIN: ${{ github.workspace }}/zig/zig-out/bin/antfly-storage-contract
+          ANTFLY_STORAGE_CONTRACT_BIN: ${{ github.workspace }}/zig/zig-out/bin/antfly-storage-contract
+        run: |
+          test -x "$ANTFLY_BIN"
+          uv run --locked --project zig/e2e/antfly python -m pytest -q \
+            zig/e2e/antfly/test_checkpoint_verifier_archive.py \
+            zig/e2e/antfly/test_standby.py::test_standby_auth_seed_offline_retirement
+
       - name: Verify encrypted LEANN persistence and bounded graph serialization
         if: needs.changes.outputs.zig_tests == 'true'
         working-directory: zig

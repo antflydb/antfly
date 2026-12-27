@@ -7451,6 +7451,33 @@ def test_clustered_managed_relational_range_reads(
                 prepare=True,
             ).fetchall()
 
+        def protected_rank():
+            # The result contains only a public ID. Both sides of the score
+            # still need their own decrypt grant on every prepared execution.
+            return reads.execute(
+                "SELECT r._id FROM range_records r "
+                "LEFT JOIN range_labels l ON r._id = l._id "
+                "WHERE r.visits > 0 ORDER BY term_coverage("
+                "CASE WHEN r.notes = %s THEN 'alpha beta' ELSE 'gamma' END, "
+                "CASE WHEN l.notes = %s THEN 'beta' ELSE 'delta' END) DESC, "
+                "r.visits DESC LIMIT 1",
+                (rows[0][2], label_marker),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
+        def protected_cosine():
+            return reads.execute(
+                "SELECT cosine_similarity("
+                "(CASE WHEN r.notes = %s THEN '[1,0]' ELSE '[0,1]' END)::jsonb, "
+                "(CASE WHEN l.notes = %s THEN '[1,0]' ELSE '[0,-1]' END)::jsonb) "
+                "FROM range_records r LEFT JOIN range_labels l ON r._id = l._id "
+                "WHERE r.visits > 0 ORDER BY r.visits",
+                (rows[0][2], label_marker),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
         def protected_text_part():
             # Public source text still needs both grants when the private
             # values control only the separator and the field number.
@@ -8109,6 +8136,8 @@ def test_clustered_managed_relational_range_reads(
                 (None, None),
             ]
             assert protected_escape() == [(True,), (False,), (False,)]
+            assert protected_rank() == [(rows[0][0],)]
+            assert protected_cosine() == [(1.0,), (-1.0,), (-1.0,)]
             assert protected_text_part() == [
                 ("second",),
                 ("first-second",),
@@ -8355,6 +8384,8 @@ def test_clustered_managed_relational_range_reads(
             encrypt_options,
             protected_text,
             protected_escape,
+            protected_rank,
+            protected_cosine,
             protected_text_part,
             protected_text_slice,
             protected_padding,
@@ -8489,6 +8520,8 @@ def test_clustered_managed_relational_range_reads(
             encrypt_options,
             protected_text,
             protected_escape,
+            protected_rank,
+            protected_cosine,
             protected_text_part,
             protected_text_slice,
             protected_padding,
@@ -9314,6 +9347,8 @@ def test_clustered_managed_relational_range_reads(
             encrypt_options,
             protected_text,
             protected_escape,
+            protected_rank,
+            protected_cosine,
             protected_text_part,
             protected_text_slice,
             protected_padding,

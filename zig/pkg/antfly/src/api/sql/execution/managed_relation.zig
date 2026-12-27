@@ -105,6 +105,7 @@ const ScalarInputs = struct {
         .{ "concat_ws", .concat_ws },
         .{ "convert_from", .convert_from },
         .{ "convert_to", .convert_to },
+        .{ "cosine_similarity", .cosine_similarity },
         .{ "dearmor", .dearmor },
         .{ "decode", .decode },
         .{ "decrypt", .decrypt },
@@ -163,6 +164,7 @@ const ScalarInputs = struct {
         .{ "strpos", .strpos },
         .{ "substr", .substring },
         .{ "substring", .substring },
+        .{ "term_coverage", .term_coverage },
         .{ "to_jsonb", .to_jsonb },
         .{ "translate", .translate },
         .{ "trim", .trim },
@@ -235,12 +237,17 @@ const ScalarInputs = struct {
     fn visit(inputs: ?ScalarInputs, node: *const local.sql_ast.Scalar, allow_aggregate: bool, depth: usize) error{Forbidden}!void {
         if (depth == 0) return error.Forbidden;
         switch (node.*) {
-            // A bound parameter can carry an explicit built-in type in
-            // prepared SQL. Never admit casts through a named type or let
-            // a cast hide a second expression from the grant walk.
+            // A built-in JSON conversion may decode a protected vector.
+            // Walk the complete operand before binding the score. Keep
+            // text and binary casts restricted to typed parameters.
             .cast => |cast| {
-                if (cast.named_type != null or cast.domain_view != null or cast.enum_view != null or
-                    (cast.type != .string and cast.type != .bytea) or
+                if (cast.named_type != null or cast.domain_view != null or cast.enum_view != null) return error.Forbidden;
+                if (cast.type == .json) {
+                    if (cast.temporal_kind != null or cast.numeric_modifier != null or
+                        (cast.element_type != null and cast.element_type != .jsonb)) return error.Forbidden;
+                    return visit(inputs, cast.operand, false, depth - 1);
+                }
+                if ((cast.type != .string and cast.type != .bytea) or
                     cast.operand.* != .literal or cast.operand.literal != .parameter) return error.Forbidden;
             },
             .literal => {},
@@ -1729,6 +1736,50 @@ test "managed text conversions bind nested input and encoding dependencies" {
     try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &malformed));
 }
 
+test "managed exact search binds both score operands before ranking" {
+    const Scalar = local.sql_ast.Scalar;
+    const document: Scalar = .{ .column = "document" };
+    const query: Scalar = .{ .column = "query" };
+    const aggregate: Scalar = .{ .call = .{ .name = "max", .args = &.{&query} } };
+    for ([_][]const u8{ "cosine_similarity", "term_coverage" }) |name| {
+        var selected: PrivateColumns = .empty;
+        const inputs: ScalarInputs = .{
+            .source = null,
+            .target = .{ .table = "records" },
+            .names = &.{ "document", "unused", "query" },
+            .selected = &selected,
+        };
+        const score: Scalar = .{ .call = .{ .name = name, .args = &.{ &document, &query } } };
+        try ScalarInputs.visitProjection(inputs, &score);
+        try std.testing.expect(selected.isSet(0) and !selected.isSet(1) and selected.isSet(2));
+        try std.testing.expect(!directAggregate(&score));
+        try std.testing.expect(!constantAssignment(&score, 32));
+        const malformed: Scalar = .{ .call = .{ .name = name, .args = &.{&document} } };
+        try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(null, &malformed));
+        const nested: Scalar = .{ .call = .{ .name = name, .args = &.{ &document, &aggregate } } };
+        try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &nested));
+    }
+}
+
+test "managed cosine similarity binds both JSON conversions and rejects nested aggregates" {
+    const Scalar = local.sql_ast.Scalar;
+    const text: Scalar = .{ .column = "embedding" };
+    const search: Scalar = .{ .column = "search" };
+    const left: Scalar = .{ .cast = .{ .operand = &text, .type = .json, .element_type = .jsonb } };
+    const right: Scalar = .{ .cast = .{ .operand = &search, .type = .json } };
+    const score: Scalar = .{ .call = .{ .name = "cosine_similarity", .args = &.{ &left, &right } } };
+    var selected: PrivateColumns = .empty;
+    const inputs: ScalarInputs = .{ .source = null, .target = .{ .table = "records" }, .names = &.{ "embedding", "unused", "search" }, .selected = &selected };
+    try ScalarInputs.visitProjection(inputs, &score);
+    try std.testing.expect(selected.isSet(0) and selected.isSet(2) and selected.count() == 2);
+    const aggregate: Scalar = .{ .call = .{ .name = "max", .args = &.{&text} } };
+    const nested: Scalar = .{ .cast = left.cast.withOperand(&aggregate) };
+    try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &nested));
+    const invalid: Scalar = .{ .cast = .{ .operand = &text, .type = .json, .element_type = .int32 } };
+    try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &invalid));
+    try std.testing.expectError(error.Forbidden, ScalarInputs.visit(inputs, &left, false, 1));
+}
+
 test "managed text extraction binds protected delimiters and positions" {
     const Scalar = local.sql_ast.Scalar;
     const text: Scalar = .{ .literal = .{ .string = "one-two" } };
@@ -2282,4 +2333,31 @@ test "managed point assignments accept deterministic pgcrypto without row access
     const cell = insert.statement.insert.expressions[0][1].?;
     try std.testing.expect(constantAssignment(cell, 32));
     try std.testing.expect(!constantAssignment(cell, 1));
+}
+
+test "managed ranking binds table-specific projection and hidden sort dependencies after SQL compilation" {
+    const a = std.testing.allocator;
+    var compiled = try local.sql_compiler.compile(a, "SELECT cosine_similarity((CASE WHEN r.embedding = $1 THEN '[1,0]' ELSE '[0,1]' END)::jsonb, " ++
+        "(CASE WHEN l.query_vec = $2 THEN '[1,0]' ELSE '[0,-1]' END)::jsonb) " ++
+        "FROM records r LEFT JOIN labels l ON r._id = l._id " ++
+        "ORDER BY term_coverage(CASE WHEN r.content = $3 THEN 'alpha beta' ELSE 'gamma' END, " ++
+        "CASE WHEN l.term = $4 THEN 'beta' ELSE 'delta' END) DESC, r.visits DESC LIMIT 1", .{});
+    defer compiled.deinit();
+    var adapter: Adapter = undefined;
+    try std.testing.expect(configureJoinedRead(&adapter, compiled.statement));
+    const score = adapter.managed_plaintext_projections[0].expression.?;
+    const rank = adapter.managed_plaintext_order[0].expression.?;
+    for ([_][]const u8{ "records", "labels" }, 0..) |table, i| {
+        var selected: PrivateColumns = .empty;
+        const inputs: ScalarInputs = .{
+            .source = adapter.managed_join,
+            .target = .{ .table = table },
+            .names = &.{ "embedding", "query_vec", "content", "term", "unrelated" },
+            .selected = &selected,
+        };
+        try ScalarInputs.visitOutput(inputs, score);
+        try std.testing.expect(selected.count() == 1 and selected.isSet(i));
+        try ScalarInputs.visitProjection(inputs, rank);
+        try std.testing.expect(selected.count() == 2 and selected.isSet(i + 2));
+    }
 }
