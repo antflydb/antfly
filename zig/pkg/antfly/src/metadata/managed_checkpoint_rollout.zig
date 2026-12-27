@@ -599,3 +599,142 @@ test "managed checkpoint activation clears departed voter receipts across cold r
     try t.expectEqual(@as(u64, 3), try read.countPrefix(try approvalPrefix(&buf, 1, 38)));
     try t.expectEqual(@as(u64, 3), try read.countPrefix(try approvalPrefix(&buf, 2, 37)));
 }
+
+test "managed checkpoint activation reapproves a replacement cohort across cold reopen" {
+    // Simulate two successive committed membership cuts at the metadata
+    // transaction boundary. Cohort admission itself is a separate protocol.
+    const DocStore = @import("antfly_local_sources").storage_docstore.DocStore;
+    const t = std.testing;
+    const a = t.allocator;
+    const Fixture = struct {
+        fn vote(node: u8, cut: activation.Cut, voter: *activation.Voter, public: *signing.PqPublicKey) !Command {
+            const ed = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(node));
+            const pq = try signing.MLDSA87.KeyPair.generateDeterministic(@splat(node + 10));
+            public.* = pq.public_key.toBytes();
+            voter.* = .{ .node = node, .store = node + 10, .physical_root = node + 20, .reporter = node + 30, .classical_key = ed.public_key.toBytes(), .pq_key_id = signing.pqKeyId(public) };
+            const message = try voter.message(cut);
+            return .{ .approve = .{ .cut = cut, .node = node, .proof = .{
+                .classical = (try ed.sign(&message, null)).toBytes(),
+                .pq = (try pq.signWithContext(&message, null, activation.context)).toBytes(),
+            } } };
+        }
+
+        fn commit(store: anytype, current: *Current, command: Command) !void {
+            var txn = try store.beginWriteTxn();
+            errdefer txn.abort();
+            current.commit_index += 1;
+            try apply(t.allocator, &txn, 1, current.*, command, false);
+            try txn.commit();
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/checkpoint-cohort", .{tmp.sub_path}, 0);
+    defer a.free(path);
+    const original: activation.Cut = .{
+        .metadata_incarnation = "0123456789abcdef0123456789abcdef".*,
+        .data_group = 37,
+        .catalog_revision = 42,
+        .leader = 3,
+        .leader_term = 5,
+        .cohort = @splat(5),
+        .nonce = @splat(6),
+    };
+    var replacement = original;
+    replacement.cohort = @splat(7);
+    replacement.catalog_revision = 46;
+    replacement.leader = 2;
+    replacement.leader_term += 1;
+    var voters: [4]activation.Voter = undefined;
+    var public: [4]signing.PqPublicKey = undefined;
+    const survivor = try Fixture.vote(1, original, &voters[0], &public[0]);
+    const leader = try Fixture.vote(2, replacement, &voters[1], &public[1]);
+    const departed = try Fixture.vote(3, original, &voters[2], &public[2]);
+    const incoming = try Fixture.vote(4, replacement, &voters[3], &public[3]);
+    var current: Current = .{
+        .cluster = original.metadata_incarnation,
+        .group = original.data_group,
+        .cohort = original.cohort,
+        .catalog_revision = original.catalog_revision,
+        .commit_index = original.catalog_revision,
+        .voters = voters[0..3],
+    };
+    var buf: [144]u8 = undefined;
+    const approvals = try approvalPrefix(&buf, 1, current.group);
+    var floor_buf: [112]u8 = undefined;
+    const floor_key = try policy.key(&floor_buf, 1, current.group);
+    {
+        var store = try DocStore.open(a, path.ptr, .{});
+        defer store.close();
+        try Fixture.commit(&store, &current, .{ .begin = original });
+        current.approving_key = &public[0];
+        try Fixture.commit(&store, &current, survivor);
+        current.approving_key = &public[2];
+        try Fixture.commit(&store, &current, departed);
+        try store.sync(true);
+    }
+    const successor = [_]activation.Voter{ voters[0], voters[1], voters[3] };
+    {
+        var store = try DocStore.open(a, path.ptr, .{});
+        defer store.close();
+        {
+            var read = try store.beginReadTxn();
+            defer read.abort();
+            try t.expectEqual(original, (try readIntent(a, &read, 1, current.group)).?);
+            try t.expectEqual(@as(u64, 2), try read.countPrefix(approvals));
+            try t.expectEqual(@as(?u64, 2), try nextVoter(&read, 1, original, current.voters));
+            try t.expectError(error.NotFound, read.get(floor_key));
+        }
+        current.voters = &successor;
+        current.catalog_revision = replacement.catalog_revision;
+        current.commit_index = replacement.catalog_revision;
+        current.cohort = replacement.cohort;
+        try Fixture.commit(&store, &current, .{ .begin = replacement });
+        try t.expectError(error.CheckpointActivationChanged, Fixture.commit(&store, &current, departed));
+        var retired = departed;
+        retired.approve.cut = replacement;
+        try t.expectError(error.InvalidCheckpointActivation, Fixture.commit(&store, &current, retired));
+        current.approving_key = &public[0];
+        var replay = survivor;
+        replay.approve.cut = replacement;
+        try t.expectError(error.SignatureVerificationFailed, Fixture.commit(&store, &current, replay));
+        current.approving_key = &public[1];
+        try Fixture.commit(&store, &current, leader);
+        try store.sync(true);
+    }
+    {
+        var store = try DocStore.open(a, path.ptr, .{});
+        defer store.close();
+        {
+            var read = try store.beginReadTxn();
+            defer read.abort();
+            try t.expectEqual(replacement, (try readIntent(a, &read, 1, current.group)).?);
+            try t.expectEqual(@as(u64, 1), try read.countPrefix(approvals));
+            try t.expectEqual(@as(?u64, 1), try nextVoter(&read, 1, replacement, current.voters));
+            try t.expectError(error.NotFound, read.get(floor_key));
+        }
+        current.approving_key = &public[0];
+        const renewed = try Fixture.vote(1, replacement, &voters[0], &public[0]);
+        try Fixture.commit(&store, &current, renewed);
+        try t.expectError(error.IncompleteCheckpointActivation, Fixture.commit(&store, &current, .{ .publish = replacement }));
+        current.approving_key = &public[2];
+        try t.expectError(error.InvalidCheckpointVerifier, Fixture.commit(&store, &current, incoming));
+        current.approving_key = &public[3];
+        try Fixture.commit(&store, &current, incoming);
+        try Fixture.commit(&store, &current, .{ .publish = replacement });
+        try store.sync(true);
+    }
+    const published_revision = current.commit_index;
+    var store = try DocStore.open(a, path.ptr, .{});
+    defer store.close();
+    try t.expectError(error.CheckpointActivationChanged, Fixture.commit(&store, &current, .{ .publish = original }));
+    try Fixture.commit(&store, &current, .{ .publish = replacement });
+    var read = try store.beginReadTxn();
+    defer read.abort();
+    try t.expectEqual(@as(u64, 0), try read.countPrefix(approvals));
+    try t.expectEqual(@as(?activation.Cut, null), try readIntent(a, &read, 1, current.group));
+    const scope: policy.Scope = .{ .metadata_incarnation = current.cluster, .data_group = current.group };
+    const retained = (try policy.readActivation(scope, try read.get(floor_key))).?;
+    try t.expectEqual(published_revision, retained.revision);
+    try t.expectEqualDeep(replacement.cohort, retained.cohort);
+}
