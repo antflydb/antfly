@@ -50,7 +50,34 @@ pub const BatchHandler = struct {
 pub const SnapshotStore = struct {
     /// Selected by the producer or verified peer admission. Never infer
     /// required protection from bytes supplied by a chunk writer.
-    pub const Payload = enum { ordinary, protected_native, signed_cohort };
+    pub const Payload = enum {
+        ordinary,
+        protected_native,
+        signed_cohort,
+
+        /// The cohort namespace is reserved. Protected live transfers may
+        /// also use caller-provided IDs, so the policy travels with the file.
+        pub fn fromArtifact(id: []const u8, protected: bool) !Payload {
+            if (!protected) {
+                if (managed_peer.reservesArtifactId(id)) return error.ManagedSnapshotPeerRejected;
+                return .ordinary;
+            }
+            return if (managed_peer.isCohortArtifact(id)) .signed_cohort else .protected_native;
+        }
+
+        pub fn prefixBytes(self: Payload) usize {
+            return switch (self) {
+                .ordinary => 0,
+                .protected_native => local.storage_encrypted_backup.cipher_prefix_bytes,
+                .signed_cohort => cohort_snapshot.transfer_magic.len,
+            };
+        }
+
+        pub fn accepts(self: Payload, bytes: []const u8) bool {
+            if (cohort_snapshot.isCohortTransfer(bytes)) return self == .signed_cohort;
+            return self != .signed_cohort and managed_peer.Image.matchesProtection(bytes, self == .protected_native);
+        }
+    };
 
     ptr: *anyopaque,
     vtable: *const VTable,

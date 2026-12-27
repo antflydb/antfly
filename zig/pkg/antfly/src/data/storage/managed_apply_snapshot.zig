@@ -29,7 +29,7 @@ const row_log = @import("../managed_row_log.zig");
 const payload_store = @import("../../raft/storage/snapshot_payload_store.zig");
 const payload_limit = payload_store.max_payload_bytes;
 const witness_limit = @import("raft_engine").runtime.storage_iface.SnapshotArtifact.max_application_manifest_bytes;
-const transfer_magic = "AFCOV1\x00\x00";
+pub const transfer_magic = "AFCOV1\x00\x00";
 const transfer_header_len = transfer_magic.len + @sizeOf(u32);
 
 pub fn isCohortTransfer(bytes: []const u8) bool {

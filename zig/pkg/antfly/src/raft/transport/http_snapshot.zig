@@ -1755,6 +1755,25 @@ pub const HttpSnapshotTransport = struct {
         };
     }
 
+    // The negotiated grant selects the allowed framing before any response
+    // bytes reach the staging file. Recheck after full digest verification.
+    const FetchPolicy = union(http_server.SnapshotStore.Payload) {
+        ordinary,
+        protected_native: []const u8,
+        signed_cohort: []const u8,
+
+        fn header(self: @This()) ?[]const u8 {
+            return switch (self) {
+                .ordinary => null,
+                .protected_native, .signed_cohort => |value| value,
+            };
+        }
+
+        fn accepts(self: @This(), bytes: []const u8) bool {
+            return std.meta.activeTag(self).accepts(bytes);
+        }
+    };
+
     fn fetchSnapshotV2(
         self: *HttpSnapshotTransport,
         req: raft_engine.runtime.snapshot_transport_iface.SnapshotFetchRequest,
@@ -1818,6 +1837,10 @@ pub const HttpSnapshotTransport = struct {
         const data_len = std.math.cast(usize, manifest.data_len) orelse return error.SnapshotTooLarge;
         var admission_owned = try receiver.admitSnapshot(req, data_len);
         errdefer if (admission_owned) receiver.cancelSnapshotAdmission(data_len);
+        const policy: FetchPolicy = if (grant) |*g|
+            if (cohort != null) .{ .signed_cohort = g.header() } else .{ .protected_native = g.header() }
+        else
+            .ordinary;
         var snapshot = try self.fetchSnapshotArtifact(
             req,
             fetch_uri,
@@ -1825,15 +1848,13 @@ pub const HttpSnapshotTransport = struct {
             transfer_chunk_size,
             data_len,
             manifest.digest,
-            if (grant) |*g| g.header() else null,
+            policy,
             deadline_ns,
             &cancellation,
         );
         var snapshot_owned = true;
         defer if (snapshot_owned) snapshot.deinit(self.alloc);
-        const cohort_body = cohort_snapshot.isCohortTransfer(snapshot.data);
-        if (cohort_body != (cohort != null) or (!cohort_body and !managed_peer.Image.matchesProtection(snapshot.data, grant != null)))
-            return error.ManagedSnapshotPeerRejected;
+        if (!policy.accepts(snapshot.data)) return error.ManagedSnapshotPeerRejected;
         if (grant) |*g| try self.cfg.managed_peer_authority.?.verifyGrantAndCheckpoint(self.alloc, g.transfer, g.proof(), .recipient, .{ .metadata = manifest.metadata, .leader_term = req.term });
         const metadata = manifest.metadata;
         manifest.metadata = .{};
@@ -1876,7 +1897,7 @@ pub const HttpSnapshotTransport = struct {
         chunk_size: usize,
         data_len: usize,
         expected_digest: [snapshot_transfer.digest_len]u8,
-        grant: ?[]const u8,
+        policy: FetchPolicy,
         deadline_ns: u64,
         cancellation: *common.RequestCancellation,
     ) !raft_engine.core.types.Snapshot {
@@ -1927,7 +1948,7 @@ pub const HttpSnapshotTransport = struct {
             chunk_size,
             data_len,
             staging,
-            grant,
+            policy,
             file_io,
             deadline_ns,
             cancellation,
@@ -2006,7 +2027,7 @@ pub const HttpSnapshotTransport = struct {
         chunk_size: usize,
         data_len: usize,
         staging: std.Io.File,
-        grant: ?[]const u8,
+        policy: FetchPolicy,
         file_io: std.Io,
         deadline_ns: u64,
         cancellation: *common.RequestCancellation,
@@ -2023,7 +2044,7 @@ pub const HttpSnapshotTransport = struct {
             chunk_size: usize,
             data_len: usize,
             file: std.Io.File,
-            grant: ?[]const u8,
+            policy: FetchPolicy,
             file_io: std.Io,
             deadline_ns: u64,
             cancellation: *common.RequestCancellation,
@@ -2046,56 +2067,42 @@ pub const HttpSnapshotTransport = struct {
                 while (!ctx.failed.load(.acquire)) {
                     const offset = ctx.next_offset.fetchAdd(ctx.chunk_size, .monotonic);
                     if (offset >= ctx.data_len) return;
-                    const requested = @min(ctx.chunk_size, ctx.data_len - offset);
-                    var offset_buf: [32]u8 = undefined;
-                    var length_buf: [32]u8 = undefined;
-                    const encoded_offset = std.fmt.bufPrint(&offset_buf, "{d}", .{offset}) catch |err| {
-                        ctx.recordFailure(err);
-                        return;
-                    };
-                    const encoded_length = std.fmt.bufPrint(&length_buf, "{d}", .{requested}) catch |err| {
-                        ctx.recordFailure(err);
-                        return;
-                    };
-                    const headers = [_]common.RequestHeader{
-                        .{ .name = "x-antfly-raft-snapshot-protocol", .value = "2" },
-                        .{ .name = "x-antfly-raft-snapshot-operation", .value = "chunk" },
-                        .{ .name = "x-antfly-raft-snapshot-generation", .value = &ctx.generation },
-                        .{ .name = "x-antfly-raft-snapshot-offset", .value = encoded_offset },
-                        .{ .name = "x-antfly-raft-snapshot-chunk-length", .value = encoded_length },
-                        .{ .name = managed_peer.read_grant_header, .value = ctx.grant orelse "" },
-                    };
-                    const response_alloc = std.heap.page_allocator;
-                    var response = ctx.transport.executor.execute(response_alloc, .{
-                        .method = .GET,
-                        .uri = ctx.fetch_uri,
-                        .headers = headers[0 .. 5 + @as(usize, @intFromBool(ctx.grant != null))],
-                        .timeout_ms = ctx.transport.requestTimeoutUntil(ctx.deadline_ns) catch |err| {
-                            ctx.recordFailure(err);
-                            return;
-                        },
-                        .cancellation = ctx.cancellation,
-                    }) catch |err| {
-                        ctx.recordFailure(err);
-                        return;
-                    };
-                    defer response.deinit(response_alloc);
-                    mapSnapshotFetchStatus(response.status) catch |err| {
-                        ctx.recordFailure(err);
-                        return;
-                    };
-                    if (response.content_type == null or
-                        !std.mem.eql(u8, response.content_type.?, "application/x-antflydb-raft-snapshot-chunk-v2") or
-                        response.body.len != requested)
-                    {
-                        ctx.recordFailure(error.InvalidSnapshotChunkResponse);
-                        return;
-                    }
-                    ctx.file.writePositionalAll(ctx.file_io, response.body, offset) catch |err| {
+                    ctx.fetchChunk(offset) catch |err| {
                         ctx.recordFailure(err);
                         return;
                     };
                 }
+            }
+
+            fn fetchChunk(ctx: *@This(), offset: usize) !void {
+                const requested = @min(ctx.chunk_size, ctx.data_len - offset);
+                var offset_buf: [32]u8 = undefined;
+                var length_buf: [32]u8 = undefined;
+                const grant = ctx.policy.header();
+                const headers = [_]common.RequestHeader{
+                    .{ .name = "x-antfly-raft-snapshot-protocol", .value = "2" },
+                    .{ .name = "x-antfly-raft-snapshot-operation", .value = "chunk" },
+                    .{ .name = "x-antfly-raft-snapshot-generation", .value = &ctx.generation },
+                    .{ .name = "x-antfly-raft-snapshot-offset", .value = try std.fmt.bufPrint(&offset_buf, "{d}", .{offset}) },
+                    .{ .name = "x-antfly-raft-snapshot-chunk-length", .value = try std.fmt.bufPrint(&length_buf, "{d}", .{requested}) },
+                    .{ .name = managed_peer.read_grant_header, .value = grant orelse "" },
+                };
+                const response_alloc = std.heap.page_allocator;
+                var response = try ctx.transport.executor.execute(response_alloc, .{
+                    .method = .GET,
+                    .uri = ctx.fetch_uri,
+                    .headers = headers[0 .. 5 + @as(usize, @intFromBool(grant != null))],
+                    .timeout_ms = try ctx.transport.requestTimeoutUntil(ctx.deadline_ns),
+                    .max_response_bytes = requested,
+                    .cancellation = ctx.cancellation,
+                });
+                defer response.deinit(response_alloc);
+                try mapSnapshotFetchStatus(response.status);
+                if (response.content_type == null or
+                    !std.mem.eql(u8, response.content_type.?, "application/x-antflydb-raft-snapshot-chunk-v2") or
+                    response.body.len != requested) return error.InvalidSnapshotChunkResponse;
+                if (offset == 0 and !ctx.policy.accepts(response.body)) return error.ManagedSnapshotPeerRejected;
+                try ctx.file.writePositionalAll(ctx.file_io, response.body, offset);
             }
         };
         var ctx = Context{
@@ -2105,7 +2112,7 @@ pub const HttpSnapshotTransport = struct {
             .chunk_size = chunk_size,
             .data_len = data_len,
             .file = staging,
-            .grant = grant,
+            .policy = policy,
             .file_io = file_io,
             .deadline_ns = deadline_ns,
             .cancellation = cancellation,
@@ -2113,6 +2120,12 @@ pub const HttpSnapshotTransport = struct {
         if (worker_count == 1) {
             Context.run(&ctx);
         } else {
+            if (policy != .ordinary) {
+                // Only the protected paths need a serial first request.
+                // Do not let later workers stage bytes before admission.
+                try ctx.fetchChunk(0);
+                ctx.next_offset.store(chunk_size, .monotonic);
+            }
             var group: std.Io.Group = .init;
             for (0..worker_count) |_| group.async(self.artifact_io, Context.run, .{&ctx});
             group.await(self.artifact_io) catch |err| ctx.recordFailure(err);
@@ -3073,6 +3086,7 @@ test "v2 fetch uses bounded parallel artifact-backed transfer" {
         in_flight: std.atomic.Value(usize) = .init(0),
         peak_in_flight: std.atomic.Value(usize) = .init(0),
         first_wave_ready: std.Io.Event = .unset,
+        granted_requests: std.atomic.Value(usize) = .init(0),
 
         fn iface(self: *@This()) common.RequestExecutor {
             return .{ .ptr = self, .vtable = &.{
@@ -3113,6 +3127,8 @@ test "v2 fetch uses bounded parallel artifact-backed transfer" {
                 .body = try alloc.dupe(u8, self.manifest),
             };
             if (std.mem.eql(u8, operation, "chunk")) {
+                if (req.header(managed_peer.read_grant_header) != null)
+                    _ = self.granted_requests.fetchAdd(1, .monotonic);
                 const active = self.in_flight.fetchAdd(1, .acq_rel) + 1;
                 defer _ = self.in_flight.fetchSub(1, .acq_rel);
                 self.observePeak(active);
@@ -3124,6 +3140,7 @@ test "v2 fetch uses bounded parallel artifact-backed transfer" {
                 });
                 const offset = try std.fmt.parseUnsigned(usize, req.header("x-antfly-raft-snapshot-offset") orelse return error.MissingOffset, 10);
                 const length = try std.fmt.parseUnsigned(usize, req.header("x-antfly-raft-snapshot-chunk-length") orelse return error.MissingLength, 10);
+                try std.testing.expectEqual(@as(?usize, length), req.max_response_bytes);
                 if (offset == 0 and mapped_fetch) {
                     // This request is still in flight. No worker should need
                     // a named scratch file, even before digest verification.
@@ -3193,6 +3210,51 @@ test "v2 fetch uses bounded parallel artifact-backed transfer" {
     try std.testing.expect(receiver.received);
     try std.testing.expect(executor.peak_in_flight.load(.acquire) > 1);
     try std.testing.expect(executor.peak_in_flight.load(.acquire) <= 4);
+    // Exercise the worker gate directly with the same parallel executor.
+    // Reject a mismatched first response before issuing any tail requests or
+    // writing a single byte, even though the first HTTP response was valid.
+    const native_header = @import("antfly_local_sources").storage_encrypted_backup.magic ++ "\x02\x00";
+    const cohort_header = cohort_snapshot.transfer_magic;
+    const staging = try snapshot_files.create(std.testing.io, tmp.dir, "receive", .exclusive);
+    defer staging.close(std.testing.io);
+    const received = try std.testing.allocator.dupe(u8, payload[0 .. chunk_size * 2 + 7]);
+    defer std.testing.allocator.free(received);
+    executor.payload = received;
+    const Policy = HttpSnapshotTransport.FetchPolicy;
+    const native: Policy = .{ .protected_native = "grant" };
+    const cohort: Policy = .{ .signed_cohort = "grant" };
+    const Worker = struct {
+        fn fetch(client: *HttpSnapshotTransport, file: std.Io.File, policy: Policy, length: usize) !void {
+            var cancellation: common.RequestCancellation = .{};
+            try client.fetchSnapshotChunksToFile("/fetch", @splat('0'), snapshot_transfer.min_chunk_bytes, length, file, policy, std.testing.io, client.transferDeadlineNs(), &cancellation);
+        }
+    };
+    for ([_]struct { header: []const u8, policy: Policy }{
+        .{ .header = "AFDS\x04", .policy = native },
+        .{ .header = "ANTFLYE\n\xff\xff", .policy = native },
+        .{ .header = native_header, .policy = cohort },
+        .{ .header = cohort_header, .policy = native },
+    }) |trial| {
+        @memcpy(received[0..trial.header.len], trial.header);
+        executor.granted_requests.store(0, .monotonic);
+        try std.testing.expectError(error.ManagedSnapshotPeerRejected, Worker.fetch(&transport, staging, trial.policy, received.len));
+        try std.testing.expectEqual(1, executor.granted_requests.load(.monotonic));
+        try std.testing.expectEqual(0, try staging.length(std.testing.io));
+    }
+    for ([_]Policy{ native, cohort }) |policy| {
+        const header: []const u8 = if (policy == .signed_cohort) cohort_header else native_header;
+        @memcpy(received[0..header.len], header);
+        executor.granted_requests.store(0, .monotonic);
+        try Worker.fetch(&transport, staging, policy, received.len);
+        try std.testing.expectEqual(3, executor.granted_requests.load(.monotonic));
+        try std.testing.expectEqual(received.len, try staging.length(std.testing.io));
+        const decoded = try std.testing.allocator.alloc(u8, received.len);
+        defer std.testing.allocator.free(decoded);
+        try std.testing.expectEqual(received.len, try staging.readPositionalAll(std.testing.io, decoded, 0));
+        try std.testing.expectEqualSlices(u8, received, decoded);
+        try staging.setLength(std.testing.io, 0);
+    }
+
     // The mapped snapshot's quota/control lifetime is independent from the
     // standalone transport and remains valid during orderly host teardown.
     transport.deinit();
