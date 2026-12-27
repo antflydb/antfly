@@ -40,6 +40,10 @@ fn readPinned(a: std.mem.Allocator, directory: []const u8, name: []const u8, pin
     return bytes;
 }
 fn parity(comptime variant: []const u8, comptime environment: [:0]const u8, comptime fixture_name: []const u8) !void {
+    return parityOn(variant, environment, fixture_name, false);
+}
+
+fn parityOn(comptime variant: []const u8, comptime environment: [:0]const u8, comptime fixture_name: []const u8, comptime planned: bool) !void {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!@import("../../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
     const directory = @import("antfly_platform").env.getenv(environment) orelse return error.SkipZigTest;
@@ -80,8 +84,13 @@ fn parity(comptime variant: []const u8, comptime environment: [:0]const u8, comp
     defer metal.deinitSharedNativeProvider(&store);
     var backend = try metal.MetalCompute.init(a, &store, null);
     defer backend.deinit();
-    const cb = backend.computeBackend();
+    const direct = backend.computeBackend();
+    var planner = try Planner.init(a, direct, planned);
+    defer planner.deinit();
+    const cb = planner.backend;
     for (capture.value.cases, 0..) |case, case_index| {
+        planner.begin(case_index);
+        defer planner.end();
         errdefer std.debug.print(variant ++ " resident pipeline case: {s}\n", .{case.id});
         const schema_json = try std.json.Stringify.valueAlloc(a, case.schema, .{});
         defer a.free(schema_json);
@@ -125,6 +134,10 @@ test "gliner boundary device Metal pinned multi full inference pipeline parity" 
 }
 
 fn cudaParity(comptime variant: []const u8, comptime environment: [:0]const u8, comptime fixture_name: []const u8, comptime transformers_wrapper: bool) !void {
+    return cudaParityOn(variant, environment, fixture_name, transformers_wrapper, false);
+}
+
+fn cudaParityOn(comptime variant: []const u8, comptime environment: [:0]const u8, comptime fixture_name: []const u8, comptime transformers_wrapper: bool, comptime planned: bool) !void {
     if (comptime !build_options.enable_cuda) return error.SkipZigTest;
     const directory = @import("antfly_platform").env.getenv(environment) orelse return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -167,9 +180,14 @@ fn cudaParity(comptime variant: []const u8, comptime environment: [:0]const u8, 
     try std.testing.expectEqual(.cuda, session.backend());
     // Offline evidence gathering uses the same CUDA session and device pipeline;
     // this does not widen the production serving qualification table.
-    var cb = try factory.getComputeBackend(session, a);
-    defer cb.deinit();
+    var direct = try factory.getComputeBackend(session, a);
+    defer direct.deinit();
+    var planner = try Planner.init(a, direct, planned);
+    defer planner.deinit();
+    const cb = planner.backend;
     for (capture.value.cases, 0..) |case, case_index| {
+        planner.begin(case_index);
+        defer planner.end();
         const cuda_before = factory.getCudaRuntimeStats(session) orelse return error.MissingCudaRuntimeStats;
         errdefer std.debug.print(variant ++ " resident pipeline case: {s}\n", .{case.id});
         const schema_json = try std.json.Stringify.valueAlloc(a, case.schema, .{});
@@ -191,7 +209,7 @@ fn cudaParity(comptime variant: []const u8, comptime environment: [:0]const u8, 
         try pipeline.expectSample(case.expected, result.samples[0], pipeline.fp32_confidence_tolerance);
         const cuda_after = factory.getCudaRuntimeStats(session).?;
         try std.testing.expect(cuda_after.kernel_launches > cuda_before.kernel_launches);
-        try std.testing.expectEqual(cuda_before.to_float32_calls, cuda_after.to_float32_calls);
+        if (!planned) try std.testing.expectEqual(cuda_before.to_float32_calls, cuda_after.to_float32_calls);
         // The only encoder-owner readback is the scalar classification output.
         try std.testing.expectEqual(@as(usize, @intFromBool(prepared.classification_width > 0)), encoded.stats().result_download_calls);
         const stats = try scorer.stats();
@@ -204,6 +222,47 @@ fn cudaParity(comptime variant: []const u8, comptime environment: [:0]const u8, 
             try std.testing.expectEqual(before.result_download_bytes, (try scorer.stats()).result_download_bytes);
         }
     }
+}
+
+/// A plan over the backend when `planned` (the planned boundary entries,
+/// regions hidden), else the backend itself.
+const Planner = struct {
+    const plan_mod = @import("../../plan/root.zig");
+    plan: ?*plan_mod.PlanCompute,
+    backend: @import("../../ops/ops.zig").ComputeBackend,
+
+    fn init(a: std.mem.Allocator, direct: @import("../../ops/ops.zig").ComputeBackend, planned: bool) !Planner {
+        if (!planned) return .{ .plan = null, .backend = direct };
+        var source = direct;
+        const plan = try plan_mod.PlanCompute.create(a, direct, plan_mod.optionsFor(&source));
+        const backend = plan.backend();
+        try std.testing.expect(@import("boundary_device_math.zig").Context.plannedBackend(&backend));
+        return .{ .plan = plan, .backend = backend };
+    }
+
+    fn deinit(self: *Planner) void {
+        if (self.plan) |plan| plan.destroy();
+    }
+
+    fn begin(self: *Planner, index: usize) void {
+        if (self.plan) |plan| plan.begin(index);
+    }
+
+    fn end(self: *Planner) void {
+        if (self.plan) |plan| plan.end() catch |err| std.debug.panic("plan end: {s}", .{@errorName(err)});
+    }
+};
+
+test "gliner boundary device Metal pinned base full inference pipeline parity on plans" {
+    try parityOn("base", "ANTFLY_GLINER25_BASE_MODEL_DIR", "pipeline_cases_base.json", true);
+}
+
+test "gliner boundary device CUDA pinned base full inference pipeline parity on plans" {
+    try cudaParityOn("base", "ANTFLY_GLINER25_BASE_MODEL_DIR", "pipeline_cases_base.json", false, true);
+}
+
+test "gliner boundary device CUDA pinned multi full inference pipeline parity on plans" {
+    try cudaParityOn("multi", "ANTFLY_GLINER25_MULTI_V1_MODEL_DIR", "pipeline_cases_multi.json", false, true);
 }
 
 test "gliner boundary device CUDA pinned base full inference pipeline parity" {

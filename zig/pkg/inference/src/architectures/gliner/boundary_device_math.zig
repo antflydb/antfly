@@ -107,6 +107,11 @@ pub const Context = struct {
     weights: std.StringHashMapUnmanaged(CT) = .{},
     current_bytes: usize = 0,
     resident_weights: bool = false,
+    /// Over a backend without the `relative_boundary` region but with the
+    /// boundary entries (a `PlanCompute` that hides regions): every request
+    /// is one `ComputeBackend` call, so the forward is recorded and run as a
+    /// plan. Segments and frames are then the plan's, not a request scope.
+    planned: bool = false,
     scoped_commands: bool = false,
     packed_qkv_enabled: bool = false,
     fused_ffn_enabled: bool = false,
@@ -163,15 +168,28 @@ pub const Context = struct {
     /// frame allowed to be open is the donor's own streamed segment, which
     /// `adoptSegment` then continues.
     pub fn createAfter(allocator: std.mem.Allocator, cb: *const compute.ComputeBackend, limits: Limits, control: ?Control, donor: ?*Context) !*Context {
-        if (cb.decoderRuntimeHasActiveFrame()) {
+        const planned = plannedBackend(cb);
+        if (!planned and cb.decoderRuntimeHasActiveFrame()) {
             const open = if (donor) |context| context.scope_generation else null;
             const generation = open orelse return error.GlinerBoundaryExternalFrame;
             const snapshot = try cb.glinerBoundaryScope(&.snapshot);
             if (!snapshot.active or snapshot.generation != generation) return error.GlinerBoundaryExternalFrame;
         }
         const self = try allocator.create(Context);
-        self.* = .{ .allocator = allocator, .cb = cb.*, .limits = limits, .control = control };
+        self.* = .{ .allocator = allocator, .cb = cb.*, .limits = limits, .control = control, .planned = planned };
         return self;
+    }
+
+    /// See `planned`.
+    pub fn plannedBackend(cb: *const compute.ComputeBackend) bool {
+        return cb.vtable.regions.relative_boundary.device == null and cb.hasBoundaryOps();
+    }
+
+    /// Whether `cb` can run the boundary forward at all: through its region
+    /// or through the planned entries.
+    pub fn supportedBackend(cb: *const compute.ComputeBackend) bool {
+        return (cb.kind() == .metal or cb.kind() == .cuda) and
+            (cb.vtable.regions.relative_boundary.device != null or cb.hasBoundaryOps());
     }
 
     pub fn destroy(self: *Context) void {
@@ -214,7 +232,7 @@ pub const Context = struct {
         // Standalone command completion is part of this owner's lifetime and
         // memory contract. Joining a caller's frame would defer both cleanup
         // and readback, invalidating request-local bounds.
-        if (self.cb.decoderRuntimeHasActiveFrame()) {
+        if (!self.planned and self.cb.decoderRuntimeHasActiveFrame()) {
             if (!self.scoped_commands) return error.GlinerBoundaryExternalFrame;
             const scope = try self.cb.glinerBoundaryScope(&.snapshot);
             if (!scope.active) return error.GlinerBoundaryExternalFrame;
@@ -225,6 +243,20 @@ pub const Context = struct {
 
     pub fn configure(self: *Context, policy: ExecutionPolicy) void {
         self.resident_weights = policy == .optimized_v2;
+        if (self.planned) {
+            // The plan owns segments, frames and readbacks; the scope's
+            // workspace and its packed and fused entries do not exist here.
+            self.scoped_commands = false;
+            self.packed_qkv_enabled = policy == .optimized_v2 and self.cb.kind() == .metal and self.cb.vtable.boundaryPackedQkv != null and
+                !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_PACKED_QKV");
+            self.fused_ffn_enabled = policy == .optimized_v2 and self.cb.kind() == .metal and self.cb.boundaryFusedFfnAvailable() and
+                !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_FUSED_FFN");
+            self.stage_downloads = false;
+            self.segment_dispatches = max_segment_dispatches;
+            self.stream_period = 0;
+            self.recycle_workspace_pending_bytes = 0;
+            return;
+        }
         self.scoped_commands = policy == .optimized_v2;
         // Diagnostic-only same-binary baseline. Packed resident storage stays
         // admitted and allocated so toggling this cannot change ownership.
@@ -421,7 +453,7 @@ pub const Context = struct {
         try self.reserve(try std.math.add(usize, allocation_bytes, staging_bytes));
         try self.ensureSegment();
         const dispatch_started_ns = self.traceNow();
-        const output = try self.cb.glinerBoundaryDevice(&request);
+        const output = if (self.planned) try self.plannedCall(request) else try self.cb.glinerBoundaryDevice(&request);
         if (dispatch_started_ns != 0) self.stats.dispatch_host_nanos +|= platform.time.monotonicNs() -| dispatch_started_ns;
         errdefer self.cb.free(output);
         try self.check();
@@ -429,6 +461,44 @@ pub const Context = struct {
         self.current_bytes += allocation_bytes;
         self.stats.device_dispatches += 1;
         return output;
+    }
+
+    /// One request as its planned `ComputeBackend` entry.
+    fn plannedCall(self: *Context, request: device.Request) !CT {
+        const cb = &self.cb;
+        return switch (request) {
+            .upload_f32 => |r| cb.boundaryUpload(&.{ .float_values = r.values, .shape = r.shape }),
+            .upload_i32 => |r| cb.boundaryUpload(&.{ .integer_values = r.values, .shape = r.shape }),
+            .resident_f32 => |r| cb.boundaryWeight(&.{ .source = .activation, .input = r.input, .half_input = r.source_precision == .f16 }),
+            .load_f32_weight => |r| cb.boundaryWeight(&.{ .source = if (self.resident_weights) .resident else .checkpoint, .name = r.name, .shape = r.shape }),
+            .load_f32_derived => |r| cb.boundaryWeight(&.{ .source = .derived, .derived = r.key, .shape = r.shape }),
+            .load_matrix => |r| cb.boundaryWeight(&.{ .source = .matrix, .name = r.name, .rows = r.rows, .columns = r.columns, .precision = r.precision }),
+            .linear => |r| cb.boundaryLinear(&.{ .input = r.input, .weight = r.weight, .bias = r.bias, .rows = r.rows, .in_dim = r.in_dim, .out_dim = r.out_dim }),
+            .linear_reduced => |r| cb.boundaryLinear(&.{ .input = r.input, .weight = r.weight, .bias = r.bias, .rows = r.rows, .in_dim = r.in_dim, .out_dim = r.out_dim, .precision = r.precision }),
+            .embedding_reduced => |r| cb.boundaryEmbedding(&.{ .weight = r.weight, .ids = r.ids, .vocabulary = r.vocabulary, .width = r.width, .precision = r.precision }),
+            .kernel => |k| if (k.kind == .deberta_attention) cb.relativeBoundaryAttention(&.{
+                .query = k.inputs[0].?,
+                .key = k.inputs[1].?,
+                .value = k.inputs[2].?,
+                .relative_query = k.inputs[3].?,
+                .relative_key = k.inputs[4].?,
+                .relative_ids = k.inputs[5].?,
+                .mask = k.inputs[6].?,
+                .batch = k.dims[0],
+                .sequence = k.dims[1],
+                .heads = k.dims[2],
+                .head_dim = k.dims[3],
+                .relative_rows = k.dims[4],
+            }) else blk: {
+                const layout = try k.layout();
+                var used: usize = 0;
+                for (layout.input_elements, 0..) |elements, i| {
+                    if (elements != 0) used = i + 1;
+                }
+                break :blk cb.boundaryKernel(&.{ .kind = k.kind, .inputs = k.inputs[0..used], .dims = k.dims, .scalars = k.scalars });
+            },
+            .publish_f32_derived => error.GlinerBoundaryPreparationRequiresSynchronousExecution,
+        };
     }
 
     pub fn drop(self: *Context, tensor: CT) void {
@@ -476,6 +546,10 @@ pub const Context = struct {
             // Its physical payload is covered by the model's retained lease.
             // Only the fresh request wrapper belongs to the request heap.
             try self.executeStorage(.{ .load_f32_weight = .{ .name = name, .shape = shape } }, 0)
+        else if (self.planned)
+            // A checkpoint weight copied to its own F32 device tensor, as
+            // `resident_f32` over the session's weight below.
+            try self.execute(.{ .load_f32_weight = .{ .name = name, .shape = shape } }, elements)
         else blk: {
             const original = try self.cb.acquireWeight(name);
             defer self.cb.free(original);
@@ -529,7 +603,7 @@ pub const Context = struct {
     /// Explicit CUDA experiment: model weights are BF16 and returned attention
     /// operands retain that storage through the paired BF16 attention callback.
     pub fn bf16AttentionProjections(self: *Context, input: CT, rows: usize, hidden: usize, layer: usize, batch: usize, sequence: usize, projections: usize, relative_policy: ?compute.DebertaBf16RelativePolicy) !?compute.DebertaBf16ProjectionsResult {
-        if (self.encoder_precision != .bf16 or self.cb.kind() != .cuda or self.cb.vtable.debertaBf16Projections == null) return null;
+        if (self.planned or self.encoder_precision != .bf16 or self.cb.kind() != .cuda or self.cb.vtable.debertaBf16Projections == null) return null;
         var weights: [3]CT = undefined;
         var biases: [3]CT = undefined;
         const names = [_][]const u8{ "query_proj", "key_proj", "value_proj" };
@@ -558,7 +632,7 @@ pub const Context = struct {
 
     pub fn linearQkv(self: *Context, input: CT, rows: usize, hidden: usize, layer: usize) !?device.PackedQkvResult {
         if (!self.packed_qkv_enabled or !self.resident_weights or self.encoder_precision != .f32 or self.cb.kind() != .metal or
-            self.cb.vtable.regions.relative_boundary.packedQkv == null) return null;
+            (!self.planned and self.cb.vtable.regions.relative_boundary.packedQkv == null)) return null;
         if (layer > std.math.maxInt(u32)) return error.InvalidBoundaryDeviceShape;
         var names: [3][192]u8 = undefined;
         const projections = [_][]const u8{ "query_proj", "key_proj", "value_proj" };
@@ -579,7 +653,15 @@ pub const Context = struct {
         try self.entries.ensureUnusedCapacity(self.allocator, 3);
         try self.ensureSegmentForDispatches(3);
         const dispatch_started_ns = self.traceNow();
-        const result = try self.cb.glinerBoundaryPackedQkv(&.{
+        const result = if (self.planned) try self.cb.boundaryPackedQkv(&.{
+            .input = input,
+            .packed_weight = packed_weight,
+            .query_bias = biases[0],
+            .key_bias = biases[1],
+            .value_bias = biases[2],
+            .rows = rows,
+            .hidden = hidden,
+        }) else try self.cb.glinerBoundaryPackedQkv(&.{
             .input = input,
             .packed_weight = packed_weight,
             .biases = biases,
@@ -606,9 +688,9 @@ pub const Context = struct {
     /// Optional strict FP32 Metal FFN. Its two GEMM products remain in the
     /// admitted encoder arena and only the normalized hidden state escapes.
     pub fn fusedFfn(self: *Context, input: CT, residual: CT, rows: usize, hidden: usize, intermediate: usize, layer: usize, eps: f32) !?CT {
-        const bf16_cuda = self.encoder_precision == .bf16 and self.cb.kind() == .cuda and @import("../../ops/cuda/families/gliner/gliner25_bf16_ffn.zig").plan(rows, hidden, intermediate) != null;
+        const bf16_cuda = !self.planned and self.encoder_precision == .bf16 and self.cb.kind() == .cuda and @import("../../ops/cuda/families/gliner/gliner25_bf16_ffn.zig").plan(rows, hidden, intermediate) != null;
         if ((!bf16_cuda and (!self.fused_ffn_enabled or !self.resident_weights or self.encoder_precision != .f32 or self.cb.kind() != .metal)) or
-            !self.cb.glinerBoundaryFusedFfnAvailable()) return null;
+            !(if (self.planned) self.cb.boundaryFusedFfnAvailable() else self.cb.glinerBoundaryFusedFfnAvailable())) return null;
         if (layer > std.math.maxInt(u32) or !std.math.isFinite(eps) or eps <= 0) return error.InvalidBoundaryDeviceShape;
         var names: [6][192]u8 = undefined;
         const first_name = try std.fmt.bufPrint(&names[0], "encoder.layer.{d}.intermediate.dense.weight", .{layer});
@@ -635,7 +717,7 @@ pub const Context = struct {
         try self.entries.ensureUnusedCapacity(self.allocator, 1);
         try self.ensureSegmentForDispatches(5);
         const dispatch_started_ns = self.traceNow();
-        const output = try self.cb.glinerBoundaryFusedFfn(&.{
+        const ffn_request = device.FusedFfnRequest{
             .input = input,
             .residual = residual,
             .first_weight = first_weight,
@@ -648,7 +730,8 @@ pub const Context = struct {
             .hidden = hidden,
             .intermediate = intermediate,
             .eps = eps,
-        });
+        };
+        const output = if (self.planned) try self.cb.boundaryFusedFfn(&ffn_request) else try self.cb.glinerBoundaryFusedFfn(&ffn_request);
         if (dispatch_started_ns != 0) self.stats.dispatch_host_nanos +|= platform.time.monotonicNs() -| dispatch_started_ns;
         errdefer self.cb.free(output);
         try self.check();
@@ -743,7 +826,12 @@ pub const Context = struct {
         try self.finishSegment();
         const nbytes = try self.validateDownload(tensor, output.len, proposal);
         const transfer_started_ns = self.traceNow();
-        try self.cb.glinerBoundaryDownload(tensor, output);
+        if (self.planned) {
+            const values = try self.cb.toFloat32(tensor, self.allocator);
+            defer self.allocator.free(values);
+            if (values.len != output.len) return error.InvalidBoundaryDeviceShape;
+            @memcpy(output, values);
+        } else try self.cb.glinerBoundaryDownload(tensor, output);
         if (transfer_started_ns != 0) self.stats.download_transfer_nanos +|= platform.time.monotonicNs() -| transfer_started_ns;
         if (proposal) {
             self.stats.proposal_download_bytes += nbytes;

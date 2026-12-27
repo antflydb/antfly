@@ -11951,6 +11951,65 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return output;
     }
 
+    /// The planned boundary entries (`ComputeBackend.boundaryUpload` and the
+    /// entries after it). They run the same requests as
+    /// `glinerBoundaryDeviceOp` into whatever frame the caller (a plan's
+    /// segment) has open, with no request scope of their own.
+    fn boundaryPlanned(self: *MetalCompute, request: ops.gliner_boundary_device.Request) !CT {
+        if (!self.provider_impl.hasDecoderRuntime()) return error.UnsupportedGlinerBoundaryDevice;
+        if (self.boundary_scope.stats.active) return error.GlinerBoundaryExternalFrame;
+        try metal_runtime.requireGlinerBoundaryReady(self.provider_impl.raw_decode_runtime);
+        return self.boundaryExecuteDeviceRequest(&request);
+    }
+
+    fn boundaryUploadOp(ctx: *anyopaque, call: *const ops.gliner_boundary_device.UploadCall) anyerror!CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        if (call.float_values) |values| {
+            if (call.integer_values != null) return error.InvalidBoundaryDeviceShape;
+            return self.boundaryPlanned(.{ .upload_f32 = .{ .values = values, .shape = call.shape } });
+        }
+        return self.boundaryPlanned(.{ .upload_i32 = .{ .values = call.integer_values orelse return error.InvalidBoundaryDeviceShape, .shape = call.shape } });
+    }
+
+    fn boundaryWeightOp(ctx: *anyopaque, call: *const ops.gliner_boundary_device.WeightCall) anyerror!CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        return switch (call.source) {
+            .resident => self.boundaryPlanned(.{ .load_f32_weight = .{ .name = call.name, .shape = call.shape } }),
+            .derived => self.boundaryPlanned(.{ .load_f32_derived = .{ .key = call.derived, .shape = call.shape } }),
+            .activation => self.boundaryPlanned(.{ .resident_f32 = .{ .input = call.input orelse return error.InvalidBoundaryDeviceShape, .source_precision = if (call.half_input) .f16 else .f32 } }),
+            .matrix => self.boundaryPlanned(.{ .load_matrix = .{ .name = call.name, .rows = call.rows, .columns = call.columns, .precision = call.precision } }),
+            .checkpoint => blk: {
+                const original = try acquireWeightOp(ctx, call.name);
+                defer freeOp(ctx, original);
+                const actual = try tensorShapeOp(ctx, original, self.allocator);
+                defer self.allocator.free(actual);
+                if (!std.mem.eql(i64, actual, call.shape)) return error.InvalidGlinerBoundaryWeightShape;
+                break :blk self.boundaryPlanned(.{ .resident_f32 = .{ .input = original, .allow_host_weight = true } });
+            },
+        };
+    }
+
+    fn boundaryLinearOp(ctx: *anyopaque, call: *const ops.gliner_boundary_device.LinearCall) anyerror!CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        if (call.precision == .f32) return self.boundaryPlanned(.{ .linear = .{ .input = call.input, .weight = call.weight, .bias = call.bias, .rows = call.rows, .in_dim = call.in_dim, .out_dim = call.out_dim } });
+        return self.boundaryPlanned(.{ .linear_reduced = .{ .input = call.input, .weight = call.weight, .bias = call.bias, .rows = call.rows, .in_dim = call.in_dim, .out_dim = call.out_dim, .precision = call.precision } });
+    }
+
+    fn boundaryEmbeddingOp(ctx: *anyopaque, call: *const ops.gliner_boundary_device.EmbeddingCall) anyerror!CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        return self.boundaryPlanned(.{ .embedding_reduced = .{ .weight = call.weight, .ids = call.ids, .vocabulary = call.vocabulary, .width = call.width, .precision = call.precision } });
+    }
+
+    fn boundaryKernelOp(ctx: *anyopaque, call: *const ops.gliner_boundary_device.KernelCall) anyerror!CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        return self.boundaryPlanned(.{ .kernel = try call.kernel() });
+    }
+
+    fn relativeBoundaryAttentionOp(ctx: *anyopaque, call: *const ops.gliner_boundary_device.RelativeAttentionCall) anyerror!CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        return self.boundaryPlanned(.{ .kernel = try call.kernel() });
+    }
+
     fn boundaryExecuteDeviceRequest(self: *MetalCompute, request: *const ops.gliner_boundary_device.Request) anyerror!CT {
         const ctx: *anyopaque = @ptrCast(self);
         switch (request.*) {
@@ -43164,6 +43223,15 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.roundBf16F32 = roundBf16F32Op;
         vt.convertDType = convertDTypeOp;
         vt.cumulativeSum = cumulativeSumOp;
+        vt.boundaryUpload = boundaryUploadOp;
+        vt.boundaryWeight = boundaryWeightOp;
+        vt.boundaryLinear = boundaryLinearOp;
+        vt.boundaryEmbedding = boundaryEmbeddingOp;
+        vt.boundaryKernel = boundaryKernelOp;
+        vt.relativeBoundaryAttention = relativeBoundaryAttentionOp;
+        vt.boundaryPackedQkv = gliner_family.boundaryPackedQkvOp;
+        vt.boundaryFusedFfn = gliner_family.boundaryFusedFfnOp;
+        vt.boundaryFusedFfnAvailable = glinerBoundaryFusedFfnAvailableOp;
         vt.regions.relative_boundary.device = glinerBoundaryDeviceOp;
         vt.regions.relative_boundary.packedQkv = glinerBoundaryPackedQkvOp;
         vt.regions.relative_boundary.fusedFfnAvailable = glinerBoundaryFusedFfnAvailableOp;

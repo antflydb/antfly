@@ -4688,6 +4688,27 @@ pub const ComputeBackend = struct {
         disentangledRelativeAttentionCompact: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, Q_r: CT, K_r: CT, relative_ids: []const i64, mask: []const i64, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!?CT = null,
         compactDebertaRelativeProjectionEnabled: ?*const fn (ctx: *anyopaque, seq_len: usize) bool = null,
 
+        /// Boundary operations as plan-recordable entries
+        /// (`gliner_boundary_device.UploadCall` and the calls after it):
+        /// the strict F32 device contracts of the GLiNER boundary forward,
+        /// on the same kernels as `regions.relative_boundary.device`.
+        boundaryUpload: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.UploadCall) anyerror!CT = null,
+        boundaryWeight: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.WeightCall) anyerror!CT = null,
+        boundaryLinear: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.LinearCall) anyerror!CT = null,
+        boundaryEmbedding: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.EmbeddingCall) anyerror!CT = null,
+        boundaryKernel: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.KernelCall) anyerror!CT = null,
+        /// DeBERTa disentangled attention with compact relative rows and a
+        /// device mask (`gliner_boundary_device.RelativeAttentionCall`).
+        relativeBoundaryAttention: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.RelativeAttentionCall) anyerror!CT = null,
+        /// One packed resident Q/K/V projection and the strict FP32 FFN
+        /// with its residual norm, with request-local scratch instead of a
+        /// request scope's workspace (`regions.relative_boundary.packedQkv`,
+        /// `fusedFfn`). `boundaryFusedFfnAvailable` reports whether the
+        /// device has the fused program.
+        boundaryPackedQkv: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.PackedQkvCall) anyerror!gliner_boundary_device.PackedQkvResult = null,
+        boundaryFusedFfn: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.FusedFfnRequest) anyerror!CT = null,
+        boundaryFusedFfnAvailable: ?*const fn (ctx: *anyopaque) bool = null,
+
         /// Optional cooperative form. The control is borrowed synchronously;
         /// tiled native kernels check it between bounded GEMM calls. Backends
         /// without this form retain the pre/post-checked legacy operation.
@@ -6962,6 +6983,59 @@ pub const ComputeBackend = struct {
     pub fn disentangledRelativeAttentionPacked(self: *const ComputeBackend, qkv: CT, qr_kr: CT, attn_bias: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) !?CT {
         const op = self.vtable.disentangledRelativeAttentionPacked orelse return null;
         return try op(self.ptr, qkv, qr_kr, attn_bias, batch, seq_len, num_heads, head_dim);
+    }
+
+    /// Whether this backend has every planned boundary entry.
+    pub fn hasBoundaryOps(self: *const ComputeBackend) bool {
+        const v = self.vtable;
+        return v.boundaryUpload != null and v.boundaryWeight != null and v.boundaryLinear != null and
+            v.boundaryKernel != null and v.relativeBoundaryAttention != null;
+    }
+
+    pub fn boundaryUpload(self: *const ComputeBackend, call: *const gliner_boundary_device.UploadCall) !CT {
+        const op = self.vtable.boundaryUpload orelse return error.UnsupportedGlinerBoundaryDevice;
+        return op(self.ptr, call);
+    }
+
+    pub fn boundaryWeight(self: *const ComputeBackend, call: *const gliner_boundary_device.WeightCall) !CT {
+        const op = self.vtable.boundaryWeight orelse return error.UnsupportedGlinerBoundaryDevice;
+        return op(self.ptr, call);
+    }
+
+    pub fn boundaryLinear(self: *const ComputeBackend, call: *const gliner_boundary_device.LinearCall) !CT {
+        const op = self.vtable.boundaryLinear orelse return error.UnsupportedGlinerBoundaryDevice;
+        return op(self.ptr, call);
+    }
+
+    pub fn boundaryEmbedding(self: *const ComputeBackend, call: *const gliner_boundary_device.EmbeddingCall) !CT {
+        const op = self.vtable.boundaryEmbedding orelse return error.UnsupportedGlinerBoundaryDevice;
+        return op(self.ptr, call);
+    }
+
+    pub fn boundaryKernel(self: *const ComputeBackend, call: *const gliner_boundary_device.KernelCall) !CT {
+        const op = self.vtable.boundaryKernel orelse return error.UnsupportedGlinerBoundaryDevice;
+        return op(self.ptr, call);
+    }
+
+    pub fn relativeBoundaryAttention(self: *const ComputeBackend, call: *const gliner_boundary_device.RelativeAttentionCall) !CT {
+        const op = self.vtable.relativeBoundaryAttention orelse return error.UnsupportedGlinerBoundaryDevice;
+        return op(self.ptr, call);
+    }
+
+    pub fn boundaryPackedQkv(self: *const ComputeBackend, call: *const gliner_boundary_device.PackedQkvCall) !gliner_boundary_device.PackedQkvResult {
+        const op = self.vtable.boundaryPackedQkv orelse return error.UnsupportedGlinerBoundaryPackedQkv;
+        return op(self.ptr, call);
+    }
+
+    pub fn boundaryFusedFfn(self: *const ComputeBackend, call: *const gliner_boundary_device.FusedFfnRequest) !CT {
+        const op = self.vtable.boundaryFusedFfn orelse return error.UnsupportedGlinerBoundaryFusedFfn;
+        return op(self.ptr, call);
+    }
+
+    pub fn boundaryFusedFfnAvailable(self: *const ComputeBackend) bool {
+        if (self.vtable.boundaryFusedFfn == null) return false;
+        const op = self.vtable.boundaryFusedFfnAvailable orelse return false;
+        return op(self.ptr);
     }
 
     pub fn compactDebertaRelativeProjectionEnabled(self: *const ComputeBackend, seq_len: usize) bool {
