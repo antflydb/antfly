@@ -13240,6 +13240,189 @@ change sits:
   new kernels are standalone PTX (`unmasked_gqa_flash.ptx`,
   `lighton_recurrent.ptx`), so the Q4 evidence receipts were not re-bound.
 
+## DiffusionGemma on the planned forward on the GB10, 2026-12-27
+
+Every DiffusionGemma number before this section came from the resident
+session's hand-built forward (`diffusion_gemma.zig`). This round moved CUDA
+text and media prompts onto a planned forward and made it the default.
+"Measured" means run on glowworm (GB10) in this round under the GPU lock;
+"inferred" means derived without a direct test. Binaries: ReleaseFast
+`-Dstrip=true` CUDA, cross-built for aarch64 Linux on wolfspider (the GB10's
+build queue held five other builds) and run on the GB10; `rel` is 7585e3fb90 (e8fb44d998
+less the default switch), `rel2` adds a measurement control that was then
+removed (below).
+
+### What moved onto the plan
+
+`diffusion_gemma_ops.Planned` (replacing the phase-1 single pass with host
+routes) runs three forwards as `PlanCompute` forwards over backend ops only:
+
+- **Prompt prefill**, in chunks of 8,192 rows (one chunk for media
+  prompts), causal with the sliding window, projected image and frame rows
+  injected at their positions by one gather, and each media span visible
+  both ways on every layer;
+- **the encoding of a committed block** (256 rows, causal);
+- **each refinement pass** over the 256-row canvas, unmasked over the
+  retained prefix and the canvas.
+
+| Stage | Backend op | Where it was |
+|---|---|---|
+| Q/K/V/O, shared expert, router, vocabulary head | `linearNoBias` on the BF16 matrices (cuBLASLt BF16) | source-arithmetic `tryBf16SourceOperation` linears with BF16 publication after each |
+| Q/K head norm and rotary | `rmsNormHeadsRope` (Gemma 4's paired halves, proportional frequencies on global layers) | host-built BF16 cos/sin tables, separate products |
+| Attention | **new** `groupedAttention`: token-major queries and key/value segments (the retained prefix, the current rows) that are never concatenated, causal with a window and visible spans, or unmasked | direct calls into `cuda_compute.headMajor*FlashAttention` |
+| Route selection | `moeSelectRoutesTensor` (`lib/tile` `route_select`, expert scale folded into the weights) | softmax on the device, top-8 ids and weights read back every layer of every chunk |
+| Routed experts | `moeRoutedExperts` with **new** BF16 banks: routes grouped by expert on the device, the **new** `lib/tile` `quant_matmul.GroupedBf16` tile (BF16 WMMA, image `grouped_bf16_matmul`), gelu-tanh gate, weighted route sum | host expert grouping, uploaded operands, one GEMM per expert group |
+
+No route crosses to the host, so a chunk or pass records as one forward.
+Arithmetic is F32 between ops with BF16 matrix operands, as a BF16 runtime
+does; the resident path's BF16 publication after every operation (kept to
+match Transformers' bits) is not repeated, so answers, not bits, are
+qualified.
+
+The three head-major flash adapters DiffusionGemma called directly are
+private to `groupedAttention` now (`head_major_operands`), and the resident
+forward reaches them through it, so no model code calls a CUDA attention
+function directly.
+
+### What failed, and fixes
+
+- **The first BF16 grouped tile ran at a third of the bandwidth.** The
+  quantized formats' 64 x 64 tile with BF16 fragments took 4.32 ms for a
+  canvas's gate projection (2,048 routes over 128 experts, 507 MB of
+  weights; measured, standalone `nvcc -arch=sm_121` harness, 20 launches).
+  Verified cause: 4 KB of weights in flight a K step between two barriers.
+  Fix (9c7259d0d2): a 64 x 128 tile walking K 64 at a time with the next
+  step in registers while the current one multiplies, weights staged as
+  stored (a column-major B fragment), empty row fragments skipped: 2.56 ms,
+  about 207 GB/s against the 237 GB/s a plain read kernel reaches on this
+  GB10 (measured). 65,536 routes: 16.1 to 10.7 ms (24 TFLOPS).
+- **Misaligned tile list** (7585e3fb90): the device expert grouping put
+  its uint4 tile list straight after the route list, so a route count that
+  is not a multiple of four (the new test's fifteen) faulted with
+  `CUDA_ERROR_MISALIGNED_ADDRESS`. Real requests (eight routes a row) were
+  aligned. The list is now 16-byte aligned.
+- **Recording is not the prefill cost.** A prompt's shapes never repeat,
+  so every prefill chunk is an unguided recording. A control that
+  dispatched the same ops forward without recording (rel2,
+  `ANTFLY_DIFFUSIONGEMMA_EAGER_ENCODE=1`, three requests a depth) was slower:
+  3,480 tokens 4,514 against 4,311 ms recorded, 31,770 tokens 28,421 against
+  22,448. The control was removed.
+
+### Text against vLLM and the resident forward
+
+`diffusion_depth.sh`, 512 tokens with end of turn ignored, warm servers,
+medians of three requests (two for vLLM), the device otherwise idle unless
+noted, ms. The planned and resident rows are one binary (`rel`) with
+`ANTFLY_DIFFUSIONGEMMA_PLANNED=1` and `=0`, run back to back; vLLM 0.35 with
+the earlier section's flags, same session.
+
+| Prompt tokens | Planned (plan) | Resident (non-plan) | vLLM | Planned / vLLM | Device MiB: planned / resident (nvidia-smi peak) |
+|---:|---:|---:|---:|---:|---|
+| 122 | **2,358** | 3,164 | 2,380 | 0.99x | 50,087 / 49,964 |
+| 3,480 | 4,416 (rel2: 4,311) | 7,660 | **3,084** | 1.43x | 52,850 / 51,972 |
+| 31,770 | 23,062 (rel2: 22,448) | 52,699 | **18,192** quiet rep; 23,101 median with another tenant at 27% on one rep | 1.24x quiet | 61,643 / 56,446 |
+
+vLLM's nvidia-smi figure is its 79,173 MiB pool; its derived use is the
+earlier sections' 52,757 to 56,661 MiB, so the planned forward is within
+about 9% of it at 31,770 tokens and the resident forward within it. A first
+run of the same arms with another tenant at 40 to 60% of the device gave
+planned 7,521 and 44,532 ms at 3,480 and 31,770 tokens; those rows are not
+used.
+
+Where the planned time goes at 3,480 tokens (measured,
+`ANTFLY_DIFFUSIONGEMMA_TRACE_PHASES` with device syncs, one request):
+prompt prefill 1,629 ms, eleven refinement passes of 221 to 252 ms, 5 to 15
+ms of sampling each. A pass reads every expert bank once: 45.7 GB a pass,
+193 ms at the 237 GB/s the device reaches, so the passes are at about 80%
+of the bandwidth floor. In-process steady-state passes (the
+`diffusiongemma-ops` CLI on rel, a 3,464-token prompt, same canvas, three
+pairs): planned 227 to 235 ms, resident 236 to 240 ms; one pass's argmax
+rows match. What separates the planned forward from vLLM at 3,480 tokens is
+prompt prefill (1.6 s; vLLM's first block, prefill and its passes, takes
+2.6 s), not the passes.
+
+Answers (measured, `dgask`-style questions with known answers, Debug and
+rel servers): 17 x 3, the capital of France, the first five primes and
+`planet` backwards gave the expected answer on both forwards, twice each.
+
+### Media against vLLM and the resident forward
+
+`diffusion_media_bench.py`, two requests a case after a warm-up, answers
+stop at end of turn, every answer the expected one on all three engines;
+rel binary; vLLM with `--no-enable-prefix-caching --mm-processor-cache-gb 0`
+and `--max-model-len 16384 --limit-mm-per-prompt {"image":8,"video":1}`;
+medians, ms. The vision tower is still the resident session's source
+arithmetic on both of our arms (not planned; see below).
+
+| Case | Prompt tokens | Planned (plan text, non-plan tower) | Resident (non-plan) | vLLM | Planned / vLLM | Device MiB planned / resident |
+|---|---:|---:|---:|---:|---:|---|
+| invoice | 297 | 1,569 | 1,740 | **1,163** | 1.35x | 51,082 / 51,107 |
+| 4,032 x 3,024 card | 295 | **1,500** | 1,924 | 1,715 | 0.87x | 51,084 / 51,014 |
+| 4 images | 1,081 | 2,754 | 3,013 | **1,768** | 1.56x | 51,607 / 51,664 |
+| 8 images | 2,129 | 5,116 | 6,333 | **2,796** | 1.83x | 52,976 / 52,881 |
+| video, 4 frames | 326 | 1,063 | 1,182 | **1,017** | 1.05x | 51,355 / 51,045 |
+| video, 16 frames | 1,202 | 2,512 | 3,000 | **1,644** | 1.53x | 51,937 / 52,266 |
+| video, 32 frames | 2,370 | 4,372 | 8,467 | **2,601** | 1.68x | 52,624 / 52,742 |
+
+vLLM's pool is 65,961 to 66,225 MiB; its derived use is the earlier 52,091
+to 52,282, within 2% of both of our arms. The planned forward is faster than
+the resident one on every case. The remaining gap to vLLM is mostly the
+vision tower: the earlier section measured 0.41 s an image and 74 ms a
+frame for it, 3.3 s of the 8-image request (inferred to be unchanged: the
+tower did not change).
+
+### Default and what was removed
+
+The planned forward is the default wherever the backend has the ops
+(`diffusion_gemma_ops.supported`: CUDA with resident BF16 banks), in the
+serving session and in `generate`; `ANTFLY_DIFFUSIONGEMMA_PLANNED=0` keeps
+the resident forward. Removed: the direct-call flash adapters as public
+functions (now private to the op) and the phase-1 forward with host
+routes. Not removed: the resident forward, because Metal still serves from
+it (below) and it is the `=0` control.
+
+### Tests
+
+Debug `-Dstrip=true` CUDA test binary (`test-bin`, cross-built), run on the
+GB10: filters `CUDA routed experts over BF16`, `CUDA grouped attention over
+token-major`, `CUDA head-major unmasked flash`, `CUDA causal flash attention
+with visible spans`, `DiffusionGemma`, `route group`: 44 selected, 19
+passed, 25 skipped (the checkpoint-fixture tests behind their environment
+variables), none failed. The two new tests compare the BF16 routed experts
+(packed gate/up, five and 130 rows) with a host reference and the grouped
+attention (causal with a window and spans after a prefix segment, global
+width, unmasked over two segments) with an F64 oracle. `lib/tile`: the BF16
+grouped source test (`zig build check` and codegen on the laptop).
+`diffusiongemma-ops` and the served questions above ran on the Debug and
+release binaries.
+
+### Not done
+
+- **Metal.** The 49 GB BF16 checkpoint does not fit a 36 GB Mac without
+  streaming experts from the file, so its banks are never resident and
+  `supported` is false there; Metal serves from the resident forward and its
+  MPS source-arithmetic provider. A planned Metal forward needs routed
+  experts that stream their banks (or a quantized expert checkpoint) and a
+  Metal `groupedAttention`; the provider's linear, attention-product,
+  softmax and BF16 calls were not turned into backend ops.
+- **The vision tower** still runs the source arithmetic through
+  `tryBf16SourceOperation` and direct CUDA calls (`tryCompactAttentionProbabilities`,
+  `packSourceBf16`); its head split is not a planner decision.
+- **Admission** still uses the resident session's estimates
+  (`requestEstimate`, `reserveCudaReferenceWorkspace`), not the plan's
+  per-phase workspace accounting; the planned forward used 5 GB more than
+  the resident one at 31,770 tokens (F32 retained keys and values on global
+  layers, chunk activations), still within about 9% of vLLM's derived use.
+- **Prompt prefill** is the remaining text gap to vLLM (1.6 s at 3,480
+  tokens). The routed experts at prefill size run at 24 TFLOPS against
+  cuBLAS's 84 on a dense GEMM of the same shape; the BF16 linears pack their
+  F32 inputs on every call.
+- Transformers was not rerun; vLLM and the resident forward are the
+  references here.
+- The request high-water reuse (non-plan) still wraps planned requests:
+  refinement passes replay at planned offsets in the plan arena, but prompt
+  chunks never repeat a shape, so they keep it.
+
 ## Whisper on Metal: pipelined planned steps and the planned GELU epilogue, 2026-12-26
 
 Same host and clips, ReleaseFast with `-Dstrip=true`, load average 1 to
