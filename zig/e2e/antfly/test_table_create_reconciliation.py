@@ -363,3 +363,40 @@ def test_indexed_create_reconciles_exact_config_once(monkeypatch, committed, fau
     else:
         assert create() == observed
     assert len(writes) == 1
+
+
+@pytest.mark.parametrize(
+    "version,bucket", [(2, "hour"), (1, "hour"), (2, "day"), (True, "hour")]
+)
+def test_create_matches_only_the_derived_aggregate_recipe(monkeypatch, version, bucket):
+    recipe = {"name": "h", "op": "count", "time": "at", "bucket": "hour"}
+    expected = {"type": "algebraic", "derive_from_schema": True, "aggregates": [recipe]}
+    observed = {
+        **_table(),
+        "indexes": {
+            "counts": {
+                "type": "algebraic",
+                "name": "counts",
+                "version": version,
+                "aggregates": [{**recipe, "bucket": bucket}],
+            }
+        },
+    }
+    cluster, session, _, writes, _ = _harness(
+        monkeypatch, [_response(404, {}), _response(200, observed)]
+    )
+    definition = {**_definition(), "indexes": {"counts": expected}}
+    if version == 2 and bucket == "hour":
+        assert (
+            backups._create_cluster_table_when_admitted(
+                cluster, session, "unique", definition
+            )
+            == observed
+        )
+    else:
+        with pytest.raises(AssertionError, match="observed table indexes mismatch"):
+            backups._create_cluster_table_when_admitted(
+                cluster, session, "unique", definition
+            )
+    assert len(writes) == 1
+    assert expected["derive_from_schema"] is True and "version" not in expected

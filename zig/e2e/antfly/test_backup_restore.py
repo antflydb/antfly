@@ -1525,7 +1525,7 @@ def _create_cluster_table_when_admitted(
         result.setdefault("ttl_duration_ns", 0)
         return result
 
-    def canonical_indexes(indexes):
+    def canonical_indexes(indexes, *, request=False):
         assert isinstance(indexes, dict), "observed table indexes mismatch"
         normalized = {}
         for name, index in indexes.items():
@@ -1533,6 +1533,19 @@ def _create_cluster_table_when_admitted(
                 "observed table index name mismatch"
             )
             normalized[name] = {**index, "name": name}
+            # Schema derivation is a create instruction. The public table
+            # projection replaces it with the aggregate format version.
+            # Keep all recipes and options in the exact comparison.
+            if (
+                request
+                and index.get("type") == "algebraic"
+                and index.get("derive_from_schema") is True
+                and "version" not in index
+                and isinstance(index.get("aggregates"), list)
+                and index["aggregates"]
+            ):
+                del normalized[name]["derive_from_schema"]
+                normalized[name]["version"] = 2
         # Compare the whole configuration, including the external flag and
         # nested algorithm options. JSON keeps true distinct from integer 1.
         return json.dumps(normalized, sort_keys=True, allow_nan=False)
@@ -1563,9 +1576,9 @@ def _create_cluster_table_when_admitted(
                 and "full_text_index_v0" not in requested
             ):
                 requested = {**requested, "full_text_index_v0": {"type": "full_text"}}
-            assert canonical_indexes(observed) == canonical_indexes(requested), (
-                "observed table indexes mismatch"
-            )
+            assert canonical_indexes(observed) == canonical_indexes(
+                requested, request=True
+            ), "observed table indexes mismatch"
         if "tablespace_name" in definition:
             assert table.get("tablespace_name") == definition["tablespace_name"], (
                 "observed table placement mismatch"
