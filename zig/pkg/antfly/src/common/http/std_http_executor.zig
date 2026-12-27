@@ -35,6 +35,10 @@ pub const StdHttpExecutorConfig = struct {
     keep_alive: bool = false,
     /// Retain sockets in the resolved HTTP client when keep-alive is enabled.
     reuse_resolved_connections: bool = false,
+    /// Let HTTPX lease independent connections from its bounded pool. Only
+    /// enable this for a resolved-only transport with a thread-safe allocator.
+    /// A direct std.http client must still serialize its mutable state.
+    concurrent_resolved_pool: bool = false,
     /// Resolve host names before opening a concrete IP socket. Zig 0.16's
     /// `HostName.connect` can corrupt its nested lookup future when a winning
     /// connection cancels the remaining attempts. This transport avoids that
@@ -145,7 +149,9 @@ pub const StdHttpExecutor = struct {
             .read_buffer_size = cfg.read_buffer_size,
             .write_buffer_size = cfg.write_buffer_size,
         };
-        self.resolved_client = httpx.Client.initWithConfig(alloc, safe_io, resolvedClientConfig(cfg));
+        var config = resolvedClientConfig(cfg);
+        if (concurrentPool(cfg)) config.http1_response_body_allocator = alloc;
+        self.resolved_client = httpx.Client.initWithConfig(alloc, safe_io, config);
     }
 
     pub fn init(alloc: std.mem.Allocator, cfg: StdHttpExecutorConfig) StdHttpExecutor {
@@ -188,12 +194,13 @@ pub const StdHttpExecutor = struct {
         };
     }
 
+    fn concurrentPool(cfg: StdHttpExecutorConfig) bool {
+        return cfg.resolve_before_connect and cfg.keep_alive and cfg.reuse_resolved_connections and cfg.concurrent_resolved_pool;
+    }
+
     fn supportsConcurrentRequests(ptr: *const anyopaque) bool {
         const self: *const StdHttpExecutor = @ptrCast(@alignCast(ptr));
-        // Persistent clients intentionally serialize mutable connection state.
-        // Non-persistent calls use request-local clients and can safely power
-        // bounded parallel range transfers.
-        return !self.cfg.keep_alive;
+        return !self.cfg.keep_alive or concurrentPool(self.cfg);
     }
 
     fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: common.HttpRequest) !common.HttpResponse {
@@ -395,10 +402,9 @@ pub const StdHttpExecutor = struct {
 
     fn executeResolved(self: *StdHttpExecutor, alloc: std.mem.Allocator, req: common.HttpRequest) !common.HttpResponse {
         const io = self.io_impl.io();
-        // Only the shared persistent client owns mutable connection state.
-        // Controlled non-persistent calls own separate clients and request
-        // groups, so a slow task must not serialize unrelated control/RPC work.
-        const serialize = self.cfg.keep_alive;
+        // HTTPX owns connection slots and closes an interrupted lease. Do
+        // not hold the executor mutex across a slow quorum participant.
+        const serialize = self.cfg.keep_alive and !concurrentPool(self.cfg);
         if (serialize) try self.resolved_client_mutex.lock(io);
         defer if (serialize) self.resolved_client_mutex.unlock(io);
 

@@ -44,6 +44,62 @@ test "QuePaxa HTTP peer startup unwinds each allocation failure" {
     try std.testing.checkAllAllocationFailures(a, Check.run, .{});
 }
 
+test "QuePaxa HTTP peers reuse independent connections across cancellation without replay" {
+    const http = transport.http_common;
+    const App = struct {
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+
+        fn execute(ptr: *anyopaque, allocator: std.mem.Allocator, req: http.HttpRequest) !http.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (std.mem.eql(u8, req.body, "slow")) {
+                self.entered.set(std.testing.io);
+                try self.release.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } });
+            }
+            return .{ .status = 200, .body = try allocator.dupe(u8, req.body) };
+        }
+
+        fn submit(executor: http.RequestExecutor, uri: []const u8, body: []const u8, cancel: ?*const http.RequestCancellation, tracker: ?*http.RequestDeliveryTracker) !void {
+            var reply = try executor.execute(a, .{ .uri = uri, .method = .POST, .body = body, .cancellation = cancel, .delivery_tracker = tracker, .timeout_ms = 5000 });
+            defer reply.deinit(a);
+            try std.testing.expectEqual(200, reply.status);
+            try std.testing.expectEqualStrings(body, reply.body);
+        }
+    };
+    var app = App{};
+    var listener = try antfly.quepaxa.PeerListener.start(a, std.testing.io, .{ .ptr = &app, .vtable = &.{ .execute = App.execute } });
+    defer listener.deinit();
+    defer app.release.set(std.testing.io);
+    const uri = try std.mem.concat(a, u8, &.{ listener.base_uri, antfly.quepaxa.peer_route });
+    defer a.free(uri);
+    var owner: transport.StdHttpExecutor = undefined;
+    try antfly.quepaxa.initPeerExecutor(&owner, a, 1 << 20);
+    defer owner.deinit();
+    const executor = owner.executor();
+    try std.testing.expect(executor.supportsConcurrentRequests());
+    try App.submit(executor, uri, "first", null, null);
+    try App.submit(executor, uri, "second", null, null);
+    const pool = &owner.resolved_client.pool;
+    try std.testing.expectEqual(1, pool.idleCount());
+
+    var cancellation: http.RequestCancellation = .{};
+    var tracker: http.RequestDeliveryTracker = .{};
+    var pending = try std.testing.io.concurrent(App.submit, .{ executor, uri, "slow", &cancellation, &tracker });
+    defer _ = pending.cancel(std.testing.io) catch {};
+    try app.entered.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
+    try App.submit(executor, uri, "independent", null, null);
+    try std.testing.expectEqual(1, pool.activeCount());
+    try std.testing.expectEqual(1, pool.idleCount());
+    cancellation.cancel();
+    try std.testing.expectError(error.Cancelled, pending.await(std.testing.io));
+    try std.testing.expectEqual(http.RequestDeliveryTracker.State.may_have_been_sent, tracker.load());
+    try std.testing.expectEqual(0, pool.activeCount());
+    try std.testing.expectEqual(1, pool.idleCount());
+    app.release.set(std.testing.io);
+    try App.submit(executor, uri, "next", null, null);
+    try std.testing.expectEqual(5, listener.requestCount());
+}
+
 test "QuePaxa HTTP timed peer call reclaims its worker budget after timeout and cancellation" {
     const Slow = struct {
         entered: std.Io.Event = .unset,
