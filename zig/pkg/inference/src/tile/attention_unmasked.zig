@@ -66,10 +66,30 @@ pub fn tiles(comptime head_dim: u32, comptime layout: attention.Layout) attentio
 pub const tile_widths = [_]u32{ 32, 64, 72, 128 };
 pub const tile_layouts = [_]attention.Layout{ .token_major, .head_major };
 
+/// The same tiles over BF16 Q/K/V and output buffers (BF16 activation
+/// towers). Converting a BF16 value to the F16 operand is exact inside F16's
+/// normal range (8 significant bits into 11), so the arithmetic is the F16
+/// tile's; the output rounds to BF16 at the store.
+pub fn tilesBf16(comptime head_dim: u32, comptime layout: attention.Layout) attention.Attention {
+    var d = tiles(head_dim, layout);
+    d.name = @import("std").fmt.comptimePrint("antfly_attention_tiles_bf16_d{d}_{s}", .{ head_dim, @tagName(layout) });
+    d.storage.q = .bf16;
+    d.storage.k = .bf16;
+    d.storage.v = .bf16;
+    d.storage.out = .bf16;
+    return d;
+}
+
+pub const tile_bf16_widths = [_]u32{72};
+
 pub const tiles_source = blk: {
     var s: []const u8 = "";
     for (tile_widths) |w| for (tile_layouts) |l| {
         const desc = tiles(w, l);
+        s = s ++ "// native-program:entry " ++ desc.name ++ "\n" ++ tile.attention_gpu.renderKernel(desc, .cuda);
+    };
+    for (tile_bf16_widths) |w| for (tile_layouts) |l| {
+        const desc = tilesBf16(w, l);
         s = s ++ "// native-program:entry " ++ desc.name ++ "\n" ++ tile.attention_gpu.renderKernel(desc, .cuda);
     };
     break :blk s;

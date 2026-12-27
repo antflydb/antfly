@@ -269,6 +269,85 @@ test "attention tiles match the F64 oracle at BERT and width-72 vision shapes" {
     try std.testing.expectEqual(@as(usize, 0), failures);
 }
 
+fn toBf16(x: f32) u16 {
+    const bits: u32 = @bitCast(x);
+    return @intCast((bits + 0x7fff + ((bits >> 16) & 1)) >> 16);
+}
+
+fn fromBf16(x: u16) f32 {
+    return @bitCast(@as(u32, x) << 16);
+}
+
+// BF16 buffers through the width-72 tiles: the F64 oracle runs the F16
+// tile's description on the BF16-rounded inputs; the output's BF16 store
+// adds at most half a BF16 unit (|out| < 1 here).
+test "attention BF16 tiles match the F64 oracle at width-72 vision shapes" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.init(a) catch |err| return @import("testing/device.zig").unavailable(err);
+    defer compute.deinit();
+    if (compute.ctx.info.compute_major < 8) return error.SkipZigTest;
+    const Case = struct { batch: usize, seq: usize, heads: usize, head_major: bool, padded: usize };
+    const cases = [_]Case{
+        .{ .batch = 1, .seq = 2520, .heads = 16, .head_major = false, .padded = 0 },
+        .{ .batch = 2, .seq = 333, .heads = 16, .head_major = true, .padded = 11 },
+    };
+    const dim: usize = 72;
+    var failures: usize = 0;
+    for (cases, 0..) |c, case_index| {
+        const width = c.heads * dim;
+        const count = c.batch * c.seq * width;
+        const host = try a.alloc(f32, 3 * count);
+        defer a.free(host);
+        const q = host[0..count];
+        const k = host[count .. 2 * count];
+        const v = host[2 * count ..];
+        fill(q, @intCast(case_index + 201), .uniform, 0, width);
+        fill(k, @intCast(case_index + 201), .uniform, 1, width);
+        fill(v, @intCast(case_index + 201), .uniform, 2, width);
+        for (q) |*x| x.* *= 3;
+        const packed_inputs = try a.alloc(u16, 3 * count);
+        defer a.free(packed_inputs);
+        for (host, packed_inputs) |*x, *b| {
+            b.* = toBf16(x.*);
+            x.* = fromBf16(b.*);
+        }
+        const mask = try a.alloc(i64, c.batch * c.seq);
+        defer a.free(mask);
+        for (mask, 0..) |*m, n| m.* = if (n % c.seq + c.padded * (n / c.seq) >= c.seq) 0 else 1;
+        var qd = try upload(&compute, packed_inputs[0..count]);
+        defer qd.free(&compute.ctx);
+        var kd = try upload(&compute, packed_inputs[count .. 2 * count]);
+        defer kd.free(&compute.ctx);
+        var vd = try upload(&compute, packed_inputs[2 * count ..]);
+        defer vd.free(&compute.ctx);
+        var md = try upload(&compute, mask);
+        defer md.free(&compute.ctx);
+        var out = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, count * 2);
+        defer out.free(&compute.ctx);
+        const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(dim)));
+        const masked = c.padded != 0;
+        if (!try compute.kernels.launchAttentionTilesBf16(&compute.ctx, out, qd, kd, vd, if (masked) md else .{}, c.batch, c.seq, c.heads, dim, c.head_major, scale)) return error.TestUnexpectedResult;
+        try compute.ctx.synchronize();
+        const got = try a.alloc(u16, count);
+        defer a.free(got);
+        try out.copyToHost(&compute.ctx, std.mem.sliceAsBytes(got));
+        const oracle = try a.alloc(f32, count);
+        defer a.free(oracle);
+        @memset(oracle, 0);
+        const args: tile_attention.Args = .{ .q = q, .k = k, .v = v, .out = oracle, .tq = c.seq, .tk = c.seq, .heads = c.heads, .ld_q = width, .ld_k = width, .ld_v = width, .ld_o = width, .scale = scale, .batch = c.batch, .key_mask = if (masked) mask else null };
+        if (c.head_major)
+            try tile_attention.reference(attention_unmasked.tiles(72, .head_major), args)
+        else
+            try tile_attention.reference(attention_unmasked.tiles(72, .token_major), args);
+        var worst: f32 = 0;
+        for (got, oracle) |x, y| worst = @max(worst, @abs(fromBf16(x) - y));
+        std.debug.print("attention BF16 tiles case {d} ({d} rows, {s}): max |gpu - f64| = {e}\n", .{ case_index, c.seq, if (c.head_major) "head-major" else "token-major", worst });
+        if (!(worst <= 6e-3)) failures += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), failures);
+}
+
 fn medianUs(samples: []u64) u64 {
     std.mem.sort(u64, samples, {}, std.sort.asc(u64));
     return samples[samples.len / 2];

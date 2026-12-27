@@ -2952,7 +2952,9 @@ pub const KernelModule = struct {
     attention_tiles_f16_d72_head_major: driver_mod.CUfunction = null,
     attention_tiles_f16_d128_token_major: driver_mod.CUfunction = null,
     attention_tiles_f16_d128_head_major: driver_mod.CUfunction = null,
-    attention_tiles_shared_ready: u8 = 0,
+    attention_tiles_bf16_d72_token_major: driver_mod.CUfunction = null,
+    attention_tiles_bf16_d72_head_major: driver_mod.CUfunction = null,
+    attention_tiles_shared_ready: u16 = 0,
     /// Generated from `tile/attention_unmasked.zig` window and register tiles.
     attention_window_tiles_f16_d64: driver_mod.CUfunction = null,
     attention_window_tiles_f16_m64_d64: driver_mod.CUfunction = null,
@@ -9423,27 +9425,39 @@ pub const KernelModule = struct {
         ctx.noteKernelLaunch();
     }
     /// Tensor-core F16 attention tiles (`tile/attention_unmasked.zig`
-    /// `tiles`): unmasked or I64 key-padded, no bias or causality, head
-    /// widths 32, 64, 72 and 128, token- or head-major. Returns false when no
-    /// generated kernel serves the shape.
+    /// `tiles`): F32 Q/K/V/output, unmasked or I64 key-padded, no bias or
+    /// causality, head widths 32, 64, 72 and 128, token- or head-major.
+    /// Returns false when no generated kernel serves the shape.
     pub fn launchAttentionTilesF16(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, mask: buffer_mod.DeviceBuffer, batch: usize, seq: usize, heads: usize, dim: usize, head_major: bool, scale: f32) driver_mod.Error!bool {
+        return self.launchAttentionTiles(.f32, ctx, dst, q, k, v, mask, batch, seq, heads, dim, head_major, scale);
+    }
+
+    /// The same tiles over BF16 Q/K/V and output buffers (`tilesBf16`,
+    /// width 72). Returns false when no generated kernel serves the shape.
+    pub fn launchAttentionTilesBf16(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, mask: buffer_mod.DeviceBuffer, batch: usize, seq: usize, heads: usize, dim: usize, head_major: bool, scale: f32) driver_mod.Error!bool {
+        return self.launchAttentionTiles(.bf16, ctx, dst, q, k, v, mask, batch, seq, heads, dim, head_major, scale);
+    }
+
+    fn launchAttentionTiles(self: *KernelModule, comptime input: enum { f32, bf16 }, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, mask: buffer_mod.DeviceBuffer, batch: usize, seq: usize, heads: usize, dim: usize, head_major: bool, scale: f32) driver_mod.Error!bool {
         if (batch == 0 or seq == 0 or heads == 0) return error.InvalidCudaState;
         // The flash rows use sm_80 mma.sync; older devices keep the F32 kernels.
         if (ctx.info.compute_major < 8) return false;
         const count = try checkedTensorElements(try checkedTensorElements(batch, seq), try checkedTensorElements(heads, dim));
-        try checkBytes(dst, count);
-        try checkBytes(q, count);
-        try checkBytes(k, count);
-        try checkBytes(v, count);
+        const element: usize = if (input == .bf16) 2 else 4;
+        try checkRawBytes(dst, count * element);
+        try checkRawBytes(q, count * element);
+        try checkRawBytes(k, count * element);
+        try checkRawBytes(v, count * element);
         if (mask.ptr != 0) try checkRawBytes(mask, try checkedTensorElements(batch, seq) * @sizeOf(i64));
-        inline for (attention_unmasked.tile_widths, 0..) |width, wi| inline for (attention_unmasked.tile_layouts, 0..) |layout, li| {
+        const widths = if (input == .bf16) attention_unmasked.tile_bf16_widths else attention_unmasked.tile_widths;
+        inline for (widths, 0..) |width, wi| inline for (attention_unmasked.tile_layouts, 0..) |layout, li| {
             if (dim == width and head_major == (layout == .head_major)) {
-                const desc = comptime attention_unmasked.tiles(width, layout);
+                const desc = comptime if (input == .bf16) attention_unmasked.tilesBf16(width, layout) else attention_unmasked.tiles(width, layout);
                 const function = @field(self, desc.name["antfly_".len..]) orelse return false;
                 const row = try toU32(heads * dim);
                 var p: tile_attention.Params = .{ .batch = try toU32(batch), .tq = try toU32(seq), .tk = try toU32(seq), .heads = try toU32(heads), .ld_q = row, .ld_k = row, .ld_v = row, .ld_o = row, .scale = scale };
                 const geometry = tile_attention.launch(desc, p);
-                const bit: u8 = @as(u8, 1) << @intCast(wi * 2 + li);
+                const bit: u16 = @as(u16, 1) << @intCast((if (input == .bf16) attention_unmasked.tile_widths.len * 2 else 0) + wi * 2 + li);
                 if (geometry.shared_bytes > 48 * 1024 and self.attention_tiles_shared_ready & bit == 0) {
                     if (ctx.debug_graph_capture_active) return false;
                     const set_attribute = ctx.driver.fns.cuFuncSetAttribute orelse return false;
