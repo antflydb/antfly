@@ -4979,6 +4979,15 @@ pub const ComputeBackend = struct {
         /// integer tensor of one element (`ClusterScreenedArgmaxRequest`),
         /// computed without a host read.
         clusterScreenedArgmaxTensor: ?*const fn (ctx: *anyopaque, request: *const ClusterScreenedArgmaxRequest) anyerror!?CT = null,
+        /// Whisper's constrained choice statistics (`whisperLogitsStatsEncode`)
+        /// of a `[1, out_dim]` F32 logits row as a 16-float device tensor.
+        /// `words` is an int32 device tensor: the timestamp window
+        /// (text_allowed, ts_min, ts_max), then `params.suppress_count`
+        /// suppressed ids; `params.mode` must be
+        /// `whisper_logits_mode_device_window` and its window fields are
+        /// ignored. A plan defers it like any op, so a decode step chooses on
+        /// the device and reads back sixteen floats. Null declines.
+        rowSelectionStats: ?*const fn (ctx: *anyopaque, logits: CT, words: CT, params: *const WhisperLogitsParams) anyerror!?CT = null,
 
         /// Sample a token id from the last row of a [rows, dim] tensor.
         /// Backends may return null to fall back to host materialization.
@@ -8030,6 +8039,11 @@ pub const ComputeBackend = struct {
     pub fn clusterScreenedArgmaxTensor(self: *const ComputeBackend, request: *const ClusterScreenedArgmaxRequest) !?CT {
         const op = self.vtable.clusterScreenedArgmaxTensor orelse return null;
         return op(self.ptr, request);
+    }
+
+    pub fn rowSelectionStats(self: *const ComputeBackend, logits: CT, words: CT, params: *const WhisperLogitsParams) !?CT {
+        const op = self.vtable.rowSelectionStats orelse return null;
+        return op(self.ptr, logits, words, params);
     }
 
     pub fn argmaxTokenTensor(self: *const ComputeBackend, logits: CT, dim: usize, suppress_token_ids: []const i32) !?CT {

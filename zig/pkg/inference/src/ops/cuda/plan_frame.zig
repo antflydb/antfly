@@ -281,6 +281,22 @@ pub fn stepAttentionScalars(self: *CudaCompute, kv_tokens: usize, total_tokens: 
     return null;
 }
 
+/// The step's words for a call over the step's whole sequence (a live
+/// key count equal to the step's length), else null. Unlike
+/// `stepAttentionScalars`, a call over another length (an encoder's keys)
+/// leaves the recording replayable: such a call takes no step value.
+pub fn stepLengthScalars(self: *CudaCompute, tokens: usize) ?buffer_mod.DeviceBuffer {
+    const bank = stepBank(self) orelse return null;
+    return if (tokens == self.plan_frame.step.?.length) bank else null;
+}
+
+/// The step's words for a write of the step's one row at `row`, else null
+/// (a write elsewhere takes no step value).
+pub fn stepRowScalars(self: *CudaCompute, row: usize, rows: usize) ?buffer_mod.DeviceBuffer {
+    const bank = stepBank(self) orelse return null;
+    return if (rows == 1 and row == self.plan_frame.step.?.position) bank else null;
+}
+
 /// A launch inside a decode step's frame took the step's own values: the
 /// recording cannot run another step.
 pub fn breakStep(self: *CudaCompute) void {

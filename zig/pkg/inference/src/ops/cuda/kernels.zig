@@ -9765,19 +9765,42 @@ pub const KernelModule = struct {
     /// Static BSHD, head64, keytile128 split-KV schedule. Scratch holds
     /// [maximum, denominator, 64 numerators] per row/head/key tile.
     pub fn crossSplitHd64WorkspaceElements(batch: usize, queries: usize, keys: usize, heads: usize) driver_mod.Error!usize {
+        return crossSplitHd64WorkspaceElementsSplits(batch, queries, keys, heads, 0);
+    }
+
+    /// Key tiles per split CTA grid row: one per 128 keys, or `fixed` CTAs
+    /// that stride over the tiles (a grid that stays the same while the key
+    /// count grows, as a relaunched decode step's does).
+    pub fn crossSplitHd64Splits(keys: usize, fixed: usize) usize {
+        return if (fixed != 0) fixed else (keys - 1) / 128 + 1;
+    }
+
+    pub fn crossSplitHd64WorkspaceElementsSplits(batch: usize, queries: usize, keys: usize, heads: usize, fixed: usize) driver_mod.Error!usize {
         if (batch == 0 or queries == 0 or keys == 0 or heads == 0) return error.InvalidCudaState;
         const rows = try checkedTensorElements(try checkedTensorElements(batch, queries), heads);
         if (rows > std.math.maxInt(i32)) return error.InvalidCudaState;
         _ = try toU32(queries);
         _ = try toU32(keys);
         _ = try toU32(heads);
-        const splits = (keys - 1) / 128 + 1;
+        const splits = crossSplitHd64Splits(keys, fixed);
         // CUDA grid.y is bounded independently from the x/u32 ABI.
         if (splits > 65535) return error.InvalidCudaState;
         return checkedTensorElements(try checkedTensorElements(rows, splits), 66);
     }
 
     pub fn launchCrossSplitHd64(self: *KernelModule, ctx: *context_mod.CudaContext, dtype: TensorDType, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, mask: buffer_mod.DeviceBuffer, partial: buffer_mod.DeviceBuffer, batch: usize, queries: usize, keys: usize, heads: usize) driver_mod.Error!void {
+        return self.launchCrossSplitHd64Words(ctx, dtype, dst, q, k, v, mask, partial, batch, queries, keys, heads, .{}, 0);
+    }
+
+    /// `key_words` (five step words; the key count is word 2) makes the
+    /// kernels read the live key count from the device, over a grid of
+    /// `fixed_splits` CTAs a row that stride over the key tiles. Then
+    /// `keys` is only the bound the K and V regions are checked against.
+    pub fn launchCrossSplitHd64Words(self: *KernelModule, ctx: *context_mod.CudaContext, dtype: TensorDType, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, mask: buffer_mod.DeviceBuffer, partial: buffer_mod.DeviceBuffer, batch: usize, queries: usize, keys: usize, heads: usize, key_words: buffer_mod.DeviceBuffer, fixed_splits: usize) driver_mod.Error!void {
+        if (key_words.ptr != 0) {
+            try checkRawBytes(key_words, 5 * @sizeOf(u32));
+            if (key_words.ptr % 4 != 0 or batch != 1 or mask.ptr != 0 or fixed_splits == 0) return error.InvalidCudaState;
+        }
         const width: usize = switch (dtype) {
             .f32 => 4,
             .f16 => 2,
@@ -9789,7 +9812,7 @@ pub const KernelModule = struct {
             else => unreachable,
         };
         if (function == null or self.cross_split_hd64_merge_f32 == null) return error.CudaKernelUnavailable;
-        const partial_count = try crossSplitHd64WorkspaceElements(batch, queries, keys, heads);
+        const partial_count = try crossSplitHd64WorkspaceElementsSplits(batch, queries, keys, heads, fixed_splits);
         const rows = try checkedTensorElements(try checkedTensorElements(batch, queries), heads);
         const q_count = try checkedTensorElements(rows, 64);
         const kv_count = try checkedTensorElements(try checkedTensorElements(try checkedTensorElements(batch, keys), heads), 64);
@@ -9826,8 +9849,12 @@ pub const KernelModule = struct {
         var queries_u32 = try toU32(queries);
         var keys_u32 = try toU32(keys);
         var heads_u32 = try toU32(heads);
-        var splits_u32 = try toU32((keys - 1) / 128 + 1);
-        var partial_params = launch_abi.addresses(.{ &partial_ptr, &q_ptr, &k_ptr, &v_ptr, &mask_ptr, &queries_u32, &keys_u32, &heads_u32, &splits_u32 });
+        var splits_u32 = try toU32(crossSplitHd64Splits(keys, fixed_splits));
+        // With device words the host key count is not an argument: every
+        // step's recording passes the same bytes.
+        if (key_words.ptr != 0) keys_u32 = 0;
+        var words_ptr = key_words.ptr;
+        var partial_params = launch_abi.addresses(.{ &partial_ptr, &q_ptr, &k_ptr, &v_ptr, &mask_ptr, &queries_u32, &keys_u32, &heads_u32, &splits_u32, &words_ptr });
         var dst_ptr = dst.ptr;
         var merge_params = launch_abi.addresses(.{ &dst_ptr, &partial_ptr, &splits_u32 });
         // Every host check and both argument tables precede the first submit.

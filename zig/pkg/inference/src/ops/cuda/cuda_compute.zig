@@ -12507,53 +12507,37 @@ fn enableRuntimeObservationOp(ctx: *anyopaque) void {
     self.ctx.enableRuntimeObservation();
 }
 
-// Legacy Whisper callback ABI adapts to generic F32 row selection statistics.
-fn rowSelectionStatsEncode(ctx: *anyopaque, logits: CT, params: *const ops.WhisperLogitsParams, suppress_ids: []const i32) anyerror!bool {
+/// `ComputeBackend.rowSelectionStats`: Whisper's constrained choice
+/// statistics over F32 logits in two reductions (1,024-column partials,
+/// then one combine), the timestamp window and suppressed ids read from a
+/// device tensor and the statistics left in one, so the call records into
+/// a plan frame and a decode step relaunches with it.
+fn rowSelectionStatsOp(ctx: *anyopaque, logits: CT, words: CT, params: *const ops.WhisperLogitsParams) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    // Decline every unsupported execution mode BEFORE module load/allocation
-    // or SDK work. This initial route has checked synchronous completion and
-    // host-supplied timestamp windows; no claimed capture/device grammar.
-    if (!self.row_selection_stats_enabled or params.mode != 0 or params.reserved != 0 or params.stats_slot >= 2 or
-        self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or self.execution_scope != null) return false;
+    if (!self.row_selection_stats_enabled or params.mode != ops.whisper_logits_mode_device_window or params.reserved != 0) return null;
     const tensor = tensorFromCt(logits);
-    if (tensor.dtype != .f32 or tensor.quant_type != null or tensor.elem_count != params.out_dim or
-        params.suppress_count != suppress_ids.len) return false;
-    const geometry = @import("../row_selection_stats.zig").Geometry.init(params.out_dim, suppress_ids.len) catch |err| switch (err) {
-        error.UnsupportedRowSelectionGeometry => return false,
+    const request = tensorFromCt(words);
+    if (tensor.dtype != .f32 or tensor.quant_type != null or tensor.elem_count != params.out_dim or tensor.buffer.ptr == 0 or
+        tensor.buffer.len < @as(usize, params.out_dim) * @sizeOf(f32)) return null;
+    if (request.dtype != .i32 or request.elem_count != 3 + @as(usize, params.suppress_count) or request.buffer.ptr == 0 or
+        request.buffer.len < request.elem_count * @sizeOf(i32)) return null;
+    const geometry = @import("../row_selection_stats.zig").Geometry.init(params.out_dim, params.suppress_count) catch |err| switch (err) {
+        error.UnsupportedRowSelectionGeometry => return null,
         else => return err,
     };
-    if (tensor.buffer.ptr == 0 or tensor.buffer.len < @as(usize, params.out_dim) * @sizeOf(f32)) return false;
-    try @import("../../execution/transfer_audit.zig").checkDeviceHostAccess();
-    self.row_selection_stats.completed[params.stats_slot] = null;
+    // The program loads outside a capture: the first call of a plan runs
+    // unframed, while it is recorded.
+    if (self.row_selection_stats.program.module == null and (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active)) return null;
     try self.row_selection_stats.init(&self.ctx);
-    var bank = try allocTokenTransferScratch(self, geometry.workspace_bytes);
-    defer releaseDeviceBuffer(self, &bank);
-    const partials = try bank.borrowRange(0, geometry.partial_bytes);
-    const output = try bank.borrowRange(geometry.partial_bytes, geometry.output_bytes);
-    const ids = try bank.borrowRange(geometry.partial_bytes + geometry.output_bytes, geometry.ids_bytes);
-    var submitted = false;
-    errdefer if (submitted) {
-        // A failed SDK call can have accepted earlier commands. Never free or
-        // replay until checked completion; an uncertain drain is fail-closed.
-        synchronizeAndDrainDeferredDeviceFrees(self) catch platform.inference_process_supervisor.restartWorker();
-    };
-    submitted = true;
-    try ids.copyFromHost(&self.ctx, std.mem.sliceAsBytes(suppress_ids));
-    self.stats.h2d_bytes += suppress_ids.len * @sizeOf(i32);
-    try self.row_selection_stats.launch(&self.ctx, tensor.buffer.ptr, ids.ptr, partials.ptr, output.ptr, params.*, geometry.partial_count);
-    var completed: ops.WhisperLogitsStatsRaw = undefined;
-    // Exact64bytes. All CUDA errors propagate through this error-capable
-    // callback; the bool read hook never turns an SDK failure into fallback.
-    try copyToHostTrackedAndSync(self, output, std.mem.asBytes(&completed));
-    submitted = false; // checked stream completion has returned
-    self.row_selection_stats.publish(params.stats_slot, completed);
-    return true;
-}
-fn rowSelectionStatsRead(ctx: *anyopaque, slot: usize, out: *ops.WhisperLogitsStatsRaw) bool {
-    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    // Completed owned host metadata only. Nonfinite exceptional rows decline
-    // here only AFTER the encode hook's checked stream completion.
-    return self.row_selection_stats.read(slot, out);
+    var partials = try AttentionWorkspace.acquire(self, geometry.partial_bytes);
+    defer partials.deinit(self);
+    var output = try OwnedF32Output.alloc(self, &.{16}, 16);
+    defer output.deinit();
+    errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
+    const ids = request.buffer.ptr + 3 * @sizeOf(i32);
+    try self.row_selection_stats.launch(&self.ctx, tensor.buffer.ptr, ids, partials.buffer.ptr, output.buffer.ptr, params.*, request.buffer.ptr, geometry.partial_count);
+    self.stats.launch_elementwise += 2;
+    return output.intoTensor();
 }
 
 fn backendKind(_: *anyopaque) ops.BackendKind {
@@ -24935,6 +24919,24 @@ fn cacheAppendAttentionOp(ctx: *anyopaque, q: CT, k: CT, v: CT, k_cache: CT, v_c
 }
 
 fn cacheWriteOp(ctx: *anyopaque, cache: CT, values: CT, row: usize, rows: usize, cols: usize) anyerror!void {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    // A planned decode step's write of its own row takes the row from the
+    // step's device words, so one recording writes every step's row.
+    if (plan_frame_mod.stepRowScalars(self, row, rows)) |words| {
+        const dst = tensorFromCt(cache);
+        const src = tensorFromCt(values);
+        if (dst.dtype == .f32 and src.dtype == .f32 and dst.quant_type == null and src.quant_type == null and cols != 0 and
+            dst.elem_count % cols == 0 and row < dst.elem_count / cols and src.elem_count >= cols and
+            dst.buffer.len >= dst.elem_count * @sizeOf(f32) and src.buffer.len >= cols * @sizeOf(f32))
+        {
+            invalidateRmsQ8Mirror(dst);
+            // The dense K/V row write with one plane given twice.
+            try self.kernels.launchKvWriteSuffixDecodeScalarsF32(&self.ctx, dst.buffer, dst.buffer, src.buffer, src.buffer, words, 1, cols, 1);
+            self.stats.launch_elementwise += 1;
+            return;
+        }
+        plan_frame_mod.breakStep(self);
+    }
     if (!try copyRows2DOp(ctx, cache, row, values, 0, rows, cols)) return error.UnsupportedOperation;
 }
 
@@ -36110,7 +36112,6 @@ fn prepareDenseCrossKv(ctx: *anyopaque, k_ct: CT, v_ct: CT) anyerror!?ops.Linear
 
 fn denseSplitCrossAttention(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct: CT, mask: ?[]const i64, batch: usize, queries: usize, keys: usize, heads: usize, dim: usize) !CT {
     if (dim != 64) return error.InvalidShape;
-    const partial_count = try kernels_mod.KernelModule.crossSplitHd64WorkspaceElements(batch, queries, keys, heads);
     const q = tensorFromCt(q_ct);
     const k = tensorFromCt(k_ct);
     const v = tensorFromCt(v_ct);
@@ -36129,13 +36130,20 @@ fn denseSplitCrossAttention(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct: CT, ma
     try ensureCount(q, q_count);
     try ensureCount(k, kv_count);
     try ensureCount(v, kv_count);
-    try requireUncapturedDenseCross(self);
-    const mask_device = if (mask) |values| masked: {
+    const live_mask: ?[]const i64 = if (mask) |values| masked: {
         const count = try checkedMul(batch, keys);
         if (values.len < count) return error.InvalidShape;
-        const live = values[0..count];
-        break :masked if (allOnesI64(live)) buffer_mod.DeviceBuffer{} else try uploadCachedAttentionMaskI64(self, live);
-    } else buffer_mod.DeviceBuffer{};
+        break :masked if (allOnesI64(values[0..count])) null else values[0..count];
+    } else null;
+    // A plan frame records the launches; its workspace and output come from
+    // the plan's arena. Only a mask upload cannot be recorded.
+    if (live_mask != null) try requireUncapturedDenseCross(self);
+    const mask_device = if (live_mask) |values| try uploadCachedAttentionMaskI64(self, values) else buffer_mod.DeviceBuffer{};
+    // Attention over a planned decode step's whole self cache reads the
+    // live key count from the step's words over a grid that stays fixed.
+    const key_words: buffer_mod.DeviceBuffer = if (batch == 1 and queries == 1 and live_mask == null) plan_frame_mod.stepLengthScalars(self, keys) orelse .{} else .{};
+    const fixed_splits: usize = if (key_words.ptr != 0) step_cross_splits else 0;
+    const partial_count = try kernels_mod.KernelModule.crossSplitHd64WorkspaceElementsSplits(batch, queries, keys, heads, fixed_splits);
     const bytes = try checkedMul(partial_count, 4);
     var command = try AttentionWorkspace.acquire(self, bytes);
     defer command.deinit(self);
@@ -36143,21 +36151,23 @@ fn denseSplitCrossAttention(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct: CT, ma
     var output = try OwnedF32Output.alloc(self, q.shape, q_count);
     defer output.deinit();
     errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
-    try self.kernels.launchCrossSplitHd64(&self.ctx, expected, output.buffer, q.buffer, k.buffer, v.buffer, mask_device, partial, batch, queries, keys, heads);
+    try self.kernels.launchCrossSplitHd64Words(&self.ctx, expected, output.buffer, q.buffer, k.buffer, v.buffer, mask_device, partial, batch, queries, keys, heads, key_words, fixed_splits);
     self.stats.launch_attention += 2;
     return output.intoTensor();
 }
 
+/// CTAs a query row of a relaunched step's self attention: each takes
+/// every eighth 128-key tile, so up to 1,024 keys every CTA has at most
+/// one tile and the result is the per-tile split's, bit for bit.
+const step_cross_splits: usize = 8;
+
 fn crossAttention(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, enc_mask: ?[]const i64, batch: usize, dec_seq: usize, enc_seq: usize, num_heads: usize, head_dim: usize) anyerror!CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    if (self.capability_profile == .transformer_seq2seq and self.runtime_policy.seq2seq.cross_schedule == .split_kv_128) {
-        const k = tensorFromCt(k_ct);
-        const v = tensorFromCt(v_ct);
-        // Short F32 self-cache calls preserve the existing one-launch
-        // attention schedule and require no split workspace. The longer
-        // encoder KV or F16 KV use their existing static split families.
-        const short_f32 = enc_seq < 128 and k.dtype == .f32 and v.dtype == .f32 and k.quant_type == null and v.quant_type == null;
-        if (!short_f32) return denseSplitCrossAttention(self, q_ct, k_ct, v_ct, enc_mask, batch, dec_seq, enc_seq, num_heads, head_dim);
+    if (self.capability_profile == .transformer_seq2seq and self.runtime_policy.seq2seq.cross_schedule == .split_kv_128 and head_dim == 64) {
+        // Every key count takes the split family, the self cache's short
+        // prefixes too: a planned decode step relaunches one recording for
+        // every length, so its schedule cannot change with the length.
+        return denseSplitCrossAttention(self, q_ct, k_ct, v_ct, enc_mask, batch, dec_seq, enc_seq, num_heads, head_dim);
     }
     const q_tensor = tensorFromCt(q_ct);
     const k_tensor = tensorFromCt(k_ct);
@@ -39610,7 +39620,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
             .submit = &@import("plan_frame.zig").submitFrame,
             .cancel = &@import("plan_frame.zig").cancelFrame,
             .relaunch = &@import("plan_frame.zig").relaunchFrame,
-            .step_ops = &.{ "rope", "ropeScaled", "rmsNormHeadsRope", "cacheAppendAttention", "cacheAttention", "kvCacheWrite" },
+            .step_ops = &.{ "rope", "ropeScaled", "rmsNormHeadsRope", "cacheAppendAttention", "cacheAttention", "kvCacheWrite", "cacheWrite", "sliceRows2D", "crossAttention" },
             .begin_forward = &@import("plan_arena.zig").beginForward,
             .end_forward = &@import("plan_arena.zig").endForward,
             .forget_forward = &@import("plan_arena.zig").forgetForward,
@@ -39651,7 +39661,6 @@ pub const vtable: ops.ComputeBackend.VTable = .{
             .applyLinearQkvInto = &reducedLinearQkvInto,
             .applyScaledAddScale = &decoderRuntimeApplyScaledAddScaleOp,
         },
-        .token_selection = .{ .encodeLogitsStats = &rowSelectionStatsEncode, .readLogitsStats = &rowSelectionStatsRead },
         .relative_boundary = .{
             .device = &resident_structured.glinerBoundaryDevice,
             .fusedFfnAvailable = &gliner25Bf16FfnAvailable,
@@ -39691,6 +39700,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .argmaxRows = &argmaxRows,
     .argmaxRowsSuppress = &argmaxRowsSuppress,
     .argmaxLastRowSuppressTensor = &argmaxLastRowSuppressTensor,
+    .rowSelectionStats = &rowSelectionStatsOp,
     .linearNoBiasArgmaxLastRow = &linearNoBiasArgmaxLastRow,
     .linearNoBiasArgmaxLastRowTensor = &linearNoBiasArgmaxLastRowTensor,
     .clusterScreenedArgmaxTensor = &clusterScreenedArgmaxTensor,
@@ -55797,6 +55807,32 @@ test "CUDA independent cold KV SDK allocation preserves another thread actual re
     try testIndependentColdKvAllocationDuringActualCapture(driver_mod.CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
 }
 
+/// `rowSelectionStats` as the Whisper step calls it: the window and ids go
+/// up as one int32 tensor and sixteen floats come back. Null when the op
+/// declines or the row is exceptional (the caller then reads the logits).
+fn rowStatsForTest(cb: ops.ComputeBackend, input: CT, params: ops.WhisperLogitsParams, suppress: []const i32) !?ops.WhisperLogitsStatsRaw {
+    const a = std.testing.allocator;
+    const words = try a.alloc(i32, 3 + suppress.len);
+    defer a.free(words);
+    words[0] = @intCast(params.text_allowed);
+    words[1] = @intCast(params.ts_min);
+    words[2] = @intCast(params.ts_max);
+    @memcpy(words[3..], suppress);
+    const device_words = (try cb.fromInt32Shape(words, &.{@intCast(words.len)})).?;
+    defer cb.free(device_words);
+    var windowed = params;
+    windowed.suppress_count = @intCast(suppress.len);
+    if (windowed.mode == 0) windowed.mode = ops.whisper_logits_mode_device_window;
+    const stats = (try cb.rowSelectionStats(input, device_words, &windowed)) orelse return null;
+    defer cb.free(stats);
+    const values = try cb.toFloat32(stats, a);
+    defer a.free(values);
+    try std.testing.expectEqual(@as(usize, 16), values.len);
+    const raw: ops.WhisperLogitsStatsRaw = values[0..16].*;
+    if (!@import("../row_selection_stats.zig").completedFiniteResult(&raw)) return null;
+    return raw;
+}
+
 test "CUDA row selection stats actual partial combine probes match independent host reference and download only64bytes" {
     var compute = CudaCompute.init(std.testing.allocator) catch |err| switch (@as(anyerror, err)) {
         error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
@@ -55813,24 +55849,21 @@ test "CUDA row selection stats actual partial combine probes match independent h
     defer cb.free(input);
     const params = ops.WhisperLogitsParams{ .out_dim = values.len, .suppress_count = 4, .ts_begin = 1500, .text_allowed = 1, .ts_min = 1510, .ts_max = 1700, .eot = 3, .probe_id = 25 };
     const suppress = [_]i32{ 5, 19, -1, 9000 };
-    const sequence = compute.temp_trace_seq;
     const expected = @import("../../pipelines/whisper_timestamps.zig").hostLogitsStats(&values, params, &suppress);
+    // Warm the program so the audit covers the row alone.
+    _ = try rowStatsForTest(cb, input, params, &suppress);
     var audit = @import("../../execution/transfer_audit.zig").Audit{};
     try @import("../../execution/transfer_audit.zig").begin(&audit);
-    const accepted = measured: {
+    const measured = measured: {
         defer @import("../../execution/transfer_audit.zig").end();
-        break :measured try cb.whisperLogitsStatsEncode(input, &params, &suppress);
+        break :measured try rowStatsForTest(cb, input, params, &suppress);
     };
-    try std.testing.expect(accepted);
-    try std.testing.expectEqual(sequence, compute.temp_trace_seq);
+    const actual = measured orelse return error.ExpectedRowSelectionStats;
     try std.testing.expectEqual(@as(u64, 64), audit.download_bytes);
     try std.testing.expectEqual(@as(u64, 1), audit.download_calls);
-    try std.testing.expectEqual(@as(u64, 16), audit.upload_bytes);
-    var actual: ops.WhisperLogitsStatsRaw = undefined;
-    try std.testing.expect(cb.whisperLogitsStatsRead(0, &actual));
+    try std.testing.expectEqual(@as(u64, 28), audit.upload_bytes);
     for ([_]usize{ 1, 3, 5, 7 }) |index| try std.testing.expectEqual(@as(u32, @bitCast(expected[index])), @as(u32, @bitCast(actual[index])));
     for ([_]usize{ 0, 2, 4, 6, 8, 9, 10, 11, 12, 13, 14, 15 }) |index| try std.testing.expectApproxEqAbs(expected[index], actual[index], 0.002);
-    try std.testing.expect(!cb.whisperLogitsStatsRead(0, &actual)); // exact consumption
     const policy = @import("../../pipelines/whisper_timestamps.zig");
     const old_choice = policy.chooseFromStats(&expected, true, params.eot, true).?;
     const new_choice = policy.chooseFromStats(&actual, true, params.eot, true).?;
@@ -55838,7 +55871,7 @@ test "CUDA row selection stats actual partial combine probes match independent h
     try std.testing.expectApproxEqAbs(old_choice.logprob, new_choice.logprob, 0.002);
 }
 
-test "CUDA row selection stats unsupported modes and capture decline before SDK while exceptional rows decline after checked completion" {
+test "CUDA row selection stats decline other modes and an unloaded program under capture while exceptional rows decline after completion" {
     var compute = CudaCompute.init(std.testing.allocator) catch |err| switch (@as(anyerror, err)) {
         error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
         else => return err,
@@ -55853,85 +55886,32 @@ test "CUDA row selection stats unsupported modes and capture decline before SDK 
     const input = try cb.fromFloat32Shape(&.{ 1, 2, 3, 4 }, &.{4});
     defer cb.free(input);
     var params = ops.WhisperLogitsParams{ .out_dim = 4, .suppress_count = 0, .ts_begin = 4, .text_allowed = 1, .ts_min = 4, .ts_max = 4, .eot = 3, .probe_id = 4 };
-    const before = compute.ctx.device_allocations.snapshot();
-    for ([_]u32{ ops.whisper_logits_mode_device_window, ops.whisper_logits_mode_choose, 16 }) |mode| {
+    for ([_]u32{ ops.whisper_logits_mode_choose, ops.whisper_logits_mode_device_window | ops.whisper_logits_mode_choose, 16 }) |mode| {
         params.mode = mode;
-        try std.testing.expect(!try cb.whisperLogitsStatsEncode(input, &params, &.{}));
+        try std.testing.expect((try rowStatsForTest(cb, input, params, &.{})) == null);
     }
     params.mode = 0;
+    // The program loads outside a capture.
+    const words = (try cb.fromInt32Shape(&.{ 1, 4, 4 }, &.{3})).?;
+    defer cb.free(words);
+    var windowed = params;
+    windowed.mode = ops.whisper_logits_mode_device_window;
     compute.debug_cuda_graph_capture_active = true;
-    try std.testing.expect(!try cb.whisperLogitsStatsEncode(input, &params, &.{}));
+    try std.testing.expect((try cb.rowSelectionStats(input, words, &windowed)) == null);
     compute.debug_cuda_graph_capture_active = false;
     compute.ctx.debug_graph_capture_active = true;
-    try std.testing.expect(!try cb.whisperLogitsStatsEncode(input, &params, &.{}));
+    try std.testing.expect((try cb.rowSelectionStats(input, words, &windowed)) == null);
     compute.ctx.debug_graph_capture_active = false;
-    try std.testing.expectEqual(before.allocations, compute.ctx.device_allocations.snapshot().allocations);
     try std.testing.expect(compute.row_selection_stats.program.module == null);
-    var stats: ops.WhisperLogitsStatsRaw = undefined;
     for ([_][4]f32{ .{ std.math.nan(f32), 2, 3, 4 }, .{ 1, std.math.inf(f32), 3, 4 }, @splat(-std.math.inf(f32)) }) |values| {
         const row = try cb.fromFloat32Shape(&values, &.{4});
         defer cb.free(row);
-        try std.testing.expect(try cb.whisperLogitsStatsEncode(row, &params, &.{}));
-        try std.testing.expect(!cb.whisperLogitsStatsRead(0, &stats));
-        // Existing caller may safely fall back only now: completion succeeded,
-        // original logits still live, and no workspace retains request quota.
+        try std.testing.expect((try rowStatsForTest(cb, row, params, &.{})) == null);
+        // The caller falls back to the logits, which are unchanged.
         const restored = try cb.toFloat32(row, std.testing.allocator);
         defer std.testing.allocator.free(restored);
         for (values, restored) |expected, actual| try std.testing.expectEqual(@as(u32, @bitCast(expected)), @as(u32, @bitCast(actual)));
     }
-}
-
-test "CUDA row selection stats cancellation before SDK and after actual completion preserves original row" {
-    var compute = CudaCompute.init(std.testing.allocator) catch |err| switch (@as(anyerror, err)) {
-        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
-        else => return err,
-    };
-    defer compute.deinit();
-    compute.row_selection_stats_enabled = true;
-    var cb = compute.computeBackend();
-    const input = try cb.fromFloat32Shape(&.{ 1, 2, 3, 4 }, &.{4});
-    defer cb.free(input);
-    const params = ops.WhisperLogitsParams{ .out_dim = 4, .suppress_count = 0, .ts_begin = 4, .text_allowed = 1, .ts_min = 4, .ts_max = 4, .eot = 3, .probe_id = 4 };
-    const Probe = struct {
-        var cancelled = true;
-        var syncs: usize = 0;
-        var original: @TypeOf(@as(driver_mod.CudaDriver.Table, undefined).cuStreamSynchronize) = undefined;
-        fn isCancelled(_: ?*anyopaque) bool {
-            return cancelled;
-        }
-        fn synchronize(stream: driver_mod.CUstream) callconv(.c) driver_mod.CUresult {
-            const result = original(stream);
-            if (result == driver_mod.CUDA_SUCCESS) {
-                syncs += 1;
-                cancelled = true;
-            }
-            return result;
-        }
-    };
-    cb.execution_control = .{ .cancellation = .{ .is_cancelled_fn = Probe.isCancelled } };
-    Probe.cancelled = true;
-    Probe.syncs = 0;
-    try std.testing.expectError(error.Cancelled, cb.whisperLogitsStatsEncode(input, &params, &.{}));
-    try std.testing.expect(compute.row_selection_stats.program.module == null);
-    // Warm module/workspace first so the spy specifically covers the new
-    // actual row's completion rather than first-use setup/reclamation.
-    Probe.cancelled = false;
-    try std.testing.expect(try cb.whisperLogitsStatsEncode(input, &params, &.{}));
-    var stats: ops.WhisperLogitsStatsRaw = undefined;
-    try std.testing.expect(cb.whisperLogitsStatsRead(0, &stats));
-    Probe.original = compute.ctx.driver.fns.cuStreamSynchronize;
-    compute.ctx.driver.fns.cuStreamSynchronize = Probe.synchronize;
-    defer compute.ctx.driver.fns.cuStreamSynchronize = Probe.original;
-    Probe.cancelled = false;
-    try std.testing.expectError(error.Cancelled, cb.whisperLogitsStatsEncode(input, &params, &.{}));
-    try std.testing.expect(Probe.syncs > 0);
-    // Completed metadata may still exist; no device workspace is retained by
-    // Module. Cancellation is propagated by encode, never a bool SDK fallback.
-    compute.ctx.driver.fns.cuStreamSynchronize = Probe.original;
-    cb.execution_control = null;
-    const actual = try cb.toFloat32(input, std.testing.allocator);
-    defer std.testing.allocator.free(actual);
-    try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4 }, actual);
 }
 
 test "CUDA row selection stats host timestamp windows suppressed EOT ties and empty allowed set" {
@@ -55947,16 +55927,14 @@ test "CUDA row selection stats host timestamp windows suppressed EOT ties and em
     defer cb.free(input);
     const reference = @import("../../pipelines/whisper_timestamps.zig");
     const cases = [_]ops.WhisperLogitsParams{
-        .{ .out_dim = 8, .suppress_count = 1, .ts_begin = 4, .text_allowed = 1, .ts_min = 4, .ts_max = 8, .eot = 3, .probe_id = 0, .stats_slot = 1 },
-        .{ .out_dim = 8, .suppress_count = 1, .ts_begin = 4, .text_allowed = 0, .ts_min = 5, .ts_max = 7, .eot = 3, .probe_id = 8, .stats_slot = 1 },
-        .{ .out_dim = 8, .suppress_count = 1, .ts_begin = 4, .text_allowed = 1, .ts_min = 8, .ts_max = 8, .eot = 8, .probe_id = 8, .stats_slot = 1 },
+        .{ .out_dim = 8, .suppress_count = 1, .ts_begin = 4, .text_allowed = 1, .ts_min = 4, .ts_max = 8, .eot = 3, .probe_id = 0 },
+        .{ .out_dim = 8, .suppress_count = 1, .ts_begin = 4, .text_allowed = 0, .ts_min = 5, .ts_max = 7, .eot = 3, .probe_id = 8 },
+        .{ .out_dim = 8, .suppress_count = 1, .ts_begin = 4, .text_allowed = 1, .ts_min = 8, .ts_max = 8, .eot = 8, .probe_id = 8 },
     };
     for (cases) |params| {
         const suppress = [_]i32{3}; // EOT excluded even though window permits it
         const expected = reference.hostLogitsStats(&values, params, &suppress);
-        try std.testing.expect(try cb.whisperLogitsStatsEncode(input, &params, &suppress));
-        var actual: ops.WhisperLogitsStatsRaw = undefined;
-        try std.testing.expect(cb.whisperLogitsStatsRead(1, &actual));
+        const actual = (try rowStatsForTest(cb, input, params, &suppress)) orelse return error.ExpectedRowSelectionStats;
         for ([_]usize{ 1, 3, 5, 7 }) |index| try std.testing.expectEqual(@as(u32, @bitCast(expected[index])), @as(u32, @bitCast(actual[index])));
         const expected_choice = reference.chooseFromStats(&expected, true, params.eot, false).?;
         const actual_choice = reference.chooseFromStats(&actual, true, params.eot, false).?;
@@ -55964,9 +55942,7 @@ test "CUDA row selection stats host timestamp windows suppressed EOT ties and em
         try std.testing.expectApproxEqAbs(expected_choice.logprob, actual_choice.logprob, 1e-5);
     }
     const none = ops.WhisperLogitsParams{ .out_dim = 8, .suppress_count = 0, .ts_begin = 4, .text_allowed = 0, .ts_min = 8, .ts_max = 8, .eot = 8, .probe_id = 8 };
-    try std.testing.expect(try cb.whisperLogitsStatsEncode(input, &none, &.{}));
-    var empty: ops.WhisperLogitsStatsRaw = undefined;
-    try std.testing.expect(!cb.whisperLogitsStatsRead(0, &empty)); // caller full-logits fallback
+    try std.testing.expect((try rowStatsForTest(cb, input, none, &.{})) == null); // caller full-logits fallback
 }
 
 test "CUDA row selection stats policy is cached at actual construction and ignored by later environment mutations" {
@@ -55984,7 +55960,7 @@ test "CUDA row selection stats policy is cached at actual construction and ignor
     const values = try reference_backend.fromFloat32Shape(&.{ 1, 2, 3, 4 }, &.{4});
     defer reference_backend.free(values);
     const params = ops.WhisperLogitsParams{ .out_dim = 4, .suppress_count = 0, .ts_begin = 4, .text_allowed = 1, .ts_min = 4, .ts_max = 4, .eot = 3, .probe_id = 4 };
-    try std.testing.expect(!try reference_backend.whisperLogitsStatsEncode(values, &params, &.{}));
+    try std.testing.expect((try rowStatsForTest(reference_backend, values, params, &.{})) == null);
     try std.testing.expect(reference.row_selection_stats.program.module == null);
     var device = try CudaCompute.init(std.testing.allocator);
     defer device.deinit();
@@ -55993,9 +55969,7 @@ test "CUDA row selection stats policy is cached at actual construction and ignor
     const device_backend = device.computeBackend();
     const row = try device_backend.fromFloat32Shape(&.{ 1, 2, 3, 4 }, &.{4});
     defer device_backend.free(row);
-    try std.testing.expect(try device_backend.whisperLogitsStatsEncode(row, &params, &.{}));
-    var actual: ops.WhisperLogitsStatsRaw = undefined;
-    try std.testing.expect(device_backend.whisperLogitsStatsRead(0, &actual));
+    const actual = (try rowStatsForTest(device_backend, row, params, &.{})) orelse return error.ExpectedRowSelectionStats;
     try std.testing.expectEqual(@as(u32, 3), @as(u32, @bitCast(actual[1])));
 }
 
@@ -57855,8 +57829,9 @@ test "CUDA split cross static dtype cache survives source release and matches in
             const self_values = try cb.toFloat32(self_output, a);
             defer a.free(self_values);
             try expectSplitCrossOracle(false, &q, &k, &v, &mask, self_values, batch, queries, keys, heads);
-            // Actual retained row views of the same F32 self-cache preserve
-            // the single-launch short schedule even with F16 encoder policy.
+            // Actual retained row views of the same F32 self-cache take the
+            // split schedule too: one schedule for every key count, as a
+            // relaunched decode step needs.
             const short_keys = 63;
             const short_q = try cb.sliceRows2D(a, qt, 0, queries, heads * dim);
             defer cb.free(short_q);
@@ -57869,7 +57844,7 @@ test "CUDA split cross static dtype cache survives source release and matches in
             const split_capacity_before_short = compute.attention_command_scratch.buffer.len;
             const short_output = try cb.crossAttention(short_q, short_k, short_v, short_mask, 1, queries, short_keys, heads, dim);
             defer cb.free(short_output);
-            try std.testing.expectEqual(launches_before_short + 1, compute.stats.launch_attention);
+            try std.testing.expectEqual(launches_before_short + 2, compute.stats.launch_attention);
             try std.testing.expectEqual(split_capacity_before_short, compute.attention_command_scratch.buffer.len);
             const short_values = try cb.toFloat32(short_output, a);
             defer a.free(short_values);
@@ -67524,4 +67499,71 @@ test "CUDA routed experts over BF16 banks agree with a host reference" {
             return err;
         };
     }
+}
+
+test "CUDA split cross attention over device key words on a fixed grid matches the per-tile split" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.init(a) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer compute.deinit();
+    if (compute.kernels.cross_split_hd64_f32 == null or compute.kernels.cross_split_hd64_merge_f32 == null) return error.SkipZigTest;
+    const heads = 3;
+    const capacity = 1500;
+    const width = heads * 64;
+    const q = try a.alloc(f32, width);
+    defer a.free(q);
+    const k = try a.alloc(f32, capacity * width);
+    defer a.free(k);
+    const v = try a.alloc(f32, capacity * width);
+    defer a.free(v);
+    for (q, 0..) |*item, i| item.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 17)) - 8)) / 13;
+    for (k, v, 0..) |*key, *value, i| {
+        key.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 7) % 23)) - 11)) / 19;
+        value.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 5) % 29)) - 14)) / 41;
+    }
+    const ones = try a.alloc(i64, capacity);
+    defer a.free(ones);
+    @memset(ones, 1);
+    var qb = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, width * 4);
+    defer qb.free(&compute.ctx);
+    var kb = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, capacity * width * 4);
+    defer kb.free(&compute.ctx);
+    var vb = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, capacity * width * 4);
+    defer vb.free(&compute.ctx);
+    try qb.copyFromHost(&compute.ctx, std.mem.sliceAsBytes(q));
+    try kb.copyFromHost(&compute.ctx, std.mem.sliceAsBytes(k));
+    try vb.copyFromHost(&compute.ctx, std.mem.sliceAsBytes(v));
+    var words = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, 5 * 4);
+    defer words.free(&compute.ctx);
+    const splits = 8;
+    var partial = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, try kernels_mod.KernelModule.crossSplitHd64WorkspaceElementsSplits(1, 1, capacity, heads, 12) * 4);
+    defer partial.free(&compute.ctx);
+    var tiled_out = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, width * 4);
+    defer tiled_out.free(&compute.ctx);
+    var words_out = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, width * 4);
+    defer words_out.free(&compute.ctx);
+    var tiled: [width]f32 = undefined;
+    var stepped: [width]f32 = undefined;
+    for ([_]usize{ 1, 63, 128, 129, 448, 1024, 1025, 1500 }) |keys| {
+        const live = [5]u32{ 0, 0, @intCast(keys), @intCast(keys), 0 };
+        try words.copyFromHost(&compute.ctx, std.mem.sliceAsBytes(&live));
+        try compute.kernels.launchCrossSplitHd64(&compute.ctx, .f32, tiled_out, qb, kb, vb, .{}, partial, 1, 1, keys, heads);
+        try tiled_out.copyToHost(&compute.ctx, std.mem.sliceAsBytes(&tiled));
+        // The host key count passed with the words is only a bound: the
+        // kernels read the live count from word 2.
+        try compute.kernels.launchCrossSplitHd64Words(&compute.ctx, .f32, words_out, qb, kb, vb, .{}, partial, 1, 1, keys, heads, words, splits);
+        try words_out.copyToHost(&compute.ctx, std.mem.sliceAsBytes(&stepped));
+        try compute.ctx.synchronize();
+        if (keys <= splits * 128) {
+            for (tiled, stepped) |want, got| try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got)));
+        } else {
+            // Past one tile a CTA, the CTAs fold their tiles online.
+            try expectSplitCrossOracle(false, q, k[0 .. keys * width], v[0 .. keys * width], ones[0..keys], &stepped, 1, 1, keys, heads);
+        }
+        try expectSplitCrossOracle(false, q, k[0 .. keys * width], v[0 .. keys * width], ones[0..keys], &tiled, 1, 1, keys, heads);
+    }
+    try std.testing.expectError(error.InvalidCudaState, compute.kernels.launchCrossSplitHd64Words(&compute.ctx, .f32, words_out, qb, kb, vb, .{}, partial, 1, 1, 4, heads, words, 0));
 }
