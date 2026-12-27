@@ -108,6 +108,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     var repeat: usize = 1;
     var image_paths: std.ArrayList([]const u8) = .empty;
     defer image_paths.deinit(allocator);
+    var adaptive = false;
     var i: usize = 2;
     while (i < args.len) {
         if (std.mem.eql(u8, args[i], "--plan")) {
@@ -122,6 +123,11 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         }
         if (std.mem.eql(u8, args[i], "--no-baseline")) {
             baseline = false;
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, args[i], "--adaptive")) {
+            adaptive = true;
             i += 1;
             continue;
         }
@@ -261,7 +267,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         for (0..rounds) |round| {
             for ([_]bool{ false, true }) |drafting| {
                 if (!drafting and !baseline) continue;
-                var g = try generate(cb, plan, allocator, &model, if (drafting) &draft else null, prompt.suffix, max_tokens, turn_end, prefill_rows, speculative_k, rowwise);
+                var g = try generate(cb, plan, allocator, &model, if (drafting) &draft else null, prompt.suffix, max_tokens, turn_end, prefill_rows, speculative_k, rowwise, adaptive);
                 std.debug.print("inkling2-ops: backend={s} plan={} round={d} arm={s} prompt_tokens={d} prefill_s={d:.2} generated={d} decode_s={d:.3} decode_tok_per_s={d:.3} passes={d} proposed={d} accepted={d} acceptance={d:.3} tokens_per_pass={d:.3} draft_s={d:.3} target_s={d:.3}\n", .{
                     @tagName(backend), use_plan,   round,      if (drafting) "dspark" else "greedy",                                                                  prompt.suffix.len,                                                                                      g.prefill_s, g.ids.items.len, g.decode_s, @as(f64, @floatFromInt(g.ids.items.len)) / @max(g.decode_s, 1e-9),
                     g.passes,          g.proposed, g.accepted, if (g.proposed == 0) 0 else @as(f64, @floatFromInt(g.accepted)) / @as(f64, @floatFromInt(g.proposed)), if (g.passes == 0) 0 else @as(f64, @floatFromInt(g.ids.items.len)) / @as(f64, @floatFromInt(g.passes)), g.draft_s,   g.target_s,
@@ -499,7 +505,57 @@ fn greedyRow(values: []const f32, row: usize, vocab: usize) u32 {
 /// confirmed prefix and the target's own next token. Without a drafter
 /// every pass is a one-row step. The prompt runs in steps of
 /// `prefill_rows` rows on both arms.
-fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocator: std.mem.Allocator, model: *const inkling2.Model, draft: ?*dspark.Draft, prompt: []const i32, max_tokens: usize, turn_end: u32, prefill_rows: u32, k: u32, rowwise: bool) !Generated {
+/// Chooses each pass's proposal count from the measured acceptance and the
+/// measured time of a pass of each size: the count with the most expected
+/// tokens per second, zero (a plain step) when drafting does not pay, with
+/// a two-token probe every sixteen plain steps to keep the estimate fresh.
+const Adaptive = struct {
+    enabled: bool,
+    max_k: u32,
+    acceptance: f64 = 0.6,
+    pass_s: [dspark.proposal_rows + 1]f64 = @splat(0),
+    plain_steps: u32 = 0,
+
+    fn cost(self: *const Adaptive, k: usize) f64 {
+        if (self.pass_s[k] > 0) return self.pass_s[k];
+        const base = if (self.pass_s[0] > 0) self.pass_s[0] else 0.06;
+        return base * (1 + 0.47 * @as(f64, @floatFromInt(k)));
+    }
+
+    fn choose(self: *Adaptive) u32 {
+        if (!self.enabled) return self.max_k;
+        var best: u32 = 0;
+        var best_rate = 1 / self.cost(0);
+        var expected: f64 = 1;
+        var term: f64 = 1;
+        for (1..self.max_k + 1) |k| {
+            term *= self.acceptance;
+            expected += term;
+            const rate = expected / self.cost(k);
+            if (rate > best_rate) {
+                best_rate = rate;
+                best = @intCast(k);
+            }
+        }
+        if (best == 0 and self.plain_steps >= 16) {
+            self.plain_steps = 0;
+            return @min(2, self.max_k);
+        }
+        return best;
+    }
+
+    fn observe(self: *Adaptive, k: usize, accepted: usize, seconds: f64) void {
+        self.pass_s[k] = if (self.pass_s[k] == 0) seconds else 0.7 * self.pass_s[k] + 0.3 * seconds;
+        if (k == 0) {
+            self.plain_steps += 1;
+            return;
+        }
+        const rate = @as(f64, @floatFromInt(accepted)) / @as(f64, @floatFromInt(k));
+        self.acceptance = 0.7 * self.acceptance + 0.3 * rate;
+    }
+};
+
+fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocator: std.mem.Allocator, model: *const inkling2.Model, draft: ?*dspark.Draft, prompt: []const i32, max_tokens: usize, turn_end: u32, prefill_rows: u32, k: u32, rowwise: bool, adaptive_policy: bool) !Generated {
     const vocab: usize = model.text.unpadded_vocab_size;
     const progress = @import("antfly_platform").env.getenvBool("ANTFLY_INKLING2_OPS_PROGRESS");
     const max_rows: u32 = if (draft != null) inkling2.max_step_rows else prefill_rows;
@@ -534,13 +590,15 @@ fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocat
     // Eager drafting stages a pass's context and drafts the next block in
     // one frame (`prepared`).
     var prepared: u32 = 0;
+    var adapt: Adaptive = .{ .enabled = adaptive_policy and draft != null, .max_k = k };
     outer: while (result.ids.items.len < max_tokens) {
         const remaining = max_tokens - result.ids.items.len;
         tokens[0] = pending_token;
         var rows: usize = 1;
         const pass_started = now();
-        if (draft) |d| if (remaining > 1) {
-            const count: u32 = @intCast(@min(k, remaining - 1));
+        const chosen: u32 = if (prepared != 0) prepared else @intCast(@min(adapt.choose(), remaining -| 1));
+        if (draft) |d| if (remaining > 1 and chosen > 0) {
+            const count: u32 = chosen;
             if (prepared != 0) {
                 // Drafted at the end of the previous pass.
             } else if (plan) |p| {
@@ -630,8 +688,10 @@ fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocat
             const framed = try cb.decoderRuntimeBeginFrame();
             errdefer if (framed) cb.decoderRuntimeCancelFrame() catch {};
             try d.stageContext(cb, stage[0], stage[1]);
-            if (next_remaining > 1) {
-                prepared = @intCast(@min(k, next_remaining - 1));
+            adapt.observe(rows - 1, kept - 1, @as(f64, @floatFromInt(now() - pass_started)) / 1e9);
+            const next: u32 = if (next_remaining > 1) @intCast(@min(adapt.choose(), next_remaining - 1)) else 0;
+            if (next > 0) {
+                prepared = next;
                 try d.propose(cb, pending_token, prepared);
             }
             if (framed) try cb.decoderRuntimeSubmitAndWaitFrame();
