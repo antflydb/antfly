@@ -36,7 +36,7 @@ from test_backup_restore import (
     _quepaxa_session_keys,
     _seed_cluster_docs_when_writable,
 )
-from test_context_sources_auth import _as, _create_user
+from test_context_sources_auth import _as, _assert_query_withheld, _create_user
 from test_managed_raft_upgrade import record_traffic
 
 
@@ -65,8 +65,7 @@ class _RemoteReads:
         # Forward the original request, including its original filter.
         return False
 
-    def during(self, match, change, read, owner_status, owner_method):
-        starts = {index: len(log) for index, log in self.traffic.items()}
+    def observe_during(self, match, change, read):
         done = Future()
         with self.lock:
             self.pending = (match, change, done)
@@ -75,6 +74,11 @@ class _RemoteReads:
         finally:
             with self.lock:
                 self.pending = None
+        return response, done
+
+    def during(self, match, change, read, owner_status, owner_method):
+        starts = {index: len(log) for index, log in self.traffic.items()}
+        response, done = self.observe_during(match, change, read)
         assert done.done(), ("no intercepted owner read", response.status_code)
         index, path = done.result()
         # Prove an owner actually completed the lookup or page. A proxy
@@ -131,10 +135,28 @@ def remote_document_cluster(request, monkeypatch, tmp_path):
 def test_remote_document_grant_revocation(remote_document_cluster, record_property):
     cluster, reads = remote_document_cluster
     table = "remote_grants"
+    orders = "remote_orders"
     visible = {"title": "protected gold marker", "tier": "gold"}
     hidden = {"title": "protected silver marker", "tier": "silver"}
     with requests.Session() as seed:
         seed.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _create_cluster_table_when_admitted(cluster, seed, orders, {"num_shards": 1})
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(
+                orders, shard_count=1, replica_count=3
+            ),
+            timeout_s=90,
+        )
+        _seed_cluster_docs_when_writable(
+            cluster,
+            seed,
+            orders,
+            {
+                "order-a": {"customer_tier": "gold", "body": "shipment"},
+                "order-b": {"customer_tier": "silver", "body": "shipment"},
+            },
+            sync_level="full_text",
+        )
         _create_cluster_table_when_admitted(cluster, seed, table, {"num_shards": 1})
         topology = wait_until(
             lambda: cluster.fully_replicated_topology(
@@ -148,24 +170,49 @@ def test_remote_document_grant_revocation(remote_document_cluster, record_proper
         owners = _placement_rosters(cluster.last_metadata_snapshots[0], groups)[group]
         (gateway,) = set(cluster.data_node_ids) - owners
         _seed_cluster_docs_when_writable(
-            cluster, seed, table, {"doc-a": visible, "doc-b": hidden}
+            cluster,
+            seed,
+            table,
+            {"doc-a": visible, "doc-b": hidden},
+            sync_level="full_text",
         )
 
     # Basic accounts and their derived keys are scoped to the serving listener.
     api = AuthApi(cluster.data_api_urls[cluster.data_node_ids.index(gateway)], cluster)
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     reader = "remote_reader"
-    _create_user(api, reader, [(table, "read")])
+    _create_user(api, reader, [(table, "read"), (orders, "read")])
     policy = f"/auth/v1/users/{reader}/row-filters/{table}"
     keys = f"/auth/v1/users/{reader}/api-keys"
     api.put(policy, {"term": {"tier": "gold"}})
     prefix = f"/internal/v1/groups/{group}/tables/"
     documents = f"{api.url}/tables/{table}/documents"
+    # A shuffle profile by itself doesn't establish that a second process
+    # served the right input. Use a non-key equality to force a broadcast
+    # and intercept that table's query on its actual owner.
+    joined = {
+        "full_text_search": {"field": "body", "match": "shipment"},
+        "fields": ["body"],
+        "profile": True,
+        "limit": 5,
+        "join": {
+            "right_table": table,
+            "join_type": "inner",
+            "strategy_hint": "broadcast",
+            "on": {
+                "left_field": "customer_tier",
+                "right_field": "tier",
+                "operator": "eq",
+            },
+            "right_fields": ["title", "tier"],
+        },
+    }
 
     def check(surface, *, key=None, expected=200, filtered=True):
         # Short unfiltered keys still take the GET transport during upgrades.
         # A credential alone must fence both the body and the absence result.
         owner_method = "GET" if key is not None and not filtered else "POST"
+        joining = surface in ("join_source", "join_unfiltered")
         start, end = ("none-", "none.") if surface == "empty" else ("doc-", "doc.")
         token = api.post(keys, {"name": f"remote-{surface}"})
 
@@ -179,6 +226,8 @@ def test_remote_document_grant_revocation(remote_document_cluster, record_proper
         def match(path, body):
             if not path.startswith(prefix):
                 return False
+            if joining:
+                return path.endswith("/query") and bool(body)
             if key is None:
                 if not path.endswith("/documents"):
                     return False
@@ -205,6 +254,10 @@ def test_remote_document_grant_revocation(remote_document_cluster, record_proper
                 if as_owner
                 else {"headers": {"Authorization": f"Bearer {token['encoded']}"}}
             )
+            if joining:
+                return requests.post(
+                    f"{api.url}/tables/{orders}/query", json=joined, timeout=30, **creds
+                )
             if key is not None:
                 return requests.get(
                     f"{documents}/{key}",
@@ -223,7 +276,23 @@ def test_remote_document_grant_revocation(remote_document_cluster, record_proper
             assert response.status_code == expected, response.text
             if filtered:
                 assert hidden["title"] not in response.text
-            if key is not None and expected == 200:
+            if joining:
+                result = response.json()["responses"][0]
+                profile = result["profile"]["join"]
+                assert profile["strategy_used"] == "broadcast"
+                want = {"order-a": (visible["tier"], visible["title"])}
+                if not filtered:
+                    want["order-b"] = (hidden["tier"], hidden["title"])
+                hits = result["hits"]["hits"]
+                assert len(hits) == len(want) == int(profile["rows_matched"])
+                assert {
+                    h["_id"]: (
+                        h["_source"][f"{table}.tier"],
+                        h["_source"][f"{table}.title"],
+                    )
+                    for h in hits
+                } == want
+            elif key is not None and expected == 200:
                 assert response.json() == visible
             elif expected == 404:
                 assert visible["title"] not in response.text
@@ -235,10 +304,21 @@ def test_remote_document_grant_revocation(remote_document_cluster, record_proper
                 assert rows == want
 
         def denied(response, statuses):
-            assert response.status_code in statuses, (surface, response.text)
             assert "X-Antfly-Version" not in response.headers
-            for value in (visible["title"], hidden["title"], "doc-a", "doc-b", '"_id"'):
-                assert value not in response.text
+            private = (
+                visible["title"],
+                hidden["title"],
+                "doc-a",
+                "doc-b",
+                "doc-missing",
+                "order-a",
+                "order-b",
+                "shipment",
+                '"_id"',
+                '"tier"',
+                '"rows_matched"',
+            )
+            _assert_query_withheld(response, private, statuses)
 
         allowed(fetch())
         replaced = reads.during(match, replace_filter, fetch, expected, owner_method)
@@ -250,14 +330,24 @@ def test_remote_document_grant_revocation(remote_document_cluster, record_proper
 
         withdrawn = reads.during(match, revoke_key, fetch, expected, owner_method)
         denied(withdrawn, (401, 403))
-        retry = fetch()
+        # Authentication must stop the retry before any owner dispatch,
+        # including a different transport or a dropped credential filter.
+        retry, dispatched = reads.observe_during(
+            lambda path, _body: (
+                path.startswith(prefix)
+                and ("/document" in path or path.endswith("/query"))
+            ),
+            lambda: None,
+            fetch,
+        )
         denied(retry, (401,))
+        assert not dispatched.done(), surface
         allowed(fetch(as_owner=True))
         # Both intercepted owner replies matched the same status. Record it
         # alongside the gateway outcomes only after the fresh owner control.
         record_property(
             f"remote_document_grant.{surface}",
-            f"{cluster.data_backend}:{expected}:{replaced.status_code}:"
+            f"{cluster.data_backend}:{owner_method}:{expected}:{replaced.status_code}:"
             f"{withdrawn.status_code}:{retry.status_code}",
         )
 
@@ -266,7 +356,9 @@ def test_remote_document_grant_revocation(remote_document_cluster, record_proper
     check("missing", key="doc-missing", expected=404)
     check("page")
     check("empty")
+    check("join_source")
     api.delete(policy)
     check("unfiltered", filtered=False)
     check("get_present", key="doc-a", filtered=False)
     check("get_missing", key="doc-missing", expected=404, filtered=False)
+    check("join_unfiltered", filtered=False)

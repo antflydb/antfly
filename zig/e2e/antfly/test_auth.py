@@ -3089,13 +3089,15 @@ def test_standalone_ranked_grant_revocation(
             assert changed.is_set(), response.text
             return response
 
-        def withheld(response):
-            assert response.status_code == 403, response.text
+        def withheld(response, status=403):
+            assert response.status_code == status, response.status_code
             for marker in (
                 "classified",
                 "origin",
                 "destination",
                 "west",
+                '"responses"',
+                '"total"',
                 '"hits"',
                 '"graph_results"',
                 '"_highlights"',
@@ -3173,7 +3175,7 @@ def test_standalone_ranked_grant_revocation(
         retry = reader.request_raw(
             "POST", path, json=query, headers={"Authorization": "Bearer " + retired}
         )
-        assert retry.status_code == 401, retry.text
+        withheld(retry, 401)
         assert model.requests_received == before
         visible()
         record_property(

@@ -54,10 +54,18 @@ def managed_cases(*variants, columns=False):
     return {"test_managed_enrollment": tests}
 
 
-MANAGED_CHECKPOINTS = managed_cases(
-    "document-field-roles-strict-pq-catchup",
-    "relational-aes-strict-pq-compacted-catchup",
-)
+MANAGED_CHECKPOINTS = {
+    **managed_cases(
+        "document-field-roles-strict-pq-catchup",
+        "relational-aes-strict-pq-compacted-catchup",
+    ),
+    # The replacement drill uses four enrolled roots to publish, verify the
+    # archive and reopen on a new three-voter membership.
+    "test_managed_checkpoint_replacement": {
+        "test_managed_checkpoint_owner_seals_surviving_voter": (None,),
+        "test_managed_checkpoint_replacement_cold_reopen": (None,),
+    },
+}
 SNAPSHOT_FOCUS = "managed-snapshot-tls"
 SESSION_FOCUS = "encrypted-session-expiry"
 CONTINUITY_FOCUS = "encrypted-session-continuity"
@@ -87,6 +95,7 @@ REPLICA_FOCUS = "encrypted-replica-recovery"
 NATIVE_FOCUS = "encrypted-native-archives"
 ROTATION_FOCUS = "encrypted-managed-rotation"
 STANDBY_FOCUS = "encrypted-standby-recovery"
+STANDBY_METADATA_CASE = "test_standby_metadata_seed_activation_and_retirement"
 STANDBY_UPGRADE_FOCUS = "released-standby-upgrade"
 RAFT_UPGRADE_FOCUS = "released-raft-verifiers"
 AUTH_UPGRADE_FOCUS = "released-auth-upgrade"
@@ -119,6 +128,10 @@ REMOTE_DOCUMENT_STATUS = {
     "page": 200,
     "empty": 200,
     "unfiltered": 200,
+    "get_present": 200,
+    "get_missing": 404,
+    "join_source": 200,
+    "join_unfiltered": 200,
 }
 DERIVED_FOCUS = "encrypted-derived-grants"
 RAFT_DERIVED_FOCUS = "encrypted-raft-derived-grants"
@@ -383,6 +396,7 @@ FOCUSED = {
     },
     STANDBY_FOCUS: {
         "test_standby": {
+            STANDBY_METADATA_CASE: (None,),
             "test_standby_promotion_preserves_context_vectors": (None,),
             "test_standby_promotion_preserves_artifact_source_access": (None,),
             "test_standby_promotion_preserves_ranked_graph_grants": (None,),
@@ -1088,6 +1102,114 @@ def issuer_measurements(case, name):
     }
 
 
+def query_revocation_steps(test):
+    """Pin the release boundaries exercised by each query fixture.
+
+    A 200 is valid only for an already committed stream whose final event
+    was checked in the client. A withdrawn credential must retry with 401.
+    """
+    name, _, variant = test.partition("[")
+    variant = variant.removesuffix("]")
+    denied = ("403",)
+    withdrawn = ("401:401", "403:401")
+    if name == "test_shuffle_join_rechecks_right_row_grants":
+        return {"shuffle-regrant": denied, "shuffle-key": withdrawn}
+    if name == "test_generated_graph_and_ranked_index_recheck_source_grants":
+        return {
+            "text-walk": denied,
+            "dense_seed": denied,
+            "sparse_seed": denied,
+            "snippet-walk": denied,
+            "snippet-match-key": withdrawn,
+        }
+    if name == "test_artifact_vector_search_requires_source_access":
+        steps = {
+            "embedding-role": ("403:403:403",),
+            "embedding-key": withdrawn,
+            "embedding-regrant": denied,
+            "sparse-regrant": denied,
+            "nested-embedding": denied,
+            "sparse-key": withdrawn,
+        }
+        if variant in ("3-encrypted-raft", "3-encrypted-quepaxa"):
+            steps["summary"] = ("403:200:403",)
+        return steps
+    if name in (
+        "test_retrieval_rechecks_grant_after_model_call",
+        "test_quepaxa_retrieval_revocation",
+    ):
+        steps = {"generation": ("403:200",)}
+        if "regranted-" in variant:
+            steps["generation-regrant"] = ("403:200",)
+            if variant.startswith("ranked-"):
+                for step in ("role-filter", "membership"):
+                    steps[step] = ("403:403",)
+                    steps[f"{step}-stream"] = ("200:200",)
+        else:
+            steps["generation-key"] = withdrawn
+            steps["generation-stream-key"] = ("200:401",)
+        return steps
+    if name == "test_retrieval_rechecks_grant_before_retry_and_fallback":
+        return {
+            "retry-regrant": denied,
+            "retry-key": withdrawn,
+            "fallback-regrant": denied,
+            "fallback-key": withdrawn,
+        }
+    if name == "test_query_builder_revocation_across_tool_turns":
+        return {
+            "describe_table": denied,
+            "submit_query": denied,
+            "describe_table-key": withdrawn,
+            "submit_query-key": withdrawn,
+        }
+    if name == "test_query_builder_coordinated_revocation":
+        return dict.fromkeys(("describe_table", "submit_query"), ("403:403:403:403",))
+    if name in (
+        "test_standby_promotion_preserves_context_vectors",
+        "test_standby_promotion_preserves_ranked_graph_grants",
+    ):
+        vectors = name.endswith("_vectors")
+        steps = {
+            "pending-retrieval": ("401", "403"),
+            "pending-retrieval-stream": ("200",),
+        }
+        for role in ("primary", "promoted"):
+            steps[f"{role}-retry"] = ("401:401",) if vectors else ("401:401:401:401",)
+            if not vectors:
+                steps[f"{role}-ranked-key"] = ("401",)
+                # The withdrawn key cannot start either request. Its sibling
+                # can authenticate but cannot resume the old signed plan.
+                steps[f"{role}-research-resume"] = ("401:401:400:200",)
+        if vectors:
+            steps["embedding-key"] = withdrawn
+            steps["summary-key"] = ("200:401:401",)
+        else:
+            steps["pending-research"] = ("401", "403")
+            steps["pending-research-stream"] = ("401", "403", "200")
+        return steps
+    return {}
+
+
+def query_revocations(case):
+    test = case.get("name")
+    expected = query_revocation_steps(test)
+    observed = {}
+    for prop in case.findall("./properties/property"):
+        key = prop.get("name", "")
+        if not key.startswith("query_revocation"):
+            continue
+        step = key.removeprefix("query_revocation.")
+        valid = {f"{test}:{row}": row for row in expected.get(step, ())}
+        value = prop.get("value")
+        if step in observed or value not in valid:
+            raise ValueError(f"invalid query revocation evidence: {test}/{step}")
+        observed[step] = [int(status) for status in valid[value].split(":")]
+    if missing := expected.keys() - observed.keys():
+        raise ValueError(f"missing query revocation evidence: {test}/{sorted(missing)}")
+    return observed
+
+
 def remote_document_grants(case, backend):
     # Keep both changes and the retry bound to the same remote read surface.
     # A deleted key may be rejected by authentication or the release check.
@@ -1098,13 +1220,18 @@ def remote_document_grants(case, backend):
             continue
         surface = key.removeprefix("remote_document_grant.")
         owner = REMOTE_DOCUMENT_STATUS.get(surface)
-        valid = {f"{backend}:{owner}:403:{status}:401": status for status in (401, 403)}
+        method = "GET" if surface in ("get_present", "get_missing") else "POST"
+        valid = {
+            f"{backend}:{method}:{owner}:403:{status}:401": status
+            for status in (401, 403)
+        }
         value = prop.get("value")
         if owner is None or surface in observations or value not in valid:
             raise ValueError(
                 f"invalid remote document grant evidence: {backend}/{surface}"
             )
         observations[surface] = {
+            "owner_method": method,
             "owner_status": owner,
             "filter_replacement_status": 403,
             "key_withdrawal_status": valid[value],
@@ -1161,6 +1288,7 @@ def verify_results(path, matrix, *, require_volume=False):
     archive_marker = "encrypted_archive_destination_remount"
     checkpoint_marker = "encrypted_checkpoint_volume"
     standby_marker = "encrypted_standby_verifier_remount"
+    metadata_marker = "encrypted_standby_metadata_key_remount"
     marker = None
     if matrix == FOCUSED[NATIVE_FOCUS]:
         marker = archive_marker
@@ -1203,13 +1331,18 @@ def verify_results(path, matrix, *, require_volume=False):
                     f"missing or invalid {consensus} storage evidence: {name}"
                 )
         if marker:
+            expected_marker = (
+                metadata_marker
+                if name == f"test_standby.py::{STANDBY_METADATA_CASE}"
+                else marker
+            )
             markers = [
                 (prop.get("name"), prop.get("value"))
                 for prop in case.findall("./properties/property")
                 if prop.get("name")
-                in (archive_marker, checkpoint_marker, standby_marker)
+                in (archive_marker, checkpoint_marker, standby_marker, metadata_marker)
             ]
-            if markers != [(marker, volume_profile())]:
+            if markers != [(expected_marker, volume_profile())]:
                 raise ValueError(
                     f"missing or invalid encrypted volume evidence: {name}"
                 )
@@ -1295,6 +1428,8 @@ def verify_results(path, matrix, *, require_volume=False):
                 "successor": successor,
                 "verified_directories": 6,
             }
+        if observed := query_revocations(case):
+            timings.setdefault("query_revocation", {})[name] = observed
         if matrix == FOCUSED[RANKED_FOCUS]:
             engine = name.rsplit("[", 1)[1].removesuffix("]")
             checks = [
@@ -1305,11 +1440,18 @@ def verify_results(path, matrix, *, require_volume=False):
             if checks != ["rerank-regrant", "embedding-regrant", RANKED_PROOFS[engine]]:
                 raise ValueError(f"invalid ranked revocation evidence: {name}")
             timings.setdefault("ranked_revocation", {})[engine] = checks
+        elif case.find("./properties/property[@name='ranked_revocation']") is not None:
+            raise ValueError(f"misplaced ranked revocation evidence: {name}")
         if matrix == FOCUSED[REMOTE_DOCUMENT_FOCUS]:
             backend = name.rsplit("[", 1)[1].removesuffix("]")
             timings.setdefault("remote_document_grants", {})[backend] = (
                 remote_document_grants(case, backend)
             )
+        elif any(
+            prop.get("name", "").startswith("remote_document_grant")
+            for prop in case.findall("./properties/property")
+        ):
+            raise ValueError(f"misplaced remote document grant evidence: {name}")
         if issuer := issuer_measurements(case, name):
             timings.setdefault("issuer_tls", {})[ISSUER_TESTS[name]] = issuer
         timings.update(relay_measurements(case, name))

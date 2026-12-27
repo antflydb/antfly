@@ -2423,6 +2423,63 @@ def test_hierarchy_member_hint_requires_source_access(
         assert '"hits"' not in denied.text
 
 
+def _record_revocation(request, step, *responses):
+    # Bind the observed status codes to the exact backend and scenario. Keep
+    # identifiers, credentials, model input and response bodies out of JUnit.
+    statuses = ":".join(str(response.status_code) for response in responses)
+    request.node.user_properties.append(
+        (f"query_revocation.{step}", f"{request.node.name}:{statuses}")
+    )
+
+
+def _assert_query_withheld(response, markers, statuses=(403,)):
+    """Even a partial page, a profile or an empty SSE frame is a release."""
+    assert response.status_code in statuses, response.status_code
+    content = response.text
+    for marker in (
+        '"responses"',
+        '"hits"',
+        '"total"',
+        '"profile"',
+        '"graph_results"',
+        '"_highlights"',
+        '"highlight"',
+        '"_source"',
+        '"_embeddings"',
+        '"aggregations"',
+        '"buckets"',
+        '"generation"',
+        '"research_state"',
+        "event:",
+        *markers,
+    ):
+        assert marker not in content
+
+
+def _assert_revoked_stream(response, expected_ids):
+    # An authorized hit may precede a grant change. The single terminal
+    # error must carry no model diagnostics, further data or completion.
+    assert response.status_code == 200
+    assert response.headers["Content-Type"].startswith("text/event-stream")
+    body = response.text.replace("\r\n", "\n")
+    assert body.endswith("\n\n")
+    ids = []
+    frames = body[:-2].split("\n\n")
+    for index, frame in enumerate(frames):
+        event, *data = frame.split("\n")
+        assert event.startswith("event: ") and data
+        assert all(line.startswith("data: ") for line in data)
+        assert event not in ("event: generation", "event: done")
+        if index == len(frames) - 1:
+            assert event == "event: error"
+            assert len(data) == 1 and json.loads(data[0][6:]) == {"error": "Forbidden"}
+        elif event == "event: hit":
+            ids.append(json.loads("\n".join(line[6:] for line in data))["_id"])
+        else:
+            assert event != "event: error"
+    assert sorted(ids) == sorted(expected_ids)
+
+
 def _check_model_revision(
     api, server, path, query, reader, filter_path, markers, *, downstream_reranker=None
 ):
@@ -2450,24 +2507,16 @@ def _check_model_revision(
         )
     finally:
         server.before_reply = None
-    assert updated.is_set(), blocked.text
-    assert blocked.status_code == 403, blocked.text
+    assert updated.is_set(), blocked.status_code
+    _assert_query_withheld(blocked, markers)
     if downstream_reranker is not None:
         assert downstream_reranker.requests_received == before
-    for marker in (
-        '"hits"',
-        '"graph_results"',
-        '"highlight"',
-        '"_highlights"',
-        *markers,
-    ):
-        assert marker not in blocked.text
     _as(api, reader, reader)
     fresh = api.post(path, query)["responses"][0]
     assert fresh["profile"]["reranker"]["documents_reranked"] > 0, fresh
     if downstream_reranker is not None:
         assert downstream_reranker.requests_received > before
-    return fresh
+    return fresh, blocked
 
 
 def _assert_compaction_blocked(response, source_ids, *, stream, revoked, status=403):
@@ -2485,16 +2534,9 @@ def _assert_compaction_blocked(response, source_ids, *, stream, revoked, status=
     ):
         assert fragment not in content
     if revoked and stream:
-        assert response.status_code == 200
-        assert response.headers["Content-Type"].startswith("text/event-stream")
-        events = [line for line in content.splitlines() if line.startswith("event: ")]
-        assert "event: hit" in events
-        assert events[-1] == "event: error" and events.count("event: error") == 1
-        assert '"Forbidden"' in content
+        _assert_revoked_stream(response, source_ids)
     else:
-        assert response.status_code == status
-        assert '"hits"' not in content and "event: hit" not in content
-        assert all(key not in content for key in source_ids)
+        _assert_query_withheld(response, source_ids, (status,))
 
 
 def _check_compacted_answer(
@@ -2596,7 +2638,7 @@ def _check_compacted_answer(
             revoked=bool(revoke),
             status=denied or 403,
         )
-        return
+        return response
     assert calls == [summary, answer], response.status_code
     assert response.status_code == 200
     if stream:
@@ -2614,6 +2656,7 @@ def _check_compacted_answer(
         (event,) = result["context_management"]
         assert event["summary_model"] == summary
         assert event["diagnostics"]["batches"] == 1
+    return response
 
 
 def test_summary_revocation_rejects_partial_delivery_and_unavailable_responses():
@@ -2629,18 +2672,32 @@ def test_summary_revocation_rejects_partial_delivery_and_unavailable_responses()
             response, ["af1:chunk:restricted"], stream=stream, revoked=revoked
         )
 
-    failure = 'event: error\ndata: {"code":"Forbidden"}\n\n'
+    failure = 'event: error\ndata: {"error":"Forbidden"}\n\n'
     interrupted = 'event: hit\ndata: {"_id":"af1:chunk:restricted"}\n\n' + failure
     check(403, '{"code":"Forbidden"}')
     check(200, interrupted, stream=True)
+    for invalid in (
+        interrupted[:-1],
+        interrupted.replace("af1:chunk:restricted", "af1:chunk:other"),
+        interrupted.replace(failure, "") + interrupted,
+    ):
+        with pytest.raises(AssertionError):
+            check(200, invalid, stream=True)
     for leaked in (
         "event: context_management",
         "event: generation",
         "event: done",
         "event: hit",
+        'data: {"_id":"af1:chunk:restricted"}',
+        failure,
     ):
         with pytest.raises(AssertionError):
             check(200, interrupted + leaked, stream=True)
+    for invalid in ('{"error":"Forbidden","detail":"secret"}', '{"error":"Busy"}'):
+        with pytest.raises(AssertionError):
+            check(
+                200, interrupted.replace('{"error":"Forbidden"}', invalid), stream=True
+            )
     with pytest.raises(AssertionError):
         check(200, interrupted, stream=True, revoked=False)
     with pytest.raises(AssertionError):
@@ -2649,12 +2706,19 @@ def test_summary_revocation_rejects_partial_delivery_and_unavailable_responses()
         "restricted summary fact",
         "restricted final answer",
         "af1:chunk:restricted",
+        '"graph_results"',
+        '"_highlights"',
+        '"profile"',
+        '"_embeddings"',
+        '"buckets"',
+        '"total"',
+        "event: error",
     ):
         with pytest.raises(AssertionError):
             check(403, private)
 
 
-def _check_compacted_vector_roles(api, embedder, reranker, ranking):
+def _check_compacted_vector_roles(api, embedder, reranker, ranking, request):
     from test_context_sources import EchoGenerator
 
     # QuePaxa writes and reads enter different data voters. Run this only
@@ -2702,7 +2766,7 @@ def _check_compacted_vector_roles(api, embedder, reranker, ranking):
             item for item in inputs if item == text
         )
         before = reranker.requests_received
-        _check_compacted_answer(
+        response = _check_compacted_answer(
             ingress,
             generator,
             token,
@@ -2714,6 +2778,7 @@ def _check_compacted_vector_roles(api, embedder, reranker, ranking):
             assert not embeddings and reranker.requests_received == before
         else:
             assert embeddings and reranker.requests_received > before
+        return response
 
     def restrict():
         ingress.put(policy, {"term": {"org": "unavailable"}})
@@ -2726,23 +2791,26 @@ def _check_compacted_vector_roles(api, embedder, reranker, ranking):
         retrieve("allowed")
         # Replacing the grant before the summarizer answers cannot permit
         # a model handoff under a different authorization revision.
-        retrieve("regranted", revoke=replace_and_restore)
-        retrieve("withdrawn", stream=True, revoke=restrict)
+        replaced = retrieve("regranted", revoke=replace_and_restore)
+        withdrawn = retrieve("withdrawn", stream=True, revoke=restrict)
         public = requests.get(
             ingress.url + "/tables/vector_outputs/documents/generated?fields=body",
             headers={"Authorization": f"Bearer {token['encoded']}"},
             timeout=15,
         )
         assert public.status_code == 200 and public.json()["body"] == "public owner"
-        retrieve("blocked", denied=403)
+        denied = retrieve("blocked", denied=403)
         ingress.delete(policy)
         retrieve("restored", stream=True)
+        _record_revocation(request, "summary", replaced, withdrawn, denied)
     finally:
         embedder.before_reply = original
         generator.stop()
 
 
-def _check_embedding_role_revocation(api, embedder, reranker, path, query, markers):
+def _check_embedding_role_revocation(
+    api, embedder, reranker, path, query, markers, request
+):
     # Issue the key before role membership. The source policy changes while
     # embedding, with the key, direct grants and output owner left intact.
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
@@ -2767,15 +2835,14 @@ def _check_embedding_role_revocation(api, embedder, reranker, path, query, marke
         response = requests.post(
             api.url + path, json=payload, timeout=30, **credentials
         )
-        assert response.status_code == 403, response.text
-        for marker in ('"hits"', '"_highlights"', '"highlight"', *markers):
-            assert marker not in response.text
+        _assert_query_withheld(response, markers)
         assert reranker.requests_received == before
+        return response
 
     retry = {**query, "semantic_search": "uncached vector role retry"}
     embedder.before_reply = restrict_source
     try:
-        denied(query, headers=bearer)
+        restricted = denied(query, headers=bearer)
         assert calls == ["restricted"]
         public = requests.get(
             api.url + "/tables/vector_outputs/documents/generated?fields=body",
@@ -2784,8 +2851,8 @@ def _check_embedding_role_revocation(api, embedder, reranker, path, query, marke
         )
         assert public.status_code == 200, public.text
         assert public.json()["body"] == "public owner"
-        denied(retry, headers=bearer)
-        denied(retry, auth=("vector_reader", "vector_reader"))
+        key_retry = denied(retry, headers=bearer)
+        owner_retry = denied(retry, auth=("vector_reader", "vector_reader"))
         assert calls == ["restricted"]
     finally:
         embedder.before_reply = None
@@ -2795,10 +2862,12 @@ def _check_embedding_role_revocation(api, embedder, reranker, path, query, marke
     fresh = restored.json()["responses"][0]
     assert fresh["profile"]["reranker"]["documents_reranked"] > 0, fresh
     assert fresh["aggregations"]["owners"]["buckets"][0]["key"] == "generated", fresh
-    fresh = _withdraw_embedding_key(
+    _record_revocation(request, "embedding-role", restricted, key_retry, owner_retry)
+    fresh, withdrawn, rejected = _withdraw_embedding_key(
         api, embedder, reranker, path, query, "vector_reader", token, markers
     )
     assert fresh["aggregations"]["owners"]["buckets"][0]["key"] == "generated", fresh
+    _record_revocation(request, "embedding-key", withdrawn, rejected)
 
 
 def _withdraw_embedding_key(
@@ -2832,6 +2901,7 @@ def _withdraw_embedding_key(
             calls.append("unexpected retry")
 
     embedder.before_reply = withdraw_key
+    denials = []
     try:
         for payload, statuses in ((pending, (401, 403)), (retry, (401,))):
             blocked = requests.post(
@@ -2839,9 +2909,8 @@ def _withdraw_embedding_key(
             )
             assert changed.done(), blocked.text
             changed.result()
-            assert blocked.status_code in statuses, blocked.text
-            for marker in ('"hits"', '"_highlights"', '"highlight"', *markers):
-                assert marker not in blocked.text
+            _assert_query_withheld(blocked, markers, statuses)
+            denials.append(blocked)
             assert reranker.requests_received == before
         assert calls == ["withdrawn"]
     finally:
@@ -2853,7 +2922,7 @@ def _withdraw_embedding_key(
     fresh = allowed.json()["responses"][0]
     assert fresh["profile"]["reranker"]["documents_reranked"] > 0, fresh
     assert reranker.requests_received > before
-    return fresh
+    return fresh, *denials
 
 
 def _check_rerank_key_revocation(api, server, path, query, reader, markers):
@@ -2875,30 +2944,23 @@ def _check_rerank_key_revocation(api, server, path, query, reader, markers):
         blocked = requests.post(api.url + path, headers=bearer, json=query, timeout=30)
     finally:
         server.before_reply = None
-    assert revoked.is_set(), blocked.text
-    assert blocked.status_code in (401, 403), blocked.text
+    assert revoked.is_set(), blocked.status_code
+    _assert_query_withheld(blocked, markers, (401, 403))
     before = server.requests_received
     retry = requests.post(api.url + path, headers=bearer, json=query, timeout=30)
-    assert retry.status_code == 401, retry.text
+    _assert_query_withheld(retry, markers, (401,))
     assert server.requests_received == before
-    for response in (blocked, retry):
-        for marker in (
-            '"hits"',
-            '"graph_results"',
-            '"_highlights"',
-            '"profile"',
-            *markers,
-        ):
-            assert marker not in response.text, response.text
     _as(api, reader, reader)
     fresh = api.post(path, query)["responses"][0]
     assert fresh["profile"]["reranker"]["documents_reranked"] > 0, fresh
-    return fresh
+    assert server.requests_received > before
+    return fresh, blocked, retry
 
 
 @pytest.mark.e2e_resource("antfly_process")
 @_projection_cases()
 def test_artifact_vector_search_requires_source_access(
+    request,
     derived_artifact_auth_api: AuthApi,
     echo_generator,  # noqa: F811 - imported pytest fixture
     progressive_openai_embedder,
@@ -3203,12 +3265,7 @@ def test_artifact_vector_search_requires_source_access(
             *({**q, "count": True} for q in sparse_queries),
         ):
             response = api.request_raw("POST", query_path, json=query)
-            assert response.status_code == 403, (query, response.text)
-            assert '"generated"' not in response.text
-            assert "Protected vector input" not in response.text
-            assert '"hits"' not in response.text
-            assert '"aggregations"' not in response.text
-            assert '"buckets"' not in response.text
+            _assert_query_withheld(response, ('"generated"', "Protected vector input"))
 
         assert inference_reranker_server.requests_received == before
 
@@ -3337,9 +3394,6 @@ def test_artifact_vector_search_requires_source_access(
         "Protected vector input",
         generated_marker,
         '"generated"',
-        '"aggregations"',
-        '"buckets"',
-        '"profile"',
     )
     _check_embedding_role_revocation(
         api,
@@ -3348,8 +3402,9 @@ def test_artifact_vector_search_requires_source_access(
         query_path,
         {**embedding_query, "semantic_search": "protected vector role probe"},
         markers,
+        request,
     )
-    fresh = _check_model_revision(
+    fresh, blocked = _check_model_revision(
         api,
         progressive_openai_embedder,
         query_path,
@@ -3360,43 +3415,47 @@ def test_artifact_vector_search_requires_source_access(
         downstream_reranker=inference_reranker_server,
     )
     assert fresh["aggregations"]["owners"]["buckets"][0]["key"] == "generated", fresh
+    _record_revocation(request, "embedding-regrant", blocked)
 
-    fresh = _check_model_revision(
+    fresh, blocked = _check_model_revision(
         api,
         inference_reranker_server,
         query_path,
         reranked,
         "vector_reader",
         filter_path,
-        ("Protected vector input", '"generated"', '"aggregations"', '"buckets"'),
+        markers,
     )
     assert fresh["aggregations"]["owners"]["buckets"][0]["key"] == "generated", fresh
+    _record_revocation(request, "sparse-regrant", blocked)
 
     # The index, parent and reranker text are public. Only the nested
     # embedding selector binds this page to the remote source grant.
-    fresh = _check_model_revision(
+    fresh, blocked = _check_model_revision(
         api,
         inference_reranker_server,
         query_path,
         grouped,
         "vector_reader",
         filter_path,
-        (*markers, '"hierarchy"', '"matches"', '"_embeddings"', "public passage"),
+        (*markers, '"hierarchy"', '"matches"', "public passage"),
     )
     hits = fresh["hits"]["hits"]
     assert [hit["_id"] for hit in hits] == ["generated"], fresh
     matches = hits[0]["hierarchy"]["matches"]
     assert [match["_source"]["text"] for match in matches] == ["public passage"], fresh
+    _record_revocation(request, "nested-embedding", blocked)
 
-    fresh = _check_rerank_key_revocation(
+    fresh, blocked, retry = _check_rerank_key_revocation(
         api,
         inference_reranker_server,
         query_path,
         reranked,
         "vector_reader",
-        ("Protected vector input", '"generated"', '"aggregations"', '"buckets"'),
+        markers,
     )
     assert fresh["aggregations"]["owners"]["buckets"][0]["key"] == "generated", fresh
+    _record_revocation(request, "sparse-key", blocked, retry)
 
     if (
         isinstance(api, _EncryptedArtifactApi)
@@ -3404,7 +3463,11 @@ def test_artifact_vector_search_requires_source_access(
         and not populated
     ):
         _check_compacted_vector_roles(
-            api, progressive_openai_embedder, inference_reranker_server, embedding_query
+            api,
+            progressive_openai_embedder,
+            inference_reranker_server,
+            embedding_query,
+            request,
         )
 
     # A source filter that still admits the input row permits point projection
@@ -4141,6 +4204,7 @@ def _check_ranked_graph_path(api, *, middle):
 @pytest.mark.e2e_resource("antfly_process")
 @_projection_cases(ranked_graph=True)
 def test_generated_graph_and_ranked_index_recheck_source_grants(
+    request,
     derived_artifact_auth_api,
     echo_generator,  # noqa: F811 - imported pytest fixture
     inference_reranker_server,
@@ -4650,8 +4714,7 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
             fused,
         ):
             response = api.request_raw("POST", query_path, json=query)
-            assert response.status_code == 403, (query, response.text)
-            assert "classified" not in response.text and '"fact"' not in response.text
+            _assert_query_withheld(response, ("classified", '"fact"'))
         assert api.get(path)["body"] == "public document"
 
     # The two generated documents can publish on different shards.
@@ -4788,8 +4851,18 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
     # Reverse the dependency for the last case. The generated text
     # supplies a highlighted snippet and the graph reads public edges.
     # A grant change during reranking must invalidate both result sets.
-    for seeded_walk in (primary_walk, *vector_walks, ranked_manual):
-        fresh = _check_model_revision(
+    private = (
+        "classified",
+        '"fact"',
+        '"origin"',
+        _artifact_identity("origin", "brief"),
+    )
+    for step, seeded_walk in (
+        ("text-walk", primary_walk),
+        *((walk["indexes"][0], walk) for walk in vector_walks),
+        ("snippet-walk", ranked_manual),
+    ):
+        fresh, blocked = _check_model_revision(
             api,
             inference_reranker_server,
             query_path,
@@ -4806,7 +4879,7 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
             },
             reader,
             f"/auth/v1/users/{reader}/row-filters/edge_inputs",
-            ("classified", '"fact"', '"origin"'),
+            private,
         )
         if seeded_walk is ranked_manual:
             _assert_artifact_highlight(
@@ -4815,10 +4888,11 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
         else:
             assert [hit["_id"] for hit in fresh["hits"]["hits"]] == ["origin"]
         assert [n["key"] for n in fresh["graph_results"]["walk"]["nodes"]] == ["fact"]
+        _record_revocation(request, step, blocked)
     # Invalidate a bearer credential while reranking the protected text.
     # The same response carries a generated MATCH and two dependent manual
     # traversals. None of their bindings may survive the revocation.
-    fresh = _check_rerank_key_revocation(
+    fresh, blocked, retry = _check_rerank_key_revocation(
         api,
         inference_reranker_server,
         query_path,
@@ -4834,13 +4908,14 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
             },
         },
         reader,
-        ("classified", '"fact"', '"origin"', '"rows"', '"nodes"'),
+        (*private, '"rows"', '"nodes"'),
     )
     _assert_artifact_highlight({"responses": [fresh]}, "origin", "brief", "classified")
     results = fresh["graph_results"]
     assert {row["b"]["key"] for row in results["seed"]["rows"]} == {"fact"}
     assert [node["key"] for node in results["back"]["nodes"]] == ["origin"]
     assert [node["key"] for node in results["forward"]["nodes"]] == ["fact"]
+    _record_revocation(request, "snippet-match-key", blocked, retry)
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     permissions = f"/auth/v1/users/{reader}/permissions"
     removed = api.request_raw(
@@ -5509,13 +5584,14 @@ def test_graph_target_rechecks_its_own_artifact_sources(
     ],
 )
 def test_retrieval_rechecks_grant_after_model_call(
+    request,
     derived_artifact_auth_api,
     regrant,
     ranked,
     echo_generator,  # noqa: F811 - imported pytest fixture
 ):
     _exercise_retrieval_revocation(
-        derived_artifact_auth_api, regrant, ranked, echo_generator
+        derived_artifact_auth_api, regrant, ranked, echo_generator, request
     )
 
 
@@ -5526,13 +5602,14 @@ def test_retrieval_rechecks_grant_after_model_call(
 @pytest.mark.parametrize("regrant", [False, True], ids=["revoked", "regranted"])
 @pytest.mark.parametrize("ranked", [False, True], ids=["direct", "ranked"])
 def test_quepaxa_retrieval_revocation(
+    request,
     derived_artifact_auth_api,
     regrant,
     ranked,
     echo_generator,  # noqa: F811 - imported pytest fixture
 ):
     _exercise_retrieval_revocation(
-        derived_artifact_auth_api, regrant, ranked, echo_generator
+        derived_artifact_auth_api, regrant, ranked, echo_generator, request
     )
 
 
@@ -5551,7 +5628,7 @@ def _retrieval_ingress(api):
     "derived_artifact_auth_api", ["encrypted-raft", "encrypted-quepaxa"], indirect=True
 )
 def test_shuffle_join_rechecks_right_row_grants(
-    derived_artifact_auth_api: AuthApi, inference_reranker_server
+    derived_artifact_auth_api: AuthApi, inference_reranker_server, request
 ):
     api = derived_artifact_auth_api
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
@@ -5681,19 +5758,14 @@ def test_shuffle_join_rechecks_right_row_grants(
         assert ranked["profile"]["reranker"]["documents_reranked"] > 0
         assert ranked["hits"]["hits"][0]["_source"]["body"] == "shipment"
 
-    def withheld(response, statuses):
-        assert response.status_code in statuses, response.status_code
-        for marker in (
-            '"hits"',
-            '"profile"',
-            '"responses"',
-            '"worker_attempts"',
-            '"rows_matched"',
-            "shipment",
-        ):
-            assert marker not in response.text
-        for customer in customers.values():
-            assert customer["title"] not in response.text
+    private = (
+        '"worker_attempts"',
+        '"rows_matched"',
+        '"join_customers.tier"',
+        "shipment",
+        *orders,
+        *(customer["title"] for customer in customers.values()),
+    )
 
     def deny_during_reply(change, statuses):
         changed = threading.Event()
@@ -5709,7 +5781,8 @@ def test_shuffle_join_rechecks_right_row_grants(
         finally:
             server.before_reply = None
         assert changed.is_set(), blocked.status_code
-        withheld(blocked, statuses)
+        _assert_query_withheld(blocked, private, statuses)
+        return blocked
 
     def replace_and_restore():
         ingress.put(policy, {"term": {"tier": "silver"}})
@@ -5717,7 +5790,7 @@ def test_shuffle_join_rechecks_right_row_grants(
 
     ingress.put(policy, {"term": {"tier": "gold"}})
     check_buffered("gold")
-    deny_during_reply(replace_and_restore, (403,))
+    replaced = deny_during_reply(replace_and_restore, (403,))
 
     def check_isolation(tier):
         check_buffered(tier)
@@ -5732,19 +5805,22 @@ def test_shuffle_join_rechecks_right_row_grants(
     # Keep the reader's grants and right-hand filter unchanged. Withdrawing
     # only the credential must also withhold the already-buffered first line.
     _as(ingress, "admin", AUTH_BOOTSTRAP_PASSWORD)
-    deny_during_reply(
+    withdrawn = deny_during_reply(
         lambda: ingress.delete(f"{credentials}/{token['key_id']}"), (401, 403)
     )
     before = server.requests_received
-    withheld(buffered(), (401,))
+    retry = buffered()
+    _assert_query_withheld(retry, private, (401,))
     assert server.requests_received == before
     check("join_reader", "silver")
     _as(ingress, "admin", AUTH_BOOTSTRAP_PASSWORD)
     ingress.delete(policy)
     check("join_reader")
+    _record_revocation(request, "shuffle-regrant", replaced)
+    _record_revocation(request, "shuffle-key", withdrawn, retry)
 
 
-def _exercise_retrieval_revocation(api, regrant, ranked, generator):
+def _exercise_retrieval_revocation(api, regrant, ranked, generator, request):
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     api.create_table("answers", {"num_shards": 1})
     marker = "restricted nebula"
@@ -5907,20 +5983,17 @@ def _exercise_retrieval_revocation(api, regrant, ranked, generator):
             timeout=30,
         )
 
+    hit_id = hits[0]["_id"] if ranked else "doc:a"
+    private = (answer, marker, "doc:a", document["body"], hit_id)
+
     def check_blocked(response, stream, *, deleted_key=False):
-        content = response.text
-        assert answer not in content
         if stream:
-            assert response.status_code == 200
-            assert response.headers["Content-Type"].startswith("text/event-stream")
-            assert "event: hit" in content and "event: error" in content
-            assert '"Forbidden"' in content
-            assert "event: generation" not in content and "event: done" not in content
+            _assert_revoked_stream(response, [hit_id])
+            assert answer not in response.text
         else:
-            assert response.status_code in ((401, 403) if deleted_key else (403,))
-            assert marker not in content
-            if ranked:
-                assert hits[0]["_id"] not in content
+            _assert_query_withheld(
+                response, private, (401, 403) if deleted_key else (403,)
+            )
 
     accepted = run()
     assert accepted.status_code == 200, (accepted.text, generator.errors)
@@ -5941,8 +6014,7 @@ def _exercise_retrieval_revocation(api, regrant, ranked, generator):
                     "/tables/answers/query",
                     json={k: v for k, v in query.items() if k != "table"},
                 )
-                assert forbidden.status_code == 403, forbidden.text
-                assert hits[0]["_id"] not in forbidden.text
+                _assert_query_withheld(forbidden, private)
             finally:
                 _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
 
@@ -5961,6 +6033,7 @@ def _exercise_retrieval_revocation(api, regrant, ranked, generator):
     fresh = run()
     assert fresh.status_code == 200, (fresh.text, generator.errors)
     assert fresh.json()["generation"] == answer
+    _record_revocation(request, "generation", denied, events)
 
     # Keep the owner's grants unchanged. Withdrawing just the credential
     # after model dispatch must also stop delivery, even after an SSE hit.
@@ -5981,12 +6054,13 @@ def _exercise_retrieval_revocation(api, regrant, ranked, generator):
             with run(stream, bearer=bearer) as blocked:
                 check_blocked(blocked, stream, deleted_key=True)
                 assert dispatched == [True] and not generator.errors, generator.errors
-            retry = run(stream, bearer=bearer)
-            assert retry.status_code == 401, retry.text
-            assert answer not in retry.text and marker not in retry.text
+            with run(stream, bearer=bearer) as retry:
+                _assert_query_withheld(retry, private, (401,))
             assert dispatched == [True]
             generator.reply = reply
             assert run().json()["generation"] == answer
+            step = "generation-stream-key" if stream else "generation-key"
+            _record_revocation(request, step, blocked, retry)
 
     else:
         # The inherited key stays valid, but the replaced grant cannot
@@ -5994,13 +6068,16 @@ def _exercise_retrieval_revocation(api, regrant, ranked, generator):
         token = api.post(keys, {"name": "generation-regrant"})
         bearer = {"Authorization": f"Bearer {token['encoded']}"}
         revoke.set()
+        replaced = []
         for stream in (False, True):
             removed.clear()
             with run(stream, bearer=bearer) as changed:
                 check_blocked(changed, stream)
                 assert removed.is_set() and not generator.errors
+                replaced.append(changed)
         revoke.clear()
         assert run(bearer=bearer).json()["generation"] == answer
+        _record_revocation(request, "generation-regrant", *replaced)
 
         if ranked:
             # The bearer predates role membership. Keep the key and both
@@ -6022,7 +6099,7 @@ def _exercise_retrieval_revocation(api, regrant, ranked, generator):
             def restrict_role():
                 api.put(policy, {"term": {"title": "different"}})
 
-            def check_change(restrict, restore, stream):
+            def check_change(step, restrict, restore, stream):
                 restrictions = []
 
                 def restrict_source(payload):
@@ -6039,8 +6116,8 @@ def _exercise_retrieval_revocation(api, regrant, ranked, generator):
                     return result
 
                 generator.reply = restrict_source
-                with run(stream, bearer=bearer) as changed:
-                    check_blocked(changed, stream)
+                with run(stream, bearer=bearer) as restricted:
+                    check_blocked(restricted, stream)
                 assert restrictions == [True] and not generator.errors, generator.errors
                 assert api.get(roles) == [role]
                 assert api.get(f"{owner}/row-filters") == []
@@ -6073,12 +6150,17 @@ def _exercise_retrieval_revocation(api, regrant, ranked, generator):
                 assert restrictions == [True] and not generator.errors, generator.errors
                 generator.reply = reply
                 assert run(bearer=bearer).json()["generation"] == answer
+                _record_revocation(
+                    request, step + ("-stream" if stream else ""), restricted, changed
+                )
 
             join_role()
             assert api.get(roles) == [role]
             assert run(bearer=bearer).json()["generation"] == answer
             for stream in (False, True):
-                check_change(restrict_role, lambda: api.delete(policy), stream)
+                check_change(
+                    "role-filter", restrict_role, lambda: api.delete(policy), stream
+                )
 
             # Now keep the role filter fixed. Membership alone changes while
             # a response is pending, including a join/leave in one model call.
@@ -6086,7 +6168,7 @@ def _exercise_retrieval_revocation(api, regrant, ranked, generator):
             leave_role()
             assert run(bearer=bearer).json()["generation"] == answer
             for stream in (False, True):
-                check_change(join_role, leave_role, stream)
+                check_change("membership", join_role, leave_role, stream)
                 assert api.get(roles) == []
 
 
@@ -6097,6 +6179,7 @@ def _exercise_retrieval_revocation(api, regrant, ranked, generator):
     indirect=True,
 )
 def test_retrieval_rechecks_grant_before_retry_and_fallback(
+    request,
     derived_artifact_auth_api,
     echo_generator,  # noqa: F811 - imported pytest fixture
 ):
@@ -6207,8 +6290,10 @@ def test_retrieval_rechecks_grant_before_retry_and_fallback(
                 denied = run(attempts)
                 assert not regrant.is_set()
                 assert calls == [("primary", True)], (denied.status_code, calls)
-                assert denied.status_code == 403, denied.text
-                assert marker not in denied.text and answer not in denied.text
+                private = (marker, answer, "doc:a")
+                _assert_query_withheld(denied, private)
+                step = "retry" if attempts > 1 else "fallback"
+                _record_revocation(request, f"{step}-regrant", denied)
 
                 # Withdraw only the API key after the first prompt. The owner
                 # retains read access, including permission to start a new chain.
@@ -6218,11 +6303,12 @@ def test_retrieval_rechecks_grant_before_retry_and_fallback(
                 denied = run(attempts, bearer=bearer)
                 assert not withdraw.is_set()
                 assert calls == [("primary", True)], (denied.status_code, calls)
-                assert denied.status_code in (401, 403)
-                assert marker not in denied.text and answer not in denied.text
-                assert run(attempts, bearer=bearer).status_code == 401
+                _assert_query_withheld(denied, private, (401, 403))
+                retry = run(attempts, bearer=bearer)
+                _assert_query_withheld(retry, private, (401,))
                 assert calls == []
                 assert run(attempts).json()["generation"] == answer
+                _record_revocation(request, f"{step}-key", denied, retry)
         finally:
             server.shutdown()
             thread.join(timeout=5)

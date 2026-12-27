@@ -28,7 +28,9 @@ from test_context_sources import echo_generator as _echo_generator
 from test_context_sources_auth import (
     AUTH_BOOTSTRAP_PASSWORD,
     _as,
+    _assert_query_withheld,
     _create_user,
+    _record_revocation,
     _retrieval_ingress,
     derived_artifact_auth_api as _derived_artifact_auth_api,
 )
@@ -44,9 +46,9 @@ derived_artifact_auth_api = _derived_artifact_auth_api
     indirect=True,
 )
 def test_query_builder_revocation_across_tool_turns(
-    derived_artifact_auth_api, echo_generator
+    derived_artifact_auth_api, echo_generator, request
 ):
-    _exercise_query_builder(derived_artifact_auth_api, echo_generator)
+    _exercise_query_builder(derived_artifact_auth_api, echo_generator, request)
 
 
 @pytest.mark.e2e_resource("antfly_process")
@@ -54,11 +56,14 @@ def test_query_builder_revocation_across_tool_turns(
     "derived_artifact_auth_api", ["encrypted-quepaxa"], indirect=True
 )
 def test_query_builder_coordinated_revocation(
-    derived_artifact_auth_api, echo_generator, tmp_path
+    derived_artifact_auth_api, echo_generator, tmp_path, request
 ):
     """Withdraw each listener's own grant with a reviewed coordinator plan."""
     _exercise_query_builder(
-        derived_artifact_auth_api, echo_generator, plan=tmp_path / "table-plan.json"
+        derived_artifact_auth_api,
+        echo_generator,
+        request,
+        plan=tmp_path / "table-plan.json",
     )
 
 
@@ -88,7 +93,7 @@ def _run_policy(origins, reader, table, *args):
     return report
 
 
-def _exercise_query_builder(api, echo_generator, *, plan=None):
+def _exercise_query_builder(api, echo_generator, request, *, plan=None):
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     table = "restricted_plans"
     reader = "plan_reader"
@@ -201,6 +206,7 @@ def _exercise_query_builder(api, echo_generator, *, plan=None):
         assert marker in json.dumps(result.json()["query_request"])
 
     turns = ["describe_table", "submit_query"]
+    private = (marker, table, "query_request")
     for listener in listeners:
         check_allowed(listener)
     for count, turn in enumerate(turns, start=1):
@@ -210,20 +216,18 @@ def _exercise_query_builder(api, echo_generator, *, plan=None):
             plan.write_text(json.dumps(reviewed))
         revoke_on = turn
         denied = run(listeners[count - 1] if plan is not None else api)
-        assert denied.status_code == 403, denied.text
+        _assert_query_withheld(denied, private)
         assert calls == turns[:count]
-        assert marker not in denied.text and table not in denied.text
-        assert "query_request" not in denied.text
         revoke_on = None
+        retries = []
         if plan is not None:
             # Independently exercise actual requests before regranting any
             # listener. A denial must precede dispatch to the model.
             for listener in listeners:
                 retry = run(listener)
-                assert retry.status_code == 403, retry.text
+                _assert_query_withheld(retry, private)
                 assert calls == []
-                assert marker not in retry.text and table not in retry.text
-                assert "query_request" not in retry.text
+                retries.append(retry)
             for listener in listeners:
                 listener.post(
                     permissions,
@@ -231,6 +235,7 @@ def _exercise_query_builder(api, echo_generator, *, plan=None):
                 )
         for listener in listeners:
             check_allowed(listener)
+        _record_revocation(request, turn, denied, *retries)
 
     if plan is not None:
         return
@@ -243,13 +248,12 @@ def _exercise_query_builder(api, echo_generator, *, plan=None):
         check_allowed()
         revoke_on = turn
         denied = run()
-        assert denied.status_code in (401, 403), denied.text
+        _assert_query_withheld(denied, private, (401, 403))
         assert calls == turns[:count]
-        assert marker not in denied.text and table not in denied.text
-        assert "query_request" not in denied.text
         revoke_on = None
         retry = run()
-        assert retry.status_code == 401, retry.text
+        _assert_query_withheld(retry, private, (401,))
         assert calls == []
         credential = None
         check_allowed()
+        _record_revocation(request, f"{turn}-key", denied, retry)
