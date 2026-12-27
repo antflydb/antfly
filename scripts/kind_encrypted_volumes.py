@@ -510,9 +510,10 @@ class VolumeDrill(DataDrill):
         return report
 
 
-def drill(kubeconfig, cluster, image, *, shards=1):
+def drill(kubeconfig, cluster, image, *, shards=1, expected_binary=None):
     """Replace all six synthetic PVCs from authenticated offline archives."""
     scenario = VolumeDrill(kubeconfig, cluster, image)
+    scenario.binary = expected_binary
     scenario.shards = shards
     return scenario.execute()
 

@@ -662,9 +662,10 @@ class DataDrill(Drill):
         }
 
 
-def drill(kubeconfig, cluster, image, *, shards=1):
+def drill(kubeconfig, cluster, image, *, shards=1, expected_binary=None):
     """Rotate encrypted QuePaxa shards on three Kubernetes nodes."""
     scenario = DataDrill(kubeconfig, cluster, image)
+    scenario.binary = expected_binary
     scenario.shards = shards
     return scenario.execute()
 

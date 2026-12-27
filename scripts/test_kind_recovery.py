@@ -388,6 +388,7 @@ def test_cold_launch_mounts_only_replacement_key(monkeypatch):
     from kind_encrypted_voters import Drill
 
     drill = Drill("unused", "fixture", "fixture")
+    drill.binary = "a" * 64
     pods = []
     monkeypatch.setattr(
         drill, "create", lambda kind, name, **kw: pods.append(kw["spec"])
@@ -405,12 +406,69 @@ def test_cold_launch_mounts_only_replacement_key(monkeypatch):
     assert interrupted["initContainers"][0]["command"][-1].endswith(
         "inventory-ready\nexit 77"
     )
-    assert resumed["initContainers"][0]["command"][-1] == "resume"
+    assert resumed["initContainers"][0]["command"][-1].endswith("\nresume")
     assert "initContainers" not in cold
     assert [v["secret"]["secretName"] for v in cold["volumes"] if "secret" in v] == [
         "voter-4-2"
     ]
     assert cold["volumes"][0]["persistentVolumeClaim"]["claimName"] == "voter-4"
+
+
+@pytest.mark.parametrize(
+    "step,code", [("prepare-rotation", 77), ("interrupt-rotation", 78), ("rotate", 0)]
+)
+def test_kind_rotation_checks_each_init_binary_before_storage(
+    monkeypatch, tmp_path, step, code
+):
+    import shutil
+    import kind_encrypted_voters as voters
+
+    drill = voters.Drill("unused", "fixture", "fixture")
+    cli = tmp_path / "fixture cli"
+    cli.write_text("candidate")
+    monkeypatch.setattr(voters, "CLI", str(cli))
+    monkeypatch.setattr(drill, "rotation", lambda node: ("echo invoked > marker",) * 3)
+    with pytest.raises(ValueError, match="SHA-256"):
+        drill.voter_pod(1, 2, rotation_step=step)
+    drill.binary = hashlib.sha256(cli.read_bytes()).hexdigest()
+    pod = drill.voter_pod(1, 2, rotation_step=step)
+    command = pod["spec"]["initContainers"][0]["command"]
+    if not shutil.which("sha256sum"):  # macOS without GNU coreutils
+        command[-1] = 'sha256sum() { shasum -a 256 "$@"; }\n' + command[-1]
+
+    def run():
+        return subprocess.run(command, cwd=tmp_path, capture_output=True).returncode
+
+    marker = tmp_path / "marker"
+    cli.write_text("different build under the same tag")
+    assert run() == 44
+    assert not marker.exists()
+    cli.unlink()
+    assert run() == 44
+    assert not marker.exists()
+    cli.write_text("candidate")
+    assert run() == code
+    assert marker.read_text() == "invoked\n"
+
+
+def test_kind_lite_checks_the_candidate_before_export(monkeypatch):
+    from types import SimpleNamespace
+    import kind_encrypted_recovery as lite
+
+    def kubectl(command, **options):
+        if "exec" in command:
+            assert command[-4:] == [
+                "exporter",
+                "--",
+                "sha256sum",
+                "/usr/local/bin/antfly",
+            ]
+            return SimpleNamespace(stdout="a" * 64 + "  /usr/local/bin/antfly")
+        return SimpleNamespace(stdout="")
+
+    monkeypatch.setattr(lite.subprocess, "run", kubectl)
+    with pytest.raises(RuntimeError, match="binary changed"):
+        lite.drill("unused", "fixture", "fixture", expected_binary="b" * 64)
 
 
 def test_data_rotation_binds_session_store_to_each_replica(monkeypatch):
@@ -879,6 +937,7 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
     import kind_encrypted_voters as voters
 
     drill = voters.Drill("unused", "fixture", "fixture")
+    drill.binary = "a" * 64
     drill.claims = {3: "claim"}
     from recovery.kind_rotation import Rotation
 
@@ -1558,14 +1617,29 @@ def test_kind_drill_cannot_relabel_a_previous_run(monkeypatch, capsys):
     from recovery import kind
 
     monkeypatch.setattr(kind.subprocess, "run", lambda *args, **kwargs: None)
+    binary = lite_report()["binary_sha256"]
     monkeypatch.setattr(
-        "sys.argv", ["drill", "--cluster", "restore-fixture", "--image", "fixture"]
+        "sys.argv",
+        [
+            "drill",
+            "--cluster",
+            "restore-fixture",
+            "--image",
+            "fixture",
+            "--binary-sha256",
+            binary,
+        ],
     )
-    kind.main(lambda *args: lite_report())
+
+    def drill(*args, expected_binary):
+        assert expected_binary == binary
+        return lite_report()
+
+    kind.main(drill)
     result = json.loads(capsys.readouterr().out)
     assert result["cluster"] == "restore-fixture" and result["environment"] == "kind"
     with pytest.raises(ValueError, match="relabel"):
-        kind.main(lambda *args: dict(result, cluster="old"))
+        kind.main(lambda *args, **kwargs: dict(result, cluster="old"))
     assert not capsys.readouterr().out
 
 

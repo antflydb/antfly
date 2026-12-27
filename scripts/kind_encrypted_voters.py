@@ -32,8 +32,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from recovery.kind import (
+    binary_digest,
     control_digest,
     main,
+    pinned_rotation_script,
     rotation_evidence,
     rotation_receipt_digest,
     rotation_scripts,
@@ -287,7 +289,11 @@ class Drill:
                 {
                     **container,
                     "name": rotation_step,
-                    "command": ["sh", "-c", script],
+                    "command": [
+                        "sh",
+                        "-c",
+                        pinned_rotation_script(CLI, self.binary, script),
+                    ],
                     "volumeMounts": mounts
                     + [{"name": "old", "mountPath": "/old", "readOnly": True}],
                 }
@@ -325,7 +331,7 @@ class Drill:
         ).split()[0]
         if self.binary is not None and digest != self.binary:
             raise RuntimeError(f"binary changed on {name}")
-        self.binary = digest
+        self.binary = binary_digest(digest)
         forward = subprocess.Popen(
             self.kube
             + ["port-forward", f"pod/{name}", ":9011", "--address", "127.0.0.1"],
@@ -614,9 +620,11 @@ class Drill:
                 )
 
 
-def drill(kubeconfig, cluster, image):
+def drill(kubeconfig, cluster, image, *, expected_binary=None):
     """Rotate wrapping keys on three separate QuePaxa catalog voters in local kind."""
-    return Drill(kubeconfig, cluster, image).execute()
+    scenario = Drill(kubeconfig, cluster, image)
+    scenario.binary = expected_binary
+    return scenario.execute()
 
 
 if __name__ == "__main__":

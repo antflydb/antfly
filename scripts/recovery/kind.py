@@ -372,6 +372,19 @@ def binary_digest(value):
     return value
 
 
+def pinned_rotation_script(cli, binary, script):
+    """Check the CLI in each init container before it can touch a store."""
+    # A preloaded image tag can resolve to different builds on different
+    # nodes. Some init pods deliberately exit before a voter ever starts.
+    return "\n".join(
+        [
+            f"observed=$(sha256sum {shlex.quote(cli)}) || exit 44",
+            'test "${observed%% *}" = ' + binary_digest(binary) + " || exit 44",
+            script,
+        ]
+    )
+
+
 def _count(row, field, expected):
     if type(row.get(field)) is not int or row[field] != expected:
         raise ValueError(f"unexpected kind {field}")
@@ -639,7 +652,13 @@ def main(drill, *, data=False):
             )
         started = audit_timestamp()
         options = {"shards": args.shards} if data else {}
-        report = drill(config, args.cluster, args.image, **options)
+        report = drill(
+            config,
+            args.cluster,
+            args.image,
+            expected_binary=args.binary_sha256,
+            **options,
+        )
         qualify_report(report, args.binary_sha256, **options)
         if report.keys() & _RUN_FIELDS:
             raise ValueError("cannot relabel a previous kind drill")
