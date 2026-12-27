@@ -835,7 +835,8 @@ test "retained read client search cohort intersects native primary pins after co
         try std.testing.expectEqualSlices(u8, delivery, receiver_bytes);
         var decoded = try ordered.decode(a, idle_target, delivery);
         defer decoded.deinit(a);
-        try std.testing.expect(decoded.rows == null and decoded.committed_participant);
+        try std.testing.expect(decoded.rows == null);
+        try std.testing.expectEqualSlices(u8, &peer.sample.logical, &decoded.participant_commit.?);
         for (0..2) |_| try ordered.apply(a, &right, idle_target, .{ .term = 6, .index = 113 }, delivery, false);
         // A foreground collector read the prepared follower and the durable
         // coordinator. Recovery applied the delivery before the collector
@@ -942,7 +943,7 @@ test "retained read client search cohort intersects native primary pins after co
     defer a.free(notice);
     var decoded_abort = try ordered.decode(a, idle_target, notice);
     defer decoded_abort.deinit(a);
-    try std.testing.expect(decoded_abort.rows == null and !decoded_abort.committed_participant);
+    try std.testing.expect(decoded_abort.rows == null and decoded_abort.participant_commit == null);
     for (0..2) |_| try ordered.apply(a, &right, idle_target, .{ .term = 8, .index = 119 }, notice, false);
     try std.testing.expectEqual(tx.TxnStatus.aborted, try follower.getTransactionStatus(aborted_id));
     // Discard the reducer as if its coordinator died after delivery but

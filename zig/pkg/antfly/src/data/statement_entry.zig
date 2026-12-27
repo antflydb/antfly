@@ -778,7 +778,9 @@ pub const Owned = struct {
     backup_body: ?[]u8 = null,
     participant_body: ?[]u8 = null,
     operation_tag: []const u8 = "statement",
-    committed_participant: bool = false,
+    // The validated decision is also the lower bound to request from
+    // other ranges. Never reconstruct it from the local receipt or clock.
+    participant_commit: ?[16]u8 = null,
     closes_frontier: bool = false,
 
     coordinator_event: if (trace_enabled) ?CoordinatorEvent else void = if (trace_enabled) null else {},
@@ -1476,7 +1478,7 @@ fn decodePayload(a: std.mem.Allocator, target: Target, wire: Wire, action: ?visi
             .rows = null,
             .participant_body = try a.dupe(u8, body),
             .operation_tag = @tagName(phase.value.operation),
-            .committed_participant = phase.value.operation == .decision and phase.value.operation.decision.commit != null,
+            .participant_commit = if (phase.value.operation == .decision) phase.value.operation.decision.commit else null,
             .coordinator_event = if (Owned.trace_enabled) phase.value.coordinatorEvent(target.fence.route.group_id) else {},
         };
     }

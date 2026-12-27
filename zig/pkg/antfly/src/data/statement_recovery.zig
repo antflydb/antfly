@@ -33,34 +33,73 @@ pub const HintAdmission = struct {
     gate: std.atomic.Mutex = .unlocked,
     keys: [64]Key = undefined,
     active: std.atomic.Value(u64) = .init(0),
+    followers: std.atomic.Value(u8) = .init(0),
 
-    fn reserve(self: *@This(), key: Key, lane: u64, capacity: u32) !u64 {
+    fn reserve(self: *@This(), key: Key, lane: u64, capacity: u32, used_slots: ?*u8) !u64 {
         @import("antfly_platform").sync.lockYielding(&self.gate);
         defer self.gate.unlock();
         const used = self.active.load(.acquire);
         const free = lane & ~used;
+        // Sample the same pre-reservation mask used to decide admission.
+        // Release is lock-free, so a second load could describe a later state.
+        const in_use = @popCount(used & lane) + if (lane == recovery_mask)
+            @as(u8, 0)
+        else
+            self.followers.load(.acquire);
+        if (used_slots) |count| count.* = in_use;
         // A duplicate is already represented. It must not stop the
         // durable scan ahead of unrelated work, even at full capacity.
         var occupied = used;
         while (occupied != 0) : (occupied &= occupied - 1) {
             if (std.meta.eql(self.keys[@ctz(occupied)], key)) return error.TimelineHintActive;
         }
-        if (free == 0 or @popCount(used & lane) >= capacity) return error.ResourceBudgetExceeded;
+        if (free == 0 or in_use >= capacity) return error.ResourceBudgetExceeded;
         const slot = free & (0 -% free);
         self.keys[@ctz(slot)] = key;
         _ = self.active.fetchOr(slot, .release);
         return slot;
     }
 
+    pub fn retirementCapacity(workers: u32) u8 {
+        return @intCast(@min(workers / 2, @popCount(~recovery_mask)));
+    }
+
+    // Count follower work against the same maintenance budget as its
+    // parent. Never queue waiting for a child slot. The parent can make
+    // progress alone, and resolution has independent admission.
+    pub fn borrowFollowers(self: *@This(), workers: u32, requested: usize) u8 {
+        @import("antfly_platform").sync.lockYielding(&self.gate);
+        defer self.gate.unlock();
+        const parents = @popCount(self.active.load(.acquire) & ~recovery_mask);
+        const used = self.followers.load(.acquire);
+        const capacity = retirementCapacity(workers);
+        // Leave at least half of this allowance for independent decisions.
+        const count: u8 = @intCast(@min(requested, capacity / 2 -| used, capacity -| parents -| used));
+        if (count < 2) return 0;
+        _ = self.followers.fetchAdd(count, .acq_rel);
+        return count;
+    }
+
+    pub fn returnFollowers(self: *@This(), count: u8) void {
+        const used = self.followers.fetchSub(count, .release);
+        // A partial dispatch returns its unused tail before joining the
+        // submitted prefix. Either part can consist of a single follower.
+        std.debug.assert(count != 0 and used >= count);
+    }
+
+    pub fn reserveRetirement(self: *@This(), key: Key, workers: u32, used_slots: ?*u8) !u64 {
+        return self.reserve(key, ~recovery_mask, retirementCapacity(workers), used_slots);
+    }
+
     pub fn retirement(self: *@This(), key: Key, workers: u32) !u64 {
-        return self.reserve(key, ~recovery_mask, workers / 2) catch |err| switch (err) {
+        return self.reserveRetirement(key, workers, null) catch |err| switch (err) {
             error.TimelineHintActive => error.ResourceBudgetExceeded,
             else => err,
         };
     }
 
     pub fn recovery(self: *@This(), key: Key) !u64 {
-        return self.reserve(key, recovery_mask, recovery_capacity);
+        return self.reserve(key, recovery_mask, recovery_capacity, null);
     }
 
     pub fn release(self: *@This(), slot: u64) void {
@@ -68,6 +107,58 @@ pub const HintAdmission = struct {
         std.debug.assert(@popCount(slot) == 1 and prior & slot != 0);
     }
 };
+
+test "retained read client search cohort distinguishes duplicate retirement from capacity at admission" {
+    var slots: HintAdmission = .{};
+    const first: HintAdmission.Key = .{ .coordinator = 7, .id = @splat(0) };
+    const second: HintAdmission.Key = .{ .coordinator = 8, .id = first.id };
+    var used: u8 = 99;
+    const resolving = try slots.recovery(first);
+    defer slots.release(resolving);
+    try std.testing.expectError(error.TimelineHintActive, slots.reserveRetirement(first, 2, &used));
+    try std.testing.expectEqual(0, used);
+    const retiring = try slots.reserveRetirement(second, 2, &used);
+    defer slots.release(retiring);
+    try std.testing.expectEqual(0, used);
+    try std.testing.expectError(error.TimelineHintActive, slots.reserveRetirement(second, 2, &used));
+    try std.testing.expectEqual(1, used);
+    try std.testing.expectError(error.ResourceBudgetExceeded, slots.reserveRetirement(.{ .coordinator = 9, .id = first.id }, 2, &used));
+    try std.testing.expectEqual(HintAdmission.retirementCapacity(2), used);
+    try std.testing.expectEqual(@as(u8, @popCount(~HintAdmission.recovery_mask)), HintAdmission.retirementCapacity(std.math.maxInt(u32)));
+}
+
+test "retained read client search cohort charges retirement followers without consuming resolution" {
+    var slots: HintAdmission = .{};
+    const key: HintAdmission.Key = .{ .coordinator = 7, .id = @splat(0) };
+    const parent = try slots.retirement(key, 12);
+    defer slots.release(parent);
+    try std.testing.expectEqual(0, slots.borrowFollowers(12, 1));
+    const group = slots.borrowFollowers(12, 8);
+    try std.testing.expectEqual(3, group);
+    try std.testing.expectEqual(0, slots.borrowFollowers(12, 2));
+    var used: u8 = 0;
+    const other = try slots.reserveRetirement(.{ .coordinator = 8, .id = key.id }, 12, &used);
+    defer slots.release(other);
+    try std.testing.expectEqual(4, used);
+    const third = try slots.retirement(.{ .coordinator = 9, .id = key.id }, 12);
+    defer slots.release(third);
+    const next: HintAdmission.Key = .{ .coordinator = 10, .id = key.id };
+    try std.testing.expectError(error.ResourceBudgetExceeded, slots.retirement(next, 12));
+    const resolution = try slots.recovery(next);
+    slots.release(resolution);
+    // A rejected tail frees a slot for an independent decision even
+    // while two accepted deliveries are outstanding.
+    slots.returnFollowers(1);
+    const fourth = try slots.reserveRetirement(next, 12, &used);
+    defer slots.release(fourth);
+    try std.testing.expectEqual(5, used);
+    try std.testing.expectEqual(0, slots.borrowFollowers(12, 8));
+    slots.returnFollowers(group - 1);
+    const pair = slots.borrowFollowers(12, 8);
+    try std.testing.expectEqual(2, pair);
+    slots.returnFollowers(pair);
+    try std.testing.expectEqual(0, slots.followers.load(.acquire));
+}
 
 test "retained read client search cohort bounds recovery fanout independently of hint hash" {
     var slots: HintAdmission = .{};

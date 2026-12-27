@@ -85,16 +85,220 @@ fn indexRootEpoch(selection: u64) !u64 {
 // an existing prefix and transport errors keep their original semantics.
 fn initialPublishedPrefixError(err: anyerror) anyerror {
     return switch (err) {
-        error.NotLeader, error.UnknownGroup, error.GroupLeaderUnavailable, error.LeaderUnavailable => error.ReadUnavailable,
+        error.NotLeader, error.UnknownGroup, error.GroupLeaderUnavailable, error.LeaderUnavailable => error.PublishedOwnerDisplaced,
         else => err,
     };
 }
 
 test "retained read client search cohort distinguishes initial prefix loss from an ambiguous pin" {
     inline for (.{ error.NotLeader, error.UnknownGroup, error.GroupLeaderUnavailable, error.LeaderUnavailable }) |err|
-        try std.testing.expectEqual(error.ReadUnavailable, initialPublishedPrefixError(err));
+        try std.testing.expectEqual(error.PublishedOwnerDisplaced, initialPublishedPrefixError(err));
     inline for (.{ error.RetainedReadRestartRequired, error.ConnectionResetByPeer, error.SqlRelationOwnerChanged, error.DeadlineExceeded, error.Canceled }) |err|
         try std.testing.expectEqual(err, initialPublishedPrefixError(err));
+}
+
+// A storage apply can complete between observing the published prefix
+// and pinning the native reader. Recheck the independently maintained
+// cursor once, with the original authority. Never wait for consensus or
+// infer authority from storage alone. A retained QuePaxa prefix is exact.
+fn coveringPublishedPrefix(
+    barrier: read_gate.ReadSafetyBarrier,
+    group: u64,
+    prior: read_gate.ReadSafetyBarrier.FrozenProof,
+    required: u64,
+) !read_gate.ReadSafetyBarrier.FrozenProof {
+    if (required <= prior.applied_index) return prior;
+    if (prior.quepaxa != null or prior.native != null) return error.ReadUnavailable;
+    // A new Raft observation can extend only a proof from this same mount.
+    // A serialized proof omits that local identity even in the same term.
+    if ((prior.local_mount orelse 0) == 0) return error.NotLeader;
+    const refresh = barrier.vtable.published_prefix orelse return error.ReadUnavailable;
+    const observed = refresh(barrier.ptr, group, prior) catch |err| switch (err) {
+        error.PublishedPrefixBusy => return error.ReadUnavailable,
+        else => return err,
+    };
+    try prior.validateRetained(observed);
+    if (observed.applied_index < required) return error.ReadUnavailable;
+    return observed;
+}
+
+test "retained read client search cohort bounds completed prefix refresh to one Raft mount" {
+    const Barrier = read_gate.ReadSafetyBarrier;
+    const Probe = struct {
+        initial: Barrier.FrozenProof,
+        latest: Barrier.FrozenProof,
+        calls: usize = 0,
+        busy: bool = false,
+        fn observe(raw: *anyopaque, group: u64, prior: ?Barrier.FrozenProof) !Barrier.FrozenProof {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (group != 17 or prior == null or !std.meta.eql(self.initial, prior.?)) return error.MissingPriorPrefix;
+            self.calls += 1;
+            if (self.busy) return error.PublishedPrefixBusy;
+            return self.latest;
+        }
+    };
+    const before = Barrier.FrozenProof{ .term = 4, .incarnation = 3, .local_mount = 2, .applied_index = 81 };
+    var probe = Probe{ .initial = before, .latest = before };
+    const barrier: Barrier = .{ .ptr = &probe, .vtable = &.{ .wait_read_safe = undefined, .published_prefix = Probe.observe } };
+    try std.testing.expectEqual(before, try coveringPublishedPrefix(barrier, 17, before, 81));
+    try std.testing.expectEqual(@as(usize, 0), probe.calls);
+    try std.testing.expectError(error.ReadUnavailable, coveringPublishedPrefix(barrier, 17, before, 82));
+    try std.testing.expectEqual(@as(usize, 1), probe.calls);
+    probe.latest.applied_index = 83;
+    try std.testing.expectEqual(probe.latest, try coveringPublishedPrefix(barrier, 17, before, 82));
+    try std.testing.expectEqual(@as(usize, 2), probe.calls);
+    probe.latest.term += 1;
+    try std.testing.expectError(error.NotLeader, coveringPublishedPrefix(barrier, 17, before, 82));
+    probe.latest.term = before.term;
+    probe.latest.local_mount = 3;
+    try std.testing.expectError(error.NotLeader, coveringPublishedPrefix(barrier, 17, before, 82));
+    probe.busy = true;
+    try std.testing.expectError(error.ReadUnavailable, coveringPublishedPrefix(barrier, 17, before, 82));
+    var unbound = before;
+    unbound.local_mount = null;
+    try std.testing.expectError(error.NotLeader, coveringPublishedPrefix(barrier, 17, unbound, 82));
+    const exact = Barrier.FrozenProof{ .applied_index = 81, .quepaxa = .{ .incarnation = @splat(1), .configuration = 1, .prefix = @splat(2), .mount_generation = 3 } };
+    try std.testing.expectEqual(exact, try coveringPublishedPrefix(barrier, 17, exact, 81));
+    try std.testing.expectError(error.ReadUnavailable, coveringPublishedPrefix(barrier, 17, exact, 82));
+    try std.testing.expectEqual(@as(usize, 5), probe.calls);
+}
+
+test "retained read client search cohort keeps one pin when its completed prefix advances" {
+    const Source = ProvisionedKernelOwnerSource;
+    const Native = @import("antfly_local_sources").storage_statement_read_fence;
+    const Proof = read_gate.ReadSafetyBarrier.FrozenProof;
+    const Mode = enum { completed, behind, remount };
+    const Probe = struct {
+        const initial = Proof{ .incarnation = 3, .term = 4, .local_mount = 2, .applied_index = 81 };
+        route: metadata_api.CatalogRouteFence,
+        mode: Mode,
+        latest: Proof = initial,
+        pins: usize = 0,
+        checks: usize = 0,
+        releases: usize = 0,
+        fences_closed: usize = 0,
+
+        fn get(raw: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(raw));
+        }
+        fn resolve(raw: *anyopaque, a: std.mem.Allocator, _: []const u8, _: table_catalog.RouteQuery, _: ?u64) !table_catalog.RouteResult {
+            const f = get(raw).route;
+            const groups = try a.alloc(table_catalog.CatalogGroupRoute, 1);
+            groups[0] = f.route;
+            return .{ .found = .{
+                .metadata_group_id = f.metadata_group_id,
+                .metadata_incarnation = f.metadata_incarnation,
+                .catalog_revision = f.catalog_revision,
+                .table_id = f.table_id,
+                .topology_epoch = f.topology_epoch,
+                .statement_timeline = f.statement_timeline,
+                .groups = groups,
+            } };
+        }
+        fn observe(raw: *anyopaque, group: u64, prior: ?Proof) !Proof {
+            const self = get(raw);
+            try std.testing.expectEqual(self.route.route.group_id, group);
+            try std.testing.expectEqual(1, self.pins);
+            // The second call validates the retained reader after the short
+            // fence has closed. It must carry the refreshed proof.
+            try std.testing.expectEqual(self.checks, self.fences_closed);
+            const expected = if (self.checks == 0) initial else self.latest;
+            try std.testing.expectEqual(expected, prior orelse return error.MissingPriorPrefix);
+            self.checks += 1;
+            return self.latest;
+        }
+        fn capture(raw: *anyopaque, _: std.mem.Allocator, _: Native.RankedInput) !Native.RankedRead {
+            const self = get(raw);
+            self.pins += 1;
+            if (self.mode != .behind) self.latest.applied_index = 82;
+            if (self.mode == .remount) self.latest.local_mount = 3;
+            const T = Native.timeline.Time;
+            return .{
+                .ptr = raw,
+                .vtable = &.{ .validate = validate, .field = undefined, .stats = undefined, .search = undefined, .temporal = undefined, .release = release },
+                .read_revision = 6,
+                .target_revision = 6,
+                .schema_version = null,
+                .identity_generation = 9,
+                .range_digest = Native.RankedRead.rangeDigest("", ""),
+                .publication = @splat(1),
+                .sequence_domain = @splat(7),
+                .visibility_window = Native.timeline.Window.init(self.route.statement_timeline.?.lineage, @splat(7), .{ .since = T.tick(3), .upper = T.tick(9) }, 82, 82),
+            };
+        }
+        fn validate(_: *anyopaque) !void {}
+        fn release(raw: *anyopaque) void {
+            get(raw).releases += 1;
+        }
+        fn closeFence(raw: *anyopaque) void {
+            get(raw).fences_closed += 1;
+        }
+    };
+    const a = std.testing.allocator;
+    const realm: [32]u8 = @splat('a');
+    const route: metadata_api.CatalogRouteFence = .{
+        .metadata_group_id = 1,
+        .metadata_incarnation = realm,
+        .catalog_revision = 10,
+        .table_id = 7,
+        .topology_epoch = 7,
+        .statement_timeline = try @import("antfly_local_sources").common_topology_records.TableRecord.StatementTimeline.derive(realm, 7, 3),
+        .route = .{ .group_id = 21, .range_id = 21, .identity_namespace = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } },
+    };
+    for ([_]Mode{ .completed, .behind, .remount }) |mode| {
+        var probe = Probe{ .route = route, .mode = mode };
+        var source = Source.init(a, "unused", .{
+            .ptr = &probe,
+            .vtable = &.{ .admin_snapshot = undefined, .free_admin_snapshot = undefined, .validate_route = Probe.resolve },
+        }, .{ .ptr = &probe, .vtable = &.{ .wait_read_safe = undefined, .published_prefix = Probe.observe } });
+        var entry: Source.Entry = .{
+            .group_id = 21,
+            .table_name = @constCast("docs"),
+            .generation = 7,
+            .identity = .{ .table_id = 7, .shard_id = 21, .range_id = 21 },
+            .schema_json = &.{},
+            .indexes_json = &.{},
+            .restore_bootstrap_json = &.{},
+            .initial_child_bootstrap_json = &.{},
+            .owner = undefined,
+            .resident = true,
+            .active_users = 1,
+        };
+        const result = capture: {
+            const held = try a.create(Source.RetainedStatementFence);
+            held.* = .{
+                .alloc = a,
+                .source = &source,
+                .owner = .{ .source = &source, .entry = &entry },
+                .native = .{ .ptr = &probe, .vtable = &.{ .validate = Probe.validate, .open = undefined, .release = Probe.closeFence, .capture_ranked = Probe.capture } },
+                .route = route,
+                .group = 21,
+                .table = a.dupe(u8, "docs") catch |err| {
+                    a.destroy(held);
+                    return err;
+                },
+                .published = true,
+                .frozen_proof = Probe.initial,
+            };
+            defer Source.RetainedStatementFence.release(held);
+            break :capture Source.RetainedStatementFence.captureRanked(held, a, .{ .table = "docs", .table_id = 7, .schema_version = null, .request = .{} });
+        };
+        if (mode == .completed) {
+            const reader = try result;
+            defer reader.deinit();
+            try std.testing.expectEqual(1, entry.active_users);
+            try std.testing.expectEqual(82, reader.visibility_window.?.applied_position);
+            try reader.validateAdmission(std.math.maxInt(u64), false);
+            try std.testing.expectEqual(2, probe.checks);
+        } else {
+            try std.testing.expectError(if (mode == .behind) error.ReadUnavailable else error.NotLeader, result);
+            try std.testing.expectEqual(1, probe.checks);
+        }
+        try std.testing.expectEqual(1, probe.pins);
+        try std.testing.expectEqual(1, probe.fences_closed);
+        try std.testing.expectEqual(1, probe.releases);
+        try std.testing.expectEqual(0, entry.active_users);
+    }
 }
 
 test "native index owner adapter rejects cancellation deadline and foreign group before acquisition" {
@@ -11629,15 +11833,22 @@ pub const ProvisionedKernelOwnerSource = struct {
     /// Admission may join a cold open. Keep one descriptor-matched lease
     /// for both probes, never across peer I/O or proposal serialization.
     pub fn observeStatement(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, lineage: [16]u8, id: ?[16]u8, deadline: u64) !StatementObservation {
+        return self.observeStatementAtCut(group, table, descriptor, lineage, id, deadline, null);
+    }
+
+    /// A close pass already holds an authoritative table cut. Share its first
+    /// descriptor lookup with owner admission, including the ordinary refresh
+    /// on a stale watermark. Nothing here certifies the eventual proposal.
+    pub fn observeStatementAtCut(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, lineage: [16]u8, id: ?[16]u8, deadline: u64, cut: ?*const table_catalog.AuthoritativeTableRoutingSnapshot) !StatementObservation {
         const controls = ReadControls{ .execution_deadline_ns = deadline, .recovery = .join };
-        var lease = try self.acquireStatementOwner(group, table, descriptor, controls);
+        var lease = try self.acquireStatementOwner(group, table, descriptor, controls, if (cut) |snap| snap.authoritativePoint(self.catalog) else null);
         defer lease.deinit();
         return observeLeasedStatement(&lease, group, table, lineage, id, controls);
     }
 
-    fn acquireStatementOwner(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, controls: ReadControls) !Lease {
+    fn acquireStatementOwner(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, controls: ReadControls, point: ?*const metadata_api.CatalogRoutingSnapshot) !Lease {
         try controls.check();
-        var lease = try self.acquireWithControls(group, table, controls);
+        var lease = try self.acquireWithQueryTrace(group, table, controls, null, null, point);
         errdefer lease.deinit();
         lock(&self.mutex.state);
         defer self.mutex.unlock();
@@ -11648,14 +11859,14 @@ pub const ProvisionedKernelOwnerSource = struct {
     /// A mounted split needs serving residency until its quorum read finishes.
     /// A historical transition pin would block the cold owner's promotion.
     pub fn leaseStatementTransition(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, deadline: u64, cancellation: db_types.CancellationToken) !TransitionLease {
-        return .{ .lease = try self.acquireStatementOwner(group, table, descriptor, .{ .execution_deadline_ns = deadline, .recovery = .join, .cancellation = cancellation }) };
+        return .{ .lease = try self.acquireStatementOwner(group, table, descriptor, .{ .execution_deadline_ns = deadline, .recovery = .join, .cancellation = cancellation }, null) };
     }
 
     /// A cold quorum voter can replay into a historical apply owner.
     /// Join current residency outside the peer mutex. No observation made
     /// here can be used as a quorum proof.
     pub fn warmStatementOwner(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, deadline: u64, cancellation: db_types.CancellationToken) !void {
-        var lease = try self.acquireStatementOwner(group, table, descriptor, .{ .execution_deadline_ns = deadline, .recovery = .join, .cancellation = cancellation });
+        var lease = try self.acquireStatementOwner(group, table, descriptor, .{ .execution_deadline_ns = deadline, .recovery = .join, .cancellation = cancellation }, null);
         lease.deinit();
     }
 
@@ -13618,7 +13829,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         fn captureRanked(ptr: *anyopaque, alloc: std.mem.Allocator, input: @import("antfly_local_sources").storage_statement_read_fence.RankedInput) !RoutedRankedRead.Read {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (input.table_id != self.route.table_id or !std.mem.eql(u8, input.table, self.table)) return error.CatalogGenerationChanged;
-            const authority: RoutedStatementSnapshot.Authority = if (self.published)
+            var authority: RoutedStatementSnapshot.Authority = if (self.published)
                 .{ .published = self.frozen_proof orelse return error.ReadUnavailable }
             else
                 try self.snapshotAuthority();
@@ -13629,9 +13840,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 const window = native.visibility_window orelse return error.CatalogGenerationChanged;
                 const timeline = self.route.statement_timeline orelse return error.CatalogGenerationChanged;
                 if (!std.meta.eql(window.lineage, timeline.lineage)) return error.CatalogGenerationChanged;
-                // Native application can finish before the shared completion
-                // cursor advances. A raw local marker is never sufficient.
-                if (window.applied_position > authority.published.applied_index) return error.ReadUnavailable;
+                authority.published = try coveringPublishedPrefix(self.source.read_safety_barrier, self.group, authority.published, window.applied_position);
             }
             try validateLocal(self);
             var owner = self.owner.cloneRead();

@@ -3739,7 +3739,7 @@ pub const ApplyStore = struct {
                             }
                         } else if (statement_seal != null) return error.TimelineSealed;
                         statement_effect = .{ .term = entry.term, .index = entry.index };
-                        invalidate_projection = invalidate_projection or stamped.committed_participant;
+                        invalidate_projection = invalidate_projection or stamped.participant_commit != null;
                         if (stamped.rows) |rows| {
                             const start = operations.items.len;
                             try appendProjectedRows(alloc, rows.req, &operations);

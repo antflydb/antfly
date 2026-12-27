@@ -1255,6 +1255,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         &[_][]const u8{ "distributed txn acknowledgement windows", "routed statement abort preserves coordinator", "pre-decision group admission releases", "retained read client search cohort ordinary status keeps one deadline" },
         &[_][]const u8{
             "participant resolution separates admission from ambiguous delivery",
+            "hosted participant bulk acknowledgements use typed transport and only definite legacy fallback",
             "api http client transports txn resolve cancellation and visibility reason",
             "distributed txn metadata recovery uses the same decision and deadline on surviving voters",
             "distributed txn propagates one absolute deadline through ambiguous decision recovery",
@@ -1278,6 +1279,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "internal transaction HTTP responses prove not-proposed only before decision",
             "source owner visibility wait bounds descriptor acquisition",
             "retained read client search cohort distinguishes initial prefix loss from an ambiguous pin",
+            "retained read client search cohort bounds completed prefix refresh to one Raft mount",
+            "retained read client search cohort keeps one pin when its completed prefix advances",
         },
     });
     statement_admission.dependOn(&owner_admission.run(b).step);

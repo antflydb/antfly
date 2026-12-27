@@ -72902,9 +72902,16 @@ test "native Raft return cutover atomically replaces placement and survives a sn
         split_route.bounds = ranked.rangeDigest("m", "");
         split_route.quepaxa.?.application = try identity.splitDestination(metadata_group, incarnation, table_id, "docs", reservation, group);
         try std.testing.expect(try store.statementPreparationKey(&txn, metadata_group, incarnation, table_id, split_route) == null);
+        // Exercise route selection from the persisted publication. Receipt
+        // validation belongs to the cutover command that writes this record.
+        const stored_proof = @import("../detached_proof.zig").ConsensusProof{
+            .signature = @splat(1),
+            .public = @splat('A'),
+            .mldsa87 = @splat('B'),
+        };
         const quorum = quepaxa_split_cutover.Quorum{
             .cut = .{ .index = 9, .digest = @splat(7) },
-            .receipts = &.{ .{ .node_id = 1, .signature = @splat(1) }, .{ .node_id = 2, .signature = @splat(2) } },
+            .receipts = &.{ .{ .node_id = 1, .proof = stored_proof }, .{ .node_id = 2, .proof = stored_proof } },
         };
         var publication = quepaxa_split_cutover.Command{
             .scope = .{ .metadata_group = metadata_group, .metadata_incarnation = incarnation, .table_id = table_id, .reservation = reservation, .destination_group = group, .sequence = 0 },

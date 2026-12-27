@@ -5398,22 +5398,23 @@ pub const ApiHttpClient = struct {
         group_id: u64,
         table_name: []const u8,
         body: []const u8,
+        timeout_ms: ?u32,
+        cancellation: ?*const http_common.RequestCancellation,
     ) !EmptyResponse {
-        return try fetchInternalPostEmpty(self, base_uri, group_id, table_name, routes.Routes.txn_acknowledge_suffix, body, null, null);
+        return fetchInternalPostEmpty(self, base_uri, group_id, table_name, routes.Routes.txn_acknowledge_suffix, body, timeout_ms, cancellation);
     }
 
-    pub fn fetchGroupTxnAcknowledgeWithTimeout(self: *ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, body: []const u8, timeout_ms: u32) !EmptyResponse {
-        return fetchInternalPostEmpty(self, base_uri, group_id, table_name, routes.Routes.txn_acknowledge_suffix, body, timeout_ms, null);
-    }
-
-    pub fn fetchGroupTxnAcknowledgeManyWithTimeout(self: *ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, body: []const u8, timeout_ms: u32) !EmptyResponse {
-        return fetchInternalPostEmptyWithCapabilities(self, base_uri, group_id, table_name, routes.Routes.txn_acknowledge_many_suffix, body, timeout_ms, null, true);
-    }
-
-    pub fn fetchGroupTxnAcknowledgeMany(self: *ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, body: []const u8) !EmptyResponse {
-        // This private capability route is absent on v0.2.x. Only a definite
-        // unsupported response enables the worker's idempotent single-ACK path.
-        return fetchInternalPostEmptyWithCapabilities(self, base_uri, group_id, table_name, routes.Routes.txn_acknowledge_many_suffix, body, null, null, true);
+    pub fn fetchGroupTxnAcknowledgeMany(
+        self: *ApiHttpClient,
+        base_uri: []const u8,
+        group_id: u64,
+        table_name: []const u8,
+        body: []const u8,
+        timeout_ms: ?u32,
+        cancellation: ?*const http_common.RequestCancellation,
+    ) !EmptyResponse {
+        // Only a definite capability miss permits the idempotent single-ACK path.
+        return fetchInternalPostEmptyWithCapabilities(self, base_uri, group_id, table_name, routes.Routes.txn_acknowledge_many_suffix, body, timeout_ms, cancellation, true);
     }
 
     pub fn fetchGroupPublicationCapture(self: *ApiHttpClient, base_uri: []const u8, group: u64, table_name: []const u8, request: @import("logical_replication_capture_worker.zig").Capture.Request, timeout_ms: u32, cancellation: ?*const http_common.RequestCancellation) !@import("logical_replication_capture_worker.zig").Receipt {
@@ -7645,7 +7646,7 @@ fn consumerTests() type {
             try std.testing.expectError(error.GroupLeaderUnavailable, client.fetchGroupTxnBegin(base_uri, 7, "docs", "{}"));
             try std.testing.expectError(error.GroupLeaderUnavailable, client.fetchGroupTxnPrepare(base_uri, 7, "docs", "{}"));
             try std.testing.expectError(error.GroupLeaderUnavailable, client.fetchGroupTxnResolve(base_uri, 7, "docs", "{}"));
-            try std.testing.expectError(error.GroupLeaderUnavailable, client.fetchGroupTxnAcknowledge(base_uri, 7, "docs", "{}"));
+            try std.testing.expectError(error.GroupLeaderUnavailable, client.fetchGroupTxnAcknowledge(base_uri, 7, "docs", "{}", null, null));
             try std.testing.expectError(error.GroupLeaderUnavailable, client.fetchGroupTxnStatus(base_uri, 7, "docs", "{}"));
 
             executor.marked_not_proposed = false;
@@ -9398,8 +9399,8 @@ fn consumerTests() type {
                 client.fetchGroupTxnResolveWithControlAndTimeout("http://127.0.0.1:1", 7, "docs", "{}", 137, &cancellation),
             );
             const uri = "http://127.0.0.1:1";
-            try std.testing.expectError(error.DeadlineExceeded, client.fetchGroupTxnAcknowledgeWithTimeout(uri, 7, "docs", "{}", 0));
-            try std.testing.expectError(error.DeadlineExceeded, client.fetchGroupTxnAcknowledgeManyWithTimeout(uri, 7, "docs", "{}", 0));
+            try std.testing.expectError(error.DeadlineExceeded, client.fetchGroupTxnAcknowledge(uri, 7, "docs", "{}", 0, null));
+            try std.testing.expectError(error.DeadlineExceeded, client.fetchGroupTxnAcknowledgeMany(uri, 7, "docs", "{}", 0, null));
             for ([_]struct { status: u16, body: []const u8, unknown: bool = false, failure: anyerror }{
                 .{ .status = 504, .body = "request deadline exceeded", .failure = error.DeadlineExceeded },
                 .{ .status = 504, .body = "transaction outcome unknown", .unknown = true, .failure = error.RaftBatchWriteOutcomeUnknown },
@@ -9418,26 +9419,26 @@ fn consumerTests() type {
                 try std.testing.expectError(case.failure, client.fetchGroupTxnResolveWithControl(uri, 7, "docs", "{}", &cancellation));
                 executor.expected_timeout_ms = 137;
                 executor.expected_suffix = routes.Routes.txn_acknowledge_suffix;
-                try std.testing.expectError(case.failure, client.fetchGroupTxnAcknowledgeWithTimeout(uri, 7, "docs", "{}", 137));
+                try std.testing.expectError(case.failure, client.fetchGroupTxnAcknowledge(uri, 7, "docs", "{}", 137, null));
                 executor.expected_suffix = routes.Routes.txn_acknowledge_many_suffix;
-                try std.testing.expectError(case.failure, client.fetchGroupTxnAcknowledgeManyWithTimeout(uri, 7, "docs", "{}", 137));
+                try std.testing.expectError(case.failure, client.fetchGroupTxnAcknowledgeMany(uri, 7, "docs", "{}", 137, null));
             }
 
             // Only the newer batched route treats a bare 404 as a
             // missing peer capability. An ordinary ACK names a missing group.
             executor = .{ .status = 404, .body = "not found", .expected_suffix = routes.Routes.txn_acknowledge_suffix };
-            try std.testing.expectError(error.UnknownGroup, client.fetchGroupTxnAcknowledge(uri, 7, "docs", "{}"));
+            try std.testing.expectError(error.UnknownGroup, client.fetchGroupTxnAcknowledge(uri, 7, "docs", "{}", null, null));
             executor.expected_suffix = routes.Routes.txn_acknowledge_many_suffix;
-            try std.testing.expectError(error.UnsupportedOperation, client.fetchGroupTxnAcknowledgeMany(uri, 7, "docs", "{}"));
+            try std.testing.expectError(error.UnsupportedOperation, client.fetchGroupTxnAcknowledgeMany(uri, 7, "docs", "{}", null, null));
 
             // Keep the caller's transport timeout even when the server
             // clamps its application budget to the largest supported value.
             const long = std.math.maxInt(u32);
             executor = .{ .status = 200, .body = "{}", .expected_suffix = routes.Routes.txn_acknowledge_suffix, .expected_timeout_ms = long };
-            var single = try client.fetchGroupTxnAcknowledgeWithTimeout(uri, 7, "docs", "{}", long);
+            var single = try client.fetchGroupTxnAcknowledge(uri, 7, "docs", "{}", long, null);
             defer single.deinit(std.testing.allocator);
             executor.expected_suffix = routes.Routes.txn_acknowledge_many_suffix;
-            var many = try client.fetchGroupTxnAcknowledgeManyWithTimeout(uri, 7, "docs", "{}", long);
+            var many = try client.fetchGroupTxnAcknowledgeMany(uri, 7, "docs", "{}", long, null);
             defer many.deinit(std.testing.allocator);
         }
 

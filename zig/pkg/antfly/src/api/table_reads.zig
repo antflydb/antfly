@@ -3707,13 +3707,24 @@ pub const ProvisionedTableReadSource = struct {
                 self.published_admission;
         }
 
+        fn unchangedPosition(raw: *anyopaque, applied: u64) bool {
+            const self = get(raw);
+            // Consult the local completed position. Neither an in-flight
+            // log entry nor an unconfirmed peer can extend a pinned window.
+            // A missing or changing owner goes through normal reacquisition.
+            const barrier = self.source.read_safety_barrier;
+            const observe = barrier.vtable.published_prefix orelse return false;
+            const current = observe(barrier.ptr, self.catalog_fence.route.group_id, null) catch return false;
+            return current.applied_index == applied;
+        }
+
         fn participant(self: *@This()) sc.Participant(RoutedRankedPin) {
             const local = self.source.local_read_source;
             const recapturable = self.route == .local and self.catalog_fence.route.execution != .native_local and
                 self.consistency != .stale and local != null and local.?.remote_statement_fences_safe;
             const can_certify = recapturable and self.catalog_fence.route.execution == .replicated and self.graph_indexes.len == 0 and
                 self.source.read_safety_barrier.vtable.certify_completed_prefix != null;
-            return .{ .ctx = self, .group_id = self.catalog_fence.route.group_id, .admit = admit, .capture = capture, .pin = pin, .recapturable = recapturable, .pin_published = pinPublished, .validate_interval = if (can_certify) RoutedRankedPin.validateInterval else null };
+            return .{ .ctx = self, .group_id = self.catalog_fence.route.group_id, .admit = admit, .capture = capture, .pin = pin, .recapturable = recapturable, .unchanged_position = if (self.publishedLocal()) unchangedPosition else null, .pin_published = pinPublished, .validate_interval = if (can_certify) RoutedRankedPin.validateInterval else null };
         }
 
         fn deinit(self: *@This()) void {
@@ -3916,6 +3927,7 @@ pub const ProvisionedTableReadSource = struct {
                 .alignment_backoff_ns = turn.alignment_wait_ns,
                 .alignment_repins = turn.alignment_repins,
                 .alignment_rounds = turn.alignment_rounds,
+                .alignment_unchanged = turn.alignment_unchanged,
                 .alignment_empty = turn.alignment_empty,
                 .alignment_replay_lag = turn.alignment_replay_lag,
                 .alignment_floor = turn.alignment_floor,
@@ -12601,7 +12613,6 @@ fn checkPinnedTemporalPayload(a: std.mem.Allocator, data: []const u8) !void {
 const StatementTrace = struct { id: u64 = 0, stats: ?*query_contract.operation_trace.Execution = null };
 const TemporalWork = struct {
     backend_ns: u64 = 0,
-    submitter: std.Thread.Id = undefined,
     submitted: u64 = 0,
     same_thread: bool = false,
     start: u64 = 0,
@@ -12617,24 +12628,89 @@ const TemporalWork = struct {
 
 fn pinnedTemporalPayloads(statement_id: StatementTrace, a: std.mem.Allocator, req: db_mod.types.SearchRequest, readers: anytype, transfer: *local_query_contract.TemporalTransferBudget, input: ?[]const u8, io_impl: ?FanoutIo) ![][]const u8 {
     const Slot = struct {
-        arena: std.heap.ArenaAllocator,
         trace: TemporalWork = .{},
-        data: []const u8 = "",
+        attempted_bytes: usize = 0,
         failure: ?anyerror = null,
-        context: query_contract.operation_trace.Context = .{},
-        fn run(slot: *@This(), pin: *@TypeOf(readers[0].value), body: ?[]const u8) void {
-            const record = slot.trace.start != 0;
-            const begin = if (record) platform_time.threadCpuNs() else null;
-            if (record) {
-                slot.trace.backend_ns = query_contract.operation_trace.lockWaitTotal();
-                slot.trace.start = platform_time.monotonicNs();
-                slot.trace.same_thread = std.Thread.getCurrentId() == slot.trace.submitter;
+    };
+    const Work = struct {
+        entries: @TypeOf(readers),
+        slots: []Slot,
+        output: [][]const u8,
+        next: std.atomic.Value(usize),
+        request: *const db_mod.types.SearchRequest,
+        parent: std.mem.Allocator,
+        scratch: @import("antfly_platform").allocator.SynchronizedAllocator,
+        reservations: local_query_contract.TemporalTransferBudget,
+        body: ?[]const u8,
+        trace_id: ?u128,
+
+        // The request arena and the reclaimable worker arenas can share a
+        // non-thread-safe backing. Reserve the statement's output under the
+        // same allocator gate, then copy outside it. Scratch is per reduction.
+        fn reserve(work: *@This(), len: usize) ![]u8 {
+            @import("antfly_platform").sync.lockYielding(&work.scratch.mutex);
+            defer work.scratch.mutex.unlock();
+            if (!work.reservations.acceptBytes(len)) return error.StatementTransferLimit;
+            return work.parent.alloc(u8, len);
+        }
+
+        fn reduce(work: *@This(), i: usize) !void {
+            try checkQueryDeadline(work.request.*);
+            var arena = std.heap.ArenaAllocator.init(work.scratch.allocator());
+            defer arena.deinit();
+            const entry = &work.entries[i];
+            const ctx: query_contract.operation_trace.Context = if (work.trace_id) |id|
+                .{ .statement_id = id, .shard = entry.proof.group_id }
+            else
+                .{};
+            const bytes = try entry.value.temporalReduceTraced(arena.allocator(), work.body, ctx);
+            try checkQueryDeadline(work.request.*);
+            work.slots[i].attempted_bytes = bytes.len;
+            const dest = try work.reserve(bytes.len);
+            @memcpy(dest, bytes);
+            work.output[i] = dest;
+        }
+    };
+    const Lane = struct {
+        submitted: u64 = 0,
+        submitter: std.Thread.Id = undefined,
+        last: usize = 0,
+        finished_at: u64 = 0,
+        service_ns: u64 = 0,
+        cpu_ns: ?u64 = 0,
+        lock_ns: u64 = 0,
+
+        fn run(lane: *@This(), work: *Work, first: usize) void {
+            const record = lane.submitted != 0;
+            const inline_run = record and std.Thread.getCurrentId() == lane.submitter;
+            var i = first;
+            while (i < work.entries.len) {
+                const slot = &work.slots[i];
+                const begin = if (record) platform_time.threadCpuNs() else null;
+                if (record) {
+                    slot.trace.backend_ns = query_contract.operation_trace.lockWaitTotal();
+                    slot.trace.start = platform_time.monotonicNs();
+                    // Only the first task visits the executor queue.
+                    slot.trace.submitted = if (i == first) lane.submitted else slot.trace.start;
+                    slot.trace.same_thread = inline_run;
+                }
+                work.reduce(i) catch |err| {
+                    slot.failure = err;
+                    // Drain already claimed readers before any owner releases.
+                    work.next.store(work.entries.len, .monotonic);
+                };
+                if (record) {
+                    slot.trace.finish(begin);
+                    lane.last = i;
+                    lane.finished_at = slot.trace.start +| slot.trace.elapsed;
+                    lane.service_ns +|= slot.trace.elapsed;
+                    lane.lock_ns +|= slot.trace.backend_ns;
+                    if (lane.cpu_ns) |sum| lane.cpu_ns = if (slot.trace.cpu) |cpu| sum +| cpu else null;
+                }
+                if (slot.failure != null) return;
+                // Check deadlines in reduce before touching the next pin.
+                i = work.next.fetchAdd(1, .monotonic);
             }
-            defer if (record) slot.trace.finish(begin);
-            slot.data = pin.temporalReduceTraced(slot.arena.allocator(), body, slot.context) catch |err| {
-                slot.failure = err;
-                return;
-            };
         }
     };
     const verbose = trace_statement_phases and std.c.getenv("ANTFLY_STATEMENT_PHASES") != null;
@@ -12653,72 +12729,85 @@ fn pinnedTemporalPayloads(statement_id: StatementTrace, a: std.mem.Allocator, re
         const elapsed = platform_time.monotonicNs() -| started;
         std.debug.print("statement_fold exact={d} shards={d} finished={d} measured={d} wall_us={d} cpu_us={d} max_dispatch_us={d} max_worker_us={d} max_submit_us={d} max_start_delay_us={d} same_thread={d} same_thread_us={d} id={d}\n", .{ @intFromBool(input != null), readers.len, finished, measured, elapsed / 1000, worker_cpu / 1000, max_dispatch / 1000, max_worker / 1000, max_submit / 1000, max_start_delay / 1000, same_thread, same_thread_wall / 1000, statement_id.id });
     };
+    try checkQueryDeadline(req);
     const plan = planFanout(.query, io_impl, readers.len);
     const payloads = try a.alloc([]const u8, readers.len);
-    var scratch = @import("antfly_platform").allocator.SynchronizedAllocator.forScratch(a);
-    var start: usize = 0;
-    while (start < readers.len) : (start += plan.width) {
-        try checkQueryDeadline(req);
-        const end = @min(start + plan.width, readers.len);
-        const slots = try a.alloc(Slot, end - start);
-        defer a.free(slots);
-        for (slots) |*slot| slot.* = .{ .arena = .init(scratch.allocator()) };
-        defer for (slots) |*slot| slot.arena.deinit();
-        var group: std.Io.Group = .init;
-        const dispatch = if (timed) platform_time.monotonicNs() else 0;
-        for (slots, readers[start..end]) |*slot, *entry| {
-            // async may run inline. Wave age alone conflates an earlier
-            // synchronous call with the queue delay of a later slot.
-            if (timed) {
-                if (statement_id.stats) |stats| slot.context = .{ .statement_id = stats.statement_id, .shard = entry.proof.group_id };
-                slot.trace.start = dispatch;
-                slot.trace.submitter = std.Thread.getCurrentId();
-                slot.trace.submitted = platform_time.monotonicNs();
-            }
-            if (plan.parallel) group.async(io_impl.?.io(), Slot.run, .{ slot, &entry.value, input }) else slot.run(&entry.value, input);
-            if (timed) max_submit = @max(max_submit, platform_time.monotonicNs() -| slot.trace.submitted);
-        }
-        if (plan.parallel) try group.await(io_impl.?.io());
+    @memset(payloads, "");
+    errdefer {
+        for (payloads) |bytes| if (bytes.len != 0) a.free(bytes);
+        a.free(payloads);
+    }
+    if (readers.len == 0) return payloads;
+    const slots = try a.alloc(Slot, readers.len);
+    defer a.free(slots);
+    @memset(slots, .{});
+    const lanes = try a.alloc(Lane, plan.width);
+    defer a.free(lanes);
+    @memset(lanes, .{});
+    var work = Work{
+        .entries = readers,
+        .slots = slots,
+        .output = payloads,
+        .next = .init(plan.width),
+        .request = &req,
+        .parent = a,
+        .scratch = .forScratch(a),
+        .reservations = transfer.*,
+        .body = input,
+        .trace_id = if (statement_id.stats) |stats| stats.statement_id else null,
+    };
+    // Reserve one reader per lane before submission since async may execute
+    // inline. Keep dispatch work-conserving across sparse and skewed ranges.
+    // Output stays in keyspace order for overlap checks and deterministic folds.
+    var group: std.Io.Group = .init;
+    const dispatch = if (timed) platform_time.monotonicNs() else 0;
+    for (lanes, 0..) |*lane, i| {
         if (timed) {
-            if (statement_id.stats) |stats| {
-                const joined = platform_time.monotonicNs();
-                var last: usize = 0;
-                for (slots, 0..) |*slot, i| {
-                    const prev = &slots[last].trace;
-                    if (slot.trace.start +| slot.trace.elapsed > prev.start +| prev.elapsed) last = i;
-                }
-                const tail = &slots[last].trace;
-                stats.observeWave(joined -| dispatch, readers[start + last].proof.group_id, tail.elapsed, tail.cpu, tail.backend_ns);
-            }
-            for (slots, readers[start..end]) |slot, entry| {
-                if (statement_id.stats) |stats| {
-                    query_contract.operation_trace.worker(stats.statement_id, entry.proof.group_id, slot.trace.start, slot.trace.start -| slot.trace.submitted, slot.trace.elapsed, slot.trace.cpu, slot.failure != null);
-                    stats.observe(entry.proof.group_id, slot.trace.start -| slot.trace.submitted, slot.trace.elapsed, slot.trace.cpu, slot.trace.same_thread, slot.trace.backend_ns);
-                }
-                if (slot.failure == null) finished += 1;
-                max_dispatch = @max(max_dispatch, slot.trace.start -| dispatch);
-                max_worker = @max(max_worker, slot.trace.elapsed);
-                max_start_delay = @max(max_start_delay, slot.trace.start -| slot.trace.submitted);
-                if (slot.trace.same_thread) {
-                    same_thread += 1;
-                    same_thread_wall +|= slot.trace.elapsed;
-                }
-                if (slot.trace.cpu) |cpu| {
-                    worker_cpu +|= cpu;
-                    measured += 1;
-                }
-            }
+            lane.submitter = std.Thread.getCurrentId();
+            lane.submitted = platform_time.monotonicNs();
         }
-        try checkQueryDeadline(req);
-        for (slots) |slot| if (slot.failure) |err| return err;
-        for (slots) |slot| if (!transfer.acceptBytes(slot.data.len)) return error.StatementTransferLimit;
-        for (slots, payloads[start..end]) |slot, *dest| {
-            // Classify accelerator declines after all owners answer, so a
-            // late miss can still use compatible contributions from peers.
-            if (input != null) try checkPinnedTemporalPayload(a, slot.data);
-            dest.* = try a.dupe(u8, slot.data);
+        if (plan.parallel) group.async(io_impl.?.io(), Lane.run, .{ lane, &work, i }) else lane.run(&work, i);
+        if (timed) max_submit = @max(max_submit, platform_time.monotonicNs() -| lane.submitted);
+    }
+    if (plan.parallel) try group.await(io_impl.?.io());
+    if (timed) {
+        if (statement_id.stats) |stats| {
+            var tail = &lanes[0];
+            for (lanes[1..]) |*lane| {
+                if (lane.finished_at > tail.finished_at) tail = lane;
+            }
+            stats.observeWave(platform_time.monotonicNs() -| dispatch, readers[tail.last].proof.group_id, tail.service_ns, tail.cpu_ns, tail.lock_ns);
+        }
+        for (slots, readers) |slot, entry| {
+            if (slot.trace.start == 0) continue;
+            if (statement_id.stats) |stats| {
+                query_contract.operation_trace.worker(stats.statement_id, entry.proof.group_id, slot.trace.start, slot.trace.start -| slot.trace.submitted, slot.trace.elapsed, slot.trace.cpu, slot.failure != null);
+                stats.observe(entry.proof.group_id, slot.trace.start -| slot.trace.submitted, slot.trace.elapsed, slot.trace.cpu, slot.trace.same_thread, slot.trace.backend_ns);
+            }
+            if (slot.failure == null) finished += 1;
+            max_dispatch = @max(max_dispatch, slot.trace.start -| dispatch);
+            max_worker = @max(max_worker, slot.trace.elapsed);
+            max_start_delay = @max(max_start_delay, slot.trace.start -| slot.trace.submitted);
+            if (slot.trace.same_thread) {
+                same_thread += 1;
+                same_thread_wall +|= slot.trace.elapsed;
+            }
+            if (slot.trace.cpu) |cpu| {
+                worker_cpu +|= cpu;
+                measured += 1;
+            }
         }
     }
+    try checkQueryDeadline(req);
+    // A budget decline must not mask a sibling's storage or permission error.
+    for (slots) |slot| if (slot.failure) |err| {
+        if (temporalScanReason(err) == null) return err;
+    };
+    // Reservations bound peak memory. Charge the fallback budget in key
+    // order, including payloads refused by an earlier-finishing worker.
+    for (slots) |slot| if (!transfer.acceptBytes(slot.attempted_bytes)) return error.StatementTransferLimit;
+    for (slots) |slot| if (slot.failure) |err| return err;
+    if (input != null) for (payloads) |bytes| try checkPinnedTemporalPayload(a, bytes);
     return payloads;
 }
 
@@ -12777,8 +12866,8 @@ fn exactHistogramCoverage(statement_id: StatementTrace, a: std.mem.Allocator, re
 
 /// Both passes borrow the same cohort. Never re-open an owner to fold
 /// partials against a possibly different catalog or policy generation.
-// Within an eligible temporal plan only an explicit source range
-// guarantees a timestamp contribution from every matching primary row.
+// A filtered materialization can derive counts from its scalar time
+// facts. An exact scan always supplies the hit count independently.
 fn unfilteredTemporal(req: db_mod.types.SearchRequest) bool {
     return req.filter_text == null and req.filter_query_json.len == 0;
 }
@@ -12932,7 +13021,7 @@ fn reducePinnedTemporal(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc:
 /// supplies an exact bounded page on its original transaction. Release that
 /// page before reading the next one. The coordinator retains only bin counts
 /// and duplicate-key guards, never a second copy of the whole corpus.
-fn scanPinnedHistograms(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, ids: []const u64, readers: anytype, requested_limit: u32, temporal: bool, transfer: *local_query_contract.TemporalTransferBudget, mixed: ?*MixedTemporal, reason: ?[]const u8, out: *query_api.QueryResponseMeta) !?db_mod.types.SearchResult {
+fn scanPinnedHistograms(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, ids: []const u64, readers: anytype, requested_limit: u32, transfer: *local_query_contract.TemporalTransferBudget, mixed: ?*MixedTemporal, reason: ?[]const u8, out: *query_api.QueryResponseMeta) !?db_mod.types.SearchResult {
     const requests = try query_api.parseAggregationRequestsJson(alloc, req.aggregations_json);
     defer query_api.freeAggregationRequests(alloc, requests);
     // Additivity depends on output shape, independently of whether the
@@ -13019,7 +13108,6 @@ fn scanPinnedHistograms(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc:
                         try map.put(alloc, bin.instant, .{ .key_json = key, .count = @intCast(bin.count) });
                     }
                 }
-                if (temporal and !unfilteredTemporal(req) and mass != part.total) return error.InvalidRemoteResponse;
             }
             continue;
         }
@@ -13080,10 +13168,11 @@ fn scanPinnedHistograms(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc:
                     try map.put(alloc, instant, .{ .key_json = key, .count = bucket.count });
                 }
             }
-            // Only an exact source time range proves every matching
-            // row contributes a timestamp. A general scan may also
-            // contain rows missing this field. Count hits separately.
-            if (temporal and !unfilteredTemporal(req) and mass != count) return error.InvalidRemoteResponse;
+            // A date predicate can match an array member even though the
+            // histogram accepts only scalar timestamps. Only a filtered
+            // materialized reduction certifies a complete partition.
+            const folded = if (mixed) |fold| i == fold.first else false;
+            if (mass > count or (folded and !unfilteredTemporal(req) and mass != count)) return error.InvalidRemoteResponse;
         }
         if (meta.aggregation_results.len == 0) {
             meta.aggregation_results = partial.aggregation_results;
@@ -13171,7 +13260,7 @@ fn executeRankedStatement(statement_id: StatementTrace, io_impl: ?FanoutIo, allo
                 meta.aggregation_execution = temporalScanReason(err) orelse return err;
             }
         }
-        if (try scanPinnedHistograms(statement_id, io_impl, alloc, req, group_ids, readers, requested_limit, temporal, &transfer, if (mixed) |*fold| fold else null, if (temporal) meta.aggregation_execution else "scan", out)) |result| return result;
+        if (try scanPinnedHistograms(statement_id, io_impl, alloc, req, group_ids, readers, requested_limit, &transfer, if (mixed) |*fold| fold else null, if (temporal) meta.aggregation_execution else "scan", out)) |result| return result;
     }
     const routed_pins = @TypeOf(readers[0].value) == RoutedRankedPin;
     if (routed_pins and req.hierarchy_group_level == .unit)
@@ -37092,6 +37181,85 @@ fn implementationTests() type {
             try @import("local_search_cohort_test.zig").rankedAggregation(Owner);
         }
 
+        test "aggregation completeness over pinned ranked rows schedules the fifth reader while the first is held" {
+            const Worker = struct {
+                const State = struct {
+                    io: std.Io,
+                    reached: std.atomic.Value(bool) = .init(false),
+                    running: std.atomic.Value(usize) = .init(0),
+                    peak: std.atomic.Value(usize) = .init(0),
+                };
+                state: *State,
+                index: usize,
+                calls: usize = 0,
+                denied: bool = false,
+                size: usize = 1,
+
+                fn temporalReduceTraced(self: *@This(), alloc: std.mem.Allocator, _: ?[]const u8, trace: query_contract.operation_trace.Context) ![]u8 {
+                    const n = self.state.running.fetchAdd(1, .acq_rel) + 1;
+                    defer _ = self.state.running.fetchSub(1, .release);
+                    _ = self.state.peak.fetchMax(n, .monotonic);
+                    self.calls += 1;
+                    try std.testing.expectEqual(self.index + 1, trace.shard);
+                    if (self.index == 0) {
+                        const until = platform_time.monotonicNs() + 2 * std.time.ns_per_s;
+                        while (!self.state.reached.load(.acquire)) {
+                            if (platform_time.monotonicNs() >= until) return error.BlockedByPreviousWave;
+                            try self.state.io.sleep(.fromMilliseconds(1), .awake);
+                        }
+                    }
+                    if (self.index == 4) self.state.reached.store(true, .release);
+                    if (self.denied) return error.AccessDenied;
+                    const bytes = try alloc.alloc(u8, self.size);
+                    @memset(bytes, 'a' + @as(u8, @intCast(self.index)));
+                    return bytes;
+                }
+            };
+            const Reader = struct { value: Worker, proof: struct { group_id: u64 } };
+            const alloc = std.testing.allocator;
+            var io = std.Io.Threaded.init(alloc, .{ .async_limit = .limited(4) });
+            defer io.deinit();
+            var shared = Worker.State{ .io = io.io() };
+            var list: [11]Reader = undefined;
+            for (&list, 0..) |*entry, i| entry.* = .{ .value = .{ .state = &shared, .index = i }, .proof = .{ .group_id = i + 1 } };
+            var stats: query_contract.operation_trace.Execution = .{ .statement_id = 99 };
+            var transfer: local_query_contract.TemporalTransferBudget = .{ .remaining_bytes = list.len };
+            const payloads = try pinnedTemporalPayloads(.{ .stats = &stats }, alloc, .{}, list[0..], &transfer, "{}", FanoutIo.fromThreaded(&io));
+            defer {
+                for (payloads) |bytes| alloc.free(bytes);
+                alloc.free(payloads);
+            }
+            try std.testing.expectEqual(0, shared.running.load(.acquire));
+            try std.testing.expect(shared.peak.load(.acquire) <= 4);
+            try std.testing.expectEqual(0, transfer.remaining_bytes);
+            try std.testing.expectEqual(1, stats.waves);
+            for (payloads, list, 0..) |bytes, entry, i| {
+                try std.testing.expectEqual(1, entry.value.calls);
+                try std.testing.expectEqualSlices(u8, &.{@as(u8, 'a') + @as(u8, @intCast(i))}, bytes);
+            }
+            // A transfer denial drains all submitted lanes and reclaims
+            // outputs already copied from their scratch arenas.
+            transfer.remaining_bytes = 6;
+            try std.testing.expectError(error.StatementTransferLimit, pinnedTemporalPayloads(.{ .stats = &stats }, alloc, .{}, list[0..], &transfer, null, FanoutIo.fromThreaded(&io)));
+            try std.testing.expectEqual(0, shared.running.load(.acquire));
+            try std.testing.expectEqual(0, transfer.remaining_bytes);
+            // Either response may reserve first. Fallback always receives
+            // exactly the balance after the first range in key order.
+            list[0].value.size = 6;
+            list[1].value.size = 8;
+            const pair: []Reader = list[0..2];
+            for (0..8) |_| {
+                transfer.remaining_bytes = 10;
+                try std.testing.expectError(error.StatementTransferLimit, pinnedTemporalPayloads(.{ .stats = &stats }, alloc, .{}, pair, &transfer, null, FanoutIo.fromThreaded(&io)));
+                try std.testing.expectEqual(4, transfer.remaining_bytes);
+            }
+            // A lower-index budget failure must not conceal an authorization
+            // failure on a concurrently dispatched sibling.
+            list[1].value.denied = true;
+            transfer.remaining_bytes = 1;
+            try std.testing.expectError(error.AccessDenied, pinnedTemporalPayloads(.{ .stats = &stats }, alloc, .{}, pair, &transfer, null, FanoutIo.fromThreaded(&io)));
+        }
+
         test "aggregation completeness over pinned ranked rows only scans uncovered histogram ranges" {
             const Pin = struct {
                 scans: usize = 0,
@@ -37120,6 +37288,81 @@ fn implementationTests() type {
             }
             try std.testing.expectEqual(0, transfer.remaining_cells);
             try std.testing.expectError(error.StatementTransferLimit, exactHistogramCoverage(.{}, arena.allocator(), .{}, &readers, &transfer, null, &covered));
+        }
+
+        test "aggregation completeness over pinned ranked rows keeps matching non-scalar dates out of exact bins" {
+            const Pin = struct {
+                page: bool,
+                excess: bool = false,
+                calls: usize = 0,
+                pub const exactHistograms = true;
+
+                pub fn temporalReduceTraced(self: *@This(), a: std.mem.Allocator, _: ?[]const u8, _: query_contract.operation_trace.Context) ![]u8 {
+                    if (self.page) return error.StatementScanRequired;
+                    if (self.excess) return a.dupe(u8,
+                        \\{"total":1,"first_hex":"01","last_hex":"01","projection":null,"histograms":[[{"instant":0,"count":2}]]}
+                    );
+                    return a.dupe(u8,
+                        \\{"total":1,"first_hex":"01","last_hex":"01","projection":null,"histograms":[[]]}
+                    );
+                }
+                pub fn searchShard(self: *@This(), a: std.mem.Allocator, _: anytype) !RoutedRankedPin.Page {
+                    self.calls += 1;
+                    const hits = try a.alloc(db_mod.types.SearchHit, 1);
+                    errdefer a.free(hits);
+                    hits[0] = .{ .id = try a.dupe(u8, "a") };
+                    errdefer a.free(hits[0].id);
+                    hits[0].stored_data = try a.dupe(u8,
+                        \\{"at":["2026-11-06T13:01:00Z"]}
+                    );
+                    return .{ .request = .{ .limit = 100 }, .result = .{
+                        .alloc = a,
+                        .hits = hits,
+                        .total_hits = 1,
+                        .read_revision = 7,
+                        .target_revision = 9,
+                    } };
+                }
+                pub fn identity(_: *@This()) u64 {
+                    return 1;
+                }
+                pub fn revision(_: *@This()) u64 {
+                    return 7;
+                }
+            };
+            const Reader = struct {
+                value: Pin,
+                proof: struct { group_id: u64 = 21, target_revision: u64 = 9, projection_ready: ?bool = false } = .{},
+            };
+            const req = db_mod.types.SearchRequest{
+                .limit = 0,
+                .filter_query_json =
+                \\{"date_range":{"field":"at","start":"2026-11-06T13:00:00Z","end":"2026-11-06T14:00:00Z","inclusive_start":true,"inclusive_end":false}}
+                ,
+                .aggregations_json =
+                \\{"h":{"type":"date_histogram","field":"at","calendar_interval":"hour","min_doc_count":1}}
+                ,
+            };
+            const a = std.testing.allocator;
+            const ids = [_]u64{21};
+            for ([_]bool{ false, true }) |use_page| {
+                var readers = [_]Reader{.{ .value = .{ .page = use_page } }};
+                var meta = query_api.QueryResponseMeta{};
+                defer meta.deinit(a);
+                var transfer = local_query_contract.TemporalTransferBudget{};
+                var result = (try scanPinnedHistograms(.{}, null, a, req, &ids, &readers, 100, &transfer, null, "scan_missing_temporal_index", &meta)) orelse return error.MissingHistogram;
+                defer result.deinit();
+                try std.testing.expectEqual(1, result.total_hits);
+                try std.testing.expectEqual(1, meta.aggregation_results.len);
+                try std.testing.expectEqual(0, meta.aggregation_results[0].buckets.len);
+                try std.testing.expectEqual(@as(usize, @intFromBool(use_page)), readers[0].value.calls);
+                try std.testing.expectEqual(7, meta.shard_reads[0].read_revision);
+            }
+            var readers = [_]Reader{.{ .value = .{ .page = false, .excess = true } }};
+            var meta = query_api.QueryResponseMeta{};
+            defer meta.deinit(a);
+            var transfer = local_query_contract.TemporalTransferBudget{};
+            try std.testing.expectError(error.InvalidRemoteResponse, scanPinnedHistograms(.{}, null, a, req, &ids, &readers, 100, &transfer, null, "scan_missing_temporal_index", &meta));
         }
 
         test "aggregation completeness over pinned ranked rows pushes late temporal declines only to uncovered owners" {
@@ -37187,7 +37430,7 @@ fn implementationTests() type {
                 var fold = (try reducePinnedTemporal(.{}, null, a, req, &ids, &readers, &transfer, &meta)).mixed;
                 defer fold.deinit(a);
                 try std.testing.expectEqualStrings(if (missing) "scan_missing_temporal_index" else "scan_stale_temporal_index", fold.reason);
-                var result = (try scanPinnedHistograms(.{}, null, a, req, &ids, &readers, 100, true, &transfer, &fold, fold.reason, &meta)) orelse return error.MissingHistogram;
+                var result = (try scanPinnedHistograms(.{}, null, a, req, &ids, &readers, 100, &transfer, &fold, fold.reason, &meta)) orelse return error.MissingHistogram;
                 defer result.deinit();
                 try std.testing.expectEqual(6, result.total_hits);
                 try std.testing.expectEqual(4, meta.shard_reads.len);

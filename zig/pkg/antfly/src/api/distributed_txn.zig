@@ -764,7 +764,6 @@ pub fn acknowledgeManyGroupLocalWithRequest(writes: table_writes.TableWriteSourc
         return writes.batchGroupLocalRouted(alloc, group_id, table_name, .{ .sync_level = .write, .transaction = .{ .acknowledge_many = .{ .txn_id = req.txn_id, .participants = req.participants, .external_decision_owner = owner } } }, admission.localFence(route));
     }
     if (req.external_decision_owner != null) return error.InvalidTxnRequest;
-    try validateAcknowledgementMany(req);
     try cancellation.check();
     const batch: db_mod.types.BatchRequest = .{
         .restore_staging_scope = req.restore_staging_scope,
@@ -1757,7 +1756,15 @@ pub const HostedParticipantWorker = struct {
                 var client = self.httpClient(alloc);
                 const body = try encodeTxnAcknowledgeManyRequest(alloc, req);
                 defer alloc.free(body);
-                var response = if (control.deadline_ns) |deadline| try client.fetchGroupTxnAcknowledgeManyWithTimeout(remote.base_uri, group_id, table_name, body, try remainingDeadlineTimeoutMs(deadline)) else try client.fetchGroupTxnAcknowledgeMany(remote.base_uri, group_id, table_name, body);
+                var request_cancellation = http_common.RequestCancellation.fromToken(cancellation);
+                var response = try client.fetchGroupTxnAcknowledgeMany(
+                    remote.base_uri,
+                    group_id,
+                    table_name,
+                    body,
+                    if (control.deadline_ns) |deadline| try remainingDeadlineTimeoutMs(deadline) else null,
+                    &request_cancellation,
+                );
                 response.deinit(alloc);
             },
         }
@@ -1781,7 +1788,15 @@ pub const HostedParticipantWorker = struct {
                 var client = self.httpClient(alloc);
                 const body = try encodeTxnAcknowledgeRequest(alloc, req);
                 defer alloc.free(body);
-                var response = if (control.deadline_ns) |deadline| try client.fetchGroupTxnAcknowledgeWithTimeout(remote.base_uri, group_id, table_name, body, try remainingDeadlineTimeoutMs(deadline)) else try client.fetchGroupTxnAcknowledge(remote.base_uri, group_id, table_name, body);
+                var request_cancellation = http_common.RequestCancellation.fromToken(cancellation);
+                var response = try client.fetchGroupTxnAcknowledge(
+                    remote.base_uri,
+                    group_id,
+                    table_name,
+                    body,
+                    if (control.deadline_ns) |deadline| try remainingDeadlineTimeoutMs(deadline) else null,
+                    &request_cancellation,
+                );
                 response.deinit(alloc);
             },
         }
@@ -2292,12 +2307,27 @@ pub const StatementRetirement = struct {
     table: [1024]u8 = @splat(0),
     len: usize,
 
+    // Request-local diagnostics only. Never copy a trace ID or an observation
+    // pointer into the durable job. Zero capacity means no slot sample.
+    pub const Observation = struct {
+        outcome: enum { background, inline_capacity, inline_duplicate, inline_submission_failed, inline_unsupported } = .inline_unsupported,
+        occupied: u8 = 0,
+        capacity: u8 = 0,
+
+        fn emit(self: @This(), statement_id: u128) void {
+            std.debug.print("statement_retirement statement_id={d} outcome={s} occupied={d} capacity={d}\n", .{
+                statement_id, @tagName(self.outcome), self.occupied, self.capacity,
+            });
+        }
+    };
+
     pub const Port = struct {
         ptr: *anyopaque,
         submit: *const fn (*anyopaque, *const StatementRetirement) anyerror!void,
+        submit_observed: ?*const fn (*anyopaque, *const StatementRetirement, ?*Observation) anyerror!void = null,
     };
 
-    fn handoff(port: Port, id: db_mod.types.TxnId, participants: []const ParticipantTxn) bool {
+    fn handoff(port: Port, id: db_mod.types.TxnId, participants: []const ParticipantTxn, observation: ?*Observation) bool {
         const table = participants[0].table_name;
         if (table.len == 0 or table.len > 1024 or participants.len < 2 or participants.len > 64) return false;
         if (!(statementParticipants(participants) catch return false)) return false;
@@ -2308,12 +2338,27 @@ pub const StatementRetirement = struct {
                 !std.mem.eql(u8, table, member.table_name)) return false;
             job.groups[i] = member.group_id;
         }
-        port.submit(port.ptr, &job) catch return false;
+        if (observation) |sample| {
+            sample.outcome = .inline_submission_failed;
+            if (port.submit_observed) |submit| {
+                submit(port.ptr, &job, sample) catch return false;
+            } else port.submit(port.ptr, &job) catch return false;
+            sample.outcome = .background;
+        } else port.submit(port.ptr, &job) catch return false;
         return true;
     }
 
-    pub fn run(self: *const StatementRetirement, alloc: std.mem.Allocator, worker: ParticipantWorker, io: ?std.Io, deadline_ns: u64, stop: db_mod.types.CancellationToken) !void {
-        const budget = ExecuteOptions{ .fanout_io = io, .external_deadline_ns = deadline_ns, .post_commit_cancellation = stop };
+    /// The runtime supplies a bounded maintenance lane for this job only.
+    /// Zero permits means the parent performs the delivery itself.
+    pub const FollowerLane = struct {
+        io: std.Io,
+        ptr: *anyopaque,
+        borrow: *const fn (*anyopaque, usize) u8,
+        give_back: *const fn (*anyopaque, u8) void,
+    };
+
+    pub fn run(self: *const StatementRetirement, alloc: std.mem.Allocator, worker: ParticipantWorker, lane: ?FollowerLane, deadline_ns: u64, stop: db_mod.types.CancellationToken) !void {
+        const budget = ExecuteOptions{ .fanout_io = if (lane) |l| l.io else null, .external_deadline_ns = deadline_ns, .post_commit_cancellation = stop };
         try allowStatementRediscovery(budget);
         if (self.len == 0 or self.len > self.table.len or self.count < 2 or self.count > self.groups.len or
             worker.vtable.acknowledge_many_group == null) return error.InvalidTxnRequest;
@@ -2328,7 +2373,7 @@ pub const StatementRetirement = struct {
             ids[i] = try participantIdForGroupScoped(a, table, group, null, null);
         }
         var pending: usize = 0;
-        try sealAndRetireStatementParticipants(.{ .worker = worker, .txn_id = self.txn_id, .background_budget = &budget, .deadline_ns = deadline_ns }, targets[0..self.count], ids[0..self.count], budget, &pending);
+        try sealAndRetireStatementParticipants(.{ .worker = worker, .txn_id = self.txn_id, .background_budget = &budget, .deadline_ns = deadline_ns, .follower_lane = lane }, targets[0..self.count], ids[0..self.count], budget, &pending);
     }
 };
 
@@ -3428,12 +3473,15 @@ const ParticipantFanoutSlot = struct {
     may_have_transaction_state: bool = false,
     propagation_pending: bool = false,
     // Only the projection pass can set this, after a durable decision receipt.
-    projection_interrupted: bool = false,
+    projection_pending_after_delivery: bool = false,
 
     fn failProjection(self: *ParticipantFanoutSlot, failure: anyerror) void {
         self.err = if (isPostCommitVisibilityError(failure)) failure else error.CommitVisibilityNotSatisfied;
-        self.projection_interrupted = switch (failure) {
-            error.Canceled, error.Cancelled, error.DeadlineExceeded, error.Timeout, error.EnrichmentWaitCanceled, error.EnrichmentWaitTimeout => true,
+        // Remote owners normalize retryable projection waits to visibility
+        // pending. Classify the original failure, before mapping unknown errors
+        // to the same public response. Only the projection pass has receipts.
+        self.projection_pending_after_delivery = switch (failure) {
+            error.CommitVisibilityNotSatisfied, error.EnrichmentRetryInProgress, error.Canceled, error.Cancelled, error.DeadlineExceeded, error.Timeout, error.EnrichmentWaitCanceled, error.EnrichmentWaitTimeout => true,
             else => false,
         };
     }
@@ -4080,10 +4128,12 @@ pub fn prepareRetainedCommit(
 
 const CommitTelemetry = @import("antfly_local_sources").api_query_contract.operation_trace;
 
-// Only the outer coordinator owns the profile. Nested routing and
-// retirement clocks remain opt-in terminal diagnostics.
+// The outer coordinator owns the profile. Its setup copy advances a
+// separate clock inside the route interval. Nested probes and retirement
+// without a profile remain opt-in terminal diagnostics.
 const StatementWriteTimer = struct {
     const trace = @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace;
+    background: bool = false,
     commit: ?*CommitTelemetry.Commit = null,
     boundary_ns: u64 = 0,
     last: ?u64 = null,
@@ -4105,7 +4155,8 @@ const StatementWriteTimer = struct {
         if (comptime trace) {
             const last = self.last orelse return;
             const now = platform_time.monotonicNs();
-            std.debug.print("statement_write phase={s} participants={d} duration_us={d}\n", .{ phase, participants, (now -| last) / std.time.ns_per_us });
+            const stream = if (self.background) "statement_retirement" else "statement_write";
+            std.debug.print("{s} phase={s} participants={d} duration_us={d}\n", .{ stream, phase, participants, (now -| last) / std.time.ns_per_us });
             self.last = now;
         }
     }
@@ -4210,7 +4261,11 @@ fn executeMultiTableCommitOnce(
 
     setup.lap("participant_ids", participants.items.len);
     if (options.completion) |completion_coordinator| {
-        defer setup.lap("completion_preflight", participants.items.len);
+        var delegated = false;
+        defer if (delegated)
+            setup.lap("delegated_completion", participants.items.len)
+        else
+            setup.lap("completion_preflight", participants.items.len);
         const inputs = try alloc.alloc(@import("completion_admission.zig").Input, participants.items.len);
         defer alloc.free(inputs);
         for (participants.items, inputs) |*participant, *input| input.* = .{
@@ -4230,6 +4285,7 @@ fn executeMultiTableCommitOnce(
             else => return err,
         };
         if (completion) |completed| {
+            delegated = true;
             if (options.report_post_commit_failure) {
                 if (completed.propagation_pending) return error.CommitPropagationIncomplete;
                 if (completed.visibility_retry_pending) return error.CommitVisibilityNotSatisfied;
@@ -4257,6 +4313,7 @@ fn executeMultiTableCommitOnce(
     // stateless batch before BEGIN, without changing producer or retry identity.
     if (options.transaction_protocol) |protocol| {
         if (!options.retain_terminal and participants.items.len > 1) {
+            defer setup.lap("protocol_preflight", participants.items.len);
             for (participants.items) |participant| {
                 try options.completion_context.cancellation.check();
                 if (!try protocol.probe(protocol.ptr, alloc, participant.group_id, options.completion_context.cancellation))
@@ -5358,32 +5415,59 @@ fn awaitStatementProjections(
     options: ExecuteOptions,
     telemetry: ?*CommitTelemetry.Commit,
 ) void {
-    const width = fanoutWidth(options, participants.len);
-    var start: usize = 0;
-    while (start < participants.len) : (start += width) {
-        const end = @min(start + width, participants.len);
-        const window_start = if (telemetry != null) platform_time.monotonicNs() else 0;
-        var group: std.Io.Group = .init;
-        for (start..end) |i| {
-            const slot = &slots[i];
-            slot.delivery = null;
-            if (slot.err != null or (i != 0 and !slot.acknowledgement_ready)) continue;
-            const owner = &participants[i];
-            const req = owner.commitRequest(txn_id, commit_version, level, false);
-            if (telemetry != null) slot.submitted_ns = platform_time.monotonicNs();
-            if (options.fanout_io) |io| {
-                // The caller can run the final task in each window.
-                if (i + 1 < end) {
-                    group.concurrent(io, awaitParticipantProjection, .{ worker, owner, req, options, slot }) catch
-                        awaitParticipantProjection(worker, owner, req, options, slot);
-                    continue;
-                }
+    if (participants.len == 0) return;
+    // Delivery has joined. Transfer each receipt to exactly one worker.
+    // A slow index must occupy just that worker, without holding the next
+    // set of already-delivered owners behind an unrelated group join.
+    const Work = struct {
+        worker: ParticipantWorker,
+        participants: []const ParticipantTxn,
+        slots: []ParticipantFanoutSlot,
+        txn_id: db_mod.types.TxnId,
+        version: u64,
+        level: db_mod.types.SyncLevel,
+        options: ExecuteOptions,
+        submitted: u64,
+        cursor: std.atomic.Value(usize) = .init(0),
+
+        fn drain(self: *@This()) void {
+            while (true) {
+                const i = self.cursor.fetchAdd(1, .monotonic);
+                if (i >= self.participants.len) return;
+                const slot = &self.slots[i];
+                slot.delivery = null;
+                if (slot.err != null or slot.propagation_pending or (i != 0 and !slot.acknowledgement_ready)) continue;
+                const owner = &self.participants[i];
+                const req = owner.commitRequest(self.txn_id, self.version, self.level, false);
+                // The whole set became runnable together. Time spent
+                // waiting for a free worker belongs to this owner's queue.
+                slot.submitted_ns = self.submitted;
+                awaitParticipantProjection(self.worker, owner, req, self.options, slot);
             }
-            awaitParticipantProjection(worker, owner, req, options, slot);
         }
-        if (options.fanout_io) |io| awaitFanout(&group, io);
-        if (telemetry) |stats| observeDeliveryWindow(stats, slots[start..end], window_start);
+    };
+    var work: Work = .{
+        .worker = worker,
+        .participants = participants,
+        .slots = slots,
+        .txn_id = txn_id,
+        .version = commit_version,
+        .level = level,
+        .options = options,
+        .submitted = if (telemetry != null) platform_time.monotonicNs() else 0,
+    };
+    var group: std.Io.Group = .init;
+    if (options.fanout_io) |io| {
+        const width = fanoutWidth(options, participants.len);
+        for (1..width) |_| {
+            // The caller owns one lane and drains any work that could not
+            // be dispatched, even if the executor refused the first task.
+            group.concurrent(io, Work.drain, .{&work}) catch break;
+        }
     }
+    work.drain();
+    if (options.fanout_io) |io| awaitFanout(&group, io);
+    if (telemetry) |stats| observeDeliveryWindow(stats, slots[0..participants.len], work.submitted);
 }
 
 fn runResolveFollowerFanout(
@@ -7941,6 +8025,10 @@ fn finishStatementParticipants(worker: ParticipantWorker, txn_id: db_mod.types.T
     if (worker.vtable.acknowledge_many_group == null) return error.TimelineDecisionRequired;
     const delivery = StatementDelivery{ .worker = worker, .txn_id = txn_id, .deadline_ns = terminalDeadline(options) };
     var timing = StatementWriteTimer.start();
+    const trace_id = options.completion_context.write_trace_id;
+    var sample: StatementRetirement.Observation = .{};
+    const observation = if (timing.last != null and trace_id != 0) &sample else null;
+    defer if (observation) |record| record.emit(trace_id);
     var targets: [64]StatementTarget = undefined;
     for (participants, 0..) |member, i| targets[i] = .{ .group_id = member.group_id, .table_name = member.table_name };
     // The seal certifies delivery only. Interrupted projection waits still
@@ -7948,7 +8036,7 @@ fn finishStatementParticipants(worker: ParticipantWorker, txn_id: db_mod.types.T
     // and incomplete deliveries cannot enter the asynchronous path.
     if (!options.retain_terminal and !options.report_post_commit_failure) {
         if (options.statement_retirement) |port| {
-            if (StatementRetirement.handoff(port, txn_id, participants)) {
+            if (StatementRetirement.handoff(port, txn_id, participants, observation)) {
                 timing.lap("retirement_handoff", participants.len);
                 return;
             }
@@ -7961,6 +8049,7 @@ const StatementTarget = struct { table_name: []const u8, group_id: u64 };
 
 fn sealAndRetireStatementParticipants(delivery: StatementDelivery, participants: []const StatementTarget, ids: []const []const u8, options: ExecuteOptions, pending: *usize) !void {
     var timing = StatementWriteTimer.start();
+    timing.background = delivery.background_budget != null;
     // Never send retirement after an unknown or failed coordinator seal.
     // Durable recovery will inspect the terminal record and resume in order.
     try delivery.ordered(participants[0], ids[0..1], options);
@@ -7968,25 +8057,57 @@ fn sealAndRetireStatementParticipants(delivery: StatementDelivery, participants:
     // The seal certifies the entire roster. A follower can retire without
     // observing another follower's retirement. Join every dispatched RPC
     // before examining errors or letting the coordinator retire.
-    const width = fanoutWidth(options, participants.len - 1);
+    const limit = fanoutWidth(options, participants.len - 1);
     var start: usize = 1;
-    while (start < participants.len) : (start += width) {
-        const end = @min(start + width, participants.len);
+    while (start < participants.len) {
         var failures: [64]?anyerror = @splat(null);
-        var group: std.Io.Group = .init;
-        for (start..end) |i| {
-            if (end - start > 1) {
-                group.concurrent(options.fanout_io.?, StatementDelivery.task, .{ delivery, &participants[i], ids, &failures[i] }) catch
+        const end = window: {
+            // Reserve only between a confirmed seal and the join. Release
+            // before rediscovery, coordinator retirement or cancellation.
+            const requested = @min(limit, participants.len - start);
+            var borrowed = if (delivery.follower_lane) |lane|
+                if (requested > 1) lane.borrow(lane.ptr, requested) else 0
+            else
+                0;
+            defer if (borrowed != 0) {
+                const lane = delivery.follower_lane.?;
+                lane.give_back(lane.ptr, borrowed);
+            };
+            const width = if (delivery.follower_lane == null) requested else @max(1, borrowed);
+            std.debug.assert(width <= requested);
+            var stop = start + width;
+            var group: std.Io.Group = .init;
+            for (start..stop) |i| {
+                if (width == 1) {
                     delivery.task(&participants[i], ids, &failures[i]);
-            } else delivery.task(&participants[i], ids, &failures[i]);
-        }
-        if (end - start > 1) awaitFanout(&group, options.fanout_io.?);
+                    break;
+                }
+                group.concurrent(options.fanout_io.?, StatementDelivery.task, .{ delivery, &participants[i], ids, &failures[i] }) catch {
+                    if (delivery.follower_lane) |lane| {
+                        // A saturated executor accepted only the prefix.
+                        // Release the unsubmitted tail before the parent can
+                        // block in delivery. Keep submitted children charged
+                        // until the join and reserve a fresh window afterwards.
+                        const submitted: u8 = @intCast(i - start);
+                        lane.give_back(lane.ptr, borrowed - submitted);
+                        borrowed = submitted;
+                        stop = i + 1;
+                        delivery.task(&participants[i], ids, &failures[i]);
+                        break;
+                    }
+                    delivery.task(&participants[i], ids, &failures[i]);
+                };
+            }
+            if (width > 1) awaitFanout(&group, options.fanout_io.?);
+            break :window stop;
+        };
         // Preserve deterministic attribution and serialize rediscovery
         // against the caller's cancellation and deadline context.
         for (start..end) |i| if (failures[i]) |err| {
             pending.* = i;
             try delivery.rediscover(participants[i], ids, options, err);
         };
+        start = end;
     }
     pending.* = 0;
     timing.lap("retire_followers", participants.len);
@@ -7996,6 +8117,7 @@ fn sealAndRetireStatementParticipants(delivery: StatementDelivery, participants:
 
 const StatementDelivery = struct {
     deadline_ns: ?u64 = null,
+    follower_lane: ?StatementRetirement.FollowerLane = null,
     background_budget: ?*const ExecuteOptions = null,
     worker: ParticipantWorker,
     txn_id: db_mod.types.TxnId,
@@ -8031,10 +8153,10 @@ fn acknowledgeStatementWindow(worker: ParticipantWorker, txn_id: db_mod.types.Tx
         var completion = options;
         if (!committed) completion.statement_retirement = null;
         for (slots) |slot| {
-            // A canceled index wait must not force synchronous cleanup.
+            // An interrupted or pending index wait may retire asynchronously.
             // Keep its error for the response. The same per-follower receipt
             // check and ordered fallback still apply if the queue declines.
-            if (slot.propagation_pending or (slot.err != null and !slot.projection_interrupted))
+            if (slot.propagation_pending or (slot.err != null and !slot.projection_pending_after_delivery))
                 completion.statement_retirement = null;
         }
         finishStatementParticipants(worker, txn_id, participants, ids, slots, completion, &pending) catch |err| {
@@ -8696,6 +8818,72 @@ fn implementationTests() type {
             try std.testing.expectEqual(0, (try parseTxnResolveRequest(a, legacy)).statement_abort_group);
         }
 
+        test "distributed txn acknowledgement windows project delivered owners beyond a stalled lane" {
+            const Fixture = struct {
+                io: std.Io,
+                hold: bool,
+                calls: [6]std.atomic.Value(u8) = @splat(.init(0)),
+                running: std.atomic.Value(u8) = .init(0),
+                peak: std.atomic.Value(u8) = .init(0),
+                arrived: std.Io.Event = .unset,
+                resumed: std.Io.Event = .unset,
+
+                fn resolve(raw: *anyopaque, _: std.mem.Allocator, group: u64, _: []const u8, req: TxnResolveRequest) !void {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    const active = self.running.fetchAdd(1, .acq_rel) + 1;
+                    defer _ = self.running.fetchSub(1, .acq_rel);
+                    _ = self.peak.fetchMax(active, .monotonic);
+                    _ = self.calls[group - 1].fetchAdd(1, .monotonic);
+                    try std.testing.expect(req.sync_level == .full_index and req.status == .committed and req.commit_version == 100);
+                    if (!self.hold) return;
+                    const bound: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } };
+                    if (group == 1) {
+                        self.arrived.set(self.io);
+                        try self.resumed.waitTimeout(self.io, bound);
+                    }
+                    if (group == 3) {
+                        try self.arrived.waitTimeout(self.io, bound);
+                        self.resumed.set(self.io);
+                    }
+                }
+            };
+            for ([_]bool{ true, false }) |available| {
+                var threaded = std.Io.Threaded.init(std.testing.allocator, .{
+                    .concurrent_limit = if (available) .limited(1) else .nothing,
+                });
+                defer threaded.deinit();
+                var f = Fixture{ .io = threaded.io(), .hold = available };
+                const worker: ParticipantWorker = .{ .ptr = &f, .vtable = &.{
+                    .begin_group = undefined,
+                    .prepare_group = undefined,
+                    .resolve_group = Fixture.resolve,
+                    .status_group = undefined,
+                } };
+                var owners: [6]ParticipantTxn = undefined;
+                for (&owners, 1..) |*owner, group| owner.* = .{ .table_name = "docs", .group_id = group, .topology_epoch = 1 };
+                var receipts: [6]ParticipantFanoutSlot = @splat(.{ .acknowledgement_ready = true });
+                receipts[0] = .{};
+                receipts[3] = .{ .propagation_pending = true, .err = error.LeaderUnavailable };
+                receipts[4] = .{};
+                var telemetry = CommitTelemetry.Commit{};
+                awaitStatementProjections(worker, &owners, @splat(1), 100, .full_index, &receipts, .{
+                    .fanout_io = f.io,
+                    .max_parallel_participants = 2,
+                }, &telemetry);
+                for (&f.calls, &receipts, 0..) |*calls, *receipt, i| {
+                    const expected = i != 3 and i != 4;
+                    try std.testing.expectEqual(@as(u8, @intFromBool(expected)), calls.load(.acquire));
+                    try std.testing.expectEqual(expected, receipt.delivery != null);
+                    if (expected) try std.testing.expect(receipt.err == null);
+                }
+                try std.testing.expect(receipts[3].err.? == error.LeaderUnavailable and receipts[3].propagation_pending);
+                try std.testing.expectEqual(@as(u8, if (available) 2 else 1), f.peak.load(.acquire));
+                try std.testing.expectEqual(0, f.running.load(.acquire));
+                try std.testing.expectEqual(available, f.resumed.isSet());
+                try std.testing.expect(telemetry.delivery_tail != null);
+            }
+        }
+
         test "distributed txn acknowledgement windows join owner checks before BEGIN" {
             const manager = @import("../metadata/table_manager.zig");
             const owners = @import("history_owner_operations.zig");
@@ -8864,6 +9052,23 @@ fn implementationTests() type {
                 arrived: std.atomic.Value(u8) = .init(0),
                 paired: std.Io.Event = .unset,
                 done: [2]bool = @splat(false),
+                borrowed: u8 = 0,
+                returns: u8 = 0,
+
+                fn borrow(raw: *anyopaque, requested: usize) u8 {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    std.debug.assert(self.sealed and !self.retired and self.borrowed == 0 and requested == 2);
+                    self.borrowed = 2;
+                    return 2;
+                }
+
+                fn giveBack(raw: *anyopaque, count: u8) void {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    std.debug.assert(self.done[0] and self.done[1] and !self.retired);
+                    std.debug.assert(count == self.borrowed and count == 2);
+                    self.borrowed = 0;
+                    self.returns += 1;
+                }
 
                 fn send(self: *@This(), group: u64, count: usize) !void {
                     if (group == 7) {
@@ -8958,6 +9163,12 @@ fn implementationTests() type {
                     if (queue.job != null) return error.ResourceBudgetExceeded;
                     queue.job = job.*;
                 }
+
+                fn duplicate(_: *anyopaque, _: *const StatementRetirement, observation: ?*StatementRetirement.Observation) !void {
+                    const sample = observation orelse return error.MissingObservation;
+                    sample.* = .{ .outcome = .inline_duplicate, .occupied = 1, .capacity = 2 };
+                    return error.ResourceBudgetExceeded;
+                }
             };
             var queue = Queue{};
             var opt = ExecuteOptions{ .report_post_commit_failure = false, .statement_retirement = .{ .ptr = &queue, .submit = Queue.submit } };
@@ -8985,6 +9196,22 @@ fn implementationTests() type {
                     .route = .{ .group_id = gid, .range_id = gid, .identity_namespace = .{ .table_id = 3, .shard_id = gid, .range_id = gid } },
                 };
             }
+            // Observing a handoff must submit exactly once. Never retry a
+            // declined submission with the uninstrumented callback.
+            var observation: StatementRetirement.Observation = .{};
+            const port = opt.statement_retirement.?;
+            try std.testing.expect(!StatementRetirement.handoff(port, txn, &ordered_members, &observation));
+            try std.testing.expect(observation.outcome == .inline_unsupported);
+            try std.testing.expect(StatementRetirement.handoff(port, txn, &live_members, &observation));
+            try std.testing.expect(observation.outcome == .background);
+            try std.testing.expect(!StatementRetirement.handoff(port, txn, &live_members, &observation));
+            try std.testing.expect(observation.outcome == .inline_submission_failed);
+            queue.job = null;
+            var observed_port = port;
+            observed_port.submit_observed = Queue.duplicate;
+            try std.testing.expect(!StatementRetirement.handoff(observed_port, txn, &live_members, &observation));
+            try std.testing.expect(queue.job == null and observation.outcome == .inline_duplicate);
+            try std.testing.expect(observation.occupied == 1 and observation.capacity == 2);
             var handoff_slots = ready;
             for (0..4) |case| {
                 var direct = Recorder{};
@@ -8995,6 +9222,29 @@ fn implementationTests() type {
                 try std.testing.expect(acknowledgeStatementWindow(direct.worker(), txn, live_members[0..n], canonical[0..n], handoff_slots[0..n], n, case != 0, strict));
                 try std.testing.expect(queue.job == null and direct.batches == n + 1);
                 handoff_slots = ready;
+            }
+            // The same wire status from participant delivery (above) and
+            // a later projection wait (below) has different receipt semantics.
+            for ([_]anyerror{ error.CommitVisibilityNotSatisfied, error.EnrichmentRetryInProgress, error.EnrichmentWorkerFailed, error.UnexpectedResponse }) |failure| {
+                var receipts = ready;
+                receipts[1].failProjection(failure);
+                const expected = receipts[1].err.?;
+                var cleanup = Recorder{ .verify_ids = &canonical };
+                var incomplete = receipts;
+                incomplete[2] = .{ .err = error.LeaderUnavailable, .propagation_pending = true };
+                try std.testing.expect(acknowledgeStatementWindow(cleanup.worker(), txn, &live_members, &canonical, &incomplete, 3, true, opt));
+                try std.testing.expect(queue.job == null and cleanup.batches == 0);
+                try std.testing.expect(acknowledgeStatementWindow(cleanup.worker(), txn, &live_members, &canonical, &receipts, 3, true, opt));
+                try std.testing.expectEqual(expected, receipts[1].err.?);
+                try std.testing.expect(!receipts[1].propagation_pending and receipts[1].acknowledgement_err == null);
+                if (failure == error.CommitVisibilityNotSatisfied or failure == error.EnrichmentRetryInProgress) {
+                    try std.testing.expect(queue.job != null and cleanup.batches == 0);
+                    try queue.job.?.run(std.testing.allocator, cleanup.worker(), null, std.math.maxInt(u64), .none);
+                    queue.job = null;
+                } else {
+                    try std.testing.expect(queue.job == null);
+                }
+                try std.testing.expectEqualSlices(u64, &.{ 7, 8, 9, 7 }, cleanup.order[0..cleanup.batches]);
             }
             // Expiry after durable delivery must leave visibility pending
             // without spending the expired request's budget on retirement.
@@ -9048,6 +9298,7 @@ fn implementationTests() type {
             try std.testing.expectEqual(7, uncertain.order[0]);
             try queue.job.?.run(std.testing.allocator, deferred.worker(), null, until, .none);
             try std.testing.expectEqualSlices(u64, &.{ 7, 8, 9, 7 }, deferred.order[0..4]);
+            const ack_job = queue.job.?;
             queue.job = null;
             opt.retain_terminal = true;
             var retained = Recorder{};
@@ -9065,6 +9316,74 @@ fn implementationTests() type {
                 } else try result;
                 try std.testing.expect(parallel.done[0] and parallel.done[1]);
                 try std.testing.expectEqual(!lose, parallel.retired);
+
+                // A foreground failure and a queued maintenance failure
+                // must both join every child before returning. Only the
+                // latter borrows a slot, after the seal is confirmed.
+                var background: Parallel = .{ .io = threaded.io(), .lose_reply = lose };
+                var observed = Recorder{ .parallel = &background };
+                const lane: StatementRetirement.FollowerLane = .{ .ptr = &background, .io = background.io, .borrow = Parallel.borrow, .give_back = Parallel.giveBack };
+                const delivered = ack_job.run(std.testing.allocator, observed.worker(), lane, until, .none);
+                if (lose) try std.testing.expectError(error.ConnectionRefused, delivered) else try delivered;
+                try std.testing.expectEqual(!lose, background.retired);
+                try std.testing.expectEqual(0, background.borrowed);
+                try std.testing.expectEqual(1, background.returns);
+            }
+            // A rejected child never owns a permit. Check the exact
+            // release boundary, including cancellation before inline I/O.
+            const Dispatch = struct {
+                permits: u8 = 0,
+                returns: u8 = 0,
+                recorder: ?*Recorder = null,
+                cancel: ?*std.atomic.Value(bool) = null,
+                fn reserve(ptr: *anyopaque, requested: usize) u8 {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    std.debug.assert(requested == 2 and self.permits == 0);
+                    self.permits = 2;
+                    return 2;
+                }
+                fn release(ptr: *anyopaque, count: u8) void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    if (self.recorder) |r| std.debug.assert(r.batches == 1);
+                    self.permits -= count;
+                    self.returns += 1;
+                    if (self.cancel) |flag| flag.store(true, .release);
+                }
+                fn lane(self: *@This(), io: std.Io) StatementRetirement.FollowerLane {
+                    return .{ .ptr = self, .io = io, .borrow = reserve, .give_back = release };
+                }
+            };
+            {
+                var unavailable = std.Io.Threaded.init(std.testing.allocator, .{ .concurrent_limit = .nothing });
+                defer unavailable.deinit();
+                for ([_]bool{ false, true }) |cancel| {
+                    var declined = Recorder{};
+                    var flag = std.atomic.Value(bool).init(false);
+                    var dispatch = Dispatch{ .recorder = &declined, .cancel = if (cancel) &flag else null };
+                    const result = ack_job.run(std.testing.allocator, declined.worker(), dispatch.lane(unavailable.io()), until, .fromAtomic(&flag));
+                    if (cancel) {
+                        try std.testing.expectError(error.Canceled, result);
+                        try std.testing.expectEqual(1, declined.batches);
+                    } else {
+                        try result;
+                        try std.testing.expectEqualSlices(u64, &.{ 7, 8, 9, 7 }, declined.order[0..declined.batches]);
+                    }
+                    try std.testing.expectEqual(1, dispatch.returns);
+                    try std.testing.expectEqual(0, dispatch.permits);
+                }
+            }
+            {
+                // The first child waits for the second in send(), forcing
+                // one accepted child and one inline delivery.
+                var one = std.Io.Threaded.init(std.testing.allocator, .{ .concurrent_limit = .limited(1) });
+                defer one.deinit();
+                var joined: Parallel = .{ .io = one.io(), .lose_reply = false };
+                var mixed = Recorder{ .parallel = &joined };
+                var dispatch = Dispatch{};
+                try ack_job.run(std.testing.allocator, mixed.worker(), dispatch.lane(one.io()), until, .none);
+                try std.testing.expectEqual(2, dispatch.returns);
+                try std.testing.expectEqual(0, dispatch.permits);
+                try std.testing.expect(joined.retired);
             }
             var transient = Recorder{ .unavailable = 1 };
             try finishStatementParticipants(transient.worker(), txn, &ordered_members, &roster, &ready, .{}, &pending);
@@ -9417,6 +9736,7 @@ fn consumerTests() type {
                 status: u16 = 200,
                 unknown: bool = false,
                 transport_failure: bool = false,
+                cancel_during_rpc: ?*std.atomic.Value(bool) = null,
                 many: usize = 0,
                 singles: usize = 0,
                 fn iface(self: *@This()) http_common.RequestExecutor {
@@ -9428,7 +9748,19 @@ fn consumerTests() type {
                     const timeout = req.timeout_ms orelse return error.MissingRecoveryDeadline;
                     try std.testing.expect(timeout > 0 and timeout <= 5_000);
                     try std.testing.expect(std.mem.indexOf(u8, req.body, "admission_deadline_ns") == null);
-                    if (std.mem.endsWith(u8, req.uri, "/txn-acknowledge-many")) {
+                    const bulk = std.mem.endsWith(u8, req.uri, "/txn-acknowledge-many");
+                    const cancellation = req.cancellation orelse return error.MissingCancellation;
+                    try std.testing.expect(!cancellation.isCancelled());
+                    if (self.cancel_during_rpc) |signal| {
+                        // First let a definite route miss reach the single-ACK
+                        // fallback. Otherwise interrupt the original batch.
+                        if (!bulk or self.status == 200) {
+                            signal.store(true, .release);
+                            try std.testing.expect(cancellation.isCancelled());
+                            return error.Canceled;
+                        }
+                    }
+                    if (bulk) {
                         self.many += 1;
                         var decoded = try parseTxnAcknowledgeManyRequest(alloc, req.body);
                         defer freeTxnAcknowledgeManyRequest(alloc, &decoded);
@@ -9454,6 +9786,16 @@ fn consumerTests() type {
                 if (status == 400) try std.testing.expectError(error.UnexpectedHttpStatus, result) else try result;
                 try std.testing.expectEqual(@as(usize, 1), executor.many);
                 try std.testing.expectEqual(@as(usize, if (status == 404 or status == 405) 2 else 0), executor.singles);
+            }
+            for ([_]u16{ 200, 404 }) |status| {
+                var stop = std.atomic.Value(bool).init(false);
+                var probe: Executor = .{ .status = status, .cancel_during_rpc = &stop };
+                var owner = HostedParticipantWorker.init(unsupportedTestCatalog(), FakeRouter.iface(), undefined, probe.iface());
+                owner.recovery_cancellation = .fromAtomic(&stop);
+                try std.testing.expectError(error.Canceled, owner.worker().acknowledgeManyGroup(std.testing.allocator, 7, "docs", req));
+                try std.testing.expect(stop.load(.acquire));
+                try std.testing.expectEqual(@as(usize, if (status == 404) 1 else 0), probe.many);
+                try std.testing.expectEqual(0, probe.singles);
             }
             for ([_]u16{ 404, 405, 409 }) |status| {
                 var executor: Executor = .{ .status = status, .unknown = true };

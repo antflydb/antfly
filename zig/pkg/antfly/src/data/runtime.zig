@@ -271,18 +271,21 @@ fn indexRepairSchedulerRetryDelayMs(identity: u64, failure_count: u32) u64 {
     return nominal - nominal / 10 + jitter;
 }
 
-fn indexRepairSchedulerBackoffBlocks(
-    dirty: bool,
-    scheduler_not_before_ms: u64,
-    fallback_not_before_ms: u64,
-    now_ms: u64,
-) bool {
-    // Allocation and queue-snapshot failures affect the executor itself and
-    // block every class of work. Fallback discovery is independent: an exact
-    // durable-intent wake must bypass its metadata-route backoff.
-    if (scheduler_not_before_ms != 0 and now_ms < scheduler_not_before_ms) return true;
-    return !dirty and fallback_not_before_ms != 0 and now_ms < fallback_not_before_ms;
-}
+const IndexRepairBackoff = struct {
+    scheduler: u64 = 0,
+    fallback: u64 = 0,
+    queued: ?u64 = null,
+    last_fallback: u64 = 0,
+    interval: u64,
+
+    fn blocks(self: IndexRepairBackoff, now: u64) bool {
+        // Executor failures block both classes. A queued wake bypasses
+        // discovery backoff. A parked group cannot suppress discovery.
+        if (now < self.scheduler) return true;
+        const queued = self.queued orelse return now < self.fallback;
+        return now < queued and !indexRepairFallbackDue(self.last_fallback, self.interval, self.fallback, now);
+    }
+};
 
 fn indexRepairFallbackDue(
     last_fallback_at_ms: u64,
@@ -1363,7 +1366,7 @@ pub const RaftTableApplyStateMachine = struct {
             }
             const prepared = &job.prepared.?;
             if (!prepared.decoded.independentStorageApply()) return;
-            if (DataServer.statement_test_faults and prepared.decoded.committed_participant and
+            if (DataServer.statement_test_faults and prepared.decoded.participant_commit != null and
                 @import("antfly_platform").env.getenvBool("ANTFLY_TEST_PARK_ORDERED_COMMIT") and
                 !parked.swap(true, .acq_rel))
             {
@@ -1376,7 +1379,7 @@ pub const RaftTableApplyStateMachine = struct {
             defer {
                 const elapsed = platform_time.monotonicNs() -| start;
                 if (DataServer.trace_statement_rounds and elapsed >= 100 * std.time.ns_per_ms)
-                    std.log.warn("ordered storage completion group={d} index={d} phase={s} elapsed_ms={d} result={s} end_ns={d}", .{ job.group, job.index, if (prepared.decoded.committed_participant) "commit" else prepared.decoded.operation_tag, elapsed / std.time.ns_per_ms, result, start +| elapsed });
+                    std.log.warn("ordered storage completion group={d} index={d} phase={s} elapsed_ms={d} result={s} end_ns={d}", .{ job.group, job.index, if (prepared.decoded.participant_commit != null) "commit" else prepared.decoded.operation_tag, elapsed / std.time.ns_per_ms, result, start +| elapsed });
             }
             job.owner.applyDecodedStatementAtRaftEntry(job.alloc, job.group, prepared.record.value.target(), .{ .term = job.term, .index = job.index }, &prepared.decoded, terminalFailure, true) catch |err| {
                 result = @errorName(err);
@@ -2654,18 +2657,20 @@ pub const RaftTableApplyStateMachine = struct {
             return;
         }
         const invalidation_start = if (DataServer.trace_statement_rounds) platform_time.monotonicNs() else 0;
-        if (decoded.rows != null or decoded.committed_participant) {
-            if (self.statement_server) |server| server.statement_closes.changed(table);
+        if (self.statement_server) |server| {
+            if (decoded.participant_commit) |commit| {
+                server.statement_closes.committed(table, commit);
+            } else if (decoded.rows != null) server.statement_closes.changed(table);
         }
         if (decoded.rows) |rows| self.write_source.publishStorageOwnerDataChange(table, rows.req);
-        if (decoded.committed_participant) self.write_source.publishStorageOwnerDataChange(table, .{});
+        if (decoded.participant_commit != null) self.write_source.publishStorageOwnerDataChange(table, .{});
         if (DataServer.trace_statement_rounds) current_apply.invalidation = platform_time.monotonicNs() -| invalidation_start;
         if (DataServer.trace_statement_rounds) {
             // The storage owner runs in a separately compiled module.
             // Observe its successful return before any enrichment barrier
             // or response failure can hide a committed entry.
             if (decoded.coordinator_event) |event| event.trace(table);
-            current_apply.phase = if (decoded.committed_participant) "commit" else decoded.operation_tag;
+            current_apply.phase = if (decoded.participant_commit != null) "commit" else decoded.operation_tag;
         }
     }
 
@@ -9872,14 +9877,38 @@ const SchemaRepairFence = struct {
     }
 };
 
+const IndexRepairCancellation = struct {
+    count: u32 = 1,
+    interrupted: ?u64 = null,
+};
+
 const IndexRepairCancellationFence = struct {
     server: *DataServer,
     group_id: u64,
+    selected: ?u64 = null,
+    interrupted: std.atomic.Value(bool) = .init(false),
 
     fn requested(ptr: *anyopaque) bool {
         const self: *@This() = @ptrCast(@alignCast(ptr));
-        return self.server.provisioned_index_repair_shutdown.load(.acquire) or
-            self.server.provisionedIndexRepairCancellationRequested(self.group_id);
+        if (self.server.provisioned_index_repair_shutdown.load(.acquire)) return true;
+        if (!self.server.yieldProvisionedIndexRepair(self.group_id, self.selected)) return false;
+        // clear_cancel may win the race with error delivery. Distinguish
+        // our own callback from an unrelated storage/transport cancellation.
+        self.interrupted.store(true, .release);
+        return true;
+    }
+
+    fn cooperativelyStopped(self: *const @This(), err: anyerror) bool {
+        return (err == error.Canceled or err == error.Cancelled) and self.interrupted.load(.acquire);
+    }
+
+    fn resumeOnRelease(self: *const @This(), wake: antfly.db.types.IndexRepairWake, retry_at_ms: u64) bool {
+        // A successful deferred repair can report pending instead of throwing
+        // Canceled. Keep its selected generation due until clear_cancel re-arms
+        // it. Manufacturing an audit deadline here would swallow that edge.
+        // Fallback probes have no selected generation for the lease to wake.
+        return self.selected != null and retry_at_ms == 0 and
+            (wake == .empty or wake == .immediate) and self.interrupted.load(.acquire);
     }
 };
 
@@ -10313,8 +10342,22 @@ const StatementStats = struct {
     const Field = enum {
         close_attempts,
         close_accepted,
+        close_hint_attempts,
+        close_hint_accepted,
+        close_suppressed,
+        close_descriptor_reuses,
+        close_deferred_busy,
+        close_deferred_clock,
+        close_deferred_prefix,
+        close_deferred_timeout,
         close_ns,
+        close_capture_ns,
+        close_catalog_ns,
+        close_observe_ns,
         close_admission_ns,
+        close_validate_ns,
+        close_append_ns,
+        close_release_ns,
         peer_barriers,
         peer_barrier_ns,
         local_apply_waits,
@@ -10327,6 +10370,40 @@ const StatementStats = struct {
 
     fn add(self: *StatementStats, field: Field, amount: u64) void {
         _ = self.values[@backingInt(field)].fetchAdd(amount, .monotonic);
+    }
+
+    // One worker visits one owner at a time. Account for the failed
+    // phase as well as the successful path. Flush the local counters
+    // once, after releasing the driver, descriptors and admission.
+    const CloseVisit = struct {
+        const Phase = enum { capture, catalog, observe, admission, validate, append, release };
+        const fields = @typeInfo(Phase).@"enum".field_names;
+        phase: Phase = .capture,
+        last: u64,
+        elapsed: [fields.len]u64 = @splat(0),
+
+        fn enter(self: *@This(), next: Phase, now: u64) void {
+            self.elapsed[@backingInt(self.phase)] += now -| self.last;
+            self.phase = next;
+            self.last = @max(now, self.last);
+        }
+
+        fn record(self: *@This(), stats: *StatementStats, now: u64) u64 {
+            self.enter(self.phase, now);
+            var total: u64 = 0;
+            inline for (fields, 0..) |phase_name, index| {
+                const value = self.elapsed[index];
+                if (value != 0) stats.add(@field(Field, "close_" ++ phase_name ++ "_ns"), value);
+                total += value;
+            }
+            stats.add(.close_ns, total);
+            return total;
+        }
+    };
+
+    fn acceptedClose(self: *StatementStats, hinted: bool) void {
+        self.add(.close_accepted, 1);
+        if (hinted) self.add(.close_hint_accepted, 1);
     }
 
     fn write(self: *const StatementStats, writer: *std.Io.Writer) !void {
@@ -10668,12 +10745,15 @@ pub const DataServer = struct {
     provisioned_index_repair_cooperative_deferrals: std.atomic.Value(u64) = .init(0),
     // Round-robin position for the bounded lost-wakeup fallback scan.
     provisioned_index_repair_scan_cursor: std.atomic.Value(u64) = .init(0),
+    // Owned by the sole repair worker. A periodic probe may displace
+    // one selected wake but never two in succession.
+    provisioned_index_repair_exact_turn: bool = false,
     provisioned_index_repair_queue_mutex: std.atomic.Mutex = .unlocked,
     provisioned_index_repair_cancel_mutex: std.atomic.Mutex = .unlocked,
     /// Reference-counted control-plane leases. Multiple index activations may
     /// overlap on one shard; repair remains canceled until the last exact
     /// activation owner releases its lease.
-    provisioned_index_repair_cancel_groups: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    provisioned_index_repair_cancel_groups: std.AutoHashMapUnmanaged(u64, IndexRepairCancellation) = .empty,
     // Known debt is an O(1) linked hash queue. The cursor lets every pass inspect
     // a fixed window without copying or sorting the entire node's repair debt.
     provisioned_index_repair_group_ages: std.AutoHashMapUnmanaged(u64, IndexRepairQueueEntry) = .empty,
@@ -11303,7 +11383,7 @@ pub const DataServer = struct {
         _ = owner_source.withNativeMigrationPolicy(self.provisioned_storage.denseNativeMigrationPolicySource());
         _ = owner_source.withGroupVisibleRootGeneration(self.provisioned_storage.groupVisibleRootGenerationSource());
         _ = owner_source.withTimelineRecovery(self.timelineRecoveryPort());
-        self.write_source.statement_retirement = .{ .ptr = self, .submit = RetirementJob.submit };
+        self.write_source.statement_retirement = .{ .ptr = self, .submit = RetirementJob.submit, .submit_observed = RetirementJob.submitObserved };
         self.write_source.decision_handoff = .{ .ptr = self, .submit = submitRoutedDecision, .observe = observeRoutedDecision };
         owner_source.replicated_leann_group = .{ .ptr = self, .enabled = enablesReplicatedLeann };
         self.configureKernelTransactionRecovery(owner_source);
@@ -12001,6 +12081,11 @@ pub const DataServer = struct {
     fn finishStatementClose(ptr: *anyopaque) void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         self.statement_sweeping.store(false, .release);
+        // A commit can arrive while the sole worker is claimed. Recheck
+        // after releasing it, including when yielding a bounded slice.
+        if (self.statement_closes.control) |control| {
+            if (!self.background_jobs_shutdown.load(.acquire)) control.notify();
+        }
     }
 
     fn runStatementClose(ptr: *anyopaque) !void {
@@ -12018,7 +12103,11 @@ pub const DataServer = struct {
         const dispatch_ns = self.dataRaftMonotonicNs();
         const deadline = dispatch_ns +| Schedule.quantum;
         self.statement_closes.dispatch(dispatch_ns);
-        const sweep_time = self.statement_closes.sweepTime(self.dataRaftRealtimeNs());
+        if (self.statement_closes.active == 0) {
+            self.statement_closes.finish(dispatch_ns);
+            return;
+        }
+        _ = self.statement_closes.sweepTime(self.dataRaftRealtimeNs());
         defer if (self.statement_sweep.finishIfExhausted()) {
             self.statement_closes.finish(self.dataRaftMonotonicNs());
         };
@@ -12044,7 +12133,10 @@ pub const DataServer = struct {
             const lookup_deadline = Schedule.lookupDeadline(budget.nowNs());
             const next = self.statement_sweep.next(self.alloc, catalog, lookup_deadline) catch |err| switch (err) {
                 // Keep the active sweep and every pending dirty notification.
-                error.CatalogRoutingSnapshotTimeout, error.Timeout, error.DeadlineExceeded => return,
+                error.CatalogRoutingSnapshotTimeout, error.Timeout, error.DeadlineExceeded => {
+                    self.statement_closes.lookupTimedOut(self.dataRaftMonotonicNs());
+                    return;
+                },
                 else => return err,
             };
             const visit = next orelse {
@@ -12060,29 +12152,33 @@ pub const DataServer = struct {
             // cannot monopolize the worker or reset the operation deadline.
             const until = budget.nowNs() +| operation_ns;
             const close_deadline = self.dataRaftMonotonicNs() +| operation_ns;
-            for (0..3) |attempt| {
+            for (0..Schedule.visit_attempts) |attempt| {
                 if (self.background_jobs_shutdown.load(.acquire)) return;
-                self.tryCloseStatementRange(&batch, table.table_id, table.name, visit.range.group_id, until, close_deadline, sweep_time) catch |err| switch (err) {
+                const route = self.statementCloseRoute(visit.range.group_id);
+                const goal = self.statement_closes.target(table.name, route != .raft);
+                self.tryCloseStatementRange(&batch, table.table_id, table.name, visit.range.group_id, until, close_deadline, route, goal) catch |err| switch (err) {
                     error.NotLeader, error.TopologyChanged => break,
                     // A different prefix won or we lost a quorum reply.
                     // Resample on a later sweep and never resend this close.
-                    error.PrefixChanged, error.RaftBatchWriteOutcomeUnknown => {
-                        self.statement_closes.changed(table.name);
+                    error.PrefixChanged, error.RaftBatchWriteOutcomeUnknown, error.StatementClockBehind => {
+                        self.statement_stats.add(if (err == error.StatementClockBehind) .close_deferred_clock else .close_deferred_prefix, 1);
+                        self.statement_closes.retry(table.name, goal);
                         break;
                     },
                     error.CatalogRoutingSnapshotTimeout, error.Timeout, error.DeadlineExceeded => {
-                        self.statement_closes.changed(table.name);
+                        self.statement_stats.add(.close_deferred_timeout, 1);
+                        self.statement_closes.retry(table.name, goal);
                         break;
                     },
-                    error.ReadUnavailable, error.StorageBusy, error.RaftApplyWriterUnavailable => {
-                        if (attempt == 2 or self.dataRaftMonotonicNs() >= deadline) {
-                            self.statement_closes.changed(table.name);
+                    else => {
+                        const remaining = @min(deadline, close_deadline) -| self.dataRaftMonotonicNs();
+                        if (!try self.statement_closes.retryBusy(table.name, goal, err, attempt, remaining)) {
+                            self.statement_stats.add(.close_deferred_busy, 1);
                             break;
                         }
-                        try self.sleepDataRaftRetry(std.time.ns_per_ms);
+                        try self.sleepDataRaftRetry(Schedule.busy_retry_ns);
                         continue;
                     },
-                    else => return err,
                 };
                 break;
             }
@@ -12143,14 +12239,39 @@ pub const DataServer = struct {
         deadline_ns: u64,
 
         fn submit(ptr: *anyopaque, decision: *const txn.StatementRetirement) !void {
+            return submitObserved(ptr, decision, null);
+        }
+
+        fn submitObserved(ptr: *anyopaque, decision: *const txn.StatementRetirement, observation: ?*txn.StatementRetirement.Observation) !void {
             const server: *DataServer = @ptrCast(@alignCast(ptr));
             if (server.background_jobs_shutdown.load(.acquire)) return error.Canceled;
+            if (observation) |sample| sample.outcome = .inline_unsupported;
             const runtime = server.backend_runtime orelse return error.ResourceBudgetExceeded;
             if (runtime.durable_jobs.executesInline() or runtime.lane_limits.durable_background < 2)
                 return error.ResourceBudgetExceeded;
             const recovery = server.write_source.storageOwnerTransactionRecoveryOptions();
             if (!recovery.enabled or !recovery.replicated_metadata) return error.UnsupportedOperation;
-            const slot = try server.timeline_recovery_slots.retirement(.{ .coordinator = decision.groups[0], .id = decision.txn_id }, runtime.lane_limits.durable_background);
+            const workers = runtime.lane_limits.durable_background;
+            if (observation) |sample| {
+                sample.capacity = @import("statement_recovery.zig").HintAdmission.retirementCapacity(workers);
+                // Allocation, owner lookup and queue submission can fail after
+                // a slot was reserved. Keep those separate from a full lane.
+                sample.outcome = .inline_submission_failed;
+            }
+            const slot = server.timeline_recovery_slots.reserveRetirement(
+                .{ .coordinator = decision.groups[0], .id = decision.txn_id },
+                workers,
+                if (observation) |sample| &sample.occupied else null,
+            ) catch |err| switch (err) {
+                error.TimelineHintActive => {
+                    if (observation) |sample| sample.outcome = .inline_duplicate;
+                    return error.ResourceBudgetExceeded;
+                },
+                error.ResourceBudgetExceeded => {
+                    if (observation) |sample| sample.outcome = .inline_capacity;
+                    return err;
+                },
+            };
             errdefer server.timeline_recovery_slots.release(slot);
             const job = try server.alloc.create(RetirementJob);
             errdefer server.alloc.destroy(job);
@@ -12182,9 +12303,32 @@ pub const DataServer = struct {
                 break :blk remote.worker();
             } else local.worker();
             try server.requireTestDelivery("ANTFLY_TEST_HOLD_COORDINATOR_SEAL");
-            try job.decision.run(server.alloc, worker, server.dataRaftIo(), job.deadline_ns, stop);
+            try job.decision.run(server.alloc, worker, server.retirementFollowers(), job.deadline_ns, stop);
         }
     };
+
+    // Child acknowledgements share the durable-job executor and the
+    // retirement cap. Control workers must stay available for supervision.
+    fn retirementFollowers(self: *DataServer) ?RetirementJob.txn.StatementRetirement.FollowerLane {
+        const runtime = self.backend_runtime orelse return null;
+        return .{
+            .ptr = self,
+            .io = runtime.io() orelse return null,
+            .borrow = borrowRetirementFollowers,
+            .give_back = returnRetirementFollowers,
+        };
+    }
+
+    fn borrowRetirementFollowers(ptr: *anyopaque, requested: usize) u8 {
+        const server: *DataServer = @ptrCast(@alignCast(ptr));
+        if (server.background_jobs_shutdown.load(.acquire)) return 0;
+        return server.timeline_recovery_slots.borrowFollowers(server.backend_runtime.?.lane_limits.durable_background, requested);
+    }
+
+    fn returnRetirementFollowers(ptr: *anyopaque, count: u8) void {
+        const server: *DataServer = @ptrCast(@alignCast(ptr));
+        server.timeline_recovery_slots.returnFollowers(count);
+    }
 
     const TimelineRecoveryJob = struct {
         server: *DataServer,
@@ -12980,34 +13124,43 @@ pub const DataServer = struct {
         var snapshot: ?antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot = null;
         defer if (snapshot) |*value| value.deinit(self.alloc);
         const duration = 5 * std.time.ns_per_s;
-        try self.tryCloseStatementRange(&snapshot, table_id, table, group, self.write_source.catalog.budget(null).nowNs() +| duration, self.dataRaftMonotonicNs() +| duration, physical_ns);
+        try self.tryCloseStatementRange(&snapshot, table_id, table, group, self.write_source.catalog.budget(null).nowNs() +| duration, self.dataRaftMonotonicNs() +| duration, self.statementCloseRoute(group), .{ .physical_ns = physical_ns });
     }
 
-    fn tryCloseStatementRange(self: *DataServer, batch: *?antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot, table_id: u64, table: []const u8, group: u64, until: u64, deadline: u64, physical_ns: u64) !void {
+    const StatementCloseRoute = @import("quepaxa_shards.zig").Host.Route;
+
+    fn statementCloseRoute(self: *DataServer, group: u64) StatementCloseRoute {
+        return if (self.quepaxa_shards) |shards| shards.route(group) else .raft;
+    }
+
+    fn tryCloseStatementRange(self: *DataServer, batch: *?antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot, table_id: u64, table: []const u8, group: u64, until: u64, deadline: u64, close_route: StatementCloseRoute, goal: @import("statement_close.zig").CloseSchedule.Target) !void {
         const owner = self.kernel_owner_source orelse return;
         // No apply fence, write admission or owner lease is held yet. Join
         // a nearby Raft turn rather than repeatedly losing the same try-lock.
         // The final lock under admission must remain nonblocking.
         const close_start = self.dataRaftMonotonicNs();
         self.statement_stats.add(.close_attempts, 1);
-        defer self.statement_stats.add(.close_ns, self.dataRaftMonotonicNs() -| close_start);
+        if (goal.decision != null) self.statement_stats.add(.close_hint_attempts, 1);
+        var visit = StatementStats.CloseVisit{ .last = close_start };
+        defer {
+            const elapsed_ns = visit.record(&self.statement_stats, self.dataRaftMonotonicNs());
+            if (comptime @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace) {
+                const elapsed = elapsed_ns / std.time.ns_per_ms;
+                if (elapsed >= 100) std.log.warn("slow statement close group={d} phase={s} elapsed_ms={d}", .{ group, @tagName(visit.phase), elapsed });
+            }
+        }
         const slice = @min(10 * std.time.ns_per_ms, deadline -| close_start);
         if (slice == 0) return error.ReadUnavailable;
-        var phase: enum { capture, catalog, observe, admission, append, accepted } = .capture;
-        defer if (comptime @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace) {
-            const elapsed = (self.dataRaftMonotonicNs() -| close_start) / std.time.ns_per_ms;
-            if (elapsed >= 100) std.log.warn("slow statement close group={d} phase={s} elapsed_ms={d}", .{ group, @tagName(phase), elapsed });
-        };
-        const mounted: ?*@import("quepaxa_table.zig").TableHost = if (self.quepaxa_shards) |shards| switch (shards.route(group)) {
+        const mounted: ?*@import("quepaxa_table.zig").TableHost = switch (close_route) {
             .mounted => |host| host,
             .unavailable => return error.ReadUnavailable,
             .raft => null,
-        } else null;
+        };
         const raft_proof = if (mounted == null) self.captureStatementProof(group, platform_time.monotonicNs() +| slice) catch |err| switch (err) {
             error.Timeout => return error.ReadUnavailable,
             else => return err,
         } else null;
-        phase = .catalog;
+        visit.enter(.catalog, self.dataRaftMonotonicNs());
         const catalog = self.write_source.catalog;
         const routes = antfly.public_api.table_catalog;
         if (batch.*) |*prior| {
@@ -13036,10 +13189,24 @@ pub const DataServer = struct {
             if (fence.route.execution != .replicated) return;
         }
         const owner_deadline = owner.catalog.budget(null).nowNs() +| (deadline -| self.dataRaftMonotonicNs());
-        var desc = try owner.loadDescriptorWithDeadline(self.alloc, group, table, owner_deadline);
+        // Share one full definition across this table's bounded close pass.
+        // The proposal still checks routing under admission and verifies
+        // this owner's applied prefix. A compact catalog only carries routes.
+        try owner.catalog.budget(owner_deadline).checkpoint();
+        // Only pre-dispatch reads can classify a raw owner miss as busy.
+        // The submitter distinguishes admission failure from a lost reply.
+        const recovery = @import("statement_recovery.zig");
+        const point = snapshot.authoritativePoint(owner.catalog);
+        var desc = (if (point) |shared|
+            owner.loadDescriptorFromRoutingSnapshot(self.alloc, group, table, shared.*)
+        else
+            owner.loadDescriptorWithDeadline(self.alloc, group, table, owner_deadline)) catch |err|
+            return if (mounted != null) recovery.beforeMountedProposal(err) else err;
         defer desc.deinit(self.alloc);
+        if (point != null) self.statement_stats.add(.close_descriptor_reuses, 1);
+        try owner.catalog.budget(owner_deadline).checkpoint();
         if (mounted) |host| {
-            phase = .observe;
+            visit.enter(.observe, self.dataRaftMonotonicNs());
             const read = @import("quepaxa_table.zig").TableHost.StatementRead{
                 .owner = owner,
                 .table = table,
@@ -13049,17 +13216,17 @@ pub const DataServer = struct {
                 .deadline_ns = platform_time.monotonicNs() +| (deadline -| self.dataRaftMonotonicNs()),
                 .cancellation = .fromAtomic(&self.background_jobs_shutdown),
             };
-            const cut = try host.observeStatement(read);
-            // All voters propose the same physical boundary per sweep.
-            // Exact-prefix admission serializes competing closes without
-            // inventing a Raft leader for a mounted group.
-            const quantum = @import("statement_close.zig").CloseSchedule.quantum;
-            const physical = physical_ns / quantum * quantum;
-            if (cut.observed.progress.progress.idleClose(physical) == null) return;
-            phase = .append;
-            _ = try host.submitStatement(read, cut, .{ .close = physical });
-            self.statement_stats.add(.close_accepted, 1);
-            phase = .accepted;
+            const cut = host.observeStatement(read) catch |err| return recovery.beforeMountedProposal(err);
+            // Skip a participant that already closed through the decision.
+            // Only this owner's durable progress can establish coverage.
+            if (try goal.through(cut.observed.progress.progress) == null) {
+                self.statement_stats.add(.close_suppressed, 1);
+                return;
+            }
+            visit.enter(.append, self.dataRaftMonotonicNs());
+            _ = try host.submitStatement(read, cut, .{ .close = goal });
+            self.statement_stats.acceptedClose(goal.decision != null);
+            visit.enter(.release, self.dataRaftMonotonicNs());
             return;
         }
         const before = raft_proof orelse return error.ReadUnavailable;
@@ -13067,23 +13234,23 @@ pub const DataServer = struct {
         const target: commands.Target = .{ .table = table, .fence = &fence, .descriptor = desc.view() };
         const digest = try target.admissionDigest(self.alloc);
         const remaining = deadline -| self.dataRaftMonotonicNs();
-        phase = .observe;
-        const probe = (try owner.observeStatement(group, table, desc, timeline.lineage, null, platform_time.monotonicNs() +| remaining)).progress;
+        visit.enter(.observe, self.dataRaftMonotonicNs());
+        const probe = (try owner.observeStatementAtCut(group, table, desc, timeline.lineage, null, platform_time.monotonicNs() +| remaining, snapshot)).progress;
         // Encode and revalidate the catalog outside the Raft critical section.
-        const through = probe.progress.idleClose(physical_ns) orelse return;
+        const through = try goal.through(probe.progress) orelse {
+            self.statement_stats.add(.close_suppressed, 1);
+            return;
+        };
         const encoded = try commands.encode(self.alloc, target, .{ .close = through }, null);
         defer self.alloc.free(encoded);
-        phase = .admission;
+        visit.enter(.admission, self.dataRaftMonotonicNs());
         const admission_source = &(self.data_raft_apply orelse return).write_source;
         const admission_deadline = admission_source.catalog.budget(null).nowNs() +| (deadline -| self.dataRaftMonotonicNs());
-        var guard = blk: {
-            const started = platform_time.monotonicNs();
-            defer self.statement_stats.add(.close_admission_ns, platform_time.monotonicNs() -| started);
-            break :blk try admission_source.acquireRoutedWriteAdmission(self.alloc, table, fence, admission_deadline, .none);
-        };
+        var guard = try admission_source.acquireRoutedWriteAdmission(self.alloc, table, fence, admission_deadline, .none);
         defer guard.deinit();
+        visit.enter(.validate, self.dataRaftMonotonicNs());
         try routes.validateCatalogRouteFenceUntil(self.alloc, catalog, table, fence, until);
-        phase = .append;
+        visit.enter(.append, self.dataRaftMonotonicNs());
         if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
         defer self.data_raft_mutex.unlock();
         const proof = try self.statementBarrierLocked(group, before);
@@ -13112,13 +13279,13 @@ pub const DataServer = struct {
         var accepted: ?u64 = null;
         host.proposeWithReceipt(group, encoded, &accepted) catch |err| {
             if (accepted != null) {
-                self.statement_stats.add(.close_accepted, 1);
+                self.statement_stats.acceptedClose(goal.decision != null);
                 return;
             }
             return err;
         };
-        self.statement_stats.add(.close_accepted, 1);
-        phase = .accepted;
+        self.statement_stats.acceptedClose(goal.decision != null);
+        visit.enter(.release, self.dataRaftMonotonicNs());
     }
 
     fn runGraphEndpointCleanupRound(self: *DataServer) !void {
@@ -31013,8 +31180,12 @@ pub const DataServer = struct {
                 },
                 else => return err,
             };
-            if (req.transaction == null or (req.transaction.? == .resolve and req.transaction.?.resolve.status == .committed))
+            if (req.transaction == null) {
                 self.statement_closes.changed(table);
+            } else if (req.transaction.? == .resolve and req.transaction.?.resolve.status == .committed) {
+                const logical = if (input.decision) |*decision| decision.logical else null;
+                if (logical) |commit| self.statement_closes.committed(table, commit) else self.statement_closes.changed(table);
+            }
             break input.probe.binding.root;
         };
         // Release descriptor and proposal admission before waiting on replay.
@@ -34549,7 +34720,8 @@ pub const DataServer = struct {
     // projection coverage. Recovery may have delivered at write level.
     fn finishAppliedVisibility(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, level: antfly.db.types.SyncLevel, visibility: @import("visibility_wait.zig").VisibilityWait, expected_root: ?u128) !void {
         if (level == .propose or level == .write) return;
-        const index_timer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer.begin();
+        const Timer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer;
+        const index_timer = Timer.begin();
         defer index_timer.end(.index_wait_ns);
         if (comptime linked_storage) {
             const owner_source = self.ensureKernelOwnerSource() catch |err| return visibility.classify(err);
@@ -34557,12 +34729,17 @@ pub const DataServer = struct {
                 const wait_start = platform_time.monotonicNs();
                 self.statement_stats.add(.visibility_waits, 1);
                 defer self.statement_stats.add(.visibility_wait_ns, platform_time.monotonicNs() -| wait_start);
+                const owner_timer = Timer.begin();
+                defer owner_timer.end(.index_owner_ns);
                 try visibility.waitAppliedOwner(owner_source, group_id, table_name, level, expected_root);
             }
-            // Publish a second status wake for the derived
-            // projection that the caller has observed.
+            // The owner proves coverage. Publish the local observation
+            // before returning. The runtime_status hook schedules a full
+            // store report even when the sample races another publication.
+            // Remote registration and catalog I/O belong to the control loop.
+            const status_timer = Timer.begin();
+            defer status_timer.end(.index_status_ns);
             self.write_source.publishStorageOwnerRuntimeStatusChange(alloc, group_id, table_name);
-            self.reportStoreStatusAfterStructuralChange(table_name);
         } else {
             const sync_source = if (self.data_raft_apply) |apply_sm| &apply_sm.write_source else &self.write_source;
             sync_source.syncReplicatedBatchGroupLocalWithCancellation(alloc, group_id, table_name, level, visibility.token()) catch |err| return visibility.classify(err);
@@ -47240,9 +47417,25 @@ pub const DataServer = struct {
         defer self.provisioned_index_repair_queue_mutex.unlock();
         const entry = self.provisioned_index_repair_group_ages.getPtr(group_id) orelse return true;
         if (entry.wake_generation != expected_wake_generation) return false;
-        if (!entry.immediate_wake_pending) return true;
+        self.consumeProvisionedIndexRepairWakeLocked(entry);
+        return true;
+    }
+
+    fn consumeProvisionedIndexRepairWakeLocked(self: *DataServer, entry: *IndexRepairQueueEntry) void {
+        if (!entry.immediate_wake_pending) return;
         entry.immediate_wake_pending = false;
         _ = self.provisioned_index_repair_immediate_wake_count.fetchSub(1, .release);
+    }
+
+    fn selectProvisionedIndexRepair(self: *DataServer, group_id: u64, expected: u64, now_ms: u64) bool {
+        lockAtomic(&self.provisioned_index_repair_queue_mutex);
+        defer self.provisioned_index_repair_queue_mutex.unlock();
+        const entry = self.provisioned_index_repair_group_ages.getPtr(group_id) orelse return false;
+        if (entry.wake_generation != expected or entry.next_retry_at_ms > now_ms) return false;
+        // The inspection window can circle the entire queue. We spend
+        // only one repair slot, so resume after that slot's live owner.
+        self.provisioned_index_repair_queue_cursor = entry.next_group_id orelse self.provisioned_index_repair_queue_head;
+        self.consumeProvisionedIndexRepairWakeLocked(entry);
         return true;
     }
 
@@ -47251,26 +47444,53 @@ pub const DataServer = struct {
         defer self.provisioned_index_repair_cancel_mutex.unlock();
         const result = try self.provisioned_index_repair_cancel_groups.getOrPut(self.alloc, group_id);
         if (!result.found_existing) {
-            result.value_ptr.* = 1;
+            result.value_ptr.* = .{};
             return;
         }
-        result.value_ptr.* = std.math.add(u32, result.value_ptr.*, 1) catch
+        result.value_ptr.count = std.math.add(u32, result.value_ptr.count, 1) catch
             return error.IndexRepairCancellationLeaseOverflow;
     }
 
     fn clearProvisionedIndexRepairCancellation(self: *DataServer, group_id: u64) void {
-        lockAtomic(&self.provisioned_index_repair_cancel_mutex);
-        defer self.provisioned_index_repair_cancel_mutex.unlock();
-        const count = self.provisioned_index_repair_cancel_groups.getPtr(group_id) orelse return;
-        std.debug.assert(count.* > 0);
-        count.* -= 1;
-        if (count.* == 0) _ = self.provisioned_index_repair_cancel_groups.remove(group_id);
+        const selected = released: {
+            lockAtomic(&self.provisioned_index_repair_cancel_mutex);
+            defer self.provisioned_index_repair_cancel_mutex.unlock();
+            const lease = self.provisioned_index_repair_cancel_groups.getPtr(group_id) orelse return;
+            std.debug.assert(lease.count > 0);
+            lease.count -= 1;
+            if (lease.count != 0) return;
+            const interrupted = lease.interrupted;
+            _ = self.provisioned_index_repair_cancel_groups.remove(group_id);
+            break :released interrupted orelse return;
+        };
+        // A control lease is not evidence of failure. Re-arm only the
+        // interrupted wake. A remove/recreate, a newer delivery and a
+        // durable retry deadline must all survive the final lease release.
+        self.rearmSelectedRepair(group_id, selected, false);
     }
 
-    fn provisionedIndexRepairCancellationRequested(self: *DataServer, group_id: u64) bool {
+    fn rearmSelectedRepair(self: *DataServer, group_id: u64, selected: u64, restore_turn: bool) void {
+        const now_ms = self.backgroundMonotonicMs();
+        lockAtomic(&self.provisioned_index_repair_queue_mutex);
+        defer self.provisioned_index_repair_queue_mutex.unlock();
+        const entry = self.provisioned_index_repair_group_ages.getPtr(group_id) orelse return;
+        if (entry.wake_generation != selected or entry.next_retry_at_ms > now_ms or entry.immediate_wake_pending) return;
+        if (restore_turn) {
+            self.provisioned_index_repair_queue_cursor = group_id;
+            self.provisioned_index_repair_exact_turn = true;
+        }
+        entry.wake_generation = self.nextProvisionedIndexRepairWakeGenerationLocked();
+        entry.immediate_wake_pending = true;
+        _ = self.provisioned_index_repair_immediate_wake_count.fetchAdd(1, .release);
+        self.provisioned_index_repair_dirty.store(true, .release);
+    }
+
+    fn yieldProvisionedIndexRepair(self: *DataServer, group_id: u64, selected: ?u64) bool {
         lockAtomic(&self.provisioned_index_repair_cancel_mutex);
         defer self.provisioned_index_repair_cancel_mutex.unlock();
-        return self.provisioned_index_repair_cancel_groups.contains(group_id);
+        const lease = self.provisioned_index_repair_cancel_groups.getPtr(group_id) orelse return false;
+        if (selected) |generation| lease.interrupted = generation;
+        return true;
     }
 
     fn hasQueuedProvisionedIndexRepair(self: *DataServer, group_id: u64) bool {
@@ -48006,6 +48226,16 @@ pub const DataServer = struct {
         return transition;
     }
 
+    // Candidate zero is the only selected queue entry. A due periodic
+    // inspection gets one chance in front of it. Leave all remaining
+    // fallback candidates in cursor order, and keep one admission slot.
+    fn offerDiscoveryTurn(self: *DataServer, candidates: []IndexRepairScheduleCandidate) ?IndexRepairScheduleCandidate {
+        if (self.provisioned_index_repair_exact_turn or candidates.len < 2 or !candidates[0].queued) return null;
+        std.debug.assert(!candidates[1].queued);
+        std.mem.swap(IndexRepairScheduleCandidate, &candidates[0], &candidates[1]);
+        return candidates[1];
+    }
+
     fn runProvisionedIndexRepair(self: *DataServer) void {
         if (self.provisioned_index_repair_shutdown.load(.acquire)) return;
         const started_ns = self.backgroundMonotonicNs();
@@ -48159,8 +48389,18 @@ pub const DataServer = struct {
                 std.log.warn("provisioned index repair candidate allocation failed err={s}", .{@errorName(err)});
                 return;
             };
-            if (queued.immediate_wake_pending) {
-                _ = self.consumeProvisionedIndexRepairImmediateWakeIfUnchanged(group_id, queued.wake_generation);
+            if (!self.selectProvisionedIndexRepair(group_id, queued.wake_generation, now_ms)) {
+                _ = schedule_candidates.pop();
+                found_pending = true;
+                continue;
+            }
+            // Skip structural work without giving it the node's only
+            // slot. The lease owner will wake this exact generation.
+            if (self.yieldProvisionedIndexRepair(group_id, queued.wake_generation)) {
+                _ = schedule_candidates.pop();
+                found_pending = true;
+                _ = self.provisioned_index_repair_cooperative_deferrals.fetchAdd(1, .monotonic);
+                continue;
             }
             // One runnable queued group is sufficient: the executor admits at
             // most one repair, and the linked cursor provides round-robin
@@ -48263,10 +48503,16 @@ pub const DataServer = struct {
                 };
             }
         }
+        var displaced = self.offerDiscoveryTurn(schedule_candidates.items);
+        defer if (displaced) |item| self.rearmSelectedRepair(item.group_id, item.queue_wake_generation.?, true);
         for (schedule_candidates.items) |candidate| {
             if (self.provisioned_index_repair_shutdown.load(.acquire)) {
                 found_pending = true;
                 break;
+            }
+            if (candidate.queued) {
+                displaced = null;
+                self.provisioned_index_repair_exact_turn = false;
             }
             const group_id = candidate.group_id;
             const table_name = candidate.table_name;
@@ -48298,7 +48544,8 @@ pub const DataServer = struct {
             // inside DB repair: repeated no-op opens can continuously beat the
             // structural owner to the same writer lock. Keep the durable queue
             // entry intact and let clear_cancel re-arm it after activation.
-            if (self.provisionedIndexRepairCancellationRequested(group_id)) {
+            if (self.yieldProvisionedIndexRepair(group_id, candidate.queue_wake_generation)) {
+                if (!candidate.queued) self.retainProvisionedIndexRepairFallbackForRetry(now_ms);
                 found_pending = true;
                 _ = self.provisioned_index_repair_cooperative_deferrals.fetchAdd(1, .monotonic);
                 continue;
@@ -48368,6 +48615,7 @@ pub const DataServer = struct {
             var cancellation_fence = IndexRepairCancellationFence{
                 .server = self,
                 .group_id = group_id,
+                .selected = candidate.queue_wake_generation,
             };
             // Bound descriptor I/O before taking the owner. Even a successful
             // remote catalog read can take longer than a full build slice.
@@ -48416,8 +48664,14 @@ pub const DataServer = struct {
                     },
                 },
             }) catch |err| {
-                _ = self.provisioned_index_repair_failed.fetchAdd(1, .monotonic);
                 found_pending = true;
+                if (self.provisioned_index_repair_shutdown.load(.acquire)) return;
+                if (cancellation_fence.cooperativelyStopped(err)) {
+                    if (!candidate.queued) self.retainProvisionedIndexRepairFallbackForRetry(now_ms);
+                    _ = self.provisioned_index_repair_cooperative_deferrals.fetchAdd(1, .monotonic);
+                    continue;
+                }
+                _ = self.provisioned_index_repair_failed.fetchAdd(1, .monotonic);
                 const deferral = self.deferProvisionedIndexRepairAfterFailureForTable(
                     table_name,
                     group_id,
@@ -48480,7 +48734,15 @@ pub const DataServer = struct {
             if (result.index_repair_disk_wait) {
                 _ = self.provisioned_index_repair_disk_waits.fetchAdd(1, .monotonic);
             }
-            if (result.index_repair_pending) {
+            const resume_on_release = result.index_repair_pending and cancellation_fence.resumeOnRelease(
+                result.index_repair_wake,
+                result.index_repair_retry_at_ms,
+            );
+            if (resume_on_release) {
+                // The final release may also have won the race and already
+                // delivered an immediate wake. Leave that newer edge intact.
+                if (!result.busy) _ = self.provisioned_index_repair_cooperative_deferrals.fetchAdd(1, .monotonic);
+            } else if (result.index_repair_pending) {
                 const queue_schedule = indexRepairQueueScheduleFromResult(
                     result.index_repair_wake,
                     result.index_repair_retry_at_ms,
@@ -49017,11 +49279,14 @@ pub const DataServer = struct {
         const dirty = self.provisioned_index_repair_dirty.load(.acquire);
         if (self.provisioned_index_repair_active.load(.acquire)) return;
         const now_ms = self.backgroundMonotonicMs();
-        const scheduler_not_before_ms = self.provisioned_index_repair_scheduler_not_before_ms.load(.acquire);
-        const fallback_not_before_ms = self.provisioned_index_repair_fallback_not_before_ms.load(.acquire);
-        if (indexRepairSchedulerBackoffBlocks(dirty, scheduler_not_before_ms, fallback_not_before_ms, now_ms)) return;
-        const not_before_ms = self.provisioned_index_repair_not_before_ms.load(.monotonic);
-        if (dirty and not_before_ms != 0 and now_ms < not_before_ms) return;
+        const backoff = IndexRepairBackoff{
+            .scheduler = self.provisioned_index_repair_scheduler_not_before_ms.load(.acquire),
+            .fallback = self.provisioned_index_repair_fallback_not_before_ms.load(.acquire),
+            .queued = if (dirty) self.provisioned_index_repair_not_before_ms.load(.monotonic) else null,
+            .last_fallback = self.provisioned_index_repair_last_fallback_at_ms.load(.monotonic),
+            .interval = self.provisioned_index_repair_discovery_interval_ms,
+        };
+        if (backoff.blocks(now_ms)) return;
         const last_run_at_ms = self.provisioned_index_repair_last_run_at_ms.load(.monotonic);
         const immediate_wake = self.provisioned_index_repair_immediate_wake_count.load(.acquire) != 0;
         var first_discovery_at_ms: u64 = 0;
@@ -59404,6 +59669,9 @@ pub fn runFromIterator(
     defer if (native_backup_signers) |*signers| signers.deinit();
     var native_restore_verifier = try @import("../storage/backup_manifest_attestation.zig").RecoveryPolicy.fromEnvironment(alloc, setup_io.io(), init.environ_map);
     defer if (native_restore_verifier) |*verifier| verifier.deinit();
+    // The same control signal outlives all producers, including apply
+    // callbacks during shutdown. No worker borrows the progress driver.
+    var statement_wake = @import("statement_close.zig").ControlWake{ .io = setup_io.io() };
     var data_server = try DataServer.initFromMetadataApiUrls(alloc, .{
         .primary_key_registry = if (loaded_config) |*cfg| cfg.storage.primaryKeyRegistry() else .{},
         .native_backup_keyring_file = cli.native_backup_keyring_file,
@@ -59484,6 +59752,7 @@ pub fn runFromIterator(
             .node_config = if (loaded_config) |*cfg| cfg else null,
         },
     }, metadata_api_urls.urls);
+    data_server.statement_closes.control = &statement_wake;
     data_server.stops_borrowed_context_on_shutdown = process_storage_kernel_context != null;
     defer data_server.deinitWithDeadline(supervisor.deadline());
     if (secret_store_initialized) {
@@ -59544,6 +59813,7 @@ pub fn runFromIterator(
         runtime_cadence.raft_tick_ns,
     );
     raft_progress.scheduling_io = if (raft_progress_lease) |*lease| lease.io() else null;
+    raft_progress.failure_wake = .{ .ptr = &statement_wake, .notify_fn = @import("statement_close.zig").ControlWake.relay };
     defer raft_progress.deinit();
     const owner_source_for_wake = if (comptime linked_storage) data_server.kernel_owner_source else null;
     if (owner_source_for_wake) |owner_source| owner_source.setApplyReadyWake(.{
@@ -59624,6 +59894,7 @@ pub fn runFromIterator(
         if (data_server.data_raft != null) raft_progress.checkFailure() catch |err| {
             return supervisor.fail("data", "raft-progress", err);
         };
+        const control_start = statement_wake.now();
         data_server.runControlRoundOnly() catch |err| {
             // Report the fatal round error before deferred listener shutdown.
             // A shutdown failure must not hide the storage/Raft error that
@@ -59631,15 +59902,24 @@ pub fn runFromIterator(
             std.log.err("data server round failed err={s}", .{@errorName(err)});
             return supervisor.fail("data", "control-round", err);
         };
-        if (data_server.data_raft != null) {
-            raft_progress.waitForFailureOrTimeout(runtime_cadence.control_tick_ns) catch |err| {
+        // A decision may need an idle range to close before the next
+        // control tick. Drive only the existing maintenance lane here.
+        // Preserve the absolute deadline for all other control work.
+        const next_control = statement_wake.now() +| runtime_cadence.control_tick_ns;
+        // An earlier tick can consume a notice while spacing still applies.
+        // Include deadlines crossed after the close check inside this round.
+        var notice_deadline = data_server.statement_closes.nextNotice(control_start, next_control);
+        while (true) {
+            const notified = statement_wake.waitUntil(notice_deadline) catch |err| return supervisor.fail("data", "control-wait", err);
+            if (!notified and notice_deadline == next_control) break;
+            if (data_server.data_raft != null) raft_progress.checkFailure() catch |err| {
                 return supervisor.fail("data", "raft-progress", err);
             };
-        } else {
-            setup_io.io().sleep(
-                std.Io.Duration.fromNanoseconds(runtime_cadence.control_tick_ns),
-                .awake,
-            ) catch |err| return supervisor.fail("data", "control-wait", err);
+            if (supervisor.shouldStop(termination_signals.cancellationRequested())) break;
+            notice_deadline = data_server.statement_closes.nextNotice(statement_wake.now(), next_control);
+            data_server.scheduleStatementClose() catch |err| {
+                std.log.warn("statement close scheduling deferred err={s}", .{@errorName(err)});
+            };
         }
     }
 }
@@ -65250,9 +65530,6 @@ fn consumerTests() type {
         }
 
         test "index repair fallback backoff never blocks an exact durable wake" {
-            try std.testing.expect(indexRepairSchedulerBackoffBlocks(false, 0, 10_000, 5_000));
-            try std.testing.expect(!indexRepairSchedulerBackoffBlocks(true, 0, 10_000, 5_000));
-            try std.testing.expect(indexRepairSchedulerBackoffBlocks(true, 10_000, 0, 5_000));
             try std.testing.expect(!indexRepairFallbackDue(0, 1_000, 10_000, 5_000));
             try std.testing.expect(indexRepairFallbackDue(0, 1_000, 10_000, 10_000));
             try std.testing.expect(indexRepairFallbackFailureBlocksPass(0));
@@ -71179,6 +71456,41 @@ fn consumerTests() type {
             try std.testing.expectEqual(full_scan_before, server.provisioned_startup_catch_up_full_scan_epoch.load(.acquire));
         }
 
+        test "data runtime indexed acknowledgement schedules a full report without structural refresh" {
+            var server: DataServer = .{
+                .alloc = std.testing.allocator,
+                .provisioned_storage = undefined,
+                .read_source = undefined,
+                .write_source = undefined,
+                .status_source = undefined,
+                .api_server_cfg = .{},
+                .query_async_limit = .limited(8),
+                .listener_cfg = undefined,
+            };
+            server.provisioned_startup_catch_up_dirty.store(false, .release);
+            const generation = server.local_group_status_generation.load(.acquire);
+            const hook = server.localChangeHook();
+            // An in-flight report may have claimed the dirty flag. Repeated
+            // publications must refresh it independently of the tick count.
+            for (0..2) |_| {
+                server.runtime_status_dirty.store(false, .release);
+                server.store_status_dirty.store(false, .release);
+                server.store_status_ticks.store(0, .release);
+                hook.on_change(hook.ptr, "docs", .runtime_status);
+                try std.testing.expect(server.runtime_status_dirty.load(.acquire));
+                try std.testing.expectEqual(StoreStatusReportKind.full, chooseStoreStatusReportKind(
+                    server.store_status_ticks.load(.acquire),
+                    server.store_status_dirty.load(.acquire),
+                    42,
+                    false,
+                    false,
+                    false,
+                ));
+                try std.testing.expectEqual(generation, server.local_group_status_generation.load(.acquire));
+                try std.testing.expect(!server.provisioned_startup_catch_up_dirty.load(.acquire));
+            }
+        }
+
         test "data runtime reconciled changes invalidate status without scheduling root catch-up" {
             var server: DataServer = .{
                 .alloc = std.testing.allocator,
@@ -71260,20 +71572,20 @@ fn consumerTests() type {
             server.provisioned_startup_catch_up_active.store(false, .release);
 
             DataServer.onLocalIndexRepairDebtChanged(&server, "docs", 7001, .cancel);
-            try std.testing.expect(server.provisionedIndexRepairCancellationRequested(7001));
+            try std.testing.expect(server.yieldProvisionedIndexRepair(7001, null));
             DataServer.onLocalIndexRepairDebtChanged(&server, "docs", 7001, .cancel);
-            try std.testing.expectEqual(@as(u32, 2), server.provisioned_index_repair_cancel_groups.get(7001).?);
+            try std.testing.expectEqual(@as(u32, 2), server.provisioned_index_repair_cancel_groups.get(7001).?.count);
             // Queue state and control-plane lease ownership are independent. Neither
             // a level-triggered debt observation nor durable-debt removal can consume an
             // activation owner's cancellation lease.
             DataServer.onLocalIndexRepairDebtChanged(&server, "docs", 7001, .observe_debt);
-            try std.testing.expect(server.provisionedIndexRepairCancellationRequested(7001));
+            try std.testing.expect(server.yieldProvisionedIndexRepair(7001, null));
             DataServer.onLocalIndexRepairDebtChanged(&server, "docs", 7001, .remove);
-            try std.testing.expect(server.provisionedIndexRepairCancellationRequested(7001));
+            try std.testing.expect(server.yieldProvisionedIndexRepair(7001, null));
             DataServer.onLocalIndexRepairDebtChanged(&server, "docs", 7001, .clear_cancel);
-            try std.testing.expect(server.provisionedIndexRepairCancellationRequested(7001));
+            try std.testing.expect(server.yieldProvisionedIndexRepair(7001, null));
             DataServer.onLocalIndexRepairDebtChanged(&server, "docs", 7001, .clear_cancel);
-            try std.testing.expect(!server.provisionedIndexRepairCancellationRequested(7001));
+            try std.testing.expect(!server.yieldProvisionedIndexRepair(7001, null));
 
             DataServer.onLocalIndexRepairDebtChanged(&server, "docs", 7001, .observe_debt);
             DataServer.onLocalIndexRepairDebtChanged(&server, "docs", 7001, .remove);
@@ -71518,6 +71830,151 @@ fn consumerTests() type {
             const fallback_generation = server.provisioned_index_repair_group_ages.get(7001).?.wake_generation;
             try std.testing.expect(fallback_generation != current_generation);
             try std.testing.expect(server.removeProvisionedIndexRepairIfUnchanged(7001, fallback_generation));
+        }
+
+        test "data runtime repair queue rotates a retained head and resumes only interrupted debt" {
+            const alloc = std.testing.allocator;
+            var server: DataServer = .{
+                .alloc = alloc,
+                .provisioned_storage = undefined,
+                .read_source = undefined,
+                .write_source = undefined,
+                .status_source = undefined,
+                .api_server_cfg = .{},
+                .query_async_limit = .limited(8),
+                .listener_cfg = undefined,
+            };
+            defer server.provisioned_index_repair_group_ages.deinit(alloc);
+            defer server.provisioned_index_repair_terminal_log_groups.deinit(alloc);
+            defer server.provisioned_index_repair_cancel_groups.deinit(alloc);
+            try server.signalProvisionedIndexRepairRunnableForTable("docs", 11);
+            defer server.removeProvisionedIndexRepair(11);
+            try server.signalProvisionedIndexRepairRunnableForTable("docs", 12);
+            defer server.removeProvisionedIndexRepair(12);
+            const stamp = server.provisioned_index_repair_group_ages.get(11).?.wake_generation;
+            const peer = server.provisioned_index_repair_group_ages.get(12).?.wake_generation;
+            // Inspecting all entries returns to the same start. Taking a
+            // slot, even a cooperative slice with no immediate wake, must
+            // leave the next turn to its neighbor.
+            for (0..3) |_| {
+                try std.testing.expectEqual(@as(?u64, 11), server.provisioned_index_repair_queue_cursor);
+                try std.testing.expect(server.selectProvisionedIndexRepair(11, stamp, 0));
+                try std.testing.expectEqual(@as(?u64, 12), server.provisioned_index_repair_queue_cursor);
+                try std.testing.expect(server.selectProvisionedIndexRepair(12, peer, 0));
+            }
+            try std.testing.expectEqual(0, server.provisioned_index_repair_immediate_wake_count.load(.acquire));
+            var fence = IndexRepairCancellationFence{ .server = &server, .group_id = 11, .selected = stamp };
+            try std.testing.expect(!fence.cooperativelyStopped(error.Canceled));
+            try std.testing.expect(!fence.resumeOnRelease(.empty, 0));
+            try server.requestProvisionedIndexRepairCancellation(11);
+            try server.requestProvisionedIndexRepairCancellation(11);
+            try std.testing.expect(IndexRepairCancellationFence.requested(&fence));
+            // Pending can be delivered before or after clear_cancel. Neither
+            // order should park runnable work for an entire audit interval.
+            try std.testing.expect(fence.resumeOnRelease(.empty, 0));
+            try std.testing.expect(fence.resumeOnRelease(.immediate, 0));
+            try std.testing.expect(!fence.resumeOnRelease(.empty, 9000));
+            try std.testing.expect(!fence.resumeOnRelease(.{ .at_realtime_ms = 9000 }, 0));
+            try std.testing.expect(!fence.resumeOnRelease(.parked, 0));
+            server.clearProvisionedIndexRepairCancellation(11);
+            try std.testing.expectEqual(0, server.provisioned_index_repair_immediate_wake_count.load(.acquire));
+            server.clearProvisionedIndexRepairCancellation(11);
+            // The caller may receive cancellation after the final clear.
+            try std.testing.expect(fence.cooperativelyStopped(error.Canceled));
+            try std.testing.expect(fence.resumeOnRelease(.empty, 0));
+            try std.testing.expect(!fence.cooperativelyStopped(error.InputOutput));
+            fence.selected = null;
+            try std.testing.expect(!fence.resumeOnRelease(.empty, 0));
+            const current = server.provisioned_index_repair_group_ages.get(11).?.wake_generation;
+            try std.testing.expect(current != stamp);
+            try std.testing.expect(!server.selectProvisionedIndexRepair(11, stamp, 0));
+            try std.testing.expect(!server.removeProvisionedIndexRepairIfUnchanged(11, stamp));
+            try std.testing.expectEqual(1, server.provisioned_index_repair_immediate_wake_count.load(.acquire));
+            try std.testing.expect(server.selectProvisionedIndexRepair(11, current, 0));
+
+            // Preserve a real backoff, a later edge and destructive removal.
+            try server.requestProvisionedIndexRepairCancellation(11);
+            try std.testing.expect(server.yieldProvisionedIndexRepair(11, current));
+            const entry = server.provisioned_index_repair_group_ages.getPtr(11).?;
+            entry.next_retry_at_ms = std.math.maxInt(u64);
+            server.clearProvisionedIndexRepairCancellation(11);
+            try std.testing.expect(!entry.immediate_wake_pending);
+            try std.testing.expectEqual(std.math.maxInt(u64), entry.next_retry_at_ms);
+            try std.testing.expect(!server.selectProvisionedIndexRepair(11, current, 0));
+            try server.requestProvisionedIndexRepairCancellation(11);
+            try std.testing.expect(server.yieldProvisionedIndexRepair(11, current));
+            try server.signalProvisionedIndexRepairRunnableForTable("docs", 11);
+            const newer = entry.wake_generation;
+            server.clearProvisionedIndexRepairCancellation(11);
+            try std.testing.expectEqual(newer, entry.wake_generation);
+            try std.testing.expectEqual(1, server.provisioned_index_repair_immediate_wake_count.load(.acquire));
+            try server.requestProvisionedIndexRepairCancellation(11);
+            try std.testing.expect(server.yieldProvisionedIndexRepair(11, newer));
+            server.removeProvisionedIndexRepair(11);
+            server.clearProvisionedIndexRepairCancellation(11);
+            try std.testing.expect(!server.hasQueuedProvisionedIndexRepair(11));
+            try std.testing.expectEqual(0, server.provisioned_index_repair_immediate_wake_count.load(.acquire));
+        }
+
+        test "data runtime repair backoff allows discovery alongside parked debt" {
+            var backoff = IndexRepairBackoff{ .interval = 30_000, .fallback = 10_000 };
+            try std.testing.expect(backoff.blocks(5_000));
+            backoff.queued = 0;
+            try std.testing.expect(!backoff.blocks(5_000));
+            backoff.scheduler = 10_000;
+            try std.testing.expect(backoff.blocks(5_000));
+            backoff.queued = std.math.maxInt(u64);
+            backoff.last_fallback = 500;
+            try std.testing.expect(backoff.blocks(30_499));
+            try std.testing.expect(!backoff.blocks(30_500));
+            backoff.fallback = 40_000;
+            try std.testing.expect(backoff.blocks(39_999));
+            backoff.scheduler = 41_000;
+            try std.testing.expect(backoff.blocks(40_000));
+            try std.testing.expect(!backoff.blocks(41_000));
+        }
+
+        test "data runtime repair discovery cannot starve behind a continuously runnable group" {
+            const alloc = std.testing.allocator;
+            var server: DataServer = .{
+                .alloc = alloc,
+                .provisioned_storage = undefined,
+                .read_source = undefined,
+                .write_source = undefined,
+                .status_source = undefined,
+                .api_server_cfg = .{},
+                .query_async_limit = .limited(8),
+                .listener_cfg = undefined,
+            };
+            defer server.provisioned_index_repair_group_ages.deinit(alloc);
+            defer server.provisioned_index_repair_terminal_log_groups.deinit(alloc);
+            try server.signalProvisionedIndexRepairRunnableForTable("docs", 11);
+            defer server.removeProvisionedIndexRepair(11);
+            try server.signalProvisionedIndexRepairRunnableForTable("docs", 12);
+            defer server.removeProvisionedIndexRepair(12);
+            const selected = server.provisioned_index_repair_group_ages.get(11).?.wake_generation;
+            try std.testing.expect(server.selectProvisionedIndexRepair(11, selected, 0));
+            var work = [_]IndexRepairScheduleCandidate{
+                .{ .group_id = 11, .queued = true, .table_name = "docs", .estimated_bytes = 1, .cursor_distance = 0, .queue_wake_generation = selected },
+                .{ .group_id = 13, .queued = false, .table_name = "docs", .estimated_bytes = 1, .cursor_distance = 5 },
+                .{ .group_id = 14, .queued = false, .table_name = "docs", .estimated_bytes = 1, .cursor_distance = 7 },
+            };
+            try std.testing.expect(server.offerDiscoveryTurn(work[0..1]) == null);
+            const displaced = server.offerDiscoveryTurn(&work).?;
+            try std.testing.expectEqual(13, work[0].group_id);
+            try std.testing.expectEqual(14, work[2].group_id);
+            try std.testing.expectEqual(11, displaced.group_id);
+            // Discovery consumed the sole slot. Restore the same queue
+            // position even when both classes are due on the next pass.
+            server.rearmSelectedRepair(displaced.group_id, displaced.queue_wake_generation.?, true);
+            try std.testing.expectEqual(@as(?u64, 11), server.provisioned_index_repair_queue_cursor);
+            try std.testing.expectEqual(2, server.provisioned_index_repair_immediate_wake_count.load(.acquire));
+            const stamp = server.provisioned_index_repair_group_ages.get(11).?.wake_generation;
+            try std.testing.expect(stamp != selected);
+            try std.testing.expect(server.selectProvisionedIndexRepair(11, stamp, 0));
+            work[1].queue_wake_generation = stamp;
+            try std.testing.expect(server.offerDiscoveryTurn(work[1..]) == null);
+            try std.testing.expectEqual(11, work[1].group_id);
         }
 
         test "data runtime repair queue links and removes debt in constant time" {
@@ -76164,7 +76621,7 @@ fn consumerTests() type {
             // The probe must never open a cold owner to advance idle time.
             server.kernel_owner_source = null;
             var close_batch: ?antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot = null;
-            try server.tryCloseStatementRange(&close_batch, 1, "docs", 21, deadline, deadline, server.dataRaftRealtimeNs());
+            try server.tryCloseStatementRange(&close_batch, 1, "docs", 21, deadline, deadline, server.statementCloseRoute(21), .{ .physical_ns = server.dataRaftRealtimeNs() });
             try std.testing.expect(close_batch == null);
             try std.testing.expectError(error.NotLeader, server.appendStatementInstallLocked(21, .{
                 .incarnation = 7,
@@ -79911,7 +80368,7 @@ fn consumerTests() type {
                 try shards.remember(78);
                 defer _ = shards.groups.remove(78);
                 try std.testing.expectEqual(antfly.raft.host.HostedReplicaStatus.absent, DataServer.dataReadRouterLocalStatus(&server, 78));
-                shards.publish(78, replica, null);
+                shards.publish(78, .{ .three = replica }, null);
                 try std.testing.expectEqual(@as(?u64, 1), try DataServer.dataReadRouterGroupLeaderNodeId(&server, 78, .{}));
                 try std.testing.expectEqual(@as(?u64, 1), pinned.router().groupLeaderNodeId(78));
                 var router = pinned.router();
@@ -82787,6 +83244,27 @@ fn consumerTests() type {
             );
         }
 
+        test "data runtime background worker capacity attributes completed and interrupted owner visits" {
+            var stats: StatementStats = .{};
+            var attempt: StatementStats.CloseVisit = .{ .last = 100 };
+            attempt.enter(.catalog, 103);
+            attempt.enter(.observe, 111);
+            try std.testing.expectEqual(17, attempt.record(&stats, 117));
+
+            var done: StatementStats.CloseVisit = .{ .last = 200 };
+            done.enter(.catalog, 201);
+            done.enter(.observe, 202);
+            done.enter(.admission, 203);
+            done.enter(.validate, 205);
+            done.enter(.append, 208);
+            done.enter(.release, 216);
+            try std.testing.expectEqual(18, done.record(&stats, 218));
+            const fields = [_]StatementStats.Field{ .close_capture_ns, .close_catalog_ns, .close_observe_ns, .close_admission_ns, .close_validate_ns, .close_append_ns, .close_release_ns, .close_ns };
+            for (fields, [_]u64{ 4, 9, 7, 2, 3, 8, 2, 35 }) |field, expected| {
+                try std.testing.expectEqual(expected, stats.values[@backingInt(field)].load(.monotonic));
+            }
+        }
+
         test "data runtime background worker capacity is reserved and closes with its owner" {
             if (@import("builtin").single_threaded or @import("builtin").os.tag == .freestanding) return error.SkipZigTest;
             var server: DataServer = .{
@@ -82809,7 +83287,7 @@ fn consumerTests() type {
             defer server.deinit();
             // Start maintenance before the first report, with just enough
             // slots for the two mandatory workers and the report worker.
-            server.owned_backend_runtime = try backend_runtime_mod.BackendRuntimeHandle.init(server.alloc, .{ .lane_limits = .{ .worker_capacity = 3 } });
+            server.owned_backend_runtime = try backend_runtime_mod.BackendRuntimeHandle.init(server.alloc, .{ .lane_limits = .{ .worker_capacity = 3, .control = 2 } });
             server.backend_runtime = server.owned_backend_runtime.?.ptr();
             server.provisioned_storage.resource_manager.lifetimes.io_signal = true;
             const io = try server.ensureBackgroundWorkerIo(.maintenance);
@@ -82851,6 +83329,33 @@ fn consumerTests() type {
                 .run = Job.run,
                 .deinit = Job.deinit,
             });
+            // Park enough child acknowledgements to fill the control
+            // executor if retirement ever borrows that executor again.
+            // A control probe must still run before either child exits.
+            {
+                const parent = try server.timeline_recovery_slots.retirement(.{ .coordinator = 1, .id = @splat(0) }, runtime.lane_limits.durable_background);
+                defer server.timeline_recovery_slots.release(parent);
+                const lane = server.retirementFollowers().?;
+                const count = lane.borrow(lane.ptr, 2);
+                try std.testing.expectEqual(2, count);
+                defer lane.give_back(lane.ptr, count);
+                var children: [2]std.Io.Future(void) = undefined;
+                var parked: std.Io.Event = .unset;
+                var started: usize = 0;
+                defer {
+                    parked.set(lane.io);
+                    for (children[0..started]) |*task| task.await(lane.io);
+                }
+                for (&children) |*child| {
+                    child.* = try lane.io.concurrent(Worker.run, .{ lane.io, &parked });
+                    started += 1;
+                }
+                const control = runtime.controlIo().?;
+                var probe: std.Io.Event = .unset;
+                probe.set(control);
+                var check = try control.concurrent(Worker.run, .{ control, &probe });
+                check.await(control);
+            }
             // Pause a real owner job between dequeue and acknowledgment.
             // The drain must cancel it even before the owner is joined.
             const Gate = struct {
@@ -82897,6 +83402,7 @@ fn consumerTests() type {
             try drained;
             try std.testing.expect(gate.result != null and gate.result.? == error.Canceled);
             try std.testing.expectEqual(@as(u64, 0), server.timeline_recovery_slots.active.load(.acquire));
+            try std.testing.expectEqual(@as(u8, 0), server.timeline_recovery_slots.followers.load(.acquire));
             server.quiesceBackgroundWork();
             try std.testing.expectEqual(@as(u64, 1), server.provisioned_warmup_completed.load(.acquire));
             try std.testing.expectError(error.BackgroundOwnerClosing, server.dataServerBackgroundOwnerId(runtime));

@@ -120,10 +120,10 @@ pub fn eligibleThrough(
     binding: visibility.Binding,
     progress: visibility.Progress,
     now: Admission,
-    physical: u64,
+    goal: CloseSchedule.Target,
 ) !?Time {
     if (!try admitsProposal(fence, before, binding, progress, now)) return null;
-    return progress.idleClose(physical);
+    return goal.through(progress);
 }
 
 /// The ordered entry carries the logical range identity. Physical root
@@ -244,14 +244,61 @@ pub const Stamp = struct {
 };
 
 pub fn planClose(fence: *const Fence, before: Proof, binding: visibility.Binding, progress: visibility.Progress, now: Admission, physical: u64) !?Stamp.Bytes {
-    const through = try eligibleThrough(fence, before, binding, progress, now, physical) orelse return null;
+    const through = try eligibleThrough(fence, before, binding, progress, now, .{ .physical_ns = physical }) orelse return null;
     return try Stamp.encode(fence, .{ .close = through });
 }
+
+/// One serving-loop consumer. Apply and cleanup callbacks only publish
+/// a hint. All job admission stays on the control thread. A notification
+/// never changes the cadence of the regular control round.
+pub const ControlWake = struct {
+    io: std.Io,
+    event: std.Io.Event = .unset,
+    requested: std.atomic.Value(bool) = .init(false),
+
+    pub fn notify(self: *ControlWake) void {
+        self.requested.store(true, .release);
+        // Event.set coalesces waiters. A second producer (including a
+        // terminal driver failure) must be able to finish the wake even
+        // if the first stopped after publishing its flag.
+        self.event.set(self.io);
+    }
+
+    pub fn relay(raw: *anyopaque) void {
+        const self: *ControlWake = @ptrCast(@alignCast(raw));
+        self.notify();
+    }
+
+    pub fn now(self: *const ControlWake) u64 {
+        return @intCast(@max(0, std.Io.Clock.now(.awake, self.io).nanoseconds));
+    }
+
+    fn take(self: *ControlWake) bool {
+        // A concurrent setter either joins this request or signals the
+        // following wait. The flag is authoritative across a stale event.
+        self.event.reset();
+        return self.requested.swap(false, .acq_rel);
+    }
+
+    pub fn waitUntil(self: *ControlWake, deadline: u64) !bool {
+        while (true) {
+            if (self.now() >= deadline) return false;
+            if (self.take()) return true;
+            self.event.waitTimeout(self.io, .{
+                .deadline = .{ .raw = .{ .nanoseconds = deadline }, .clock = .awake },
+            }) catch |err| switch (err) {
+                error.Timeout => continue, // May also be a spurious wake.
+                error.Canceled => return error.Canceled,
+            };
+        }
+    }
+};
 
 /// Only a scheduling hint. A bit never certifies a timestamp or authorizes
 /// a close. Collisions can cause extra probes, never a skipped dirty table.
 /// The sole sweep worker owns active and periodic_ns across dispatches.
-/// Apply threads only set bits, including during the last visit of a sweep.
+/// Apply threads publish a bounded scheduling hint before setting the bit.
+/// A periodic sweep covers lost notifications, owner changes and cold shards.
 pub const CloseSchedule = struct {
     pub const quantum = 100 * std.time.ns_per_ms;
     // A routing lookup is abort-only. Unlike an uncertain transaction
@@ -260,44 +307,204 @@ pub const CloseSchedule = struct {
     pub fn lookupDeadline(now: u64) u64 {
         return now +| operation_ns;
     }
+
+    // The lookup may have taken longer than dispatch's entire quantum.
+    // Leave the cursor and detached decisions intact while giving writers
+    // a turn before the completion notification can submit another lookup.
+    pub fn lookupTimedOut(self: *CloseSchedule, now: u64) void {
+        const resume_at = now +| quantum;
+        self.earliest.store(resume_at, .release);
+        self.wake.store(resume_at, .release);
+    }
+
     const all = std.math.maxInt(u64);
+    // Bound new sweeps during a burst independently of the ordinary
+    // maintenance budget. A yielded continuation is already admitted.
+    pub const minimum_spacing = 5 * std.time.ns_per_ms;
+    // Bound once before serving. Deterministic schedulers drive their own
+    // control rounds and never call into host I/O from apply.
+    control: ?*ControlWake = null,
+    // Unknown row changes and periodic work request a wall-clock sweep.
+    // It can coincide with an exact commit. Keep both until the applicable
+    // clock (rounded for a mounted range) is known.
+    changes: std.atomic.Value(u64) = .init(0),
+    sample_slots: u64 = 0,
+    floors: [64]std.atomic.Value(u128) = @splat(.init(0)),
+    detached: [64]u128 = @splat(0),
+    attempted: [64]std.atomic.Value(u64) = @splat(.init(0)),
+    next_early_ns: std.atomic.Value(u64) = .init(0),
     pending: std.atomic.Value(u64) = .init(0),
+    // Only the sweep worker marks deferred visits. A late duplicate can
+    // set pending but cannot arm a retry timer by itself.
+    deferred: std.atomic.Value(u64) = .init(0),
     earliest: std.atomic.Value(u64) = .init(0),
     wake: std.atomic.Value(u64) = .init(0),
     active: u64 = 0,
     periodic_ns: u64 = 0,
-    next_sweep_ns: u64 = 0,
+    next_sweep_ns: std.atomic.Value(u64) = .init(0),
     sweep_physical_ns: ?u64 = null,
     pub const slice_attempts = 8;
+    pub const visit_attempts = 3;
+    pub const busy_retry_ns = std.time.ns_per_ms;
 
-    fn bit(table: []const u8) u64 {
-        return @as(u64, 1) << @as(u6, @truncate(std.hash.Wyhash.hash(0, table)));
+    fn slot(table: []const u8) u6 {
+        return @truncate(std.hash.Wyhash.hash(0, table));
+    }
+
+    fn request(self: *CloseSchedule, i: u6, floor: u128) void {
+        // Every publisher can finish announcing the winning floor, even
+        // if another producer stops between its CAS and publishing the bit.
+        var prev = self.floors[i].load(.monotonic);
+        while (prev < floor) {
+            prev = self.floors[i].cmpxchgWeak(prev, floor, .release, .monotonic) orelse break;
+        }
+        _ = self.pending.fetchOr(@as(u64, 1) << i, .release);
     }
 
     pub fn changed(self: *CloseSchedule, table: []const u8) void {
-        _ = self.pending.fetchOr(bit(table), .release);
+        _ = self.changes.fetchOr(@as(u64, 1) << slot(table), .release);
+    }
+
+    pub fn committed(self: *CloseSchedule, table: []const u8, encoded: [16]u8) void {
+        const at = std.mem.readInt(u128, &encoded, .big);
+        if (at == 0 or at == std.math.maxInt(u128)) return self.changed(table);
+        const i = slot(table);
+        self.request(i, at);
+        if (self.control) |control| {
+            // Another publisher can be suspended between raising the floor
+            // and setting the pending bit. Whoever announces the bit must
+            // signal the winner, even when carrying a much older decision.
+            if (self.promotable(i)) control.notify();
+        }
+    }
+
+    fn promotable(self: *const CloseSchedule, i: u6) bool {
+        return self.floors[i].load(.acquire) >> 64 > self.attempted[i].load(.acquire);
+    }
+
+    pub const Target = struct {
+        physical_ns: u64,
+        decision: ?Time = null,
+
+        pub fn through(self: Target, progress: visibility.Progress) !?Time {
+            const at = self.decision orelse return progress.idleClose(self.physical_ns);
+            if (progress.seal != null or @backingInt(progress.closed) >= @backingInt(at)) return null;
+            // Do not let a hash collision, clock skew or replica lag pull
+            // an unrelated range's clock forward. Retry the same decision
+            // rather than proposing distinct partial times on each voter.
+            if (@backingInt(at) >> 64 > self.physical_ns) return error.StatementClockBehind;
+            return at;
+        }
+    };
+
+    pub fn target(self: *const CloseSchedule, table: []const u8, mounted: bool) Target {
+        const floor = self.detached[slot(table)];
+        const sample = self.sweep_physical_ns.?;
+        const clock = if (mounted) sample / quantum * quantum else sample;
+        const sweep = self.sample_slots & (@as(u64, 1) << slot(table)) != 0;
+        if (floor != 0 and (!sweep or floor > @backingInt(Time.tick(clock))))
+            return .{ .physical_ns = sample, .decision = @as(Time, @fromBackingInt(floor)) };
+        return .{ .physical_ns = clock };
+    }
+
+    fn deferFloor(self: *CloseSchedule, i: u6, floor: u128) void {
+        self.request(i, floor);
+        _ = self.deferred.fetchOr(@as(u64, 1) << i, .release);
+    }
+
+    pub fn retry(self: *CloseSchedule, table: []const u8, goal: Target) void {
+        // A contended owner must not advance healthy siblings on each retry.
+        const at = goal.decision orelse Time.tick(goal.physical_ns);
+        if (@backingInt(at) == 0) return self.changed(table);
+        const i = slot(table);
+        _ = self.attempted[i].fetchMax(@truncate(@backingInt(at) >> 64), .release);
+        self.deferFloor(i, @backingInt(at));
+    }
+
+    /// A visit has already consumed its cursor position. Retry a busy
+    /// owner briefly, then retain the same target for the next sweep.
+    pub fn retryBusy(self: *CloseSchedule, table: []const u8, goal: Target, err: anyerror, attempt: usize, remaining_ns: u64) !bool {
+        switch (err) {
+            error.MountedOwnerPending, error.ReadUnavailable, error.StorageBusy, error.RaftApplyWriterUnavailable => {},
+            else => return err,
+        }
+        if (attempt + 1 < visit_attempts and remaining_ns > busy_retry_ns) return true;
+        self.retry(table, goal);
+        return false;
     }
 
     /// Distinct dirty hash slots awaiting the next sweep. Several tables
     /// may share a slot. This is a pressure signal, never a table count.
     pub fn pendingSlots(self: *const CloseSchedule) u8 {
-        return @popCount(self.pending.load(.acquire));
+        return @popCount(self.pending.load(.acquire) | self.changes.load(.acquire));
+    }
+
+    // Only a decision beyond the last attempted tick can start a sweep
+    // early. A stale bit, retry or delayed duplicate cannot promote other
+    // dirty slots. This is scheduling state and never certifies closure.
+    fn promotions(self: *const CloseSchedule) u64 {
+        var dirty = self.pending.load(.acquire);
+        var ready: u64 = 0;
+        while (dirty != 0) : (dirty &= dirty - 1) {
+            const i: u6 = @intCast(@ctz(dirty));
+            if (self.promotable(i))
+                ready |= @as(u64, 1) << i;
+        }
+        return ready;
     }
 
     pub fn due(self: *const CloseSchedule, now: u64) bool {
-        return now >= self.earliest.load(.acquire) and
-            (now >= self.wake.load(.acquire) or self.pending.load(.acquire) != 0);
+        if (now < self.earliest.load(.acquire)) return false;
+        if (now >= self.wake.load(.acquire)) return true;
+        if (now >= self.next_sweep_ns.load(.acquire)) return self.pendingSlots() != 0;
+        return now >= self.next_early_ns.load(.acquire) and self.promotions() != 0;
+    }
+
+    // Sample 'after' before checking due(). Never rearm a deadline already
+    // checked, even when the maintenance lane cannot accept the job.
+    pub fn nextNotice(self: *const CloseSchedule, after: u64, regular: u64) u64 {
+        const earliest = self.earliest.load(.acquire);
+        if (earliest >= regular) return regular;
+        // Dispatch and lookup cooldowns retain a detached sweep. Ordinary
+        // wall-clock samples and idle periodic work can wait for control.
+        if (earliest > after and earliest == self.wake.load(.acquire)) return earliest;
+        // Exact retries keep their full cooldown. A newer decision may
+        // also qualify at the end of the shorter spacing interval.
+        var first = self.next_sweep_ns.load(.acquire);
+        if (self.promotions() != 0) {
+            first = @min(first, self.next_early_ns.load(.acquire));
+        } else if (self.deferred.load(.acquire) == 0) return regular;
+        first = @max(first, earliest);
+        return if (first > after) @min(first, regular) else regular;
     }
 
     pub fn dispatch(self: *CloseSchedule, now: u64) void {
         self.earliest.store(now +| quantum, .release);
         self.wake.store(now +| quantum, .release);
-        // Only the first dispatch sets the rate limit for a sweep.
         // A resumed slice keeps its original floor and dirty set.
         if (self.active != 0) return;
-        self.next_sweep_ns = now +| quantum;
-        const dirty = self.pending.swap(0, .acq_rel);
-        self.active = if (now >= self.periodic_ns) all else dirty;
+        const regular = now >= self.next_sweep_ns.load(.acquire) or now >= self.periodic_ns;
+        if (regular) self.next_sweep_ns.store(now +| quantum, .release);
+        const selected = if (regular) all else self.promotions();
+        const dirty = self.pending.fetchAnd(~selected, .acq_rel) & selected;
+        _ = self.deferred.fetchAnd(~selected, .release);
+        const changes = if (regular) self.changes.swap(0, .acq_rel) else 0;
+        self.sample_slots = if (now >= self.periodic_ns) all else changes;
+        self.active = self.sample_slots;
+        @memset(&self.detached, 0);
+        // Keep one immutable target for the entire sweep, including retries
+        // and later slices. Only this worker consumes detached hints.
+        var remaining = dirty;
+        while (remaining != 0) : (remaining &= remaining - 1) {
+            const i: u6 = @intCast(@ctz(remaining));
+            self.detached[i] = self.floors[i].swap(0, .acq_rel);
+            // A publisher that raced the previous detach can leave just
+            // the bit. An empty bit must never trigger a wall-clock close.
+            if (self.detached[i] == 0) continue;
+            _ = self.attempted[i].fetchMax(@truncate(self.detached[i] >> 64), .release);
+            self.active |= @as(u64, 1) << i;
+        }
+        if (dirty != 0) self.next_early_ns.store(now +| minimum_spacing, .release);
     }
 
     // Yield to other maintenance after a full slice. The next control
@@ -311,7 +518,7 @@ pub const CloseSchedule = struct {
     }
 
     pub fn includes(self: *const CloseSchedule, table: []const u8) bool {
-        return self.active == all or self.active & bit(table) != 0;
+        return self.active == all or self.active & (@as(u64, 1) << slot(table)) != 0;
     }
 
     // Sample after detaching dirty notifications. A resumed slice and
@@ -319,20 +526,144 @@ pub const CloseSchedule = struct {
     // A concurrent commit can already cover it. Later notifications stay
     // pending for the next sweep. Never use the scheduling clock as a vote.
     pub fn sweepTime(self: *CloseSchedule, physical_ns: u64) u64 {
-        if (self.sweep_physical_ns == null) self.sweep_physical_ns = physical_ns;
-        return self.sweep_physical_ns.?;
+        if (self.sweep_physical_ns) |prior| return prior;
+        self.sweep_physical_ns = physical_ns;
+        // A future decision cannot prevent ordinary clock progress for
+        // other owners sharing the slot. Preserve it for the next attempt.
+        var samples = self.sample_slots;
+        while (samples != 0) : (samples &= samples - 1) {
+            const i = @ctz(samples);
+            const floor = self.detached[i];
+            if (floor >> 64 <= physical_ns) continue;
+            self.deferFloor(@intCast(i), floor);
+            self.detached[i] = 0;
+        }
+        return physical_ns;
     }
 
     pub fn finish(self: *CloseSchedule, now: u64) void {
         self.sweep_physical_ns = null;
-        if (self.active == all) self.periodic_ns = now +| std.time.ns_per_s;
+        if (self.sample_slots == all) self.periodic_ns = now +| std.time.ns_per_s;
         self.active = 0;
         self.wake.store(self.periodic_ns, .release);
-        self.earliest.store(self.next_sweep_ns, .release);
+        self.earliest.store(now, .release);
     }
 };
 
-fn checkCloseSchedule() !void {
+fn checkParkedControlWake() !void {
+    // Drive the actual Event wait boundary without a timing-sensitive
+    // thread or sleep. A spurious wake and a delayed notifier must both
+    // preserve the original maintenance deadline.
+    const Probe = struct {
+        control: ControlWake = undefined,
+        calls: usize = 0,
+        wakes: usize = 0,
+        const end = 100;
+        fn get(raw: ?*anyopaque) *@This() {
+            return @ptrCast(@alignCast(raw.?));
+        }
+        fn clock(raw: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            return .{ .nanoseconds = @intCast(get(raw).calls * 20) };
+        }
+        fn wait(raw: ?*anyopaque, _: *const u32, _: u32, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+            const self = get(raw);
+            if (timeout != .deadline or timeout.deadline.clock != .awake or timeout.deadline.raw.nanoseconds != end)
+                return error.Canceled;
+            self.calls += 1;
+            if (self.calls == 1) return;
+            if (self.calls > 2) return error.Canceled;
+            // Suspend the first notifier after publishing its request.
+            // Driver failure must complete the wake independently.
+            self.control.requested.store(true, .release);
+            ControlWake.relay(&self.control);
+        }
+        fn wake(raw: ?*anyopaque, _: *const u32, _: u32) void {
+            get(raw).wakes += 1;
+        }
+    };
+    var ops = std.Io.failing.vtable.*;
+    ops.now = Probe.clock;
+    ops.futexWait = Probe.wait;
+    ops.futexWake = Probe.wake;
+    var probe = Probe{};
+    probe.control = .{ .io = .{ .userdata = &probe, .vtable = &ops } };
+    try std.testing.expect(try probe.control.waitUntil(Probe.end));
+    try std.testing.expectEqual(@as(usize, 2), probe.calls);
+    try std.testing.expectEqual(@as(usize, 1), probe.wakes);
+    try std.testing.expect(!probe.control.take());
+    try std.testing.expectError(error.Canceled, probe.control.waitUntil(Probe.end));
+}
+
+pub fn checkControlWake() !void {
+    try checkParkedControlWake();
+    var control: ControlWake = .{ .io = std.testing.io };
+    var schedule: CloseSchedule = .{ .control = &control };
+    schedule.dispatch(0);
+    schedule.finish(0);
+    try std.testing.expect(!control.take());
+    var bytes: [16]u8 = undefined;
+    const at = @backingInt(Time.tick(7));
+    std.mem.writeInt(u128, &bytes, at, .big);
+    const i = CloseSchedule.slot("events");
+    // Suspend the first publisher just after it updates the floor.
+    schedule.floors[i].store(at, .release);
+    schedule.committed("events", bytes);
+    schedule.committed("events", bytes);
+    try std.testing.expect(try control.waitUntil(control.now() +| std.time.ns_per_s));
+    try std.testing.expect(!control.take());
+    try std.testing.expect(schedule.due(1));
+    schedule.dispatch(1);
+    _ = schedule.sweepTime(9);
+    try std.testing.expectEqual(Time.tick(7), schedule.target("events", false).decision.?);
+    schedule.finish(1);
+    // A delayed publisher after dispatch cannot promote a duplicate.
+    schedule.committed("events", bytes);
+    try std.testing.expect(!control.take());
+    try std.testing.expect(!schedule.due(CloseSchedule.minimum_spacing + 1));
+    const regular = CloseSchedule.quantum + 1;
+    try std.testing.expectEqual(regular, schedule.nextNotice(2, regular));
+    schedule.dispatch(CloseSchedule.quantum);
+    schedule.finish(CloseSchedule.quantum);
+
+    // A higher decision has claimed the floor but has not yet announced
+    // the pending bit. Even the old publisher must deliver the wake.
+    schedule.floors[i].store(@backingInt(Time.tick(9)), .release);
+    schedule.committed("events", bytes);
+    try std.testing.expect(control.take());
+    const next = CloseSchedule.quantum + CloseSchedule.minimum_spacing;
+    try std.testing.expect(schedule.due(next));
+    schedule.dispatch(next);
+    _ = schedule.sweepTime(10);
+    try std.testing.expectEqual(Time.tick(9), schedule.target("events", false).decision.?);
+    schedule.finish(next);
+    schedule.committed("events", bytes);
+    try std.testing.expect(!control.take());
+
+    // A full duplicate still carries its old floor to the periodic pass.
+    // Keep this probe because two tables may share the slot. It must not
+    // become a new clock sample or trigger an early sweep.
+    try std.testing.expect(!schedule.due(2 * CloseSchedule.quantum - 1));
+    schedule.dispatch(2 * CloseSchedule.quantum);
+    _ = schedule.sweepTime(11);
+    try std.testing.expectEqual(Time.tick(7), schedule.target("events", false).decision.?);
+    schedule.finish(2 * CloseSchedule.quantum);
+
+    // A publisher paused between its floor CAS and its pending bit can
+    // resume after that floor was consumed. This bit alone carries no work.
+    try std.testing.expectEqual(0, schedule.floors[i].load(.acquire));
+    _ = schedule.pending.fetchOr(@as(u64, 1) << i, .release);
+    schedule.dispatch(3 * CloseSchedule.quantum);
+    try std.testing.expect(!schedule.includes("events"));
+    schedule.finish(3 * CloseSchedule.quantum);
+
+    // A full control deadline takes precedence over repeated hints.
+    ControlWake.relay(&control);
+    try std.testing.expect(!try control.waitUntil(0));
+    try std.testing.expect(control.take());
+    try std.testing.expect(!control.take());
+}
+
+pub fn checkCloseSchedule() !void {
     const tick = CloseSchedule.quantum;
     // Two slices cover sixteen ranges without paying two full quanta.
     // A notification arriving mid-sweep is reserved for the next pass.
@@ -355,6 +686,7 @@ fn checkCloseSchedule() !void {
     try std.testing.expect(!sliced.due(tick + 3));
     sliced.finish(tick + 4);
     try std.testing.expect(!sliced.due(2 * tick - 1));
+    try std.testing.expectEqual(3 * tick, sliced.nextNotice(2 * tick - 1, 3 * tick));
     try std.testing.expect(sliced.due(2 * tick));
     sliced.dispatch(2 * tick);
     try std.testing.expectEqual(1000, sliced.sweepTime(1000));
@@ -368,34 +700,212 @@ fn checkCloseSchedule() !void {
     for (0..100) |_| schedule.changed("docs");
     try std.testing.expectEqual(1, schedule.pendingSlots());
     try std.testing.expect(!schedule.due(tick - 1));
+    var bytes: [16]u8 = undefined;
+    std.mem.writeInt(u128, &bytes, @backingInt(Time.tick(7)), .big);
+    schedule.committed("docs", bytes);
     try std.testing.expect(schedule.due(tick));
     schedule.dispatch(tick);
     try std.testing.expectEqual(0, schedule.pendingSlots());
     try std.testing.expect(schedule.includes("docs"));
     try std.testing.expect(!schedule.includes("idle"));
-    // Time out the initial catalog lookup. No visit was consumed and a
-    // write arriving while blocked belongs to the next complete sweep.
-    const timeout = CloseSchedule.lookupDeadline(tick);
-    try std.testing.expectEqual(tick + 250 * std.time.ns_per_ms, timeout);
+    // Both captures exhaust more than a dispatch quantum. Each gets a
+    // fresh cooldown from completion. No visit or notification is lost.
     schedule.changed("idle");
-    try std.testing.expect(schedule.due(timeout));
-    schedule.dispatch(timeout);
-    try std.testing.expect(schedule.includes("docs"));
-    try std.testing.expect(!schedule.includes("idle"));
-    schedule.finish(timeout);
-    try std.testing.expect(schedule.due(timeout + tick));
-    schedule.dispatch(timeout + tick);
+    _ = schedule.sweepTime(7);
+    var resumed: u64 = tick;
+    for (0..2) |_| {
+        const timeout = CloseSchedule.lookupDeadline(resumed);
+        try std.testing.expectEqual(resumed + 250 * std.time.ns_per_ms, timeout);
+        schedule.lookupTimedOut(timeout);
+        resumed = timeout + tick;
+        try std.testing.expect(!schedule.due(timeout));
+        try std.testing.expect(!schedule.due(resumed - 1));
+        try std.testing.expectEqual(resumed, schedule.nextNotice(resumed - 1, resumed + tick));
+        try std.testing.expect(schedule.due(resumed));
+        schedule.dispatch(resumed);
+        try std.testing.expectEqual(7, schedule.sweepTime(42));
+        try std.testing.expectEqual(Time.tick(7), schedule.target("docs", true).decision.?);
+        try std.testing.expect(schedule.includes("docs"));
+        try std.testing.expect(!schedule.includes("idle"));
+    }
+    schedule.finish(resumed);
+    try std.testing.expect(schedule.due(resumed));
+    schedule.dispatch(resumed);
     try std.testing.expect(schedule.includes("idle"));
-    schedule.finish(timeout + tick);
-    try std.testing.expect(!schedule.due(timeout + 2 * tick));
+    schedule.finish(resumed);
+    try std.testing.expect(!schedule.due(resumed + tick));
     // Hot traffic never postpones recovery for a cold table.
     schedule.changed("docs");
     schedule.dispatch(std.time.ns_per_s);
     try std.testing.expect(schedule.includes("idle"));
 }
 
+fn checkBusyClose(progress: visibility.Progress) !void {
+    const quantum = CloseSchedule.quantum;
+    var schedule: CloseSchedule = .{};
+    schedule.dispatch(0);
+    schedule.finish(0);
+    const at = try Time.tick(9).next();
+    var encoded: [16]u8 = undefined;
+    std.mem.writeInt(u128, &encoded, @backingInt(at), .big);
+    schedule.committed("docs", encoded);
+    schedule.dispatch(1);
+    _ = schedule.sweepTime(quantum);
+    const goal = schedule.target("docs", true);
+    // Raw storage errors from submit and uncertain outcomes must not
+    // trigger another proposal in the same visit.
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, schedule.retryBusy("docs", goal, error.StorageReadTemporarilyUnavailable, 0, quantum));
+    try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, schedule.retryBusy("docs", goal, error.RaftBatchWriteOutcomeUnknown, 0, quantum));
+    try std.testing.expectEqual(0, schedule.pendingSlots());
+
+    // The final mounted range is busy for all three attempts. Finishing
+    // the sweep must neither drop its floor nor promote a tight retry.
+    try std.testing.expect(try schedule.retryBusy("docs", goal, error.MountedOwnerPending, 0, quantum));
+    try std.testing.expect(try schedule.retryBusy("docs", goal, error.MountedOwnerPending, 1, quantum));
+    try std.testing.expect(!try schedule.retryBusy("docs", goal, error.MountedOwnerPending, 2, quantum));
+    schedule.finish(3 * CloseSchedule.busy_retry_ns);
+    try std.testing.expectEqual(1, schedule.pendingSlots());
+    // A fresh decision for another table can run first. It cannot
+    // consume the busy owner's timer or promote the owner's retry.
+    schedule.committed("idle", encoded);
+    const early = CloseSchedule.minimum_spacing + 1;
+    try std.testing.expectEqual(early, schedule.nextNotice(early - 1, quantum));
+    schedule.dispatch(early);
+    try std.testing.expect(schedule.includes("idle") and !schedule.includes("docs"));
+    schedule.finish(early);
+    try std.testing.expect(!schedule.due(quantum - 1));
+    // A control tick just before the retry cannot consume its deadline.
+    // Once checked, a failed job submission must not spin at that instant.
+    try std.testing.expectEqual(quantum, schedule.nextNotice(quantum - 1, 2 * quantum));
+    try std.testing.expectEqual(2 * quantum, schedule.nextNotice(quantum, 2 * quantum));
+    try std.testing.expect(schedule.due(quantum));
+    schedule.dispatch(quantum);
+    _ = schedule.sweepTime(5 * quantum);
+    const retry = schedule.target("docs", true);
+    try std.testing.expectEqual(at, (try retry.through(progress)).?);
+    var covered = progress;
+    covered.closed = at;
+    try std.testing.expect(try retry.through(covered) == null);
+    try std.testing.expectEqual(0, schedule.pendingSlots());
+    // An expired slice yields to other ranges even on the first miss.
+    try std.testing.expect(!try schedule.retryBusy("docs", retry, error.StorageBusy, 0, CloseSchedule.busy_retry_ns));
+    try std.testing.expectEqual(1, schedule.pendingSlots());
+}
+
+fn checkDecisionSchedule(progress: visibility.Progress) !void {
+    try checkBusyClose(progress);
+    const quantum = CloseSchedule.quantum;
+    var schedule: CloseSchedule = .{};
+    schedule.dispatch(0);
+    _ = schedule.sweepTime(3 * quantum + 1);
+    const periodic = schedule.target("docs", true);
+    try std.testing.expectEqual(3 * quantum, periodic.physical_ns);
+    try std.testing.expect(periodic.decision == null);
+    schedule.finish(0);
+
+    // The first decision can run before the clock-driven sweep. Coalesce
+    // its deliveries, including an earlier vote arriving afterwards.
+    const at = try Time.tick(9).next();
+    var encoded: [16]u8 = undefined;
+    std.mem.writeInt(u128, &encoded, @backingInt(at), .big);
+    schedule.committed("docs", encoded);
+    var prior: [16]u8 = undefined;
+    std.mem.writeInt(u128, &prior, @backingInt(Time.tick(9)), .big);
+    schedule.committed("docs", prior);
+    try std.testing.expectEqual(1, schedule.pendingSlots());
+    try std.testing.expect(schedule.due(1));
+    schedule.dispatch(1);
+    _ = schedule.sweepTime(8);
+    const behind = schedule.target("docs", false);
+    try std.testing.expectEqual(at, behind.decision.?);
+    try std.testing.expectError(error.StatementClockBehind, behind.through(progress));
+    schedule.retry("docs", behind);
+    schedule.finish(1);
+
+    // Duplicates and failed probes do not create an immediate retry loop.
+    schedule.committed("docs", encoded);
+    try std.testing.expect(!schedule.due(2));
+    try std.testing.expect(schedule.due(quantum + 1));
+    schedule.dispatch(quantum + 1);
+    _ = schedule.sweepTime(19);
+    for ([_]bool{ false, true }) |mounted| {
+        const goal = schedule.target("docs", mounted);
+        try std.testing.expectEqual(at, (try goal.through(progress)).?);
+        var covered = progress;
+        covered.closed = at;
+        try std.testing.expect(try goal.through(covered) == null);
+    }
+    // A higher decision while the old sweep is running gets the next
+    // turn. A failed visit carries the old target and cannot lower it.
+    std.mem.writeInt(u128, &encoded, @backingInt(Time.tick(12)), .big);
+    schedule.committed("docs", encoded);
+    schedule.retry("docs", schedule.target("docs", false));
+    try std.testing.expect(!schedule.due(quantum + 2));
+    schedule.finish(quantum + 2);
+    const next = quantum + 1 + CloseSchedule.minimum_spacing;
+    try std.testing.expect(!schedule.due(quantum + 3));
+    try std.testing.expectEqual(next, schedule.nextNotice(quantum + 3, 2 * quantum));
+    try std.testing.expectEqual(next - 1, schedule.nextNotice(quantum + 3, next - 1));
+    // No further publisher is required when a full control round wins
+    // the first wait and runs across the end of the spacing interval.
+    try std.testing.expectEqual(next, schedule.nextNotice(next - 1, next + quantum));
+    try std.testing.expect(schedule.due(next));
+    schedule.dispatch(next);
+    _ = schedule.sweepTime(30);
+    try std.testing.expectEqual(Time.tick(12), schedule.target("docs", false).decision.?);
+    schedule.finish(next);
+    try std.testing.expectEqual(3 * quantum, schedule.nextNotice(next, 3 * quantum));
+
+    // The sampled wall clock covers the earlier exact decision.
+    schedule.committed("docs", encoded);
+    schedule.changed("docs");
+    schedule.dispatch(3 * quantum);
+    _ = schedule.sweepTime(4 * quantum + 1);
+    const full = schedule.target("docs", true);
+    try std.testing.expect(full.decision == null);
+    schedule.retry("docs", full);
+    schedule.finish(3 * quantum);
+    schedule.dispatch(4 * quantum);
+    _ = schedule.sweepTime(5 * quantum);
+    try std.testing.expectEqual(Time.tick(4 * quantum), schedule.target("docs", true).decision.?);
+    schedule.finish(4 * quantum);
+    try std.testing.expect(schedule.due(std.time.ns_per_s));
+
+    // A mixed server can visit a mounted group and a Raft group in one
+    // periodic pass. The mounted clock rounds down below this commit.
+    const at_ns = 15 * quantum + quantum / 2;
+    std.mem.writeInt(u128, &encoded, @backingInt(Time.tick(at_ns)), .big);
+    schedule.changed("docs");
+    schedule.committed("docs", encoded);
+    schedule.dispatch(std.time.ns_per_s);
+    _ = schedule.sweepTime(at_ns + 1);
+    const mounted = schedule.target("docs", true);
+    try std.testing.expectEqual(Time.tick(at_ns), mounted.decision.?);
+    try std.testing.expectEqual(Time.tick(at_ns), (try mounted.through(progress)).?);
+    const raft = schedule.target("docs", false);
+    try std.testing.expect(raft.decision == null);
+    try std.testing.expectEqual(at_ns + 1, raft.physical_ns);
+    schedule.finish(std.time.ns_per_s);
+    schedule.dispatch(2 * std.time.ns_per_s);
+    _ = schedule.sweepTime(at_ns + 1);
+    try std.testing.expect(schedule.target("docs", true).decision == null);
+    schedule.finish(2 * std.time.ns_per_s);
+
+    std.mem.writeInt(u128, &encoded, @backingInt(Time.tick(at_ns + 9)), .big);
+    schedule.committed("docs", encoded);
+    schedule.dispatch(3 * std.time.ns_per_s);
+    _ = schedule.sweepTime(at_ns + 2);
+    const idle = schedule.target("docs", false);
+    try std.testing.expect(idle.decision == null);
+    try std.testing.expectEqual(at_ns + 2, idle.physical_ns);
+    try std.testing.expectEqual(1, schedule.pendingSlots());
+    schedule.finish(3 * std.time.ns_per_s);
+    schedule.dispatch(3 * std.time.ns_per_s + quantum);
+    _ = schedule.sweepTime(at_ns + 10);
+    try std.testing.expectEqual(Time.tick(at_ns + 9), schedule.target("docs", false).decision.?);
+}
+
 pub fn checkAdmission() !void { // idle close requires a stable activated leader and suppresses outstanding proposals
-    try checkCloseSchedule();
     const realm: [32]u8 = @splat('a');
     const timeline = try Timeline.derive(realm, 1, 3);
     var fence: Fence = .{
@@ -428,10 +938,10 @@ pub fn checkAdmission() !void { // idle close requires a stable activated leader
         .maintenance_allowed = true,
         .outstanding_index = 13,
     };
-    try std.testing.expect(try eligibleThrough(&fence, proof, binding, progress, now, 9) == null);
+    try std.testing.expect(try eligibleThrough(&fence, proof, binding, progress, now, .{ .physical_ns = 9 }) == null);
     now.outstanding_index = 12;
-    try std.testing.expectEqual(Time.tick(9), (try eligibleThrough(&fence, proof, binding, progress, now, 9)).?);
-    try std.testing.expect(try eligibleThrough(&fence, proof, binding, progress, now, 7) == null);
+    try std.testing.expectEqual(Time.tick(9), (try eligibleThrough(&fence, proof, binding, progress, now, .{ .physical_ns = 9 })).?);
+    try std.testing.expect(try eligibleThrough(&fence, proof, binding, progress, now, .{ .physical_ns = 7 }) == null);
     const voter: Proof = .{ .applied_index = 11, .quepaxa = .{
         .incarnation = realm,
         .configuration = 5,
@@ -439,6 +949,12 @@ pub fn checkAdmission() !void { // idle close requires a stable activated leader
         .prefix = @splat(9),
     } };
     const mounted = try Admission.atPrefix(2, timeline, voter);
+    try checkDecisionSchedule(progress);
+    const decision = try Time.tick(9).next();
+    const target = CloseSchedule.Target{ .physical_ns = 15, .decision = decision };
+    try std.testing.expectEqual(decision, (try eligibleThrough(&fence, proof, binding, progress, now, target)).?);
+    try std.testing.expectEqual(decision, (try eligibleThrough(&fence, voter, binding, progress, mounted, target)).?);
+    try std.testing.expect(try eligibleThrough(&fence, proof, binding, progress, mounted, target) == null);
     try std.testing.expect(try admitsProposal(&fence, voter, binding, progress, mounted));
     try std.testing.expect(!try admitsProposal(&fence, proof, binding, progress, mounted));
     try std.testing.expect(!try admitsProposal(&fence, voter, binding, progress, now));
@@ -474,13 +990,13 @@ pub fn checkAdmission() !void { // idle close requires a stable activated leader
         try std.testing.expectError(error.InvalidTimelineRecord, Stamp.decode(&broken, &fence));
     }
     now.mount = 8;
-    try std.testing.expectError(error.NotLeader, eligibleThrough(&fence, proof, binding, progress, now, 9));
+    try std.testing.expectError(error.NotLeader, eligibleThrough(&fence, proof, binding, progress, now, .{ .physical_ns = 9 }));
     now.mount = 7;
     now.activation = try Timeline.derive(realm, 1, 4);
-    try std.testing.expect(try eligibleThrough(&fence, proof, binding, progress, now, 9) == null);
+    try std.testing.expect(try eligibleThrough(&fence, proof, binding, progress, now, .{ .physical_ns = 9 }) == null);
     now.activation = timeline;
     progress.owner.incarnation[0] ^= 1;
-    try std.testing.expectError(error.InvalidTimelineOwner, eligibleThrough(&fence, proof, binding, progress, now, 9));
+    try std.testing.expectError(error.InvalidTimelineOwner, eligibleThrough(&fence, proof, binding, progress, now, .{ .physical_ns = 9 }));
     fence.statement_timeline = null;
-    try std.testing.expect(try eligibleThrough(&fence, proof, binding, progress, now, 9) == null);
+    try std.testing.expect(try eligibleThrough(&fence, proof, binding, progress, now, .{ .physical_ns = 9 }) == null);
 }

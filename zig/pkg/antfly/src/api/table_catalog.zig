@@ -1925,6 +1925,8 @@ test "distributed txn routes sorted boundary keys and rejects gaps" {
 /// linearizable catalog revision without capturing operational admin state.
 pub const AuthoritativeTableRoutingSnapshot = struct {
     snapshot: OwnedRoutingSnapshot,
+    descriptor_origin: ?*const CatalogSource.VTable = null,
+
     requires_statement_timeline: bool = false,
     statement_timeline: @FieldType(metadata_api.CatalogRouteFence, "statement_timeline") = null,
     table_id: u64,
@@ -1932,6 +1934,14 @@ pub const AuthoritativeTableRoutingSnapshot = struct {
     execution: RouteExecution = .replicated,
     ranges: []const *const metadata_table_manager.RangeRecord,
     topology_epoch: u64,
+
+    /// Only authoritative single-table projections own the complete physical
+    /// definition. A compact cut with the same revision cannot open an owner.
+    /// Borrow the bytes for the lifetime of this cut and only at its issuer.
+    pub fn authoritativePoint(self: *const @This(), catalog: CatalogSource) ?*const metadata_api.CatalogRoutingSnapshot {
+        if (self.descriptor_origin != catalog.vtable or self.snapshot.source.ptr != catalog.ptr) return null;
+        return &self.snapshot.value;
+    }
 
     pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
         alloc.free(self.ranges);
@@ -2103,7 +2113,8 @@ pub fn authoritativeTableRoutingSnapshot(alloc: std.mem.Allocator, catalog: Cata
 pub fn captureTableRouting(alloc: std.mem.Allocator, catalog: CatalogSource, table_name: []const u8, budget: RoutingBudget, authoritative: bool) !?AuthoritativeTableRoutingSnapshot {
     try budget.checkpoint();
     const point = if (authoritative) catalog.vtable.linearizable_table_routing_snapshot else catalog.vtable.table_routing_snapshot;
-    const snapshot: OwnedRoutingSnapshot = if (catalog.vtable.table_routing_snapshot_with_budget != null or point != null) capture: {
+    const single_table = catalog.vtable.table_routing_snapshot_with_budget != null or point != null;
+    const snapshot: OwnedRoutingSnapshot = if (single_table) capture: {
         if (catalog.vtable.free_routing_snapshot == unsupportedFreeRoutingSnapshot) return error.CatalogRoutingUnavailable;
         break :capture .{
             .source = .{ .ptr = catalog.ptr, .snapshot = unsupportedRoutingSnapshot, .free_snapshot = catalog.vtable.free_routing_snapshot },
@@ -2116,7 +2127,9 @@ pub fn captureTableRouting(alloc: std.mem.Allocator, catalog: CatalogSource, tab
         const routing = try catalog.routingSource();
         break :legacy if (authoritative) try routing.linearizableSnapshot(budget.deadline_ns) else try routing.eventualSnapshot(budget.deadline_ns);
     };
-    return tableRoutingSnapshotFromOwned(alloc, snapshot, table_name, budget);
+    var cut = try tableRoutingSnapshotFromOwned(alloc, snapshot, table_name, budget) orelse return null;
+    if (single_table and authoritative) cut.descriptor_origin = catalog.vtable;
+    return cut;
 }
 
 /// Owns one catalog snapshot and its sorted table-range projection for the
@@ -4588,6 +4601,31 @@ fn consumerTests() type {
             try std.testing.expectEqualStrings(refreshed.indexes_json, admitted.indexes_json);
             try std.testing.expectEqual(2, points.fresh);
             try std.testing.expectEqual(4, points.released);
+
+            // A batch of idle closes can share a complete definition. Never
+            // upgrade eventual or catalog-wide routing into that capability.
+            {
+                var observed_cut = (try captureTableRouting(a, scoped, "docs", .{}, false)).?;
+                defer observed_cut.deinit(a);
+                try std.testing.expect(observed_cut.authoritativePoint(scoped) == null);
+            }
+            {
+                var proof = (try authoritativeTableRoutingSnapshot(a, scoped, "docs", null)).?;
+                defer proof.deinit(a);
+                const point = proof.authoritativePoint(scoped) orelse return error.TestUnexpectedResult;
+                var peer = points;
+                try std.testing.expect(proof.authoritativePoint(.{ .ptr = &peer, .vtable = scoped.vtable }) == null);
+                try std.testing.expect(proof.authoritativePoint(.{ .ptr = scoped.ptr, .vtable = source.vtable }) == null);
+                for (0..2) |_| {
+                    var decoded = (try descriptorProjectionFromRoutingSnapshot(a, point.*, "docs", 7001)).?;
+                    defer decoded.deinit(a);
+                    try std.testing.expectEqualStrings(refreshed.indexes_json, decoded.indexes_json);
+                    try std.testing.expectEqual(18, decoded.catalog_observation.?.revision);
+                }
+                try std.testing.expectEqual(3, points.fresh);
+                try std.testing.expectEqual(5, points.released);
+            }
+            try std.testing.expectEqual(6, points.released);
             try std.testing.expectError(error.CatalogRoutingUnavailable, decisionProjection(a, source, "docs", &candidate, .{ .refresh = true }, .{}));
 
             // A stale local epoch cannot certify a rejection. Only the

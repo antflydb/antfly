@@ -619,7 +619,7 @@ pub const TableHost = struct {
             decision: ?*const @import("statement_entry.zig").DecisionPlan = null,
             request_id: ?u128 = null,
         },
-        close: u64,
+        close: @import("statement_close.zig").CloseSchedule.Target,
     };
 
     // The caller has sampled peer votes against expected. No command can
@@ -2269,9 +2269,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     const admitted = try runtime.DataServer.raftBatchRequestForActiveProtocol(write.rows, active, write.clock.physical);
                     break :blk try commands.proposeMutation(alloc, target, expected.proof, probe, now, prefix.cut.index, write.clock, admitted, current.observed.participant, write.decision);
                 },
-                .close => |physical| blk: {
+                .close => |goal| blk: {
                     if (read.participant != null) return error.InvalidTimelineVote;
-                    const through = try admission.eligibleThrough(&read.fence, expected.proof, probe.binding, probe.progress, now, physical) orelse return error.ReadUnavailable;
+                    const through = try admission.eligibleThrough(&read.fence, expected.proof, probe.binding, probe.progress, now, goal) orelse return error.ReadUnavailable;
                     break :blk try commands.encode(alloc, target, .{ .close = through }, null);
                 },
             };

@@ -23604,7 +23604,10 @@ pub const ProvisionedTableWriteSource = struct {
                 .retain_terminal = attempt != .ephemeral,
                 .fresh_retained_id = attempt == .first,
                 .report_post_commit_failure = false,
-                .fanout_io = self.tableActivityIo(),
+                // Foreground participants share API capacity with routed
+                // work. Leave the runtime's control lane available for
+                // supervision, recovery and status, even during overload.
+                .fanout_io = if (self.backend_runtime) |runtime| runtime.apiIo() else self.tableActivityIo(),
                 .post_commit_cancellation = context.deadlineCancellation(),
             },
         );

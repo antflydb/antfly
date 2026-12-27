@@ -524,7 +524,12 @@ pub const Owner = struct {
             .execution_deadline_ns = deadline_ns,
             .cancellation = CancellationToken.fromAtomic(&owned.cancelled),
         };
-        owned.fence = (try source.tryStatementReadFenceGroupLocal(alloc, scope.group_id, table, opts, .stale)) orelse return null;
+        // Initial owner loss is local scheduling information. Keep the
+        // existing retryable admission result across the wire.
+        owned.fence = (source.tryStatementReadFenceGroupLocal(alloc, scope.group_id, table, opts, .stale) catch |err| switch (err) {
+            error.PublishedOwnerDisplaced => return error.ReadUnavailable,
+            else => return err,
+        }) orelse return null;
         errdefer owned.fence.deinit();
         return try admission.publish();
     }
@@ -871,6 +876,7 @@ fn consumerTests() type {
                 cursor_token: CancellationToken = .none,
                 captures_closed: usize = 0,
                 published_captures: usize = 0,
+                displace_published: bool = false,
                 ranked_token: CancellationToken = .none,
                 ranked_closed: usize = 0,
                 binds: usize = 0,
@@ -883,6 +889,10 @@ fn consumerTests() type {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     if (opts.published_statement) {
                         try std.testing.expect(opts.ranked_fence_only and route.statement_timeline != null);
+                        if (self.displace_published) {
+                            self.displace_published = false;
+                            return error.PublishedOwnerDisplaced;
+                        }
                         self.published_captures += 1;
                     }
                     self.capture_token = opts.cancellation.?;
@@ -1206,6 +1216,30 @@ fn consumerTests() type {
                 const released = fixture.captures_closed;
                 try std.testing.expectError(error.RetainedReadScopeChanged, peer.local.pinPublished(scope, negotiated.client.token, negotiated.client.connection ^ 1, deadline));
                 try std.testing.expectEqual(1, fixture.published_captures);
+                // A lost leader before capture must release the provisional
+                // slot without publishing a fence or poisoning the ranked lease.
+                {
+                    const rpc = Peer.rpc;
+                    const next = registry.sequence + 1;
+                    fixture.displace_published = true;
+                    try std.testing.expectError(error.ReadUnavailable, rpc.execute(a, peer.local, scope, "rows", .{
+                        .operation = .ranked_pin,
+                        .sequence = rpc.ranked_window_capability | rpc.ranked_local_pin_capability,
+                        .token = negotiated.client.token,
+                        .connection = negotiated.client.connection,
+                        .schema_version = scope.schema_version,
+                        .lease_ms = 1000,
+                    }));
+                    try std.testing.expect(!fixture.displace_published);
+                    try std.testing.expectEqual(next, registry.sequence);
+                    for (registry.slots) |slot| if (slot.entry) |live|
+                        try std.testing.expect(live.token.sequence != next);
+                    try std.testing.expectEqual(released, fixture.captures_closed);
+                    var retry = try registry.borrow(negotiated.client.token, scope, .ranked, time.monotonicNs());
+                    defer retry.deinit();
+                    const ready: *Owner.Ranked = @ptrCast(@alignCast(retry.resource.ptr));
+                    try std.testing.expect(ready.read == null);
+                }
                 // A failed pin must release the short fence immediately.
                 {
                     var borrowed = try registry.borrow(negotiated.client.token, scope, .ranked, time.monotonicNs());

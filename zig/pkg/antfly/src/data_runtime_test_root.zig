@@ -5670,7 +5670,7 @@ const QuePaxaWorkHandoff = struct {
         replica.registration = null;
         replica.registration = try replacement.mountReplica(&network.router, &replica.mount);
         try std.testing.expectError(error.SqlRelationOwnerChanged, replacement.readSafetyBarrier().validateRetainedProof(group, stale.proof, null, .none));
-        try std.testing.expectError(error.SqlRelationOwnerChanged, replacement.submitStatement(reads[0], stale, .{ .close = 1 }));
+        try std.testing.expectError(error.SqlRelationOwnerChanged, replacement.submitStatement(reads[0], stale, .{ .close = .{ .physical_ns = 1 } }));
         const decision = (try replacement.observeStatement(reads[0])).observed;
         var cold: Dispatcher = undefined;
         try cold.init(io, &voters[1], catalog);
@@ -6144,12 +6144,12 @@ const QuePaxaWorkHandoff = struct {
             const mutated = try successor.observeStatement(request);
             try std.testing.expectEqual(written, mutated.proof.applied_index);
             try voters[1].expectRow(io, "{\"count\":2}");
-            const closed = try successor.submitStatement(request, mutated, .{ .close = 1235 });
+            const closed = try successor.submitStatement(request, mutated, .{ .close = .{ .physical_ns = 1235 } });
             try std.testing.expectEqual(written + 1, closed);
             const advanced = try successor.observeStatement(request);
             try std.testing.expectEqual(closed, advanced.observed.progress.progress.position.index);
             try std.testing.expectEqual(local.storage_statement_read_fence.timeline.Time.tick(1235), advanced.observed.progress.progress.closed);
-            try std.testing.expectError(error.ReadUnavailable, successor.submitStatement(request, advanced, .{ .close = 1235 }));
+            try std.testing.expectError(error.ReadUnavailable, successor.submitStatement(request, advanced, .{ .close = .{ .physical_ns = 1235 } }));
             // An identified retry after a close uses the original command
             // result without assigning a second timestamp or slot.
             var retry = action;
