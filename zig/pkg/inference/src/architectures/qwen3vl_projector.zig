@@ -2781,6 +2781,10 @@ fn plannedTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, weights
         if (cb.kind() == .cuda) {
             options.rewrites = &@import("../ops/cuda/families/qwen35/lightonocr/plan_rewrites.zig").rules;
             options.frames = false;
+            // Unframed, the planned device arena only holds a page's peak
+            // activations for the rest of the process (1.3 GB more device
+            // peak on a 16,384-row page).
+            options.device_arena = false;
         }
     }
     var hasher = std.hash.Wyhash.init(0x71776e76);

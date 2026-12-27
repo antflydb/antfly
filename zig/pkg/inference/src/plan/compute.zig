@@ -500,6 +500,12 @@ pub const Options = struct {
     regions: RegionPolicy = .hidden,
     /// Drop pure nodes whose result is never read.
     eliminate_dead: bool = true,
+    /// Place the forward's device allocations in the backend's planned
+    /// arena (`regions.plan_segment.begin_forward`), which recorded segments
+    /// need. A forward whose segments run unframed can turn it off, so its
+    /// activations go back to the backend's own allocator after it instead
+    /// of staying in an arena sized to its peak.
+    device_arena: bool = true,
 };
 
 const plan_magic = "ANTPLAN\x00";
@@ -1088,11 +1094,13 @@ pub const PlanCompute = struct {
 
     fn beginArenas(self: *PlanCompute, key: u64) void {
         if (self.options.arena) |arena| arena.begin(key);
+        if (!self.options.device_arena) return;
         if (self.inner.vtable.regions.plan_segment.begin_forward) |begin_forward| self.frames_ready = begin_forward(self.inner.ptr, key);
     }
 
     fn endArenas(self: *PlanCompute, keep: bool) void {
         if (self.options.arena) |arena| arena.end(keep);
+        if (!self.options.device_arena) return;
         if (self.inner.vtable.regions.plan_segment.end_forward) |end_forward| end_forward(self.inner.ptr, keep);
     }
 
