@@ -115,7 +115,7 @@ fn firstDivergence(a: []const u32, b: []const u32) ?usize {
 
 pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
     if (args.len < 2) {
-        std.debug.print("usage: diffusiongemma-ops <model dir> <prompt> [--backend cuda] [--seed N] [--repeat N] [--full-generate] [--max-tokens N]\n", .{});
+        std.debug.print("usage: diffusiongemma-ops <model dir> <prompt> [--backend cuda] [--seed N] [--repeat N] [--full-generate] [--bisect-layers] [--max-tokens N]\n", .{});
         return error.InvalidArguments;
     }
     const dir = args[0];
@@ -128,10 +128,16 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     var seed: u64 = 17;
     var repeat: usize = 3;
     var full_generate = false;
+    var bisect_layers = false;
     var i: usize = 2;
     while (i < args.len) {
         if (std.mem.eql(u8, args[i], "--full-generate")) {
             full_generate = true;
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, args[i], "--bisect-layers")) {
+            bisect_layers = true;
             i += 1;
             continue;
         }
@@ -199,14 +205,48 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         try runFullGenerate(allocator, cb, &weights, planned, tokenizer, prompt_ids, seed, max_tokens, repeat, now);
         return;
     }
-    try runSinglePass(allocator, cb, &weights, planned, prompt_ids, seed, repeat, now);
+    try runSinglePass(allocator, cb, &weights, planned, prompt_ids, seed, repeat, now, bisect_layers);
+}
+
+/// `--bisect-layers`: each decoder-side layer of the resident and the
+/// planned forward on the same input rows (the resident layer's previous
+/// output) against each forward's own prompt cache, so one layer's
+/// disagreement shows without the layers before it.
+fn bisectLayers(allocator: std.mem.Allocator, cb: *const ops.ComputeBackend, weights: *model.TextModel, planned: *diffusion_ops.Planned, cache: []model.EncoderLayerCache, planned_cache: *const diffusion_ops.Cache, canvas: []const i64) !void {
+    const embeddings = try weights.embed(cb, canvas);
+    defer cb.free(embeddings);
+    const conditioned = try weights.conditioning.forward(cb, embeddings, null, canvas.len);
+    defer cb.free(conditioned);
+    var hidden = (try cb.tryRoundBf16F32(conditioned)) orelse return error.UnsupportedBackendOp;
+    defer cb.free(hidden);
+    for (weights.layers, cache, 0..) |layer, *entry, index| {
+        const hand = try layer.forward(cb, hidden, entry, .decoder, null);
+        errdefer cb.free(hand);
+        const planned_out = try planned.debugDecoderLayer(index, hidden, planned_cache);
+        defer cb.free(planned_out);
+        try cb.synchronize();
+        const h = try cb.toFloat32(hand, allocator);
+        defer allocator.free(h);
+        const o = try cb.toFloat32(planned_out, allocator);
+        defer allocator.free(o);
+        if (h.len != o.len) return error.InvalidShape;
+        var diff: f64 = 0;
+        var norm: f64 = 0;
+        for (h, o) |x, y| {
+            diff += (@as(f64, x) - y) * (@as(f64, x) - y);
+            norm += @as(f64, x) * x;
+        }
+        std.debug.print("diffusiongemma-ops: bisect layer={d} sliding={} rel={e:.4} hand_l2={e:.4}\n", .{ index, layer.attention.sliding_window != 0, @sqrt(diff / @max(norm, 1e-30)), @sqrt(norm) });
+        cb.free(hidden);
+        hidden = hand;
+    }
 }
 
 /// Default mode: one causal prefill (shared, read-only, built once) and one
 /// decoder refinement pass over a seeded canvas, run through both forwards.
 /// Fast enough to repeat for a speed comparison without the production
 /// sampler/block loop's up-to-48-step-per-block cost.
-fn runSinglePass(allocator: std.mem.Allocator, cb: *const ops.ComputeBackend, weights: *model.TextModel, planned: *diffusion_ops.Planned, prompt_ids: []const i64, seed: u64, repeat: usize, now: *const fn () u64) !void {
+fn runSinglePass(allocator: std.mem.Allocator, cb: *const ops.ComputeBackend, weights: *model.TextModel, planned: *diffusion_ops.Planned, prompt_ids: []const i64, seed: u64, repeat: usize, now: *const fn () u64, bisect: bool) !void {
     const cache = try allocator.alloc(model.EncoderLayerCache, weights.layers.len);
     defer {
         for (cache) |*entry| entry.deinit(cb);
@@ -238,6 +278,7 @@ fn runSinglePass(allocator: std.mem.Allocator, cb: *const ops.ComputeBackend, we
     var canvas: [block_diffusion.canvas_length]i64 = undefined;
     var rng = std.Random.DefaultPrng.init(seed);
     for (&canvas) |*id| id.* = rng.random().uintLessThan(u32, weights.cfg.vocab_size);
+    if (bisect) try bisectLayers(allocator, cb, weights, planned, cache, &planned_cache, &canvas);
 
     var round: usize = 0;
     while (round <= repeat) : (round += 1) {

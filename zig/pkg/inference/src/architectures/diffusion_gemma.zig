@@ -2514,7 +2514,7 @@ pub const TextModel = struct {
         return cb.multiply(x, scalar);
     }
 
-    fn embed(self: TextModel, cb: *const ops.ComputeBackend, ids: []const i64) !CT {
+    pub fn embed(self: TextModel, cb: *const ops.ComputeBackend, ids: []const i64) !CT {
         if (ids.len == 0) return error.InvalidShape;
         for (ids) |id| if (id < 0 or id >= self.cfg.vocab_size) return error.InvalidTokenId;
         const raw = try cb.embeddingLookup(self.embedding, ids, ids.len, self.cfg.hidden_size);

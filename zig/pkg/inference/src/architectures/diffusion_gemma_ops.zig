@@ -476,6 +476,8 @@ pub const Planned = struct {
     /// One refinement pass over a canvas: logits `[canvas, vocab]` F32 on the
     /// wrapped backend (the caller frees them). `soft` is the prior pass's
     /// projected signal `[canvas, hidden]`, or null.
+    const soft_role: u64 = 0x6467_736f_6674; // "dgsoft"
+
     pub fn refine(self: *Planned, ids: []const i64, cache: *const Cache, soft: ?CT) !CT {
         if (ids.len != block_diffusion.canvas_length or cache.positions == 0 or cache.layers.len != self.text.layers.len) return error.InvalidShape;
         const plan = self.plan;
@@ -485,7 +487,12 @@ pub const Planned = struct {
             plan.begin(plan_mod.key("diffusiongemma-refine", &.{ ids.len, cache.positions, @intFromBool(soft != null) }));
             var forward = plan.backend();
             const failure: anyerror = blk: {
-                const logits = self.refineForward(&forward, ids, cache, soft) catch |err| break :blk err;
+                // The previous pass's probabilities are a new tensor every
+                // pass: named by their role, every pass of a block reads
+                // the same and the first pass's plan guides the rest.
+                const signal = if (soft) |tensor| plan.adoptAs(tensor, soft_role) catch |err| break :blk err else null;
+                defer if (signal) |wrap| forward.free(wrap);
+                const logits = self.refineForward(&forward, ids, cache, signal) catch |err| break :blk err;
                 const raw = plan.detach(logits) catch |err| {
                     forward.free(logits);
                     break :blk err;
@@ -534,6 +541,14 @@ pub const Planned = struct {
     }
 
     const LayerResult = struct { hidden: CT, key: CT, value: CT, kept: usize };
+
+    /// One decoder-side layer over a canvas outside any plan, for the
+    /// `diffusiongemma-ops --bisect-layers` comparison with the resident
+    /// layer on the same input rows.
+    pub fn debugDecoderLayer(self: *Planned, index: usize, input: CT, cache: *const Cache) !CT {
+        const result = try self.layerForward(&self.cb, self.text.layers[index], index, input, block_diffusion.canvas_length, block_diffusion.canvas_length, cache.positions, cache.layers[index], .decoder, &.{}, true);
+        return result.hidden;
+    }
 
     /// One decoder layer. The encoder side attends causally over the
     /// retained prefix and the new rows and returns the new retained
