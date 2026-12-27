@@ -3876,7 +3876,7 @@ pub const Frame = struct {
         const sum = self.native_program_views[add] orelse return error.UnpreparedNativeProgramViews;
         if (values[add] != sum) return error.PreparedKernelBindingChanged;
         const residual = kernels.ResidualAdd{ .inputs = inputs, .authority = try self.assignedOutput(add, lease) };
-        const output = (try self.executeProgramWithResidual(cb, values, norm, null, null, true, &residual)) orelse return error.IncompleteNativeProgram;
+        const output = (try self.executeProgramWithResidual(cb, values, norm, null, null, true, &residual, null)) orelse return error.IncompleteNativeProgram;
         return .{ sum, output };
     }
 
@@ -3886,9 +3886,17 @@ pub const Frame = struct {
     }
 
     fn executeProgram(self: *Frame, cb: *const ops.ComputeBackend, values: []const ?CT, id: NodeId, rope_position: ?usize, attention: ?*const ops.AttentionContext, cached: bool) !?CT {
-        return self.executeProgramWithResidual(cb, values, id, rope_position, attention, cached, null);
+        return self.executeProgramWithResidual(cb, values, id, rope_position, attention, cached, null, null);
     }
-    fn executeProgramWithResidual(self: *Frame, cb: *const ops.ComputeBackend, values: []const ?CT, id: NodeId, rope_position: ?usize, attention: ?*const ops.AttentionContext, cached: bool, residual: ?*const kernels.ResidualAdd) !?CT {
+    /// A linear and the activation that only consumes it, as one call on
+    /// the linear's prepared output (Metal). The activation node's own
+    /// output view is not written; its value is the linear's view.
+    pub fn executePreparedLinearActivation(self: *Frame, cb: *const ops.ComputeBackend, values: []const ?CT, linear: NodeId, activation: u8) !CT {
+        if (!self.in_use or self.retired or self.scope_backends != 1 or cb.kind() != .metal)
+            return error.InvalidNativeProgramExecution;
+        return (try self.executeProgramWithResidual(cb, values, linear, null, null, true, null, activation)) orelse error.IncompleteNativeProgram;
+    }
+    fn executeProgramWithResidual(self: *Frame, cb: *const ops.ComputeBackend, values: []const ?CT, id: NodeId, rope_position: ?usize, attention: ?*const ops.AttentionContext, cached: bool, residual: ?*const kernels.ResidualAdd, epilogue_activation: ?u8) !?CT {
         if (self.pool.plan.slotForNode(id) == null) return error.InactivePhysicalNode;
         if (cached and self.pool.kernels[id] == null) return self.native_program_views[id] orelse error.IncompleteNativeProgram;
         if (!cached) if (try self.materializeLiteral(cb, id)) |literal| return literal;
@@ -3924,7 +3932,7 @@ pub const Frame = struct {
                 issued_inputs[position] = .{ .node = input_node, .lease_identity = @intFromPtr(owner), .authority = authority, .generation = self.host_input_generation };
             }
         };
-        const request = kernels.Invocation{ .residual_add = residual, .attention = attention, .input_generation = self.host_input_generation, .assigned_inputs = if (issue_inputs) &issued_inputs else null, .prepared_route = selected_route, .descriptor = descriptor, .operator_plan = if (kernel.operator_plan) |*plan| plan else null, .inputs = inputs[0..descriptor.input_count] };
+        const request = kernels.Invocation{ .residual_add = residual, .epilogue_activation = epilogue_activation, .attention = attention, .input_generation = self.host_input_generation, .assigned_inputs = if (issue_inputs) &issued_inputs else null, .prepared_route = selected_route, .descriptor = descriptor, .operator_plan = if (kernel.operator_plan) |*plan| plan else null, .inputs = inputs[0..descriptor.input_count] };
         // A sealed canonical program already owns its output views and
         // resources. Its bound call validates the current operands and their
         // destination before dispatch. Generic/allocating routes still probe.

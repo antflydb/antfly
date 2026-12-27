@@ -2788,6 +2788,14 @@ fn decoderBlockCached(
                 }
             }
         }
+        if (profile.assigned) |schedule| if (w.fc1.b) |bias| {
+            // The planned fc1 and its GELU as one call (Metal: the GELU in
+            // the row kernel's store).
+            if (try schedule.executeLinearGelu(&.{ after_cross.normed, w.fc1.w, bias })) |fused| {
+                profile.mark(cb, .fc1);
+                break :activation fused;
+            }
+        };
         fc1_out = try stepLinear(cb, profile, w.fc1, after_cross.normed, dec_seq, d_model, ffn_dim);
         profile.mark(cb, .fc1);
         break :activation if (profile.assigned) |schedule| try schedule.execute(&.{fc1_out.?}, null) else try cb.gelu(fc1_out.?);

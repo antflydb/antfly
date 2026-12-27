@@ -1017,6 +1017,10 @@ pub const ResidualAdd = struct {
 
 pub const Invocation = struct {
     residual_add: ?*const ResidualAdd = null,
+    /// A linear whose only consumer is this elementwise activation
+    /// (`DecoderRuntimeActivationKind` code): the backend applies it in the
+    /// projection's store, or right after it into the same output.
+    epilogue_activation: ?u8 = null,
     /// Actual synchronous DecodeContext, never saved by a descriptor/route.
     attention: ?*const @import("../graph/backend_contracts.zig").AttentionContext = null,
     input_generation: u64 = 0,

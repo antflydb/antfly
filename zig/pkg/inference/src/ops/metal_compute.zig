@@ -15375,10 +15375,21 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .linear => |linear| blk: {
                 const scope = self.beginActivePlannedComputeScopeIfPossible(.tail, .tail);
                 defer self.endActivePlannedComputeScope(scope);
-                if (request.prepared_route != null) {
-                    break :blk try metal_runtime.decoderRuntimeApplyAssignedLinearDeviceInto(self.provider_impl, linear_slot.?, input, linear.rows, linear.in_dim, linear.out_dim, out_tensor);
+                if (request.epilogue_activation) |activation| {
+                    // One row through a half slot takes the activation in the
+                    // row kernel's store; otherwise the projection, then the
+                    // activation over its output in place.
+                    if (linear.rows == 1 and try metal_runtime.decoderRuntimeApplyLinearActivationDeviceInto(self.provider_impl, linear_slot.?, input, linear.in_dim, linear.out_dim, out_tensor, activation)) break :blk true;
                 }
-                break :blk try metal_runtime.decoderRuntimeApplyLinearDeviceInto(self.provider_impl, linear_slot.?, input, linear.rows, linear.in_dim, linear.out_dim, out_tensor);
+                const projected = if (request.prepared_route != null)
+                    try metal_runtime.decoderRuntimeApplyAssignedLinearDeviceInto(self.provider_impl, linear_slot.?, input, linear.rows, linear.in_dim, linear.out_dim, out_tensor)
+                else
+                    try metal_runtime.decoderRuntimeApplyLinearDeviceInto(self.provider_impl, linear_slot.?, input, linear.rows, linear.in_dim, linear.out_dim, out_tensor);
+                if (!projected) break :blk false;
+                if (request.epilogue_activation) |activation| {
+                    break :blk (try metal_runtime.decoderRuntimeApplyActivationDeviceInto(self.provider_impl, out_tensor, activation, linear.rows, linear.out_dim, out_tensor)) != null;
+                }
+                break :blk true;
             },
         };
         // A bound admitted operation cannot be replayed after an uncertain

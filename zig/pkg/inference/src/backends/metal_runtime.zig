@@ -29299,6 +29299,18 @@ pub fn decoderRuntimeApplyLinearDeviceInto(
     return applyDenseLinearInto(true, false, false, self, slot, input, rows, in_dim, out_dim, output);
 }
 
+/// One row through a float16 dense slot with the activation in the
+/// projection's store, into a caller's output. False declines before any
+/// encoding (the slot or frame does not take the row kernel).
+pub fn decoderRuntimeApplyLinearActivationDeviceInto(self: anytype, slot: usize, input: MetalTensor, in_dim: usize, out_dim: usize, output: MetalTensor, activation: u8) !bool {
+    const runtime = self.raw_decode_runtime orelse return false;
+    if (!input.isDevice() or !output.isDevice() or input.elemCount() != in_dim or output.elemCount() != out_dim) return false;
+    const rc = antfly_metal_decode_runtime_apply_linear_activation_device(runtime, slot, input.deviceHandle(), input.deviceByteOffset(), in_dim, out_dim, output.deviceHandle(), output.deviceByteOffset(), activation);
+    if (rc == 0) return true;
+    if (rc == 1) return false;
+    return error.MetalKernelDispatchFailed;
+}
+
 pub fn decoderRuntimeApplyAssignedLinearDeviceInto(self: anytype, slot: usize, input: MetalTensor, rows: usize, in_dim: usize, out_dim: usize, output: MetalTensor) !bool {
     return applyDenseLinearInto(true, true, true, self, slot, input, rows, in_dim, out_dim, output);
 }
