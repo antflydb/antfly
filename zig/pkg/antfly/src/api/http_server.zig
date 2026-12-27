@@ -1800,6 +1800,10 @@ pub const SubscriptionWorkSource = struct {
 };
 
 pub const ApiHttpServerConfig = struct {
+    fn workflowStorage(self: *const ApiHttpServerConfig) @import("workflow_storage.zig").Context {
+        return .{ .session = self.session_directory_key };
+    }
+
     identity_config: ?@import("identity_store.zig").Config = null,
     /// Optional query-role distributed SQL service; scoped by authenticated capabilities.
     distributed_sql: ?@import("../serverless/sql/runtime.zig").Factory = null,
@@ -5118,6 +5122,7 @@ pub const ApiHttpServer = struct {
                 break :blk registry;
             },
             .join_job_store = distributed_join.JoinJobStore.init(owner_alloc, .{
+                .storage = cfg.workflowStorage(),
                 .join_job_store = cfg.join_job_store,
                 .join_job_store_path = cfg.join_job_store_path,
                 .join_job_lease_ttl_ms = cfg.join_job_lease_ttl_ms,
@@ -5632,7 +5637,7 @@ pub const ApiHttpServer = struct {
             defer alloc.free(join_job_path);
             const opened = try alloc.create(distributed_join.OpenedJoinJobStore);
             errdefer alloc.destroy(opened);
-            opened.* = try distributed_join.OpenedJoinJobStore.open(alloc, join_job_path);
+            opened.* = try cfg.workflowStorage().open(alloc, .join, join_job_path);
             server.join_job_store.opened_join_job_store = opened;
         }
         if (cfg.artifact_reprocess_job_store_path orelse cfg.session_store_path) |base_path| {
@@ -5643,7 +5648,7 @@ pub const ApiHttpServer = struct {
             defer alloc.free(job_path);
             const opened = try alloc.create(artifact_reprocess_jobs.OpenedStore);
             errdefer alloc.destroy(opened);
-            opened.* = try artifact_reprocess_jobs.OpenedStore.open(alloc, job_path);
+            opened.* = try cfg.workflowStorage().open(alloc, .artifact_reprocess, job_path);
             errdefer opened.deinit();
             try server.artifact_reprocess_job_store.attachOpenedStore(opened);
         }
@@ -5654,7 +5659,7 @@ pub const ApiHttpServer = struct {
             defer alloc.free(path);
             const opened = try alloc.create(research_jobs.OpenedStore);
             errdefer alloc.destroy(opened);
-            opened.* = try research_jobs.OpenedStore.open(alloc, path);
+            opened.* = try cfg.workflowStorage().open(alloc, .document, path);
             errdefer opened.deinit();
             try server.document_job_store.attachOpenedStore(opened);
         }
@@ -5683,7 +5688,7 @@ pub const ApiHttpServer = struct {
             if (cfg.document_artifact_path orelse cfg.document_job_store_path orelse cfg.research_job_store_path orelse cfg.session_store_path orelse cfg.native_lake_artifact_base_dir) |base_path| {
                 const path = if (cfg.document_artifact_path != null) try alloc.dupe(u8, base_path) else if (cfg.document_job_store_path == null and cfg.research_job_store_path == null and cfg.session_store_path == null) try std.fmt.allocPrint(alloc, "{s}/document-artifacts", .{base_path}) else try std.fmt.allocPrint(alloc, "{s}.document_artifacts", .{base_path});
                 defer alloc.free(path);
-                server.document_artifact_files = try @import("../serverless/artifacts/fs_store.zig").FsStore.init(alloc, path);
+                server.document_artifact_files = try cfg.workflowStorage().documents(alloc, path);
             }
         }
         if (cfg.research_job_store) |store| {
@@ -5696,7 +5701,7 @@ pub const ApiHttpServer = struct {
             defer alloc.free(job_path);
             const opened = try alloc.create(research_jobs.OpenedStore);
             errdefer alloc.destroy(opened);
-            opened.* = try research_jobs.OpenedStore.open(alloc, job_path);
+            opened.* = try cfg.workflowStorage().open(alloc, .research, job_path);
             errdefer opened.deinit();
             try server.research_job_store.attachOpenedStore(opened);
         }
@@ -5708,7 +5713,7 @@ pub const ApiHttpServer = struct {
             defer alloc.free(job_path);
             const opened = try alloc.create(research_jobs.OpenedStore);
             errdefer alloc.destroy(opened);
-            opened.* = try research_jobs.OpenedStore.open(alloc, job_path);
+            opened.* = try cfg.workflowStorage().open(alloc, .retrieval, job_path);
             errdefer opened.deinit();
             try server.retrieval_job_store.attachOpenedStore(opened);
         }
@@ -5722,7 +5727,7 @@ pub const ApiHttpServer = struct {
             defer alloc.free(job_path);
             const opened = try alloc.create(repair_jobs.OpenedStore);
             errdefer alloc.destroy(opened);
-            opened.* = try repair_jobs.OpenedStore.open(alloc, job_path);
+            opened.* = try cfg.workflowStorage().open(alloc, .repair, job_path);
             errdefer opened.deinit();
             try server.repair_job_store.attachOpenedStore(opened);
         }
@@ -5736,7 +5741,7 @@ pub const ApiHttpServer = struct {
             defer alloc.free(job_path);
             const opened = try alloc.create(restore_jobs.OpenedStore);
             errdefer alloc.destroy(opened);
-            opened.* = try restore_jobs.OpenedStore.open(alloc, job_path);
+            opened.* = try cfg.workflowStorage().open(alloc, .restore, job_path);
             errdefer opened.deinit();
             try server.restore_job_store.attach(opened);
         }
@@ -6135,7 +6140,7 @@ pub const ApiHttpServer = struct {
     pub fn attachRestoreJobStorePath(self: *ApiHttpServer, path: []const u8) !void {
         const opened = try self.alloc.create(restore_jobs.OpenedStore);
         errdefer self.alloc.destroy(opened);
-        opened.* = try restore_jobs.OpenedStore.open(self.alloc, path);
+        opened.* = try self.cfg.workflowStorage().open(self.alloc, .restore, path);
         errdefer opened.deinit();
         try self.restore_job_store.attach(opened);
     }
@@ -78066,4 +78071,78 @@ test "artifact graph expansion rechecks mapped OAuth on buffered and agent relea
     try std.testing.expectError(error.Forbidden, root.revalidate(a));
     try std.testing.expectError(error.Forbidden, release.confirm(.{}));
     try std.testing.expectError(error.Forbidden, authorizeDerivedRead(a, identity, "docs"));
+}
+
+test "api managed workflow storage inherits session protection across restart" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const local = @import("antfly_local_sources");
+    var directory = try TestDirectory.init("managed-api-workflows");
+    defer directory.cleanup();
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, directory.path());
+    const ring_path = try std.fs.path.join(a, &.{ directory.path(), "ring.json" });
+    defer a.free(ring_path);
+    try cwd.writeFile(io, .{ .sub_path = ring_path, .data =
+        \\{"active":"test","keys":[{"id":"test","key":"abababababababababababababababababababababababababababababababab"}]}
+    });
+    var ring = local.common_secret_keyring.Keyring{ .alloc = a, .io = io, .path = ring_path };
+    const path = try std.fs.path.join(a, &.{ directory.path(), "sessions" });
+    defer a.free(path);
+    const cfg = ApiHttpServerConfig{ .session_directory_key = .{ .io = io, .owner = "sessions/17", .provider = ring.provider() }, .session_store_path = path };
+    const Source = struct {
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return .{ .metadata_group_id = 1, .metrics = .{}, .projected_stores = 1 };
+        }
+    };
+    var dummy: u8 = 0;
+    const source = StatusSource{ .ptr = &dummy, .vtable = &.{ .status = Source.status } };
+    const value = "managed workflow restart canary";
+    var metadata = blk: {
+        var server = try ApiHttpServer.initWithConfig(a, cfg, source, null, null);
+        defer server.deinit();
+        try server.join_job_store.opened_join_job_store.?.docstore.put("test-key", value);
+        try std.testing.expect(server.document_artifact_files.?.keyDependency() != null);
+        break :blk try server.document_artifact_files.?.put(a, value);
+    };
+    defer metadata.deinit(a);
+    const workflow = @import("workflow_storage.zig");
+    inline for (std.meta.tags(workflow.Role)) |role| {
+        const child = try std.fmt.allocPrint(a, "{s}.{s}_jobs", .{ path, @tagName(role) });
+        defer a.free(child);
+        try std.testing.expectError(error.LsmDirectoryKeyRequired, workflow.OpenedStore.open(a, child));
+        var opened = try cfg.workflowStorage().open(a, role, child);
+        defer opened.deinit();
+        try std.testing.expectEqualStrings(&role.owner("sessions/17"), opened.owner.?);
+    }
+    const join_path = try std.fmt.allocPrint(a, "{s}.join_jobs", .{path});
+    defer a.free(join_path);
+    try std.testing.expectError(error.CorruptInput, cfg.workflowStorage().open(a, .repair, join_path));
+    {
+        const root = try cwd.openDir(io, directory.path(), .{ .iterate = true });
+        defer root.close(io);
+        var walker = try root.walk(a);
+        defer walker.deinit();
+        while (try walker.next(io)) |entry| {
+            if (entry.kind != .file) continue;
+            const data = try root.readFileAlloc(io, entry.path, a, .limited(32 * 1024 * 1024));
+            defer a.free(data);
+            try std.testing.expect(std.mem.indexOf(u8, data, value) == null);
+        }
+        const marker = "sessions.document_artifacts/artifact.key";
+        const retained = "saved-artifact.key";
+        try root.rename(marker, root, retained, io);
+        // Reopening an existing directory must never create a replacement key.
+        try std.testing.expectError(error.FileNotFound, ApiHttpServer.initWithConfig(a, cfg, source, null, null));
+        try std.testing.expectError(error.FileNotFound, root.statFile(io, marker, .{}));
+        try root.rename(retained, root, marker, io);
+    }
+    var server = try ApiHttpServer.initWithConfig(a, cfg, source, null, null);
+    defer server.deinit();
+    const restored = try server.join_job_store.opened_join_job_store.?.docstore.get(a, "test-key");
+    defer a.free(restored);
+    try std.testing.expectEqualStrings(value, restored);
+    const bytes = try server.document_artifact_files.?.getAlloc(a, metadata.artifact_id);
+    defer a.free(bytes);
+    try std.testing.expectEqualStrings(value, bytes);
 }

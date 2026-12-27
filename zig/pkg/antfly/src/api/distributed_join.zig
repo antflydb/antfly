@@ -23,7 +23,6 @@ const query_api = @import("antfly_local_sources").api_query;
 const query_contract = @import("antfly_local_sources").api_query_contract;
 const foreign_mod = @import("../foreign/mod.zig");
 const foreign_sources_api = @import("foreign_sources.zig");
-const docstore_mod = @import("antfly_local_sources").storage_docstore;
 const backend_erased = @import("antfly_local_sources").storage_backend_erased;
 const metadata_api = @import("../metadata/api.zig");
 const metadata_openapi = @import("antfly_metadata_openapi");
@@ -396,6 +395,7 @@ pub const JoinContext = struct {
 // ---------------------------------------------------------------------------
 
 pub const JoinJobStoreConfig = struct {
+    storage: workflow.Context = .{ .session = null },
     join_job_store: ?*backend_erased.Store = null,
     join_job_store_path: ?[]const u8 = null,
     join_job_lease_ttl_ms: ?u64 = null,
@@ -406,43 +406,8 @@ pub const JoinJobStoreConfig = struct {
 // Join types
 // ---------------------------------------------------------------------------
 
-pub const OpenedJoinJobStore = struct {
-    alloc: std.mem.Allocator,
-    path_z: ?[:0]u8 = null,
-    docstore: *docstore_mod.DocStore,
-
-    pub fn open(alloc: std.mem.Allocator, path: []const u8) !OpenedJoinJobStore {
-        const path_z = try alloc.dupeSentinel(u8, path, 0);
-        errdefer alloc.free(path_z);
-        const docstore = try alloc.create(docstore_mod.DocStore);
-        errdefer alloc.destroy(docstore);
-        docstore.* = try docstore_mod.DocStore.open(alloc, path_z, .{});
-        errdefer docstore.close();
-        return .{
-            .alloc = alloc,
-            .path_z = path_z,
-            .docstore = docstore,
-        };
-    }
-
-    pub fn openRuntime(alloc: std.mem.Allocator, runtime_store: *backend_erased.Store) !OpenedJoinJobStore {
-        const docstore = try alloc.create(docstore_mod.DocStore);
-        errdefer alloc.destroy(docstore);
-        docstore.* = try docstore_mod.DocStore.openRuntime(alloc, runtime_store);
-        errdefer docstore.close();
-        return .{
-            .alloc = alloc,
-            .docstore = docstore,
-        };
-    }
-
-    pub fn deinit(self: *OpenedJoinJobStore) void {
-        self.docstore.close();
-        self.alloc.destroy(self.docstore);
-        if (self.path_z) |path| self.alloc.free(path);
-        self.* = undefined;
-    }
-};
+const workflow = @import("workflow_storage.zig");
+pub const OpenedJoinJobStore = workflow.OpenedStore;
 
 pub const JoinShuffleJobPhase = enum {
     preparing,
@@ -1064,7 +1029,7 @@ pub const JoinJobStore = struct {
         } else if (cfg.join_job_store_path) |path| {
             const store = try alloc.create(OpenedJoinJobStore);
             errdefer alloc.destroy(store);
-            store.* = try OpenedJoinJobStore.open(alloc, path);
+            store.* = try cfg.storage.open(alloc, .join, path);
             self.opened_join_job_store = store;
         }
         return self;

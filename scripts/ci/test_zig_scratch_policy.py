@@ -5366,6 +5366,49 @@ class QueryAuthorizationPolicy(unittest.TestCase):
 
 
 class StorageKeyPolicy(unittest.TestCase):
+    def test_api_workflow_paths_inherit_session_mount(self):
+        api = ROOT / "antfly/src/api"
+        server = (api / "http_server.zig").read_text()
+        self.assertIn(
+            ".session=self.session_directory_key",
+            function_flow(server, "workflowStorage"),
+        )
+        init = function_flow(server, "initWithConfigInto")
+        for role in (
+            "join",
+            "artifact_reprocess",
+            "document",
+            "research",
+            "retrieval",
+            "repair",
+            "restore",
+        ):
+            self.assertEqual(
+                init.count(f"cfg.workflowStorage().open(alloc,.{role},"), 1
+            )
+        self.assertIn("cfg.workflowStorage().documents(alloc,path)", init)
+        self.assertIn(
+            "self.cfg.workflowStorage().open(self.alloc,.restore,",
+            function_flow(server, "attachRestoreJobStorePath"),
+        )
+        self.assertNotIn("OpenedStore.open(", init)
+        self.assertNotIn("FsStore.init(", init)
+        storage = (api / "workflow_storage.zig").read_text()
+        mount = function_flow(storage, "open")
+        self.assertIn("role.owner(managed.owner)", mount)
+        self.assertIn("DocStore.open(a,path_z,.{.directory_key=key})", mount)
+        docs = function_flow(storage, "documents")
+        self.assertIn("FsStore.createProtected(", docs)
+        self.assertIn("FsStore.openProtected(", docs)
+        for file in api.glob("*_jobs.zig"):
+            self.assertNotIn(
+                "DocStore.open(", file.read_text().split('test "')[0], file
+            )
+        join = (api / "distributed_join.zig").read_text()
+        self.assertIn(
+            "cfg.storage.open(alloc,.join,path)", function_flow(join, "initWithStore")
+        )
+
     def test_managed_lite_requires_confirmed_enrollment_on_every_open(self):
         embedded = ROOT / "antfly-embedded/src"
         documents = (embedded / "storage/lite/protected_documents.zig").read_text()

@@ -42,32 +42,8 @@ pub const StoreConfig = struct {
     repair_job_retention_ms: ?u64 = null,
 };
 
-pub const OpenedStore = struct {
-    alloc: std.mem.Allocator,
-    path_z: ?[:0]u8,
-    docstore: *docstore_mod.DocStore,
-
-    pub fn open(alloc: std.mem.Allocator, path: []const u8) !OpenedStore {
-        const path_z = try alloc.dupeSentinel(u8, path, 0);
-        errdefer alloc.free(path_z);
-        const docstore = try alloc.create(docstore_mod.DocStore);
-        errdefer alloc.destroy(docstore);
-        docstore.* = try docstore_mod.DocStore.open(alloc, path_z, .{});
-        errdefer docstore.close();
-        return .{
-            .alloc = alloc,
-            .path_z = path_z,
-            .docstore = docstore,
-        };
-    }
-
-    pub fn deinit(self: *OpenedStore) void {
-        self.docstore.close();
-        self.alloc.destroy(self.docstore);
-        if (self.path_z) |path| self.alloc.free(path);
-        self.* = undefined;
-    }
-};
+const workflow = @import("workflow_storage.zig");
+pub const OpenedStore = workflow.OpenedStore;
 
 pub const JobPhase = enum {
     queued,
@@ -387,11 +363,8 @@ pub const Store = struct {
     pub fn attachRuntime(self: *Store, runtime: *@import("antfly_local_sources").storage_backend_erased.Store) !void {
         const opened = try self.alloc.create(OpenedStore);
         errdefer self.alloc.destroy(opened);
-        const docstore = try self.alloc.create(docstore_mod.DocStore);
-        errdefer self.alloc.destroy(docstore);
-        docstore.* = try docstore_mod.DocStore.openRuntime(self.alloc, runtime);
-        errdefer docstore.close();
-        opened.* = .{ .alloc = self.alloc, .path_z = null, .docstore = docstore };
+        opened.* = try OpenedStore.openRuntime(self.alloc, runtime);
+        errdefer opened.deinit();
         try self.attachOpenedStore(opened);
     }
 
