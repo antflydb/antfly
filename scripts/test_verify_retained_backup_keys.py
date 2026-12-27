@@ -678,6 +678,10 @@ def test_secondary_inventory_requires_covered_primary(tmp_path, capsys):
         ("missing_index_owner", 2, "incomplete_directory_envelopes"),
         ("orphan_text_segment", 2, "incomplete_directory_envelopes"),
         ("orphan_repair_graph", 2, "incomplete_directory_envelopes"),
+        ("orphan_split_graph", 2, "incomplete_directory_envelopes"),
+        ("orphan_split_wal", 2, "incomplete_directory_envelopes"),
+        ("invalid_split_root", 2, "invalid_directory_envelope_layout"),
+        ("split_index", 0, None),
         ("repaired_index", 0, None),
         ("omitted_secondary", 2, "incomplete_secondary_inventory"),
         ("nested_wal", 2, "incomplete_directory_envelopes"),
@@ -775,11 +779,17 @@ def test_directory_envelope_coverage(
     orphan = {
         "orphan_text_segment": "indexes/text/segments/1.seg",
         "orphan_repair_graph": ".repair-shadow-123-0/indexes/dense/leann.store",
+        "orphan_split_graph": ".shadow-123/indexes/dense/leann.replica",
+        "orphan_split_wal": ".shadow-123/indexes/body/wal/wal.protection",
     }.get(scenario)
     if orphan:
         member = group / "table-db.restore-stage-1-a" / orphan
         member.parent.mkdir(parents=True)
         member.write_bytes(b"retained without a WAL")
+    if scenario == "split_index":
+        index_owner = primary / ".shadow-123"
+    if scenario == "invalid_split_root":
+        index_owner = primary / ".shadow-123.partial"
     if scenario == "missing_repair_stage":
         index_owner = group / "table-db.restore-stage-1-a" / ".repair-shadow-123-0"
     if scenario == "unknown_repair_root":

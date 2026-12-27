@@ -901,7 +901,7 @@ def test_live_restart_gate_reconstructs_joint_and_stable_stages(handoff, count, 
             require_restart_ready(step | change, pin, **gate)
 
 
-@pytest.mark.parametrize("boundary", ["start", "scan", "recheck"])
+@pytest.mark.parametrize("boundary", ["start", "scan", "recheck", "confirmation"])
 def test_restart_cancellation_rechecks_the_live_quorum_on_retry(
     handoff, boundary, monkeypatch
 ):
@@ -936,7 +936,9 @@ def test_restart_cancellation_rechecks_the_live_quorum_on_retry(
         )
 
     def recheck(files):
-        events.append("recheck")
+        events.append(
+            "confirmation" if events.count("observe") == 2 and boundary else "recheck"
+        )
         return True
 
     monkeypatch.setattr(rolling, "current_generations", recheck)
@@ -966,7 +968,87 @@ def test_restart_cancellation_rechecks_the_live_quorum_on_retry(
     assert events[-2:] == ["scan", "observe"]
     ready.append("d")
     assert attempt()["ready"] == ready
-    assert events[-4:] == ["scan", "observe", "recheck", "recheck"]
+    assert events[-7:] == [
+        "scan",
+        "observe",
+        "recheck",
+        "recheck",
+        "observe",
+        "recheck",
+        "recheck",
+    ]
+    assert step == original
+
+
+@pytest.mark.parametrize("boundary", ["files", "approval"])
+@pytest.mark.parametrize("changed", ["ready", "processes", "membership", "keyrings"])
+def test_live_restart_refreshes_detached_quorum_after_blocking_checks(
+    handoff, monkeypatch, boundary, changed
+):
+    from types import SimpleNamespace
+    from recovery import rolling
+
+    recovery, observed, _, check, _ = handoff
+    pin = recovery["rolling"]["primary"]
+    proof = observed["primary", "b"]["restart"]["transition"]
+    index = _handoff_key_index(pin)
+    step = check(1, {"primary": proof}, key_index=index)
+    original = deepcopy(step)
+    live = deepcopy(
+        dict(
+            membership_sha256=proof["membership_sha256"],
+            processes=proof["processes"],
+            ready=pin["order"],
+            keyrings=pin["keyrings"],
+        )
+    )
+    baseline = deepcopy(live)
+    samples = []
+
+    def observe():
+        samples.append(deepcopy(live))
+        return samples[-1]
+
+    def change(where):
+        if where != boundary or len(samples) != 1 or live != baseline:
+            return
+        if changed == "ready":
+            live["ready"].remove("d")
+        elif changed == "processes":
+            live["processes"]["a"] = "unexpected-restart"
+        elif changed == "membership":
+            live["membership_sha256"] = digest("changed")
+        else:
+            live["keyrings"]["c"] = []
+
+    def recheck(_):
+        change("files")
+        return True
+
+    monkeypatch.setattr(rolling, "current_generations", recheck)
+
+    def attempt():
+        return require_restart_ready(
+            step,
+            pin,
+            cluster="primary",
+            voter="b",
+            key_index=index,
+            restart_files=SimpleNamespace(check=lambda *_: []),
+            observe=observe,
+            check_current=(lambda: change("approval"))
+            if boundary == "approval"
+            else None,
+        )
+
+    with pytest.raises(ValueError, match="live roster|keyrings"):
+        attempt()
+    assert samples == [baseline, live]
+    assert step == original
+    # The same approved step can retry only against fresh observations.
+    live = deepcopy(baseline)
+    assert attempt() == baseline
+    assert len(samples) == 4
     assert step == original
 
 

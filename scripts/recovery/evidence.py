@@ -222,6 +222,16 @@ def table_primary(directory):
     return mutable_table_primary(directory) or frozen_checkpoint(directory)
 
 
+def split_shadow_primary(directory):
+    """DB.createShadowIndexManager uses the decimal u64 monotonic timestamp."""
+    if not directory.name.startswith(".shadow-") or not table_primary(directory.parent):
+        return directory
+    suffix = directory.name.removeprefix(".shadow-")
+    if not re.fullmatch(r"0|[1-9][0-9]{0,19}", suffix) or int(suffix) >= 1 << 64:
+        raise ValueError("invalid split shadow directory")
+    return directory.parent
+
+
 def enrollment_envelopes(marker):
     """Return independent keys required by a physical enrollment marker."""
     if marker.name == "table-directory-key.enrolled":
@@ -274,6 +284,8 @@ def enrollment_envelopes(marker):
             table = table.parent
         elif table.name.startswith(".repair-shadow-"):
             return (directory / "directory.key",)
+        else:
+            table = split_shadow_primary(table)
         if table_primary(table):
             return (table / "directory.key",)
     independent = {

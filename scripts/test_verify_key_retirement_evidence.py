@@ -10417,6 +10417,9 @@ def test_mounted_raft_snapshot_preserves_pinned_hard_links(tmp_path, monkeypatch
     [
         "indexes/body/segments/1.seg",
         ".repair-shadow-123-0/indexes/dense/leann.store",
+        ".shadow-123/indexes/dense/leann.replica",
+        ".shadow-123/indexes/dense/leann.store.tmp-1",
+        ".shadow-123/indexes/graph/forward/wal.protection",
         "indexes/graph/forward/manifest.bin",
         "indexes/text/segments/2.seg.tmp-1",
         "indexes/next-engine/future-format",
@@ -18155,7 +18158,9 @@ def test_rolling_gate_replays_approved_placement_floor(
 
     mounted = deepcopy(live.get("data_checkpoints"))
 
-    def prepare(prior, data_receipt=voters[count - 1]):
+    def prepare(
+        prior, data_receipt=voters[count - 1], *, observe=lambda: live, read_mount=None
+    ):
         return prepare_restart(
             step,
             pin,
@@ -18164,9 +18169,10 @@ def test_rolling_gate_replays_approved_placement_floor(
             key_index=result["voter_key_index"],
             restart_files=SimpleNamespace(
                 check=lambda *_: [],
-                data_checkpoints=lambda *_, sources: deepcopy(mounted),
+                data_checkpoints=read_mount
+                or (lambda *_, sources, cursor_sources: deepcopy(mounted)),
             ),
-            observe=lambda: live,
+            observe=observe,
             prior_evidence=prior,
             prior_data_receipt=data_receipt
             if backend == "quepaxa" and not after_handoff
@@ -18185,6 +18191,35 @@ def test_rolling_gate_replays_approved_placement_floor(
     else:
         assert capture is None
     if backend == "quepaxa":
+        # The first physical sample can lead the controller. A fresh probe
+        # may advance both, but cannot change a witnessed historical prefix.
+        boundary = 10 * (count + 1)
+        mount_reads = []
+        second = deepcopy(live)
+        second["data_checkpoints"]["2"]["17"] = _checkpoint(boundary + 1)
+
+        def observe():
+            return second if mount_reads else live
+
+        def read_mount(*_, sources, cursor_sources):
+            mount_reads.append(cursor_sources is None)
+            result = deepcopy(mounted)
+            result["2"]["17"] = _checkpoint(boundary + len(mount_reads))
+            return result
+
+        fresh, captured = prepare(prior, observe=observe, read_mount=read_mount)
+        assert mount_reads == [False, True]
+        assert fresh["data_checkpoints"]["2"]["17"] == _checkpoint(boundary + 2)
+        assert captured.before["2", "17"] == boundary + 2
+        mount_reads.clear()
+        second["data_checkpoints"]["2"]["17"] = _checkpoint(boundary + 1, prefix=b"x")
+        with pytest.raises(ValueError, match="prefix"):
+            prepare(prior, observe=observe, read_mount=read_mount)
+        mount_reads.clear()
+        second["data_checkpoints"]["2"]["17"] = _checkpoint(boundary + 3)
+        with pytest.raises(ValueError, match="progress"):
+            prepare(prior, observe=observe, read_mount=read_mount)
+
         original = mounted["2"]["17"]
         mounted["2"]["17"] = _checkpoint(10 * (count + 1), prefix=b"x")
         with pytest.raises(ValueError, match="prefix"):
@@ -18246,6 +18281,14 @@ def test_rolling_gate_replays_approved_placement_floor(
         check(None)
     report = live["placement_reports"]["17"]["2"]
     if backend == "raft":
+        latest = deepcopy(live)
+        field = "raft_applied_index" if between or after_handoff else "applied_index"
+        latest["placement_reports"]["17"]["2"][field] += 1
+        fresh = iter((live, latest))
+        assert check(prior, observe=lambda: next(fresh)) == latest
+        regressed = iter((latest, live))
+        with pytest.raises(ValueError, match="placement applied progress regressed"):
+            check(prior, observe=lambda: next(regressed))
         if between or after_handoff:
             report.update(raft_membership_index=20, raft_applied_index=20)
         else:

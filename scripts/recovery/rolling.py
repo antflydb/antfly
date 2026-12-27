@@ -19,7 +19,7 @@ import json
 import os
 import re
 import stat
-from copy import deepcopy
+from copy import copy, deepcopy
 from itertools import chain
 
 from recovery.evidence import canonical_json_sha256 as digest
@@ -881,8 +881,9 @@ def prepare_restart(
 ):
     """Collect a live restart sample between the file audit and its final recheck.
 
-    The first scan can hash large snapshots. Ask for process, readiness,
-    membership and keyring observations only after that work finishes.
+    The first scan can hash large snapshots. After that scan, call observe
+    twice for fresh process, readiness, membership and keyring observations
+    surrounding the mounted inventory and operator approval checks.
     As for checkpoint publication, check_current must raise if the operator
     cancelled the rollout or its approval expired. Retry from the verified
     step with fresh file and quorum observations.
@@ -922,71 +923,88 @@ def prepare_restart(
             stage["placement"]["generations"],
             step.get("mounted_data_prefixes"),
         )
+    if data:
+        # The controller can lag the physical cursor. Track the two readers'
+        # positions independently, sharing the same witnessed log prefixes.
+        controller = copy(data)
+        controller.positions = data.positions.copy()
+        members = stage["placement"]["generations"]
     if check_current is not None:
         check_current()
     files = list(restart_files.check(cluster, step["expected_processes"], key_index))
     if check_current is not None:
         check_current()
-    sample = observe()
-    if (
-        not isinstance(sample, dict)
-        or sample.keys()
-        != {"membership_sha256", "processes", "ready", "keyrings"}
-        | ({"placement_reports"} if placement else set())
-        | ({"data_checkpoints"} if data and "data_checkpoints" in sample else set())
-        or step["membership_sha256"] != sample["membership_sha256"]
-        or step["expected_processes"] != sample["processes"]
-        or string_set(sample["ready"]) != string_set(step["required_ready"])
-    ):
-        raise ValueError("restart decision no longer matches the live roster")
-    observed = digest(sample)
-    if placement:
-        check_placement_sample(sample["placement_reports"], stage, floor)
-    if data:
-        members = stage["placement"]["generations"]
-        if "data_checkpoints" in sample:
-            data.sample(sample["data_checkpoints"], members)
-        # Capture the actual pre-stop boundary after the roster observation.
-        # A controller's earlier sample may advance but cannot replace this read.
-        mounted = restart_files.data_checkpoints(
-            cluster, key_index, members, sources=files
-        )
-        data.sample(mounted, members)
-    processes = sample["processes"]
-    keyrings = sample["keyrings"]
-    if (
-        not isinstance(keyrings, dict)
-        or keyrings.keys() != processes.keys()
-        or keyrings.keys() != pin["keyrings"].keys()
-        or any(
-            string_set(keys) != string_set(pin["keyrings"][node])
-            for node, keys in keyrings.items()
-        )
-    ):
-        raise ValueError("live voter keyrings differ from restart plan")
-    if not current_generations(files):
-        raise ValueError("restart files changed during live observation")
-    if check_current is not None:
-        check_current()
-        # The operator may have refreshed mounts while checking its lease.
+    # A controller normally returns a detached snapshot. Its first response
+    # can still look valid after the mounted reads or a lease renewal outlast
+    # a peer. Sample again before returning and keep the same inventory pins
+    # across both calls. A cancellation or changed quorum forces a fresh retry.
+    for confirming in (False, True):
+        sample = observe()
+        if (
+            not isinstance(sample, dict)
+            or sample.keys()
+            != {"membership_sha256", "processes", "ready", "keyrings"}
+            | ({"placement_reports"} if placement else set())
+            | ({"data_checkpoints"} if data and "data_checkpoints" in sample else set())
+            or step["membership_sha256"] != sample["membership_sha256"]
+            or step["expected_processes"] != sample["processes"]
+            or string_set(sample["ready"]) != string_set(step["required_ready"])
+        ):
+            raise ValueError("restart decision no longer matches the live roster")
+        observed = digest(sample)
+        processes = sample["processes"]
+        keyrings = sample["keyrings"]
+        if (
+            not isinstance(keyrings, dict)
+            or keyrings.keys() != processes.keys()
+            or keyrings.keys() != pin["keyrings"].keys()
+            or any(
+                string_set(keys) != string_set(pin["keyrings"][node])
+                for node, keys in keyrings.items()
+            )
+        ):
+            raise ValueError("live voter keyrings differ from restart plan")
+        if placement:
+            floor = check_placement_sample(sample["placement_reports"], stage, floor)
+        if data:
+            positions = {}
+            if "data_checkpoints" in sample:
+                positions = controller.sample(sample["data_checkpoints"], members)
+            # Keep immutable inventory and selector pins across both passes.
+            # Serving cursors may advance during the second live read. Retain
+            # the first cut as a floor and pin the final physical generation.
+            mounted = restart_files.data_checkpoints(
+                cluster,
+                key_index,
+                members,
+                sources=files,
+                cursor_sources=None if confirming else [],
+            )
+            if confirming:
+                mounted = deepcopy(mounted)
+            physical = data.sample(mounted, members)
+            if any(physical[key] < index for key, index in positions.items()):
+                raise ValueError("mounted QuePaxa checkpoint trails live progress")
         if not current_generations(files):
-            raise ValueError("restart files changed during approval")
-    # Keep the receipt independent of mutable controller caches, including
-    # nested process and keyring observations.
-    receipt = deepcopy(sample)
-    # File inspection and controller callbacks can span a plan refresh.
-    # Keep the exact decision, operator inputs and live roster pinned through
-    # the last blocking check, including the mounted checkpoint reads.
-    if (
-        digest(step) != decision
-        or restart_inputs_digest(cluster, pin, digest(key_index))
-        != step["restart_inputs_sha256"]
-        or digest(receipt) != observed
-    ):
-        raise ValueError("restart inputs changed during live observation")
+            raise ValueError("restart files changed during live observation")
+        if check_current is not None:
+            check_current()
+            # The operator may have refreshed mounts while checking its lease.
+            if not current_generations(files):
+                raise ValueError("restart files changed during approval")
+        # Keep the receipt independent of mutable controller caches, including
+        # nested process and keyring observations.
+        receipt = deepcopy(sample)
+        if (
+            digest(step) != decision
+            or restart_inputs_digest(cluster, pin, digest(key_index))
+            != step["restart_inputs_sha256"]
+            or digest(receipt) != observed
+        ):
+            raise ValueError("restart inputs changed during live observation")
     capture = None
     if data:
-        receipt["data_checkpoints"] = deepcopy(mounted)
+        receipt["data_checkpoints"] = mounted
         capture = RestartCheckpointCapture(
             data, voter, nonvoting=stage.get("nonvoting", ())
         )

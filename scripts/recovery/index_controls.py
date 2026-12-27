@@ -23,7 +23,12 @@ import struct
 from collections import defaultdict
 from pathlib import Path
 
-from .evidence import canonical_json_sha256, file_generation, table_primary
+from .evidence import (
+    canonical_json_sha256,
+    file_generation,
+    split_shadow_primary,
+    table_primary,
+)
 
 from .key_dependency import ARCHIVE_CIPHERS, valid_cipher_count
 
@@ -101,6 +106,8 @@ def secondary_envelopes(path):
         table = path.parent.parent
         if table.name.startswith(".repair-shadow-"):
             table = table.parent
+        else:
+            table = split_shadow_primary(table)
         if table_primary(table):
             return (table / "directory.key",)
     if "indexes" not in path.parts:
@@ -111,6 +118,8 @@ def secondary_envelopes(path):
         table = parent.parent
         if table.name.startswith(".repair-shadow-"):
             table = table.parent
+        else:
+            table = split_shadow_primary(table)
         if table_primary(table):
             return (table / "directory.key",)
     return ()
@@ -946,7 +955,10 @@ def frozen_index_controls(base, key, controls, observed):
     for path in root.iterdir():
         if repair_candidate(path.name):
             check(path)
-        elif path.name.startswith(".repair-shadow-") and directory(path):
+        elif (
+            path.name.startswith(".repair-shadow-")
+            or split_shadow_primary(path) == root
+        ) and directory(path):
             roots.append(path)
     for parent in roots:
         for name in ("vector-blocks", "source-vectors"):

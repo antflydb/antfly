@@ -220,6 +220,31 @@ def test_retirement_requires_mutable_history_wal_under_its_own_envelope(voter, s
         audit(None)
 
 
+@pytest.mark.parametrize("suffix", ["", "01", "-1", "18446744073709551616", "1.tmp"])
+def test_invalid_split_shadow_cannot_inherit_table_key(tmp_path, suffix):
+    from recovery.evidence import enrollment_envelopes
+    from recovery.index_controls import secondary_envelopes
+
+    index = tmp_path / "table-db" / f".shadow-{suffix}" / "indexes/dense"
+    with pytest.raises(ValueError, match="invalid split shadow"):
+        enrollment_envelopes(index / "wal.protection")
+    with pytest.raises(ValueError, match="invalid split shadow"):
+        secondary_envelopes(index / "leann.replica")
+
+
+def test_frozen_restart_checks_retained_split_controls(tmp_path):
+    from recovery.index_controls import frozen_index_controls
+
+    primary = tmp_path / "table-db" / ("frozen-archive-" + "ab" * 32)
+    wal = primary / ".shadow-123/indexes/graph/forward/wal.protection"
+    wal.parent.mkdir(parents=True)
+    wal.touch()
+    with pytest.raises(ValueError, match="unlisted frozen index control"):
+        frozen_index_controls(
+            tmp_path, {"path": str(primary / "directory.key")}, {}, set()
+        )
+
+
 def test_sealed_checkpoint_indexes_require_their_own_envelope(voter):
     from recovery.evidence import enrollment_envelopes
     from recovery.index_controls import index_primary, secondary_envelopes
@@ -238,6 +263,16 @@ def test_sealed_checkpoint_indexes_require_their_own_envelope(voter):
         assert enrollment_envelopes(lane / "wal.protection") == (key,)
         assert secondary_envelopes(lane / "manifest.bin") == (key,)
         assert secondary_envelopes(repair) == (key,)
+        for suffix in ("0", "18446744073709551615"):
+            shadow = primary / f".shadow-{suffix}"
+            graph = shadow / "indexes/dense"
+            assert enrollment_envelopes(graph / "wal.protection") == (key,)
+            assert secondary_envelopes(graph / "leann.replica") == (key,)
+            assert secondary_envelopes(graph / "leann.store") == (key,)
+            assert secondary_envelopes(shadow / "vector-blocks/CURRENT") == (key,)
+            assert secondary_envelopes(
+                shadow / "source-vectors/block-2-4.afvb.tmp-1"
+            ) == (key,)
         # Omitting the coverage declaration cannot hide a physical root.
         assert index_primary({"format": "directory_key"}, key) == primary
 
