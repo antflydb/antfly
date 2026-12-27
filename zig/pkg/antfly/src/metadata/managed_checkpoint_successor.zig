@@ -89,6 +89,228 @@ pub const Current = struct {
     voters: []const activation.Voter,
     keys: []const signing.PqPublicKey,
     catalog_revision: u64,
+
+    pub fn replacement(self: Current) Replacement {
+        return .{
+            .predecessor = self.predecessor,
+            .sealed = self.sealed,
+            .generation = self.membership.generation,
+            .catalog_revision = self.catalog_revision,
+            .previous = self.previous,
+            .successor = self.successor,
+            .voters = self.voters,
+            .keys = self.keys,
+        };
+    }
+};
+
+/// Resolved from a single metadata revision, before the Raft positions
+/// and the leader for the final approvals are known.
+pub const Replacement = struct {
+    predecessor: policy.Activation,
+    sealed: Seal,
+    generation: u64,
+    catalog_revision: u64,
+    previous: cohort.Cohort,
+    successor: cohort.Cohort,
+    voters: []const activation.Voter,
+    keys: []const signing.PqPublicKey,
+
+    pub fn prepare(self: Replacement, a: A) !Prepared {
+        if (!std.meta.eql(try commitment(a, self.previous), self.predecessor.cohort))
+            return error.CheckpointActivationChanged;
+        const next = try commitment(a, self.successor);
+        try requireReplacement(self);
+        try selection.validateSelection(self.predecessor.scope.data_group, self.predecessor.cohort, .{
+            .cut = self.sealed.cut,
+            .manifest_sha256 = self.sealed.manifest_sha256,
+        });
+
+        // Reporters may restart and are bound at final approval. Intent
+        // binds group, generation and every slot to this operation.
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly/managed-checkpoint-membership/v1");
+        hash.update(&try self.predecessor.encode());
+        hash.update(&next);
+        hash.update(&self.sealed.manifest_sha256);
+        for ([_]u64{ self.sealed.cut.term, self.sealed.cut.index, self.sealed.cut.donor }) |value| {
+            var field: [8]u8 = undefined;
+            std.mem.writeInt(u64, &field, value, .big);
+            hash.update(&field);
+        }
+        var result: Prepared = .{
+            .cut = self.sealed.cut,
+            .successor = next,
+            .generation = self.generation,
+            .count = self.previous.replicas.len,
+            .cluster = self.predecessor.scope.metadata_incarnation,
+            .catalog_revision = self.catalog_revision,
+            .voters = self.voters,
+            .keys = self.keys,
+        };
+        hash.final(&result.operation);
+        for (self.previous.replicas, self.successor.replicas, 0..) |*old, *new, i| {
+            result.before[i] = old.identity.node_id;
+            result.after[i] = new.identity.node_id;
+        }
+        try result.intent().validate();
+        return result;
+    }
+};
+
+const membership_prefix = @import("managed_membership_prefix.zig");
+const membership_intent = @import("managed_membership_intent.zig");
+const WalState = @import("../raft/storage/wal_replica_state.zig").WalReplicaState;
+const Core = @import("raft_engine").core;
+
+/// Rebuild from authenticated metadata on every resume. Only the entries
+/// applied by this exact owner determine the next step.
+pub const Prepared = struct {
+    cut: checkpoint.CohortCut,
+    successor: [32]u8,
+    generation: u64,
+    count: usize,
+    cluster: [32]u8,
+    catalog_revision: u64,
+    voters: []const activation.Voter,
+    keys: []const signing.PqPublicKey,
+    operation: [32]u8 = undefined,
+    before: [cohort.max_replicas]u64 = undefined,
+    after: [cohort.max_replicas]u64 = undefined,
+
+    fn intent(self: *const Prepared) membership_intent.Intent {
+        return .{
+            .group_id = self.cut.group,
+            .generation = self.generation,
+            .operation = self.operation,
+            .previous = self.before[0..self.count],
+            .successor = self.after[0..self.count],
+        };
+    }
+
+    const Phase = membership_intent.Phase;
+    const PhaseCut = struct {
+        phase: Phase,
+        positions: [2]membership_prefix.Seal,
+
+        fn init(phase: Phase, prefix: *const membership_prefix.Prefix) PhaseCut {
+            var positions: [2]membership_prefix.Seal = @splat(.{ .index = 0, .term = 0 });
+            for (0..prefix.count) |i| positions[i] = prefix.positions[i];
+            return .{ .phase = phase, .positions = positions };
+        }
+    };
+
+    /// The outgoing voter participates through the exit. Only successors
+    /// may sign their own application and durable pin acknowledgments.
+    fn observeCut(self: *const Prepared, a: A, wal: *WalState, status: Core.Status, owner: WalState.PlacementOwner) !?PhaseCut {
+        const entries = try wal.managedMembershipSuffix(status, owner, self.cut.index, self.cut.term);
+        var prefix = try membership_prefix.validate(a, self.intent(), .{ .index = self.cut.index, .term = self.cut.term }, entries);
+        defer prefix.deinit();
+        const phase = try prefix.next(owner, status.conf_state) orelse {
+            if (wal.managed_joint == null) return error.MembershipEntryUnavailable;
+            return null;
+        };
+        if (phase == .exit and std.mem.indexOfScalar(u64, self.after[0..self.count], owner.node) != null)
+            try wal.pinManagedJoint(status, owner);
+        return .init(phase, &prefix);
+    }
+
+    pub fn observe(self: *const Prepared, a: A, wal: *WalState, status: Core.Status, owner: WalState.PlacementOwner) !?Phase {
+        return (try self.observeCut(a, wal, status, owner) orelse return null).phase;
+    }
+
+    fn acknowledgmentCut(self: *const Prepared, status: Core.Status, prefix: PhaseCut) !activation.Cut {
+        const leader = status.soft.leader_id orelse return error.PlacementNotReady;
+        if (prefix.phase == .learner or status.last_term != status.hard.current_term or
+            std.mem.indexOfScalar(u64, self.after[0..self.count], leader) == null or
+            status.soft.role != (if (status.id == leader) @as(Core.types.StateRole, .leader) else .follower))
+            return error.PlacementNotReady;
+        var cut: activation.Cut = .{
+            .metadata_incarnation = self.cluster,
+            .data_group = self.cut.group,
+            .catalog_revision = self.catalog_revision,
+            .leader_term = status.hard.current_term,
+            .leader = leader,
+            .cohort = self.successor,
+            .nonce = self.operation,
+        };
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly/managed-membership-applied/v1");
+        hash.update(&.{@backingInt(prefix.phase)});
+        for ([_]u64{ self.generation, status.applied_index, prefix.positions[0].index, prefix.positions[0].term, prefix.positions[1].index, prefix.positions[1].term }) |value| {
+            var field: [8]u8 = undefined;
+            std.mem.writeInt(u64, &field, value, .big);
+            hash.update(&field);
+        }
+        for (self.voters) |voter| hash.update(&try voter.message(cut));
+        hash.final(&cut.nonce);
+        return cut;
+    }
+
+    pub fn acknowledgmentMessage(self: *const Prepared, a: A, wal: *WalState, status: Core.Status, owner: WalState.PlacementOwner, phase: Phase) !@import("../raft/transport/managed_checkpoint_proof.zig").RouteDigest {
+        const prefix = try self.observeCut(a, wal, status, owner) orelse return error.CheckpointActivationChanged;
+        const voter = self.voters[@intCast(owner.replica - 1)];
+        if (prefix.phase != phase or voter.node != owner.node) return error.CheckpointActivationChanged;
+        return voter.message(try self.acknowledgmentCut(status, prefix));
+    }
+
+    /// Snapshot the exact barrier under the lock. Raw signatures can
+    /// then be checked outside the lock, before re-reading the local cut.
+    pub fn pendingBarrier(self: *const Prepared, a: A, wal: *WalState, status: Core.Status, owner: WalState.PlacementOwner) !activation.Cut {
+        if (status.soft.role != .leader) return error.PlacementNotReady;
+        const prefix = try self.observeCut(a, wal, status, owner) orelse return error.CheckpointActivationChanged;
+        return self.acknowledgmentCut(status, prefix);
+    }
+
+    pub fn verifyAcknowledgment(self: *const Prepared, cut: activation.Cut, node: u64, proof: *const activation.Approval) !activation.Verified {
+        for (self.voters, self.keys) |voter, *key| {
+            if (voter.node == node) return activation.verify(cut, voter, key, proof);
+        }
+        return error.InvalidCheckpointActivation;
+    }
+
+    fn hasQuorum(status: Core.Status, peers: []const u64, progress: []const Core.types.Progress, voters: []const u64) bool {
+        var ready: usize = 0;
+        for (voters) |node| {
+            if (caughtUp(status, peers, progress, node)) ready += 1;
+        }
+        return ready > voters.len / 2;
+    }
+
+    fn caughtUp(status: Core.Status, peers: []const u64, progress: []const Core.types.Progress, node: u64) bool {
+        if (node == status.id) return true;
+        const i = std.mem.indexOfScalar(u64, peers, node) orelse return false;
+        const peer = progress[i];
+        return peer.recent_active and peer.pending_snapshot_attempt == null and peer.match_index >= status.last_index;
+    }
+
+    fn proposal(self: *const Prepared, a: A, wal: *WalState, status: Core.Status, owner: WalState.PlacementOwner, peers: []const u64, progress: []const Core.types.Progress, verified: []const activation.Verified) !?Core.ConfChangeV2 {
+        if (status.soft.role != .leader or status.soft.leader_id != status.id or
+            status.last_term != status.hard.current_term or peers.len != progress.len or
+            std.mem.indexOfScalar(u64, self.after[0..self.count], status.id) == null)
+            return error.PlacementNotReady;
+        const prefix = try self.observeCut(a, wal, status, owner) orelse return null;
+        if (!hasQuorum(status, peers, progress, status.conf_state.voters) or
+            (prefix.phase == .exit and !hasQuorum(status, peers, progress, status.conf_state.voters_outgoing)))
+            return error.PlacementNotReady;
+        if (prefix.phase != .learner) {
+            // The Raft voter counters do not cover a learner. Check every
+            // successor and require a separate signed application barrier.
+            for (self.voters) |voter| if (!caughtUp(status, peers, progress, voter.node))
+                return error.PlacementNotReady;
+            try activation.requireAll(try self.acknowledgmentCut(status, prefix), self.voters, verified);
+        } else if (verified.len != 0) return error.CheckpointActivationChanged;
+        return try self.intent().change(a, prefix.phase);
+    }
+
+    /// Under the owner lock, immediately before proposing. Accept only
+    /// receipts produced locally by verifyAcknowledgment, never wire claims.
+    pub fn nextChange(self: *const Prepared, a: A, wal: *WalState, engine: *const Core.raft.Raft, owner: WalState.PlacementOwner, verified: []const activation.Verified) !?Core.ConfChangeV2 {
+        const status = engine.status();
+        if (engine.lead_transferee != null or engine.pending_conf_index > status.applied_index or
+            engine.pending_snapshot != null or engine.snapshot_in_progress) return error.PlacementNotReady;
+        return self.proposal(a, wal, status, owner, engine.peers, engine.progress, verified);
+    }
 };
 
 fn commitment(a: A, members: cohort.Cohort) ![32]u8 {
@@ -99,7 +321,7 @@ fn commitment(a: A, members: cohort.Cohort) ![32]u8 {
     return cohort.durableDigest(bytes);
 }
 
-fn requireReplacement(current: Current) !void {
+fn requireReplacement(current: Replacement) !void {
     const previous = current.previous.replicas;
     const next = current.successor.replicas;
     if (!std.meta.eql(current.previous.scope, current.successor.scope) or
@@ -117,8 +339,8 @@ fn requireReplacement(current: Current) !void {
     for (previous, next, current.voters, current.keys) |*prior, *member, voter, *key| {
         const old = prior.identity;
         const id = member.identity;
-        donor = donor or old.node_id == current.sealed.cut.donor;
         if (id.node_id == old.node_id) {
+            donor = donor or old.node_id == current.sealed.cut.donor;
             if (!std.meta.eql(id, old) or !std.meta.eql(member.activation_key_id, prior.activation_key_id))
                 return error.CheckpointActivationChanged;
         } else {
@@ -137,11 +359,13 @@ fn requireReplacement(current: Current) !void {
 }
 
 pub fn plan(a: A, current: Current, leader: u64, leader_term: u64) !Decision {
+    const prepared = try current.replacement().prepare(a);
+    return planPrepared(current, &prepared, leader, leader_term);
+}
+
+fn planPrepared(current: Current, prepared: *const Prepared, leader: u64, leader_term: u64) !Decision {
     const previous = current.predecessor;
-    if (!std.meta.eql(try commitment(a, current.previous), previous.cohort))
-        return error.CheckpointActivationChanged;
-    const next = try commitment(a, current.successor);
-    try requireReplacement(current);
+    const next = prepared.successor;
     var decision: Decision = .{
         .predecessor = previous,
         .sealed = current.sealed,
@@ -271,14 +495,16 @@ pub const Decision = struct {
     /// Check the local owner immediately before authorizing its vote. An
     /// ordinary activation or a checkpoint seeded with a new set cannot
     /// supply committedMembershipPair. Never accept a pair from the wire.
-    pub fn mountedMessage(self: Decision, a: A, current: Current, wal: *const Wal, status: @import("raft_engine").core.Status, owner: Wal.PlacementOwner) !@import("../raft/transport/managed_checkpoint_proof.zig").RouteDigest {
-        try self.validate(a, current);
+    pub fn mountedMessage(self: Decision, a: A, current: Current, wal: *Wal, status: Core.Status, owner: Wal.PlacementOwner) !@import("../raft/transport/managed_checkpoint_proof.zig").RouteDigest {
+        const prepared = try current.replacement().prepare(a);
+        try self.requireRetry(try planPrepared(current, &prepared, self.cut.leader, self.cut.leader_term));
         const expected_role: @TypeOf(status.soft.role) = if (status.id == self.cut.leader) .leader else .follower;
         if (status.hard.current_term != self.cut.leader_term or status.soft.leader_id != self.cut.leader or
             status.soft.role != expected_role or
             owner.group_id != self.cut.data_group or owner.generation != self.membership.generation or
             owner.replica == 0 or owner.replica > current.voters.len or current.voters[@intCast(owner.replica - 1)].node != owner.node)
             return error.CheckpointActivationChanged;
+        if (try prepared.observe(a, wal, status, owner) != null) return error.MembershipEntryUnavailable;
         const pair = try wal.committedMembershipPair(status, owner, self.membership.exit_index);
         try self.requirePair(current, owner.node, pair);
         return current.voters[@intCast(owner.replica - 1)].message(self.cut);
@@ -400,62 +626,154 @@ test "managed checkpoint activation successor binds the previous floor, sealed c
     const current: Current = .{
         .predecessor = old,
         .sealed = sealed,
-        .membership = .{ .generation = 9, .joint_term = 8, .joint_index = 2, .exit_term = 9, .exit_index = 4 },
+        .membership = .{ .generation = 9, .joint_term = 8, .joint_index = 3, .exit_term = 9, .exit_index = 5 },
         .previous = previous,
         .successor = .{ .scope = scope, .replicas = next },
         .voters = &voters,
         .keys = &keys,
         .catalog_revision = 55,
     };
+    const prepared = try current.replacement().prepare(a);
     const decision = try plan(a, current, 2, 9);
     var receipts: [slots.len]activation.Verified = undefined;
-    const raft = @import("raft_engine").core;
-    var added = [_]raft.ConfChangeSingle{
-        .{ .change_type = .add_node, .node_id = 4 },
-        .{ .change_type = .remove_node, .node_id = 3 },
+    var approvals: [slots.len]activation.Approval = undefined;
+    const Fixture = struct {
+        fn statusOf(wal: *const WalState, owner: WalState.PlacementOwner) Core.Status {
+            return .{
+                .id = owner.node,
+                .group_id = owner.group_id,
+                .hard = wal.store.hard_state,
+                .soft = .{ .leader_id = 2, .role = if (owner.node == 2) .leader else .follower },
+                .conf_state = wal.store.conf_state,
+                .last_index = wal.durable_last_index,
+                .last_term = wal.store.hard_state.current_term,
+                .applied_index = wal.completedAppliedIndex(),
+            };
+        }
+
+        fn applied(wal: *WalState, group: u64, term: u64, end: u64, entries: []const Core.Entry, conf: Core.ConfState) !void {
+            try wal.groupStorage().persistReady(group, .{
+                .hard_state = .{ .current_term = term, .commit_index = end },
+                .entries = entries,
+                .conf_state = conf,
+            });
+            try wal.setAppliedIndex(end);
+        }
+
+        fn open(allocator: A, base: []const u8, key: []const u8, owner: WalState.PlacementOwner) !WalState {
+            var layout = try @import("../raft/storage/mod.zig").ReplicaPathLayout.initForReplica(allocator, base, owner.group_id, owner.replica);
+            defer layout.deinit(allocator);
+            const domain = switch (owner.replica) {
+                1 => "successor-group37-1",
+                2 => "successor-group37-2",
+                3 => "successor-group37-3",
+                else => unreachable,
+            };
+            var wal = try WalState.init(allocator, layout, .{
+                .wal = .{ .directory_keyring = .{ .owner = domain, .keyring_path = key } },
+                .managed_row_log = true,
+                .applied_watermark_persist_interval = 0,
+            });
+            wal.bindPlacement(owner);
+            return wal;
+        }
     };
-    const enter = try (raft.ConfChangeV2{ .transition = .joint_explicit, .changes = &added }).encode(a);
+    const intent = prepared.intent();
+    var learner = try intent.change(a, .learner);
+    defer learner.deinit(a);
+    const add = try learner.encode(a);
+    defer a.free(add);
+    var joint = try intent.change(a, .joint);
+    defer joint.deinit(a);
+    const enter = try joint.encode(a);
     defer a.free(enter);
-    const exit = try (raft.ConfChangeV2{}).encode(a);
+    var leave = try intent.change(a, .exit);
+    defer leave.deinit(a);
+    const exit = try leave.encode(a);
     defer a.free(exit);
     var old_ids = [_]u64{ 1, 2, 3 };
     var new_ids = [_]u64{ 1, 2, 4 };
-    for (slots, voters, &receipts, 1..) |i, voter, *receipt, slot| {
-        const owner: Decision.Wal.PlacementOwner = .{ .group_id = cut.group, .node = voter.node, .replica = slot, .generation = current.membership.generation };
-        var layout = try @import("../raft/storage/mod.zig").ReplicaPathLayout.initForReplica(a, directory, cut.group, slot);
-        defer layout.deinit(a);
-        const wal_owner = try std.fmt.allocPrint(a, "successor-group37-{d}", .{slot});
-        defer a.free(wal_owner);
-        var wal = try Decision.Wal.init(a, layout, .{
-            .wal = .{ .directory_keyring = .{ .owner = wal_owner, .keyring_path = key_path } },
-            .managed_row_log = true,
-            .applied_watermark_persist_interval = 0,
-        });
+    const owners = [_]WalState.PlacementOwner{
+        .{ .group_id = cut.group, .node = 1, .replica = 1, .generation = current.membership.generation },
+        .{ .group_id = cut.group, .node = 2, .replica = 2, .generation = current.membership.generation },
+        .{ .group_id = cut.group, .node = 4, .replica = 3, .generation = current.membership.generation },
+    };
+    for (owners) |owner| {
+        var wal = try Fixture.open(a, directory, key_path, owner);
         defer wal.deinit();
-        wal.bindPlacement(owner);
-        try wal.seedMembershipIfEmpty(&old_ids, &.{4});
-        try wal.groupStorage().persistReady(cut.group, .{
-            .hard_state = .{ .current_term = 8, .commit_index = 3 },
-            .entries = &.{ .{ .term = 8, .index = 1 }, .{ .term = 8, .index = 2, .entry_type = .conf_change_v2, .data = enter }, .{ .term = 8, .index = 3 } },
-            .conf_state = .{ .voters = &new_ids, .voters_outgoing = &old_ids },
-        });
-        try wal.setAppliedIndex(3);
-        try wal.groupStorage().persistReady(cut.group, .{
-            .hard_state = .{ .current_term = 9, .commit_index = 5 },
-            .entries = &.{ .{ .term = 9, .index = 4, .entry_type = .conf_change_v2, .data = exit }, .{ .term = 9, .index = 5 } },
-            .conf_state = .{ .voters = &new_ids },
-        });
-        try wal.setAppliedIndex(5);
-        try t.expect(try wal.ensureDurablyAppliedThrough(9, 5));
-        const status: raft.Status = .{
-            .id = voter.node,
+        try wal.seedMembershipIfEmpty(&old_ids, &.{});
+        try Fixture.applied(&wal, cut.group, 8, 1, &.{.{ .term = 8, .index = 1 }}, .{ .voters = &old_ids });
+    }
+    const leader = owners[1];
+    var prior_votes: [slots.len]activation.Verified = undefined;
+    for ([_]membership_intent.Phase{ .learner, .joint, .exit }, [_][]u8{ add, enter, exit }) |phase, expected| {
+        var wal = try Fixture.open(a, directory, key_path, leader);
+        defer wal.deinit();
+        // Reopen the committed storage every round. Here only the
+        // election result and progress reports are simulated.
+        var engine = try Core.raft.Raft.init(a, .{
             .group_id = cut.group,
-            .hard = wal.store.hard_state,
-            .soft = .{ .leader_id = decision.cut.leader, .role = if (voter.node == decision.cut.leader) .leader else .follower },
-            .conf_state = wal.store.conf_state,
-            .last_index = wal.durable_last_index,
-            .applied_index = wal.completedAppliedIndex(),
-        };
+            .id = leader.node,
+            .peers = if (phase == .learner) &old_ids else &.{ 1, 2, 3, 4 },
+            .applied = wal.completedAppliedIndex(),
+            .conf_state_covers_applied = true,
+        }, wal.storage());
+        defer engine.deinit();
+        engine.soft_state = .{ .leader_id = leader.node, .role = .leader };
+        for (engine.progress) |*peer| peer.* = .{ .match_index = wal.completedAppliedIndex(), .recent_active = true };
+        var votes: [slots.len]activation.Verified = undefined;
+        const required: []const activation.Verified = if (phase == .learner) &.{} else &votes;
+        if (phase != .learner) {
+            const barrier = try prepared.pendingBarrier(a, &wal, engine.status(), leader);
+            for (slots, owners, &votes) |i, owner, *vote| {
+                var other_wal: ?WalState = if (owner.node == leader.node) null else try Fixture.open(a, directory, key_path, owner);
+                defer if (other_wal) |*other| other.deinit();
+                const replica = if (other_wal) |*other| other else &wal;
+                const status = Fixture.statusOf(replica, owner);
+                var other_operation = prepared;
+                other_operation.operation[0] ^= 1;
+                try t.expectError(error.CheckpointActivationChanged, other_operation.observe(a, replica, status, owner));
+                const message = try prepared.acknowledgmentMessage(a, replica, status, owner, phase);
+                const proof: activation.Approval = .{
+                    .classical = try roots[i].sign(&message),
+                    .pq = try pq[i].sign(&message, activation.context),
+                };
+                vote.* = try prepared.verifyAcknowledgment(barrier, owner.node, &proof);
+            }
+            try t.expectError(error.IncompleteCheckpointActivation, prepared.nextChange(a, &wal, &engine, leader, votes[0..2]));
+            if (phase == .exit) try t.expectError(error.InvalidCheckpointActivation, prepared.nextChange(a, &wal, &engine, leader, &prior_votes));
+            prior_votes = votes;
+            const incoming = std.mem.indexOfScalar(u64, engine.peers, 4).?;
+            const saved = engine.progress[incoming];
+            engine.progress[incoming].match_index -= 1;
+            try t.expectError(error.PlacementNotReady, prepared.nextChange(a, &wal, &engine, leader, required));
+            engine.progress[incoming] = saved;
+        }
+        engine.pending_conf_index = wal.completedAppliedIndex() + 1;
+        try t.expectError(error.PlacementNotReady, prepared.nextChange(a, &wal, &engine, leader, required));
+        engine.pending_conf_index = 0;
+        var proposal = (try prepared.nextChange(a, &wal, &engine, leader, required)).?;
+        defer proposal.deinit(a);
+        const bytes = try proposal.encode(a);
+        defer a.free(bytes);
+        try t.expectEqualSlices(u8, expected, bytes);
+        for (owners) |owner| {
+            var other_wal: ?WalState = if (owner.node == leader.node) null else try Fixture.open(a, directory, key_path, owner);
+            defer if (other_wal) |*other| other.deinit();
+            const replica = if (other_wal) |*other| other else &wal;
+            switch (phase) {
+                .learner => try Fixture.applied(replica, cut.group, 8, 2, &.{.{ .term = 8, .index = 2, .entry_type = .conf_change_v2, .data = bytes }}, .{ .voters = &old_ids, .learners = new_ids[2..] }),
+                .joint => try Fixture.applied(replica, cut.group, 8, 4, &.{ .{ .term = 8, .index = 3, .entry_type = .conf_change_v2, .data = bytes }, .{ .term = 8, .index = 4 } }, .{ .voters = &new_ids, .voters_outgoing = &old_ids }),
+                .exit => try Fixture.applied(replica, cut.group, 9, 6, &.{ .{ .term = 9, .index = 5, .entry_type = .conf_change_v2, .data = bytes }, .{ .term = 9, .index = 6 } }, .{ .voters = &new_ids }),
+            }
+            try t.expect(try replica.ensureDurablyAppliedThrough(replica.store.hard_state.current_term, replica.completedAppliedIndex()));
+        }
+    }
+    for (slots, voters, owners, &receipts, 1..) |i, voter, owner, *receipt, slot| {
+        var wal = try Fixture.open(a, directory, key_path, owner);
+        defer wal.deinit();
+        const status = Fixture.statusOf(&wal, owner);
+        try t.expect(try prepared.observe(a, &wal, status, owner) == null);
         const message = try decision.mountedMessage(a, current, &wal, status, owner);
         var elected = status;
         elected.hard.current_term += 1;
@@ -468,12 +786,15 @@ test "managed checkpoint activation successor binds the previous floor, sealed c
             .classical = try roots[i].sign(&message),
             .pq = try pq[i].sign(&message, activation.context),
         };
+        approvals[slot - 1] = approval;
         receipt.* = try decision.verifyApproval(current, voter.node, &approval);
         try t.expectError(error.InvalidCheckpointActivation, decision.verifyApproval(current, 3, &approval));
     }
     try t.expectError(error.IncompleteCheckpointActivation, decision.publish(a, current, receipts[0..2], 56));
     try t.expectError(error.CheckpointProofDowngrade, decision.publish(a, current, &receipts, old.revision));
     const published = try decision.publish(a, current, &receipts, 56);
+    try @import("managed_checkpoint_history.zig").testing.testRecord(a, decision, current, &.{ try pq[0].verifier(), try pq[1].verifier(), try pq[2].verifier() }, &approvals, published);
+    try @import("managed_successor_files.zig").testing.testFiles(a, decision, current, &roots, &pq);
     const encoded = try decision.encode();
     const restored = try Decision.decode(&encoded);
     try restored.requireRetry(decision);

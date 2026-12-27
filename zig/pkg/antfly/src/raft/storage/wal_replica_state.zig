@@ -661,6 +661,32 @@ pub const WalReplicaState = struct {
         return self.readPlacement(status, owner, prior_to_exit, false);
     }
 
+    /// Borrow the complete suffix of an authorized managed cut while
+    /// holding the owner lock. Never infer an operation from snapshot
+    /// membership after consolidation has already discarded its entries.
+    pub fn managedMembershipSuffix(self: *WalReplicaState, status: raft_engine.core.Status, owner: PlacementOwner, index: u64, term: u64) ![]const raft_engine.core.Entry {
+        if (!self.managed_wal or !self.cfg.managed_row_log or owner.group_id != status.group_id or owner.node != status.id or
+            !std.meta.eql(self.placement_owner orelse return error.MembershipEntryUnavailable, owner))
+            return error.PlacementIdentityMismatch;
+        const end = status.applied_index;
+        if (index == 0 or term == 0 or end < index or self.append_in_progress or self.asynchronous_failure != null or
+            status.hard.commit_index != end or status.last_index != end or self.durable_last_index != end or
+            self.completedAppliedIndex() != end or self.appliedIndex() != end or
+            !self.store.hard_state.eql(status.hard) or !self.store.conf_state.eql(status.conf_state) or
+            !try self.ensureDurablyAppliedThrough(status.hard.current_term, end)) return error.PlacementNotReady;
+
+        const entries = self.store.entries_state.items;
+        if (end - index > entries.len or !try self.confirmsCommit(index, term)) return error.MembershipEntryUnavailable;
+        const suffix = entries[entries.len - @as(usize, @intCast(end - index)) ..];
+        var previous_term = term;
+        for (suffix, 1..) |entry, offset| {
+            if (entry.index != index + offset or entry.term < previous_term or entry.term > status.hard.current_term)
+                return error.MembershipEntryUnavailable;
+            previous_term = entry.term;
+        }
+        return suffix;
+    }
+
     /// Capture a completed voter replacement under the mounted owner lock.
     /// The owner must be bound before leaving joint consensus. The caller
     /// supplies the expected identity and exit index, never the voter sets.

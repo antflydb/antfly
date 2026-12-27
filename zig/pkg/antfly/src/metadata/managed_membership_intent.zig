@@ -22,6 +22,8 @@ const Owner = @import("../raft/storage/wal_replica_state.zig").WalReplicaState.P
 const max_replicas = @import("managed_replica_cohort.zig").max_replicas;
 
 pub const Phase = enum(u8) { learner = 1, joint = 2, exit = 3 };
+// ConfChangeV2 header and context length, two changes, operation digest.
+pub const max_encoded_bytes = 10 + 2 * 9 + 32;
 const phases = [_]Phase{ .learner, .joint, .exit };
 
 pub const Intent = struct {
