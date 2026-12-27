@@ -4580,7 +4580,7 @@ pub const DocumentArtifactReprocessStatus = struct {
     requested_generation: u64,
     /// Replay sequence committed with the request in the accepting shard, when available.
     accepted_sequence: ?u64 = null,
-    /// Published has a manifest receipt for the accepted request and can include extraction failures. Pending has no matching publication. Superseded no longer matches the configured producer. Unverified is a legacy intent whose target generation was reached without a publication receipt.
+    /// Published has a manifest receipt for the accepted request and can include extraction failures. Pending has no matching publication. Superseded means the configured producer changed or a newer source revision replaced the input of a pending model replay. Unverified is a legacy intent whose target generation was reached without a publication receipt.
     status: []const u8,
     worker: ?DocumentArtifactReprocessWorker = null,
     last_retry: ?DocumentArtifactReprocessRetry = null,

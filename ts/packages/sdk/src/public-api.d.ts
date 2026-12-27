@@ -9996,7 +9996,7 @@ export interface components {
              */
             accepted_sequence?: number;
             /**
-             * @description Published has a manifest receipt for the accepted request and can include extraction failures. Pending has no matching publication. Superseded no longer matches the configured producer. Unverified is a legacy intent whose target generation was reached without a publication receipt.
+             * @description Published has a manifest receipt for the accepted request and can include extraction failures. Pending has no matching publication. Superseded means the configured producer changed or a newer source revision replaced the input of a pending model replay. Unverified is a legacy intent whose target generation was reached without a publication receipt.
              * @enum {string}
              */
             status: "pending" | "published" | "superseded" | "unverified";

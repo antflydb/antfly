@@ -151,6 +151,14 @@ and recheck them under the write lock. Skip superseded work and stop using a
 selection after catalog drift. Release the read snapshot before dispatch.
 A reader named on an operator repair does not prove model execution.
 
+A source write can overtake a model replay after admission. Inspect the
+artifact's reprocess status to distinguish a published result from a
+superseded request. The new source uses ordinary extraction rules under
+the active model and may reuse unchanged output. The raw manifest can
+retain the prior sequence as a publication fence with
+`reprocess_superseded: true`. An already published replay keeps its
+published status on later source edits.
+
 A model replay, including `all`, leaves a fully seeded extraction or
 caller-owned direct asset alone. Partial PDF seeds and reviewed pages stay
 bound while eligible machine pages can change. The ordered path carries
