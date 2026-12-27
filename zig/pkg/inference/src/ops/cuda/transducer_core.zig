@@ -56,7 +56,7 @@ pub fn jointInputOp(ctx: *anyopaque, request: *const ops.TransducerJointInputReq
     var dst = output.buffer.ptr;
     var params = transducer_step.JointParams{ .window = @intCast(request.window), .width = @intCast(w), .batch = @intCast(batch), .frame_stride = @intCast(request.frame_stride) };
     var args = [_]?*anyopaque{ &projected, &hidden, &projector_weight, &projector_bias, &state, &dst, &params };
-    try self.transducer_step.launch(&self.ctx, .joint, @intCast(w), 1, 32, &args);
+    try self.transducer_step.launch(&self.ctx, .joint, @intCast(w * batch), 1, 32, &args);
     return output.intoTensor();
 }
 
@@ -106,6 +106,6 @@ pub fn lstmStepMaskedOp(ctx: *anyopaque, request: *const ops.LstmStepMaskedReque
     var params = transducer_step.StepParams{ .width = @intCast(h), .input_width = @intCast(n), .projected_input = @intFromBool(request.projected_input), .batch = @intCast(batch) };
     try self.transducer_step.init(&self.ctx);
     var args = [_]?*anyopaque{ &input, &input_weight, &state_weight, &bias, &cell, &hidden_in, &hidden_out, &state, &params };
-    try self.transducer_step.launch(&self.ctx, .step, @intCast(h), 1, 32, &args);
+    try self.transducer_step.launch(&self.ctx, .step, @intCast(h * batch), 1, 32, &args);
     return true;
 }

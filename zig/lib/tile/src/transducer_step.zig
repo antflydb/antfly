@@ -48,8 +48,8 @@
 //!
 //! | kernel | buffers | grid | threads |
 //! |--------|---------|------|---------|
-//! | lstm step | input, input weight, state weight, bias, cell, hidden in, hidden out, state, params | `width` workgroups | 32 |
-//! | joint input | projected, hidden, projector weight, projector bias, state, output, params | `width` workgroups | 32 |
+//! | lstm step | input, input weight, state weight, bias, cell, hidden in, hidden out, state, params | `width * batch` workgroups | 32 |
+//! | joint input | projected, hidden, projector weight, projector bias, state, output, params | `width * batch` workgroups | 32 |
 //! | greedy advance | logits, table, state, log, input, params | `batch` workgroups | `advance_threads` |
 //!
 //! `StepParams` is `{ width, input_width, projected_input, batch }`;
@@ -289,25 +289,25 @@ fn structs() []const u8 {
 fn jointSource(comptime lang: Lang) []const u8 {
     const D = Dialect(lang);
     const signature = if (lang == .metal) fmt(
-        \\kernel void {s}({s}projected{s}, {s}hidden{s}, {s}projector_weight{s}, {s}projector_bias{s}, {s}state{s}, {s}output{s}, constant AntflyTransducerJointParams &p{s}, uint j [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]])
+        \\kernel void {s}({s}projected{s}, {s}hidden{s}, {s}projector_weight{s}, {s}projector_bias{s}, {s}state{s}, {s}output{s}, constant AntflyTransducerJointParams &p{s}, uint group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]])
     , .{ joint_kernel, D.in, bind(lang, 0), D.in, bind(lang, 1), D.in, bind(lang, 2), D.in, bind(lang, 3), D.in, bind(lang, 4), D.out, bind(lang, 5), bind(lang, 6) }) else fmt(
         \\extern "C" __global__ void __launch_bounds__(32) {s}({s}projected, {s}hidden, {s}projector_weight, {s}projector_bias, {s}state, {s}output, const AntflyTransducerJointParams p)
     , .{ joint_kernel, D.in, D.in, D.in, D.in, D.in, D.out });
-    const prologue = if (lang == .metal) "" else "    const unsigned int j = blockIdx.x, lane = threadIdx.x;\n";
+    const prologue = if (lang == .metal) "" else "    const unsigned int group = blockIdx.x, lane = threadIdx.x;\n";
     return signature ++ " {\n" ++ prologue ++ fmt(
-        \\    const {0s} w = p.width;
+        \\    // One SIMD group per output column and sequence, the sequences of a
+        \\    // column adjacent so they share its weight row in cache.
+        \\    const {0s} w = p.width, j = group / p.batch, b = group - j * p.batch;
         \\    if (j >= w) return;
-        \\    for ({0s} b = 0u; b < p.batch; ++b) {{
-        \\        float sum = 0.0f;
-        \\        for ({0s} k = lane; k < w; k += 32u) sum += projector_weight[j * w + k] * hidden[b * w + k];
-        \\        const float prediction = {4s}(sum) + projector_bias[j];
-        \\        const {0s} frame = ({0s})state[b * {5d}u + {1d}u], frames = ({0s})state[b * {5d}u + {2d}u];
-        \\        for ({0s} r = lane; r < p.window; r += 32u) {{
-        \\            const {0s} out = (b * p.window + r) * w + j;
-        \\            if (frames == 0u) {{ output[out] = 0.0f; continue; }}
-        \\            const {0s} row = b * p.frame_stride + min(frame + r, frames - 1u);
-        \\            output[out] = {3s}(projected[row * w + j] + prediction, 0.0f);
-        \\        }}
+        \\    float sum = 0.0f;
+        \\    for ({0s} k = lane; k < w; k += 32u) sum += projector_weight[j * w + k] * hidden[b * w + k];
+        \\    const float prediction = {4s}(sum) + projector_bias[j];
+        \\    const {0s} frame = ({0s})state[b * {5d}u + {1d}u], frames = ({0s})state[b * {5d}u + {2d}u];
+        \\    for ({0s} r = lane; r < p.window; r += 32u) {{
+        \\        const {0s} out = (b * p.window + r) * w + j;
+        \\        if (frames == 0u) {{ output[out] = 0.0f; continue; }}
+        \\        const {0s} row = b * p.frame_stride + min(frame + r, frames - 1u);
+        \\        output[out] = {3s}(projected[row * w + j] + prediction, 0.0f);
         \\    }}
         \\}}
         \\
@@ -317,54 +317,39 @@ fn jointSource(comptime lang: Lang) []const u8 {
 fn stepSource(comptime lang: Lang) []const u8 {
     const D = Dialect(lang);
     const signature = if (lang == .metal) fmt(
-        \\kernel void {s}({s}input{s}, {s}input_weight{s}, {s}state_weight{s}, {s}bias{s}, {s}cell{s}, {s}hidden_in{s}, {s}hidden_out{s}, {s}state{s}, constant AntflyLstmStepParams &p{s}, uint j [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]])
+        \\kernel void {s}({s}input{s}, {s}input_weight{s}, {s}state_weight{s}, {s}bias{s}, {s}cell{s}, {s}hidden_in{s}, {s}hidden_out{s}, {s}state{s}, constant AntflyLstmStepParams &p{s}, uint group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]])
     , .{ step_kernel, D.in, bind(lang, 0), D.in, bind(lang, 1), D.in, bind(lang, 2), D.in, bind(lang, 3), D.out, bind(lang, 4), D.in, bind(lang, 5), D.out, bind(lang, 6), D.in, bind(lang, 7), bind(lang, 8) }) else fmt(
         \\extern "C" __global__ void __launch_bounds__(32) {s}({s}input, {s}input_weight, {s}state_weight, {s}bias, {s}cell, {s}hidden_in, {s}hidden_out, {s}state, const AntflyLstmStepParams p)
     , .{ step_kernel, D.in, D.in, D.in, D.in, D.out, D.in, D.out, D.in });
-    const prologue = if (lang == .metal) "" else "    const unsigned int j = blockIdx.x, lane = threadIdx.x;\n";
-    const unroll = if (lang == .metal) "" else "#pragma unroll\n";
+    const prologue = if (lang == .metal) "" else "    const unsigned int group = blockIdx.x, lane = threadIdx.x;\n";
     return signature ++ " {\n" ++ prologue ++ fmt(
-        \\    const {0s} h = p.width, n = p.input_width, batch = p.batch;
+        \\    // One SIMD group per hidden unit and sequence, the sequences of a
+        \\    // unit adjacent so they share its four weight rows in cache.
+        \\    const {0s} h = p.width, n = p.input_width, j = group / p.batch, b = group - j * p.batch;
         \\    if (j >= h) return;
+        \\    if (state[b * {5d}u + {1d}u] == 0.0f) {{
+        \\        if (lane == 0u) hidden_out[b * h + j] = hidden_in[b * h + j];
+        \\        return;
+        \\    }}
         \\    const {0s} input_stride = p.projected_input != 0u ? 4u * h : n;
-        \\    float acc[{6d}][4];
-        \\{5s}    for ({0s} b = 0u; b < {6d}u; ++b) for ({0s} g = 0u; g < 4u; ++g) acc[b][g] = 0.0f;
+        \\    float acc[4] = {{ 0.0f, 0.0f, 0.0f, 0.0f }};
         \\    if (p.projected_input == 0u) {{
         \\        for ({0s} k = lane; k < n; k += 32u) {{
-        \\            float wv[4];
-        \\            for ({0s} g = 0u; g < 4u; ++g) wv[g] = input_weight[(g * h + j) * n + k];
-        \\{5s}            for ({0s} b = 0u; b < {6d}u; ++b) {{
-        \\                if (b >= batch) break;
-        \\                const float x = input[b * input_stride + k];
-        \\                for ({0s} g = 0u; g < 4u; ++g) acc[b][g] += wv[g] * x;
-        \\            }}
+        \\            const float x = input[b * input_stride + k];
+        \\            for ({0s} g = 0u; g < 4u; ++g) acc[g] += input_weight[(g * h + j) * n + k] * x;
         \\        }}
         \\    }}
         \\    for ({0s} k = lane; k < h; k += 32u) {{
-        \\        float wv[4];
-        \\        for ({0s} g = 0u; g < 4u; ++g) wv[g] = state_weight[(g * h + j) * h + k];
-        \\{5s}        for ({0s} b = 0u; b < {6d}u; ++b) {{
-        \\            if (b >= batch) break;
-        \\            const float x = hidden_in[b * h + k];
-        \\            for ({0s} g = 0u; g < 4u; ++g) acc[b][g] += wv[g] * x;
-        \\        }}
+        \\        const float x = hidden_in[b * h + k];
+        \\        for ({0s} g = 0u; g < 4u; ++g) acc[g] += state_weight[(g * h + j) * h + k] * x;
         \\    }}
-        \\    // Every lane holds every sum; lane b finishes sequence b.
-        \\    float pre[4] = {{ 0.0f, 0.0f, 0.0f, 0.0f }};
-        \\{5s}    for ({0s} b = 0u; b < {6d}u; ++b) {{
-        \\        if (b >= batch) break;
-        \\        for ({0s} g = 0u; g < 4u; ++g) {{
-        \\            float sum = {4s}(acc[b][g]);
-        \\            if (p.projected_input != 0u) sum += input[b * input_stride + g * h + j];
-        \\            if (lane == b) pre[g] = sum + bias[g * h + j];
-        \\        }}
+        \\    float pre[4];
+        \\    for ({0s} g = 0u; g < 4u; ++g) {{
+        \\        float sum = {4s}(acc[g]);
+        \\        if (p.projected_input != 0u) sum += input[b * input_stride + g * h + j];
+        \\        pre[g] = sum + bias[g * h + j];
         \\    }}
-        \\    if (lane >= batch) return;
-        \\    const {0s} b = lane;
-        \\    if (state[b * {7d}u + {1d}u] == 0.0f) {{
-        \\        hidden_out[b * h + j] = hidden_in[b * h + j];
-        \\        return;
-        \\    }}
+        \\    if (lane != 0u) return;
         \\    const float i_gate = 1.0f / (1.0f + {2s}(-pre[0]));
         \\    const float f_gate = 1.0f / (1.0f + {2s}(-pre[1]));
         \\    const float g_gate = {3s}(pre[2]);
@@ -376,7 +361,7 @@ fn stepSource(comptime lang: Lang) []const u8 {
         \\    hidden_out[b * h + j] = o_gate * {3s}(c);
         \\}}
         \\
-    , .{ D.uint_t, State.emitted, D.exp, D.tanh, D.lane_sum, unroll, max_batch, State.len });
+    , .{ D.uint_t, State.emitted, D.exp, D.tanh, D.lane_sum, State.len });
 }
 
 fn advanceSource(comptime lang: Lang) []const u8 {

@@ -26,52 +26,34 @@ struct AntflyTransducerJointParams { unsigned int window; unsigned int width; un
 struct AntflyTransducerAdvanceParams { unsigned int window; unsigned int vocab; unsigned int outputs; unsigned int blank; unsigned int max_symbols; unsigned int duration_count; unsigned int width; unsigned int log_capacity; unsigned int batch; unsigned int durations[8]; };
 struct AntflyLstmStepParams { unsigned int width; unsigned int input_width; unsigned int projected_input; unsigned int batch; };
 extern "C" __global__ void __launch_bounds__(32) antfly_lstm_step_masked_f32(const float *__restrict__ input, const float *__restrict__ input_weight, const float *__restrict__ state_weight, const float *__restrict__ bias, float *__restrict__ cell, const float *__restrict__ hidden_in, float *__restrict__ hidden_out, const float *__restrict__ state, const AntflyLstmStepParams p) {
-    const unsigned int j = blockIdx.x, lane = threadIdx.x;
-    const unsigned int h = p.width, n = p.input_width, batch = p.batch;
+    const unsigned int group = blockIdx.x, lane = threadIdx.x;
+    // One SIMD group per hidden unit and sequence, the sequences of a
+    // unit adjacent so they share its four weight rows in cache.
+    const unsigned int h = p.width, n = p.input_width, j = group / p.batch, b = group - j * p.batch;
     if (j >= h) return;
+    if (state[b * 8u + 4u] == 0.0f) {
+        if (lane == 0u) hidden_out[b * h + j] = hidden_in[b * h + j];
+        return;
+    }
     const unsigned int input_stride = p.projected_input != 0u ? 4u * h : n;
-    float acc[8][4];
-#pragma unroll
-    for (unsigned int b = 0u; b < 8u; ++b) for (unsigned int g = 0u; g < 4u; ++g) acc[b][g] = 0.0f;
+    float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     if (p.projected_input == 0u) {
         for (unsigned int k = lane; k < n; k += 32u) {
-            float wv[4];
-            for (unsigned int g = 0u; g < 4u; ++g) wv[g] = input_weight[(g * h + j) * n + k];
-#pragma unroll
-            for (unsigned int b = 0u; b < 8u; ++b) {
-                if (b >= batch) break;
-                const float x = input[b * input_stride + k];
-                for (unsigned int g = 0u; g < 4u; ++g) acc[b][g] += wv[g] * x;
-            }
+            const float x = input[b * input_stride + k];
+            for (unsigned int g = 0u; g < 4u; ++g) acc[g] += input_weight[(g * h + j) * n + k] * x;
         }
     }
     for (unsigned int k = lane; k < h; k += 32u) {
-        float wv[4];
-        for (unsigned int g = 0u; g < 4u; ++g) wv[g] = state_weight[(g * h + j) * h + k];
-#pragma unroll
-        for (unsigned int b = 0u; b < 8u; ++b) {
-            if (b >= batch) break;
-            const float x = hidden_in[b * h + k];
-            for (unsigned int g = 0u; g < 4u; ++g) acc[b][g] += wv[g] * x;
-        }
+        const float x = hidden_in[b * h + k];
+        for (unsigned int g = 0u; g < 4u; ++g) acc[g] += state_weight[(g * h + j) * h + k] * x;
     }
-    // Every lane holds every sum; lane b finishes sequence b.
-    float pre[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-#pragma unroll
-    for (unsigned int b = 0u; b < 8u; ++b) {
-        if (b >= batch) break;
-        for (unsigned int g = 0u; g < 4u; ++g) {
-            float sum = antfly_transducer_warp_sum(acc[b][g]);
-            if (p.projected_input != 0u) sum += input[b * input_stride + g * h + j];
-            if (lane == b) pre[g] = sum + bias[g * h + j];
-        }
+    float pre[4];
+    for (unsigned int g = 0u; g < 4u; ++g) {
+        float sum = antfly_transducer_warp_sum(acc[g]);
+        if (p.projected_input != 0u) sum += input[b * input_stride + g * h + j];
+        pre[g] = sum + bias[g * h + j];
     }
-    if (lane >= batch) return;
-    const unsigned int b = lane;
-    if (state[b * 8u + 4u] == 0.0f) {
-        hidden_out[b * h + j] = hidden_in[b * h + j];
-        return;
-    }
+    if (lane != 0u) return;
     const float i_gate = 1.0f / (1.0f + expf(-pre[0]));
     const float f_gate = 1.0f / (1.0f + expf(-pre[1]));
     const float g_gate = tanhf(pre[2]);
@@ -83,20 +65,20 @@ extern "C" __global__ void __launch_bounds__(32) antfly_lstm_step_masked_f32(con
     hidden_out[b * h + j] = o_gate * tanhf(c);
 }
 extern "C" __global__ void __launch_bounds__(32) antfly_transducer_joint_input_f32(const float *__restrict__ projected, const float *__restrict__ hidden, const float *__restrict__ projector_weight, const float *__restrict__ projector_bias, const float *__restrict__ state, float *__restrict__ output, const AntflyTransducerJointParams p) {
-    const unsigned int j = blockIdx.x, lane = threadIdx.x;
-    const unsigned int w = p.width;
+    const unsigned int group = blockIdx.x, lane = threadIdx.x;
+    // One SIMD group per output column and sequence, the sequences of a
+    // column adjacent so they share its weight row in cache.
+    const unsigned int w = p.width, j = group / p.batch, b = group - j * p.batch;
     if (j >= w) return;
-    for (unsigned int b = 0u; b < p.batch; ++b) {
-        float sum = 0.0f;
-        for (unsigned int k = lane; k < w; k += 32u) sum += projector_weight[j * w + k] * hidden[b * w + k];
-        const float prediction = antfly_transducer_warp_sum(sum) + projector_bias[j];
-        const unsigned int frame = (unsigned int)state[b * 8u + 0u], frames = (unsigned int)state[b * 8u + 2u];
-        for (unsigned int r = lane; r < p.window; r += 32u) {
-            const unsigned int out = (b * p.window + r) * w + j;
-            if (frames == 0u) { output[out] = 0.0f; continue; }
-            const unsigned int row = b * p.frame_stride + min(frame + r, frames - 1u);
-            output[out] = fmaxf(projected[row * w + j] + prediction, 0.0f);
-        }
+    float sum = 0.0f;
+    for (unsigned int k = lane; k < w; k += 32u) sum += projector_weight[j * w + k] * hidden[b * w + k];
+    const float prediction = antfly_transducer_warp_sum(sum) + projector_bias[j];
+    const unsigned int frame = (unsigned int)state[b * 8u + 0u], frames = (unsigned int)state[b * 8u + 2u];
+    for (unsigned int r = lane; r < p.window; r += 32u) {
+        const unsigned int out = (b * p.window + r) * w + j;
+        if (frames == 0u) { output[out] = 0.0f; continue; }
+        const unsigned int row = b * p.frame_stride + min(frame + r, frames - 1u);
+        output[out] = fmaxf(projected[row * w + j] + prediction, 0.0f);
     }
 }
 static __device__ __forceinline__ unsigned int antfly_transducer_first_max(const float *__restrict__ values, unsigned int count, float *vals, unsigned int *ids, unsigned int tid) {

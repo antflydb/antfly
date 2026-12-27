@@ -90,7 +90,7 @@ pub fn lstmStepMaskedOp(ctx: *anyopaque, request: *const ops.LstmStepMaskedReque
         .{ .tensor = hidden_in, .floats = batch * h },
         .{ .tensor = hidden_out, .floats = batch * h, .write = true },
         .{ .tensor = state, .floats = batch * transducer_step.State.len },
-    }, &params, h, 32);
+    }, &params, h * batch, 32);
     return true;
 }
 
@@ -118,7 +118,7 @@ pub fn jointInputOp(ctx: *anyopaque, request: *const ops.TransducerJointInputReq
         .{ .tensor = projector_bias, .floats = w },
         .{ .tensor = state, .floats = batch * transducer_step.State.len },
         .{ .tensor = &output, .floats = total, .write = true },
-    }, &params, w, 32);
+    }, &params, w * batch, 32);
     return try self.ctFromOwnedMetalTensor(output);
 }
 
