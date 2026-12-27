@@ -7375,6 +7375,141 @@ where host load cannot reach it; it then shares the device with the next
 window's encoder instead of overlapping it, which has to be measured
 against the overlap it gives up.
 
+### Parakeet's TDT decode on the device, 2026-12-26
+
+Parakeet's encoder already ran as a planned forward; its TDT decode
+(prediction network, joint network, greedy token and duration choice) ran
+eagerly on two host native backends, overlapped with the next window's
+encoder (non-plan). It now runs as planned device forwards on every backend
+with the three programs below, and the host decode is gone: the two host
+decoders and their predictor memo, the windowed host loop
+(`tdtGreedyWindowed`), the previous device predictor and per-window
+readback (`DevicePredictor`, `tdtGreedyDevice`) and their switches
+(`ANTFLY_PARAKEET_HOST_DECODERS`, `_PREDICTOR_MEMO`, `_PREDICTOR_PLAN`,
+`_TDT_ADAPTIVE_WINDOW`, `TranscribeOptions.tdt_window`, `.tdt_device`,
+`.predictor_memo`). The step loop (`tdtGreedy`, host prediction network)
+remains for dictionary biasing and for backends without the programs (the
+WebGPU build, `web/parakeet_api.zig`).
+
+**What runs.** `parakeet.DeviceDecoder` keeps the decode state on the
+device and issues forwards of `k` loop iterations, recorded once per
+iteration count and batch width and relaunched. Three programs in
+`zig/lib/tile/src/transducer_step.zig`, rendered for the CPU, Metal and
+CUDA (a standalone CUDA image, `transducer_step.ptx`), behind three
+`ComputeBackend` entries:
+
+- `lstmStepMasked`: one LSTM layer, both gate products, the summed bias and
+  the cell update in one program, one SIMD group per hidden unit and
+  sequence. It advances the layer only when the previous iteration emitted
+  a label (a blank leaves the prediction network unchanged), reading the
+  hidden state from one buffer and writing the other. The first layer's
+  input products of every label are a table made at load
+  (`weight_ih_l0 * embedding`, 8,193 x 2,560 floats, 84 MB;
+  `ANTFLY_PARAKEET_TDT_INPUT_TABLE=0` keeps the embedding), so that layer
+  reads only its state weights.
+- `transducerJointInput`: the output projection of the last hidden state,
+  then `relu(e + p)` for the encoder rows from the current frame.
+- the joint head, an ordinary linear;
+- `transducerGreedyAdvance`: the step loop's walk (first maximum of the
+  labels and of the durations, a blank with duration 0 advances a frame, the
+  symbols-per-frame cap, a positive duration resets the count), appending
+  emitted labels to a label log and gathering the next input row.
+
+Past a window's end an iteration changes nothing. The host reads an
+eight-float state per window once after the iterations it predicted (the
+frames at the steps per frame seen so far, issued as 128, 64, ... 4
+iterations back to back) and then the label log. A window of one frame per
+iteration is the default (`ANTFLY_PARAKEET_TDT_WINDOW`): in speech nearly
+every step emits. Up to eight windows decode in one batch with the
+weights read once per iteration; the head's 2 to 8 rows take the batched
+F32 row GEMV (a new eight-row variant beside
+`antfly_apply_linear_gemv_rows4_batch4`, and F32 slots now take that
+family under parallel row kernels, each row keeping the one-row kernel's
+sums).
+
+On Metal the decoder weights live on a second store, so a second provider
+and command queue (the decoder lane), and a decode runs beside encoder
+forwards. Each window is queued for the decoder as its forward finishes; a
+batch waits while the callers still encoding would fit in it
+(`ANTFLY_PARAKEET_TDT_GATHER_MS`, default 1,000, bounds the wait); the
+server's pipelined transcription lane admits a batch's worth (8, was 3,
+`ANTFLY_TRANSCRIPTION_PIPELINED_DEPTH`); a long transcription's call
+encodes the next window while its own decodes. Without a lane (CUDA,
+native) a long transcription's first call encodes the next windows and
+decodes them in one batch with its own, and the later calls take their
+tokens (`TranscribeOptions.next_windows`, `long_transcription`'s
+`expectAhead`).
+
+Tokens and step counts equal the step loop's on every window tried (Debug
+test on the checkpoint: native and Metal, one window at a time and three in
+one batch in two orders), and every served transcript and response
+signature below is identical to the host decode's.
+
+**What was tried, in order** (M4 Max, dense 30 s window: 170 labels,
+181 steps; host decode 59 ms):
+
+1. The first device decoder (13 dispatches an iteration, each custom
+   program in its own encoder): 45 ms a window. Beside the next window's
+   encoder it slowed that encoder by 17% (180 s encoder 423 → 496 ms):
+   180 s 532 against the host's 484.
+2. One program per LSTM layer and for the joint input, the input table and
+   planned-encoder dispatch: 28 ms a window, about 0.15 ms an iteration,
+   near its F32 weight traffic (about 41 MB an iteration). A trace with the
+   plan off puts 63 µs of it in the head (21 MB) and 60 µs in the layers.
+3. Batching a call's windows at its end: the first batched programs (one
+   SIMD group looping over eight sequences) took as long per window as one
+   at a time; one SIMD group per unit and sequence fixed them (the CLI's 180
+   s, six windows, decodes in 55 ms). But the server sends one window per
+   call, and encoding a long request's six windows in its first call and
+   decoding them together served the 180 s request in 522 ms against 490
+   for a decode beside each next forward, so Metal keeps the overlap and
+   only lane-less backends batch ahead.
+4. Batches across callers formed three at a time until the lane admitted
+   eight (eight 30 s requests 689 → 636 ms, four 356 → 328).
+
+**Metal, M4 Max (wolfspider), ReleaseFast `-Dstrip=true`, warm servers,
+medians in ms, two rounds each; host decode = base binary c44225dda1
+(non-plan decode), ours = 143554eaec (decode as planned device forwards;
+the final tree behaves the same on Metal), PyTorch MPS, one session, load
+average 3.6 to 5.7** (other tenants):
+
+| Request | Host decode (old) | Ours, plan | PyTorch MPS |
+|---------|-------------------|------------|-------------|
+| 10 s | 53.1 / 52.8 | 47.5 / 48.5 | 70.2 |
+| 60 s | 187.9 / 190.4 | 190.3 / 192.5 | 275.1 |
+| 180 s | 474.7 / 479.5 | 499.7 / 503.6 | 1,045.4 |
+| 30 s | 133.4 / 133.8 | 111.5 / 110.7 | 186.7 |
+| 30 s, four at once | 355.6 / 354.3 | 333.3 / 332.2 | 401.0 (batch of four) |
+| 30 s, eight at once | 636.3 / 654.5 | 633.8 / 623.1 | 669.4 (batch of eight) |
+| 180 s, twelve busy threads | 574.8 / 558.4 | 560.5 / 537.1 | |
+
+A quieter session the same night (load 1.3 to 3.5, 035939a4e9, lane
+depth 3), host → ours: 10 s 53.1 / 53.2 → 46.8 / 46.8, 60 s 191.1 / 191.4
+→ 188.4 / 188.7, 180 s 483.6 / 486.0 → 494.8 / 495.2, 30 s 139.7 / 138.8 →
+108.7 / 108.8, four at once 356.4 / 356.0 → 355.8 / 358.1, eight 656.7 /
+661.3 → 688.5 / 682.7 (PyTorch 69.2, 264.5, 1,050.9, 188.0, 398.8, 664.5);
+under twelve busy threads the host decode took 751 / 779 ms and ours 527 /
+525. Depth 8 against 3 in a third session (ours): four at once 353 / 357 →
+328 / 328, eight 680 / 689 → 636 / 638; the host decode is unchanged by it
+(356 → 357, 665 → 667). Every transcript identical.
+
+Memory: footprint after the single rows 2,790 → 3,120 MB, peak at eight
+requests 3,244 → 3,620 (PyTorch 6,508). The lane's provider, the input
+table (84 MB), the device copies of the LSTM and projector weights and the
+batch buffers replace the two host decoders' prepacked copies.
+
+TABLE_CUDA
+
+**Not done.** The 180 s request is 4 to 5% slower than the host decode
+(the 60 s request 1%): the server hands the model one window per call, so
+on Metal each window's decode runs beside the next window's encoder and
+slows it (encoder 423 → about 460 ms over six windows) by more than its
+shorter tail decode saves (about 25 against 50 ms); decoding the windows
+together after encoding them all is slower still (above). The decode is
+near its F32 weight traffic, so the remaining lever is reading less: a
+reduced-precision head or predictor would change logits and needs its own
+qualification. The step loop still serves dictionary biasing.
+
 ## EmbeddingGemma 2, GLiNER2.5 and LightOnOCR-3 at maximum input on Metal, 2026-12-25
 
 One M4 Max (36 GB, stinkbug), ReleaseFast. Ours is the warm server over
