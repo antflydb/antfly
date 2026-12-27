@@ -977,9 +977,8 @@ def frozen_index_controls(base, key, controls, observed):
     return expected
 
 
-def _check_leann_identity(item, relative, sealed):
-    # Sealed snapshots name both authenticated writer roles leann.store.
-    # A retained live generation preserves the original writer filename.
+def _check_leann_identity(item, relative):
+    # Both native snapshots and live generations preserve the writer basename.
     writer = item.get("artifact_id")
     filename = relative[-1]
     if (
@@ -991,8 +990,7 @@ def _check_leann_identity(item, relative, sealed):
         or type(writer) is not int
         or "lsm_scope" in item
         or "shard" in item
-        or (sealed and (filename != "leann.store" or writer not in (0, 1)))
-        or (not sealed and writer != LEANN_FILES.get(filename))
+        or writer != LEANN_FILES.get(filename)
     ):
         raise ValueError("misplaced secondary index payload for LEANN graph")
 
@@ -1198,7 +1196,7 @@ def secondary_commitment(root, base, copies, results):
             and "indexes" in relative
             and len(relative) - relative.index("indexes") >= 3
         ):
-            _check_leann_identity(item, relative, sealed)
+            _check_leann_identity(item, relative)
         # A retained live generation can outlast its CURRENT. Check the
         # native file identity even when there is no checkpoint to link it.
         identity = native_member(path)
@@ -1405,7 +1403,7 @@ def check_detached_indexes(root, generations):
             ):
                 raise ValueError("missing sealed posting authority")
             lanes.add("blocks" if name == "vector-blocks" else "posting")
-        elif parts[1:] == ("leann.store",):
+        elif len(parts) == 2 and parts[1] in LEANN_FILES:
             lanes.add("leann")
         elif parts[1:] == ("manifest.bin",):
             lanes.add("lsm")
@@ -1633,12 +1631,7 @@ class SecondaryInventory:
                 raise ValueError("missing or duplicated index member")
             ((source, item, result),) = declared[path]
             if identity.get("kind") == "leann_graph":
-                _check_leann_identity(
-                    item,
-                    path.relative_to(table).parts,
-                    parent["path"].parent.name == "primary-lsm",
-                )
-                expected["artifact_id"] = item["artifact_id"]
+                _check_leann_identity(item, path.relative_to(table).parts)
             if identity.get("kind") == "journal":
                 # An authenticated link binds the next ID. The number of verified
                 # frames determines that journal's first valid sequence.

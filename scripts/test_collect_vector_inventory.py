@@ -1319,53 +1319,60 @@ def test_native_dense_retained_manifest_pair(tmp_path, fault):
     ]
 
 
-@pytest.mark.parametrize("fault", [None, "identity", "digest", "exit"])
-def test_sealed_graph_replica_identity(tmp_path, monkeypatch, fault):
+@pytest.mark.parametrize("filename,writer", [("leann.store", 0), ("leann.replica", 1)])
+@pytest.mark.parametrize(
+    "fault", [None, "identity", "digest", "authentication", "exit"]
+)
+def test_sealed_graph_replica_identity(tmp_path, monkeypatch, filename, writer, fault):
+    primary = tmp_path / "snapshot/primary-lsm"
+    primary.mkdir(parents=True)
+    envelope = primary / "directory.key"
+    envelope.write_bytes(b"envelope")
+    path = primary.parent / "indexes/profiles" / filename
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"graph")
     ring = tmp_path / "ring"
     ring.touch(mode=0o600)
-    (tmp_path / "antfly").touch()
-    indexes = collector.ReplicaIndexes.for_keyring(tmp_path / "antfly", "current", ring)
-    parent = dict(
-        recovery_profile="current",
-        owner="primary",
-        path="directory.key",
-        sha256="aa" * 32,
-    )
+    binary = tmp_path / "antfly"
+    binary.touch()
     roles = []
 
     def native(command, timeout):
         role = int(command[-2])
         roles.append(role)
-        if fault == "exit" or role == 0:
+        if fault in ("exit", "authentication"):
             raise subprocess.CalledProcessError(2 if fault == "exit" else 1, command)
         return dict(
             format="directory_index_artifact",
             kind="leann_graph",
-            artifact_id=0 if fault == "identity" else role,
+            artifact_id=1 - writer if fault == "identity" else role,
             index_name="profiles",
             index_cipher="aes256-gcm",
-            sha256="cc" * 32 if fault == "digest" else "bb" * 32,
-            envelope_sha256=parent["sha256"],
+            sha256="cc" * 32
+            if fault == "digest"
+            else collector.file_sha256(path).hex(),
+            envelope_sha256=collector.file_sha256(envelope).hex(),
         )
 
     monkeypatch.setattr(collector, "native_report", native)
 
     def resolve():
-        return indexes.sealed_graph_id(
-            tmp_path / "leann.store", parent, "profiles", "bb" * 32
+        result = collector.collect_sealed_indexes(
+            binary, primary, "primary", ring, "current", "cut/"
         )
+        _, graph = result["copies"]
+        assert graph["path"] == str(path)
+        return graph["artifact_id"]
 
-    if fault == "exit":
+    if fault in ("exit", "authentication"):
         with pytest.raises(subprocess.CalledProcessError):
             resolve()
-        assert roles == [0]
-        return
-    if fault:
+    elif fault:
         with pytest.raises(ValueError, match="physical owner"):
             resolve()
     else:
-        assert resolve() == 1
-    assert roles == [0, 1]
+        assert resolve() == writer
+    assert roles == [writer]
 
 
 def test_detached_posting_requires_both_control_files(tmp_path):
@@ -2468,7 +2475,7 @@ def test_detached_leann_writer_identity(tmp_path, sealed, writer):
     from recovery.index_controls import secondary_commitment
 
     store, parent, member = _detached_secondary(tmp_path, sealed=sealed)
-    name = "leann.store" if sealed or not writer else "leann.replica"
+    name = "leann.replica" if writer else "leann.store"
     item = dict(
         member,
         format="directory_index_artifact",
@@ -2486,7 +2493,8 @@ def test_detached_leann_writer_identity(tmp_path, sealed, writer):
 
     assert check()
     for change in (
-        dict(artifact_id=2 if sealed else 1 - writer),
+        dict(artifact_id=1 - writer),
+        dict(artifact_id=2),
         dict(artifact_id=bool(writer)),
         dict(index_name="other"),
         dict(kind="text_segment"),

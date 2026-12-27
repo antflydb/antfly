@@ -1725,14 +1725,13 @@ pub fn inspectProjectionCiphers(tree: AuditTree, snapshot: *const Manifest, pare
                 try wal_audit.verifyPosting(artifact, &scope);
                 continue;
             }
-            if (std.mem.eql(u8, path.rest, @import("../leann_store.zig").file_name)) {
+            // Capture preserves the graph basename. It identifies the
+            // writer even when a retained tree outlives a mode change.
+            const replicated = std.mem.eql(u8, path.rest, @import("../leann_replicated.zig").file_name);
+            if (replicated or std.mem.eql(u8, path.rest, @import("../leann_store.zig").file_name)) {
                 var key = @import("../leann_store.zig").directoryGraphProtection(parent, io, index_name);
                 defer key.deinit();
-                // Standalone and replicated graph writers bind IDs 0 and 1.
-                result.addRun(inspectArtifactRun(tree, artifact, &key, 0) catch |err| switch (err) {
-                    error.AuthenticationFailed => try inspectArtifactRun(tree, artifact, &key, 1),
-                    else => return err,
-                });
+                result.addRun(try inspectArtifactRun(tree, artifact, &key, @intFromBool(replicated)));
             } else {
                 const id = numberedArtifact(path.rest, "posting-segments/segment-", ".afps") orelse continue;
                 var key = PostingScope.init(parent, index_name).derive();
@@ -2069,6 +2068,86 @@ pub fn writeFileDurable(io: Io, path: []const u8, body: []const u8) !u64 {
     const parent = std.fs.path.dirname(path) orelse if (std.fs.path.isAbsolute(path)) "/" else ".";
     try fs_paths.syncDirPortable(io, parent);
     return body.len;
+}
+
+test "native backup inventory binds retained LEANN graph filenames to the authenticated writer" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const index_path = try std.fs.path.join(alloc, &.{ root, "indexes", "profiles" });
+    defer alloc.free(index_path);
+    var parent = DirectoryProtection.initForDirectory(io, &@splat(23), @splat(68));
+    defer parent.deinit();
+    parent.index_format = .graph;
+    const projections = [_]Projection{.{
+        .name = "profiles",
+        .kind = "dense_vector",
+        .config_hash = 7,
+        .coverage_generation = 3,
+        .checkpoint_generation = 1,
+        .applied_sequence = 1,
+        .target_sequence = 1,
+        .artifact_format = "antfly-managed-index-tree",
+        .artifact_version = 1,
+        .backend_id = "hbc-lsm",
+        .codec_version = 1,
+        .artifact_state = .complete,
+        .repair_reason = "",
+    }};
+    var snapshot = Manifest{
+        .format_version = format_version,
+        .capture_target_sequence = 1,
+        .artifacts = &.{},
+        .projections = &projections,
+        .primary = .{ .artifact_format = "lsm", .artifact_version = 1, .source_backend = "lsm" },
+    };
+    // Switching modes on the same directory retains the previous file.
+    // Inspect each captured generation independently of the current mode.
+    const paths = [_][]const u8{ "indexes/profiles/leann.store", "indexes/profiles/leann.replica" };
+    for (paths, 0..) |path, role| {
+        const graph = try @import("../leann_store.zig").LeannStore.open(alloc, io, index_path, .{
+            .directory_index = .{ .parent = &parent, .name = "profiles" },
+            .dims = 8,
+            .metric = .l2_squared,
+            .replicated = role == 1,
+        });
+        defer graph.deinit();
+        try graph.publishReplaySeal(.{ .root = 17, .namespace = @splat(1), .generation = 3, .config_hash = 7, .applied_sequence = 1 }, 0);
+        const pin = (try graph.nativeBackupPin()).?;
+        try std.testing.expectEqualStrings(std.fs.path.basename(path), std.fs.path.basename(pin.path));
+    }
+    for (paths, 0..) |path, role| {
+        const bytes = try tmp.dir.readFileAlloc(io, path, alloc, .unlimited);
+        defer alloc.free(bytes);
+        var digest: [32]u8 = undefined;
+        Sha256.hash(bytes, &digest, .{});
+        const hex = std.fmt.bytesToHex(digest, .lower);
+        var artifacts = [_]Artifact{.{
+            .path = path,
+            .install_path = path,
+            .size_bytes = bytes.len,
+            .sha256 = &hex,
+            .role = .projection,
+            .projection_name = "profiles",
+        }};
+        snapshot.artifacts = &artifacts;
+        const inventory = try inspectMountedProjectionCiphers(alloc, io, root, &snapshot, &parent, .none);
+        try std.testing.expectEqual(@as(u64, 1), inventory.aes256_gcm_artifacts);
+
+        // A renamed copy has the right key, byte count and content hash.
+        // Only the authenticated role distinguishes it from the required file.
+        const other = paths[1 - role];
+        try tmp.dir.rename(other, tmp.dir, "saved", io);
+        try std.Io.Dir.hardLink(tmp.dir, path, tmp.dir, other, io, .{});
+        artifacts[0].path = other;
+        artifacts[0].install_path = other;
+        try std.testing.expectError(error.AuthenticationFailed, inspectMountedProjectionCiphers(alloc, io, root, &snapshot, &parent, .none));
+        try tmp.dir.deleteFile(io, other);
+        try tmp.dir.rename("saved", tmp.dir, other, io);
+    }
 }
 
 test "explicit native generation pin keeps immutable files and exact WAL prefix" {

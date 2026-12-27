@@ -33,6 +33,7 @@ from recovery.encrypted_indexes import (
     partition_vector_files,
 )
 from recovery.index_controls import (
+    LEANN_FILES,
     REPAIR,
     SECONDARY_INDEX_VERSION,
     check_detached_indexes,
@@ -317,43 +318,36 @@ class ReplicaIndexes:
             )
 
     def sealed_graph_id(self, path, parent, name, digest):
-        # Native snapshots use leann.store for both writer roles. Match the
-        # archive inspector's two authenticated identities, then pin exactly
-        # one for subsequent verification. Live paths retain fixed IDs.
-        ring = self.sealed_ring(parent)
-        for role in (0, 1):
-            try:
-                report = native_report(
-                    [
-                        self.binary,
-                        "storage",
-                        "verify-directory-index-artifact",
-                        path,
-                        parent["path"],
-                        parent["owner"],
-                        ring,
-                        "leann_graph",
-                        str(role),
-                        name,
-                    ],
-                    120,
-                )
-            except subprocess.CalledProcessError as exc:
-                if exc.returncode == 1 and role == 0:
-                    continue
-                raise
-            if (
-                report.get("format") != "directory_index_artifact"
-                or report.get("kind") != "leann_graph"
-                or type(report.get("artifact_id")) is not int
-                or report["artifact_id"] != role
-                or report.get("index_name") != name
-                or report.get("index_cipher") != "aes256-gcm"
-                or report.get("sha256") != digest
-                or report.get("envelope_sha256") != parent["sha256"]
-            ):
-                raise ValueError("sealed graph differs from physical owner")
-            return role
+        # Native capture preserves the exact writer basename. Never retry
+        # a failed authentication with the other graph role.
+        role = LEANN_FILES[path.name]
+        report = native_report(
+            [
+                self.binary,
+                "storage",
+                "verify-directory-index-artifact",
+                path,
+                parent["path"],
+                parent["owner"],
+                self.sealed_ring(parent),
+                "leann_graph",
+                str(role),
+                name,
+            ],
+            120,
+        )
+        if (
+            report.get("format") != "directory_index_artifact"
+            or report.get("kind") != "leann_graph"
+            or type(report.get("artifact_id")) is not int
+            or report["artifact_id"] != role
+            or report.get("index_name") != name
+            or report.get("index_cipher") != "aes256-gcm"
+            or report.get("sha256") != digest
+            or report.get("envelope_sha256") != parent["sha256"]
+        ):
+            raise ValueError("sealed graph differs from physical owner")
+        return role
 
     def sealed_ring(self, parent):
         profile = parent.get("recovery_profile")
