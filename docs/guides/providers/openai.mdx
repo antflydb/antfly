@@ -42,6 +42,29 @@ as `${secret:openai.api_key}`.
 }
 ```
 
+## OpenAI-Compatible Endpoints
+
+Set `url` to the base URL of another service's OpenAI-compatible API, and Antfly
+sends generation requests to its `/chat/completions` path. Set `api_key` as
+well, because it otherwise defaults to `OPENAI_API_KEY`. For example, with
+[TrustedRouter](https://trustedrouter.com/?utm_source=antfly):
+
+```json
+{
+  "generators": {
+    "trustedrouter": {
+      "provider": "openai",
+      "url": "https://api.trustedrouter.com/v1",
+      "model": "google/gemini-3.8-flash",
+      "api_key": "${secret:trustedrouter.api_key}"
+    }
+  }
+}
+```
+
+Model names carry a vendor prefix, as in the
+[public model list](https://api.trustedrouter.com/v1/models).
+
 ## Generation Options
 
 For models that require a completion budget, set `max_completion_tokens`
