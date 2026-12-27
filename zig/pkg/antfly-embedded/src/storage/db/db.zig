@@ -7423,6 +7423,11 @@ pub const DB = struct {
 
     pub fn initOptionalTransactionRuntime(self: *DB, cfg: transaction_runtime_mod.Config) !void {
         if (comptime storage_engine.enabled) return storage_engine.call("initOptionalTransactionRuntime", .{ self, cfg });
+        try self.createTransactionOwner(cfg);
+        self.transaction_runtime = self.transaction_owner.runtime.?;
+    }
+
+    fn createTransactionOwner(self: *DB, cfg: transaction_runtime_mod.Config) !void {
         var contexts: TransactionRecoveryContexts = .{
             .identity = try db_core.TransactionRecoveryIdentityContext.init(
                 self.runtime_alloc,
@@ -7438,7 +7443,6 @@ pub const DB = struct {
         self.transaction_owner = try @TypeOf(self.transaction_owner).create(self.runtime_alloc, contexts, .{ self, cfg }, constructTransactionRuntime);
         self.transaction_recovery_identity_context = &self.transaction_owner.context.?.identity;
         self.transaction_recovery_local_context = &self.transaction_owner.context.?.local;
-        self.transaction_runtime = self.transaction_owner.runtime.?;
     }
 
     pub fn initOptionalTextMergeRuntime(self: *DB, cfg: text_merge_runtime_mod.Config) !void {
@@ -7538,7 +7542,7 @@ pub const DB = struct {
             self.async_context.enrichment_desired_running.store(true, .release);
         }
         if (self.ttl_runtime) |runtime| try runtime.start();
-        if (self.transaction_runtime) |runtime| {
+        if (self.activeTransactionRuntime()) |runtime| {
             try self.prepareTransactionRecoveryOwner();
             try runtime.start();
         }
@@ -7554,22 +7558,37 @@ pub const DB = struct {
         if (comptime storage_engine.enabled) return storage_engine.call("beginTeardown", .{self}) catch @panic("incompatible storage owner");
         self.graph_cleanup_owner.stopping.store(true, .release);
         if (self.enrichment_runtime) |runtime| runtime.beginTeardown();
-        if (self.transaction_runtime) |runtime| runtime.beginTeardown();
+        if (self.activeTransactionRuntime()) |runtime| runtime.beginTeardown();
         if (self.graph_metric_runtime) |runtime| runtime.beginTeardown();
+    }
+
+    // Late registration publishes a fully started runtime. Readers
+    // including contended statistics fallback paths hold an owner lease.
+    fn activeTransactionRuntime(self: *DB) ?*transaction_runtime_mod.Runtime {
+        return @atomicLoad(?*transaction_runtime_mod.Runtime, &self.transaction_runtime, .acquire);
     }
 
     pub fn ensureTransactionRecoveryRuntime(self: *DB, cfg: transaction_runtime_mod.Config) !void {
         if (comptime storage_engine.enabled) return storage_engine.call("ensureTransactionRecoveryRuntime", .{ self, cfg });
-        if (!cfg.enabled or self.transaction_runtime != null) return;
+        if (!cfg.enabled or self.activeTransactionRuntime() != null) return;
         try self.lockApplyForPortableRuntime();
         defer self.core.unlockApply();
         if (self.transaction_runtime != null) return;
-        try self.initOptionalTransactionRuntime(cfg);
+        try self.createTransactionOwner(cfg);
+        errdefer {
+            self.transaction_owner.deinit(self.runtime_alloc);
+            self.transaction_recovery_identity_context = null;
+            self.transaction_recovery_local_context = null;
+        }
+        const runtime = self.transaction_owner.runtime.?;
         if (self.local_execution.optional_runtime_workers_enabled) {
-            const runtime = self.transaction_runtime.?;
             try self.prepareTransactionRecoveryOwner();
             try runtime.start();
         }
+        // Ordered apply holds an owner lease but sends its notification
+        // after releasing the writer. Publish only a fully initialized
+        // runtime so failed registration can be retried by a later ensure.
+        @atomicStore(?*transaction_runtime_mod.Runtime, &self.transaction_runtime, runtime, .release);
     }
 
     pub const hasConfiguredResolvers = local_mutation.hasConfiguredResolvers;
@@ -7695,8 +7714,8 @@ pub const DB = struct {
             self.clearGraphReplacementManager();
             self.artifact_producer_scheduler.deinit(self.alloc);
             traceClose(close_id, "transaction_stop");
+            @atomicStore(?*transaction_runtime_mod.Runtime, &self.transaction_runtime, null, .release);
             self.transaction_owner.deinitRuntime(self.runtime_alloc);
-            self.transaction_runtime = null;
             traceClose(close_id, "publication_stop");
             traceClose(close_id, "transaction_stopped");
             self.local_execution.source_publication.stop(self.backend_runtime.io() orelse std.Options.debug_io);
@@ -54161,7 +54180,7 @@ pub const DB = struct {
         runtime_stats.resolution = self.resolutionStageStats();
         runtime_stats.promotion = self.promotionStageStats();
         runtime_stats.ttl_cleanup = if (self.ttl_runtime) |runtime| runtime.stats() else runtime_stats.ttl_cleanup;
-        runtime_stats.transaction_recovery = if (self.transaction_runtime) |runtime| runtime.stats() else runtime_stats.transaction_recovery;
+        runtime_stats.transaction_recovery = if (self.activeTransactionRuntime()) |runtime| runtime.stats() else runtime_stats.transaction_recovery;
         runtime_stats.graph_metric_runtime = self.graphMetricRuntimeStats();
 
         // Runtime-only diagnostics are optional status-plane detail and may run
@@ -54634,7 +54653,7 @@ pub const DB = struct {
                 .resolution = self.resolutionStageStats(),
                 .promotion = self.promotionStageStats(),
                 .ttl_cleanup = if (self.ttl_runtime) |runtime| runtime.stats() else .{},
-                .transaction_recovery = if (self.transaction_runtime) |runtime| runtime.stats() else .{},
+                .transaction_recovery = if (self.activeTransactionRuntime()) |runtime| runtime.stats() else .{},
             };
         }
         var result = self.statsLocked(alloc) catch |err| {
@@ -57373,7 +57392,7 @@ pub const DB = struct {
             .promotion = self.promotionStageStats(),
             .resolver_replay = try self.resolverReplayDiagnosticsLocked(alloc),
             .ttl_cleanup = if (self.ttl_runtime) |runtime| runtime.stats() else .{},
-            .transaction_recovery = if (self.transaction_runtime) |runtime| runtime.stats() else .{},
+            .transaction_recovery = if (self.activeTransactionRuntime()) |runtime| runtime.stats() else .{},
             .text_merge = if (self.text_merge_runtime) |runtime| runtime.statsAssumeApplyLockHeld() else self.core.index_manager.textMergeStatsSnapshot(),
             .graph_metric_runtime = self.graphMetricRuntimeStats(),
             .term_doc_freq_cache_hits = term_doc_freq_cache_hits,
@@ -57631,7 +57650,7 @@ pub const DB = struct {
             .promotion = self.promotionStageStats(),
             .resolver_replay = try self.resolverReplayDiagnosticsLocked(alloc),
             .ttl_cleanup = if (self.ttl_runtime) |runtime| runtime.stats() else .{},
-            .transaction_recovery = if (self.transaction_runtime) |runtime| runtime.stats() else .{},
+            .transaction_recovery = if (self.activeTransactionRuntime()) |runtime| runtime.stats() else .{},
             .text_merge = if (self.text_merge_runtime) |runtime| runtime.statsAssumeApplyLockHeld() else self.core.index_manager.textMergeStats(),
             .graph_metric_runtime = self.graphMetricRuntimeStats(),
             .term_doc_freq_cache_hits = blk: {

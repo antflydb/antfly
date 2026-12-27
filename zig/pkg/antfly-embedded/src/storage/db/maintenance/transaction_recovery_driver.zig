@@ -32,6 +32,85 @@ pub const RunSummary = struct {
     notification_failures: u64 = 0,
     record_failures: u64 = 0,
     next_scan_after: ?transactions_mod.TxnId = null,
+    // The durable scan can request a point recheck after a transient
+    // failure or a lost background delivery. The full cursor still advances.
+    pending_delivery: ?transactions_mod.TxnId = null,
+};
+
+/// A small advisory FIFO, with no heap allocation or request pointers.
+/// Only the worker touches the deadlines. Dropped hints, including those
+/// lost across restart, are always covered by the normal recovery cursor.
+pub const DeliverySchedule = struct {
+    const Id = transactions_mod.TxnId;
+    pub const capacity = 32;
+    pub const quantum = 8;
+    const initial_ms = 250;
+
+    mutex: std.atomic.Mutex = .unlocked,
+    ids: [capacity]Id = undefined,
+    count: usize = 0,
+    // Limit a sweep to the IDs present at its start. A full queue of
+    // unresolved work must still back off between sweeps.
+    remaining: usize = 0,
+    retry_pending: bool = false,
+    point_due: ?u64 = null,
+    scan_due: u64 = 0,
+    retry_ms: u64 = initial_ms,
+
+    /// Only the first arrival needs a wake. Apply never waits behind
+    /// the maintenance worker or takes a reference to its registration.
+    pub fn offer(self: *@This(), id: Id) bool {
+        if (!self.mutex.tryLock()) return false;
+        defer self.mutex.unlock();
+        if (self.count == capacity) return false;
+        for (self.ids[0..self.count]) |prior| if (std.mem.eql(u8, &prior, &id)) return false;
+        self.ids[self.count] = id;
+        self.count += 1;
+        return self.count == 1;
+    }
+
+    pub fn take(self: *@This(), now: u64, dest: []Id) usize {
+        if (!self.mutex.tryLock()) {
+            self.point_due = now +| 1;
+            return 0;
+        }
+        defer self.mutex.unlock();
+        if (self.count == 0) {
+            self.point_due = null;
+            return 0;
+        }
+        if (self.point_due == null) self.point_due = now +| initial_ms;
+        if (self.point_due.? > now) return 0;
+        if (self.remaining == 0) self.remaining = self.count;
+        const n = @min(self.remaining, dest.len);
+        self.remaining -= n;
+        @memcpy(dest[0..n], self.ids[0..n]);
+        self.count -= n;
+        std.mem.copyForwards(Id, self.ids[0..self.count], self.ids[n..][0..self.count]);
+        self.point_due = if (self.remaining > 0) now +| 25 else if (self.count > 0) now +| initial_ms else null;
+        return n;
+    }
+
+    pub fn fromScan(self: *@This(), id: Id, now: u64) void {
+        _ = self.offer(id);
+        if (self.point_due == null) self.point_due = now +| initial_ms;
+    }
+
+    pub fn finish(self: *@This(), now: u64, pending: bool) void {
+        self.retry_pending = self.retry_pending or pending;
+        if (self.remaining > 0) return;
+        if (self.retry_pending) {
+            self.retry_pending = false;
+            self.point_due = now +| self.retry_ms;
+            self.retry_ms = @min(1000, self.retry_ms * 2);
+        } else {
+            self.retry_ms = initial_ms;
+        }
+    }
+
+    pub fn delay(self: *const @This(), now: u64) u64 {
+        return @max(1, @min(self.scan_due, self.point_due orelse std.math.maxInt(u64)) -| now);
+    }
 };
 
 pub const RuntimeStoreHandle = struct {
@@ -107,6 +186,7 @@ pub fn Driver(comptime Policy: type) type {
         }
 
         pub fn beginTeardown(_: *@This()) void {}
+        pub fn notifyDelivery(_: *@This(), _: transactions_mod.TxnId) void {}
 
         pub fn stop(_: *@This()) bool {
             return false;
@@ -153,6 +233,7 @@ pub fn Driver(comptime Policy: type) type {
         future: ?background_runtime_mod.MaintenanceScheduler.Handle = null,
         backend_runtime: ?*background_runtime_mod.BackendRuntime = null,
         scan_after: ?transactions_mod.TxnId = null,
+        delivery_schedule: if (@hasDecl(Policy, "deliver")) DeliverySchedule else void = if (@hasDecl(Policy, "deliver")) .{} else {},
 
         pub fn init(
             alloc: Allocator,
@@ -246,6 +327,7 @@ pub fn Driver(comptime Policy: type) type {
             self.mutex.lockUncancelable(io);
             self.shutdown.store(false, .release);
             self.mutex.unlock(io);
+            if (comptime @hasDecl(Policy, "deliver")) self.delivery_schedule.scan_due = 0;
             self.future = try (try self.backend_runtime.?.maintenanceScheduler()).register(self, workerStep);
         }
 
@@ -290,9 +372,71 @@ pub fn Driver(comptime Policy: type) type {
             const summary = try runRecovery(self, now_ns);
             recordRun(self, now_ns, summary, false);
         }
+        pub fn notifyDelivery(runtime: *Self, id: transactions_mod.TxnId) void {
+            if (isShutdown(runtime)) return;
+            if (comptime @hasDecl(Policy, "deliver")) {
+                if (!runtime.config.timeline_enqueue_only or !runtime.delivery_schedule.offer(id)) return;
+                // Registration is stable while this lock is held. During
+                // pause or stop the next start scans durable decisions.
+                if (!runtime.lifecycle_mutex.tryLock()) return;
+                defer runtime.lifecycle_mutex.unlock();
+                if (runtime.future) |handle| handle.notify();
+            }
+        }
+
+        fn awakeMs(runtime: *Self) u64 {
+            return @intCast(@max(0, @divTrunc(Io.Clock.awake.now(runtime.io.?).nanoseconds, std.time.ns_per_ms)));
+        }
+
+        fn workDelivery(runtime: *Self, now_ns: u64) u64 {
+            const schedule = &runtime.delivery_schedule;
+            const now = runtime.awakeMs();
+            const idle = @max(1, runtime.config.interval_ms);
+            var batch: [DeliverySchedule.quantum]transactions_mod.TxnId = undefined;
+            const limit = @min(batch.len, @max(1, runtime.config.max_records_per_run));
+            const n = schedule.take(now, batch[0..limit]);
+            if (n == 0 and now < schedule.scan_due) return schedule.delay(now);
+            if (!ensureLease(runtime, now_ns)) {
+                for (batch[0..n]) |id| _ = schedule.offer(id);
+                return idle;
+            }
+            if (n != 0) {
+                var pending = false;
+                for (batch[0..n]) |id| {
+                    if (isShutdown(runtime)) break;
+                    const summary = Policy.deliver(runtime.alloc, runtime.store, runtime.config, id, now_ns) catch |err| {
+                        recordRun(runtime, now_ns, .{}, true);
+                        if (err == error.InvalidTimelineDecision) continue;
+                        _ = schedule.offer(id);
+                        pending = true;
+                        continue;
+                    };
+                    recordRun(runtime, now_ns, summary, false);
+                    if (summary.pending_delivery) |active| {
+                        _ = schedule.offer(active);
+                        pending = true;
+                    }
+                }
+                schedule.finish(runtime.awakeMs(), pending);
+            }
+            // An endless stream of hints cannot defer ordinary maintenance,
+            // advance its cursor, or amplify one point into a full scan.
+            if (now >= schedule.scan_due) {
+                if (runRecovery(runtime, now_ns)) |summary| {
+                    recordRun(runtime, now_ns, summary, false);
+                    if (summary.pending_delivery) |id| schedule.fromScan(id, runtime.awakeMs());
+                } else |_| recordRun(runtime, now_ns, .{}, true);
+                schedule.scan_due = runtime.awakeMs() +| idle;
+            }
+            return schedule.delay(runtime.awakeMs());
+        }
+
         fn workerStep(runtime: *Self) ?u64 {
             if (isShutdown(runtime)) return null;
             const now_ns = runtime.config.clock.nowRealtimeNs();
+            if (comptime @hasDecl(Policy, "deliver")) {
+                if (runtime.config.timeline_enqueue_only) return runtime.workDelivery(now_ns);
+            }
             if (ensureLease(runtime, now_ns)) {
                 const summary = runRecovery(runtime, now_ns) catch {
                     recordRun(runtime, now_ns, .{}, true);

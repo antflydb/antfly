@@ -121,7 +121,12 @@ pub const Scheduler = struct {
         done: std.atomic.Value(bool) = .init(false),
         delay_ms: ?u64 = 0,
         due_ms: u64 = 0,
-        notified: bool = false,
+        notified: std.atomic.Value(bool) = .init(false),
+
+        fn signal(self: *Task) void {
+            self.notified.store(true, .release);
+            self.scheduler.changed.set(self.scheduler.io);
+        }
     };
 
     /// Shutdown callers share one physical join. The admission mutex protects
@@ -152,6 +157,11 @@ pub const Scheduler = struct {
 
     pub const Handle = struct {
         task: *Task,
+
+        /// The owner must exclude concurrent cancel/await for this call.
+        pub fn notify(self: Handle) void {
+            self.task.signal();
+        }
 
         pub fn await(self: *Handle, _: Io) void {
             self.finish(false);
@@ -239,8 +249,7 @@ pub const Scheduler = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         for (self.tasks.items) |task| if (task.context == context) {
-            task.notified = true;
-            self.changed.set(self.io);
+            task.signal();
         };
     }
 
@@ -281,7 +290,9 @@ pub const Scheduler = struct {
             while (pass.next(self.tasks.items)) |index| {
                 const task = self.tasks.items[index];
                 if (task.future != null) continue;
-                if (task.notified) task.due_ms = 0;
+                // Consume before dispatch so an overlapping producer can
+                // schedule the next pass. A refused dispatch stays due.
+                if (task.notified.swap(false, .acq_rel)) task.due_ms = 0;
                 const class_index = @backingInt(task.class);
                 // Producer passes may wait for derived publication. Reserved
                 // class capacity prevents every runnable slot being occupied
@@ -297,7 +308,6 @@ pub const Scheduler = struct {
                         wait_ms = @min(wait_ms, 10);
                         continue;
                     };
-                    task.notified = false;
                     self.active += 1;
                     self.dispatches +|= 1;
                     self.active_by_class[class_index] += 1;
@@ -452,6 +462,40 @@ test "maintenance wake during active pass is retained and cancel joins its invoc
     try std.testing.expect(probe.canceled);
     try std.testing.expectEqual(@as(usize, 2), probe.calls);
     scheduler.wake(&probe); // Unregistered identity is a harmless no-op.
+}
+
+test "maintenance registration signal is independent of coordinator and survives a running pass" {
+    const io = std.testing.io;
+    const scheduler = try Scheduler.create(std.testing.allocator, io, 1);
+    defer scheduler.destroy();
+    const Probe = struct {
+        io: Io,
+        calls: usize = 0,
+        active: Io.Event = .unset,
+        resume_pass: Io.Event = .unset,
+        done: Io.Event = .unset,
+        fn step(self: *@This()) ?u64 {
+            self.calls += 1;
+            if (self.calls == 1) {
+                self.active.set(self.io);
+                self.resume_pass.wait(self.io) catch return null;
+            } else self.done.set(self.io);
+            return null;
+        }
+    };
+    var probe = Probe{ .io = io };
+    var handle = try scheduler.register(&probe, Probe.step);
+    errdefer handle.cancel(io);
+    try probe.active.waitTimeout(io, .{ .duration = .{ .raw = Io.Duration.fromSeconds(5), .clock = .awake } });
+    {
+        scheduler.mutex.lockUncancelable(io);
+        defer scheduler.mutex.unlock(io);
+        for (0..100) |_| handle.notify();
+        probe.resume_pass.set(io);
+    }
+    try probe.done.waitTimeout(io, .{ .duration = .{ .raw = Io.Duration.fromSeconds(5), .clock = .awake } });
+    handle.await(io);
+    try std.testing.expectEqual(2, probe.calls);
 }
 
 test "maintenance producer waiters cannot consume derived publication capacity" {

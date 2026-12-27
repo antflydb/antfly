@@ -6514,6 +6514,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             preparation.init(self);
             defer preparation.deinit();
             resolveTransactionIntentsPreparedScopedWithLegacy(self, decision, id, status, version, .write, .none, receipt, null, null, null, &preparation.guard, null, null, null, null, null, &.{}, null) catch |err| return preparation.mapError(err);
+            // Notify only the coordinator range after durable application.
+            // No intent, callback argument or request allocation escapes.
+            const route = decision.route orelse return;
+            if (route.ordinal != 0) return;
+            const slot = S.ownerField(self, "transaction_runtime");
+            if (@atomicLoad(@TypeOf(slot.*), slot, .acquire)) |runtime| runtime.notifyDelivery(id);
         }
 
         pub fn resolveTransactionIntentsInternal(

@@ -4695,6 +4695,57 @@ pub const TxnManager = struct {
         return decision;
     }
 
+    fn recoverySummary(read: anytype, owner: ?RecoveryOwner, txn_id: TxnId, record: TxnRecord) !TxnSummary {
+        const recovery: TimelineRecovery = if (owner) |bound|
+            TimelineRecovery.capture(read, bound, txn_id, record) catch |err| switch (err) {
+                error.InvalidTimelineRecord, error.NotFound => .invalid,
+                else => return err,
+            }
+        else
+            .legacy;
+        return .{
+            .timeline_recovery = recovery,
+            .ordinary_producer = record.ordinary_producer,
+            .legacy_producer = record.legacy_producer,
+            .source_purpose = record.source_purpose,
+            .source_scope = record.source_scope,
+            .txn_id = txn_id,
+            .dag_prepared = record.dag_prepared,
+            .dag_metadata_handoff = record.status == .committed and (record.dag_source_required or record.dag_vote_archived),
+            .status = record.status,
+            .begin_timestamp = record.begin_timestamp,
+            .commit_version = record.commit_version,
+            .created_at = record.created_at,
+            .finalized_at = record.finalized_at,
+            .prepared = record.prepared,
+            .prepared_known = record.prepared_known,
+            .coordinator = record.coordinator,
+            .coordinator_known = record.coordinator_known,
+            .retain_terminal = record.retain_terminal,
+            .external_decision_owner = record.external_decision_owner,
+            .native_pin = record.native_pin,
+            .external_commit_started = record.external_commit_started,
+            .intents_resolved = record.intents_resolved,
+            .intents_resolved_known = record.intents_resolved_known,
+        };
+    }
+
+    /// The hint is only a key. Resolve its storage owner, eligibility and
+    /// record from a single native read, exactly as a durable scan does.
+    pub fn deliverySummary(self: *TxnManager, txn_id: TxnId) !?TxnSummary {
+        var read = try self.store.beginRead();
+        defer read.abort();
+        const owner = try range_visibility.recoveryOwner(&read) orelse return null;
+        const bytes = read.get(&makeRecordKey(txn_id)) catch |err| switch (err) {
+            error.NotFound => return null,
+            else => return err,
+        };
+        const item = try recoverySummary(&read, owner, txn_id, try decodeRecord(bytes));
+        if (item.timeline_recovery == .invalid) return error.InvalidTimelineDecision;
+        if (item.timeline_recovery != .decision) return null;
+        return item;
+    }
+
     pub fn listTransactionsPage(
         self: *TxnManager,
         alloc: Allocator,
@@ -4727,38 +4778,7 @@ pub const TxnManager = struct {
             const record = try decodeRecord(record_entry.value);
             const txn_id = record_entry.key[records_prefix.len..][0..16].*;
             // Copy cursor data before any point lookup on the same read.
-            const recovery: TimelineRecovery = if (owner) |bound|
-                TimelineRecovery.capture(&read, bound, txn_id, record) catch |err| switch (err) {
-                    error.InvalidTimelineRecord, error.NotFound => .invalid,
-                    else => return err,
-                }
-            else
-                .legacy;
-            try items.append(alloc, .{
-                .timeline_recovery = recovery,
-                .ordinary_producer = record.ordinary_producer,
-                .legacy_producer = record.legacy_producer,
-                .source_purpose = record.source_purpose,
-                .source_scope = record.source_scope,
-                .txn_id = txn_id,
-                .dag_prepared = record.dag_prepared,
-                .dag_metadata_handoff = record.status == .committed and (record.dag_source_required or record.dag_vote_archived),
-                .status = record.status,
-                .begin_timestamp = record.begin_timestamp,
-                .commit_version = record.commit_version,
-                .created_at = record.created_at,
-                .finalized_at = record.finalized_at,
-                .prepared = record.prepared,
-                .prepared_known = record.prepared_known,
-                .coordinator = record.coordinator,
-                .coordinator_known = record.coordinator_known,
-                .retain_terminal = record.retain_terminal,
-                .external_decision_owner = record.external_decision_owner,
-                .native_pin = record.native_pin,
-                .external_commit_started = record.external_commit_started,
-                .intents_resolved = record.intents_resolved,
-                .intents_resolved_known = record.intents_resolved_known,
-            });
+            try items.append(alloc, try recoverySummary(&read, owner, txn_id, record));
             last = txn_id;
             entry = try cursor.next();
             if (items.items.len >= limit) break;
