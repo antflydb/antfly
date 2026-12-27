@@ -7039,12 +7039,20 @@ pub fn requiresModelRotationReader(req: BatchRequest) bool {
 }
 
 pub fn requiresCatalogEffectProtocol(req: BatchRequest, floor: u16) bool {
+    if (req.merge_page) |page| if (page.source.artifact_catalog) |catalog| if (catalog.effect_protocol >= floor) return true;
+    return installsCatalogEffectProtocol(req, floor);
+}
+
+/// Probe every applying peer when installing the catalog, including
+/// receiver accept and begin-copy. A merge page can only use the exact
+/// source already committed in its checkpoint. Keep its decoder floor
+/// for journal consumers without repeating network probes per page.
+pub fn installsCatalogEffectProtocol(req: BatchRequest, floor: u16) bool {
     if (req.artifact_catalog) |catalog| if (catalog.binding.effect_protocol >= floor) return true;
     if (req.online_source) |source| if (source == .admit) {
         if (source.admit.artifact_catalog) |catalog| if (catalog.effect_protocol >= floor) return true;
     };
     if (req.merge_checkpoint) |checkpoint| if (checkpoint.page_source) |source| if (source.artifact_catalog) |catalog| if (catalog.effect_protocol >= floor) return true;
-    if (req.merge_page) |page| if (page.source.artifact_catalog) |catalog| if (catalog.effect_protocol >= floor) return true;
     return false;
 }
 

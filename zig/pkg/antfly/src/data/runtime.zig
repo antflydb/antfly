@@ -31074,7 +31074,7 @@ pub const DataServer = struct {
                         if (merge_source.phase == .finalized) return error.MergeSourceFenced;
                     }
                 }
-                if (antfly.db.types.requiresCatalogEffectProtocol(req, protocol.artifact_effect_protocol))
+                if (antfly.db.types.installsCatalogEffectProtocol(req, protocol.artifact_effect_protocol))
                     artifact_roster = try self.requireModelRotationReaders(alloc, group_id, deadline_ns, route.cancellation);
                 const activation_entry = try self.dataRaftProtocolActivationEntry(group_id);
                 protocol_activation_entry = activation_entry;

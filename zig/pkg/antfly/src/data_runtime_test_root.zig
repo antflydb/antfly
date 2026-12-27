@@ -6309,7 +6309,35 @@ test "OCR recovery catalog requires every replica to decode duf11" {
     try std.testing.expectEqual(@as(u16, 105), protocol.batch_multi_literal_protocol_version);
     try std.testing.expectEqual(inventory.model_rotation_protocol, protocol.artifact_effect_protocol);
     request.artifact_catalog.?.binding.effect_protocol = inventory.model_rotation_protocol;
-    try std.testing.expect(@import("antfly_local_sources").storage_db_types.requiresCatalogEffectProtocol(request, protocol.artifact_effect_protocol));
+    const types = sources.storage_db_types;
+    try std.testing.expect(types.installsCatalogEffectProtocol(request, protocol.artifact_effect_protocol));
+    const copy: types.BatchRequest = .{ .merge_checkpoint = .{
+        .kind = .begin_copy,
+        .transition_id = 7,
+        .donor_group_id = 2,
+        .receiver_group_id = 4,
+        .receiver_base_start = "m",
+        .receiver_base_end = "z",
+        .merged_start = "a",
+        .merged_end = "z",
+        .page_source = .{
+            .namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 },
+            .pin_digest = @splat(1),
+            .applied_index = 9,
+            .retention = .{ .epoch = 1, .after_sequence = 1 },
+            .artifact_catalog = request.artifact_catalog.?.binding,
+        },
+    } };
+    try std.testing.expect(types.installsCatalogEffectProtocol(copy, protocol.artifact_effect_protocol));
+    const page: types.BatchRequest = .{ .merge_page = .{
+        .source = copy.merge_checkpoint.?.page_source.?,
+        .sequence = 1,
+        .phase = .rows,
+        .exhausted = false,
+        .digest = @splat(0),
+    } };
+    try std.testing.expect(!types.installsCatalogEffectProtocol(page, protocol.artifact_effect_protocol));
+    try std.testing.expect(types.requiresModelRotationReader(page));
     request.artifact_catalog.?.binding.effect_protocol = inventory.multi_literal_protocol;
     try std.testing.expectEqual(@as(u16, 106), protocol.batch_context_artifact_output_binding_protocol_version);
     // Combined requests must retain the higher authorization floor.

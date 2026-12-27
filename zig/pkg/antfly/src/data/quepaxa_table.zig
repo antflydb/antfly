@@ -2685,7 +2685,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             clock.cancellation = fence.admission_cancellation;
             const quorum = ConsensusWait{ .io = self.peer.io, .clock = clock, .cancellation = cancellation };
 
-            if (types.requiresCatalogEffectProtocol(req, protocol.artifact_effect_protocol)) {
+            if (types.installsCatalogEffectProtocol(req, protocol.artifact_effect_protocol)) {
                 try quorum.run(.admission, Peer.requireAllCapabilities, .{ self.peer, model_rotation_capability });
             }
 
