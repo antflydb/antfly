@@ -63,8 +63,11 @@ const Complete = struct {
 // The frame can contain many regions. Validate each as it arrives and
 // reject any evidence of substitution without materializing a second tree.
 const LeafRegions = struct {
+    model: ?[]const u8 = null,
+
     pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const Region = struct {
+            model: ?[]const u8 = null,
             status: Complete = .{},
             origin: []const u8 = "transcription",
             findings: [0][]const u8 = .{},
@@ -79,20 +82,31 @@ const LeafRegions = struct {
             children: [0]struct {} = .{},
         };
         if (try source.next() != .array_begin) return error.UnexpectedToken;
+        var leaves: LeafRegions = .{};
         while (try source.peekNextTokenType() != .array_end) {
             const item = try std.json.innerParse(Region, a, source, options);
             if (!std.mem.eql(u8, item.origin, "transcription") or item.validated or item.warning != null or item.extraction_warning != null or
                 item.base_reader_attribution != null or item.reader_attribution != null) return error.UnexpectedToken;
+            // A region can echo a bare name or a pin. Retain the most
+            // specific echo for the final comparison with the request.
+            if (item.model) |model| {
+                if (leaves.model) |prior| {
+                    if (readers.imageModelMatches(prior, model)) continue;
+                    if (!readers.imageModelMatches(model, prior)) return error.UnexpectedToken;
+                }
+                leaves.model = model;
+            }
         }
         _ = try source.next();
-        return .{};
+        return leaves;
     }
 };
 
 // The image adapter can return standalone regions without document_json.
 // Validate the borrowed outer values even when a second, serialized frame
 // exists. Neither representation can override a weak or composite read.
-fn credibleLeaf(value: std.json.ObjectMap) bool {
+fn credibleLeaf(value: std.json.ObjectMap, reference: []const u8) bool {
+    if (value.get("model")) |v| if (v != .null and (v != .string or !readers.imageModelMatches(reference, v.string))) return false;
     for ([_][]const u8{ "completion", "status" }) |name| {
         if (value.get(name)) |v| if (v != .string or !std.mem.eql(u8, v.string, "complete")) return false;
     }
@@ -117,11 +131,10 @@ fn credibleLeaf(value: std.json.ObjectMap) bool {
 // invocation may have no document metadata. If present, that metadata must
 // agree and must not attribute any range to a different or unknown reader.
 pub fn completeRead(a: std.mem.Allocator, result: std.json.ObjectMap, reference: []const u8, text: []const u8) !bool {
-    if (!result.contains("completion") or !credibleLeaf(result)) return false;
-    if (result.get("model")) |v| if (v != .null and (v != .string or !readers.imageModelMatches(reference, v.string))) return false;
+    if (!result.contains("completion") or !credibleLeaf(result, reference)) return false;
     if (result.get("regions")) |regions| {
         if (regions != .array) return false;
-        for (regions.array.items) |region| if (region != .object or !credibleLeaf(region.object)) return false;
+        for (regions.array.items) |region| if (region != .object or !credibleLeaf(region.object, reference)) return false;
     }
     const raw = result.get("document_json") orelse return true;
     if (raw == .null) return true;
@@ -156,6 +169,7 @@ pub fn completeRead(a: std.mem.Allocator, result: std.json.ObjectMap, reference:
     if (frame.warning != null or frame.extraction_warning != null or frame.validated or !std.mem.eql(u8, frame.text, text) or frame.base_reader_attribution != null) return false;
     if (frame.response_model_mismatch or !std.mem.eql(u8, frame.origin, "transcription")) return false;
     if (frame.model) |alias| if (!readers.imageModelMatches(reference, alias)) return false;
+    if (frame.regions.model) |alias| if (!readers.imageModelMatches(reference, alias)) return false;
     const reader = frame.reader_attribution orelse return true;
     const name = if (std.mem.startsWith(u8, reference, "hf:")) reference[3..] else reference;
     const split = std.mem.lastIndexOfScalar(u8, name, '@') orelse return false;
@@ -335,7 +349,9 @@ test "content aware OCR refuses weak and composite standalone regions with or wi
     const a = std.testing.allocator;
     const model = "org/reader@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const cases = [_][]const u8{
-        "{\"confidence\":0.70,\"children\":[]}",
+        "{\"confidence\":0.70,\"children\":[],\"model\":\"hf:org/reader\"}",
+        "{\"model\":\"org/other\"}",
+        "{\"model\":\"org/reader@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}",
         "{\"origin\":\"derived\"}",
         "{\"findings\":[\"not_a_transcription\"]}",
         "{\"confidence\":0.699}",
@@ -371,6 +387,10 @@ test "content aware OCR checks confidence inside the serialized reader document 
     for ([_]Case{
         .{ .suffix = "\"confidence\":0.7,\"regions\":[{\"confidence\":1},{\"confidence\":null}]}", .ok = true },
         .{ .suffix = "\"confidence\":null}", .ok = true },
+        .{ .suffix = "\"regions\":[{\"model\":\"org/reader\"},{\"model\":\"hf:" ++ model ++ "\"}]}", .ok = true },
+        .{ .suffix = "\"regions\":[{\"model\":\"org/other\"}]}" },
+        .{ .suffix = "\"regions\":[{\"model\":\"org/reader\"},{\"model\":\"org/reader@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}]}" },
+        .{ .suffix = "\"regions\":[{\"model\":\"org/other\"},{\"model\":\"" ++ model ++ "\"}]}" },
         .{ .suffix = "\"confidence\":0.69}" },
         .{ .suffix = "\"confidence\":\"0.9\"}" },
         .{ .suffix = "\"confidence\":1.01}" },
