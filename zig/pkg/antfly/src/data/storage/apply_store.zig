@@ -395,23 +395,36 @@ pub const ApplyStore = struct {
         if (!cfg.read_only and cfg.create_if_missing) try fs_paths.createDirPathPortable(io, root_dir);
         const path = try std.fmt.allocPrint(alloc, "{s}/data-apply-store", .{root_dir});
         errdefer alloc.free(path);
-        if (!cfg.read_only and cfg.create_if_missing) try fs_paths.createDirPathPortable(io, path);
         const groups_root = try std.fmt.allocPrint(alloc, "{s}/data-apply-groups", .{root_dir});
         errdefer alloc.free(groups_root);
         if (!cfg.read_only and cfg.create_if_missing) try fs_paths.createDirPathPortable(io, groups_root);
 
         const managed = if (cfg.managed_keys) |keys| try keys.directory(alloc, null) else null;
         errdefer if (managed) |key| alloc.free(key.owner);
-        // An existing set of groups must retain its original sentinel. In
-        // particular, a missing sentinel envelope does not enroll a new key
-        // over historical plaintext groups or an incompletely restored root.
+        // Existing groups require the original sentinel even if the local
+        // ring was omitted during a restart. Otherwise an incomplete restore
+        // can create a plaintext owner and discard the pending snapshot spool
+        // before any protected group is opened. A plaintext donor with its
+        // existing sentinel can still transfer to a newly enrolled voter.
         const create_root = create: {
-            if (cfg.read_only or !cfg.create_if_missing) break :create false;
-            if (managed == null) break :create true;
-            const groups = try std.Io.Dir.cwd().openDir(io, groups_root, .{ .iterate = true });
-            defer groups.close(io);
-            var entries = groups.iterate();
-            break :create try entries.next(io) == null;
+            if (cfg.read_only) break :create false;
+            if (cfg.create_if_missing) {
+                const groups = try std.Io.Dir.cwd().openDir(io, groups_root, .{ .iterate = true, .follow_symlinks = false });
+                defer groups.close(io);
+                var entries = groups.iterate();
+                if (try entries.next(io) == null) {
+                    try fs_paths.createDirPathPortable(io, path);
+                    break :create true;
+                }
+            }
+            const sentinel = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false });
+            defer sentinel.close(io);
+            var files = sentinel.iterate();
+            if (try files.next(io) == null) {
+                if (managed != null) return error.LsmDirectoryKeyMissing;
+                return error.InvalidManagedApplyIdentity;
+            }
+            break :create false;
         };
         var backend = try lsm_backend.BackendHandle.open(alloc, path, .{
             .directory_key = managed,
@@ -4139,6 +4152,78 @@ test "data raft apply store migrates a plaintext projection with encrypted snaps
     try std.testing.expectEqualStrings(marker, rows[0].value);
     try std.testing.expect(sender.batchShard(group).stores.get(group).?.backend.backend.options.wal_protection == null);
     try std.testing.expect(recipient.batchShard(group).stores.get(group).?.backend.backend.options.wal_protection != null);
+}
+
+test "data raft apply store persists batches across reopen with rotating voter keys and requires its sentinel" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const cfg: ApplyStoreConfig = .{ .root_dir = root, .io = io };
+    try tmp.dir.writeFile(io, .{ .sub_path = "old.json", .data =
+        \\{"active":"old","keys":[{"id":"old","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "rolling.json", .data =
+        \\{"active":"new","keys":[{"id":"old","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},{"id":"new","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    const old = try tmp.dir.realPathFileAlloc(io, "old.json", a);
+    defer a.free(old);
+    const rolling = try tmp.dir.realPathFileAlloc(io, "rolling.json", a);
+    defer a.free(rolling);
+    const transfer: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotKeyring = .{ .scope = @splat(0x71), .keyring_path = rolling };
+    const batch = try replication_apply.encodeCommittedEntries(a, &.{.{
+        .term = 3,
+        .index = 14,
+        .entry_type = .normal,
+        .data = @constCast("put:row=projection"),
+    }});
+    defer a.free(batch);
+    {
+        var store = try ApplyStore.initNodeWithSnapshot(a, cfg, old, transfer);
+        defer store.deinit();
+        try store.snapshotBuilder().applyBatch(.{ .group_id = 31, .commit_index = 14, .entries_bytes = batch });
+    }
+
+    // Model an interrupted restore before the root sentinel was copied.
+    try tmp.dir.rename("data-apply-store", tmp.dir, "saved-sentinel", io);
+    try tmp.dir.writeFile(io, .{ .sub_path = "snapshot-spool/pending", .data = "pending" });
+    try std.testing.expectError(error.FileNotFound, ApplyStore.init(a, cfg));
+    try std.testing.expectError(error.FileNotFound, ApplyStore.initNodeWithSnapshot(a, cfg, null, transfer));
+    try std.testing.expectError(error.FileNotFound, ApplyStore.initNodeWithSnapshot(a, cfg, rolling, transfer));
+    try tmp.dir.createDir(io, "data-apply-store", .default_dir);
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, ApplyStore.initNodeWithSnapshot(a, cfg, null, transfer));
+    try std.testing.expectError(error.LsmDirectoryKeyMissing, ApplyStore.initNodeWithSnapshot(a, cfg, rolling, transfer));
+    var recover = cfg;
+    recover.create_if_missing = false;
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, ApplyStore.initNodeWithSnapshot(a, recover, null, transfer));
+    try tmp.dir.deleteDir(io, "data-apply-store");
+    const pending = try tmp.dir.readFileAlloc(io, "snapshot-spool/pending", a, .limited(32));
+    defer a.free(pending);
+    try std.testing.expectEqualStrings("pending", pending);
+    try tmp.dir.rename("saved-sentinel", tmp.dir, "data-apply-store", io);
+
+    // A newly assigned group inherits the replacement key. Existing groups
+    // and the sentinel must still authenticate with the predecessor.
+    {
+        var store = try ApplyStore.initNodeWithSnapshot(a, cfg, rolling, transfer);
+        defer store.deinit();
+        try std.testing.expectEqual(@as(u64, 14), (try store.latestBatch(31)).?.commit_index);
+        try store.snapshotBuilder().applyBatch(.{ .group_id = 95, .commit_index = 14, .entries_bytes = batch });
+    }
+    {
+        var store = try ApplyStore.initNodeWithSnapshot(a, cfg, old, transfer);
+        defer store.deinit();
+        try std.testing.expectEqual(@as(u64, 14), (try store.latestBatch(31)).?.commit_index);
+        try std.testing.expectError(error.Unavailable, store.latestBatch(95));
+    }
+    var store = try ApplyStore.initNodeWithSnapshot(a, cfg, rolling, transfer);
+    defer store.deinit();
+    for ([_]u64{ 31, 95 }) |group| {
+        try std.testing.expectEqual(@as(u64, 14), (try store.latestBatch(group)).?.commit_index);
+        try std.testing.expect(store.batchShard(group).stores.get(group).?.backend.backend.options.wal_protection != null);
+    }
 }
 
 test "data raft apply store managed snapshot seals spool and logical export for an independent recipient" {
