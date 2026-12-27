@@ -26,7 +26,12 @@ const publication = @import("artifact_publication.zig");
 const keys = @import("../internal_keys.zig");
 const Digest = publication.Digest;
 
-pub const Entry = struct { name: []const u8, value: []const u8 };
+pub const Entry = struct {
+    name: []const u8,
+    value: []const u8,
+    // Check a retained entry as part of its normal encoding pass.
+    expected_digest: ?Digest = null,
+};
 const max_name_bytes = 1024 * 1024;
 
 /// Typed directory names cannot alias roots, navigation blocks, or unit IDs
@@ -98,15 +103,39 @@ pub const UnitReader = struct {
     scope: ?Scope = null,
     scratch: std.heap.ArenaAllocator,
 
-    pub fn open(alloc: std.mem.Allocator, txn: *Txn, doc: []const u8, producer: []const u8) !UnitReader {
-        const a = @import("antfly_platform").allocator.reclaimingScratch(alloc);
-        const directory = try scopes.extractionKeyAlloc(a, doc, producer);
-        defer a.free(directory);
+    /// Read physical metadata or use a caller-authenticated staged plan.
+    /// Select a producer before reading logical units by name.
+    pub fn init(alloc: std.mem.Allocator, txn: *Txn) UnitReader {
         return .{
             .txn = txn,
-            .selected = try View(Txn).open(a, txn, directory),
-            .scratch = std.heap.ArenaAllocator.init(a),
+            .selected = null,
+            .scratch = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(alloc)),
         };
+    }
+
+    pub fn open(alloc: std.mem.Allocator, txn: *Txn, doc: []const u8, producer: []const u8) !UnitReader {
+        var reader = init(alloc, txn);
+        errdefer reader.deinit();
+        try reader.select(doc, producer);
+        return reader;
+    }
+
+    /// Switch consecutive producer groups without reopening the snapshot
+    /// or its page scratch. The previous page cannot outlive this call.
+    pub fn select(self: *UnitReader, doc: []const u8, producer: []const u8) !void {
+        const a = self.scratch.child_allocator;
+        const directory = try scopes.extractionKeyAlloc(a, doc, producer);
+        defer a.free(directory);
+        const next = try View(Txn).open(a, self.txn, directory);
+        if (self.selected) |*view| view.deinit();
+        self.selected = next;
+    }
+
+    /// Navigation metadata remains physical. Release its bytes before
+    /// the next metadata lookup or payload, including on pinned graphs.
+    pub fn metadata(self: *UnitReader, key: []const u8) !?[]const u8 {
+        const page = try self.nextPage();
+        return page.scope.get(key) catch |err| if (err == error.NotFound) return null else return err;
     }
 
     pub fn deinit(self: *UnitReader) void {
@@ -175,17 +204,68 @@ pub const Position = struct {
 
 /// The logical name participates in the output digest, not just its lookup
 /// index. Reordering or renaming identical values changes the generation.
-pub fn encodeEntry(alloc: std.mem.Allocator, entry: Entry) ![]u8 {
+fn entryHeader(entry: Entry) ![16]u8 {
     if (entry.name.len == 0 or entry.name.len > max_name_bytes or entry.value.len > publication.max_payload_bytes or entry.name.len +| entry.value.len +| 48 > publication.max_payload_bytes) return error.InvalidBatchRequest;
-    const raw = try alloc.alloc(u8, 48 + entry.name.len + entry.value.len);
+    var raw: [16]u8 = undefined;
     @memcpy(raw[0..4], "AER1");
     std.mem.writeInt(u32, raw[4..8], @intCast(entry.name.len), .little);
     std.mem.writeInt(u64, raw[8..16], entry.value.len, .little);
+    return raw;
+}
+
+/// Verify bytes against a staged ordinal without copying the whole body.
+pub fn entryDigest(entry: Entry) !Digest {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update(&try entryHeader(entry));
+    hash.update(entry.name);
+    hash.update(entry.value);
+    return hash.finalResult();
+}
+
+pub fn encodeEntry(alloc: std.mem.Allocator, entry: Entry) ![]u8 {
+    const header = try entryHeader(entry);
+    const raw = try alloc.alloc(u8, 48 + entry.name.len + entry.value.len);
+    errdefer alloc.free(raw);
+    @memcpy(raw[0..16], &header);
     @memcpy(raw[16 .. 16 + entry.name.len], entry.name);
     @memcpy(raw[16 + entry.name.len .. raw.len - 32], entry.value);
     std.crypto.hash.sha2.Sha256.hash(raw[0 .. raw.len - 32], raw[raw.len - 32 ..][0..32], .{});
+    if (entry.expected_digest) |digest| if (!std.mem.eql(u8, &digest, raw[raw.len - 32 ..])) return error.EnrichmentSourceChanged;
     return raw;
 }
+
+/// A full seed is already replicated. Transfer only the identity of
+/// each retained unit when building an immutable directory from it.
+/// This binary prefix cannot be a JSON unit. Only ordered protocol 30
+/// may emit or resolve it. The digest covers both the unit ID and body.
+pub const RetainedUnit = struct {
+    const prefix = "\x00UR1";
+    const physical_prefix = "\x00UP1";
+    pub const Bytes = [40]u8;
+
+    pub fn encode(encoded_entry: []const u8, physical: bool) Bytes {
+        var ref: Bytes = undefined;
+        @memcpy(ref[0..4], if (physical) physical_prefix else prefix);
+        std.mem.writeInt(u32, ref[4..8], @intCast(encoded_entry.len), .little);
+        @memcpy(ref[8..], encoded_entry[encoded_entry.len - 32 ..]);
+        return ref;
+    }
+
+    pub fn fromPhysical(raw: []const u8) bool {
+        return raw.len == @sizeOf(Bytes) and std.mem.startsWith(u8, raw, physical_prefix);
+    }
+
+    pub fn size(raw: []const u8) ?u32 {
+        if (raw.len != @sizeOf(Bytes) or !(std.mem.startsWith(u8, raw, prefix) or fromPhysical(raw))) return null;
+        return std.mem.readInt(u32, raw[4..8], .little);
+    }
+
+    pub fn resolve(raw: []const u8, name: []const u8, value: []const u8) !Entry {
+        const len = size(raw) orelse return error.InvalidBatchRequest;
+        if (len != 48 +| name.len +| value.len) return error.EnrichmentSourceChanged;
+        return .{ .name = name, .value = value, .expected_digest = raw[8..40].* };
+    }
+};
 
 pub fn decodeEntry(raw: []const u8) !Entry {
     if (raw.len < 48 or raw.len > publication.max_payload_bytes or !std.mem.eql(u8, raw[0..4], "AER1")) return error.ArtifactCatalogCorrupt;
@@ -298,11 +378,11 @@ pub const Plan = struct {
         return descriptor;
     }
 
-    pub fn unitAt(self: *const Plan, alloc: std.mem.Allocator, txn: anytype, ordinal: u32) !Entry {
+    pub fn unitAt(self: *const Plan, alloc: std.mem.Allocator, txn: anytype, ordinal: u32) !struct { name: []const u8, value: []const u8, digest: Digest } {
         const descriptor = try self.unitDescriptorAt(alloc, txn, ordinal);
         const view: View(@TypeOf(txn.*)) = .{ .txn = txn, .plan = self.* };
         const value = try view.readEntry(alloc, descriptor);
-        return .{ .name = descriptor.name[1..], .value = value };
+        return .{ .name = descriptor.name[1..], .value = value, .digest = descriptor.digest };
     }
 
     pub fn publish(self: *const Plan, txn: anytype, expected_head: ?Digest, guard: anytype) !bool {
@@ -420,6 +500,13 @@ pub fn View(comptime Txn: type) type {
             if (!std.mem.eql(u8, found.name, name) or found.ordinal >= self.plan.core.spec.output.count) return error.ArtifactCatalogCorrupt;
             return found;
         }
+        /// A seed written by a pre-30 replica could supersede the
+        /// public root without retiring its old generation pointer.
+        /// Distinguish that case from a broken immutable directory.
+        pub fn matchesRoot(self: *const @This(), alloc: std.mem.Allocator, expected: []const u8) !bool {
+            const root = (try self.get(alloc, "root")) orelse return error.ArtifactCatalogCorrupt;
+            return std.mem.eql(u8, root, expected);
+        }
         /// Membership discovery never materializes a unit body. Accepted
         /// publication of the complete directory is a separate requirement.
         pub fn contains(self: *const @This(), alloc: std.mem.Allocator, name: []const u8) !bool {
@@ -509,25 +596,82 @@ pub fn unitKeysAlloc(alloc: std.mem.Allocator, txn: anytype, document: []const u
                 return err;
             };
         }
-    } else {
-        const prefix = try keys.artifactNamedPrefixAlloc(alloc, document, "asset", producer);
-        defer alloc.free(prefix);
-        var cursor = try txn.openPhysicalCursorAdapter();
-        defer cursor.close();
-        cursor.setKeysOnly();
-        var row = try cursor.seekAtOrAfter(prefix);
-        while (row) |entry| : (row = try cursor.next()) {
-            if (!std.mem.startsWith(u8, entry.key, prefix)) break;
-            if (!keys.isDocumentUnitArtifactRecordKey(entry.key)) continue;
-            const key = try alloc.dupe(u8, entry.key);
-            result.append(alloc, key) catch |err| {
-                alloc.free(key);
-                return err;
-            };
-        }
+    } else return physicalUnitKeysAlloc(alloc, txn, document, producer);
+    return result.toOwnedSlice(alloc);
+}
+
+pub fn physicalUnitKeysAlloc(alloc: std.mem.Allocator, txn: anytype, document: []const u8, producer: []const u8) ![]const []const u8 {
+    var result: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (result.items) |key| alloc.free(key);
+        result.deinit(alloc);
+    }
+    const prefix = try keys.artifactNamedPrefixAlloc(alloc, document, "asset", producer);
+    defer alloc.free(prefix);
+    var cursor = try txn.openPhysicalCursorAdapter();
+    defer cursor.close();
+    cursor.setKeysOnly();
+    var row = try cursor.seekAtOrAfter(prefix);
+    while (row) |entry| : (row = try cursor.next()) {
+        if (!std.mem.startsWith(u8, entry.key, prefix)) break;
+        if (!keys.isDocumentUnitArtifactRecordKey(entry.key)) continue;
+        const key = try alloc.dupe(u8, entry.key);
+        result.append(alloc, key) catch |err| {
+            alloc.free(key);
+            return err;
+        };
     }
     return result.toOwnedSlice(alloc);
 }
+
+/// The document cleanup scan already passes each selected head before
+/// its ordinal directory. Follow just those prefixes, ignoring staged and
+/// retired generations. No additional snapshots, seeks or body reads.
+pub const DeletedUnits = struct {
+    const Directory = struct {
+        producer: []const u8,
+        id: Digest,
+        count: u32,
+        next: u32 = 0,
+    };
+    directories: std.StringHashMapUnmanaged(Directory) = .empty,
+    arena: std.heap.ArenaAllocator,
+
+    pub fn init(a: std.mem.Allocator) DeletedUnits {
+        return .{ .arena = .init(a) };
+    }
+
+    pub fn deinit(self: *DeletedUnits) void {
+        self.arena.deinit();
+    }
+
+    pub fn observe(self: *DeletedUnits, alloc: std.mem.Allocator, doc: []const u8, kind: usize, key: []const u8, value: []const u8) !?[]u8 {
+        if (key.len <= kind) return null;
+        if (key[kind] == keys.extraction_generation_head_kind and scopes.isHead(key)) {
+            const a = self.arena.allocator();
+            const spec = try generations.Spec.decode(value);
+            const producer = try keys.decodeBodyAlloc(a, key[kind + 1 .. key.len - 2]);
+            const scope = try scopes.extractionKeyAlloc(a, doc, producer);
+            var plan = try Plan.init(a, scope, spec);
+            defer plan.deinit();
+            try self.directories.put(a, try a.dupe(u8, plan.ordinals), .{ .producer = producer, .id = spec.id(), .count = spec.output.count });
+            return null;
+        }
+        if (key[kind] != keys.extraction_generation_ordinal_kind or key.len < 4) return null;
+        const directory = self.directories.getPtr(key[0 .. key.len - 4]) orelse return null;
+        const entry = try Descriptor.decode(value, directory.id);
+        if (entry.ordinal != directory.next or entry.ordinal >= directory.count or entry.ordinal != std.mem.readInt(u32, key[key.len - 4 ..][0..4], .big)) return error.ArtifactCatalogCorrupt;
+        directory.next += 1;
+        if (entry.ordinal == 0) return null;
+        if (entry.name.len < 2 or entry.name[0] != 1) return error.ArtifactCatalogCorrupt;
+        return try keys.documentUnitArtifactKeyAlloc(alloc, doc, directory.producer, entry.name[1..]);
+    }
+
+    pub fn finish(self: *DeletedUnits) !void {
+        var iter = self.directories.valueIterator();
+        while (iter.next()) |dir| if (dir.next != dir.count) return error.ArtifactCatalogCorrupt;
+    }
+};
 
 pub const PreparedRetirement = struct {
     core: generations.PreparedRetirement,
@@ -685,6 +829,37 @@ test "ordered artifact inventory named extraction directory resumes lookup enume
         _ = try plan.publish(&txn, null, Guard{});
         try txn.commit();
     }
+    // Split after one retained payload, not one visited key. The first
+    // position is retired, the next comes from the selected directory,
+    // and the last from another producer's legacy physical row.
+    const ReplayCheck = struct {
+        fn run(a: std.mem.Allocator, owner: *db_mod.DB, stale: []const u8, selected: []const u8, other: []const u8) !void {
+            const derived = @import("derived/derived_types.zig");
+            const versions = @import("derived/text_replay_versions.zig").TextReplayVersions;
+            const collectors = @import("document_collectors.zig");
+            const targets = [_]derived.DerivedTargetRef{.{ .kind = .full_text, .index_name = "pages" }};
+            var docs: [3]derived.DerivedDocument = undefined;
+            for (&docs, [_][]const u8{ stale, selected, other }, 0..) |*doc, key, i| {
+                doc.* = .{ .key = key, .targets = &targets, .sequence = 41 };
+                doc.setTextPosition(@intCast(i + 6));
+            }
+            var offset: usize = 0;
+            for ([_][]const u8{ "first payload", "unselected producer row" }, 0..) |expected, i| {
+                var page = try collectors.collectTextDocumentWritesForIndex(a, owner.core.store, owner.core.index_manager, docs[offset..], "pages", true, .{ .start = "", .end = "" }, .{ .unit_page_bytes = 1 });
+                defer page.deinit();
+                try std.testing.expectEqual(@as(usize, 2) - i, page.consumed);
+                try std.testing.expectEqual(0, page.missing_required);
+                try std.testing.expectEqual(1, page.docs.items.len);
+                try std.testing.expectEqualStrings(expected, page.docs.items[0].value);
+                var source = try versions.init(a, .{ .sequence = 47, .documents = docs[offset..][0..page.consumed] }, page.docs.items, null);
+                defer source.deinit();
+                try std.testing.expectEqual(try @import("../persistent.zig").DocVersion.of(41, 7 + i), page.docs.items[0].doc_version.?);
+                offset += page.consumed;
+            }
+            try std.testing.expectEqual(docs.len, offset);
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(alloc, ReplayCheck.run, .{ &db, stale_key, unit_key, other_key });
     var pinned = try db.core.store.beginReadTxn();
     defer pinned.abort();
     const Selected = View(@import("../docstore.zig").DocStore.Txn);

@@ -874,6 +874,12 @@ def test_pdf_transcript_edit_republishes_without_reader(
     version = source.headers["X-Antfly-Version"]
     journal = table + "_journal"
     stateful_api.create_table(journal)
+    if stateful_api.uses_stateful_raft:
+        # The negative transaction must reach validation on both shards.
+        # Observe the journal's read quorum before the first commit attempt.
+        read_committed_document(
+            stateful_api, f"/tables/{journal}/documents/invalid", 404
+        )
     edit = {
         "pdf_sha256": sha256(pdf).hexdigest(),
         "text_sha256": sha256(old["text"].encode()).hexdigest(),
@@ -1035,23 +1041,32 @@ def test_pdf_transcript_edit_republishes_without_reader(
     after = stateful_api._request("GET", source_path)
     assert after.headers["X-Antfly-Version"] == version
 
-    def searchable():
+    search_term = "reviewedlabel" if disposition in (None, "corrected") else "AB1234567"
+
+    def searchable(index="primary_text", term=search_term):
         response = stateful_api.post(
             f"/tables/{table}/query",
             {
-                "full_text_index": "primary_text",
+                "full_text_index": index,
                 "full_text_search": {
                     "field": "text",
-                    "match": "reviewedlabel"
-                    if disposition in (None, "corrected")
-                    else "AB1234567",
+                    "match": term,
                 },
+                "fields": ["text", "provenance.method", "_artifact_repair_transition"],
                 "limit": 2,
             },
         )
-        return bool(response["responses"][0]["hits"]["hits"])
+        hits = response["responses"][0]["hits"]["hits"]
+        for hit in hits:
+            # Neither the projection nor its hydrated unit ancestor should
+            # carry the private stamp used to resume a local partial write.
+            assert "_artifact_repair_transition" not in hit["_source"]
+            unit = hit["hierarchy"]["ancestors"]["unit"]
+            assert "_artifact_repair_transition" not in unit.get("document", {})
+        return bool(hits)
 
-    assert wait_until(searchable, timeout_s=30)
+    consumers = ("primary_text", "other_text")
+    assert wait_until(lambda: all(map(searchable, consumers)), timeout_s=30)
     if disposition:
         if disposition != "corrected":
             return
@@ -1174,6 +1189,20 @@ def test_pdf_transcript_edit_republishes_without_reader(
         stateful_api._request("GET", source_path).headers["X-Antfly-Version"] == version
     )
     assert server.stats()["png_requests"] == reads
+    if corroborate:
+        assert wait_until(
+            lambda: all(searchable(name, "second" + winner) for name in consumers),
+            timeout_s=30,
+        )
+        # A selected directory can outlive the public root. Even a query
+        # which hides missing parents must retire both physical postings.
+        stateful_api.batch_write(table, deletes=["pdf"], sync_level="write")
+
+        def retired(name):
+            status = stateful_api.get_index(table, name)["status"]
+            return status["doc_count"] == 0 and not searchable(name)
+
+        assert wait_until(lambda: all(map(retired, consumers)), timeout_s=30)
 
 
 @pytest.mark.parametrize(
@@ -2332,7 +2361,17 @@ def test_generator_rotation_seed_keep_uses_ordered_inputs(
 
 @pytest.mark.parametrize(
     "mode",
-    ["repair", "different", "partial", "transcript", "full", "full_all", "plain_all"],
+    [
+        "repair",
+        "different",
+        "partial",
+        "transcript",
+        "full",
+        "full_all",
+        "plain_all",
+        "replace_all",
+        "replace_partial",
+    ],
 )
 def test_pdf_seed_rotation_check(stateful_api, pdf_ocr_e2e_server, mode):
     api, server = stateful_api, pdf_ocr_e2e_server
@@ -2362,7 +2401,8 @@ def test_pdf_seed_rotation_check(stateful_api, pdf_ocr_e2e_server, mode):
             recovery_render={"dpi": 120, "max_dimension": 2048},
         )
     api.put(path + "/enrichment", artifact)
-    pdf = _region_window_pdf(2 if mode == "partial" else 1, footer="AB12345678")
+    partial = mode in ("partial", "replace_partial")
+    pdf = _region_window_pdf(2 if partial else 1, footer="AB12345678")
     row = {
         "filename": "page.pdf",
         "mime_type": "application/pdf",
@@ -2371,21 +2411,18 @@ def test_pdf_seed_rotation_check(stateful_api, pdf_ocr_e2e_server, mode):
     }
     if mode == "plain_all":
         row["_artifacts"] = {DOCUMENT_UNITS_ARTIFACT: {"value": {"text": "KEEPSEEDED"}}}
-    if mode in ("full", "full_all"):
+    if mode in ("full", "full_all", "replace_partial"):
         row["_artifacts"] = {
             DOCUMENT_UNITS_ARTIFACT: {
                 "value": {"units": [{"page_number": 1, "text": "KEEPSEEDED"}]}
             }
         }
+    partial_seed = {
+        "partial": True,
+        "units": [{"page_number": 2, "text": "KEEPSEEDED"}],
+    }
     if mode == "partial":
-        row["_artifacts"] = {
-            DOCUMENT_UNITS_ARTIFACT: {
-                "value": {
-                    "partial": True,
-                    "units": [{"page_number": 2, "text": "KEEPSEEDED"}],
-                }
-            }
-        }
+        row["_artifacts"] = {DOCUMENT_UNITS_ARTIFACT: {"value": partial_seed}}
     api.batch_write(table, inserts={"pdf": row}, sync_level="write")
     doc = f"/tables/{table}/documents/pdf"
 
@@ -2427,6 +2464,31 @@ def test_pdf_seed_rotation_check(stateful_api, pdf_ocr_e2e_server, mode):
 
     m = wait_until(pub, timeout_s=15)
     assert m
+    if mode in ("replace_all", "replace_partial"):
+        # Replace a selected PDF with a full seed or supersede a full
+        # seed with a partial one before its ordered proof has settled.
+        replacement = (
+            partial_seed
+            if partial
+            else {"units": [{"page_number": 1, "text": "KEEPSEEDED"}]}
+        )
+        response = api._request(
+            "POST",
+            f"/tables/{table}/batch",
+            {
+                "inserts": {
+                    "pdf": {
+                        **row,
+                        "_artifacts": {DOCUMENT_UNITS_ARTIFACT: {"value": replacement}},
+                    }
+                },
+                "seed_conflict": "replace",
+                "sync_level": "write",
+            },
+        )
+        assert response.ok, response.text
+        m = wait_until(lambda: pub(m["generation"]), timeout_s=15)
+        assert m
     if mode in ("repair", "different", "transcript"):
         version = api._request("GET", doc).headers["X-Antfly-Version"]
         unit = {
@@ -2475,6 +2537,10 @@ def test_pdf_seed_rotation_check(stateful_api, pdf_ocr_e2e_server, mode):
         m = wait_until(lambda: pub(m["generation"]), timeout_s=15)
     assert m
     prior = pages()
+    if mode in ("full", "full_all", "plain_all", "replace_all"):
+        assert [page[0] for page in prior] == ["KEEPSEEDED"], (m, prior)
+        if mode != "replace_all":
+            assert server.stats()["png_requests"] == 0
     server.truncate_reads = False
     reads = server.stats()["png_requests"]
     r = api._request(
@@ -2496,9 +2562,10 @@ def test_pdf_seed_rotation_check(stateful_api, pdf_ocr_e2e_server, mode):
     after = m["generation"] if job["reprocessed"] else 0
     current = wait_until(lambda: pub(after), timeout_s=20)
     assert current
-    if mode == "partial":
+    if partial:
         assert (
-            server.stats()["png_requests"] == reads + 1
+            reads == 1
+            and server.stats()["png_requests"] == reads + 1
             and current["generation"] == m["generation"] + 1
             and pages()[1][0] == "KEEPSEEDED"
         )
@@ -2509,6 +2576,64 @@ def test_pdf_seed_rotation_check(stateful_api, pdf_ocr_e2e_server, mode):
             and current["generation"] == m["generation"]
             and prior == pages()
         )
+
+
+def test_pdf_replacing_seed_retires_removed_search_documents(stateful_api):
+    api = stateful_api
+    table = f"pdf_seed_text_{time.time_ns()}"
+    name = DOCUMENT_UNITS_ARTIFACT
+    artifact = {**_document_units_asset_enrichment(), "name": name}
+    api.create_table(
+        table,
+        indexes={
+            "pages": {
+                "type": "full_text",
+                "field": "text",
+                "sources": [{"artifact": name}],
+                "enrichments": [artifact],
+            }
+        },
+    )
+    pdf = _region_window_pdf(2, footer="AB12345678")
+
+    def replace(*texts):
+        units = [{"page_number": n, "text": text} for n, text in enumerate(texts, 1)]
+        row = {
+            "filename": "page.pdf",
+            "mime_type": "application/pdf",
+            "version": "1",
+            "url": "data:application/pdf;base64," + base64.b64encode(pdf).decode(),
+            "_artifacts": {name: {"value": {"units": units}}},
+        }
+        response = api.post(
+            f"/tables/{table}/batch",
+            {
+                "inserts": {"pdf": row},
+                "seed_conflict": "replace",
+                "sync_level": "write",
+            },
+        )
+        assert response["status"] == "committed", response
+
+    def indexed(term, expected):
+        # Hierarchy lookup can hide a stale posting after a shrink. Check
+        # both the engine's count and its ability to find the new text.
+        if api.get_index(table, "pages")["status"]["doc_count"] != expected:
+            return False
+        result = api.post(
+            f"/tables/{table}/query",
+            {
+                "full_text_index": "pages",
+                "full_text_search": {"field": "text", "match": term},
+                "limit": 2,
+            },
+        )
+        return len(result["responses"][0]["hits"]["hits"]) == 1
+
+    replace("first", "second")
+    assert wait_until(lambda: indexed("second", 2), timeout_s=45)
+    replace("replacement")
+    assert wait_until(lambda: indexed("replacement", 1), timeout_s=45)
 
 
 @pytest.mark.parametrize("contact_sheet", [True, False])
@@ -3271,7 +3396,7 @@ def test_managed_pdf_repair_only_reads_failed_page(
         interval_s=0.25,
     )
     assert finished, server.stats()
-    assert server.stats()["png_requests"] == initial + 1
+    assert server.stats()["png_requests"] == initial + 1, finished
     if not preserved:
         assert finished["phase"] == "completed_with_failures", finished
         assert {f["error_code"] for f in finished["remaining_failures"]} == {

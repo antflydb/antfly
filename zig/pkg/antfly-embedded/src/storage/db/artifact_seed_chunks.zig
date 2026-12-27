@@ -98,6 +98,83 @@ pub fn isRepairKey(key: []const u8) bool {
     return hasSeedPrefix(seedName(key) orelse return false, repair_record_name_prefix);
 }
 
+/// A complete replacement supplies a physical extraction inventory and
+/// clears the old replay receipt. Partial pages clear the receipt but
+/// deliberately keep the prior directory until their generation commits.
+/// Match the encoded document and producer together (including binary
+/// keys). A private generation may outlive a delete and recreation.
+pub fn replacedHeads(a: Allocator, txn: anytype, store: *@import("../docstore.zig").DocStore, writes: anytype, deletes: []const []const u8, buffers: anytype) !void {
+    const publication = @import("artifact_publication.zig");
+    const active = (try publication.authority(txn)) orelse return;
+    if (!try @import("artifact_catalog_activation.zig").repairFenced(txn, active)) return;
+    var states = std.StringHashMapUnmanaged([]const u8).empty;
+    defer states.deinit(a);
+    for (writes) |write| {
+        if (assetStateName(write.key) == null) continue;
+        try states.put(a, write.key, write.value);
+    }
+    const Txn = @import("../docstore.zig").DocStore.Txn;
+    var scan: ?Txn = null;
+    defer if (scan) |*read| read.abort();
+    var cursor: ?Txn.CursorAdapter = null;
+    defer if (cursor) |*rows| rows.close();
+    var retiring = @import("document_extraction_merge.zig").Members{ .entries = deletes };
+    defer retiring.deinit(a);
+    for (deletes) |receipt| {
+        if (!internal_keys.isAssetReprocessReceiptKey(receipt)) continue;
+        const kind = internal_keys.findComponentTerminator(receipt, 1).? + 2;
+        const key = try a.dupe(u8, receipt);
+        var owned = true;
+        defer if (owned) a.free(key);
+        key[kind] = internal_keys.asset_state_kind;
+        const replacement = states.fetchRemove(key) orelse continue;
+        key[kind] = internal_keys.extraction_generation_head_kind;
+        if (!try txn.contains(key)) continue;
+        if (scan == null) {
+            scan = try store.beginCurrentScanTxn();
+            cursor = try scan.?.openPhysicalKeyCursorAdapter();
+        }
+        try retireShadowedUnits(a, &cursor.?, key, kind, replacement.value, &retiring, buffers);
+        try buffers.owned_delete_keys.append(a, key);
+        owned = false;
+        try buffers.delete_keys.append(a, key);
+    }
+}
+
+/// Removing a directory restores physical point reads. A previous shrink
+/// may have hidden rows absent from the last logical inventory. At this
+/// transition only, seek their exact prefix under the apply lock. Borrow
+/// keys and keep only extra tombstones, including across old seed packets.
+fn retireShadowedUnits(a: Allocator, cursor: anytype, head: []const u8, kind: usize, state: []const u8, retiring: *@import("document_extraction_merge.zig").Members, buffers: anytype) !void {
+    var prefix: std.ArrayList(u8) = .empty;
+    defer prefix.deinit(a);
+    try prefix.ensureTotalCapacity(a, head.len + internal_keys.encodedComponentLen("asset") + 1);
+    prefix.appendSliceAssumeCapacity(head[0..kind]);
+    prefix.appendAssumeCapacity(internal_keys.artifact_kind);
+    try internal_keys.appendEncodedComponent(&prefix, a, "asset");
+    prefix.appendSliceAssumeCapacity(head[kind + 1 ..]);
+    prefix.appendAssumeCapacity(internal_keys.document_unit_record_kind);
+    var row = (try cursor.seekAtOrAfter(prefix.items)) orelse return;
+    if (!std.mem.startsWith(u8, row.key, prefix.items)) return;
+    const inventory = try std.json.parseFromSlice(struct { unit_keys: []const []const u8 }, a, state, .{ .ignore_unknown_fields = true });
+    defer inventory.deinit();
+    var current = @import("document_extraction_merge.zig").Members{ .entries = inventory.value.unit_keys };
+    defer current.deinit(a);
+    var i: usize = 0;
+    while (std.mem.startsWith(u8, row.key, prefix.items)) : (i += 1) {
+        if (internal_keys.isDocumentUnitArtifactRecordKey(row.key) and
+            !try current.contains(a, i, row.key) and !try retiring.contains(a, i, row.key))
+        {
+            try buffers.owned_delete_keys.ensureUnusedCapacity(a, 1);
+            try buffers.delete_keys.ensureUnusedCapacity(a, 1);
+            const key = try a.dupe(u8, row.key);
+            buffers.owned_delete_keys.appendAssumeCapacity(key);
+            buffers.delete_keys.appendAssumeCapacity(key);
+        }
+        row = (try cursor.next()) orelse break;
+    }
+}
+
 pub fn isScalarSeedKey(key: []const u8) bool {
     return hasSeedPrefix(seedName(key) orelse return false, record_name_prefix);
 }

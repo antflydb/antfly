@@ -3055,12 +3055,19 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     });
                     try appendUniqueOwnedKeyIndexed(S.ownerField(self, "alloc").*, &changed_graph_artifact_keys, &changed_graph_artifact_key_set, write.key);
                 }
+                var checked_heads = false;
                 for (precomputed_generated.artifact_delete_keys) |key| {
                     try write_buffers.delete_keys.append(S.ownerField(self, "alloc").*, key);
                     // A receipt in the replay key list selects a newly accepted
                     // job. Clearing an old target during seed replacement must
                     // leave the ordinary producer wake intact.
-                    if (internal_keys.isAssetReprocessReceiptKey(key)) continue;
+                    if (internal_keys.isAssetReprocessReceiptKey(key)) {
+                        if (!checked_heads and opts.ordered_apply_receipt != null) {
+                            checked_heads = true;
+                            try @import("artifact_seed_chunks.zig").replacedHeads(S.ownerField(self, "alloc").*, try batchProbe(&batch_probe, self), S.ownerField(self, "core").*.store, precomputed_generated.artifact_writes, precomputed_generated.artifact_delete_keys, &write_buffers);
+                        }
+                        continue;
+                    }
                     try appendUniqueOwnedKeyIndexed(S.ownerField(self, "alloc").*, &changed_graph_artifact_keys, &changed_graph_artifact_key_set, key);
                 }
                 if (profile) |active_profile| recordProfileNs(profile, &active_profile.precompute_generated_ns, precompute_generated_start_ns);
@@ -3475,8 +3482,16 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     S.ownerField(self, "alloc").*,
                     effective_req,
                     extracted[0..extracted_initialized],
-                    deleted_artifact_keys,
-                    changed_graph_artifact_keys.items,
+                    .{
+                        .deleted = deleted_artifact_keys,
+                        .changed = changed_graph_artifact_keys.items,
+                        // Ordered publication queues the selected directory's
+                        // members on promotion. A local seed is already final.
+                        // Both paths must retire old names in this commit,
+                        // before the old inventory and head disappear.
+                        .unit_writes = if (carries_artifact_seeds and opts.ordered_apply_receipt == null) precomputed_generated.artifact_writes else &.{},
+                        .unit_deletes = if (carries_artifact_seeds or seed_packet) precomputed_generated.artifact_delete_keys else &.{},
+                    },
                     overwritten_flags,
                     derived_changed_flags,
                     sequence,
@@ -7440,8 +7455,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             alloc: Allocator,
             req: types.BatchRequest,
             extracted: []const mapper.ExtractedWrite,
-            deleted_artifact_keys: []const []u8,
-            changed_artifact_keys: []const []u8,
+            artifacts: struct {
+                deleted: []const []const u8 = &.{},
+                changed: []const []const u8 = &.{},
+                unit_writes: []const types.BatchWrite = &.{},
+                unit_deletes: []const []const u8 = &.{},
+            },
             overwritten_flags: []const bool,
             derived_changed_flags: []const bool,
             sequence: u64,
@@ -7545,7 +7564,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try appendUniqueReplayRecordHint(alloc, &target_hints, .algebraic);
             }
 
-            for (changed_artifact_keys) |key| {
+            for (artifacts.changed) |key| {
                 try appendUniqueReplayRecordKeyWithSet(alloc, &thin_changed_artifact_keys, &thin_changed_artifact_key_set, key);
                 if (internal_keys.isEmbeddingArtifactKey(key) or internal_keys.isDerivedEmbeddingArtifactKey(key)) {
                     try appendUniqueReplayRecordHint(alloc, &target_hints, .dense_vector);
@@ -7602,7 +7621,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 var notification_artifacts = std.ArrayListUnmanaged([]const u8).empty;
                 defer notification_artifacts.deinit(alloc);
                 try notification_artifacts.appendSlice(alloc, thin_changed_artifact_keys.items);
-                for (deleted_artifact_keys) |key| try notification_artifacts.append(alloc, key);
+                for (artifacts.deleted) |key| try notification_artifacts.append(alloc, key);
                 break :hints try directGraphNeighborContextHintsAlloc(alloc, req, direct_writes.items, notification_artifacts.items, active, owning_table);
             };
             defer neighbor_hints.deinit(alloc);
@@ -7617,7 +7636,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try appendUniqueReplayRecordHint(alloc, &target_hints, .algebraic);
                 try appendUniqueReplayRecordHint(alloc, &target_hints, .graph);
             }
-            for (deleted_artifact_keys) |key| {
+            for (artifacts.deleted) |key| {
                 try appendUniqueReplayRecordKeyWithSet(alloc, &deleted_doc_keys, &deleted_doc_key_set, key);
                 // Artifact removals advance the same source stream as upserts. Keep
                 // them in the artifact-key lane so source-specific readiness cannot
@@ -7636,6 +7655,19 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 }
             }
 
+            // The general artifact lane carries both writes and deletes.
+            // Use the prepared effect's direction for text replay. Only
+            // logical unit keys belong here, never bodies or receipts.
+            for (artifacts.unit_deletes) |key| {
+                if (!internal_keys.isDocumentUnitArtifactRecordKey(key)) continue;
+                try appendUniqueReplayRecordKeyWithSet(alloc, &deleted_doc_keys, &deleted_doc_key_set, key);
+                try appendUniqueReplayRecordHint(alloc, &target_hints, .full_text);
+            }
+            for (artifacts.unit_writes) |write| {
+                if (!internal_keys.isDocumentUnitArtifactRecordKey(write.key) or deleted_doc_key_set.contains(write.key)) continue;
+                try appendUniqueReplayRecordKeyWithSet(alloc, &changed_doc_keys, &changed_doc_key_set, write.key);
+                try appendUniqueReplayRecordHint(alloc, &target_hints, .full_text);
+            }
             var record: change_journal_mod.Record = .{ .sequence = sequence };
             defer change_journal_mod.deinitRecord(alloc, &record);
             record.changed_doc_keys = try changed_doc_keys.toOwnedSlice(alloc);

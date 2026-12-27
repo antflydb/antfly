@@ -3092,6 +3092,21 @@ pub const ArtifactRepairCompletionState = struct {
     /// A terminally unhealthy artifact reached index publication. In
     /// particular, partial OCR can publish chunks without failing replay.
     failed_sequence: u64 = 0,
+
+    /// Ordered admission precedes the local journal. Never compare a Raft
+    /// position with a replica-local sequence. Pin the guarded proposal and
+    /// the failure epoch before dispatch, including across owner restarts.
+    ordered: ?struct {
+        digest: [32]u8,
+        epoch: u64,
+        submitted_ns: u64,
+    } = null,
+    pub const encoded_capacity = 96;
+
+    pub fn orderedPending(self: @This()) bool {
+        const submitted = self.ordered orelse return false;
+        return submitted.epoch == self.epoch;
+    }
 };
 
 pub const ManagedIndexBatchApplicability = enum {

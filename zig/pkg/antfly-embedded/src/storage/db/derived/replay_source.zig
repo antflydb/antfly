@@ -1006,6 +1006,7 @@ const EnrichmentGroupContext = struct {
         const ctx: *@This() = @ptrCast(@alignCast(ctx_ptr));
         if (change_journal_mod.looksLikeBinaryRecord(payload)) {
             const record = try change_journal_mod.decodeBinaryRecordBorrowedScratchSelected(ctx.alloc, payload, ctx.scratch, .{
+                .exclude_document_units = true,
                 .deleted_doc_keys = false,
                 .overwritten_doc_keys = false,
                 .receipts_only = true,

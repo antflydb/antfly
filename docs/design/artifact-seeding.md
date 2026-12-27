@@ -362,6 +362,18 @@ takes the normal local producer path.
 
 ### Rich document extraction
 
+On ordered shards, a worker can accept a complete extraction seed by
+referencing the published pages. Each voter checks the page identities,
+order and content against its own committed snapshot. This preserves the
+seed generation and avoids downloading the source or repeating inference.
+A partial replacement keeps the previous generation readable until the
+new page set is selected.
+
+This publication step requires artifact effect protocol 30. Upgrade the
+applying peers and configured standbys before relying on it. An older
+reader can delay publication even after the seed write was accepted.
+The data Raft preparation versions below cover the write itself.
+
 Besides `{ "text": ... }`, a document extraction seed may carry the
 extracted units themselves:
 

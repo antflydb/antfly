@@ -1031,16 +1031,16 @@ fn decodeBinaryStringListBorrowedScratch(
 // Check all list boundaries, including skipped fields, before any allocation
 // derived from this record. Key payloads remain borrowed during the scan.
 fn validateBinaryRecord(raw: []const u8) !void {
-    _ = try scanBinaryRecord(raw, false, null);
+    _ = try scanBinaryRecord(raw, false, null, null);
 }
 
 /// Only a complete binary record with exactly the enrichment lane's
 /// fields can pass through without decoding and copying the payload.
 pub fn isEnrichmentProjection(raw: []const u8) bool {
-    return scanBinaryRecord(raw, true, null) catch false;
+    return scanBinaryRecord(raw, true, null, null) catch false;
 }
 
-fn scanBinaryRecord(raw: []const u8, comptime enrichment_only: bool, lists: ?*[4][]const u8) !bool {
+fn scanBinaryRecord(raw: []const u8, comptime enrichment_only: bool, lists: ?*[4][]const u8, unit_docs: ?*bool) !bool {
     if (!looksLikeBinaryRecord(raw)) return error.InvalidBinaryRecord;
     var cursor: BinaryCursor = .{ .raw = raw, .index = binary_magic.len };
     _ = try cursor.readBytes(@sizeOf(u16) + @sizeOf(u64));
@@ -1059,6 +1059,12 @@ fn scanBinaryRecord(raw: []const u8, comptime enrichment_only: bool, lists: ?*[4
         for (0..count) |_| {
             const key = try cursor.readBytes(try cursor.readInt(u32));
             if (enrichment_only and bit == 3 and !isEnrichmentReplayKey(key)) return false;
+            // A selection has one output group per input key. Never
+            // separate those pairs when projecting a primary write.
+            if (unit_docs) |found| {
+                if (bit == 0 and !found.* and internal_keys.isDocumentUnitArtifactRecordKey(key)) found.* = true;
+                if (bit == 3 and count == 1 and isSelection(key)) found.* = false;
+            }
         }
         if (lists) |spans| {
             if (count != 0) spans[bit] = raw[start..cursor.index];
@@ -1074,6 +1080,7 @@ fn scanBinaryRecord(raw: []const u8, comptime enrichment_only: bool, lists: ?*[4
 pub const LaneProjection = struct {
     raw: []const u8,
     lists: [4][]const u8 = @splat(&.{}),
+    unit_docs: bool = false,
     owns_raw: bool = false,
 
     pub fn init(alloc: Allocator, payload: []const u8) !LaneProjection {
@@ -1085,7 +1092,7 @@ pub const LaneProjection = struct {
             view.raw = try encodeRecord(alloc, legacy.record);
             view.owns_raw = true;
         }
-        _ = try scanBinaryRecord(view.raw, false, &view.lists);
+        _ = try scanBinaryRecord(view.raw, false, &view.lists, &view.unit_docs);
         return view;
     }
 
@@ -1116,7 +1123,8 @@ pub const LaneProjection = struct {
             .full_text, .algebraic, .dense_vector, .sparse_vector => self.lists[0..3].*,
             .graph, .resolution, .promotion => .{ &.{}, self.lists[1], &.{} },
         };
-        const prefix_len = binary_header_size + docs[0].len + docs[1].len + docs[2].len;
+        const filter_units = hint != .full_text and self.unit_docs and docs[0].len != 0;
+        const prefix_len = binary_header_size + (if (filter_units) 0 else docs[0].len) + docs[1].len + docs[2].len;
         const hints = singleHintMask(hint);
         if (prefix_len == self.raw.len and self.raw[binary_header_size - 2] == hints) return self.raw;
 
@@ -1125,40 +1133,50 @@ pub const LaneProjection = struct {
         out.appendSliceAssumeCapacity(self.raw[0 .. binary_header_size - 2]);
         out.appendAssumeCapacity(hints);
         out.appendAssumeCapacity(0);
-        for (docs) |list| out.appendSliceAssumeCapacity(list);
         var fields = FieldMask{
             .changed_doc_keys = docs[0].len != 0,
             .deleted_doc_keys = docs[1].len != 0,
             .overwritten_doc_keys = docs[2].len != 0,
         };
-        if (self.lists[3].len != 0) {
-            var cursor = BinaryCursor{ .raw = self.lists[3] };
-            const count = try cursor.readInt(u32);
-            // Copy contiguous runs together. A dense publication can carry
-            // thousands of adjacent vectors and needs only one bulk copy.
-            try appendInt(out, alloc, u32, 0);
-            var run_start = cursor.index;
-            var kept: u32 = 0;
-            for (0..count) |_| {
-                const start = cursor.index;
-                const key = try cursor.readBytes(try cursor.readInt(u32));
-                if (keepArtifact(hint, key)) {
-                    kept += 1;
-                    continue;
-                }
-                if (run_start < start) try out.appendSlice(alloc, cursor.raw[run_start..start]);
-                run_start = cursor.index;
-            }
-            if (kept == 0) {
-                out.shrinkRetainingCapacity(prefix_len);
-            } else {
-                try out.appendSlice(alloc, cursor.raw[run_start..]);
-                std.mem.writeInt(u32, out.items[prefix_len..][0..4], kept, .little);
-                fields.changed_artifact_keys = true;
-            }
+        if (filter_units) {
+            fields.changed_doc_keys = try appendFiltered(alloc, out, docs[0], null);
+            for (docs[1..]) |list| try out.appendSlice(alloc, list);
+        } else {
+            for (docs) |list| out.appendSliceAssumeCapacity(list);
         }
+        if (self.lists[3].len != 0)
+            fields.changed_artifact_keys = try appendFiltered(alloc, out, self.lists[3], hint);
         out.items[binary_header_size - 1] = @bitCast(fields);
         return out.items;
+    }
+
+    /// Copy contiguous runs together. Skip unit bodies' logical keys
+    /// outside the text lane without reserving space for all of them.
+    fn appendFiltered(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), list: []const u8, artifacts: ?TargetHint) !bool {
+        var cursor = BinaryCursor{ .raw = list };
+        const count = try cursor.readInt(u32);
+        const prefix_len = out.items.len;
+        try appendInt(out, alloc, u32, 0);
+        var run_start = cursor.index;
+        var kept: u32 = 0;
+        for (0..count) |_| {
+            const start = cursor.index;
+            const key = try cursor.readBytes(try cursor.readInt(u32));
+            const keep = if (artifacts) |hint| keepArtifact(hint, key) else !internal_keys.isDocumentUnitArtifactRecordKey(key);
+            if (keep) {
+                kept += 1;
+                continue;
+            }
+            if (run_start < start) try out.appendSlice(alloc, cursor.raw[run_start..start]);
+            run_start = cursor.index;
+        }
+        if (kept == 0) {
+            out.shrinkRetainingCapacity(prefix_len);
+            return false;
+        }
+        try out.appendSlice(alloc, cursor.raw[run_start..]);
+        std.mem.writeInt(u32, out.items[prefix_len..][0..4], kept, .little);
+        return true;
     }
 };
 
@@ -1289,6 +1307,9 @@ pub const RecordFields = struct {
     receipts_only: bool = false,
     // Parked tickets only need document descriptors for grouped selections.
     selection_documents: bool = false,
+    // Materialized and seeded writes may index unit text alongside the
+    // primary write. These keys never schedule primary or vector work.
+    exclude_document_units: bool = false,
 };
 
 pub fn decodeBinaryRecordBorrowedScratch(alloc: Allocator, raw: []const u8, scratch: *BorrowedBinaryRecordScratch) !Record {
@@ -1322,7 +1343,8 @@ fn decodeSelectedArtifacts(alloc: Allocator, cursor: *BinaryCursor, list: *std.A
 }
 
 pub fn decodeBinaryRecordBorrowedScratchSelected(alloc: Allocator, raw: []const u8, scratch: *BorrowedBinaryRecordScratch, fields: RecordFields) !Record {
-    try validateBinaryRecord(raw);
+    var unit_docs = false;
+    _ = try scanBinaryRecord(raw, false, null, if (fields.exclude_document_units and fields.changed_doc_keys) &unit_docs else null);
     scratch.reset();
     var cursor = BinaryCursor{ .raw = raw[binary_magic.len..], .index = 0 };
     const version = try cursor.readInt(u16);
@@ -1341,7 +1363,14 @@ pub fn decodeBinaryRecordBorrowedScratchSelected(alloc: Allocator, raw: []const 
         .version = version,
         .sequence = sequence,
         .target_hints = try decodeHintMaskBorrowedScratch(alloc, hint_mask, scratch),
-        .changed_doc_keys = try decodeSelectedList(alloc, &cursor, &scratch.changed_doc_keys, field_mask.changed_doc_keys, fields.changed_doc_keys),
+        .changed_doc_keys = if (unit_docs) blk: {
+            const count = try cursor.readInt(u32);
+            for (0..count) |_| {
+                const key = try cursor.readBytes(try cursor.readInt(u32));
+                if (!internal_keys.isDocumentUnitArtifactRecordKey(key)) try scratch.changed_doc_keys.append(alloc, key);
+            }
+            break :blk scratch.changed_doc_keys.items;
+        } else try decodeSelectedList(alloc, &cursor, &scratch.changed_doc_keys, field_mask.changed_doc_keys, fields.changed_doc_keys),
         .deleted_doc_keys = try decodeSelectedList(alloc, &cursor, &scratch.deleted_doc_keys, field_mask.deleted_doc_keys, fields.deleted_doc_keys),
         .overwritten_doc_keys = try decodeSelectedList(alloc, &cursor, &scratch.overwritten_doc_keys, field_mask.overwritten_doc_keys, fields.overwritten_doc_keys),
         .changed_artifact_keys = try decodeSelectedArtifacts(alloc, &cursor, &scratch.changed_artifact_keys, field_mask.changed_artifact_keys, fields),
@@ -2143,6 +2172,45 @@ test "change journal lane projection skips page keys within a fixed buffer" {
         });
         defer a.free(expected);
         try std.testing.expectEqualSlices(u8, expected, try view.encode(alloc, hint, &out));
+    }
+}
+
+test "ordered artifact inventory non-text replay skips unit upserts with bounded scratch" {
+    const a = std.testing.allocator;
+    const unit = try internal_keys.documentUnitArtifactKeyAlloc(a, "doc", "pages", "page:000001");
+    defer a.free(unit);
+    var keys: [4096][]const u8 = @splat(unit);
+    keys[0] = "one";
+    keys[256] = "two";
+    keys[4095] = "three";
+    const raw = try encodeRecord(a, .{
+        .sequence = 41,
+        .target_hints = &.{ .full_text, .dense_vector, .enrichment },
+        .changed_doc_keys = &keys,
+        .deleted_doc_keys = &.{"deleted"},
+        .overwritten_doc_keys = &.{"overwritten"},
+        .changed_artifact_keys = &.{unit},
+    });
+    defer a.free(raw);
+    for ([_]?TargetHint{ null, .enrichment, .dense_vector, .algebraic }) |hint| {
+        // Each worker has its own scratch. Releasing a non-tail list on
+        // a shared bump allocator would charge it to every later worker.
+        var bytes: [1024]u8 align(@alignOf([]const u8)) = undefined;
+        var scratch = std.heap.FixedBufferAllocator.init(&bytes);
+        const alloc = scratch.allocator();
+        var view = try LaneProjection.init(alloc, raw);
+        defer view.deinit(alloc);
+        var out = std.ArrayListUnmanaged(u8).empty;
+        defer out.deinit(alloc);
+        var records: BorrowedBinaryRecordScratch = .{};
+        defer records.deinit(alloc);
+        const payload = if (hint) |h| try view.encode(alloc, h, &out) else raw;
+        const record = try decodeBinaryRecordBorrowedScratchSelected(alloc, payload, &records, .{ .exclude_document_units = hint == null });
+        try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "one", "two", "three" }), record.changed_doc_keys);
+        if (hint != .enrichment) {
+            try std.testing.expectEqualStrings("deleted", record.deleted_doc_keys[0]);
+            try std.testing.expectEqualStrings("overwritten", record.overwritten_doc_keys[0]);
+        }
     }
 }
 

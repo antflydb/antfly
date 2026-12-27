@@ -70,6 +70,20 @@ pub const SubmittedOutputs = struct {
         return .claimed;
     }
 
+    /// Durable spools supply their own storage. Serialize attempts on
+    /// their shared artifact prefix, without an in-memory payload entry.
+    pub fn claimSpool(self: *SubmittedOutputs, alloc: Allocator, root: []const u8) !Key {
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("ordered-extraction:active");
+        hash.update(root);
+        var key: Key = undefined;
+        hash.final(&key);
+        self.lock();
+        defer self.mutex.unlock();
+        if ((try self.in_flight.getOrPut(alloc, key)).found_existing) return error.ArtifactPublicationPending;
+        return key;
+    }
+
     pub fn release(self: *SubmittedOutputs, key: Key) void {
         self.lock();
         defer self.mutex.unlock();

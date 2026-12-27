@@ -1848,11 +1848,45 @@ pub const PreparedEffects = struct {
     graph_publication_digest: ?Digest = null,
     coverage: []const Coverage = &.{},
     chunk_fence: ?@import("artifact_chunk_publication.zig").Fence = null,
+    extraction_arena: ?std.heap.ArenaAllocator = null,
     extraction_projection: []const @import("../docstore.zig").KVPair = &.{},
     extraction_deletes: []const []const u8 = &.{},
+    extraction_text: ?struct {
+        targets: []const @import("derived/derived_types.zig").DerivedTargetRef,
+        changed: []const []const u8 = &.{},
+    } = null,
     chunk_vector_fence: ?@import("artifact_chunk_vector_publication.zig").Fence = null,
     asset_upstream_fences: []@import("artifact_asset_publication.zig").UpstreamFence = &.{},
     target_hints: ?[]const @import("derived/change_journal.zig").TargetHint = null,
+    /// Retained directory metadata uses the same budget as transient page
+    /// scopes. The caller owns the backing allocator through deinit, even
+    /// when a writer guard rejects the prepared projection.
+    pub fn extractionAllocator(self: *PreparedEffects, backing: std.mem.Allocator) std.mem.Allocator {
+        if (self.extraction_arena == null) self.extraction_arena = .init(backing);
+        return self.extraction_arena.?.allocator();
+    }
+
+    /// Directory membership is unique by construction. Encode its borrowed
+    /// logical keys directly, without cloning page bodies or rebuilding sets
+    /// of keys for each index. Only an inline executor needs document structs.
+    pub fn encodeExtractionReplay(self: *PreparedEffects, alloc: std.mem.Allocator, apply_inline: bool) ![]u8 {
+        const text = self.extraction_text.?;
+        if (apply_inline) {
+            const docs = try self.extractionAllocator(alloc).alloc(@import("derived/derived_types.zig").DerivedDocument, text.changed.len);
+            for (docs, text.changed, 1..) |*doc, key, position| {
+                doc.* = .{ .key = key, .action = .upsert, .targets = text.targets };
+                doc.setTextPosition(std.math.cast(u24, position) orelse return error.InvalidDocVersion);
+            }
+            self.batch.documents = docs;
+        }
+        return @import("derived/change_journal.zig").encodeRecord(alloc, .{
+            .changed_doc_keys = text.changed,
+            .deleted_doc_keys = self.batch.deleted_keys,
+            .changed_artifact_keys = self.batch.changed_artifact_keys,
+            .target_hints = self.target_hints.?,
+        });
+    }
+
     /// Derive authority inputs from the authenticated final graph replay
     /// effects. The caller supplies the constrained index and edge type.
     pub fn dagReplacements(self: *@This(), index: []const u8, edge_type: []const u8) ![]const @import("../../graph/dag_authority.zig").Contributions.Replacement {
@@ -1919,6 +1953,7 @@ pub const PreparedEffects = struct {
     }
 
     pub fn deinit(self: *@This()) void {
+        if (self.extraction_arena) |*arena| arena.deinit();
         self.arena.deinit();
         self.* = undefined;
     }

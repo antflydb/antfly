@@ -70,7 +70,8 @@ pub fn capture(alloc: std.mem.Allocator, txn: anytype, request: requests.Generat
     const name = if (request.artifact_name.len != 0) request.artifact_name else request.index_name;
     if (request.kind == .asset and authorized.requirement.scope == .producer_defined) {
         if (!source.exists) return error.OnlineMergeArtifactTailsUnsupported;
-        const token = try @import("artifact_extraction_request.zig").capture(alloc, txn, request.doc_key, name);
+        var token = try @import("artifact_extraction_request.zig").capture(alloc, txn, request.doc_key, name);
+        token.effect_protocol = authorized.effect_protocol;
         arena.deinit();
         return token;
     }

@@ -18,6 +18,7 @@
 const std = @import("std");
 const extraction = @import("document_extraction.zig");
 const fingerprints = @import("document_unit_fingerprint.zig");
+const repair_transition_field = @import("../../hierarchy_navigation.zig").repair_transition_field;
 const Allocator = std.mem.Allocator;
 const chunk_artifact_mod = @import("../../../chunking/chunk.zig");
 const documents = @import("antfly_documents");
@@ -225,7 +226,7 @@ pub fn decodeAlloc(alloc: Allocator, raw: []const u8, expected: Identity) !Owned
     if (!try fingerprints.matchesPersistedFingerprint(owned, unit, fingerprint)) return error.InvalidDocumentExtractionManifest;
     if (expected.fingerprint) |declared| if (!std.mem.eql(u8, fingerprint, declared)) {
         const repair = expected.repair_publication orelse return error.InvalidDocumentExtractionManifest;
-        const stamp = try string(object, "_artifact_repair_transition");
+        const stamp = try string(object, repair_transition_field);
         if (!std.mem.eql(u8, stamp, &repair.transition(declared, fingerprint))) return error.InvalidDocumentExtractionManifest;
     };
     const route: Route = .{
@@ -571,7 +572,7 @@ pub fn encodeWithTransitionAlloc(alloc: Allocator, doc_key: []const u8, artifact
     defer out.deinit();
     var json: std.json.Stringify = .{ .writer = &out.writer };
     json.beginObject() catch return error.OutOfMemory;
-    json.objectField("_artifact_repair_transition") catch return error.OutOfMemory;
+    json.objectField(repair_transition_field) catch return error.OutOfMemory;
     json.write(&repair.publication.transition(repair.parent, unit_fingerprint)) catch return error.OutOfMemory;
     inline for (@typeInfo(@TypeOf(payload)).@"struct".field_names) |name| {
         json.objectField(name) catch return error.OutOfMemory;
