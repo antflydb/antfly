@@ -1127,13 +1127,13 @@ pub fn decryptWithOptions(alloc: Allocator, decode_options: Options, requested: 
         .s2k_hash = std.enums.fromInt(S2kHash, session.bytes[3]) orelse return error.UnsupportedPgpProfile,
     };
     try skipMarkers(&input, work);
-    const packet = try Packet.read(alloc, &input, 18, max_bytes, work);
+    var packet = try Packet.read(alloc, &input, 18, max_bytes, work);
     defer packet.deinit(alloc);
     try skipMarkers(&input, work);
     if (input.len != 0 or packet.bytes.len < 1 + 18 + 22 or packet.bytes[0] != 1) return error.InvalidPgpMessage;
-    // Partial packets already own a contiguous private copy. Its deinit
-    // clears the decrypted bytes on both success and authentication failure.
-    const plain = if (packet.owned) |owned| owned[1..] else try alloc.dupe(u8, packet.bytes[1..]);
+    // Partial packets already own a contiguous private copy. Keep cleanup
+    // attached until an authenticated result takes ownership of the prefix.
+    var plain = if (packet.owned) |owned| owned[1..] else try alloc.dupe(u8, packet.bytes[1..]);
     defer if (packet.owned == null) {
         std.crypto.secureZero(u8, plain);
         alloc.free(plain);
@@ -1167,32 +1167,60 @@ pub fn decryptWithOptions(alloc: Allocator, decode_options: Options, requested: 
     // including when partial lengths required an owned assembly buffer.
     var container: Packet = .{ .bytes = &.{} };
     defer container.deinit(alloc);
-    var trailing: []const u8 = &.{};
+    var literals: LiteralStream = .{
+        .bytes = input,
+        .storage = if (packet.owned) |*owned| owned else &plain,
+    };
     if (input.len != 0 and packetTag(input[0]) == 8) {
         container = try Packet.read(alloc, &input, 8, max_bytes, work);
         if (container.bytes.len < 2) return error.InvalidPgpMessage;
-        trailing = input;
+        literals.trailing = input;
         if (container.bytes[0] == @backingInt(Compression.none)) {
-            input = container.bytes[1..];
+            literals.bytes = container.bytes[1..];
+            if (container.owned) |*owned| literals.storage = owned;
         } else {
             try inflate(alloc, container.bytes, &inflated, work);
-            input = inflated.writer.buffered();
+            literals.bytes = inflated.writer.buffered();
+            literals.storage = &inflated.writer.buffer;
         }
     }
-    return readLiterals(alloc, input, trailing, requested, decode_options.convert_crlf, max_bytes, work);
+    return readLiterals(alloc, literals, requested, decode_options.convert_crlf, max_bytes, work);
+}
+
+const LiteralStream = struct {
+    bytes: []const u8,
+    trailing: []const u8 = &.{},
+    // Only an authenticated, exclusively owned allocation may be reused.
+    // The trailing bytes can belong to a different packet.
+    storage: ?*[]u8 = null,
+};
+
+/// Transfer an exact result without remapping private bytes. Wipe the
+/// discarded suffix before shrinking. If the allocator cannot shrink in
+/// place, leave the original attached to its erasing owner on every exit.
+fn finishLiteral(alloc: Allocator, storage: *[]u8, size: usize) ![]u8 {
+    if (size == 0) return alloc.alloc(u8, 0);
+    const result = storage.*[0..size];
+    if (size < storage.len) {
+        std.crypto.secureZero(u8, storage.*[size..]);
+        if (!alloc.resize(storage.*, size)) return alloc.dupe(u8, result);
+    }
+    storage.* = &.{};
+    return result;
 }
 
 // PostgreSQL concatenates consecutive literal packets, including literals
 // following a compressed packet. Only enter this routine after MDC validation.
 // Accept one compression layer and apply CRLF conversion within each packet.
-fn readLiterals(alloc: Allocator, stream: []const u8, trailing: []const u8, requested: Kind, convert_crlf: bool, max_bytes: usize, work: *Context) ![]u8 {
+fn readLiterals(alloc: Allocator, stream: LiteralStream, requested: Kind, convert_crlf: bool, max_bytes: usize, work: *Context) ![]u8 {
     var joined: SecretWriter = .{ .alloc = alloc, .limit = max_bytes };
     defer joined.deinit();
-    var input = stream;
-    var tail = trailing;
+    var input = stream.bytes;
+    var tail = stream.trailing;
+    var storage = stream.storage;
     var remaining = max_bytes;
     while (true) {
-        const literal = try Packet.read(alloc, &input, 11, remaining +| (6 + 255), work);
+        var literal = try Packet.read(alloc, &input, 11, remaining +| (6 + 255), work);
         defer literal.deinit(alloc);
         if (literal.bytes.len < 6) return error.InvalidPgpMessage;
         const literal_kind = literal.bytes[0];
@@ -1204,16 +1232,24 @@ fn readLiterals(alloc: Allocator, stream: []const u8, trailing: []const u8, requ
         const data = literal.bytes[data_start..];
         if (data.len > remaining) return error.PgpValueTooLarge;
         remaining -= data.len;
-        if (input.len == 0) {
+        if (input.len == 0 and tail.len != 0) {
             input = tail;
             tail = &.{};
+            storage = null;
         }
         const pairs = if (requested == .text and convert_crlf) try lineEndingCount(false, data, work) else 0;
-        // Keep the single-literal path at one exact output allocation.
+        const size = data.len - pairs;
         const last = input.len == 0;
         if (last and joined.writer.end == 0) {
             try validateLiteralText(requested, data);
-            const result = try alloc.alloc(u8, data.len - pairs);
+            // No unread packets remain. Move the value over its own
+            // headers only after integrity and format validation.
+            if (literal.owned) |*owned| storage = owned;
+            if (storage) |buffer| {
+                try copyLiteral(buffer.*[0..size], data, work);
+                return finishLiteral(alloc, buffer, size);
+            }
+            const result = try alloc.alloc(u8, size);
             errdefer {
                 std.crypto.secureZero(u8, result);
                 alloc.free(result);
@@ -1222,14 +1258,13 @@ fn readLiterals(alloc: Allocator, stream: []const u8, trailing: []const u8, requ
             return result;
         }
         try work.charge(1 + data.len / 64);
-        const size = data.len - pairs;
         try joined.reserve(size);
         try copyLiteral(joined.writer.buffer[joined.writer.end..][0..size], data, work);
         joined.writer.end += size;
         if (last) {
             const result = joined.writer.buffered();
             try validateLiteralText(requested, result);
-            return alloc.dupe(u8, result);
+            return finishLiteral(alloc, &joined.writer.buffer, result.len);
         }
     }
 }
@@ -1240,7 +1275,14 @@ fn validateLiteralText(requested: Kind, data: []const u8) !void {
 
 fn copyLiteral(result: []u8, data: []const u8, work: *Context) !void {
     if (result.len == data.len) {
-        @memcpy(result, data);
+        // A reused destination starts before the source and can overlap.
+        var offset: usize = 0;
+        while (offset < data.len) {
+            const n = @min(4096, data.len - offset);
+            try work.pollCheckpoint(n);
+            std.mem.copyForwards(u8, result[offset..][0..n], data[offset..][0..n]);
+            offset += n;
+        }
         return;
     }
     var written: usize = 0;
@@ -1294,15 +1336,18 @@ test "pgcrypto reads consecutive literals within one authenticated stream" {
     const first = "\xcb\x08t\x00\x00\x00\x00\x00x\r";
     const second = "\xcb\x08u\x00\x00\x00\x00\x00\ny";
     const binary = "\xcb\x07b\x00\x00\x00\x00\x00z";
-    const result = try readLiterals(a, first ++ second, "", .text, true, 4, &work);
-    defer a.free(result);
+    // The joined value already owns its result. No second copy fits.
+    var scratch: [4]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+    const result = try readLiterals(fixed.allocator(), .{ .bytes = first ++ second }, .text, true, 4, &work);
+    defer fixed.allocator().free(result);
     try std.testing.expectEqualStrings("x\r\ny", result);
-    try std.testing.expectError(error.PgpValueTooLarge, readLiterals(a, first, second, .text, true, 3, &work));
-    try std.testing.expectError(error.PgpBinaryData, readLiterals(a, first ++ binary, "", .text, false, 4, &work));
-    try std.testing.expectError(error.InvalidPgpMessage, readLiterals(a, first, "\xcb\x08u", .binary, false, 4, &work));
-    try std.testing.expectError(error.InvalidPgpMessage, readLiterals(a, first, "\xc8\x01\x00", .binary, false, 4, &work));
+    try std.testing.expectError(error.PgpValueTooLarge, readLiterals(a, .{ .bytes = first, .trailing = second }, .text, true, 3, &work));
+    try std.testing.expectError(error.PgpBinaryData, readLiterals(a, .{ .bytes = first ++ binary }, .text, false, 4, &work));
+    try std.testing.expectError(error.InvalidPgpMessage, readLiterals(a, .{ .bytes = first, .trailing = "\xcb\x08u" }, .binary, false, 4, &work));
+    try std.testing.expectError(error.InvalidPgpMessage, readLiterals(a, .{ .bytes = first, .trailing = "\xc8\x01\x00" }, .binary, false, 4, &work));
     work.remaining = 1;
-    try std.testing.expectError(error.SqlProgramLimitExceeded, readLiterals(a, first ++ second ++ first, "", .binary, false, 6, &work));
+    try std.testing.expectError(error.SqlProgramLimitExceeded, readLiterals(a, .{ .bytes = first ++ second ++ first }, .binary, false, 6, &work));
 }
 
 test "pgcrypto compression options follow PostgreSQL 18.7 decimal prefixes" {
@@ -1677,6 +1722,50 @@ test "pgcrypto reads short PostgreSQL session and encrypted fragments with bound
     try std.testing.expectError(error.PgpValueTooLarge, Packet.read(std.testing.failing_allocator, &input, 3, 12, &work));
 }
 
+test "pgcrypto failed result allocation keeps ownership and clears discarded literal bytes" {
+    const t = std.testing;
+    var failing = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = 1, .resize_fail_index = 0 });
+    const a = failing.allocator();
+    var storage = try a.dupe(u8, "resultdiscarded");
+    defer {
+        std.crypto.secureZero(u8, storage);
+        a.free(storage);
+    }
+    try t.expectError(error.OutOfMemory, finishLiteral(a, &storage, "result".len));
+    try t.expectEqualStrings("result", storage[0.."result".len]);
+    try t.expect(std.mem.allEqual(u8, storage["result".len..], 0));
+}
+
+test "pgcrypto imports an authenticated literal in one private buffer and preserves the caller input" {
+    const t = std.testing;
+    const a = t.allocator;
+    var work: Context = .{ .alloc = a };
+    const prefix: [8192]u8 = @splat('x');
+    const text = &prefix ++ "\r\nend";
+    const expected = &prefix ++ "\nend";
+    const entropy: [entropy_size]u8 = @splat(17);
+    const options = try parseOptions("s2k-count=1024");
+    const message = try encrypt(a, options, .text, text, "fixture", &entropy, 16384, &work);
+    defer a.free(message);
+    const original = try a.dupe(u8, message);
+    defer a.free(original);
+
+    var scratch: [text.len + 128]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+    const clear = try decryptWithOptions(fixed.allocator(), .{ .convert_crlf = true }, .text, message, "fixture", 16384, &work);
+    defer fixed.allocator().free(clear);
+    try t.expectEqualStrings(expected, clear);
+    try t.expectEqual(@as(usize, expected.len), fixed.end_index);
+    try t.expectEqualSlices(u8, original, message);
+
+    // A non-resizing allocator must get its own exact-length result.
+    var no_resize = std.testing.FailingAllocator.init(a, .{ .resize_fail_index = 0 });
+    const binary = try decrypt(no_resize.allocator(), .binary, message, "fixture", 16384, &work);
+    defer no_resize.allocator().free(binary);
+    try t.expectEqualSlices(u8, text, binary);
+    try t.expectEqualSlices(u8, original, message);
+}
+
 test "pgcrypto accepts partial packet lengths and requires a terminal fragment" {
     var work: Context = .{ .alloc = std.testing.allocator };
     const alloc = std.testing.allocator;
@@ -1714,8 +1803,8 @@ test "pgcrypto accepts partial packet lengths and requires a terminal fragment" 
     var canceled: Context = .{ .alloc = alloc, .since_poll = 0, .checkpoint = Cancel.check };
     var packet: []const u8 = partial.written()[session_len..];
     try std.testing.expectError(error.Canceled, Packet.read(alloc, &packet, 18, 1500, &canceled));
-    // One contiguous authenticated packet and the result fit at once.
-    var scratch: [2 * source.len + 128]u8 = undefined;
+    // Only the assembled packet fits. The result reuses that allocation.
+    var scratch: [source.len + 128]u8 = undefined;
     var bounded = std.heap.FixedBufferAllocator.init(&scratch);
     const recovered = try decrypt(bounded.allocator(), .binary, partial.written(), "partial", 1500, &work);
     defer bounded.allocator().free(recovered);
