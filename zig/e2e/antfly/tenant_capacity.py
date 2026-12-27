@@ -581,7 +581,9 @@ def observe_outage(
     confirmed = None
     pairs = [0] * count
     offline_unix = None
-    target = index if data_root is None else data_root
+    # The controller already identified the host in tenant_outage_target.
+    # Keep listener coordinates in the evidence record, off the progress log.
+    target_kind = "ingress" if data_root is None else "data"
     with ThreadPoolExecutor(max_workers=clients + int(data_root is not None)) as pool:
         while time.monotonic() < deadline:
             listener = (
@@ -604,7 +606,7 @@ def observe_outage(
                     ready = True
                     ready_unix = time.time()
                     last_ok = [now] * len(status)
-                    print("tenant_outage_ready", target, flush=True)
+                    print("tenant_outage_ready", target_kind, flush=True)
                     if on_ready:
                         on_ready()
                 else:
@@ -643,7 +645,7 @@ def observe_outage(
                 ):
                     confirmed = now
                     confirmed_unix = time.time()
-                    print("tenant_outage_confirmed", target, flush=True)
+                    print("tenant_outage_confirmed", target_kind, flush=True)
                     if on_confirmed:
                         on_confirmed()
             elif confirmed is None:
@@ -659,9 +661,7 @@ def observe_outage(
                     raise RuntimeError(
                         f"missed outage throughput target, {rate:.2f} pairs/s"
                     )
-                report = {
-                    "endpoint": index,
-                    "data_root": data_root,
+                metrics = {
                     "ready_unix": ready_unix,
                     "recovered_unix": time.time(),
                     "offline_unix": offline_unix,
@@ -676,8 +676,8 @@ def observe_outage(
                     "peer_max_probe_gap_s": worst,
                     "all_healthy_after_confirmation_s": now - confirmed,
                 }
-                print("tenant_outage", json.dumps(report), flush=True)
-                return report
+                print("tenant_outage", json.dumps(metrics), flush=True)
+                return {"endpoint": index, "data_root": data_root, **metrics}
             time.sleep(0.01 if offline is not None else 0.25)
     raise RuntimeError(
         "missing healthy baseline, sustained transport loss, tenant coverage or complete recovery"
