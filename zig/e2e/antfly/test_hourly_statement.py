@@ -283,6 +283,191 @@ def scan_route(route):
     return isinstance(route, str) and (route == "scan" or route.startswith("scan_"))
 
 
+def successful(outcome):
+    return len(outcome) == 1 and (
+        outcome[0] == "materialized_temporal" or scan_route(outcome[0])
+    )
+
+
+def hourly_read_response(session, url, payload):
+    """One request. Return a bounded failure key without inspecting server logs."""
+    try:
+        response = session.post(url, json=payload, timeout=180)
+    except requests.Timeout:
+        return None, ("http_timeout",)
+    except requests.RequestException:
+        return None, ("http_transport_error",)
+    if response.status_code != 200:
+        return None, (f"http_{response.status_code}", failure_category(response))
+    try:
+        body = response.json()
+    except (ValueError, RecursionError):
+        return None, ("query_invalid_response",)
+    # A single statement cannot be certified by the first of several
+    # replies. Count a malformed envelope just like a failed request.
+    children = body.get("responses", [body]) if isinstance(body, dict) else None
+    if (
+        not isinstance(children, list)
+        or len(children) != 1
+        or not isinstance(children[0], dict)
+    ):
+        return None, ("query_invalid_response",)
+    result = children[0]
+    status = result.get("status")
+    if type(status) is not int or not 100 <= status <= 599:
+        return None, ("query_invalid_status",)
+    if status != 200:
+        return None, (f"query_{status}", failure_category(response))
+    return result, None
+
+
+def sample_hourly_read(read, session, counts, routes, *, exact, compound, on_failure):
+    # End the sample after response validation, before any log or disk I/O.
+    diagnostics = {}
+    started = time.monotonic_ns()
+    outcome = read(session, diagnostics=diagnostics, writing=True, compound=compound)
+    elapsed_ms = (time.monotonic_ns() - started + 999_999) // 1_000_000
+    counts[outcome] += 1
+    # Keep failures in their original reader slot. Only successful exact
+    # scans can prove writer progress. The final gate checks every outcome.
+    route = outcome[0] if successful(outcome) else "failed"
+    category = (route, exact)
+    if category not in routes:
+        routes[category] = Counter()
+    routes[category][elapsed_ms] += 1
+    if route == "failed":
+        on_failure(outcome, started, elapsed_ms)
+    return started, elapsed_ms, outcome, diagnostics
+
+
+def report_hourly_read_failure(api, outcome):
+    # Only the local fixture can supply evidence. A missing log or server
+    # must not turn a counted HTTP failure into an exception in the reader.
+    print(f"hourly request failed outcome={outcome}", flush=True)
+    try:
+        logs = api.debug_logs()[-65536:]
+        print_admission_failure(logs)
+        waits = admission_wait_counts(logs.splitlines())
+        print(f"hourly recent_waits={dict(waits)}", flush=True)
+        if outcome == ("http_timeout",):
+            pending = {}
+            for ident, phase, ordinal, ms in re.findall(
+                r"(?m)^statement_phase id=(\d{1,39}) "
+                r"phase=(acquire|pinned|execute|executed|scan|scanned|"
+                r"release|released|reduced|failed) "
+                r"shard=(\d{1,20}) elapsed_ms=(\d{1,20})\r?$",
+                logs,
+            ):
+                if phase in {"released", "reduced", "scanned", "failed"}:
+                    pending.pop(ident, None)
+                else:
+                    pending[ident] = (phase, ordinal, ms)
+            print("hourly unfinished phases", list(pending.values())[-12:], flush=True)
+        root = getattr(getattr(api, "_server", None), "root", None)
+        if root is not None:
+            free = shutil.disk_usage(root).free
+            print(f"hourly free_bytes={free}", flush=True)
+    except OSError:
+        pass
+
+
+@pytest.mark.parametrize(
+    "failure, expected",
+    [
+        (requests.Timeout("private"), ("http_timeout",)),
+        (requests.ConnectionError("private"), ("http_transport_error",)),
+        ((503, b"private"), ("http_503", "unknown")),
+        (
+            (
+                200,
+                b'{"responses":[{"status":504,"code":"query_timeout",'
+                b'"message":"private"}]}',
+            ),
+            ("query_504", "query_timeout"),
+        ),
+        ((200, b'{"status":"private"}'), ("query_invalid_status",)),
+        ((200, b"private"), ("query_invalid_response",)),
+        ((200, b'{"responses":[]}'), ("query_invalid_response",)),
+        (
+            (200, b'{"responses":[{"status":200},{"status":504}]}'),
+            ("query_invalid_response",),
+        ),
+    ],
+)
+def test_hourly_read_slot_counts_failure_then_success(
+    monkeypatch, capsys, failure, expected
+):
+    class Fixture:
+        calls = logs = now = 0
+
+        def post(self, url, *, json, timeout):
+            assert timeout == 180
+            self.calls += 1
+            self.now += 1_000_001
+            item = failure if self.calls == 1 else (200, b'{"status":200}')
+            if isinstance(item, Exception):
+                raise item
+            response = requests.Response()
+            response.status_code, response._content = item
+            return response
+
+        def debug_logs(self):
+            self.logs += 1
+            self.now += 9_000_000_000
+            return (
+                "statement_phase id=1 phase=acquire shard=0 elapsed_ms=10\n"
+                "statement_phase id=2 phase=private shard=0 elapsed_ms=11\n"
+                "data raft apply wait timed out group_id=1 err=private\n"
+            )
+
+    def read(session, *, diagnostics, writing, compound):
+        assert writing and compound
+        result, error = hourly_read_response(session, "/query", {})
+        if error:
+            return error
+        assert result == {"status": 200}
+        return ("scan",)
+
+    fixture = Fixture()
+    monkeypatch.setattr(time, "monotonic_ns", lambda: fixture.now)
+    counts, routes = Counter(), {}
+
+    def on_failure(outcome, started, elapsed_ms):
+        assert started == 0 and elapsed_ms == 2
+        assert counts[outcome] == routes["failed", True][elapsed_ms] == 1
+        report_hourly_read_failure(fixture, outcome)
+
+    for wanted in (expected, ("scan",)):
+        _, elapsed, outcome, _ = sample_hourly_read(
+            read,
+            fixture,
+            counts,
+            routes,
+            exact=True,
+            compound=True,
+            on_failure=on_failure,
+        )
+        assert outcome == wanted and elapsed == 2
+    assert (fixture.calls, fixture.logs) == (2, 1)
+    assert counts == {expected: 1, ("scan",): 1}
+    assert not all(map(successful, counts))
+    assert routes == {("failed", True): {2: 1}, ("scan", True): {2: 1}}
+    output = capsys.readouterr().out
+    assert "private" not in output and "apply_timeout" in output
+    if expected == ("http_timeout",):
+        assert "acquire" in output
+
+
+def test_hourly_read_failure_allows_missing_log(capsys):
+    class Missing:
+        def debug_logs(self):
+            raise FileNotFoundError("private")
+
+    report_hourly_read_failure(Missing(), ("http_timeout",))
+    output = capsys.readouterr().out
+    assert "http_timeout" in output and "private" not in output
+
+
 def activation_observation(response, shards, *, mode="published"):
     """Return the readiness result and the participant set for a fixed topology."""
     if response.status_code == 503:
@@ -2586,64 +2771,15 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
                 "mode": "at_least",
                 "minimum_revision_token": minimum["token"],
             }
-        try:
-            response = session.post(
-                api.url + table + "/query", json=payload, timeout=180
-            )
-        except requests.Timeout:
-            logs = api.debug_logs()
-            phases = re.findall(
-                r"statement_phase id=(\d+) phase=(\w+) shard=(\d+) elapsed_ms=(\d+)",
-                logs,
-            )
-            pending = {}
-            for ident, phase, ordinal, ms in phases:
-                if phase in {"released", "reduced", "scanned"}:
-                    pending.pop(ident, None)
-                else:
-                    pending[ident] = (phase, ordinal, ms)
-            print(
-                "hourly timeout",
-                "batch",
-                committed,
-                "unfinished phases",
-                list(pending.values())[-12:],
-                "errors",
-                Counter(re.findall(r"\berr=(?:error\.)?(\w+)", logs)).most_common(6),
-                flush=True,
-            )
-            raise
-        if response.status_code >= 400:
-            # Keep the server diagnostic when concurrent reads fail. A
-            # count alone loses the distinction between admission, owner
-            # and query execution errors. This fixture uses synthetic data.
-            # The server logs a physical table ID. Keep only error names
-            # from the local fixture, never query payloads or storage keys.
-            report_failure_phases()
-            print_admission_failure(api.debug_logs())
-            diagnostics = re.findall(
-                r"\berr=(?:error\.)?([A-Za-z][A-Za-z0-9_]*)", api.debug_logs()
-            )
-            print(
-                "hourly request failed",
-                response.status_code,
-                keys,
-                f"free_bytes={shutil.disk_usage(api._server.root).free}",
-                diagnostics[-8:],
-                flush=True,
-            )
-            return (
-                f"http_{response.status_code}",
-                keys,
-                response.text[:512],
-                *diagnostics[-8:],
-            )
-        if response.status_code != 200:
-            return (f"http_{response.status_code}",)
-        payload = response.json()
-        result = payload.get("responses", [payload])[0]
-        if result["status"] != 200:
-            return (f"query_{result['status']}",)
+        result, failure = hourly_read_response(
+            session, api.url + table + "/query", payload
+        )
+        if failure is not None:
+            # Concurrent readers record latency and counts before diagnostics.
+            if not writing:
+                report_hourly_read_failure(api, failure)
+                report_failure_phases()
+            return failure
         if offset:
             assert not result["hits"].get("hits")
         total = result["hits"]["total"]
@@ -2742,11 +2878,6 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
         ):
             errors.append(f"unexpected_{route}")
         return tuple(errors) or (route,)
-
-    def successful(outcome):
-        return len(outcome) == 1 and (
-            outcome[0] == "materialized_temporal" or scan_route(outcome[0])
-        )
 
     if (distributed_indexed or mode in ("indexed", "empty_ranges")) and shards > 1:
         accelerated, scanned = {}, {}
@@ -3005,52 +3136,46 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
     def reader(index):
         counts = Counter()
         routes = {}
+        exact = force_scan and index == 3
+        path = api._server.data_log_path if qualified else None
+
+        def on_failure(outcome, started, elapsed_ms):
+            after = committed
+            overlap = failure_window(path, mark) if mark is not None else None
+            if counts[outcome] == 1 and outcome[0].startswith(("http_", "query_")):
+                report_hourly_read_failure(api, outcome)
+            print(
+                f"hourly failure reader={index} start_ms={(started - epoch) // 1_000_000} "
+                f"elapsed_ms={elapsed_ms} batches={before}..{after} "
+                f"forced_scan={exact} overlapping_errors={overlap}",
+                flush=True,
+            )
+
         with requests.Session() as session:
             session.headers.update(api.s.headers)
             session.auth = api.s.auth
             session.cookies.update(api.s.cookies)
             ready.wait()
             while True:
-                started = time.monotonic_ns()
-                exact = force_scan and index == 3
-                before = committed
                 mark = None
-                if qualified:
-                    path = api._server.data_log_path
+                if path is not None:
                     try:
                         mark = path.stat()
                     except OSError:
                         pass
-                diagnostics = {}
-                outcome = read(
+                before = committed
+                started, elapsed_ms, outcome, diagnostics = sample_hourly_read(
+                    read,
                     session,
-                    diagnostics=diagnostics,
-                    writing=True,
+                    counts,
+                    routes,
+                    exact=exact,
                     compound=exact or (tagged and index % 2 == 1),
+                    on_failure=on_failure,
                 )
-                # Keep the fourth reader active after a timeout. Every
-                # failure still fails the final gate after retirement checks.
-                # Only successful exact scans can prove writer progress.
                 if exact and successful(outcome):
                     assert scan_route(outcome[0]), outcome
                     scan_progress[committed - before] += 1
-                counts[outcome] += 1
-                elapsed_ms = (time.monotonic_ns() - started + 999_999) // 1_000_000
-                # Separate planner-selected fallbacks from deliberate exact
-                # scans. A combined p99 varies with the mix of those paths.
-                route = outcome[0] if successful(outcome) else "failed"
-                category = (route, exact)
-                if category not in routes:
-                    routes[category] = Counter()
-                routes[category][elapsed_ms] += 1
-                if route == "failed":
-                    overlap = failure_window(path, mark) if mark is not None else None
-                    print(
-                        f"hourly failure reader={index} start_ms={(started - epoch) // 1_000_000} "
-                        f"elapsed_ms={elapsed_ms} batches={before}..{committed} "
-                        f"forced_scan={exact} overlapping_errors={overlap}",
-                        flush=True,
-                    )
                 if elapsed_ms >= 1000:
                     print(
                         f"slow reader={index} start_ms={(started - epoch) // 1_000_000} "
@@ -3112,7 +3237,9 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
         assert sum(counts.values()) > 0
         results.update(counts)
         latency.update(times)
-    # Read only the local fixture's diagnostic stream after timing ends.
+    # Scan the full log at most once for failures in the rotation.
+    if not all(map(successful, results)):
+        report_failure_phases()
     if qualified and os.getenv("ANTFLY_HOURLY_DIAGNOSTICS") == "1":
         with api._server.data_log_path.open(errors="replace") as stream:
             for op, sample in slow_operation_summary(stream).items():
