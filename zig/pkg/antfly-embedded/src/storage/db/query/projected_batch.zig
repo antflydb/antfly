@@ -25,7 +25,7 @@ const ScalarObject = struct {
     const width = 8;
     fields: [width]View.Child,
     strings: [width][]const u8,
-    storage: [1024]u8,
+    names: [width]View.ObjectIndex.Entry,
 
     fn eligible(selector: *const Selector) bool {
         if (selector.fields.count() > width) return false;
@@ -36,12 +36,14 @@ const ScalarObject = struct {
 
     fn prepare(self: *@This(), view: *View) !bool {
         const raw = view.root.raw;
-        var buffer = std.heap.FixedBufferAllocator.init(&self.storage);
+        // The fast path has exactly one level of JSON nesting. Only the
+        // scanner uses scratch. Dense entries borrow keys for this row.
+        // Include BitStack's first ArrayList expansion on each target.
+        var scratch: [std.ArrayListUnmanaged(u8).growCapacity(1)]u8 = undefined;
+        var buffer = std.heap.FixedBufferAllocator.init(&scratch);
         var scanner = std.json.Scanner.initCompleteInput(buffer.allocator(), raw);
         defer scanner.deinit();
         if (try scanner.next() != .object_begin) return false;
-        var index: std.StringHashMapUnmanaged(usize) = .empty;
-        try index.ensureTotalCapacity(buffer.allocator(), width);
         var n: usize = 0;
         while (true) {
             const name = switch (try scanner.next()) {
@@ -52,9 +54,8 @@ const ScalarObject = struct {
             if (n == width) return false;
             // Check unselected siblings for duplicates too. Partial tokens
             // from escaped strings use ordinary decoded-key handling.
-            const entry = index.getOrPutAssumeCapacity(name);
-            if (entry.found_existing) return false;
-            entry.value_ptr.* = n;
+            for (self.names[0..n]) |entry| if (std.mem.eql(u8, entry.name, name)) return false;
+            self.names[n] = .{ .name = name, .index = n };
             _ = try scanner.peekNextTokenType();
             const start = scanner.cursor;
             const token = try scanner.next();
@@ -76,7 +77,7 @@ const ScalarObject = struct {
         }
         if (try scanner.next() != .end_of_document) return false;
         // Publish only after complete syntax and duplicate validation.
-        view.root.object_index = .{ .storage = .{ .map = index } };
+        view.root.object_index = .{ .storage = .{ .compact = self.names[0..n] } };
         view.root.children = self.fields[0..n];
         view.root.state.object_complete = true;
         return true;
@@ -283,6 +284,8 @@ test "time series projected scalar rows borrow strings and decline invalid docum
         ,
         \\{"ignored":"x","ignored":true}
         ,
+        \\{"ignored":null,"b":1,"c":2,"d":3,"e":4,"f":5,"at":6,"ignored":7}
+        ,
         \\{"ignored":null,"\u0069gnored":0}
         ,
         \\{"at":"1970-01-01T00:00:00Z"} false
@@ -293,16 +296,33 @@ test "time series projected scalar rows borrow strings and decline invalid docum
         try std.testing.expect(try batch.project(&filters, aa, "b", row) == null);
         try std.testing.expectEqual(1, batch.used);
     }
+    // Check both boundaries of the dense index while reusing the input
+    // bytes. A row with a missing field cannot retain a previous row's key.
+    var bytes: [96]u8 = undefined;
+    for ([_][]const u8{
+        \\{"at":19,"b":1,"c":2,"d":3,"e":4,"f":5,"g":6,"h":7}
+        ,
+        \\{"a":0,"b":1,"c":2,"d":3,"e":4,"f":5,"g":6,"at":20}
+        ,
+        \\{"a":0,"b":1,"c":2,"d":3,"e":4,"f":5,"g":6,"h":7}
+        ,
+    }, [_]?i128{ 19, 20, null }) |row, expected| {
+        @memcpy(bytes[0..row.len], row);
+        try std.testing.expect((try batch.project(&filters, std.testing.failing_allocator, "c", bytes[0..row.len])).?);
+        @memset(&bytes, 0);
+        try std.testing.expectEqual(expected, batch.columns[0][batch.used - 1]);
+    }
+
     // Escapes, containers and objects wider than the local index retain
     // ordinary projection semantics, even after failed preparations.
     try std.testing.expect((try batch.project(&filters, aa, "c",
         \\{"\u0061t":"1970-01-01T00:00:01\u005a","more":[1,2]}
     )).?);
-    try std.testing.expectEqual(@as(?i128, std.time.ns_per_s), batch.columns[0][1]);
+    try std.testing.expectEqual(@as(?i128, std.time.ns_per_s), batch.columns[0][batch.used - 1]);
     try std.testing.expect((try batch.project(&filters, aa, "d",
         \\{"a":0,"b":1,"c":2,"d":3,"e":4,"f":5,"g":6,"h":7,"at":8}
     )).?);
-    try std.testing.expectEqual(@as(?i128, 8), batch.columns[0][2]);
+    try std.testing.expectEqual(@as(?i128, 8), batch.columns[0][batch.used - 1]);
     for ([_][]const u8{ "{}", "{\"at\":null}" }) |row| {
         const before = batch.used;
         try std.testing.expect((try batch.project(&filters, std.testing.failing_allocator, "e", row)).?);

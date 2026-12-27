@@ -80,7 +80,7 @@ pub const View = struct {
     /// hash table per object. Wide and lazily discovered objects keep hashing.
     pub const ObjectIndex = struct {
         const Hash = std.StringHashMapUnmanaged(usize);
-        const Entry = struct { name: []const u8, index: usize = std.math.maxInt(usize) };
+        pub const Entry = struct { name: []const u8, index: usize = std.math.maxInt(usize) };
         storage: union(enum) { map: Hash, compact: []Entry } = .{ .map = .empty },
         pub const empty: ObjectIndex = .{};
         fn selected(a: Allocator, selector: *const Selector) !ObjectIndex {
