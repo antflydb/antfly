@@ -79,7 +79,7 @@ pub const Application = struct {
             .reranker = reranking.Runtime.init(a, io),
             .server = undefined,
             .handler = undefined,
-            .features = capabilities.advertised(options.status),
+            .features = 0,
             .routed_cache_root = if (options.storage == .routed) options.root else null,
         };
         errdefer self.reranker.deinit();
@@ -124,6 +124,7 @@ pub const Application = struct {
         cfg.backend_runtime = options.runtime;
         cfg.privacy_scan_coordinator = true;
         cfg.session_maintenance_local_only = true;
+        cfg.catalog_worker_router = options.data_router;
         cfg.session_store_path_only = true;
         cfg.prepared_transaction_group_id = options.group;
         cfg.configureRemoteCatalogPublicationAuthority();
@@ -137,17 +138,23 @@ pub const Application = struct {
             }
         }
         errdefer if (self.session_store) |store| store.destroy(a);
+        const status = options.status.forHostedSessions(cfg.sql_catalog_session_authority);
+        self.features = capabilities.advertised(status);
         cfg.restore_validation = .{
-            .status = options.status,
+            .status = status,
             .factory = @import("../api/restore_catalog.zig").ValidationPort.SourceFactory.hosted(reads, writes),
         };
-        self.server = try kernel.ApiHttpServer.initWithConfig(a, cfg, options.status, reads.source(), writes.source());
+        self.server = try kernel.ApiHttpServer.initWithConfig(a, cfg, status, reads.source(), writes.source());
         errdefer self.server.deinit();
         self.server.bindIncomingGraphRoutes(reads.source());
         self.handler = try kernel.createHandler(&self.server);
         errdefer kernel.deinitHandler(&self.handler);
         try self.handler.initRuntime(a);
         return self;
+    }
+
+    pub fn recovery(self: *Application) @import("../api/catalog_recovery.zig").Driver {
+        return .init(&self.server);
     }
 
     pub fn register(self: *Application, server: *httpx.Server, profile: struct {

@@ -427,11 +427,22 @@ pub fn serviceToken(call: Call) ServiceToken {
     return contract.token;
 }
 
+pub fn authorizePrincipal(context: Context, requested: []const u8, role: ?[]const u8) !void {
+    const principal = context.principal orelse return;
+    const admitted = context.setting_read_principal orelse return error.Forbidden;
+    if (!std.mem.eql(u8, admitted, requested)) return error.Forbidden;
+    if (role) |user| if (principal.kind != .user or !std.mem.eql(u8, user, principal.subject)) return error.Forbidden;
+}
+
 /// A service signing a request on behalf of an in-process caller must
 /// validate the narrower delegation before sending the privileged call.
 pub fn authorizeDelegation(call: Call, context: Context) !void {
+    if (call.requiresAdministrativeGrant() and !context.setting_admin) return error.Forbidden;
+    // A forwarded request authenticates the service. Bind principal and
+    // role here while the original caller's identity is still available.
     switch (call) {
-        .policy_definition_read => if (!context.setting_admin) return error.Forbidden,
+        .setting_snapshot => |scope| try authorizePrincipal(context, scope.principal, scope.role_principal),
+        .policy_snapshot => |scope| try authorizePrincipal(context, scope.principal, null),
         .native_memory_create, .native_memory_drop => {
             if (!context.setting_admin) return error.Forbidden;
             try call.validateNativeMemoryMutation(context.native_service);

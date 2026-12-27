@@ -70,6 +70,7 @@ pub fn PublicCall(comptime Service: type) type {
             const svc = call.servicePtr();
             if (native.metadata_work) |owner| {
                 if (!native.setting_admin or owner.group != svc.metadata_group_id) return error.Forbidden;
+                try validateWorkAuthority(svc, native);
             }
             return @import("../system_catalog/operations.zig").call(svc, alloc, native, input);
         }

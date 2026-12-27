@@ -940,7 +940,7 @@ fn AdapterFor(comptime Group: type) type {
                     .apply_fk_initial_create => required == GroupFloor.initial_child.version(),
                     .apply_fk_generation_publication => required == ProofPolicy.fk_generation.version(),
                     .apply_sql_prepared_transaction => required == ProofPolicy.logical_capture.version() or required == GroupFloor.replication_bootstrap.version() or required == GroupFloor.replication_receipts.version(),
-                    .apply_system_catalog => required == ProofPolicy.logical_collection.version(),
+                    .apply_system_catalog => required == ProofPolicy.logical_collection.version() or required == ProofPolicy.logical_capture.version(),
                     else => false,
                 };
                 const supported = if (proof_command)
@@ -2133,7 +2133,7 @@ fn AdapterFor(comptime Group: type) type {
 
         fn sqlRelationBoot(raw: *anyopaque, a: std.mem.Allocator, query: @import("sql/relation_lifecycle/boots.zig").Query, deadline_ns: ?u64) !@import("sql/relation_lifecycle/boots.zig").Observation {
             const group: *Group = @ptrCast(@alignCast(raw));
-            return @import("../api/table_catalog.zig").readSqlRelationBoot(restoreStatusSource(group), a, query, deadline_ns);
+            return @import("../api/table_catalog.zig").readSqlRelationBoot(catalogStatusSource(group).forHostedSessions(false), a, query, deadline_ns);
         }
 
         fn adminSnapshot(raw: *anyopaque) !api.AdminSnapshot {
@@ -2564,30 +2564,7 @@ pub fn ensureRestoreAdmissionReady(group: anytype) !void {
     try group.ensureRestorePlacementReady();
 }
 
-fn PublicationWorkerSource(comptime Group: type) type {
-    return struct {
-        group: *Group,
-        owner: @import("job_state.zig").WorkToken,
-
-        pub fn systemCatalog(self: @This(), a: std.mem.Allocator, request: operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
-            const Adapter = AdapterFor(Group);
-            if (input.policy().worker != .publication) return error.Forbidden;
-            var session = Adapter.CatalogMutation.init(self.group, request);
-            session.catalog_worker = self.owner;
-            return maintenance.callAssigned(&session, self.owner, a, request, input);
-        }
-    };
-}
-
-pub fn publicationWorkerSource(group: anytype, owner: @import("job_state.zig").WorkToken) PublicationWorkerSource(@TypeOf(group.*)) {
-    return .{ .group = group, .owner = owner };
-}
-
-pub fn restoreStatusSource(group: anytype) @import("../api/http_server.zig").StatusSource {
-    return catalogStatusSource(group, false);
-}
-
-pub fn catalogStatusSource(group: anytype, comptime replicated_sessions: bool) @import("../api/http_server.zig").StatusSource {
+pub fn catalogStatusSource(group: anytype) @import("../api/http_server.zig").StatusSource {
     const Adapter = AdapterFor(@TypeOf(group.*));
     return @import("../api/http_server.zig").StatusSource.fromCatalogSession(
         Adapter.CatalogMutation,
@@ -2600,6 +2577,5 @@ pub fn catalogStatusSource(group: anytype, comptime replicated_sessions: bool) @
             .authority_fn = Adapter.changefeedAuthority,
         },
         pgPublicationPort(group),
-        replicated_sessions,
     );
 }

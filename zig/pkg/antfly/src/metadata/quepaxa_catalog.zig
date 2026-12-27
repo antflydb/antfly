@@ -77,13 +77,16 @@ pub fn preparedCatalogDecoder(a: std.mem.Allocator, command: storage.TransitionC
                 break :blk topology_protocol.sql_selinux_approval_version;
             if (markers.contains(.sql_security_label) or markers.contains(.sql_security_labels))
                 break :blk topology_protocol.sql_security_labels_version;
-            break :blk @import("service.zig").sqlReplicationCatalogDecoder(markers);
+            const service = @import("service.zig");
+            const base = service.sqlReplicationCatalogDecoder(markers) orelse break :blk null;
+            break :blk @max(base, service.sqlPublicationProofDecoder(command));
         },
         .apply_sql_prepared_transaction => |bytes| blk: {
             const wire = @import("schema_reader_wire.zig");
             if (wire.requiresReplicatedSubscriptionDecoder(bytes)) break :blk topology_protocol.replicated_subscription_version;
             if (wire.requiresGraphHistoryCompletion(bytes)) break :blk topology_protocol.graph_history_completion_version;
-            break :blk wire.sqlPreparedPublicationDecoder(bytes);
+            const publication = wire.sqlPreparedPublicationDecoder(bytes) orelse break :blk null;
+            break :blk @max(publication, @import("service.zig").sqlPublicationProofDecoder(command));
         },
         .apply_table_topology => |topology| switch (topology) {
             .create => |create| if (isGuardedDocumentViewTable(create.table)) document_views else null,

@@ -42,7 +42,7 @@ pub fn Runtime(comptime Group: type) type {
         peers: []const Peer,
         app: *hosted_catalog.Application,
         dispatch: restore_jobs.Dispatch = .{},
-        subscription_owner: restore_dispatch.Assignment = .{},
+        catalog_owner: restore_dispatch.Assignment = .{},
         poller: restore_dispatch.Poller = .{},
         attached: bool = false,
         progress: restore_jobs.Progress = .{},
@@ -71,9 +71,11 @@ pub fn Runtime(comptime Group: type) type {
             const executor = self.executor.executor();
             var cfg = base;
             cfg.deployment_mode = .distributed;
-            const replicated_sessions = hosted_catalog.useCatalogSessions(&cfg);
-            if (replicated_sessions) cfg.session_cleanup_generation = &self.dispatch.ready;
-            cfg.subscription_work = .{ .ptr = self, .capture = captureSubscriptionWork };
+            if (hosted_catalog.useCatalogSessions(&cfg)) cfg.session_cleanup_generation = &self.dispatch.ready;
+            cfg.prepared_transaction_leadership = .{
+                .ptr = self,
+                .vtable = &.{ .is_local_leader = ownsCatalogWork, .capture_metadata = captureCatalogWork },
+            };
             try self.progress.attach(group.store);
             errdefer self.progress.detach(group.store);
             cfg.restore_owner_progress_generation = &self.progress.generation;
@@ -89,7 +91,7 @@ pub fn Runtime(comptime Group: type) type {
                 .executor = executor,
                 .runtime = runtime,
                 .session_host = @import("quepaxa_sessions.zig").host(group),
-                .status = if (replicated_sessions) catalog_http.catalogStatusSource(group, true) else catalog_http.restoreStatusSource(group),
+                .status = catalog_http.catalogStatusSource(group),
             });
             group.query_population_jobs = .{ .ptr = self, .execute = executeQueryPopulationJob };
             return self;
@@ -108,7 +110,7 @@ pub fn Runtime(comptime Group: type) type {
         }
 
         pub fn close(self: *Self) void {
-            self.subscription_owner.set(null);
+            self.catalog_owner.set(null);
             self.dispatch.suspendWork();
             self.group.query_population_jobs = null;
             self.app.drain();
@@ -152,7 +154,7 @@ pub fn Runtime(comptime Group: type) type {
         }
 
         pub fn port(self: *Self) catalog_runtime.RestorePort {
-            return .{ .ptr = self, .catalog_features = self.app.features, .register = register, .update = update, .available = available, .require_current = requireCurrent, .native_recovery = .{ .ptr = self, .execute = recoverNative } };
+            return .{ .ptr = self, .recovery = self.app.recovery(), .catalog_features = self.app.features, .register = register, .update = update, .available = available, .require_current = requireCurrent, .native_recovery = .{ .ptr = self, .execute = recoverNative } };
         }
 
         fn recoverNative(ptr: *anyopaque, a: std.mem.Allocator, context: @import("antfly_local_sources").api_operation.RequestContext, request: @import("query_population_job.zig").Request) ![]u8 {
@@ -177,7 +179,7 @@ pub fn Runtime(comptime Group: type) type {
         fn update(ptr: *anyopaque, token: ?WorkToken, stop: *const std.atomic.Value(bool)) void {
             const self: *Self = @ptrCast(@alignCast(ptr));
             if (token == null) self.dispatch.suspendWork();
-            self.subscription_owner.set(token);
+            self.catalog_owner.set(token);
             self.poller.tick(&self.app.server, stop, prepare, .{ self, token });
         }
 
@@ -208,14 +210,23 @@ pub fn Runtime(comptime Group: type) type {
             return self.dispatch.current(generation);
         }
 
-        fn captureSubscriptionWork(ptr: *anyopaque) !?WorkToken {
+        // Cancellation can be polled while a certified read holds the
+        // peer lock. Use the scheduler's local assignment for this hint.
+        fn ownsCatalogWork(ptr: *anyopaque, group: u64) bool {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            const expected = self.subscription_owner.get() orelse return null;
-            const owner = self.group.acquireWork() catch |err| switch (err) {
-                error.NotLeader => return null,
-                else => return err,
-            };
-            if (!std.meta.eql(owner, expected) or !self.subscription_owner.matches(owner)) return null;
+            const scheduled = self.catalog_owner.get() orelse return false;
+            return scheduled.group == group;
+        }
+
+        fn captureCatalogWork(ptr: *anyopaque, group: u64, request: @import("antfly_local_sources").api_operation.RequestContext) !WorkToken {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            try request.ensureActive();
+            const expected = self.catalog_owner.get() orelse return error.NotLeader;
+            if (group != expected.group) return error.NotLeader;
+            if (request.metadata_work) |scheduled| if (!std.meta.eql(scheduled, expected)) return error.NotLeader;
+            const owner = try self.group.acquireWork();
+            try request.ensureActive();
+            if (!std.meta.eql(owner, expected) or !self.catalog_owner.matches(owner)) return error.NotLeader;
             return owner;
         }
 

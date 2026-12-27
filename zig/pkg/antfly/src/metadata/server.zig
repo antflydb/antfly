@@ -693,6 +693,7 @@ pub const MetadataServer = struct {
         return .{
             .ptr = self.svc,
             .io = self.svc.raft.host.http_host.host.deps.io,
+            .recovery = if (self.application) |app| app.recovery() else null,
             .transport = self.managedEnrollmentEnabled(),
             .stop = &self.restore_supervisor_stop,
         };
@@ -2245,6 +2246,30 @@ test "metadata public api server carries auth and restore configuration" {
     const capabilities = @import("catalog_capabilities.zig");
     try std.testing.expectEqual(capabilities.hosted(true), server.application.?.features);
     try std.testing.expectEqual(server.application.?.features, capabilities.advertised(server.owned_public_http_server.?.source));
+    const external = server.owned_public_http_server.?.source.forHostedSessions(false);
+    try std.testing.expectEqual(capabilities.hosted(false), capabilities.advertised(external));
+    try std.testing.expectEqual(capabilities.hosted(false), capabilities.advertised(external.forHostedSessions(true)));
+    try std.testing.expect(server.owned_public_http_server.?.source.supports(.sql_command_ownership));
+    // This follower may route ordinary calls. It has no authority to
+    // delegate the paused worker's publication or to refresh its token.
+    const paused = api_operation.RequestContext{
+        .setting_admin = true,
+        .metadata_work = .{ .engine = .raft, .node = 1, .group = server.svc.metadata_group_id, .generation = 6, .incarnation = @splat(7) },
+    };
+    try std.testing.expectError(error.NotLeader, server.owned_public_http_server.?.source.systemCatalog(
+        std.testing.allocator,
+        paused,
+        .write_validation_revision,
+    ));
+    try std.testing.expectError(error.NotLeader, server.owned_public_http_server.?.source.compareAndSetBackupCohort(
+        std.testing.allocator,
+        .{ .job_id = 1, .expected_revision = 3, .value = "{}" },
+        paused,
+    ));
+    const recovery = server.application.?.recovery();
+    inline for (@typeInfo(@import("../api/catalog_recovery.zig").Kind).@"enum".field_names) |name| {
+        try std.testing.expectError(error.NotLeader, recovery.run(recovery.ptr, .{ .kind = @field(@import("../api/catalog_recovery.zig").Kind, name), .context = paused }));
+    }
     try std.testing.expect(server.owned_public_http_server != null);
     try std.testing.expect(server.owned_admin_mux != null);
     try std.testing.expect(server.owned_public_http_server.?.cfg.auth_enabled);

@@ -23,7 +23,6 @@ const metadata_api = @import("../metadata/api.zig");
 const table_manager = @import("../metadata/table_manager.zig");
 
 pub fn authorize(context: operation.RequestContext, input: Call) !void {
-    if (input.requiresAdministrativeGrant() and !context.setting_admin) return error.Forbidden;
     try input.authorizeDelegation(context);
     switch (input) {
         .store_report_basis => |id| {

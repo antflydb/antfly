@@ -1834,7 +1834,6 @@ fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_li
                 return err;
             };
             try workers.concurrent(io, Runtime.runCatalogPublication, .{ server, io, options.api.resource_manager });
-            try workers.concurrent(io, Runtime.runLogicalPublication, .{ server, io });
             if (cdc_payload != null or lake_resolver != null)
                 try workers.concurrent(io, Runtime.runReplicationSources, .{ server, io, options.root, options.api, cdc_payload, lake_resolver });
             try workers.concurrent(io, Runtime.runChangefeedPressure, .{ server, io });

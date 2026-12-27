@@ -1451,11 +1451,7 @@ pub fn settingSnapshotJson(svc: anytype, alloc: std.mem.Allocator, context: oper
     // Native callers carry the authenticated principal. The metadata HTTP
     // transport drops that identity, but authenticates the internal service;
     // public API ingress must derive Scope, never accept it from SQL text.
-    if (context.principal) |principal| {
-        if (scope.role_principal) |role| if (principal.kind != .user or !std.mem.eql(u8, role, principal.subject)) return error.Forbidden;
-        const admitted = context.setting_read_principal orelse return error.Forbidden;
-        if (!std.mem.eql(u8, admitted, scope.principal)) return error.Forbidden;
-    }
+    try @import("operation_policy.zig").authorizePrincipal(context, scope.principal, scope.role_principal);
     // This read interprets existing records and has no Raft effects. Mutating
     // defaults install the decoder barrier; do not probe or activate membership
     // on every credential-scoped read. The reply must echo the complete scope.
@@ -1478,10 +1474,7 @@ pub fn policySnapshotJson(svc: anytype, alloc: std.mem.Allocator, context: opera
     // separately mints a short-lived authenticated role proof, which the
     // owner verifies against this immutable serving generation.
     if (request.roles.len != 0) return error.RowPolicyAuthenticationRequired;
-    if (context.principal != null) {
-        const admitted = context.setting_read_principal orelse return error.Forbidden;
-        if (!std.mem.eql(u8, admitted, request.principal)) return error.Forbidden;
-    }
+    try @import("operation_policy.zig").authorizePrincipal(context, request.principal, null);
     try svc.ensureLinearizableReadWithContext(context);
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
     return store.sqlPolicySnapshotJson(alloc, svc.metadata_group_id, request.table_id, request.principal, request.database, request.roles);

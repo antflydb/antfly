@@ -726,8 +726,8 @@ test "QuePaxa HTTP catalog recovers logical replication DDL and slot outcomes" {
     scoped_read.metadata_work = old_owner;
     const revision: Call = .write_validation_revision;
     _ = try call(source.ptr, tmp, scoped_read, revision);
-    const old_worker = adapter.publicationWorkerSource(&first, old_owner);
-    const work_bytes = try old_worker.systemCatalog(tmp, context, .{ .sql_publication_capture_work = .{} });
+    const old_worker = adapter.catalogStatusSource(&first);
+    const work_bytes = try old_worker.systemCatalog(tmp, scoped_read, .{ .sql_publication_capture_work = .{} });
     const work = try std.json.parseFromSliceLeaky(test_driver.publicationInstallation.Work, tmp, work_bytes, .{});
     const advance: Call = .{ .sql_publication_advance = .{
         .address = work.address,
@@ -765,15 +765,16 @@ test "QuePaxa HTTP catalog recovers logical replication DDL and slot outcomes" {
     scoped_read.metadata_work = next_owner;
     const active_revision = try recovered_call(survivor.ptr, tmp, scoped_read, revision);
     try std.testing.expectEqualStrings(active_revision, try recovered_call(survivor.ptr, tmp, context, revision));
-    const stale_worker = adapter.publicationWorkerSource(&second, old_owner);
-    try std.testing.expectError(error.NotLeader, stale_worker.systemCatalog(tmp, context, advance));
+    const worker_source = adapter.catalogStatusSource(&second);
+    var paused = scoped_read;
+    paused.metadata_work = old_owner;
+    try std.testing.expectError(error.NotLeader, worker_source.systemCatalog(tmp, paused, advance));
     try std.testing.expectEqualDeep(before_stale, try second.readCut());
-    const worker_source = adapter.publicationWorkerSource(&second, next_owner);
     var cursor: ?test_driver.publicationInstallation.Address = null;
-    try Worker.step(tmp, worker_source, driver, &cursor, context);
+    try Worker.step(tmp, worker_source, driver, &cursor, scoped_read);
     try std.testing.expectEqual(outcome.pending.identity.id, cursor.?.owner.id());
     cursor = null;
-    try Worker.step(tmp, worker_source, driver, &cursor, context);
+    try Worker.step(tmp, worker_source, driver, &cursor, scoped_read);
     const published = try recovered_call(survivor.ptr, tmp, context, create);
     const terminal = try std.json.parseFromSliceLeaky(test_driver.catalogJournal.Outcome, tmp, published, .{});
     try std.testing.expectEqual(outcome.pending.identity.id, (try terminal.result()).identity.?.id);
@@ -1142,9 +1143,9 @@ test "QuePaxa HTTP fences privacy publication when ownership returns to the orig
     var second = try Catalog.open(&cluster.peers[1], &second_store, .enroll);
     try first.activate();
     const owner = try first.claimWork(0);
-    const source = antfly.metadata.quepaxa_catalog_http.restoreStatusSource(&first);
+    const source = antfly.metadata.quepaxa_catalog_http.catalogStatusSource(&first).forHostedSessions(false);
     const features = antfly.metadata_api.catalog_capabilities;
-    const hosted = antfly.metadata.quepaxa_catalog_http.catalogStatusSource(&first, true);
+    const hosted = antfly.metadata.quepaxa_catalog_http.catalogStatusSource(&first);
     try std.testing.expectEqual(features.hosted(true), features.advertised(hosted));
     try std.testing.expectEqual(features.hosted(false), features.advertised(source));
     // Both hosted profiles use the ordinary catalog dispatcher for join
@@ -1165,6 +1166,17 @@ test "QuePaxa HTTP fences privacy publication when ownership returns to the orig
     try std.testing.expectError(error.NotLeader, source.replacePrivacyDefinition(paused, table, table));
     var restored = resumed;
     restored.incarnation[0] ^= 1;
+    // Authorization must happen before decoding the checkpoint, including
+    // after an ABA handoff or when the numeric group id is reused.
+    for ([_]@TypeOf(resumed){ paused.replicated, restored }) |stale| {
+        var submitted = false;
+        try std.testing.expectError(error.NotLeader, hosted.compareAndSetBackupCohort(
+            tmp,
+            .{ .job_id = 1, .expected_revision = 3, .value = "{}" },
+            .{ .setting_admin = true, .metadata_work = stale, .sql_completion_submission = &submitted },
+        ));
+        try std.testing.expect(!submitted);
+    }
     try std.testing.expectError(error.NotLeader, source.replacePrivacyDefinition(.{ .replicated = restored }, table, table));
     const binding = antfly.metadata.quepaxa_restore_jobs.Store(Catalog).persistence(&first);
     const checkpoints = (try binding.workAuthority()).?;

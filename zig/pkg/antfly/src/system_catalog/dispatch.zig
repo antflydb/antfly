@@ -31,8 +31,14 @@ pub fn execute(svc: anytype, alloc: std.mem.Allocator, context: Context, input: 
         if (@hasDecl(Session, "protocolCommand")) return svc.protocolCommand(alloc, context, input);
         return error.UnsupportedOperation;
     }
-    if (contract.assigned_publication and @hasDecl(Session, "requirePublicationAssignment"))
-        try svc.requirePublicationAssignment(context);
+    if (contract.assigned_publication) {
+        if (@hasDecl(Session, "requirePublicationAssignment")) {
+            try svc.requirePublicationAssignment(context);
+        } else if (@hasDecl(Session, "acquireCatalogWork")) {
+            if (!context.setting_admin or context.metadata_work == null) return error.Forbidden;
+            try @import("../metadata/catalog_session.zig").validateWorkAuthority(svc, context);
+        }
+    }
     if (@hasDecl(Session, "retryCatalogMutation")) {
         switch (contract.retry) {
             .never, .coordinator => {},

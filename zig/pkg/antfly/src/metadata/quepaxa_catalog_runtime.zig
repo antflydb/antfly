@@ -65,6 +65,7 @@ pub fn lockMetadataRoot(a: std.mem.Allocator, io: std.Io, root: []const u8, engi
 }
 
 pub const RestorePort = struct {
+    recovery: ?@import("../api/catalog_recovery.zig").Driver = null,
     catalog_features: u32 = @import("catalog_capabilities.zig").hosted(false),
     native_recovery: @import("query_population_job.zig").Port,
     ptr: *anyopaque,
@@ -390,7 +391,8 @@ pub fn Server(comptime voters: usize) type {
         }
 
         pub fn runCatalogMaintenance(self: *Self, io: std.Io, jobs: @import("antfly_local_sources").storage_background_runtime.DurableJobLane, owner_id: u64) void {
-            const host = catalog_http.maintenanceHost(&self.host.voter.catalog, &self.stopping);
+            var host = catalog_http.maintenanceHost(&self.host.voter.catalog, &self.stopping);
+            if (self.service_auth.restore) |worker| host.recovery = worker.recovery;
             var control: maintenance.Control = .{};
             var background: maintenance.Background(@TypeOf(host)) = .{};
             defer jobs.closeOwner(owner_id);
@@ -418,101 +420,7 @@ pub fn Server(comptime voters: usize) type {
             scheduler.run(io, &self.stopping, Driver{ .server = self, .manager = manager }, Driver.advance);
         }
 
-        const PublicationWorker = @import("../api/logical_replication_capture_worker.zig");
-        const TableRouter = @import("../api/table_router.zig");
         const RequestContext = @import("antfly_local_sources").api_operation.RequestContext;
-
-        fn publicationOwnerCall(self: *Self, a: std.mem.Allocator, group: u64, table: []const u8, comptime operation: PublicationWorker.OwnerOperation, request: anytype, context: RequestContext) !operation.Result() {
-            try context.ensureActive();
-            const owner: PublicationWorker.RemoteOwner = .{
-                .executor = self.host.http.executor(),
-                .secret = self.service_auth.primary.secret,
-                .issuer = self.service_auth.primary.issuer,
-            };
-            const catalog = &self.host.voter.catalog;
-            const admin = catalog_http.adminSource(catalog);
-            var snapshot = try admin.vtable.linearizable_snapshot.?(admin.ptr, context);
-            defer admin.vtable.free_admin_snapshot(admin.ptr, &snapshot);
-            for (snapshot.ranges) |range| {
-                if (range.group_id != group) continue;
-                if (try owner.shardOwner(a, &snapshot, range.table_id, group, context)) |uri| {
-                    defer a.free(uri);
-                    return owner.call(a, uri, group, table, operation, request, context);
-                }
-                break;
-            } else return error.TopologyChanged;
-
-            const source = catalog_http.catalogSource(catalog);
-            var router = TableRouter.CatalogBackedGroupRouter.init(source, 0);
-            const routes_at_deadline = router.router().withBudget(.{ .clock = .{
-                .deadline_ns = context.deadline_ns,
-                .cancellation = context.cancellation,
-            } });
-            var route = (try TableRouter.resolveGroupRoute(a, source, routes_at_deadline, group, .prefer_leader)) orelse return error.GroupLeaderUnavailable;
-            defer route.deinit(a);
-            const remote = switch (route) {
-                .remote => |remote| remote,
-                .local => return error.GroupLeaderUnavailable,
-            };
-            return owner.call(a, remote.base_uri, group, table, operation, request, context);
-        }
-
-        fn observePublicationOwner(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, request: PublicationWorker.Capture.Request, context: RequestContext) !PublicationWorker.Receipt {
-            const self: *Self = @ptrCast(@alignCast(ptr));
-            return self.publicationOwnerCall(a, try PublicationWorker.ownerGroup(request), table, .capture, request, context);
-        }
-
-        fn collectPublicationOutbox(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, request: PublicationWorker.Publisher.GcPermission, context: RequestContext) !PublicationWorker.Proofs.CollectionReceipt {
-            const self: *Self = @ptrCast(@alignCast(ptr));
-            return self.publicationOwnerCall(a, request.debt.reference.group_id, table, .collection, request, context);
-        }
-
-        pub fn runLogicalPublication(self: *Self, io: std.Io) void {
-            const catalog = &self.host.voter.catalog;
-            const driver: PublicationWorker.Driver = .{ .ptr = self, .execute = observePublicationOwner, .collect = collectPublicationOutbox };
-            var assignment: ?WorkToken = null;
-            var after: ?@import("../system_catalog/replication/installation.zig").Address = null;
-            var collection_after: ?PublicationWorker.CollectionCursor = null;
-            var collection_turn = false;
-            var last_error: ?anyerror = null;
-            while (!self.stopping.load(.acquire)) {
-                io.sleep(.fromMilliseconds(500), .awake) catch return;
-                if (self.stopping.load(.acquire)) return;
-                const owner = catalog.localWork() orelse continue;
-                if (assignment == null or !std.meta.eql(assignment.?, owner)) {
-                    assignment = owner;
-                    after = null;
-                    collection_after = null;
-                }
-                const source = catalog_http.publicationWorkerSource(catalog, owner);
-                const context: RequestContext = .{ .setting_admin = true, .cancellation = .fromAtomic(&self.stopping), .deadline_ns = time.monotonicNs() +| 5 * std.time.ns_per_s };
-                collection_turn = !collection_turn;
-                if (collection_turn) {
-                    const collected = PublicationWorker.stepCollection(self.alloc, source, driver, &collection_after, context) catch |err| switch (err) {
-                        error.TableTopologyProtocolUpgradeRequired => false,
-                        else => {
-                            if (err == error.Canceled or err == error.Cancelled) io.checkCancel() catch return;
-                            if (err != error.NotLeader and (last_error == null or last_error.? != @as(anyerror, err)))
-                                std.log.warn("QuePaxa logical publication collection deferred err={s}", .{@errorName(err)});
-                            last_error = err;
-                            continue;
-                        },
-                    };
-                    if (collected) {
-                        last_error = null;
-                        continue;
-                    }
-                }
-                PublicationWorker.step(self.alloc, source, driver, &after, context) catch |err| {
-                    if (err == error.Canceled or err == error.Cancelled) io.checkCancel() catch return;
-                    if (err != error.NotLeader and (last_error == null or last_error.? != @as(anyerror, err)))
-                        std.log.warn("QuePaxa logical publication deferred err={s}", .{@errorName(err)});
-                    last_error = err;
-                    continue;
-                };
-                last_error = null;
-            }
-        }
 
         pub fn runChangefeedPressure(self: *Self, io: std.Io) void {
             const catalog = &self.host.voter.catalog;

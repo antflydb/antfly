@@ -226,6 +226,10 @@ const OpaqueApiHttpServer = struct {
         return out.result;
     }
 
+    pub fn runCatalogRecovery(self: *OpaqueApiHttpServer, task: abi.CatalogRecoveryInput) !void {
+        try callFallible(abi.CatalogRecoveryInput, void, self.functions.run_catalog_recovery, self.opaque_handle, &task, null);
+    }
+
     pub fn scheduleSessionMaintenance(self: *OpaqueApiHttpServer) !void {
         try callFallible(void, void, self.functions.schedule_session_maintenance, self.opaque_handle, null, null);
     }

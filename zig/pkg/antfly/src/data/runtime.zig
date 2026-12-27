@@ -170,8 +170,6 @@ const remote_metadata_http_executor_pool_size: usize = 4;
 const remote_metadata_snapshot_timeout_ns: u64 = 12 * std.time.ns_per_s;
 const remote_metadata_linearizable_snapshot_timeout_ns: u64 = 12 * std.time.ns_per_s;
 const remote_metadata_linearizable_snapshot_capability_retry_ns: u64 = 5 * std.time.ns_per_s;
-const remote_metadata_routing_capability_retry_ns: u64 = 5 * std.time.ns_per_s;
-const remote_metadata_routing_capability_refresh_ns: u64 = 60 * std.time.ns_per_s;
 const remote_metadata_routing_probe_wait_ns: u64 = std.time.ns_per_ms;
 const provision_head_poll_startup_interval_ms: u64 = std.time.ms_per_s;
 const provision_head_poll_interval_ms: u64 = 5 * std.time.ms_per_s;
@@ -48003,13 +48001,8 @@ fn fetchProvisionedRootPairWith(comptime Fetcher: type, fetcher: *Fetcher, budge
 }
 
 const RemoteMetadataSource = struct {
-    const RoutingProtocol = enum {
-        unknown,
-        legacy_v1,
-        compact_v2,
-        incompatible,
-    };
-
+    const RoutingProtocol = CatalogFeatures.Protocol;
+    const RoutingProtocolState = CatalogFeatures.Peer;
     const CatalogFeatures = antfly.metadata_api.catalog_capabilities;
     const Catalog = @import("remote_catalog.zig").Client(@This(), .{
         .remote_metadata_snapshot_timeout_ns = remote_metadata_snapshot_timeout_ns,
@@ -48036,16 +48029,6 @@ const RemoteMetadataSource = struct {
     fn publishCatalogFeaturesLocked(self: *RemoteMetadataSource) void {
         self.catalog_features.store(CatalogFeatures.common(self.routing_protocol_states), .release);
     }
-
-    const RoutingProtocolState = struct {
-        catalog_features: ?u32 = null,
-        protocol: RoutingProtocol = .unknown,
-        checked_at_ns: u64 = 0,
-        generation: u64 = 0,
-        probe_in_flight: bool = false,
-        peer_view_unsupported_until_ns: u64 = 0,
-        planning_view_unsupported_until_ns: u64 = 0,
-    };
 
     const RoutingSnapshotCacheEntry = struct {
         /// The cache owns one reference. Readers retain under `cache_mutex`
@@ -48531,30 +48514,17 @@ const RemoteMetadataSource = struct {
         client: *antfly.metadata_http_client.MetadataHttpClient,
         budget: ?antfly.metadata_http_client.RequestBudget,
     ) !RoutingProtocol {
-        var probe_generation: u64 = undefined;
-        while (true) {
-            const now_ns = self.awakeNs();
+        const probe_generation = while (true) {
             try ensureBudgetActive(budget);
             try self.lockWithBudget(&self.cache_mutex, budget);
-            const state = self.routing_protocol_states[index];
-            const ttl_ns = if (state.protocol == .compact_v2)
-                remote_metadata_routing_capability_refresh_ns
-            else
-                remote_metadata_routing_capability_retry_ns;
-            if (state.protocol != .unknown and now_ns -| state.checked_at_ns < ttl_ns) {
-                self.cache_mutex.unlock();
-                if (state.protocol == .incompatible) return error.MetadataRoutingProtocolIncompatible;
-                return state.protocol;
-            }
-            if (!state.probe_in_flight) {
-                self.routing_protocol_states[index].probe_in_flight = true;
-                probe_generation = state.generation;
-                self.cache_mutex.unlock();
-                break;
-            }
+            const next = self.routing_protocol_states[index].begin(self.awakeNs());
             self.cache_mutex.unlock();
-            try self.io.sleep(.fromNanoseconds(remote_metadata_routing_probe_wait_ns), .awake);
-        }
+            switch (next) {
+                .cached => |protocol| return protocol.requireSupported(),
+                .query => |generation| break generation,
+                .wait => try self.io.sleep(.fromNanoseconds(remote_metadata_routing_probe_wait_ns), .awake),
+            }
+        };
 
         const capabilities = client.fetchCapabilities(self.base_uris[index], budget) catch |err| switch (err) {
             // N-1 metadata predates capability advertisement and is adapted
@@ -48565,32 +48535,16 @@ const RemoteMetadataSource = struct {
             },
             else => {
                 lockAtomic(&self.cache_mutex);
-                if (self.routing_protocol_states[index].generation == probe_generation) {
-                    self.routing_protocol_states[index].probe_in_flight = false;
-                }
+                self.routing_protocol_states[index].abort(probe_generation);
                 self.cache_mutex.unlock();
                 return err;
             },
         };
-        const protocol: RoutingProtocol = if (capabilities.supportsCatalogRouting(antfly.metadata_api.catalog_routing_protocol_current))
-            .compact_v2
-        else if (capabilities.supportsCatalogRouting(1))
-            .legacy_v1
-        else
-            .incompatible;
         lockAtomic(&self.cache_mutex);
+        defer self.cache_mutex.unlock();
         const state = &self.routing_protocol_states[index];
-        if (state.generation == probe_generation) {
-            state.protocol = protocol;
-            state.catalog_features = if (protocol == .incompatible) 0 else capabilities.catalog_features orelse CatalogFeatures.legacy;
-            self.publishCatalogFeaturesLocked();
-            state.checked_at_ns = self.awakeNs();
-            state.probe_in_flight = false;
-        }
-        const selected = state.protocol;
-        self.cache_mutex.unlock();
-        if (selected == .incompatible) return error.MetadataRoutingProtocolIncompatible;
-        return selected;
+        if (state.accept(probe_generation, self.awakeNs(), capabilities)) self.publishCatalogFeaturesLocked();
+        return state.protocol.requireSupported();
     }
 
     fn noteRoutingProtocolUnsupported(self: *RemoteMetadataSource, index: usize) void {
@@ -48599,14 +48553,9 @@ const RemoteMetadataSource = struct {
 
     fn noteRoutingProtocolUnsupportedWithBudget(self: *RemoteMetadataSource, index: usize, budget: ?antfly.metadata_http_client.RequestBudget) !void {
         try self.lockWithBudget(&self.cache_mutex, budget);
-        const state = &self.routing_protocol_states[index];
-        state.protocol = .legacy_v1;
-        state.catalog_features = CatalogFeatures.legacy;
+        defer self.cache_mutex.unlock();
+        self.routing_protocol_states[index].downgrade(self.awakeNs());
         self.publishCatalogFeaturesLocked();
-        state.checked_at_ns = self.awakeNs();
-        state.generation +%= 1;
-        state.probe_in_flight = false;
-        self.cache_mutex.unlock();
     }
 
     const LinearizableSnapshotTicket = struct {
@@ -76949,6 +76898,8 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 2), executor.calls);
 
             source.noteRoutingProtocolUnsupported(0);
+            try std.testing.expectEqual(features.legacy & features.hosted(false), features.advertised(status));
+            try std.testing.expect(!status.supports(.sql_command_ownership));
             try std.testing.expectEqual(
                 RemoteMetadataSource.RoutingProtocol.legacy_v1,
                 try source.routingProtocolForEndpoint(0, &client, null),

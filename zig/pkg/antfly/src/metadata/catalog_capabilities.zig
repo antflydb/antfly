@@ -111,6 +111,76 @@ pub fn bind(comptime VTable: type, comptime surface: Surface, comptime bits: u32
     return result;
 }
 
+pub const Protocol = enum {
+    unknown,
+    legacy_v1,
+    compact_v2,
+    incompatible,
+
+    pub fn requireSupported(self: Protocol) !Protocol {
+        return switch (self) {
+            .incompatible => error.MetadataRoutingProtocolIncompatible,
+            .unknown => error.MetadataSnapshotUnavailable,
+            else => self,
+        };
+    }
+};
+
+/// Probe transitions run under the gateway cache lock. The network
+/// request runs outside the lock. A token can complete only the probe
+/// that issued it, even after a downgrade and another refresh.
+pub const Peer = struct {
+    const Probe = union(enum) { cached: Protocol, wait, query: u64 };
+    const metadata = @import("api.zig");
+    const retry_ns = 5 * std.time.ns_per_s;
+    const refresh_ns = 60 * std.time.ns_per_s;
+
+    catalog_features: ?u32 = null,
+    protocol: Protocol = .unknown,
+    checked_at_ns: u64 = 0,
+    generation: u64 = 0,
+    probe_in_flight: bool = false,
+    peer_view_unsupported_until_ns: u64 = 0,
+    planning_view_unsupported_until_ns: u64 = 0,
+
+    pub fn begin(self: *Peer, now: u64) Probe {
+        const ttl_ns: u64 = if (self.protocol == .compact_v2) refresh_ns else retry_ns;
+        if (self.protocol != .unknown and now -| self.checked_at_ns < ttl_ns)
+            return .{ .cached = self.protocol };
+        if (self.probe_in_flight) return .wait;
+        self.generation +%= 1;
+        self.probe_in_flight = true;
+        return .{ .query = self.generation };
+    }
+
+    pub fn abort(self: *Peer, generation: u64) void {
+        if (self.generation == generation) self.probe_in_flight = false;
+    }
+
+    pub fn accept(self: *Peer, generation: u64, now: u64, response: metadata.MetadataCapabilities) bool {
+        if (!self.probe_in_flight or self.generation != generation) return false;
+        self.protocol = if (response.supportsCatalogRouting(metadata.catalog_routing_protocol_current))
+            .compact_v2
+        else if (response.supportsCatalogRouting(1))
+            .legacy_v1
+        else
+            .incompatible;
+        self.catalog_features = if (self.protocol == .incompatible) 0 else (response.catalog_features orelse legacy) & all;
+        self.checked_at_ns = now;
+        self.probe_in_flight = false;
+        return true;
+    }
+
+    pub fn downgrade(self: *Peer, now: u64) void {
+        self.protocol = .legacy_v1;
+        // An unsupported routing RPC cannot grant command ownership that
+        // this host explicitly withheld. Require a new capability response.
+        self.catalog_features = (self.catalog_features orelse legacy) & legacy;
+        self.checked_at_ns = now;
+        self.probe_in_flight = false;
+    }
+};
+
 /// Only a successfully probed endpoint contributes a contract. Unknown
 /// endpoints have no proof of optional features. A failed refresh keeps
 /// the last successful result until the next negotiation.
@@ -122,7 +192,6 @@ pub fn common(endpoints: anytype) u32 {
 }
 
 test "catalog capabilities intersect peers, honor session ownership, and ignore unknown wire bits" {
-    const Peer = struct { catalog_features: ?u32 = null };
     var peers: [2]Peer = @splat(.{});
     try std.testing.expectEqual(legacy, common(&peers));
     peers[0].catalog_features = hosted(true);
@@ -134,4 +203,31 @@ test "catalog capabilities intersect peers, honor session ownership, and ignore 
     try std.testing.expectEqual(all, common(&peers));
     peers[1].catalog_features = 0;
     try std.testing.expectEqual(@as(u32, 0), common(&peers));
+}
+
+test "catalog negotiation ignores a superseded probe and preserves denied features across fallback" {
+    var peer: Peer = .{};
+    const first = peer.begin(0).query;
+    try std.testing.expect(peer.begin(1) == .wait);
+    try std.testing.expect(peer.accept(first, 2, .{ .catalog_features = hosted(false) }));
+    try std.testing.expectEqual(Protocol.compact_v2, peer.begin(3).cached);
+    const now = 65 * std.time.ns_per_s;
+    const interrupted = peer.begin(now).query;
+    peer.downgrade(now + 1);
+    try std.testing.expectEqual(Protocol.legacy_v1, peer.begin(now + 2).cached);
+    try std.testing.expectEqual(legacy & hosted(false), peer.catalog_features.?);
+    try std.testing.expect(!peer.accept(interrupted, now + 3, .{ .catalog_features = hosted(true) }));
+    const current = peer.begin(now * 2).query;
+    peer.abort(interrupted);
+    try std.testing.expect(peer.begin(now * 2) == .wait);
+    try std.testing.expect(!peer.accept(interrupted, now * 2, .{ .catalog_features = all }));
+    try std.testing.expect(peer.accept(current, now * 2, .{ .catalog_features = all }));
+    try std.testing.expectEqual(all, peer.catalog_features.?);
+    const unavailable = peer.begin(now * 3).query;
+    peer.abort(unavailable);
+    try std.testing.expectEqual(all, peer.catalog_features.?);
+    const retry = peer.begin(now * 3).query;
+    try std.testing.expect(peer.accept(retry, now * 3, .{ .catalog_routing_protocol_min = 99, .catalog_routing_protocol_max = 99 }));
+    try std.testing.expectError(error.MetadataRoutingProtocolIncompatible, peer.protocol.requireSupported());
+    try std.testing.expectEqual(@as(u32, 0), peer.catalog_features.?);
 }

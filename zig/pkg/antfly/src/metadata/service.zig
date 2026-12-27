@@ -3896,18 +3896,7 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
         @import("hybrid_proof.zig").Policy.native_initial_child.version()
     else
         0;
-    const collection_version: u16 = if (command == .apply_system_catalog and wire.requiresLogicalCollectionMldsa87(command.apply_system_catalog))
-        @import("hybrid_proof.zig").Policy.logical_collection.version()
-    else
-        0;
-    const capture_version: u16 = switch (command) {
-        .apply_system_catalog, .apply_sql_prepared_transaction => |bytes| if (wire.requiresLogicalCaptureMldsa87(bytes))
-            @import("hybrid_proof.zig").Policy.logical_capture.version()
-        else
-            0,
-        else => 0,
-    };
-    const envelope_version = @max(index_proof_version, audience_version, receipt_version, fk_proof_version, native_child_version, collection_version, capture_version);
+    const envelope_version = @max(index_proof_version, audience_version, receipt_version, fk_proof_version, native_child_version, sqlPublicationProofDecoder(command));
     if (command == .apply_restore_staging and wire.requiresRestoreReservationOutcome(command.apply_restore_staging)) {
         // Marker detection is conservative on malformed JSON. Do not treat a
         // parse failure as a valid reservation-only capability floor.
@@ -5051,6 +5040,9 @@ test "logical collection admission preserves the historical decoder and gates co
     ;
     try std.testing.expectEqual(capture_floor, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_system_catalog = observation }));
     try std.testing.expectEqual(capture_floor, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_sql_prepared_transaction = prepared }));
+    const catalog = @import("quepaxa_catalog.zig");
+    try std.testing.expectEqual(capture_floor, (try catalog.preparedCatalogDecoder(a, .{ .apply_system_catalog = observation })).?);
+    try std.testing.expectEqual(capture_floor, (try catalog.preparedCatalogDecoder(a, .{ .apply_sql_prepared_transaction = prepared })).?);
 }
 
 test "source receipt admission preserves the historical prepared decoder and gates escaped evidence" {
@@ -5327,6 +5319,24 @@ pub fn ensureQueryPopulationDecoderWithContext(service: anytype, bytes: []const 
 }
 
 /// Shared transition floor for logical replication catalog mutations.
+/// A publication proof may be delivered in a catalog advancement or in a
+/// prepared vote. Every submitter must demand the same decoder for its bytes.
+pub fn sqlPublicationProofDecoder(command: metadata_storage.TransitionCommand) u16 {
+    const wire = @import("schema_reader_wire.zig");
+    const collection_version: u16 = if (command == .apply_system_catalog and wire.requiresLogicalCollectionMldsa87(command.apply_system_catalog))
+        @import("hybrid_proof.zig").Policy.logical_collection.version()
+    else
+        0;
+    const capture_version: u16 = switch (command) {
+        .apply_system_catalog, .apply_sql_prepared_transaction => |bytes| if (wire.requiresLogicalCaptureMldsa87(bytes))
+            @import("hybrid_proof.zig").Policy.logical_capture.version()
+        else
+            0,
+        else => 0,
+    };
+    return @max(collection_version, capture_version);
+}
+
 pub fn sqlReplicationCatalogDecoder(markers: @import("schema_reader_wire.zig").CatalogMarkers) ?u16 {
     if (markers.contains(.quepaxa_prefix) and (markers.contains(.sql_publication_collection_ack) or markers.contains(.sql_publication_advance)))
         return metadata_topology_protocol.quepaxa_logical_publication_version;
@@ -8245,6 +8255,13 @@ pub const MetadataService = struct {
         return waitForCatalogRoutingChangeImpl(self, &self.lifecycle_signal, observed_token, deadline_ns, confirm_absence);
     }
 
+    pub fn acquireCatalogWork(self: *MetadataService, request: api_operation.RequestContext) !api_operation.GroupWorkToken {
+        try request.ensureActive();
+        try lockProposalRuntime(self, request);
+        defer self.unlockRuntime();
+        return (try captureCatalogAssignmentLocked(self)) orelse error.NotLeader;
+    }
+
     pub fn tryAcquireCatalogWork(self: *MetadataService, request: api_operation.RequestContext) !api_operation.GroupWorkToken {
         return tryCaptureMaintenance(self, request);
     }
@@ -10773,6 +10790,8 @@ pub const MetadataService = struct {
 };
 
 pub const MetadataHttpService = struct {
+    pub const CatalogForwarding = @import("../api/raft_catalog_forwarding.zig");
+
     pub const protocolCommand = @import("transaction_session_store.zig").raftProtocolCommand;
 
     pub fn catalogReplicaTransport(self: *@This()) ReplicaTransport {
@@ -21747,6 +21766,18 @@ test "metadata service status reflects reconcile lease ownership" {
     stale = current;
     stale.incarnation[0] ^= 1;
     try std.testing.expectError(error.NotLeader, proposeUntracked(&svc, hint, stale));
+    var prior_term = current;
+    prior_term.generation +|= 1;
+    for ([_]api_operation.GroupWorkToken{ stale, prior_term }) |revoked| {
+        var submitted = false;
+        const paused: api_operation.RequestContext = .{
+            .setting_admin = true,
+            .metadata_work = revoked,
+            .sql_completion_submission = &submitted,
+        };
+        try std.testing.expectError(error.NotLeader, proposeCatalogWithContext(&svc, paused, hint));
+        try std.testing.expect(!submitted);
+    }
     try runServiceRounds(&svc, 2);
     try std.testing.expectEqual(null, try svc.getProjectedShuffleJoinLease(22));
     try proposeUntracked(&svc, hint, current);

@@ -85,16 +85,34 @@ only the released feature mask.
 
 [Hosted application startup](hosted_catalog.zig) wires storage sources,
 routers, catalog sessions, authentication, the public handler and the
-background runtime. Listener shutdown stops requests first. Drain the handler
-and sessions, join jobs borrowing storage, then release storage owners.
+background runtime. The attached session journal determines whether the
+host can advertise SQL command ownership. The local API, restore validation
+and capability negotiation all use the same restricted source.
+
+During shutdown stop ingress, cancel and join the jobs that call back into
+the API, then drain the handler and sessions. Release storage owners only
+after the last job borrowing storage has finished.
 
 [Maintenance](catalog_maintenance.zig) captures the full group assignment
-before queueing work. A job checks it again before planning and carries it
-into the submission. The [publication scheduler](catalog_publication.zig)
-discards schema and index progress across reassignment, including a return
-to the same node. [Restore dispatch](restore_dispatch.zig) opens the job
-store for the current assignment before polling. A deployment-level standby
-promotion requires a separate fence.
+once per scheduling pass. A job checks that assignment before planning
+and carries it into submission. Every workflow declares its queue, deadline
+and dependencies. A saturated queue or a lost reply leaves the next pass
+to read durable progress. Control and lease renewal run independently of
+remote provisioning and recovery.
+
+The [API recovery driver](../api/catalog_recovery.zig) advances logical
+publication, subscription apply and backup cohorts in separate queues. It
+passes the queue's cancellation, deadline and work token to the API kernel.
+The [schema and index scheduler](catalog_publication.zig) and the recovery
+driver discard their scan positions when the assignment changes, including a
+return to the same node. [Restore dispatch](restore_dispatch.zig) opens the
+job store for the current assignment before polling. A deployment-level
+standby promotion requires a separate fence.
+
+Both a catalog transition and a prepared transaction can carry a logical
+capture proof. [Decoder admission](service.zig) checks the proof in the
+encoded command and applies the higher of the operation and proof floors
+before submission. Each backend certifies the activated decoder set.
 
 [Convergence](catalog_convergence.zig) preserves the first read barrier and
 uses one deadline. A committed mutation can still be waiting for visibility.

@@ -1865,12 +1865,12 @@ pub const ExternalPreparation = struct {
     /// pending. Only its durable decision may authorize subsequent cleanup;
     /// ordinary coordinator status probes and best-effort aborts are forbidden.
     pub fn prepare(self: *const ExternalPreparation, a: std.mem.Allocator, worker: ParticipantWorker, authority: ExternalAuthority, identity: ExternalIdentity, options: ExecuteOptions) !ExternalRecord {
-        var phase: enum { admission, begin, locks, vote, prepared } = .admission;
+        var phase: enum { admission, begin, locks, vote, ordinary_vote, observe_vote, capture_plan, capacity_request, capacity_reserve, capacity_verify, capacity_record, capture_vote, capture_receipt, prepared } = .admission;
         errdefer if (comptime @import("builtin").mode == .debug) {
             const Diagnostics = struct {
-                var reported: std.atomic.Value(u8) = .init(0);
+                var reported: std.atomic.Value(u16) = .init(0);
             };
-            const bit = @as(u8, 1) << @as(u3, @backingInt(phase));
+            const bit = @as(u16, 1) << @as(u4, @backingInt(phase));
             if (Diagnostics.reported.fetchOr(bit, .monotonic) & bit == 0)
                 std.debug.print("SQL participant preparation failed phase={s}\n", .{@tagName(phase)});
         };
@@ -1915,23 +1915,32 @@ pub const ExternalPreparation = struct {
             // Cold recovery can then complete the cohort from retained evidence.
             const ordinary = record.mask() & ~record.publicationCaptureMask() & ~record.votes;
             if (ordinary != 0) {
+                phase = .ordinary_vote;
                 try runExternalFanout(a, worker, authority, record, self, .vote_ordinary, &slots, options);
                 record = try authority.advance(authority.ptr, a, record, .{ .vote = ordinary });
             }
+            phase = .observe_vote;
             record = try collectPublicationVotes(a, authority, record, options.external_deadline_ns);
             const reserve = authority.reserve_capture orelse return error.UnsupportedOperation;
             for (record.participants, 0..) |part, index| {
+                phase = .capture_plan;
                 const demand = (try self.captureDemand(a, record, owner, index)) orelse continue;
                 if (demand.capacity != null) continue;
                 var intent = self.participants.items[index].intentRequest();
                 intent.external_decision_owner = owner;
+                phase = .capacity_request;
                 const request = try publication_wire.Capacity.Request.init(a, demand, intent);
                 defer a.free(request.frame);
+                phase = .capacity_reserve;
                 const receipt = try reserve(authority.ptr, a, part, request);
+                phase = .capacity_verify;
                 try receipt.value.require(a, demand);
+                phase = .capacity_record;
                 record = try authority.advance(authority.ptr, a, record, .{ .publication_capacity = receipt });
             }
+            phase = .capture_vote;
             try runExternalFanout(a, worker, authority, record, self, .vote_capture, &slots, options);
+            phase = .capture_receipt;
             record = try collectPublicationVotes(a, authority, record, options.external_deadline_ns);
             if (record.votes != record.mask()) return error.LogicalCaptureReceiptPending;
         }

@@ -158,7 +158,6 @@ const eval_openapi = @import("antfly_eval_openapi");
 const schema_openapi = @import("antfly_schema_openapi");
 const metadata_service = @import("../metadata/service.zig");
 const metadata_table_topology_mutations = @import("../metadata/table_topology_mutations.zig");
-const raft_mutation_forwarding = @import("raft_mutation_forwarding.zig");
 const metadata_server = @import("../metadata/server.zig");
 const managed_embedder = @import("antfly_local_sources").inference_managed_embedder;
 const query_embedding_cache = @import("antfly_inference_query_embedding_cache");
@@ -1774,10 +1773,7 @@ pub const WindowedBatchKeyIssuer = struct {
     }
 };
 
-pub const SubscriptionWorkSource = struct {
-    ptr: *anyopaque,
-    capture: *const fn (*anyopaque) anyerror!?api_operation.GroupWorkToken,
-};
+const catalog_recovery = @import("catalog_recovery.zig");
 
 pub const ApiHttpServerConfig = struct {
     identity_config: ?@import("identity_store.zig").Config = null,
@@ -1986,7 +1982,10 @@ pub const ApiHttpServerConfig = struct {
     /// Global external decisions belong to the metadata leader, independently
     /// of which node leads a particular table's data group.
     prepared_transaction_leadership: ?@import("group_work_ownership.zig").Source = null,
-    subscription_work: ?SubscriptionWorkSource = null,
+    /// A hosted catalog schedules cluster recovery independently of lease
+    /// renewal. Resolve storage workers on its data router, never the SQL
+    /// issuer router whose addresses and local node identity can differ.
+    catalog_worker_router: ?table_router.HostedGroupRouter = null,
     /// QuePaxa data workers can drive SQL recovery concurrently. Metadata
     /// transitions and native participant receipts fence each recovery step.
     sql_transaction_maintenance_concurrent: bool = false,
@@ -2569,15 +2568,26 @@ pub const AuthenticatedIdentity = struct {
 };
 
 pub const StatusSource = struct {
+    /// Restrict the capabilities of this host after the session store is
+    /// attached. Never add a capability absent from the service or its peers.
+    pub fn forHostedSessions(self: StatusSource, catalog_authority: bool) StatusSource {
+        var source = self;
+        source.enabled_catalog_features &= metadata_api.catalog_capabilities.hosted(catalog_authority);
+        return source;
+    }
+
     /// Remote hosts publish a negotiated subset without mutating shared
     /// callback tables or probing the network in the middle of admission.
     pub inline fn supports(self: StatusSource, comptime feature: metadata_api.catalog_capabilities.Feature) bool {
+        if (self.enabled_catalog_features & metadata_api.catalog_capabilities.bit(feature) == 0) return false;
         if (!@field(self.vtable, metadata_api.catalog_capabilities.fieldName(feature))) return false;
         const current = self.negotiated_catalog_features orelse return true;
         return (current(self.ptr) & metadata_api.catalog_capabilities.bit(feature)) != 0;
     }
 
     ptr: *anyopaque,
+    enabled_catalog_features: u32 = metadata_api.catalog_capabilities.all,
+
     negotiated_catalog_features: ?*const fn (*anyopaque) u32 = null,
     /// Optional operator observation. SQL admission always takes its own cut.
     ranked_sql_ready: ?*const fn (*anyopaque, std.mem.Allocator) anyerror!bool = null,
@@ -3487,234 +3497,12 @@ pub const StatusSource = struct {
 
     // Routing to a leader is a transport concern. Keep the complete local
     // dispatch and override only the calls with a remote forwarding path.
-    fn catalogDispatch(comptime T: type, comptime command_ownership: bool) VTable {
+    fn catalogDispatch(comptime T: type) VTable {
         var methods = makeServiceVTable(T);
-        if (T == metadata_service.MetadataHttpService) {
-            methods.system_catalog = HttpRoutedCatalog.call;
-            methods.create_table = HttpRoutedTableMutations.createTable;
-            methods.drop_table = HttpRoutedTableMutations.dropTable;
-            methods.drop_table_exact = HttpRoutedTableMutations.dropTableExact;
-        }
+        if (@hasDecl(T, "CatalogForwarding")) T.CatalogForwarding.bind(&methods);
         const contract = metadata_api.catalog_capabilities;
-        return contract.bind(VTable, if (T == metadata_service.MetadataService) .service else .hosted, contract.hosted(command_ownership), methods);
+        return contract.bind(VTable, if (T == metadata_service.MetadataService) .service else .hosted, contract.all, methods);
     }
-
-    const HttpRoutedCatalog = struct {
-        // Signing a service grant must preserve the native caller's authority.
-        // Otherwise a follower could admit a read rejected by the same leader.
-        fn authorizeRead(context: api_operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) !void {
-            if (input.requiresAdministrativeGrant() and !context.setting_admin) return error.Forbidden;
-            try input.authorizeDelegation(context);
-            switch (input) {
-                .setting_snapshot => |scope| {
-                    if (context.principal) |principal| {
-                        if (context.setting_read_principal == null or !std.mem.eql(u8, context.setting_read_principal.?, scope.principal)) return error.Forbidden;
-                        if (scope.role_principal) |role| if (principal.kind != .user or !std.mem.eql(u8, role, principal.subject)) return error.Forbidden;
-                    }
-                },
-                .policy_snapshot => |scope| if (context.principal != null and (context.setting_read_principal == null or !std.mem.eql(u8, context.setting_read_principal.?, scope.principal))) return error.Forbidden,
-                else => {},
-            }
-        }
-        fn call(ptr: *anyopaque, alloc: std.mem.Allocator, context: api_operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) anyerror![]u8 {
-            try authorizeRead(context, input);
-            const svc: *metadata_service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-            var result: ?[]u8 = null;
-            errdefer if (result) |bytes| alloc.free(bytes);
-            const native = try context.platformDeadline();
-            const ops = Ops{ .svc = svc, .alloc = alloc, .request = native, .input = input, .result = &result };
-            try raft_mutation_forwarding.runRoutedMutation(svc, ops, .{
-                .initial_remaining_ms = @min(try native.remainingTimeoutMs() orelse raft_mutation_forwarding.max_remaining_ms, raft_mutation_forwarding.max_remaining_ms),
-            });
-            return result orelse error.MetadataMutationOutcomeUnknown;
-        }
-        const Ops = struct {
-            svc: *metadata_service.MetadataHttpService,
-            alloc: std.mem.Allocator,
-            request: api_operation.RequestContext,
-            input: @import("../system_catalog/server_call.zig").Call,
-            result: *?[]u8,
-            pub fn local(self: @This()) anyerror!void {
-                self.result.* = try system_catalog_operations.call(self.svc, self.alloc, self.request, self.input);
-            }
-            pub fn forward(self: @This(), peer: metadata_service.ReallocationProtocolPeer, forwarding: raft_mutation_forwarding.Context) anyerror!void {
-                try self.request.ensureActive();
-                var client = self.svc.tableMutationForwardClient();
-                const uri = peer.orchestration_url orelse return error.NotLeader;
-                if (!self.input.isMutation()) {
-                    // Reads need their body-bound read grant and catalog
-                    // identity, even when readiness activates a protocol floor.
-                    const incarnation = (try self.svc.metadataIncarnation()) orelse return error.MetadataIncarnationUnavailable;
-                    var cancellation = http_common.RequestCancellation.fromToken(self.request.cancellation);
-                    const read = try client.readSystemCatalog(uri, self.input, forwarding.remaining_ms, &cancellation);
-                    defer read.deinit(client.alloc);
-                    if (read.metadata_group_id != self.svc.metadata_group_id or !std.meta.eql(read.metadata_incarnation, incarnation)) return error.MetadataIncarnationMismatch;
-                    self.result.* = try self.alloc.dupe(u8, read.body);
-                    if (self.request.sql_scope_supersession_ready) |ready| ready.* = read.sql_scope_supersession_ready;
-                    if (self.request.sql_sequence_decoder_ready) |ready| ready.* = read.sql_sequence_decoder_ready;
-                } else {
-                    const admin = self.input.requiresAdministrativeGrant();
-                    if (admin and !self.request.setting_admin) return error.Forbidden;
-                    var cancellation = http_common.RequestCancellation.fromToken(self.request.cancellation);
-                    const response = try client.forwardSystemCatalogWithControl(uri, self.input, forwarding, admin, .{ .cancellation = &cancellation, .submitted = self.request.sql_completion_submission });
-                    defer client.alloc.free(response);
-                    // A lost result allocation must retain an ambiguous write.
-                    self.result.* = self.alloc.dupe(u8, response) catch return error.MetadataMutationOutcomeUnknown;
-                }
-            }
-        };
-    };
-
-    const HttpRoutedTableMutations = struct {
-        fn cast(ptr: *anyopaque) *metadata_service.MetadataHttpService {
-            return @ptrCast(@alignCast(ptr));
-        }
-
-        pub fn createTable(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: tables_api.CreateTableRequest) anyerror!void {
-            const svc = cast(ptr);
-            var prepared = try PreparedCreate.init(alloc, table_name, req);
-            defer prepared.deinit(alloc);
-            const deadline_ns = platform_time.monotonicNs() +|
-                @as(u64, raft_mutation_forwarding.max_remaining_ms) * std.time.ns_per_ms;
-            const ops: CreateOps = .{
-                .svc = svc,
-                .alloc = alloc,
-                .request = .{ .deadline_ns = deadline_ns },
-                .table_name = table_name,
-                .req = prepared.req,
-                .body = prepared.body,
-            };
-            try runRoutedTableMutation(svc, ops);
-        }
-
-        pub fn dropTable(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8) anyerror!void {
-            var result = try HttpRoutedTableMutations.dropTableExact(ptr, alloc, table_name);
-            defer result.deinit(alloc);
-        }
-
-        fn dropTableExact(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8) anyerror!metadata_table_topology_mutations.DropResult {
-            const svc = cast(ptr);
-            const deadline_ns = platform_time.monotonicNs() +|
-                @as(u64, raft_mutation_forwarding.max_remaining_ms) * std.time.ns_per_ms;
-            var result: ?metadata_table_topology_mutations.DropResult = null;
-            const ops: DropOps = .{
-                .svc = svc,
-                .alloc = alloc,
-                .request = .{ .deadline_ns = deadline_ns },
-                .table_name = table_name,
-                .result = &result,
-            };
-            try runRoutedTableMutation(svc, ops);
-            return result orelse error.MetadataMutationOutcomeUnknown;
-        }
-
-        const PreparedCreate = struct {
-            req: tables_api.CreateTableRequest,
-            expanded_indexes_json: []u8,
-            body: []u8,
-
-            fn init(
-                alloc: std.mem.Allocator,
-                table_name: []const u8,
-                input: tables_api.CreateTableRequest,
-            ) !PreparedCreate {
-                var req = input;
-                const expanded_indexes_json = try tables_api.expandSchemaDerivedAlgebraicIndexesAlloc(
-                    alloc,
-                    table_name,
-                    input.indexes_json orelse tables_api.default_indexes_json,
-                    tables_api.effectiveSchemaJson(input.schema_json),
-                );
-                errdefer alloc.free(expanded_indexes_json);
-                req.indexes_json = expanded_indexes_json;
-                const body = try tables_api.encodeStoredCreateTableRequestAlloc(alloc, req);
-                errdefer alloc.free(body);
-                try tables_api.validateTableCreateBodySize(body.len);
-                return .{
-                    .req = req,
-                    .expanded_indexes_json = expanded_indexes_json,
-                    .body = body,
-                };
-            }
-
-            pub fn deinit(self: *PreparedCreate, alloc: std.mem.Allocator) void {
-                alloc.free(self.expanded_indexes_json);
-                alloc.free(self.body);
-                self.* = undefined;
-            }
-        };
-
-        const CreateOps = struct {
-            svc: *metadata_service.MetadataHttpService,
-            alloc: std.mem.Allocator,
-            request: api_operation.RequestContext,
-            table_name: []const u8,
-            req: tables_api.CreateTableRequest,
-            body: []const u8,
-
-            pub fn local(self: @This()) anyerror!void {
-                try metadata_table_topology_mutations.create(
-                    self.svc,
-                    self.alloc,
-                    self.request,
-                    self.table_name,
-                    self.req,
-                );
-            }
-
-            pub fn forward(
-                self: @This(),
-                peer: metadata_service.ReallocationProtocolPeer,
-                forwarding: raft_mutation_forwarding.Context,
-            ) anyerror!void {
-                // Route resolution proves this is present; fail closed to a
-                // pre-admission authority error rather than panic if a future
-                // caller constructs `.forward` without the guarantee.
-                const orchestration_url = peer.orchestration_url orelse return error.NotLeader;
-                std.log.info("forwarding table create to metadata leader table={s} leader={d}", .{ self.table_name, peer.node_id });
-                var client = self.svc.tableMutationForwardClient();
-                try client.forwardTableMutation(
-                    orchestration_url,
-                    .create_table,
-                    self.table_name,
-                    self.body,
-                    forwarding,
-                );
-            }
-        };
-
-        const DropOps = struct {
-            svc: *metadata_service.MetadataHttpService,
-            alloc: std.mem.Allocator,
-            request: api_operation.RequestContext,
-            table_name: []const u8,
-            result: *?metadata_table_topology_mutations.DropResult,
-
-            pub fn local(self: @This()) anyerror!void {
-                self.result.* = try metadata_table_topology_mutations.drop(
-                    self.svc,
-                    self.alloc,
-                    self.request,
-                    self.table_name,
-                );
-            }
-
-            pub fn forward(
-                self: @This(),
-                peer: metadata_service.ReallocationProtocolPeer,
-                forwarding: raft_mutation_forwarding.Context,
-            ) anyerror!void {
-                const orchestration_url = peer.orchestration_url orelse return error.NotLeader;
-                std.log.info("forwarding table drop to metadata leader table={s} leader={d}", .{ self.table_name, peer.node_id });
-                var client = self.svc.tableMutationForwardClient();
-                self.result.* = try client.forwardTableDropMutationExact(
-                    orchestration_url,
-                    self.table_name,
-                    forwarding,
-                );
-            }
-        };
-    };
 
     pub fn fromCatalogSession(
         comptime T: type,
@@ -3722,11 +3510,10 @@ pub const StatusSource = struct {
         catalog: table_catalog.CatalogSource,
         changefeeds: @import("changefeed_metadata.zig").Port,
         publications: @import("../metadata/pg_publication.zig").Port,
-        comptime command_ownership: bool,
     ) StatusSource {
         return .{
             .ptr = host,
-            .vtable = &comptime catalogDispatch(T, command_ownership),
+            .vtable = &comptime catalogDispatch(T),
             .routing = catalog.routingSource() catch unreachable,
             .changefeeds = changefeeds,
             .pg_publications = publications,
@@ -3740,7 +3527,6 @@ pub const StatusSource = struct {
             table_catalog.CatalogSource.fromMetadataHttpService(svc),
             @import("changefeed_metadata.zig").Port.fromService(svc),
             @import("../metadata/pg_publication.zig").Port.fromService(svc),
-            true,
         );
     }
 
@@ -3751,7 +3537,6 @@ pub const StatusSource = struct {
             table_catalog.CatalogSource.fromMetadataService(svc),
             @import("changefeed_metadata.zig").Port.fromService(svc),
             @import("../metadata/pg_publication.zig").Port.fromService(svc),
-            true,
         );
     }
 
@@ -3770,75 +3555,6 @@ test "routed table mutation bounds the canonical create body before route select
 
 const deriveRestoreMetadataSpec = table_mutations.deriveRestoreMetadataSpec;
 
-const max_table_mutation_route_attempts: usize = 3;
-
-/// Drives one public table create/drop through the current metadata
-/// authority. `ops.local()` runs the existing local workflow when this node
-/// is the leader; `ops.forward(peer)` sends the mutation to the resolved
-/// leader otherwise. A typed `error.NotLeader` consumes a delivered hop;
-/// `error.RaftMutationRequestNotSent` retries without consuming one because
-/// the executor proved the request never crossed the process boundary.
-/// Ambiguous transport or server failures surface unchanged and are never
-/// replayed; callers converge through an exact state probe.
-fn runRoutedTableMutation(router: anytype, ops: anytype) !void {
-    return raft_mutation_forwarding.runRoutedMutation(router, ops, .{
-        .max_attempts = max_table_mutation_route_attempts,
-    });
-}
-
-test "routed table mutation runs locally on the metadata leader" {
-    var script = RoutedTableMutationScript{ .routes = &.{.local} };
-    try runRoutedTableMutation(&script, RoutedTableMutationScript.Ops{ .script = &script });
-    try std.testing.expectEqual(@as(usize, 1), script.local_calls);
-    try std.testing.expectEqual(@as(usize, 0), script.forward_calls);
-}
-
-test "routed table mutation forwards to the resolved leader from a follower" {
-    var script = RoutedTableMutationScript{ .routes = &.{.{ .forward = .{ .node_id = 2, .orchestration_url = "http://leader" } }} };
-    try runRoutedTableMutation(&script, RoutedTableMutationScript.Ops{ .script = &script });
-    try std.testing.expectEqual(@as(usize, 0), script.local_calls);
-    try std.testing.expectEqual(@as(usize, 1), script.forward_calls);
-    try std.testing.expectEqual(@as(u8, 1), script.last_forwarding.?.forwards_remaining);
-    try std.testing.expect(!script.last_forwarding.?.campaign_allowed);
-}
-
-test "routed table mutation rediscovers the leader after a typed pre-admission rejection" {
-    var script = RoutedTableMutationScript{
-        .routes = &.{
-            .{ .forward = .{ .node_id = 2, .orchestration_url = "http://stale-leader" } },
-            .{ .forward = .{ .node_id = 3, .orchestration_url = "http://new-leader" } },
-        },
-        .forward_errors = &.{error.NotLeader},
-    };
-    try runRoutedTableMutation(&script, RoutedTableMutationScript.Ops{ .script = &script });
-    try std.testing.expectEqual(@as(usize, 2), script.forward_calls);
-    try std.testing.expectEqual(@as(u8, 0), script.last_forwarding.?.forwards_remaining);
-    try std.testing.expectEqual(@as(usize, 2), script.route_resolutions);
-}
-
-test "routed table mutation retries proven non-application with the same hop bound" {
-    for ([_]bool{ false, true }) |local_first| {
-        var script = RoutedTableMutationScript{
-            .routes = if (local_first) &.{ .local, .{ .forward = .{ .node_id = 3, .orchestration_url = "http://new-leader" } } } else &.{
-                .{ .forward = .{ .node_id = 2, .orchestration_url = "http://old-leader" } },
-                .{ .forward = .{ .node_id = 3, .orchestration_url = "http://new-leader" } },
-            },
-            .local_errors = if (local_first) &.{error.MetadataMutationNotApplied} else &.{},
-            .forward_errors = if (local_first) &.{} else &.{error.MetadataMutationNotApplied},
-        };
-        try runRoutedTableMutation(&script, RoutedTableMutationScript.Ops{ .script = &script });
-        try std.testing.expectEqual(@as(usize, 2), script.route_resolutions);
-        try std.testing.expectEqual(@as(u8, if (local_first) 1 else 0), script.last_forwarding.?.forwards_remaining);
-        try std.testing.expect(!script.last_forwarding.?.campaign_allowed);
-    }
-    var bounded = RoutedTableMutationScript{
-        .routes = &.{.{ .forward = .{ .node_id = 2, .orchestration_url = "http://flapping" } }},
-        .forward_errors = &.{ error.MetadataMutationNotApplied, error.NotLeader, error.NotLeader },
-    };
-    try std.testing.expectError(error.MetadataMutationNotApplied, runRoutedTableMutation(&bounded, RoutedTableMutationScript.Ops{ .script = &bounded }));
-    try std.testing.expectEqual(@as(usize, raft_mutation_forwarding.max_forwards), bounded.forward_calls);
-}
-
 test "routed table mutation public non-application response preserves its distinct proof" {
     var response = try contextualMutationNotAppliedResponse(std.testing.allocator);
     defer response.deinit(std.testing.allocator);
@@ -3853,148 +3569,6 @@ test "routed table mutation public non-application response preserves its distin
     }
     try std.testing.expect(found_proof);
 }
-
-test "routed table mutation preserves hop budget for provably unsent request" {
-    var script = RoutedTableMutationScript{
-        .routes = &.{
-            .{ .forward = .{ .node_id = 2, .orchestration_url = "http://offline" } },
-            .{ .forward = .{ .node_id = 3, .orchestration_url = "http://leader" } },
-        },
-        .forward_errors = &.{error.RaftMutationRequestNotSent},
-    };
-    try runRoutedTableMutation(&script, RoutedTableMutationScript.Ops{ .script = &script });
-    try std.testing.expectEqual(@as(usize, 2), script.forward_calls);
-    try std.testing.expectEqual(@as(u8, 1), script.last_forwarding.?.forwards_remaining);
-}
-
-test "routed table mutation rediscovery converges on a leader that becomes local" {
-    var script = RoutedTableMutationScript{
-        .routes = &.{
-            .{ .forward = .{ .node_id = 2, .orchestration_url = "http://stale-leader" } },
-            .local,
-        },
-        .forward_errors = &.{error.NotLeader},
-    };
-    try runRoutedTableMutation(&script, RoutedTableMutationScript.Ops{ .script = &script });
-    try std.testing.expectEqual(@as(usize, 1), script.forward_calls);
-    try std.testing.expectEqual(@as(usize, 1), script.local_calls);
-}
-
-test "routed table mutation rediscovers after local pre-admission leadership loss" {
-    var script = RoutedTableMutationScript{
-        .routes = &.{
-            .local,
-            .{ .forward = .{ .node_id = 3, .orchestration_url = "http://new-leader" } },
-        },
-        .local_errors = &.{error.NotLeader},
-    };
-    try runRoutedTableMutation(&script, RoutedTableMutationScript.Ops{ .script = &script });
-    try std.testing.expectEqual(@as(usize, 1), script.local_calls);
-    try std.testing.expectEqual(@as(usize, 1), script.forward_calls);
-    try std.testing.expectEqual(@as(usize, 2), script.route_resolutions);
-}
-
-test "routed table mutation bounds leader rediscovery" {
-    var script = RoutedTableMutationScript{
-        .routes = &.{.{ .forward = .{ .node_id = 2, .orchestration_url = "http://flapping" } }},
-        .forward_errors = &.{ error.NotLeader, error.NotLeader, error.NotLeader, error.NotLeader },
-    };
-    try std.testing.expectError(
-        error.NotLeader,
-        runRoutedTableMutation(&script, RoutedTableMutationScript.Ops{ .script = &script }),
-    );
-    try std.testing.expectEqual(@as(usize, raft_mutation_forwarding.max_forwards), script.forward_calls);
-}
-
-test "routed table mutation never replays an ambiguous forward outcome" {
-    var script = RoutedTableMutationScript{
-        .routes = &.{.{ .forward = .{ .node_id = 2, .orchestration_url = "http://leader" } }},
-        .forward_errors = &.{error.MetadataMutationOutcomeUnknown},
-    };
-    try std.testing.expectError(
-        error.MetadataMutationOutcomeUnknown,
-        runRoutedTableMutation(&script, RoutedTableMutationScript.Ops{ .script = &script }),
-    );
-    try std.testing.expectEqual(@as(usize, 1), script.forward_calls);
-}
-
-test "routed table mutation surfaces resolution failure without mutating" {
-    var script = RoutedTableMutationScript{ .routes = &.{}, .resolve_error = error.NotLeader };
-    try std.testing.expectError(
-        error.NotLeader,
-        runRoutedTableMutation(&script, RoutedTableMutationScript.Ops{ .script = &script }),
-    );
-    try std.testing.expectEqual(@as(usize, 0), script.local_calls);
-    try std.testing.expectEqual(@as(usize, 0), script.forward_calls);
-}
-
-test "routed table mutation grants one bounded campaign owner" {
-    var script = RoutedTableMutationScript{
-        .routes = &.{},
-        .resolve_error = error.NotLeader,
-        .campaign_route = .local,
-    };
-    try runRoutedTableMutation(&script, RoutedTableMutationScript.Ops{ .script = &script });
-    try std.testing.expectEqual(@as(usize, 1), script.campaign_calls);
-    try std.testing.expectEqual(@as(usize, 1), script.local_calls);
-}
-
-const RoutedTableMutationScript = struct {
-    routes: []const metadata_service.MetadataHttpService.TableMutationRoute,
-    local_errors: []const anyerror = &.{},
-    forward_errors: []const anyerror = &.{},
-    resolve_error: ?anyerror = null,
-    campaign_route: ?metadata_service.MetadataHttpService.TableMutationRoute = null,
-    route_resolutions: usize = 0,
-    campaign_calls: usize = 0,
-    local_calls: usize = 0,
-    forward_calls: usize = 0,
-    last_forwarding: ?raft_mutation_forwarding.Context = null,
-
-    pub fn resolveTableMutationRoute(self: *@This()) !metadata_service.MetadataHttpService.TableMutationRoute {
-        if (self.resolve_error) |err| return err;
-        const index = @min(self.route_resolutions, self.routes.len - 1);
-        self.route_resolutions += 1;
-        return self.routes[index];
-    }
-
-    pub fn resolveTableMutationRouteWithCampaign(
-        self: *@This(),
-        campaign_allowed: *bool,
-        _: u32,
-    ) !metadata_service.MetadataHttpService.TableMutationRoute {
-        return self.resolveTableMutationRoute() catch |err| {
-            const campaign_route = self.campaign_route orelse return err;
-            if (err != error.NotLeader or !campaign_allowed.*) return err;
-            campaign_allowed.* = false;
-            self.campaign_calls += 1;
-            self.resolve_error = null;
-            return campaign_route;
-        };
-    }
-
-    const Ops = struct {
-        script: *RoutedTableMutationScript,
-
-        pub fn local(self: @This()) anyerror!void {
-            const index = self.script.local_calls;
-            self.script.local_calls += 1;
-            if (index < self.script.local_errors.len) return self.script.local_errors[index];
-        }
-
-        pub fn forward(
-            self: @This(),
-            peer: metadata_service.ReallocationProtocolPeer,
-            forwarding: raft_mutation_forwarding.Context,
-        ) anyerror!void {
-            _ = peer;
-            self.script.last_forwarding = forwarding;
-            const index = self.script.forward_calls;
-            self.script.forward_calls += 1;
-            if (index < self.script.forward_errors.len) return self.script.forward_errors[index];
-        }
-    };
-};
 
 const runPostCommitMutationRound = convergence.afterCommit;
 
@@ -4601,15 +4175,14 @@ pub const ApiHttpServer = struct {
     restore_leadership_term: std.atomic.Value(u64) = .init(0),
     session_maintenance_owner_id: u64 = 0,
     publication_capture_mutex: std.Io.Mutex = .init,
-    publication_capture_after: ?@import("../system_catalog/replication/installation.zig").Address = null,
+    publication_cursor: catalog_recovery.Publication = .{},
+    subscription_mutex: std.Io.Mutex = .init,
     subscription_apply_after: ?[16]u8 = null,
     subscription_initial_after: ?u64 = null,
     subscription_wal_after: ?u64 = null,
     subscription_capture: ?*@import("replication_subscription_capture.zig").ProviderCapture = null,
     subscription_capture_worker: [16]u8 = @splat(0),
     subscription_catalog_work: ?api_operation.GroupWorkToken = null,
-    publication_collection_after: ?PublicationCaptureWorker.CollectionCursor = null,
-    publication_collection_turn: bool = false,
     document_job_owner_id: std.atomic.Value(u64) = .init(0),
     scheduled_documents: [4]?[]const u8 = @splat(null),
     session_maintenance_in_flight: std.atomic.Value(bool) = .init(false),
@@ -4667,6 +4240,7 @@ pub const ApiHttpServer = struct {
     last_full_session_maintenance_schedule_ns: std.atomic.Value(u64) = .init(0),
     backup_maintenance_mutex: std.atomic.Mutex = .unlocked,
     backup_maintenance_queue: BackupRepositoryMaintenanceQueue = .{},
+    backup_cohort_recovery_work: ?api_operation.GroupWorkToken = null,
     backup_cohort_recovery_cursor: [192]u8 = undefined,
     backup_cohort_recovery_cursor_len: usize = 0,
     mcp_sessions: mcp.InMemorySessionStore = .{},
@@ -6706,6 +6280,30 @@ pub const ApiHttpServer = struct {
         return expected != 0 and ready.load(.acquire) == expected;
     }
 
+    fn runIssuerMaintenance(self: *ApiHttpServer, generation: ?u64) !void {
+        if (!self.sessionMaintenanceCurrent(generation)) return;
+        self.runTenantJobMaintenance();
+        return self.finishIssuerMaintenance(generation);
+    }
+
+    fn runTenantJobMaintenance(self: *ApiHttpServer) void {
+        if (self.mutationBackgroundExecutionPermitted()) self.tenant_jobs.step(self) catch |err| switch (err) {
+            error.TableNotFound, error.ReadUnavailable, error.Canceled, error.DeadlineExceeded, error.GroupLeaderUnavailable => {},
+            else => std.log.warn("tenant job recovery deferred err={s}", .{@errorName(err)}),
+        };
+    }
+
+    fn finishIssuerMaintenance(self: *ApiHttpServer, generation: ?u64) !void {
+        defer {
+            if (self.sessionMaintenanceCurrent(generation) and self.mutationBackgroundExecutionPermitted()) {
+                self.runPreparedRecoveryOnce();
+                if (self.sessionMaintenanceCurrent(generation)) self.runSqlLockMaintenanceOnce();
+            }
+            if (self.sessionMaintenanceCurrent(generation)) self.runScopeRetirementMaintenanceOnce();
+        }
+        return self.runLocalSessionMaintenanceOnce(generation);
+    }
+
     fn runLocalSessionMaintenanceOnce(self: *ApiHttpServer, generation: ?u64) !void {
         // Drain can race a maintenance quantum already submitted to the
         // job lane. Finish an admitted operation, then leave subsequent
@@ -6773,7 +6371,10 @@ pub const ApiHttpServer = struct {
             return driver.execute(driver.ptr, a, table, request, context);
         }
         var fallback = table_router.CatalogBackedGroupRouter.init(self.catalogSource(), self.localSessionNodeId());
-        const router = self.cfg.session_router orelse fallback.router();
+        const selected: table_router.HostedGroupRouter = self.cfg.catalog_worker_router orelse (self.cfg.session_router orelse fallback.router());
+        const router = selected.withBudget(.{
+            .clock = .{ .deadline_ns = context.deadline_ns, .cancellation = context.cancellation },
+        });
         var route = (try table_router.resolveGroupRoute(a, self.catalogSource(), router, group, .prefer_leader)) orelse return error.GroupLeaderUnavailable;
         defer route.deinit(a);
         switch (route) {
@@ -6913,7 +6514,7 @@ pub const ApiHttpServer = struct {
     pub fn subscriptionSnapshotSigner(self: *ApiHttpServer) ?@import("replication_subscription_admission.zig").SnapshotSigningDriver {
         if (self.cfg.replication_snapshot_signer) |signer| return signer;
         if (self.cfg.session_executor == null or self.cfg.internal_service_secret == null or
-            self.cfg.internal_service_issuer == null or (self.cfg.subscription_work == null and !self.permitPublicationCoordinator())) return null;
+            self.cfg.internal_service_issuer == null or !self.permitPublicationCoordinator()) return null;
         return .{ .ptr = self, .sign = signRemoteSubscriptionSnapshot };
     }
 
@@ -6923,10 +6524,8 @@ pub const ApiHttpServer = struct {
         const self: *ApiHttpServer = @ptrCast(@alignCast(raw));
         const expected = facts;
         if (!input.setting_admin or input.metadata_work == null) return error.Forbidden;
-        if (self.cfg.subscription_work == null) {
-            var checked = input;
-            if (!self.permitPublicationCoordinator() or !try self.bindPublicationWork(&checked)) return error.Forbidden;
-        }
+        var checked = input;
+        if (!self.permitPublicationCoordinator() or !try self.bindPublicationWork(&checked)) return error.Forbidden;
         try expected.validate();
         if (expected.metadata_group_id != self.cfg.prepared_transaction_group_id) return error.CatalogGenerationChanged;
         const context = try input.platformDeadline();
@@ -7021,34 +6620,39 @@ pub const ApiHttpServer = struct {
         return owner.bindMetadataWork(self.cfg.prepared_transaction_group_id, context);
     }
 
-    fn runPublicationCaptureOnce(self: *ApiHttpServer) !void {
-        if (!self.permitPublicationCoordinator()) return;
+    fn runPublicationCaptureOnce(self: *ApiHttpServer, context: api_operation.RequestContext) !void {
         const driver: PublicationCaptureWorker.Driver = .{ .ptr = self, .execute = routedPublicationCapture, .collect = routedPublicationCollection };
-        const io = self.embedding_provider_runtime.io;
         if (!self.publication_capture_mutex.tryLock()) return;
-        defer self.publication_capture_mutex.unlock(io);
-        var context = self.publicationCoordinatorContext();
-        if (self.cfg.deployment_mode != .standalone) {
-            if (!try self.bindPublicationWork(&context)) return;
-            self.publication_collection_turn = !self.publication_collection_turn;
-            if (self.publication_collection_turn and try PublicationCaptureWorker.stepCollection(self.alloc, self.source, driver, &self.publication_collection_after, context))
-                return;
-        }
-        try PublicationCaptureWorker.step(self.alloc, self.source, driver, &self.publication_capture_after, context);
+        defer self.publication_capture_mutex.unlock(self.embedding_provider_runtime.io);
+        try self.publication_cursor.advance(self.alloc, self.source, driver, context);
     }
 
-    fn runSubscriptionRecoverySlice(self: *ApiHttpServer, context: api_operation.RequestContext) !void {
-        const worker = @import("replication_subscription_apply.zig");
-        // Bound the burst so active decisions advance promptly without
-        // starving the snapshot, WAL and unrelated maintenance workers.
-        const slice_end = platform_time.monotonicNs() +| 50 * std.time.ns_per_ms;
-        for (0..8) |_| {
-            const result = try worker.stepPending(self, self.alloc, &self.subscription_apply_after, context);
-            if (result != .advanced or platform_time.monotonicNs() >= slice_end) break;
+    fn runSubscriptionOnce(self: *ApiHttpServer, context: api_operation.RequestContext) !void {
+        const protocol = @import("../metadata/topology_protocol.zig");
+        if (protocol.current_version < protocol.sql_subscription_apply_version) return;
+        if (!self.subscription_mutex.tryLock()) return;
+        defer self.subscription_mutex.unlock(self.embedding_provider_runtime.io);
+        self.setSubscriptionWork(context.metadata_work);
+        if (context.metadata_work != null) try catalog_recovery.advanceSubscriptions(self, context);
+    }
+
+    /// The hosted scheduler retains its assignment while this job waits in
+    /// the kernel queue. Verify that same assignment before opening a cursor.
+    /// Destination writes and durable receipts remain the publication fence.
+    pub fn runCatalogRecovery(self: *ApiHttpServer, task: catalog_recovery.Task) !void {
+        _ = try task.assignment(self.cfg.prepared_transaction_group_id);
+        if (self.cfg.catalog_worker_router == null or !self.permitPublicationCoordinator()) return error.NotLeader;
+        var request = task.context;
+        if (!try self.bindPublicationWork(&request)) return error.NotLeader;
+        try request.ensureActive();
+        switch (task.kind) {
+            .logical_publication => try self.runPublicationCaptureOnce(request),
+            .subscription_apply => try self.runSubscriptionOnce(request),
+            .backup_cohort => try self.recoverBackupCohortSlice(request),
         }
     }
 
-    // Hold publication_capture_mutex. A new term on the same node must
+    // Hold subscription_mutex. A new assignment on the same node must
     // acquire a fresh capture lease and restart discovery from durable state.
     fn setSubscriptionWork(self: *ApiHttpServer, work: ?api_operation.GroupWorkToken) void {
         if (std.meta.eql(self.subscription_catalog_work, work)) return;
@@ -7061,88 +6665,38 @@ pub const ApiHttpServer = struct {
         self.subscription_catalog_work = work;
     }
 
-    fn subscriptionContext(self: *ApiHttpServer, token: api_operation.GroupWorkToken) api_operation.RequestContext {
-        var context: api_operation.RequestContext = if (self.cfg.subscription_work == null)
-            self.publicationCoordinatorContext()
-        else
-            .{ .setting_admin = true, .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s };
-        context.metadata_work = token;
-        return context;
-    }
-
     pub fn runSessionMaintenanceOnce(self: *ApiHttpServer) !void {
         if (self.sql_command_upkeep_closing.load(.acquire)) return;
         // Renewal must not queue behind catalog recovery and cleanup scans.
         // A deferred recovery step must not consume a live session's tenure.
-        if (self.cfg.subscription_work == null) try self.maybeRenewOwnedSessionLeases(null);
-        if (self.mutationBackgroundExecutionPermitted()) self.tenant_jobs.step(self) catch |err| switch (err) {
-            error.TableNotFound, error.ReadUnavailable, error.Canceled, error.DeadlineExceeded, error.GroupLeaderUnavailable => {},
-            else => std.log.warn("tenant job recovery deferred err={s}", .{@errorName(err)}),
-        };
-        const protocol = @import("../metadata/topology_protocol.zig");
-        if (protocol.current_version >= protocol.sql_subscription_apply_version and self.cfg.deployment_mode != .standalone and (self.cfg.subscription_work != null or self.permitPublicationCoordinator())) {
-            const io = self.embedding_provider_runtime.io;
-            if (self.publication_capture_mutex.tryLock()) subscription: {
-                defer self.publication_capture_mutex.unlock(io);
-                const captured = if (self.cfg.subscription_work) |source| try source.capture(source.ptr) else blk: {
-                    var context = self.publicationCoordinatorContext();
-                    break :blk if (try self.bindPublicationWork(&context)) context.metadata_work else null;
-                };
-                self.setSubscriptionWork(captured);
-                const work = captured orelse break :subscription;
-                @import("replication_subscription_apply.zig").stepInitialSnapshot(self, self.alloc, &self.subscription_initial_after, self.subscriptionContext(work)) catch |err| switch (err) {
-                    error.Canceled, error.DeadlineExceeded, error.GroupLeaderUnavailable, error.CatalogGenerationChanged, error.ExternalTransactionDecisionChanged, error.MetadataMutationOutcomeUnknown, error.TableTopologyProtocolUpgradeRequired => {},
-                    else => std.log.warn("subscription initial snapshot deferred err={s}", .{@errorName(err)}),
-                };
-                self.runSubscriptionRecoverySlice(self.subscriptionContext(work)) catch |err| switch (err) {
-                    error.Canceled,
-                    error.DeadlineExceeded,
-                    error.GroupLeaderUnavailable,
-                    error.CatalogGenerationChanged,
-                    error.MetadataMutationOutcomeUnknown,
-                    error.RaftBatchWriteOutcomeUnknown,
-                    error.TableTopologyProtocolUpgradeRequired,
-                    => {},
-                    else => std.log.warn("subscription apply maintenance deferred err={s}", .{@errorName(err)}),
-                };
-                @import("replication_subscription_apply.zig").stepWal(self, self.alloc, &self.subscription_wal_after, self.subscriptionContext(work)) catch |err| switch (err) {
-                    error.Canceled, error.DeadlineExceeded, error.GroupLeaderUnavailable, error.CatalogGenerationChanged, error.ExternalTransactionDecisionChanged, error.MetadataMutationOutcomeUnknown, error.ReplicationCutoverAuthorityLost, error.TableTopologyProtocolUpgradeRequired => {},
-                    else => std.log.warn("subscription WAL maintenance deferred err={s}", .{@errorName(err)}),
+        try self.maybeRenewOwnedSessionLeases(null);
+        if (self.cfg.catalog_worker_router != null) return self.runIssuerMaintenance(null);
+        self.runTenantJobMaintenance();
+        // Servers without the hosted scheduler retain their local
+        // maintenance tick, including a writable hot-standby primary.
+        if (self.permitPublicationCoordinator()) {
+            var request = self.publicationCoordinatorContext();
+            if (self.cfg.deployment_mode == .standalone or try self.bindPublicationWork(&request)) {
+                if (self.cfg.deployment_mode != .standalone) try self.runSubscriptionOnce(request);
+                self.runPublicationCaptureOnce(request) catch |err| switch (err) {
+                    error.Canceled, error.DeadlineExceeded, error.GroupLeaderUnavailable, error.LogicalCaptureControlChanged, error.LogicalCaptureReceiptPending, error.MetadataMutationOutcomeUnknown, error.TableTopologyProtocolUpgradeRequired => {},
+                    else => std.log.warn("publication capture maintenance deferred err={s}", .{@errorName(err)}),
                 };
             }
-        } else if (self.publication_capture_mutex.tryLock()) {
-            defer self.publication_capture_mutex.unlock(self.embedding_provider_runtime.io);
+        } else if (self.subscription_mutex.tryLock()) {
+            defer self.subscription_mutex.unlock(self.embedding_provider_runtime.io);
             self.setSubscriptionWork(null);
         }
-        if (self.cfg.subscription_work != null or self.sql_command_upkeep_closing.load(.acquire)) return;
-        self.runPublicationCaptureOnce() catch |err| switch (err) {
-            error.Canceled, error.DeadlineExceeded, error.GroupLeaderUnavailable, error.LogicalCaptureControlChanged, error.LogicalCaptureReceiptPending, error.MetadataMutationOutcomeUnknown, error.TableTopologyProtocolUpgradeRequired => {},
-            else => std.log.warn("publication capture maintenance deferred err={s}", .{@errorName(err)}),
-        };
         if (self.sql_command_upkeep_closing.load(.acquire)) return;
-        // The metadata leader serves cluster backups even when its session
-        // supervisor is local-only. Resume unfinished pin cleanup there after
-        // failover, using the same durable cohort cursor as other coordinators.
         if (self.mutationBackgroundExecutionPermitted() and
             (!self.cfg.session_maintenance_local_only or self.permitPublicationCoordinator()))
         {
-            self.recoverBackupCohortSlice() catch |err| switch (err) {
+            self.recoverBackupCohortSlice(try self.backupCohortContext()) catch |err| switch (err) {
                 error.UnsupportedOperation, error.Canceled, error.DeadlineExceeded => {},
                 else => std.log.warn("backup cohort recovery deferred err={s}", .{@errorName(err)}),
             };
         }
-        if (self.cfg.session_maintenance_local_only) {
-            // The metadata issuer owns prepared decisions and native source
-            // cleanup even when session maintenance is local-only.
-            defer {
-                if (!self.sql_command_upkeep_closing.load(.acquire) and self.mutationBackgroundExecutionPermitted()) {
-                    self.runPreparedRecoveryOnce();
-                    if (!self.sql_command_upkeep_closing.load(.acquire)) self.runSqlLockMaintenanceOnce();
-                }
-                if (!self.sql_command_upkeep_closing.load(.acquire)) self.runScopeRetirementMaintenanceOnce();
-            }
-            return self.runLocalSessionMaintenanceOnce(null);
-        }
+        if (self.cfg.session_maintenance_local_only) return self.finishIssuerMaintenance(null);
         // Policy phase decisions and owner receipts each use the shared HA
         // metadata/owner outbox. Run this coordinator on a writable HA primary
         // as well, while leaving unrelated primary-local jobs frozen.
@@ -8911,14 +8465,16 @@ pub const ApiHttpServer = struct {
     fn runCatalogSessionCleanup(self: *ApiHttpServer, generation: u64) !void {
         const ready = self.cfg.session_cleanup_generation orelse return;
         if (generation == 0 or ready.load(.acquire) != generation) return;
-        // QuePaxa also supplies subscription work. Its catalog generation
-        // authorizes the lease pass independently of subscription upkeep.
+        // The generation fences lease cleanup independently of cluster
+        // recovery, which can make progress before restore dispatch is ready.
         try self.maybeRenewOwnedSessionLeases(generation);
         if (!self.sessionMaintenanceCurrent(generation)) return;
         // Command issuers also recover unfinished local work. Recheck
         // ownership before every bounded task, including lease cleanup.
-        if (self.source.supports(.sql_command_ownership))
+        if (self.source.supports(.sql_command_ownership)) {
+            if (self.cfg.catalog_worker_router != null) return self.runIssuerMaintenance(generation);
             return self.runLocalSessionMaintenanceOnce(generation);
+        }
         // The generation suppresses stale wakeups. Each transaction still
         // proves ownership through the replicated store before publication.
         try self.maybeCleanupExpiredSessions();
@@ -16625,9 +16181,14 @@ pub const ApiHttpServer = struct {
         return self.boundedBackupRequest(.{ .deadline_ns = platform_time.monotonicNs() + 5 * std.time.ns_per_s });
     }
 
-    /// Reuses session maintenance, so restart discovery does not depend on
-    /// process-local repository registrations or create another job queue.
-    fn recoverBackupCohortSlice(self: *ApiHttpServer) !void {
+    /// Scan one durable record per pass. Discovery after a cold restart
+    /// does not depend on process-local repository registrations.
+    fn recoverBackupCohortSlice(self: *ApiHttpServer, request: api_operation.RequestContext) !void {
+        try request.ensureActive();
+        if (!std.meta.eql(self.backup_cohort_recovery_work, request.metadata_work)) {
+            self.backup_cohort_recovery_cursor_len = 0;
+            self.backup_cohort_recovery_work = request.metadata_work;
+        }
         if (self.hotStandbyMutationPolicy().failover_safe_mutations_only and !self.restoreExecutionPermitted()) return;
         if (self.source.vtable.list_backup_cohorts == null) return;
         const records = try self.source.listBackupCohorts(self.alloc, if (self.backup_cohort_recovery_cursor_len == 0) null else self.backup_cohort_recovery_cursor[0..self.backup_cohort_recovery_cursor_len], 1, try self.backupCohortContext());
@@ -16651,7 +16212,10 @@ pub const ApiHttpServer = struct {
         if (parsed.value.terminal() or parsed.value.attempt_id.len == 0) return;
         var location = try backups_api.openBackupLocationWithOptions(self.alloc, parsed.value.location, .{ .secret_store = self.cfg.secret_store, .node_config = self.cfg.node_config, .connection = parsed.value.connection, .required_capability = "backup.write", .network_io = self.sharedApiNetworkIo(), .filesystem_io = self.sharedApiFilesystemIo() });
         defer location.deinit(self.alloc);
-        try self.reconcileBackupCohortAttempt(self.backupLocationIo(&location) orelse return error.BackgroundRuntimeUnavailable, &location, parsed.value.attempt_id);
+        var context = try self.boundedBackupRequest(request);
+        if (context.metadata_work != null and !try self.bindPublicationWork(&context)) return error.NotLeader;
+        var authority = BackupAuthorityControl{ .server = self, .upstream = context.cancellation, .term = self.restore_leadership_term.load(.acquire) };
+        try self.reconcileBackupCohortInContext(self.backupLocationIo(&location) orelse return error.BackgroundRuntimeUnavailable, &location, parsed.value.attempt_id, authority.bind(context), null);
     }
 
     fn reconcileBackupCohortAttempt(self: *ApiHttpServer, io: std.Io, location: *backups_api.BackupLocation, attempt_id: []const u8) !void {
@@ -16686,6 +16250,9 @@ pub const ApiHttpServer = struct {
         }
         var manifest = backups_api.readClusterManifestFromLocation(self.alloc, location, session.parsed.value.backup_id) catch |err| switch (err) {
             error.FileNotFound => {
+                try context.ensureActive();
+                var checked = context;
+                if (context.metadata_work != null and !try self.bindPublicationWork(&checked)) return error.NotLeader;
                 const now: u64 = @intCast(std.Io.Timestamp.now(io, .real).toNanoseconds());
                 if (try backups_api.fenceUnpublishedCohortAttempt(self.alloc, io, location, session.parsed.value.backup_id, attempt_id, now)) try session.canceledAfterPublicationFence();
                 return;
@@ -18023,7 +17590,6 @@ pub const ApiHttpServer = struct {
     }
 
     fn claimSessionRenewal(self: *ApiHttpServer, generation: ?u64) bool {
-        if (generation == null and self.cfg.subscription_work != null) return false;
         if (!self.sessionMaintenanceCurrent(generation)) return false;
         if (self.session_renewal_in_flight.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) return false;
         // Native snapshot tokens also expire on coordinators without durable leases.
@@ -56198,7 +55764,6 @@ test "api session maintenance skips revoked catalog wakeups and resumes on the c
     var ready = std.atomic.Value(u64).init(0);
     var server = ApiHttpServer.init(std.testing.allocator, .{
         .session_cleanup_generation = &ready,
-        .subscription_work = .{ .ptr = undefined, .capture = undefined },
         .session_ttl_ns = std.time.ns_per_s,
     }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, null);
     defer server.deinit();
@@ -56245,16 +55810,26 @@ test "api session maintenance fences publication and resets subscription state a
     server.subscription_wal_after = 9;
     server.setSubscriptionWork(current);
     try std.testing.expectEqual(@as(?u64, 9), server.subscription_wal_after);
-    var old = server.subscriptionContext(current);
+    var old = pass;
+    server.publication_cursor.assign(current);
+    server.publication_cursor.collection_turn = true;
+    server.publication_cursor.assign(current);
+    try std.testing.expect(server.publication_cursor.collection_turn);
     current.generation += 2;
     try std.testing.expect(server.permitPublicationCoordinator());
+    server.publication_cursor.assign(current);
+    try std.testing.expect(!server.publication_cursor.collection_turn);
     try std.testing.expect(!try server.bindPublicationWork(&old));
     try std.testing.expectEqualDeep(pass.metadata_work, old.metadata_work);
     server.setSubscriptionWork(current);
     try std.testing.expect(server.subscription_initial_after == null and server.subscription_apply_after == null and server.subscription_wal_after == null);
     try std.testing.expect(std.mem.allEqual(u8, &server.subscription_capture_worker, 0));
-    var resumed = server.subscriptionContext(current);
+    var resumed = server.publicationCoordinatorContext();
+    try std.testing.expect(try server.bindPublicationWork(&resumed));
     current.incarnation = @splat(6);
+    server.publication_cursor.collection_turn = true;
+    server.publication_cursor.assign(current);
+    try std.testing.expect(!server.publication_cursor.collection_turn);
     try std.testing.expect(!try server.bindPublicationWork(&resumed));
     server.cfg.prepared_transaction_leadership = null;
     var missing = server.publicationCoordinatorContext();
@@ -74591,13 +74166,13 @@ test "SQL scope retirement population waits for placement without reading the re
 
 test "SQL scope retirement population forwarding preserves administrative read authority" {
     const call: @import("../system_catalog/server_call.zig").Call = .{ .query_population_prepare = undefined };
-    try std.testing.expectError(error.Forbidden, StatusSource.HttpRoutedCatalog.authorizeRead(.{}, call));
-    try StatusSource.HttpRoutedCatalog.authorizeRead(.{ .setting_admin = true }, call);
+    try std.testing.expectError(error.Forbidden, call.authorizeDelegation(.{}));
+    try call.authorizeDelegation(.{ .setting_admin = true });
 }
 
 test "SQL pgwire native catalog forwarding preserves native read authority" {
-    try std.testing.expectError(error.Forbidden, StatusSource.HttpRoutedCatalog.authorizeRead(.{}, .sql_completion_ready));
-    try StatusSource.HttpRoutedCatalog.authorizeRead(.{ .fk_generation_publication_authority = true }, .sql_completion_ready);
+    try std.testing.expectError(error.Forbidden, @import("../system_catalog/server_call.zig").Call.authorizeDelegation(.sql_completion_ready, .{}));
+    try @import("../system_catalog/server_call.zig").Call.authorizeDelegation(.sql_completion_ready, .{ .fk_generation_publication_authority = true });
 }
 
 test "SQL pgwire native CREATE preflight failure retires prepared owner" {
@@ -75185,13 +74760,13 @@ test "SQL database defaults read authority binds managed roles without broadenin
     const Call = @import("../system_catalog/server_call.zig").Call;
     const context: api_operation.RequestContext = .{ .principal = .{ .kind = .user, .subject = "alice" }, .setting_read_principal = "api-key:first" };
     const read: Call = .{ .setting_snapshot = .{ .principal = "api-key:first", .role_principal = "alice", .database = "main" } };
-    try StatusSource.HttpRoutedCatalog.authorizeRead(context, read);
+    try read.authorizeDelegation(context);
     var substituted = read;
     substituted.setting_snapshot.role_principal = "mallory";
-    try std.testing.expectError(error.Forbidden, StatusSource.HttpRoutedCatalog.authorizeRead(context, substituted));
+    try std.testing.expectError(error.Forbidden, substituted.authorizeDelegation(context));
     substituted = read;
     substituted.setting_snapshot.principal = "api-key:second";
-    try std.testing.expectError(error.Forbidden, StatusSource.HttpRoutedCatalog.authorizeRead(context, substituted));
+    try std.testing.expectError(error.Forbidden, substituted.authorizeDelegation(context));
 
     const alloc = std.testing.allocator;
     var auth = try initTestAuthManager(alloc);

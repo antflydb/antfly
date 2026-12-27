@@ -21,6 +21,10 @@ const store_mod = @import("storage/apply_store.zig");
 
 pub fn compareAndSet(svc: anytype, alloc: std.mem.Allocator, write: store_mod.BackupCohortWrite, request: operation.RequestContext) !void {
     try request.ensureActive();
+    if (request.metadata_work) |owner| {
+        if (!request.setting_admin or owner.group != svc.metadata_group_id) return error.Forbidden;
+        try @import("catalog_session.zig").validateWorkAuthority(svc, request);
+    }
     const cohort = @import("antfly_local_sources").metadata_backup_cohort;
     if (write.job_id == 0 or write.value.len == 0 or write.value.len >
         @as(usize, if (write.expected_revision == 0) cohort.Job.max_encoded_bytes else 4096)) return error.InvalidBackupCohort;
@@ -43,15 +47,17 @@ pub fn compareAndSet(svc: anytype, alloc: std.mem.Allocator, write: store_mod.Ba
     canonical_write.value = canonical;
     if (@hasDecl(@TypeOf(svc.*), "ensureCatalogMutationReadWithContext")) try svc.ensureCatalogMutationReadWithContext(request);
     try metadata_service.ensureCoordinatedDecoderWithContext(svc, .{ .compare_and_set_backup_cohort = canonical_write }, request);
-    request.markSQLSubmission();
-    const receipt = try svc.proposeTransitionCommandWithReceipt(.{ .compare_and_set_backup_cohort = canonical_write });
-    try svc.waitForTransitionAppliedWithContext(receipt, request);
-    try svc.ensureLinearizableReadWithContext(request);
-    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-    const actual = (if (write.expected_revision == 0)
-        try store.getBackupCohort(alloc, svc.metadata_group_id, write.job_id)
+    // Preserve the assignment all the way to the protected append. A
+    // handoff between the preflight and proposal must reject this CAS.
+    const receipt = try metadata_service.proposeCatalogWithContext(svc, request, .{ .compare_and_set_backup_cohort = canonical_write });
+    try @import("transition_commit.zig").awaitReceipt(svc, request, receipt, .command);
+    svc.ensureLinearizableReadWithContext(request) catch return error.MetadataMutationOutcomeUnknown;
+    const store = svc.projectedStore() orelse return error.MetadataMutationOutcomeUnknown;
+    const observed = if (write.expected_revision == 0)
+        store.getBackupCohort(alloc, svc.metadata_group_id, write.job_id)
     else
-        try store.getBackupCohortProgress(alloc, svc.metadata_group_id, write.job_id)) orelse return error.BackupCohortChanged;
+        store.getBackupCohortProgress(alloc, svc.metadata_group_id, write.job_id);
+    const actual = (observed catch return error.MetadataMutationOutcomeUnknown) orelse return error.BackupCohortChanged;
     defer alloc.free(actual);
     if (!std.mem.eql(u8, actual, canonical)) return error.BackupCohortChanged;
 }

@@ -5153,13 +5153,31 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .filters = &.{
             "every catalog operation declares",
             "catalog delegation binds",
+            "SQL scope retirement population forwarding",
+            "SQL pgwire native catalog forwarding",
+            "SQL database defaults read authority",
+            "routed table mutation ",
+
             "catalog routing preserves",
+            "retained read client admission retries",
+            "retained read client preserves canonical",
+            "retained read client never replays",
+            "read admission never downgrades",
             "catalog admission separates",
             "catalog capabilities intersect",
+            "catalog negotiation ignores",
+            "metadata public api server carries auth",
+            "metadata server joins the admin listener",
             "catalog maintenance schedules",
             "catalog publication preserves",
             "metadata service status reflects reconcile lease ownership",
             "catalog client binds",
+            "logical collection admission preserves",
+            "catalog recovery binds",
+            "backup cohort admission waits",
+            "backup cohort ambiguous publication",
+            "api session maintenance fences publication",
+            "api session maintenance skips revoked",
             "catalog restore dispatch recovers",
             "restore job observation authorizes",
             "catalog convergence ",
@@ -5172,8 +5190,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
+    const run_catalog_contract_tests = addFilteredTestRunArtifact(b, catalog_contract_tests);
+    run_catalog_contract_tests.addArg("--require-no-skips");
     b.step("antfly-catalog-contract-test", "Verify shared catalog dispatch, admission, capabilities and recovery")
-        .dependOn(&addFilteredTestRunArtifact(b, catalog_contract_tests).step);
+        .dependOn(&run_catalog_contract_tests.step);
 
     const metadata_admission_proof_tests = b.addTest(.{
         .name = "metadata-admission-proof-tests",
