@@ -2837,6 +2837,8 @@ pub const Replica = struct {
     }
 
     fn openBootstrapWithMembership(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.BootstrapTicket, request: managed_file.TicketRequest, approval: ?MembershipApproval) !Replica {
+        // A published membership always boots through its checked selector.
+        if (ticket.handoff != null) return error.IncompleteCheckpointActivation;
         try requireCommittedRotation(ticket.file.entry, null);
         const admission = try admitBootstrapTicket(a, io, node, ticket, request);
         errdefer admission.deinit();
@@ -3344,6 +3346,7 @@ pub const Replica = struct {
         std.crypto.hash.sha2.Sha256.hash(input.sealed_manifest, &digest, .{});
         if (!std.crypto.timing_safe.eql([32]u8, digest, manifest_sha256)) return error.InvalidManagedApplyIdentity;
         const current = try node.readCohortSelection(a, io, plan);
+        if (self.decoder_history != null and current == null) return error.InvalidManagedApplyIdentity;
         const selection: CohortSelection = .{
             .cut = input.cut,
             .manifest_sha256 = digest,
@@ -3353,7 +3356,12 @@ pub const Replica = struct {
         if (current) |selected| try cohort_selection.requireSelectionAdvance(selected, selection);
         const destination = try node.selectedCohortPath(a, selection);
         defer a.free(destination);
-        const wrapping: CohortCandidateWrapping = if (selection.rotation) |pin| .{ .inherited = pin.wrapping_sha256 } else .ordinary;
+        const wrapping: CohortCandidateWrapping = if (selection.rotation) |pin|
+            .{ .inherited = pin.wrapping_sha256 }
+        else if (self.decoder_history) |*lineage|
+            .{ .inherited = (lineage.installation orelse return error.IncompleteCheckpointActivation).wrapping_sha256 }
+        else
+            .ordinary;
         self.publishCohortCandidate(a, io, node, secret, destination, input, wrapping) catch |err| switch (err) {
             error.PathAlreadyExists => {},
             else => return err,
@@ -3918,25 +3926,22 @@ pub const Replica = struct {
 
         /// Replay the hybrid activation with the original reporters. The
         /// current reporter can differ after a process restart.
-        fn requirePublished(self: *const SuccessorPublication, a: std.mem.Allocator, voters: []checkpoint_activation.Voter) !replacement_proof.Current {
-            try self.requireCurrent();
-            const archive = self.history[self.history.len - 1];
+        fn requirePublished(a: std.mem.Allocator, archive: *const decoder_lineage.Archive, files: *const replacement_files.Plan, ticket: managed_file.Ticket, request: managed_file.TicketRequest, voters: []checkpoint_activation.Voter) !replacement_proof.Current {
             const anchors = archive.anchors;
             const n = anchors.next.replicas.len;
-            const ticket = self.ticket.file;
             const plan = ticket.entry.plan;
-            if (self.files.slots.len != n or self.files.recipients.len != n or voters.len != n or
-                plan.replica_id == 0 or plan.replica_id > n or ticket.entry.installed == null or
-                ticket.entry.rotation != null or ticket.entry.previous_selection != null)
+            if (files.slots.len != n or files.recipients.len != n or voters.len != n or
+                plan.replica_id == 0 or plan.replica_id > n or ticket.entry.installed == null)
                 return error.IncompleteCheckpointActivation;
             try replacement_history.verify(a, archive.record, anchors);
             const decision = (try replacement_history.decode(archive.record)).decision;
             const local_index: usize = @intCast(plan.replica_id - 1);
-            try self.request.verifyPq(.bootstrap, &anchors.next_keys[local_index]);
-            for (self.files.slots, anchors.next.replicas, voters, self.files.recipients, 0..) |*slot, *member, *voter, *recipient, i| {
+            try request.verifyPq(.bootstrap, &anchors.next_keys[local_index]);
+            for (files.slots, anchors.next.replicas, voters, files.recipients, 0..) |*slot, *member, *voter, *recipient, i| {
                 const next = try managed_file.validateStored(a, plan.group.metadata_group_id, slot.next.key, slot.next.value);
                 const ack = if (next.installed) |*value| value else return error.IncompleteCheckpointActivation;
-                if (next.plan.replica_id != i + 1 or !std.meta.eql(next.plan.identity, member.identity) or
+                if (next.rotation != null or next.previous_selection != null or
+                    next.plan.replica_id != i + 1 or !std.meta.eql(next.plan.identity, member.identity) or
                     !std.meta.eql(next.plan.cohort_digest, plan.cohort_digest) or !std.meta.eql(next.plan.group, plan.group) or
                     !std.meta.eql(ack.file.file_id, recipient.file_id) or !std.meta.eql(ack.file.installedDigest(), recipient.installed_digest) or
                     ack.root.root_generation != recipient.root_generation) return error.CheckpointActivationChanged;
@@ -3954,7 +3959,7 @@ pub const Replica = struct {
                     try ack.verifyEnrollment(&anchors.next_keys[i]);
                 }
             }
-            const target = try replacement_proof.Target.init(decision.target.converted, voters, self.files.recipients);
+            const target = try replacement_proof.Target.init(decision.target.converted, voters, files.recipients);
             if (!std.meta.eql(target, decision.target)) return error.CheckpointActivationChanged;
             const result: replacement_proof.Current = .{
                 .predecessor = anchors.predecessor,
@@ -3983,19 +3988,26 @@ pub const Replica = struct {
         if (n < 2 or n > @import("../metadata/managed_replica_cohort.zig").max_replicas) return error.IncompleteCheckpointActivation;
         const voters = try a.alloc(checkpoint_activation.Voter, n);
         defer a.free(voters);
-        const current = try publication.requirePublished(a, voters);
+        const archive = &publication.history[publication.history.len - 1];
+        const current = try SuccessorPublication.requirePublished(a, archive, publication.files, publication.ticket.file, publication.request, voters);
         const prepared = try current.replacement().prepare(a);
         const ticket = publication.ticket;
         const plan = ticket.file.entry.plan;
         const group = plan.group.group_id;
         const index: usize = @intCast(plan.replica_id - 1);
         const incoming = prepared.before[index] != prepared.after[index];
-        const recipient = publication.files.recipients[index];
+        const history = try OwnerHistory.verified(publication.history, publication.files, &ticket);
+        try history.requireTicket(a, &ticket.file);
+        if (ticket.file.entry.rotation) |*state| {
+            if (state.cutover != null and state.request.confirm_selection and state.completion != .selected)
+                return error.ReadUnavailable;
+        }
         if (publication.files.replacement_slot == 0 or publication.files.replacement_slot > n or
             prepared.before[publication.files.replacement_slot - 1] == prepared.after[publication.files.replacement_slot - 1])
             return error.CheckpointActivationChanged;
         const target = current.target.?.converted;
-        const selection: CohortSelection = .{ .cut = target.cut, .manifest_sha256 = target.manifest_sha256 };
+        const converted: CohortSelection = .{ .cut = target.cut, .manifest_sha256 = target.manifest_sha256 };
+        const rotated = ticket.file.entry.rotation != null or ticket.file.entry.previous_selection != null;
         const admission = try admitBootstrapTicket(a, io, node, ticket, publication.request);
         defer admission.deinit();
         if (!std.mem.eql(u64, admission.cohort.voters, prepared.after[0..prepared.count]) or
@@ -4006,6 +4018,7 @@ pub const Replica = struct {
         const lock = try lockLocalPublication(a, io, node, layout);
         defer lock.close(io);
         if (!try hasPath(io, std.fs.path.dirname(layout.root_dir).?, std.fs.path.basename(layout.root_dir), .directory)) {
+            if (rotated) return error.InvalidManagedApplyIdentity;
             if (!incoming or !try hasIncomingGeneration(io, node, group)) return error.MembershipEntryUnavailable;
             try std.Io.Dir.cwd().createDir(io, layout.root_dir, .default_dir);
         }
@@ -4016,7 +4029,7 @@ pub const Replica = struct {
         defer dir.close(io);
         var prior_selection: ?CohortSelection = null;
         const selected = node.readCohortSelection(a, io, plan) catch |err| previous: {
-            if (err != error.CorruptInput or incoming) return err;
+            if (err != error.CorruptInput or incoming or rotated) return err;
             const old = publication.files.slots[index].previous;
             const entry = try managed_file.validateStored(a, plan.group.metadata_group_id, old.key, old.value);
             if (!std.meta.eql(entry.plan.identity, current.previous.replicas[index].identity) or
@@ -4028,9 +4041,11 @@ pub const Replica = struct {
             prior_selection = prior;
             break :previous null;
         };
-        if (selected) |value| {
-            if (!std.meta.eql(value, selection)) return error.CheckpointActivationChanged;
-        } else {
+        const selection = selected orelse converted;
+        if (selected == null) {
+            // A rotation presupposes an already published successor. Never
+            // reconstruct a lost current selector from either older namespace.
+            if (rotated) return error.InvalidManagedApplyIdentity;
             const pending = try successorPath(a, node, target, plan);
             defer a.free(pending);
             const destination = try node.cohortGenerationPath(a, selection);
@@ -4041,12 +4056,12 @@ pub const Replica = struct {
 
         // The network, query router and file grants have no access to this
         // handle until the last floor check and durable selector replacement.
-        var candidate = try openAuthorizedCheckpointWithHistory(a, io, node, ticket, publication.request, publication.operator_secret, publication.field_keyring_path, publication.grant_secret, selection, null, publication.history);
+        try history.requireSelected(ticket.file.entry, selection);
+        var candidate = try openAuthorizedCheckpoint(a, io, node, ticket, publication.request, publication.operator_secret, publication.field_keyring_path, publication.grant_secret, selection, null, &history);
         errdefer candidate.deinit();
         const lineage = candidate.decoder_history orelse return error.InvalidManagedApplyIdentity;
         if (!std.meta.eql(lineage.published, publication.floor.observed.?) or !std.meta.eql(lineage.converted, target) or
             lineage.generation != current.membership.generation) return error.CheckpointActivationChanged;
-        try candidate.row_owner.?.requireWrappingDigest(publication.operator_secret, recipient.wrapping_sha256);
         const ballot = publication.history[publication.history.len - 1].anchors.approved;
         const stable: raft.ConfState = .{ .voters = admission.cohort.voters };
         if (candidate.wal.store.hard_state.current_term < ballot.leader_term or
@@ -4664,7 +4679,12 @@ pub const Replica = struct {
     /// The recipient's enrolled keys and the independently authorized cut
     /// must validate the primary, projection and WAL as one generation.
     pub fn verifyCohortGeneration(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, secret: []const u8, root: []const u8, selection: CohortSelection, recipient_state: raft.HardState, transfer: policy.SnapshotKeyring) !void {
-        const wrapping: ReplicaCheckpointWrapping = if (selection.rotation) |rotation| .{ .require_digest = rotation.wrapping_sha256 } else .none;
+        const wrapping: ReplicaCheckpointWrapping = if (selection.rotation) |rotation|
+            .{ .require_digest = rotation.wrapping_sha256 }
+        else if (self.decoder_history) |*lineage|
+            .{ .require_digest = (lineage.installation orelse return error.IncompleteCheckpointActivation).wrapping_sha256 }
+        else
+            .none;
         var opened = try self.openCheckedCohortGeneration(a, io, node, secret, root, selection.cut, transfer, wrapping);
         defer opened.lease.deinit();
         defer opened.replica.deinit();
@@ -4729,6 +4749,93 @@ pub const Replica = struct {
         }
     };
 
+    /// A mounted owner lends its already verified decoder lineage. Cold
+    /// starts replay the terminal installation before acting on a selector
+    /// and all historical manifests against the actual reopened projection.
+    const OwnerHistory = struct {
+        decoder: DecoderHistory = .{ .mounted = null },
+        installation: ?decoder_lineage.Verified.Installation = null,
+
+        fn ordinary(ticket: *const managed_file.BootstrapTicket) !OwnerHistory {
+            if (ticket.handoff != null) return error.IncompleteCheckpointActivation;
+            return .{};
+        }
+
+        fn mounted(ticket: *const managed_file.BootstrapTicket, lineage: ?*const decoder_lineage.Verified) !OwnerHistory {
+            const prior = lineage orelse return ordinary(ticket);
+            const handoff = ticket.handoff orelse return error.IncompleteCheckpointActivation;
+            const pin = prior.installation orelse return error.IncompleteCheckpointActivation;
+            if (!std.meta.eql(prior.published, handoff.published) or !std.meta.eql(pin.checksum, handoff.checksum))
+                return error.CheckpointActivationChanged;
+            return .{ .decoder = .{ .mounted = prior }, .installation = pin };
+        }
+
+        /// Call only after requirePublished has reconstructed the target with
+        /// the whole ordered recipient list and compared the original receipt.
+        fn verified(archives: []const decoder_lineage.Archive, files: *const replacement_files.Plan, ticket: *const managed_file.BootstrapTicket) !OwnerHistory {
+            const entry = &ticket.file.entry;
+            const index: usize = @intCast(entry.plan.replica_id - 1);
+            const archive = &archives[archives.len - 1];
+            // The catalog reader authenticated this checksum against the
+            // terminal archive. Keep it with the local receipt for warm opens.
+            const handoff = ticket.handoff orelse return error.IncompleteCheckpointActivation;
+            if (!std.meta.eql(handoff.published, archive.anchors.published)) return error.CheckpointActivationChanged;
+            return .{
+                .decoder = .{ .archived = archives },
+                .installation = .{
+                    .slot = entry.plan.replica_id,
+                    .checksum = handoff.checksum,
+                    .receipt = entry.installed.?.rotationPredecessorDigest(),
+                    .wrapping_sha256 = files.recipients[index].wrapping_sha256,
+                    .verifier = archive.anchors.next_keys[index],
+                },
+            };
+        }
+
+        fn replay(a: std.mem.Allocator, ticket: managed_file.BootstrapTicket, request: managed_file.TicketRequest, archives: []const decoder_lineage.Archive) !OwnerHistory {
+            if (archives.len == 0) return ordinary(&ticket);
+            const archive = &archives[archives.len - 1];
+            const files = if (archive.files) |*plan| plan else return error.IncompleteCheckpointActivation;
+            const count = files.slots.len;
+            if (count < 2 or count > @import("../metadata/managed_replica_cohort.zig").max_replicas)
+                return error.IncompleteCheckpointActivation;
+            const voters = try a.alloc(checkpoint_activation.Voter, count);
+            defer a.free(voters);
+            _ = try SuccessorPublication.requirePublished(a, archive, files, ticket.file, request, voters);
+            const cohort = try ticket.verifiedCohort(a, request);
+            defer cohort.deinit();
+            return verified(archives, files, &ticket);
+        }
+
+        fn requireTicket(self: *const OwnerHistory, a: std.mem.Allocator, ticket: *const managed_file.Ticket) !void {
+            const pin = if (self.installation) |*value| value else return;
+            const entry = &ticket.entry;
+            const ack = if (entry.installed) |*installed| installed else return error.StoreRootEnrollmentChanged;
+            if (entry.plan.replica_id != pin.slot or !std.meta.eql(ack.rotationPredecessorDigest(), pin.receipt))
+                return error.StoreRootEnrollmentChanged;
+            try entry.verifyHybridRotationProofs(a, &pin.verifier);
+        }
+
+        fn requireSelected(self: *const OwnerHistory, entry: managed_file.Entry, selected: ?CohortSelection) !void {
+            try requireCommittedRotation(entry, selected);
+            if (self.installation == null) return;
+            const selection = selected orelse return error.InvalidManagedApplyIdentity;
+            const target = switch (self.decoder) {
+                .mounted => |lineage| lineage.?.converted,
+                .archived => |archives| archives[archives.len - 1].anchors.target.converted,
+            };
+            const converted: CohortSelection = .{ .cut = target.cut, .manifest_sha256 = target.manifest_sha256 };
+            try Node.validateSelection(entry.plan, selection);
+            if (!std.meta.eql(converted, selection)) try cohort_selection.requireSelectionAdvance(converted, selection);
+            if (entry.committedRotation()) |floor| {
+                if (floor.cut_index < target.cut.index or floor.cut_term < target.cut.term or
+                    (floor.cut_index == target.cut.index and
+                        (floor.cut_term != target.cut.term or !std.meta.eql(floor.manifest_sha256, target.manifest_sha256))))
+                    return error.InvalidManagedApplyIdentity;
+            } else if (selection.rotation != null) return error.InvalidManagedApplyIdentity;
+        }
+    };
+
     /// A previously valid selection can be replayed by restoring the local
     /// disk. Metadata's committed intent also binds the earliest acceptable
     /// checkpoint, since a later checkpoint can inherit the same wrapping.
@@ -4753,11 +4860,17 @@ pub const Replica = struct {
     /// A published candidate is usable only after a cold verification at the
     /// captured hard state. No storage default can override the wrapping pin.
     pub fn verifyPublishedRotation(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.BootstrapTicket, request: managed_file.TicketRequest, voters: []const u64, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8, captured: raft.HardState) !?CohortSelection {
+        return verifyPublishedRotationWithLineage(a, io, node, ticket, request, voters, secret, fields, grant_secret, captured, null);
+    }
+
+    pub fn verifyPublishedRotationWithLineage(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.BootstrapTicket, request: managed_file.TicketRequest, voters: []const u64, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8, captured: raft.HardState, lineage: ?*const decoder_lineage.Verified) !?CohortSelection {
         const entry = ticket.file.entry;
         const state = entry.rotation orelse return null;
         if (!state.request.live or state.cancelled or state.cutover != null or captured.commit_index != state.request.cut_index) return null;
         const plan = entry.plan;
-        try requireCommittedRotation(entry, try node.readCohortSelection(a, io, plan));
+        const history = try OwnerHistory.mounted(&ticket, lineage);
+        try history.requireTicket(a, &ticket.file);
+        try history.requireSelected(entry, try node.readCohortSelection(a, io, plan));
         for (voters) |donor| {
             if (state.request.local_capture and donor != node.node_id) continue;
             const selection: CohortSelection = .{
@@ -4772,7 +4885,7 @@ pub const Replica = struct {
                 else => return err,
             };
             directory.close(io);
-            var candidate = try openAuthorizedCheckpoint(a, io, node, ticket, request, secret, fields, grant_secret, selection, captured);
+            var candidate = try openAuthorizedCheckpoint(a, io, node, ticket, request, secret, fields, grant_secret, selection, captured, &history);
             defer candidate.deinit();
             return selection;
         }
@@ -4782,32 +4895,53 @@ pub const Replica = struct {
     /// Consult the durable selection before opening any legacy owner. The
     /// current bootstrap ticket supplies the recipient and voter enrollment.
     pub fn openSelectedBootstrap(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.BootstrapTicket, request: managed_file.TicketRequest, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8, selection: CohortSelection) !Replica {
+        return openSelectedBootstrapWithHistory(a, io, node, ticket, request, secret, fields, grant_secret, selection, &.{});
+    }
+
+    /// A previously published voter can be admitted to a new controlled
+    /// membership under its own historical enrollment. The caller still
+    /// determines whether an ordinary serving mount is authorized.
+    pub fn openSelectedBootstrapWithHistory(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.BootstrapTicket, request: managed_file.TicketRequest, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8, selection: CohortSelection, archives: []const decoder_lineage.Archive) !Replica {
+        const history = try OwnerHistory.replay(a, ticket, request, archives);
+        return openSelectedOwner(a, io, node, ticket, request, secret, fields, grant_secret, selection, &history);
+    }
+
+    fn openSelectedOwner(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.BootstrapTicket, request: managed_file.TicketRequest, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8, selection: CohortSelection, history: *const OwnerHistory) !Replica {
         const selected = (try node.readCohortSelection(a, io, ticket.file.entry.plan)) orelse return error.InvalidManagedApplyIdentity;
         if (!std.meta.eql(selection, selected)) return error.InvalidManagedApplyIdentity;
         try node.syncSelectedRotation(a, io, ticket.file.entry.plan, selected);
-        return openCheckpointBootstrap(a, io, node, ticket, request, secret, fields, grant_secret, selection, null);
+        try history.requireSelected(ticket.file.entry, selection);
+        return openAuthorizedCheckpoint(a, io, node, ticket, request, secret, fields, grant_secret, selection, null, history);
     }
 
     /// Recover a durable fence before mounting an owner. A committed decision
     /// selects the recorded successor. Cancellation restores the predecessor.
     pub fn resumeFencedRotation(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.BootstrapTicket, request: managed_file.TicketRequest, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8, catalog: ManagedFileCatalog, context: RequestContext) !void {
+        return resumeFencedRotationWithHistory(a, io, node, ticket, request, secret, fields, grant_secret, catalog, context, &.{});
+    }
+
+    pub fn resumeFencedRotationWithHistory(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.BootstrapTicket, request: managed_file.TicketRequest, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8, catalog: ManagedFileCatalog, context: RequestContext, archives: []const decoder_lineage.Archive) !void {
         try ticket.requireOrdinary();
         const plan = ticket.file.entry.plan;
+        const history = try OwnerHistory.replay(a, ticket, request, archives);
+        try history.requireTicket(a, &ticket.file);
         const record = (try node.readCohortSelectionRecord(a, io, plan, null)) orelse
-            return requireCommittedRotation(ticket.file.entry, null);
+            return history.requireSelected(ticket.file.entry, null);
         const fence = record.rotation_fence orelse {
             const selected = record.selection();
-            try requireCommittedRotation(ticket.file.entry, selected);
-            return confirmSelectedRotation(a, io, node, ticket, request, secret, fields, grant_secret, selected, catalog, context);
+            try history.requireSelected(ticket.file.entry, selected);
+            return confirmSelectedRotation(a, io, node, ticket, request, secret, fields, grant_secret, selected, catalog, context, &history);
         };
         const selection = record.selection();
         const pin = selection.rotation.?;
         const parsed = try node.fencedRotationTicket(a, io, ticket.file, catalog, context, pin.sequence);
         defer parsed.deinit();
         const authorized = parsed.value;
+        try history.requireTicket(a, &authorized);
+        if (history.installation != null and fence.previous == null) return error.InvalidManagedApplyIdentity;
         const decision = try authorized.entry.rotationDecision(a, pin.sequence);
         if (decision == .superseded) {
-            try requireCommittedRotation(authorized.entry, fence.previous);
+            try history.requireSelected(authorized.entry, fence.previous);
             try context.ensureActive();
             return node.finishCohortRotationFence(a, io, plan, record, .cancel);
         }
@@ -4819,23 +4953,26 @@ pub const Replica = struct {
             !std.crypto.timing_safe.eql([32]u8, rotation.manifest_sha256, selection.manifest_sha256) or
             !std.crypto.timing_safe.eql([32]u8, rotation.wrapping_sha256, pin.wrapping_sha256)) return error.InvalidManagedApplyIdentity;
         if (decision == .cancelled) {
-            try requireCommittedRotation(authorized.entry, fence.previous);
+            try history.requireSelected(authorized.entry, fence.previous);
             try context.ensureActive();
             return node.finishCohortRotationFence(a, io, plan, record, .cancel);
         }
         if (decision == .pending) {
             if (!rotation.resume_cutover) return error.ReadUnavailable;
-            try requireCommittedRotation(authorized.entry, fence.previous);
-        } else try requireCommittedRotation(authorized.entry, selection);
+            try history.requireSelected(authorized.entry, fence.previous);
+        } else try history.requireSelected(authorized.entry, selection);
         {
             // The fresh fenced decision authorized this exact candidate. A
             // bootstrap ticket issued before cutover may still pin the predecessor.
-            var opened = try openAuthorizedCheckpoint(a, io, node, ticket, request, secret, fields, grant_secret, selection, fence.recipient_state);
+            var current = ticket;
+            current.file = authorized;
+            var opened = try openAuthorizedCheckpoint(a, io, node, current, request, secret, fields, grant_secret, selection, fence.recipient_state, &history);
             defer opened.deinit();
             if (decision == .pending) {
                 try node.submitRotationProof(.cutover, a, io, authorized, rotation, catalog, context);
                 const confirmed = try node.fencedRotationTicket(a, io, ticket.file, catalog, context, pin.sequence);
                 defer confirmed.deinit();
+                try history.requireTicket(a, &confirmed.value);
                 const outcome = try confirmed.value.entry.rotationDecision(a, pin.sequence);
                 if (outcome != .committed or !std.meta.eql(outcome.committed, rotation)) return error.MetadataMutationOutcomeUnknown;
             }
@@ -4844,7 +4981,7 @@ pub const Replica = struct {
             defer if (file_key_id) |id| a.free(id);
             try node.finishCohortRotationFence(a, io, plan, record, .{ .commit = file_key_id });
         }
-        try confirmSelectedRotation(a, io, node, ticket, request, secret, fields, grant_secret, selection, catalog, context);
+        try confirmSelectedRotation(a, io, node, ticket, request, secret, fields, grant_secret, selection, catalog, context, &history);
         // Force the next mount attempt to fetch a bootstrap ticket for the
         // successor before admitting it through the ordinary mount path.
         if (ticket.file.entry.committedRotation()) |floor| {
@@ -4854,12 +4991,13 @@ pub const Replica = struct {
 
     /// Before serving, acknowledge an opted-in selection even if the prior
     /// process stopped after publishing the local marker or lost the reply.
-    fn confirmSelectedRotation(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.BootstrapTicket, request: managed_file.TicketRequest, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8, selection: CohortSelection, catalog: ManagedFileCatalog, context: RequestContext) !void {
+    fn confirmSelectedRotation(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.BootstrapTicket, request: managed_file.TicketRequest, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8, selection: CohortSelection, catalog: ManagedFileCatalog, context: RequestContext, history: *const OwnerHistory) !void {
         const reservation = (ticket.file.entry.rotation orelse return).request;
         const pin = selection.rotation orelse return;
         if (!reservation.confirm_selection or pin.sequence != reservation.sequence or ticket.file.entry.hasRotationSelection()) return;
         const authorized = try node.fencedRotationTicket(a, io, ticket.file, catalog, context, pin.sequence);
         defer authorized.deinit();
+        try history.requireTicket(a, &authorized.value);
         const decision = try authorized.value.entry.rotationDecision(a, pin.sequence);
         if (decision != .committed or !std.meta.eql(decision.committed, reservation) or
             reservation.cut_term != selection.cut.term or reservation.cut_index != selection.cut.index or
@@ -4869,11 +5007,12 @@ pub const Replica = struct {
         if (authorized.value.entry.hasRotationSelection()) return;
         var committed_bootstrap = ticket;
         committed_bootstrap.file = authorized.value;
-        var opened = try openSelectedBootstrap(a, io, node, committed_bootstrap, request, secret, fields, grant_secret, selection);
+        var opened = try openSelectedOwner(a, io, node, committed_bootstrap, request, secret, fields, grant_secret, selection, history);
         defer opened.deinit();
         try node.submitRotationProof(.selected, a, io, authorized.value, reservation, catalog, context);
         const observed = try node.fencedRotationTicket(a, io, ticket.file, catalog, context, pin.sequence);
         defer observed.deinit();
+        try history.requireTicket(a, &observed.value);
         if (!observed.value.entry.hasRotationSelection()) return error.MetadataMutationOutcomeUnknown;
     }
 
@@ -4910,17 +5049,19 @@ pub const Replica = struct {
     /// Open an unpublished owner for the exact prepared cut. The caller
     /// retains the old owner and publishes the selection only at cutover.
     pub fn openCheckpointBootstrap(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.BootstrapTicket, request: managed_file.TicketRequest, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8, selection: CohortSelection, recipient_state: ?raft.HardState) !Replica {
-        try requireCommittedRotation(ticket.file.entry, selection);
-        return openAuthorizedCheckpoint(a, io, node, ticket, request, secret, fields, grant_secret, selection, recipient_state);
+        return openCheckpointBootstrapWithLineage(a, io, node, ticket, request, secret, fields, grant_secret, selection, recipient_state, null);
     }
 
-    fn openAuthorizedCheckpoint(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.BootstrapTicket, request: managed_file.TicketRequest, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8, selection: CohortSelection, recipient_state: ?raft.HardState) !Replica {
-        return openAuthorizedCheckpointWithHistory(a, io, node, ticket, request, secret, fields, grant_secret, selection, recipient_state, &.{});
+    pub fn openCheckpointBootstrapWithLineage(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.BootstrapTicket, request: managed_file.TicketRequest, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8, selection: CohortSelection, recipient_state: ?raft.HardState, lineage: ?*const decoder_lineage.Verified) !Replica {
+        const history = try OwnerHistory.mounted(&ticket, lineage);
+        try history.requireSelected(ticket.file.entry, selection);
+        return openAuthorizedCheckpoint(a, io, node, ticket, request, secret, fields, grant_secret, selection, recipient_state, &history);
     }
 
     /// The owner supplies the independently verified catalog history only
     /// after checking the ordinary ticket, selection and recovery fence.
-    fn openAuthorizedCheckpointWithHistory(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.BootstrapTicket, request: managed_file.TicketRequest, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8, selection: CohortSelection, recipient_state: ?raft.HardState, archives: []const decoder_lineage.Archive) !Replica {
+    fn openAuthorizedCheckpoint(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.BootstrapTicket, request: managed_file.TicketRequest, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8, selection: CohortSelection, recipient_state: ?raft.HardState, history: *const OwnerHistory) !Replica {
+        try history.requireTicket(a, &ticket.file);
         const admission = try admitBootstrapTicket(a, io, node, ticket, request);
         errdefer admission.deinit();
         var transfer = try node.snapshot_registry.resolve(a, io, admission.placement.policy_id, ticket.file.entry.plan.group);
@@ -4935,6 +5076,9 @@ pub const Replica = struct {
         defer a.free(primary_path);
         const primary = try ManagedFileOwnerRef.openAt(a, io, node, ticket.file, secret, fields, grant_secret, primary_path);
         errdefer primary.deinit();
+        if (history.installation) |*installed| {
+            if (selection.rotation == null) try primary.requireWrappingDigest(secret, installed.wrapping_sha256);
+        }
         const file_key_id = id: {
             const pin = selection.rotation orelse break :id null;
             try primary.requireWrappingDigest(secret, pin.wrapping_sha256);
@@ -4949,13 +5093,17 @@ pub const Replica = struct {
         var opened = try openCohortFor(a, io, node, admission.placement, admission.cohort, admission.scope, root, selection.cut, .{
             .scope = transfer.scope,
             .keyring_path = transfer.keyring_path,
-        }, .{ .recovered = primary }, file_key_id, .{ .archived = archives });
+        }, .{ .recovered = primary }, file_key_id, history.decoder);
         errdefer {
             opened.replica.deinit();
             opened.lease.deinit();
         }
         if (!opened.selection.matchesCheckpoint(selection)) return error.InvalidManagedApplyIdentity;
         if (recipient_state) |state| try opened.requireSelection(selection, state);
+        if (history.installation) |*installed| {
+            const lineage = if (opened.replica.decoder_history) |*value| value else return error.IncompleteCheckpointActivation;
+            lineage.installation = installed.*;
+        }
         opened.replica.cohort = admission.cohort;
         opened.replica.row_scope = admission.scope;
         opened.replica.row_owner = primary;
@@ -5130,6 +5278,8 @@ pub const Replica = struct {
             .mounted => |verified| if (verified) |lineage| lineage.* else null,
         };
         if (candidate.decoder_history) |*lineage| {
+            if (!std.meta.eql(lineage.published.scope.metadata_incarnation, placement.authority.metadata_incarnation))
+                return error.InvalidManagedApplyIdentity;
             try lineage.requireSeal(.{ .cut = expected, .manifest_sha256 = manifest_digest });
             try lineage.requireManifest(group, scope.cohort_digest, manifest);
             try lineage.requireManifest(group, scope.cohort_digest, candidate.cohort_base.?);

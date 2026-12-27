@@ -6566,6 +6566,13 @@ const CheckpointCatalogDispatch = if (builtin.is_test) struct {
         if (call != .change_managed_checkpoint) return error.InvalidCatalogMutation;
         return @import("../service.zig").changeManagedCheckpoint(self, a, context, call.change_managed_checkpoint);
     }
+
+    fn readArchive(ptr: *anyopaque, a: std.mem.Allocator, context: Context, call: Call) anyerror![]u8 {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        try self.ensureLinearizableReadWithContext(context);
+        if (call != .managed_checkpoint_authority) return error.InvalidCatalogMutation;
+        return self.store.managedCheckpointAuthorityJson(a, self.metadata_group_id, call.managed_checkpoint_authority);
+    }
 } else struct {};
 
 test "managed checkpoint activation replays one complete archived publication and retains range authority and grants" {
@@ -6857,13 +6864,110 @@ fn exerciseManagedCheckpointArchive(mode: enum { replay, dispatch }) !void {
         try t.expectEqual(receipt.published, recovered.published);
         try t.expectEqual(receipt.checksum, recovered.checksum);
         try t.expectEqual(before_publish + 1, owner.index);
-        var read = try store.store.beginReadTxn();
-        defer read.abort();
-        try t.expect(try checkpoint_change.readStart(a, &read, group, data) == null);
-        const route = (try store.managedTablePointRouteTxn(a, &read, group, lookup, "a")).?;
-        try t.expectEqual(receipt.published.?.cohort, route.cohort_digest);
-        try t.expectEqual(previous.grant_revision, route.publication.grant_revision);
-        try t.expect(route.confirm_document_grant);
+        {
+            var read = try store.store.beginReadTxn();
+            defer read.abort();
+            try t.expect(try checkpoint_change.readStart(a, &read, group, data) == null);
+            const route = (try store.managedTablePointRouteTxn(a, &read, group, lookup, "a")).?;
+            try t.expectEqual(receipt.published.?.cohort, route.cohort_digest);
+            try t.expectEqual(previous.grant_revision, route.publication.grant_revision);
+            try t.expect(route.confirm_document_grant);
+        }
+
+        // The new voter can lose both the reply and the controller's local
+        // journal. Discover the exact receipt through signed bootstrap.
+        const handoff = @import("../managed_checkpoint_handoff.zig");
+        var bootstrap = try (managed_file.TicketRequest{
+            .identity = installations[2].offer.plan.identity,
+            .metadata_group = group,
+            .range_group = data,
+            .reporter = reports[2].reporter_incarnation,
+        }).sign(roots[3], .bootstrap);
+        try bootstrap.countersign(.bootstrap, &pq[3]);
+        const received = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, a, try store.managedRaftBootstrapTicketJson(a, group, bootstrap), .{});
+        try t.expectEqual(recovered.published.?, received.handoff.?.published);
+        try t.expectEqual(recovered.checksum.?, received.handoff.?.checksum);
+        const request = try handoff.query(alloc, received, bootstrap);
+        const Chain = @import("../../data/managed_archive_recovery.zig").Chain;
+        const archive_catalog: @import("../../data/managed_replica.zig").ManagedFileCatalog = .{ .ptr = &owner, .call = CheckpointCatalogDispatch.readArchive };
+        const archive_source: Chain.Source = .{ .io = io, .registry = .{ .directory = paths[0] } };
+        {
+            var chain = try Chain.load(alloc, archive_catalog, context, received, bootstrap, archive_source);
+            defer chain.deinit(alloc);
+            try t.expectEqual(@as(usize, 1), chain.history.len);
+            try t.expectEqual(receipt.checksum.?, chain.head.?.checksum);
+            try t.expectEqual(receipt.published.?, chain.history[0].anchors.published);
+            try t.expectEqual(installations[2].recipient(), chain.history[0].files.?.recipients[2]);
+            try t.expect(chain.history[0].prefix == null);
+            var expired = context;
+            expired.deadline_ns = 1;
+            try t.expectError(error.DeadlineExceeded, Chain.load(alloc, archive_catalog, expired, received, bootstrap, archive_source));
+            var missing_handoff = received;
+            missing_handoff.handoff = null;
+            try t.expectError(error.CheckpointProofDowngrade, Chain.load(alloc, archive_catalog, context, missing_handoff, bootstrap, archive_source));
+        }
+        var forged = request;
+        forged.handoff.?.terminal.checksum[0] ^= 1;
+        try t.expectError(error.CheckpointActivationChanged, store.storeRootControlJson(a, group, .{ .managed_checkpoint_authority = forged }));
+        {
+            const body = try store.storeRootControlJson(alloc, group, .{ .managed_checkpoint_authority = request });
+            defer alloc.free(body);
+            try t.expect(body.len <= handoff.max_wire_bytes);
+            try t.expectError(error.InvalidMetadataSnapshot, handoff.open(alloc, request, received, body[0 .. body.len - 1]));
+            var proof = try handoff.open(alloc, request, received, body);
+            defer proof.deinit(alloc);
+            try t.expectEqual(receipt.checksum.?, proof.checksum);
+            try t.expectEqual(installations[2].recipient(), proof.plan.recipients[2]);
+            try t.expect(proof.previous() == null);
+        }
+
+        // The live reporter changes after publication. Only its replacement
+        // can read the original signed installation and approval transcript.
+        var restarted = reports[2];
+        restarted.reporter_incarnation += 2;
+        try owner.append(.{ .register_store = restarted });
+        try t.expectError(error.StoreRootEnrollmentChanged, store.storeRootControlJson(a, group, .{ .managed_checkpoint_authority = request }));
+        try t.expectError(error.StoreRootEnrollmentChanged, Chain.load(alloc, archive_catalog, context, received, bootstrap, archive_source));
+        bootstrap.reporter = restarted.reporter_incarnation;
+        bootstrap = try bootstrap.sign(roots[3], .bootstrap);
+        try bootstrap.countersign(.bootstrap, &pq[3]);
+        const renewed = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, a, try store.managedRaftBootstrapTicketJson(a, group, bootstrap), .{});
+        const refreshed = try handoff.query(alloc, renewed, bootstrap);
+        const observed = try store.storeRootControlJson(a, group, .{ .managed_checkpoint_authority = refreshed });
+        var reopened = try handoff.open(alloc, refreshed, renewed, observed);
+        defer reopened.deinit(alloc);
+        try t.expectEqual(voters[2].reporter, reopened.voters[2].reporter);
+        try t.expectEqual(receipt.checksum.?, reopened.checksum);
+
+        // Reserve the next replacement with the old third voter rejoining.
+        // Only the operation-bound control read may reopen the predecessor.
+        const catalog_bytes = try store.store.get(a, try catalogRevisionKeyForGroup(&buf, group));
+        const rejoin = try client.submit(&owner, a, context, &.{ .start = .{
+            .predecessor = receipt.published.?,
+            .authorized_revision = @max(receipt.published.?.revision, std.mem.readInt(u64, catalog_bytes[0..8], .little)),
+            .generation = current.membership.generation + 1,
+            .sealed = decision.target.converted,
+            .source_manifest = converted,
+            .next = prior,
+        } });
+        try t.expectError(error.ReadUnavailable, store.storeRootControlJson(a, group, .{ .managed_checkpoint_authority = refreshed }));
+        const fenced = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, a, try store.managedRaftBootstrapTicketJson(a, group, bootstrap), .{});
+        try t.expectError(error.ReadUnavailable, handoff.query(alloc, fenced, bootstrap));
+        const original = try handoff.queryOriginal(alloc, fenced, bootstrap, rejoin.ref.operation);
+        var mismatch = original;
+        mismatch.handoff.?.terminal.operation.?[0] ^= 1;
+        try t.expectError(error.CheckpointActivationChanged, store.storeRootControlJson(a, group, .{ .managed_checkpoint_authority = mismatch }));
+        const original_bytes = try store.storeRootControlJson(a, group, .{ .managed_checkpoint_authority = original });
+        var original_proof = try handoff.open(alloc, original, fenced, original_bytes);
+        defer original_proof.deinit(alloc);
+        try t.expectEqual(receipt.checksum.?, original_proof.checksum);
+        try t.expectError(error.ReadUnavailable, Chain.load(alloc, archive_catalog, context, fenced, bootstrap, archive_source));
+        try t.expectError(error.CheckpointActivationChanged, Chain.loadOriginal(alloc, archive_catalog, context, fenced, bootstrap, archive_source, mismatch.handoff.?.terminal.operation.?));
+        var resumed = try Chain.loadOriginal(alloc, archive_catalog, context, fenced, bootstrap, archive_source, rejoin.ref.operation);
+        defer resumed.deinit(alloc);
+        try t.expectEqual(receipt.checksum.?, resumed.head.?.checksum);
+        try t.expectEqual(installations[2].recipient(), resumed.history[0].files.?.recipients[2]);
+        try t.expectError(error.ReadUnavailable, fenced.requireOrdinary());
         return;
     }
     const published = try decision.publish(a, current, receipts, current.catalog_revision + 1);
@@ -7081,6 +7185,7 @@ fn exerciseManagedCheckpointArchive(mode: enum { replay, dispatch }) !void {
     const control = try store.managedFileTicketTxn(a, &txn, group, local_request, .bootstrap);
     const ticket = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, a, try std.json.Stringify.valueAlloc(a, control, .{}), .{});
     try t.expectError(error.ReadUnavailable, ticket.requireOrdinary());
+    try t.expect(ticket.handoff == null);
     const enrolled = try ticket.verifiedCohort(a, local_request);
     defer enrolled.deinit();
     try t.expectEqualDeep(prior, enrolled.value);
@@ -32966,6 +33071,10 @@ pub const ApplyStore = struct {
     }
 
     fn managedFileTicketTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, request: managed_file.TicketRequest, purpose: managed_file.TicketPurpose) !managed_file.BootstrapTicket {
+        return self.managedFileReadTicketTxn(a, txn, group, request, purpose, purpose == .bootstrap);
+    }
+
+    fn managedFileReadTicketTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, request: managed_file.TicketRequest, purpose: managed_file.TicketPurpose, include_handoff: bool) !managed_file.BootstrapTicket {
         if (request.metadata_group != group) return error.StoreRootEnrollmentChanged;
         const activation = try requireTopologyActivationWithAllocatorTxn(a, txn, group, topology_protocol.managed_file_provision_ticket_version);
         const store = try self.requireManagedFileStoreTxn(txn, group, request.identity);
@@ -32983,6 +33092,24 @@ pub const ApplyStore = struct {
         const raw = (try stagingGet(txn, address)) orelse return error.MetadataMutationOutcomeUnknown;
         const entry = try managed_file.validateStored(a, group, address, raw);
         if (!std.meta.eql(entry.plan.identity, request.identity)) return error.StoreRootEnrollmentChanged;
+        var handoff: ?checkpoint_policy.Handoff = null;
+        if (include_handoff and activation.version >= topology_protocol.managed_checkpoint_successor_version) {
+            const scope: checkpoint_policy.Scope = .{ .metadata_incarnation = request.identity.metadata_incarnation, .data_group = request.range_group };
+            const floor_bytes = try stagingGet(txn, try checkpoint_policy.key(&key, group, request.range_group));
+            const floor = try checkpoint_policy.readCohortActivation(scope, floor_bytes, entry.plan.cohort_digest orelse return error.StoreRootEnrollmentChanged);
+            handoff = try successor_archive.bootstrapHandoff(txn, group, scope, floor);
+            if (handoff) |*receipt| {
+                if (receipt.published.revision > try durableAppliedIndexTxn(txn, group)) return error.CheckpointActivationChanged;
+                if (replacement_pending) {
+                    const pending = (try checkpoint_change.readStart(a, txn, group, request.range_group)) orelse return error.CheckpointActivationChanged;
+                    if (!std.meta.eql(pending.predecessor, receipt.published)) return error.CheckpointActivationChanged;
+                    try pending.next.validate(a);
+                    const next = try std.json.Stringify.valueAlloc(a, pending.next, .{});
+                    if (next.len > managed_cohort.max_bytes) return error.InvalidCatalogRecord;
+                    receipt.operation = try checkpoint_successor.operationFor(pending.predecessor, pending.authorized_revision, pending.sealed, pending.generation, managed_cohort.durableDigest(next));
+                }
+            }
+        }
         const cohort_bytes = try self.requireCohortManagedFilePlacementTxn(a, txn, group, authority, entry.plan, store, true);
         var ticket_entry: managed_file.Entry = .{ .plan = entry.plan, .installed = entry.installed };
         var rotation_pq_key_id: ?[32]u8 = null;
@@ -33033,6 +33160,7 @@ pub const ApplyStore = struct {
             .file = .{ .authority = authority, .entry = ticket_entry, .reporter = request.reporter, .rotation_pq_key_id = rotation_pq_key_id, .installation_pq_key_id = installation_pq_key_id },
             .cohort_json = cohort_bytes,
             .replacement_pending = replacement_pending,
+            .handoff = handoff,
         };
     }
 
@@ -33352,13 +33480,13 @@ pub const ApplyStore = struct {
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        const ticket = try self.managedFileTicketTxn(a, &txn, group, query.ticket, .bootstrap);
+        const ticket = try self.managedFileReadTicketTxn(a, &txn, group, query.ticket, .bootstrap, query.handoff != null);
         const commitment = ticket.file.entry.plan.cohort_digest orelse return error.StoreRootEnrollmentChanged;
         if (!std.crypto.timing_safe.eql([32]u8, query.cohort, commitment)) return error.StoreRootEnrollmentChanged;
         var members = try ticket.verifiedCohort(a, query.ticket);
         defer members.deinit();
         if (query.peer == query.ticket.identity.node_id and
-            (members.value.replicas.len != 1 or (!include_intent and query.activation == null)))
+            (members.value.replicas.len != 1 or (!include_intent and query.activation == null and query.handoff == null)))
             return error.StoreRootEnrollmentChanged;
         const peer = for (members.value.replicas) |member| {
             if (member.identity.node_id == query.peer) break member.identity;
@@ -33373,6 +33501,15 @@ pub const ApplyStore = struct {
         } else try self.resolveStoreRootPqPinsTxn(&txn, group, .{ query.ticket.identity, peer });
         const raw = try stagingGet(&txn, try checkpoint_policy.key(&buf, group, scope.data_group));
         const activation = try checkpoint_policy.readCohortActivation(scope, raw, commitment);
+        if (query.handoff) |request| {
+            if (request.terminal.operation == null) try ticket.requireOrdinary();
+            if (ticket.replacement_pending != (request.terminal.operation != null) or
+                query.include_transfer_binding != null or query.include_activation_intent != null or query.activation != null or
+                pins[0] == null or pins[1] == null or ticket.handoff == null or activation == null or
+                !std.meta.eql(request.terminal, ticket.handoff.?) or !std.meta.eql(activation.?, request.terminal.published))
+                return error.CheckpointActivationChanged;
+            return @import("../managed_checkpoint_handoff.zig").reply(alloc, &txn, group, request);
+        }
         const pending = if ((include_intent or query.activation != null) and activation == null)
             try checkpoint_rollout.readIntent(a, &txn, group, scope.data_group)
         else
@@ -33435,12 +33572,12 @@ pub const ApplyStore = struct {
     }
 
     fn requireCohortManagedFilePlacementTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, authority: managed_birth.RangeAuthority, plan: managed_file.Plan, store: metadata.StoreRecord, allow_new_reporter: bool) ![]const u8 {
-        const cohort = try requireManagedCohortFilePlan(a, txn, plan);
-        const selected = cohort.replica;
         try authority.pending.requireReplicaPolicy(a, group, plan.group.metadata_incarnation, plan.group.namespace.table_id, plan.primary_policy, plan.policy_id, plan.policy_digest);
-        if (!std.meta.eql(authority.binding(), plan.group) or
-            (!allow_new_reporter and store.reporter_incarnation != selected.reporter_incarnation)) return error.StoreRootEnrollmentChanged;
         try self.requireManagedFileServingRoleTxn(txn, group, authority.pending.placement.?.role, store);
+        // Return the borrowed roster before the transaction reads another row.
+        const cohort = try requireManagedCohortFilePlan(a, txn, plan);
+        if (!std.meta.eql(authority.binding(), plan.group) or
+            (!allow_new_reporter and store.reporter_incarnation != cohort.replica.reporter_incarnation)) return error.StoreRootEnrollmentChanged;
         return cohort.bytes;
     }
 
@@ -74478,6 +74615,19 @@ const MetadataSnapshotEncoding = struct {
         var encoded: [@sizeOf(u32)]u8 = undefined;
         std.mem.writeInt(u32, &encoded, len, .little);
         try writer.writeAll(&encoded);
+    }
+};
+
+/// Reuse snapshot framing for an authenticated subset of archive rows.
+/// Bound the count before allocating the borrowed row index.
+pub const HandoffRows = struct {
+    pub const encode = encodeMetadataSnapshot;
+
+    pub fn decode(alloc: std.mem.Allocator, encoded: []const u8, max_rows: usize) ![]docstore.KVPair {
+        var pos: usize = ApplyStore.metadata_snapshot_magic.len + 1;
+        if (encoded.len < pos + @sizeOf(u32) or try readInt(encoded, &pos, u32) > max_rows)
+            return error.InvalidMetadataSnapshot;
+        return decodeMetadataSnapshotRows(false, alloc, encoded);
     }
 };
 

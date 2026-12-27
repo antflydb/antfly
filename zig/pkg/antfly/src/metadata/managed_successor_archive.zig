@@ -153,12 +153,50 @@ pub fn requireManifest(scope: cohort.Scope, seal: successor.Seal, encrypted: []c
         return error.InvalidCheckpointActivation;
 }
 
+// A skew binary jump covers one parent, or two equal older jumps and
+// one parent. This needs one fixed-size link per publication and at most
+// one extra index lookup to derive the next link. Revisions need not be
+// contiguous. We compare them only after authenticating the target header.
+const Jump = struct {
+    span: u64 = 0,
+    revision: u64 = 0,
+    checksum: Digest = @splat(0),
+
+    fn after(reader: anytype, where: Location, parent: Index) !Jump {
+        if (parent.jump.span != 0) {
+            const middle = try parent.jump.follow(reader, where, parent.published.scope);
+            if (middle.jump.span == parent.jump.span) {
+                if (parent.jump.span >= (std.math.maxInt(u64) >> 1)) return error.CheckpointActivationChanged;
+                return .{
+                    .span = 2 * parent.jump.span + 1,
+                    .revision = middle.jump.revision,
+                    .checksum = middle.jump.checksum,
+                };
+            }
+        }
+        return .{ .span = 1, .revision = parent.published.revision, .checksum = parent.checksum };
+    }
+
+    fn follow(self: Jump, reader: anytype, where: Location, scope: policy.Scope) !Index {
+        var buf: [max_key_bytes]u8 = undefined;
+        const bytes = try reader.get(try where.prior(self.revision).at(&buf, index_part));
+        if (bytes.len != Index.size) return error.InvalidCheckpointActivation;
+        const floor = try policy.Activation.decode(bytes[Index.floor_at..Index.previous_at]);
+        if (floor.revision != self.revision or !std.meta.eql(floor.scope, scope)) return error.CheckpointActivationChanged;
+        const target = try Index.decode(bytes, floor);
+        if (!std.meta.eql(target.checksum, self.checksum)) return error.CheckpointActivationChanged;
+        return target;
+    }
+};
+
 const Index = struct {
     decision: successor.Decision,
     published: policy.Activation,
     previous: Digest,
     count: u8,
     record_bytes: u32,
+    jump: Jump = .{},
+    body_checksum: Digest = @splat(0),
     checksum: Digest = @splat(0),
 
     const magic = "AFMSA\x01";
@@ -166,7 +204,11 @@ const Index = struct {
     const previous_at = floor_at + policy.Activation.encoded_size;
     const count_at = previous_at + 32;
     const size_at = count_at + 1;
-    const checksum_at = size_at + 4;
+    const span_at = size_at + 4;
+    const revision_at = span_at + 8;
+    const jump_at = revision_at + 8;
+    const body_at = jump_at + 32;
+    const checksum_at = body_at + 32;
     const size = checksum_at + 32;
 
     fn encode(self: Index) ![size]u8 {
@@ -176,7 +218,11 @@ const Index = struct {
         bytes[floor_at..previous_at].* = try self.published.encode();
         bytes[previous_at..count_at].* = self.previous;
         bytes[count_at] = self.count;
-        std.mem.writeInt(u32, bytes[size_at..checksum_at], self.record_bytes, .big);
+        std.mem.writeInt(u32, bytes[size_at..span_at], self.record_bytes, .big);
+        std.mem.writeInt(u64, bytes[span_at..revision_at], self.jump.span, .big);
+        std.mem.writeInt(u64, bytes[revision_at..jump_at], self.jump.revision, .big);
+        bytes[jump_at..body_at].* = self.jump.checksum;
+        bytes[body_at..checksum_at].* = self.body_checksum;
         bytes[checksum_at..].* = self.checksum;
         return bytes;
     }
@@ -188,25 +234,55 @@ const Index = struct {
             .published = try policy.Activation.decode(bytes[floor_at..previous_at]),
             .previous = bytes[previous_at..count_at].*,
             .count = bytes[count_at],
-            .record_bytes = std.mem.readInt(u32, bytes[size_at..checksum_at], .big),
+            .record_bytes = std.mem.readInt(u32, bytes[size_at..span_at], .big),
+            .jump = .{
+                .span = std.mem.readInt(u64, bytes[span_at..revision_at], .big),
+                .revision = std.mem.readInt(u64, bytes[revision_at..jump_at], .big),
+                .checksum = bytes[jump_at..body_at].*,
+            },
+            .body_checksum = bytes[body_at..checksum_at].*,
             .checksum = bytes[checksum_at..][0..32].*,
         };
-        if (!std.meta.eql(result.published, floor) or result.count < 2 or result.record_bytes == 0 or
+        if (!std.meta.eql(result.checksum, commitment(bytes)) or
+            !std.meta.eql(result.published, floor) or result.count < 2 or result.record_bytes == 0 or
             result.record_bytes > history.max_bytes or std.mem.allEqual(u8, &result.checksum, 0) or
             !std.meta.eql(result.decision.predecessor.scope, floor.scope) or
             !std.meta.eql(result.decision.cut.cohort, floor.cohort) or
             result.decision.cut.catalog_revision < result.decision.predecessor.revision or
             result.decision.predecessor.revision >= floor.revision or result.decision.cut.catalog_revision >= floor.revision)
             return error.CheckpointActivationChanged;
+        const link = result.jump;
+        const before = result.decision.predecessor.revision;
+        if (std.mem.allEqual(u8, &result.previous, 0)) {
+            if (!std.meta.eql(link, Jump{})) return error.CheckpointActivationChanged;
+        } else if (link.span == 0 or link.span >= floor.revision or (link.span & (link.span +% 1)) != 0 or
+            link.revision == 0 or link.revision > before or std.mem.allEqual(u8, &link.checksum, 0) or
+            (link.span == 1) != (link.revision == before) or (link.span == 1 and !std.meta.eql(link.checksum, result.previous)))
+            return error.CheckpointActivationChanged;
         return result;
     }
 
-    fn start(self: Index) !Hash {
+    // Committing the body digest in the header lets a remote reader check
+    // a short ancestry path without downloading every intervening payload.
+    fn bodyHash() Hash {
+        var hash = Hash.init(.{});
+        hash.update("antfly/managed-checkpoint-archive/body/v1");
+        return hash;
+    }
+
+    fn commitment(bytes: []const u8) Digest {
         var hash = Hash.init(.{});
         hash.update("antfly/managed-checkpoint-archive/v1");
-        const bytes = try self.encode();
         hash.update(bytes[0..checksum_at]);
-        return hash;
+        return hash.finalResult();
+    }
+
+    fn finish(self: *Index, body: Digest) ![size]u8 {
+        self.body_checksum = body;
+        var bytes = try self.encode();
+        self.checksum = commitment(&bytes);
+        bytes[checksum_at..].* = self.checksum;
+        return bytes;
     }
 
     fn edge(self: Index) ![policy.Activation.encoded_size + 32]u8 {
@@ -305,6 +381,81 @@ fn requireEdge(reader: anytype, where: Location, index: Index) !void {
     var buf: [max_key_bytes]u8 = undefined;
     const edge = try reader.get(try where.prior(index.decision.predecessor.revision).at(&buf, edge_part));
     if (!std.mem.eql(u8, edge, &try index.edge())) return error.CheckpointActivationChanged;
+}
+
+pub fn bootstrapHandoff(reader: anytype, group: u64, scope: policy.Scope, floor: ?policy.Activation) !?policy.Handoff {
+    if (floor) |active| return handoff(reader, group, active);
+    const origin: Location = .{ .group = group, .data = scope.data_group, .revision = 0 };
+    var buf: [max_key_bytes]u8 = undefined;
+    try absent(reader, try origin.at(&buf, index_part));
+    return null;
+}
+
+/// A normal bootstrap needs only the current index and its forward edge.
+/// A missing terminal cannot silently make an archived range an initial one.
+pub fn handoff(reader: anytype, group: u64, floor: policy.Activation) !?policy.Handoff {
+    const where: Location = .{ .group = group, .data = floor.scope.data_group, .revision = floor.revision };
+    var buf: [max_key_bytes]u8 = undefined;
+    try absent(reader, try where.at(&buf, edge_part));
+    const bytes = (try optional(reader, try where.at(&buf, index_part))) orelse {
+        try absent(reader, try where.prior(0).at(&buf, index_part));
+        return null;
+    };
+    const index = try Index.decode(bytes, floor);
+    try requireEdge(reader, where, index);
+    return .{ .published = floor, .checksum = index.checksum };
+}
+
+// The skew binary decomposition contains at most one span per bit plus
+// one repeated smallest span. After skipping whole spans, descent within
+// one span takes at most a parent and one jump per remaining level. Bound
+// work by the u64 revision space, never by the number of replacements.
+const max_ancestor_steps = 3 * @bitSizeOf(u64) + 2;
+pub const max_ancestor_rows = 2 * max_ancestor_steps + 2;
+pub const max_ancestor_bytes = (max_ancestor_steps + 2) * Index.size + max_ancestor_steps * (policy.Activation.encoded_size + 32);
+
+/// Follow only retained parent links from the independently pinned terminal.
+/// No caller-selected revision can address another range or an orphaned fork.
+pub fn requireAncestor(reader: anytype, group: u64, request: policy.HandoffRead) !void {
+    const terminal = request.terminal;
+    const prior = request.prior orelse return;
+    if (prior.operation != null or prior.published.revision >= terminal.published.revision or
+        !std.meta.eql(prior.published.scope, terminal.published.scope)) return error.CheckpointActivationChanged;
+    var where: Location = .{ .group = group, .data = terminal.published.scope.data_group, .revision = terminal.published.revision };
+    var buf: [max_key_bytes]u8 = undefined;
+    var index = try Index.decode(try reader.get(try where.at(&buf, index_part)), terminal.published);
+    if (!std.meta.eql(index.checksum, terminal.checksum)) return error.CheckpointActivationChanged;
+    for (0..max_ancestor_steps) |_| {
+        const parent = index.decision.predecessor;
+        if (parent.revision < prior.published.revision or std.mem.allEqual(u8, &index.previous, 0))
+            return error.CheckpointActivationChanged;
+        try requireEdge(reader, where, index);
+        // Always finish with an immediate predecessor check, including
+        // the forward edge out of the requested ancestor.
+        if (index.jump.span > 1 and index.jump.revision > prior.published.revision) {
+            index = try index.jump.follow(reader, where, terminal.published.scope);
+            where = where.prior(index.published.revision);
+            continue;
+        }
+        where = where.prior(parent.revision);
+        const older = try Index.decode(try reader.get(try where.at(&buf, index_part)), parent);
+        try index.requireAfter(older);
+        if (parent.revision == prior.published.revision) {
+            if (!std.meta.eql(parent, prior.published) or !std.meta.eql(older.checksum, prior.checksum))
+                return error.CheckpointActivationChanged;
+            return;
+        }
+        index = older;
+    }
+    return error.CheckpointActivationChanged;
+}
+
+/// Borrowed until the next reader operation. read() authenticates the bytes
+/// against the selected cohort digest before it accesses another archive row.
+pub fn handoffRoster(reader: anytype, group: u64, selected: policy.Handoff) ![]const u8 {
+    const where: Location = .{ .group = group, .data = selected.published.scope.data_group, .revision = selected.published.revision };
+    var buf: [max_key_bytes]u8 = undefined;
+    return reader.get(try where.at(&buf, roster_part));
 }
 
 fn retainedKeys(owner: A, scratch: A, reader: anytype, group: u64, members: cohort.Cohort) ![]signing.PqPublicKey {
@@ -410,6 +561,7 @@ pub fn append(a: A, txn: anytype, commit: Commit) !Publication {
     const origin = where.prior(0);
     if (parent) |old| {
         try index.requireAfter(old);
+        index.jump = try Jump.after(txn, prior, old);
         // Recheck the immediately preceding publication in bounded space.
         // Its archive and surviving live files must still agree, even if
         // rotation or a reporter restart intervened between publications.
@@ -437,10 +589,9 @@ pub fn append(a: A, txn: anytype, commit: Commit) !Publication {
     };
     const scratch = try a.alloc(u8, Slot.limit);
     defer a.free(scratch);
-    var hash = try index.start();
+    var hash = Index.bodyHash();
     try body.visit(txn, scratch, &hash);
-    index.checksum = hash.finalResult();
-    const header = try index.encode();
+    const header = try index.finish(hash.finalResult());
     _ = try Index.decode(&header, commit.published);
     const edge = try index.edge();
     const initial = try current.predecessor.encode();
@@ -648,7 +799,7 @@ fn replayFiles(a: A, reader: anytype, where: Location, index: Index, anchors: hi
             .pq_key_id = next.activation_key_id,
         };
     }
-    if (!std.meta.eql(index.checksum, hash.finalResult())) return error.CheckpointActivationChanged;
+    if (!std.meta.eql(index.body_checksum, hash.finalResult())) return error.CheckpointActivationChanged;
     const decision = index.decision;
     const plan = try files.preflight(a, &before, decision, .{
         .predecessor = anchors.predecessor,
@@ -692,13 +843,17 @@ pub fn read(a: A, reader: anytype, terminal: Terminal) !Verified {
     } else {
         if (!std.meta.eql(first.scope, published.scope) or first.revision >= decision.predecessor.revision)
             return error.CheckpointActivationChanged;
-        try index.requireAfter(try Index.decode(try reader.get(try prior.at(&buf, index_part)), decision.predecessor));
+        const parent = try Index.decode(try reader.get(try prior.at(&buf, index_part)), decision.predecessor);
+        try index.requireAfter(parent);
+        // Recompute every skip link during ordinary archive reads, including
+        // snapshot admission and replay. Never adopt a writer-selected fork.
+        if (!std.meta.eql(index.jump, try Jump.after(reader, prior, parent))) return error.CheckpointActivationChanged;
     }
 
     var arena = std.heap.ArenaAllocator.init(a);
     errdefer arena.deinit();
     const owner = arena.allocator();
-    var hash = try index.start();
+    var hash = Index.bodyHash();
     const roster = try ownedPart(owner, reader, where, roster_part, cohort.max_bytes, &hash);
     if (!std.meta.eql(cohort.durableDigest(roster), published.cohort)) return error.CheckpointActivationChanged;
     const next = try ownRoster(owner, a, roster, index.count);
@@ -907,6 +1062,106 @@ pub fn requireArchivedFile(a: A, values: anytype, group: u64, floor: policy.Acti
     const where: Location = .{ .group = group, .data = floor.scope.data_group, .revision = index.published.revision };
     const slot = try Slot.decode(try reader.get(try where.at(&buf, first_slot + @as(u16, @intCast(plan.replica_id - 1)))));
     try requireSameInstallation(old, try table_file.validateStored(a, group, try plan.key(&buf), slot.previous));
+}
+
+test "managed checkpoint activation resolves every ancestor beyond 64 replacements and rejects a detached jump" {
+    // Exercise only the index and authenticated paths. Signed installations,
+    // approvals and manifests are covered by the full archive fixture below.
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const HeaderRows = struct {
+        rows: std.StringHashMapUnmanaged([]const u8) = .empty,
+        reads: usize = 0,
+
+        pub fn get(self: *@This(), key: []const u8) anyerror![]const u8 {
+            self.reads += 1;
+            return self.rows.get(key) orelse error.NotFound;
+        }
+
+        fn put(self: *@This(), a: A, group_id: u64, index: *Index, body: Digest) !void {
+            const where: Location = .{ .group = group_id, .data = index.published.scope.data_group, .revision = index.published.revision };
+            var buf: [max_key_bytes]u8 = undefined;
+            const header = try index.finish(body);
+            try self.rows.put(a, try a.dupe(u8, try where.at(&buf, index_part)), try a.dupe(u8, &header));
+            const before = where.prior(index.decision.predecessor.revision);
+            try self.rows.put(a, try a.dupe(u8, try before.at(&buf, edge_part)), try a.dupe(u8, &try index.edge()));
+        }
+    };
+    const group = 1;
+    const scope: policy.Scope = .{ .metadata_incarnation = "0123456789abcdef0123456789abcdef".*, .data_group = 37 };
+    var headers: HeaderRows = .{};
+    const tips = try alloc.alloc(policy.Handoff, 255);
+    var parent: ?Index = null;
+    var floor: policy.Activation = .{ .scope = scope, .revision = 1, .cohort = @splat(1) };
+    var source: successor.Seal = .{
+        .cut = .{ .group = scope.data_group, .term = 2, .index = 1, .donor = 8, .cohort = floor.cohort },
+        .manifest_sha256 = @splat(5),
+    };
+    for (tips, 0..) |*tip, i| {
+        const where: Location = .{ .group = group, .data = scope.data_group, .revision = floor.revision };
+        const published: policy.Activation = .{
+            .scope = scope,
+            .revision = floor.revision + 4 + i % 5,
+            .cohort = if (i % 2 == 0) @splat(2) else @splat(1),
+        };
+        var converted = source;
+        converted.cut.cohort = published.cohort;
+        converted.cut.index += 3;
+        converted.manifest_sha256[0] ^= 1;
+        var index: Index = .{
+            .decision = .{
+                .predecessor = floor,
+                .authorized_revision = floor.revision,
+                .sealed = source,
+                .membership = .{
+                    .generation = i + 2,
+                    .joint_term = 2,
+                    .joint_index = source.cut.index + 1,
+                    .exit_term = 2,
+                    .exit_index = source.cut.index + 2,
+                },
+                .target = .{ .converted = converted, .recipients_sha256 = @splat(7) },
+                .cut = .{
+                    .metadata_incarnation = scope.metadata_incarnation,
+                    .data_group = scope.data_group,
+                    .catalog_revision = floor.revision + 1,
+                    .leader = 8,
+                    .leader_term = 2,
+                    .cohort = published.cohort,
+                    .nonce = @splat(3),
+                },
+            },
+            .published = published,
+            .previous = if (parent) |old| old.checksum else @splat(0),
+            .jump = if (parent) |old| try Jump.after(&headers, where, old) else .{},
+            .count = 3,
+            .record_bytes = 1,
+        };
+        if (parent) |old| try index.requireAfter(old);
+        try headers.put(alloc, group, &index, digest("archive test body"));
+        tip.* = .{ .published = published, .checksum = index.checksum };
+        parent = index;
+        floor = published;
+        source = converted;
+    }
+    const terminal = tips[tips.len - 1];
+    for (tips[0 .. tips.len - 1]) |prior| {
+        headers.reads = 0;
+        try requireAncestor(&headers, group, .{ .terminal = terminal, .prior = prior });
+        try t.expect(headers.reads <= 32);
+    }
+    var orphan = tips[0];
+    orphan.published.revision += 1;
+    try t.expectError(error.CheckpointActivationChanged, requireAncestor(&headers, group, .{ .terminal = terminal, .prior = orphan }));
+
+    // Replace a jump target with another structurally valid header and
+    // its matching edge. It cannot authenticate against the pinned tip.
+    const location: Location = .{ .group = group, .data = scope.data_group, .revision = floor.revision };
+    var fork = try parent.?.jump.follow(&headers, location, scope);
+    try headers.put(alloc, group, &fork, digest("detached body"));
+    try t.expectError(error.CheckpointActivationChanged, requireAncestor(&headers, group, .{ .terminal = terminal, .prior = tips[0] }));
 }
 
 test "managed checkpoint activation archive keys are canonical and bounded" {
@@ -1162,6 +1417,15 @@ pub const testing = if (@import("builtin").is_test) struct {
         var previous = try read(a, txn, second.previous().?);
         defer previous.deinit(a);
         try t.expectEqual(earlier.checksum.?, previous.checksum);
+        try t.expectError(error.CheckpointActivationChanged, handoff(txn, earlier.metadata_group, earlier.published));
+        const tip = (try handoff(txn, terminal.metadata_group, published)).?;
+        try t.expectEqual(second.checksum, tip.checksum);
+        var request: policy.HandoffRead = .{ .terminal = tip, .prior = .{ .published = earlier.published, .checksum = previous.checksum } };
+        try requireAncestor(txn, terminal.metadata_group, request);
+        request.prior.?.checksum[0] ^= 1;
+        try t.expectError(error.CheckpointActivationChanged, requireAncestor(txn, terminal.metadata_group, request));
+        request.prior = tip;
+        try t.expectError(error.CheckpointActivationChanged, requireAncestor(txn, terminal.metadata_group, request));
         try t.expectEqual(@as(u64, 2), second.plan.replacement_slot);
         try t.expectEqual(1 + previous.row_count + second.row_count, try verifyChain(a, txn, terminal));
         try t.expectError(error.CheckpointActivationChanged, verifyChain(a, txn, earlier));

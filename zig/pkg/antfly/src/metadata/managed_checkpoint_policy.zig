@@ -23,6 +23,24 @@ const group_ids = local.common_group_ids;
 
 const magic = "AFCPQF1\x00";
 
+/// Immutable receipt selected by the committed activation and current
+/// bootstrap roster. The digest also pins the authenticated ancestry.
+pub const Handoff = struct {
+    published: Activation,
+    checksum: [32]u8,
+    /// Present only while the predecessor is fenced by another reservation.
+    operation: ?[32]u8 = null,
+};
+
+pub const HandoffRead = struct {
+    terminal: Handoff,
+    prior: ?Handoff = null,
+
+    pub fn selected(self: HandoffRead) Handoff {
+        return self.prior orelse self.terminal;
+    }
+};
+
 /// Read the retained policy together with the current pinned identities of
 /// the requesting voter and its peer. The ticket authenticates the requester.
 pub const Query = struct {
@@ -32,6 +50,7 @@ pub const Query = struct {
     /// Only snapshot transfer needs the exact, current file reservation.
     include_transfer_binding: ?bool = null,
     include_activation_intent: ?bool = null,
+    handoff: ?HandoffRead = null,
     activation: ?@import("../raft/transport/managed_checkpoint_activation.zig").Cut = null,
 };
 

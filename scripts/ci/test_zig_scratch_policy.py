@@ -1186,7 +1186,8 @@ class HybridProofPolicy(unittest.TestCase):
             meta + "storage/apply_store.zig": [
                 ("exerciseManagedCheckpointArchive", "]", 1, 1),
                 ("exerciseManagedCheckpointArchive", "]", 2, 1),
-                ("exerciseManagedCheckpointArchive", ")", 2, 1),
+                ("exerciseManagedCheckpointArchive", ")", 2, 2),
+                ("exerciseManagedCheckpointArchive", "bootstrap", 2, 1),
                 ("runManagedHiddenTableRecovery", "principal_authority", 6, 11),
                 ("seedCheckpointCohortForTest", "proof", 3, 1),
                 ("testInitialFkHiddenPlacement", "SignedPageRequest", 6, 2),
@@ -7127,6 +7128,47 @@ class StorageKeyPolicy(unittest.TestCase):
                 self.assertNotIn("file.writePositionalAll(", body)
                 self.assertNotIn("file.writer(", body)
 
+    def test_resuming_transfer_validates_existing_staging_before_publication(self):
+        storage = ROOT / "antfly-embedded/src/storage"
+        native = (storage / "db/native_backup.zig").read_text()
+        for name in ("copyArtifact", "copyLeasedPrefixDurable", "writeFileDurable"):
+            body = function_flow(native, name)
+            self.assertLess(
+                body.index("snapshot_files.createFile("), body.index(".writer(")
+            )
+        reopen = function_flow(native, "reopenStagingFile")
+        self.assertNotIn("createFile(", reopen)
+        self.assertLess(
+            reopen.index(".follow_symlinks=false"),
+            reopen.index("snapshot_files.stagingSize("),
+        )
+        self.assertLess(
+            reopen.index("snapshot_files.stagingSize("), reopen.index("returnfile;")
+        )
+        verifier = function_flow(
+            (storage / "portable_source_verifier.zig").read_text(), "stepReader"
+        )
+        self.assertLess(
+            verifier.index("if(state.version!=version)"),
+            verifier.index("snapshot_files.createFile("),
+        )
+        self.assertIn("elsetrynative.reopenStagingFile(io,index_path)", verifier)
+        finish = function_flow(
+            (storage / "db/source_artifact_transfer.zig").read_text(), "finish"
+        )
+        for path in ("staging", "artifact"):
+            self.assertLess(
+                finish.index(f"backup.reopenStagingFile(lease.io,{path})"),
+                finish.index("stepReader("),
+            )
+        self.assertLess(
+            finish.index("if(!renamed)try"), finish.index("named.inode!=stat.inode")
+        )
+        self.assertLess(
+            finish.index("named.inode!=stat.inode"),
+            finish.index("backup.writeFileDurable("),
+        )
+
     def test_new_dependency_reports_use_shared_descriptor_writer(self):
         operations = Counter()
         for package in ("antfly", "antfly-embedded"):
@@ -8833,15 +8875,16 @@ class DatabaseFilePolicy(unittest.TestCase):
             "native_backup.zig": {
                 ("copyArtifact", "openFileAbsolute"): 1,
                 ("copyArtifact", "openFile"): 1,
-                ("copyArtifact", "createFilePortable"): 1,
-                ("copyLeasedPrefixDurable", "createFilePortable"): 1,
+                ("copyArtifact", "createFile"): 1,
+                ("copyLeasedPrefixDurable", "createFile"): 1,
                 ("statRegularFile", "openFileAbsolute"): 1,
                 ("statRegularFile", "openFile"): 1,
                 ("hashFile", "openFileAbsolute"): 1,
                 ("hashFile", "openFile"): 1,
                 ("readFileAlloc", "openFileAbsolute"): 1,
                 ("readFileAlloc", "openFile"): 1,
-                ("writeFileDurable", "createFilePortable"): 1,
+                ("writeFileDurable", "createFile"): 1,
+                ("reopenStagingFile", "openFile"): 1,
             },
             "native_backup_origin.zig": {("loadInstallation", "openFile"): 1},
             "native_backup_seal.zig": {("acquire", "createFile"): 1},
@@ -8885,7 +8928,6 @@ class DatabaseFilePolicy(unittest.TestCase):
                 ("read", "openFile"): 1,
                 ("receive", "openFile"): 2,
                 ("receive", "createFile"): 1,
-                ("finish", "openFile"): 2,
             },
             "source_pin.zig": {
                 ("preparePublication", "createFile"): 1,

@@ -5395,6 +5395,7 @@ pub const IncomingLearnerMount = struct {
         replacement: @import("../metadata/managed_checkpoint_successor.zig").Replacement,
         ticket: @import("../metadata/managed_table_file.zig").BootstrapTicket,
         request: @import("../metadata/managed_table_file.zig").TicketRequest,
+        history: []const @import("storage/managed_decoder_lineage.zig").Archive = &.{},
         applied_floor: ?@import("antfly_local_sources").storage_db_types.OrderedApplyReceipt = null,
     };
 
@@ -5529,12 +5530,19 @@ pub const IncomingLearnerMount = struct {
             .incoming = incoming,
         };
         try self.requireCurrent();
+        if (old.ticket.handoff) |pin| {
+            if (!old.ticket.replacement_pending or old.history.len == 0 or !std.meta.eql(pin.published, replacement.predecessor) or
+                !std.meta.eql(pin.published, old.history[old.history.len - 1].anchors.published) or
+                !std.meta.eql(pin.operation orelse return error.CheckpointActivationChanged, prepared.operation))
+                return error.CheckpointActivationChanged;
+        } else if (old.history.len != 0) return error.CheckpointProofDowngrade;
         var replica = if (try node.readCohortSelection(a, io, plan)) |selection| selected: {
-            var recovered = try managed.Replica.openSelectedBootstrap(a, io, node, old.ticket, old.request, keys.operator_secret, keys.field_keyring_path, keys.grant_secret, selection);
+            var recovered = try managed.Replica.openSelectedBootstrapWithHistory(a, io, node, old.ticket, old.request, keys.operator_secret, keys.field_keyring_path, keys.grant_secret, selection, old.history);
             errdefer recovered.deinit();
             try recovered.attachMembership(approval);
             break :selected recovered;
         } else canonical_owner: {
+            if (old.history.len != 0) return error.MembershipEntryUnavailable;
             var opened = try managed.Replica.openMembershipBootstrapTicket(a, io, node, old.ticket, old.request, approval);
             errdefer opened.deinit();
             self.canonical = try managed.ManagedFileOwnerRef.open(a, io, node, old.ticket.file, keys.operator_secret, keys.field_keyring_path, keys.grant_secret);
@@ -6022,6 +6030,7 @@ pub const ManagedCohortMount = struct {
 
     fn openWithPublication(a: std.mem.Allocator, io: std.Io, cfg: DataServerConfig, ticket: wire.BootstrapTicket, request: wire.TicketRequest, catalog: *const antfly.metadata_api.AdminSnapshot, ranges: *ManagedRaftRanges, executor: antfly.raft.transport.http_common.RequestExecutor, max_bytes: usize, delivery: http_driver.HttpDriverConfig, file: ?FileOwner, observer: ?antfly.raft.state_machine.ReadStateObserver, publication: ?DataServer.PublishedOwner) !*ManagedCohortMount {
         try ticket.requireOrdinary();
+        if (ticket.handoff != null and publication == null) return error.IncompleteCheckpointActivation;
         const router = &ranges.router;
         if (router.local_node != request.identity.node_id) return error.Forbidden;
         const destinations = try resolveEndpoints(a, ticket, request, catalog);
@@ -8410,7 +8419,8 @@ pub const ManagedRaftRanges = struct {
             if (mounted.readers == 0) self.readers_drained.broadcast(self.io);
             self.mutex.unlock(self.io);
         }
-        const selected = try @import("managed_replica.zig").Replica.verifyPublishedRotation(self.alloc, self.io, node, ticket, request, voters, keys.operator_secret, keys.field_keyring_path, keys.grant_secret, captured.hard);
+        const lineage = if (mounted.host.replica.decoder_history) |*history| history else null;
+        const selected = try @import("managed_replica.zig").Replica.verifyPublishedRotationWithLineage(self.alloc, self.io, node, ticket, request, voters, keys.operator_secret, keys.field_keyring_path, keys.grant_secret, captured.hard, lineage);
         const selection = selected orelse (try mounted.host.replica.publishCapturedRotation(self.alloc, self.io, node, keys.operator_secret, keys.field_keyring_path, &ticket, request, captured.hard, catalog, context)) orelse return;
         var readiness = try context.platformDeadline();
         readiness.deadline_io = null;
@@ -15405,6 +15415,12 @@ pub const DataServer = struct {
             const file = range_mount.physical_file orelse return error.ReadUnavailable;
             return .{ .retained = try file.selectedAcknowledgment(self.alloc, node, ticket.file, keys.operator_secret) };
         }
+        // The ordinary primary and a predecessor selector can both still
+        // exist after publication. Never use either as a recovery fallback.
+        if (ticket.handoff != null) {
+            try self.recoverPublishedRange(ranges, node, keys, ticket, request, context);
+            return .{ .retained = null };
+        }
         const raft = self.data_raft orelse return error.RaftRuntimeUnavailable;
         var catalog = (try self.status_source.linearizableSnapshot(context)) orelse return error.ReadUnavailable;
         defer self.status_source.freeAdminSnapshot(&catalog);
@@ -15561,6 +15577,23 @@ pub const DataServer = struct {
     fn callManagedFileCatalog(ptr: *anyopaque, a: std.mem.Allocator, context: antfly.public_api.operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         return @import("managed_replica.zig").authenticatedManagedRead(a, self.dataRaftIo(), self.write_source.replica_root_dir, self.status_source, context, input);
+    }
+
+    /// A server-owned cold open can span many archived transitions. The
+    /// one-second sweep budget controls admission, then each catalog RPC
+    /// gets its own deadline. Shutdown cancels the walk at any boundary.
+    fn archiveContext(self: *DataServer) antfly.public_api.operation.RequestContext {
+        return .{ .setting_admin = true, .cancellation = .fromAtomic(&self.background_jobs_shutdown) };
+    }
+
+    fn readManagedArchive(ptr: *anyopaque, a: std.mem.Allocator, context: antfly.public_api.operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        try context.ensureActive();
+        if (!context.setting_admin or input != .managed_checkpoint_authority or input.managed_checkpoint_authority.handoff == null or
+            input.managed_checkpoint_authority.ticket.mldsa87 == null) return error.Forbidden;
+        // The owner countersigned the bootstrap ticket once. Every page
+        // uses that ticket and is checked against the current publication.
+        return self.status_source.systemCatalog(a, ManagedCohortMount.checkpointContext(self), input);
     }
 
     fn runManagedFileRound(self: *DataServer) !void {
@@ -15745,7 +15778,14 @@ pub const DataServer = struct {
         var local = old.*;
         local.ticket = target.ticket.value;
         local.request = target.request;
-        try self.countersignReplacementTicket(&target, &local.request);
+        try self.countersignReplacementTicket(target.ranges.io, target.node, &local.request);
+        const Chain = @import("managed_archive_recovery.zig").Chain;
+        var chain: Chain = if (local.ticket.handoff != null)
+            try Chain.loadOriginal(a, .{ .ptr = self, .call = readManagedArchive }, self.archiveContext(), local.ticket, local.request, .{ .io = ranges.io, .registry = target.node.snapshot_registry }, prepared.operation)
+        else
+            .{};
+        defer chain.deinit(a);
+        local.history = chain.history;
         const manifest = try @import("managed_replica.zig").Replica.openReplacementSeal(a, ranges.io, target.node, plan, replacement.sealed, source_manifest);
         const ref: ReplacementControl.Reference = .{ .data_group = group, .operation = prepared.operation };
         try self.requireReplacementLive(ref, &prepared, old.owner.node, target.request.reporter);
@@ -15767,9 +15807,9 @@ pub const DataServer = struct {
     const ReplacementReplica = @import("managed_replica.zig").Replica;
     const ReplacementProof = @import("../metadata/managed_checkpoint_successor.zig");
 
-    fn countersignReplacementTicket(self: *DataServer, target: *const ManagedFileAdminTarget, request: *ManagedRaftRanges.wire.TicketRequest) !void {
+    fn countersignReplacementTicket(self: *DataServer, io: std.Io, node: @import("managed_replica.zig").Node, request: *ManagedRaftRanges.wire.TicketRequest) !void {
         const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
-        var signer = (try signing.loadPqIdentity(self.alloc, target.ranges.io, target.node.replica_root_dir, request.identity.root_incarnation)) orelse
+        var signer = (try signing.loadPqIdentity(self.alloc, io, node.replica_root_dir, request.identity.root_incarnation)) orelse
             return error.StoreRootEnrollmentChanged;
         defer std.crypto.secureZero(u8, &signer.seed);
         try request.countersign(.bootstrap, &signer);
@@ -15976,9 +16016,8 @@ pub const DataServer = struct {
             const fresh = try self.server.managedFileAdminTarget(a, plan.group.group_id, node.store_id, ManagedCohortMount.checkpointContext(self.server));
             defer fresh.ticket.deinit();
             try fresh.ticket.value.requireOrdinary();
-            if (fresh.request.reporter != request.reporter or !std.meta.eql(fresh.ticket.value.file.entry.plan, plan) or
-                !std.meta.eql(fresh.ticket.value.file.entry.installed, ticket.file.entry.installed) or
-                fresh.ticket.value.file.entry.rotation != null) return error.StoreRootEnrollmentChanged;
+            if (fresh.request.reporter != request.reporter or !std.meta.eql(fresh.ticket.value.handoff, ticket.handoff) or
+                !std.meta.eql(fresh.ticket.value.file.entry, ticket.file.entry)) return error.StoreRootEnrollmentChanged;
             try self.server.requirePublishedFloor(self.data);
             return replica;
         }
@@ -15988,6 +16027,8 @@ pub const DataServer = struct {
         const policy = @import("../metadata/managed_checkpoint_policy.zig");
         const active = publication.floor.observed orelse return error.CheckpointProofDowngrade;
         const ticket = publication.ticket;
+        const pin = ticket.handoff orelse return error.CheckpointProofDowngrade;
+        if (!std.meta.eql(pin.published, active)) return error.CheckpointActivationChanged;
         const plan = ticket.file.entry.plan;
         const request = publication.request;
         _ = try active.encode();
@@ -16018,26 +16059,68 @@ pub const DataServer = struct {
             return error.CheckpointActivationChanged;
     }
 
+    /// Resolve the immutable publication before touching any local selector.
+    /// The ordinary primary may still be present when the process restarts.
+    fn recoverPublishedRange(
+        self: *DataServer,
+        ranges: *ManagedRaftRanges,
+        node: @import("managed_replica.zig").Node,
+        keys: ManagedRangeKeys,
+        ticket: ManagedRaftRanges.wire.BootstrapTicket,
+        request: ManagedRaftRanges.wire.TicketRequest,
+        context: antfly.public_api.operation.RequestContext,
+    ) !void {
+        const pin = ticket.handoff orelse return error.CheckpointProofDowngrade;
+        try context.ensureActive();
+        var signed = request;
+        try self.countersignReplacementTicket(ranges.io, node, &signed);
+        const recovery = self.archiveContext();
+        var chain = try @import("managed_archive_recovery.zig").Chain.load(self.alloc, .{ .ptr = self, .call = readManagedArchive }, recovery, ticket, signed, .{ .io = ranges.io, .registry = node.snapshot_registry });
+        defer chain.deinit(self.alloc);
+        var retained: ManagedCohortMount.CheckpointSigner.RetainedFloor = .{};
+        const publication: ReplacementReplica.SuccessorPublication = .{
+            .floor = .{ .observed = pin.published, .retained = &retained },
+            .history = chain.history,
+            .files = &chain.head.?.plan,
+            .ticket = ticket,
+            .request = signed,
+            .operator_secret = keys.operator_secret,
+            .grant_secret = keys.grant_secret,
+            .field_keyring_path = keys.field_keyring_path,
+        };
+        if (ticket.file.entry.rotation != null) {
+            try self.requirePublishedFloor(&publication);
+            try ReplacementReplica.resumeFencedRotationWithHistory(self.alloc, ranges.io, node, ticket, signed, keys.operator_secret, keys.field_keyring_path, keys.grant_secret, .{ .ptr = self, .call = callManagedFileCatalog }, ManagedCohortMount.checkpointContext(self), chain.history);
+        }
+        try recovery.ensureActive();
+        try self.activateManagedSuccessorLocked(&publication);
+    }
+
     /// Call after deinit of the private owner. A still-open owner blocks
     /// the selector swap. The verified cold handle itself enters service,
     /// preserving its authenticated decoder history across this handoff.
     pub fn activateManagedSuccessor(self: *DataServer, publication: *const ReplacementReplica.SuccessorPublication) !void {
         if (self.managed_file_running.swap(true, .acq_rel)) return error.ReadUnavailable;
         defer self.managed_file_running.store(false, .release);
+        try self.activateManagedSuccessorLocked(publication);
+    }
+
+    fn activateManagedSuccessorLocked(self: *DataServer, publication: *const ReplacementReplica.SuccessorPublication) !void {
         const raft = self.data_raft orelse return error.RaftRuntimeUnavailable;
         const keys = self.managed_range_keys orelse return error.ManagedPrimaryKeyPolicyUnavailable;
         const plan = publication.ticket.file.entry.plan;
         const target = try self.managedFileAdminTarget(self.alloc, plan.group.group_id, plan.identity.store_id, ManagedCohortMount.checkpointContext(self));
         defer target.ticket.deinit();
         const ranges = target.ranges;
-        if (!std.meta.eql(plan, target.ticket.value.file.entry.plan)) return error.StoreRootEnrollmentChanged;
+        if (!std.meta.eql(plan, target.ticket.value.file.entry.plan) or target.request.reporter != publication.request.reporter or
+            !std.meta.eql(publication.ticket.handoff, target.ticket.value.handoff)) return error.StoreRootEnrollmentChanged;
         var local = publication.*;
         local.ticket = target.ticket.value;
         local.request = target.request;
         local.operator_secret = keys.operator_secret;
         local.grant_secret = keys.grant_secret;
         local.field_keyring_path = keys.field_keyring_path;
-        try self.countersignReplacementTicket(&target, &local.request);
+        try self.countersignReplacementTicket(target.ranges.io, target.node, &local.request);
         try self.requirePublishedFloor(&local);
         var catalog = (try self.status_source.linearizableSnapshot(ManagedCohortMount.checkpointContext(self))) orelse return error.ReadUnavailable;
         defer self.status_source.freeAdminSnapshot(&catalog);
@@ -16350,7 +16433,8 @@ pub const DataServer = struct {
             return error.ReadUnavailable;
         }
         const cfg: DataServerConfig = .{ .replica_root_dir = node.replica_root_dir };
-        const opened = try managed_replica.Replica.openCheckpointBootstrap(ranges.alloc, io, node, ticket.value, request, keys.operator_secret, keys.field_keyring_path, keys.grant_secret, prepared.selection, prepared.captured_hard_state);
+        const lineage = if (activation.mount.host.replica.decoder_history) |*history| history else null;
+        const opened = try managed_replica.Replica.openCheckpointBootstrapWithLineage(ranges.alloc, io, node, ticket.value, request, keys.operator_secret, keys.field_keyring_path, keys.grant_secret, prepared.selection, prepared.captured_hard_state, lineage);
         const replacement = try cfg.mountControlledRaftHost(ranges.alloc, io, opened, activation.mount.link.transport(), activation.mount.link.snapshotTransport(), null);
         var installed = false;
         errdefer if (!installed) replacement.deinit();

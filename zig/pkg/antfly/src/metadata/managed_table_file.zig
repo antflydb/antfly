@@ -590,7 +590,7 @@ pub const Ticket = struct {
     }
 };
 
-pub const max_bootstrap_ticket_bytes = max_ticket_bytes + 2 * replica_cohort.max_bytes + 2048;
+pub const max_bootstrap_ticket_bytes = max_ticket_bytes + 2 * replica_cohort.max_bytes + 4096;
 
 pub const BootstrapTicket = struct {
     file: Ticket,
@@ -600,9 +600,13 @@ pub const BootstrapTicket = struct {
     /// Control and recovery may still verify the predecessor enrollment.
     /// The ordinary serving owner cannot be resumed under this observation.
     replacement_pending: bool = false,
+    /// Only a committed replacement carries an archive receipt. A pending
+    /// predecessor can only recover its history under the next operation.
+    handoff: ?@import("managed_checkpoint_policy.zig").Handoff = null,
 
     pub fn nativeJsonSkipField(self: *const BootstrapTicket, comptime name: []const u8) bool {
-        return std.mem.eql(u8, name, "replacement_pending") and !self.replacement_pending;
+        return (std.mem.eql(u8, name, "replacement_pending") and !self.replacement_pending) or
+            (std.mem.eql(u8, name, "handoff") and self.handoff == null);
     }
 
     pub fn jsonStringify(self: BootstrapTicket, stream: anytype) @TypeOf(stream.*).Error!void {
@@ -628,6 +632,15 @@ pub const BootstrapTicket = struct {
         if (self.cohort_json.len == 0 or self.cohort_json.len > replica_cohort.max_bytes or
             !std.crypto.timing_safe.eql([32]u8, replica_cohort.durableDigest(self.cohort_json), plan.cohort_digest.?))
             return error.StoreRootEnrollmentChanged;
+        if (self.handoff) |receipt| {
+            if (self.replacement_pending != (receipt.operation != null)) return error.CheckpointActivationChanged;
+            if (receipt.operation) |operation| if (std.mem.allEqual(u8, &operation, 0)) return error.CheckpointActivationChanged;
+            _ = try receipt.published.encode();
+            if (receipt.published.scope.data_group != request.range_group or
+                !std.meta.eql(receipt.published.scope.metadata_incarnation, request.identity.metadata_incarnation) or
+                !std.meta.eql(receipt.published.cohort, plan.cohort_digest.?) or std.mem.allEqual(u8, &receipt.checksum, 0))
+                return error.CheckpointActivationChanged;
+        }
         const parsed = try replica_cohort.checked(a, self.cohort_json);
         errdefer parsed.deinit();
         try parsed.value.requireAuthority(a, self.file.authority);

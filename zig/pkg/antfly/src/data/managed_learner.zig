@@ -413,14 +413,14 @@ fn exerciseReplacement(mode: enum { canonical, selected, live }) !void {
     };
     const scope = try cohort.Scope.fromAuthority(a, range);
     try tmp.dir.writeFile(io, .{ .sub_path = "fields.json", .data =
-        \\{"active":"field","keys":[{"id":"field","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+        \\{"active":"field","keys":[{"id":"field","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},{"id":"field2","key":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}]}
     });
     const fields_path = try tmp.dir.realPathFileAlloc(io, "fields.json", a);
     defer a.free(fields_path);
     const filename = try std.fmt.allocPrint(a, "{s}.json", .{std.fmt.bytesToHex(scope.primary_policy, .lower)});
     defer a.free(filename);
     try tmp.dir.writeFile(io, .{ .sub_path = filename, .data =
-        \\{"active":"k","keys":[{"id":"k","key":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]}
+        \\{"active":"k","keys":[{"id":"k","key":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},{"id":"k2","key":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}]}
     });
     const key_path = try tmp.dir.realPathFileAlloc(io, filename, a);
     defer a.free(key_path);
@@ -1698,6 +1698,204 @@ const successor_fixture = if (@import("builtin").is_test) struct {
         }
     }
 
+    /// Reuse the committed successor row and real metadata transition rules.
+    /// The catalog drops one cutover response after the durable write.
+    const RotationCatalog = struct {
+        const Call = @import("../system_catalog/server_call.zig").Call;
+        db: *DocStore,
+        io: std.Io,
+        root: []const u8,
+        ticket: files.Ticket,
+        placement: files.Placement,
+        public: *const signing.PqPublicKey,
+        lost: bool = false,
+
+        fn update(self: *RotationCatalog, a: A, command: files.Command) !void {
+            const enrollment = try std.json.Stringify.valueAlloc(a, self.placement.identity, .{});
+            defer a.free(enrollment);
+            var txn = try self.db.beginWriteTxn();
+            errdefer txn.abort();
+            try files.apply(a, &txn, command, self.placement, enrollment);
+            const next = (try files.read(a, &txn, self.ticket.entry.plan)) orelse return error.StoreRootEnrollmentChanged;
+            defer next.deinit();
+            try next.value.verifyHybridRotationProofs(a, self.public);
+            try txn.commit();
+            self.ticket.entry = next.value;
+        }
+
+        fn call(ptr: *anyopaque, a: A, context: Context, input: Call) anyerror![]u8 {
+            const self: *RotationCatalog = @ptrCast(@alignCast(ptr));
+            return managed.authenticatedManagedRead(a, self.io, self.root, self, context, input);
+        }
+
+        pub fn systemCatalog(self: *RotationCatalog, a: A, context: Context, input: Call) ![]u8 {
+            try context.ensureActive();
+            switch (input) {
+                .managed_file_provision_ticket => |request| {
+                    try request.verify(.provision);
+                    try request.verifyPq(.provision, self.public);
+                    if (!self.placement.identity.matchesClaim(request.identity) or
+                        request.range_group != self.placement.group.group_id or
+                        request.metadata_group != self.placement.group.metadata_group_id or
+                        request.reporter != self.placement.reporter_incarnation or
+                        request.rotation_sequence != 1) return error.StoreRootEnrollmentChanged;
+                    return std.json.Stringify.valueAlloc(a, self.ticket, .{});
+                },
+                .managed_table_file => |command| {
+                    if (command != .commit_rotation and command != .confirm_rotation_selection)
+                        return error.Forbidden;
+                    try self.update(a, command);
+                    if (command == .commit_rotation and !self.lost) {
+                        self.lost = true;
+                        return error.MetadataMutationOutcomeUnknown;
+                    }
+                    return a.dupe(u8, "{}");
+                },
+                else => return error.Forbidden,
+            }
+        }
+    };
+
+    fn rotatePublished(
+        a: A,
+        scratch: A,
+        io: std.Io,
+        node: managed.Node,
+        original: *const managed.Replica.SuccessorPublication,
+        placement: files.Placement,
+        provider: local.common_secret_record.KeyProvider,
+    ) !void {
+        @setEvalBranchQuota(4000);
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir = try tmp.dir.realPathFileAlloc(io, ".", scratch);
+        const path = try std.fmt.allocPrintSentinel(scratch, "{s}/metadata", .{dir}, 0);
+        const keys: local.common_directory_key.Managed = .{ .io = io, .owner = "metadata/rotated-successor", .provider = provider };
+        var db = try DocStore.open(a, path.ptr, .{ .directory_key = keys });
+        defer db.close();
+        const plan = original.ticket.file.entry.plan;
+        const i: usize = @intCast(plan.replica_id - 1);
+        const slot = original.files.slots[i].next;
+        {
+            var txn = try db.beginWriteTxn();
+            errdefer txn.abort();
+            try txn.put(slot.key, slot.value);
+            try txn.commit();
+        }
+        var history = [_]@import("storage/managed_decoder_lineage.zig").Archive{original.history[0]};
+        const archived = &history[0];
+        archived.files = null;
+        var published = original.*;
+        published.history = &history;
+        var server: RotationCatalog = .{
+            .db = &db,
+            .io = io,
+            .root = node.replica_root_dir,
+            .ticket = original.ticket.file,
+            .placement = placement,
+            .public = &archived.anchors.next_keys[i],
+        };
+        server.ticket.rotation_pq_key_id = archived.anchors.next.replicas[i].activation_key_id;
+        const catalog: managed.ManagedFileCatalog = .{ .ptr = &server, .call = RotationCatalog.call };
+        const request = original.request;
+        const secret = original.operator_secret;
+        const fields = original.field_keyring_path;
+        const grant = original.grant_secret;
+        const prior = (try node.readCohortSelection(a, io, plan)).?;
+        try t.expectError(error.IncompleteCheckpointActivation, managed.Replica.openBootstrapTicket(a, io, node, published.ticket, request));
+        try t.expectError(error.IncompleteCheckpointActivation, managed.Replica.openSelectedBootstrap(a, io, node, published.ticket, request, secret, fields, grant, prior));
+        try t.expectError(error.IncompleteCheckpointActivation, managed.Replica.resumeFencedRotation(a, io, node, published.ticket, request, secret, fields, grant, catalog, .{}));
+        const selected = fenced: {
+            var active = try managed.Replica.openPublishedSuccessor(a, io, node, original);
+            defer active.deinit();
+            const hard = active.wal.store.hard_state;
+            try t.expect(hard.commit_index > prior.cut.index);
+            const intent = try server.ticket.entry.localCaptureIntent(a, .{
+                .store_id = node.store_id,
+                .sequence = 1,
+                .file_key_id = "k2",
+                .field_key_id = "field2",
+            });
+            const rotation = capture: {
+                var resolved = try node.snapshot_registry.resolve(a, io, .{ .bytes = plan.primary_policy }, plan.group);
+                defer resolved.deinit(a);
+                var pinned = try active.pinCohortCheckpoint(.{
+                    .index = hard.commit_index,
+                    .term = try active.wal.store.storage().term(hard.commit_index),
+                });
+                defer pinned.deinit();
+                break :capture try managed.Replica.captureLocalRotation(a, io, node, plan, intent, &pinned, .{
+                    .scope = resolved.scope,
+                    .keyring_path = resolved.keyring_path,
+                }, secret);
+            };
+            try server.update(a, .{ .authorize_rotation = .{ .plan = plan, .rotation = rotation } });
+            published.ticket.file = server.ticket;
+            const candidate = (try active.publishCapturedRotation(a, io, node, secret, fields, &published.ticket, request, hard, catalog, .{})) orelse
+                return error.InvalidManagedApplyIdentity;
+            const verified = try managed.Replica.verifyPublishedRotationWithLineage(a, io, node, published.ticket, request, active.voterIds().?, secret, fields, grant, hard, &active.decoder_history.?);
+            try t.expectEqualDeep(candidate, verified.?);
+            try t.expectEqual(rotation.wrapping_sha256, candidate.rotation.?.wrapping_sha256);
+            try t.expectError(error.InvalidManagedApplyIdentity, managed.Replica.openCheckpointBootstrapWithLineage(a, io, node, published.ticket, request, secret, fields, grant, candidate, hard, &active.decoder_history.?));
+            try node.fenceCohortRotation(a, io, plan, candidate, hard);
+            break :fenced candidate;
+        };
+        // A missing terminal installation cannot authorize even an otherwise
+        // exact candidate. After a lost reply only the committed one may win.
+        try t.expectError(error.IncompleteCheckpointActivation, managed.Replica.resumeFencedRotationWithHistory(a, io, node, published.ticket, request, secret, fields, grant, catalog, .{}, published.history));
+        archived.files = original.files.*;
+        try t.expectError(error.MetadataMutationOutcomeUnknown, managed.Replica.resumeFencedRotationWithHistory(a, io, node, published.ticket, request, secret, fields, grant, catalog, .{}, published.history));
+        try t.expect(server.lost and server.ticket.entry.hasRotationCutover() and !server.ticket.entry.hasRotationSelection());
+        try t.expectError(error.ReadUnavailable, node.readCohortSelection(a, io, plan));
+        published.ticket.file = server.ticket;
+        try managed.Replica.resumeFencedRotationWithHistory(a, io, node, published.ticket, request, secret, fields, grant, catalog, .{}, published.history);
+        try t.expect(server.ticket.entry.hasRotationSelection());
+        published.ticket.file = server.ticket;
+        try t.expectEqualDeep(selected, (try node.readCohortSelection(a, io, plan)).?);
+        try t.expectError(error.InvalidManagedApplyIdentity, managed.Replica.openPublishedSuccessor(a, io, node, original));
+        published.ticket.file.entry.rotation.?.request.wrapping_sha256[0] ^= 1;
+        try t.expectError(error.Forbidden, managed.Replica.openPublishedSuccessor(a, io, node, &published));
+        published.ticket.file = server.ticket;
+        {
+            // Losing the selector after cutover must not promote the original
+            // converted generation or reconstruct one from the old WAL.
+            var layout = try @import("../raft/storage/mod.zig").ReplicaPathLayout.initForLocalNode(a, node.replica_root_dir, plan.group.group_id, node.node_id);
+            defer layout.deinit(a);
+            const root = try std.Io.Dir.cwd().openDir(io, layout.root_dir, .{ .follow_symlinks = false });
+            defer root.close(io);
+            try root.rename("cohort-selection.afse", root, "saved-selector", io);
+            try t.expectError(error.InvalidManagedApplyIdentity, managed.Replica.openPublishedSuccessor(a, io, node, &published));
+            try t.expect(try node.readCohortSelection(a, io, plan) == null);
+            try root.rename("saved-selector", root, "cohort-selection.afse", io);
+        }
+        const lineage = cold: {
+            var active = try managed.Replica.openPublishedSuccessor(a, io, node, &published);
+            defer active.deinit();
+            try t.expectEqual(selected.cut.index, active.wal.store.compactedIndex());
+            try t.expectEqual(prior.cut, active.decoder_history.?.converted.cut);
+            try t.expectEqual(original.floor.observed.?, active.decoder_history.?.published);
+            break :cold active.decoder_history.?;
+        };
+        try t.expectError(error.IncompleteCheckpointActivation, managed.Replica.openCheckpointBootstrap(a, io, node, published.ticket, request, secret, fields, grant, selected, null));
+        published.ticket.handoff.?.checksum[0] ^= 1;
+        try t.expectError(error.CheckpointActivationChanged, managed.Replica.openCheckpointBootstrapWithLineage(a, io, node, published.ticket, request, secret, fields, grant, selected, null, &lineage));
+        published.ticket.handoff.?.checksum[0] ^= 1;
+        {
+            var active = try managed.Replica.openCheckpointBootstrapWithLineage(a, io, node, published.ticket, request, secret, fields, grant, selected, null, &lineage);
+            defer active.deinit();
+            try t.expectEqual(lineage.installation.?.receipt, active.decoder_history.?.installation.?.receipt);
+        }
+        // A pending replacement suspends ordinary serving. A handoff
+        // without the matching operation cannot authorize that transition.
+        published.ticket.replacement_pending = true;
+        try t.expectError(error.ReadUnavailable, managed.Replica.openPublishedSuccessor(a, io, node, &published));
+        try t.expectError(error.CheckpointActivationChanged, managed.Replica.openSelectedBootstrapWithHistory(a, io, node, published.ticket, request, secret, fields, grant, selected, published.history));
+        published.ticket.replacement_pending = false;
+        var predecessor = try managed.Replica.openSelectedBootstrapWithHistory(a, io, node, published.ticket, request, secret, fields, grant, selected, published.history);
+        defer predecessor.deinit();
+        try t.expectEqual(lineage.published, predecessor.decoder_history.?.published);
+    }
+
     fn exercise(
         a: A,
         io: std.Io,
@@ -1742,7 +1940,7 @@ const successor_fixture = if (@import("builtin").is_test) struct {
             .floor = mount.authority,
             .history = &.{result.verified.archive},
             .files = &result.verified.plan,
-            .ticket = .{ .file = ticket, .cohort_json = result.roster },
+            .ticket = .{ .file = ticket, .cohort_json = result.roster, .handoff = .{ .published = committed, .checksum = result.verified.checksum } },
             .request = signed,
             .operator_secret = mount.operator_secret,
             .field_keyring_path = mount.field_keyring_path,
@@ -1776,6 +1974,9 @@ const successor_fixture = if (@import("builtin").is_test) struct {
             try t.expectEqual(committed, active.decoder_history.?.published);
             try t.expectEqual(decision.target.converted.cut, (try node.readCohortSelection(a, io, ticket.entry.plan)).?.cut);
         }
+
+        if (donor_selection != null)
+            try rotatePublished(a, scratch, io, node, &publication, evidence.installations[2].placement, provider);
 
         // The second survivor led the final ballot. It must be able to
         // activate its own distinct pair after losing the in-memory term.

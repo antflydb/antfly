@@ -35,6 +35,10 @@ pub const Archive = struct {
     anchors: history.Anchors,
     source_manifest: []const u8,
     converted_manifest: []const u8,
+    /// A selected local owner also requires the authenticated terminal
+    /// installation. The publication archive owns these borrowed slices.
+    files: ?@import("../../metadata/managed_successor_files.zig").Plan = null,
+    prefix: ?*const Prefix = null,
 };
 
 /// Current projection values, including their big-endian committed indexes.
@@ -55,6 +59,19 @@ pub const Verified = struct {
     generation: u64,
     converted: successor.Seal,
     manifest: wire.CohortManifest,
+
+    /// Set only when the terminal publication's recipient list and original
+    /// installation were checked against this local owner. Decoder-only and
+    /// incoming transfer histories must not authorize an ordinary mount.
+    installation: ?Installation = null,
+
+    pub const Installation = struct {
+        slot: u64,
+        checksum: Digest,
+        receipt: Digest,
+        wrapping_sha256: Digest,
+        verifier: @import("antfly_local_sources").storage_db_root_signing_identity.PqPublicKey,
+    };
 
     /// Same-cut rewraps preserve the exact manifest. Subsequent snapshots
     /// may append a decoder activation, never replace or omit an earlier one.
@@ -102,12 +119,14 @@ pub const Verified = struct {
     }
 };
 
-/// Records are in publication order. An earlier history segment may be
-/// omitted only when every source row verifies against the first archived
-/// roster itself. A wrong source, skipped signer or missing row fails closed.
-pub fn recover(a: A, authority: wire.Authority, archives: []const Archive, rows: Rows) !Verified {
-    var prior: ?Verified = null;
-    for (archives) |*archive| {
+/// Resolve the historical authority before comparing a transition with
+/// either neighbor. Both streaming and in-order replay use the same checks.
+const Transition = struct {
+    decision: successor.Decision,
+    source: wire.CohortManifest,
+    verified: Verified,
+
+    fn open(a: A, authority: wire.Authority, archive: *const Archive) !Transition {
         try history.verify(a, archive.record, archive.anchors);
         const decision = (try history.decode(archive.record)).decision;
         if (!std.meta.eql(archive.anchors.target, decision.target)) return error.InvalidManagedApplyIdentity;
@@ -115,7 +134,133 @@ pub fn recover(a: A, authority: wire.Authority, archives: []const Archive, rows:
         if (!std.meta.eql(authority.scope, try scope.range.scope(.{ .bytes = scope.primary_policy }))) return error.InvalidManagedApplyIdentity;
         const source = try authenticate(a, authority, decision.sealed, archive.source_manifest);
         const converted = try authenticate(a, authority, decision.target.converted, archive.converted_manifest);
-        prior = try advance(if (prior) |*p| p else null, decision, archive.anchors.published, archive.anchors.previous.replicas, source, converted, rows);
+        return init(decision, archive.anchors.published, source, converted);
+    }
+
+    fn init(decision: successor.Decision, published: policy.Activation, source: wire.CohortManifest, converted: wire.CohortManifest) !Transition {
+        const old = decision.predecessor;
+        const exit = decision.membership;
+        if (!std.meta.eql(old.scope, published.scope) or published.revision <= old.revision or
+            !std.meta.eql(source.cut, decision.sealed.cut) or !std.meta.eql(converted.cut, decision.target.converted.cut) or
+            source.cut.group != old.scope.data_group or converted.cut.group != source.cut.group or
+            !std.meta.eql(source.cut.cohort, old.cohort) or !std.meta.eql(converted.cut.cohort, published.cohort) or
+            converted.cut.index < exit.exit_index or converted.cut.term < exit.exit_term or
+            (converted.cut.index == exit.exit_index and converted.cut.term != exit.exit_term) or
+            converted.cut.term > decision.cut.leader_term or
+            !std.meta.eql(source.decoder, converted.decoder) or !std.meta.eql(source.primary_receipt, converted.primary_receipt))
+            return error.InvalidManagedApplyIdentity;
+        source.decoder.validate(source.cut) catch return error.InvalidManagedApplyIdentity;
+        converted.decoder.validate(converted.cut) catch return error.InvalidManagedApplyIdentity;
+
+        return .{ .decision = decision, .source = source, .verified = .{
+            .published = published,
+            .generation = exit.generation,
+            .converted = decision.target.converted,
+            .manifest = converted,
+        } };
+    }
+
+    fn requireParent(self: *const Transition, parent: *const Verified) !void {
+        const old = self.decision.predecessor;
+        if (!std.meta.eql(old, parent.published) or self.verified.generation <= parent.generation) return error.InvalidManagedApplyIdentity;
+        try parent.requireSeal(self.decision.sealed);
+        try parent.requireManifest(old.scope.data_group, old.cohort, self.source);
+    }
+
+    fn apply(self: *const Transition, prior: ?*const Verified, members: []const cohort.Replica, rows: Rows) !Verified {
+        if (prior) |parent| try self.requireParent(parent);
+        inline for (fields, protocols) |name, protocol| {
+            if (@field(self.source.decoder, name)) |proof| {
+                const activation = try readRow(@field(rows, name), proof, protocol);
+                if (prior == null or !try prior.?.inherited(proof))
+                    try verifyRoster(activation, self.decision.predecessor.cohort, proof.term, members);
+            }
+        }
+        return self.verified;
+    }
+};
+
+fn readRow(bytes: ?[]const u8, proof: wire.CohortActivation, protocol: Protocol) !row_log.Activation {
+    const row = bytes orelse return error.InvalidManagedApplyIdentity;
+    if (row.len <= 8 or std.mem.readInt(u64, row[0..8], .big) != proof.index) return error.InvalidManagedApplyIdentity;
+    const encoded = row[8..];
+    const activation = try row_log.Activation.decode(encoded);
+    if (activation.challenge.protocol != protocol or activation.challenge.term != proof.term or
+        !std.meta.eql(proof, wire.CohortActivation.identify(proof.index, proof.term, protocol, encoded)))
+        return error.InvalidManagedApplyIdentity;
+    return activation;
+}
+
+/// One signer set per protocol. During a backwards walk the oldest
+/// occurrence of a receipt supplies its original, authorized roster.
+const Signers = struct {
+    cohort_digest: Digest = undefined,
+    keys: [row_log.Activation.max_voters]Digest = undefined,
+    pins: [row_log.Activation.max_voters]Digest = undefined,
+    count: usize = 0,
+
+    fn remember(self: *Signers, expected: Digest, members: []const cohort.Replica) !void {
+        if (members.len == 0 or members.len > self.keys.len) return error.InvalidManagedApplyIdentity;
+        self.cohort_digest = expected;
+        self.count = members.len;
+        for (members, 0..) |*member, i| {
+            self.keys[i] = member.identity.public_key;
+            self.pins[i] = member.activation_key_id;
+        }
+    }
+
+    fn check(self: *const Signers, activation: row_log.Activation, term: u64) !void {
+        if (self.count == 0) return error.InvalidManagedApplyIdentity;
+        try activation.verifyPinned(self.cohort_digest, term, self.keys[0..self.count], self.pins[0..self.count]);
+    }
+};
+
+/// In-memory only. Retain the two ends of the verified history before the
+/// terminal publication. A range can change voters indefinitely without
+/// retaining all approval transcripts, manifests and file plans in memory.
+/// Verification of the actual projection rows is deferred until cold open.
+pub const Prefix = struct {
+    scope: [16]u8,
+    newest: ?Verified = null,
+    oldest: ?Transition = null,
+    signers: [fields.len]Signers = @splat(.{}),
+
+    pub fn prepend(self: *Prefix, a: A, authority: wire.Authority, archive: *const Archive) !void {
+        if (archive.prefix != null or !std.meta.eql(self.scope, authority.scope)) return error.InvalidManagedApplyIdentity;
+        const older = try Transition.open(a, authority, archive);
+        if (self.oldest) |*child| try child.requireParent(&older.verified);
+        inline for (fields, 0..) |name, i| {
+            if (@field(older.source.decoder, name) != null)
+                try self.signers[i].remember(older.decision.predecessor.cohort, archive.anchors.previous.replicas);
+        }
+        if (self.newest == null) self.newest = older.verified;
+        self.oldest = older;
+    }
+
+    fn finish(self: *const Prefix, authority: wire.Authority, rows: Rows) !Verified {
+        if (!std.meta.eql(self.scope, authority.scope)) return error.InvalidManagedApplyIdentity;
+        const newest = self.newest orelse return error.InvalidManagedApplyIdentity;
+        inline for (fields, protocols, 0..) |name, protocol, i| {
+            if (@field(newest.manifest.decoder, name)) |proof| {
+                try self.signers[i].check(try readRow(@field(rows, name), proof, protocol), proof.term);
+            }
+        }
+        return newest;
+    }
+};
+
+/// Records follow publication order. Only the first may extend a
+/// previously authenticated prefix. Every inherited row must verify
+/// against its original roster before the terminal manifest is accepted.
+pub fn recover(a: A, authority: wire.Authority, archives: []const Archive, rows: Rows) !Verified {
+    var prior: ?Verified = null;
+    for (archives) |*archive| {
+        if (archive.prefix) |prefix| {
+            if (prior != null) return error.InvalidManagedApplyIdentity;
+            prior = try prefix.finish(authority, rows);
+        }
+        const transition = try Transition.open(a, authority, archive);
+        prior = try transition.apply(if (prior) |*p| p else null, archive.anchors.previous.replicas, rows);
     }
     return prior orelse error.InvalidManagedApplyIdentity;
 }
@@ -129,56 +274,16 @@ fn authenticate(a: A, authority: wire.Authority, seal: successor.Seal, encrypted
 }
 
 fn advance(prior: ?*const Verified, decision: successor.Decision, published: policy.Activation, members: []const cohort.Replica, source: wire.CohortManifest, converted: wire.CohortManifest, rows: Rows) !Verified {
-    const old = decision.predecessor;
-    const exit = decision.membership;
-    if (!std.meta.eql(old.scope, published.scope) or published.revision <= old.revision or
-        !std.meta.eql(source.cut, decision.sealed.cut) or !std.meta.eql(converted.cut, decision.target.converted.cut) or
-        source.cut.group != old.scope.data_group or converted.cut.group != source.cut.group or
-        !std.meta.eql(source.cut.cohort, old.cohort) or !std.meta.eql(converted.cut.cohort, published.cohort) or
-        converted.cut.index < exit.exit_index or converted.cut.term < exit.exit_term or
-        (converted.cut.index == exit.exit_index and converted.cut.term != exit.exit_term) or
-        converted.cut.term > decision.cut.leader_term or
-        !std.meta.eql(source.decoder, converted.decoder) or !std.meta.eql(source.primary_receipt, converted.primary_receipt))
-        return error.InvalidManagedApplyIdentity;
-    source.decoder.validate(source.cut) catch return error.InvalidManagedApplyIdentity;
-    converted.decoder.validate(converted.cut) catch return error.InvalidManagedApplyIdentity;
-    if (prior) |parent| {
-        if (!std.meta.eql(old, parent.published) or exit.generation <= parent.generation) return error.InvalidManagedApplyIdentity;
-        try parent.requireSeal(decision.sealed);
-        try parent.requireManifest(old.scope.data_group, old.cohort, source);
-    }
-    inline for (fields, protocols) |name, protocol| {
-        if (@field(source.decoder, name)) |proof| {
-            const row = @field(rows, name) orelse return error.InvalidManagedApplyIdentity;
-            if (row.len <= 8 or std.mem.readInt(u64, row[0..8], .big) != proof.index) return error.InvalidManagedApplyIdentity;
-            const encoded = row[8..];
-            const activation = try row_log.Activation.decode(encoded);
-            if (activation.challenge.protocol != protocol or activation.challenge.term != proof.term or
-                !std.meta.eql(proof, wire.CohortActivation.identify(proof.index, proof.term, protocol, encoded)))
-                return error.InvalidManagedApplyIdentity;
-            if (prior == null or !try prior.?.inherited(proof))
-                try verifyRoster(activation, old.cohort, proof.term, members);
-        }
-    }
-    return .{
-        .published = published,
-        .generation = exit.generation,
-        .converted = decision.target.converted,
-        .manifest = converted,
-    };
+    const value = try Transition.init(decision, published, source, converted);
+    return value.apply(prior, members, rows);
 }
 
 /// Shared by live admission and archival replay. Which cohort is authorized
 /// comes from the caller's authenticated scope, never the proof's challenge.
 pub fn verifyRoster(activation: row_log.Activation, expected: Digest, term: u64, members: []const cohort.Replica) !void {
-    if (members.len == 0 or members.len > row_log.Activation.max_voters) return error.InvalidManagedApplyIdentity;
-    var keys: [row_log.Activation.max_voters]Digest = undefined;
-    var pins: [row_log.Activation.max_voters]Digest = undefined;
-    for (members, 0..) |*member, i| {
-        keys[i] = member.identity.public_key;
-        pins[i] = member.activation_key_id;
-    }
-    try activation.verifyPinned(expected, term, keys[0..members.len], pins[0..members.len]);
+    var signers: Signers = .{};
+    try signers.remember(expected, members);
+    try signers.check(activation, term);
 }
 
 test "managed checkpoint activation rejects disordered or unbound decoder receipts" {
@@ -316,6 +421,19 @@ pub const testing = if (@import("builtin").is_test) struct {
         };
         try physical.reopen(a, directory, authority, .{ .scope = transfer.scope, .keyring_path = transfer.keyring_path }, archive, third);
         const verified = try recover(a, authority, &.{archive}, rows);
+        const prefix = try a.create(Prefix);
+        defer a.destroy(prefix);
+        prefix.* = .{ .scope = authority.scope };
+        try t.expectError(error.InvalidManagedApplyIdentity, prefix.finish(authority, rows));
+        try prefix.prepend(a, authority, &archive);
+        try t.expectEqual(verified, try prefix.finish(authority, rows));
+        try t.expectError(error.InvalidManagedApplyIdentity, prefix.prepend(a, authority, &archive));
+        var duplicate = archive;
+        duplicate.prefix = prefix;
+        try t.expectError(error.InvalidManagedApplyIdentity, recover(a, authority, &.{duplicate}, rows));
+        var foreign_authority = authority;
+        foreign_authority.scope[0] ^= 1;
+        try t.expectError(error.InvalidManagedApplyIdentity, prefix.finish(foreign_authority, rows));
         try verified.requireSeal(decision.target.converted);
         try verified.requireManifest(cut.group, published.cohort, converted);
         try t.expect(try verified.inherited(source.decoder.initial.?));
@@ -329,9 +447,11 @@ pub const testing = if (@import("builtin").is_test) struct {
         try verifyRoster(try row_log.Activation.decode(alternate[8..]), old, 6, members);
         var changed = rows;
         changed.initial = alternate;
+        try t.expectError(error.InvalidManagedApplyIdentity, prefix.finish(authority, changed));
         try t.expectError(error.InvalidManagedApplyIdentity, recover(a, authority, &.{archive}, changed));
         changed = rows;
         changed.operation = null;
+        try t.expectError(error.InvalidManagedApplyIdentity, prefix.finish(authority, changed));
         try t.expectError(error.InvalidManagedApplyIdentity, advance(null, decision, published, members, source, converted, changed));
         var wrong = archive;
         const resealed = try authority.sealCohortManifest(a, io, source);
