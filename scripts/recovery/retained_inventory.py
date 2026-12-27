@@ -24,6 +24,7 @@ from pathlib import Path
 from recovery.authority import open_pinned, read_bytes
 from recovery.manifest_trust import policy_binding, trust_pin
 from recovery.replica_directories import (
+    WORKFLOW_ROLES,
     live_table_root,
     replica_wal_path,
     table_owners,
@@ -40,6 +41,7 @@ from recovery.quepaxa import (
 from recovery.archives import managed_table_inventory
 from recovery.evidence import (
     canonical_json_sha256,
+    validate_data_root,
     enrollment_envelopes,
     pin_inventory_file,
     inherited_journal_marker,
@@ -325,7 +327,51 @@ def valid_cache_owner(owner):
     )
 
 
-def inventory(raw, *, key_descriptors=None):
+def pin_workflow_mounts(rosters, copies):
+    """Cover siblings outside the narrow per-role WAL and envelope walks."""
+    declared = {
+        Path(copy["path"])
+        for copy in copies
+        if copy["format"] == "directory_key" and "disposition" not in copy
+    }
+    pins = {}
+    for roster in rosters:
+        root = Path(roster["root"])
+        if root.resolve(strict=True) != root:
+            raise ValueError("expected a physical standalone workflow root")
+        pins[root] = file_generation(root.lstat())
+        identity = root / "root_identity.checkpoint"
+        pins[identity] = file_generation(identity.lstat())
+        validate_data_root(root, pins, {}, roster["session_owner"].rsplit("/", 1)[1])
+        with os.scandir(root) as children:
+            for item in children:
+                if any(
+                    item.name.startswith(name + ".restore-stage-")
+                    for name in WORKFLOW_ROLES
+                ):
+                    raise ValueError("pending standalone workflow generation")
+                if item.name not in WORKFLOW_ROLES:
+                    continue
+                store = root / item.name
+                if (
+                    not item.is_dir(follow_symlinks=False)
+                    or store / "directory.key" not in declared
+                ):
+                    raise ValueError("unlisted standalone workflow directory")
+                pins[store] = file_generation(store.lstat())
+                for marker in (
+                    ".antfly-generation-publication-v2",
+                    ".antfly-generation-publication-v2.tmp",
+                ):
+                    try:
+                        (store / marker).lstat()
+                    except FileNotFoundError:
+                        continue
+                    raise ValueError("pending standalone workflow publication")
+    return pins
+
+
+def inventory(raw, *, key_descriptors=None, workflow_pins=None):
     manifest = json.loads(raw, object_pairs_hook=unique_fields)
     if (
         not isinstance(manifest, dict)
@@ -681,7 +727,10 @@ def inventory(raw, *, key_descriptors=None):
         raise ValueError(
             "standalone workflow audit requires key descriptors and WAL coverage"
         )
-    validate_workflow_inventory(manifest.get("standalone_workflows", []), copies)
+    rosters = manifest.get("standalone_workflows", [])
+    validate_workflow_inventory(rosters, copies)
+    if rosters and workflow_pins is not None:
+        workflow_pins.update(pin_workflow_mounts(rosters, copies))
     return copies
 
 

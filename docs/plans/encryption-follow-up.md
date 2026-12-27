@@ -1971,3 +1971,14 @@ through both audit commands. The predecessor was clear within that
 scope. The successor was required by every envelope and WAL control.
 The test rejected a missing current WAL control and failed preflight
 on a corrupt replay index before changing the first envelope.
+
+Before rotation and again before reporting completion, the CLI checks
+for pending workflow generation exchanges. A staged sibling or publication
+marker requires reconciliation with the existing storage lifecycle before
+retrying. Rotation leaves those files untouched. The local audit also
+checks the replica identity checkpoint against the pinned owner, binds
+each native workflow directory to the mounted roster and rechecks those
+filesystem generations after verification. This includes optional native
+session and repair directories on Lite mounts when present. The stopped
+upgrade case rejected staged siblings, pending publication and a corrupt
+identity checkpoint. Live restart qualification remains outstanding.

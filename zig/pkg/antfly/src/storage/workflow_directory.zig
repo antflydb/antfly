@@ -142,6 +142,34 @@ fn field(report: std.json.Value, name: []const u8) ![]const u8 {
     return value.string;
 }
 
+/// A per-store walk cannot account for a staged sibling. Reconciliation
+/// belongs to enrollment, never to a rotation or its read-only preflight.
+fn checkWorkflowGenerations(io: std.Io, root: std.Io.Dir, present: [entries.len]bool) !void {
+    var dir = try root.openDir(io, ".", .{ .iterate = true });
+    defer dir.close(io);
+    var iterator = dir.iterate();
+    while (try iterator.next(io)) |item| {
+        for (entries) |entry| {
+            if (std.mem.startsWith(u8, item.name, entry.name) and
+                std.mem.startsWith(u8, item.name[entry.name.len..], ".restore-stage-"))
+                return error.GenerationDurabilityUncertain;
+        }
+    }
+    for (entries, present) |entry, found| {
+        if (!found) continue;
+        const child = try dir.openDir(io, entry.name, .{ .follow_symlinks = false });
+        defer child.close(io);
+        const marker = local.storage_db_generation_lifecycle.publication_marker_name;
+        for ([_][]const u8{ marker, marker ++ ".tmp" }) |name| {
+            _ = child.statFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
+            return error.GenerationDurabilityUncertain;
+        }
+    }
+}
+
 /// Only the native stores live under the replica root. Document payloads
 /// are migrated separately because the artifact root can be on another volume.
 pub fn manageStandalone(a: std.mem.Allocator, io: std.Io, replica: []const u8, keyring: []const u8, replacement: ?[]const u8, lite: bool, dry_run: bool) ![]u8 {
@@ -182,6 +210,7 @@ pub fn manageStandalone(a: std.mem.Allocator, io: std.Io, replica: []const u8, k
     // The published envelope and authenticated WAL marker are the durable
     // progress record. Never use plaintext enrollment to recover a rotation.
     if (replacement) |next| {
+        try checkWorkflowGenerations(io, lease.dir, present);
         for (entries, present) |entry, found| {
             var resumed = false;
             if (!found) continue;
@@ -236,6 +265,9 @@ pub fn manageStandalone(a: std.mem.Allocator, io: std.Io, replica: []const u8, k
     try files.verifySourcePath(io, keyring, initial);
     if (replacement) |next| try files.verifySourcePath(io, next, target);
     try lease.check(io);
+    try checkWorkflowGenerations(io, lease.dir, present);
+    const current = try local.storage_db_root_identity.load(a, io, root);
+    if (!std.mem.eql(u8, &sessions.owner(current.incarnation), context.key(null).?.owner)) return error.LsmDirectoryKeyChanged;
     if (stores.count() == 0) return error.InvalidArguments;
     const session_owner = context.key(null).?.owner;
     return std.json.Stringify.valueAlloc(a, .{

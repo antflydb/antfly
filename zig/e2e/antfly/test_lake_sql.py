@@ -8185,6 +8185,21 @@ def test_released_workflow_directory_enrollment(
         saved_key.replace(late)
         assert storage(*enroll, old) == inventory
 
+        stage = withheld.with_name(withheld.name + ".restore-stage-1-abc")
+        stage.mkdir()
+        staged_key = stage / "directory.key"
+        staged_key.write_bytes(late.read_bytes())
+        storage(*rotate, "--dry-run", reject=True)
+        storage(*rotate, reject=True)
+        assert staged_key.read_bytes() == late.read_bytes()
+        staged_key.unlink()
+        stage.rmdir()
+        pending = withheld / ".antfly-generation-publication-v2"
+        pending.write_bytes(b"pending")
+        storage(*rotate, reject=True)
+        assert pending.read_bytes() == b"pending"
+        pending.unlink()
+
         # A damaged optional WAL control must fail before the first rewrap.
         replay = withheld / "wal" / "replay.index"
         previous = replay.read_bytes() if replay.exists() else None

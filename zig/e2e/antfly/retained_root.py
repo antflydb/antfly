@@ -383,6 +383,23 @@ def check_workflow_retirement(binary, base, replica, roles, replacement, ring):
             assert {item["ref"] for item in dependencies} == {
                 row["ref"] for row in rows
             }
+    # A full replica-root walk would include unrelated tables. A narrow
+    # workflow walk still has to discover siblings outside each live store.
+    stage = replica / "api-repair-jobs.restore-stage-a-1"
+    stage.mkdir()
+    rejected = subprocess.run([*command, "first"], capture_output=True, timeout=60)
+    assert (
+        rejected.returncode == 2 and b"pending standalone workflow" in rejected.stderr
+    )
+    stage.rmdir()
+    identity = replica / "root_identity.checkpoint"
+    saved = identity.read_bytes()
+    try:
+        identity.write_bytes(bytes(len(saved)))
+        rejected = subprocess.run([*command, "first"], capture_output=True, timeout=60)
+        assert rejected.returncode == 2 and b"data root checkpoint" in rejected.stderr
+    finally:
+        identity.write_bytes(saved)
     missing = [row for row in inventory["copies"] if row.get("kind") != "wal_current"]
     manifest.write_text(json.dumps(dict(inventory, copies=missing)))
     rejected = subprocess.run([*command, "first"], capture_output=True, timeout=60)

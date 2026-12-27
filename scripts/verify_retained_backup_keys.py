@@ -2048,7 +2048,12 @@ def main(argv=None):
     try:
         inventory_generation = recovery_generation(args.inventory.absolute())
         raw = inventory_generation[0].read_bytes()
-        copies = inventory(raw, key_descriptors=args.require_key_descriptors)
+        workflow_pins = {}
+        copies = inventory(
+            raw,
+            key_descriptors=args.require_key_descriptors,
+            workflow_pins=workflow_pins,
+        )
     except (OSError, ValueError) as exc:
         print(f"Invalid retention inventory ({exc})", file=sys.stderr)
         return 2
@@ -2220,7 +2225,9 @@ def main(argv=None):
         statuses.add("unverified")
         report["reason"] = reason
     try:
-        stable_inventory = current_generations([inventory_generation])
+        stable_inventory = current_generations([inventory_generation]) and all(
+            file_generation(path.lstat()) == pin for path, pin in workflow_pins.items()
+        )
     except OSError:
         stable_inventory = False
     if not stable_inventory:
