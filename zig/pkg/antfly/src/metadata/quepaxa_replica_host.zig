@@ -19,6 +19,7 @@ const qp = @import("quepaxa");
 const quepaxa = @import("../quepaxa/mod.zig");
 const transport = @import("../common/http/mod.zig");
 const wal = @import("../storage/wal_runtime.zig");
+const protection = @import("../storage/replica_protection.zig");
 const replica_wal = @import("../quepaxa/replica_wal.zig");
 const storage = @import("storage/mod.zig");
 const fs = @import("antfly_runtime_fs").fs_paths;
@@ -35,13 +36,10 @@ pub fn openProjection(a: std.mem.Allocator, projection: []const u8, cfg: anytype
 pub fn openProjectionMode(a: std.mem.Allocator, projection: []const u8, cfg: anytype, context: ?*anyopaque, pending: bool, read_only: bool) !storage.ApplyStore {
     var store_cfg: storage.ApplyStoreConfig = .{ .root_dir = projection, .read_only = read_only };
     if (@hasField(storage.ApplyStoreConfig, "context")) store_cfg.context = context;
-    var projection_owner: [192]u8 = undefined;
+    var projection_owner: protection.OwnerBuffer = undefined;
     if (try wal.keyringPath("ANTFLY_QUEPAXA_METADATA_KEYRING")) |keyring_path| {
-        store_cfg.directory_keyring = .{
-            .owner = try replica_wal.directoryOwner(&projection_owner, .metadata, cfg),
-            .keyring_path = keyring_path,
-            .create_if_missing = pending,
-        };
+        const identity: protection.MetadataProjection = .{ .quepaxa = try protection.QuePaxa.fromConfig(cfg) };
+        try identity.bindProjection(&store_cfg, &projection_owner, keyring_path, pending);
     }
     return storage.ApplyStore.init(a, store_cfg);
 }

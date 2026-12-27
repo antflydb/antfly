@@ -441,6 +441,12 @@ pub const Journal = union(enum) {
         options.directory_keyring.?.wrapping_key_id = wrapping_key_id;
     }
 
+    pub fn bindCatalog(options: anytype, buffer: *RaftCatalog.Owner, catalog: RaftCatalog, keyring: []const u8, provision: bool) !void {
+        const access: Access = if (provision) .provision else .recover;
+        try validateUnbound(options, keyring, access);
+        install(options, try catalog.encode(buffer, .wal), keyring, access);
+    }
+
     fn validateUnbound(options: anytype, keyring: []const u8, access: Access) !void {
         if (options.directory_keyring != null) return error.InvalidConfiguration;
         try validateOptions(options, keyring, access);
@@ -464,6 +470,81 @@ pub const Journal = union(enum) {
         install(options, owner, keyring, access);
     }
 };
+
+/// Catalog and agent projections have distinct directory owners. Raft shares
+/// the catalog journal's wrapping policy. QuePaxa selects its own metadata
+/// keyring independently of its journal. The caller owns the buffer until open.
+pub const MetadataProjection = union(Backend) {
+    raft: RaftCatalog,
+    quepaxa: QuePaxa,
+
+    pub fn inheritCatalog(options: anytype, buffer: *OwnerBuffer, wal: anytype) !void {
+        const keys = wal.directory_keyring orelse return;
+        const catalog = try RaftCatalog.parseJournal(keys.owner) orelse return;
+        // The host may open the projection before its first journal.
+        try Journal.validateBoundWriter(wal);
+        const projection: MetadataProjection = .{ .raft = catalog };
+        try projection.bindProjection(options, buffer, keys.keyring_path, keys.create_if_missing);
+    }
+
+    pub fn bindProjection(self: MetadataProjection, options: anytype, buffer: *OwnerBuffer, keyring: []const u8, provision: bool) !void {
+        if (options.directory_keyring != null or options.borrowed_store != null or options.no_sync or
+            keyring.len == 0 or (options.read_only and provision)) return error.InvalidConfiguration;
+        const owner = switch (self) {
+            .raft => |catalog| try catalog.encode(buffer, .apply),
+            .quepaxa => |replica| try replica.encode(buffer, .metadata),
+        };
+        options.directory_keyring = .{ .owner = owner, .keyring_path = keyring, .create_if_missing = provision };
+    }
+};
+
+test "replica protection admits catalog and agent projections before opening storage" {
+    const Options = struct {
+        directory_keyring: ?struct { owner: []const u8, keyring_path: []const u8, create_if_missing: bool } = null,
+        borrowed_store: ?u8 = null,
+        no_sync: bool = false,
+        read_only: bool = false,
+        fn resolvedBackend(_: @This()) enum { lsm } {
+            return .lsm;
+        }
+    };
+    const catalog: RaftCatalog = .{ .group = 42, .node = 3 };
+    const agent: MetadataProjection = .{ .quepaxa = .{ .incarnation = @splat(0xab), .group = 42, .node = 3, .epoch = 1, .application = 8 } };
+    var buffer: OwnerBuffer = undefined;
+    var owner: RaftCatalog.Owner = undefined;
+    for ([_]Access{ .provision, .recover, .retained }) |mode| {
+        var wal = Options{};
+        try Journal.bindCatalog(&wal, &owner, catalog, "catalog-keys", mode == .provision);
+        var options = Options{ .read_only = mode == .retained };
+        try MetadataProjection.inheritCatalog(&options, &buffer, &wal);
+        try std.testing.expectEqualStrings("antfly/metadata-raft/apply/v1/42/3", options.directory_keyring.?.owner);
+        try std.testing.expectEqualStrings("catalog-keys", options.directory_keyring.?.keyring_path);
+        try std.testing.expectEqual(mode == .provision, options.directory_keyring.?.create_if_missing);
+        try std.testing.expectError(error.InvalidConfiguration, agent.bindProjection(&options, &buffer, "agent-keys", false));
+        try std.testing.expectEqualStrings("antfly/metadata-raft/apply/v1/42/3", options.directory_keyring.?.owner);
+        options.directory_keyring = null;
+        try agent.bindProjection(&options, &buffer, "agent-keys", mode == .provision);
+        try std.testing.expectEqualStrings("quepaxa-metadata/abababababababababababababababababababababababababababababababab/8/42/1/3", options.directory_keyring.?.owner);
+        try std.testing.expectEqualStrings("agent-keys", options.directory_keyring.?.keyring_path);
+        try std.testing.expectEqual(mode == .provision, options.directory_keyring.?.create_if_missing);
+        try std.testing.expectEqual(mode == .retained, options.read_only);
+        try std.testing.expectError(error.InvalidConfiguration, MetadataProjection.inheritCatalog(&options, &buffer, &wal));
+    }
+    var wal = Options{};
+    try Journal.bindCatalog(&wal, &owner, catalog, "catalog-keys", true);
+    for ([_]Options{ .{ .no_sync = true }, .{ .borrowed_store = 1 }, .{ .read_only = true } }) |invalid| {
+        var options = invalid;
+        try std.testing.expectError(error.InvalidConfiguration, MetadataProjection.inheritCatalog(&options, &buffer, &wal));
+        try std.testing.expectError(error.InvalidConfiguration, agent.bindProjection(&options, &buffer, "agent-keys", true));
+        try std.testing.expect(options.directory_keyring == null);
+    }
+    var options = Options{};
+    wal.no_sync = true;
+    try std.testing.expectError(error.InvalidConfiguration, MetadataProjection.inheritCatalog(&options, &buffer, &wal));
+    wal.directory_keyring.?.owner = "opaque-policy";
+    try MetadataProjection.inheritCatalog(&options, &buffer, &wal);
+    try std.testing.expect(options.directory_keyring == null);
+}
 
 test "replica protection distinguishes interrupted enrollment from immutable plaintext history" {
     const io = std.testing.io;
