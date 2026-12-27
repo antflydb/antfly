@@ -74,7 +74,10 @@ workloads and report outliers separately from correctness failures.
   A watch crossing retirement must wake at an unchanged applied index.
 - [ ] At a fixed clock, recover a lost close after leader handoff or
   a cold start. A future hint must leave a reachable decision runnable.
-  Require idle followers to avoid active retries. Test independent
+  Require no extra sweep for late delivery of an attempted decision.
+  Keep the final busy owner runnable and announce a newer pending floor
+  even when the first publisher pauses. Require idle followers to avoid
+  active retries. Test independent
   leaders with no shared memory, stationary and oscillating clocks,
   voter rotation and a later prepare that aborts. Require the restored
   committed row time and reject stale routes, seals and late replies.

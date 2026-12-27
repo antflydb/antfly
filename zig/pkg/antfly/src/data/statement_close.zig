@@ -461,6 +461,15 @@ pub const CloseSchedule = struct {
         const at = std.mem.readInt(u128, &encoded, .big);
         if (at == 0 or at == std.math.maxInt(u128)) return self.changed(table);
         const i = slot(table);
+        // A participant that finishes after we detached this decision
+        // already closes itself in storage. Do not rescan every idle
+        // sibling for the same attainable timestamp. Keep older hints
+        // after clock rollback, first deliveries that have just become
+        // attainable, and the announcement of any pending floor. Busy
+        // probes use retry() independently of participant delivery.
+        if (self.attempted[i].load(.acquire) == at and
+            self.reachable[i].load(.acquire) == at and
+            self.floors[i].load(.acquire) == 0) return;
         self.remember(i, at, physical_ns);
         self.request(i, at);
         if (self.control) |control| {
@@ -765,10 +774,13 @@ pub fn checkControlWake() !void {
     _ = schedule.sweepTime(9);
     try std.testing.expectEqual(Time.tick(7), schedule.target("events", false).decision.?);
     schedule.finish(1);
-    // A delayed publisher after dispatch cannot promote a duplicate.
-    schedule.committed("events", bytes, 9);
+    // Completing the other participants after dispatch must not send
+    // all the idle siblings through another catalog lookup on the tick.
+    for (0..15) |_| schedule.committed("events", bytes, 9);
     try std.testing.expect(!control.take());
+    try std.testing.expectEqual(0, schedule.pendingSlots());
     try std.testing.expect(!schedule.due(CloseSchedule.minimum_spacing + 1));
+    try std.testing.expect(!schedule.due(CloseSchedule.quantum));
     const regular = CloseSchedule.quantum + 1;
     try std.testing.expectEqual(regular, schedule.nextNotice(2, regular));
     schedule.dispatch(CloseSchedule.quantum);
@@ -788,9 +800,9 @@ pub fn checkControlWake() !void {
     schedule.committed("events", bytes, 9);
     try std.testing.expect(!control.take());
 
-    // A full duplicate still carries its old floor to the periodic pass.
-    // Keep this probe because two tables may share the slot. It must not
-    // become a new clock sample or trigger an early sweep.
+    // A distinct older decision still goes to the next regular pass.
+    // Two tables may share the slot and one clock may have rolled back.
+    // It must not become a new clock sample or trigger an early sweep.
     try std.testing.expect(!schedule.due(2 * CloseSchedule.quantum - 1));
     schedule.dispatch(2 * CloseSchedule.quantum);
     _ = schedule.sweepTime(11);
@@ -913,6 +925,7 @@ fn checkBusyClose(progress: visibility.Progress) !void {
     try std.testing.expect(try schedule.retryBusy("docs", goal, error.MountedOwnerPending, 1, quantum));
     try std.testing.expect(!try schedule.retryBusy("docs", goal, error.MountedOwnerPending, 2, quantum));
     schedule.finish(3 * CloseSchedule.busy_retry_ns);
+    schedule.committed("docs", encoded, quantum);
     try std.testing.expectEqual(1, schedule.pendingSlots());
     // A fresh decision for another table can run first. It cannot
     // consume the busy owner's timer or promote the owner's retry.
@@ -1188,6 +1201,24 @@ fn checkStationaryClose(initial: visibility.Progress, mounted: bool) !void {
     schedule.dispatch(period);
     _ = schedule.sweepTime(physical + 1);
     try std.testing.expectEqual(ahead, (try schedule.target("docs", mounted).through(idle)).?);
+
+    // Receiving the same timestamp when it becomes attainable for
+    // the first time is meaningful, even after a follower tried it.
+    schedule = .{};
+    schedule.dispatch(0);
+    schedule.finish(0);
+    schedule.committed("docs", higher, physical);
+    schedule.dispatch(1);
+    _ = schedule.sweepTime(physical);
+    schedule.finish(1);
+    schedule.committed("docs", higher, physical + 1);
+    try std.testing.expect(schedule.due(q + 1));
+    schedule.dispatch(q + 1);
+    _ = schedule.sweepTime(physical + 1);
+    try std.testing.expectEqual(ahead, (try schedule.target("docs", mounted).through(idle)).?);
+    schedule.finish(q + 1);
+    schedule.committed("docs", higher, physical + 1);
+    try std.testing.expect(!schedule.due(2 * q + 1));
 
     // An older, paused sweep resumes after a publication and a still
     // higher future hint. Its frozen clock must not evict the ready one.

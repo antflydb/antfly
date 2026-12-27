@@ -881,7 +881,11 @@ in storage. Notify local maintenance of the exact committed time after
 successful application. Coalesce repeated notifications in a fixed set
 of slots using the maximum logical value. Compare both clock and counter
 against the last attempted instant. A new decision in the same physical
-tick qualifies for early scheduling. A duplicate keeps the normal cadence.
+tick qualifies for early scheduling. Once a sweep takes an attainable
+decision, late participants close themselves at apply. Repeated deliveries
+of that exact decision need no new sweep. An older decision after clock
+rollback, a newly attainable time, a pending announcement or a deferred
+retry still gets a turn. Periodic recovery remains independent.
 Space new early sweeps by at least 5 ms,
 resume interrupted sweeps without that delay, and leave the periodic
 control deadline unchanged. A slot collision can cause an additional
