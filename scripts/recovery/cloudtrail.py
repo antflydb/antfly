@@ -270,12 +270,16 @@ def verify_s3_tls(
     additional_attempts = {}
     # Drill keys are unique. Include all observed transfers by the named
     # principals, even failed attempts, retries and parallel range reads.
+    # Both sides can probe the object's metadata. An interrupted native
+    # multipart write can also attempt cleanup before a successful retry.
     principals = {
-        "PutObject": writer[1],
-        "CreateMultipartUpload": writer[1],
-        "CompleteMultipartUpload": writer[1],
-        "UploadPart": writer[1],
-        "GetObject": recovery[1],
+        "PutObject": (writer[1],),
+        "CreateMultipartUpload": (writer[1],),
+        "CompleteMultipartUpload": (writer[1],),
+        "AbortMultipartUpload": (writer[1],),
+        "UploadPart": (writer[1],),
+        "GetObject": (recovery[1],),
+        "HeadObject": (writer[1], recovery[1]),
     }
     for event in records:
         event_id = event.get("eventID")
@@ -302,8 +306,7 @@ def verify_s3_tls(
         if (
             same_object
             and not is_part
-            and operation in principals
-            and principal == principals[operation]
+            and principal in principals.get(operation, ())
             and event_id not in event_ids
         ):
             if not isinstance(event_id, str) or not event_id:
@@ -314,7 +317,7 @@ def verify_s3_tls(
                 raise VerificationError("S3 completion is missing its upload ID")
             # A restarted upload may have a different ID. Verify its TLS, but
             # never credit its parts to the selected successful completion.
-            additional_attempts[event_id] = operation
+            additional_attempts[event_id] = operation, principal
         if is_part:
             if not isinstance(event_id, str) or not event_id or event_id in event_ids:
                 raise VerificationError("expected a separate S3 upload part event ID")
@@ -365,7 +368,11 @@ def verify_s3_tls(
             "principal": principal,
             **verify_cloudtrail_tls(event, label, tls_policy),
         }
-        if operation == "GetObject" and recovery_version is not None:
+        if (
+            operation in ("GetObject", "HeadObject")
+            and principal == recovery[1]
+            and recovery_version is not None
+        ):
             if parameters.get("versionId") != recovery_version:
                 raise VerificationError(
                     "S3 recovery read did not request the expected version"
@@ -382,7 +389,7 @@ def verify_s3_tls(
     }
     if additional_attempts:
         report["additional_attempts"] = []
-        for event_id, operation in sorted(additional_attempts.items()):
+        for event_id, (operation, principal) in sorted(additional_attempts.items()):
             event = selected[event_id]
             report["additional_attempts"].append(
                 {
@@ -392,7 +399,7 @@ def verify_s3_tls(
                     **verify_event(
                         operation,
                         event_id,
-                        principals[operation],
+                        principal,
                         allow_failed_attempt=True,
                     ),
                 }
@@ -518,7 +525,10 @@ def verify_kms_tls_records(records, region, key_arn, writer, recovery, tls_polic
         )
         if (
             parameters.get("encryptionAlgorithm") != "SYMMETRIC_DEFAULT"
+            # The direct KMS client sends exactly this one context field.
+            # Matching only a subset can join unrelated wrap and unwrap calls.
             or not isinstance(binding, str)
+            or context.keys() != {"antfly-envelope-v1"}
             or not re.fullmatch(r"[0-9a-f]{64}", binding)
         ):
             raise VerificationError(f"{label} lacks a valid Antfly envelope binding")

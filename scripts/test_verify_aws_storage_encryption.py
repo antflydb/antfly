@@ -1432,6 +1432,37 @@ class AwsEncryptionTest(unittest.TestCase):
                     self.assertEqual(main(args), 1)
                     output.assert_called_once()
                     self.assertIn("conflicting CloudTrail", output.call_args.args[0])
+        # Recovery probes before and after transfer, and cleanup on an
+        # abandoned write, must not silently use weaker TLS.
+        head = {**pinned, "eventID": "head", "eventName": "HeadObject"}
+        probe = {**write, "eventID": "probe", "eventName": "HeadObject"}
+        abort = event("AbortMultipartUpload", ("abort", writer[1]), "X25519MLKEM768")
+        abort["requestParameters"]["uploadId"] = "old"
+        abort["errorCode"] = "NoSuchUpload"
+        for call in (head, probe, abort):
+            with (
+                self.subTest(call=call["eventID"]),
+                self.assertRaisesRegex(VerificationError, "required hybrid TLS"),
+            ):
+                check(write, pinned, {**call, "tlsDetails": {}}, version="v/1+")
+        extra = check(write, pinned, head, probe, abort, version="v/1+")[
+            "additional_attempts"
+        ]
+        self.assertEqual(
+            [(row["event_id"], row["succeeded"]) for row in extra],
+            [("abort", False), ("head", True), ("probe", True)],
+        )
+        self.assertEqual(extra[1]["version"], "v/1+")
+        with self.assertRaisesRegex(VerificationError, "expected version"):
+            check(
+                write,
+                pinned,
+                {**head, "requestParameters": read["requestParameters"]},
+                version="v/1+",
+            )
+        with self.assertRaisesRegex(VerificationError, "missing CloudTrail"):
+            check(write, head)
+
         # A successful single PUT can follow a failed multipart upload.
         abandoned = event("UploadPart", ("abandoned", writer[1]), "x25519")
         abandoned["requestParameters"].update(uploadId="old", partNumber=1)
@@ -1863,6 +1894,28 @@ class AwsEncryptionTest(unittest.TestCase):
         }
         with self.assertRaisesRegex(VerificationError, "expected direct KMS call"):
             check(page(wrap), page(service_call))
+        for record in (wrap, unwrap):
+            # An otherwise matching context with an additional attribute
+            # cannot be a direct request from the Antfly KMS client.
+            params = record["requestParameters"]
+            extra = {
+                **record,
+                "requestParameters": {
+                    **params,
+                    "encryptionContext": {
+                        **params["encryptionContext"],
+                        "tenant": "another",
+                    },
+                },
+            }
+            with (
+                self.subTest(operation=record["eventName"]),
+                self.assertRaisesRegex(VerificationError, "Antfly envelope binding"),
+            ):
+                check(
+                    page(extra if record is wrap else wrap),
+                    page(extra if record is unwrap else unwrap),
+                )
         with self.assertRaisesRegex(VerificationError, "different Antfly envelope"):
             other_context = {
                 **unwrap["requestParameters"],
@@ -1976,6 +2029,16 @@ class AwsEncryptionTest(unittest.TestCase):
                         unwrap["requestParameters"],
                         encryptionContext={"antfly-envelope-v1": "b" * 64},
                     ),
+                ),
+                (
+                    "requestParameters",
+                    {
+                        **unwrap["requestParameters"],
+                        "encryptionContext": {
+                            "antfly-envelope-v1": "a" * 64,
+                            "extra": "value",
+                        },
+                    },
                 ),
             ):
                 with self.subTest(field=field):
