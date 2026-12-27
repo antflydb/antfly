@@ -395,6 +395,17 @@ fn checkReceipt(head: State, prior: ?ReceiptPosition) !State {
     return head;
 }
 
+/// Lower bound of the current committed rows. A later reservation (even
+/// after ABORT) can advance last without changing these rows. This sample
+/// is only a scheduling hint and conveys no right to serve a read.
+pub fn rowSince(txn: anytype, binding: Binding, lineage: Id) !Time {
+    const receipt = try @import("db/apply_receipts.zig").readOrderedApplyReceiptTxn(txn);
+    const head = try appliedHead(txn, receipt, binding) orelse return error.MissingTimelineBaseline;
+    if (!std.meta.eql(head.entry.owner.lineage, lineage)) return error.IncompatibleTimeline;
+    if (head.seal != null) return error.TimelineSealed;
+    return head.row_since;
+}
+
 /// Called once per recovery page before opening the record cursor. An
 /// incomplete restore must never be mistaken for a legacy store.
 pub fn recoveryOwner(txn: anytype) !?Owner {
@@ -1160,6 +1171,14 @@ test "docstore statement timeline current primary verifies receipt once and reje
         .debts = 0,
     };
     var snapshot = Read{ .head = state.encode() };
+    // Simulate a reopened head after a later prepare and abort. Neither
+    // the last assignment nor a subsequent close represents a row.
+    var prior = snapshot;
+    try std.testing.expectEqual(Time.tick(2), try rowSince(&prior, binding, owner.lineage));
+    try std.testing.expectEqual(2, prior.lookups);
+    try std.testing.expectError(error.IncompatibleTimeline, rowSince(&prior, binding, @splat(2)));
+    prior.marker.index -= 1;
+    try std.testing.expectError(error.InvalidTimelinePosition, rowSince(&prior, binding, owner.lineage));
     const fresh = (try currentWindow(&snapshot, binding)).?;
     try std.testing.expectEqual(2, snapshot.lookups);
     try std.testing.expectEqual(11, fresh.applied_position);

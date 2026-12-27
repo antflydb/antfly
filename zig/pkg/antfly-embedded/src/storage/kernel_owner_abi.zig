@@ -1736,7 +1736,7 @@ pub extern fn antfly_storage_owner_statement_participant(owner: ?*anyopaque, req
 
 pub const StatementProgressRequest = extern struct {
     version: u32 = abi_version,
-    operation: enum(u32) { binding, probe, install, verify_install, predecessor, replay_probe, check_successor, _ } = .binding,
+    operation: enum(u32) { binding, probe, install, verify_install, predecessor, replay_probe, check_successor, row_clock, _ } = .binding,
     table_name: BorrowedBytes = .{},
     group_id: u64 = 0,
     lineage: [16]u8 = @splat(0),
@@ -1748,6 +1748,8 @@ pub const StatementProgressRequest = extern struct {
     bounds: [32]u8 = @splat(0),
 };
 
+/// row_clock returns the last committed row time in last. All receipt and
+/// close fields stay zero so it cannot pass ordinary progress validation.
 pub const StatementProgressResult = extern struct {
     root: [16]u8 = @splat(0),
     table_id: u64 = 0,

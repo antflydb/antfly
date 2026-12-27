@@ -7850,6 +7850,16 @@ fn readStatementProgress(owner: ?*anyopaque, request: *const kernel_owner_abi.St
         return .ok;
     }
     if (!std.meta.eql(domain, request.domain) or std.mem.allEqual(u8, &request.lineage, 0)) return .invalid_argument;
+    if (request.operation == .row_clock) {
+        if (parent != null) return .invalid_argument;
+        const at = handle.db.probeCommittedRowTime(request.lineage, request.domain) catch |err| switch (err) {
+            error.TimelineSealed => return storageOwnerStatusFromError(error.StorageBusy),
+            else => return storageOwnerStatusFromError(err),
+        };
+        std.mem.writeInt(u128, &result.last, at, .big);
+        out.* = result;
+        return .ok;
+    }
     const progress = switch (request.operation) {
         .probe, .replay_probe => blk: {
             if (parent != null and request.operation == .probe) {

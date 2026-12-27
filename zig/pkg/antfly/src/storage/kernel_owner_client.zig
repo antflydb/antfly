@@ -858,6 +858,22 @@ pub const Owner = struct {
             };
         }
 
+        pub fn committedRowTime(self: Timeline, lineage: [16]u8) !u128 {
+            var result: abi.StatementProgressResult = .{};
+            try statusToError(abi.antfly_storage_owner_statement_progress(self.owner.handle, &.{
+                .operation = .row_clock,
+                .table_name = .fromSlice(self.table),
+                .group_id = self.group,
+                .lineage = lineage,
+                .domain = self.binding.domain() orelse return error.InvalidTimelineOwner,
+            }, &result));
+            if (!std.meta.eql(self.binding, decodeBinding(result)) or result.index != 0 or result.term != 0 or
+                !std.mem.allEqual(u8, &result.closed, 0)) return error.InvalidTimelineOwner;
+            const at = std.mem.readInt(u128, &result.last, .big);
+            if (at == 0 or at == std.math.maxInt(u128)) return error.InvalidTimelineRecord;
+            return at;
+        }
+
         pub fn probeTimeline(self: Timeline, lineage: [16]u8) !?visibility.TimelineProbe {
             return self.read(.{ .operation = .probe, .table_name = .fromSlice(self.table), .group_id = self.group, .lineage = lineage, .domain = self.binding.domain() orelse return error.InvalidTimelineOwner }) catch |err| switch (err) {
                 error.StorageBusy => null,

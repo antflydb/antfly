@@ -10698,6 +10698,16 @@ pub const DB = struct {
 
     pub const TimelineProbe = apply_receipts.visibility.TimelineProbe;
 
+    pub fn probeCommittedRowTime(self: *DB, lineage: [16]u8, domain: [16]u8) !u128 {
+        if (!self.core.tryLockApplyShared()) return error.StorageBusy;
+        defer self.core.unlockApplyShared();
+        const binding = self.statementBinding();
+        if (!std.meta.eql(binding.domain() orelse return error.InvalidTimelineOwner, domain)) return error.InvalidTimelineOwner;
+        var txn = try self.core.store.beginProbeTxn();
+        defer txn.abort();
+        return @backingInt(try apply_receipts.visibility.rowSince(&txn, binding, lineage));
+    }
+
     /// Sample one consistent applied prefix without waiting behind a writer.
     /// The proposer must still revalidate leadership and the route after this call.
     pub fn probeTimeline(self: *DB, lineage: [16]u8) !?TimelineProbe {

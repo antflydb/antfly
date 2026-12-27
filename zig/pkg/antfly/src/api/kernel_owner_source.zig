@@ -11943,6 +11943,19 @@ pub const ProvisionedKernelOwnerSource = struct {
         lease.deinit();
     }
 
+    /// Idle maintenance may sample a local replica. Never open one here
+    /// or treat an assignment as a read barrier or placement proof.
+    pub fn residentRowTime(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, lineage: [16]u8, deadline: u64) !u128 {
+        const controls = ReadControls{ .execution_deadline_ns = deadline };
+        try controls.check();
+        var lease = try self.borrowObservation(group, table, descriptor) orelse return error.StatementOwnerNotResident;
+        defer lease.deinit();
+        const timeline = try lease.owner().timelineOwner(table, group);
+        const instant = try timeline.committedRowTime(lineage);
+        try controls.check();
+        return instant;
+    }
+
     /// A quorum snapshot callback holds the peer mutex. It must never
     /// join an owner open, refresh descriptors or perform peer I/O.
     pub fn observeResidentStatement(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, lineage: [16]u8, id: ?[16]u8, deadline: u64) !StatementObservation {

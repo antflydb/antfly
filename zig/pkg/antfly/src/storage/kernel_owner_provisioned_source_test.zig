@@ -4386,6 +4386,20 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
             return error.TimelineProbeTimeout;
         }
     }.run;
+    const sampleRows = struct {
+        fn run(lease: client.Owner.Timeline, lineage: [16]u8) !u128 {
+            for (0..1000) |_| {
+                return lease.committedRowTime(lineage) catch |err| switch (err) {
+                    error.StorageBusy => {
+                        try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+                        continue;
+                    },
+                    else => return err,
+                };
+            }
+            return error.TimelineProbeTimeout;
+        }
+    }.run;
     const Stamp = @import("../data/statement_close.zig").Stamp;
     const T = @FieldType(imports.storage_db_apply_receipts.visibility.Progress, "closed");
     var tmp = std.testing.tmpDir(.{});
@@ -4669,6 +4683,7 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
             try std.testing.expectEqual(index, point.position.index);
             if (index == 4) {
                 try std.testing.expectEqualDeep(change.seal, point.seal orelse return error.MissingTimelineSeal);
+                try std.testing.expectError(error.StorageBusy, verifier.committedRowTime(timeline.lineage));
             } else try std.testing.expect(point.seal == null);
             change.action = .release;
             change.predecessor = .{ .term = 2, .index = index };
@@ -4736,29 +4751,56 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
         defer decoded.deinit(a);
         try applyTimelineFixtureEntry(&replica, route, decoded.stamp, decoded.seal_body.?, 2, 4);
     }
-    var reopened = try client.Owner.open(open);
-    defer reopened.deinit();
-    const recovered = try reopened.timelineOwner("docs", 21);
-    try std.testing.expectError(error.StorageBusy, readFixtureParent(recovered, timeline.lineage, imports.storage_statement_read_fence.RankedRead.rangeDigest("", "")));
-    const probe = (try observe(recovered, timeline.lineage)) orelse return error.ExpectedTimeline;
-    try std.testing.expectEqual(7, probe.progress.position.index);
-    try std.testing.expect((try recovered.participant(timeline.lineage, @splat(82))).phase == .absent);
-    const recovered_vote = try recovered.participant(timeline.lineage, @splat(81));
-    try std.testing.expect(recovered_vote.phase == .prepared and recovered_vote.certified == 0);
-    try std.testing.expectEqual(0, recovered_vote.ordinal);
-    try std.testing.expectEqualSlices(u64, &.{ 21, 34 }, recovered_vote.groups[0..recovered_vote.count]);
-    try std.testing.expectEqual(@backingInt(T.tick(13)), std.mem.readInt(u128, &recovered_vote.logical, .big));
-    try std.testing.expectEqual(T.tick(11), probe.progress.closed);
-    try std.testing.expectEqual(T.tick(13), probe.progress.last);
-    var collision: db_mod.types.BatchRequest = .{ .timestamp_ns = 19, .writes = &.{.{ .key = "prepared", .value = "{}" }} };
-    if (comptime @hasField(db_mod.types.BatchRequest, "source_producer")) collision.source_producer = .ordinary;
-    const rejected = try imports.api_internal_batch.encodeBatchRequest(a, collision);
-    defer a.free(rejected);
-    const conflict_stamp = try Stamp.encode(&fence, .{ .rows = .{ .lineage = timeline.lineage, .physical = 19, .dependency = T.tick(13) } });
-    for (0..2) |_| try std.testing.expectError(error.IntentConflict, applyTimelineFixtureEntry(&reopened, route, conflict_stamp, rejected, 2, 8));
-    const conflict = try observe(recovered, timeline.lineage) orelse return error.ExpectedTimeline;
-    try std.testing.expectEqual(8, conflict.progress.position.index);
-    try std.testing.expectEqual(probe.progress.last, conflict.progress.last);
-    try std.testing.expectEqual(probe.progress.closed, conflict.progress.closed);
-    try std.testing.expectEqualDeep(recovered_vote, try recovered.participant(timeline.lineage, @splat(81)));
+    const committed = @backingInt(try T.tick(8).next());
+    {
+        var reopened = try client.Owner.open(open);
+        defer reopened.deinit();
+        const recovered = try reopened.timelineOwner("docs", 21);
+        try std.testing.expectError(error.StorageBusy, readFixtureParent(recovered, timeline.lineage, imports.storage_statement_read_fence.RankedRead.rangeDigest("", "")));
+        const probe = (try observe(recovered, timeline.lineage)) orelse return error.ExpectedTimeline;
+        try std.testing.expectEqual(7, probe.progress.position.index);
+        try std.testing.expect((try recovered.participant(timeline.lineage, @splat(82))).phase == .absent);
+        const recovered_vote = try recovered.participant(timeline.lineage, @splat(81));
+        try std.testing.expect(recovered_vote.phase == .prepared and recovered_vote.certified == 0);
+        try std.testing.expectEqual(0, recovered_vote.ordinal);
+        try std.testing.expectEqualSlices(u64, &.{ 21, 34 }, recovered_vote.groups[0..recovered_vote.count]);
+        try std.testing.expectEqual(@backingInt(T.tick(13)), std.mem.readInt(u128, &recovered_vote.logical, .big));
+        try std.testing.expectEqual(T.tick(11), probe.progress.closed);
+        try std.testing.expectEqual(T.tick(13), probe.progress.last);
+        var collision: db_mod.types.BatchRequest = .{ .timestamp_ns = 19, .writes = &.{.{ .key = "prepared", .value = "{}" }} };
+        if (comptime @hasField(db_mod.types.BatchRequest, "source_producer")) collision.source_producer = .ordinary;
+        const rejected = try imports.api_internal_batch.encodeBatchRequest(a, collision);
+        defer a.free(rejected);
+        const conflict_stamp = try Stamp.encode(&fence, .{ .rows = .{ .lineage = timeline.lineage, .physical = 19, .dependency = T.tick(13) } });
+        for (0..2) |_| try std.testing.expectError(error.IntentConflict, applyTimelineFixtureEntry(&reopened, route, conflict_stamp, rejected, 2, 8));
+        const conflict = try observe(recovered, timeline.lineage) orelse return error.ExpectedTimeline;
+        try std.testing.expectEqual(8, conflict.progress.position.index);
+        try std.testing.expectEqual(probe.progress.last, conflict.progress.last);
+        try std.testing.expectEqual(probe.progress.closed, conflict.progress.closed);
+        try std.testing.expectEqualDeep(recovered_vote, try recovered.participant(timeline.lineage, @splat(81)));
+        try std.testing.expectEqual(committed, try sampleRows(recovered, timeline.lineage));
+        try std.testing.expectError(error.IncompatibleTimeline, sampleRows(recovered, @splat(6)));
+        // The later reservation must not turn into a row clock during
+        // abort or restore. Repeat delivery after a lost acknowledgement.
+        const ordered = @import("../data/statement_entry.zig");
+        const target: ordered.Target = .{
+            .table = "docs",
+            .fence = &fence,
+            .descriptor = .{ .lsm_root_generation = 1, .identity = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } },
+        };
+        const abort_entry = try ordered.encodeCoordinatorDecision(a, target, @splat(81), &.{ 21, 34 }, 100, null);
+        defer a.free(abort_entry);
+        var decoded = try ordered.decode(a, target, abort_entry);
+        defer decoded.deinit(a);
+        for (0..2) |_| try applyTimelineFixtureEntry(&reopened, route, decoded.stamp, decoded.participant_body.?, 3, 9);
+    }
+    var restored = try client.Owner.open(open);
+    defer restored.deinit();
+    const after_abort = try restored.timelineOwner("docs", 21);
+    const durable = (try observe(after_abort, timeline.lineage)) orelse return error.ExpectedTimeline;
+    try std.testing.expectEqual(9, durable.progress.position.index);
+    try std.testing.expectEqual(T.tick(13), durable.progress.last);
+    try std.testing.expectEqual(T.tick(11), durable.progress.closed);
+    try std.testing.expectEqual(.aborted, (try after_abort.participant(timeline.lineage, @splat(81))).phase);
+    try std.testing.expectEqual(committed, try sampleRows(after_abort, timeline.lineage));
 }
