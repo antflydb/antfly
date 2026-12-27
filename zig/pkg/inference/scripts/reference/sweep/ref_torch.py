@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""PyTorch CUDA reference rows for sweep.py, in process.
+"""PyTorch reference rows for sweep.py (CUDA, or MPS with "device": "mps"), in process.
 
     python -I ref_torch.py <spec.json> <out.json>
 
@@ -53,6 +53,8 @@ model_dir = spec["model"]
 def sync():
     if dev.type == "cuda":
         torch.cuda.synchronize()
+    elif dev.type == "mps":
+        torch.mps.synchronize()
 
 
 def wav(path):
@@ -306,6 +308,14 @@ with torch.inference_mode():
                 )
                 row["torch_allocated_mib"] = round(
                     torch.cuda.max_memory_allocated() / 2**20
+                )
+            elif dev.type == "mps":
+                # MPS keeps no peak; the driver's allocation after the case.
+                row["torch_reserved_mib"] = round(
+                    torch.mps.driver_allocated_memory() / 2**20
+                )
+                row["torch_allocated_mib"] = round(
+                    torch.mps.current_allocated_memory() / 2**20
                 )
         except (
             Exception
