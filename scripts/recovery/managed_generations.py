@@ -62,9 +62,9 @@ SUCCESSOR = re.compile(r"group-([1-9][0-9]{0,19})-([a-f0-9]{64})-([a-f0-9]{32})"
 LOCK_SUFFIXES = (".antfly-generation.lock", ".antfly-generation-prepare.lock")
 # Shared Raft and QuePaxa root lock. Unlike a Lite sidecar, it must be empty.
 REPLICA_ROOT_LOCK = "quepaxa-replica.lock"
+JOURNAL_LOCKS = ("writer.lock", "wal.lock")
 OWNER_LOCKS = {
-    "writer.lock",
-    "wal.lock",
+    *JOURNAL_LOCKS,
     "primary.aflite.lock",
     "primary.aflite.aflite-lock",
     ".aflite-lease-publication.lock",
@@ -297,20 +297,16 @@ def require_idle(path, generation):
 def register(receipts, path, item, audit):
     """Only authenticated, non-destroyed rows can cover a present artifact."""
     fmt = item["format"]
-    if fmt not in (
-        ORDINARY_STATE_FORMAT,
-        PHYSICAL_FORMAT,
-        MANAGED_PRIMARY_FORMAT,
-        SELECTOR,
-        CAPTURE,
-    ):
-        return
     if "disposition" in item or audit.get("status") in (
         "unverified",
         "destruction_confirmed",
     ):
         return
-    if fmt == CAPTURE:
+    if fmt == "directory_key" and "managed_checkpoint_journal" in item:
+        # The operator chooses its own directory. Bind lock ownership to
+        # the approved envelope rather than a directory naming convention.
+        binding = (item["owner"], item["sha256"])
+    elif fmt == CAPTURE:
         if path.parent.name != "cohort-rotation-input":
             return
         binding = {key: item[key] for key in ("group", "sequence")}
@@ -319,8 +315,10 @@ def register(receipts, path, item, audit):
             return
         binding = {key: item[key] for key in ("group", "cohort", "file_id")}
         binding.update(phase=audit.get("phase"), cut=selector_cut(audit, required=True))
-    else:
+    elif fmt in (ORDINARY_STATE_FORMAT, PHYSICAL_FORMAT, MANAGED_PRIMARY_FORMAT):
         binding = item.get("descriptor", {})
+    else:
+        return
     receipt = (fmt, binding)
     if receipts.setdefault(path, receipt) != receipt:
         raise ManagedCoverageError("conflicting_managed_generation")
@@ -457,6 +455,12 @@ def check_managed_generations(generations, receipts):
     """Apply identical coverage rules to a stopped source and a mounted restore."""
     selected = set()
     selectors = {}
+    idle_locks = set()
+
+    def check_idle(path, version):
+        require_idle(path, version)
+        idle_locks.add(path)
+
     for path, version in generations.items():
         parent = path.parent
         name = path.name
@@ -475,7 +479,7 @@ def check_managed_generations(generations, receipts):
                 name.endswith(LOCK_SUFFIXES)
                 or name == ".antfly-generation-cleanup.lock"
             ):
-                require_idle(path, version)
+                check_idle(path, version)
                 continue
             if ".restore-stage-" in name:
                 raise ManagedCoverageError("managed_generation_staging_incomplete")
@@ -514,15 +518,18 @@ def check_managed_generations(generations, receipts):
         elif name.startswith(".cohort-selection") and node_group(parent):
             if name != ".cohort-selection.lock":
                 raise ManagedCoverageError("managed_selector_publication_incomplete")
-            require_idle(path, version)
+            check_idle(path, version)
         elif name.endswith(".managed-bootstrap.lock") and GROUP.fullmatch(parent.name):
-            require_idle(path, version)
+            check_idle(path, version)
         elif name == REPLICA_ROOT_LOCK and parent in receipts:
             if receipts[parent][0] in (ORDINARY_STATE_FORMAT, PHYSICAL_FORMAT):
-                require_idle(path, version)
-        elif owner_lock(path):
-            require_idle(path, version)
+                check_idle(path, version)
+        elif owner_lock(path) or (
+            name in JOURNAL_LOCKS and parent / "directory.key" in receipts
+        ):
+            check_idle(path, version)
     _check_selectors(selectors, selected)
+    return idle_locks
 
 
 def check_directory(generations, base, members, by_ref):

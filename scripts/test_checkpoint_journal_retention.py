@@ -35,7 +35,7 @@ import verify_key_retirement_evidence as fleet
 import verify_retained_backup_keys as collector
 from recovery.envelope_rotation import checkpoint_journal_inventory
 from recovery.native import native_report
-from recovery.snapshots import SnapshotPaths, verify_mounted_files
+from recovery.snapshots import MountedGenerations, SnapshotPaths, verify_mounted_files
 
 
 def _invoke(main, *args):
@@ -345,7 +345,7 @@ def operator_store(tmp_path, monkeypatch, capsys):
         assert output.out, output.err
         return code, json.loads(output.out)
 
-    def replay(report):
+    def replay(report, *, generations=None):
         pins = SnapshotPaths()
         fleet.match_local_inventory(
             inventory.read_bytes(),
@@ -354,8 +354,14 @@ def operator_store(tmp_path, monkeypatch, capsys):
             snapshot_paths=pins,
             require_voter_controls=True,
         )
+        mounted = SnapshotPaths()
+        mounted.include(pins)
         return verify_mounted_files(
-            {store: "operator"}, {"operator"}, {key: digest}, inventory=pins
+            {store: "operator"},
+            {"operator"},
+            {key: digest},
+            inventory=mounted,
+            generations=generations,
         )
 
     ref = dict(data_group=37, operation=[1] * 32)
@@ -489,6 +495,26 @@ def test_operator_journal_reopens_approved_key_and_all_logged_controls(operator)
     (operator.store / "wal/index").write_bytes(b"new" * 20)
     with pytest.raises(ValueError):
         operator.replay(clear)
+
+
+@pytest.mark.parametrize("name", ["writer.lock", "wal.lock"])
+@pytest.mark.parametrize("late", [False, True])
+def test_mounted_journal_must_stay_idle_through_retirement(operator, name, late):
+    with (operator.store / name).open("xb") as lock:
+        code, clear = operator.collect("unrelated")
+        assert code == 0
+        if late:
+            generations = MountedGenerations()
+            operator.replay(clear, generations=generations)
+        # An existing lock can be reacquired without changing file metadata.
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with pytest.raises(ValueError, match="managed_generation_in_use"):
+            if late:
+                generations.check()
+            else:
+                operator.replay(clear)
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        assert operator.replay(clear)["verified_envelopes"] == 1
 
 
 @pytest.mark.parametrize(

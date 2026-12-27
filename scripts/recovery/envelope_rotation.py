@@ -33,7 +33,7 @@ from .evidence import (
 )
 from .generations import recovery_generation
 from .index_controls import WAL_CONTROLS, WAL_RECEIPTS, wal_store
-from .managed_generations import require_idle
+from .managed_generations import JOURNAL_LOCKS, require_idle
 from .native import verify_directory_control
 from .staging import sync_directory
 from .quepaxa import (
@@ -505,7 +505,7 @@ def _check_journal_file(path, generation, receipt):
         and pin_inventory_file(path, generation, {})[1] == receipt["sha256"],
         "managed checkpoint journal differs from retained envelope",
     )
-    for name in ("writer.lock", "wal.lock"):
+    for name in JOURNAL_LOCKS:
         lock = path.parent / name
         try:
             info = lock.lstat()

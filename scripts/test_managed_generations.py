@@ -311,7 +311,7 @@ class Retained:
             )
         return root, item
 
-    def verify(self, mounted):
+    def verify(self, mounted, *, generations=None):
         if not mounted:
             snapshot = directory_envelope_members(self.root)
             return managed.check_directory(
@@ -321,7 +321,11 @@ class Retained:
         for item in self.items:
             pins.register(self.root, item, self.rows[item["ref"]])
         return verify_mounted_files(
-            {self.root: "test"}, {"test"}, self.envelopes, inventory=pins
+            {self.root: "test"},
+            {"test"},
+            self.envelopes,
+            inventory=pins,
+            generations=generations,
         )
 
 
@@ -411,6 +415,19 @@ def test_managed_replica_root_lock_must_be_empty_and_idle(tmp_path, role, mounte
     for probe in (observe, lambda: retained.verify(mounted)):
         with pytest.raises(ValueError, match="invalid_managed_generation_lock"):
             probe()
+
+
+@pytest.mark.parametrize("role", ["ordinary", "current", "incoming", "pending"])
+def test_mounted_generation_rechecks_owner_before_fleet_decision(tmp_path, role):
+    retained = Retained(tmp_path)
+    root, _ = retained.generation(role, 7)
+    with (root / "quepaxa-replica.lock").open("xb") as lock:
+        generations = fleet.MountedGenerations()
+        retained.verify(True, generations=generations)
+        generations.check()
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with pytest.raises(ValueError, match="managed_generation_in_use"):
+            generations.check()
 
 
 def test_mounted_replica_lock_is_excluded_only_at_the_generation_root(tmp_path):

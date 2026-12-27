@@ -834,6 +834,7 @@ class MountedGenerations:
     def __init__(self):
         self.roots = ()
         self.observed = {}
+        self.idle_locks = set()
 
     def check(self):
         try:
@@ -842,6 +843,9 @@ class MountedGenerations:
             for path, generation in self.observed.items():
                 if file_generation(path.lstat()) != generation:
                     raise ValueError("mounted snapshot changed during verification")
+            # Reacquiring an existing owner lock need not change its metadata.
+            for path in self.idle_locks:
+                managed_generations.require_idle(path, self.observed[path])
         except (OSError, RuntimeError) as error:
             raise ValueError("mounted snapshot changed during verification") from error
 
@@ -1095,7 +1099,9 @@ def verify_mounted_files(
                 aggregate.observe(path, info.st_size, digest)
     checkpoints.verify()
     inventory.verify_generations(observed)
-    managed_generations.check_managed_generations(observed, inventory.managed_receipts)
+    scan.idle_locks = managed_generations.check_managed_generations(
+        observed, inventory.managed_receipts
+    )
     if any(
         key not in envelopes for key in restore_source_envelopes(None, restore_sources)
     ):
