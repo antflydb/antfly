@@ -41,7 +41,7 @@ fi
 # Keep the broad storage suite out of the short feedback stages.
 release_checks=()
 if [[ "$stage" == release ]]; then
-    targets+=(antfly-statement-timeline-test raft-mounted-batch-writer-test cypher-owner-readiness-test antfly-api-native-query-repository-test storage-vopr-runtime-test quepaxa-shard-http-test source-vector-contract-test lite-reclamation-test antfly-cold-split-test history-resolution-routed-test opaque-read-session-test
+    targets+=(grepaf antfly-statement-timeline-test raft-mounted-batch-writer-test cypher-owner-readiness-test antfly-api-native-query-repository-test storage-vopr-runtime-test quepaxa-shard-http-test source-vector-contract-test lite-reclamation-test antfly-cold-split-test history-resolution-routed-test opaque-read-session-test
         "-Dstorage-owner-source-test-filter=owner descriptor admission"
         "-Dstorage-owner-source-test-filter=compiled timeline owner")
     release_checks+=(
@@ -417,6 +417,29 @@ if [[ "$stage" == release ]]; then
         SourceSearchStreams/published_vector_selects_top_k_after_resolving_the_full_scope; do
         grep -Fq -- "--- PASS: TestNative$observed (" "$reports/sources.log" || {
             echo "Missing native Sources evidence for $observed" >&2
+            exit 1
+        }
+    done
+    # Exercise the installed client and the public Sources protocol from
+    # the same revision. These tests otherwise skip without a client.
+    export GREPAF_TEST_BINARY="$prefix/bin/grepaf"
+    [[ -x "$GREPAF_TEST_BINARY" ]]
+    "${runner[@]}" pkg/grepaf/tests/test_federation.py "$GREPAF_TEST_BINARY" \
+        2>&1 | tee "$reports/grepaf.log"
+    source_checks=(
+        TestGrepafDistributedPublishedRead
+        TestNativeCatalogPaginationIsCompleteAndSnapshotBound
+        TestViewerRevocationAtFederatedDelivery
+        TestRankedGrantRevokedDuringViewerRecheck
+        TestFederationDisabledInferenceUsesRetrievalRecheck
+        TestSourceInference
+    )
+    source_pattern=$(IFS='|'; echo "${source_checks[*]}")
+    GOWORK=off GOMAXPROCS=1 go -C ../go/pkg/sources test -p 1 -count=1 -v \
+        -run "^($source_pattern)$" . 2>&1 | tee "$reports/clients.log"
+    for observed in "${source_checks[@]}"; do
+        grep -Fq -- "--- PASS: $observed (" "$reports/clients.log" || {
+            echo "Missing Sources client evidence for $observed" >&2
             exit 1
         }
     done
