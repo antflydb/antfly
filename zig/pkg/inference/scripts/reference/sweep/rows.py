@@ -299,6 +299,33 @@ def groups(inp):
                 },
             ],
         }
+    # Full-size pages (16,384 merged tokens): their 16,398-token prompt needs
+    # a longer vLLM context than the group above.
+    for size, util in (("0.8B", "0.18"), ("4B", "0.25")):
+        base = G[f"lightonocr3-{size}"]
+        args = list(base["vllm_args"])
+        args[args.index("--max-model-len") + 1] = "24576"
+        G[f"lightonocr3-{size}-full"] = {
+            **base,
+            "vllm_args": args,
+            "cases": [
+                {
+                    "name": "page 8,160",
+                    "image": f"{T}/ocr/p8160_0.png",
+                    "max_tokens": 8192,
+                    "warm": 1,
+                    "n": 2,
+                },
+                {
+                    "name": "page 16,384",
+                    "image": f"{T}/ocr/p16384_0.png",
+                    "max_tokens": 8192,
+                    "warm": 1,
+                    "n": 2,
+                },
+            ],
+        }
+        args[args.index("--gpu-memory-utilization") + 1] = util
     M = os.path.join(inp, "gemma")
     for tag, d, gguf, mm in (
         (
