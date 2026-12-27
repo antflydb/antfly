@@ -406,14 +406,19 @@ def test_distributed_sql_type_catalog_survives_cold_majority(
         def ddl(origin, statement):
             return sql(origin, statement)["catalog_receipt"]["recovery_token"]
 
+        create_cast = (
+            "CREATE CAST (jsonb AS text) WITH FUNCTION type_catalog_jsonb_text(jsonb) "
+            "AS ASSIGNMENT"
+        )
         receipts = {}
         for statement in (
             "CREATE TYPE task_phase AS ENUM ('queued','done')",
             "CREATE DOMAIN task_label AS text DEFAULT 'queued' NOT NULL",
-            "CREATE FUNCTION type_catalog_jsonb_text(jsonb) RETURNS text "
-            "LANGUAGE sql AS $$SELECT coalesce($1->>'kind','unlabeled')$$",
-            "CREATE CAST (jsonb AS text) WITH FUNCTION type_catalog_jsonb_text(jsonb) "
-            "AS ASSIGNMENT",
+            (
+                "CREATE FUNCTION type_catalog_jsonb_text(jsonb) RETURNS text "
+                "LANGUAGE sql AS $$SELECT coalesce($1->>'kind','unlabeled')$$"
+            ),
+            create_cast,
         ):
             token = ddl(writer, statement)
             receipts[token] = created_identity(writer, token)
@@ -452,6 +457,14 @@ def test_distributed_sql_type_catalog_survives_cold_majority(
             cluster.data_api_urls[1], """SELECT ('{"kind":"custom"}'::jsonb)::text"""
         )
         assert json.loads(result["rows"][0][0]) == {"kind": "custom"}, result
+        # Resolve old receipts after changing a type and reusing the exact
+        # cast name. The current definition cannot identify the command that
+        # returned a particular recovery token.
+        fresh = ddl(origin, create_cast)
+        recreated = created_identity(cluster.data_api_urls[1], fresh)
+        assert fresh not in receipts and recreated not in receipts.values()
+        for saved, original_receipt in receipts.items():
+            assert created_identity(cluster.data_api_urls[1], saved) == original_receipt
         assert cluster.metadata_procs[0].poll() is not None
 
 
@@ -482,8 +495,10 @@ def test_distributed_sql_type_cascade_preserves_rows_and_identity_sequence(
         for name, definition in (
             (
                 "retirement_parent",
-                "id BIGINT PRIMARY KEY, phase retirement_phase UNIQUE, "
-                "payload TEXT, seq BIGINT GENERATED ALWAYS AS IDENTITY",
+                (
+                    "id BIGINT PRIMARY KEY, phase retirement_phase UNIQUE, "
+                    "payload TEXT, seq BIGINT GENERATED ALWAYS AS IDENTITY"
+                ),
             ),
             (
                 "retirement_child",
@@ -493,7 +508,9 @@ def test_distributed_sql_type_cascade_preserves_rows_and_identity_sequence(
             created = sql(writer, f"CREATE TABLE {name} ({definition})")
             cluster.table_ids[name] = int(created["ddl_receipt"]["table_id"])
             topology = wait_until(
-                lambda: cluster.fully_replicated_topology(name, shard_count=1),
+                lambda name=name: cluster.fully_replicated_topology(
+                    name, shard_count=1
+                ),
                 timeout_s=90,
             )
             assert topology, cluster.debug_logs()
@@ -909,7 +926,7 @@ def test_distributed_sql_native_indexes_survive_cold_majority(
         for name in (text_index, gin_index):
             ddl(reader, f"DROP INDEX {name}")
 
-            def removed():
+            def removed(name=name):
                 response = session.get(
                     f"{observer}{table_path}/indexes/{name}", timeout=5
                 )
@@ -1414,7 +1431,7 @@ def test_distributed_sql_rewrite_donor_requires_current_work_and_quorum(
             "engine": "quepaxa",
         }
 
-        def admit(index, placement, token, *, authenticate=True):
+        def admit(index, placement, token, *, authenticate=True, sync_level="write"):
             headers = internal_service_headers() if authenticate else {}
             headers["X-Antfly-Online-Merge-Remaining-Ms"] = "5000"
             return session.post(
@@ -1429,6 +1446,7 @@ def test_distributed_sql_rewrite_donor_requires_current_work_and_quorum(
                     },
                     "batch_json": json.dumps(
                         {
+                            "sync_level": sync_level,
                             "_merge_checkpoint": {"kind": "online_source_v4"},
                             "_online_source": {"admit": {"scope": bound}},
                         }
@@ -1462,6 +1480,9 @@ def test_distributed_sql_rewrite_donor_requires_current_work_and_quorum(
             timeout=8,
         )
         assert denied.status_code == 403, denied.text
+        # Proposal acceptance alone cannot authorize a donor mutation.
+        proposal = admit(owner_index, placement, token, sync_level="propose")
+        assert proposal.status_code == 400, proposal.text
         unplanned = admit(owner_index, placement, token)
         assert unplanned.status_code in (409, 503, 504), unplanned.text
 
@@ -1921,7 +1942,8 @@ def test_distributed_memory_worker_recovers_on_cold_data_majority(
         assert configured, cluster.debug_logs()
         for voter in survivors:
             progressed = wait_until(
-                lambda: advanced(voter, configured["revision"]), timeout_s=45
+                lambda voter=voter: advanced(voter, configured["revision"]),
+                timeout_s=45,
             )
             assert progressed, cluster.debug_logs()
             assert progressed["table_id"] == warmed["table_id"]
@@ -2855,7 +2877,7 @@ def test_distributed_sql_scope_retirement(three_by_three_backup_cluster):
         for table in (retired_table, preserved_table):
             post(table, {"num_shards": 1})
 
-            def seed():
+            def seed(table=table):
                 response = session.post(
                     writer + table + "/batch",
                     json={"inserts": {row_key: document}, "sync_level": "write"},
@@ -2903,7 +2925,9 @@ def test_distributed_sql_scope_retirement(three_by_three_backup_cluster):
         for base in survivors:
             for token in (schema_receipt, database_receipt):
                 assert wait_until(
-                    lambda: retired(token, (base,)), timeout_s=30, interval_s=0.25
+                    lambda token=token, base=base: retired(token, (base,)),
+                    timeout_s=30,
+                    interval_s=0.25,
                 ), cluster.debug_logs()
 
             fresh = session.get(base + db_path, timeout=5)
@@ -2999,7 +3023,8 @@ def test_catalog_restore_to_qualified_destination(backup_api, long_names):
     _assert_table_restore(backup_api, long_names=long_names)
 
 
-@both_replication_backends
+# Backup freezes require every voter to support protected snapshots.
+@_replication_backends(enroll_store_roots=True)
 @pytest.mark.parametrize("scoped", [False, True])
 def test_distributed_table_restore_preserves_destination_identity(
     three_by_three_backup_cluster, replicated_api, scoped
@@ -3451,6 +3476,7 @@ def test_catalog_cluster_backup_retains_scope_and_literal_names(backup_api):
                 "--wait",
             ],
             capture_output=True,
+            check=False,
             text=True,
             timeout=120,
         )
@@ -3804,7 +3830,7 @@ def _assert_constraint_drop_rejection(api, scoped, *, cluster=None):
         if cluster is None:
             identities[name] = created["table_id"]
             assert wait_until(
-                lambda: (
+                lambda path=path: (
                     api.get(path + "/constraints/status").get("state") == "enforced"
                 ),
                 timeout_s=30,

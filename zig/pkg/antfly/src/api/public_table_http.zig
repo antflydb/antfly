@@ -1161,6 +1161,26 @@ test "query dependency errors expose a stable JSON retry contract" {
     try std.testing.expect(parsed.value.retryable);
 }
 
+/// Only for reads known to precede *every* mutation attempt. This code
+/// authorizes replay, including by callers without an idempotency key.
+pub fn precommitReadUnavailable(alloc: std.mem.Allocator, comptime read: enum { routing, integrity }) !OwnedResponse {
+    const message = switch (read) {
+        .routing => "Table routing is unavailable. No mutation was admitted.",
+        .integrity => "a required integrity read is unavailable; no mutation was admitted",
+    };
+    return .{
+        .status = 503,
+        .body = try std.json.Stringify.valueAlloc(alloc, .{
+            .code = "transaction_precommit_read_unavailable",
+            .message = message,
+            .retryable = true,
+            .retry_after_ms = @as(u32, 1000),
+        }, .{}),
+        .json = true,
+        .retry_after_seconds = 1,
+    };
+}
+
 pub fn storageReadTemporarilyUnavailableOwnedResponse(alloc: std.mem.Allocator) !OwnedResponse {
     return queryTemporarilyUnavailableOwnedResponse(alloc, .storage_read_temporarily_unavailable);
 }
@@ -2021,12 +2041,7 @@ fn executeOwnedTableBatch(alloc: std.mem.Allocator, table_name: []const u8, batc
         },
         error.Unavailable => return .{ .status = 503, .body = try alloc.dupe(u8, "maintenance routes unavailable on query-only runtime") },
         error.WriteUnavailable => return .{ .status = 503, .body = try alloc.dupe(u8, "write unavailable") },
-        error.WritePrecommitReadUnavailable => return .{
-            .status = 503,
-            .body = try alloc.dupe(u8, "{\"code\":\"transaction_precommit_read_unavailable\",\"message\":\"a required integrity read is unavailable; no mutation was admitted\",\"retryable\":true,\"retry_after_ms\":1000}"),
-            .json = true,
-            .retry_after_seconds = 1,
-        },
+        error.WritePrecommitReadUnavailable => return precommitReadUnavailable(alloc, .integrity),
         error.ConstraintActivationUnavailable => return .{
             .status = 503,
             .body = try alloc.dupe(u8, "{\"code\":\"constraint_activation_pending\",\"message\":\"constraint activation is not ready; no mutation was admitted\",\"retryable\":true,\"retry_after_ms\":1000}"),

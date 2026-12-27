@@ -50,6 +50,24 @@ fn respond(x: docs.Access, id: S, rows: usize, status: S) !docs.Response {
     return .{ .body = try std.json.Stringify.valueAlloc(x.a, .{ .id = id, .rows_affected = rows, .status = status }, .{}) };
 }
 
+const ReceiptProbe = struct {
+    access: docs.Access,
+    control: S,
+    key: S,
+
+    pub fn read(self: ReceiptProbe) !?Receipt {
+        const prior = (try docs.Stream.read(self.access, self.control, self.key)) orelse return null;
+        return try std.json.parseFromSliceLeaky(Receipt, self.access.a, prior.json, .{});
+    }
+
+    pub fn pause(self: ReceiptProbe, delay_ms: u32) !void {
+        const remaining = try self.access.context.remainingTimeoutMs();
+        if (delay_ms >= (remaining orelse std.math.maxInt(u32))) return error.DeadlineExceeded;
+        const io = self.access.server.sharedApiIo() orelse return error.ReadUnavailable;
+        try io.sleep(.fromMilliseconds(delay_ms), .awake);
+    }
+};
+
 pub fn execute(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter, anchor: S, body: S) !docs.Response {
     try authorize(x, anchor);
     const a = x.a;
@@ -118,8 +136,8 @@ pub fn execute(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
     Hash.hash(x.grant.grant_key, &principal, .{});
     const receipt_key = try std.fmt.allocPrint(a, "tr1/{x}/{s}", .{ &principal, input.id });
     const control = try grants.controlTable(a, x.server, x.context, x.server.tenantProfile().?.grants_table_id orelse return error.Forbidden);
-    if (try docs.Stream.read(parts.values()[0].x, control, receipt_key)) |prior| {
-        const saved = try std.json.parseFromSliceLeaky(Receipt, a, prior.json, .{});
+    const probe = ReceiptProbe{ .access = parts.values()[0].x, .control = control, .key = receipt_key };
+    if (try probe.read()) |saved| {
         try saved.validate(receipt);
         return respond(x, input.id, saved.rows, "recorded");
     }
@@ -160,20 +178,16 @@ pub fn execute(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
     try x.grant.recheck(try grants.capture(a, x.server, caller, x.context));
     try x.context.ensureActive();
     const writer = x.server.table_writes orelse return error.ReadUnavailable;
-    const result = (writer.commitTransactionWithCancellation(a, requests, .write, x.context.cancellation) catch |err| switch (err) {
-        error.CommitDecisionUnknown, error.AbortDecisionNotDurable, error.RaftBatchWriteOutcomeUnknown, error.SqlMutationOutcomeUnknown, error.UnexpectedHttpStatus => null,
-        else => return err,
-    }) orelse {
-        // A lost decision reply can leave the receipt already visible. It
-        // belongs to the same atomic transaction as all rows and log fragments.
-        // Absence or a failed probe proves neither commit nor abort.
-        const prior = (docs.Stream.read(parts.values()[0].x, control, receipt_key) catch return error.SqlMutationOutcomeUnknown) orelse return error.SqlMutationOutcomeUnknown;
-        const saved = std.json.parseFromSliceLeaky(Receipt, a, prior.json, .{}) catch return error.SqlMutationOutcomeUnknown;
-        try saved.validate(receipt);
-        return respond(x, input.id, saved.rows, "recorded");
+    const result = writer.commitTransactionWithCancellation(a, requests, .write, x.context.cancellation) catch |err| {
+        const failure = switch (err) {
+            error.CommitDecisionUnknown, error.AbortDecisionNotDurable, error.RaftBatchWriteOutcomeUnknown, error.SqlMutationOutcomeUnknown, error.UnexpectedHttpStatus => error.SqlMutationOutcomeUnknown,
+            error.VersionConflict, error.UniqueConstraintViolation, error.IntentConflict => err,
+            else => return err,
+        };
+        return respond(x, input.id, try receipt.reconcile(probe, failure), "recorded");
     };
-    const commit = switch (result) {
-        .conflict => return error.VersionConflict,
+    const commit = switch (result orelse return respond(x, input.id, try receipt.reconcile(probe, error.SqlMutationOutcomeUnknown), "recorded")) {
+        .conflict => return respond(x, input.id, try receipt.reconcile(probe, error.VersionConflict), "recorded"),
         .committed => |c| c,
     };
     return respond(x, input.id, plans.len, if (commit.visibility_repair_required) "committed_repair_required" else if (commit.propagation_pending or commit.visibility_pending) "committed_pending" else "committed");

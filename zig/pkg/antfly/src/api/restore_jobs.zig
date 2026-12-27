@@ -14,6 +14,15 @@
 // limitations under the License.
 
 const std = @import("std");
+const WorkToken = @import("antfly_local_sources").api_operation.GroupWorkToken;
+
+/// Captured before planning. A request cannot use a subsequently prepared
+/// queue, even when the same node and generation become active again.
+pub const Control = struct {
+    owner: ?WorkToken = null,
+    submitted: ?*bool = null,
+};
+
 const docstore_mod = @import("antfly_local_sources").storage_docstore;
 const backend_erased = @import("antfly_local_sources").storage_backend_erased;
 const mem_backend = @import("antfly_local_sources").storage_mem_backend;
@@ -276,7 +285,17 @@ pub const ExecutionGuard = struct {
     is_current: *const fn (*anyopaque, u64) bool,
     /// Backends with destination-side ownership fencing capture the token for
     /// the scheduled generation before admitting side effects.
-    capture: ?*const fn (*anyopaque, u64) anyerror!@import("antfly_local_sources").api_operation.GroupWorkToken = null,
+    capture: ?@FieldType(Methods, "capture") = null,
+    boundary_dispatch: Boundary.Dispatch = Boundary.local_dispatch,
+
+    const Token = @import("antfly_local_sources").api_operation.GroupWorkToken;
+    const Methods = struct { capture: *const fn (*anyopaque, u64) anyerror!Token };
+    const Boundary = @import("antfly_local_sources").runtime_callback_abi.Boundary(Methods);
+
+    pub fn acquire(self: ExecutionGuard, generation: u64) !?Token {
+        const capture_fn = self.capture orelse return null;
+        return try Boundary.call("capture", self.boundary_dispatch, capture_fn, .{ self.ptr, generation });
+    }
 };
 
 pub const ReplicatedPersistence = extern struct {
@@ -668,6 +687,7 @@ pub const Store = struct {
     /// Captured metadata leadership term used for every replicated mutation.
     /// The persistence adapter atomically compares this term at Raft admission.
     replicated_leadership_term: u64 = 0,
+    replicated_owner: ?WorkToken = null,
     retained_bytes: usize = 0,
     // Maximum record sizes that an uncertain persistence operation may still
     // install. Only the excess over cached bytes is charged a second time.
@@ -937,10 +957,25 @@ pub const Store = struct {
     /// attempts from the old leader are fenced by incrementing their attempt on
     /// the next begin and returned to the durable FIFO.
     pub fn prepareReplicatedLeadership(self: *Store, alloc: std.mem.Allocator, leadership_term: u64) !void {
+        return self.prepareReplicatedAssignment(alloc, leadership_term, null);
+    }
+
+    fn requireOwnerLocked(self: *Store, expected: ?WorkToken) !void {
+        const owner = expected orelse return;
+        if (self.replicated_leadership_term != owner.generation or
+            !std.meta.eql(owner, self.replicated_owner orelse return error.NotLeader))
+            return error.NotLeader;
+    }
+
+    pub fn prepareReplicatedAssignment(self: *Store, alloc: std.mem.Allocator, leadership_term: u64, owner: ?WorkToken) !void {
         self.lock();
         defer self.mutex.unlock();
         const persistence = self.replicated orelse return;
+        self.replicated_owner = null;
         if (leadership_term == 0) return error.NotLeader;
+        if (owner) |assignment| if (assignment.generation != leadership_term) return error.NotLeader;
+        self.replicated_owner = owner;
+        errdefer self.replicated_owner = null;
         self.replicated_leadership_term = leadership_term;
         self.clearInMemoryLocked();
         const rows = try persistence.load(self.alloc);
@@ -1167,6 +1202,10 @@ pub const Store = struct {
         return self.startRecoverableObserved(alloc, request, allow_new, null);
     }
     pub fn startRecoverableObserved(self: *Store, alloc: std.mem.Allocator, request: StartRequest, allow_new: bool, submitted: ?*bool) !Admission {
+        return self.startControlled(alloc, request, allow_new, .{ .submitted = submitted });
+    }
+
+    pub fn startControlled(self: *Store, alloc: std.mem.Allocator, request: StartRequest, allow_new: bool, control: Control) !Admission {
         var req = request;
         var generated_key_buf: [37]u8 = undefined;
         if (req.idempotency_key == null) {
@@ -1187,7 +1226,7 @@ pub const Store = struct {
         }
         if (req.cluster_binding) |binding| {
             // Idempotent replay and reauthorization do not prepare source data.
-            const existing: ?Admission = self.startObservedPrepared(alloc, req, false, submitted, null, null) catch |err| switch (err) {
+            const existing: ?Admission = self.startObservedPrepared(alloc, req, false, control, null, null) catch |err| switch (err) {
                 error.RestoreNewAdmissionGuarded => null,
                 else => return err,
             };
@@ -1199,10 +1238,10 @@ pub const Store = struct {
             if (comptime @import("builtin").is_test) if (self.preparation_hook) |hook| try hook(self);
             const prepared = try immutable_inputs.prepare(alloc, binding, if (self.replicated != null) @import("../metadata/topology_protocol.zig").max_transition_command_bytes else null);
             defer prepared.deinit(alloc);
-            const admission = try self.startObservedPrepared(alloc, req, true, submitted, &prepared, &permit);
+            const admission = try self.startObservedPrepared(alloc, req, true, control, &prepared, &permit);
             return self.expandAdmission(alloc, admission, &prepared);
         }
-        return self.startObservedPrepared(alloc, req, allow_new, submitted, null, null);
+        return self.startObservedPrepared(alloc, req, allow_new, control, null, null);
     }
 
     const PreparationPermit = struct {
@@ -1251,7 +1290,7 @@ pub const Store = struct {
         };
     }
 
-    fn startObservedPrepared(self: *Store, alloc: std.mem.Allocator, req: StartRequest, allow_new: bool, submitted: ?*bool, prepared: ?*const immutable_inputs.Prepared, permit: ?*PreparationPermit) !Admission {
+    fn startObservedPrepared(self: *Store, alloc: std.mem.Allocator, req: StartRequest, allow_new: bool, control: Control, prepared: ?*const immutable_inputs.Prepared, permit: ?*PreparationPermit) !Admission {
         try validateStartRequest(alloc, req);
         _ = self.io orelse return error.AsyncRestoreUnavailable;
         const fingerprint = try requestFingerprintAlloc(alloc, req);
@@ -1268,6 +1307,8 @@ pub const Store = struct {
 
         self.lock();
         defer self.mutex.unlock();
+        try self.requireOwnerLocked(control.owner);
+        const submitted = control.submitted;
         if (permit) |value| value.consumeLocked();
         const now_for_prune = nowMillis();
         if (req.source_kind.compoundStaging() and self.replicated == null) return error.AsyncRestoreUnavailable;
@@ -1432,6 +1473,7 @@ pub const Store = struct {
             defer alloc.free(proposal);
             const key = try jobKey(alloc, job_id);
             defer alloc.free(key);
+            const prior_uncertain = self.unconfirmed_sizes.contains(job_id);
             try self.reservePersistenceLocked(job_id, footprint);
             var retired_expired = false;
             while (true) {
@@ -1446,10 +1488,19 @@ pub const Store = struct {
                     error.MetadataTopologyCommandTooLarge,
                     error.RestoreJobRecordTooLarge,
                     error.NativeRestoreManifestRequired,
+                    error.NotLeader,
+                    error.MetadataMutationNotApplied,
                     => {
-                        self.releaseReservationLocked(job_id);
+                        // Only pre-admission failures or a proven losing
+                        // slot can release the new candidate. A previous
+                        // unknown submission still owns its reservation.
+                        if (!prior_uncertain) self.releaseReservationLocked(job_id);
                         if (submitted) |observed| observed.* = false;
-                        return if (err == error.MetadataTopologyCommandTooLarge) error.RestoreJobRecordTooLarge else err;
+                        return switch (err) {
+                            error.MetadataTopologyCommandTooLarge => error.RestoreJobRecordTooLarge,
+                            error.MetadataMutationNotApplied => error.RestoreJobPersistenceUnavailable,
+                            else => err,
+                        };
                     },
                     else => return .{ .unknown = encoded },
                 };
@@ -1711,8 +1762,12 @@ pub const Store = struct {
     }
 
     pub fn load(self: *Store, alloc: std.mem.Allocator, job_id: u64) !?[]u8 {
+        return self.loadAssigned(alloc, job_id, null);
+    }
+
+    pub fn loadAssigned(self: *Store, alloc: std.mem.Allocator, job_id: u64, owner: ?WorkToken) !?[]u8 {
         try self.refreshReplicatedJob(alloc, job_id, true);
-        return try self.loadCached(alloc, job_id);
+        return self.loadCachedAssigned(alloc, job_id, owner);
     }
 
     /// Recover a lost admission response before consulting source eligibility:
@@ -1760,19 +1815,43 @@ pub const Store = struct {
         return encoded;
     }
 
-    /// Public status and authorization need only the compact mutable record.
-    pub fn loadRecord(self: *Store, alloc: std.mem.Allocator, job_id: u64) !?[]u8 {
+    /// A compact snapshot can be authorized outside the job lock. The
+    /// subsequent write must match both the observed job and the owner.
+    pub const Observation = struct {
+        job_id: u64,
+        record: []u8,
+        revision: RefreshObservation,
+        generation: u64,
+    };
+
+    pub fn observeRecord(self: *Store, alloc: std.mem.Allocator, job_id: u64) !?Observation {
         try self.refreshReplicatedJob(alloc, job_id, false);
         self.lock();
         defer self.mutex.unlock();
-        return if (self.jobs.get(job_id)) |encoded| try alloc.dupe(u8, encoded) else null;
+        const encoded = self.jobs.get(job_id) orelse return null;
+        return .{
+            .job_id = job_id,
+            .record = try alloc.dupe(u8, encoded),
+            .revision = self.observeRefreshLocked(job_id),
+            .generation = self.replicated_leadership_term,
+        };
+    }
+
+    pub fn loadRecord(self: *Store, alloc: std.mem.Allocator, job_id: u64) !?[]u8 {
+        const observed = (try self.observeRecord(alloc, job_id)) orelse return null;
+        return observed.record;
     }
 
     pub fn loadCached(self: *Store, alloc: std.mem.Allocator, job_id: u64) !?[]u8 {
+        return self.loadCachedAssigned(alloc, job_id, null);
+    }
+
+    fn loadCachedAssigned(self: *Store, alloc: std.mem.Allocator, job_id: u64, owner: ?WorkToken) !?[]u8 {
         const Snapshot = struct { record: []u8, inputs: ?[]u8 };
         const snapshot: Snapshot = capture: {
             self.lock();
             defer self.mutex.unlock();
+            try self.requireOwnerLocked(owner);
             const encoded = self.jobs.get(job_id) orelse return null;
             const record = try alloc.dupe(u8, encoded);
             errdefer alloc.free(record);
@@ -2381,13 +2460,34 @@ pub const Store = struct {
     }
 
     pub fn cancel(self: *Store, alloc: std.mem.Allocator, job_id: u64) !?[]u8 {
+        return self.cancelControlled(alloc, job_id, .{});
+    }
+
+    pub fn cancelControlled(self: *Store, alloc: std.mem.Allocator, job_id: u64, control: Control) !?[]u8 {
         try self.refreshReplicatedJob(alloc, job_id, false);
         self.lock();
         defer self.mutex.unlock();
+        try self.requireOwnerLocked(control.owner);
         const current = self.jobs.get(job_id) orelse return null;
+        if (control.submitted) |submitted| submitted.* = true;
+        return try self.cancelLocked(alloc, current);
+    }
+
+    pub fn cancelObserved(self: *Store, alloc: std.mem.Allocator, observed: Observation) ![]u8 {
+        self.lock();
+        defer self.mutex.unlock();
+        if (self.replicated_leadership_term != observed.generation or
+            !self.refreshObservationMatchesLocked(observed.job_id, observed.revision))
+            return error.RestoreJobObservationChanged;
+        const current = self.jobs.get(observed.job_id) orelse return error.RestoreJobObservationChanged;
+        if (!std.mem.eql(u8, current, observed.record)) return error.RestoreJobObservationChanged;
+        return self.cancelLocked(alloc, current);
+    }
+
+    fn cancelLocked(self: *Store, alloc: std.mem.Allocator, current: []const u8) ![]u8 {
         var parsed = try std.json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
-        if (isTerminal(parsed.value.phase)) return try alloc.dupe(u8, current);
+        if (isTerminal(parsed.value.phase) or parsed.value.cancel_requested) return try alloc.dupe(u8, current);
         return try self.updateLocked(alloc, parsed.value, .{
             .phase = if (parsed.value.phase == .running or stagingNeedsExecution(parsed.value)) parsed.value.phase else .cancelled,
             .cancel_requested = true,
@@ -3904,6 +4004,7 @@ const TestReplicatedPersistence = struct {
     fail_put_private: bool = false,
     put_error: ?anyerror = null,
     timeout_after_create: bool = false,
+    reject_create: ?anyerror = null,
     timeout_after_new_create: bool = false,
     fail_delete: bool = false,
     timeout_after_delete: bool = false,
@@ -4014,6 +4115,7 @@ const TestReplicatedPersistence = struct {
 
     fn create(ptr: *anyopaque, alloc: std.mem.Allocator, key: []const u8, value: []const u8, leadership_term: u64) ![]u8 {
         const self: *TestReplicatedPersistence = @ptrCast(@alignCast(ptr));
+        if (self.reject_create) |err| return err;
         if (!self.rows.contains(key)) {
             try put(ptr, key, value, leadership_term);
             if (self.timeout_after_new_create) return error.MetadataMutationOutcomeUnknown;
@@ -6065,6 +6167,14 @@ test "restore admission recovers generated identity with explicit submission evi
     try std.testing.expect(!submitted);
     try std.testing.expectEqual(@as(usize, 0), persistence.rows.count());
     req.location = "file:///backups";
+    for ([_]anyerror{ error.NotLeader, error.MetadataMutationNotApplied }) |err| {
+        persistence.reject_create = err;
+        try std.testing.expectError(if (err == error.NotLeader) error.NotLeader else error.RestoreJobPersistenceUnavailable, store.startRecoverableObserved(a, req, true, &submitted));
+        try std.testing.expect(!submitted);
+        try std.testing.expectEqual(@as(usize, 0), store.unconfirmed_new_jobs);
+        try std.testing.expectEqual(@as(usize, 0), persistence.rows.count());
+    }
+    persistence.reject_create = null;
     persistence.timeout_after_create = true;
     const uncertain = try store.startRecoverableObserved(a, req, true, &submitted);
     defer a.free(uncertain.unknown);
@@ -6325,4 +6435,47 @@ test "SQL prepared transaction catalog owner acknowledgements bind the exact res
     const canceled = try std.json.Stringify.valueAlloc(a, proof, .{});
     defer a.free(canceled);
     try std.testing.expect(try catalogOwnerAcks(a, canceled, staging_id, transaction, operation, .canceled));
+}
+
+test "restore admission fences queued controls after ownership returns to the same node" {
+    const a = std.testing.allocator;
+    inline for (.{ .raft, .quepaxa }) |engine| {
+        var persistence = TestReplicatedPersistence.init(a);
+        defer persistence.deinit();
+        var store = Store.initWithIo(a, std.testing.io);
+        defer store.deinit();
+        try store.attachReplicated(persistence.persistence());
+        var owner: WorkToken = .{ .engine = engine, .group = 17, .node = 1, .generation = 7, .incarnation = @splat(1) };
+        try store.prepareReplicatedAssignment(a, 7, owner);
+        const req: StartRequest = .{ .scope = .table, .table_name = "docs", .backup_id = "daily", .location = "file:///backups", .connection = "backups", .idempotency_namespace = "handoff", .idempotency_key = "once" };
+        const id = try jobIdForIdempotency(a, req.idempotency_namespace, req.idempotency_key.?);
+        var submitted = false;
+        const paused: Control = .{ .owner = owner, .submitted = &submitted };
+        owner.node = 2;
+        owner.generation = 8;
+        try store.prepareReplicatedAssignment(a, 8, owner);
+        owner.node = 1;
+        owner.generation = 9;
+        try store.prepareReplicatedAssignment(a, 9, owner);
+        try std.testing.expectError(error.NotLeader, store.startControlled(a, req, true, paused));
+        // A restored replica can reuse the generation under a new incarnation.
+        owner.generation = 7;
+        owner.incarnation = @splat(2);
+        try store.prepareReplicatedAssignment(a, 7, owner);
+        try std.testing.expectError(error.NotLeader, store.startControlled(a, req, true, paused));
+        try std.testing.expect(!submitted);
+        try std.testing.expectEqual(0, persistence.rows.count());
+        const bytes = try store.start(a, req);
+        defer a.free(bytes);
+        try std.testing.expectError(error.NotLeader, store.loadAssigned(a, id, paused.owner));
+        try std.testing.expectError(error.NotLeader, store.cancelControlled(a, id, paused));
+        try std.testing.expect(!submitted);
+        const record = (try store.loadAssigned(a, id, owner)).?;
+        defer a.free(record);
+        try std.testing.expectEqualStrings(bytes, record);
+        const cancelled = (try store.cancelControlled(a, id, .{ .owner = owner, .submitted = &submitted })).?;
+        defer a.free(cancelled);
+        try std.testing.expect(submitted);
+        try std.testing.expect(!std.mem.eql(u8, cancelled, bytes));
+    }
 }

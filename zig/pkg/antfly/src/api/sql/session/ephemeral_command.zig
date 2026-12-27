@@ -28,7 +28,7 @@ pub fn needed(root: *const execution.Adapter, statement: local.sql_ast.Statement
 
 pub fn eligible(root: *const execution.Adapter) bool {
     return root.connection_id == null and root.session_id == null and root.active_transaction == null and root.context.sql_command_fence == null and
-        root.server.source.vtable.supports_sql_command_ownership;
+        root.server.source.supports(.sql_command_ownership);
 }
 
 pub fn execute(root: *execution.Adapter, a: std.mem.Allocator, compiled: *const local.sql_compiler.Compiled, parameters: []const std.json.Value, limits: local.sql_runtime.Limits, backend: ?local.sql_catalog.Backend) anyerror!local.sql_runtime.Result {

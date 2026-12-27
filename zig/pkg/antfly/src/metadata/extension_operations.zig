@@ -19,64 +19,91 @@ const std = @import("std");
 const operation = @import("antfly_local_sources").api_operation;
 const extension_domain = @import("../extensions/mod.zig");
 
-pub const Source = struct {
-    ptr: *anyopaque,
-    vtable: *const VTable,
+const lifecycle = @import("../extensions/lifecycle.zig");
+const Allocator = std.mem.Allocator;
+const Context = operation.RequestContext;
+const Installed = extension_domain.InstalledExtension;
 
-    pub const VTable = struct {
-        install: *const fn (*anyopaque, std.mem.Allocator, []const u8, extension_domain.InstallExtensionRequest) anyerror!extension_domain.InstalledExtension,
-        update: *const fn (*anyopaque, std.mem.Allocator, []const u8, extension_domain.UpdateExtensionRequest) anyerror!extension_domain.InstalledExtension,
-        drop: *const fn (*anyopaque, std.mem.Allocator, []const u8, extension_domain.DropExtensionRequest) anyerror!void,
-        enable: *const fn (*anyopaque, std.mem.Allocator, []const u8) anyerror!extension_domain.InstalledExtension,
-        disable: *const fn (*anyopaque, std.mem.Allocator, []const u8) anyerror!extension_domain.InstalledExtension,
-        configure: *const fn (*anyopaque, std.mem.Allocator, []const u8, extension_domain.ConfigureExtensionRequest) anyerror!extension_domain.InstalledExtension,
-        restore: *const fn (*anyopaque, std.mem.Allocator, []const extension_domain.InstalledExtension, []const extension_domain.ExtensionMember, []const extension_domain.ExtensionDependency) anyerror!void,
-    };
-};
-
-pub const Operations = struct {
-    source: Source,
-
-    pub fn install(self: Operations, alloc: std.mem.Allocator, ctx: operation.RequestContext, name: []const u8, request: extension_domain.InstallExtensionRequest) !extension_domain.InstalledExtension {
-        try ctx.ensureActive();
-        return self.source.vtable.install(self.source.ptr, alloc, name, request);
-    }
-
-    pub fn update(self: Operations, alloc: std.mem.Allocator, ctx: operation.RequestContext, name: []const u8, request: extension_domain.UpdateExtensionRequest) !extension_domain.InstalledExtension {
-        try ctx.ensureActive();
-        return self.source.vtable.update(self.source.ptr, alloc, name, request);
-    }
-
-    pub fn drop(self: Operations, alloc: std.mem.Allocator, ctx: operation.RequestContext, name: []const u8, request: extension_domain.DropExtensionRequest) !void {
-        try ctx.ensureActive();
-        try self.source.vtable.drop(self.source.ptr, alloc, name, request);
-    }
-
-    pub fn enable(self: Operations, alloc: std.mem.Allocator, ctx: operation.RequestContext, name: []const u8) !extension_domain.InstalledExtension {
-        try ctx.ensureActive();
-        return self.source.vtable.enable(self.source.ptr, alloc, name);
-    }
-
-    pub fn disable(self: Operations, alloc: std.mem.Allocator, ctx: operation.RequestContext, name: []const u8) !extension_domain.InstalledExtension {
-        try ctx.ensureActive();
-        return self.source.vtable.disable(self.source.ptr, alloc, name);
-    }
-
-    pub fn configure(self: Operations, alloc: std.mem.Allocator, ctx: operation.RequestContext, name: []const u8, request: extension_domain.ConfigureExtensionRequest) !extension_domain.InstalledExtension {
-        try ctx.ensureActive();
-        return self.source.vtable.configure(self.source.ptr, alloc, name, request);
-    }
-
-    pub fn restore(
-        self: Operations,
-        alloc: std.mem.Allocator,
-        ctx: operation.RequestContext,
-        installed: []const extension_domain.InstalledExtension,
+/// One entry point for a complete lifecycle attempt. A backend that loses
+/// its conditional proposal must repeat the plan against a fresh snapshot.
+pub const Mutation = union(enum) {
+    install: struct { name: []const u8, request: extension_domain.InstallExtensionRequest },
+    update: struct { name: []const u8, request: extension_domain.UpdateExtensionRequest },
+    drop: struct { name: []const u8, request: extension_domain.DropExtensionRequest },
+    enable: []const u8,
+    disable: []const u8,
+    configure: struct { name: []const u8, request: extension_domain.ConfigureExtensionRequest },
+    restore: struct {
+        installed: []const Installed,
         members: []const extension_domain.ExtensionMember,
         dependencies: []const extension_domain.ExtensionDependency,
-    ) !void {
+    },
+};
+
+pub fn apply(session: anytype, a: Allocator, mutation: Mutation) !?Installed {
+    switch (mutation) {
+        .install => |op| return try lifecycle.installOnService(session, a, op.name, op.request),
+        .update => |op| return try lifecycle.updateOnService(session, a, op.name, op.request),
+        .drop => |op| try lifecycle.dropOnService(session, a, op.name, op.request),
+        .enable => |name| return try lifecycle.enableOnService(session, a, name),
+        .disable => |name| return try lifecycle.disableOnService(session, a, name),
+        .configure => |op| return try lifecycle.configureOnService(session, a, op.name, op.request),
+        .restore => |op| try lifecycle.restoreOnService(session, op.installed, op.members, op.dependencies),
+    }
+    return null;
+}
+
+pub const Submit = *const fn (*anyopaque, Allocator, Context, Mutation) anyerror!?Installed;
+
+pub fn forService(comptime Service: type) Submit {
+    return struct {
+        fn submit(ptr: *anyopaque, a: Allocator, ctx: Context, mutation: Mutation) !?Installed {
+            try ctx.ensureActive();
+            return @import("catalog_session.zig").PublicCall(Service).invoke(ptr, ctx, apply, .{ a, mutation });
+        }
+    }.submit;
+}
+
+pub const Operations = struct {
+    ptr: *anyopaque,
+    submit: ?Submit,
+
+    fn execute(self: Operations, a: Allocator, ctx: Context, mutation: Mutation) !?Installed {
         try ctx.ensureActive();
-        try self.source.vtable.restore(self.source.ptr, alloc, installed, members, dependencies);
+        const call = self.submit orelse return error.UnsupportedOperation;
+        return call(self.ptr, a, ctx, mutation);
+    }
+
+    fn installedResult(self: Operations, a: Allocator, ctx: Context, mutation: Mutation) !Installed {
+        return (try self.execute(a, ctx, mutation)) orelse error.MetadataMutationOutcomeUnknown;
+    }
+
+    pub fn install(self: Operations, a: Allocator, ctx: Context, name: []const u8, request: extension_domain.InstallExtensionRequest) !Installed {
+        return self.installedResult(a, ctx, .{ .install = .{ .name = name, .request = request } });
+    }
+
+    pub fn update(self: Operations, a: Allocator, ctx: Context, name: []const u8, request: extension_domain.UpdateExtensionRequest) !Installed {
+        return self.installedResult(a, ctx, .{ .update = .{ .name = name, .request = request } });
+    }
+
+    pub fn drop(self: Operations, a: Allocator, ctx: Context, name: []const u8, request: extension_domain.DropExtensionRequest) !void {
+        _ = try self.execute(a, ctx, .{ .drop = .{ .name = name, .request = request } });
+    }
+
+    pub fn enable(self: Operations, a: Allocator, ctx: Context, name: []const u8) !Installed {
+        return self.installedResult(a, ctx, .{ .enable = name });
+    }
+
+    pub fn disable(self: Operations, a: Allocator, ctx: Context, name: []const u8) !Installed {
+        return self.installedResult(a, ctx, .{ .disable = name });
+    }
+
+    pub fn configure(self: Operations, a: Allocator, ctx: Context, name: []const u8, request: extension_domain.ConfigureExtensionRequest) !Installed {
+        return self.installedResult(a, ctx, .{ .configure = .{ .name = name, .request = request } });
+    }
+
+    pub fn restore(self: Operations, a: Allocator, ctx: Context, installed: []const Installed, members: []const extension_domain.ExtensionMember, dependencies: []const extension_domain.ExtensionDependency) !void {
+        _ = try self.execute(a, ctx, .{ .restore = .{ .installed = installed, .members = members, .dependencies = dependencies } });
     }
 };
 
@@ -84,40 +111,20 @@ test "metadata extension operations stop canceled requests before mutation" {
     const FakeSource = struct {
         calls: usize = 0,
 
-        fn unsupportedInstalled(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: extension_domain.InstallExtensionRequest) !extension_domain.InstalledExtension {
-            return error.UnsupportedOperation;
-        }
-        fn unsupportedUpdated(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: extension_domain.UpdateExtensionRequest) !extension_domain.InstalledExtension {
-            return error.UnsupportedOperation;
-        }
-        fn unsupportedDrop(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: extension_domain.DropExtensionRequest) !void {
-            return error.UnsupportedOperation;
-        }
-        fn unsupportedNamed(_: *anyopaque, _: std.mem.Allocator, _: []const u8) !extension_domain.InstalledExtension {
-            return error.UnsupportedOperation;
-        }
-        fn unsupportedConfigure(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: extension_domain.ConfigureExtensionRequest) !extension_domain.InstalledExtension {
-            return error.UnsupportedOperation;
-        }
-        pub fn restore(ptr: *anyopaque, _: std.mem.Allocator, _: []const extension_domain.InstalledExtension, _: []const extension_domain.ExtensionMember, _: []const extension_domain.ExtensionDependency) !void {
+        fn submit(ptr: *anyopaque, _: Allocator, _: Context, _: Mutation) !?Installed {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.calls += 1;
+            return null;
         }
     };
 
     var source = FakeSource{};
-    const operations = Operations{ .source = .{ .ptr = &source, .vtable = &.{
-        .install = FakeSource.unsupportedInstalled,
-        .update = FakeSource.unsupportedUpdated,
-        .drop = FakeSource.unsupportedDrop,
-        .enable = FakeSource.unsupportedNamed,
-        .disable = FakeSource.unsupportedNamed,
-        .configure = FakeSource.unsupportedConfigure,
-        .restore = FakeSource.restore,
-    } } };
+    const operations = Operations{ .ptr = &source, .submit = FakeSource.submit };
     var canceled = std.atomic.Value(bool).init(true);
     try std.testing.expectError(error.Canceled, operations.restore(std.testing.allocator, .{
         .cancellation = operation.CancellationToken.fromAtomic(&canceled),
     }, &.{}, &.{}, &.{}));
     try std.testing.expectEqual(@as(usize, 0), source.calls);
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, operations.enable(std.testing.allocator, .{}, "records"));
+    try std.testing.expectEqual(@as(usize, 1), source.calls);
 }

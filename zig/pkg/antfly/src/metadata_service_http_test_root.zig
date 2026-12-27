@@ -38,6 +38,8 @@ test {
     _ = @import("metadata/quepaxa_catalog.zig");
     _ = @import("metadata/quepaxa_catalog_host.zig");
     _ = @import("system_catalog/operations.zig");
+    _ = @import("system_catalog/journaled_mutation.zig");
+    _ = @import("metadata/catalog_store_root.zig");
     _ = @import("metadata/resolver_authority.zig");
     _ = service;
     _ = @import("system_catalog/server_call.zig");

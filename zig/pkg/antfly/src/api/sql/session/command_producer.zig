@@ -387,6 +387,10 @@ pub fn readTxn(a: A, txn: anytype, id: [32]u8) !?std.json.Parsed(Record) {
         error.NotFound => return null,
         else => return err,
     };
+    return try parseRecord(a, raw, id);
+}
+
+fn parseRecord(a: A, raw: []const u8, id: [32]u8) !std.json.Parsed(Record) {
     if (raw.len > max_bytes) return error.InvalidSqlConnection;
     var parsed = try std.json.parseFromSlice(Record, a, raw, .{ .allocate = .alloc_always });
     errdefer parsed.deinit();
@@ -469,7 +473,12 @@ fn putTxn(a: A, txn: anytype, value: Record) !void {
     } else try txn.put(&key(work_prefix, id), "");
 }
 pub fn load(store: *transactions.DurableSessionStore, a: A, id: [32]u8) !?std.json.Parsed(Record) {
-    return loadMode(store, a, id, false);
+    return loadControlled(store, a, id, .{});
+}
+
+pub fn loadControlled(store: *transactions.DurableSessionStore, a: A, id: [32]u8, context: @import("antfly_local_sources").api_operation.RequestContext) !?std.json.Parsed(Record) {
+    try context.ensureActive();
+    return loadModeControlled(store, a, id, false, context);
 }
 fn readIndexedTxn(a: A, txn: anytype, id: [32]u8) !?std.json.Parsed(Record) {
     var found = try readTxn(a, txn, id);
@@ -521,6 +530,10 @@ fn uncertainConnection(store: *transactions.DurableSessionStore, a: A, id: [32]u
     };
 }
 fn loadMode(store: *transactions.DurableSessionStore, a: A, id: [32]u8, comptime indexed: bool) !?std.json.Parsed(Record) {
+    return loadModeControlled(store, a, id, indexed, .{});
+}
+
+fn loadModeControlled(store: *transactions.DurableSessionStore, a: A, id: [32]u8, comptime indexed: bool, context: @import("antfly_local_sources").api_operation.RequestContext) !?std.json.Parsed(Record) {
     return switch (store.backend) {
         .docstore => |backend| blk: {
             var txn = try backend.beginReadTxn();
@@ -533,6 +546,15 @@ fn loadMode(store: *transactions.DurableSessionStore, a: A, id: [32]u8, comptime
             // caller checks the ticket. No command has been submitted here.
             var attempt: usize = 0;
             while (true) : (attempt += 1) {
+                if (!indexed) if (store.routing_access) |access| {
+                    const result = access.getOwned(a, context, &key(prefix, id)) catch |err| {
+                        if (transactions.DurableSessionStore.retrySessionCompare(err, attempt)) continue;
+                        return err;
+                    };
+                    const raw = result orelse return null;
+                    defer a.free(raw);
+                    return try parseRecord(a, raw, id);
+                };
                 var txn = try backend.beginRead();
                 defer txn.abort();
                 const loaded = if (indexed) readIndexedTxn(a, &txn, id) else readTxn(a, &txn, id);

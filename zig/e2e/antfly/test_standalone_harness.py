@@ -1524,6 +1524,46 @@ def test_root_enrollment_requires_a_retryable_outcome_marker(status, body):
     assert len(writes) == 1
 
 
+def test_root_enrollment_reports_both_phases_without_disclosing_the_proof(monkeypatch):
+    import test_backup_restore as backup
+
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(
+        backup,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: clock.now,
+            sleep=lambda seconds: setattr(clock, "now", clock.now + seconds),
+        ),
+    )
+    calls = []
+
+    def post(url, **kwargs):
+        calls.append(url)
+        if url.endswith("/enroll"):
+            response = requests.Response()
+            response.status_code = 503
+            response.headers["X-Antfly-Raft-Mutation-Outcome"] = "unknown-v1"
+            response._content = b'{"error":"MetadataMutationOutcomeUnknown"}'
+            return response
+        clock.now += kwargs["timeout"]
+        raise requests.ReadTimeout("sensitive details")
+
+    with pytest.raises(AssertionError) as exc:
+        backup._enroll_store_root_once(
+            SimpleNamespace(post=post),
+            "http://user:sensitive@metadata:1122/db/v1",
+            {"identity": {"node_id": 7}, "signature": "sensitive"},
+            timeout_s=1,
+        )
+    assert len(calls) == 2
+    message = str(exc.value)
+    assert "node=7" in message
+    assert "0.00s enroll@1122=503/unknown-v1" in message
+    assert "1.00s status@1122=ReadTimeout" in message
+    assert "sensitive" not in message
+
+
 def test_standalone_process_observer_runs_before_initial_and_recovery_readiness(
     tmp_path, monkeypatch
 ):

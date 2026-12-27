@@ -343,11 +343,20 @@ def test_derived_inventory_matches_pytest_collection(focus, backend):
     assert sorted(cases) == sorted(local.expected_cases(local.FOCUSED[focus]))
 
 
+def test_managed_checkpoint_inventory_pairs_both_catalogs():
+    cases = local.expected_cases(local.MANAGED_CHECKPOINTS)
+    raft = {case for case in cases if not case.endswith("-quepaxa]")}
+    assert len(raft) == 2
+    assert cases - raft == {case.removesuffix("]") + "-quepaxa]" for case in raft}
+    for matrix in (local.SERVER, local.SIGNED_SERVER):
+        assert cases <= local.expected_cases(matrix)
+
+
 def test_exact_inventory(tmp_path):
     path = tmp_path / "report.xml"
     for matrix, size in (
-        (local.SERVER, 59),
-        (local.SIGNED_SERVER, 61),
+        (local.SERVER, 61),
+        (local.SIGNED_SERVER, 63),
         (local.ARCHIVE, 1),
         (local.SDK_RECOVERY, 18),
     ):
@@ -492,7 +501,9 @@ def test_isolated_projects_and_local_identities(tools, monkeypatch):
     report = local.qualify(*tools)
     assert calls == [local.E2E, local.EMBEDDED]
     assert report["scope"] == "local-loopback"
-    assert len(report["passed"]) == 60
+    assert sorted(report["passed"]) == sorted(
+        local.expected_cases(local.SERVER) | local.expected_cases(local.ARCHIVE)
+    )
     assert "signed_recovery" not in report
     assert report["sha256"]["released"] == tools[3]
 
@@ -547,7 +558,9 @@ def test_signed_matrix_requires_both_coordinators_and_stable_libcrypto(
         return
     report = local.qualify(*tools, openssl_library=library)
     assert report["sha256"]["libcrypto"] == hashlib.sha256(b"local library").hexdigest()
-    assert len(report["passed"]) == 62
+    assert sorted(report["passed"]) == sorted(
+        local.expected_cases(local.SIGNED_SERVER) | local.expected_cases(local.ARCHIVE)
+    )
     assert report["signed_recovery"] == TIMINGS
     for coordinator in ("data", "metadata"):
         assert (
@@ -591,7 +604,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
     [
         ("managed-grants", 5, {"antfly"}),
         ("managed-snapshot-tls", 1, {"managed_raft_driver", "haproxy", "openssl"}),
-        ("managed-checkpoints", 2, {"antfly", "haproxy", "openssl"}),
+        ("managed-checkpoints", 4, {"antfly", "haproxy", "openssl"}),
         ("encrypted-peer-recovery", 4, {"antfly", "haproxy", "openssl"}),
         ("consensus-peer-tls", 6, {"antfly", "haproxy", "openssl"}),
         ("encrypted-quepaxa-derived-grants", 27, {"antfly"}),
@@ -613,7 +626,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("encrypted-native-archives", 4, {"antfly"}),
         ("encrypted-managed-rotation", 1, {"antfly"}),
         ("encrypted-standby-recovery", 3, {"antfly"}),
-        ("managed-encrypted-checkpoints", 2, {"antfly", "haproxy", "openssl"}),
+        ("managed-encrypted-checkpoints", 4, {"antfly", "haproxy", "openssl"}),
     ],
 )
 def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
@@ -714,6 +727,8 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                 local.PEER_FOCUS,
                 local.PEER_DISK_FOCUS,
                 local.OWNER_FOCUS,
+                "managed-checkpoints",
+                "managed-encrypted-checkpoints",
                 local.QUEPAXA_DERIVED_FOCUS,
                 local.TENANT_STORAGE_FOCUS,
                 local.TENANT_CHAIN_FOCUS,

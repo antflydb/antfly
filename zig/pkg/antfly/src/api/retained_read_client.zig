@@ -1623,6 +1623,8 @@ fn consumerTests() type {
             };
             const Case = struct { phase: Client.CallPhase = .ordinary, operation: @FieldType(rpc.Request, "operation") = .normalize, status: u16 = 400, body: []const u8 = "RelationalCheckViolation", ack: bool = true, vector: bool = false, expected: anyerror = error.RetainedReadRestartRequired };
             for ([_]Case{
+                .{ .operation = .capture, .status = 503, .body = "NotLeader" },
+                .{ .operation = .next, .status = 503, .body = "NotLeader" },
                 .{ .expected = error.RelationalCheckViolation },
                 .{ .body = "UniqueConstraintViolation", .expected = error.UniqueConstraintViolation },
                 .{ .body = "InvalidBatchRequest", .expected = error.InvalidBatchRequest },

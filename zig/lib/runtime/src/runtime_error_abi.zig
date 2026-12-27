@@ -1448,28 +1448,39 @@ pub const Detail = enum(c_int) {
     invalid_primary_key_policy_binding = 1316,
     backend_runtime_unavailable = 1317,
     application_decoder_unavailable = 1318,
-    incompatible_timeline = 1319,
-    invalid_timeline_owner = 1320,
-    duplicate_timeline_baseline = 1321,
-    duplicate_timeline_vote = 1322,
-    invalid_timeline_position = 1323,
-    missing_timeline_baseline = 1324,
-    missing_timeline_clock = 1325,
-    missing_timeline_decision = 1326,
-    missing_timeline_vote = 1327,
-    stale_timeline_assignment = 1328,
-    stale_timeline_close = 1329,
-    timeline_decision_required = 1330,
-    timeline_sealed = 1331,
-    retained_read_sequence_mismatch = 1332,
-    invalid_timeline_baseline = 1333,
-    invalid_timeline_decision = 1334,
-    invalid_timeline_record = 1335,
-    unsupported_timeline_effect = 1336,
-    timeline_capacity_exceeded = 1337,
-    timeline_drain_required = 1338,
-    statement_floor_pending = 1339,
-    join_worker_owned_locally = 1340,
+    shard_work_changed = 1319,
+    missing_agent_placement = 1320,
+    stream_write_failed = 1321,
+    invalid_logical_capture_control = 1322,
+    logical_capture_control_changed = 1323,
+    logical_capture_receipt_pending = 1324,
+    invalid_logical_outbox = 1325,
+    invalid_logical_publisher = 1326,
+    replication_slot_lease_changed = 1327,
+    replication_cutover_authority_lost = 1328,
+    invalid_replication_cutover_intent = 1329,
+    incompatible_timeline = 1330,
+    invalid_timeline_owner = 1331,
+    duplicate_timeline_baseline = 1332,
+    duplicate_timeline_vote = 1333,
+    invalid_timeline_position = 1334,
+    missing_timeline_baseline = 1335,
+    missing_timeline_clock = 1336,
+    missing_timeline_decision = 1337,
+    missing_timeline_vote = 1338,
+    stale_timeline_assignment = 1339,
+    stale_timeline_close = 1340,
+    timeline_decision_required = 1341,
+    timeline_sealed = 1342,
+    retained_read_sequence_mismatch = 1343,
+    invalid_timeline_baseline = 1344,
+    invalid_timeline_decision = 1345,
+    invalid_timeline_record = 1346,
+    unsupported_timeline_effect = 1347,
+    timeline_capacity_exceeded = 1348,
+    timeline_drain_required = 1349,
+    statement_floor_pending = 1350,
+    join_worker_owned_locally = 1351,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2032,6 +2043,18 @@ pub fn statusFromError(err: anyerror) Status {
         error.LockEffectExpired => status(.conflict, .lock_effect_expired),
         error.LockEffectOutOfOrder => status(.conflict, .lock_effect_out_of_order),
         error.LockOwnerChanged => status(.conflict, .lock_owner_changed),
+        error.ShardWorkChanged => status(.conflict, .shard_work_changed),
+        error.MissingAgentPlacement => status(.unavailable, .missing_agent_placement),
+        // A failed sink may already have published bytes.
+        error.StreamWriteFailed => status(.internal, .stream_write_failed),
+        error.InvalidLogicalCaptureControl => status(.invalid_argument, .invalid_logical_capture_control),
+        error.LogicalCaptureControlChanged => status(.conflict, .logical_capture_control_changed),
+        error.LogicalCaptureReceiptPending => status(.retryable, .logical_capture_receipt_pending),
+        error.InvalidLogicalOutbox => status(.invalid_argument, .invalid_logical_outbox),
+        error.InvalidLogicalPublisher => status(.invalid_argument, .invalid_logical_publisher),
+        error.ReplicationSlotLeaseChanged => status(.forbidden, .replication_slot_lease_changed),
+        error.ReplicationCutoverAuthorityLost => status(.conflict, .replication_cutover_authority_lost),
+        error.InvalidReplicationCutoverIntent => status(.invalid_argument, .invalid_replication_cutover_intent),
         error.LockOwnerNotRegistered => status(.conflict, .lock_owner_not_registered),
         error.StaleSplitBootstrap => status(.conflict, .stale_split_bootstrap),
         error.TemporalOverlapViolation => status(.conflict, .temporal_overlap_violation),
@@ -3446,6 +3469,17 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .lock_effect_expired => "LockEffectExpired",
         .lock_effect_out_of_order => "LockEffectOutOfOrder",
         .lock_owner_changed => "LockOwnerChanged",
+        .shard_work_changed => "ShardWorkChanged",
+        .missing_agent_placement => "MissingAgentPlacement",
+        .stream_write_failed => "StreamWriteFailed",
+        .invalid_logical_capture_control => "InvalidLogicalCaptureControl",
+        .logical_capture_control_changed => "LogicalCaptureControlChanged",
+        .logical_capture_receipt_pending => "LogicalCaptureReceiptPending",
+        .invalid_logical_outbox => "InvalidLogicalOutbox",
+        .invalid_logical_publisher => "InvalidLogicalPublisher",
+        .replication_slot_lease_changed => "ReplicationSlotLeaseChanged",
+        .replication_cutover_authority_lost => "ReplicationCutoverAuthorityLost",
+        .invalid_replication_cutover_intent => "InvalidReplicationCutoverIntent",
         .lock_owner_not_registered => "LockOwnerNotRegistered",
         .stale_split_bootstrap => "StaleSplitBootstrap",
         .temporal_overlap_violation => "TemporalOverlapViolation",
@@ -5398,5 +5432,51 @@ test "ranked and timeline callbacks retain typed owner failures" {
 test "reader deadlines retain their stable runtime identity" {
     inline for (.{ error.ReadRequestTimeout, error.ReadExecutionTimeout, error.ReadModelLoadTimeout }) |err| {
         try std.testing.expectEqual(err, errorFromStatus(statusFromError(err)));
+    }
+}
+
+test "worker fencing and interrupted delivery preserve stable callback identities" {
+    const failures = [_]anyerror{ error.ShardWorkChanged, error.MissingAgentPlacement, error.StreamWriteFailed };
+    const codes = [_]Code{ .conflict, .unavailable, .internal };
+    for (failures, codes, 1319..) |err, code, detail| {
+        const wire = statusFromError(err);
+        try std.testing.expectEqual(@as(c_int, @intCast(detail)), wire.detail);
+        try std.testing.expectEqual(@backingInt(code), wire.code);
+        try std.testing.expectEqual(err, errorFromStatus(wire));
+        try std.testing.expectEqual(err, errorFromStableName(@errorName(err)).?);
+        try std.testing.expectEqual(error.RuntimeBoundaryFailure, errorFromStatus(.{
+            .code = @backingInt(Code.retryable),
+            .detail = wire.detail,
+        }));
+    }
+}
+
+test "publication owner callbacks distinguish stale authority from a pending receipt" {
+    const failures = [_]anyerror{
+        error.InvalidLogicalCaptureControl,
+        error.LogicalCaptureControlChanged,
+        error.LogicalCaptureReceiptPending,
+        error.InvalidLogicalOutbox,
+        error.InvalidLogicalPublisher,
+        error.ReplicationSlotLeaseChanged,
+        error.ReplicationCutoverAuthorityLost,
+        error.InvalidReplicationCutoverIntent,
+    };
+    const codes = [_]Code{
+        .invalid_argument,
+        .conflict,
+        .retryable,
+        .invalid_argument,
+        .invalid_argument,
+        .forbidden,
+        .conflict,
+        .invalid_argument,
+    };
+    for (failures, codes, 1322..) |err, code, detail| {
+        const wire = statusFromError(err);
+        try std.testing.expectEqual(@as(c_int, @intCast(detail)), wire.detail);
+        try std.testing.expectEqual(@backingInt(code), wire.code);
+        try std.testing.expectEqual(err, errorFromStatus(wire));
+        try std.testing.expectEqual(err, errorFromStableName(@errorName(err)).?);
     }
 }

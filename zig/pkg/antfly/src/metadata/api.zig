@@ -406,9 +406,14 @@ pub const CatalogIdentity = struct {
 
 pub const catalog_routing_protocol_current: u16 = 2;
 
+pub const catalog_capabilities = @import("catalog_capabilities.zig");
+
 /// Wire capabilities are negotiated before a data node chooses its routing
 /// adapter. Absence of this document identifies the N-1 legacy protocol.
 pub const MetadataCapabilities = struct {
+    /// Null identifies a peer that only negotiates the routing version.
+    /// An explicit zero advertises no optional application features.
+    catalog_features: ?u32 = null,
     catalog_routing_protocol_min: u16 = catalog_routing_protocol_current,
     catalog_routing_protocol_max: u16 = catalog_routing_protocol_current,
 
@@ -422,6 +427,11 @@ pub const MetadataCapabilities = struct {
 /// Keep this separate from MetadataStatus so frequent topology probes never
 /// walk or clone the projected catalog.
 pub const MetadataRuntimeTopology = struct {
+    /// Discovery is advisory. The destination still verifies its own quorum
+    /// and any worker assignment on every request. A missing hint retains
+    /// election-based discovery for peers that only expose Raft topology.
+    catalog_endpoint: ?enum { command, worker } = null,
+
     metadata_group_id: u64,
     metadata_incarnation: ?MetadataClusterIncarnation = null,
     metadata_raft_local_node_id: u64 = 0,
@@ -434,6 +444,13 @@ pub const MetadataRuntimeTopology = struct {
     metadata_raft_joint_consensus: bool = false,
     /// Includes both stable and staged learners (`learners_next`).
     metadata_raft_learner_count: usize = 0,
+
+    pub fn preferred(self: MetadataRuntimeTopology, needs_worker: bool) bool {
+        if (self.catalog_endpoint) |endpoint| return !needs_worker or endpoint == .worker;
+        const leader = self.metadata_raft_leader_id orelse return false;
+        return leader == self.metadata_raft_local_node_id and
+            std.mem.eql(u8, self.metadata_raft_role, "leader");
+    }
 };
 
 pub const ReplicationSourceActionHint = struct {
@@ -457,6 +474,23 @@ pub const GraphPublicationJournalReadiness = struct {
     metadata_group_id: u64,
     metadata_incarnation: @import("antfly_local_sources").metadata_incarnation.MetadataClusterIncarnation,
 };
+
+/// Derive the wire receipt only after the engine has validated the
+/// activation against the current membership and catalog incarnation.
+pub fn decoderReadinessResult(
+    comptime Result: type,
+    activated: u16,
+    group: u64,
+    incarnation: @FieldType(GraphPublicationJournalReadiness, "metadata_incarnation"),
+) Result {
+    if (Result == GraphPublicationJournalReadiness) return .{
+        .activated_version = activated,
+        .metadata_group_id = group,
+        .metadata_incarnation = incarnation,
+    };
+    if (Result == StoreDecoderReadiness) return .{ .activated_version = activated };
+    @compileError("unsupported decoder readiness result");
+}
 
 pub const AdminSnapshot = struct {
     /// Compact observational peer view. Never substitutes for a catalog view.

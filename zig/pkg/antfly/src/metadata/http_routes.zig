@@ -163,6 +163,7 @@ pub const ForwardedTableMutation = struct {
     protocol_version: u16 = Routes.table_mutation_protocol_version,
     kind: TableMutationKind,
     table_name: []const u8,
+    expected_table_id: ?u64 = null,
     definition_json: ?[]const u8 = null,
 };
 
@@ -229,6 +230,9 @@ pub const Routes = struct {
     pub const internal_extension_disable_suffix = "/disable";
     pub const internal_extension_config_suffix = "/config";
     pub const table_mutation_protocol_version: u16 = 3;
+    pub const bound_drop_protocol_version: u16 = 4;
+    pub const table_mutation_error_binding_changed = "table-generation-changed-v1";
+    pub const catalog_mutation_stamp_header = "X-Antfly-Catalog-Mutation-Stamp";
     pub const raft_mutation_remaining_ms_header = "X-Antfly-Raft-Mutation-Remaining-Ms";
     pub const raft_mutation_forwards_remaining_header = "X-Antfly-Raft-Mutation-Forwards-Remaining";
     pub const raft_mutation_campaign_allowed_header = "X-Antfly-Raft-Mutation-Campaign-Allowed";

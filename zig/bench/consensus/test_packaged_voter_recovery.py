@@ -108,13 +108,17 @@ def test_cold_document_probe_only_retries_unavailable_loopback_address(monkeypat
     errors = iter([errno.EADDRNOTAVAIL, None, errno.EADDRNOTAVAIL, errno.ECONNREFUSED])
 
     def read(uri, method, timeout):
+        assert (
+            uri
+            == "http://voter/db/v1/tables/placed/documents/first?consistency=read_index"
+        )
         assert method == "GET" and 0 < timeout <= 8
         error = next(errors)
         if error:
             raise URLError(OSError(error, "loopback"))
-        return 200, b'{"count":4}'
+        return 200, b'{"count":4}', {}
 
-    monkeypatch.setattr(hosted, "json_request", read)
+    monkeypatch.setattr(hosted, "json_response", read)
     monkeypatch.setattr(hosted.time, "sleep", lambda seconds: None)
     args = ("http://voter", "first", 4, False)
     assert hosted.assert_mixed_document(*args, cold=True) == {"loopback_unavailable": 1}

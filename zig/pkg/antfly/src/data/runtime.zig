@@ -174,8 +174,6 @@ const remote_metadata_requests_per_connection: u32 = 256;
 const remote_metadata_snapshot_timeout_ns: u64 = 12 * std.time.ns_per_s;
 const remote_metadata_linearizable_snapshot_timeout_ns: u64 = 12 * std.time.ns_per_s;
 const remote_metadata_linearizable_snapshot_capability_retry_ns: u64 = 5 * std.time.ns_per_s;
-const remote_metadata_routing_capability_retry_ns: u64 = 5 * std.time.ns_per_s;
-const remote_metadata_routing_capability_refresh_ns: u64 = 60 * std.time.ns_per_s;
 const remote_metadata_routing_probe_wait_ns: u64 = std.time.ns_per_ms;
 const provision_head_poll_startup_interval_ms: u64 = std.time.ms_per_s;
 const provision_head_poll_interval_ms: u64 = 5 * std.time.ms_per_s;
@@ -531,6 +529,7 @@ const DataRaftBatchRoute = struct {
     /// leader, but must not choose another blind placement and bounce the
     /// write back to its sender. Other cache-only callers may still rotate.
     received_forwarded_request: bool = false,
+    previous_node_id: ?u64 = null,
     campaign_allowed: bool = true,
     forwards_remaining: u8 = data_raft_batch_initial_forwards,
     cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation = null,
@@ -624,6 +623,10 @@ pub fn dataRaftRuntimeConfig() raft_engine.runtime.RuntimeConfig {
     // Start snapshotting large applied batches well before a retained WAL
     // image exhausts the single-task persistence budget.
     cfg.applied_log_payload_high_water = 2 * data_raft_max_regular_ready_bytes;
+    // Folding the retained log and truncating its prefix can span an
+    // election timeout. Keep the progress lock available for heartbeats
+    // and durable-prefix ReadIndex while those operations are in flight.
+    cfg.async_maintenance = true;
     cfg.max_pending_snapshot_bytes = data_raft_max_snapshot_transfer_bytes;
     // Chunked snapshot transport is bounded and durable, but mixed-version
     // groups cannot safely compact until every member advertises protocol v2.
@@ -4033,6 +4036,7 @@ pub const HealthSource = struct {
         try health_metrics.appendPromMetric(writer, "antfly_raft_quarantine_resume_attempts_total", "counter", "Fenced operator attempts to resume quarantined Raft groups", raft_metrics.runtime_quarantine_resume_attempts);
         try health_metrics.appendPromMetric(writer, "antfly_raft_quarantine_resume_successes_total", "counter", "Successful fenced resumes of quarantined Raft groups", raft_metrics.runtime_quarantine_resume_successes);
         try health_metrics.appendPromMetric(writer, "antfly_raft_quarantine_resume_conflicts_total", "counter", "Rejected stale quarantine incident acknowledgements", raft_metrics.runtime_quarantine_resume_conflicts);
+        try health_metrics.appendPromMetric(writer, "antfly_raft_managed_checkpoint_compactions_total", "counter", "Managed checkpoints durably published and applied to the local Raft log", self.data_server.managed_compactions_completed.load(.acquire));
         try health_metrics.appendPromMetric(writer, "antfly_raft_snapshot_compaction_completions_total", "counter", "Raft snapshot compactions published", raft_metrics.runtime_snapshot_compaction_completions);
         try health_metrics.appendPromMetric(writer, "antfly_raft_snapshot_compaction_failures_total", "counter", "Raft snapshot compaction build or publication failures", raft_metrics.runtime_snapshot_compaction_failures);
         try health_metrics.appendPromMetric(writer, "antfly_raft_snapshot_compaction_candidates", "gauge", "Raft groups currently queued for snapshot compaction", raft_metrics.runtime_snapshot_compaction_candidates);
@@ -5929,6 +5933,7 @@ pub const ControlledRaftHost = struct {
     }
 
     pub fn deinit(self: *ControlledRaftHost) void {
+        self.raft.host.releaseProgressWake();
         self.raft.deinit();
         self.factory.deinit();
         self.fallback.deinit();
@@ -6391,6 +6396,7 @@ pub const ManagedCohortMount = struct {
         try mount.link.startAsyncDelivery(delivery);
         mount.host = try cfg.openManagedCohortHost(a, io, ticket, request, &mount.link, file, observer);
         errdefer mount.host.deinit();
+        try ranges.progress.attach(mount.host.raft.host);
         mount.physical_file = mount.host.replica.row_owner;
         mount.link.receiver = .{
             .ptr = mount,
@@ -6704,8 +6710,28 @@ test "native primary startup sweep mounts only a locally prepared admitted range
     try std.testing.expectError(error.ReadUnavailable, ranges.attestNativeMount(node, authority, a, request));
     const host = ranges.native_mounts.get(group).?.host;
     try host.raft.host.campaignGroup(group);
-    for (0..16) |_| try ranges.runRound(true);
-    const observation = try ranges.attestNativeMount(node, authority, a, request);
+    // Completing a Raft turn does not imply that the WAL has finished
+    // persisting its watermark. Wait for the same durable proof as a peer.
+    const observation = mounted: {
+        const deadline = std.Io.Clock.awake.now(io).nanoseconds + 5 * std.time.ns_per_s;
+        while (std.Io.Clock.awake.now(io).nanoseconds < deadline) {
+            try ranges.runRound(true);
+            break :mounted ranges.attestNativeMount(node, authority, a, request) catch |err| switch (err) {
+                error.ReadUnavailable => {
+                    try io.sleep(.fromMilliseconds(2), .awake);
+                    continue;
+                },
+                else => return err,
+            };
+        }
+        const status = host.raft.host.raftStatus(group) orelse return error.UnknownGroup;
+        const wal = &host.replica.wal;
+        std.debug.print("native mount awaiting proof role={s} term={} leader={?} commit={} applied={} durable={} voters={any}\n", .{
+            @tagName(status.soft.role),  status.hard.current_term,           status.soft.leader_id,    status.hard.commit_index,
+            wal.completedAppliedIndex(), wal.durableCompletedAppliedIndex(), status.conf_state.voters,
+        });
+        return error.Timeout;
+    };
     try std.testing.expectEqual(node.node_id, observation.position.leader_id);
     try std.testing.expectEqual(node.node_id, observation.proof.node_id);
     try std.testing.expect(observation.position.term != 0 and observation.position.index != 0);
@@ -6829,6 +6855,9 @@ test "native primary startup sweep mounts only a locally prepared admitted range
     const key = "account";
     try std.testing.expectError(error.InvalidBatchRequest, ranges.beginNativePointWrite(a, route, cut.table.name, key, .{ .writes = &.{.{ .key = key, .value = "{\"_artifacts\":{}}" }} }, .{}));
     try std.testing.expectError(error.InvalidCatalogMutation, ranges.beginNativePointWrite(a, route, cut.table.name, key, .{ .writes = &.{ .{ .key = key, .value = "{}" }, .{ .key = "z", .value = "{}" } } }, .{}));
+    // Exhaustion after route validation must leave the log untouched.
+    const short_deadline = platform_time.monotonicNs() +| 50 * std.time.ns_per_ms;
+    try std.testing.expectError(error.DeadlineExceeded, ranges.beginNativePointWrite(a, route, cut.table.name, key, .{ .writes = &.{.{ .key = key, .value = "{}" }} }, .{ .deadline_ns = short_deadline }));
     const write = try ranges.beginNativePointWrite(a, route, cut.table.name, key, .{ .writes = &.{.{ .key = key, .value = "{\"balance\":100}" }} }, .{});
     const required = write.receipt.index;
     try std.testing.expect(!try ranges.pollNativePointWrite(write));
@@ -6836,9 +6865,11 @@ test "native primary startup sweep mounts only a locally prepared admitted range
     defer ranges.cancelRead(pending);
     try std.testing.expect((try ranges.qualifyNativePointRead(route, cut.table.name, key, &pending)) == null);
     const owner = applied: {
-        for (0..32) |_| {
+        const deadline = std.Io.Clock.awake.now(io).nanoseconds + 5 * std.time.ns_per_s;
+        while (std.Io.Clock.awake.now(io).nanoseconds < deadline) {
             try ranges.runRound(true);
             if (try ranges.qualifyNativePointRead(route, cut.table.name, key, &pending)) |ready| break :applied ready;
+            try io.sleep(.fromMilliseconds(2), .awake);
         }
         return error.TestUnexpectedResult;
     };
@@ -7259,6 +7290,7 @@ pub const ManagedRaftRanges = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
     router: cohort.Router,
+    progress: @import("managed_range_progress.zig").Relay,
     mutex: std.Io.Mutex = .init,
     mounts: std.AutoArrayHashMapUnmanaged(u64, *ManagedCohortMount) = .empty,
     native_mounts: std.AutoArrayHashMapUnmanaged(u64, *NativeRaftMount) = .empty,
@@ -7290,7 +7322,7 @@ pub const ManagedRaftRanges = struct {
     }
 
     pub fn init(a: std.mem.Allocator, io: std.Io, node_id: u64) !ManagedRaftRanges {
-        const executor_config = try @import("../raft/host.zig").peerHttpExecutorConfig(.{ .resolve_before_connect = true });
+        const executor_config = try @import("../replication/transport/mod.zig").peerHttpExecutorConfig(.{ .resolve_before_connect = true });
         var incarnation: u128 = 0;
         try io.randomSecure(std.mem.asBytes(&incarnation));
         if (incarnation == 0) return error.InvalidControlReceiptPosition;
@@ -7299,6 +7331,7 @@ pub const ManagedRaftRanges = struct {
             .alloc = a,
             .io = io,
             .router = .init(a, io, node_id),
+            .progress = .{ .io = io },
             .executor = .init(a, executor_config),
         };
     }
@@ -7424,6 +7457,8 @@ pub const ManagedRaftRanges = struct {
             break :reserve self.next_owner_epoch;
         };
         const mount = try NativeRaftMount.open(self.alloc, self.io, cfg, authority, cut, &self.router, self.executor.executor(), max_bytes, self.reads.observer());
+        errdefer mount.deinit();
+        try self.progress.attach(mount.host.raft.host);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         mount.owner_epoch = owner_epoch;
@@ -7719,13 +7754,17 @@ pub const ManagedRaftRanges = struct {
     }
 
     pub fn writePointRows(self: *ManagedRaftRanges, route: PointRoute, token: []const u8, rows: []const @import("managed_row_log.zig").Row, document_batch: bool, context: antfly.public_api.operation.RequestContext) !@import("../api/managed_point_operations.zig").WriteReceipt {
-        return self.writePointRowsWithOperation(route, token, rows, document_batch, context, null);
+        return self.writePointRowsWithOperation(route, token, rows, document_batch, .shared(context), null);
     }
 
-    fn writePointRowsWithOperation(self: *ManagedRaftRanges, route: PointRoute, token: []const u8, rows: []const @import("managed_row_log.zig").Row, document_batch: bool, context: antfly.public_api.operation.RequestContext, operation: ?@import("managed_row_log.zig").Operation) !@import("../api/managed_point_operations.zig").WriteReceipt {
+    fn writePointRowsWithOperation(self: *ManagedRaftRanges, route: PointRoute, token: []const u8, rows: []const @import("managed_row_log.zig").Row, document_batch: bool, control: @import("../api/managed_point_operations.zig").WriteControl, operation: ?@import("managed_row_log.zig").Operation) !@import("../api/managed_point_operations.zig").WriteReceipt {
         if (rows.len == 0 or (operation != null and (document_batch or rows[0].condition == null))) return error.InvalidCatalogMutation;
+        const context = control.admission;
+        const ops = @import("../api/managed_point_operations.zig");
+        const max_ms = ops.exchange_timeout_ms;
         const now = std.Io.Clock.awake.now(self.io).nanoseconds;
-        const timeout = @min(try context.remainingTimeoutMs() orelse 1000, 1000);
+        const observation_ms = @min(try control.observation.remainingTimeoutMs() orelse max_ms, ops.max_observation_ms);
+        const timeout = @min(try context.remainingTimeoutMs() orelse max_ms, max_ms);
         const deadline = now + @as(i96, timeout) * std.time.ns_per_ms;
         try context.ensureActive();
         if (rows[0].condition != null) try self.activateConditionalRows(route, token, rows, deadline, context, operation, .conditional);
@@ -7736,19 +7775,27 @@ pub const ManagedRaftRanges = struct {
         }
         try context.ensureActive();
         const pending = try self.beginPointWrite(route, token, rows, document_batch, operation, .{ .context = context, .deadline = deadline });
-        while (std.Io.Clock.awake.now(self.io).nanoseconds < deadline) {
-            context.ensureActive() catch return error.ManagedWriteOutcomeUnknown;
-            if (self.pollPointWrite(pending) catch return error.ManagedWriteOutcomeUnknown) |outcome| return switch (outcome) {
-                .applied => .{ .term = pending.term, .index = pending.index, .rows_affected = if (operation != null) 1 else null },
-                .no_match => .{ .term = pending.term, .index = pending.index, .rows_affected = 0 },
-                .version_conflict => error.VersionConflict,
-                .duplicate_key => error.UniqueConstraintViolation,
-                .operation_id_conflict => error.ManagedOperationIdConflict,
-                .operation_id_expired => error.ManagedOperationIdExpired,
-                .value_too_large => error.ManagedPrivateValueTooLarge,
+        // The proposal is fixed. Additional time can only observe its exact
+        // term and index, never start another proposal or refresh its grant.
+        const observation_deadline = now + @as(i96, observation_ms) * std.time.ns_per_ms;
+        while (std.Io.Clock.awake.now(self.io).nanoseconds < observation_deadline) {
+            control.observation.ensureActive() catch |err| {
+                std.log.warn("managed write observation interrupted group={d} term={d} index={d} err={s}", .{ pending.group, pending.term, pending.index, @errorName(err) });
+                return error.ManagedWriteOutcomeUnknown;
             };
+            const observed = self.pollPointWrite(pending) catch |err| {
+                std.log.warn("managed write observation failed group={d} term={d} index={d} err={s}", .{ pending.group, pending.term, pending.index, @errorName(err) });
+                return error.ManagedWriteOutcomeUnknown;
+            };
+            if (observed) |outcome| return ops.WriteReceipt.fromApplied(
+                pending.term,
+                pending.index,
+                outcome,
+                if (operation != null) .identified else .batch,
+            );
             self.io.sleep(.fromMilliseconds(2), .awake) catch return error.ManagedWriteOutcomeUnknown;
         }
+        std.log.warn("managed write observation timed out group={d} term={d} index={d} budget_ms={d}", .{ pending.group, pending.term, pending.index, observation_ms });
         return error.ManagedWriteOutcomeUnknown;
     }
 
@@ -7990,6 +8037,7 @@ pub const ManagedRaftRanges = struct {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         try context.ensureActive();
+        try @import("../api/native_point_operations.zig").requireApplyBudget(context);
         return self.proposeNativeWriteLocked(mount, route.group_id, route.mounted.term, batch);
     }
 
@@ -8131,7 +8179,7 @@ pub const ManagedRaftRanges = struct {
     }
 
     fn waitNativePointWrite(self: *ManagedRaftRanges, pending: PendingNativeWrite, context: antfly.public_api.operation.RequestContext) !@import("../api/native_point_operations.zig").WriteReceipt {
-        return self.waitNativeWrite(pending, context, 1000);
+        return self.waitNativeWrite(pending, context, @import("../api/native_point_operations.zig").write_apply_ms);
     }
 
     fn waitNativeWrite(self: *ManagedRaftRanges, pending: PendingNativeWrite, context: antfly.public_api.operation.RequestContext, timeout_ms: u32) !@import("../api/native_point_operations.zig").WriteReceipt {
@@ -8140,9 +8188,13 @@ pub const ManagedRaftRanges = struct {
         const deadline = std.Io.Clock.awake.now(self.io).nanoseconds + @as(i96, budget) * std.time.ns_per_ms;
         while (std.Io.Clock.awake.now(self.io).nanoseconds < deadline) {
             context.ensureActive() catch return error.RaftBatchWriteOutcomeUnknown;
-            if (self.pollNativePointWrite(pending) catch return error.RaftBatchWriteOutcomeUnknown) return pending.receipt;
+            if (self.pollNativePointWrite(pending) catch |err| {
+                std.log.warn("native apply receipt unavailable group={d} index={d} err={s}", .{ pending.group, pending.receipt.index, @errorName(err) });
+                return error.RaftBatchWriteOutcomeUnknown;
+            }) return pending.receipt;
             self.io.sleep(.fromMilliseconds(2), .awake) catch return error.RaftBatchWriteOutcomeUnknown;
         }
+        std.log.warn("native apply receipt timed out group={d} index={d} budget_ms={d}", .{ pending.group, pending.receipt.index, budget });
         return error.RaftBatchWriteOutcomeUnknown;
     }
 
@@ -8703,6 +8755,8 @@ pub const ManagedRaftRanges = struct {
         if (replacement.replica.wal.durableCompletedAppliedIndex() != cut.index) return error.InvalidManagedApplyIdentity;
         const state_machine = replacement.raft.owned_routed_state_machine orelse return error.InvalidManagedApplyIdentity;
         try file.advanceGrantRevision(mount.grant_revision);
+        try self.progress.attach(replacement.raft.host);
+        errdefer replacement.raft.host.releaseProgressWake();
 
         // While the channel is locked no callback can borrow the old host.
         // An offer callback takes the range lock only with tryLock.
@@ -8722,6 +8776,7 @@ pub const ManagedRaftRanges = struct {
         mount.link.resetCheckpointAttempts();
         self.next_owner_epoch = next_epoch;
         mount.owner_epoch = next_epoch;
+        retired.host.raft.host.releaseProgressWake();
         mount.host = replacement;
         mount.physical_file = file;
         mount.prepared_checkpoint = null;
@@ -8889,6 +8944,7 @@ pub const ManagedRaftRanges = struct {
         mount.host.replica.cohort_base = pending_compaction.manifest;
         const grp = mount.host.raft.host.runtime_host.group(pending_compaction.manifest.cut.group) orelse return error.UnknownGroup;
         try grp.compactAppliedLogTo(pending_compaction.manifest.cut.index);
+        if (self.checkpoint_server) |server| _ = server.managed_compactions_completed.fetchAdd(1, .release);
     }
 
     /// The native control lane serializes this with startup mounting.
@@ -9717,6 +9773,9 @@ fn isRetryableMetadataBootstrapError(err: anyerror) bool {
         // published. The fenced read is intentionally rejected; retrying the
         // next control round obtains a snapshot from the new cache generation.
         error.MetadataSnapshotHeadMismatch,
+        // On a cold restart the first store report can race the catalog
+        // quorum. Defer registration until a fresh read proves ownership.
+        error.ReadUnavailable,
         // Catalog refresh can race a restore owner publication during cold
         // startup. Keep the stale descriptor fenced and recapture on retry.
         error.StorageKernelOwnerStaleDescriptor,
@@ -10673,8 +10732,7 @@ pub const DataServer = struct {
     background_jobs_shutdown: std.atomic.Value(bool) = .init(false),
     changefeed_maintenance_active: std.atomic.Value(bool) = .init(false),
     changefeed_maintenance_after: ?@import("../metadata/changefeed_control.zig").Id = null,
-    changefeed_pressure_after: ?@import("../metadata/changefeed_control.zig").Id = null,
-    changefeed_pressure_due_ms: u64 = 0,
+    changefeed_pressure_hints: RemoteMetadataSource.Catalog.PressureHints = .{},
     changefeed_maintenance_due_ms: std.atomic.Value(u64) = .init(0),
     // Preparation may own up to 16 MiB per transaction. Bound concurrency as
     // well as queued observation bytes, independent of local shard count.
@@ -10959,6 +11017,7 @@ pub const DataServer = struct {
     pressure_ticking: std.atomic.Value(bool) = .init(false),
     dense_publication_future: ?std.Io.Future(void) = null,
     publication_exit_test: if (@import("builtin").is_test) std.atomic.Value(bool) else void = if (@import("builtin").is_test) .init(false) else {},
+    managed_compactions_completed: std.atomic.Value(u64) = .init(0),
     dense_publication_rounds: std.atomic.Value(u64) = .init(0),
     lsm_maintenance_stop: std.atomic.Value(bool) = .init(false),
     lsm_maintenance_wake: std.atomic.Value(bool) = .init(false),
@@ -11934,7 +11993,7 @@ pub const DataServer = struct {
                 var signal = antfly.common.http.http_common.RequestCancellation.fromToken(cancellation);
                 var lane = try server.acquireDataRaftForwardLaneUntil(group_id, job.budget.deadline_ns.?, .{ .discovery = .cached, .cancellation = &signal });
                 defer lane.release();
-                var executor = antfly.common.http.IoHttpExecutor.init(a, lane.io(), .{});
+                var executor = try server.initForwardingExecutor(a, lane.io(), .{});
                 defer executor.deinit();
                 var client = antfly.public_api.ApiHttpClient.init(a, executor.executor());
                 _ = client.withInternalServiceAuth(server.api_server_cfg.internal_service_secret, server.api_server_cfg.internal_service_issuer);
@@ -16778,10 +16837,10 @@ pub const DataServer = struct {
         try finishManagedRange(&output);
     }
 
-    fn managedPointWriteOperation(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../api/managed_point_operations.zig").WriteRequest, rows: []const @import("managed_row_log.zig").Row, context: antfly.public_api.operation.RequestContext) !@import("../api/managed_point_operations.zig").WriteReceipt {
+    fn managedPointWriteOperation(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../api/managed_point_operations.zig").WriteRequest, rows: []const @import("managed_row_log.zig").Row, control: @import("../api/managed_point_operations.zig").WriteControl) !@import("../api/managed_point_operations.zig").WriteReceipt {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
-        return writeManagedRowsWithIssuer(self, ranges, self.status_source, a, request, rows, context);
+        return writeManagedRowsWithIssuer(self, ranges, self.status_source, a, request, rows, control);
     }
 
     pub fn writeManagedPoint(ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, request: @import("../api/managed_point_operations.zig").WriteRequest, row: @import("managed_row_log.zig").Row, context: antfly.public_api.operation.RequestContext) !@import("../api/managed_point_operations.zig").WriteReceipt {
@@ -16789,10 +16848,11 @@ pub const DataServer = struct {
     }
 
     pub fn writeManagedRows(ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, request: @import("../api/managed_point_operations.zig").WriteRequest, rows: []const @import("managed_row_log.zig").Row, context: antfly.public_api.operation.RequestContext) !@import("../api/managed_point_operations.zig").WriteReceipt {
-        return writeManagedRowsWithIssuer(null, ranges, source, a, request, rows, context);
+        return writeManagedRowsWithIssuer(null, ranges, source, a, request, rows, .shared(context));
     }
 
-    fn writeManagedRowsWithIssuer(server: ?*DataServer, ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, request: @import("../api/managed_point_operations.zig").WriteRequest, rows: []const @import("managed_row_log.zig").Row, context: antfly.public_api.operation.RequestContext) !@import("../api/managed_point_operations.zig").WriteReceipt {
+    fn writeManagedRowsWithIssuer(server: ?*DataServer, ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, request: @import("../api/managed_point_operations.zig").WriteRequest, rows: []const @import("managed_row_log.zig").Row, control: @import("../api/managed_point_operations.zig").WriteControl) !@import("../api/managed_point_operations.zig").WriteReceipt {
+        const context = control.admission;
         var key_buf: [point_catalog.PointRouteRequest.max_key_bytes]u8 = undefined;
         const document_batch = request.rows != null;
         if (rows.len == 0 or !std.mem.eql(u8, rows[0].key, try request.lookup.key(&key_buf)) or
@@ -16801,7 +16861,7 @@ pub const DataServer = struct {
         var selected = try resolveManagedPoint(source, a, request.lookup, request.expected, context);
         defer selected.deinit();
         try confirmManagedDocument(server, a, selected.value.?, request, context);
-        return ranges.writePointRowsWithOperation(selected.value.?, request.grant, rows, document_batch, context, request.operation);
+        return ranges.writePointRowsWithOperation(selected.value.?, request.grant, rows, document_batch, control, request.operation);
     }
 
     const point_catalog = @import("../metadata/managed_table_birth.zig");
@@ -17049,23 +17109,8 @@ pub const DataServer = struct {
             self.managed_file_next_at_ns = now +| 250 * std.time.ns_per_ms;
     }
 
-    const CohortScratch = struct {
-        path: []u8,
-
-        fn init(a: std.mem.Allocator, io: std.Io, root: []const u8) !CohortScratch {
-            var nonce: [16]u8 = undefined;
-            try io.randomSecure(&nonce);
-            const path = try std.fmt.allocPrint(a, "{s}/.cohort-transfer-{x}", .{ root, &nonce });
-            errdefer a.free(path);
-            try std.Io.Dir.cwd().createDir(io, path, .fromMode(0o700));
-            return .{ .path = path };
-        }
-
-        fn deinit(self: CohortScratch, a: std.mem.Allocator, io: std.Io) void {
-            std.Io.Dir.cwd().deleteTree(io, self.path) catch {};
-            a.free(self.path);
-        }
-    };
+    const checkpoint_artifact = @import("managed_checkpoint_artifact.zig");
+    const CohortScratch = checkpoint_artifact.Scratch;
 
     fn runManagedCheckpointDonor(self: *DataServer) !void {
         const ranges = self.managed_raft_ranges orelse return;
@@ -17098,22 +17143,9 @@ pub const DataServer = struct {
             .{ .metadata = .{ .term = cut.term, .index = cut.index, .conf_state = .{ .voters = @constCast(voters) } }, .leader_term = donor.key.term },
             &self.background_jobs_shutdown,
         );
-        const stage = try CohortScratch.init(self.alloc, io, self.write_source.replica_root_dir);
-        defer stage.deinit(self.alloc, io);
-        const primary_path = try std.fs.path.join(self.alloc, &.{ stage.path, "primary.afe" });
-        defer self.alloc.free(primary_path);
-        var materialized = try donor.capture.materialize(self.alloc, io, keys.operator_secret, primary_path, transfer);
-        defer materialized.deinit(self.alloc, io);
-        const checkpoint = @import("storage/managed_apply_snapshot.zig");
-        var ring: @import("antfly_local_sources").common_secret_keyring.Keyring = .{ .alloc = self.alloc, .io = io, .path = resolved.keyring_path };
-        const authority: checkpoint.Authority = .{ .scope = resolved.scope, .provider = ring.provider() };
-        var files = try authority.openCohortFiles(self.alloc, io, donor.capture.cut, materialized.sealed_manifest, materialized.projection.path, primary_path);
-        defer files.deinit(io);
-        const offer = try store.publishCohortCheckpoint(self.alloc, .{
-            .io = io,
-            .files = files,
-            .sealed_manifest = materialized.sealed_manifest,
-        }, donor.key.term, voters, server.cfg.max_managed_checkpoint_bytes, server.cfg.max_request_bytes, context);
+        var prepared = try checkpoint_artifact.Prepared.init(self.alloc, io, self.write_source.replica_root_dir, &donor.capture, keys.operator_secret, transfer);
+        defer prepared.deinit(self.alloc);
+        const offer = try store.publishCohortCheckpoint(self.alloc, prepared.payload, donor.key.term, voters, server.cfg.max_managed_checkpoint_bytes, server.cfg.max_request_bytes, context);
         try context.ensureActive();
         try ranges.announceDonorCheckpoint(&donor, offer);
     }
@@ -17239,28 +17271,13 @@ pub const DataServer = struct {
         var resolved = try self.snapshot_key_registry.resolve(self.alloc, io, .{ .bytes = plan.primary_policy }, plan.group);
         defer resolved.deinit(self.alloc);
         const transfer: policy.SnapshotKeyring = .{ .scope = resolved.scope, .keyring_path = resolved.keyring_path };
-        const stage = try CohortScratch.init(self.alloc, io, self.write_source.replica_root_dir);
-        defer stage.deinit(self.alloc, io);
-        const primary_path = try std.fs.path.join(self.alloc, &.{ stage.path, "primary.afe" });
-        defer self.alloc.free(primary_path);
-        var materialized = try capture.materialize(self.alloc, io, keys.operator_secret, primary_path, transfer);
-        defer materialized.deinit(self.alloc, io);
-        const checkpoint = @import("storage/managed_apply_snapshot.zig");
-        var ring: @import("antfly_local_sources").common_secret_keyring.Keyring = .{ .alloc = self.alloc, .io = io, .path = resolved.keyring_path };
-        const authority: checkpoint.Authority = .{ .scope = resolved.scope, .provider = ring.provider() };
-        var files = try authority.openCohortFiles(self.alloc, io, capture.cut, materialized.sealed_manifest, materialized.projection.path, primary_path);
-        defer files.deinit(io);
         const wal = &source.mount.host.replica.wal;
-        const payload_store = antfly.raft.storage.snapshot_payload_store;
-        const receipt = try payload_store.writeArtifact(self.alloc, io, wal.layout.snapshot_dir, capture.cut.index, capture.cut.term, checkpoint.CohortPayload{
-            .io = io,
-            .files = files,
-            .sealed_manifest = materialized.sealed_manifest,
-        }, wal.snapshot_keyring orelse return error.ManagedApplySnapshotProtectionRequired);
-        errdefer payload_store.delete(self.alloc, io, wal.layout.snapshot_dir, receipt.identity.index, receipt.identity.term);
+        const staged = try checkpoint_artifact.Staged.write(self.alloc, io, self.write_source.replica_root_dir, &capture, keys.operator_secret, transfer, wal.layout.snapshot_dir, wal.snapshot_keyring);
+        errdefer staged.discard(self.alloc, io, wal.layout.snapshot_dir);
         try context.ensureActive();
         try self.probeCompactionVoters(transport, source, context);
-        try ranges.beginLocalCompaction(source, files.manifest, receipt);
+        try context.ensureActive();
+        try ranges.beginLocalCompaction(source, staged.manifest, staged.payload.receipt);
     }
 
     fn runManagedCheckpointRecipient(self: *DataServer) !void {
@@ -17864,16 +17881,15 @@ pub const DataServer = struct {
         api_server_cfg.row_policy_install = .{ .ptr = self, .execute_fn = installRowPolicyControl };
         // Distributed session/publication routes may resolve to another data
         // owner, including a hidden initial-FK child not yet publicly listed.
-        // Reuse the Raft host's transport unless the caller supplied one.
+        // Install both network lanes from the mounted peer policy.
         if (api_server_cfg.dag_preparation == null) api_server_cfg.dag_preparation = .{ .ptr = self, .discover = .{ .ptr = self, .discover = discoverExternalDagOwners }, .seal = sealExternalDagSource, .plan = planExternalDagVotes };
         if (api_server_cfg.dag_source_resolver == null) api_server_cfg.dag_source_resolver = self.dagSourceResolver();
         if (api_server_cfg.session_router == null) api_server_cfg.session_router = self.dataReadGroupRouter();
         if (api_server_cfg.session_executor == null) {
             if (self.data_raft) |raft| {
-                api_server_cfg.session_executor = raft.host.http_host.request_executor;
-                if (raft.host.http_host.executor) |executor| api_server_cfg.configureDefaultSqlPeerTransport(executor.cfg);
+                api_server_cfg.installSessionTransport(raft.host.http_host.request_executor, if (raft.host.http_host.executor) |executor| executor.cfg else null);
             } else if (self.owned_remote_transaction_sessions != null) {
-                api_server_cfg.session_executor = try self.distributedReadExecutor();
+                api_server_cfg.installSessionTransport(try self.distributedReadExecutor(), try self.forwardingPeerConfig());
             }
         }
         api_server_cfg.resource_manager = &self.provisioned_storage.resource_manager;
@@ -18010,7 +18026,14 @@ pub const DataServer = struct {
         api_server_cfg.relational_maintenance_leadership = self.relationalMaintenanceLeadershipSource();
         api_server_cfg.sql_transaction_maintenance_concurrent = self.quepaxa_shards != null;
         if (comptime linked_storage) {
-            api_server_cfg.publication_capture_driver = .{ .ptr = self, .execute = signedPublicationCapture, .observe_capacity = signedPublicationCapacity, .observe_outbox = signedPublicationOutbox, .observe_terminal = signedPublicationTerminal, .collect = signedPublicationCollection, .read_page = readPublicationFeedPage };
+            api_server_cfg.publication_capture_driver = .{ .ptr = self, .methods = .{
+                .execute = signedPublicationCapture,
+                .observe_capacity = signedPublicationCapacity,
+                .observe_outbox = signedPublicationOutbox,
+                .observe_terminal = signedPublicationTerminal,
+                .collect = signedPublicationCollection,
+                .read_page = readPublicationFeedPage,
+            } };
             api_server_cfg.replication_snapshot_signer = .{ .ptr = self, .sign = signReplicationSnapshot };
             api_server_cfg.replication_receipt_driver = .{ .ptr = self, .observe = signedReplicationObservation };
         }
@@ -18282,7 +18305,7 @@ pub const DataServer = struct {
         var cancellation = antfly.common.http.http_common.RequestCancellation.fromToken(bounded.cancellation);
         var lane = try self.acquireDataRaftForwardLaneUntil(group, deadline, .{ .discovery = .cached, .cancellation = &cancellation });
         defer lane.release();
-        var executor = antfly.common.http.IoHttpExecutor.init(self.alloc, lane.io(), .{});
+        var executor = try self.initForwardingExecutor(self.alloc, lane.io(), .{});
         defer executor.deinit();
         var client = antfly.public_api.ApiHttpClient.init(self.alloc, executor.executor());
         _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
@@ -21806,6 +21829,8 @@ pub const DataServer = struct {
         defer self.data_raft_mutex.unlock();
         const raft = self.data_raft orelse return;
         try raft.host.http_host.host.registerProgressWake(.{ .ptr = wake.ptr, .notify_fn = wake.notify_fn });
+        errdefer raft.host.http_host.host.releaseProgressWake();
+        if (self.managed_raft_ranges) |ranges| try ranges.progress.acquire(wake);
         if (self.data_raft_apply) |sm| {
             // Snapshot the same lifetime-fenced host proxy used by the WAL.
             if (sm.workers) |*workers| workers.completion_wake = raft.host.http_host.host.runtime_host.persistence_wake;
@@ -21816,6 +21841,7 @@ pub const DataServer = struct {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         lockAtomic(&self.data_raft_mutex);
         defer self.data_raft_mutex.unlock();
+        if (self.managed_raft_ranges) |ranges| ranges.progress.release();
         if (self.data_raft) |raft| raft.host.http_host.host.releaseProgressWake();
     }
 
@@ -29200,7 +29226,7 @@ pub const DataServer = struct {
         var cancellation = antfly.common.http.http_common.RequestCancellation.fromToken(context.cancellation);
         var lane = try self.acquireDataRaftForwardLaneUntil(group, deadline, .{ .discovery = .cached, .cancellation = &cancellation });
         defer lane.release();
-        var executor = antfly.common.http.IoHttpExecutor.init(alloc, lane.io(), .{});
+        var executor = try self.initForwardingExecutor(alloc, lane.io(), .{});
         defer executor.deinit();
         var client = antfly.public_api.ApiHttpClient.init(alloc, executor.executor());
         _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
@@ -29659,7 +29685,7 @@ pub const DataServer = struct {
             !std.meta.eql(snapshot.status.metadata_incarnation, fence.metadata_incarnation)) return error.TopologyChanged;
         var lane = try self.acquireDataRaftForwardLane();
         defer lane.release();
-        var executor = antfly.common.http.IoHttpExecutor.init(alloc, lane.io(), .{});
+        var executor = try self.initForwardingExecutor(alloc, lane.io(), .{});
         defer executor.deinit();
         var client = antfly.public_api.ApiHttpClient.init(alloc, executor.executor());
         _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
@@ -29979,7 +30005,7 @@ pub const DataServer = struct {
                 if (target == .local) break;
                 var lane = try self.acquireDataRaftForwardLane();
                 defer lane.release();
-                var executor = antfly.common.http.IoHttpExecutor.init(allocator, lane.io(), .{});
+                var executor = try self.initForwardingExecutor(allocator, lane.io(), .{});
                 defer executor.deinit();
                 var client = antfly.public_api.ApiHttpClient.init(allocator, executor.executor());
                 _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
@@ -31312,7 +31338,7 @@ pub const DataServer = struct {
             break input.probe.binding.root;
         };
         // Release descriptor and proposal admission before waiting on replay.
-        try self.finishAppliedVisibility(alloc, group, table, req.sync_level, .{ .clock = owner.catalog.budget(until), .cancellation = cancellation }, visibility_root);
+        try self.finishAppliedVisibility(alloc, group, table, req.sync_level, @import("visibility_wait.zig").VisibilityWait.afterApply(owner.catalog.budget(until), cancellation), visibility_root);
     }
 
     // v0.3.9 and v0.3.10 advertise batch decoder 31. Only a fresh,
@@ -32328,6 +32354,7 @@ pub const DataServer = struct {
                 .row_dispatch = if (fresh_rows) &dispatch else null,
                 .discovery = if (origin_lock) .catalog else .cached,
                 .received_forwarded_request = !origin_lock,
+                .previous_node_id = forwarding.previous_node_id,
                 .campaign_allowed = forwarding.campaign_allowed,
                 .forwards_remaining = forwarding.forwards_remaining,
                 .cancellation = if (cancellation_token.ptr != null) &cancellation else null,
@@ -33132,6 +33159,24 @@ pub const DataServer = struct {
         }
     }
 
+    fn forwardingPeerConfig(self: *DataServer) !antfly.common.http.StdHttpExecutorConfig {
+        if (self.data_raft) |raft| {
+            if (raft.host.http_host.executor) |executor| return executor.cfg;
+        }
+        return @import("../replication/transport/mod.zig").peerHttpExecutorConfig(.{});
+    }
+
+    /// A lane owns the IO and the caller owns the request limits. Every
+    /// inter-node hop must use the peer trust roots and TLS policy, including
+    /// the short-lived clients used when routing a write to another voter.
+    fn initForwardingExecutor(self: *DataServer, alloc: std.mem.Allocator, io: std.Io, options: antfly.common.http.IoHttpExecutorConfig) !antfly.common.http.IoHttpExecutor {
+        const peer = try self.forwardingPeerConfig();
+        var config = options;
+        config.tls_key_exchange = peer.tls_key_exchange;
+        config.tls_ca_file = peer.tls_ca_file;
+        return antfly.common.http.IoHttpExecutor.init(alloc, io, config);
+    }
+
     fn distributedReadExecutor(self: *DataServer) !antfly.common.http.RequestExecutor {
         if (self.distributed_read_http_executor == null) {
             const runtime = self.backend_runtime orelse return error.BackendRuntimeUnavailable;
@@ -33140,13 +33185,14 @@ pub const DataServer = struct {
                 else => return err,
             };
             defer lane.release();
+            const config = @import("../replication/transport/mod.zig").forwardingConfig(try self.forwardingPeerConfig());
             const executor = try self.alloc.create(antfly.common.http.IoHttpExecutor);
             // Query/API workers synchronously await these requests. The HTTP
             // client needs nested request/connect/socket watchdog tasks, so it
             // must not compete with callers on the API lane. Reuse the bounded
             // forwarding lane and one keep-alive client; reserve the complete
             // task graph for each request below, before any bytes are sent.
-            executor.* = antfly.common.http.IoHttpExecutor.init(self.alloc, lane.io(), .{ .keep_alive = true });
+            executor.* = antfly.common.http.IoHttpExecutor.init(self.alloc, lane.io(), config);
             self.distributed_read_http_executor = executor;
         }
         return .{
@@ -33765,7 +33811,7 @@ pub const DataServer = struct {
         var cancellation = antfly.raft.transport.http_common.RequestCancellation.fromToken(context.cancellation);
         var lane = try self.acquireDataRaftForwardLaneUntil(group, clock.deadline_ns.?, .{ .discovery = .cached, .cancellation = &cancellation });
         defer lane.release();
-        var executor = antfly.common.http.IoHttpExecutor.init(alloc, lane.io(), .{ .max_response_bytes = if (kind == .page) @import("../api/history_page_operations.zig").wire.prefixSize(input.request) + @as(usize, input.request.max_bytes) else if (kind == .bootstrap_page) @import("../api/history_page_operations.zig").Bootstrap.wire.prefixSize(input.request) + @as(usize, input.request.max_bytes) else if (kind == .decision) @import("../api/history_decision_operations.zig").max_reply_bytes else if (kind == .source_retirement_control) RetirementHttp.max_reply_bytes else if (kind == .source_scope_control) ScopeControlHttp.max_reply_bytes else if (kind == .legacy_inventory_observe) LegacyInventoryHttp.max_reply_bytes else if (kind == .legacy_terminal_control) LegacyTerminalHttp.max_reply_bytes else if (kind == .source_producer_control) ProducerControlHttp.max_reply_bytes else if (kind == .source_producer_closure_observe) ProducerRead.max_observation_bytes else if (kind == .source_scope_observe) ScopeRead.max_bytes else if (kind == .source_plan_chunk) SourcePlanHttp.max_bytes else @import("../api/history_control_operations.zig").wire.max_bytes });
+        var executor = try self.initForwardingExecutor(alloc, lane.io(), .{ .max_response_bytes = if (kind == .page) @import("../api/history_page_operations.zig").wire.prefixSize(input.request) + @as(usize, input.request.max_bytes) else if (kind == .bootstrap_page) @import("../api/history_page_operations.zig").Bootstrap.wire.prefixSize(input.request) + @as(usize, input.request.max_bytes) else if (kind == .decision) @import("../api/history_decision_operations.zig").max_reply_bytes else if (kind == .source_retirement_control) RetirementHttp.max_reply_bytes else if (kind == .source_scope_control) ScopeControlHttp.max_reply_bytes else if (kind == .legacy_inventory_observe) LegacyInventoryHttp.max_reply_bytes else if (kind == .legacy_terminal_control) LegacyTerminalHttp.max_reply_bytes else if (kind == .source_producer_control) ProducerControlHttp.max_reply_bytes else if (kind == .source_producer_closure_observe) ProducerRead.max_observation_bytes else if (kind == .source_scope_observe) ScopeRead.max_bytes else if (kind == .source_plan_chunk) SourcePlanHttp.max_bytes else @import("../api/history_control_operations.zig").wire.max_bytes });
         defer executor.deinit();
         var client = antfly.public_api.ApiHttpClient.init(alloc, executor.executor());
         _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
@@ -34832,11 +34878,11 @@ pub const DataServer = struct {
         return primary.slots.supportsArtifactJournalFormat(primary.identity.timeline_id, format);
     }
 
-    fn finishRaftVisibility(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, level: antfly.db.types.SyncLevel, route: DataRaftBatchRoute, expected_root: ?u128) !void {
+    fn finishRaftVisibility(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, level: antfly.db.types.SyncLevel, route: DataRaftBatchRoute, deadline_ns: u64, expected_root: ?u128) !void {
         if (level == .propose or level == .write) return;
         var clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, self.dataRaftIo());
-        if (route.received_forwarded_request) clock.deadline_ns = route.admission_deadline_ns;
-        try self.finishAppliedVisibility(alloc, group_id, table_name, level, .{ .clock = clock, .cancellation = route.visibility_cancellation }, expected_root);
+        if (route.received_forwarded_request) clock.deadline_ns = @min(deadline_ns, route.admission_deadline_ns orelse deadline_ns);
+        try self.finishAppliedVisibility(alloc, group_id, table_name, level, @import("visibility_wait.zig").VisibilityWait.afterApply(clock, route.visibility_cancellation), expected_root);
     }
 
     // A terminal receipt proves application, not the caller's requested
@@ -35876,7 +35922,7 @@ pub const DataServer = struct {
                         .table_name = table_name,
                     }) catch return error.RaftBatchWriteOutcomeUnknown;
                 }
-                try self.finishRaftVisibility(alloc, group_id, table_name, proposal_req.sync_level, route, if (stamped) |*write| write.probe.binding.root else null);
+                try self.finishRaftVisibility(alloc, group_id, table_name, proposal_req.sync_level, route, deadline_ns, if (stamped) |*write| write.probe.binding.root else null);
                 if (proposal_req.sync_level != .propose) {
                     self.reachDataRequestLifecycle(.{
                         .phase = .visibility_confirmed,
@@ -35940,7 +35986,7 @@ pub const DataServer = struct {
             if (route.allow_remote_forward and route.forwards_remaining > 0) {
                 if (!known_leader_unreachable) {
                     if (leader_node_id) |target_node_id| {
-                        if (target_node_id != local_node_id) {
+                        if (canRelayRaftBatch(route, local_node_id, target_node_id)) {
                             const leader_base_uri = self.dataApiUriForNode(alloc, target_node_id, route, deadline_ns) catch |err| switch (err) {
                                 error.Timeout => return error.LeaderUnavailable,
                                 else => return err,
@@ -35959,11 +36005,7 @@ pub const DataServer = struct {
                                 // the Raft process that selected the route.
                                 var forward_lane = try self.acquireDataRaftForwardLaneUntil(group_id, deadline_ns, route);
                                 defer forward_lane.release();
-                                var executor = antfly.common.http.IoHttpExecutor.init(
-                                    alloc,
-                                    forward_lane.io(),
-                                    .{},
-                                );
+                                var executor = try self.initForwardingExecutor(alloc, forward_lane.io(), .{});
                                 defer executor.deinit();
                                 var client = antfly.public_api.ApiHttpClient.init(
                                     alloc,
@@ -35975,10 +36017,11 @@ pub const DataServer = struct {
                                 );
                                 const body = try @import("antfly_local_sources").api_internal_batch.encodeRoutedBatchRequest(alloc, proposal_req);
                                 defer alloc.free(body);
-                                const forwarding = self.nextDataRaftBatchForwarding(deadline_ns, route, request_campaign_consumed) orelse {
+                                var forwarding = self.nextDataRaftBatchForwarding(deadline_ns, route, request_campaign_consumed) orelse {
                                     try self.sleepDataRaftBatchLeaderRetry();
                                     continue;
                                 };
+                                forwarding.previous_node_id = local_node_id;
                                 const encoded_route_fence = if (route.write_route_fence) |fence|
                                     try std.json.Stringify.valueAlloc(alloc, fence, .{})
                                 else
@@ -36077,7 +36120,7 @@ pub const DataServer = struct {
         // expression inside the loop runs before its defers. Leave the attempt
         // first so index replay can run without holding proposal admission,
         // the activation gate, or a descriptor lease against split handoff.
-        try self.finishRaftVisibility(alloc, group_id, table_name, req.sync_level, route, replay_root);
+        try self.finishRaftVisibility(alloc, group_id, table_name, req.sync_level, route, deadline_ns, replay_root);
     }
 
     fn acquireDataForwardingPeers(self: *DataServer, route: DataRaftBatchRoute, deadline_ns: u64) !?*ControlReadGeneration {
@@ -36399,11 +36442,7 @@ pub const DataServer = struct {
 
         var forward_lane = try self.acquireDataRaftForwardLaneUntil(group_id, deadline_ns, route);
         defer forward_lane.release();
-        var executor = antfly.common.http.IoHttpExecutor.init(
-            alloc,
-            forward_lane.io(),
-            .{},
-        );
+        var executor = try self.initForwardingExecutor(alloc, forward_lane.io(), .{});
         defer executor.deinit();
         var client = antfly.public_api.ApiHttpClient.init(alloc, executor.executor());
         _ = client.withInternalServiceAuth(
@@ -36417,7 +36456,8 @@ pub const DataServer = struct {
         else
             null;
         defer if (encoded_route_fence) |encoded| alloc.free(encoded);
-        const forwarding = destination.context(self.dataRaftMonotonicNs(), deadline_ns, route) orelse return false;
+        var forwarding = destination.context(self.dataRaftMonotonicNs(), deadline_ns, route) orelse return false;
+        if (destination == .raft_placement) forwarding.previous_node_id = local_node_id;
         try self.reachDataRequestLifecycle(.{
             .phase = .remote_forward_started,
             .group_id = group_id,
@@ -36471,6 +36511,13 @@ pub const DataServer = struct {
             .table_name = table_name,
         }) catch return error.RaftBatchWriteOutcomeUnknown;
         return true;
+    }
+
+    // A placement fallback may discover that its sender has just won
+    // the election. Return the pre-proposal refusal so the sender can
+    // recheck locally instead of waiting on its own outstanding request.
+    fn canRelayRaftBatch(route: DataRaftBatchRoute, local_node_id: u64, target: u64) bool {
+        return target != local_node_id and target != route.previous_node_id;
     }
 
     fn shouldForwardRaftBatchToPlacementReplica(state: DataRaftBatchForwardState) bool {
@@ -38146,7 +38193,7 @@ pub const DataServer = struct {
                 if (clients.len == 0) return error.GroupLeaderUnavailable;
                 var lane = try self.acquireDataRaftForwardLane();
                 defer lane.release();
-                var executor = antfly.common.http.IoHttpExecutor.init(a, lane.io(), .{});
+                var executor = try self.initForwardingExecutor(a, lane.io(), .{});
                 defer executor.deinit();
                 var client = antfly.public_api.ApiHttpClient.init(a, executor.executor());
                 _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
@@ -38319,7 +38366,7 @@ pub const DataServer = struct {
         }
         var lane = try self.acquireDataRaftForwardLane();
         defer lane.release();
-        var executor = antfly.common.http.IoHttpExecutor.init(a, lane.io(), .{});
+        var executor = try self.initForwardingExecutor(a, lane.io(), .{});
         defer executor.deinit();
         var client = antfly.public_api.ApiHttpClient.init(a, executor.executor());
         _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
@@ -38971,7 +39018,7 @@ pub const DataServer = struct {
                     // different Io backend (notably during replay/simulation).
                     var lane = try self.acquireDataRaftForwardLane();
                     defer lane.release();
-                    var executor = antfly.common.http.IoHttpExecutor.init(alloc, lane.io(), .{});
+                    var executor = try self.initForwardingExecutor(alloc, lane.io(), .{});
                     defer executor.deinit();
                     var client = antfly.public_api.ApiHttpClient.init(alloc, executor.executor());
                     _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
@@ -42566,6 +42613,15 @@ pub const DataServer = struct {
     fn awaitPublicationReport(self: *DataServer, scope: @import("../metadata/store_root_attestation.zig").RaftLocalScope, context: antfly.public_api.operation.RequestContext) !void {
         const remote = self.remote_metadata orelse return;
         const selection = try @import("antfly_local_sources").storage_db_root_signing_identity.rootSelectionForAttestedGeneration(scope.root_generation);
+        // Use the mounted manifest for readiness. The accepting catalog
+        // independently checks the current placement, signed configuration,
+        // prefix, reporter and root in its mutation transaction.
+        const requirement: @import("../metadata/store_root_attestation.zig").ReportRequirement = if (scope.quepaxa_prefix != null) blk: {
+            const host = self.quepaxa_shards orelse return error.ReadUnavailable;
+            const placement = host.mountedPlacementVersion(scope.group_id) orelse return error.ReadUnavailable;
+            const roster = host.publicVoters(scope.group_id, placement) orelse return error.ReadUnavailable;
+            break :blk .{ .quepaxa = antfly.metadata.table_manager.voterSetFingerprint(roster.nodes(), null) };
+        } else .{ .raft = .{ .term = scope.leader_term, .index = scope.completed_index } };
         var delay_ms: u32 = 1;
         while (true) {
             try context.ensureActive();
@@ -42578,7 +42634,7 @@ pub const DataServer = struct {
                 if (group.groups.len != 1 or group.runtimes.len != 1) break :ready false;
                 const status = group.groups[0];
                 const runtime = group.runtimes[0];
-                break :ready status.raft_applied_index >= scope.completed_index and status.raft_term >= scope.leader_term and
+                break :ready requirement.satisfiedBy(status) and
                     runtime.table_id == scope.namespace.table_id and runtime.lsm_root_generation == selection and runtime.source_authority != null;
             };
             if (covered) return;
@@ -43603,11 +43659,11 @@ pub const DataServer = struct {
     fn handleStoreStatusReportError(self: *DataServer, err: anyerror) !void {
         switch (err) {
             error.StoreReportBaselinePending, error.StoreReportRepairRequired => {},
-            // A deadline or interrupted TLS response during listener rotation
+            // A failed authority read, deadline or interrupted TLS response
             // cannot confirm inventory authority. Schedule another observation
             // after backoff without replaying the HTTP request or changing TLS
             // policy. Authentication and protocol errors still propagate.
-            error.DeadlineExceeded, error.TlsTransportReadFailed => {
+            error.ReadUnavailable, error.DeadlineExceeded, error.TlsTransportReadFailed => {
                 self.markStoreStatusDirtyImmediate();
                 self.deferMetadataBootstrapRetry();
             },
@@ -43680,7 +43736,8 @@ pub const DataServer = struct {
             if (record.reporter_incarnation != reporter_incarnation or record.native_generation_restore_version == 0) break :stale true;
             // A new leader can support more than the mixed membership has
             // activated. Bound probes while waiting for that membership to upgrade.
-            if (self.backgroundMonotonicMs() -| self.store_root_last_probe_at_ms.load(.acquire) < 60_000) break :stale false;
+            const elapsed = self.backgroundMonotonicMs() -| self.store_root_last_probe_at_ms.load(.acquire);
+            if (!registrationProbeDue(elapsed, record.native_generation_restore_version, snapshot.status.store_registration_protocol_version)) break :stale false;
             const supported = registrationCapabilities(snapshot.status, std.math.maxInt(u16));
             break :stale record.native_generation_restore_version < supported.native_restore or
                 record.artifact_sources_protocol_version < supported.artifact_sources or
@@ -44626,9 +44683,29 @@ pub const DataServer = struct {
                         std.log.warn("QuePaxa replica open deferred group_id={d} err={s}", .{ id.*, @errorName(err) });
                     continue;
                 },
-                error.MissingReplicaLog, error.ApplicationSnapshotRecoveryRequired, error.IncompleteHandoff, error.HandoffUnavailable, error.ApplyBudgetExhausted, error.Timeout, error.DeadlineExceeded, error.UnknownPeer => {
-                    // A missing or incomplete local WAL cannot vote. Leave
-                    // the route unavailable and retry on reconciliation.
+                // An admitted voter may have a missing claim or files from
+                // another replica. Never reseed it or publish a route for it.
+                error.MissingReplicaLog,
+                error.MissingReplicaEnrollment,
+                error.ReplicaManifestMismatch,
+                error.InvalidReplicaEnrollment,
+                error.WrongApplicationCheckpoint,
+                error.InvalidVoterWalGeneration,
+                error.ApplicationSnapshotRecoveryRequired,
+                error.InvalidApplicationCheckpoint,
+                error.InvalidApplicationSnapshot,
+                error.InvalidApplicationResult,
+                error.InvalidApplicationResultsLength,
+                error.IncompleteHandoff,
+                error.HandoffUnavailable,
+                error.ApplyBudgetExhausted,
+                error.Timeout,
+                error.DeadlineExceeded,
+                error.UnknownPeer,
+                => {
+                    // Keep this voter unmounted until its WAL, projection and
+                    // receipts verify together. A damaged local checkpoint
+                    // must not prevent reconciliation of unrelated shards.
                     if (host.reportMissingLog(id.*))
                         std.log.warn("QuePaxa shard unavailable group_id={d} err={s}", .{ id.*, @errorName(err) });
                     continue;
@@ -44887,6 +44964,8 @@ pub const DataServer = struct {
     fn controlQuePaxaSuccessor(ptr: *anyopaque, a: std.mem.Allocator, command: SuccessorControl.Command, request: antfly.public_api.operation.RequestContext) SuccessorControl.Result {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const body = self.executeQuePaxaSuccessor(a, command, request) catch |err| {
+            if (command.action == .seal and err != error.TransitionDestinationProvisioningBusy)
+                std.log.debug("QuePaxa seal deferred group={d} epoch={d} err={s}", .{ command.group, command.predecessor_epoch, @errorName(err) });
             if (command.action == .stage and err != error.TransitionDestinationProvisioningBusy)
                 std.log.debug("QuePaxa staging deferred group={d} epoch={d} donor={d} err={s}", .{ command.group, command.predecessor_epoch, command.action.stage.donor_node, @errorName(err) });
             return SuccessorControl.Result.fromError(command.group, err);
@@ -46295,9 +46374,12 @@ pub const DataServer = struct {
                 else => return err,
             };
         }
-        self.store_report_publish_mutex.lockUncancelable(remote.io);
-        defer self.store_report_publish_mutex.unlock(remote.io);
-        try self.resumeStoreReportBaseline(remote);
+        {
+            self.store_report_publish_mutex.lockUncancelable(remote.io);
+            defer self.store_report_publish_mutex.unlock(remote.io);
+            try self.resumeStoreReportBaseline(remote);
+        }
+        remote.refreshCatalogCapabilities(&self.store_report_cancellation);
     }
 
     fn resumeStoreReportBaseline(self: *DataServer, remote: *RemoteMetadataSource) !void {
@@ -49190,7 +49272,8 @@ pub const DataServer = struct {
     fn runChangefeedMaintenanceJob(ptr: *anyopaque) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const remote = self.remote_metadata orelse return;
-        const metadata = remote.statusSource().changefeeds orelse return;
+        const catalog = remote.statusSource();
+        const metadata = catalog.changefeeds orelse return;
         const io = self.dataRaftIo() orelse return;
         const request: antfly.public_api.operation.RequestContext = .{
             .principal = .{ .kind = .internal, .subject = "changefeed-maintenance" },
@@ -49225,34 +49308,7 @@ pub const DataServer = struct {
             };
         }
         self.changefeed_maintenance_after = page.next;
-        const leadership = self.group_leadership_source orelse return;
-        const monotonic_ms = platform_time.monotonicNs() / std.time.ns_per_ms;
-        if (monotonic_ms < self.changefeed_pressure_due_ms) return;
-        self.changefeed_pressure_due_ms = monotonic_ms +| 5_000;
-        const pressure_page = remote.scanChangefeedMaintenance(self.alloc, .{
-            .now = now,
-            .after = self.changefeed_pressure_after,
-            .pressure = true,
-        }, request) catch |err| switch (err) {
-            error.InvalidChangefeed, error.UnexpectedHttpStatus, error.DeadlineExceeded => return,
-            else => return err,
-        };
-        for (pressure_page.items()) |id| {
-            try request.ensureActive();
-            feeds.probeNativeFeedPressure(metadata, self.historyRootsSource(), leadership, self.alloc, id, request) catch |err| switch (err) {
-                error.ChangefeedConflict,
-                error.ChangefeedResynchronizationRequired,
-                error.InvalidHistoryAdmission,
-                error.GroupLeaderUnavailable,
-                error.ReadUnavailable,
-                error.StorageReadTemporarilyUnavailable,
-                => {},
-                else => return err,
-            };
-            self.changefeed_pressure_after = id;
-        }
-        self.changefeed_pressure_after = pressure_page.next;
-        if (pressure_page.next != null) self.changefeed_pressure_due_ms = monotonic_ms +| 1_000;
+        try self.changefeed_pressure_hints.step(remote, catalog, self.historyRootsSource(), self.group_leadership_source, self.alloc, now, request);
     }
 
     fn requestAutoBulkFinishBackground(self: *DataServer) !void {
@@ -51696,11 +51752,8 @@ fn catalogRoutingProbeDeadline(now_ns: u64, deadline_ns: u64, probe_interval_ns:
     );
 }
 
-fn catalogRoutingAttemptDeadline(now_ns: u64, deadline_ns: u64, attempts_remaining: usize) u64 {
-    if (now_ns >= deadline_ns) return deadline_ns;
-    const divisor: u64 = @intCast(@max(attempts_remaining, 1));
-    return now_ns +| @max(@as(u64, 1), (deadline_ns - now_ns) / divisor);
-}
+const catalog_delivery = @import("remote_catalog_delivery.zig");
+const catalogRoutingAttemptDeadline = catalog_delivery.attemptDeadline;
 
 fn isCatalogRoutingTimeout(err: anyerror) bool {
     return switch (err) {
@@ -52323,21 +52376,34 @@ fn fetchProvisionedRootPairWith(comptime Fetcher: type, fetcher: *Fetcher, budge
 }
 
 const RemoteMetadataSource = struct {
-    const RoutingProtocol = enum {
-        unknown,
-        legacy_v1,
-        compact_v2,
-        incompatible,
-    };
+    const RoutingProtocol = CatalogFeatures.Protocol;
+    const RoutingProtocolState = CatalogFeatures.Peer;
+    const CatalogFeatures = antfly.metadata_api.catalog_capabilities;
+    const Catalog = @import("remote_catalog.zig").Client(@This(), .{
+        .remote_metadata_snapshot_timeout_ns = remote_metadata_snapshot_timeout_ns,
+        .lockAtomic = lockAtomic,
+        .isRetryableControlPlaneTransportError = isRetryableControlPlaneTransportError,
+        .stringifyJsonAlloc = stringifyJsonAlloc,
+        .freeAdminSnapshotOwned = freeAdminSnapshotOwned,
+    });
+    const remoteValidateCatalogPublication = Catalog.remoteValidateCatalogPublication;
+    const remoteValidateCatalogTablePublication = Catalog.remoteValidateCatalogTablePublication;
+    const remoteValidateCatalogGroupRetirement = Catalog.remoteValidateCatalogGroupRetirement;
+    const readSystemCatalog = Catalog.readSystemCatalog;
+    const readSystemCatalogAtIdentity = Catalog.readSystemCatalogAtIdentity;
+    const readWriteValidation = Catalog.readWriteValidation;
+    const isSystemCatalogMutation = Catalog.isSystemCatalogMutation;
+    const systemCatalogInvalidatesCatalog = Catalog.systemCatalogInvalidatesCatalog;
+    const remoteSystemCatalog = Catalog.remoteSystemCatalog;
 
-    const RoutingProtocolState = struct {
-        protocol: RoutingProtocol = .unknown,
-        checked_at_ns: u64 = 0,
-        generation: u64 = 0,
-        probe_in_flight: bool = false,
-        peer_view_unsupported_until_ns: u64 = 0,
-        planning_view_unsupported_until_ns: u64 = 0,
-    };
+    fn negotiatedFeatures(raw: *anyopaque) u32 {
+        const self: *RemoteMetadataSource = @ptrCast(@alignCast(raw));
+        return self.catalog_features.load(.acquire);
+    }
+
+    fn publishCatalogFeaturesLocked(self: *RemoteMetadataSource) void {
+        self.catalog_features.store(CatalogFeatures.common(self.routing_protocol_states), .release);
+    }
 
     const RoutingSnapshotCacheEntry = struct {
         /// The cache owns one reference. Readers retain under `cache_mutex`
@@ -52499,6 +52565,8 @@ const RemoteMetadataSource = struct {
     published_linearizable_snapshot_sequence: u64 = 0,
     linearizable_snapshot_unsupported_until_ns: []u64,
     routing_protocol_states: []RoutingProtocolState,
+    next_capability_peer: std.atomic.Value(usize) = .init(0),
+    catalog_features: std.atomic.Value(u32) = .init(CatalogFeatures.legacy),
     http_executors: []antfly.raft.transport.std_http_executor.StdHttpExecutor,
     request_executors: []antfly.common.http.RequestExecutor = &.{},
     next_http_executor: std.atomic.Value(usize) = .init(0),
@@ -52538,7 +52606,7 @@ const RemoteMetadataSource = struct {
             head: antfly.metadata_api.MetadataHead,
             invalidation: u64,
         } = null,
-        fn clear(self: *@This(), alloc: std.mem.Allocator) void {
+        pub fn clear(self: *@This(), alloc: std.mem.Allocator) void {
             if (self.entry) |entry| {
                 alloc.free(entry.name);
                 alloc.free(entry.bytes);
@@ -52553,7 +52621,7 @@ const RemoteMetadataSource = struct {
         io_impl: *std.Io.Threaded,
     ) !RemoteMetadataSource {
         if (base_uris.len == 0) return error.MissingMetadataApi;
-        var executor_config = try @import("../raft/host.zig").peerHttpExecutorConfig(.{
+        var executor_config = try @import("../replication/transport/mod.zig").peerHttpExecutorConfig(.{
             .keep_alive = true,
             .max_requests_per_connection = remote_metadata_requests_per_connection,
             // An immutable private restore plan may fill its canonical
@@ -52692,7 +52760,7 @@ const RemoteMetadataSource = struct {
         return last_error;
     }
 
-    fn metadataClient(
+    pub fn metadataClient(
         self: *RemoteMetadataSource,
         alloc: std.mem.Allocator,
     ) antfly.metadata_http_client.MetadataHttpClient {
@@ -52717,11 +52785,11 @@ const RemoteMetadataSource = struct {
         if (value.nowNs() >= value.deadline_ns) return error.Timeout;
     }
 
-    fn awakeNs(self: *const RemoteMetadataSource) u64 {
+    pub fn awakeNs(self: *const RemoteMetadataSource) u64 {
         return @intCast(@max(0, std.Io.Clock.now(.awake, self.io).nanoseconds));
     }
 
-    fn requestDeadlineOnClock(request: antfly.public_api.operation.RequestContext, local_now_ns: u64, maximum_ns: u64) !u64 {
+    pub fn requestDeadlineOnClock(request: antfly.public_api.operation.RequestContext, local_now_ns: u64, maximum_ns: u64) !u64 {
         try request.ensureActive();
         const deadline = request.deadline_ns orelse return local_now_ns +| maximum_ns;
         const source_now = (antfly.public_api.table_catalog.RoutingBudget{ .io = request.deadline_io }).nowNs();
@@ -52751,12 +52819,12 @@ const RemoteMetadataSource = struct {
         first: usize,
         count: usize,
 
-        fn index(self: EndpointOrder, attempt: usize) usize {
+        pub fn index(self: EndpointOrder, attempt: usize) usize {
             return (self.first + attempt) % self.count;
         }
     };
 
-    fn metadataAuthorityOrder(self: *RemoteMetadataSource) EndpointOrder {
+    pub fn metadataAuthorityOrder(self: *RemoteMetadataSource) EndpointOrder {
         lockAtomic(&self.cache_mutex);
         defer self.cache_mutex.unlock();
         return .{ .first = self.preferred_authority_uri_index, .count = self.base_uris.len };
@@ -52774,7 +52842,7 @@ const RemoteMetadataSource = struct {
         return .{ .first = self.preferred_read_uri_index, .count = self.base_uris.len };
     }
 
-    fn noteMetadataAuthoritySuccess(self: *RemoteMetadataSource, index: usize) void {
+    pub fn noteMetadataAuthoritySuccess(self: *RemoteMetadataSource, index: usize) void {
         lockAtomic(&self.cache_mutex);
         self.preferred_authority_uri_index = index;
         // A successful mutation identifies both the authority and the
@@ -52804,36 +52872,37 @@ const RemoteMetadataSource = struct {
         self.cache_mutex.unlock();
     }
 
+    /// The preferred read endpoint can stay unchanged for the lifetime
+    /// of a data node. Sample one other endpoint per store-report turn to
+    /// observe upgrades while reusing the ordinary routing TTL and probe.
+    fn refreshCatalogCapabilities(self: *RemoteMetadataSource, cancellation: *const antfly.common.http.http_common.RequestCancellation) void {
+        if (self.base_uris.len == 0) return;
+        const index = self.next_capability_peer.fetchAdd(1, .monotonic) % self.base_uris.len;
+        var client = self.metadataClient(self.alloc);
+        _ = self.routingProtocolForEndpoint(index, &client, .{
+            .deadline_ns = self.awakeNs() +| 150 * std.time.ns_per_ms,
+            .cancellation = cancellation,
+            .io = self.io,
+        }) catch return;
+    }
+
     fn routingProtocolForEndpoint(
         self: *RemoteMetadataSource,
         index: usize,
         client: *antfly.metadata_http_client.MetadataHttpClient,
         budget: ?antfly.metadata_http_client.RequestBudget,
     ) !RoutingProtocol {
-        var probe_generation: u64 = undefined;
-        while (true) {
-            const now_ns = self.awakeNs();
+        const probe_generation = while (true) {
             try ensureBudgetActive(budget);
             try self.lockWithBudget(&self.cache_mutex, budget);
-            const state = self.routing_protocol_states[index];
-            const ttl_ns = if (state.protocol == .compact_v2)
-                remote_metadata_routing_capability_refresh_ns
-            else
-                remote_metadata_routing_capability_retry_ns;
-            if (state.protocol != .unknown and now_ns -| state.checked_at_ns < ttl_ns) {
-                self.cache_mutex.unlock();
-                if (state.protocol == .incompatible) return error.MetadataRoutingProtocolIncompatible;
-                return state.protocol;
-            }
-            if (!state.probe_in_flight) {
-                self.routing_protocol_states[index].probe_in_flight = true;
-                probe_generation = state.generation;
-                self.cache_mutex.unlock();
-                break;
-            }
+            const next = self.routing_protocol_states[index].begin(self.awakeNs());
             self.cache_mutex.unlock();
-            try self.io.sleep(.fromNanoseconds(remote_metadata_routing_probe_wait_ns), .awake);
-        }
+            switch (next) {
+                .cached => |protocol| return protocol.requireSupported(),
+                .query => |generation| break generation,
+                .wait => try self.io.sleep(.fromNanoseconds(remote_metadata_routing_probe_wait_ns), .awake),
+            }
+        };
 
         const capabilities = client.fetchCapabilities(self.base_uris[index], budget) catch |err| switch (err) {
             // N-1 metadata predates capability advertisement and is adapted
@@ -52844,30 +52913,16 @@ const RemoteMetadataSource = struct {
             },
             else => {
                 lockAtomic(&self.cache_mutex);
-                if (self.routing_protocol_states[index].generation == probe_generation) {
-                    self.routing_protocol_states[index].probe_in_flight = false;
-                }
+                self.routing_protocol_states[index].abort(probe_generation);
                 self.cache_mutex.unlock();
                 return err;
             },
         };
-        const protocol: RoutingProtocol = if (capabilities.supportsCatalogRouting(antfly.metadata_api.catalog_routing_protocol_current))
-            .compact_v2
-        else if (capabilities.supportsCatalogRouting(1))
-            .legacy_v1
-        else
-            .incompatible;
         lockAtomic(&self.cache_mutex);
+        defer self.cache_mutex.unlock();
         const state = &self.routing_protocol_states[index];
-        if (state.generation == probe_generation) {
-            state.protocol = protocol;
-            state.checked_at_ns = self.awakeNs();
-            state.probe_in_flight = false;
-        }
-        const selected = state.protocol;
-        self.cache_mutex.unlock();
-        if (selected == .incompatible) return error.MetadataRoutingProtocolIncompatible;
-        return selected;
+        if (state.accept(probe_generation, self.awakeNs(), capabilities)) self.publishCatalogFeaturesLocked();
+        return state.protocol.requireSupported();
     }
 
     fn noteRoutingProtocolUnsupported(self: *RemoteMetadataSource, index: usize) void {
@@ -52876,12 +52931,9 @@ const RemoteMetadataSource = struct {
 
     fn noteRoutingProtocolUnsupportedWithBudget(self: *RemoteMetadataSource, index: usize, budget: ?antfly.metadata_http_client.RequestBudget) !void {
         try self.lockWithBudget(&self.cache_mutex, budget);
-        const state = &self.routing_protocol_states[index];
-        state.protocol = .legacy_v1;
-        state.checked_at_ns = self.awakeNs();
-        state.generation +%= 1;
-        state.probe_in_flight = false;
-        self.cache_mutex.unlock();
+        defer self.cache_mutex.unlock();
+        self.routing_protocol_states[index].downgrade(self.awakeNs());
+        self.publishCatalogFeaturesLocked();
     }
 
     const LinearizableSnapshotTicket = struct {
@@ -52970,7 +53022,7 @@ const RemoteMetadataSource = struct {
         try self.acceptMetadataIdentityLocked(metadata_group_id, incarnation);
     }
 
-    fn acceptMetadataIdentity(
+    pub fn acceptMetadataIdentity(
         self: *RemoteMetadataSource,
         metadata_group_id: u64,
         candidate: ?antfly.metadata_api.MetadataClusterIncarnation,
@@ -53036,7 +53088,7 @@ const RemoteMetadataSource = struct {
         return head;
     }
 
-    fn invalidateCache(self: *RemoteMetadataSource) void {
+    pub fn invalidateCache(self: *RemoteMetadataSource) void {
         var retired_snapshot: ?antfly.metadata_api.AdminSnapshot = null;
         var retired_routing_snapshot: ?*RoutingSnapshotCacheEntry = null;
         lockAtomic(&self.cache_mutex);
@@ -53182,14 +53234,14 @@ const RemoteMetadataSource = struct {
         return .published;
     }
 
-    fn fetchSnapshot(self: *RemoteMetadataSource) !antfly.metadata_api.AdminSnapshot {
+    pub fn fetchSnapshot(self: *RemoteMetadataSource) !antfly.metadata_api.AdminSnapshot {
         return try self.fetchSnapshotWithBudget(.{
             .deadline_ns = self.awakeNs() +| remote_metadata_snapshot_timeout_ns,
             .io = self.io,
         });
     }
 
-    fn fetchSnapshotWithBudget(
+    pub fn fetchSnapshotWithBudget(
         self: *RemoteMetadataSource,
         budget: antfly.metadata_http_client.RequestBudget,
     ) !antfly.metadata_api.AdminSnapshot {
@@ -53573,28 +53625,15 @@ const RemoteMetadataSource = struct {
     }
 
     fn statusSource(self: *RemoteMetadataSource) antfly.public_api.http_server.StatusSource {
+        const Cohorts = @import("../api/backup_cohort_catalog.zig").Callbacks(remoteSystemCatalog);
         return .{
             .ptr = self,
             .routing = self.catalogSource().routingSource() catch unreachable,
             .changefeeds = .{ .ptr = self, .read_fn = remoteChangefeedRead, .mutate_fn = remoteChangefeedMutate, .authority_fn = remoteChangefeedAuthority },
             .pg_publications = self.pgPublicationPort(),
             .ranked_sql_ready = if (self.sql_snapshot_floor != 0) rankedSqlReady else null,
-            .vtable = &.{
-                .system_catalog = remoteSystemCatalog,
-                .supports_published_native_inventory = true,
-                .table_record = remoteTableRecord,
-                .tracks_sql_submission = true,
-                .supports_query_definitions = true,
-                .supports_index_annotations = true,
-                .supports_sql_views = true,
-                .supports_sql_sequences = true,
-                .supports_sql_routines = true,
-                .supports_sql_casts = true,
-                .supports_sql_types = true,
-                .supports_sql_authorization = true,
-                .supports_sql_command_ownership = true,
-                .supports_resolver_catalog_read = true,
-                .supports_resolver_authority = true,
+            .negotiated_catalog_features = negotiatedFeatures,
+            .vtable = &comptime Catalog.methods(.{
                 .status = remoteStatus,
                 .admin_snapshot = remoteAdminSnapshot,
                 .native_owner_data_uri = remoteNativeOwnerDataUri,
@@ -53602,9 +53641,9 @@ const RemoteMetadataSource = struct {
                 .acquire_join_planning = remoteAcquireJoinPlanning,
                 .cached_admin_snapshot = remoteCachedAdminSnapshot,
                 .linearizable_snapshot = remoteLinearizableSnapshot,
-                .get_backup_cohort = remoteGetBackupCohort,
-                .list_backup_cohorts = remoteListBackupCohorts,
-                .compare_and_set_backup_cohort = remoteCompareAndSetBackupCohort,
+                .get_backup_cohort = Cohorts.get,
+                .list_backup_cohorts = Cohorts.list,
+                .compare_and_set_backup_cohort = Cohorts.compareAndSet,
                 .apply_restore_staging = remoteApplyRestoreStaging,
                 .get_restore_staging = remoteGetRestoreStaging,
                 .get_restore_staging_authority = remoteGetRestoreStagingAuthority,
@@ -53614,31 +53653,7 @@ const RemoteMetadataSource = struct {
                 .routing_snapshot = remoteRoutingSnapshot,
                 .linearizable_routing_snapshot = remoteLinearizableRoutingSnapshot,
                 .free_routing_snapshot = remoteFreeRoutingSnapshot,
-                .create_table = remoteCreateTable,
-                .privacy_mutation = remotePrivacyMutation,
-                .replace_table_definition = remoteReplaceTableDefinition,
-                .replace_table_definition_stamped = remoteReplaceTableDefinitionStamped,
-                .get_lake_index_lifecycle = remoteGetLakeIndexLifecycle,
-                .mutate_lake_index_lifecycle = remoteMutateLakeIndexLifecycle,
-                .restore_table = remoteRestoreTable,
-                .drop_table = remoteDropTable,
-                .drop_table_exact = remoteDropTableExact,
-                .update_schema = remoteUpdateSchema,
-                .mutate_schema = remoteMutateSchema,
-                .create_index = remoteCreateIndex,
-                .drop_index = remoteDropIndex,
-                .put_artifact_enrichment = remotePutArtifactEnrichment,
-                .delete_artifact_enrichment = remoteDeleteArtifactEnrichment,
-                .wait_table_lifecycle = remoteWaitTableLifecycle,
-                .wait_table_projection = remoteWaitTableProjection,
-                .install_extension = remoteInstallExtension,
-                .update_extension = remoteUpdateExtension,
-                .drop_extension = remoteDropExtension,
-                .enable_extension = remoteEnableExtension,
-                .disable_extension = remoteDisableExtension,
-                .configure_extension = remoteConfigureExtension,
-                .restore_extensions = remoteRestoreExtensions,
-            },
+            }),
         };
     }
 
@@ -53686,48 +53701,6 @@ const RemoteMetadataSource = struct {
             return response;
         }
         return last_error;
-    }
-
-    fn remoteGetBackupCohort(ptr: *anyopaque, alloc: std.mem.Allocator, id: u64, request: antfly.public_api.operation.RequestContext) !?[]u8 {
-        const bytes = try remoteSystemCatalog(ptr, alloc, request, .{ .backup_cohort_read = id });
-        if (!std.mem.eql(u8, bytes, "null")) return bytes;
-        alloc.free(bytes);
-        return null;
-    }
-
-    fn remoteListBackupCohorts(ptr: *anyopaque, alloc: std.mem.Allocator, after: ?[]const u8, limit: usize, request: antfly.public_api.operation.RequestContext) ![]@import("antfly_local_sources").storage_docstore.OwnedKVPair {
-        if (limit == 0 or limit > 64) return error.InvalidBackupCohort;
-        var rows: std.ArrayList(@import("antfly_local_sources").storage_docstore.OwnedKVPair) = .empty;
-        errdefer {
-            for (rows.items) |row| {
-                alloc.free(row.key);
-                alloc.free(row.value);
-            }
-            rows.deinit(alloc);
-        }
-        var cursor = after;
-        while (rows.items.len < limit) {
-            const bytes = try remoteSystemCatalog(ptr, alloc, request, .{ .backup_cohort_first = .{ .after = cursor } });
-            defer alloc.free(bytes);
-            var parsed = try std.json.parseFromSlice(?@import("antfly_local_sources").storage_docstore.OwnedKVPair, alloc, bytes, .{});
-            defer parsed.deinit();
-            const row = parsed.value orelse break;
-            try rows.ensureUnusedCapacity(alloc, 1);
-            const key = try alloc.dupe(u8, row.key);
-            errdefer alloc.free(key);
-            const value = try alloc.dupe(u8, row.value);
-            rows.appendAssumeCapacity(.{ .key = key, .value = value });
-            cursor = key;
-        }
-        return rows.toOwnedSlice(alloc);
-    }
-
-    fn remoteCompareAndSetBackupCohort(ptr: *anyopaque, alloc: std.mem.Allocator, write: @import("../metadata/storage/apply_store.zig").BackupCohortWrite, request: antfly.public_api.operation.RequestContext) !void {
-        var authorized = request;
-        authorized.setting_admin = true;
-        const bytes = try remoteSystemCatalog(ptr, alloc, authorized, .{ .backup_cohort_write = write });
-        defer alloc.free(bytes);
-        if (!std.mem.eql(u8, bytes, "true")) return error.MetadataMutationOutcomeUnknown;
     }
 
     fn remoteApplyRestoreStaging(ptr: *anyopaque, alloc: std.mem.Allocator, command_json: []const u8, request: antfly.public_api.operation.RequestContext) ![]u8 {
@@ -53847,222 +53820,26 @@ const RemoteMetadataSource = struct {
         return last_err;
     }
 
-    /// Mutation failover is deliberately narrower than ordinary metadata API
-    /// failover. Once a request may have crossed an admission boundary, only
-    /// non-admission or exact atomic-command non-application proves replay is
-    /// safe. Every unresolved result, especially MetadataMutationOutcomeUnknown,
-    /// must reach the public caller unchanged.
-    fn withMetadataMutationApiClient(
+    /// Name-based requests can move to a new endpoint before admission.
+    /// Replaying a conditional transition also requires the original target.
+    pub fn withMetadataMutationApiClient(
         self: *RemoteMetadataSource,
         comptime T: type,
         comptime callFn: anytype,
         ctx: anytype,
     ) !T {
-        return self.withMetadataMutationApiClientControlled(T, callFn, ctx, null, .forwardable);
+        return self.withMetadataMutationApiClientControlled(T, callFn, ctx, null, .{});
     }
 
-    const MetadataMutationRouting = enum { forwardable, direct };
-
-    fn withMetadataMutationApiClientControlled(
+    pub fn withMetadataMutationApiClientControlled(
         self: *RemoteMetadataSource,
         comptime T: type,
         comptime callFn: anytype,
         ctx: anytype,
         request: ?antfly.public_api.operation.RequestContext,
-        routing: MetadataMutationRouting,
+        delivery: catalog_delivery.Options,
     ) !T {
-        var deadline_ns = self.awakeNs() +|
-            @as(u64, antfly.public_api.raft_mutation_forwarding.max_remaining_ms) * std.time.ns_per_ms;
-        var signal = if (request) |control| antfly.raft.transport.http_common.RequestCancellation.fromToken(control.cancellation) else antfly.raft.transport.http_common.RequestCancellation{};
-        if (request) |control| {
-            const normalized = try control.platformDeadline();
-            if (normalized.deadline_ns) |deadline| deadline_ns = @min(deadline_ns, self.awakeNs() +| (deadline -| @import("antfly_platform").time.monotonicNs()));
-        }
-        var mutation_driver = antfly.public_api.raft_mutation_forwarding.AbsoluteDriver.init(deadline_ns);
-        var replay_proof_error: anyerror = error.NotLeader;
-        var last_pre_admission_err: anyerror = error.MissingMetadataApi;
-        const fallback_indices = try std.heap.page_allocator.alloc(usize, self.base_uris.len);
-        defer std.heap.page_allocator.free(fallback_indices);
-        var endpoint_discovery = MetadataMutationEndpointDiscovery.init(fallback_indices);
-        // Snapshot the starting preference once. Other metadata requests can
-        // update affinity while this discovery is in flight; they must not
-        // make it skip an endpoint or probe the same endpoint twice.
-        const endpoints = self.metadataAuthorityOrder();
-        for (0..self.base_uris.len) |attempt| {
-            if (request) |control| try control.ensureActive();
-            const now_ns = self.awakeNs();
-            if (now_ns >= deadline_ns)
-                return replay_proof_error;
-            const index = endpoints.index(attempt);
-            // A slow or unavailable topology endpoint cannot consume the whole
-            // mutation budget. Give every remaining endpoint a turn and
-            // reserve one share for delivery to the discovered authority.
-            const discovery_budget = antfly.metadata_http_client.RequestBudget{
-                .deadline_ns = catalogRoutingAttemptDeadline(now_ns, deadline_ns, self.base_uris.len - attempt + 1),
-                .io = self.io,
-                .cancellation = if (request != null) &signal else null,
-            };
-            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-            defer arena.deinit();
-            const scratch = arena.allocator();
-            var metadata_client = self.metadataClient(scratch);
-            const status = metadata_client.fetchMutationTopologyWithBudget(self.base_uris[index], discovery_budget) catch |err| {
-                if (self.awakeNs() >= deadline_ns)
-                    return replay_proof_error;
-                last_pre_admission_err = if (err == error.Timeout) error.NotLeader else err;
-                continue;
-            };
-            self.acceptMetadataIdentity(status.metadata_group_id, status.metadata_incarnation) catch |err| {
-                last_pre_admission_err = err;
-                continue;
-            };
-            // Configured endpoint discovery is not a forwarding hop. Search
-            // every reachable endpoint for the reported leader before
-            // delivering the mutation to a follower: otherwise two followers
-            // can spend the bounded forwarding budget before a later
-            // configured leader is reached. Keep non-leaders as fallbacks so
-            // follower-only discovery and leaderless recovery still work.
-            const leader_index = endpoint_discovery.observe(index, status) orelse {
-                last_pre_admission_err = error.NotLeader;
-                continue;
-            };
-            const result = self.deliverMetadataMutation(
-                T,
-                callFn,
-                &metadata_client,
-                leader_index,
-                &mutation_driver,
-                routing,
-                ctx,
-            ) catch |err| {
-                if (!remoteMetadataMutationRetryable(err)) return err;
-                if (err == error.MetadataMutationNotApplied) replay_proof_error = err;
-                last_pre_admission_err = if (err == error.RaftMutationRequestNotSent)
-                    error.NotLeader
-                else
-                    err;
-                continue;
-            };
-            self.noteMetadataAuthoritySuccess(leader_index);
-            return result;
-        }
-        for (endpoint_discovery.fallbacks()) |index| {
-            if (request) |control| try control.ensureActive();
-            if (self.awakeNs() >= deadline_ns)
-                return replay_proof_error;
-            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-            defer arena.deinit();
-            const scratch = arena.allocator();
-            var metadata_client = self.metadataClient(scratch);
-            const result = self.deliverMetadataMutation(
-                T,
-                callFn,
-                &metadata_client,
-                index,
-                &mutation_driver,
-                routing,
-                ctx,
-            ) catch |err| {
-                if (!remoteMetadataMutationRetryable(err)) return err;
-                if (err == error.MetadataMutationNotApplied) replay_proof_error = err;
-                last_pre_admission_err = if (err == error.RaftMutationRequestNotSent)
-                    error.NotLeader
-                else
-                    err;
-                continue;
-            };
-            self.noteMetadataAuthoritySuccess(index);
-            return result;
-        }
-        return if (replay_proof_error == error.MetadataMutationNotApplied) replay_proof_error else last_pre_admission_err;
-    }
-
-    const MetadataMutationEndpointDiscovery = struct {
-        fallback_indices: []usize,
-        fallback_count: usize = 0,
-
-        fn init(fallback_storage: []usize) MetadataMutationEndpointDiscovery {
-            return .{ .fallback_indices = fallback_storage };
-        }
-
-        /// Return a directly usable leader immediately and retain every other
-        /// reachable endpoint in discovery order for bounded fallback after
-        /// all possible leaders have been inspected.
-        fn observe(
-            self: *MetadataMutationEndpointDiscovery,
-            index: usize,
-            status: anytype,
-        ) ?usize {
-            if (metadataMutationEndpointReportsLocalLeader(status)) return index;
-            std.debug.assert(self.fallback_count < self.fallback_indices.len);
-            self.fallback_indices[self.fallback_count] = index;
-            self.fallback_count += 1;
-            return null;
-        }
-
-        fn fallbacks(self: *const MetadataMutationEndpointDiscovery) []const usize {
-            return self.fallback_indices[0..self.fallback_count];
-        }
-    };
-
-    fn metadataMutationEndpointReportsLocalLeader(status: anytype) bool {
-        const leader_id = status.metadata_raft_leader_id orelse return false;
-        return leader_id == status.metadata_raft_local_node_id and
-            std.mem.eql(u8, status.metadata_raft_role, "leader");
-    }
-
-    fn deliverMetadataMutation(
-        self: *RemoteMetadataSource,
-        comptime T: type,
-        comptime callFn: anytype,
-        metadata_client: *antfly.metadata_http_client.MetadataHttpClient,
-        index: usize,
-        mutation_driver: *antfly.public_api.raft_mutation_forwarding.AbsoluteDriver,
-        routing: MetadataMutationRouting,
-        ctx: anytype,
-    ) !T {
-        if (mutation_driver.forwards_remaining == 0)
-            return error.NotLeader;
-        var forwarding = mutation_driver.nextContext(
-            self.awakeNs(),
-            50 * std.time.ns_per_ms,
-        ) orelse return error.NotLeader;
-        if (routing == .direct) {
-            // Direct owner RPCs use the same absolute deadline, but a peer
-            // may not forward them. An explicit rejection can try the next
-            // configured endpoint without consuming a forwarding hop.
-            forwarding.forwards_remaining = 0;
-            forwarding.campaign_allowed = false;
-        }
-        const result = callFn(
-            self,
-            metadata_client,
-            self.base_uris[index],
-            forwarding,
-            ctx,
-        ) catch |err| {
-            // A lost response can follow a committed write. Fence both
-            // cached snapshots and refreshes begun before this observation.
-            if (@as(anyerror, err) == error.MetadataMutationOutcomeUnknown) self.invalidateCache();
-            // The executor proved that no peer observed the child context, so
-            // preserve its hop and the single campaign privilege for the next
-            // configured endpoint. Every other result crossed the process
-            // boundary and consumes the delivery.
-            if (routing == .forwardable and err != error.RaftMutationRequestNotSent)
-                mutation_driver.recordDelivered(forwarding);
-            return err;
-        };
-        if (routing == .forwardable) mutation_driver.recordDelivered(forwarding);
-        return result;
-    }
-
-    fn remoteMetadataMutationRetryable(err: anyerror) bool {
-        // The authenticated forwarding endpoint emits NotLeader only with its
-        // explicit not-proposed outcome, or MetadataMutationNotApplied after
-        // an applied replacement proves the atomic command lost. Transport
-        // ambiguity, catalog results, and allocation failures must never be hidden
-        // by endpoint failover.
-        return err == error.NotLeader or err == error.RaftMutationRequestNotSent or err == error.MetadataMutationNotApplied;
+        return catalog_delivery.execute(self, T, callFn, ctx, request, delivery);
     }
 
     fn remoteHead(ptr: *anyopaque) !antfly.metadata_api.MetadataHead {
@@ -54070,7 +53847,7 @@ const RemoteMetadataSource = struct {
         return try self.fetchRemoteHead(null);
     }
 
-    fn remoteLinearizableSnapshot(
+    pub fn remoteLinearizableSnapshot(
         ptr: *anyopaque,
         request: antfly.public_api.operation.RequestContext,
     ) !?antfly.metadata_api.AdminSnapshot {
@@ -56106,869 +55883,6 @@ const RemoteMetadataSource = struct {
         freeAdminSnapshotOwned(self.alloc, snapshot);
     }
 
-    fn remoteValidateCatalogPublication(
-        ptr: *anyopaque,
-        contract: antfly.metadata_api.CatalogPublicationContract,
-    ) !bool {
-        const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        var last_err: anyerror = error.NotLeader;
-        const endpoints = self.metadataAuthorityOrder();
-        for (0..self.base_uris.len) |attempt| {
-            const index = endpoints.index(attempt);
-            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-            defer arena.deinit();
-            const scratch = arena.allocator();
-            var metadata_client = self.metadataClient(scratch);
-            const valid = metadata_client.validateCatalogPublication(self.base_uris[index], contract) catch |err| {
-                last_err = err;
-                continue;
-            };
-            return valid;
-        }
-        return last_err;
-    }
-
-    fn remoteValidateCatalogTablePublication(
-        ptr: *anyopaque,
-        contract: antfly.metadata_api.CatalogTablePublicationContract,
-    ) !bool {
-        const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        var last_err: anyerror = error.NotLeader;
-        const endpoints = self.metadataAuthorityOrder();
-        for (0..self.base_uris.len) |attempt| {
-            const index = endpoints.index(attempt);
-            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-            defer arena.deinit();
-            const scratch = arena.allocator();
-            var metadata_client = self.metadataClient(scratch);
-            const valid = metadata_client.validateCatalogTablePublication(self.base_uris[index], contract) catch |err| {
-                last_err = err;
-                continue;
-            };
-            return valid;
-        }
-        return last_err;
-    }
-
-    fn remoteValidateCatalogGroupRetirement(
-        ptr: *anyopaque,
-        contract: antfly.metadata_api.CatalogGroupRetirementContract,
-    ) !antfly.metadata_api.CatalogGroupRetirementValidation {
-        const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        var last_err: anyerror = error.NotLeader;
-        const endpoints = self.metadataAuthorityOrder();
-        for (0..self.base_uris.len) |attempt| {
-            const index = endpoints.index(attempt);
-            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-            defer arena.deinit();
-            const scratch = arena.allocator();
-            var metadata_client = self.metadataClient(scratch);
-            const validation = metadata_client.validateCatalogGroupRetirement(
-                self.base_uris[index],
-                contract,
-            ) catch |err| {
-                last_err = err;
-                continue;
-            };
-            return validation;
-        }
-        return last_err;
-    }
-
-    fn readSystemCatalog(self: *RemoteMetadataSource, alloc: std.mem.Allocator, request: antfly.public_api.operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
-        return self.readSystemCatalogAtIdentity(alloc, request, input, null);
-    }
-
-    fn readSystemCatalogAtIdentity(self: *RemoteMetadataSource, alloc: std.mem.Allocator, request: antfly.public_api.operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call, expected: ?antfly.metadata_api.CatalogIdentity) ![]u8 {
-        // The forwarding envelope bounds one RPC, not the complete read.
-        // Share the caller's existing snapshot allowance across attempts so
-        // a slow/failed peer cannot consume a fresh budget or prematurely
-        // terminate write validation while its caller still has time left.
-        const deadline = try requestDeadlineOnClock(request, self.awakeNs(), remote_metadata_snapshot_timeout_ns);
-        // Pin the endpoint order for each pass. Concurrent successful calls
-        // may change affinity, but must not cause this read to skip a peer.
-        const wire_limit_ms = antfly.public_api.raft_mutation_forwarding.max_remaining_ms;
-        // A close rechecks the boot and the retained TEMP job between physical
-        // steps. Try the other voters promptly before giving a slow replica
-        // the full RPC budget. Later passes still tolerate a slow quorum.
-        const probe = switch (input) {
-            .sql_relation_boot_read => |query| query.temporary_retirement != null or query.binding_table != null or query.temporary_namespaces != null,
-            .table_retirement_owner_work, .table_retirement_effects, .table_retirement_receipt => true,
-            .sql_lock_read => |query| query.abandoned_private != null,
-            else => false,
-        };
-        const start_ns = self.awakeNs();
-        var attempts: usize = 0;
-        defer if (probe and self.awakeNs() -| start_ns >= std.time.ns_per_s) {
-            std.log.debug("slow retirement read selector={s} attempts={} elapsed_ms={}", .{ @tagName(input), attempts, (self.awakeNs() -| start_ns) / std.time.ns_per_ms });
-        };
-        var attempt_limit_ms: u32 = if (probe and self.base_uris.len > 1) @min(500, wire_limit_ms) else wire_limit_ms;
-        while (true) {
-            const endpoints = self.metadataAuthorityOrder();
-            var terminal_error: ?anyerror = null;
-            var writer_resume_unsupported = false;
-            for (0..self.base_uris.len) |attempt| {
-                try request.ensureActive();
-                const remaining_ns = deadline -| self.awakeNs();
-                if (remaining_ns == 0) return error.DeadlineExceeded;
-                const index = endpoints.index(attempt);
-                var client = self.metadataClient(alloc);
-                var cancellation = antfly.raft.transport.http_common.RequestCancellation.fromToken(request.cancellation);
-                const attempt_ms: u32 = @intCast(@min(
-                    attempt_limit_ms,
-                    @max(1, remaining_ns / std.time.ns_per_ms),
-                ));
-                attempts += 1;
-                const read = client.readSystemCatalog(self.base_uris[index], input, attempt_ms, &cancellation) catch |err| {
-                    // Legacy selectors and an unavailable capability proof
-                    // both pause this read. Neither is a DDL admission result.
-                    if (self.sql_snapshot_floor != 0 and input.requiresSqlSnapshotCapability()) switch (err) {
-                        error.UnsupportedOperation, error.TableTopologyProtocolUpgradeRequired => return error.SqlStatementReadUnavailable,
-                        else => {},
-                    };
-                    // The coordinator can retry this optional selector as a
-                    // plain read. Preserve its remaining budget for that read.
-                    if (input == .sql_lock_read and input.sql_lock_read.retired_connection != null) switch (err) {
-                        error.UnsupportedOperation, error.TableTopologyProtocolUpgradeRequired => return err,
-                        else => {},
-                    };
-                    if (input == .quepaxa_successor_ready_cut and input.quepaxa_successor_ready_cut.check_activation_decoder and
-                        err == error.TableTopologyProtocolUpgradeRequired) return err;
-                    if (input == .native_primary_writer_resume_cut) switch (err) {
-                        error.UnsupportedOperation => {
-                            writer_resume_unsupported = true;
-                            continue;
-                        },
-                        error.Forbidden => return err,
-                        else => {},
-                    };
-                    switch (err) {
-                        error.ConcurrencyUnavailable => continue,
-                        error.InvalidCatalogName, error.CatalogNotFound, error.CheckpointActivationChanged, error.CatalogGenerationChanged, error.NativePrimaryRetired, error.RestoreJobFenced, error.GenerationPublicationNotFound, error.GenerationPublicationChanged, error.InvalidGenerationPublication, error.UnsupportedNativeIndexOwner, error.CatalogPublicationProofPending, error.CatalogCommandTooLarge, error.OutOfMemory, error.Cancelled, error.Canceled => return err,
-                        // A failed connection or handshake has no catalog
-                        // response. Keep trying the configured peers within
-                        // the same read deadline and identity checks.
-                        error.TlsError => continue,
-                        else => {
-                            if (!antfly.metadata.authority.isRetryableError(err) and
-                                !isRetryableControlPlaneTransportError(err) and err != error.RemoteUnavailable)
-                                terminal_error = err;
-                            continue;
-                        },
-                    }
-                };
-                errdefer read.deinit(alloc);
-                try request.ensureActive();
-                if (self.awakeNs() >= deadline) return error.DeadlineExceeded;
-                if (expected) |identity| {
-                    if (read.metadata_group_id != identity.metadata_group_id or
-                        !std.mem.eql(u8, &read.metadata_incarnation, &identity.metadata_incarnation))
-                        return error.CatalogGenerationChanged;
-                }
-                self.acceptMetadataIdentity(read.metadata_group_id, read.metadata_incarnation) catch |err| {
-                    read.deinit(alloc);
-                    terminal_error = err;
-                    continue;
-                };
-                // A predecessor may answer locally without checking its peers.
-                // A successful body alone cannot qualify the read on QuePaxa.
-                if (self.sql_snapshot_floor != 0 and input.requiresSqlSnapshotCapability() and read.sql_snapshot_version < self.sql_snapshot_floor)
-                    return error.SqlStatementReadUnavailable;
-                self.noteMetadataAuthoritySuccess(index);
-                if (request.sql_scope_supersession_ready) |ready| ready.* = read.sql_scope_supersession_ready;
-                return read.body;
-            }
-            if (terminal_error) |err| return err;
-            // An old metadata peer cannot hide an available scoped cut.
-            // Choose the legacy selector only after trying the configured
-            // peers and receiving an explicit unsupported response.
-            if (writer_resume_unsupported) return error.UnsupportedOperation;
-            attempt_limit_ms = @min(wire_limit_ms, attempt_limit_ms *| 2);
-            // Reads can safely cross an election, unlike ambiguous mutations.
-            // Keep one absolute budget and a short cancellation-bounded pause.
-            try request.ensureActive();
-            const remaining_ns = deadline -| self.awakeNs();
-            if (remaining_ns == 0) return error.DeadlineExceeded;
-            try self.io.sleep(.fromNanoseconds(@intCast(@min(remaining_ns, 10 * std.time.ns_per_ms))), .awake);
-        }
-    }
-
-    fn readWriteValidation(self: *RemoteMetadataSource, alloc: std.mem.Allocator, request: antfly.public_api.operation.RequestContext, name: []const u8) ![]u8 {
-        try request.ensureActive();
-        const started = self.awakeNs();
-        var remaining: u64 = remote_metadata_snapshot_timeout_ns;
-        if (request.deadline_ns) |deadline| {
-            const now = if (request.deadline_io) |borrow| clock: {
-                var receiver = try borrow.receive();
-                break :clock @as(u64, @intCast(@max(0, std.Io.Clock.now(.awake, receiver.io()).nanoseconds)));
-            } else platform_time.monotonicNs();
-            remaining = @min(remaining, deadline -| now);
-        }
-        var bounded = request;
-        bounded.deadline_ns = started +| remaining;
-        bounded.deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&self.io);
-        const slot = &self.validation_slots[std.hash.Wyhash.hash(0, name) % self.validation_slots.len];
-        while (!slot.mutex.tryLock()) {
-            try bounded.ensureActive();
-            try self.io.sleep(.fromMilliseconds(1), .awake);
-        }
-        defer slot.mutex.unlock();
-        while (true) {
-            try bounded.ensureActive();
-            lockAtomic(&self.cache_mutex);
-            const generation = self.snapshot_invalidation_generation;
-            self.cache_mutex.unlock();
-            // The durable catalog revision includes extension membership but
-            // excludes heartbeats. Check it once per validation batch, not per
-            // row. A wall-clock TTL is unsafe: a completed remote DDL need not
-            // invalidate this process's routing cache. Only coalesce a read
-            // that STARTED after this request, so its linearization cannot
-            // precede a schema change completed before the request began.
-            const head = head: {
-                while (!self.validation_head_mutex.tryLock()) {
-                    try bounded.ensureActive();
-                    try self.io.sleep(.fromMilliseconds(1), .awake);
-                }
-                defer self.validation_head_mutex.unlock();
-                if (self.validation_head) |cached| if (self.validation_head_generation == generation and self.validation_head_started_ns > started) break :head cached;
-                const head_started = self.awakeNs();
-                const bytes = try self.readSystemCatalog(alloc, bounded, .write_validation_revision);
-                defer alloc.free(bytes);
-                var parsed = try std.json.parseFromSlice(antfly.metadata_api.MetadataHead, alloc, bytes, .{});
-                defer parsed.deinit();
-                self.validation_head = parsed.value;
-                self.validation_head_started_ns = head_started;
-                self.validation_head_generation = generation;
-                break :head parsed.value;
-            };
-            if (slot.entry) |entry| if (entry.invalidation == generation and std.meta.eql(entry.head, head) and std.mem.eql(u8, entry.name, name)) {
-                try bounded.ensureActive();
-                return alloc.dupe(u8, entry.bytes);
-            };
-            const bytes = try self.readSystemCatalog(alloc, bounded, .{ .write_validation = name });
-            errdefer alloc.free(bytes);
-            try bounded.ensureActive();
-            lockAtomic(&self.cache_mutex);
-            const current = self.snapshot_invalidation_generation;
-            self.cache_mutex.unlock();
-            if (generation != current) {
-                alloc.free(bytes);
-                continue;
-            }
-            // A huge definition is valid but must not evict the cache's memory
-            // bound: at most 128 * 256 KiB plus bounded table-name storage.
-            if (bytes.len <= 256 * 1024 and name.len <= 1024) {
-                const owned_name = try self.alloc.dupe(u8, name);
-                errdefer self.alloc.free(owned_name);
-                const owned_bytes = try self.alloc.dupe(u8, bytes);
-                slot.clear(self.alloc);
-                slot.entry = .{ .name = owned_name, .bytes = owned_bytes, .head = head, .invalidation = generation };
-            }
-            return bytes;
-        }
-    }
-
-    fn isSystemCatalogMutation(input: @import("../system_catalog/server_call.zig").Call) bool {
-        return input.isMutation();
-    }
-
-    fn systemCatalogInvalidatesCatalog(self: *RemoteMetadataSource, input: @import("../system_catalog/server_call.zig").Call) bool {
-        // This controls eager *catalog* invalidation only. Every call still
-        // uses its original mutation transport, body grant, outcome and
-        // receiver-side authority checks. Keep this closed, matching the
-        // backend's source-neutral controls; definition/publication writers
-        // and unknown future controls remain conservative even on ambiguity.
-        return switch (input) {
-            .transaction_session_compare, .sql_lock_mutate, .sql_prepared_mutate, .sql_sequence_counter_mutate, .sql_graph_preparation_admit, .lake_index_lifecycle_mutate, .backup_cohort_write, .restore_coordinator_ack => false,
-            // Delivery acceptance/completion write only private source/target
-            // inventories and publication owner/head progress. The catalog
-            // replacement is a separate publish command; cancellation ACKs
-            // can retire names and deliberately remain conservative below.
-            .relational_index_source_accept, .relational_index_source_complete => false,
-            .sql_publication_collection_ack, .sql_publication_slot_control => false,
-            .managed_table_file => false,
-            .sql_publication_advance => |advance| advance.action == .publish or advance.action == .cancel,
-            .sql_relation_boot_submit => |bytes| report: {
-                var parsed = @import("../metadata/sql/relation_lifecycle/boot_wire.zig").Request.parse(self.alloc, bytes) catch break :report true;
-                defer parsed.deinit();
-                break :report parsed.value.command != .group_report;
-            },
-            else => true,
-        };
-    }
-
-    fn remoteTableRecord(ptr: *anyopaque, a: std.mem.Allocator, name: []const u8) !?antfly.metadata.TableRecord {
-        const bytes = try remoteSystemCatalog(ptr, a, .{}, .{ .table_record_read = name });
-        defer a.free(bytes);
-        var parsed = try std.json.parseFromSlice(?antfly.metadata.TableRecord, a, bytes, .{ .allocate = .alloc_always });
-        defer parsed.deinit();
-        return if (parsed.value) |table| try antfly.metadata.table_manager.cloneTable(a, table) else null;
-    }
-
-    fn remoteGetLakeIndexLifecycle(ptr: *anyopaque, a: std.mem.Allocator, table_id: u64, request: antfly.public_api.operation.RequestContext) ![]u8 {
-        return remoteSystemCatalog(ptr, a, request, .{ .lake_index_lifecycle_read = table_id });
-    }
-    fn remoteMutateLakeIndexLifecycle(ptr: *anyopaque, table_id: u64, revision: u64, mutation: @import("../metadata/lake_index_lifecycle.zig").Mutation, request: antfly.public_api.operation.RequestContext) !void {
-        var context = request;
-        // This callback is a private service capability, selected only after
-        // the API has authorized the external table read.
-        context.setting_admin = true;
-        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        defer arena.deinit();
-        _ = try remoteSystemCatalog(ptr, arena.allocator(), context, .{ .lake_index_lifecycle_mutate = .{ .table_id = table_id, .expected_revision = revision, .mutation = mutation } });
-    }
-
-    fn remoteSystemCatalog(ptr: *anyopaque, alloc: std.mem.Allocator, request: antfly.public_api.operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
-        const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        try request.ensureActive();
-        if (input.isSchemaValidationCall() and !request.schema_validation_authority) return error.Forbidden;
-        // This read transport can sign a body-bound service grant. Require
-        // the private coordinator authority before the proxy signs one.
-        if ((input == .sql_publication_capture_work or input == .sql_publication_advance or input == .sql_publication_collection_ack or input == .sql_publication_slot_control) and !request.setting_admin) return error.Forbidden;
-        if (input == .write_validation) return self.readWriteValidation(alloc, request, input.write_validation);
-        if (!isSystemCatalogMutation(input)) return self.readSystemCatalog(alloc, request, input);
-        // Even ambiguous definition writes may have committed new topology.
-        // Independent ownership/counter journals cannot change this catalog
-        // cut; clearing it here would fence the request that issued them.
-        const invalidates_catalog = self.systemCatalogInvalidatesCatalog(input);
-        defer if (invalidates_catalog) self.invalidateCache();
-        const direct_owner = input == .query_population_job;
-        return self.withMetadataMutationApiClientControlled([]u8, struct {
-            fn call(
-                remote: *RemoteMetadataSource,
-                client: *antfly.metadata_http_client.MetadataHttpClient,
-                base_uri: []const u8,
-                forwarding: antfly.public_api.raft_mutation_forwarding.Context,
-                ctx: anytype,
-            ) ![]u8 {
-                try ctx.request.ensureActive();
-                const is_schema_begin = ctx.input == .schema_validation_submit and @import("../metadata/schema_validation/ledger.zig").requiresAdmissionAuthority(ctx.input.schema_validation_submit);
-                if (@import("builtin").is_test) {
-                    if (is_schema_begin and remote.test_faults.schema_begin_reply_lost.load(.acquire)) _ = remote.test_faults.schema_begin_replays.fetchAdd(1, .monotonic);
-                }
-                var bounded = forwarding;
-                if (ctx.request.deadline_ns) |deadline| {
-                    const now: u64 = if (ctx.request.deadline_io) |borrow| blk: {
-                        var receiver = try borrow.receive();
-                        break :blk @intCast(@max(0, std.Io.Clock.awake.now(receiver.io()).nanoseconds));
-                    } else @import("antfly_platform").time.monotonicNs();
-                    if (now >= deadline) return error.DeadlineExceeded;
-                    bounded.remaining_ms = @intCast(@min(bounded.remaining_ms, @max(1, (deadline - now) / std.time.ns_per_ms)));
-                }
-                var cancellation = antfly.raft.transport.http_common.RequestCancellation.fromToken(ctx.request.cancellation);
-                const bytes = try client.forwardSystemCatalogWithControl(base_uri, ctx.input, bounded, ctx.request.setting_admin, .{ .cancellation = &cancellation, .submitted = ctx.request.sql_completion_submission });
-                defer client.alloc.free(bytes);
-                if (@import("builtin").is_test) {
-                    // Real HTTP, metadata preflight, proposal, committed apply
-                    // and exact acceptance all ran. Lose ONLY their reply;
-                    // recovery must read that retained identity, not replay.
-                    if (is_schema_begin and remote.test_faults.lose_schema_begin_reply.swap(false, .acq_rel)) {
-                        remote.test_faults.schema_begin_reply_lost.store(true, .release);
-                        return error.MetadataMutationOutcomeUnknown;
-                    }
-                }
-                return ctx.alloc.dupe(u8, bytes) catch return error.MetadataMutationOutcomeUnknown;
-            }
-        }.call, .{ .alloc = alloc, .request = request, .input = input }, if (direct_owner or input == .transaction_session_compare) request else null, if (direct_owner) .direct else .forwardable) catch |err| {
-            // Discovery can exhaust capacity before sending the mutation.
-            // NotLeader here also proves non-admission: the forwarding client
-            // requires an explicit owner response or proof of non-delivery.
-            if ((input == .sql_sequence_mutate or input == .sql_type_mutate) and
-                (err == error.ConcurrencyUnavailable or err == error.NotLeader))
-                return error.MetadataMutationNotApplied;
-            return err;
-        };
-    }
-
-    fn remoteCreateTable(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: antfly.public_api.tables.CreateTableRequest) !void {
-        const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        const body = try antfly.public_api.table_contract.encodeCreateTableRequest(alloc, req);
-        defer alloc.free(body);
-        try self.withMetadataMutationApiClient(void, struct {
-            fn call(
-                _: *RemoteMetadataSource,
-                client: *antfly.metadata_http_client.MetadataHttpClient,
-                base_uri: []const u8,
-                forwarding: antfly.public_api.raft_mutation_forwarding.Context,
-                ctx: anytype,
-            ) !void {
-                try client.forwardTableMutation(
-                    base_uri,
-                    .create_table,
-                    ctx.table_name,
-                    ctx.body,
-                    forwarding,
-                );
-            }
-        }.call, .{ .table_name = table_name, .body = body });
-        self.invalidateCache();
-    }
-
-    fn remotePrivacyMutation(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, body: []const u8, if_match: ?[]const u8, scan: bool, request: antfly.public_api.operation.RequestContext) !@import("../api/privacy.zig").Response {
-        const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        defer self.invalidateCache();
-        return self.withMetadataMutationApiClientControlled(@import("../api/privacy.zig").Response, struct {
-            fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, _: antfly.public_api.raft_mutation_forwarding.Context, ctx: anytype) !@import("../api/privacy.zig").Response {
-                var result = try client.forwardPrivacyMutation(base_uri, ctx.table, ctx.body, ctx.if_match, ctx.scan, ctx.request);
-                defer result.deinit(client.alloc);
-                return result.cloneMutation(ctx.a);
-            }
-        }.call, .{ .a = a, .table = table, .body = body, .if_match = if_match, .scan = scan, .request = request }, request, .direct);
-    }
-
-    fn remoteReplaceTableDefinition(ptr: *anyopaque, expected: antfly.metadata.TableRecord, replacement: antfly.metadata.TableRecord) !void {
-        var zig017_return_error: ?anyerror = null;
-        const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        const invalidates_catalog = !try antfly.metadata.table_manager.privacyProgressOnly(self.alloc, expected, replacement);
-        const body = (std.json.Stringify.valueAlloc(self.alloc, .{
-            .expected = expected,
-            .definition = replacement,
-        }, .{}) catch |zig017_err| {
-            zig017_return_error = zig017_err;
-            return zig017_err;
-        });
-        defer self.alloc.free(body);
-        errdefer if (zig017_return_error) |err| if (invalidates_catalog and err == error.MetadataMutationOutcomeUnknown)
-            self.invalidateCache();
-        (self.withMetadataMutationApiClient(void, struct {
-            fn call(
-                source: *RemoteMetadataSource,
-                client: *antfly.metadata_http_client.MetadataHttpClient,
-                base_uri: []const u8,
-                forwarding: antfly.public_api.raft_mutation_forwarding.Context,
-                ctx: anytype,
-            ) !void {
-                try client.replaceTableDefinitionWithBudget(base_uri, ctx.table_name, ctx.body, .{
-                    .deadline_ns = source.awakeNs() +| @as(u64, forwarding.remaining_ms) * std.time.ns_per_ms,
-                    .io = source.io,
-                });
-            }
-        }.call, .{ .table_name = replacement.name, .body = body }) catch |zig017_err| {
-            zig017_return_error = zig017_err;
-            return zig017_err;
-        });
-        if (invalidates_catalog) self.invalidateCache();
-    }
-
-    fn remoteReplaceTableDefinitionStamped(ptr: *anyopaque, expected: antfly.metadata.TableRecord, replacement: antfly.metadata.TableRecord) !?antfly.metadata_api.CatalogMutationStamp {
-        var zig017_return_error: ?anyerror = null;
-        const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        const invalidates_catalog = !try antfly.metadata.table_manager.privacyProgressOnly(self.alloc, expected, replacement);
-        const body = (std.json.Stringify.valueAlloc(self.alloc, .{
-            .expected = expected,
-            .definition = replacement,
-        }, .{}) catch |zig017_err| {
-            zig017_return_error = zig017_err;
-            return zig017_err;
-        });
-        defer self.alloc.free(body);
-        errdefer if (zig017_return_error) |err| if (invalidates_catalog and err == error.MetadataMutationOutcomeUnknown)
-            self.invalidateCache();
-        const stamp = (self.withMetadataMutationApiClient(?antfly.metadata_api.CatalogMutationStamp, struct {
-            fn call(
-                source: *RemoteMetadataSource,
-                client: *antfly.metadata_http_client.MetadataHttpClient,
-                base_uri: []const u8,
-                forwarding: antfly.public_api.raft_mutation_forwarding.Context,
-                ctx: anytype,
-            ) !?antfly.metadata_api.CatalogMutationStamp {
-                return try client.tryReplaceTableDefinitionStampedWithBudget(base_uri, ctx.table_name, ctx.body, .{
-                    .deadline_ns = source.awakeNs() +| @as(u64, forwarding.remaining_ms) * std.time.ns_per_ms,
-                    .io = source.io,
-                });
-            }
-        }.call, .{ .table_name = replacement.name, .body = body }) catch |zig017_err| {
-            zig017_return_error = zig017_err;
-            return zig017_err;
-        });
-        if (invalidates_catalog) self.invalidateCache();
-        return stamp;
-    }
-
-    fn remoteDropTable(ptr: *anyopaque, _: std.mem.Allocator, table_name: []const u8) !void {
-        var result = try remoteDropTableExact(ptr, std.heap.page_allocator, table_name);
-        result.deinit(std.heap.page_allocator);
-    }
-
-    fn remoteDropTableExact(
-        ptr: *anyopaque,
-        alloc: std.mem.Allocator,
-        table_name: []const u8,
-    ) !antfly.metadata.topology_protocol.DropResult {
-        const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        const Context = struct {
-            table_name: []const u8,
-            result_alloc: std.mem.Allocator,
-        };
-        const result = try self.withMetadataMutationApiClient(
-            antfly.metadata.topology_protocol.DropResult,
-            struct {
-                fn call(
-                    _: *RemoteMetadataSource,
-                    client: *antfly.metadata_http_client.MetadataHttpClient,
-                    base_uri: []const u8,
-                    forwarding: antfly.public_api.raft_mutation_forwarding.Context,
-                    ctx: Context,
-                ) !antfly.metadata.topology_protocol.DropResult {
-                    var remote = try client.forwardTableDropMutationExact(
-                        base_uri,
-                        ctx.table_name,
-                        forwarding,
-                    );
-                    defer remote.deinit(client.alloc);
-                    return .{
-                        .table_id = remote.table_id,
-                        .expected_transition_generation = remote.expected_transition_generation,
-                        .group_ids = try ctx.result_alloc.dupe(u64, remote.group_ids),
-                    };
-                }
-            }.call,
-            Context{ .table_name = table_name, .result_alloc = alloc },
-        );
-        self.invalidateCache();
-        return result;
-    }
-
-    /// Direct catalog routes do not forward. Give each candidate a private
-    /// client bounded by the remaining budget and preserve the mutation
-    /// driver's stricter failover rules even for replies with a JSON body.
-    fn withDirectTableMutation(self: *RemoteMetadataSource, comptime T: type, comptime callFn: anytype, ctx: anytype) !T {
-        const Adapter = struct {
-            fn call(source: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, uri: []const u8, forwarding: antfly.public_api.raft_mutation_forwarding.Context, context: @TypeOf(ctx)) !T {
-                var scoped = client.*;
-                scoped.table_mutation_budget = .{
-                    .deadline_ns = source.awakeNs() +| @as(u64, forwarding.remaining_ms) * std.time.ns_per_ms,
-                    .io = source.io,
-                };
-                return callFn(source, &scoped, uri, context);
-            }
-        };
-        return self.withMetadataMutationApiClientControlled(T, Adapter.call, ctx, null, .direct);
-    }
-
-    fn remoteRestoreTable(
-        ptr: *anyopaque,
-        alloc: std.mem.Allocator,
-        table_name: []const u8,
-        location_uri: []const u8,
-        connection: []const u8,
-        artifact_backup_id: []const u8,
-        manifest: *const antfly.public_api.backups.TableBackupManifest,
-    ) !void {
-        const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        const body = try std.json.Stringify.valueAlloc(alloc, .{
-            .backup_id = manifest.backup_id,
-            .artifact_backup_id = artifact_backup_id,
-            .location = location_uri,
-            .connection = connection,
-            .manifest = manifest.*,
-        }, .{});
-        defer alloc.free(body);
-        try self.withDirectTableMutation(void, struct {
-            fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, ctx: anytype) !void {
-                try client.restoreTable(base_uri, ctx.table_name, ctx.body);
-            }
-        }.call, .{ .table_name = table_name, .body = body });
-        self.invalidateCache();
-    }
-
-    fn remoteUpdateSchema(ptr: *anyopaque, _: std.mem.Allocator, table_name: []const u8, schema_json: []const u8) !void {
-        const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        try self.withDirectTableMutation(void, struct {
-            fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, ctx: anytype) !void {
-                try client.updateSchema(base_uri, ctx.table_name, ctx.schema_json);
-            }
-        }.call, .{ .table_name = table_name, .schema_json = schema_json });
-        self.invalidateCache();
-    }
-
-    fn remoteMutateSchema(
-        ptr: *anyopaque,
-        alloc: std.mem.Allocator,
-        table_name: []const u8,
-        mode: antfly.public_api.tables.SchemaMutationMode,
-        body: []const u8,
-        expected_version: ?u32,
-    ) !antfly.public_api.tables.SchemaMutationResult {
-        const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        const Context = struct {
-            alloc: std.mem.Allocator,
-            table_name: []const u8,
-            mode: antfly.public_api.tables.SchemaMutationMode,
-            body: []const u8,
-            expected_version: ?u32,
-        };
-        const result = try self.withDirectTableMutation(
-            antfly.public_api.tables.SchemaMutationResult,
-            struct {
-                fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, ctx: Context) !antfly.public_api.tables.SchemaMutationResult {
-                    var remote = try client.mutateSchema(base_uri, ctx.table_name, ctx.mode, ctx.body, ctx.expected_version);
-                    defer remote.deinit(client.alloc);
-                    return .{
-                        .version = remote.version,
-                        .schema_json = try ctx.alloc.dupe(u8, remote.schema_json),
-                    };
-                }
-            }.call,
-            Context{
-                .alloc = alloc,
-                .table_name = table_name,
-                .mode = mode,
-                .body = body,
-                .expected_version = expected_version,
-            },
-        );
-        self.invalidateCache();
-        return result;
-    }
-
-    fn remoteCreateIndex(ptr: *anyopaque, _: std.mem.Allocator, table_name: []const u8, index_name: []const u8, index_json: []const u8) !void {
-        const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        try self.withMetadataMutationApiClient(void, struct {
-            fn call(source: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, forwarding: antfly.public_api.raft_mutation_forwarding.Context, ctx: anytype) !void {
-                try client.createIndexWithBudget(base_uri, ctx.table_name, ctx.index_name, ctx.index_json, .{
-                    .deadline_ns = source.awakeNs() +| @as(u64, forwarding.remaining_ms) * std.time.ns_per_ms,
-                    .io = source.io,
-                });
-            }
-        }.call, .{ .table_name = table_name, .index_name = index_name, .index_json = index_json });
-        self.invalidateCache();
-    }
-
-    fn remoteDropIndex(ptr: *anyopaque, _: std.mem.Allocator, table_name: []const u8, index_name: []const u8) !void {
-        const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        try self.withMetadataMutationApiClient(void, struct {
-            fn call(source: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, forwarding: antfly.public_api.raft_mutation_forwarding.Context, ctx: anytype) !void {
-                try client.dropIndexWithBudget(base_uri, ctx.table_name, ctx.index_name, .{
-                    .deadline_ns = source.awakeNs() +| @as(u64, forwarding.remaining_ms) * std.time.ns_per_ms,
-                    .io = source.io,
-                });
-            }
-        }.call, .{ .table_name = table_name, .index_name = index_name });
-        self.invalidateCache();
-    }
-
-    fn remotePutArtifactEnrichment(ptr: *anyopaque, _: std.mem.Allocator, table_name: []const u8, artifact_name: []const u8, enrichment_json: []const u8) !void {
-        const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        try self.withDirectTableMutation(void, struct {
-            fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, ctx: anytype) !void {
-                try client.putArtifactEnrichment(base_uri, ctx.table_name, ctx.artifact_name, ctx.enrichment_json);
-            }
-        }.call, .{ .table_name = table_name, .artifact_name = artifact_name, .enrichment_json = enrichment_json });
-        self.invalidateCache();
-    }
-
-    fn remoteDeleteArtifactEnrichment(ptr: *anyopaque, _: std.mem.Allocator, table_name: []const u8, artifact_name: []const u8) !void {
-        const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        try self.withDirectTableMutation(void, struct {
-            fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, ctx: anytype) !void {
-                try client.deleteArtifactEnrichment(base_uri, ctx.table_name, ctx.artifact_name);
-            }
-        }.call, .{ .table_name = table_name, .artifact_name = artifact_name });
-        self.invalidateCache();
-    }
-
-    fn remoteInstallExtension(
-        ptr: *anyopaque,
-        alloc: std.mem.Allocator,
-        extension_name: []const u8,
-        req: antfly.extensions.InstallExtensionRequest,
-    ) !antfly.extensions.InstalledExtension {
-        const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        const body = try stringifyJsonAlloc(alloc, req);
-        defer alloc.free(body);
-        const installed = try self.withDirectTableMutation(antfly.extensions.InstalledExtension, struct {
-            fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, ctx: anytype) !antfly.extensions.InstalledExtension {
-                var parsed = try client.installExtension(base_uri, ctx.extension_name, ctx.body);
-                defer parsed.deinit();
-                return try antfly.extensions.cloneInstalledExtensionAlloc(ctx.alloc, parsed.value);
-            }
-        }.call, .{ .alloc = alloc, .extension_name = extension_name, .body = body });
-        if (!req.dry_run) self.invalidateCache();
-        return installed;
-    }
-
-    fn remoteUpdateExtension(
-        ptr: *anyopaque,
-        alloc: std.mem.Allocator,
-        extension_name: []const u8,
-        req: antfly.extensions.UpdateExtensionRequest,
-    ) !antfly.extensions.InstalledExtension {
-        const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        const body = try stringifyJsonAlloc(alloc, req);
-        defer alloc.free(body);
-        const installed = try self.withDirectTableMutation(antfly.extensions.InstalledExtension, struct {
-            fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, ctx: anytype) !antfly.extensions.InstalledExtension {
-                var parsed = try client.updateExtension(base_uri, ctx.extension_name, ctx.body);
-                defer parsed.deinit();
-                return try antfly.extensions.cloneInstalledExtensionAlloc(ctx.alloc, parsed.value);
-            }
-        }.call, .{ .alloc = alloc, .extension_name = extension_name, .body = body });
-        if (!req.dry_run) self.invalidateCache();
-        return installed;
-    }
-
-    fn remoteDropExtension(
-        ptr: *anyopaque,
-        alloc: std.mem.Allocator,
-        extension_name: []const u8,
-        req: antfly.extensions.DropExtensionRequest,
-    ) !void {
-        const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        const body = try stringifyJsonAlloc(alloc, req);
-        defer alloc.free(body);
-        try self.withDirectTableMutation(void, struct {
-            fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, ctx: anytype) !void {
-                try client.dropExtension(base_uri, ctx.extension_name, ctx.body);
-            }
-        }.call, .{ .extension_name = extension_name, .body = body });
-        if (!req.dry_run) self.invalidateCache();
-    }
-
-    fn remoteEnableExtension(
-        ptr: *anyopaque,
-        alloc: std.mem.Allocator,
-        extension_name: []const u8,
-    ) !antfly.extensions.InstalledExtension {
-        const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        const installed = try self.withDirectTableMutation(antfly.extensions.InstalledExtension, struct {
-            fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, ctx: anytype) !antfly.extensions.InstalledExtension {
-                var parsed = try client.enableExtension(base_uri, ctx.extension_name);
-                defer parsed.deinit();
-                return try antfly.extensions.cloneInstalledExtensionAlloc(ctx.alloc, parsed.value);
-            }
-        }.call, .{ .alloc = alloc, .extension_name = extension_name });
-        self.invalidateCache();
-        return installed;
-    }
-
-    fn remoteDisableExtension(
-        ptr: *anyopaque,
-        alloc: std.mem.Allocator,
-        extension_name: []const u8,
-    ) !antfly.extensions.InstalledExtension {
-        const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        const installed = try self.withDirectTableMutation(antfly.extensions.InstalledExtension, struct {
-            fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, ctx: anytype) !antfly.extensions.InstalledExtension {
-                var parsed = try client.disableExtension(base_uri, ctx.extension_name);
-                defer parsed.deinit();
-                return try antfly.extensions.cloneInstalledExtensionAlloc(ctx.alloc, parsed.value);
-            }
-        }.call, .{ .alloc = alloc, .extension_name = extension_name });
-        self.invalidateCache();
-        return installed;
-    }
-
-    fn remoteConfigureExtension(
-        ptr: *anyopaque,
-        alloc: std.mem.Allocator,
-        extension_name: []const u8,
-        req: antfly.extensions.ConfigureExtensionRequest,
-    ) !antfly.extensions.InstalledExtension {
-        const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        const body = try stringifyJsonAlloc(alloc, req);
-        defer alloc.free(body);
-        const installed = try self.withDirectTableMutation(antfly.extensions.InstalledExtension, struct {
-            fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, ctx: anytype) !antfly.extensions.InstalledExtension {
-                var parsed = try client.configureExtension(base_uri, ctx.extension_name, ctx.body);
-                defer parsed.deinit();
-                return try antfly.extensions.cloneInstalledExtensionAlloc(ctx.alloc, parsed.value);
-            }
-        }.call, .{ .alloc = alloc, .extension_name = extension_name, .body = body });
-        self.invalidateCache();
-        return installed;
-    }
-
-    fn remoteRestoreExtensions(
-        ptr: *anyopaque,
-        alloc: std.mem.Allocator,
-        installed: []const antfly.extensions.InstalledExtension,
-        members: []const antfly.extensions.ExtensionMember,
-        dependencies: []const antfly.extensions.ExtensionDependency,
-    ) !void {
-        const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        const body = try stringifyJsonAlloc(alloc, .{
-            .installed_extensions = installed,
-            .extension_members = members,
-            .extension_dependencies = dependencies,
-        });
-        defer alloc.free(body);
-        try self.withDirectTableMutation(void, struct {
-            fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, ctx: []const u8) !void {
-                try client.restoreExtensions(base_uri, ctx);
-            }
-        }.call, body);
-        self.invalidateCache();
-    }
-
-    fn remoteWaitTableLifecycle(
-        ptr: *anyopaque,
-        table_name: []const u8,
-        expected: antfly.public_api.http_server.TableVisibility,
-    ) !void {
-        const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        const timeout_ns = 30 * std.time.ns_per_s;
-        const poll_interval_ms: u64 = 10;
-        const start_ns = self.awakeNs();
-        var needs_authoritative_fence = true;
-
-        while (true) {
-            var snapshot = if (needs_authoritative_fence) blk: {
-                needs_authoritative_fence = false;
-                break :blk try self.fetchLifecycleSnapshot();
-            } else try self.fetchSnapshot();
-
-            if (remoteTableLifecycleMatches(&snapshot, table_name, expected)) {
-                freeAdminSnapshotOwned(self.alloc, &snapshot);
-                return;
-            }
-            freeAdminSnapshotOwned(self.alloc, &snapshot);
-            if (self.awakeNs() -| start_ns >= timeout_ns) return error.TableVisibilityTimeout;
-            self.io.sleep(.fromMilliseconds(poll_interval_ms), .awake) catch |err| return err;
-        }
-    }
-
-    fn remoteWaitTableProjection(
-        ptr: *anyopaque,
-        table_name: []const u8,
-        schema_json: ?[]const u8,
-        indexes_json: ?[]const u8,
-    ) !void {
-        const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        const timeout_ns = 30 * std.time.ns_per_s;
-        const poll_interval_ms: u64 = 10;
-        const start_ns = self.awakeNs();
-        var needs_authoritative_fence = true;
-
-        while (true) {
-            var snapshot = if (needs_authoritative_fence) blk: {
-                needs_authoritative_fence = false;
-                break :blk try self.fetchLifecycleSnapshot();
-            } else try self.fetchSnapshot();
-
-            if (remoteTableProjectionMatches(&snapshot, table_name, schema_json, indexes_json)) {
-                freeAdminSnapshotOwned(self.alloc, &snapshot);
-                return;
-            }
-            freeAdminSnapshotOwned(self.alloc, &snapshot);
-            if (self.awakeNs() -| start_ns >= timeout_ns) return error.TableVisibilityTimeout;
-            self.io.sleep(.fromMilliseconds(poll_interval_ms), .awake) catch |err| return err;
-        }
-    }
-
-    /// Lifecycle barriers guard name reuse and generation publication. An
-    /// ordinary cached/follower snapshot may legitimately lag and therefore
-    /// cannot prove absence or that a matching definition is the new
-    /// incarnation. Prefer the metadata service's linearizable snapshot,
-    /// which also installs the fenced result in the process cache. The
-    /// fallback is only for servers that do not expose that capability.
-    fn fetchLifecycleSnapshot(self: *RemoteMetadataSource) !antfly.metadata_api.AdminSnapshot {
-        if (@import("builtin").is_test)
-            _ = self.test_faults.lifecycle_linearizable_snapshot_calls.fetchAdd(1, .release);
-        if (try remoteLinearizableSnapshot(self, .{})) |snapshot| return snapshot;
-        return try self.fetchSnapshot();
-    }
-
     fn registerNode(self: *RemoteMetadataSource, record: antfly.metadata.table_manager.StoreRecord) !void {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
@@ -57200,63 +56114,6 @@ const RemoteMetadataSource = struct {
 };
 
 const deriveRestoreProgressSync = antfly.metadata.table_manager.deriveRestoreProgressSync;
-
-fn remoteTableLifecycleMatches(
-    snapshot: *const antfly.metadata_api.AdminSnapshot,
-    table_name: []const u8,
-    expected: antfly.public_api.http_server.TableVisibility,
-) bool {
-    const table = remoteFindProjectedTableByName(snapshot.tables, table_name);
-    return switch (expected) {
-        .present => {
-            const record = table orelse return false;
-            // Object tables commit catalog definitions without native placement.
-            return snapshot.tableReady(&record, .all);
-        },
-        .absent => table == null,
-    };
-}
-
-fn remoteTableProjectionMatches(
-    snapshot: *const antfly.metadata_api.AdminSnapshot,
-    table_name: []const u8,
-    schema_json: ?[]const u8,
-    indexes_json: ?[]const u8,
-) bool {
-    const record = remoteFindProjectedTableByName(snapshot.tables, table_name) orelse return false;
-    if (schema_json) |expected_schema_json| {
-        if (!remoteJsonDocumentsEqual(record.schema_json, expected_schema_json)) return false;
-    }
-    if (indexes_json) |expected_indexes_json| {
-        if (!remoteIndexesJsonEqual(record.indexes_json, expected_indexes_json)) return false;
-    }
-    return true;
-}
-
-fn remoteJsonDocumentsEqual(lhs_json: []const u8, rhs_json: []const u8) bool {
-    if (std.mem.eql(u8, lhs_json, rhs_json)) return true;
-
-    var lhs = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, lhs_json, .{}) catch return false;
-    defer lhs.deinit();
-    var rhs = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, rhs_json, .{}) catch return false;
-    defer rhs.deinit();
-    return json_helpers.jsonValuesEqual(lhs.value, rhs.value);
-}
-
-fn remoteIndexesJsonEqual(lhs_json: []const u8, rhs_json: []const u8) bool {
-    if (std.mem.eql(u8, lhs_json, rhs_json)) return true;
-    return indexes_api.equivalentIndexConfigJson(std.heap.page_allocator, lhs_json, rhs_json) catch false;
-}
-
-fn remoteFindProjectedTableByName(
-    tables: []const antfly.metadata.table_manager.TableRecord,
-    table_name: []const u8,
-) ?antfly.metadata.table_manager.TableRecord {
-    for (tables) |table| {
-        if (std.mem.eql(u8, table.name, table_name)) return table;
-    }
-    return null;
-}
 
 fn cloneAdminSnapshotOwned(alloc: std.mem.Allocator, snapshot: antfly.metadata_api.AdminSnapshot) !antfly.metadata_api.AdminSnapshot {
     var owned: antfly.metadata_api.AdminSnapshot = .{
@@ -57871,6 +56728,14 @@ fn runtimeStatusReadyForStoreRegistration(ready_version: u16) bool {
         ready_version,
         metadata_runtime_status_protocol.native_restore_identity_record_version,
     );
+}
+
+// A newly activated registration floor is an explicit signal to re-probe
+// before a signed boot. Rate-limit cached observations as for urgent root
+// probes. Registration itself rechecks the current membership linearly.
+fn registrationProbeDue(elapsed_ms: u64, advertised: u16, floor: u16) bool {
+    if (elapsed_ms >= 60_000) return true;
+    return elapsed_ms >= 5_000 and floor != 0 and advertised < storeCapabilitiesForMetadata(floor).native_restore;
 }
 
 /// Registration and subsequent reports cross the same strict store decoder.
@@ -66270,6 +65135,7 @@ fn consumerTests() type {
             try std.testing.expect(isRetryableMetadataBootstrapError(error.ProposalDropped));
             try std.testing.expect(isRetryableMetadataBootstrapError(error.LeaderTransferInProgress));
             try std.testing.expect(isRetryableMetadataBootstrapError(error.MetadataLinearizableReadTimeout));
+            try std.testing.expect(isRetryableMetadataBootstrapError(error.ReadUnavailable));
             try std.testing.expect(isRetryableMetadataBootstrapError(error.MetadataSnapshotHeadMismatch));
             try std.testing.expect(isRetryableMetadataBootstrapError(error.StorageKernelOwnerStaleDescriptor));
             try std.testing.expect(isRetryableMetadataBootstrapError(error.ReconcileLeaseNotHeld));
@@ -67188,6 +66054,17 @@ fn consumerTests() type {
             try std.testing.expect(findRangeByGroupId(provisioning, 40) == null);
         }
 
+        test "data store registration probes a newly activated boot proof floor promptly" {
+            const manager = antfly.metadata.table_manager;
+            const floor = @import("../metadata/topology_protocol.zig").sql_binding_pq_version;
+            const prior = manager.native_generation_restore_finalization_version;
+            try std.testing.expect(!registrationProbeDue(4_999, prior, floor));
+            try std.testing.expect(registrationProbeDue(5_000, prior, floor));
+            try std.testing.expect(!registrationProbeDue(5_000, manager.native_sql_binding_pq_version, floor));
+            try std.testing.expect(!registrationProbeDue(59_999, prior, 0));
+            try std.testing.expect(registrationProbeDue(60_000, prior, 0));
+        }
+
         test "data store registration rejects same-process physical root replacement" {
             try std.testing.expect(!storeRootRegistrationRefreshDue(true, false, false, 1_000, 59_999));
             try std.testing.expect(storeRootRegistrationRefreshDue(true, false, false, 1_000, 61_000));
@@ -67603,6 +66480,7 @@ fn consumerTests() type {
             _ = DataServer;
             _ = GroupLeadershipSource;
             const runtime_cfg = dataRaftRuntimeConfig();
+            try std.testing.expect(runtime_cfg.async_maintenance);
             try std.testing.expectEqual(data_raft_max_single_ready_bytes, runtime_cfg.max_single_outbound_ready_bytes);
             try std.testing.expectEqual(data_raft_max_single_ready_bytes, runtime_cfg.max_single_apply_ready_bytes);
             try std.testing.expect(runtime_cfg.max_single_outbound_ready_bytes != std.math.maxInt(usize));
@@ -68787,7 +67665,7 @@ fn consumerTests() type {
             try std.testing.expectEqualDeep(observed.observation, restored_cut);
             const retry_json = try antfly.public_api.table_writes.encodeStorageKernelBatchRequest(alloc, .{ .writes = &.{.{ .key = "doc:a", .value = "{\"title\":\"beta\"}" }}, .transaction = .{ .prepare = .{ .txn_id = txn_b, .topology_epoch = 1 } } });
             defer alloc.free(retry_json);
-            try std.testing.expectError(error.IntentConflict, restored.replicatedBatchAtRaftEntryJson("docs", retry_json, 1, 4));
+            try std.testing.expectError(error.IntentConflict, @import("../storage/committed_entry_fixture.zig").apply(&restored, "docs", retry_json, 1, 4));
             try std.testing.expectEqualDeep(restored_cut, try restored.raftIndexOwnerObservation(alloc, "docs", identity, .{}));
         }
 
@@ -81347,11 +80225,10 @@ fn consumerTests() type {
                         return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, antfly.metadata_api.MetadataRuntimeTopology{
                             .metadata_group_id = 9,
                             .metadata_incarnation = @splat('1'),
-                            .metadata_raft_local_node_id = 1,
-                            .metadata_raft_leader_id = 1,
-                            .metadata_raft_role = "leader",
+                            .catalog_endpoint = if (std.mem.startsWith(u8, request.uri, "http://owner.test/")) .worker else .command,
                         }, .{}) };
                     }
+                    try std.testing.expect(std.mem.startsWith(u8, request.uri, "http://owner.test/"));
                     self.mutations += 1;
                     try std.testing.expectEqual(if (self.scan) antfly.common.http.Method.POST else .PUT, request.method);
                     try std.testing.expect(std.mem.endsWith(u8, request.uri, if (self.scan) "/privacy/scans" else "/privacy"));
@@ -81366,17 +80243,18 @@ fn consumerTests() type {
                 }
             };
             var fake: Fake = .{};
-            var source = try RemoteMetadataSource.initWithRequestExecutors(a, &.{"http://metadata.invalid"}, &.{.{ .ptr = &fake, .vtable = &.{ .execute = Fake.execute } }}, std.testing.io);
+            var source = try RemoteMetadataSource.initWithRequestExecutors(a, &.{ "http://command.test", "http://owner.test" }, &.{.{ .ptr = &fake, .vtable = &.{ .execute = Fake.execute } }}, std.testing.io);
             defer source.deinit();
             var expected_calls: usize = 0;
             for ([_]u16{ 202, 409, 503 }) |status| for ([_]bool{ false, true }) |scan| {
                 fake.status = status;
                 fake.scan = scan;
+                source.noteMetadataAuthoritySuccess(0);
                 var response = (try source.statusSource().forwardPrivacyMutation(a, "docs", "{}", if (scan) null else "etag", scan, .{})).?;
                 defer response.deinit(a);
                 expected_calls += 1;
                 try std.testing.expectEqual(expected_calls, fake.mutations);
-                try std.testing.expectEqual(expected_calls, fake.probes);
+                try std.testing.expectEqual(expected_calls * 2, fake.probes);
                 try std.testing.expectEqual(status, response.response.status);
                 try std.testing.expect(response.response.json);
                 try std.testing.expectEqualStrings("{\"code\":\"upstream\"}", response.response.body);
@@ -81387,11 +80265,12 @@ fn consumerTests() type {
                 // than just a standalone response clone. Both caller-buffer
                 // failures happen after one accepted/ambiguous upstream reply.
                 for (0..2) |index| {
+                    source.noteMetadataAuthoritySuccess(0);
                     var fail = std.testing.FailingAllocator.init(a, .{ .fail_index = index });
                     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, source.statusSource().forwardPrivacyMutation(fail.allocator(), "docs", "{}", if (scan) null else "etag", scan, .{}));
                     expected_calls += 1;
                     try std.testing.expectEqual(expected_calls, fake.mutations);
-                    try std.testing.expectEqual(expected_calls, fake.probes);
+                    try std.testing.expectEqual(expected_calls * 2, fake.probes);
                     try std.testing.expectEqualStrings("upstream-etag", response.etag.?);
                 }
             };
@@ -81483,16 +80362,6 @@ fn consumerTests() type {
             try std.testing.expect(source.statusSource().vtable.drop_table_exact != null);
         }
 
-        test "remote metadata mutation failover preserves ambiguous and deterministic outcomes" {
-            try std.testing.expect(RemoteMetadataSource.remoteMetadataMutationRetryable(error.NotLeader));
-            try std.testing.expect(RemoteMetadataSource.remoteMetadataMutationRetryable(error.RaftMutationRequestNotSent));
-            try std.testing.expect(RemoteMetadataSource.remoteMetadataMutationRetryable(error.MetadataMutationNotApplied));
-            try std.testing.expect(!RemoteMetadataSource.remoteMetadataMutationRetryable(error.MetadataMutationOutcomeUnknown));
-            try std.testing.expect(!RemoteMetadataSource.remoteMetadataMutationRetryable(error.TableNotFound));
-            try std.testing.expect(!RemoteMetadataSource.remoteMetadataMutationRetryable(error.TableAlreadyExists));
-            try std.testing.expect(!RemoteMetadataSource.remoteMetadataMutationRetryable(error.OutOfMemory));
-        }
-
         test "remote policy publication calls use mutation transport rather than read retry" {
             const catalog = @import("../system_catalog/server_call.zig");
             try std.testing.expect(RemoteMetadataSource.isSystemCatalogMutation(catalog.Call{ .policy_publication_begin = .{
@@ -81504,81 +80373,47 @@ fn consumerTests() type {
             try std.testing.expect(!RemoteMetadataSource.isSystemCatalogMutation(catalog.Call{ .policy_publication_work = 7 }));
         }
 
-        test "remote metadata mutation discovery preserves forwarding budget for the configured leader" {
-            const follower_one = antfly.metadata_api.MetadataStatus{
-                .metadata_group_id = 9,
-                .metadata_raft_local_node_id = 1,
-                .metadata_raft_role = "follower",
-                .metadata_raft_leader_id = 3,
-                .metrics = .{},
-            };
-            const follower_two = antfly.metadata_api.MetadataStatus{
-                .metadata_group_id = 9,
-                .metadata_raft_local_node_id = 2,
-                .metadata_raft_role = "follower",
-                .metadata_raft_leader_id = 3,
-                .metrics = .{},
-            };
-            const leader = antfly.metadata_api.MetadataStatus{
-                .metadata_group_id = 9,
-                .metadata_raft_local_node_id = 3,
-                .metadata_raft_role = "leader",
-                .metadata_raft_leader_id = 3,
-                .metrics = .{},
-            };
-            const leaderless = antfly.metadata_api.MetadataStatus{
-                .metadata_group_id = 9,
-                .metadata_raft_local_node_id = 1,
-                .metadata_raft_role = "candidate",
-                .metadata_raft_leader_id = null,
-                .metrics = .{},
-            };
-
-            var fallback_storage: [3]usize = undefined;
-            var discovery = RemoteMetadataSource.MetadataMutationEndpointDiscovery.init(&fallback_storage);
-            var delivery_order: [3]usize = undefined;
-            var delivery_count: usize = 0;
-            for ([_]antfly.metadata_api.MetadataStatus{ follower_one, follower_two, leader }, 0..) |status, index| {
-                if (discovery.observe(index, status)) |leader_index| {
-                    delivery_order[delivery_count] = leader_index;
-                    delivery_count += 1;
-                }
-            }
-            for (discovery.fallbacks()) |fallback_index| {
-                delivery_order[delivery_count] = fallback_index;
-                delivery_count += 1;
-            }
-            try std.testing.expectEqualSlices(usize, &[_]usize{ 2, 0, 1 }, delivery_order[0..delivery_count]);
-
-            var driver = antfly.public_api.raft_mutation_forwarding.AbsoluteDriver.init(2_000 * std.time.ns_per_ms);
-            const forwarding = driver.nextContext(1_000 * std.time.ns_per_ms, 50 * std.time.ns_per_ms).?;
-            driver.recordDelivered(forwarding);
-            try std.testing.expectEqual(@as(u8, 1), driver.forwards_remaining);
-
-            var follower_only_storage: [2]usize = undefined;
-            var follower_only = RemoteMetadataSource.MetadataMutationEndpointDiscovery.init(&follower_only_storage);
-            try std.testing.expect(follower_only.observe(7, follower_one) == null);
-            try std.testing.expect(follower_only.observe(8, follower_two) == null);
-            try std.testing.expectEqualSlices(usize, &[_]usize{ 7, 8 }, follower_only.fallbacks());
-
-            var leaderless_storage: [1]usize = undefined;
-            var leaderless_discovery = RemoteMetadataSource.MetadataMutationEndpointDiscovery.init(&leaderless_storage);
-            try std.testing.expect(leaderless_discovery.observe(9, leaderless) == null);
-            try std.testing.expectEqualSlices(usize, &[_]usize{9}, leaderless_discovery.fallbacks());
-
+        test "remote metadata mutation retains the operation retry contract at every gateway" {
             const Direct = struct {
                 calls: usize = 0,
-                unknown_on_second: bool = false,
+                probes: usize = 0,
+                second_error: ?anyerror = null,
+                committed: bool = false,
 
-                fn topology(_: *anyopaque, a: std.mem.Allocator, request: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
+                fn topology(ptr: *anyopaque, a: std.mem.Allocator, request: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
+                    if (request.method == .POST) {
+                        const fixture: *@This() = @ptrCast(@alignCast(ptr));
+                        fixture.calls += 1;
+                        const wire = @import("../metadata/http_routes.zig").Routes;
+                        try std.testing.expect(std.mem.endsWith(u8, request.uri, wire.internal_table_schema_mutation_suffix));
+                        const headers = try a.alloc(antfly.common.http.Header, 1);
+                        errdefer a.free(headers);
+                        const name = try a.dupe(u8, wire.raft_mutation_outcome_header);
+                        errdefer a.free(name);
+                        const marker = if (fixture.committed) wire.raft_mutation_outcome_committed else wire.raft_mutation_outcome_not_applied;
+                        headers[0] = .{ .name = name, .value = try a.dupe(u8, marker) };
+                        errdefer a.free(headers[0].value);
+                        if (!fixture.committed) return .{ .status = 503, .headers = headers };
+                        return .{ .status = 200, .headers = headers, .body = try a.dupe(u8, "{\"version\":2,\"schema_json\":\"{}\"}") };
+                    }
                     try std.testing.expectEqual(.GET, request.method);
+                    const probe: *@This() = @ptrCast(@alignCast(ptr));
+                    probe.probes += 1;
                     return .{
                         .status = 200,
                         .body = try std.json.Stringify.valueAlloc(a, antfly.metadata_api.MetadataRuntimeTopology{
                             .metadata_group_id = 9,
                             .metadata_incarnation = @splat('1'),
+                            .catalog_endpoint = if (std.mem.startsWith(u8, request.uri, "http://owner.test/")) .worker else .command,
                         }, .{}),
                     };
+                }
+
+                fn worker(_: *RemoteMetadataSource, _: *antfly.metadata_http_client.MetadataHttpClient, uri: []const u8, delivery: antfly.public_api.raft_mutation_forwarding.Context, self: *@This()) !void {
+                    try std.testing.expectEqualStrings("http://owner.test", uri);
+                    try std.testing.expectEqual(@as(u8, 0), delivery.forwards_remaining);
+                    try std.testing.expect(!delivery.campaign_allowed);
+                    self.calls += 1;
                 }
 
                 fn deliver(_: *RemoteMetadataSource, _: *antfly.metadata_http_client.MetadataHttpClient, uri: []const u8, delivery: antfly.public_api.raft_mutation_forwarding.Context, self: *@This()) !void {
@@ -81587,7 +80422,7 @@ fn consumerTests() type {
                     try std.testing.expectEqual(@as(u8, 0), delivery.forwards_remaining);
                     try std.testing.expect(!delivery.campaign_allowed);
                     self.calls += 1;
-                    if (self.unknown_on_second and self.calls == 2) return error.MetadataMutationOutcomeUnknown;
+                    if (self.calls == 2) if (self.second_error) |err| return err;
                     if (self.calls < expected.len) return error.NotLeader;
                 }
             };
@@ -81602,13 +80437,50 @@ fn consumerTests() type {
                 clock.io(),
             );
             defer source.deinit();
-            try source.withMetadataMutationApiClientControlled(void, Direct.deliver, &direct, null, .direct);
+            try source.withMetadataMutationApiClientControlled(void, Direct.deliver, &direct, null, .{ .routing = .direct });
             try std.testing.expectEqual(@as(usize, 3), direct.calls);
 
             source.noteMetadataAuthoritySuccess(0);
-            direct = .{ .unknown_on_second = true };
-            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, source.withMetadataMutationApiClientControlled(void, Direct.deliver, &direct, null, .direct));
+            direct = .{ .second_error = error.MetadataMutationOutcomeUnknown };
+            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, source.withMetadataMutationApiClientControlled(void, Direct.deliver, &direct, null, .{ .routing = .direct }));
             try std.testing.expectEqual(@as(usize, 2), direct.calls);
+
+            // A name-only mutation cannot reacquire a potentially new table
+            // after the original owner used up its compare-and-set retries.
+            source.noteMetadataAuthoritySuccess(0);
+            direct = .{ .second_error = error.MetadataMutationNotApplied };
+            try std.testing.expectError(error.MetadataMutationNotApplied, source.withMetadataMutationApiClientControlled(void, Direct.deliver, &direct, null, .{ .routing = .direct }));
+            try std.testing.expectEqual(@as(usize, 2), direct.calls);
+
+            source.noteMetadataAuthoritySuccess(0);
+            direct = .{ .second_error = error.MetadataMutationNotApplied };
+            try source.withMetadataMutationApiClientControlled(void, Direct.deliver, &direct, null, .{ .routing = .direct, .retry = .conditional });
+            try std.testing.expectEqual(@as(usize, 3), direct.calls);
+
+            // Exercise the real gateway port and HTTP outcome decoder too.
+            source.noteMetadataAuthoritySuccess(0);
+            direct = .{};
+            try std.testing.expectError(error.MetadataMutationNotApplied, source.statusSource().mutateSchema(a, "docs", .merge_patch, "{}", null));
+            try std.testing.expectEqual(@as(usize, 1), direct.calls);
+
+            try std.testing.expectEqual(1, direct.probes);
+
+            // Worker-only operations skip ordinary coordinators before
+            // consuming a delivery. The selected node must still fence it.
+            source.noteMetadataAuthoritySuccess(0);
+            direct = .{};
+            try source.withMetadataMutationApiClientControlled(void, Direct.worker, &direct, null, .{ .routing = .assigned_worker });
+            try std.testing.expectEqual(1, direct.calls);
+            try std.testing.expectEqual(3, direct.probes);
+
+            // A successful response can still fail while copying the owned
+            // result to the caller. Fence stale reads without another POST.
+            const before = source.snapshot_fence_generation;
+            direct = .{ .committed = true };
+            var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, source.statusSource().mutateSchema(failing.allocator(), "docs", .merge_patch, "{}", null));
+            try std.testing.expectEqual(1, direct.calls);
+            try std.testing.expectEqual(before + 1, source.snapshot_fence_generation);
         }
 
         test "remote metadata source pins read affinity for a whole pass" {
@@ -81681,7 +80553,7 @@ fn consumerTests() type {
             };
             var client = source.metadataClient(std.testing.allocator);
             var driver = antfly.public_api.raft_mutation_forwarding.AbsoluteDriver.init(source.awakeNs() +| std.time.ns_per_s);
-            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, source.deliverMetadataMutation(void, LostReply.call, &client, 2, &driver, .direct, {}));
+            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, catalog_delivery.deliver(&source, void, LostReply.call, &client, 2, &driver, .{ .routing = .direct }, {}));
             try std.testing.expect(source.cached_head == null);
             try std.testing.expectEqual(@as(u64, 1), source.snapshot_fence_generation);
             try std.testing.expectEqual(@as(usize, 2), source.metadataAuthorityOrder().first);
@@ -81816,6 +80688,36 @@ fn consumerTests() type {
             );
         }
 
+        test "remote metadata deadline cancels sequence discovery before mutation delivery" {
+            const Fake = struct {
+                canceled: std.atomic.Value(bool) = .init(false),
+                calls: usize = 0,
+                fn execute(ptr: *anyopaque, _: std.mem.Allocator, request: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.calls += 1;
+                    try std.testing.expectEqual(.GET, request.method);
+                    try std.testing.expect(std.mem.endsWith(u8, request.uri, @import("../metadata/http_routes.zig").Routes.runtime_topology));
+                    // Two discovery endpoints plus a reserved delivery share.
+                    try std.testing.expect(request.timeout_ms.? > 0 and request.timeout_ms.? <= 300);
+                    const signal = request.cancellation orelse return error.TestUnexpectedResult;
+                    try std.testing.expect(!signal.isCancelled());
+                    self.canceled.store(true, .release);
+                    try std.testing.expect(signal.isCancelled());
+                    return error.Cancelled;
+                }
+            };
+            var fake: Fake = .{};
+            const alloc = std.testing.allocator;
+            var source = try RemoteMetadataSource.initWithRequestExecutors(alloc, &.{ "http://one.invalid", "http://two.invalid" }, &.{.{ .ptr = &fake, .vtable = &.{ .execute = Fake.execute } }}, std.testing.io);
+            defer source.deinit();
+            try std.testing.expectError(error.Canceled, RemoteMetadataSource.remoteSystemCatalog(&source, alloc, .{
+                .setting_admin = true,
+                .deadline_ns = platform_time.monotonicNs() + 900 * std.time.ns_per_ms,
+                .cancellation = @import("antfly_cancellation").CancellationToken.fromAtomic(&fake.canceled),
+            }, .sql_sequence_prepare));
+            try std.testing.expectEqual(@as(usize, 1), fake.calls);
+        }
+
         test "remote metadata neutral counter delivery preserves catalog cut and definition ambiguity invalidates it" {
             const alloc = std.testing.allocator;
             const Http = antfly.common.http;
@@ -81895,16 +80797,19 @@ fn consumerTests() type {
             try std.testing.expect(source.cached_snapshot != null);
             _ = try source.acceptLinearizableSnapshot(try cloneAdminSnapshotOwned(alloc, snapshot), ticket);
             try std.testing.expectEqual(before, source.snapshot_fence_generation);
+            // The counter journal cannot change routing, even if its
+            // acknowledgement is lost. Never retry that ambiguous mutation.
+            fake.ambiguous = true;
+            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, RemoteMetadataSource.remoteSystemCatalog(&source, alloc, .{ .setting_admin = true }, counter));
+            try std.testing.expectEqual(@as(usize, 2), fake.posts);
+            try std.testing.expectEqual(before, source.snapshot_fence_generation);
+            try std.testing.expectEqual(ticket.invalidation_generation, source.snapshot_invalidation_generation);
+            try std.testing.expect(source.cached_snapshot != null);
             // A real definition writer still invalidates even when its reply
             // is lost. It must not be automatically replayed as a read.
-            fake.ambiguous = true;
             const definition: calls.Call = .{ .sql_sequence_mutate = .{ .admission = .{ .nonce = @splat(1), .head = 0 }, .target = .{ .table = "counter" }, .namespace_id = 2, .incarnation = @splat(7), .operation = .{ .create = .{ .options = .{} } } } };
-            const rejected = RemoteMetadataSource.remoteSystemCatalog(&source, alloc, .{ .setting_admin = true }, definition);
-            if (rejected) |bytes| {
-                alloc.free(bytes);
-                return error.TestUnexpectedResult;
-            } else |_| {}
-            try std.testing.expectEqual(@as(usize, 2), fake.posts);
+            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, RemoteMetadataSource.remoteSystemCatalog(&source, alloc, .{ .setting_admin = true }, definition));
+            try std.testing.expectEqual(@as(usize, 3), fake.posts);
             try std.testing.expectEqual(before + 1, source.snapshot_fence_generation);
             try std.testing.expectEqual(ticket.invalidation_generation + 1, source.snapshot_invalidation_generation);
             try std.testing.expect(source.cached_snapshot == null);
@@ -83148,9 +82053,40 @@ fn consumerTests() type {
 
             const now_ns = std.time.ns_per_s;
             const deadline_ns = now_ns + 500 * std.time.ns_per_ms;
+            // A slow projection can return a committed-pending receipt
+            // while the forwarded HTTP request is still live.
+            const Wait = @import("visibility_wait.zig").VisibilityWait;
+            var clock = try @import("vopr").vopr_io.VoprIo.init(.{});
+            defer clock.deinit();
+            clock.monotonic_ns = now_ns;
+            var budget = antfly.public_api.table_catalog.RoutingBudget.initIo(null, clock.io());
+            try std.testing.expect(Wait.afterApply(budget, .none).clock.deadline_ns == null);
+            budget.deadline_ns = now_ns + 5 * std.time.ns_per_s;
+            const visibility = Wait.afterApply(budget, .none);
+            try std.testing.expect(!visibility.token().isCancelled());
+            clock.monotonic_ns = budget.deadline_ns.? - 250 * std.time.ns_per_ms;
+            try std.testing.expect(visibility.token().isCancelled());
+            try std.testing.expectEqual(error.EnrichmentWaitTimeout, visibility.classify(error.Canceled));
+            try std.testing.expect(clock.monotonic_ns < budget.deadline_ns.?);
+            const short = Wait.afterApply(budget, .none);
+            try std.testing.expectEqual(budget.deadline_ns.? - 250 * std.time.ns_per_ms / 4, short.clock.deadline_ns.?);
+            clock.monotonic_ns = budget.deadline_ns.?;
+            try std.testing.expect(Wait.afterApply(budget, .none).token().isCancelled());
+
             const placement: DataServer.ReplicaForward = .{ .raft_placement = true };
             const direct: DataServer.ReplicaForward = .quepaxa;
             const route = DataRaftBatchRoute{ .discovery = .catalog };
+            var relayed = route;
+            relayed.received_forwarded_request = true;
+            relayed.previous_node_id = 101;
+            try std.testing.expect(!DataServer.canRelayRaftBatch(relayed, 102, 101));
+            try std.testing.expect(!DataServer.canRelayRaftBatch(relayed, 102, 102));
+            try std.testing.expect(DataServer.canRelayRaftBatch(relayed, 102, 103));
+            try std.testing.expect(DataServer.canRelayRaftBatch(route, 102, 101));
+            const batch_headers = antfly.public_api.internal_batch_forwarding;
+            try std.testing.expectError(error.InvalidRaftBatchForwardingHeaders, batch_headers.parseHop(null, null, null, "101"));
+            try std.testing.expectError(error.InvalidRaftBatchForwardingHeaders, batch_headers.parseHop("500", "1", "false", "1_01"));
+            try std.testing.expect((try batch_headers.parseHop("500", "1", "false", null)).?.previous_node_id == null);
             const late = now_ns + 58 * std.time.ns_per_ms;
             try std.testing.expect(placement.context(now_ns, late, route) == null);
             try std.testing.expectEqual(@as(u32, 8), direct.context(now_ns, late, route).?.remaining_ms);
@@ -83365,6 +82301,7 @@ fn consumerTests() type {
             const Executor = struct {
                 status: u16 = 404,
                 protocol: u16 = 2,
+                advertised: ?u32 = null,
                 calls: usize = 0,
 
                 fn executor(self: *@This()) antfly.raft.transport.http_common.RequestExecutor {
@@ -83379,7 +82316,11 @@ fn consumerTests() type {
                         .status = self.status,
                         .content_type = try alloc.dupe(u8, "application/json"),
                         .body = if (self.status == 200)
-                            try std.fmt.allocPrint(alloc, "{{\"catalog_routing_protocol_min\":{d},\"catalog_routing_protocol_max\":{d}}}", .{ self.protocol, self.protocol })
+                            try std.json.Stringify.valueAlloc(alloc, antfly.metadata_api.MetadataCapabilities{
+                                .catalog_routing_protocol_min = self.protocol,
+                                .catalog_routing_protocol_max = self.protocol,
+                                .catalog_features = self.advertised,
+                            }, .{})
                         else
                             try alloc.dupe(u8, "not found"),
                     };
@@ -83395,6 +82336,12 @@ fn consumerTests() type {
             );
             defer source.deinit();
 
+            const status = source.statusSource();
+            const features = antfly.metadata_api.catalog_capabilities;
+            try std.testing.expectEqual(features.legacy, features.advertised(status));
+            try std.testing.expect(!status.supports(.object_tables));
+            try std.testing.expect(!status.supports(.changefeed_pressure));
+            try std.testing.expect(status.supports(.sql_command_ownership));
             var executor = Executor{};
             var client = antfly.metadata_http_client.MetadataHttpClient.init(std.testing.allocator, executor.executor());
             try std.testing.expectEqual(
@@ -83409,11 +82356,17 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 1), executor.calls);
 
             source.routing_protocol_states[0].checked_at_ns = 0;
+            executor.advertised = antfly.metadata_api.catalog_capabilities.hosted(false);
             executor.status = 200;
             try std.testing.expectEqual(
                 RemoteMetadataSource.RoutingProtocol.compact_v2,
                 try source.routingProtocolForEndpoint(0, &client, null),
             );
+            try std.testing.expectEqual(features.hosted(false), features.advertised(status));
+            try std.testing.expect(status.supports(.object_tables));
+            try std.testing.expect(status.supports(.changefeed_pressure));
+            try std.testing.expect(!status.supports(.sql_command_ownership));
+            executor.advertised = antfly.metadata_api.catalog_capabilities.hosted(true);
             try std.testing.expectEqual(@as(usize, 2), executor.calls);
 
             try std.testing.expectEqual(
@@ -83423,6 +82376,9 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 2), executor.calls);
 
             source.noteRoutingProtocolUnsupported(0);
+            try std.testing.expectEqual(features.legacy & features.hosted(false), features.advertised(status));
+            try std.testing.expect(!status.supports(.changefeed_pressure));
+            try std.testing.expect(!status.supports(.sql_command_ownership));
             try std.testing.expectEqual(
                 RemoteMetadataSource.RoutingProtocol.legacy_v1,
                 try source.routingProtocolForEndpoint(0, &client, null),
@@ -83434,6 +82390,8 @@ fn consumerTests() type {
                 RemoteMetadataSource.RoutingProtocol.compact_v2,
                 try source.routingProtocolForEndpoint(0, &client, null),
             );
+            try std.testing.expectEqual(features.hosted(true), features.advertised(status));
+            try std.testing.expect(status.supports(.sql_command_ownership));
             try std.testing.expectEqual(@as(usize, 3), executor.calls);
 
             source.routing_protocol_states[0].protocol = .unknown;
@@ -83443,6 +82401,10 @@ fn consumerTests() type {
                 error.MetadataRoutingProtocolIncompatible,
                 source.routingProtocolForEndpoint(0, &client, null),
             );
+            try std.testing.expectEqual(@as(u32, 0), features.advertised(status));
+            try std.testing.expect(!status.supports(.sql_command_ownership));
+            try std.testing.expect(!status.supports(.object_tables));
+            try std.testing.expect(!status.supports(.changefeed_pressure));
             try std.testing.expectEqual(@as(usize, 4), executor.calls);
         }
 
@@ -85785,9 +84747,10 @@ fn implementationTests() type {
             defer alloc.free(replica_root_dir);
 
             var vopr_io = try @import("vopr").vopr_io.VoprIo.init(.{
-                // A rebase runs the signed catalog read on the report worker's
-                // stack, including the HTTP executor and grant verification.
-                .tasks = .{ .stack_size = thread_config.minimum_partitioned_stack_size },
+                // Borrowed I/O bypasses acquireWorkers' thread allocation.
+                // Match the production report worker stack for a signed
+                // catalog rebase, including HTTP and grant verification.
+                .tasks = .{ .stack_size = (backend_runtime_mod.BackendRuntime.WorkerOptions{}).stack_size },
                 .required = .of(&.{ .clock_read, .synchronization }),
                 .monotonic_ns = 100 * 365 * 24 * 60 * 60 * std.time.ns_per_s,
             });
@@ -85997,7 +84960,7 @@ fn implementationTests() type {
 
             // A lost response from the report worker must leave the data
             // process serving without treating the report as acknowledged.
-            for ([_]anyerror{ error.DeadlineExceeded, error.TlsTransportReadFailed }) |failure| {
+            for ([_]anyerror{ error.ReadUnavailable, error.DeadlineExceeded, error.TlsTransportReadFailed }) |failure| {
                 server.store_report_failure.store(@intFromError(failure), .release);
                 const requests = metadata_transport.requests;
                 const started = server.backgroundMonotonicMs();

@@ -98,23 +98,14 @@ pub const Hosted = struct {
         _ = result.withInternalServiceAuth(self.secret, self.issuer);
         return result;
     }
-    fn eligible(router: @import("table_router.zig").HostedGroupRouter, group: u64, node: u64) !bool {
-        if (node == router.localNodeId()) return router.localStatus(group) == .active;
-        return if (try router.nodeStatusChecked(node, group)) |status| status == .active else false;
-    }
     fn endpoint(self: *Hosted, a: A, group: u64, context: Context) ![]u8 {
         try context.ensureActive();
         if (group == 0) return error.InvalidCatalogRouteFence;
         if (self.secret == null) return error.Unauthorized;
         const router = self.router.withBudget(.{ .clock = .{ .deadline_ns = context.deadline_ns, .io = context.deadline_io }, .cancellation = context.cancellation });
-        try router.budget.check();
-        const leader = (try router.groupLeaderNodeIdChecked(group)) orelse
-            return (try router.quorumVoterEndpoint(a, group)) orelse error.GroupLeaderUnavailable;
-        if (leader == 0 or !(try eligible(router, group, leader))) return error.GroupLeaderUnavailable;
-        const uri = (try router.nodeBaseUriForGroup(a, group, leader)) orelse return error.GroupLeaderUnavailable;
+        const uri = (try router.orderedEndpoint(a, group)) orelse return error.GroupLeaderUnavailable;
         errdefer a.free(uri);
         try context.ensureActive();
-        if (uri.len == 0 or (try router.groupLeaderNodeIdChecked(group)) != leader or !(try eligible(router, group, leader))) return error.GroupLeaderUnavailable;
         return uri;
     }
     fn Routed(comptime Request: type, comptime Reply: type, comptime method: []const u8) type {

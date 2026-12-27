@@ -17,6 +17,8 @@ const server_group_metadata = @import("../storage/server_group_metadata.zig");
 const builtin = @import("builtin");
 const GroupFloor = @import("hybrid_proof.zig").GroupFloor;
 const std = @import("std");
+const convergence = @import("catalog_convergence.zig");
+const CatalogSession = @import("catalog_session.zig");
 const ProofPolicy = @import("hybrid_proof.zig").Policy;
 const RestoreReadiness = @import("restore_readiness.zig");
 const store_report_baseline = @import("store_report_baseline.zig");
@@ -85,7 +87,7 @@ const backfill_state_mod = @import("antfly_local_sources").storage_db_backfill_s
 const internal_keys = @import("antfly_local_sources").storage_internal_keys;
 const foreign_mod = @import("../foreign/mod.zig");
 
-const cdc_replication_round_interval_ms: u64 = 1_000;
+const source_schedule = @import("replication_source_schedule.zig");
 pub const metadata_run_round_slow_threshold_ns: u64 = std.time.ns_per_s;
 const metadata_run_round_slow_phase_threshold_ns: u64 = 500 * std.time.ns_per_ms;
 const metadata_run_round_trace_max_phases: usize = 32;
@@ -802,11 +804,14 @@ pub fn replaceTableDefinitionGuardedWithContextReceipt(
     const metadata_incarnation = (try service.metadataIncarnation()) orelse
         return error.MissingMetadataIncarnation;
     try context.ensureActive();
-    const receipt = try proposeCatalogWithContext(service, context, .{ .compare_and_replace_table = .{
+    const command: metadata_storage.TransitionCommand = .{ .compare_and_replace_table = .{
         .expected = expected,
         .replacement = replacement,
         .relation_guard = relation_guard,
-    } });
+    } };
+    if (comptime validate_projection)
+        try ensureCoordinatedDecoderWithContext(service, command, context);
+    const receipt = try proposeCatalogWithContext(service, context, command);
     const position = if (comptime separate_replay_position) service.tableDefinitionApplyPosition(receipt) else receipt;
 
     service.waitForTransitionAppliedWithContext(receipt, context) catch |err| {
@@ -2598,138 +2603,10 @@ test "table topology protocol probes share matching success and bounded failure"
     try std.testing.expect(coordinator.reusableOutcome(changed, 100, failure_completion_epoch) == null);
 }
 
-const LifecycleSignal = struct {
-    alloc: std.mem.Allocator,
-    mutex: std.Io.Mutex = .init,
-    wake_epoch: std.atomic.Value(u32) = .init(0),
-    epoch: u64 = 0,
-    table_epochs: std.StringHashMapUnmanaged(u64) = .empty,
+const catalog_watch = @import("catalog_watch.zig");
+const LifecycleSignal = catalog_watch.Signal;
 
-    const Snapshot = struct {
-        global_epoch: u64,
-        table_name: ?[]const u8 = null,
-        table_epoch: u64 = 0,
-    };
-
-    fn init(alloc: std.mem.Allocator) LifecycleSignal {
-        return .{ .alloc = alloc };
-    }
-
-    fn current(self: *const LifecycleSignal) u32 {
-        const mutable: *LifecycleSignal = @constCast(self);
-        mutable.lock();
-        defer mutable.unlock();
-        return @intCast(mutable.epoch);
-    }
-
-    fn currentEpoch(self: *const LifecycleSignal) u64 {
-        const mutable: *LifecycleSignal = @constCast(self);
-        mutable.lock();
-        defer mutable.unlock();
-        return mutable.epoch;
-    }
-
-    fn snapshot(self: *LifecycleSignal, table_name: ?[]const u8) Snapshot {
-        self.lock();
-        defer self.unlock();
-        return .{
-            .global_epoch = self.epoch,
-            .table_name = table_name,
-            .table_epoch = if (table_name) |name| self.table_epochs.get(name) orelse 0 else 0,
-        };
-    }
-
-    fn notify(self: *LifecycleSignal, table_name: ?[]const u8) void {
-        self.lock();
-        self.epoch +%= 1;
-        if (table_name) |name| {
-            const owned_name = self.table_epochs.getKey(name) orelse blk: {
-                const duped = self.alloc.dupe(u8, name) catch {
-                    self.unlockAndWake();
-                    return;
-                };
-                self.table_epochs.put(self.alloc, duped, 0) catch {
-                    self.alloc.free(duped);
-                    self.unlockAndWake();
-                    return;
-                };
-                break :blk self.table_epochs.getKey(name).?;
-            };
-            const current_epoch = self.table_epochs.get(owned_name) orelse 0;
-            self.table_epochs.putAssumeCapacity(owned_name, current_epoch +% 1);
-        }
-        self.unlockAndWake();
-    }
-
-    fn wait(self: *LifecycleSignal, observed: Snapshot, timeout_ns: u64) void {
-        const start_ns = platform_time.monotonicNs();
-        while (true) {
-            self.lock();
-            if (self.changedLocked(observed)) {
-                self.unlock();
-                return;
-            }
-            const wake_epoch = self.wake_epoch.load(.acquire);
-            self.unlock();
-
-            const elapsed_ns = platform_time.monotonicNs() -| start_ns;
-            if (elapsed_ns >= timeout_ns) return;
-            const remaining_ns = timeout_ns - elapsed_ns;
-            std.Io.futexWaitTimeout(
-                std.Options.debug_io,
-                u32,
-                &self.wake_epoch.raw,
-                wake_epoch,
-                .{ .duration = .{
-                    .clock = .awake,
-                    .raw = .fromNanoseconds(@intCast(remaining_ns)),
-                } },
-            ) catch return;
-        }
-    }
-
-    fn changedLocked(self: *const LifecycleSignal, observed: Snapshot) bool {
-        if (self.epoch != observed.global_epoch) return true;
-        if (observed.table_name) |name| {
-            return (self.table_epochs.get(name) orelse 0) != observed.table_epoch;
-        }
-        return false;
-    }
-
-    pub fn deinit(self: *LifecycleSignal) void {
-        var it = self.table_epochs.iterator();
-        while (it.next()) |entry| self.alloc.free(entry.key_ptr.*);
-        self.table_epochs.deinit(self.alloc);
-        self.* = undefined;
-    }
-
-    fn lock(self: *LifecycleSignal) void {
-        self.mutex.lockUncancelable(std.Options.debug_io);
-    }
-
-    fn unlock(self: *LifecycleSignal) void {
-        self.mutex.unlock(std.Options.debug_io);
-    }
-
-    fn unlockAndWake(self: *LifecycleSignal) void {
-        self.unlock();
-        _ = self.wake_epoch.fetchAdd(1, .release);
-        std.Io.futexWake(std.Options.debug_io, u32, &self.wake_epoch.raw, std.math.maxInt(u32));
-    }
-};
-
-pub const LifecycleReconcileHook = struct {
-    ptr: *anyopaque,
-    vtable: *const VTable,
-
-    pub const VTable = struct {
-        run: *const fn (ptr: *anyopaque) anyerror!void,
-    };
-
-    pub fn run(self: LifecycleReconcileHook) !void {
-        try self.vtable.run(self.ptr);
-    }
-};
+pub const LifecycleReconcileHook = convergence.LifecycleReconcileHook;
 
 pub const LocalReplicaRootReconcileHook = struct {
     ptr: *anyopaque,
@@ -3934,6 +3811,7 @@ test "relation mutation admission projects naming capability without materializi
         try std.testing.expect(carriesConstraintNameAdmission(invalid));
 }
 
+const proof_decoder = @import("catalog_proof_decoder.zig");
 const DecoderAdmissionError = std.mem.Allocator.Error || error{ManagedPrimaryKeyPolicyUnavailable};
 
 fn restoreAudienceBindingsDecoderVersion(bytes: []const u8) u16 {
@@ -3973,41 +3851,7 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
         .create_restore_job_with_staging => |request| restoreAudienceBindingsDecoderVersion(request.plan_json),
         else => 0,
     };
-    const receipt_version = if (command == .apply_sql_prepared_transaction and wire.requiresReplicationReceiptsMldsa87(command.apply_sql_prepared_transaction))
-        GroupFloor.replication_receipts.version()
-    else
-        0;
-    // Initial create and retirement reuse the generation owner's receipts
-    // even when the transition does not repeat the FK publication plan.
-    const fk_proof_version: u16 = switch (command) {
-        .apply_fk_initial_create, .apply_fk_generation_publication, .apply_table_retirement, .apply_system_catalog => |bytes| if (wire.requiresFkGenerationMldsa87(bytes))
-            @import("hybrid_proof.zig").Policy.fk_generation.version()
-        else
-            0,
-        else => 0,
-    };
-    const native_child_version: u16 = if (command == .apply_fk_initial_create and wire.requiresParentBootLoss(command.apply_fk_initial_create))
-        metadata_topology_protocol.parent_boot_loss_version
-    else if (command == .apply_fk_initial_create and wire.requiresRemoteParentLoss(command.apply_fk_initial_create))
-        metadata_topology_protocol.remote_parent_loss_version
-    else if (command == .apply_fk_initial_create and wire.requiresLostInitialChild(command.apply_fk_initial_create))
-        metadata_topology_protocol.lost_initial_child_version
-    else if (command == .apply_fk_initial_create and wire.requiresNativeInitialChild(command.apply_fk_initial_create))
-        @import("hybrid_proof.zig").Policy.native_initial_child.version()
-    else
-        0;
-    const collection_version: u16 = if (command == .apply_system_catalog and wire.requiresLogicalCollectionMldsa87(command.apply_system_catalog))
-        @import("hybrid_proof.zig").Policy.logical_collection.version()
-    else
-        0;
-    const capture_version: u16 = switch (command) {
-        .apply_system_catalog, .apply_sql_prepared_transaction => |bytes| if (wire.requiresLogicalCaptureMldsa87(bytes))
-            @import("hybrid_proof.zig").Policy.logical_capture.version()
-        else
-            0,
-        else => 0,
-    };
-    const envelope_version = @max(index_proof_version, audience_version, receipt_version, fk_proof_version, native_child_version, collection_version, capture_version);
+    const envelope_version = @max(index_proof_version, audience_version, proof_decoder.envelopeVersion(command));
     if (command == .apply_restore_staging and wire.requiresRestoreReservationOutcome(command.apply_restore_staging)) {
         // Marker detection is conservative on malformed JSON. Do not treat a
         // parse failure as a valid reservation-only capability floor.
@@ -4352,22 +4196,7 @@ fn jobStateDecoderVersion(key: []const u8) u16 {
 }
 
 fn transitionBaseDecoderVersion(a: std.mem.Allocator, command: metadata_storage.TransitionCommand) DecoderAdmissionError!u16 {
-    switch (command) {
-        .create_restore_job, .upsert_restore_job => |record| {
-            const inputs = @import("../api/restore_job_inputs.zig");
-            if (try inputs.nativeBackupVersion(a, record.value)) |version| {
-                if (version == inputs.signed_native_backup_job_version)
-                    return if (command == .create_restore_job)
-                        GroupFloor.signed_manifest.version()
-                    else
-                        metadata_topology_protocol.signed_native_backup_restore_version;
-                // New submissions preserve terminal cleanup. Raft can still
-                // replay the historical writes from the previous floor.
-                return metadata_topology_protocol.native_primary_restore_cleanup_version;
-            }
-        },
-        else => {},
-    }
+    if (try @import("catalog_lifecycle.zig").nativeRestoreJobDecoder(a, command)) |version| return version;
     if (command == .promote_sql_extension_default) return metadata_topology_protocol.sql_extension_version;
     if (command == .upsert_extension_package and command.upsert_extension_package.sql != null) return metadata_topology_protocol.sql_extension_version;
     if (command == .apply_system_catalog and @import("schema_reader_wire.zig").requiresSqlExtension(command.apply_system_catalog)) return metadata_topology_protocol.sql_extension_version;
@@ -4904,62 +4733,9 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
         else => false,
     };
     if (has_lake_catalog) return metadata_topology_protocol.lake_index_catalog_version;
+    if (try @import("catalog_lifecycle.zig").decoder(a, command)) |version| return version;
     const requires_v11 = switch (command) {
         .apply_sql_completion_reference => return metadata_topology_protocol.sql_completion_reference_version,
-        .admit_native_primary => return metadata_topology_protocol.native_primary_readiness_version,
-        .confirm_native_primary_mount => return metadata_topology_protocol.native_primary_mount_version,
-        .confirm_native_canceled_restore_drained_voter => return metadata_topology_protocol.native_primary_restore_cleanup_version,
-        .confirm_native_restore_range, .publish_native_restore_table => return metadata_topology_protocol.native_primary_restore_verification_version,
-        .publish_native_primary_routes => return metadata_topology_protocol.native_primary_publication_version,
-        .begin_native_primary_retirement => return metadata_topology_protocol.native_primary_retirement_version,
-        .confirm_native_primary_fenced_range => return metadata_topology_protocol.native_primary_fenced_range_version,
-        .confirm_native_primary_drained_store => return metadata_topology_protocol.native_primary_drain_receipt_version,
-        .release_native_primary_name => return metadata_topology_protocol.native_primary_name_release_version,
-        .reserve_native_primary_table => |bytes| {
-            const birth = @import("native_primary_birth.zig");
-            const fields = struct { restore_source: ?birth.RestoreSource = null };
-            const decoded = std.json.parseFromSlice(fields, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return metadata_topology_protocol.native_primary_restore_reservation_version,
-            };
-            defer decoded.deinit();
-            return if (decoded.value.restore_source) |source|
-                if (source.job_id != null) metadata_topology_protocol.native_primary_restore_verification_version else metadata_topology_protocol.native_primary_restore_reservation_version
-            else
-                metadata_topology_protocol.native_primary_birth_version;
-        },
-        .apply_managed_table_file => |bytes| {
-            const parsed = std.json.parseFromSlice(@import("managed_table_file.zig").Command, a, bytes, .{}) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return metadata_topology_protocol.managed_file_provision_ticket_version,
-            };
-            defer parsed.deinit();
-            if (parsed.value.proofProtocolVersion()) |version| return version;
-            return if (parsed.value.plan().cohort_digest != null)
-                metadata_topology_protocol.managed_file_provision_ticket_version
-            else
-                metadata_topology_protocol.managed_table_file_version;
-        },
-        .apply_managed_checkpoint_policy => return metadata_topology_protocol.managed_checkpoint_pq_version,
-        .apply_managed_replica_cohort => |bytes| {
-            const parsed = std.json.parseFromSlice(@import("managed_replica_cohort.zig").Cohort, a, bytes, .{}) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return metadata_topology_protocol.managed_cohort_row_bounds_version,
-            };
-            defer parsed.deinit();
-            return parsed.value.requiredVersion();
-        },
-        .reserve_managed_table => |bytes| {
-            const parsed = std.json.parseFromSlice(@import("managed_table_birth.zig").Pending, a, bytes, .{}) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return metadata_topology_protocol.managed_sql_reservation_version,
-            };
-            defer parsed.deinit();
-            return @max(parsed.value.protocolVersion(), metadata_topology_protocol.managed_table_range_reservation_version);
-        },
-        .seal_managed_table => return metadata_topology_protocol.managed_table_seal_version,
-        .publish_managed_table => return metadata_topology_protocol.managed_table_publish_version,
-        .advance_managed_table_grants => return metadata_topology_protocol.managed_table_grant_revision_version,
         .apply_store_root_enrollment => return metadata_topology_protocol.store_root_enrollment_version,
         .ack_initial_fk_retirement => |bytes| return @import("fk_initial_retirement_wire.zig").AckRequest.decoderVersion(a, bytes),
         .apply_fk_generation_publication => return metadata_topology_protocol.fk_generation_column_addition_version,
@@ -5219,6 +4995,9 @@ test "logical collection admission preserves the historical decoder and gates co
     ;
     try std.testing.expectEqual(capture_floor, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_system_catalog = observation }));
     try std.testing.expectEqual(capture_floor, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_sql_prepared_transaction = prepared }));
+    const catalog = @import("quepaxa_catalog.zig");
+    try std.testing.expectEqual(capture_floor, (try catalog.preparedCatalogDecoder(a, .{ .apply_system_catalog = observation })).?);
+    try std.testing.expectEqual(capture_floor, (try catalog.preparedCatalogDecoder(a, .{ .apply_sql_prepared_transaction = prepared })).?);
 }
 
 test "source receipt admission preserves the historical prepared decoder and gates escaped evidence" {
@@ -5550,933 +5329,23 @@ pub fn submitSqlSelinuxAuthority(service: anytype, context: api_operation.Reques
     return state;
 }
 
-/// The coordinator must have administrative authority to create a reservation.
-/// Installation independently requires the enrolled storage root signature.
-pub fn reserveManagedTable(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, request: @import("managed_table_birth.zig").Request) ![]u8 {
-    if (!context.setting_admin) return error.Forbidden;
-    try context.ensureActive();
-    const group = service.metadata_group_id;
-    const version = try request.reservationProtocolVersion(a);
-    try ensureDurableDecoderActivation(service, context, version);
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
-    service.lockCatalogMutation();
-    var locked = true;
-    defer if (locked) service.unlockCatalogMutation();
-    const bytes = try store.prepareManagedTableReservation(a, group, request);
-    errdefer a.free(bytes);
-    if (request.command_fence != null) {
-        if (store.managedTableReservationControl(group, bytes, true)) |_| {
-            return bytes;
-        } else |err| if (err != error.MetadataMutationOutcomeUnknown) return err;
-    }
-    try store.managedTableReservationControl(group, bytes, false);
-    const receipt = try proposeCatalogWithContext(service, context, .{ .reserve_managed_table = bytes });
-    service.unlockCatalogMutation();
-    locked = false;
-    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
-    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
-    store.managedTableReservationControl(group, bytes, true) catch return error.MetadataMutationOutcomeUnknown;
-    return bytes;
-}
-
-pub fn advanceManagedTable(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, request: @import("managed_table_birth.zig").AdvanceRequest) ![]u8 {
-    return std.json.Stringify.valueAlloc(a, try advanceManagedTableProgress(service, a, input, request), .{});
-}
-
-pub fn advanceManagedTableProgress(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, request: @import("managed_table_birth.zig").AdvanceRequest) !@import("managed_table_birth.zig").AdvanceProgress {
-    if (!input.setting_admin) return error.Forbidden;
-    const birth = @import("managed_table_birth.zig");
-    const cohort = @import("managed_replica_cohort.zig");
-    const Driver = struct {
-        svc: @TypeOf(service),
-        alloc: std.mem.Allocator,
-
-        fn setupPage(ptr: *anyopaque, context: api_operation.RequestContext, query: birth.AdvanceRequest) !?birth.SetupPage {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            try self.svc.ensureLinearizableReadWithContext(context);
-            const store = self.svc.projectedStore() orelse return error.MissingMetadataStore;
-            return store.managedTableSetupPage(self.svc.metadata_group_id, query);
-        }
-
-        fn setupRange(ptr: *anyopaque, context: api_operation.RequestContext, query: cohort.AssemblyRequest) !void {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            const assembled = try assembleManagedReplicaCohort(self.svc, self.alloc, context, query);
-            self.alloc.free(assembled);
-            const reserved = try reserveManagedCohortFiles(self.svc, self.alloc, context, query);
-            self.alloc.free(reserved);
-        }
-
-        fn readiness(ptr: *anyopaque, context: api_operation.RequestContext, query: birth.ReadyRequest) !?birth.Ready {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            try self.svc.ensureLinearizableReadWithContext(context);
-            const store = self.svc.projectedStore() orelse return error.MissingMetadataStore;
-            return store.managedTableReadiness(self.svc.metadata_group_id, query);
-        }
-
-        fn seal(ptr: *anyopaque, context: api_operation.RequestContext, ready: birth.Ready) !void {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            const sealed = try sealManagedTable(self.svc, self.alloc, context, ready);
-            self.alloc.free(sealed);
-        }
-
-        fn publish(ptr: *anyopaque, context: api_operation.RequestContext, plan: birth.Publish) !void {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            const installed = try publishManagedTable(self.svc, self.alloc, context, plan);
-            self.alloc.free(installed);
-        }
-    };
-    var driver: Driver = .{ .svc = service, .alloc = a };
-    const port: @import("managed_table_coordinator.zig").Port = .{
-        .ptr = &driver,
-        .setup_page = Driver.setupPage,
-        .setup_range = Driver.setupRange,
-        .readiness = Driver.readiness,
-        .seal = Driver.seal,
-        .publish = Driver.publish,
-    };
-    const context = try @import("managed_cohort_coordinator.zig").setupDeadline(input);
-    return port.advance(context, request);
-}
-
-pub fn publishManagedTable(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, publish: @import("managed_table_birth.zig").Publish) ![]u8 {
-    if (!context.setting_admin) return error.Forbidden;
-    try context.ensureActive();
-    try publish.validate();
-    const group = service.metadata_group_id;
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_table_publish_version);
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
-    service.lockCatalogMutation();
-    var locked = true;
-    defer if (locked) service.unlockCatalogMutation();
-    try store.managedTablePublishControl(group, publish, false);
-    const receipt = try proposeCatalogWithContext(service, context, .{ .publish_managed_table = publish });
-    service.unlockCatalogMutation();
-    locked = false;
-    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
-    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
-    store.managedTablePublishControl(group, publish, true) catch return error.MetadataMutationOutcomeUnknown;
-    return std.json.Stringify.valueAlloc(a, publish, .{});
-}
-
-pub fn advanceManagedTableGrants(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, update: @import("managed_table_birth.zig").GrantRevisionUpdate) ![]u8 {
-    if (!context.setting_admin) return error.Forbidden;
-    try context.ensureActive();
-    try update.validate();
-    const group = service.metadata_group_id;
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_table_grant_revision_version);
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
-    service.lockCatalogMutation();
-    var locked = true;
-    defer if (locked) service.unlockCatalogMutation();
-    try store.managedTableGrantControl(group, update, false);
-    const receipt = try proposeCatalogWithContext(service, context, .{ .advance_managed_table_grants = update });
-    service.unlockCatalogMutation();
-    locked = false;
-    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
-    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
-    store.managedTableGrantControl(group, update, true) catch return error.MetadataMutationOutcomeUnknown;
-    return std.json.Stringify.valueAlloc(a, .{ .grant_revision = update.expected_revision + 1 }, .{});
-}
-
-pub fn sealManagedTable(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, ready: @import("managed_table_birth.zig").Ready) ![]u8 {
-    if (!context.setting_admin) return error.Forbidden;
-    try context.ensureActive();
-    try ready.validate();
-    const group = service.metadata_group_id;
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_table_seal_version);
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
-    service.lockCatalogMutation();
-    var locked = true;
-    defer if (locked) service.unlockCatalogMutation();
-    try store.managedTableSealControl(group, ready, false);
-    const receipt = try proposeCatalogWithContext(service, context, .{ .seal_managed_table = ready });
-    service.unlockCatalogMutation();
-    locked = false;
-    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
-    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
-    store.managedTableSealControl(group, ready, true) catch return error.MetadataMutationOutcomeUnknown;
-    return std.json.Stringify.valueAlloc(a, ready.publication(), .{});
-}
-
-const CohortHttp = @import("../common/http/std_http_executor.zig").StdHttpExecutor;
-
-fn managedCohortHttpExecutor(service: anytype, local: *?CohortHttp) !@import("antfly_local_sources").common_http_http_common.RequestExecutor {
-    if (comptime @hasField(@TypeOf(service.raft.host), "http_host")) return service.raft.host.http_host.request_executor;
-    local.* = CohortHttp.init(service.alloc, try raft_host.peerHttpExecutorConfig(.{}));
-    return local.*.?.executor();
-}
-
-pub fn assembleManagedReplicaCohort(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, request: @import("managed_replica_cohort.zig").AssemblyRequest) ![]u8 {
-    if (!context.setting_admin) return error.Forbidden;
-    try ensureDurableDecoderActivation(service, context, ProofPolicy.managed_file.version());
-    const cohort = @import("managed_replica_cohort.zig");
-    const Catalog = struct {
-        fn read(ptr: *anyopaque, alloc: std.mem.Allocator, input: api_operation.RequestContext, query: cohort.CandidateQuery) ![]u8 {
-            const svc: @TypeOf(service) = @ptrCast(@alignCast(ptr));
-            try svc.ensureLinearizableReadWithContext(input);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            return store.managedCohortAssemblyPageJson(alloc, svc.metadata_group_id, query);
-        }
-
-        fn prepare(ptr: *anyopaque, input: api_operation.RequestContext, version: u16) !void {
-            const svc: @TypeOf(service) = @ptrCast(@alignCast(ptr));
-            try ensureDurableDecoderActivation(svc, input, version);
-        }
-
-        fn admit(ptr: *anyopaque, alloc: std.mem.Allocator, input: api_operation.RequestContext, assembled: cohort.Cohort) ![]u8 {
-            const svc: @TypeOf(service) = @ptrCast(@alignCast(ptr));
-            return admitManagedReplicaCohort(svc, alloc, input, assembled);
-        }
-    };
-    var local: ?CohortHttp = null;
-    defer if (local) |*executor| executor.deinit();
-    const coordinator: @import("managed_cohort_coordinator.zig").Coordinator = .{
-        .catalog = .{ .ptr = service, .read_page = Catalog.read, .prepare = Catalog.prepare, .admit = Catalog.admit },
-        .transport = .{
-            .executor = try managedCohortHttpExecutor(service, &local),
-            .secret = service.internal_service_secret,
-            .issuer = service.internal_service_issuer,
-        },
-    };
-    return coordinator.run(a, context, request);
-}
-
-pub fn startManagedCheckpointPolicy(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, request: @import("managed_checkpoint_rollout.zig").Start) ![]u8 {
-    if (!context.setting_admin) return error.Forbidden;
-    try request.validate();
-    try context.ensureActive();
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_checkpoint_pq_version);
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
-    const response = store.storeRootControlJson(a, service.metadata_group_id, .{ .plan_checkpoint_policy = request }) catch |err| switch (err) {
-        error.ReadUnavailable => return error.CheckpointLeaderUnavailable,
-        else => return err,
-    };
-    defer a.free(response);
-    const rollout = @import("managed_checkpoint_rollout.zig");
-    const parsed = try std.json.parseFromSlice(rollout.StartPlan, a, response, .{});
-    defer parsed.deinit();
-    const plan = parsed.value;
-    if (plan.needs_proposal) {
-        const committed = try activateManagedCheckpointPolicy(service, a, context, .{ .begin = plan.result.collecting });
-        a.free(committed);
-    }
-    return std.json.Stringify.valueAlloc(a, plan.result, .{});
-}
-
-pub fn activateManagedCheckpointPolicy(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, command: @import("managed_checkpoint_rollout.zig").Command) ![]u8 {
-    if (!context.setting_admin) return error.Forbidden;
-    try context.ensureActive();
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_checkpoint_pq_version);
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
-    const bytes = try std.json.Stringify.valueAlloc(a, command, .{});
-    defer a.free(bytes);
-    if (bytes.len > @import("managed_checkpoint_rollout.zig").max_command_bytes) return error.CatalogCommandTooLarge;
-    service.lockCatalogMutation();
-    var locked = true;
-    defer if (locked) service.unlockCatalogMutation();
-    const checked = try store.storeRootControlJson(a, service.metadata_group_id, .{ .preflight_checkpoint_policy = command });
-    a.free(checked);
-    const receipt = try proposeCatalogWithContext(service, context, .{ .apply_managed_checkpoint_policy = bytes });
-    service.unlockCatalogMutation();
-    locked = false;
-    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
-    try service.ensureLinearizableReadWithContext(context);
-    return store.storeRootControlJson(a, service.metadata_group_id, .{ .checkpoint_policy_status = command }) catch return error.MetadataMutationOutcomeUnknown;
-}
-
-pub fn admitManagedReplicaCohort(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, cohort: @import("managed_replica_cohort.zig").Cohort) ![]u8 {
-    if (!context.setting_admin) return error.Forbidden;
-    try context.ensureActive();
-    try cohort.validate(a);
-    const group = service.metadata_group_id;
-    if (cohort.scope.range.metadata_group_id != group) return error.StoreRootEnrollmentChanged;
-    const bytes = try std.json.Stringify.valueAlloc(a, cohort, .{});
-    errdefer a.free(bytes);
-    try ensureDurableDecoderActivation(service, context, ProofPolicy.managed_file.version());
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
-    service.lockCatalogMutation();
-    var locked = true;
-    defer if (locked) service.unlockCatalogMutation();
-    try store.managedReplicaCohortControl(group, bytes, false);
-    const receipt = try proposeCatalogWithContext(service, context, .{ .apply_managed_replica_cohort = bytes });
-    service.unlockCatalogMutation();
-    locked = false;
-    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
-    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
-    store.managedReplicaCohortControl(group, bytes, true) catch return error.MetadataMutationOutcomeUnknown;
-    return bytes;
-}
-
-pub fn reserveManagedCohortFiles(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, request: @import("managed_replica_cohort.zig").AssemblyRequest) ![]u8 {
-    if (!input.setting_admin) return error.Forbidden;
-    const coordinator = @import("managed_cohort_coordinator.zig");
-    const files = @import("managed_table_file.zig");
-    const context = try coordinator.setupDeadline(input);
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
-    try ensureDurableDecoderActivation(service, context, ProofPolicy.managed_file.version());
-    const bytes = try store.managedCohortFileWorkJson(a, service.metadata_group_id, request);
-    defer a.free(bytes);
-    if (bytes.len > files.ReservationWork.max_bytes) return error.InvalidCatalogRecord;
-    const work = try std.json.parseFromSlice(files.ReservationWork, a, bytes, .{});
-    defer work.deinit();
-    if (work.value.missing.len == 0) return std.json.Stringify.valueAlloc(a, files.ReservationProgress{ .reserved = 0, .pending = 0 }, .{});
-    const Writer = struct {
-        fn reserve(ptr: *anyopaque, alloc: std.mem.Allocator, active: api_operation.RequestContext, offer: files.ReservationOffer) !void {
-            const svc: @TypeOf(service) = @ptrCast(@alignCast(ptr));
-            const response = try mutateManagedTableFile(svc, alloc, active, offer.command());
-            alloc.free(response);
-        }
-    };
-    var local: ?CohortHttp = null;
-    defer if (local) |*executor| executor.deinit();
-    const progress = try coordinator.reserveFiles(a, context, .{
-        .executor = try managedCohortHttpExecutor(service, &local),
-        .secret = service.internal_service_secret,
-        .issuer = service.internal_service_issuer,
-    }, work.value, .{ .ptr = service, .reserve = Writer.reserve });
-    return std.json.Stringify.valueAlloc(a, progress, .{});
-}
-
-pub fn nativePrimaryTableReadiness(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, table_id: u64) !@import("native_primary_readiness.zig").TableStatus {
-    if (!context.setting_admin) return error.Forbidden;
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
-    return store.nativePrimaryTableReadiness(a, service.metadata_group_id, table_id);
-}
-
-/// Run the private reservation and encrypted preparation for a CREATE
-/// definition. Retries after partial admission resume the committed roster.
-pub fn prepareNativePrimaryCreate(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, request: @import("native_primary_birth.zig").CreateRequest) ![]u8 {
-    if (!input.setting_admin) return error.Forbidden;
-    const context = try @import("managed_cohort_coordinator.zig").setupDeadline(input);
-    var table = try @import("table_topology_mutations.zig").prepareNativePrimaryDefinition(a, request);
-    defer a.free(table.indexes_json);
-    const version = if (request.restore_source) |source|
-        if (source.job_id != null) metadata_topology_protocol.native_primary_restore_verification_version else metadata_topology_protocol.native_primary_restore_reservation_version
-    else if (request.protect_public_name)
-        metadata_topology_protocol.native_primary_public_create_version
-    else
-        metadata_topology_protocol.native_primary_birth_version;
-    try ensureDurableDecoderActivation(service, context, version);
-    try service.ensureLinearizableReadWithContext(context);
-    table.table_id = try service.resolveTableCreateIdentity(table.table_id);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
-    const bytes = if (request.restore_source) |source|
-        try store.nativePrimaryRestorePlanJson(a, service.metadata_group_id, .{ .table = table, .source = source })
-    else
-        try store.nativePrimaryCreatePlanJson(a, service.metadata_group_id, table);
-    defer a.free(bytes);
-    var plan = try std.json.parseFromSlice(@import("native_primary_birth.zig").CreatePlan, a, bytes, .{});
-    defer plan.deinit();
-    const table_id = switch (plan.value) {
-        .reserve => |reservation| blk: {
-            try reserveNativePrimaryTable(service, a, context, reservation);
-            break :blk reservation.table.table_id;
-        },
-        .reserved => |table_id| table_id,
-    };
-    var status = try advanceNativePrimaryTable(service, a, context, table_id);
-    defer status.deinit(a);
-    return std.json.Stringify.valueAlloc(a, status, .{});
-}
-
-pub fn reserveNativePrimaryTable(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, request: @import("native_primary_birth.zig").Reserve) !void {
-    if (!context.setting_admin) return error.Forbidden;
-    try context.ensureActive();
-    const bytes = try std.json.Stringify.valueAlloc(a, request, .{});
-    defer a.free(bytes);
-    try ensureDurableDecoderActivation(service, context, request.requiredVersion());
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
-    const receipt = blk: {
-        service.lockCatalogMutation();
-        defer service.unlockCatalogMutation();
-        try store.nativePrimaryBirthControl(service.metadata_group_id, bytes, false);
-        break :blk try proposeCatalogWithContext(service, context, .{ .reserve_native_primary_table = bytes });
-    };
-    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
-    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
-    return store.nativePrimaryBirthControl(service.metadata_group_id, bytes, true) catch error.MetadataMutationOutcomeUnknown;
-}
-
-/// Resume preparation from committed range status. Nothing in this round
-/// publishes the table or enables a data route.
-pub fn advanceNativePrimaryTable(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, table_id: u64) !@import("native_primary_readiness.zig").TableStatus {
-    if (!input.setting_admin) return error.Forbidden;
-    const transport_mod = @import("managed_cohort_coordinator.zig");
-    const context = try transport_mod.setupDeadline(input);
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_readiness_version);
-    var status = try nativePrimaryTableReadiness(service, a, context, table_id);
-    if (status.pending_groups.len == 0) return status;
-    defer status.deinit(a);
-
-    const native_birth = @import("native_primary_birth.zig");
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
-    var legacy_cut: ?metadata_api.AdminSnapshot = null;
-    defer if (legacy_cut) |*cut| service.freeAdminSnapshot(cut);
-
-    var local: ?CohortHttp = null;
-    defer if (local) |*executor| executor.deinit();
-    const transport: transport_mod.ReplicaTransport = .{
-        .executor = try managedCohortHttpExecutor(service, &local),
-        .secret = service.internal_service_secret,
-        .issuer = service.internal_service_issuer,
-    };
-    for (status.pending_groups) |group| {
-        const bytes = try store.nativePrimaryPreparationCutJson(a, service.metadata_group_id, group);
-        defer a.free(bytes);
-        var parsed = try std.json.parseFromSlice(?native_birth.PreparationCut, a, bytes, .{});
-        defer parsed.deinit();
-        const collector = @import("native_primary_coordinator.zig");
-        const admission = if (parsed.value) |*preparation| blk: {
-            const cut = preparation.snapshot();
-            break :blk try collector.collectRange(a, context, transport, preparation.authority, &cut, table_id, group);
-        } else blk: {
-            if (legacy_cut == null) legacy_cut = try coherentLinearizableAdminSnapshot(@TypeOf(service.*), service, context);
-            const cut = &legacy_cut.?;
-            const incarnation = cut.status.metadata_incarnation orelse return error.InvalidNativePrimaryReadiness;
-            break :blk try collector.collectRange(a, context, transport, .{ .metadata_group_id = service.metadata_group_id, .metadata_incarnation = incarnation }, cut, table_id, group);
-        };
-        defer a.free(admission.receipts);
-        try admitNativePrimary(service, a, context, admission);
-    }
-    return nativePrimaryTableReadiness(service, a, context, table_id);
-}
-
-/// Retain one verified mount record per range. Each range is independent,
-/// so retries resume the same reservation without collecting old proofs.
-pub fn prepareNativePrimaryMounts(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, table_id: u64) ![]u8 {
-    if (!input.setting_admin) return error.Forbidden;
-    const coordinator = @import("managed_cohort_coordinator.zig");
-    const context = try coordinator.setupDeadline(input);
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_mount_version);
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
-    const group = service.metadata_group_id;
-    const prepared = try store.nativePrimaryTableReadiness(a, group, table_id);
-    defer a.free(prepared.pending_groups);
-    if (prepared.plan == null) return error.StorageOwnerAdmissionPending;
-    const pending = try store.nativePrimaryMountReadiness(a, group, table_id);
-    defer a.free(pending.pending_groups);
-    if (pending.pending_groups.len == 0) return std.json.Stringify.valueAlloc(a, pending, .{});
-
-    var local: ?CohortHttp = null;
-    defer if (local) |*executor| executor.deinit();
-    const transport: coordinator.ReplicaTransport = .{
-        .executor = try managedCohortHttpExecutor(service, &local),
-        .secret = service.internal_service_secret,
-        .issuer = service.internal_service_issuer,
-    };
-    const wire = @import("native_primary_readiness.zig");
-    for (pending.pending_groups) |data_group| {
-        try context.ensureActive();
-        const bytes = try store.nativePrimaryWriterCutJson(a, group, data_group);
-        defer a.free(bytes);
-        var parsed = try std.json.parseFromSlice(?@import("native_primary_birth.zig").PreparationCut, a, bytes, .{});
-        defer parsed.deinit();
-        const cut = if (parsed.value) |*value| value else return error.CatalogGenerationChanged;
-        if (cut.table.table_id != table_id or cut.authority.metadata_group_id != group)
-            return error.CatalogGenerationChanged;
-        var nonce: [32]u8 = undefined;
-        try std.Io.Threaded.global_single_threaded.io().randomSecure(&nonce);
-        const proof: wire.MountedRange = @import("native_primary_coordinator.zig").collectMountedRange(a, context, transport, cut.authority, cut, data_group, nonce) catch |err| switch (err) {
-            error.StorageOwnerAdmissionPending, error.ReadUnavailable => continue,
-            else => return err,
-        };
-        defer a.free(proof.receipts);
-        try confirmNativePrimaryMount(service, a, context, proof);
-    }
-    try service.ensureLinearizableReadWithContext(context);
-    const status = try store.nativePrimaryMountReadiness(a, group, table_id);
-    defer a.free(status.pending_groups);
-    return std.json.Stringify.valueAlloc(a, status, .{});
-}
-
-fn confirmNativePrimaryMount(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, proof: @import("native_primary_readiness.zig").MountedRange) !void {
-    try context.ensureActive();
-    const bytes = try std.json.Stringify.valueAlloc(a, proof, .{});
-    defer a.free(bytes);
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
-    const receipt = blk: {
-        service.lockCatalogMutation();
-        defer service.unlockCatalogMutation();
-        try store.nativePrimaryMountControl(service.metadata_group_id, bytes, false);
-        break :blk try proposeCatalogWithContext(service, context, .{ .confirm_native_primary_mount = bytes });
-    };
-    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
-    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
-    return store.nativePrimaryMountControl(service.metadata_group_id, bytes, true) catch error.MetadataMutationOutcomeUnknown;
-}
-
-pub fn confirmNativeRestoreRange(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, evidence: @import("native_primary_birth.zig").RestoreRangeCompletion) ![]u8 {
-    if (!input.setting_admin) return error.Forbidden;
-    try evidence.validate();
-    const context = try @import("managed_cohort_coordinator.zig").setupDeadline(input);
-    const bytes = try std.json.Stringify.valueAlloc(a, evidence, .{});
-    defer a.free(bytes);
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_restore_verification_version);
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
-    const group = service.metadata_group_id;
-    const receipt = blk: {
-        service.lockCatalogMutation();
-        defer service.unlockCatalogMutation();
-        try store.nativeRestoreRangeControl(group, bytes, false);
-        break :blk try proposeCatalogWithContext(service, context, .{ .confirm_native_restore_range = bytes });
-    };
-    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
-    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
-    store.nativeRestoreRangeControl(group, bytes, true) catch return error.MetadataMutationOutcomeUnknown;
-    return a.dupe(u8, "{}");
-}
-
-pub fn confirmNativeCanceledRestoreDrainedVoter(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, proof: @import("native_primary_birth.zig").CanceledRestoreRange.DrainProof) ![]u8 {
-    if (!input.setting_admin) return error.Forbidden;
-    const context = try @import("managed_cohort_coordinator.zig").setupDeadline(input);
-    try recordNativeCanceledRestoreDrainedVoter(service, a, context, proof);
-    return a.dupe(u8, "{}");
-}
-
-fn recordNativeCanceledRestoreDrainedVoter(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, proof: @import("native_primary_birth.zig").CanceledRestoreRange.DrainProof) !void {
-    try proof.request.validate();
-    const bytes = try std.json.Stringify.valueAlloc(a, proof, .{});
-    defer a.free(bytes);
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_restore_cleanup_version);
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
-    const group = service.metadata_group_id;
-    const receipt = blk: {
-        service.lockCatalogMutation();
-        defer service.unlockCatalogMutation();
-        if (store.nativeCanceledRestoreDrainedControl(group, bytes, true)) |_| {
-            return;
-        } else |err| switch (err) {
-            error.MetadataMutationOutcomeUnknown => {},
-            else => return err,
-        }
-        try store.nativeCanceledRestoreDrainedControl(group, bytes, false);
-        break :blk try proposeCatalogWithContext(service, context, .{ .confirm_native_canceled_restore_drained_voter = bytes });
-    };
-    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
-    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
-    store.nativeCanceledRestoreDrainedControl(group, bytes, true) catch return error.MetadataMutationOutcomeUnknown;
-}
-
-/// Make all native point routes visible at one metadata Raft position.
-pub fn publishNativePrimaryRoutes(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, table_id: u64) ![]u8 {
-    return publishNativeTable(service, a, input, table_id, null);
-}
-
-pub fn publishNativeRestoreTable(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, request: @import("native_primary_birth.zig").RestorePublicationRequest) ![]u8 {
-    return publishNativeTable(service, a, input, request.table_id, request.source);
-}
-
-fn publishNativeTable(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, table_id: u64, restore_source: ?@import("native_primary_birth.zig").RestoreSource) ![]u8 {
-    if (!input.setting_admin) return error.Forbidden;
-    const context = try @import("managed_cohort_coordinator.zig").setupDeadline(input);
-    try ensureDurableDecoderActivation(service, context, if (restore_source != null)
-        metadata_topology_protocol.native_primary_restore_verification_version
-    else
-        metadata_topology_protocol.native_primary_publication_version);
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
-    const group = service.metadata_group_id;
-    const publication = if (restore_source) |source|
-        try store.nativeRestorePublicationPlan(group, .{ .table_id = table_id, .source = source })
-    else
-        try store.nativePrimaryPublicationPlan(group, table_id);
-    const receipt = blk: {
-        service.lockCatalogMutation();
-        defer service.unlockCatalogMutation();
-        if (restore_source != null)
-            try store.nativeRestorePublicationControl(group, publication, false)
-        else
-            try store.nativePrimaryPublicationControl(group, publication, false);
-        break :blk try proposeCatalogWithContext(service, context, if (restore_source != null)
-            .{ .publish_native_restore_table = .{ .publication = publication, .completed_at_ms = platform_clock.Clock.real().nowRealtimeMs() } }
-        else
-            .{ .publish_native_primary_routes = publication });
-    };
-    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
-    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
-    const observed = if (restore_source != null)
-        store.nativeRestorePublicationControl(group, publication, true)
-    else
-        store.nativePrimaryPublicationControl(group, publication, true);
-    observed catch return error.MetadataMutationOutcomeUnknown;
-    return std.json.Stringify.valueAlloc(a, publication, .{});
-}
-
-/// Withdraw the exact publication in metadata before asking data voters to
-/// fence it. An exact retry recovers the same intent while routes stay closed.
-pub fn beginNativePrimaryRetirement(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, publication: @import("native_primary_birth.zig").Publication) ![]u8 {
-    if (!input.setting_admin) return error.Forbidden;
-    const context = try @import("managed_cohort_coordinator.zig").setupDeadline(input);
-    try commitNativePrimaryRetirementIntent(service, context, publication);
-    return std.json.Stringify.valueAlloc(a, publication, .{});
-}
-
-fn commitNativePrimaryRetirementIntent(service: anytype, context: api_operation.RequestContext, publication: @import("native_primary_birth.zig").Publication) !void {
-    try publication.validate();
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_retirement_version);
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
-    const group = service.metadata_group_id;
-    const receipt = blk: {
-        service.lockCatalogMutation();
-        defer service.unlockCatalogMutation();
-        if (store.nativePrimaryRetirementControl(group, publication, true)) |_| {
-            return;
-        } else |err| switch (err) {
-            error.MetadataMutationOutcomeUnknown => {},
-            else => return err,
-        }
-        try store.nativePrimaryRetirementControl(group, publication, false);
-        break :blk try proposeCatalogWithContext(service, context, .{ .begin_native_primary_retirement = publication });
-    };
-    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
-    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
-    store.nativePrimaryRetirementControl(group, publication, true) catch return error.MetadataMutationOutcomeUnknown;
-}
-
-/// Qualify the current roster, then send the proof only to its observed
-/// leader. A retry can observe the same fence after a leadership change.
-pub fn fenceNativePrimaryRange(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, data_group: u64) ![]u8 {
-    if (!input.setting_admin) return error.Forbidden;
-    const context = try @import("managed_cohort_coordinator.zig").setupDeadline(input);
-    return std.json.Stringify.valueAlloc(a, try fenceNativePrimaryRangeForIntent(service, a, context, data_group, null), .{});
-}
-
-fn fenceNativePrimaryRangeForIntent(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, data_group: u64, expected_intent: ?[32]u8) !@import("native_primary_readiness.zig").RetirementFenceReceipt {
-    const coordinator = @import("managed_cohort_coordinator.zig");
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
-    const group = service.metadata_group_id;
-    if (try store.nativePrimaryFencedRange(a, group, data_group)) |durable| {
-        if (expected_intent) |expected| {
-            if (!std.crypto.timing_safe.eql([32]u8, expected, durable.intent)) return error.CatalogGenerationChanged;
-        }
-        return durable;
-    }
-    const bytes = try store.nativePrimaryRetirementRouteJson(a, group, data_group);
-    defer a.free(bytes);
-    const birth = @import("native_primary_birth.zig");
-    const route = try std.json.parseFromSlice(?birth.Retirement.Route, a, bytes, .{});
-    defer route.deinit();
-    var canceled_route: ?std.json.Parsed(?birth.CanceledRestoreRange) = null;
-    defer if (canceled_route) |parsed| parsed.deinit();
-    const scope = if (route.value) |published| published.fenceScope() else canceled: {
-        const canceled_bytes = try store.nativeCanceledRestoreRangeJson(a, group, data_group);
-        defer a.free(canceled_bytes);
-        const parsed = try std.json.parseFromSlice(?birth.CanceledRestoreRange, a, canceled_bytes, .{ .allocate = .alloc_always });
-        canceled_route = parsed;
-        const range = parsed.value orelse return error.CatalogGenerationChanged;
-        break :canceled try range.fenceScope();
-    };
-    if (scope.group_id != data_group) return error.CatalogGenerationChanged;
-    if (expected_intent) |expected| {
-        if (!std.crypto.timing_safe.eql([32]u8, expected, scope.intent)) return error.CatalogGenerationChanged;
-    } else {
-        // The table-scoped caller already activated the decoder for its cut.
-        try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_fenced_range_version);
-    }
-
-    var local: ?CohortHttp = null;
-    defer if (local) |*executor| executor.deinit();
-    const transport: coordinator.ReplicaTransport = .{
-        .executor = try managedCohortHttpExecutor(service, &local),
-        .secret = service.internal_service_secret,
-        .issuer = service.internal_service_issuer,
-    };
-    var nonce: [32]u8 = undefined;
-    try std.Io.Threaded.global_single_threaded.io().randomSecure(&nonce);
-    const native = @import("native_primary_coordinator.zig");
-    const proof = try native.collectRetirementSupport(a, context, transport, scope, nonce);
-    defer a.free(proof.receipts);
-    try service.ensureLinearizableReadWithContext(context);
-    try store.verifyNativePrimaryRetirementSupport(a, group, proof);
-    const leader = proof.binding.mount.position.leader_id;
-    for (scope.endpoints) |endpoint| {
-        if (endpoint.target.node_id != leader) continue;
-        const uri = endpoint.api_url orelse return error.StoreRootEnrollmentChanged;
-        try context.ensureActive();
-        context.markSQLSubmission();
-        const receipt = (transport.submitNativeRetirementFence(a, context, uri, proof) catch return error.MetadataMutationOutcomeUnknown) orelse
-            return error.MetadataMutationOutcomeUnknown;
-        receipt.validate() catch return error.MetadataMutationOutcomeUnknown;
-        // Use another challenge so the apply receipts can only be collected
-        // for this observation, after the leader returned the fence position.
-        var applied_nonce: [32]u8 = undefined;
-        std.Io.Threaded.global_single_threaded.io().randomSecure(&applied_nonce) catch return error.MetadataMutationOutcomeUnknown;
-        const applied = native.collectRetirementApplied(a, context, transport, scope, .{
-            .fence = receipt,
-            .nonce = applied_nonce,
-        }) catch return error.MetadataMutationOutcomeUnknown;
-        defer a.free(applied.receipts);
-        service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
-        const encoded = try std.json.Stringify.valueAlloc(a, applied, .{});
-        defer a.free(encoded);
-        const proposal = blk: {
-            service.lockCatalogMutation();
-            defer service.unlockCatalogMutation();
-            if (store.nativePrimaryFencedRangeControl(group, encoded, true)) |_| {
-                return receipt;
-            } else |err| switch (err) {
-                error.MetadataMutationOutcomeUnknown => {},
-                else => return error.MetadataMutationOutcomeUnknown,
-            }
-            store.nativePrimaryFencedRangeControl(group, encoded, false) catch return error.MetadataMutationOutcomeUnknown;
-            break :blk proposeCatalogWithContext(service, context, .{ .confirm_native_primary_fenced_range = encoded }) catch return error.MetadataMutationOutcomeUnknown;
-        };
-        service.waitForTransitionAppliedWithContext(proposal, context) catch return error.MetadataMutationOutcomeUnknown;
-        service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
-        store.nativePrimaryFencedRangeControl(group, encoded, true) catch return error.MetadataMutationOutcomeUnknown;
-        return receipt;
-    }
-    return error.StoreRootEnrollmentChanged;
-}
-
-/// Fence a canceled admitted range and retire its outstanding local owners.
-/// Each acknowledgement commits independently so a retry skips completed voters.
-pub fn advanceNativeCanceledRestoreRange(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, data_group: u64) ![]u8 {
-    if (!input.setting_admin) return error.Forbidden;
-    const Scope = @import("native_primary_birth.zig").CanceledRestoreRange;
-    const coordinator = @import("managed_cohort_coordinator.zig");
-    const context = try coordinator.setupDeadline(input);
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
-    const group = service.metadata_group_id;
-    const bytes = try store.nativeCanceledRestoreRangeJson(a, group, data_group);
-    defer a.free(bytes);
-    if (bytes.len > Scope.max_encoded_bytes) return error.CatalogCommandTooLarge;
-    const parsed = try std.json.parseFromSlice(?Scope, a, bytes, .{});
-    defer parsed.deinit();
-    const scope = parsed.value orelse return error.CatalogGenerationChanged;
-    if (scope.admitted_plan != null and scope.fenced == null) {
-        context.markSQLSubmission();
-        _ = try fenceNativePrimaryRangeForIntent(service, a, context, data_group, scope.intent);
-    }
-    if (scope.pending_store_ids.len == 0) return a.dupe(u8, bytes);
-    var local: ?CohortHttp = null;
-    defer if (local) |*executor| executor.deinit();
-    const transport: coordinator.ReplicaTransport = .{
-        .executor = try managedCohortHttpExecutor(service, &local),
-        .secret = service.internal_service_secret,
-        .issuer = service.internal_service_issuer,
-    };
-    var nonce: [32]u8 = undefined;
-    try std.Io.Threaded.global_single_threaded.io().randomSecure(&nonce);
-    for (scope.endpoints) |endpoint| {
-        if (std.mem.indexOfScalar(u64, scope.pending_store_ids, endpoint.target.store_id) == null) continue;
-        const uri = endpoint.api_url orelse continue;
-        context.ensureActive() catch break;
-        const request: Scope.DrainRequest = .{ .group_id = data_group, .target = endpoint.target, .intent = scope.intent, .nonce = nonce };
-        context.markSQLSubmission();
-        const receipt = transport.drainNativeCanceledRestore(a, context, uri, request) catch |err| switch (err) {
-            error.OutOfMemory => return error.MetadataMutationOutcomeUnknown,
-            else => continue,
-        };
-        recordNativeCanceledRestoreDrainedVoter(service, a, context, .{ .request = request, .receipt = receipt }) catch |err| switch (err) {
-            error.OutOfMemory => return error.MetadataMutationOutcomeUnknown,
-            else => continue,
-        };
-    }
-    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
-    return store.nativeCanceledRestoreRangeJson(a, group, data_group) catch return error.MetadataMutationOutcomeUnknown;
-}
-
-/// Advance the exact table publication once under a single request budget.
-/// Independent ranges can make progress when another voter is still catching
-/// up. Only a fresh metadata cut can report the whole table fenced.
-pub fn advanceNativePrimaryRetirement(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, publication: @import("native_primary_birth.zig").Publication) ![]u8 {
-    if (!input.setting_admin) return error.Forbidden;
-    const wire = @import("native_primary_birth.zig").Retirement;
-    const context = try @import("managed_cohort_coordinator.zig").setupDeadline(input);
-    try publication.validate();
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
-    const group = service.metadata_group_id;
-    const initial_json = try store.nativePrimaryRetirementProgressJson(a, group, publication);
-    defer a.free(initial_json);
-    if (initial_json.len > wire.Progress.max_encoded_bytes) return error.CatalogCommandTooLarge;
-    const initial = try std.json.parseFromSlice(wire.Progress, a, initial_json, .{});
-    defer initial.deinit();
-    if (!std.meta.eql(initial.value.publication, publication)) return error.CatalogGenerationChanged;
-    // All metadata readers must enforce the terminal writer cut before
-    // issuing table-wide drain authority, including on completed retries.
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_drain_version);
-    if (initial.value.retiring and initial.value.pending_groups.len == 0)
-        return a.dupe(u8, initial_json);
-    if (!initial.value.retiring) try commitNativePrimaryRetirementIntent(service, context, publication);
-    // From here the intent is known durable even if this request was a retry.
-    context.markSQLSubmission();
-    for (initial.value.pending_groups) |data_group| {
-        context.ensureActive() catch break;
-        _ = fenceNativePrimaryRangeForIntent(service, a, context, data_group, initial.value.intent) catch |err| switch (err) {
-            error.MetadataMutationOutcomeUnknown, error.MetadataUnavailable, error.ReadUnavailable, error.NotLeader, error.StorageOwnerAdmissionPending, error.StoreRootEnrollmentChanged => continue,
-            else => return error.MetadataMutationOutcomeUnknown,
-        };
-    }
-    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
-    return store.nativePrimaryRetirementProgressJson(a, group, publication) catch return error.MetadataMutationOutcomeUnknown;
-}
-
-/// Ask only unresolved physical roots to close the exact assignment.
-/// Return a fresh read of stores still missing a committed acknowledgement.
-pub fn drainNativePrimaryTable(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, publication: @import("native_primary_birth.zig").Publication) ![]u8 {
-    if (!input.setting_admin) return error.Forbidden;
-    const birth = @import("native_primary_birth.zig");
-    const coordinator = @import("managed_cohort_coordinator.zig");
-    const context = try coordinator.setupDeadline(input);
-    try publication.validate();
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
-    const group = service.metadata_group_id;
-    const bytes = try store.nativePrimaryDrainEndpointsJson(a, group, publication);
-    defer a.free(bytes);
-    if (bytes.len > birth.max_cut_bytes) return error.CatalogCommandTooLarge;
-    const endpoints = try std.json.parseFromSlice([]const birth.PointRoute.Endpoint, a, bytes, .{});
-    defer endpoints.deinit();
-    if (endpoints.value.len == 0)
-        return std.json.Stringify.valueAlloc(a, birth.Retirement.DrainProgress{ .publication = publication, .pending_targets = &.{} }, .{});
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_drain_receipt_version);
-
-    var local: ?CohortHttp = null;
-    defer if (local) |*executor| executor.deinit();
-    const transport: coordinator.ReplicaTransport = .{
-        .executor = try managedCohortHttpExecutor(service, &local),
-        .secret = service.internal_service_secret,
-        .issuer = service.internal_service_issuer,
-    };
-    var nonce: [32]u8 = undefined;
-    try std.Io.Threaded.global_single_threaded.io().randomSecure(&nonce);
-    for (endpoints.value) |endpoint| {
-        const uri = endpoint.api_url orelse continue;
-        context.ensureActive() catch break;
-        const request: birth.Retirement.DrainRequest = .{ .publication = publication, .target = endpoint.target, .nonce = nonce };
-        context.markSQLSubmission();
-        const receipt = transport.drainNativePrimary(a, context, uri, request) catch continue;
-        const encoded = try std.json.Stringify.valueAlloc(a, birth.Retirement.DrainProof{ .request = request, .receipt = receipt }, .{});
-        defer a.free(encoded);
-        confirmNativePrimaryDrainedStore(service, context, encoded) catch continue;
-    }
-
-    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
-    const remaining = store.nativePrimaryDrainEndpointsJson(a, group, publication) catch return error.MetadataMutationOutcomeUnknown;
-    defer a.free(remaining);
-    const unresolved = try std.json.parseFromSlice([]const birth.PointRoute.Endpoint, a, remaining, .{});
-    defer unresolved.deinit();
-    const pending = try a.alloc(birth.Target, unresolved.value.len);
-    defer a.free(pending);
-    for (pending, unresolved.value) |*target, endpoint| target.* = endpoint.target;
-    return std.json.Stringify.valueAlloc(a, birth.Retirement.DrainProgress{ .publication = publication, .pending_targets = pending }, .{});
-}
-
-fn confirmNativePrimaryDrainedStore(service: anytype, context: api_operation.RequestContext, encoded: []const u8) !void {
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
-    const group = service.metadata_group_id;
-    const proposal = blk: {
-        service.lockCatalogMutation();
-        defer service.unlockCatalogMutation();
-        if (store.nativePrimaryDrainedStoreControl(group, encoded, true)) |_| {
-            return;
-        } else |err| switch (err) {
-            error.MetadataMutationOutcomeUnknown => {},
-            else => return err,
-        }
-        try store.nativePrimaryDrainedStoreControl(group, encoded, false);
-        break :blk try proposeCatalogWithContext(service, context, .{ .confirm_native_primary_drained_store = encoded });
-    };
-    try service.waitForTransitionAppliedWithContext(proposal, context);
-    try service.ensureLinearizableReadWithContext(context);
-    try store.nativePrimaryDrainedStoreControl(group, encoded, true);
-}
-
-/// Make the exact retired publication disappear from name-based lookups.
-pub fn releaseNativePrimaryName(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, publication: @import("native_primary_birth.zig").Publication) ![]u8 {
-    if (!input.setting_admin) return error.Forbidden;
-    const context = try @import("managed_cohort_coordinator.zig").setupDeadline(input);
-    try publication.validate();
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_name_release_version);
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
-    const group = service.metadata_group_id;
-    const proposal = blk: {
-        service.lockCatalogMutation();
-        defer service.unlockCatalogMutation();
-        if (store.nativePrimaryReleaseControl(group, publication, true)) |_| {
-            return std.json.Stringify.valueAlloc(a, publication, .{});
-        } else |err| switch (err) {
-            error.MetadataMutationOutcomeUnknown => {},
-            else => return err,
-        }
-        try store.nativePrimaryReleaseControl(group, publication, false);
-        break :blk try proposeCatalogWithContext(service, context, .{ .release_native_primary_name = publication });
-    };
-    service.waitForTransitionAppliedWithContext(proposal, context) catch return error.MetadataMutationOutcomeUnknown;
-    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
-    store.nativePrimaryReleaseControl(group, publication, true) catch return error.MetadataMutationOutcomeUnknown;
-    return std.json.Stringify.valueAlloc(a, publication, .{});
-}
-
-/// Retire the captured owner under a shared deadline and resume from each
-/// committed stage. A replay only acts on this exact publication.
-pub fn dropNativePrimaryTable(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, publication: @import("native_primary_birth.zig").Publication) ![]u8 {
-    if (!input.setting_admin) return error.Forbidden;
-    const birth = @import("native_primary_birth.zig");
-    const context = try @import("managed_cohort_coordinator.zig").setupDeadline(input);
-    try publication.validate();
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_name_release_version);
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
-    if (store.nativePrimaryReleaseControl(service.metadata_group_id, publication, true)) |_| {
-        return std.json.Stringify.valueAlloc(a, publication, .{});
-    } else |err| switch (err) {
-        error.MetadataMutationOutcomeUnknown => {},
-        else => return err,
-    }
-
-    const retired = try advanceNativePrimaryRetirement(service, a, context, publication);
-    defer a.free(retired);
-    context.markSQLSubmission();
-    const retirement = std.json.parseFromSlice(birth.Retirement.Progress, a, retired, .{}) catch return error.MetadataMutationOutcomeUnknown;
-    defer retirement.deinit();
-    if (!std.meta.eql(retirement.value.publication, publication) or !retirement.value.retiring or retirement.value.pending_groups.len != 0)
-        return error.MetadataMutationOutcomeUnknown;
-
-    const drained = drainNativePrimaryTable(service, a, context, publication) catch return error.MetadataMutationOutcomeUnknown;
-    defer a.free(drained);
-    const drain = std.json.parseFromSlice(birth.Retirement.DrainProgress, a, drained, .{}) catch return error.MetadataMutationOutcomeUnknown;
-    defer drain.deinit();
-    if (!std.meta.eql(drain.value.publication, publication) or drain.value.pending_targets.len != 0)
-        return error.MetadataMutationOutcomeUnknown;
-    return releaseNativePrimaryName(service, a, context, publication) catch return error.MetadataMutationOutcomeUnknown;
-}
+const catalog_provisioning = @import("catalog_provisioning.zig");
+const ReplicaTransport = @import("managed_cohort_coordinator.zig").ReplicaTransport;
 
 test "native primary preparation coordinator requires setting authority" {
     var service: MetadataService = undefined;
-    try std.testing.expectError(error.Forbidden, advanceNativePrimaryTable(&service, std.testing.allocator, .{}, 7));
+    try std.testing.expectError(error.Forbidden, catalog_provisioning.advanceNativePrimaryTable(&service, std.testing.allocator, .{}, 7));
     try std.testing.expectEqual(metadata_topology_protocol.native_primary_readiness_version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, .{ .admit_native_primary = "{}" }));
-    try std.testing.expectError(error.Forbidden, reserveNativePrimaryTable(&service, std.testing.allocator, .{}, undefined));
-    try std.testing.expectError(error.Forbidden, prepareNativePrimaryCreate(&service, std.testing.allocator, .{}, undefined));
-    try std.testing.expectError(error.Forbidden, prepareNativePrimaryMounts(&service, std.testing.allocator, .{}, 7));
-    try std.testing.expectError(error.Forbidden, publishNativePrimaryRoutes(&service, std.testing.allocator, .{}, 7));
-    try std.testing.expectError(error.Forbidden, beginNativePrimaryRetirement(&service, std.testing.allocator, .{}, undefined));
-    try std.testing.expectError(error.Forbidden, fenceNativePrimaryRange(&service, std.testing.allocator, .{}, 31));
-    try std.testing.expectError(error.Forbidden, advanceNativePrimaryRetirement(&service, std.testing.allocator, .{}, undefined));
-    try std.testing.expectError(error.Forbidden, drainNativePrimaryTable(&service, std.testing.allocator, .{}, undefined));
-    try std.testing.expectError(error.Forbidden, releaseNativePrimaryName(&service, std.testing.allocator, .{}, undefined));
-    try std.testing.expectError(error.Forbidden, dropNativePrimaryTable(&service, std.testing.allocator, .{}, undefined));
+    try std.testing.expectError(error.Forbidden, catalog_provisioning.reserveNativePrimaryTable(&service, std.testing.allocator, .{}, undefined));
+    try std.testing.expectError(error.Forbidden, catalog_provisioning.prepareNativePrimaryCreate(&service, std.testing.allocator, .{}, undefined));
+    try std.testing.expectError(error.Forbidden, catalog_provisioning.prepareNativePrimaryMounts(&service, std.testing.allocator, .{}, 7));
+    try std.testing.expectError(error.Forbidden, catalog_provisioning.publishNativePrimaryRoutes(&service, std.testing.allocator, .{}, 7));
+    try std.testing.expectError(error.Forbidden, catalog_provisioning.beginNativePrimaryRetirement(&service, std.testing.allocator, .{}, undefined));
+    try std.testing.expectError(error.Forbidden, catalog_provisioning.fenceNativePrimaryRange(&service, std.testing.allocator, .{}, 31));
+    try std.testing.expectError(error.Forbidden, catalog_provisioning.advanceNativePrimaryRetirement(&service, std.testing.allocator, .{}, undefined));
+    try std.testing.expectError(error.Forbidden, catalog_provisioning.drainNativePrimaryTable(&service, std.testing.allocator, .{}, undefined));
+    try std.testing.expectError(error.Forbidden, catalog_provisioning.releaseNativePrimaryName(&service, std.testing.allocator, .{}, undefined));
+    try std.testing.expectError(error.Forbidden, catalog_provisioning.dropNativePrimaryTable(&service, std.testing.allocator, .{}, undefined));
     const request: @import("native_primary_birth.zig").CreateRequest = .{
         .name = "encrypted-docs",
         .definition = .{ .storage = .{ .primary_key_policy_id = .{ .bytes = @splat(41) } }, .num_shards = 2 },
@@ -6520,55 +5389,6 @@ test "native primary preparation coordinator requires setting authority" {
     }, .{});
     defer a.free(restore_wire);
     try std.testing.expectEqual(metadata_topology_protocol.native_primary_restore_reservation_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .reserve_native_primary_table = restore_wire }));
-}
-
-/// Record verified native storage readiness using the normal metadata Raft
-/// path. Serving and table publication consume a separate admission decision.
-pub fn admitNativePrimary(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, request: @import("native_primary_readiness.zig").Admission) !void {
-    if (!context.setting_admin) return error.Forbidden;
-    try context.ensureActive();
-    const bytes = try std.json.Stringify.valueAlloc(a, request, .{});
-    defer a.free(bytes);
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_readiness_version);
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
-    const receipt = blk: {
-        service.lockCatalogMutation();
-        defer service.unlockCatalogMutation();
-        try store.nativePrimaryReadinessControl(service.metadata_group_id, bytes, false);
-        break :blk try proposeCatalogWithContext(service, context, .{ .admit_native_primary = bytes });
-    };
-    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
-    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
-    return store.nativePrimaryReadinessControl(service.metadata_group_id, bytes, true) catch error.MetadataMutationOutcomeUnknown;
-}
-
-pub fn mutateManagedTableFile(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, command: @import("managed_table_file.zig").Command) ![]u8 {
-    if (command.requiresAdmin() and !context.setting_admin) return error.Forbidden;
-    try context.ensureActive();
-    const bytes = try std.json.Stringify.valueAlloc(a, command, .{});
-    defer a.free(bytes);
-    try @import("managed_table_file.zig").validateCommand(a, bytes);
-    if (command.plan().group.metadata_group_id != service.metadata_group_id) return error.StoreRootEnrollmentChanged;
-    // An administrative request may advance the voter floor. Store-issued
-    // acknowledgments and cutover decisions require an active decoder.
-    if (command.proofProtocolVersion()) |version| {
-        if (context.setting_admin) try ensureDurableDecoderActivation(service, context, version);
-    }
-    if (command == .reserve) try ensureDurableDecoderActivation(service, context, ProofPolicy.managed_file.version());
-    try service.ensureLinearizableReadWithContext(context);
-    const store = service.projectedStore() orelse return error.MissingMetadataStore;
-    service.lockCatalogMutation();
-    var locked = true;
-    defer if (locked) service.unlockCatalogMutation();
-    const checked = try store.managedTableFileControlJson(a, service.metadata_group_id, .{ .preflight = command });
-    a.free(checked);
-    const receipt = try proposeCatalogWithContext(service, context, .{ .apply_managed_table_file = bytes });
-    service.unlockCatalogMutation();
-    locked = false;
-    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
-    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
-    return store.managedTableFileControlJson(a, service.metadata_group_id, .{ .observe = command }) catch return error.MetadataMutationOutcomeUnknown;
 }
 
 pub fn ensureSqlCatalogCapabilityWithContext(service: anytype, context: api_operation.RequestContext) !void {
@@ -6740,7 +5560,7 @@ pub fn ensureDurableDecoderActivation(service: anytype, context: api_operation.R
     try service.validateTableTopologyProtocolReadinessWithContext(context, readiness);
     const bytes = try std.json.Stringify.valueAlloc(service.alloc, activation, .{});
     defer service.alloc.free(bytes);
-    const receipt = try service.proposeTopologyActivationWithReceipt(bytes, readiness);
+    const receipt = try service.proposeTopologyActivationWithContext(bytes, readiness, context);
     try service.waitForTransitionAppliedWithContext(receipt, context);
     const applied = (try store.topologyActivation(service.metadata_group_id)) orelse return error.TableTopologyProtocolUpgradeRequired;
     if (!applied.satisfies(activation)) return error.TableTopologyProtocolUpgradeRequired;
@@ -7179,6 +5999,15 @@ fn syncRestoreProgressBatch(
     service: anytype,
     sync: metadata_table_manager.RestoreProgressSync,
 ) !void {
+    return syncRestoreProgressWithContext(service, .{}, sync);
+}
+
+pub fn syncRestoreProgressWithContext(
+    service: anytype,
+    request: api_operation.RequestContext,
+    sync: metadata_table_manager.RestoreProgressSync,
+) !void {
+    try request.ensureActive();
     const total = std.math.add(usize, sync.upserts.len, sync.removals.len) catch
         return error.InvalidRestoreProgressRequest;
     if (total == 0 or total > metadata_table_manager.max_restore_progress_sync_records)
@@ -7226,8 +6055,16 @@ fn syncRestoreProgressBatch(
         command_index += 1;
     }
 
+    try request.ensureActive();
+    if (@hasDecl(@TypeOf(service.*), "applyRestoreProgressCommands"))
+        return service.applyRestoreProgressCommands(request, commands);
+
     const receipt = try service.proposeTransitionCommandsWithReceipt(commands);
-    service.waitForTransitionApplied(receipt) catch |err| {
+    const observed = if (@hasDecl(@TypeOf(service.*), "waitForTransitionAppliedWithContext"))
+        service.waitForTransitionAppliedWithContext(receipt, request)
+    else
+        service.waitForTransitionApplied(receipt);
+    observed catch |err| {
         // The final entry may have committed before leadership or local
         // visibility changed. Never attach a false non-admission proof to an
         // accepted batch; the idempotent reporter will safely converge on its
@@ -7490,101 +6327,8 @@ const LinearizableMetadataReadTracker = struct {
     }
 };
 
-fn projectionSignalChangesCatalog(kind: metadata_storage.raft_apply_store.ProjectionSignalKind) bool {
-    return switch (kind) {
-        .metadata_incarnation, .table, .range => true,
-        else => false,
-    };
-}
-
-fn durableCatalogRoutingToken(
-    metadata_group_id: u64,
-    store: ?*metadata_storage.RaftApplyStore,
-) !metadata_api.CatalogRoutingChangeToken {
-    const projected_store = store orelse return .{ .metadata_group_id = metadata_group_id };
-    const cursor = try projected_store.captureCatalogCursor(metadata_group_id);
-    return .{
-        .metadata_group_id = metadata_group_id,
-        .metadata_incarnation = cursor.metadata_incarnation,
-        .revision = cursor.revision,
-    };
-}
-
-fn catalogRoutingDisposition(
-    observed: metadata_api.CatalogRoutingChangeToken,
-    current: metadata_api.CatalogRoutingChangeToken,
-) ?metadata_api.CatalogRoutingChangeResult.Disposition {
-    // A zero group is the rolling-upgrade representation emitted by older
-    // clients; revision comparison remains safe on the server they selected.
-    if (observed.metadata_group_id != 0 and !observed.authorityEql(current)) {
-        return .authority_changed;
-    }
-    if (current.revision > observed.revision) return .advanced;
-    if (current.revision < observed.revision) return .replica_behind;
-    return null;
-}
-
-fn catalogRoutingChangeResult(
-    token: metadata_api.CatalogRoutingChangeToken,
-    disposition: metadata_api.CatalogRoutingChangeResult.Disposition,
-) metadata_api.CatalogRoutingChangeResult {
-    return .{
-        .token = token,
-        .disposition = disposition,
-        .changed = disposition != .unchanged,
-    };
-}
-
-const catalog_routing_confirmation_reserve_ns: u64 = 25 * std.time.ns_per_ms;
-
-fn waitForCatalogRoutingChangeImpl(
-    comptime Service: type,
-    svc: *Service,
-    observed_token: metadata_api.CatalogRoutingChangeToken,
-    deadline_ns: u64,
-    confirm_absence: bool,
-) !metadata_api.CatalogRoutingChangeResult {
-    try svc.ensureLifecycleListenerRegistered();
-    const started_ns = platform_time.monotonicNs();
-    if (started_ns >= deadline_ns) return error.CatalogRoutingSnapshotTimeout;
-    const watch_deadline_ns = if (confirm_absence) blk: {
-        const remaining_ns = deadline_ns - started_ns;
-        const reserve_ns = @min(catalog_routing_confirmation_reserve_ns, @max(@as(u64, 1), remaining_ns / 2));
-        break :blk deadline_ns - reserve_ns;
-    } else deadline_ns;
-
-    while (true) {
-        const current = try svc.catalogRoutingChangeToken();
-        if (catalogRoutingDisposition(observed_token, current)) |disposition| {
-            return catalogRoutingChangeResult(current, disposition);
-        }
-        const now_ns = platform_time.monotonicNs();
-        if (now_ns >= watch_deadline_ns) break;
-        const signal = svc.lifecycle_signal.snapshot(null);
-        const after_capture = try svc.catalogRoutingChangeToken();
-        if (catalogRoutingDisposition(observed_token, after_capture)) |disposition| {
-            return catalogRoutingChangeResult(after_capture, disposition);
-        }
-        const wait_started_ns = platform_time.monotonicNs();
-        if (wait_started_ns >= watch_deadline_ns) break;
-        svc.lifecycle_signal.wait(signal, watch_deadline_ns - wait_started_ns);
-    }
-
-    if (!confirm_absence) {
-        return catalogRoutingChangeResult(try svc.catalogRoutingChangeToken(), .unchanged);
-    }
-    svc.ensureLinearizableReadWithContext(.{ .deadline_ns = deadline_ns }) catch |err| switch (err) {
-        error.DeadlineExceeded,
-        error.MetadataLinearizableReadTimeout,
-        => return error.CatalogRoutingSnapshotTimeout,
-        else => return err,
-    };
-    const authoritative = try svc.catalogRoutingChangeToken();
-    return catalogRoutingChangeResult(
-        authoritative,
-        catalogRoutingDisposition(observed_token, authoritative) orelse .unchanged,
-    );
-}
+const projectionSignalChangesCatalog = catalog_watch.changesCatalog;
+pub const CatalogRoutingWatch = catalog_watch.RoutingWatch;
 
 fn projectionSignalChangesProjectedCore(kind: metadata_storage.raft_apply_store.ProjectionSignalKind) bool {
     return switch (kind) {
@@ -7629,34 +6373,6 @@ test "metadata service catalog validation epoch ignores non-catalog projection t
     try std.testing.expect(!projectionSignalChangesProjectedCore(.restore_job));
 }
 
-test "catalog routing disposition is authority scoped and restart stable" {
-    const first_incarnation: metadata_api.MetadataClusterIncarnation = "11111111111111111111111111111111".*;
-    const second_incarnation: metadata_api.MetadataClusterIncarnation = "22222222222222222222222222222222".*;
-    const observed: metadata_api.CatalogRoutingChangeToken = .{
-        .metadata_group_id = 7,
-        .metadata_incarnation = first_incarnation,
-        .revision = 41,
-    };
-
-    try std.testing.expectEqual(
-        @as(?metadata_api.CatalogRoutingChangeResult.Disposition, null),
-        catalogRoutingDisposition(observed, observed),
-    );
-    var advanced = observed;
-    advanced.revision += 1;
-    try std.testing.expectEqual(
-        metadata_api.CatalogRoutingChangeResult.Disposition.advanced,
-        catalogRoutingDisposition(observed, advanced).?,
-    );
-    var restarted = observed;
-    restarted.metadata_incarnation = second_incarnation;
-    restarted.revision = 1;
-    try std.testing.expectEqual(
-        metadata_api.CatalogRoutingChangeResult.Disposition.authority_changed,
-        catalogRoutingDisposition(observed, restarted).?,
-    );
-}
-
 // Backfill marker discovery does not need sub-second polling when the system is
 // otherwise idle. Keep active-marker refreshes fast, but back off empty-root
 // probes so they do not add filesystem churn on the read hot path.
@@ -7685,166 +6401,84 @@ fn closeRelationPublicationPreparation(service: anytype) void {
 
 /// Namespace replay is metadata work, with one bounded page per lifecycle
 /// round. The catalog CAS binds the exact canonical cut and fences retries.
+const reconciliation = @import("catalog_reconciliation.zig");
+
+/// Control ticks must not wait for the same ticker to make progress. When
+/// planning depended on a work assignment, bind the admission to that exact
+/// assignment under the runtime lock that serializes term and log changes.
+fn proposeUntracked(self: anytype, command: metadata_storage.TransitionCommand, owner: ?api_operation.GroupWorkToken) !void {
+    const decoder = try prepareCoordinatedDecoderAdmission(self, &.{command});
+    var owned_legacy_store: ?metadata_table_manager.StoreRecord = null;
+    defer if (owned_legacy_store) |record| metadata_table_manager.freeStore(self.alloc, record);
+    const safe_command = try runtimeStatusProtocolSafeCommand(self, command, &owned_legacy_store);
+    self.lockRuntime();
+    defer self.unlockRuntime();
+    try validateCoordinatedDecoderAdmissionLocked(self, decoder);
+    try metadata_storage.validateTransitionCommandDataGroupIds(safe_command);
+    if (owner) |scheduled| {
+        const current = (try captureCatalogAssignmentLocked(self)) orelse return error.NotLeader;
+        if (!std.meta.eql(current, scheduled)) return error.NotLeader;
+    }
+    const encoded = try metadata_storage.encodeTransitionCommand(self.alloc, safe_command);
+    defer self.alloc.free(encoded);
+    if (@TypeOf(self.*) == MetadataHttpService and safe_command == .apply_table_topology and
+        encoded.len > metadata_topology_protocol.max_transition_command_bytes)
+        return error.MetadataTopologyCommandTooLarge;
+    if (comptime @TypeOf(self.*) == MetadataHttpService)
+        try self.raft.host.http_host.propose(self.metadata_group_id, encoded)
+    else
+        try self.raft.host.host.propose(self.metadata_group_id, encoded);
+    self.lifecycle_signal.notify();
+}
+
 fn runResolverNamespaceRound(service: anytype) !void {
     const store = service.projectedStore() orelse return;
     if (!try service.ensureReconcileLease()) return;
+    const owner = (try captureCatalogAssignment(service)) orelse return;
     var arena = std.heap.ArenaAllocator.init(service.alloc);
     defer arena.deinit();
-    const command = (try resolverNamespaceCommand(store, arena.allocator(), service.metadata_group_id)) orelse return;
-    try service.proposeTransitionCommand(command);
+    const command = (try reconciliation.resolverNamespaceCommand(store, arena.allocator(), owner.group)) orelse return;
+    try proposeUntracked(service, command, owner);
 }
 
-/// Plan a single durable resolver page. The caller must fence the proposal
-/// against its authority and keep the arena alive through submission.
-pub fn resolverNamespaceCommand(store: anytype, a: std.mem.Allocator, group: u64) !?metadata_storage.TransitionCommand {
-    const table = (try store.pendingResolverNamespaceTable(a, group)) orelse {
-        const id = (try store.pendingResolverNamespaceDrop(a, group)) orelse return null;
-        const fence = try store.getTableTransitionFence(group, id);
-        return .{ .remove_table = .{ .table_id = id, .expected_transition_generation = fence.generation } };
+const catalog_maintenance = @import("catalog_maintenance.zig");
+const changefeed_maintenance = @import("changefeed_control.zig");
+
+fn tryCaptureMaintenance(svc: anytype, request: api_operation.RequestContext) !api_operation.GroupWorkToken {
+    try request.ensureActive();
+    // The control round also drives replication in embedded deployments.
+    // Never wait behind a proposal that may itself depend on this round.
+    if (!svc.runtime_mutex.tryLock()) return error.NotLeader;
+    defer svc.unlockRuntime();
+    return (try captureCatalogAssignmentLocked(svc)) orelse error.NotLeader;
+}
+
+fn tickCatalogControl(svc: anytype) void {
+    const secret = svc.internal_service_secret orelse "";
+    const issuer = svc.internal_service_issuer orelse "";
+    const host = catalog_maintenance.Host(@TypeOf(svc.*)){
+        .ptr = svc,
+        .io = std.Options.debug_io,
+        .transport = secret.len != 0 and issuer.len != 0,
     };
-    return .{ .compare_and_replace_table = .{ .expected = table, .replacement = table } };
+    svc.catalog_control.tick(host);
 }
-
-const CanceledNativeRestoreCleanup = struct {
-    const Scope = @import("native_primary_birth.zig").CanceledRestoreRange;
-
-    lane: std.Io.Mutex = .init,
-    next_scan_ns: u64 = 0,
-    after: ?Scope.WorkCursor = null,
-
-    fn run(self: *CanceledNativeRestoreCleanup, svc: anytype) void {
-        if (svc.internal_service_secret == null or svc.internal_service_issuer == null or !self.lane.tryLock()) return;
-        defer self.lane.unlock(std.Options.debug_io);
-        const now = platform_time.monotonicNs();
-        if (now < self.next_scan_ns) return;
-        self.next_scan_ns = now +| std.time.ns_per_s;
-        if (!svc.runtime_mutex.tryLock()) return;
-        const host = if (@TypeOf(svc.*) == MetadataHttpService) svc.raft.host.http_host.host else svc.raft.host.host;
-        const leader = host.isLocalLeader(svc.metadata_group_id);
-        svc.unlockRuntime();
-        if (!leader) {
-            self.after = null;
-            return;
-        }
-        const store = svc.projectedStore() orelse return;
-        const candidate = store.nextCanceledRestoreWork(svc.alloc, svc.metadata_group_id, self.after) catch |err| {
-            std.log.warn("canceled restore cleanup scan failed: {s}", .{@errorName(err)});
-            return;
-        };
-        const work = candidate orelse {
-            self.after = null;
-            return;
-        };
-        // Advance the cursor even when a reserved voter is down so pending
-        // ranges elsewhere in the repository can finish.
-        self.after = work.cursor;
-        const context: api_operation.RequestContext = .{
-            .deadline_ns = now +| 2 * std.time.ns_per_s,
-            .setting_admin = true,
-            .principal = .{ .kind = .internal, .subject = "canceled-native-restore-cleanup" },
-        };
-        const bytes = advanceNativeCanceledRestoreRange(svc, svc.alloc, context, work.data_group) catch |err| switch (err) {
-            error.NotLeader,
-            error.Canceled,
-            error.Cancelled,
-            error.DeadlineExceeded,
-            error.MetadataMutationOutcomeUnknown,
-            error.MetadataUnavailable,
-            error.ReadUnavailable,
-            error.StorageOwnerAdmissionPending,
-            error.StoreRootEnrollmentChanged,
-            error.CatalogGenerationChanged,
-            => return,
-            else => {
-                std.log.warn("canceled restore cleanup deferred group={d} err={s}", .{ work.data_group, @errorName(err) });
-                return;
-            },
-        };
-        defer svc.alloc.free(bytes);
-        const Status = struct { pending_store_ids: []const u64 };
-        const result = std.json.parseFromSlice(?Status, svc.alloc, bytes, .{ .ignore_unknown_fields = true }) catch return;
-        defer result.deinit();
-        if (result.value) |state| {
-            if (state.pending_store_ids.len == 0) self.next_scan_ns = 0;
-        }
-    }
-};
-
-const ChangefeedExpiry = struct {
-    const feed = @import("changefeed_control.zig");
-
-    lane: std.Io.Mutex = .init,
-    next_scan_ns: u64 = 0,
-    after: ?feed.Id = null,
-
-    fn run(self: *ChangefeedExpiry, svc: anytype) void {
-        if (!self.lane.tryLock()) return;
-        defer self.lane.unlock(std.Options.debug_io);
-        const monotonic = platform_time.monotonicNs();
-        if (monotonic < self.next_scan_ns) return;
-        self.next_scan_ns = monotonic +| std.time.ns_per_s;
-        if (!svc.runtime_mutex.tryLock()) return;
-        const captured = captureCatalogAssignmentLocked(svc) catch |err| {
-            svc.unlockRuntime();
-            std.log.warn("changefeed expiry authority unavailable: {s}", .{@errorName(err)});
-            return;
-        };
-        svc.unlockRuntime();
-        const owner = captured orelse {
-            self.after = null;
-            return;
-        };
-        const store = svc.projectedStore() orelse return;
-        const now = platform_time.realtimeNs() / std.time.ns_per_s;
-        if (now == 0) return;
-        const page_result = store.scanChangefeedMaintenance(svc.alloc, svc.metadata_group_id, now, self.after) catch |err| {
-            std.log.warn("changefeed expiry scan failed: {s}", .{@errorName(err)});
-            return;
-        };
-        const request: api_operation.RequestContext = .{
-            .deadline_ns = monotonic +| std.time.ns_per_s / 4,
-            .metadata_work = owner,
-            .principal = .{ .kind = .internal, .subject = "changefeed-maintenance" },
-        };
-        for (page_result.items()) |id| {
-            feed.expireOnService(svc, store, svc.alloc, id, now, request) catch |err| switch (err) {
-                error.ChangefeedConflict => continue,
-                error.NotLeader, error.DeadlineExceeded, error.MetadataMutationOutcomeUnknown => return,
-                else => std.log.warn("changefeed expiry failed: {s}", .{@errorName(err)}),
-            };
-        }
-        self.after = page_result.next;
-    }
-};
 
 fn finalizeOneNativeSchemaMigration(service: anytype) !void {
-    const term = service.localMetadataLeadershipTerm() orelse return;
     const store = service.projectedStore() orelse return;
-    const group = service.metadata_group_id;
-    const activation = (try store.topologyActivation(group)) orelse return;
+    const owner = (try captureCatalogAssignment(service)) orelse return;
+    const activation = (try store.topologyActivation(owner.group)) orelse return;
     if (activation.version < metadata_topology_protocol.native_schema_migration_version) return;
 
     var arena = std.heap.ArenaAllocator.init(service.alloc);
     defer arena.deinit();
-    const alloc = arena.allocator();
-    for (try store.listTables(alloc, group)) |table| {
-        if (table.sql_persistence == null or table.read_schema_json.len == 0) continue;
-        if (!try store.nativeSchemaMigrationReady(group, table.table_id)) continue;
-        if ((try store.getTableTransitionFence(group, table.table_id)).active()) continue;
-        var replacement = try metadata_table_manager.cloneTable(alloc, table);
-        try @import("schema_migration_finalization.zig").apply(alloc, &replacement);
-        const command: metadata_storage.TransitionCommand = .{ .compare_and_replace_table = .{
-            .expected = table,
-            .replacement = replacement,
-        } };
-        const request: api_operation.RequestContext = .{ .deadline_ns = platform_time.monotonicNs() +| 2 * std.time.ns_per_s };
-        const receipt = if (comptime @TypeOf(service.*) == MetadataHttpService)
-            try service.proposeTransitionCommandWithReceiptInContext(command, term, null, null, request, true, null)
-        else
-            try service.proposeTransitionCommandWithReceiptInContext(command, term, null, null, request);
-        try service.waitForTransitionAppliedWithContext(receipt, request);
-        return;
-    }
+    const command = (try reconciliation.schemaMigrationCommand(arena.allocator(), store, owner.group, .native_compare)) orelse return;
+    const request: api_operation.RequestContext = .{
+        .metadata_work = owner,
+        .deadline_ns = platform_time.monotonicNs() +| 2 * std.time.ns_per_s,
+    };
+    const receipt = try proposeCatalogWithContext(service, request, command);
+    try service.waitForTransitionAppliedWithContext(receipt, request);
 }
 
 fn runRelationReconciliationRound(service: anytype) !void {
@@ -7895,10 +6529,9 @@ fn runRelationReconciliationRound(service: anytype) !void {
             // Enable only when this binary advertises complete occupancy
             // support. Each round appends at most one activation/adoption/CAS;
             // no apply wait or unbounded migration runs on this control lane.
-            if (metadata_topology_protocol.current_version >= metadata_topology_protocol.constraint_occupancy_version and
-                (work.epoch == null or work.current == null or work.current.?.coverage != .constraint_names))
-            {
-                try self.store.cancelRelationPublicationProof(self.service.metadata_group_id);
+            const action = relation_worker.publicationAction(work);
+            if (action != .prepare) try self.store.cancelRelationPublicationProof(self.service.metadata_group_id);
+            if (action == .migrate) {
                 var activation = switch (try self.prepareActivation(metadata_topology_protocol.constraint_occupancy_version, leader_cut)) {
                     .appended => |receipt| return .{ .activated = receipt },
                     .ready => |value| value,
@@ -7909,17 +6542,8 @@ fn runRelationReconciliationRound(service: anytype) !void {
                 activation.version = metadata_topology_protocol.constraint_occupancy_version;
                 return if (try relation_worker.coverageMigration(work, self.service.metadata_group_id, activation)) |command| .{ .migrate = command } else .idle;
             }
-            const state = work.current orelse {
-                try self.store.cancelRelationPublicationProof(self.service.metadata_group_id);
-                return .idle;
-            };
-            if (work.epoch == null or !state.epoch.eql(work.epoch.?) or state.phase != .ready or state.failure != .none) {
-                try self.store.cancelRelationPublicationProof(self.service.metadata_group_id);
-                return .idle;
-            }
-            const r = @import("antfly_local_sources").system_catalog_relation_reconciliation;
-            if (work.root) |root| if (root.eql(r.Generation.of(&state))) {
-                try self.store.cancelRelationPublicationProof(self.service.metadata_group_id);
+            if (action == .idle) return .idle;
+            if (action == .published) {
                 // Preserve the existing SQL catalog during rolling upgrades;
                 // optional dependency adoption waits for its own all-member
                 // decoder floor after the original live root is available.
@@ -7939,7 +6563,8 @@ fn runRelationReconciliationRound(service: anytype) !void {
                     }
                 }
                 return .idle;
-            };
+            }
+            const state = action.prepare;
             const required = @import("relation_reconciliation_command.zig").publicationVersion(state.coverage);
             const activation = switch (try self.prepareActivation(required, leader_cut)) {
                 .appended => |receipt| return .{ .activated = receipt },
@@ -8655,18 +7280,7 @@ const TransitionPlacementKey = struct {
     store_id: u64,
 };
 
-const TransitionReadinessInputs = struct {
-    store_view: StoreReadView,
-    stores: []const metadata_table_manager.StoreRecord,
-    placement_intents: []raft_reconciler.PlacementIntent,
-
-    pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
-        self.store_view.deinit(alloc);
-        for (self.placement_intents) |intent| raft_reconciler.freeIntentOwned(alloc, intent);
-        alloc.free(self.placement_intents);
-        self.* = undefined;
-    }
-};
+const compact_snapshot = @import("compact_snapshot.zig");
 
 const ProjectedCoreSnapshotDiagnostics = struct {
     cached: bool = false,
@@ -8794,7 +7408,6 @@ const LocalTransitionInputs = struct {
 // A read view owns only a small array of descriptors and retained immutable
 // store leaves. Publication/removal cannot invalidate an in-flight consumer.
 const StoreReadView = struct {
-    owned_records: bool = false,
     stores: []metadata_table_manager.StoreRecord,
     leases: []*StoreProjectionLease,
 
@@ -8821,7 +7434,6 @@ const StoreReadView = struct {
     }
 
     pub fn deinit(self: *StoreReadView, alloc: std.mem.Allocator) void {
-        if (self.owned_records) for (self.stores) |record| metadata_table_manager.freeStore(alloc, record);
         for (self.leases) |lease| lease.release(alloc);
         alloc.free(self.leases);
         alloc.free(self.stores);
@@ -9052,53 +7664,7 @@ pub const replicationCutoverAuthorityMatches = @import("source_control.zig").cut
 
 pub const replicationCutoverRetirementMatches = @import("source_control.zig").cutoverRetirementMatches;
 
-pub fn isExpectedCdcRoundError(err: anyerror) bool {
-    return switch (err) {
-        error.UnknownReplicationSource,
-        error.UnsupportedReplicationSource,
-        error.UnsupportedReplicationStreaming,
-        error.UnsupportedReplicationTransform,
-        error.UnsupportedReplicationRoute,
-        error.ReplicationExactCutoverRequired,
-        error.InvalidReplicationSourceConfig,
-        error.InvalidReplicationSourceRow,
-        error.LibpqUnavailable,
-        error.ForeignAuthFailed,
-        error.ForeignConnectionFailed,
-        error.ForeignConnectionPoolLimitExceeded,
-        error.ForeignColumnCacheLimitExceeded,
-        error.ForeignQueryFailed,
-        error.ForeignProviderIdentityMismatch,
-        error.ExactCutoverProviderIdentityMismatch,
-        error.ReplicationCutoverAuthorityLost,
-        error.ReplicationSourceConfigChanged,
-        error.InvalidReplicationCutoverIntent,
-        error.ForeignReplicationSlotMissing,
-        error.ForeignTableNotFound,
-        error.ExactCutoverCleanupPending,
-        error.CdcWorkLeaseLost,
-        error.CdcWorkShuttingDown,
-        error.CdcWorkLeaseRenewalTimeout,
-        // A newly provisioned data group can be temporarily leaderless while
-        // its hosted owner installs and elects the group. That is source-local
-        // CDC deferral, unlike loss of this metadata service's own authority.
-        error.GroupLeaderUnavailable,
-        error.MetadataMutationApplyTimeout,
-        error.Timeout,
-        error.FileNotFound,
-        error.InvalidQueryRequest,
-        // The hosted data owner serializes writers. CDC hitting an already
-        // active local writer is ordinary bounded contention, not a failed
-        // maintenance job; the next scheduled round owns the retry.
-        error.LsmRootWriterAlreadyOpen,
-        error.WriterLocked,
-        error.LmdbUnexpected,
-        error.Corrupted,
-        error.UnknownColumn,
-        => true,
-        else => false,
-    };
-}
+pub const isExpectedCdcRoundError = source_schedule.isExpectedCdcRoundError;
 
 test "metadata durable cutover acknowledgement is attempt scoped" {
     const fingerprint = @as([std.crypto.hash.sha2.Sha256.digest_length]u8, @splat(0x5a));
@@ -9336,16 +7902,15 @@ pub const MetadataService = struct {
     cdc_job_owner_id: u64 = 0,
     reconcile_lease: metadata_reconcile_lease.State,
     relation_reconciliation_worker: relation_worker.Worker = .{},
-    canceled_native_restore_cleanup: CanceledNativeRestoreCleanup = .{},
-    changefeed_expiry: ChangefeedExpiry = .{},
+    catalog_control: catalog_maintenance.Control = .{},
     relation_publication_preparation: RelationPublicationPreparation = .{},
     // Coordinate proposal progress across in-process callers just as the HTTP
     // service does: one waiter drives Raft while the others sleep on a
     // generation signal instead of polling independently.
     proposal_progress_driver: MetadataProposalProgressDriver = .{},
-    lifecycle_signal: LifecycleSignal,
-    lifecycle_reconcile_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    lifecycle_reconcile_hook: ?LifecycleReconcileHook = null,
+    lifecycle_signal: LifecycleSignal = .{},
+    catalog_notifications: catalog_watch.Notifications = .{},
+    lifecycle_reconcile: convergence.ReconcileSignal = .{},
     local_replica_root_reconcile_hook: ?LocalReplicaRootReconcileHook = null,
     local_replica_root_reconcile_permit_hook: ?LocalReplicaRootReconcilePermitHook = null,
     lifecycle_listener_mutex: std.Io.Mutex = .init,
@@ -9364,17 +7929,8 @@ pub const MetadataService = struct {
     store_status_backfill_marker_cache: StoreStatusBackfillMarkerCache = .{},
     cdc_backfill_registry: foreign_mod.Registry = .{},
     cdc_next_round_at_ms: u64 = 0,
-    // Resume points for the snapshot and streaming backfill coordinators,
-    // carried across rounds on this leader so a source stuck past its
-    // round's quantum does not starve sources later in the table/source
-    // list every round (see replication_backfill.SourceRoundCursor).
-    // In-memory scheduling state only: it resets on restart or on a
-    // leadership change (a new MetadataService), which is fine -- the
-    // worst case is one extra round at the old resume order, not lost
-    // replication work. Guarded by `cdc_runtime_mutex`, the same lock that
-    // already serializes this leader's other CDC round state.
-    cdc_snapshot_cursor: metadata_replication_backfill.SourceRoundCursor = .{},
-    cdc_streaming_cursor: metadata_replication_backfill.SourceRoundCursor = .{},
+    // Protected by cdc_runtime_mutex. Reassignment resets both scans.
+    cdc_schedule: source_schedule.Schedule = .{},
     secret_store: ?*common_secrets.FileStore = null,
     internal_service_secret: ?[]const u8 = null,
     internal_service_issuer: ?[]const u8 = null,
@@ -9426,7 +7982,6 @@ pub const MetadataService = struct {
             .local_schema_progress_group_ids_fingerprint = null,
             .last_local_schema_progress_refresh_at_ms = 0,
             .reconcile_lease = metadata_reconcile_lease.State.init(host_cfg.host.local_node_id, cfg.reconcile_lease),
-            .lifecycle_signal = LifecycleSignal.init(alloc),
             .backend_runtime = cfg.backend_runtime,
             .secret_store = cfg.secret_store,
             .internal_service_secret = cfg.internal_service_secret,
@@ -9460,7 +8015,6 @@ pub const MetadataService = struct {
         self.catalog_projection_reader.deinit(self.alloc);
         self.store_status_backfill_marker_cache.deinit(self.alloc);
         self.cdc_backfill_registry.deinit(self.alloc);
-        self.lifecycle_signal.deinit();
         self.linearizable_read_tracker.deinit();
         self.alloc.destroy(self.linearizable_read_tracker);
         if (self.owned_backend_runtime) |*runtime| runtime.deinit();
@@ -9572,20 +8126,12 @@ pub const MetadataService = struct {
         return error.MetadataLinearizableReadTimeout;
     }
 
-    pub fn lifecycleSignalCurrent(self: *const MetadataService) u32 {
-        return self.lifecycle_signal.current();
-    }
-
-    pub fn captureLifecycleSignal(self: *MetadataService, table_name: ?[]const u8) LifecycleSignal.Snapshot {
-        return self.lifecycle_signal.snapshot(table_name);
-    }
-
-    pub fn waitForLifecycleSignal(self: *MetadataService, observed: LifecycleSignal.Snapshot, timeout_ns: u64) void {
-        self.lifecycle_signal.wait(observed, timeout_ns);
+    pub fn lifecycleProgress(self: *MetadataService) ?*LifecycleSignal {
+        return &self.catalog_notifications.visibility;
     }
 
     pub fn catalogRoutingChangeToken(self: *MetadataService) !metadata_api.CatalogRoutingChangeToken {
-        return try durableCatalogRoutingToken(self.metadata_group_id, self.projectedStore());
+        return try catalog_watch.routingToken(self.metadata_group_id, self.projectedStore());
     }
 
     /// Wait for the durable catalog cursor to advance. The cursor is checked
@@ -9596,12 +8142,27 @@ pub const MetadataService = struct {
         deadline_ns: u64,
         confirm_absence: bool,
     ) !metadata_api.CatalogRoutingChangeResult {
-        return try waitForCatalogRoutingChangeImpl(MetadataService, self, observed_token, deadline_ns, confirm_absence);
+        try self.ensureLifecycleListenerRegistered();
+        return catalog_watch.waitForRoutingChange(self, &self.catalog_notifications.routing, observed_token, deadline_ns, confirm_absence);
+    }
+
+    pub fn acquireCatalogWork(self: *MetadataService, request: api_operation.RequestContext) !api_operation.GroupWorkToken {
+        try request.ensureActive();
+        try lockProposalRuntime(self, request);
+        defer self.unlockRuntime();
+        return (try captureCatalogAssignmentLocked(self)) orelse error.NotLeader;
+    }
+
+    pub fn tryAcquireCatalogWork(self: *MetadataService, request: api_operation.RequestContext) !api_operation.GroupWorkToken {
+        return tryCaptureMaintenance(self, request);
+    }
+
+    pub fn requestLifecycleReconcile(self: *MetadataService) void {
+        self.lifecycle_reconcile.request();
     }
 
     pub fn setLifecycleReconcileHook(self: *MetadataService, hook: ?LifecycleReconcileHook) void {
-        self.lifecycle_reconcile_hook = hook;
-        self.lifecycle_reconcile_requested.store(true, .release);
+        self.lifecycle_reconcile.install(hook);
     }
 
     pub fn setLocalGroupStatusProvider(self: *MetadataService, provider: ?LocalGroupStatusProvider) void {
@@ -9729,20 +8290,25 @@ pub const MetadataService = struct {
             .split_transition, .merge_transition => _ = self.transition_epoch.fetchAdd(1, .monotonic),
             else => {},
         }
+        self.catalog_notifications.observe(signal);
         self.proposal_progress_driver.notifyWaiters();
-        self.lifecycle_signal.notify(signal.table_name);
+        self.lifecycle_signal.notify();
     }
 
     fn metadataServiceLifecycleKeyMatches(ptr: *anyopaque, signal: metadata_storage.raft_apply_store.CommittedKeySignal) bool {
         const self: *MetadataService = @ptrCast(@alignCast(ptr));
-        return lifecycleKeyMatchesMetadataNamespace(self.metadata_group_id, signal);
+        return lifecycleKeyMatchesMetadataNamespace(self.metadata_group_id, signal) or catalog_watch.extensionKey(self.metadata_group_id, signal);
     }
 
-    fn metadataServiceCommittedKeySignal(ptr: *anyopaque, _: metadata_storage.raft_apply_store.CommittedKeySignal) void {
+    fn metadataServiceCommittedKeySignal(ptr: *anyopaque, signal: metadata_storage.apply_store.CommittedKeySignal) void {
         const self: *MetadataService = @ptrCast(@alignCast(ptr));
-        self.lifecycle_reconcile_requested.store(true, .release);
+        if (catalog_watch.extensionKey(self.metadata_group_id, signal)) {
+            self.catalog_notifications.visibility.notify();
+            return;
+        }
+        self.lifecycle_reconcile.request();
         self.proposal_progress_driver.notifyWaiters();
-        self.lifecycle_signal.notify(null);
+        self.lifecycle_signal.notify();
     }
 
     pub fn medianKeyLookup(self: *MetadataService) ?metadata_reconciler.MedianKeyLookup {
@@ -9861,18 +8427,7 @@ pub const MetadataService = struct {
     }
 
     pub fn proposeTransitionCommand(self: *MetadataService, command: metadata_storage.TransitionCommand) !void {
-        const decoder = try prepareCoordinatedDecoderAdmission(self, &.{command});
-        var owned_legacy_store: ?metadata_table_manager.StoreRecord = null;
-        defer if (owned_legacy_store) |record| metadata_table_manager.freeStore(self.alloc, record);
-        const safe_command = try runtimeStatusProtocolSafeCommand(self, command, &owned_legacy_store);
-        self.lockRuntime();
-        defer self.unlockRuntime();
-        try validateCoordinatedDecoderAdmissionLocked(self, decoder);
-        try metadata_storage.validateTransitionCommandDataGroupIds(safe_command);
-        const encoded = try metadata_storage.encodeTransitionCommand(self.alloc, safe_command);
-        defer self.alloc.free(encoded);
-        try self.raft.host.host.propose(self.metadata_group_id, encoded);
-        self.lifecycle_signal.notify(null);
+        return proposeUntracked(self, command, null);
     }
 
     /// Admit one transition with an exact Raft log receipt. Catalog workflows
@@ -9891,7 +8446,11 @@ pub const MetadataService = struct {
     }
 
     pub fn proposeTopologyActivationWithReceipt(self: *MetadataService, bytes: []const u8, readiness: TableTopologyProtocolReadiness) !MetadataProposalReceipt {
-        return self.proposeTransitionCommandWithReceiptInExpectedTerm(.{ .activate_topology_protocol = bytes }, readiness.term, try topologyActivationAdmission(self, bytes, readiness), null);
+        return self.proposeTopologyActivationWithContext(bytes, readiness, .{});
+    }
+
+    pub fn proposeTopologyActivationWithContext(self: *MetadataService, bytes: []const u8, readiness: TableTopologyProtocolReadiness, request: api_operation.RequestContext) !MetadataProposalReceipt {
+        return self.proposeTransitionCommandWithReceiptInContext(.{ .activate_topology_protocol = bytes }, readiness.term, try topologyActivationAdmission(self, bytes, readiness), null, request);
     }
 
     pub fn proposeTransitionCommandWithReceiptObserved(self: *MetadataService, command: metadata_storage.TransitionCommand, submitted: ?*bool) !MetadataProposalReceipt {
@@ -9949,7 +8508,7 @@ pub const MetadataService = struct {
                 .{ self.metadata_group_id, index, @errorName(err) },
             );
         }
-        self.lifecycle_signal.notify(null);
+        self.lifecycle_signal.notify();
         return .{ .term = raft_status.hard.current_term, .index = index };
     }
 
@@ -10002,7 +8561,7 @@ pub const MetadataService = struct {
                 .{ self.metadata_group_id, raft_status.hard.current_term, first_index, index, commands.len, @errorName(err) },
             );
         }
-        self.lifecycle_signal.notify(null);
+        self.lifecycle_signal.notify();
         return .{ .term = raft_status.hard.current_term, .index = index };
     }
 
@@ -10051,7 +8610,7 @@ pub const MetadataService = struct {
             // Capture both generations before observing Raft so neither an
             // apply notification nor a driver handoff can be lost between the
             // observation and the corresponding wait.
-            const lifecycle_observation = self.lifecycle_signal.snapshot(null);
+            const lifecycle_observation = self.lifecycle_signal.snapshot();
             const progress_driver_epoch = self.proposal_progress_driver.currentEpoch();
             self.lockRuntime();
             const maybe_raft_status = self.raft.host.host.raftStatus(self.metadata_group_id);
@@ -10495,7 +9054,7 @@ pub const MetadataService = struct {
         return @import("source_control.zig").mutateOnService(self, a, write, request);
     }
 
-    pub fn proposeChangefeedControl(self: *MetadataService, a: std.mem.Allocator, state: ChangefeedExpiry.feed.State, mutation: ChangefeedExpiry.feed.Mutation, command: []const u8, request: api_operation.RequestContext) !MetadataProposalReceipt {
+    pub fn proposeChangefeedControl(self: *MetadataService, a: std.mem.Allocator, state: changefeed_maintenance.State, mutation: changefeed_maintenance.Mutation, command: []const u8, request: api_operation.RequestContext) !MetadataProposalReceipt {
         _ = a;
         _ = state;
         _ = mutation;
@@ -10830,7 +9389,7 @@ pub const MetadataService = struct {
         self.control_round_mutex.lockUncancelable(std.Options.debug_io);
         defer self.control_round_mutex.unlock(std.Options.debug_io);
         try self.ensureLifecycleListenerRegistered();
-        defer self.lifecycle_signal.notify(null);
+        defer self.lifecycle_signal.notify();
         if (advance_raft) {
             self.lockRuntime();
             {
@@ -10841,8 +9400,7 @@ pub const MetadataService = struct {
         if (!try self.ensureMetadataIncarnation()) return;
         try runRelationReconciliationRound(self);
         try runResolverNamespaceRound(self);
-        self.canceled_native_restore_cleanup.run(self);
-        self.changefeed_expiry.run(self);
+        tickCatalogControl(self);
         if (!self.observe_local_replica_root) return;
         const backfill_markers = try self.refreshStoreStatusBackfillMarkersForRound();
         if ((self.store_status_ticks >= 40 or backfill_markers.len > 0) and shouldRefreshLocalStoreStatus(self, backfill_markers)) {
@@ -10872,7 +9430,7 @@ pub const MetadataService = struct {
         self.control_round_mutex.lockUncancelable(std.Options.debug_io);
         defer self.control_round_mutex.unlock(std.Options.debug_io);
         try self.ensureLifecycleListenerRegistered();
-        defer self.lifecycle_signal.notify(null);
+        defer self.lifecycle_signal.notify();
         self.lockRuntime();
         {
             defer self.unlockRuntime();
@@ -10881,8 +9439,7 @@ pub const MetadataService = struct {
         if (!try self.ensureMetadataIncarnation()) return;
         try runRelationReconciliationRound(self);
         try runResolverNamespaceRound(self);
-        self.canceled_native_restore_cleanup.run(self);
-        self.changefeed_expiry.run(self);
+        tickCatalogControl(self);
         if (!self.observe_local_replica_root) return;
 
         const backfill_markers = try self.refreshStoreStatusBackfillMarkersForLifecycleRound();
@@ -10923,21 +9480,16 @@ pub const MetadataService = struct {
         try self.raft.runRaftProgressOnly();
     }
 
-    pub fn waitForTableLifecycle(self: *MetadataService, table_name: []const u8, expected: TableLifecycleExpectation) !void {
+    pub fn waitForCatalog(self: *MetadataService, request: convergence.Request) !void {
         try self.ensureLifecycleListenerRegistered();
-        return try waitForTableLifecycleConvergence(self, table_name, expected);
-    }
-
-    pub fn waitForTableProjection(self: *MetadataService, table_name: []const u8, expected: TableProjectionExpectation) !void {
-        try self.ensureLifecycleListenerRegistered();
-        return try waitForTableProjectionConvergence(self, table_name, expected);
+        return convergence.waitLocal(self, request);
     }
 
     pub fn reconcileOnceIfLeaseHeld(self: *MetadataService, loop: *metadata_control_loop.MetadataControlLoop) !?metadata_control_loop.ReconcileSummary {
         const has_reconcile_lease = try self.ensureReconcileLease();
         if (!has_reconcile_lease) return null;
         if (!try backgroundInitialPlacementReadCut(self)) {
-            self.lifecycle_reconcile_requested.store(true, .release);
+            self.lifecycle_reconcile.request();
             return null;
         }
         return try loop.reconcileOnce(self);
@@ -10947,7 +9499,7 @@ pub const MetadataService = struct {
         const has_reconcile_lease = try self.ensureReconcileLease();
         if (!has_reconcile_lease) return null;
         if (!try backgroundInitialPlacementReadCut(self)) {
-            self.lifecycle_reconcile_requested.store(true, .release);
+            self.lifecycle_reconcile.request();
             return null;
         }
         return try loop.reconcilePrepared(self);
@@ -10977,7 +9529,7 @@ pub const MetadataService = struct {
         const has_reconcile_lease = try self.ensureReconcileLease();
         if (!has_reconcile_lease) return null;
         if (!try backgroundInitialPlacementReadCut(self)) {
-            self.lifecycle_reconcile_requested.store(true, .release);
+            self.lifecycle_reconcile.request();
             return null;
         }
         try finalizeOneNativeSchemaMigration(self);
@@ -11116,7 +9668,7 @@ pub const MetadataService = struct {
         return .{
             .metadata_group_id = self.metadata_group_id,
             .metadata_incarnation = self.metadataIncarnation() catch null,
-            .metadata_epoch = projectedProvisioningFingerprint(self.alloc, self) catch self.lifecycle_signal.currentEpoch(),
+            .metadata_epoch = projectedProvisioningFingerprint(self.alloc, self) catch self.lifecycle_signal.snapshot(),
         };
     }
 
@@ -11138,7 +9690,7 @@ pub const MetadataService = struct {
 
     pub fn status(self: *MetadataService) !MetadataStatus {
         var current_status = try snapshotStatus(self.alloc, self.metadata_group_id, self, self.metrics());
-        current_status.metadata_epoch = self.lifecycle_signal.currentEpoch();
+        current_status.metadata_epoch = self.lifecycle_signal.snapshot();
         return current_status;
     }
 
@@ -11146,7 +9698,7 @@ pub const MetadataService = struct {
         var current_status = try snapshotStatusWithOptions(self.alloc, self.metadata_group_id, self, self.metrics(), .{
             .include_reconciliation_planning = true,
         });
-        current_status.metadata_epoch = self.lifecycle_signal.currentEpoch();
+        current_status.metadata_epoch = self.lifecycle_signal.snapshot();
         return current_status;
     }
 
@@ -12049,7 +10601,7 @@ pub const MetadataService = struct {
     }
 
     fn runLifecycleReconcileHookIfRequested(self: *MetadataService) !void {
-        try runRequestedLifecycleReconcile(self.lifecycle_reconcile_hook, &self.lifecycle_reconcile_requested);
+        try self.lifecycle_reconcile.pump();
     }
 
     fn runReplicationBackfillRound(self: *MetadataService) !void {
@@ -12069,10 +10621,7 @@ pub const MetadataService = struct {
         write_source.backend_runtime = runtime;
         _ = write_source.withSecretStore(self.secret_store);
         _ = write_source.withDestinationAuthorization(self.destination_authorizer);
-        var cursors = loadCdcCursors(self);
-        defer storeCdcCursors(self, cursors);
-
-        const summary = metadata_replication_backfill.runSnapshotRound(self.alloc, self, .{
+        try runCdcSchedule(self, owner, .{
             .alloc = self.alloc,
             .io = runtime.io() orelse std.Options.debug_io,
             .registry = &self.cdc_backfill_registry,
@@ -12080,55 +10629,19 @@ pub const MetadataService = struct {
             .secret_store = self.secret_store,
             .work_permit = pass.permit(),
             .destination_authorizer = self.destination_authorizer,
-        }, metadata_replication_backfill.default_runtime_quantum_ns, &cursors.snapshot) catch |err| {
-            if (!isExpectedCdcRoundError(err)) return err;
-            std.log.warn("metadata cdc snapshot round skipped: {s}", .{@errorName(err)});
-            return;
-        };
-        if (summary.sources_considered > 0) {
-            std.log.info(
-                "metadata cdc snapshot round tables={d} sources={d} started={d} resumed={d} completed={d} yielded={d}",
-                .{
-                    summary.tables_considered,
-                    summary.sources_considered,
-                    summary.sources_started,
-                    summary.sources_resumed,
-                    summary.sources_completed,
-                    summary.sources_yielded,
-                },
-            );
-        }
-        const stream_summary = metadata_replication_backfill.runStreamingRound(self.alloc, self, .{
-            .alloc = self.alloc,
-            .io = runtime.io() orelse std.Options.debug_io,
-            .registry = &self.cdc_backfill_registry,
-            .write_source = write_source.source(),
-            .secret_store = self.secret_store,
-            .work_permit = pass.permit(),
-            .destination_authorizer = self.destination_authorizer,
-        }, metadata_replication_backfill.default_runtime_quantum_ns, &cursors.streaming) catch |err| {
-            if (!isExpectedCdcRoundError(err)) return err;
-            std.log.warn("metadata cdc streaming round skipped: {s}", .{@errorName(err)});
-            return;
-        };
-        if (stream_summary.sources_considered > 0) {
-            std.log.info(
-                "metadata cdc streaming round tables={d} sources={d} started={d} resumed={d} skipped={d} polled={d} changes={d}",
-                .{
-                    stream_summary.tables_considered,
-                    stream_summary.sources_considered,
-                    stream_summary.sources_started,
-                    stream_summary.sources_resumed,
-                    stream_summary.sources_skipped_pending_snapshot,
-                    stream_summary.sources_polled,
-                    stream_summary.changes_applied,
-                },
-            );
-        }
+        });
     }
 };
 
 pub const MetadataHttpService = struct {
+    pub const CatalogForwarding = @import("../api/raft_catalog_forwarding.zig");
+
+    pub const protocolCommand = @import("transaction_session_store.zig").raftProtocolCommand;
+
+    pub fn catalogReplicaTransport(self: *@This()) ReplicaTransport {
+        return .{ .executor = self.raft.host.http_host.request_executor, .secret = self.internal_service_secret, .issuer = self.internal_service_issuer };
+    }
+
     // Rendezvous for one outstanding early retirement RPC round. Only
     // its bytes are borrowed. Never hold the mutex across I/O or grant
     // authority from this slot. A new leader rebuilds it from scratch.
@@ -12159,8 +10672,7 @@ pub const MetadataHttpService = struct {
     local_data_owner: bool,
     reallocation_protocol_peers: []const ReallocationProtocolPeer,
     store_status_ticks: usize,
-    restore_owner_progress_generation: std.atomic.Value(u64) = .init(1),
-    restore_owner_progress_event: std.Io.Event = .unset,
+    restore_progress: @import("restore_dispatch.zig").Progress = .{},
     projection_epoch: std.atomic.Value(u64) = .init(1),
     catalog_epoch: std.atomic.Value(u64) = .init(1),
     projected_core_epoch: std.atomic.Value(u64) = .init(1),
@@ -12191,8 +10703,7 @@ pub const MetadataHttpService = struct {
     cdc_job_owner_id: u64 = 0,
     reconcile_lease: metadata_reconcile_lease.State,
     relation_reconciliation_worker: relation_worker.Worker = .{},
-    canceled_native_restore_cleanup: CanceledNativeRestoreCleanup = .{},
-    changefeed_expiry: ChangefeedExpiry = .{},
+    catalog_control: catalog_maintenance.Control = .{},
     relation_publication_preparation: RelationPublicationPreparation = .{},
     runtime_mutex: std.Io.Mutex = .init,
     catalog_mutation_mutex: std.Io.RwLock = .init,
@@ -12211,9 +10722,9 @@ pub const MetadataHttpService = struct {
     // Feature probes always require fresh responses. They may neither
     // invalidate a cached numeric admission nor block its fast path.
     statement_frontier_probe: TableTopologyProtocolProbeCoordinator = .{},
-    lifecycle_signal: LifecycleSignal,
-    lifecycle_reconcile_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    lifecycle_reconcile_hook: ?LifecycleReconcileHook = null,
+    lifecycle_signal: LifecycleSignal = .{},
+    catalog_notifications: catalog_watch.Notifications = .{},
+    lifecycle_reconcile: convergence.ReconcileSignal = .{},
     local_replica_root_reconcile_hook: ?LocalReplicaRootReconcileHook = null,
     local_replica_root_reconcile_permit_hook: ?LocalReplicaRootReconcilePermitHook = null,
     lifecycle_listener_mutex: std.Io.Mutex = .init,
@@ -12259,12 +10770,8 @@ pub const MetadataHttpService = struct {
     store_status_backfill_marker_cache: StoreStatusBackfillMarkerCache = .{},
     cdc_backfill_registry: foreign_mod.Registry = .{},
     cdc_next_round_at_ms: u64 = 0,
-    // See MetadataService.cdc_snapshot_cursor / cdc_streaming_cursor: the
-    // same persisted-resume-point fix, guarded by the same
-    // `cdc_runtime_mutex` this struct already uses for its other CDC round
-    // state.
-    cdc_snapshot_cursor: metadata_replication_backfill.SourceRoundCursor = .{},
-    cdc_streaming_cursor: metadata_replication_backfill.SourceRoundCursor = .{},
+    // Protected by cdc_runtime_mutex. Reassignment resets both scans.
+    cdc_schedule: source_schedule.Schedule = .{},
     secret_store: ?*common_secrets.FileStore = null,
     internal_service_secret: ?[]const u8 = null,
     internal_service_issuer: ?[]const u8 = null,
@@ -12327,7 +10834,6 @@ pub const MetadataHttpService = struct {
             .local_schema_progress_group_ids_fingerprint = null,
             .last_local_schema_progress_refresh_at_ms = 0,
             .reconcile_lease = metadata_reconcile_lease.State.init(host_cfg.http.host.local_node_id, cfg.reconcile_lease),
-            .lifecycle_signal = LifecycleSignal.init(alloc),
             .backend_runtime = backend_runtime,
             .owned_backend_runtime = owned_backend_runtime,
             .secret_store = cfg.secret_store,
@@ -12376,7 +10882,6 @@ pub const MetadataHttpService = struct {
         self.transition_readiness_cache.deinit(self.alloc);
         self.store_status_backfill_marker_cache.deinit(self.alloc);
         self.cdc_backfill_registry.deinit(self.alloc);
-        self.lifecycle_signal.deinit();
         self.linearizable_read_tracker.deinit();
         self.alloc.destroy(self.linearizable_read_tracker);
         if (self.owned_backend_runtime) |*runtime| runtime.deinit();
@@ -12401,20 +10906,12 @@ pub const MetadataHttpService = struct {
         return runtime.apiIoImpl();
     }
 
-    pub fn lifecycleSignalCurrent(self: *const MetadataHttpService) u32 {
-        return self.lifecycle_signal.current();
-    }
-
-    pub fn captureLifecycleSignal(self: *MetadataHttpService, table_name: ?[]const u8) LifecycleSignal.Snapshot {
-        return self.lifecycle_signal.snapshot(table_name);
-    }
-
-    pub fn waitForLifecycleSignal(self: *MetadataHttpService, observed: LifecycleSignal.Snapshot, timeout_ns: u64) void {
-        self.lifecycle_signal.wait(observed, timeout_ns);
+    pub fn lifecycleProgress(self: *MetadataHttpService) ?*LifecycleSignal {
+        return &self.catalog_notifications.visibility;
     }
 
     pub fn catalogRoutingChangeToken(self: *MetadataHttpService) !metadata_api.CatalogRoutingChangeToken {
-        return try durableCatalogRoutingToken(self.metadata_group_id, self.projectedStore());
+        return try catalog_watch.routingToken(self.metadata_group_id, self.projectedStore());
     }
 
     pub fn waitForCatalogRoutingChange(
@@ -12423,12 +10920,20 @@ pub const MetadataHttpService = struct {
         deadline_ns: u64,
         confirm_absence: bool,
     ) !metadata_api.CatalogRoutingChangeResult {
-        return try waitForCatalogRoutingChangeImpl(MetadataHttpService, self, observed_token, deadline_ns, confirm_absence);
+        try self.ensureLifecycleListenerRegistered();
+        return catalog_watch.waitForRoutingChange(self, &self.catalog_notifications.routing, observed_token, deadline_ns, confirm_absence);
+    }
+
+    pub fn tryAcquireCatalogWork(self: *MetadataHttpService, request: api_operation.RequestContext) !api_operation.GroupWorkToken {
+        return tryCaptureMaintenance(self, request);
+    }
+
+    pub fn requestLifecycleReconcile(self: *MetadataHttpService) void {
+        self.lifecycle_reconcile.request();
     }
 
     pub fn setLifecycleReconcileHook(self: *MetadataHttpService, hook: ?LifecycleReconcileHook) void {
-        self.lifecycle_reconcile_hook = hook;
-        self.lifecycle_reconcile_requested.store(true, .release);
+        self.lifecycle_reconcile.install(hook);
     }
 
     const CdcLakeRequest = metadata_replication_backfill.ExternalStreamDestination.Request;
@@ -12579,10 +11084,7 @@ pub const MetadataHttpService = struct {
     fn metadataHttpServiceProjectionSignal(ptr: *anyopaque, signal: metadata_storage.raft_apply_store.ProjectionSignal) void {
         const self: *MetadataHttpService = @ptrCast(@alignCast(ptr));
         self.core_projection_changes.mark(signal);
-        if (signal.wakesRestoreWorker()) {
-            _ = self.restore_owner_progress_generation.fetchAdd(1, .release);
-            self.restore_owner_progress_event.set(self.raft.host.http_host.host.deps.io);
-        }
+        self.restore_progress.observe(self.raft.host.http_host.host.deps.io, signal);
         if (projectionSignalChangesCatalog(signal.kind)) {
             _ = self.catalog_epoch.fetchAdd(1, .release);
         }
@@ -12600,20 +11102,25 @@ pub const MetadataHttpService = struct {
             .reconcile_lease => _ = self.reconcile_lease_epoch.fetchAdd(1, .monotonic),
             .split_transition, .merge_transition => _ = self.transition_epoch.fetchAdd(1, .monotonic),
         }
+        self.catalog_notifications.observe(signal);
         self.proposal_progress_driver.notifyWaiters();
-        self.lifecycle_signal.notify(signal.table_name);
+        self.lifecycle_signal.notify();
     }
 
     fn metadataHttpServiceLifecycleKeyMatches(ptr: *anyopaque, signal: metadata_storage.raft_apply_store.CommittedKeySignal) bool {
         const self: *MetadataHttpService = @ptrCast(@alignCast(ptr));
-        return lifecycleKeyMatchesMetadataNamespace(self.metadata_group_id, signal);
+        return lifecycleKeyMatchesMetadataNamespace(self.metadata_group_id, signal) or catalog_watch.extensionKey(self.metadata_group_id, signal);
     }
 
-    fn metadataHttpServiceCommittedKeySignal(ptr: *anyopaque, _: metadata_storage.raft_apply_store.CommittedKeySignal) void {
+    fn metadataHttpServiceCommittedKeySignal(ptr: *anyopaque, signal: metadata_storage.apply_store.CommittedKeySignal) void {
         const self: *MetadataHttpService = @ptrCast(@alignCast(ptr));
-        self.lifecycle_reconcile_requested.store(true, .release);
+        if (catalog_watch.extensionKey(self.metadata_group_id, signal)) {
+            self.catalog_notifications.visibility.notify();
+            return;
+        }
+        self.lifecycle_reconcile.request();
         self.proposal_progress_driver.notifyWaiters();
-        self.lifecycle_signal.notify(null);
+        self.lifecycle_signal.notify();
     }
 
     pub fn medianKeyLookup(self: *MetadataHttpService) ?metadata_reconciler.MedianKeyLookup {
@@ -12724,21 +11231,7 @@ pub const MetadataHttpService = struct {
     }
 
     pub fn proposeTransitionCommand(self: *MetadataHttpService, command: metadata_storage.TransitionCommand) !void {
-        const decoder = try prepareCoordinatedDecoderAdmission(self, &.{command});
-        var owned_legacy_store: ?metadata_table_manager.StoreRecord = null;
-        defer if (owned_legacy_store) |record| metadata_table_manager.freeStore(self.alloc, record);
-        const safe_command = try runtimeStatusProtocolSafeCommand(self, command, &owned_legacy_store);
-        self.lockRuntime();
-        defer self.unlockRuntime();
-        try validateCoordinatedDecoderAdmissionLocked(self, decoder);
-        try metadata_storage.validateTransitionCommandDataGroupIds(safe_command);
-        const encoded = try metadata_storage.encodeTransitionCommand(self.alloc, safe_command);
-        defer self.alloc.free(encoded);
-        if (safe_command == .apply_table_topology and
-            encoded.len > metadata_topology_protocol.max_transition_command_bytes)
-            return error.MetadataTopologyCommandTooLarge;
-        try self.raft.host.http_host.propose(self.metadata_group_id, encoded);
-        self.lifecycle_signal.notify(null);
+        return proposeUntracked(self, command, null);
     }
 
     /// Proposes a metadata transition on the local leader and returns the
@@ -12796,7 +11289,7 @@ pub const MetadataHttpService = struct {
                 .{ self.metadata_group_id, raft_status.hard.current_term, first_index, index, commands.len, @errorName(err) },
             );
         }
-        self.lifecycle_signal.notify(null);
+        self.lifecycle_signal.notify();
         return .{ .term = raft_status.hard.current_term, .index = index };
     }
 
@@ -12814,7 +11307,11 @@ pub const MetadataHttpService = struct {
     }
 
     pub fn proposeTopologyActivationWithReceipt(self: *MetadataHttpService, bytes: []const u8, readiness: TableTopologyProtocolReadiness) !MetadataProposalReceipt {
-        return self.proposeTransitionCommandWithReceiptInExpectedTerm(.{ .activate_topology_protocol = bytes }, readiness.term, try topologyActivationAdmission(self, bytes, readiness), null);
+        return self.proposeTopologyActivationWithContext(bytes, readiness, .{});
+    }
+
+    pub fn proposeTopologyActivationWithContext(self: *MetadataHttpService, bytes: []const u8, readiness: TableTopologyProtocolReadiness, request: api_operation.RequestContext) !MetadataProposalReceipt {
+        return self.proposeTransitionCommandWithReceiptInContext(.{ .activate_topology_protocol = bytes }, readiness.term, try topologyActivationAdmission(self, bytes, readiness), null, request, true, null);
     }
 
     pub fn proposeTransitionCommandWithReceiptObserved(self: *MetadataHttpService, command: metadata_storage.TransitionCommand, submitted: ?*bool) !MetadataProposalReceipt {
@@ -12899,7 +11396,7 @@ pub const MetadataHttpService = struct {
                 .{ self.metadata_group_id, index, @errorName(err) },
             );
         }
-        self.lifecycle_signal.notify(null);
+        self.lifecycle_signal.notify();
         return .{ .term = raft_status.hard.current_term, .index = index };
     }
 
@@ -12940,7 +11437,7 @@ pub const MetadataHttpService = struct {
             try request.ensureActive();
             // Capture before observing Raft so an apply notification between
             // the observation and wait cannot be lost.
-            const lifecycle_observation = self.lifecycle_signal.snapshot(null);
+            const lifecycle_observation = self.lifecycle_signal.snapshot();
             const progress_driver_epoch = self.proposal_progress_driver.currentEpoch();
             self.lockRuntime();
             const maybe_raft_status = self.raft.host.http_host.host.raftStatus(self.metadata_group_id);
@@ -14516,7 +13013,7 @@ pub const MetadataHttpService = struct {
         const projected = self.projectedStore() orelse return error.MissingMetadataStore;
         while (true) {
             try request.ensureActive();
-            const observed = self.lifecycle_signal.snapshot(null);
+            const observed = self.lifecycle_signal.snapshot();
             const result = result: {
                 var txn = try projected.openSessionRead(self.alloc, self.metadata_group_id);
                 defer txn.abort();
@@ -14743,7 +13240,7 @@ pub const MetadataHttpService = struct {
                 // A lower common version is useful too: status ingestion can
                 // immediately project optional fields to it while the newer
                 // capability remains on the bounded re-probe schedule.
-                if (common_version != null) ctx.service.lifecycle_signal.notify(null);
+                if (common_version != null) ctx.service.lifecycle_signal.notify();
             }
 
             pub fn deinit(ptr: *anyopaque) void {
@@ -14956,6 +13453,20 @@ pub const MetadataHttpService = struct {
 
     pub fn ensureSchemaReaderDecoderReadyWithContext(self: *MetadataHttpService, context: api_operation.RequestContext) !void {
         try ensureDurableDecoderActivation(self, context, metadata_topology_protocol.clock_defaults_reader_version);
+    }
+
+    /// A snapshot may elide a later prepare only with a durable activation.
+    /// The cached probe alone can attest to capability before activation.
+    pub fn sqlSequenceDecoderActive(self: *MetadataHttpService, request: api_operation.RequestContext) !bool {
+        const ready = try self.ensureTableTopologyProtocolReadyMode(request, metadata_topology_protocol.sql_sequence_catalog_version, true, false);
+        const store = self.projectedStore() orelse return false;
+        const active = (try store.topologyActivation(self.metadata_group_id)) orelse return false;
+        return active.satisfies(.{
+            .version = ready.required_version,
+            .incarnation = ready.metadata_incarnation orelse return false,
+            .member_count = ready.protected_member_count,
+            .membership_fingerprint = ready.protected_membership_fingerprint,
+        });
     }
 
     pub fn ensureSqlSequenceDecoderReadyWithContext(self: *MetadataHttpService, context: api_operation.RequestContext) !void {
@@ -15269,30 +13780,24 @@ pub const MetadataHttpService = struct {
         try syncRestoreProgressBatch(self, sync);
     }
 
-    pub fn proposeChangefeedControl(self: *MetadataHttpService, a: std.mem.Allocator, state: ChangefeedExpiry.feed.State, mutation: ChangefeedExpiry.feed.Mutation, command: []const u8, request: api_operation.RequestContext) !MetadataProposalReceipt {
+    /// The proposal path also accepts hints from older data gateways.
+    /// Both trigger the same proof immediately before fenced admission.
+    pub fn resetChangefeedPressure(self: *MetadataHttpService, _: changefeed_maintenance.State, write: changefeed_maintenance.Write, _: u64, request: api_operation.RequestContext) !void {
+        return changefeed_maintenance.mutateOnService(self, self.alloc, write, request);
+    }
+
+    pub fn proposeChangefeedControl(self: *MetadataHttpService, a: std.mem.Allocator, state: changefeed_maintenance.State, mutation: changefeed_maintenance.Mutation, command: []const u8, request: api_operation.RequestContext) !MetadataProposalReceipt {
         var context = request;
         // A data worker's quota report is a hint. A leader transfer, grant
         // release or route replacement may have invalidated the observation.
         // Enrollment errors and pgwire slot limits have separate semantics.
         if (state.requiresPressureProof(mutation)) {
-            const pressure = @import("../api/changefeed_pressure.zig");
             const owner = try self.acquireCatalogWork(request);
             if (request.metadata_work) |original| if (!std.meta.eql(owner, original)) return error.NotLeader;
             context.metadata_work = owner;
             const now = platform_time.realtimeNs() / std.time.ns_per_s;
-            if (!state.needsPressureProbe(now)) return error.ChangefeedConflict;
             const source = api_table_catalog.CatalogSource.fromMetadataHttpService(self);
-            var snapshot = try self.adminSnapshot();
-            defer self.freeAdminSnapshot(&snapshot);
-            var peers: pressure.PeerSource = .{
-                .snapshot = &snapshot,
-                .credentials = .{
-                    .secret = self.internal_service_secret orelse return error.Unauthorized,
-                    .issuer = self.internal_service_issuer orelse return error.Unauthorized,
-                },
-                .transport = self.raft.host.http_host.request_executor,
-            };
-            const observation = try pressure.probe(source, .{ .ptr = &peers, .read_fn = pressure.PeerSource.read }, &peers, a, state, now, context) orelse return error.ChangefeedConflict;
+            const observation = try @import("catalog_pressure.zig").observe(self, source, self.catalogReplicaTransport(), a, state, now, context) orelse return error.ChangefeedConflict;
             try observation.validate(source, a, state, context);
         }
         return proposeCatalogWithContext(self, context, .{ .apply_changefeed_control = command });
@@ -16288,7 +14793,7 @@ pub const MetadataHttpService = struct {
                     // append under the same lock as numeric admission.
                     break :blk try self.proposeTransitionCommandWithReceiptInContext(.{ .activate_topology_protocol = bytes }, activation_readiness.term, .{ .readiness = activation_readiness, .source_mutation = false }, null, request, true, null);
                 }
-                break :blk (self.proposeTopologyActivationWithReceipt(bytes, activation_readiness) catch |zig017_err| {
+                break :blk (self.proposeTopologyActivationWithContext(bytes, activation_readiness, request) catch |zig017_err| {
                     zig017_return_error = zig017_err;
                     return zig017_err;
                 });
@@ -16626,7 +15131,7 @@ pub const MetadataHttpService = struct {
         }
         defer {
             const lifecycle_signal_phase_start_ns = platform_time.monotonicNs();
-            self.lifecycle_signal.notify(null);
+            self.lifecycle_signal.notify();
             run_round_trace.recordSince("lifecycle_signal_notify", lifecycle_signal_phase_start_ns);
         }
         var raft_diagnostics_snapshot: MetadataRaftDiagnosticsSnapshot = .{};
@@ -16652,8 +15157,7 @@ pub const MetadataHttpService = struct {
         if (raft_diagnostics_snapshot.last_runtime_round) |round| logMetadataRaftRoundDiagnostics(round);
         try runRelationReconciliationRound(self);
         try runResolverNamespaceRound(self);
-        self.canceled_native_restore_cleanup.run(self);
-        self.changefeed_expiry.run(self);
+        tickCatalogControl(self);
         if (skip_local_replica_root or !self.observe_local_replica_root) return;
 
         phase_start_ns = platform_time.monotonicNs();
@@ -16746,7 +15250,7 @@ pub const MetadataHttpService = struct {
     pub fn runLifecycleRound(self: *MetadataHttpService) !void {
         try self.ensureLifecycleListenerRegistered();
         defer self.refreshMetadataStatusCacheIfDue();
-        defer self.lifecycle_signal.notify(null);
+        defer self.lifecycle_signal.notify();
         self.lockRuntime();
         {
             defer self.unlockRuntime();
@@ -16759,8 +15263,7 @@ pub const MetadataHttpService = struct {
         self.refreshProbeReady();
         try runRelationReconciliationRound(self);
         try runResolverNamespaceRound(self);
-        self.canceled_native_restore_cleanup.run(self);
-        self.changefeed_expiry.run(self);
+        tickCatalogControl(self);
         if (!self.observe_local_replica_root) return;
 
         var local_transition_inputs = try captureLocalTransitionInputs(self);
@@ -16805,14 +15308,9 @@ pub const MetadataHttpService = struct {
         _ = try runReplicationBackfillIfLeaseHeld(self);
     }
 
-    pub fn waitForTableLifecycle(self: *MetadataHttpService, table_name: []const u8, expected: TableLifecycleExpectation) !void {
+    pub fn waitForCatalog(self: *MetadataHttpService, request: convergence.Request) !void {
         try self.ensureLifecycleListenerRegistered();
-        return try waitForTableLifecycleConvergence(self, table_name, expected);
-    }
-
-    pub fn waitForTableProjection(self: *MetadataHttpService, table_name: []const u8, expected: TableProjectionExpectation) !void {
-        try self.ensureLifecycleListenerRegistered();
-        return try waitForTableProjectionConvergence(self, table_name, expected);
+        return convergence.waitLocal(self, request);
     }
 
     pub fn reconcileOnceIfLeaseHeld(self: *MetadataHttpService, loop: *metadata_control_loop.MetadataControlLoop) !?metadata_control_loop.ReconcileSummary {
@@ -16823,7 +15321,7 @@ pub const MetadataHttpService = struct {
         // only the resulting exact-membership cache while holding that lane.
         _ = self.ensureTableTopologyProtocolReadyWithContext(.{ .deadline_ns = platform_time.monotonicNs() +| 250 * std.time.ns_per_ms }, metadata_topology_protocol.relational_integrity_topology_version) catch {};
         if (!try backgroundInitialPlacementReadCut(self)) {
-            self.lifecycle_reconcile_requested.store(true, .release);
+            self.lifecycle_reconcile.request();
             return null;
         }
         return try loop.reconcileOnce(self);
@@ -16833,7 +15331,7 @@ pub const MetadataHttpService = struct {
         const has_reconcile_lease = try self.ensureReconcileLease();
         if (!has_reconcile_lease) return null;
         if (!try backgroundInitialPlacementReadCut(self)) {
-            self.lifecycle_reconcile_requested.store(true, .release);
+            self.lifecycle_reconcile.request();
             return null;
         }
         return try loop.reconcilePrepared(self);
@@ -16863,7 +15361,7 @@ pub const MetadataHttpService = struct {
         const has_reconcile_lease = try self.ensureReconcileLease();
         if (!has_reconcile_lease) return null;
         if (!try backgroundInitialPlacementReadCut(self)) {
-            self.lifecycle_reconcile_requested.store(true, .release);
+            self.lifecycle_reconcile.request();
             return null;
         }
         try finalizeOneNativeSchemaMigration(self);
@@ -17028,7 +15526,7 @@ pub const MetadataHttpService = struct {
         return .{
             .metadata_group_id = self.metadata_group_id,
             .metadata_incarnation = self.metadataIncarnation() catch null,
-            .metadata_epoch = projectedProvisioningFingerprint(self.alloc, self) catch self.lifecycle_signal.currentEpoch(),
+            .metadata_epoch = projectedProvisioningFingerprint(self.alloc, self) catch self.lifecycle_signal.snapshot(),
         };
     }
 
@@ -17054,7 +15552,7 @@ pub const MetadataHttpService = struct {
             .reallocation_barrier_protocol_version = metadata_reallocation_request.barrier_protocol_version,
             .table_topology_protocol_version = metadata_topology_protocol.current_version,
             .runtime_status_record_version = metadata_runtime_status_protocol.current_record_version,
-            .metadata_epoch = self.lifecycle_signal.currentEpoch(),
+            .metadata_epoch = self.lifecycle_signal.snapshot(),
             .metrics = self.metrics(),
         };
         self.applyRuntimeStatusProtocolDiagnostics(&fallback);
@@ -17129,7 +15627,7 @@ pub const MetadataHttpService = struct {
             std.log.warn("metadata status cache refresh failed err={s}", .{@errorName(err)});
             return;
         };
-        current_status.metadata_epoch = self.lifecycle_signal.currentEpoch();
+        current_status.metadata_epoch = self.lifecycle_signal.snapshot();
         self.applyRuntimeStatusProtocolDiagnostics(&current_status);
         self.storeMetadataStatusCache(current_status, now_ms + metadata_status_cache_refresh_interval_ms);
     }
@@ -17152,7 +15650,7 @@ pub const MetadataHttpService = struct {
             );
             break :blk fallback;
         };
-        current_status.metadata_epoch = self.lifecycle_signal.currentEpoch();
+        current_status.metadata_epoch = self.lifecycle_signal.snapshot();
         current_status.metrics = self.metrics();
         self.applyRuntimeStatusProtocolDiagnostics(&current_status);
         self.storeMetadataStatusCache(current_status, now_ms + metadata_status_cache_refresh_interval_ms);
@@ -17180,7 +15678,7 @@ pub const MetadataHttpService = struct {
         var current_status = try snapshotStatusWithOptions(self.alloc, self.metadata_group_id, self, self.metrics(), .{
             .include_reconciliation_planning = true,
         });
-        current_status.metadata_epoch = self.lifecycle_signal.currentEpoch();
+        current_status.metadata_epoch = self.lifecycle_signal.snapshot();
         current_status.metrics = self.metrics();
         self.applyRuntimeStatusProtocolDiagnostics(&current_status);
         current_status.managed_iceberg_sources = self.cdc_lake_owner != null and self.replica_root_dir != null;
@@ -17516,25 +16014,10 @@ pub const MetadataHttpService = struct {
         };
     }
 
-    /// Planning deliberately omits heavy schema/index payloads, but native
-    /// execution class is part of routing identity, not optional display data.
-    fn clonePlanningTable(a: std.mem.Allocator, table: metadata_table_manager.TableRecord) !metadata_table_manager.TableRecord {
-        return metadata_table_manager.cloneTable(a, .{ .table_id = table.table_id, .name = table.name, .sql_persistence = table.sql_persistence });
-    }
-
     pub fn planningSnapshot(self: *MetadataHttpService) !metadata_api.AdminSnapshot {
         var inputs = try self.captureTransitionReadinessInputs();
         defer inputs.deinit(self.alloc);
-        var snapshot: metadata_api.AdminSnapshot = .{
-            .planning_view = true,
-            .status = try self.metadataStatus(),
-            .tables = &.{},
-            .ranges = &.{},
-            .stores = &.{},
-            .placement_intents = &.{},
-            .split_transitions = &.{},
-            .merge_transitions = &.{},
-        };
+        var snapshot = compact_snapshot.init(.planning, try self.metadataStatus());
         errdefer self.freeAdminSnapshot(&snapshot);
         const lease = lease: {
             self.lockComponents();
@@ -17552,33 +16035,21 @@ pub const MetadataHttpService = struct {
             tables.deinit(self.alloc);
         }
         try tables.ensureTotalCapacity(self.alloc, source.tables.len);
-        for (source.tables) |table| tables.appendAssumeCapacity(try clonePlanningTable(self.alloc, table));
+        for (source.tables) |table| tables.appendAssumeCapacity(try metadata_table_manager.clonePlanningTable(self.alloc, table));
         snapshot.tables = try tables.toOwnedSlice(self.alloc);
         // Ownership transferred; an error later must not free the table array twice.
         tables = .empty;
         snapshot.ranges = try cloneProjectedRangesOwned(self.alloc, source.ranges);
-        snapshot.merged_group_statuses = try metadata_state.mergeHealthyGroupStatuses(self.alloc, snapshot.tables, snapshot.ranges, inputs.placement_intents, &.{}, inputs.stores, &.{}, &.{}, &.{}, &.{});
+        try inputs.finish(self.alloc, &snapshot);
         return snapshot;
     }
 
     pub fn peerSnapshot(self: *MetadataHttpService) !metadata_api.AdminSnapshot {
         var inputs = try self.captureTransitionReadinessInputs();
         defer inputs.deinit(self.alloc);
-        var snapshot: metadata_api.AdminSnapshot = .{
-            .peer_view = true,
-            .status = try self.metadataStatus(),
-            .tables = &.{},
-            .ranges = &.{},
-            .stores = &.{},
-            .placement_intents = &.{},
-            .split_transitions = &.{},
-            .merge_transitions = &.{},
-        };
+        var snapshot = compact_snapshot.init(.peers, try self.metadataStatus());
         errdefer self.freeAdminSnapshot(&snapshot);
-        snapshot.stores = try cloneProjectedStoresOwned(self.alloc, inputs.stores);
-        snapshot.placement_intents = try cloneProjectedPlacementIntentsOwned(self.alloc, inputs.placement_intents);
-        snapshot.merged_group_statuses = try metadata_state.mergeHealthyGroupStatuses(self.alloc, &.{}, &.{}, snapshot.placement_intents, &.{}, snapshot.stores, &.{}, &.{}, &.{}, &.{});
-        snapshot.peer_view_revision = try @import("peer_view.zig").revision(self.alloc, snapshot);
+        try inputs.finish(self.alloc, &snapshot);
         return snapshot;
     }
 
@@ -17713,7 +16184,7 @@ pub const MetadataHttpService = struct {
         return error.MetadataProjectionAdvanced;
     }
 
-    fn captureTransitionReadinessInputs(self: *MetadataHttpService) !TransitionReadinessInputs {
+    fn captureTransitionReadinessInputs(self: *MetadataHttpService) !compact_snapshot.Inputs {
         const intents = blk: {
             self.lockComponents();
             defer self.unlockComponents();
@@ -17721,12 +16192,8 @@ pub const MetadataHttpService = struct {
             break :blk try cloneProjectedPlacementIntentsOwned(self.alloc, core.placement_intents);
         };
         errdefer self.freeProjectedPlacementIntents(self.alloc, intents);
-        const ids = try self.alloc.alloc(u64, intents.len);
-        defer self.alloc.free(ids);
-        for (intents, ids) |intent, *id| id.* = intent.record.group_id;
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
-        const stores = try store.readControlStores(self.alloc, self.metadata_group_id, ids);
-        return .{ .stores = stores, .store_view = .{ .stores = stores, .leases = &.{}, .owned_records = true }, .placement_intents = intents };
+        return compact_snapshot.Inputs.capture(self.alloc, store, self.metadata_group_id, intents);
     }
 
     pub fn validatePublication(self: *MetadataHttpService, contract: metadata_api.CatalogPublicationContract) !bool {
@@ -19001,7 +17468,7 @@ pub const MetadataHttpService = struct {
     }
 
     fn runLifecycleReconcileHookIfRequested(self: *MetadataHttpService) !void {
-        try runRequestedLifecycleReconcile(self.lifecycle_reconcile_hook, &self.lifecycle_reconcile_requested);
+        try self.lifecycle_reconcile.pump();
     }
 
     fn runReplicationBackfillRound(self: *MetadataHttpService) !void {
@@ -19047,10 +17514,7 @@ pub const MetadataHttpService = struct {
             .check = checkCdcLakeOwner,
         };
         const lake_destination = if (self.cdc_lake_owner != null) lake_owner.port() else null;
-        var cursors = loadCdcCursors(self);
-        defer storeCdcCursors(self, cursors);
-
-        const summary = metadata_replication_backfill.runSnapshotRound(self.alloc, self, .{
+        try runCdcSchedule(self, owner, .{
             .alloc = self.alloc,
             .io = runtime.io() orelse std.Options.debug_io,
             .registry = &self.cdc_backfill_registry,
@@ -19060,55 +17524,7 @@ pub const MetadataHttpService = struct {
             .secret_store = self.secret_store,
             .work_permit = pass.permit(),
             .destination_authorizer = self.destination_authorizer,
-        }, metadata_replication_backfill.default_runtime_quantum_ns, &cursors.snapshot) catch |err| {
-            if (!isExpectedCdcRoundError(err)) return err;
-            if (comptime builtin.is_test) {
-                std.debug.print("metadata http cdc snapshot round skipped: {s}\n", .{@errorName(err)});
-            }
-            std.log.warn("metadata http cdc snapshot round skipped: {s}", .{@errorName(err)});
-            return;
-        };
-        if (summary.sources_considered > 0) {
-            std.log.info(
-                "metadata http cdc snapshot round tables={d} sources={d} started={d} resumed={d} completed={d} yielded={d}",
-                .{
-                    summary.tables_considered,
-                    summary.sources_considered,
-                    summary.sources_started,
-                    summary.sources_resumed,
-                    summary.sources_completed,
-                    summary.sources_yielded,
-                },
-            );
-        }
-        const stream_summary = metadata_replication_backfill.runStreamingRound(self.alloc, self, .{
-            .alloc = self.alloc,
-            .io = runtime.io() orelse std.Options.debug_io,
-            .registry = &self.cdc_backfill_registry,
-            .write_source = write_source,
-            .external_destination = lake_destination,
-            .secret_store = self.secret_store,
-            .work_permit = pass.permit(),
-            .destination_authorizer = self.destination_authorizer,
-        }, metadata_replication_backfill.default_runtime_quantum_ns, &cursors.streaming) catch |err| {
-            if (!isExpectedCdcRoundError(err)) return err;
-            std.log.warn("metadata http cdc streaming round skipped: {s}", .{@errorName(err)});
-            return;
-        };
-        if (stream_summary.sources_considered > 0) {
-            std.log.info(
-                "metadata http cdc streaming round tables={d} sources={d} started={d} resumed={d} skipped={d} polled={d} changes={d}",
-                .{
-                    stream_summary.tables_considered,
-                    stream_summary.sources_considered,
-                    stream_summary.sources_started,
-                    stream_summary.sources_resumed,
-                    stream_summary.sources_skipped_pending_snapshot,
-                    stream_summary.sources_polled,
-                    stream_summary.changes_applied,
-                },
-            );
-        }
+        });
     }
 };
 
@@ -20956,26 +19372,18 @@ test "metadata cdc provider quantum is bounded by observed lease remainder" {
     );
 }
 
-const CdcRoundCursors = struct {
-    snapshot: metadata_replication_backfill.SourceRoundCursor,
-    streaming: metadata_replication_backfill.SourceRoundCursor,
-};
-
-/// Read both round cursors under `cdc_runtime_mutex`, the same lock that
-/// already guards this leader's other CDC round state
-/// (`cdc_job_in_flight`, `cdc_next_round_at_ms`, ...).
-fn loadCdcCursors(service: anytype) CdcRoundCursors {
+fn runCdcSchedule(service: anytype, owner: api_operation.GroupWorkToken, runner: metadata_replication_backfill.SnapshotBackfillRunner) !void {
+    // The host admits at most one job. Do not hold the cursor lock while
+    // waiting for a provider, a peer or a conditional status commit.
     service.cdc_runtime_mutex.lockUncancelable(std.Options.debug_io);
-    defer service.cdc_runtime_mutex.unlock(std.Options.debug_io);
-    return .{ .snapshot = service.cdc_snapshot_cursor, .streaming = service.cdc_streaming_cursor };
-}
-
-/// Persist both round cursors after a round, under the same lock.
-fn storeCdcCursors(service: anytype, cursors: CdcRoundCursors) void {
-    service.cdc_runtime_mutex.lockUncancelable(std.Options.debug_io);
-    defer service.cdc_runtime_mutex.unlock(std.Options.debug_io);
-    service.cdc_snapshot_cursor = cursors.snapshot;
-    service.cdc_streaming_cursor = cursors.streaming;
+    var schedule = service.cdc_schedule;
+    service.cdc_runtime_mutex.unlock(std.Options.debug_io);
+    defer {
+        service.cdc_runtime_mutex.lockUncancelable(std.Options.debug_io);
+        defer service.cdc_runtime_mutex.unlock(std.Options.debug_io);
+        service.cdc_schedule = schedule;
+    }
+    try schedule.run(owner, &service.cdc_shutdown, source_schedule.runPhase, .{ service, runner });
 }
 
 fn proposeCdcTransition(service: anytype, owner: ?api_operation.GroupWorkToken, command: metadata_storage.TransitionCommand) !void {
@@ -21003,7 +19411,8 @@ fn requireCatalogReadAssignment(service: anytype, request: api_operation.Request
 
 fn captureCatalogAssignmentLocked(service: anytype) !?api_operation.GroupWorkToken {
     const observed = serviceGroupRaftTopologyObservation(service, service.metadata_group_id);
-    if (!std.mem.eql(u8, observed.role, "leader")) return null;
+    if (!std.mem.eql(u8, observed.role, "leader") or
+        observed.leader_id != observed.local_node_id or observed.term == 0) return null;
     return raftCatalogTokenLocked(service, observed.local_node_id, observed.term) catch |err| switch (err) {
         error.NotLeader => null,
         else => return err,
@@ -21064,13 +19473,7 @@ fn scheduleReplicationBackfillJob(service: anytype) !void {
 
         fn run(ptr: *anyopaque) !void {
             const ctx: *@This() = @ptrCast(@alignCast(ptr));
-            ctx.service.runReplicationBackfillWorker(ctx.owner) catch |err| {
-                if (isExpectedCdcRoundError(err)) {
-                    std.log.warn("metadata CDC maintenance job deferred: {s}", .{@errorName(err)});
-                } else {
-                    std.log.err("metadata CDC maintenance job failed: {s}", .{@errorName(err)});
-                }
-            };
+            ctx.service.runReplicationBackfillWorker(ctx.owner) catch |err| source_schedule.disposition(err).report(err);
         }
 
         pub fn deinit(ptr: *anyopaque) void {
@@ -21096,7 +19499,7 @@ fn scheduleReplicationBackfillJob(service: anytype) !void {
         if (err == error.ConcurrencyUnavailable) return;
         return err;
     };
-    service.cdc_next_round_at_ms = now_ms + cdc_replication_round_interval_ms;
+    service.cdc_next_round_at_ms = now_ms +| source_schedule.interval_ms;
 }
 
 fn syncLocalSchemaProgress(
@@ -23374,47 +21777,8 @@ fn allocPeerNodeIdsExcludingSelf(alloc: std.mem.Allocator, voters: []const u64, 
     return peer_node_ids;
 }
 
-pub const TableLifecycleExpectation = enum {
-    present,
-    absent,
-};
-
-pub const TableProjectionExpectation = struct {
-    schema_json: ?[]const u8 = null,
-    indexes_json: ?[]const u8 = null,
-};
-
-fn runRequestedLifecycleReconcile(optional_hook: ?LifecycleReconcileHook, requested: *std.atomic.Value(bool)) !void {
-    const hook = optional_hook orelse return;
-    if (!requested.swap(false, .acq_rel)) return;
-    hook.run() catch |err| {
-        // Consuming a wake is not completing its durable work. Preserve it for
-        // the next scheduled control round without spinning or requiring new
-        // external catalog activity to recover from temporary unavailability.
-        requested.store(true, .release);
-        return err;
-    };
-}
-
-test "metadata lifecycle reconciles hidden generation after a transient control failure" {
-    const Capture = struct {
-        calls: usize = 0,
-        fn run(ptr: *anyopaque) !void {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            self.calls += 1;
-            if (self.calls == 1) return error.StorageReadTemporarilyUnavailable;
-        }
-    };
-    var capture: Capture = .{};
-    const hook: LifecycleReconcileHook = .{ .ptr = &capture, .vtable = &.{ .run = Capture.run } };
-    var requested = std.atomic.Value(bool).init(true);
-    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, runRequestedLifecycleReconcile(hook, &requested));
-    try std.testing.expect(requested.load(.acquire));
-    try runRequestedLifecycleReconcile(hook, &requested);
-    try std.testing.expect(!requested.load(.acquire));
-    try runRequestedLifecycleReconcile(hook, &requested);
-    try std.testing.expectEqual(@as(usize, 2), capture.calls);
-}
+pub const TableLifecycleExpectation = convergence.TableLifecycleExpectation;
+pub const TableProjectionExpectation = convergence.TableProjectionExpectation;
 
 fn lifecycleKeyMatchesMetadataNamespace(metadata_group_id: u64, signal: metadata_storage.raft_apply_store.CommittedKeySignal) bool {
     if (signal.metadata_group_id != metadata_group_id) return false;
@@ -23496,152 +21860,6 @@ test "metadata lifecycle reconciles hidden generation phase commits without publ
     try std.testing.expect(lifecycleKeyMatchesMetadataNamespace(group_id, .{ .metadata_group_id = group_id, .key = restore_key }));
     const progress_key = try restore.progressKey(&key_buf, group_id, @splat(1));
     try std.testing.expect(!lifecycleKeyMatchesMetadataNamespace(group_id, .{ .metadata_group_id = group_id, .key = progress_key }));
-}
-
-fn waitForTableLifecycleConvergence(
-    service: anytype,
-    table_name: []const u8,
-    expected: TableLifecycleExpectation,
-) !void {
-    const timeout_ns = 30 * std.time.ns_per_s;
-    const poll_interval_ns = 10 * std.time.ns_per_ms;
-    const start_ns = platform_time.monotonicNs();
-
-    while (true) {
-        var snapshot = try service.adminSnapshot();
-        defer service.freeAdminSnapshot(&snapshot);
-
-        if (tableLifecycleMatches(&snapshot, table_name, expected)) return;
-        if (platform_time.monotonicNs() -| start_ns >= timeout_ns) return error.TableVisibilityTimeout;
-        const remaining_ns = timeout_ns -| (platform_time.monotonicNs() -| start_ns);
-        try awaitLifecycleProgress(service, table_name, @min(remaining_ns, poll_interval_ns));
-    }
-}
-
-fn waitForTableProjectionConvergence(
-    service: anytype,
-    table_name: []const u8,
-    expected: TableProjectionExpectation,
-) !void {
-    const timeout_ns = 30 * std.time.ns_per_s;
-    const poll_interval_ns = 10 * std.time.ns_per_ms;
-    const start_ns = platform_time.monotonicNs();
-
-    while (true) {
-        var snapshot = try service.adminSnapshot();
-        defer service.freeAdminSnapshot(&snapshot);
-
-        if (tableProjectionMatches(&snapshot, table_name, expected)) return;
-        if (platform_time.monotonicNs() -| start_ns >= timeout_ns) return error.TableVisibilityTimeout;
-        const remaining_ns = timeout_ns -| (platform_time.monotonicNs() -| start_ns);
-        try awaitLifecycleProgress(service, table_name, @min(remaining_ns, poll_interval_ns));
-    }
-}
-
-fn awaitLifecycleProgress(service: anytype, table_name: ?[]const u8, wait_ns: u64) !void {
-    const ServiceType = @TypeOf(service);
-    const ServiceDeclType = switch (@typeInfo(ServiceType)) {
-        .pointer => |pointer| pointer.child,
-        else => ServiceType,
-    };
-
-    if (@hasDecl(ServiceDeclType, "captureLifecycleSignal") and @hasDecl(ServiceDeclType, "waitForLifecycleSignal")) {
-        const observed = service.captureLifecycleSignal(table_name);
-        service.waitForLifecycleSignal(observed, wait_ns);
-        const current = service.captureLifecycleSignal(table_name);
-        if (current.global_epoch != observed.global_epoch or current.table_epoch != observed.table_epoch) return;
-    }
-
-    try service.runLifecycleRound();
-    if (!(@hasDecl(ServiceDeclType, "captureLifecycleSignal") and @hasDecl(ServiceDeclType, "waitForLifecycleSignal"))) {
-        platform_clock.Clock.real().sleepMs(@max(@as(u64, 1), @divFloor(wait_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
-    }
-}
-
-fn tableLifecycleMatches(
-    snapshot: *const metadata_api.AdminSnapshot,
-    table_name: []const u8,
-    expected: TableLifecycleExpectation,
-) bool {
-    const table = findProjectedTableByName(snapshot.tables, table_name);
-    return switch (expected) {
-        .present => {
-            const record = table orelse return false;
-            // External object tables commit their definition without native placement.
-            return snapshot.tableReady(&record, .all);
-        },
-        .absent => table == null,
-    };
-}
-
-fn tableProjectionMatches(
-    snapshot: *const metadata_api.AdminSnapshot,
-    table_name: []const u8,
-    expected: TableProjectionExpectation,
-) bool {
-    const record = findProjectedTableByName(snapshot.tables, table_name) orelse return false;
-    if (expected.schema_json) |schema_json| {
-        const matches = jsonDocumentsEqual(std.heap.page_allocator, record.schema_json, schema_json) catch return false;
-        if (!matches) return false;
-    }
-    if (expected.indexes_json) |indexes_json| {
-        const matches = jsonDocumentsEqual(std.heap.page_allocator, record.indexes_json, indexes_json) catch return false;
-        if (!matches) return false;
-    }
-    return true;
-}
-
-fn jsonDocumentsEqual(
-    alloc: std.mem.Allocator,
-    lhs_json: []const u8,
-    rhs_json: []const u8,
-) !bool {
-    if (std.mem.eql(u8, lhs_json, rhs_json)) return true;
-
-    var lhs = try std.json.parseFromSlice(std.json.Value, alloc, lhs_json, .{});
-    defer lhs.deinit();
-    var rhs = try std.json.parseFromSlice(std.json.Value, alloc, rhs_json, .{});
-    defer rhs.deinit();
-    return jsonValuesEqual(lhs.value, rhs.value);
-}
-
-fn jsonValuesEqual(lhs: std.json.Value, rhs: std.json.Value) bool {
-    if (std.meta.activeTag(lhs) != std.meta.activeTag(rhs)) return false;
-
-    return switch (lhs) {
-        .null => true,
-        .bool => |lhs_bool| lhs_bool == rhs.bool,
-        .integer => |lhs_int| lhs_int == rhs.integer,
-        .float => |lhs_float| lhs_float == rhs.float,
-        .number_string => |lhs_number| std.mem.eql(u8, lhs_number, rhs.number_string),
-        .string => |lhs_string| std.mem.eql(u8, lhs_string, rhs.string),
-        .array => |lhs_array| blk: {
-            if (lhs_array.items.len != rhs.array.items.len) break :blk false;
-            for (lhs_array.items, rhs.array.items) |lhs_item, rhs_item| {
-                if (!jsonValuesEqual(lhs_item, rhs_item)) break :blk false;
-            }
-            break :blk true;
-        },
-        .object => |lhs_object| blk: {
-            if (lhs_object.count() != rhs.object.count()) break :blk false;
-            var it = lhs_object.iterator();
-            while (it.next()) |entry| {
-                const rhs_value = rhs.object.get(entry.key_ptr.*) orelse break :blk false;
-                if (!jsonValuesEqual(entry.value_ptr.*, rhs_value)) break :blk false;
-            }
-            break :blk true;
-        },
-    };
-}
-
-fn findProjectedTableByName(
-    tables: []const metadata_table_manager.TableRecord,
-    table_name: []const u8,
-) ?metadata_table_manager.TableRecord {
-    for (tables) |table| {
-        if (std.mem.eql(u8, table.name, table_name)) return table;
-    }
-    return null;
 }
 
 fn findProjectedTableById(
@@ -24722,6 +22940,38 @@ test "metadata service status reflects reconcile lease ownership" {
     const projected_lease = projected_lease_opt.?;
     try std.testing.expectEqual(@as(u64, 1), projected_lease.owner_node_id);
     try std.testing.expect(projected_lease.expires_at_ms >= held_status.reconcile_lease_expires_at_ms);
+
+    // Simulate a paused control tick. Neither its old term nor a previous
+    // incarnation may append, even when the local node currently owns work.
+    const current = (try captureCatalogAssignment(&svc)).?;
+    const hint: metadata_storage.TransitionCommand = .{ .upsert_shuffle_join_lease = .{
+        .job_id = 22,
+        .owner_group_id = 7,
+        .expires_at_ms = std.math.maxInt(u64),
+    } };
+    var stale = current;
+    stale.generation +|= 1;
+    try std.testing.expectError(error.NotLeader, proposeUntracked(&svc, hint, stale));
+    stale = current;
+    stale.incarnation[0] ^= 1;
+    try std.testing.expectError(error.NotLeader, proposeUntracked(&svc, hint, stale));
+    var prior_term = current;
+    prior_term.generation +|= 1;
+    for ([_]api_operation.GroupWorkToken{ stale, prior_term }) |revoked| {
+        var submitted = false;
+        const paused: api_operation.RequestContext = .{
+            .setting_admin = true,
+            .metadata_work = revoked,
+            .sql_completion_submission = &submitted,
+        };
+        try std.testing.expectError(error.NotLeader, proposeCatalogWithContext(&svc, paused, hint));
+        try std.testing.expect(!submitted);
+    }
+    try runServiceRounds(&svc, 2);
+    try std.testing.expectEqual(null, try svc.getProjectedShuffleJoinLease(22));
+    try proposeUntracked(&svc, hint, current);
+    try runServiceRounds(&svc, 2);
+    try std.testing.expectEqual(@as(u64, 7), (try svc.getProjectedShuffleJoinLease(22)).?.owner_group_id);
 }
 
 test "metadata snapshot status prefers cached reconcile lease accessor when available" {
@@ -30409,11 +28659,11 @@ test "SQL relation lifetime compact planning preserves native execution class an
     const a = std.testing.allocator;
     const p: @import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor = .{ .kind = .unlogged, .owner_node_id = 9, .owner_store_id = 11, .generation_instance = @splat(1), .data_generation = 1 };
     const original: metadata_table_manager.TableRecord = .{ .table_id = 7, .name = "native_planning", .schema_json = "heavy", .sql_persistence = p };
-    const native = try MetadataHttpService.clonePlanningTable(a, original);
+    const native = try metadata_table_manager.clonePlanningTable(a, original);
     defer metadata_table_manager.freeTable(a, native);
     try std.testing.expect(native.sql_persistence.?.eql(p));
     try std.testing.expectEqualStrings("", native.schema_json);
-    const ordinary = try MetadataHttpService.clonePlanningTable(a, .{ .table_id = 8, .name = "ordinary" });
+    const ordinary = try metadata_table_manager.clonePlanningTable(a, .{ .table_id = 8, .name = "ordinary" });
     defer metadata_table_manager.freeTable(a, ordinary);
     try std.testing.expect(ordinary.sql_persistence == null);
 }
@@ -30722,7 +28972,7 @@ test "changefeed control requires its coordinated decoder floor before metadata 
 
 test "changefeed control expiry applies a fenced reset only when the lease is due" {
     const a = std.testing.allocator;
-    const feed = ChangefeedExpiry.feed;
+    const feed = changefeed_maintenance;
     const Client = struct {
         alloc: std.mem.Allocator,
         metadata_group_id: u64 = 1,

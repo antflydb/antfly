@@ -21,7 +21,12 @@ from types import SimpleNamespace
 
 import pytest
 import requests
-from replication_coverage import Coverage, Recorder, assert_distributed_rejection
+from replication_coverage import (
+    Coverage,
+    Recorder,
+    assert_catalog_outcome,
+    assert_distributed_rejection,
+)
 
 DOCUMENT = "/db/v1/tables/{name}/documents/{key}"
 MERGE = "/db/v1/tables/{name}/documents/{key}:merge"
@@ -59,7 +64,10 @@ def test_replication_report_pairs_only_successful_same_scenario_requests(
 
     def send(session, request, **kwargs):
         return SimpleNamespace(
-            history=[], status_code=kwargs["status"], text="disabled"
+            history=[],
+            status_code=kwargs["status"],
+            text="disabled",
+            headers={"X-Antfly-Raft-Mutation-Outcome": "unknown-v1"},
         )
 
     monkeypatch.setattr(requests.Session, "send", send)
@@ -87,6 +95,8 @@ def test_replication_report_pairs_only_successful_same_scenario_requests(
         ).prepare()
         with requests.Session() as client:
             response = client.send(request, status=status)
+            if mode == "ambiguous":
+                assert_catalog_outcome(response, "unknown-v1")
             if rejected:
                 assert_distributed_rejection(response, status, "disabled")
         if mode == "upgraded":
@@ -102,6 +112,8 @@ def test_replication_report_pairs_only_successful_same_scenario_requests(
 
     for backend in ("raft", "quepaxa"):
         exercise(backend, backend, "uncounted", status=403)
+        exercise(backend, backend, "unasserted", status=409)
+        exercise(backend, backend, "ambiguous", status=409, fail=failure)
         exercise(
             backend,
             backend,
@@ -111,6 +123,18 @@ def test_replication_report_pairs_only_successful_same_scenario_requests(
         )
         exercise(backend, backend, "disabled", status=403, rejected=True, fail=failure)
     rejected = recorder.coverage.report()
+    assert rejected["routes"][f"GET {DOCUMENT}"]["matched_outcomes"] == (
+        [
+            {
+                "test": "test_replication.py::test_read[ambiguous-{engine}]",
+                "role": "data",
+                "status": 409,
+                "outcome": "unknown-v1",
+            }
+        ]
+        if failure is None
+        else []
+    )
     assert rejected["matched"] == 0
     assert rejected["rejected_only"] == int(failure is None)
     assert rejected["routes"][f"GET {DOCUMENT}"]["matched_rejections"] == (
@@ -162,6 +186,188 @@ def test_replication_report_pairs_only_successful_same_scenario_requests(
     assert row["matched_by_role"] == {"metadata": jobs, "data": reads}
 
 
+def _add_catalog_dispatch(routes, matrix):
+    for role, operations in matrix.CATALOG_ROLES.items():
+        for operation in operations:
+            row = routes.setdefault(
+                operation, {"matched": [matrix.CATALOG_DISPATCH], "matched_by_role": {}}
+            )
+            row["matched_by_role"][role] = [matrix.CATALOG_DISPATCH]
+
+
+def test_catalog_dispatch_matrix_requires_each_listener_on_both_engines():
+    import replication_matrix as matrix
+
+    assert matrix.CATALOG_DISPATCH in matrix.scenarios()
+    routes = {}
+    _add_catalog_dispatch(routes, matrix)
+    assert not list(matrix.catalog_dispatch_failures(routes))
+    operation = "DELETE /db/v1/tables/{tableName}/indexes/{indexName}"
+    for role in ("metadata", "data"):
+        roles = routes[operation]["matched_by_role"]
+        original = roles.pop(role)
+        assert list(matrix.catalog_dispatch_failures(routes)) == [
+            f"Missing paired {role} dispatch for {operation}"
+        ]
+        roles[role] = ["unrelated scenario"]
+        assert list(matrix.catalog_dispatch_failures(routes))
+        roles[role] = original
+    del routes[operation]
+    assert len(list(matrix.catalog_dispatch_failures(routes))) == 2
+
+
+def test_backup_dispatch_requires_the_actual_listener_to_recover_the_reply():
+    import replication_matrix as matrix
+
+    operation = "POST /db/v1/backup"
+    backups = {
+        role: "test_online_merge_recovery.py::test_backup_checkpoint_dispatch"
+        f"[{role}-backup_pin_reply-{{engine}}]"
+        for role in ("metadata", "data")
+    }
+    roles = {role: [case] for role, case in backups.items()}
+    routes = {operation: {"matched_by_role": roles}}
+    for role, case in backups.items():
+        assert case in matrix.scenarios(include_recovery=True)
+        required = matrix.RECOVERY_ROLES[case]
+        assert required == {role: (operation,)}
+        assert not list(matrix.listener_failures(routes, case, required))
+        # Table setup and polling can both pass on a different listener.
+        # Neither should qualify the checkpoint request under test.
+        roles[role] = ["another backup"]
+        assert list(matrix.listener_failures(routes, case, required)) == [
+            f"Missing paired {role} dispatch for {operation}"
+        ]
+        roles[role] = [case]
+
+
+def test_lost_reply_requires_the_configured_submission_and_recovery_listeners():
+    import replication_matrix as matrix
+
+    cases = matrix.scenarios(include_recovery=True)
+    assert set(matrix.GATEWAY_OUTCOMES) <= matrix.RECOVERY_ROLES.keys()
+    for case, requirements in matrix.RECOVERY_ROLES.items():
+        assert case in cases
+        routes = {}
+        for role, operations in requirements.items():
+            for operation in operations:
+                row = routes.setdefault(operation, {"matched_by_role": {}})
+                row["matched_by_role"][role] = [case]
+        assert not list(matrix.listener_failures(routes, case, requirements))
+        for role, operations in requirements.items():
+            for operation in operations:
+                # A hit on a different listener or from a different test
+                # cannot establish the requested recovery path.
+                other = "data" if role == "metadata" else "metadata"
+                roles = routes[operation]["matched_by_role"]
+                prior = roles.copy()
+                roles.update({other: [case], role: ["another case"]})
+                assert list(matrix.listener_failures(routes, case, requirements)) == [
+                    f"Missing paired {role} dispatch for {operation}"
+                ]
+                routes[operation]["matched_by_role"] = prior
+
+
+def test_catalog_outcomes_require_matching_role_and_exact_result_for_each_fault():
+    import replication_matrix as matrix
+
+    cases = matrix.scenarios(include_recovery=True)
+    for case, (operation, status, outcome) in matrix.GATEWAY_OUTCOMES.items():
+        assert case in cases
+        matched = {"test": case, "role": "data", "status": status, "outcome": outcome}
+        routes = {operation: {"matched_outcomes": [matched], "matched": [case]}}
+        assert not list(matrix.gateway_outcome_failures(routes, [case]))
+        for replacement in (
+            {"role": "metadata"},
+            {"test": "another case"},
+            {"status": 400},
+            {"outcome": "another outcome"},
+        ):
+            routes[operation]["matched_outcomes"] = [matched | replacement]
+            assert list(matrix.gateway_outcome_failures(routes, [case]))
+
+
+def test_catalog_outcome_assertions_distinguish_unknown_reads_and_writes():
+    pending = SimpleNamespace(
+        status_code=503, text="MetadataMutationOutcomeUnknown", headers={}
+    )
+    record = []
+    pending._record_catalog_outcome = record.append
+    assert_catalog_outcome(pending, pending.text)
+    pending.headers["X-Antfly-Raft-Mutation-Outcome"] = "unknown-v1"
+    with pytest.raises(AssertionError):
+        assert_catalog_outcome(pending, pending.text)
+    with pytest.raises(AssertionError):
+        assert_catalog_outcome(pending, "unknown-v1")
+    pending.status_code = 409
+    assert_catalog_outcome(pending, "unknown-v1")
+    pending.json = lambda: {"code": "transaction_outcome_unknown", "retryable": False}
+    with pytest.raises(AssertionError):
+        assert_catalog_outcome(pending, "graph_cycle")
+    assert_catalog_outcome(pending, "transaction_outcome_unknown")
+    pending.json = lambda: {"code": "graph_cycle", "retryable": True}
+    with pytest.raises(AssertionError):
+        assert_catalog_outcome(pending, "graph_cycle")
+    assert record == [pending.text, "unknown-v1", "transaction_outcome_unknown"]
+
+
+def _catalog_contract():
+    return {
+        "catalog_features": 0xFFFF,
+        "catalog_routing_protocol_min": 2,
+        "catalog_routing_protocol_max": 2,
+    }
+
+
+def test_catalog_dispatch_requires_exact_features_and_protocol_after_teardown(tmp_path):
+    import replication_matrix as matrix
+
+    recorder = Recorder(tmp_path / "report.json", Coverage({DOCUMENT: {"get": {}}}))
+    case = matrix.CATALOG_DISPATCH
+
+    def record(engine, passed, *, capabilities=None):
+        node = case.format(engine=engine)
+        recorder.pending[node] = (
+            case,
+            f"{engine}/{engine}",
+            set(),
+            ("sha",) * 3,
+            set(),
+            set(),
+        )
+        properties = dict(_catalog_contract() if capabilities is None else capabilities)
+        properties["other"] = "private"
+        recorder.pytest_runtest_logreport(
+            SimpleNamespace(
+                nodeid=node,
+                when="teardown",
+                passed=passed,
+                user_properties=list(properties.items()),
+            )
+        )
+
+    def build():
+        return recorder.report()["builds"][0]
+
+    record("raft", True)
+    record("quepaxa", False)
+    assert build()["catalog_capabilities"] == {"raft": _catalog_contract()}
+    assert list(matrix.catalog_capability_failures(build()))
+    record("quepaxa", True)
+    assert not list(matrix.catalog_capability_failures(build()))
+    for field, value in (
+        ("catalog_features", 0x7FFF),
+        ("catalog_features", 0x1FFFF),
+        ("catalog_features", -1),
+        ("catalog_features", 1 << 32),
+        ("catalog_routing_protocol_min", True),
+        ("catalog_routing_protocol_max", 3),
+        ("catalog_routing_protocol_max", 1),
+    ):
+        record("quepaxa", True, capabilities={**_catalog_contract(), field: value})
+        assert list(matrix.catalog_capability_failures(build())), (field, value)
+
+
 def test_release_matrix_requires_one_candidate_and_all_matched_cases():
     import replication_matrix as matrix
 
@@ -174,6 +380,9 @@ def test_release_matrix_requires_one_candidate_and_all_matched_cases():
         "data_sha256": "candidate",
         "cli_sha256": "candidate",
         "tests": list(nodes),
+        "catalog_capabilities": {
+            engine: _catalog_contract() for engine in ("raft", "quepaxa")
+        },
     }
     routes = {
         operation: {
@@ -185,12 +394,31 @@ def test_release_matrix_requires_one_candidate_and_all_matched_cases():
         }
         for operation, status in matrix.REJECTIONS.items()
     }
+    _add_catalog_dispatch(routes, matrix)
+    for case, roles in matrix.RECOVERY_ROLES.items():
+        if case in cases:
+            for role, operations in roles.items():
+                for operation in operations:
+                    row = routes.setdefault(
+                        operation, {"matched": [], "matched_by_role": {}}
+                    )
+                    row["matched"].append(case)
+                    row["matched_by_role"].setdefault(role, []).append(case)
+    for case, (operation, status, outcome) in matrix.GATEWAY_OUTCOMES.items():
+        if case in cases:
+            routes[operation]["matched_outcomes"] = [
+                {"test": case, "role": "data", "status": status, "outcome": outcome}
+            ]
     routes[DOCUMENT] = {"matched": list(cases)}
     report = {"routes": routes, "builds": [build], "excluded_binary_changes": []}
 
     def errors():
         return list(matrix.failures(report, cases, "candidate"))
 
+    assert errors() == []
+    build["catalog_capabilities"]["quepaxa"]["catalog_features"] |= 1 << 18
+    assert errors()
+    build["catalog_capabilities"]["quepaxa"] = _catalog_contract()
     assert errors() == []
     report["excluded_binary_changes"].append(nodes[0])
     assert errors()
@@ -277,6 +505,7 @@ def test_matrix_runner_pins_roles_and_requires_fresh_evidence(
                     {("data", f"GET {DOCUMENT}")},
                     (digest,) * 3,
                     set(),
+                    set(),
                 )
             report = coverage.report()
             build = {f"{role}_sha256": digest for role in ("metadata", "data", "cli")}
@@ -340,7 +569,7 @@ def test_recovery_report_requires_same_binary_on_both_clusters(
         )
         item = SimpleNamespace(
             nodeid=f"test_restore[{engine}]",
-            funcargs={"recovery_cluster": lambda: nullcontext(cluster)},
+            funcargs={"recovery_cluster": lambda current=cluster: nullcontext(current)},
         )
         hook = recorder.pytest_runtest_call(item)
         next(hook)
@@ -376,6 +605,7 @@ def test_partial_matrix_evidence_excludes_failed_teardown(tmp_path):
             f"{engine}/{engine}",
             {("data", f"GET {DOCUMENT}")},
             ("sha",) * 3,
+            set(),
             set(),
         )
         recorder.pytest_runtest_logreport(

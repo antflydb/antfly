@@ -57,7 +57,7 @@ pub fn validate(raw: *anyopaque, backing: A, statement: ast.Statement) !void {
     defer arena.deinit();
     const a = arena.allocator();
     const root: *Adapter = @ptrCast(@alignCast(raw));
-    if (!root.server.source.vtable.supports_sql_casts) return;
+    if (!root.server.source.supports(.sql_casts)) return;
     switch (statement) {
         .create_table => |create| {
             const needed = for (create.columns) |value| {

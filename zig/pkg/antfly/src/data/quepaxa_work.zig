@@ -61,6 +61,10 @@ pub const Claim = struct {
     previous: u64,
     node: u64,
 
+    /// Every voter in the assignment's configuration advertised support,
+    /// and the context decoder barrier was applied before this assignment.
+    context_ready: bool = false,
+
     const magic = "QWO1";
     const ordered = "QWO2";
 
@@ -89,20 +93,22 @@ pub const Claim = struct {
         return .{ .claim = try decode(bytes) orelse return null };
     }
 
-    pub const size = magic.len + 16;
+    pub const size = magic.len + 17;
 
     pub fn encode(self: Claim) [size]u8 {
         var bytes: [size]u8 = undefined;
         bytes[0..4].* = magic.*;
         std.mem.writeInt(u64, bytes[4..12], self.previous, .big);
         std.mem.writeInt(u64, bytes[12..20], self.node, .big);
+        bytes[20] = @intFromBool(self.context_ready);
         return bytes;
     }
 
     pub fn decode(bytes: []const u8) !?Claim {
         if (!std.mem.startsWith(u8, bytes, magic)) return null;
-        if (bytes.len != size) return error.InvalidShardWorkClaim;
+        if (bytes.len != size or bytes[20] > 1) return error.InvalidShardWorkClaim;
         const claim = Claim{
+            .context_ready = bytes[20] == 1,
             .previous = std.mem.readInt(u64, bytes[4..12], .big),
             .node = std.mem.readInt(u64, bytes[12..20], .big),
         };
@@ -138,6 +144,10 @@ pub const Assignment = struct {
         return result;
     }
 
+    pub fn contextReady(self: Assignment, configuration: u64) bool {
+        return self.configuration == configuration and self.claim.context_ready;
+    }
+
     pub fn token(self: Assignment, config: anytype, decision: u256) ?Token {
         if (self.configuration != config.epoch or
             std.mem.indexOfScalar(u64, &config.members, self.claim.node) == null) return null;
@@ -152,3 +162,27 @@ pub const Assignment = struct {
         };
     }
 };
+
+test "QuePaxa shard work transfers between voters bind activation to the configuration" {
+    const active: Assignment = .{
+        .claim = .{ .previous = 1, .node = 4, .context_ready = true },
+        .generation = 5,
+        .configuration = 2,
+    };
+    // The ordered form must bind the context proof as well as the close.
+    const command = try active.claim.atStatement(std.testing.allocator, "close");
+    defer std.testing.allocator.free(command);
+    const entry = (try Claim.entry(command)).?;
+    try std.testing.expectEqualDeep(active.claim, entry.claim);
+    try std.testing.expectEqualStrings("close", entry.close.?);
+    command[Claim.ordered.len + 20] = 2;
+    try std.testing.expectError(error.InvalidShardWorkClaim, Claim.entry(command));
+    try std.testing.expectError(error.InvalidShardWorkClaim, Claim.entry(command[0 .. Claim.ordered.len + Claim.size]));
+    var bytes = active.encode();
+    const restored = try Assignment.decode(&bytes);
+    try std.testing.expectEqualDeep(active, restored);
+    try std.testing.expect(restored.contextReady(2));
+    try std.testing.expect(!restored.contextReady(3));
+    bytes[20] = 2;
+    try std.testing.expectError(error.InvalidShardWorkClaim, Assignment.decode(&bytes));
+}

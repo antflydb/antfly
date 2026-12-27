@@ -71,7 +71,7 @@ pub fn prepare(a: A, server: *http.ApiHttpServer, input_context: operation.Reque
     context.row_policy_credential = &identity;
     // This read obtains the authoritative realm/revision only. The absent
     // spelling is not a destination lookup and can never substitute an ID.
-    if (!server.source.vtable.supports_sql_routines) return error.MetadataCapabilityUnavailable;
+    if (!server.source.supports(.sql_routines)) return error.MetadataCapabilityUnavailable;
     const realm = try snapshot(a, server, context, .{ .targets = &.{.{ .database = domain.default_database_name, .namespace = domain.default_namespace_name, .table = "__restore_catalog_identity__" }}, .expected_revision = revision });
     const used = try a.alloc(bool, mappings.len);
     @memset(used, false);

@@ -411,7 +411,7 @@ fn makePageCommand(server: *Server, a: A, input: admission.Attempt, signer: admi
     var command = try admission.sealPlannedSnapshotPage(a, &store, attempt, plan, destination, current.targets, context.cancellation);
     const attestation = @import("../metadata/replication_initialization_attestation.zig");
     const expected = try attestation.expectedPage(attempt.metadata_group, attempt.incarnation, command.input.identity.replication_source.?, command.input.identity.plan_digest);
-    command.page_proof = try signer.sign(signer.ptr, a, expected, context);
+    command.page_proof = try signer.proof(a, expected, context);
     try command.page_proof.?.verify(expected);
     return command;
 }
@@ -601,23 +601,20 @@ const Work = struct {
         if (self.server.cfg.routed_raft_batch_writer) |writer| {
             _ = (try writer.write(self.a, .transaction, group, part.table_name, batch, route_budget, self.context)) orelse return error.GroupLeaderUnavailable;
         } else {
-            const destination = try self.server.quepaxaShardWorkerUri(self.a, part.route, self.context) orelse route: {
-                const router = @import("table_router.zig");
-                const catalog = self.server.catalogSource();
-                var fallback = router.CatalogBackedGroupRouter.init(catalog, self.server.localSessionNodeId());
-                const selected = (try router.resolveCapturedGroupRoute(self.a, catalog, self.server.cfg.session_router orelse fallback.router(), part.route, .prefer_leader)) orelse return error.GroupLeaderUnavailable;
-                if (selected != .remote) return error.GroupLeaderUnavailable;
-                break :route selected.remote.base_uri;
-            };
-            defer self.a.free(destination);
+            var route = try @import("publication_routing.zig").participant(self.server, self.a, part.route, self.context);
+            defer route.deinit(self.a);
+            if (route != .remote) return error.GroupLeaderUnavailable;
+            const destination = route.remote.base_uri;
             const transport = @import("http_client.zig");
-            var client = transport.ApiHttpClient.init(self.a, self.server.cfg.session_executor orelse return error.HttpExecutorUnavailable);
-            _ = client.withInternalServiceAuth(self.server.cfg.internal_service_secret, self.server.cfg.internal_service_issuer);
+            var client = try self.server.internalDataClient(self.a);
             const table = try transport.percentEncodePathComponent(self.a, part.table_name);
             const body = try local.api_internal_batch.encodeRoutedBatchRequest(self.a, batch);
             const fence = try std.json.Stringify.valueAlloc(self.a, part.route, .{});
             var cancellation = @import("../raft/transport/http_common.zig").RequestCancellation.fromToken(self.context.cancellation);
-            var response = client.fetchGroupBatchWithForwarding(destination, group, table, body, budget, route_budget, &cancellation, fence) catch |err| {
+            var remaining = route_budget;
+            remaining.remaining_ms = @min((try self.context.remainingTimeoutMs()) orelse budget, budget);
+            if (remaining.remaining_ms == 0) return error.DeadlineExceeded;
+            var response = client.fetchGroupBatchWithForwarding(destination, group, table, body, remaining.remaining_ms, remaining, &cancellation, fence) catch |err| {
                 if (err == error.UnexpectedHttpStatus) {
                     const phase = batch.transaction orelse return err;
                     std.log.warn("subscription participant delivery refused group={d} phase={s} activation={}", .{

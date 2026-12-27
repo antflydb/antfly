@@ -145,7 +145,7 @@ pub fn preparePopulation(server: *http.ApiHttpServer, identity: ?http.Authentica
 
 pub fn execute(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdentity, context: operation.RequestContext, database: []const u8, namespace: []const u8, allocators: catalog.DdlAllocators, ddl: ast.CatalogDdl, path: ?*const Path) !catalog.DdlOutcome {
     try context.ensureActive();
-    if (!server.source.vtable.supports_sql_views or !server.source.vtable.supports_query_definitions) return error.UnsupportedSqlExecution;
+    if (!server.source.supports(.sql_views) or !server.source.supports(.query_definitions)) return error.UnsupportedSqlExecution;
     if (server.cfg.auth_enabled and identity == null) return error.Forbidden;
     var arena = std.heap.ArenaAllocator.init(allocators.scratch);
     defer arena.deinit();

@@ -327,8 +327,9 @@ pub fn drop(
     svc: anytype,
     alloc: std.mem.Allocator,
     request: operation.RequestContext,
-    table_name: []const u8,
+    target: topology_protocol.DropTarget,
 ) !DropResult {
+    const table_name = target.name;
     try request.ensureActive();
     const protocol_readiness = try svc.ensureTableTopologyProtocolReadyWithContext(
         request,
@@ -340,8 +341,12 @@ pub fn drop(
     try request.ensureActive();
     try svc.ensureLinearizableReadWithContext(request);
     try svc.validateTableTopologyProtocolReadinessWithContext(request, protocol_readiness);
-    var admission = try svc.captureTableDropAdmission(alloc, table_name);
+    var admission = svc.captureTableDropAdmission(alloc, table_name) catch |err| {
+        if (err == error.TableNotFound and target.expected_table_id != null) return error.TableDropBindingChanged;
+        return err;
+    };
     defer admission.deinit(alloc);
+    target.check(admission.table_id) catch return error.TableDropBindingChanged;
 
     _ = try transition_commit.apply(svc, request, .{
         .apply_table_topology = .{ .drop = .{

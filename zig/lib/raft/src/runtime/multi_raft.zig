@@ -51,6 +51,9 @@ pub const RuntimeConfig = struct {
     max_group_apply_bytes: usize = std.math.maxInt(usize),
     max_pending_apply_tasks: usize = std.math.maxInt(usize),
     max_pending_apply_bytes: usize = std.math.maxInt(usize),
+    /// Let synchronous groups use the storage worker for checkpoint and
+    /// reclamation I/O. Ready persistence and acknowledgement stay synchronous.
+    async_maintenance: bool = false,
     max_pending_persistence_tasks: usize = 4,
     max_pending_persistence_bytes: usize = 16 * 1024 * 1024,
     max_single_persistence_bytes: usize = 64 * 1024 * 1024,
@@ -1786,7 +1789,7 @@ pub const MultiRaft = struct {
             grp.raw_node.raft.pending_snapshot == null and !grp.raw_node.raft.log.hasNextUnstableEntries() and
             grp.raw_node.raft.log.hasNextCommittedEntriesAllow(false) and
             self.hooks.group_storage != null and self.hooks.group_storage.?.vtable.begin_maintenance != null;
-        if (!apply_before_maintenance and grp.asyncStorageWrites() and persist_batch == null and self.pending_persistence.count() < self.cfg.max_pending_persistence_tasks) {
+        if (!apply_before_maintenance and (grp.asyncStorageWrites() or self.cfg.async_maintenance) and persist_batch == null and self.pending_persistence.count() < self.cfg.max_pending_persistence_tasks) {
             if (self.hooks.group_storage) |storage| if (storage.vtable.begin_maintenance) |begin| {
                 var admission = self.persistenceAdmission(group_id);
                 if (try begin(storage.ptr, group_id, &admission, self.persistence_wake)) |operation| {

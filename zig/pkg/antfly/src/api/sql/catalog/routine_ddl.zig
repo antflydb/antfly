@@ -28,7 +28,7 @@ const A = std.mem.Allocator;
 
 pub fn execute(root: *execution.Adapter, allocators: catalog.DdlAllocators, ddl: ast.CatalogDdl) !catalog.DdlOutcome {
     if ((ddl.kind != .function and ddl.kind != .procedure and ddl.kind != .operator and ddl.kind != .aggregate) or (ddl.action != .create and ddl.action != .drop and ddl.action != .comment)) return error.UnsupportedSqlExecution;
-    if (root.active_transaction != null or !root.server.source.vtable.supports_sql_routines) return error.UnsupportedSqlExecution;
+    if (root.active_transaction != null or !root.server.source.supports(.sql_routines)) return error.UnsupportedSqlExecution;
     try root.context.ensureActive();
     var region: std.heap.ArenaAllocator = .init(allocators.scratch);
     defer region.deinit();

@@ -37,6 +37,20 @@ pub const VisibilityWait = struct {
     clock: catalog.RoutingBudget,
     cancellation: types.CancellationToken,
 
+    /// Only after a confirmed apply, leave room to release the owner,
+    /// serialize the pending receipt and deliver it to the forwarding peer.
+    /// Owner waits yield in 50 ms slices. The transport reserve alone is
+    /// also 50 ms and can be consumed by one such slice under contention.
+    pub fn afterApply(budget: catalog.RoutingBudget, cancellation: types.CancellationToken) VisibilityWait {
+        var clock = budget;
+        if (clock.deadline_ns) |deadline| {
+            const remaining = deadline -| clock.nowNs();
+            const reserve = @min(remaining / 4, 250 * std.time.ns_per_ms);
+            clock.deadline_ns = deadline - reserve;
+        }
+        return .{ .clock = clock, .cancellation = cancellation };
+    }
+
     pub fn waitOwner(self: *const VisibilityWait, owner: anytype, group: u64, table: []const u8, level: types.SyncLevel) !void {
         if (level == .propose or level == .write) return;
         owner.waitForCurrentSyncGroupLocalWithContext(group, table, level, self.requestContext()) catch |err| return self.classify(err);
