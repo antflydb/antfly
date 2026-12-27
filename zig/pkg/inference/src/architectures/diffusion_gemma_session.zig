@@ -340,6 +340,9 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
         device: Device,
         bf16_upload_fallbacks: ?@import("../ops/cuda/mapped_readonly_bank.zig").UploadFallbacks = null,
         weights: diffusion.model.TextModel,
+        /// The planned text forward (`ANTFLY_DIFFUSIONGEMMA_PLANNED`), over
+        /// `weights`; null serves from the resident forward.
+        planned: ?*planned_forward.Planned = null,
         source_provider: ?mps.Provider = null,
         projector: ?*projector_mod.ProjectorStore = null,
         scheduler: Scheduler = .{},
@@ -485,6 +488,11 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             const previous_site = enterMemorySite(.weights);
             defer _ = enterMemorySite(previous_site);
             self.weights = try diffusion.model.TextModel.loadGguf(&self.device.computeBackend(), a, self.store);
+            if (backend_kind == .cuda and planned_forward.requested() and planned_forward.supported(&self.device.computeBackend(), &self.weights)) {
+                errdefer self.weights.deinit(&self.device.computeBackend());
+                self.planned = try planned_forward.Planned.create(a, self.device.computeBackend(), &self.weights);
+                std.log.info("diffusion text forward: planned", .{});
+            }
             return self.asSession();
         }
 
@@ -573,6 +581,7 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             _ = enterMemorySite(.kv_cache);
             var request = try diffusion.TextRequest.init(a, &cb, &self.weights, final_ids, 17, controlled);
             defer request.deinit();
+            request.planned = self.planned;
             const features = if (images) |*rows| rows.promptRows() else if (clip) |*v| v.images.promptRows() else null;
             if (features) |rows| request.vision = .{
                 .start_id = try multimodal.singleTokenId(a, tokenizer, "<|image>"),
@@ -604,6 +613,7 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             const self: *Self = @ptrCast(@alignCast(ptr));
             const previous_resident = self.enterResidentText();
             defer _ = arithmetic.setResidentText(previous_resident);
+            if (self.planned) |planned| planned.destroy();
             self.weights.deinit(&self.device.computeBackend());
             if (self.source_provider) |*provider| provider.close();
             if (self.projector) |source| source.releaseResidentWeights(&self.device.computeBackend());
@@ -627,6 +637,7 @@ fn enterMemorySite(site: MemorySite) MemorySite {
 const generation = @import("../pipelines/generation.zig");
 const channels = @import("../pipelines/gemma4_channels.zig");
 const Tokenizer = @import("inference_tokenizer").Tokenizer;
+const planned_forward = @import("diffusion_gemma_ops.zig");
 
 const Output = struct {
     allocator: std.mem.Allocator,
