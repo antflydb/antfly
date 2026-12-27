@@ -2261,6 +2261,37 @@ mean length 3.74) on its own 26-token rendering of the prompt, whose
 output differs from ours from the first token (it answers with a code
 block).
 
+Which CUDA ops are not row-consistent (measured, `inkling2-ops --check-ops
+8`, Debug, GB10: each op over eight seeded rows on the released weights
+against eight one-row calls, bit for bit):
+
+| Op | Rows differing | Max |diff| |
+| --- | ---: | ---: |
+| `bf16Linear` (cuBLASLt): keys, BF16 out | 6 / 8 | 3.9e-3 |
+| `bf16Linear`: router, F32 out | 8 / 8 | 1.1e-5 |
+| `bf16Linear`: vocabulary head, F32 softcapped | 8 / 8 | 2.2e-5 |
+| `gatedResidual` (cuBLASLt down and gate projections) | 3 / 8 | 3.9e-3 |
+| `logScaledHeadNorm`, `residualDepthMix` (BF16 and F32), `causalTapConv` | 0 / 8 | 0 |
+
+The expert ops were not reached in that run (the one-row inputs were
+views, which the CUDA expert path declines; the harness now passes whole
+row tensors). Every non-consistent op is a cuBLASLt projection, so
+`ANTFLY_CUDA_BF16_LINEAR_ROW_INVARIANT=1` now covers the controller's
+projections as well (`rowConsistentBf16Matmul`). It reads each weight once
+per row, which removes the gain; the real fix is a small-row BF16
+projection whose reduction order does not depend on the row count (as
+Metal's `reuse4`/`simd4`), used for decode and verification alike.
+
+Metal round 2 (ReleaseFast, eager, code prompt; the first round of each
+arm still ran while the laptop swapped): greedy 15.05 tok/s, DSpark 13.26
+tok/s with 4.27 tokens per pass and the same ids. On Metal the eight-row
+pass (drafter plus verification) costs about 4.9 one-row steps, so DSpark
+does not yet pay there; the per-arm drafter/target split is now printed
+(`draft_s`, `target_s`) but not yet measured. `--plan` fails in the
+DSpark arm with `UnsupportedOperation` (the planned greedy arm runs): an
+op of the planned eight-row step or of the planned drafter returns null
+under PlanCompute; not yet located.
+
 References: llama.cpp (`~/ref/llama.cpp`, v1.2.0 build) runs the same
 drafter as `--spec-type draft-dspark` from a GGUF its converter exports
 from `mtp.safetensors` (`convert_hf_to_gguf.py <checkpoint> --dspark
@@ -2285,15 +2316,23 @@ Not done:
   `draft-dspark` on Metal and vLLM with DSpark on CUDA. The runs are
   scripted (`--dspark --rounds 2 --prefill-rows 8 --prompt-file`) but the
   laptop swapped for hours under other sessions' builds and the GB10's GPU
-  queue did not reach them in this session.
+  queue did not reach them in this session. The runs are now
+  `scripts/inkling2/dspark_metal_timing.sh` (waits for half the memory to
+  be free, then ours eager and planned, llama.cpp with and without
+  `draft-dspark`) and `llama_spec_bench.py`.
 - Exact block verification on CUDA without giving up the weight reuse: a
   row-invariant small-row BF16 projection (each output's reduction fixed
   for one to eight rows, like Metal's `reuse4`/`simd4` pair) in place of
   cuBLASLt for decode and verification. Until then CUDA is exact with
   `--verify-rowwise` only; `ANTFLY_CUDA_BF16_LINEAR_ROW_INVARIANT=1` is
   not enough (see above) and the remaining CUDA op must be found first.
-- The drafter runs eagerly (its ops are plannable; `headRmsRope.start` and
-  `blockGqaAttention.key_count` are declared step operands), the serving
+- `--plan` now records the drafter's context and proposal through
+  PlanCompute too (`stageDraft`, `inkling2-dspark-propose`); the cache-row
+  offsets of its `copyElements` are not step operands, so each call
+  re-records. The CUDA program of the block decoder ops is now
+  `block_decoder_bf16.zig`'s `cuda_source`, written verbatim into the
+  prototype by tile-kernel-codegen (byte-identical, so the PTX is
+  unchanged and needs no regeneration). The serving
   sessions (`inkling2_session*.zig`) still use the resident decoders, and
   the resident CUDA DSpark path is not yet deleted.
 - Debug tests: `test-tile-kernels` passed on the laptop; the new op test
