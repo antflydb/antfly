@@ -4886,6 +4886,29 @@ fn managedFileStageCheckpointImpl(owner: ?*anyopaque, request: *const kernel_own
     return .ok;
 }
 
+pub fn managedFileImportLearner(request: *const kernel_owner_abi.ManagedFilePrepareRequest, incoming: *const kernel_owner_abi.ManagedFileIncomingRequest) callconv(.c) kernel_owner_abi.Status {
+    if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    if (request.has_selection_generation != 0 or request.selection_generation != 0 or
+        !validCheckpointPath(incoming.root) or !validCheckpointPath(incoming.primary_path) or !validCheckpointPath(incoming.snapshot_registry) or
+        incoming.authorization.ptr == null or incoming.authorization.len == 0 or incoming.authorization.len > managed_file_replica.IncomingAuthorization.max_bytes or
+        incoming.sealed_manifest.ptr == null or incoming.sealed_manifest.len == 0 or
+        incoming.sealed_manifest.len > @import("raft_engine").runtime.storage_iface.SnapshotArtifact.max_application_manifest_bytes)
+        return .invalid_argument;
+    var node = managedFileNode(request) orelse return .invalid_argument;
+    node.snapshot_registry = .{ .directory = incoming.snapshot_registry.slice() };
+    const context = asStorageOwnerContext(request.context) orelse return .invalid_argument;
+    context.acquire();
+    defer context.release();
+    const io = context.backend_runtime.ptr().filesystemIo() orelse return storageOwnerStatusFromError(error.BackendRuntimeIoUnavailable);
+    const a = std.heap.c_allocator;
+    const ticket = std.json.parseFromSlice(managed_file_wire.Ticket, a, request.ticket.slice(), .{ .duplicate_field_behavior = .@"error" }) catch |err| return storageOwnerStatusFromError(err);
+    defer ticket.deinit();
+    const authorization = std.json.parseFromSlice(managed_file_replica.IncomingAuthorization, a, incoming.authorization.slice(), .{ .duplicate_field_behavior = .@"error" }) catch |err| return storageOwnerStatusFromError(err);
+    defer authorization.deinit();
+    node.importIncomingPrimary(a, io, ticket.value, request.operator_secret.slice(), request.field_keyring.slice(), &authorization.value, incoming.root.slice(), incoming.sealed_manifest.slice(), incoming.primary_path.slice()) catch |err| return storageOwnerStatusFromError(err);
+    return .ok;
+}
+
 pub fn managedFileStageRotation(owner: ?*anyopaque, request: *const kernel_owner_abi.ManagedFileStageRotationRequest) callconv(.c) kernel_owner_abi.Status {
     const checkpoint = request.checkpoint;
     if (checkpointRequestError(checkpoint)) |status| return status;
@@ -12387,6 +12410,12 @@ pub fn storageOwnerRelationalTransitionRead(owner_ptr: ?*anyopaque, request: *co
     defer output.deinit();
     var stream: std.json.Stringify = .{ .writer = &output.writer, .options = .{} };
     switch (command.value) {
+        .split_vectors => |request_page| {
+            if (request_page.group == 0 or request_page.group != handle.storage_owner_group_id)
+                return storageOwnerStatusFromError(error.IdentityNamespaceMismatch);
+            const rows = handle.db.splitEmbeddingPage(alloc, request_page) catch |err| return storageOwnerStatusFromError(err);
+            antfly.capi_dependencies.storage_db_relational_integrity_json.write(rows, &stream) catch |err| return storageOwnerStatusFromError(err);
+        },
         .native_retirement_status => |input| {
             const contract = antfly.capi_dependencies.storage_db_relational_transition_contract;
             if (request.request_json.len > contract.max_native_retirement_status_bytes) return .invalid_argument;

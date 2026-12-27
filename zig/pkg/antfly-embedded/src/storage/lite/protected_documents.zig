@@ -1475,11 +1475,11 @@ pub const Table = opaque {
     const progress_header = 16 + 16 + 8 + 1;
     const replica_rows_magic = "AFLTR001";
 
-    fn replicaRowsManifest(owner: *const State, receipt: ?db_types.OrderedApplyReceipt) [56]u8 {
+    fn replicaRowsManifest(policy_digest: [32]u8, receipt: ?db_types.OrderedApplyReceipt) [56]u8 {
         const pos: db_types.OrderedApplyReceipt = receipt orelse .{ .term = 0, .index = 0 };
         var manifest: [56]u8 = undefined;
         manifest[0..8].* = replica_rows_magic.*;
-        manifest[8..40].* = owner.policy_digest;
+        manifest[8..40].* = policy_digest;
         std.mem.writeInt(u64, manifest[40..48], pos.term, .little);
         std.mem.writeInt(u64, manifest[48..56], pos.index, .little);
         return manifest;
@@ -1495,6 +1495,14 @@ pub const Table = opaque {
         return bytes;
     }
 
+    /// Bind a transfer to the same retained SQL receipt and policy on
+    /// initial export and on a subsequent authenticated membership change.
+    pub fn replicaCheckpointManifest(policy_digest: [32]u8, receipt: ?ColumnTable.AppliedReceipt) [90]u8 {
+        const position = if (receipt) |covered| covered.position else null;
+        const proof = if (receipt) |covered| covered.proof else null;
+        return replicaRowsManifest(policy_digest, position) ++ replicaProofBytes(proof);
+    }
+
     /// Emit the logical primary rows into a scoped authenticated stream.
     /// Only the fresh stream key is wrapped for transfer. The donor's file
     /// and field data keys stay in its native owner.
@@ -1506,9 +1514,7 @@ pub const Table = opaque {
         const receipt = try self.replicaArchiveReceipt();
         const position = if (receipt) |covered| covered.position else null;
         if (!std.meta.eql(position, expected)) return error.SourceFileChanged;
-        var manifest: [90]u8 = undefined;
-        manifest[0..56].* = replicaRowsManifest(source, expected);
-        manifest[56..90].* = replicaProofBytes(if (receipt) |covered| covered.proof else null);
+        const manifest = replicaCheckpointManifest(source.policy_digest, receipt);
         const codec = @import("../encrypted_backup.zig");
         var sealer = try codec.Sealer.initScoped(source.alloc, source.io, provider, identity, &manifest, output);
         defer sealer.deinit(source.alloc);
@@ -1571,7 +1577,7 @@ pub const Table = opaque {
         const codec = @import("../encrypted_backup.zig");
         var opener = try codec.Opener.initScoped(a, provider, input, identity, max_plaintext_bytes);
         defer opener.deinit(a);
-        const header = replicaRowsManifest(target, expected);
+        const header = replicaRowsManifest(target.policy_digest, expected);
         const manifest = opener.manifest.bytes;
         if (manifest.len != header.len + 34 or !std.mem.eql(u8, manifest[0..header.len], &header)) return error.InvalidManagedApplyIdentity;
         var reader: ReplicaRowsReader = .{ .opener = &opener };

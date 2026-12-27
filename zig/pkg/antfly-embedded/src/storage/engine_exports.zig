@@ -631,6 +631,10 @@ fn importContextMergeState(self: *DB, donor: *DB, byte_range: types.ByteRange) e
     return .{ .value = self.importContextMergeState(donor, byte_range) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
+fn splitEmbeddingPage(self: *DB, alloc: std.mem.Allocator, request: types.SplitReplicationContext.embeddings.Capture) engine.Outcome([]const types.SplitReplicationContext.embeddings.Row) {
+    return .{ .value = self.splitEmbeddingPage(alloc, request) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
 fn mergeArtifactsPage(self: *DB, alloc: std.mem.Allocator, byte_range: types.ByteRange, after_key: ?[]const u8) engine.Outcome([]types.BatchWrite) {
     return .{ .value = self.mergeArtifactsPage(alloc, byte_range, after_key) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }

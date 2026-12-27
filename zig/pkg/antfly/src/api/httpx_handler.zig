@@ -2138,6 +2138,7 @@ pub const AntflyApiHandler = struct {
         }
 
         try server.post("/db/v1/raft/checkpoint-policy/activate", httpx.Handler.bind(self, startManagedCheckpointPolicy));
+        try server.post(metadata_http_routes.Routes.checkpoint_replacement, httpx.Handler.bind(self, changeManagedCheckpoint));
         try server.post("/db/v1/changefeeds", httpx.Handler.bind(self, createChangefeed));
         try server.get("/db/v1/changefeeds/:feed_id", httpx.Handler.bind(self, inspectChangefeed));
         try server.delete("/db/v1/changefeeds/:feed_id", httpx.Handler.bind(self, closeChangefeed));
@@ -12598,6 +12599,39 @@ pub const AntflyApiHandler = struct {
         return jsonResponse(ctx, if (observed.value == .active) 200 else 202, result);
     }
 
+    /// One canonical operator command. An uncertain publication must be
+    /// resolved using the same pinned command or a verified archive.
+    pub fn changeManagedCheckpoint(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const wire = metadata_http_routes.Routes;
+        const change = @import("../metadata/managed_checkpoint_change.zig");
+        const control = @import("../metadata/managed_checkpoint_client.zig");
+        try ctx.setHeader("Cache-Control", "no-store");
+        try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_not_proposed);
+        var identity: ?AuthenticatedIdentity = null;
+        defer if (identity) |*value| value.deinit(self.api_server.alloc);
+        if (try self.authorizeRequest(ctx, &identity)) |response| return response;
+        const admitted = identity orelse return jsonErrorResponse(ctx, 403, "forbidden");
+        if (!http_server_mod.permissionsAllow(admitted.permissions, .@"*", "*", .admin))
+            return jsonErrorResponse(ctx, 403, "forbidden");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "missing replacement command");
+        if (body.len > change.max_command_bytes) return textResponse(ctx, 413, "replacement command too large");
+        var context = operationContext(ctx, identity);
+        context.setting_admin = true;
+        try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_unknown);
+        var dispatched = false;
+        const result = control.submitOperator(self.api_server.source, ctx.allocator, context, body, &dispatched) catch |err| {
+            const code = system_catalog.httpStatus(err);
+            if (!dispatched or code == 400 or code == 403 or code == 409)
+                try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_not_proposed);
+            return textResponse(ctx, code, @errorName(err));
+        };
+        const encoded = try std.json.Stringify.valueAlloc(ctx.allocator, result, .{});
+        defer ctx.allocator.free(encoded);
+        if (encoded.len > change.Progress.max_wire_bytes) return textResponse(ctx, 503, "invalid replacement result");
+        try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_committed);
+        return jsonResponse(ctx, 200, encoded);
+    }
+
     /// Enrollment is an explicit cluster-admin approval of a root-local
     /// possession proof. The internal service credential used for store
     /// registration cannot mint this grant.
@@ -17845,6 +17879,9 @@ test "store-root enrollment requires cluster admin and forwards only valid posse
         mismatch_enroll: bool = false,
         rollout_requests: usize = 0,
         rollout_active: bool = false,
+        replacement_requests: usize = 0,
+        replacement_mismatch: bool = false,
+        replacement_failure: ?anyerror = null,
         enroll_error: ?anyerror = null,
         fn status(_: *anyopaque) !metadata_api.MetadataStatus {
             return .{ .metadata_group_id = 77, .metrics = .{}, .projected_stores = 1 };
@@ -17853,6 +17890,20 @@ test "store-root enrollment requires cluster admin and forwards only valid posse
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (!context.setting_admin) return error.TestUnexpectedResult;
             switch (call) {
+                .change_managed_checkpoint => |bytes| {
+                    const change = @import("../metadata/managed_checkpoint_change.zig");
+                    var arena = std.heap.ArenaAllocator.init(a);
+                    defer arena.deinit();
+                    const input = try change.decode(arena.allocator(), bytes);
+                    try std.testing.expect(input == .inspect);
+                    try std.testing.expectEqual(@as(u64, 37), input.inspect.ref.data_group);
+                    self.replacement_requests += 1;
+                    if (self.replacement_failure) |err| return err;
+                    var live: change.Observation = .{ .count = 2, .catalog_revision = 40 };
+                    live.reporters[0..2].* = .{ 8, 9 };
+                    const result: change.Progress = .{ .ref = input.inspect.ref, .observed = true, .live = live };
+                    return std.json.Stringify.valueAlloc(a, result.bindObserved(if (self.replacement_mismatch) "another" else bytes), .{});
+                },
                 .start_managed_checkpoint_policy => |request| {
                     try request.validate();
                     try std.testing.expectEqual(@as(u64, 9007199254740993), request.data_group);
@@ -18003,6 +18054,60 @@ test "store-root enrollment requires cluster admin and forwards only valid posse
     try std.testing.expectEqual(@as(u16, 200), active.status.code);
     try std.testing.expectEqualStrings("{\"status\":\"active\",\"data_group\":\"9007199254740993\",\"policy_revision\":\"71\"}", active.body.?);
     try std.testing.expectEqual(@as(usize, 2), source.rollout_requests);
+
+    const change = @import("../metadata/managed_checkpoint_change.zig");
+    const wire = metadata_http_routes.Routes;
+    const replacement_url = try std.fmt.allocPrint(alloc, "{s}/db/v1/raft/checkpoint-policy/replacement", .{base});
+    defer alloc.free(replacement_url);
+    const ref: change.Reference = .{ .data_group = 37, .operation = @splat(1) };
+    const inspect: change.Command = .{ .inspect = .{ .ref = ref } };
+    const query = try std.json.Stringify.valueAlloc(alloc, inspect, .{});
+    defer alloc.free(query);
+    var rejected = try requestWithRetry(&client, io.io(), .POST, replacement_url, query, &reader_headers, 20);
+    defer rejected.deinit();
+    try std.testing.expectEqual(@as(u16, 403), rejected.status.code);
+    try std.testing.expectEqualStrings(wire.raft_mutation_outcome_not_proposed, rejected.headers.get(outcome_header).?);
+    const padded = try std.mem.concat(alloc, u8, &.{ " ", query });
+    defer alloc.free(padded);
+    for ([_][]const u8{ "{}", padded }) |malformed| {
+        var bad = try requestWithRetry(&client, io.io(), .POST, replacement_url, malformed, &admin_headers, 20);
+        defer bad.deinit();
+        try std.testing.expectEqual(@as(u16, 400), bad.status.code);
+        try std.testing.expectEqualStrings(wire.raft_mutation_outcome_not_proposed, bad.headers.get(outcome_header).?);
+    }
+    const vote: change.Command = .{ .approve = .{
+        .ref = ref,
+        .cut = .{ .metadata_incarnation = "0123456789abcdef0123456789abcdef".*, .data_group = 37, .catalog_revision = 40, .leader_term = 2, .leader = 4, .cohort = @splat(1), .nonce = @splat(4) },
+        .node = 4,
+        .proof = .{ .classical = @splat(0), .pq = @splat(0) },
+    } };
+    const private_body = try std.json.Stringify.valueAlloc(alloc, vote, .{});
+    defer alloc.free(private_body);
+    var private = try requestWithRetry(&client, io.io(), .POST, replacement_url, private_body, &admin_headers, 20);
+    defer private.deinit();
+    try std.testing.expectEqual(@as(u16, 403), private.status.code);
+    try std.testing.expectEqual(@as(usize, 0), source.replacement_requests);
+    var allowed_query = try requestWithRetry(&client, io.io(), .POST, replacement_url, query, &admin_headers, 20);
+    defer allowed_query.deinit();
+    try std.testing.expectEqual(@as(u16, 200), allowed_query.status.code);
+    try std.testing.expectEqualStrings(wire.raft_mutation_outcome_committed, allowed_query.headers.get(outcome_header).?);
+    try std.testing.expectEqualStrings("no-store", allowed_query.headers.get("cache-control").?);
+    const progress = try std.json.parseFromSlice(change.Progress, alloc, allowed_query.body.?, .{});
+    defer progress.deinit();
+    try std.testing.expectEqual(change.Progress.commandDigest(query), progress.value.command_sha256.?);
+    try std.testing.expectEqual(@as(u64, 9), progress.value.live.?.reporters[1]);
+    source.replacement_failure = error.CheckpointActivationChanged;
+    var changed = try requestWithRetry(&client, io.io(), .POST, replacement_url, query, &admin_headers, 20);
+    defer changed.deinit();
+    try std.testing.expectEqual(@as(u16, 409), changed.status.code);
+    try std.testing.expectEqualStrings(wire.raft_mutation_outcome_not_proposed, changed.headers.get(outcome_header).?);
+    source.replacement_failure = null;
+    source.replacement_mismatch = true;
+    var stale = try requestWithRetry(&client, io.io(), .POST, replacement_url, query, &admin_headers, 20);
+    defer stale.deinit();
+    try std.testing.expectEqual(@as(u16, 503), stale.status.code);
+    try std.testing.expectEqualStrings(wire.raft_mutation_outcome_unknown, stale.headers.get(outcome_header).?);
+    try std.testing.expectEqual(@as(usize, 3), source.replacement_requests);
 }
 
 test "compressed requests authenticate before decompression and reuse the identity" {

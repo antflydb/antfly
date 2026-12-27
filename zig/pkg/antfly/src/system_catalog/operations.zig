@@ -4175,6 +4175,7 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         .assemble_managed_replica_cohort => |request| @import("../metadata/service.zig").assembleManagedReplicaCohort(svc, alloc, context, request),
         .admit_managed_replica_cohort => |request| @import("../metadata/service.zig").admitManagedReplicaCohort(svc, alloc, context, request),
         .start_managed_checkpoint_policy => |request| @import("../metadata/service.zig").startManagedCheckpointPolicy(svc, alloc, context, request),
+        .change_managed_checkpoint => |bytes| @import("../metadata/service.zig").changeManagedCheckpoint(svc, alloc, context, bytes),
         .activate_managed_checkpoint_policy => |request| @import("../metadata/service.zig").activateManagedCheckpointPolicy(svc, alloc, context, request),
         .store_root_enroll, .fk_initial_retirement_ack => storeRootMutation(svc, alloc, context, input),
         .store_root_enrollment_status => |identity| storeRootEnrollmentStatus(svc, alloc, context, identity),

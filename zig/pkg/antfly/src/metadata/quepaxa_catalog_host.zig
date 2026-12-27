@@ -76,7 +76,7 @@ fn activateCatalog(host: anytype) !void {
 
 test "QuePaxa proof decoder advertisement matches catalog admission" {
     const testing = @import("std").testing;
-    const expected = @import("topology_protocol.zig").quepaxa_generation_successor_version;
+    const expected = @import("topology_protocol.zig").guarded_vector_merge_version;
     try testing.expectEqual(expected, Application.decoder_version);
     for (ProofPolicy.enrollment_versions) |version| {
         const admitted = catalog.catalogDecoderVersion(version);

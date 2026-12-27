@@ -31,9 +31,11 @@ test {
     _ = @import("antfly_local_sources").storage_artifact_input_capture;
     _ = @import("antfly_local_sources").storage_db_artifact_producer_input;
     _ = @import("antfly_local_sources").storage_db_privacy_read;
+    _ = @import("antfly_local_sources").storage_db_query_search_exec;
     // Keep physical protection contracts reachable without instantiating
     // an entire serving catalog in each test.
     _ = @import("antfly_local_sources").storage_db_source_artifact_file;
+    _ = @import("antfly_local_sources").storage_db_online_source;
     _ = @import("antfly_local_sources").storage_rewrite_tail_spool;
     _ = @import("antfly_local_sources").storage_db_catalog_index_manager;
     _ = @import("antfly_local_sources").storage_db_derived_index_generation_manifest;

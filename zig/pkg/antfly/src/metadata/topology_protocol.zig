@@ -621,7 +621,15 @@ pub const sql_selinux_approval_version: u16 = 388;
 /// QuePaxa successor plans retain the authenticated initial placement
 /// proof of a published relation after its private reservation is released.
 pub const quepaxa_generation_successor_version: u16 = 389;
-pub const current_version: u16 = quepaxa_generation_successor_version;
+/// Signed successor intents and archived proof chains are mutually
+/// dependent. Older voters cannot decode the transition or its snapshot.
+pub const managed_checkpoint_successor_version: u16 = 390;
+/// The receiver validates the source and locally publishes a transferred
+/// vector candidate only after applying its owning document.
+pub const split_vector_bootstrap_version: u16 = 391;
+/// Version 2 merge records seal base vector producers before snapshotting.
+pub const guarded_vector_merge_version: u16 = 392;
+pub const current_version: u16 = guarded_vector_merge_version;
 
 pub const activation_prefix = "\x00\x00__metadata__:topology_activation_v1:";
 

@@ -4036,7 +4036,9 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
                 required = @max(required, if (command == .apply_sql_policy_publication) metadata_topology_protocol.guarded_publication_version else metadata_topology_protocol.bound_catalog_incarnation_version);
         },
         .register_store, .upsert_store, .upsert_store_heartbeat => |record| {
-            if (record.artifact_sources_protocol_version >= 4) {
+            if (record.artifact_sources_protocol_version >= metadata_table_manager.split_vector_protocol_version) {
+                required = @max(required, metadata_topology_protocol.split_vector_bootstrap_version);
+            } else if (record.artifact_sources_protocol_version >= 4) {
                 required = @max(required, metadata_topology_protocol.index_alias_lifecycle_version);
             } else if (record.artifact_sources_protocol_version >= 3) required = @max(required, @max(metadata_topology_protocol.index_aliases_version, metadata_topology_protocol.source_control_version));
         },
@@ -4846,6 +4848,7 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
             else
                 metadata_topology_protocol.managed_table_file_version;
         },
+        .apply_managed_checkpoint_successor => return metadata_topology_protocol.managed_checkpoint_successor_version,
         .apply_managed_checkpoint_policy => return metadata_topology_protocol.managed_checkpoint_pq_version,
         .apply_managed_replica_cohort => |bytes| {
             const parsed = std.json.parseFromSlice(@import("managed_replica_cohort.zig").Cohort, a, bytes, .{}) catch |err| switch (err) {
@@ -5694,6 +5697,34 @@ pub fn activateManagedCheckpointPolicy(service: anytype, a: std.mem.Allocator, c
     service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
     try service.ensureLinearizableReadWithContext(context);
     return store.storeRootControlJson(a, service.metadata_group_id, .{ .checkpoint_policy_status = command }) catch return error.MetadataMutationOutcomeUnknown;
+}
+
+/// The bytes are an internal, bounded change command. Do not admit a
+/// proposal before every metadata voter can also restore the archive.
+pub fn changeManagedCheckpoint(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, bytes: []const u8) ![]u8 {
+    if (!context.setting_admin) return error.Forbidden;
+    try context.ensureActive();
+    if (bytes.len == 0 or bytes.len > @import("managed_checkpoint_change.zig").max_command_bytes) return error.CatalogCommandTooLarge;
+    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_checkpoint_successor_version);
+    try service.ensureLinearizableReadWithContext(context);
+    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    const group = service.metadata_group_id;
+    service.lockCatalogMutation();
+    var locked = true;
+    defer if (locked) service.unlockCatalogMutation();
+    const checked = try store.storeRootControlJson(a, group, .{ .preflight_checkpoint_change = bytes });
+    errdefer a.free(checked);
+    const progress = try std.json.parseFromSlice(@import("managed_checkpoint_change.zig").Progress, a, checked, .{});
+    defer progress.deinit();
+    if (progress.value.observed) return checked;
+    const receipt = try proposeCatalogWithContext(service, context, .{ .apply_managed_checkpoint_successor = bytes });
+    service.unlockCatalogMutation();
+    locked = false;
+    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
+    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
+    const observed = store.storeRootControlJson(a, group, .{ .checkpoint_change_status = bytes }) catch return error.MetadataMutationOutcomeUnknown;
+    a.free(checked);
+    return observed;
 }
 
 pub fn admitManagedReplicaCohort(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, cohort: @import("managed_replica_cohort.zig").Cohort) ![]u8 {

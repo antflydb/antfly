@@ -120,16 +120,23 @@ pub const CohortActivation = struct {
     index: u64,
     term: u64,
     protocol: row_log.Activation.Protocol,
+    proof_sha256: [32]u8,
+
+    pub fn identify(index: u64, term: u64, kind: row_log.Activation.Protocol, encoded: []const u8) CohortActivation {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(encoded, &digest, .{});
+        return .{ .index = index, .term = term, .protocol = kind, .proof_sha256 = digest };
+    }
 };
 
-/// The signed capability proofs live in the projection. Keep their exact
-/// committed positions so a recipient can check them after WAL compaction.
+/// Bind each committed position to the complete hybrid activation in the
+/// projection. Two different challenges can be signed during the same term.
 pub const CohortDecoderState = struct {
     initial: ?CohortActivation = null,
     operation: ?CohortActivation = null,
     no_match: ?CohortActivation = null,
 
-    fn validate(self: CohortDecoderState, cut: CohortCut) !void {
+    pub fn validate(self: CohortDecoderState, cut: ?CohortCut) !void {
         const initial = self.initial orelse {
             if (self.operation != null or self.no_match != null)
                 return error.InvalidSnapshot;
@@ -141,9 +148,12 @@ pub const CohortDecoderState = struct {
         var term: u64 = 1;
         for ([_]?CohortActivation{ initial, self.operation, self.no_match }, [_]row_log.Activation.Protocol{ initial.protocol, .operation_wal, .no_match_wal }) |activation, expected| {
             const proof = activation orelse continue;
-            if (proof.protocol != expected or proof.index <= index or proof.index > cut.index or
-                proof.term < term or proof.term > cut.term or (proof.index == cut.index and proof.term != cut.term))
+            if (proof.protocol != expected or proof.index <= index or proof.term < term or std.mem.allEqual(u8, &proof.proof_sha256, 0))
                 return error.InvalidSnapshot;
+            if (cut) |bound| {
+                if (proof.index > bound.index or proof.term > bound.term or (proof.index == bound.index and proof.term != bound.term))
+                    return error.InvalidSnapshot;
+            }
             index = proof.index;
             term = proof.term;
         }

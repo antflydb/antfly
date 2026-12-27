@@ -33,6 +33,9 @@ pub const ControlledWal = struct {
     recovered_checkpoint: ?@import("snapshot_payload_store.zig").PayloadReceipt = null,
     validator_context: *anyopaque,
     validate_recovered_entry: *const fn (*anyopaque, raft_engine.core.Entry) anyerror!void,
+    /// Only an explicitly mounted, authenticated checkpoint transition
+    /// may validate a full ordered suffix across the applied watermark.
+    validate_membership: ?*const fn (*anyopaque, *wal_replica_state.WalReplicaState, []const u64, []const u64) anyerror!void = null,
 
     fn admits(self: ControlledWal, r: catalog.ReplicaRecord) bool {
         return r.group_id == self.record.group_id and r.local_node_id == self.record.local_node_id and r.replica_id == self.record.replica_id and
@@ -283,14 +286,24 @@ pub const WalReplicaProvider = struct {
         }
         var desc = try self.base_factory.buildDescriptor(effective_record);
         errdefer self.base_factory.freeDescriptor(self.alloc, &desc);
+        var resumed_membership = false;
         if (self.cfg.controlled) |controlled| {
             const voters = desc.initial_voters orelse desc.group.raft_config.peers;
             const peers = desc.group.raft_config.peers;
             const expected = controlled.cohort_voters orelse &[_]u64{controlled.record.local_node_id};
             if (desc.group.group_id != controlled.record.group_id or desc.group.local_node_id != controlled.record.local_node_id or
-                !std.mem.eql(u64, voters, expected) or !std.mem.eql(u64, peers, expected)) return error.InvalidPrimaryKeyPolicyBinding;
+                !std.mem.eql(u64, voters, expected)) return error.InvalidPrimaryKeyPolicyBinding;
             const conf = state.store.conf_state;
-            if (((controlled.cohort_voters != null or conf.voters.len != 0) and !std.mem.eql(u64, conf.voters, expected)) or
+            if (controlled.validate_membership) |validate| {
+                if (!restart or controlled.cohort_voters == null or state != controlled.state or
+                    self.cfg.data_proposal_admission == null or self.returnBinding(record.group_id) != null)
+                    return error.InvalidPrimaryKeyPolicyBinding;
+                try validate(controlled.validator_context, state, voters, peers);
+                desc.group.raft_config.disable_proposal_forwarding = true;
+                desc.group.raft_config.proposal_admission = self.cfg.data_proposal_admission;
+                resumed_membership = true;
+            } else if (!std.mem.eql(u64, peers, expected) or
+                ((controlled.cohort_voters != null or conf.voters.len != 0) and !std.mem.eql(u64, conf.voters, expected)) or
                 conf.learners.len > 0 or conf.voters_outgoing.len > 0 or conf.learners_next.len > 0 or conf.auto_leave)
                 return error.InvalidPrimaryKeyPolicyBinding;
             const snapshot = state.store.snapshot_state.metadata;
@@ -298,20 +311,22 @@ pub const WalReplicaProvider = struct {
                 if (controlled.cohort_voters == null or !state.managed_wal or receipt.manifest_len == 0 or
                     snapshot.index != receipt.identity.index or snapshot.term != receipt.identity.term or
                     state.store.compactedIndex() != snapshot.index or state.durableCompletedAppliedIndex() < snapshot.index or
-                    !snapshot.conf_state.eql(conf) or !std.meta.eql(receipt, try state.publishedSnapshotReceipt(receipt.identity)))
+                    (!resumed_membership and !snapshot.conf_state.eql(conf)) or
+                    !std.meta.eql(receipt, try state.publishedSnapshotReceipt(receipt.identity)))
                     return error.InvalidPrimaryKeyPolicyBinding;
             } else if (snapshot.index != 0 or state.store.compactedIndex() != 0) {
                 return error.InvalidPrimaryKeyPolicyBinding;
             }
-            // The recovered suffix may contain commands this storage-only
-            // placement has no authority to apply.
-            const applied = state.completedAppliedIndex();
-            var tail = state.store.entries_state.items.len;
-            while (tail > 0) {
-                tail -= 1;
-                const entry = state.store.entries_state.items[tail];
-                if (entry.index <= applied) break;
-                try controlled.validate_recovered_entry(controlled.validator_context, entry);
+            if (!resumed_membership) {
+                // Ordinary storage-only groups admit only known row commands.
+                const applied = state.completedAppliedIndex();
+                var tail = state.store.entries_state.items.len;
+                while (tail > 0) {
+                    tail -= 1;
+                    const entry = state.store.entries_state.items[tail];
+                    if (entry.index <= applied) break;
+                    try controlled.validate_recovered_entry(controlled.validator_context, entry);
+                }
             }
         }
         // A replacement may need a checkpoint before it can replay the
@@ -326,7 +341,7 @@ pub const WalReplicaProvider = struct {
         if (learner) {
             for (initial) |id| if (std.mem.indexOfScalar(u64, routes, id) == null) return error.InvalidPrimaryKeyPolicyBinding;
         }
-        try state.seedMembershipIfEmpty(initial, if (learner) &.{local_id} else &.{});
+        if (!resumed_membership) try state.seedMembershipIfEmpty(initial, if (learner) &.{local_id} else &.{});
         desc.group.storage = state.storage();
         desc.group.raft_config.applied = state.completedAppliedIndex();
         desc.group.raft_config.conf_state_covers_applied = true;

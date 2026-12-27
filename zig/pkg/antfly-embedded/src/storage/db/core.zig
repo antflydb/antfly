@@ -213,6 +213,7 @@ pub const PendingWorkStats = struct {
     promotion_worker_started: bool = false,
     text_merge: types.TextMergeStats = .{},
     repair_metadata_rebuild_pending: bool = false,
+    generated_range_surplus_pending: bool = false,
     graph_metric: index_manager_mod.IndexManager.GraphMetricPlannedWorkStats = .{},
 };
 

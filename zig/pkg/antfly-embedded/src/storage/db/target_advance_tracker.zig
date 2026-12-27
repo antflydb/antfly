@@ -14,7 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
-pub const Debt = struct { config_hash: u64, generation: u64 };
+pub const Debt = struct { config_hash: u64, generation: u64, generated_range_surplus: bool = false };
 pub const StuckRecord = struct { first_stuck_ns: u64, indexed: u64, expected: u64 };
 pub const Snapshot = struct {
     index_name: []u8,
@@ -82,7 +82,21 @@ pub const Tracker = struct {
         self.lock();
         defer self.mutex.unlock();
         const debt = self.pending.get(index_name) orelse return false;
-        return debt.config_hash == identity.config_hash and debt.generation == identity.generation;
+        return debt.config_hash == identity.config_hash and debt.generation == identity.generation and
+            (!identity.generated_range_surplus or debt.generated_range_surplus);
+    }
+    /// Wake the existing repair owner only for an unresolved replay mismatch.
+    /// The owner revalidates generation, ownership and coverage before acting.
+    pub fn generatedRangeSurplusPending(self: *Tracker) bool {
+        self.lock();
+        defer self.mutex.unlock();
+        var entries = self.pending.iterator();
+        while (entries.next()) |item| {
+            if (!item.value_ptr.generated_range_surplus) continue;
+            const record = self.stuck.get(item.key_ptr.*) orelse continue;
+            if (record.indexed > record.expected) return true;
+        }
+        return false;
     }
     pub fn clearDebt(self: *Tracker, alloc: std.mem.Allocator, index_name: []const u8) void {
         self.lock();

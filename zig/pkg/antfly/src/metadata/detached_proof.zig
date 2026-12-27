@@ -106,6 +106,8 @@ pub const Family = enum {
     raft_capability_request,
     raft_capability_response,
     raft_checkpoint_policy_activation,
+    raft_membership_barrier_request,
+    raft_membership_barrier_response,
 
     pub fn domain(self: Family) []const u8 {
         return switch (self) {
@@ -115,6 +117,8 @@ pub const Family = enum {
             .index_source_consumption => "antfly/index-source-consumption",
             .index_source_batch => "antfly/index-source-batch",
             .index_physical_audit => "antfly/index-physical-audit",
+            .raft_membership_barrier_request => "antfly/raft/membership-barrier-request/v1/ml-dsa-87",
+            .raft_membership_barrier_response => "antfly/raft/membership-barrier-response/v1/ml-dsa-87",
             .raft_cohort_open => "antfly/raft/cohort/open/v2/ml-dsa-87",
             .raft_cohort_accept => "antfly/raft/cohort/accept/v2/ml-dsa-87",
             .raft_cohort_batch => "antfly/raft/cohort/batch/v2/ml-dsa-87",
@@ -181,6 +185,7 @@ pub const Family = enum {
 
     pub fn context(self: Family) []const u8 {
         return switch (self) {
+            .raft_membership_barrier_request, .raft_membership_barrier_response => self.domain(),
             .raft_cohort_open, .raft_cohort_accept, .raft_cohort_batch, .raft_checkpoint_offer, .raft_checkpoint_activation_request, .raft_rotation_readiness_request, .raft_rotation_readiness_response, .raft_snapshot_request, .raft_snapshot_grant, .raft_snapshot_upload, .raft_snapshot_publication, .raft_snapshot_receipt, .raft_capability_request, .raft_capability_response, .raft_checkpoint_policy_activation => self.domain(),
             .store_root_enrollment, .native_proof, .native_mount, .native_retirement_support, .native_retirement_applied, .native_restore_completion, .native_canceled_drain, .native_retirement_drain => self.domain(),
             inline else => |family| comptime family.domain() ++ "/mldsa87/v1",

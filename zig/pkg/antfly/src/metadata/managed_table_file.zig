@@ -458,8 +458,19 @@ pub const WorkItem = struct {
     file_id: [16]u8,
     installed_reporter: ?u64,
     rotation_work: ?u64 = null,
+    // Derived only for a live work-page response. The durable installation
+    // reporter remains intact for reconciliation and restart.
+    replacement_pending: bool = false,
 
     pub fn jsonStringify(self: WorkItem, stream: anytype) @TypeOf(stream.*).Error!void {
+        if (self.replacement_pending) return stream.write(.{
+            .range_group = self.range_group,
+            .table_id = self.table_id,
+            .file_id = self.file_id,
+            .installed_reporter = self.installed_reporter,
+            .rotation_work = self.rotation_work,
+            .replacement_pending = true,
+        });
         if (self.rotation_work != null) return stream.write(.{
             .range_group = self.range_group,
             .table_id = self.table_id,
@@ -586,6 +597,21 @@ pub const BootstrapTicket = struct {
     /// Preserve the exact committed bytes for verification against the file
     /// reservation's digest, even across JSON readers and catalog upgrades.
     cohort_json: []const u8,
+    /// Control and recovery may still verify the predecessor enrollment.
+    /// The ordinary serving owner cannot be resumed under this observation.
+    replacement_pending: bool = false,
+
+    pub fn nativeJsonSkipField(self: *const BootstrapTicket, comptime name: []const u8) bool {
+        return std.mem.eql(u8, name, "replacement_pending") and !self.replacement_pending;
+    }
+
+    pub fn jsonStringify(self: BootstrapTicket, stream: anytype) @TypeOf(stream.*).Error!void {
+        try enrollment.writeFields(self, stream);
+    }
+
+    pub fn requireOrdinary(self: *const BootstrapTicket) !void {
+        if (self.replacement_pending) return error.ReadUnavailable;
+    }
 
     /// Authenticate the ordered cohort against the file commitment and
     /// the original store request.

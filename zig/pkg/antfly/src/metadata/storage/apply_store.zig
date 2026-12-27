@@ -123,6 +123,10 @@ const managed_birth = @import("../managed_table_birth.zig");
 const managed_cohort = @import("../managed_replica_cohort.zig");
 const checkpoint_policy = @import("../managed_checkpoint_policy.zig");
 const checkpoint_rollout = @import("../managed_checkpoint_rollout.zig");
+const successor_archive = @import("../managed_successor_archive.zig");
+const successor_admission = @import("../managed_successor_admission.zig");
+const checkpoint_change = @import("../managed_checkpoint_change.zig");
+const checkpoint_pending = @import("../managed_checkpoint_pending.zig");
 const checkpoint_activation = @import("../../raft/transport/managed_checkpoint_activation.zig");
 
 pub const AppliedMetadataCheckpoint = apply_contract.AppliedMetadataCheckpoint;
@@ -6417,6 +6421,702 @@ fn seedCheckpointCohortForTest(a: std.mem.Allocator, store: *ApplyStore, dir: st
         .revision = (try store.standaloneRevisionState()).revision + 2,
         .cohort = managed_cohort.durableDigest(roster),
     };
+}
+
+test "managed checkpoint activation successor reseals only a verified installation and preserves grants" {
+    const a = std.testing.allocator;
+    const Plan = ApplyStore.ManagedSuccessorPublication;
+    const before: managed_birth.Ready = .{
+        .table_id = 41,
+        .policy_id = @splat(1),
+        .catalog_epoch = 17,
+        .ranges = 2,
+        .copies = 6,
+        .evidence = @splat(2),
+        .installation = @splat(3),
+    };
+    var after = before;
+    after.installation = @splat(4);
+    for ([_]u64{ 1, 71, std.math.maxInt(u64) }) |revision| {
+        var previous = before.publication();
+        previous.grant_revision = revision;
+        const next = try Plan.reseal(previous, before, after);
+        const raw = try std.json.Stringify.valueAlloc(a, next, .{});
+        defer a.free(raw);
+        const actual = try managed_birth.Publication.decode(a, raw);
+        try std.testing.expectEqual(revision, actual.grant_revision);
+        try std.testing.expect(actual.sameInstallation(after.publication()));
+        try std.testing.expectError(error.CheckpointActivationChanged, Plan.reseal(previous, before, before));
+
+        var changed = after;
+        changed.copies -= 1;
+        try std.testing.expectError(error.CheckpointActivationChanged, Plan.reseal(previous, before, changed));
+        previous.installation[0] ^= 1;
+        try std.testing.expectError(error.InvalidCatalogRecord, Plan.reseal(previous, before, after));
+    }
+}
+
+test "managed checkpoint activation successor overlay supersedes survivor files and retains sibling ranges" {
+    const Reader = struct {
+        pub fn get(_: @This(), key: []const u8) ![]const u8 {
+            if (std.mem.eql(u8, key, "neighbor/file")) return "other";
+            if (std.mem.eql(u8, key, "old")) return "departed";
+            return error.NotFound;
+        }
+    };
+    const Fixture = struct {
+        fn row(key: []const u8, value: []const u8) ApplyStore.successor_files.Row {
+            return .{ .key = key, .value = value, .file_id = @splat(1), .installed_digest = @splat(2) };
+        }
+    };
+    const slots = [_]ApplyStore.successor_files.Slot{
+        .{ .previous = Fixture.row("same", "v1"), .next = Fixture.row("same", "v2") },
+        .{ .previous = Fixture.row("old", "departed"), .next = Fixture.row("new", "incoming") },
+    };
+    var view: ApplyStore.ManagedSuccessorOverlay(Reader) = .{
+        .base = .{},
+        .cohort = .{ .key = "roster", .previous = "old roster", .next = "new roster" },
+        .slots = &slots,
+    };
+    try std.testing.expectEqualStrings("other", try view.get("neighbor/file"));
+    try std.testing.expect(!view.seen);
+    try std.testing.expectEqualStrings("new roster", try view.get("roster"));
+    try std.testing.expect(view.seen);
+    try std.testing.expectEqualStrings("v2", try view.get("same"));
+    try std.testing.expectEqualStrings("incoming", try view.get("new"));
+    try std.testing.expectError(error.NotFound, view.get("old"));
+    try std.testing.expectEqualStrings("departed", try view.base.get("old"));
+    try std.testing.expectError(error.NotFound, view.get("missing"));
+}
+
+/// Substitute only delivery to the single ordered metadata log. Requests use
+/// the production service's topology, proposal, and read-back paths, and
+/// every accepted command crosses the Raft codec and durable apply boundary.
+const CheckpointCatalogDispatch = if (builtin.is_test) struct {
+    const Context = @import("antfly_local_sources").api_operation.RequestContext;
+    const Call = @import("../../system_catalog/server_call.zig").Call;
+    const Self = @This();
+
+    store: *ApplyStore,
+    metadata_group_id: u64,
+    index: u64,
+    locked: bool = false,
+    before_proposal: ?metadata.StoreRecord = null,
+    lose_reply: bool = false,
+
+    pub fn projectedStore(self: *Self) ?*ApplyStore {
+        return self.store;
+    }
+
+    pub fn ensureCatalogDecoderActivation(self: *Self, context: Context, required: u16) !void {
+        try context.ensureActive();
+        var txn = try self.store.store.beginReadTxn();
+        defer txn.abort();
+        _ = try self.store.requireTopologyActivationTxn(&txn, self.metadata_group_id, required);
+    }
+
+    pub fn ensureLinearizableReadWithContext(self: *Self, context: Context) !void {
+        try context.ensureActive();
+        if (self.locked or self.index != try self.store.durableAppliedIndex(self.metadata_group_id)) return error.ReadUnavailable;
+    }
+
+    pub fn lockCatalogMutation(self: *Self) void {
+        std.debug.assert(!self.locked);
+        self.locked = true;
+    }
+
+    pub fn unlockCatalogMutation(self: *Self) void {
+        std.debug.assert(self.locked);
+        self.locked = false;
+    }
+
+    fn append(self: *Self, command: TransitionCommand) !void {
+        const raw = try encodeTransitionCommand(self.store.alloc, command);
+        defer self.store.alloc.free(raw);
+        const index = self.index + 1;
+        var applied = try MetadataReplayTest.apply(self.store, self.metadata_group_id, &.{.{ .term = 1, .index = index, .data = raw }});
+        defer applied.deinit();
+        if (applied.failure) |err| return err;
+        try std.testing.expectEqual(index, try self.store.durableAppliedIndex(self.metadata_group_id));
+        self.index = index;
+    }
+
+    pub fn proposeTransitionCommandWithReceipt(self: *Self, command: TransitionCommand) !u64 {
+        try std.testing.expect(self.locked and command == .apply_managed_checkpoint_successor);
+        const required = try @import("../service.zig").transitionRequiredCoordinatedDecoderVersion(self.store.alloc, command);
+        try std.testing.expectEqual(topology_protocol.managed_checkpoint_successor_version, required);
+        if (self.before_proposal) |report| {
+            self.before_proposal = null;
+            try self.append(.{ .upsert_store = report });
+        }
+        try self.append(command);
+        return self.index;
+    }
+
+    pub fn waitForTransitionAppliedWithContext(self: *Self, index: u64, context: Context) !void {
+        try self.ensureLinearizableReadWithContext(context);
+        if (index != self.index) return error.ReadUnavailable;
+        if (self.lose_reply) {
+            self.lose_reply = false;
+            return error.MetadataMutationOutcomeUnknown;
+        }
+    }
+
+    pub fn systemCatalog(self: *Self, a: std.mem.Allocator, context: Context, call: Call) anyerror![]u8 {
+        if (call != .change_managed_checkpoint) return error.InvalidCatalogMutation;
+        return @import("../service.zig").changeManagedCheckpoint(self, a, context, call.change_managed_checkpoint);
+    }
+} else struct {};
+
+test "managed checkpoint activation replays one complete archived publication and retains range authority and grants" {
+    try exerciseManagedCheckpointArchive(.replay);
+}
+
+test "managed checkpoint activation catalog dispatch gates stale reports and durably publishes a replacement" {
+    try exerciseManagedCheckpointArchive(.dispatch);
+}
+
+fn exerciseManagedCheckpointArchive(mode: enum { replay, dispatch }) !void {
+    @setEvalBranchQuota(4000);
+    const t = std.testing;
+    const alloc = t.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/checkpoint-archive", .{tmp.sub_path});
+    var store = try ApplyStore.init(alloc, .{ .root_dir = root });
+    var store_open = true;
+    defer if (store_open) store.deinit();
+    const group = group_ids.main_metadata_group_id;
+    const cluster = "11111111111111111111111111111111".*;
+    try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = cluster });
+    _ = try adoptLiveRelationWriterForTest(&store, alloc, group);
+    const version = if (mode == .dispatch) topology_protocol.managed_checkpoint_successor_version - 1 else topology_protocol.current_version;
+    const activation: topology_protocol.Activation = .{ .version = version, .incarnation = cluster, .member_count = 1, .membership_fingerprint = @splat(7) };
+    try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, activation, .{}) });
+    const floor = try seedCheckpointCohortForTest(a, &store, tmp.dir, cluster);
+    const data = floor.scope.data_group;
+    const files = ApplyStore.successor_files;
+    const successor = ApplyStore.checkpoint_successor;
+    const wire = @import("../../data/storage/managed_apply_snapshot.zig");
+    var txn = try store.store.beginWriteTxn();
+    var committed = false;
+    defer if (!committed) txn.abort();
+    var buf: [256]u8 = undefined;
+    const floor_key = try a.dupe(u8, try checkpoint_policy.key(&buf, group, data));
+    try txn.put(floor_key, &try floor.encode());
+    const roster = try managed_cohort.checked(a, try txn.get(try managed_cohort.key(&buf, group, data)));
+    defer roster.deinit();
+    const prior = roster.value;
+    const scope = prior.scope;
+    const table = scope.range.namespace.table_id;
+    var roots: [4]StoreRootSigning.State = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&roots));
+    var pq: [4]StoreRootSigning.PqIdentity = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&pq));
+    var paths: [4][]const u8 = undefined;
+    for (&roots, &pq, &paths, 0..) |*classical, *signer, *path, i| {
+        const name = try std.fmt.allocPrint(a, "root-{d}", .{i});
+        if (i == 3) try tmp.dir.createDir(io, name, .default_dir);
+        path.* = try tmp.dir.realPathFileAlloc(io, name, a);
+        classical.* = try StoreRootSigning.loadOrCreate(a, io, path.*);
+        signer.* = try StoreRootSigning.preparePqIdentity(a, io, path.*);
+    }
+    const members = try a.dupe(managed_cohort.Replica, prior.replicas);
+    members[2] = try managed_cohort.Replica.attest(a, io, .{ .directory = paths[0] }, paths[3], scope, .{
+        .metadata_incarnation = cluster,
+        .store_id = 34,
+        .node_id = 11,
+        .root_incarnation = roots[3].root_incarnation,
+        .public_key = roots[3].public_key,
+    }, 17, &pq[3]);
+    var newcomer = members[2].identity;
+    newcomer.pq_key_id = pq[3].key_id;
+    try txn.put(try store_root_enrollment.key(&buf, group, newcomer.store_id, newcomer.root_incarnation), try std.json.Stringify.valueAlloc(a, newcomer, .{}));
+    try txn.put(try store_root_enrollment.pqKey(&buf, group, newcomer.store_id, newcomer.root_incarnation), &try pq[3].verifier());
+    for (prior.replicas, 0..) |*member, i| {
+        const old = try files.testing.install(a, scope, floor.cohort, member, i + 1, member.reporter_incarnation, roots[i], &pq[i]);
+        const entry: managed_file.Entry = .{ .plan = old.offer.plan, .installed = old.installed };
+        try txn.put(try entry.plan.key(&buf), try std.json.Stringify.valueAlloc(a, entry, .{}));
+        try managed_file.indexWork(&txn, entry);
+    }
+    const pending_key = try a.dupe(u8, try managed_birth.keyForTable(&buf, group, table));
+    var pending = try managed_birth.decode(a, try txn.get(pending_key));
+    const ready = (try ApplyStore.verifyManagedEnrollment(a, &txn, pending, try pending.placementTable(), null)).?;
+    pending.serving_installation = ready.installation;
+    var previous = ready.publication();
+    previous.grant_revision = 19;
+    try txn.put(try managed_birth.Publication.key(&buf, group, table), try std.json.Stringify.valueAlloc(a, previous, .{}));
+    {
+        // Project the promoted name and enrollment work just as the
+        // committed publication does before admitting live replacements.
+        var promotion = command_journal.Journal.init(alloc, &txn);
+        defer promotion.deinit();
+        try promotion.attach();
+        try txn.put(pending_key, try std.json.Stringify.valueAlloc(a, pending, .{}));
+        try managed_birth.EnrollmentWork.index(&txn, pending);
+        try relation_reconciliation.advanceTrackedSource(&txn, group);
+        try store.publishCapturedRelationsTxn(&txn, group, &promotion);
+        try promotion.accept();
+    }
+    const old_rows = try store.collectMetadataSnapshotRowsTxn(a, &txn, group, null, false);
+
+    const keyring_path = try std.fmt.allocPrint(a, "{s}/{s}.json", .{ paths[0], std.fmt.bytesToHex(scope.primary_policy, .lower) });
+    var keyring: @import("antfly_local_sources").common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = keyring_path };
+    const authority: wire.Authority = .{ .scope = try scope.range.scope(.{ .bytes = scope.primary_policy }), .provider = keyring.provider() };
+    var physical: wire.CohortManifest = .{
+        .cut = .{ .group = data, .index = 1, .term = 2, .donor = 8, .cohort = floor.cohort },
+        .decoder = .{},
+        .primary_receipt = null,
+        .projection = .{ .bytes = 8, .sha256 = @splat(3) },
+        .primary = .{ .bytes = 16, .sha256 = @splat(9) },
+    };
+    const source = try authority.sealCohortManifest(a, io, physical);
+    const voters = try a.alloc(checkpoint_activation.Voter, members.len);
+    const keys = try a.alloc(StoreRootSigning.PqPublicKey, members.len);
+    for (members, voters, keys) |*member, *voter, *key| {
+        const id = member.identity;
+        voter.* = .{
+            .node = id.node_id,
+            .store = id.store_id,
+            .physical_root = id.root_incarnation,
+            .reporter = member.reporter_incarnation,
+            .classical_key = id.public_key,
+            .pq_key_id = member.activation_key_id,
+        };
+        key.* = try pq[@intCast(id.node_id - 8)].verifier();
+    }
+    var current: successor.Current = .{
+        .predecessor = floor,
+        .authorized_revision = floor.revision + 1,
+        .sealed = try successor.Seal.open(a, authority, physical.cut, source),
+        .membership = .{ .generation = 2, .joint_term = 2, .joint_index = 3, .exit_term = 3, .exit_index = 5 },
+        .previous = prior,
+        .successor = .{ .scope = scope, .replicas = members },
+        .voters = voters,
+        .keys = keys,
+        .catalog_revision = if (mode == .dispatch) floor.revision + 1 else floor.revision + 2,
+    };
+    physical.cut.cohort = (try current.replacement().prepare(a)).successor;
+    physical.cut.term = 3;
+    physical.cut.index = 6;
+    const converted = try authority.sealCohortManifest(a, io, physical);
+    const installations = try a.alloc(files.Installation, members.len);
+    for (members, voters, installations, 1..) |*member, voter, *destination, slot| {
+        const signer: usize = @intCast(voter.node - 8);
+        destination.* = try files.testing.install(a, scope, physical.cut.cohort, member, slot, voter.reporter, roots[signer], &pq[signer]);
+    }
+    current.target = try files.resolveTarget(a, &txn, current, installations, try successor.Seal.open(a, authority, physical.cut, converted));
+    const decision = try successor.plan(a, current, 8, 3);
+    const approvals = try a.alloc(checkpoint_activation.Approval, members.len);
+    const receipts = try a.alloc(checkpoint_activation.Verified, members.len);
+    for (voters, approvals, receipts) |voter, *approval, *receipt| {
+        const signer: usize = @intCast(voter.node - 8);
+        const message = try voter.message(decision.cut);
+        approval.* = .{
+            .classical = try roots[signer].sign(&message),
+            .pq = try pq[signer].sign(&message, checkpoint_activation.context),
+        };
+        receipt.* = try decision.verifyApproval(current, voter.node, approval);
+    }
+    const next_voter_ids = try current.successor.voterIds(a);
+    const fingerprint = metadata_table_manager.voterSetFingerprint(next_voter_ids, null);
+    const reports = try a.alloc(metadata.StoreRecord, voters.len);
+    for (voters, installations, reports) |voter, *candidate, *report| {
+        const identity = candidate.placement.identity;
+        const group_reports = try a.dupe(metadata.GroupStatusReport, &.{.{
+            .group_id = data,
+            .relocation_generation = current.membership.generation,
+            .raft_applied_index = physical.cut.index,
+            .raft_term = decision.cut.leader_term,
+            .local_leader = voter.node == decision.cut.leader,
+            .local_voter = true,
+            .voter_count = @intCast(voters.len),
+            .voter_set_known = true,
+            .voter_set_fingerprint = fingerprint,
+        }});
+        const runtimes = try a.dupe(metadata.RuntimeGroupStatusReport, &.{.{
+            .group_id = data,
+            .table_id = table,
+            .store_id = voter.store,
+            .node_id = voter.node,
+            .lsm_root_generation = try StoreRootSigning.rootSelectionForAttestedGeneration(candidate.placement.root_generation),
+            .source = managed_file.report_source,
+        }});
+        report.* = .{
+            .node_id = voter.node,
+            .store_id = voter.store,
+            .reporter_incarnation = voter.reporter,
+            .replica_root_incarnation = identity.root_incarnation,
+            .replica_root_public_key = identity.public_key,
+            .relational_topology_protocol_version = metadata_table_manager.relational_topology_protocol_version,
+            .schema_reader = .current,
+            .api_url = try std.fmt.allocPrint(a, "https://store-{d}.example.test", .{voter.store}),
+            .group_statuses = group_reports,
+            .runtime_statuses = runtimes,
+        };
+    }
+    const start_command: checkpoint_change.Command = .{ .start = .{
+        .predecessor = floor,
+        .authorized_revision = current.authorized_revision,
+        .generation = current.membership.generation,
+        .sealed = current.sealed,
+        .next = current.successor,
+        .source_manifest = source,
+    } };
+    const lookup: managed_birth.PointRouteRequest = .{
+        .target = .{ .table = "standby_reports" },
+        .key_hex = "61",
+        .require_serving = true,
+        .include_grant_authority = true,
+    };
+    if (mode == .dispatch) {
+        const client = @import("../managed_checkpoint_client.zig");
+        const context: CheckpointCatalogDispatch.Context = .{ .setting_admin = true };
+        // Commit the already-serving predecessor once. Every subsequent
+        // report, vote and publication has its own ordered durable position.
+        try ApplyStore.putCatalogRevisionTxn(&txn, group, current.authorized_revision);
+        try txn.commit();
+        committed = true;
+        var owner: CheckpointCatalogDispatch = .{ .store = &store, .metadata_group_id = group, .index = current.authorized_revision - 1 };
+        try owner.append(.{ .register_node = .{ .node_id = newcomer.node_id } });
+        try t.expectError(error.Forbidden, client.submit(&owner, a, .{}, &start_command));
+        try t.expectError(error.TableTopologyProtocolUpgradeRequired, client.submit(&owner, a, context, &start_command));
+        var upgraded = activation;
+        upgraded.version = topology_protocol.current_version;
+        try owner.append(.{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, upgraded, .{}) });
+
+        // A signed replacement cannot reserve a slot under the previous
+        // reporter's process. Once admitted, the new voter still has to
+        // report application through the converted checkpoint before voting.
+        for (reports[0..2]) |report| try owner.append(.{ .upsert_store = report });
+        var stale = reports[2];
+        stale.reporter_incarnation += 1;
+        try owner.append(.{ .register_store = stale });
+        try t.expectError(error.StoreRootEnrollmentChanged, client.submit(&owner, a, context, &start_command));
+        var delayed = reports[2];
+        delayed.group_statuses = try a.dupe(metadata.GroupStatusReport, delayed.group_statuses);
+        delayed.group_statuses[0].raft_applied_index -= 1;
+        try owner.append(.{ .register_store = delayed });
+        const reservation = (try client.submit(&owner, a, context, &start_command)).ref;
+        try t.expectError(error.ReadUnavailable, store.managedTablePointRouteJson(a, group, lookup));
+        for (installations, 1..) |*candidate, slot| {
+            const sent = try client.submit(&owner, a, context, &.{ .install = .{ .ref = reservation, .candidate = candidate.* } });
+            const seen = try client.submit(&owner, a, context, &.{ .inspect = .{ .ref = reservation, .slot = .{ .part = .file, .index = @intCast(slot) } } });
+            try t.expectEqual(candidate.recipient(), seen.receipt.?.recipient);
+            try t.expectEqual(sent.command_sha256.?, seen.receipt.?.evidence_sha256);
+        }
+        const collect: checkpoint_change.Command = .{ .collect = .{ .ref = reservation, .ballot = .{ .decision = decision, .converted_manifest = converted } } };
+        const before_ballot = owner.index;
+        try t.expectError(error.ReadUnavailable, client.submit(&owner, a, context, &collect));
+        try t.expectEqual(before_ballot, owner.index);
+        try owner.append(.{ .upsert_store = reports[2] });
+        _ = try client.submit(&owner, a, context, &collect);
+        const publish: checkpoint_change.Command = .{ .publish = .{ .ref = reservation, .decision = decision } };
+        for (voters, approvals, 1..) |voter, *proof, slot| {
+            const sent = try client.submit(&owner, a, context, &.{ .approve = .{ .ref = reservation, .cut = decision.cut, .node = voter.node, .proof = proof.* } });
+            const seen = try client.submit(&owner, a, context, &.{ .inspect = .{ .ref = reservation, .slot = .{ .part = .approval, .index = @intCast(slot) } } });
+            try t.expectEqual(sent.command_sha256.?, seen.receipt.?.evidence_sha256);
+        }
+
+        // The incoming store loses its active report after preflight. The
+        // stale log entry must commit without exposing files or dropping
+        // votes. Restore that report and lose the successful reply instead.
+        var missing = reports[2];
+        missing.group_statuses = &.{};
+        missing.runtime_statuses = &.{};
+        owner.before_proposal = missing;
+        const before_race = owner.index;
+        try t.expectError(error.MetadataMutationOutcomeUnknown, client.submit(&owner, a, context, &publish));
+        try t.expectEqual(before_race + 2, owner.index);
+        try t.expectEqualSlices(u8, &try floor.encode(), try store.store.get(a, floor_key));
+        try t.expectError(error.NotFound, store.store.get(a, try installations[2].offer.plan.key(&buf)));
+        try t.expectError(error.ReadUnavailable, store.managedTablePointRouteJson(a, group, lookup));
+        try owner.append(.{ .upsert_store = reports[2] });
+        owner.lose_reply = true;
+        const before_publish = owner.index;
+        const receipt = try client.submit(&owner, a, context, &publish);
+        try t.expectEqual(before_publish + 1, owner.index);
+        try t.expectEqual(owner.index, receipt.published.?.revision);
+        try t.expectEqual(decision.cut.cohort, receipt.published.?.cohort);
+        try t.expect(!owner.lose_reply);
+
+        store.deinit();
+        store_open = false;
+        store = try ApplyStore.init(alloc, .{ .root_dir = root });
+        store_open = true;
+        var verify = publish;
+        verify.publish.observed_archive = .{ .revision = owner.index, .checksum = receipt.checksum.? };
+        var wrong = verify;
+        wrong.publish.observed_archive.?.checksum[0] ^= 1;
+        try t.expectError(error.CheckpointActivationChanged, client.submit(&owner, a, context, &wrong));
+        const recovered = try client.submit(&owner, a, context, &verify);
+        try t.expectEqual(receipt.published, recovered.published);
+        try t.expectEqual(receipt.checksum, recovered.checksum);
+        try t.expectEqual(before_publish + 1, owner.index);
+        var read = try store.store.beginReadTxn();
+        defer read.abort();
+        try t.expect(try checkpoint_change.readStart(a, &read, group, data) == null);
+        const route = (try store.managedTablePointRouteTxn(a, &read, group, lookup, "a")).?;
+        try t.expectEqual(receipt.published.?.cohort, route.cohort_digest);
+        try t.expectEqual(previous.grant_revision, route.publication.grant_revision);
+        try t.expect(route.confirm_document_grant);
+        return;
+    }
+    const published = try decision.publish(a, current, receipts, current.catalog_revision + 1);
+
+    // Drive genuine candidate and vote journals through the historical
+    // replay verifier. Each row is staged against the independently pinned
+    // serving table and committed floor, as after a standby process restart.
+    const Stage = struct {
+        fn apply(scratch: std.mem.Allocator, writer: *docstore.DocStore.Txn, metadata_group: u64, staged_auth: checkpoint_change.Authority, command: checkpoint_change.Command) !checkpoint_change.Progress {
+            const saved = try checkpoint_change.readStart(scratch, writer, metadata_group, command.dataGroup());
+            const intent = try checkpoint_change.prepare(scratch, writer, metadata_group, staged_auth, saved, &command);
+            var capture = command_journal.Journal.initVerification(std.testing.allocator, writer, metadata_group, ApplyStore.relationReplayBeforeKey);
+            defer capture.deinit();
+            try capture.attach();
+            try intent.applyRows(writer);
+            try ApplyStore.verifyManagedRangeReplayTxn(std.testing.allocator, writer, metadata_group, &capture);
+            const encoded = try ApplyStore.metadata_hot_standby.encode(scratch, &capture.capture, writer, .{ .source = @splat(1), .sequence = 1, .group_id = metadata_group, .count = 0 });
+            try std.testing.expect((try ApplyStore.metadata_hot_standby.Decoder.init(encoded)).header.policies.managed_checkpoint);
+            try capture.accept();
+            return intent.progress;
+        }
+    };
+    var auth: checkpoint_change.Authority = .{
+        .current = floor,
+        .previous = prior,
+        .catalog_revision = current.authorized_revision,
+        .commit_index = published.revision,
+        .voters = voters,
+        .keys = keys,
+    };
+    try ApplyStore.putCatalogRevisionTxn(&txn, group, auth.catalog_revision);
+    const started = try Stage.apply(a, &txn, group, auth, .{ .start = .{
+        .predecessor = floor,
+        .authorized_revision = current.authorized_revision,
+        .generation = current.membership.generation,
+        .sealed = current.sealed,
+        .source_manifest = source,
+        .next = current.successor,
+    } });
+    auth.catalog_revision = current.catalog_revision;
+    try ApplyStore.putCatalogRevisionTxn(&txn, group, auth.catalog_revision);
+    for (installations) |*destination| {
+        _ = try Stage.apply(a, &txn, group, auth, .{ .install = .{ .ref = started.ref, .candidate = destination.* } });
+    }
+    _ = try Stage.apply(a, &txn, group, auth, .{ .collect = .{
+        .ref = started.ref,
+        .ballot = .{ .decision = decision, .converted_manifest = converted },
+    } });
+    for (approvals, voters) |*proof, voter| {
+        _ = try Stage.apply(a, &txn, group, auth, .{ .approve = .{
+            .ref = started.ref,
+            .cut = decision.cut,
+            .node = voter.node,
+            .proof = proof.*,
+        } });
+    }
+    try t.expect(try store.validateStandbyCheckpointPolicies(&txn, group, true));
+    const approved_rows = try store.collectMetadataSnapshotRowsTxn(a, &txn, group, null, false);
+    const bounds = try ApplyStore.pendingCheckpointBounds(&txn, group, cluster, current.catalog_revision);
+    try checkpoint_pending.validateSnapshot(alloc, &txn, bounds, approved_rows);
+    try t.expectError(error.InvalidMetadataSnapshot, checkSnapshotEnrollmentRows(alloc, group, approved_rows, old_rows));
+    {
+        // An otherwise valid, independently signed vote cannot occupy a
+        // non-voter's slot in a native checkpoint.
+        var extra = command_journal.Journal.init(alloc, &txn);
+        defer extra.deinit();
+        try extra.attach();
+        const ghost: checkpoint_change.Address = .{ .data = data, .part = .approval, .slot = voters.len + 1 };
+        try txn.put(try ghost.key(&buf, group), &approvals[0].encode());
+        try t.expectError(error.InvalidMetadataSnapshot, store.validateStandbyCheckpointPolicies(&txn, group, true));
+        try extra.rollback();
+    }
+    {
+        // Deleting just one valid vote cannot cancel pending work.
+        var partial = command_journal.Journal.init(alloc, &txn);
+        defer partial.deinit();
+        try partial.attach();
+        try txn.delete(try (checkpoint_change.Address{ .data = data, .part = .approval, .slot = 1 }).key(&buf, group));
+        try t.expectError(error.InvalidCatalogRecord, ApplyStore.verifyManagedRangeReplayTxn(alloc, &txn, group, &partial));
+        try partial.rollback();
+    }
+    const finalize = try checkpoint_change.prepare(a, &txn, group, auth, try checkpoint_change.readStart(a, &txn, group, data), &.{
+        .publish = .{ .ref = started.ref, .decision = decision },
+    });
+
+    var journal = command_journal.Journal.init(alloc, &txn);
+    defer journal.deinit();
+    try journal.attach();
+    const archived = try successor_archive.append(alloc, &txn, .{
+        .decision = decision,
+        .current = current,
+        .published = published,
+        .approvals = approvals,
+        .installations = installations,
+        .source_manifest = source,
+        .converted_manifest = converted,
+    });
+    defer archived.deinit(alloc);
+    try finalize.applyRows(&txn);
+    var before = journal.beforeReader();
+    const plan = try ApplyStore.planManagedSuccessorPublication(a, &before, decision, current, archived.plan, null);
+    const departed = archived.plan.slots[2].previous;
+    for (archived.plan.slots) |slot| try txn.put(slot.next.key, slot.next.value);
+    try txn.put(plan.pending.key, plan.pending.next);
+    try txn.put(plan.cohort.key, plan.cohort.next);
+    try txn.put(plan.publication.key, plan.publication.next);
+    try txn.put(floor_key, &try published.encode());
+    // Reject even a well-formed new publication if it omits the deletion
+    // or rewrites the grant revision in the same effect.
+    try t.expectError(error.InvalidCatalogRecord, ApplyStore.verifyManagedRangeReplayTxn(alloc, &txn, group, &journal));
+    try txn.delete(departed.key);
+    var changed = plan.next;
+    changed.grant_revision -= 1;
+    const revoked = try std.json.Stringify.valueAlloc(a, changed, .{});
+    try txn.put(plan.publication.key, revoked);
+    try t.expectError(error.InvalidCatalogRecord, ApplyStore.verifyManagedRangeReplayTxn(alloc, &txn, group, &journal));
+    try txn.put(plan.publication.key, plan.publication.next);
+    try ApplyStore.verifyManagedRangeReplayTxn(alloc, &txn, group, &journal);
+    try t.expectEqual(previous.grant_revision, plan.next.grant_revision);
+    const old = prior.replicas[2].identity;
+    const departed_work = try a.dupe(u8, try managed_file.workKey(&buf, group, old.store_id, old.root_incarnation, data));
+    try t.expectError(error.NotFound, txn.get(departed_work));
+    const installed = try txn.get(try managed_file.workKey(&buf, group, newcomer.store_id, newcomer.root_incarnation, data));
+    try t.expectEqualSlices(u8, &archived.plan.slots[2].next.file_id, installed[8..24]);
+
+    const effect = try ApplyStore.metadata_hot_standby.encode(a, &journal.capture, &txn, .{ .source = @splat(1), .sequence = 1, .group_id = group, .count = 0 });
+    try t.expect((try ApplyStore.metadata_hot_standby.Decoder.init(effect)).header.policies.managed_checkpoint);
+    try t.expect(try store.validateStandbyCheckpointPolicies(&txn, group, true));
+    const next_rows = try store.collectMetadataSnapshotRowsTxn(a, &txn, group, null, false);
+    try successor_archive.validateSnapshotRows(alloc, &txn, group, cluster, published.revision, next_rows);
+    try checkSnapshotEnrollmentRows(alloc, group, old_rows, next_rows);
+    try checkSnapshotEnrollmentRows(alloc, group, approved_rows, next_rows);
+    try t.expectError(error.InvalidMetadataSnapshot, checkSnapshotEnrollmentRows(alloc, group, next_rows, old_rows));
+    const altered = try a.dupe(docstore.OwnedKVPair, next_rows);
+    var history_count: usize = 0;
+    for (altered) |*row| {
+        if (successor_archive.isRecordKey(row.key)) {
+            history_count += 1;
+            try t.expect(metadataSnapshotKeyBelongsToGroup(group, row.key));
+        }
+        if (std.mem.eql(u8, row.key, plan.publication.key)) row.value = revoked;
+    }
+    try t.expect(history_count > 1);
+    try t.expectError(error.InvalidMetadataSnapshot, checkSnapshotEnrollmentRows(alloc, group, old_rows, altered));
+    @memcpy(altered, next_rows);
+    var diverted = try managed_birth.decode(a, plan.pending.next);
+    diverted.primary_policy[0] ^= 1;
+    for (altered) |*row| {
+        if (std.mem.eql(u8, row.key, pending_key)) row.value = try std.json.Stringify.valueAlloc(a, diverted, .{});
+    }
+    try t.expectError(error.InvalidMetadataSnapshot, checkSnapshotEnrollmentRows(alloc, group, old_rows, altered));
+    @memcpy(altered, next_rows);
+    for (altered) |*row| {
+        if (!successor_archive.isRecordKey(row.key)) continue;
+        row.value = try a.dupe(u8, row.value);
+        row.value[0] ^= 1;
+        break;
+    }
+    try t.expectError(error.InvalidMetadataSnapshot, checkSnapshotEnrollmentRows(alloc, group, next_rows, altered));
+    try journal.rollback();
+    try checkpoint_pending.validateSnapshot(alloc, &txn, bounds, approved_rows);
+    try t.expectEqualSlices(u8, plan.cohort.previous, try txn.get(plan.cohort.key));
+    try t.expectEqualSlices(u8, plan.publication.previous, try txn.get(plan.publication.key));
+    try t.expectEqualSlices(u8, departed.value, try txn.get(departed.key));
+    _ = try txn.get(departed_work);
+    try t.expectError(error.NotFound, txn.get(try (successor_archive.Address{ .data = data, .revision = 0, .part = 0 }).key(&buf, group)));
+
+    // Replay the same replacement through the command codec and the live
+    // report checks. Rebuild each step from transaction state, including
+    // after lost replies. A single absent approval must block publication.
+    // The archive rollback restored the staged approvals. Clear only the
+    // pending rows from the fixture to start the second run from scratch.
+    try finalize.applyRows(&txn);
+    var outcome: CommittedApplyOutcome = .{ .alloc = alloc, .collect_transition_deltas = false };
+    defer outcome.deinit();
+    store.active_outcome = &outcome;
+    defer store.active_outcome = null;
+    const ApplyChange = struct {
+        fn run(owner: *ApplyStore, scratch: std.mem.Allocator, writer: *docstore.DocStore.Txn, metadata_group: u64, input: checkpoint_change.Command) !checkpoint_change.Progress {
+            const raw = try std.json.Stringify.valueAlloc(scratch, input, .{});
+            const encoded = try encodeTransitionCommand(scratch, .{ .apply_managed_checkpoint_successor = raw });
+            const decoded = (try decodeTransitionCommand(scratch, encoded)) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualSlices(u8, raw, decoded.apply_managed_checkpoint_successor);
+            const preview = try owner.managedCheckpointChangeTxn(writer, metadata_group, raw, .preflight);
+            if (!preview.observed) try owner.applyTransitionCommandTxn(writer, metadata_group, decoded);
+            const observed = try owner.managedCheckpointChangeTxn(writer, metadata_group, raw, .observe);
+            try std.testing.expect(observed.observed);
+            try std.testing.expectEqual(preview.ref, observed.ref);
+            return observed;
+        }
+    };
+    try store.applyTransitionCommandTxn(&txn, group, .{ .register_node = .{ .node_id = newcomer.node_id } });
+    for (reports) |report| _ = try store.updateListingStoreTxn(&txn, group, report.store_id, report);
+    try ApplyStore.putCatalogRevisionTxn(&txn, group, current.authorized_revision);
+    const served = (try store.managedTablePointRouteTxn(a, &txn, group, lookup, "a")).?;
+    try t.expectEqual(floor.cohort, served.cohort_digest);
+    try t.expect(served.confirm_document_grant);
+    const opened = try ApplyChange.run(&store, a, &txn, group, start_command);
+    const ref = opened.ref;
+    try t.expectError(error.ReadUnavailable, store.managedTablePointRouteTxn(a, &txn, group, lookup, "a"));
+    var cached = lookup;
+    cached.require_serving = false;
+    cached.include_grant_authority = false;
+    try t.expectError(error.ReadUnavailable, store.managedTablePointRouteTxn(a, &txn, group, cached, "a"));
+
+    // A fresh signed control ticket remains usable to verify the original
+    // roster. It cannot resume an ordinary owner, including after JSON transit.
+    var local_request = try (managed_file.TicketRequest{
+        .identity = prior.replicas[0].identity,
+        .metadata_group = group,
+        .range_group = data,
+        .reporter = voters[0].reporter,
+    }).sign(roots[0], .bootstrap);
+    try local_request.countersign(.bootstrap, &pq[0]);
+    const control = try store.managedFileTicketTxn(a, &txn, group, local_request, .bootstrap);
+    const ticket = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, a, try std.json.Stringify.valueAlloc(a, control, .{}), .{});
+    try t.expectError(error.ReadUnavailable, ticket.requireOrdinary());
+    const enrolled = try ticket.verifiedCohort(a, local_request);
+    defer enrolled.deinit();
+    try t.expectEqualDeep(prior, enrolled.value);
+    try t.expectEqual(ref, (try ApplyChange.run(&store, a, &txn, group, start_command)).ref);
+    try ApplyStore.putCatalogRevisionTxn(&txn, group, current.catalog_revision);
+    for (installations) |*candidate| {
+        _ = try ApplyChange.run(&store, a, &txn, group, .{ .install = .{ .ref = ref, .candidate = candidate.* } });
+    }
+    _ = try ApplyChange.run(&store, a, &txn, group, .{ .collect = .{ .ref = ref, .ballot = .{ .decision = decision, .converted_manifest = converted } } });
+    const publish_command: checkpoint_change.Command = .{ .publish = .{ .ref = ref, .decision = decision } };
+    const watermark = try a.dupe(u8, try ApplyStore.keyForGroup(&buf, group));
+    try txn.put(watermark, &encodeMetadataCheckpoint(.{ .commit_index = published.revision - 1, .input_kind = .committed_entries, .input_bytes = 0 }));
+    for (voters, approvals) |voter, *proof| {
+        try t.expectError(error.IncompleteCheckpointActivation, ApplyChange.run(&store, a, &txn, group, publish_command));
+        try t.expectEqualSlices(u8, &try floor.encode(), try txn.get(floor_key));
+        _ = try ApplyChange.run(&store, a, &txn, group, .{ .approve = .{ .ref = ref, .node = voter.node, .proof = proof.*, .cut = decision.cut } });
+    }
+    // Applied batches can include later commands. The floor names the
+    // exact publish entry, independent of the final batch checkpoint.
+    try txn.put(watermark, &encodeMetadataCheckpoint(.{ .commit_index = published.revision + 1, .input_kind = .committed_entries, .input_bytes = 0 }));
+    store.active_resolver_apply_position = .{ .term = 3, .index = published.revision };
+    defer store.active_resolver_apply_position = .{};
+    const done = try ApplyChange.run(&store, a, &txn, group, publish_command);
+    try t.expectEqual(published, done.published.?);
+    try t.expectEqual(archived.checksum, done.checksum.?);
+    try t.expectEqual(done, try ApplyChange.run(&store, a, &txn, group, publish_command));
+    try t.expectEqualSlices(u8, plan.publication.next, try txn.get(plan.publication.key));
+    try t.expectEqualSlices(u8, plan.cohort.next, try txn.get(plan.cohort.key));
+    try t.expectError(error.NotFound, txn.get(departed.key));
+    try t.expectError(error.NotFound, txn.get(departed_work));
+    try t.expect(try checkpoint_change.readStart(a, &txn, group, data) == null);
+    const resumed = (try store.managedTablePointRouteTxn(a, &txn, group, lookup, "a")).?;
+    try t.expectEqual(published.cohort, resumed.cohort_digest);
+    try t.expectEqual(served.publication.grant_revision, resumed.publication.grant_revision);
+    const fresh = try store.managedFileTicketTxn(a, &txn, group, local_request, .bootstrap);
+    try fresh.requireOrdinary();
 }
 
 test "managed checkpoint proof floor survives standby replay and seed recovery" {
@@ -15646,6 +16346,7 @@ pub const TransitionCommand = union(enum) {
     reserve_managed_table: []const u8,
     apply_managed_replica_cohort: []const u8,
     apply_managed_checkpoint_policy: []const u8,
+    apply_managed_checkpoint_successor: []const u8,
     seal_managed_table: managed_birth.Ready,
     publish_managed_table: managed_birth.Publish,
     advance_managed_table_grants: managed_birth.GrantRevisionUpdate,
@@ -15833,7 +16534,7 @@ pub const TransitionCommand = union(enum) {
             .mutate_lake_index_lifecycle => |*command| command.mutation.deinitOwned(alloc),
             .apply_changefeed_control, .apply_pg_publication, .apply_source_control, .apply_restore_staging, .reserve_sql_catalog_restore, .accept_sql_catalog_progress, .update_sql_selinux_authority, .apply_relation_reconciliation => |bytes| alloc.free(bytes),
             .upsert_schema_progress_batch => |records| alloc.free(records),
-            .apply_transaction_sessions, .apply_sql_relation_boot, .apply_sql_completion_reference, .apply_table_retirement, .apply_scope_retirement, .apply_sql_graph_preparation, .apply_sql_lock_scope, .apply_sql_prepared_transaction, .apply_resolver_authority, .apply_sql_sequence_counter, .complete_relational_index_source, .accept_relational_index_delivery, .ack_relational_index_publication, .begin_relational_index_publication, .publish_secret_collection, .activate_topology_protocol, .apply_system_catalog, .apply_sql_settings, .apply_sql_policies, .apply_sql_policy_publication, .apply_fk_generation_publication, .apply_fk_initial_create, .apply_store_root_enrollment, .apply_managed_table_file, .admit_native_primary, .confirm_native_primary_mount, .confirm_native_restore_range, .confirm_native_primary_fenced_range, .confirm_native_primary_drained_store, .confirm_native_canceled_restore_drained_voter, .reserve_native_primary_table, .reserve_managed_table, .apply_managed_replica_cohort, .apply_managed_checkpoint_policy, .ack_initial_fk_retirement, .apply_store_report_update, .apply_store_report_baseline, .apply_initial_placements, .apply_native_return_cutover, .publish_quepaxa_split => |bytes| alloc.free(bytes),
+            .apply_transaction_sessions, .apply_sql_relation_boot, .apply_sql_completion_reference, .apply_table_retirement, .apply_scope_retirement, .apply_sql_graph_preparation, .apply_sql_lock_scope, .apply_sql_prepared_transaction, .apply_resolver_authority, .apply_sql_sequence_counter, .complete_relational_index_source, .accept_relational_index_delivery, .ack_relational_index_publication, .begin_relational_index_publication, .publish_secret_collection, .activate_topology_protocol, .apply_system_catalog, .apply_sql_settings, .apply_sql_policies, .apply_sql_policy_publication, .apply_fk_generation_publication, .apply_fk_initial_create, .apply_store_root_enrollment, .apply_managed_table_file, .admit_native_primary, .confirm_native_primary_mount, .confirm_native_restore_range, .confirm_native_primary_fenced_range, .confirm_native_primary_drained_store, .confirm_native_canceled_restore_drained_voter, .reserve_native_primary_table, .reserve_managed_table, .apply_managed_replica_cohort, .apply_managed_checkpoint_policy, .apply_managed_checkpoint_successor, .ack_initial_fk_retirement, .apply_store_report_update, .apply_store_report_baseline, .apply_initial_placements, .apply_native_return_cutover, .publish_quepaxa_split => |bytes| alloc.free(bytes),
             .upsert_node, .register_node => |*record| {
                 metadata_table_manager.freeNode(alloc, record.*);
             },
@@ -16035,6 +16736,7 @@ pub fn validateTransitionCommandDataGroupIds(command: TransitionCommand) !void {
         .reserve_native_primary_table => |bytes| if (bytes.len == 0 or bytes.len > native_birth.max_command_bytes) return error.CatalogCommandTooLarge,
         .reserve_managed_table => |bytes| if (bytes.len == 0 or bytes.len > managed_birth.max_command_bytes) return error.CatalogCommandTooLarge,
         .apply_managed_replica_cohort => |bytes| if (bytes.len == 0 or bytes.len > managed_cohort.max_bytes) return error.CatalogCommandTooLarge,
+        .apply_managed_checkpoint_successor => |bytes| if (bytes.len == 0 or bytes.len > checkpoint_change.max_command_bytes) return error.CatalogCommandTooLarge,
         .apply_managed_checkpoint_policy => |bytes| if (bytes.len == 0 or bytes.len > checkpoint_rollout.max_command_bytes) return error.CatalogCommandTooLarge,
         .publish_managed_table => |publish| try publish.validate(),
         .seal_managed_table => |ready| try ready.validate(),
@@ -16250,12 +16952,14 @@ pub fn validateTransitionCommandDataGroupIds(command: TransitionCommand) !void {
             try validateOnlineMergeAuthority(update.lease, update.work);
             try update.expected.validate();
             try update.next.validate();
+            if (update.next.guardsVectors() and update.work == null) return error.InvalidOnlineMergeState;
             if (!@import("../online_merge.zig").updateAllowed(update.expected, update.next) or
                 update.publish_cutover != (update.expected.phase == .cutover and update.next.phase == .release) or update.publish_cutover != (update.cutover_bounds != null)) return error.InvalidOnlineMergeState;
         },
         .admit_online_merge => |admission| {
             try validateOnlineMergeAuthority(admission.lease, admission.work);
             try admission.next.validate();
+            if (admission.next.guardsVectors() and admission.work == null) return error.InvalidOnlineMergeState;
             if (admission.next.phase != .admit or admission.next.revision != 1 or admission.next.certificate != null or
                 admission.next.acknowledged != 0 or admission.next.final_applied_index != 0) return error.InvalidOnlineMergeState;
         },
@@ -22342,7 +23046,19 @@ pub const ApplyStore = struct {
                 };
             }
             if (managed_file.isWorkKey(row.key) or managed_birth.EnrollmentWork.isKey(row.key)) return error.InvalidMetadataHAEffect;
-            if (std.mem.startsWith(u8, row.key, floor_prefix) or std.mem.startsWith(u8, row.key, rollout_prefix)) {
+            if (checkpoint_change.recordGroup(row.key) catch return error.InvalidMetadataHAEffect) |pending_group| {
+                if (pending_group != descriptor.group_id or !decoder.header.policies.managed_checkpoint) return error.InvalidMetadataHAEffect;
+                if (row.value) |raw| if (raw.len == 0 or raw.len > checkpoint_change.max_command_bytes)
+                    return error.InvalidMetadataHAEffect;
+                if (!relation_journal.attached) try relation_journal.attach();
+                seen_policies.managed_checkpoint = true;
+            } else if (successor_archive.recordGroup(row.key) catch return error.InvalidMetadataHAEffect) |owner| {
+                if (owner != descriptor.group_id or !decoder.header.policies.managed_checkpoint or row.value == null or
+                    row.value.?.len == 0 or row.value.?.len > successor_archive.max_value_bytes or
+                    try stagingGet(&txn, row.key) != null) return error.InvalidMetadataHAEffect;
+                if (!relation_journal.attached) try relation_journal.attach();
+                seen_policies.managed_checkpoint = true;
+            } else if (std.mem.startsWith(u8, row.key, floor_prefix) or std.mem.startsWith(u8, row.key, rollout_prefix)) {
                 if (!decoder.header.policies.managed_checkpoint or !checkpoint_rollout.isRecordKey(row.key))
                     return error.InvalidMetadataHAEffect;
                 if (std.mem.startsWith(u8, row.key, floor_prefix)) {
@@ -22350,7 +23066,11 @@ pub const ApplyStore = struct {
                     // commit index, independent of the standby stream sequence.
                     const marker = row.value orelse return error.InvalidMetadataHAEffect;
                     if (try stagingGet(&txn, row.key)) |old| {
-                        if (!std.mem.eql(u8, marker, old)) return error.InvalidMetadataHAEffect;
+                        if (!std.mem.eql(u8, marker, old)) {
+                            // A changed floor must be justified by the entire
+                            // successor publication before this txn commits.
+                            if (!relation_journal.attached) try relation_journal.attach();
+                        }
                     }
                     const version = try requireTopologyActivationWithAllocatorTxn(self.alloc, &txn, descriptor.group_id, topology_protocol.managed_checkpoint_pq_version);
                     checkpoint_policy.validateSnapshotRow(descriptor.group_id, floor_prefix, version.incarnation, row.key, marker, &txn) catch |err| switch (err) {
@@ -22532,7 +23252,10 @@ pub const ApplyStore = struct {
         }
         if (relation_journal.attached) {
             try verifyRelationSourceDeltaTxn(self.alloc, &txn, descriptor.group_id, &relation_journal);
-            try verifyManagedRangeReplayTxn(self.alloc, &txn, descriptor.group_id, &relation_journal);
+            verifyManagedRangeReplayTxn(self.alloc, &txn, descriptor.group_id, &relation_journal) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => return err,
+                else => return if (seen_policies.managed_checkpoint) error.InvalidMetadataHAEffect else err,
+            };
             try relation_journal.accept();
         }
         var sequence_bytes: [8]u8 = undefined;
@@ -22629,6 +23352,15 @@ pub const ApplyStore = struct {
         return has_pin;
     }
 
+    fn pendingCheckpointBounds(reader: anytype, group: u64, cluster: [32]u8, snapshot_index: u64) !checkpoint_pending.Bounds {
+        var buf: [160]u8 = undefined;
+        const raw = try reader.get(try catalogRevisionKeyForGroup(&buf, group));
+        if (raw.len != 8) return error.InvalidCatalogRecord;
+        const revision = std.mem.readInt(u64, raw[0..8], .little);
+        if (revision > snapshot_index) return error.InvalidCatalogRecord;
+        return .{ .group = group, .cluster = cluster, .revision = revision, .snapshot_index = snapshot_index };
+    }
+
     fn validateStandbyCheckpointPolicies(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, include_floors: bool) !bool {
         var buf: [96]u8 = undefined;
         var cursor = try txn.openCursor();
@@ -22645,6 +23377,27 @@ pub const ApplyStore = struct {
                     try checkpoint_policy.validateSnapshotRow(group, prefix, activation.?.incarnation, row.key, row.value, txn);
                 } else {
                     try checkpoint_rollout.validateSnapshotRow(self.alloc, group, activation.?.incarnation, row.key, row.value, txn);
+                }
+            }
+        }
+        if (include_floors) {
+            const records = try successor_archive.prefix(&buf, group);
+            if (try cursor.seekAtOrAfter(records)) |row| {
+                if (std.mem.startsWith(u8, row.key, records)) {
+                    const current = activation orelse return error.InvalidMetadataHACheckpoint;
+                    if (current.version < topology_protocol.managed_checkpoint_successor_version)
+                        return error.InvalidMetadataHACheckpoint;
+                    try successor_admission.verifyCheckpoint(self.alloc, txn, &cursor, group, current.incarnation);
+                }
+            }
+            const pending_prefix = try checkpoint_change.prefix(&buf, group);
+            if (try cursor.seekAtOrAfter(pending_prefix)) |row| {
+                if (std.mem.startsWith(u8, row.key, pending_prefix)) {
+                    const current = activation orelse return error.InvalidMetadataHACheckpoint;
+                    if (current.version < topology_protocol.managed_checkpoint_successor_version)
+                        return error.InvalidMetadataHACheckpoint;
+                    const bounds = try pendingCheckpointBounds(txn, group, current.incarnation, std.math.maxInt(u64));
+                    try checkpoint_pending.verifyCheckpoint(self.alloc, txn, &cursor, bounds);
                 }
             }
         }
@@ -22800,6 +23553,14 @@ pub const ApplyStore = struct {
                 if (!policies.native_restore and store_root_enrollment.nativeRestorePqRequiredParent(group_ids.main_metadata_group_id, key) != null)
                     return error.InvalidMetadataHACheckpoint;
                 if (!policies.managed_checkpoint and checkpoint_rollout.isRecordKey(key)) return error.InvalidMetadataHACheckpoint;
+                if (checkpoint_change.recordGroup(key) catch return error.InvalidMetadataHACheckpoint) |group| {
+                    if (!policies.managed_checkpoint or group != group_ids.main_metadata_group_id)
+                        return error.InvalidMetadataHACheckpoint;
+                }
+                if (successor_archive.recordGroup(key) catch return error.InvalidMetadataHACheckpoint) |group| {
+                    if (!policies.managed_checkpoint or group != group_ids.main_metadata_group_id)
+                        return error.InvalidMetadataHACheckpoint;
+                }
                 try policies.observeFloor(&seen_floors, group_ids.main_metadata_group_id, .{ .key = key, .value = row.value }, error.InvalidMetadataHACheckpoint);
                 if (std.mem.eql(u8, key, metadata_hot_standby.outbox_key)) return error.MetadataHAOutboxPending;
                 if (previous) |before| if (!std.mem.lessThan(u8, before, key)) return error.InvalidMetadataHACheckpoint;
@@ -26933,6 +27694,13 @@ pub const ApplyStore = struct {
                 return std.json.Stringify.valueAlloc(alloc, plan, .{});
             },
             .managed_checkpoint_authority => |request| return self.managedCheckpointAuthorityJson(alloc, group_id, request),
+            .preflight_checkpoint_change, .checkpoint_change_status => |bytes| {
+                var txn = try self.store.beginReadTxn();
+                defer txn.abort();
+                const mode: CheckpointRolloutMode = if (control == .preflight_checkpoint_change) .preflight else .observe;
+                const result = try self.managedCheckpointChangeTxn(&txn, group_id, bytes, mode);
+                return std.json.Stringify.valueAlloc(alloc, result.bindObserved(bytes), .{});
+            },
             .preflight_checkpoint_policy, .checkpoint_policy_status => |command| {
                 var txn = try self.store.beginWriteTxn();
                 defer txn.abort();
@@ -28973,9 +29741,18 @@ pub const ApplyStore = struct {
         digest: [32]u8,
     };
 
+    /// The start and successor publication are committed in separate
+    /// transactions. Only publication removes the start. Check its presence
+    /// in the same read view as the route or bootstrap, even for an admin
+    /// lookup, without parsing a potentially large sealed transfer on reads.
+    fn managedReplacementPending(txn: *docstore.DocStore.Txn, group: u64, data: u64) !bool {
+        return try (checkpoint_change.Address{ .data = data, .part = .start }).read(txn, group) != null;
+    }
+
     fn managedRouteShardTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, cut: ManagedRouteCut, ordinal: u32) !ManagedRouteShard {
         var key: [256]u8 = undefined;
         const data_group = try managedRangeGroup(cut.pending, cut.table, ordinal);
+        if (try managedReplacementPending(txn, group, data_group)) return error.ReadUnavailable;
         const witness = (try stagingGet(txn, try managed_birth.rangeKey(&key, group, data_group))) orelse return error.InvalidCatalogRecord;
         const selected = try managed_birth.RangeReservation.decode(witness);
         if (selected.table_id != cut.table.table_id or selected.shard != ordinal) return error.InvalidCatalogRecord;
@@ -29142,6 +29919,144 @@ pub const ApplyStore = struct {
         try relation_reconciliation.advanceTrackedSource(txn, group);
     }
 
+    const successor_files = @import("../managed_successor_files.zig");
+    const checkpoint_successor = @import("../managed_checkpoint_successor.zig");
+
+    /// Owned by the caller's operation arena. Publish all three rows, the
+    /// preflighted file rows and the history in one transaction or none.
+    pub const ManagedSuccessorPublication = struct {
+        pub const Row = struct {
+            key: []const u8,
+            previous: []const u8,
+            next: []const u8,
+        };
+
+        pending: Row,
+        publication: Row,
+        cohort: Row,
+        previous: managed_birth.Publication,
+        next: managed_birth.Publication,
+
+        fn reseal(previous: managed_birth.Publication, before: managed_birth.Ready, after: managed_birth.Ready) !managed_birth.Publication {
+            if (!before.publication().sameInstallation(previous)) return error.InvalidCatalogRecord;
+            var next = previous;
+            next.installation = after.installation;
+            if (!after.publication().sameInstallation(next) or std.meta.eql(previous.installation, next.installation))
+                return error.CheckpointActivationChanged;
+            // Ready.publication() defaults to revision one. A physical
+            // replacement must preserve the persisted authorization cut.
+            return next;
+        }
+    };
+
+    fn ManagedSuccessorOverlay(comptime Reader: type) type {
+        return struct {
+            base: Reader,
+            cohort: ManagedSuccessorPublication.Row,
+            slots: []const successor_files.Slot,
+            seen: bool = false,
+
+            pub fn get(self: *@This(), key: []const u8) ![]const u8 {
+                if (std.mem.eql(u8, key, self.cohort.key)) {
+                    self.seen = true;
+                    return self.cohort.next;
+                }
+                for (self.slots) |*slot| {
+                    if (std.mem.eql(u8, key, slot.next.key)) return slot.next.value;
+                    if (std.mem.eql(u8, key, slot.previous.key)) return error.NotFound;
+                }
+                return try self.base.get(key);
+            }
+        };
+    }
+
+    /// Invoke with the exact preflight result and reader from the same cut.
+    /// Prior receipts can belong to a departed voter. Check the committed
+    /// installation against retained registrations, then use live reports
+    /// for the proposed installation on admission. Replay passes null and
+    /// the journal's beforeReader, never mutable current placement reports.
+    pub fn planManagedSuccessorPublication(
+        a: std.mem.Allocator,
+        reader: anytype,
+        decision: checkpoint_successor.Decision,
+        current: checkpoint_successor.Current,
+        files: successor_files.Plan,
+        live: ?ManagedLiveEnrollment,
+    ) !ManagedSuccessorPublication {
+        const range = current.previous.scope.range;
+        const group = range.metadata_group_id;
+        const table_id = range.namespace.table_id;
+        var buf: [256]u8 = undefined;
+        const pending_key = try a.dupe(u8, try managed_birth.keyForTable(&buf, group, table_id));
+        const pending_raw = (try relationOptional(reader, pending_key)) orelse return error.InvalidCatalogRecord;
+        var pending = try managed_birth.decode(a, pending_raw);
+        if (pending.group != group or !pending.reserve_ranges or pending.definition.policy.table_id != table_id or
+            !std.meta.eql(pending.cluster, range.metadata_incarnation) or pending.serving_installation == null)
+            return error.InvalidCatalogRecord;
+        const pending_before = try a.dupe(u8, pending_raw);
+        const table = try pending.placementTable();
+        const seal_key = try a.dupe(u8, try managed_birth.Publication.key(&buf, group, table_id));
+        const seal_raw = (try relationOptional(reader, seal_key)) orelse return error.InvalidCatalogRecord;
+        const previous = try decodeManagedTableSeal(a, pending, seal_raw);
+        const seal_before = try a.dupe(u8, seal_raw);
+        const before = (try verifyManagedEnrollment(a, reader, pending, table, null)) orelse return error.InvalidCatalogRecord;
+
+        const roster_key = try a.dupe(u8, try managed_cohort.key(&buf, group, range.group_id));
+        const roster_raw = (try relationOptional(reader, roster_key)) orelse return error.InvalidCatalogRecord;
+        if (roster_raw.len == 0 or roster_raw.len > managed_cohort.max_bytes or
+            !std.meta.eql(managed_cohort.durableDigest(roster_raw), current.predecessor.cohort)) return error.CheckpointActivationChanged;
+        const roster_before = try a.dupe(u8, roster_raw);
+        const roster_after = try std.json.Stringify.valueAlloc(a, current.successor, .{});
+        if (roster_after.len > managed_cohort.max_bytes or !std.meta.eql(managed_cohort.durableDigest(roster_after), decision.cut.cohort))
+            return error.CheckpointActivationChanged;
+
+        // Never let a staged file key override a sibling range, registration,
+        // or reservation when replaying the table-wide installation hash.
+        if (files.slots.len != current.previous.replicas.len or files.slots.len != current.successor.replicas.len or
+            files.slots.len != files.recipients.len or files.replacement_slot == 0 or files.replacement_slot > files.slots.len)
+            return error.CheckpointActivationChanged;
+        const target = try checkpoint_successor.Target.init(decision.target.converted, current.voters, files.recipients);
+        if (!std.meta.eql(target, decision.target)) return error.CheckpointActivationChanged;
+        for (files.slots, files.recipients, 0..) |*slot, *recipient, i| {
+            const old_id = current.previous.replicas[i].identity.store_id;
+            const new_id = current.successor.replicas[i].identity.store_id;
+            if ((old_id != new_id) != (files.replacement_slot == i + 1) or
+                !std.mem.eql(u8, slot.previous.key, try managed_file.keyFor(&buf, group, table_id, range.group_id, old_id)) or
+                !std.mem.eql(u8, slot.next.key, try managed_file.keyFor(&buf, group, table_id, range.group_id, new_id)))
+                return error.CheckpointActivationChanged;
+            const raw = (try relationOptional(reader, slot.previous.key)) orelse return error.InvalidCatalogRecord;
+            if (!std.mem.eql(u8, raw, slot.previous.value)) return error.CheckpointActivationChanged;
+            if (old_id != new_id and try relationOptional(reader, slot.next.key) != null) return error.CheckpointActivationChanged;
+            const entry = try managed_file.validateStored(a, group, slot.next.key, slot.next.value);
+            const installed = if (entry.installed) |*ack| ack else return error.InvalidCatalogRecord;
+            if (entry.rotation != null or entry.previous_selection != null or
+                !std.meta.eql(installed.file.file_id, recipient.file_id) or
+                !std.meta.eql(installed.file.installedDigest(), recipient.installed_digest) or
+                installed.root.root_generation != recipient.root_generation or installed.root.reporter_incarnation != current.voters[i].reporter)
+                return error.CheckpointActivationChanged;
+        }
+        var overlay: ManagedSuccessorOverlay(@TypeOf(reader)) = .{
+            .base = reader,
+            .cohort = .{ .key = roster_key, .previous = roster_before, .next = roster_after },
+            .slots = files.slots,
+        };
+        const after = (try verifyManagedEnrollment(a, &overlay, pending, table, live)) orelse return error.CatalogPublicationProofPending;
+        if (!overlay.seen) return error.CheckpointActivationChanged;
+        const next = try ManagedSuccessorPublication.reseal(previous, before, after);
+        pending.serving_installation = next.installation;
+        const promoted = try std.json.Stringify.valueAlloc(a, pending, .{});
+        if (promoted.len > managed_birth.max_command_bytes) return error.CatalogCommandTooLarge;
+        const sealed = try std.json.Stringify.valueAlloc(a, next, .{});
+        if (sealed.len > managed_birth.Ready.max_bytes) return error.CatalogCommandTooLarge;
+        return .{
+            .cohort = overlay.cohort,
+            .pending = .{ .key = pending_key, .previous = pending_before, .next = promoted },
+            .publication = .{ .key = seal_key, .previous = seal_before, .next = sealed },
+            .previous = previous,
+            .next = next,
+        };
+    }
+
     fn managedTableSealRecord(a: std.mem.Allocator, reader: anytype, pending: managed_birth.Pending) !?managed_birth.Publication {
         var key: [128]u8 = undefined;
         const policy = pending.definition.policy;
@@ -29149,6 +30064,11 @@ pub const ApplyStore = struct {
             if (pending.serving_installation != null) return error.InvalidCatalogRecord;
             return null;
         };
+        return try decodeManagedTableSeal(a, pending, raw);
+    }
+
+    fn decodeManagedTableSeal(a: std.mem.Allocator, pending: managed_birth.Pending, raw: []const u8) !managed_birth.Publication {
+        const policy = pending.definition.policy;
         const seal = try managed_birth.Publication.decode(a, raw);
         if (seal.table_id != policy.table_id or seal.catalog_epoch != policy.catalog_epoch or
             !std.mem.eql(u8, &seal.policy_id, &policy.id)) return error.InvalidCatalogRecord;
@@ -29403,6 +30323,20 @@ pub const ApplyStore = struct {
     }
 
     fn verifyManagedRangeReplayTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, journal: *command_journal.Journal) !void {
+        var replacement = try successor_admission.replay(ApplyStore, a, txn, group, journal);
+        defer if (replacement) |*admitted| admitted.deinit(a);
+        if (replacement) |*admitted| {
+            const version = try requireTopologyActivationWithAllocatorTxn(a, txn, group, topology_protocol.managed_checkpoint_successor_version);
+            const scope = admitted.verified.archive.anchors.published.scope;
+            if (!std.meta.eql(version.incarnation, scope.metadata_incarnation)) return error.InvalidCatalogRecord;
+            try successor_admission.requireOwner(a, txn, group, version.incarnation, scope.data_group);
+            const bounds = try pendingCheckpointBounds(txn, group, version.incarnation, std.math.maxInt(u64));
+            try checkpoint_pending.replay(a, txn, journal, bounds, &admitted.verified);
+        } else if (try checkpoint_pending.touched(journal, group)) {
+            const version = try requireTopologyActivationWithAllocatorTxn(a, txn, group, topology_protocol.managed_checkpoint_successor_version);
+            const bounds = try pendingCheckpointBounds(txn, group, version.incarnation, std.math.maxInt(u64));
+            try checkpoint_pending.replay(a, txn, journal, bounds, null);
+        }
         var expected_ranges: usize = 0;
         var received_ranges: usize = 0;
         var buf: [128]u8 = undefined;
@@ -29429,6 +30363,9 @@ pub const ApplyStore = struct {
             const cohort = std.mem.startsWith(u8, key, cohort_prefix);
             const file = std.mem.startsWith(u8, key, file_prefix);
             if (data_group == null and table == null and publication == null and !cohort and !file) continue;
+            // replay() has compared every managed key in this single-
+            // transition effect to its exact prior and expected next bytes.
+            if (replacement != null) continue;
             const after = (try stagingGet(txn, key)) orelse return error.InvalidCatalogRecord;
             if (file) {
                 const summary = try verifyManagedFileRecord(a, txn, group, key, after);
@@ -29439,6 +30376,12 @@ pub const ApplyStore = struct {
                         (prior.hasHybridInstallation() and !summary.entry.hasHybridInstallation()))
                         return error.InvalidCatalogRecord;
                     try summary.entry.requireRotationTransition(prior);
+                    if (prior.plan.cohort_digest != null and !std.meta.eql(prior.rotation, summary.entry.rotation)) {
+                        // Live authorization freezes rotation while a sealed
+                        // predecessor feeds a replacement. Replay must too.
+                        const start: checkpoint_change.Address = .{ .data = prior.plan.group.group_id, .part = .start };
+                        if (try start.read(txn, group) != null) return error.InvalidCatalogRecord;
+                    }
                 } else if (summary.entry.rotation != null) return error.InvalidCatalogRecord;
                 if (summary.entry.plan.cohort_digest != null) try work.append(a, summary.entry);
                 continue;
@@ -29505,6 +30448,7 @@ pub const ApplyStore = struct {
         // Every requested range was point-verified above. Equal counts
         // exclude extra claims without decoding each table once per shard.
         if (expected_ranges != received_ranges) return error.InvalidCatalogRecord;
+        if (replacement) |*admitted| try admitted.rebuild(a, txn);
         for (work.items) |entry| try managed_file.indexWork(txn, entry);
         for (enrollments.items) |entry| try managed_birth.EnrollmentWork.setIndexed(txn, group, entry.table_id, entry.outstanding);
     }
@@ -31783,8 +32727,12 @@ pub const ApplyStore = struct {
                     .pq_key_id = enrolled.key_id,
                 }, &enrolled.public_key);
             }
-            if (command == .authorize_rotation and activated.version >= topology_protocol.managed_file_live_rotation_version)
+            if (command == .authorize_rotation and activated.version >= topology_protocol.managed_file_live_rotation_version) {
                 try requireManagedRotationSlot(a, txn, plan, cohort_bytes, command.authorize_rotation.rotation.live);
+                if (activated.version >= topology_protocol.managed_checkpoint_successor_version and
+                    try managedReplacementPending(txn, group_id, range_group))
+                    return error.StoreRootEnrollmentChanged;
+            }
             if (command == .authorize_rotation or command == .commit_rotation or command == .confirm_rotation_selection or
                 command == .request_rotation_cancel_recovery or command == .confirm_rotation_cancel_recovery)
             {
@@ -31916,6 +32864,9 @@ pub const ApplyStore = struct {
             items[count] = try managed_file.readWork(start, entry.key, entry.value);
             count += 1;
         }
+        if (activation.version >= topology_protocol.managed_checkpoint_successor_version) {
+            for (items[0..count]) |*item| item.replacement_pending = try managedReplacementPending(&txn, group, item.range_group);
+        }
         return std.json.Stringify.valueAlloc(alloc, managed_file.WorkPage{ .items = items[0..count], .next_after = next_after }, .{});
     }
 
@@ -32025,6 +32976,7 @@ pub const ApplyStore = struct {
         const verifier = &pinned;
         try request.verifyPq(purpose, verifier);
         const installation_pq_key_id = StoreRootSigning.pqKeyId(verifier);
+        const replacement_pending = purpose == .bootstrap and try managedReplacementPending(txn, group, request.range_group);
         const authority = (try self.managedRangeAuthorityTxn(a, txn, group, request.range_group)) orelse return error.StoreRootEnrollmentChanged;
         var key: [256]u8 = undefined;
         const address = try managed_file.keyFor(&key, group, authority.range.table_id, request.range_group, request.identity.store_id);
@@ -32080,6 +33032,7 @@ pub const ApplyStore = struct {
         return .{
             .file = .{ .authority = authority, .entry = ticket_entry, .reporter = request.reporter, .rotation_pq_key_id = rotation_pq_key_id, .installation_pq_key_id = installation_pq_key_id },
             .cohort_json = cohort_bytes,
+            .replacement_pending = replacement_pending,
         };
     }
 
@@ -32142,13 +33095,14 @@ pub const ApplyStore = struct {
 
     /// Resolve the reporter and verifier in the same transaction as the
     /// approvals. A reboot can change the reporter without a new cohort.
-    fn checkpointVotersTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, role: []const u8, replicas: []const managed_cohort.Replica, approving_node: ?u64) !struct {
+    fn checkpointVotersTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, role: []const u8, replicas: []const managed_cohort.Replica, approving_node: ?u64, retained_keys: ?[]StoreRootSigning.PqPublicKey) !struct {
         voters: []const checkpoint_activation.Voter,
         approving_key: ?*const StoreRootSigning.PqPublicKey,
     } {
         const voters = try a.alloc(checkpoint_activation.Voter, replicas.len);
         var approving_key: ?*const StoreRootSigning.PqPublicKey = null;
-        for (replicas, voters) |member, *voter| {
+        if (retained_keys) |keys| if (keys.len != replicas.len) return error.InvalidCheckpointVerifier;
+        for (replicas, voters, 0..) |member, *voter, i| {
             const identity = member.identity;
             const store = try self.requireManagedFileStoreTxn(txn, group, identity);
             defer metadata_table_manager.freeStore(self.alloc, store);
@@ -32163,6 +33117,7 @@ pub const ApplyStore = struct {
                 .classical_key = identity.public_key,
                 .pq_key_id = enrolled.pq_key_id.?,
             };
+            if (retained_keys) |keys| keys[i] = public.*;
             if (approving_node == identity.node_id) {
                 // The transaction may recycle its read buffer for the next
                 // voter or catalog lookup. Retain only the approving key.
@@ -32172,6 +33127,190 @@ pub const ApplyStore = struct {
             }
         }
         return .{ .voters = voters, .approving_key = approving_key };
+    }
+
+    /// Reads always come from the pinned transaction. Archive pages cannot
+    /// serve as their own trust anchors. Defer every write until the entire
+    /// publication, including the table and sibling ranges, passes preflight.
+    const CheckpointChangePlan = struct {
+        plan: checkpoint_change.Plan,
+        publication: ?struct {
+            files: successor_files.Plan,
+            table: ManagedSuccessorPublication,
+            floor_key: []const u8,
+        } = null,
+
+        const ArchiveWriter = struct {
+            a: std.mem.Allocator,
+            txn: *docstore.DocStore.Txn,
+            plan: *checkpoint_change.Plan,
+
+            pub fn get(self: *@This(), key: []const u8) ![]const u8 {
+                return self.txn.get(key);
+            }
+
+            pub fn put(self: *@This(), key: []const u8, value: []const u8) !void {
+                if (!successor_archive.isRecordKey(key) or value.len > successor_archive.max_value_bytes)
+                    return error.InvalidCatalogRecord;
+                try self.plan.changes.append(self.a, .{
+                    .key = try self.a.dupe(u8, key),
+                    .value = try self.a.dupe(u8, value),
+                });
+            }
+        };
+
+        fn commit(self: *const CheckpointChangePlan, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64) !void {
+            try self.plan.applyRows(txn);
+            const publication = self.publication orelse return;
+            const selection = self.plan.publication.?;
+            for (publication.files.slots) |slot| {
+                if (!std.mem.eql(u8, slot.previous.key, slot.next.key)) try txn.delete(slot.previous.key);
+                try txn.put(slot.next.key, slot.next.value);
+            }
+            const table = publication.table;
+            inline for (.{ table.pending, table.publication, table.cohort }) |row| try txn.put(row.key, row.next);
+            try txn.put(publication.floor_key, &try selection.published.encode());
+            try successor_admission.Replay.rebuildFiles(a, txn, selection.current.previous, publication.files);
+            try managed_birth.EnrollmentWork.index(txn, try managed_birth.decode(a, table.pending.next));
+            try relation_reconciliation.advanceTrackedSource(txn, group);
+        }
+    };
+
+    /// Reports are a liveness fence. Authentication still requires signatures
+    /// from all cold-opened recipients at the exact cohort and leader cut.
+    fn requireCheckpointChangeLeaderTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, next: managed_cohort.Cohort, decision: checkpoint_successor.Decision) !void {
+        const nodes = try next.voterIds(a);
+        const roster = metadata_table_manager.voterSetFingerprint(nodes, null);
+        const cut = decision.cut;
+        var leader: checkpoint_rollout.LeaderObservation = .{};
+        for (next.replicas) |member| {
+            const id = member.identity;
+            const address = try ReportAddress.active(a, txn, group, id.store_id);
+            const report = (try readStoreGroupReportTxn(a, txn, group, address, cut.data_group, false)) orelse return error.ReadUnavailable;
+            if (report.group_statuses.len != 1) return error.InvalidCatalogRecord;
+            const status = report.group_statuses[0];
+            if (!status.local_voter or !status.voter_set_known or status.voter_count != nodes.len or
+                !std.meta.eql(roster, status.voter_set_fingerprint) or status.joint_consensus or status.transition_pending or
+                status.raft_applied_index < decision.target.converted.cut.index or status.raft_term != cut.leader_term)
+                return error.ReadUnavailable;
+            leader.observe(status.raft_term, if (status.local_leader) id.node_id else null);
+        }
+        if (try leader.requireLeader() != cut.leader) return error.CheckpointActivationChanged;
+    }
+
+    fn requireCheckpointInstallationTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, pending: managed_birth.Pending, previous: managed_cohort.Cohort, candidate: *const successor_files.Installation) !void {
+        const slot = candidate.placement.replica_id;
+        if (slot == 0 or slot > previous.replicas.len) return error.InvalidCheckpointActivation;
+        const old = previous.replicas[@intCast(slot - 1)].identity;
+        const range = previous.scope.range;
+        var buf: [192]u8 = undefined;
+        const key = try managed_file.keyFor(&buf, group, range.namespace.table_id, range.group_id, old.store_id);
+        const earlier = try managed_file.validateStored(a, group, key, try txn.get(key));
+        // A membership change cannot undo a rotation. For an unrotated slot
+        // the initial pins are still authoritative.
+        const expected = if (earlier.committedRotation()) |rotation| rotation.wrapping_sha256 else if (pending.definition.policy.initial_wrapping_keys) |pins|
+            try @import("antfly_local_sources").common_config.primary_key_policy.managedReplicaWrappingDigest(pins.file, pins.field)
+        else
+            null;
+        if (expected) |digest| if (!std.meta.eql(digest, candidate.wrapping_sha256)) return error.StoreRootEnrollmentChanged;
+        if (!try self.verifyManagedLiveFile(a, txn, group, pending, .{
+            .plan = candidate.offer.plan,
+            .installed = candidate.installed,
+        })) return error.StoreRootEnrollmentChanged;
+    }
+
+    fn prepareCheckpointChangeTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, bytes: []const u8, mode: CheckpointRolloutMode) !CheckpointChangePlan {
+        const version = try self.requireTopologyActivationTxn(txn, group, topology_protocol.managed_checkpoint_successor_version);
+        const command = try checkpoint_change.decode(a, bytes);
+        const data = command.dataGroup();
+        const authority = (try self.managedRangeAuthorityTxn(a, txn, group, data)) orelse return error.CheckpointActivationChanged;
+        var buf: [256]u8 = undefined;
+        // Provisioning tickets deliberately omit serving_installation.
+        // Read its actual value from the same pinned enrollment.
+        const pending = try managed_birth.decode(a, try txn.get(try authority.pending.key(&buf)));
+        if (pending.serving_installation == null or !pending.reserve_ranges) return error.CheckpointActivationChanged;
+        const raw = (try stagingGet(txn, try managed_cohort.key(&buf, group, data))) orelse return error.CheckpointActivationChanged;
+        const retained = try retainedManagedCohort(a, txn, group, authority, raw);
+        const scope: checkpoint_policy.Scope = .{ .metadata_incarnation = authority.binding().metadata_incarnation, .data_group = data };
+        const floor_key = try a.dupe(u8, try checkpoint_policy.key(&buf, group, data));
+        const floor = (try checkpoint_policy.readCohortActivation(scope, try stagingGet(txn, floor_key), retained.digest)) orelse return error.IncompleteCheckpointActivation;
+        const applied = try durableAppliedIndexTxn(txn, group);
+        if (command == .publish and !std.meta.eql(command.publish.decision.predecessor, floor)) {
+            if (floor.revision > applied or !std.meta.eql(command.publish.decision.cut.cohort, floor.cohort)) return error.CheckpointActivationChanged;
+            return .{ .plan = .{ .progress = try checkpoint_change.publishedProgress(a, txn, .{
+                .metadata_group = group,
+                .published = floor,
+                .roster = try txn.get(try managed_cohort.key(&buf, group, data)),
+                .snapshot_index = applied,
+            }, &command) } };
+        }
+        const saved = try checkpoint_change.readStart(a, txn, group, data);
+        const start = saved orelse if (command == .start) command.start else return error.IncompleteCheckpointActivation;
+        try start.requireScope(group, data);
+        try start.next.validate(a);
+        try start.next.requireAuthority(a, authority);
+        if (!std.meta.eql(start.predecessor, floor)) return error.CheckpointActivationChanged;
+        try successor_archive.requireSuccessor(txn, group, floor, start.generation, start.sealed);
+        const keys = try a.alloc(StoreRootSigning.PqPublicKey, start.next.replicas.len);
+        const roster = try self.checkpointVotersTxn(a, txn, group, pending.placement.?.role, start.next.replicas, null, keys);
+        if (saved == null) {
+            for (start.next.replicas, roster.voters) |member, voter| {
+                if (member.reporter_incarnation != voter.reporter) return error.StoreRootEnrollmentChanged;
+            }
+        }
+        const revision = (try stagingGet(txn, try catalogRevisionKeyForGroup(&buf, group))) orelse return error.CheckpointActivationChanged;
+        if (revision.len != 8) return error.InvalidCatalogRecord;
+        // An initial activation can postdate a neutral catalog read. A
+        // batch's durable checkpoint can exceed this command's Raft index.
+        const current: checkpoint_change.Authority = .{
+            .current = floor,
+            .previous = retained.members,
+            .voters = roster.voters,
+            .keys = keys,
+            .catalog_revision = @max(floor.revision, std.mem.readInt(u64, revision[0..8], .little)),
+            .commit_index = if (mode == .preflight) applied +| 1 else if (self.active_resolver_apply_position.index != 0) self.active_resolver_apply_position.index else applied,
+        };
+        var result = CheckpointChangePlan{ .plan = try checkpoint_change.prepare(a, txn, group, current, saved, &command) };
+        if (saved == null) try successor_files.requirePending(a, txn, try checkpoint_change.resolve(group, start, current), &.{});
+        if (command == .install)
+            try self.requireCheckpointInstallationTxn(a, txn, group, pending, retained.members, &command.install.candidate);
+        if (command == .collect or command == .approve or command == .publish)
+            try requireCheckpointChangeLeaderTxn(a, txn, group, start.next, result.plan.progress.decision.?);
+        if (result.plan.publication) |selection| {
+            for (selection.installations) |*candidate|
+                try self.requireCheckpointInstallationTxn(a, txn, group, pending, retained.members, candidate);
+            var writer = CheckpointChangePlan.ArchiveWriter{ .a = a, .txn = txn, .plan = &result.plan };
+            const archived = try successor_archive.append(a, &writer, selection);
+            const table = try planManagedSuccessorPublication(a, txn, selection.decision, selection.current, archived.plan, .{
+                .store = self,
+                .txn = txn,
+                .activation = version.version,
+            });
+            if (!std.mem.eql(u8, table.cohort.next, archived.roster)) return error.InvalidCatalogRecord;
+            result.publication = .{ .files = archived.plan, .table = table, .floor_key = floor_key };
+            result.plan.progress.checksum = archived.checksum;
+        }
+        result.plan.progress.observed = result.plan.changes.items.len == 0;
+        return result;
+    }
+
+    fn managedCheckpointChangeTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, bytes: []const u8, mode: CheckpointRolloutMode) !checkpoint_change.Progress {
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const prepared = self.prepareCheckpointChangeTxn(a, txn, group, bytes, mode) catch |err| {
+            if (mode != .commit) return err;
+            switch (err) {
+                error.CheckpointActivationChanged, error.IncompleteCheckpointActivation, error.InvalidCheckpointActivation, error.InvalidCheckpointVerifier, error.InvalidCheckpointProofPolicy, error.CheckpointProofDowngrade, error.SignatureVerificationFailed, error.Forbidden, error.CatalogGenerationChanged, error.StoreRootEnrollmentChanged, error.TableTopologyProtocolUpgradeRequired, error.ReadUnavailable, error.CatalogPublicationProofPending => return error.StaleManagedCheckpointChange,
+                else => return err,
+            }
+        };
+        switch (mode) {
+            .preflight => {},
+            .observe => if (!prepared.plan.progress.observed) return error.MetadataMutationOutcomeUnknown,
+            .commit => try prepared.commit(a, txn, group),
+        }
+        return prepared.plan.progress;
     }
 
     fn applyManagedCheckpointRolloutTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, command: checkpoint_rollout.Command, mode: CheckpointRolloutMode) !void {
@@ -32185,7 +33324,7 @@ pub const ApplyStore = struct {
         var buf: [256]u8 = undefined;
         const raw = (try stagingGet(txn, try managed_cohort.key(&buf, group, cut.data_group))) orelse return error.CheckpointActivationChanged;
         const retained = try retainedManagedCohort(a, txn, group, authority, raw);
-        const roster = try self.checkpointVotersTxn(a, txn, group, authority.pending.placement.?.role, retained.members.replicas, if (command == .approve) command.approve.node else null);
+        const roster = try self.checkpointVotersTxn(a, txn, group, authority.pending.placement.?.role, retained.members.replicas, if (command == .approve) command.approve.node else null, null);
         const revision = (try stagingGet(txn, try catalogRevisionKeyForGroup(&buf, group))) orelse return error.CheckpointActivationChanged;
         if (revision.len != @sizeOf(u64)) return error.InvalidCatalogRecord;
         const catalog_revision = std.mem.readInt(u64, revision[0..8], .little);
@@ -32280,7 +33419,7 @@ pub const ApplyStore = struct {
             .pending_activation = current_intent,
             .next_activation_voter = if (current_intent) |cut| next: {
                 const authority = (try self.managedRangeAuthorityTxn(a, &txn, group, cut.data_group)) orelse return error.CheckpointActivationChanged;
-                const roster = try self.checkpointVotersTxn(a, &txn, group, authority.pending.placement.?.role, members.value.replicas, null);
+                const roster = try self.checkpointVotersTxn(a, &txn, group, authority.pending.placement.?.role, members.value.replicas, null, null);
                 break :next try checkpoint_rollout.nextVoter(&txn, group, cut, roster.voters);
             } else null,
         }, .{});
@@ -46451,6 +47590,8 @@ pub const ApplyStore = struct {
         managed_replica_cohort,
         managed_checkpoint_policy,
         managed_checkpoint_rollout,
+        managed_checkpoint_change,
+        managed_successor_archive,
         managed_table_publication,
         native_primary_canceled_restore,
         native_primary_canceled_restore_drained,
@@ -46612,7 +47753,9 @@ pub const ApplyStore = struct {
         .{ .projection = .managed_table_range, .key = .{ .prefix = managed_birth.rangePrefix } },
         .{ .projection = .managed_replica_cohort, .key = .{ .prefix = managed_cohort.prefix } },
         .{ .projection = .managed_checkpoint_policy, .key = .{ .prefix = checkpoint_policy.keyPrefix } },
+        .{ .projection = .managed_checkpoint_change, .key = .{ .prefix = checkpoint_change.prefix } },
         .{ .projection = .managed_checkpoint_rollout, .key = .{ .prefix = checkpoint_rollout.prefix } },
+        .{ .projection = .managed_successor_archive, .key = .{ .prefix = successor_archive.prefix } },
         .{ .projection = .range, .key = .{ .prefix = rangePrefixForGroup } },
         .{ .projection = .reconcile_lease, .key = .{ .point = reconcileLeaseKeyForGroup } },
         .{ .projection = .reallocation_request, .key = .{ .point = reallocationRequestKeyForGroup } },
@@ -46677,6 +47820,12 @@ pub const ApplyStore = struct {
             .release_native_primary_name => metadataSnapshotProjectionBit(.native_primary_released) | metadataSnapshotProjectionBit(.native_primary_birth) | metadataSnapshotProjectionBit(.table_transition_fence),
             .reserve_native_primary_table => metadataSnapshotProjectionBit(.native_primary_birth),
             .apply_managed_replica_cohort => metadataSnapshotProjectionBit(.managed_replica_cohort),
+            .apply_managed_checkpoint_successor => metadataSnapshotProjectionBit(.managed_checkpoint_change) |
+                metadataSnapshotProjectionBit(.managed_successor_archive) | metadataSnapshotProjectionBit(.managed_table_file) |
+                metadataSnapshotProjectionBit(.managed_replica_cohort) | metadataSnapshotProjectionBit(.managed_checkpoint_policy) |
+                metadataSnapshotProjectionBit(.managed_table_publication) | metadataSnapshotProjectionBit(.managed_table_birth) |
+                metadataSnapshotProjectionBit(.relation_names) | metadataSnapshotProjectionBit(.relation_source) |
+                metadataSnapshotProjectionBit(.relation_live) | metadataSnapshotProjectionBit(.relation_candidates),
             .apply_managed_checkpoint_policy => metadataSnapshotProjectionBit(.managed_checkpoint_policy) | metadataSnapshotProjectionBit(.managed_checkpoint_rollout),
             .seal_managed_table, .advance_managed_table_grants => metadataSnapshotProjectionBit(.managed_table_publication),
             .publish_managed_table => metadataSnapshotProjectionBit(.managed_table_birth) | metadataSnapshotProjectionBit(.relation_names) |
@@ -46940,7 +48089,7 @@ pub const ApplyStore = struct {
         }
         const rows = try decodeMetadataSnapshotRows(false, alloc, encoded);
         defer alloc.free(rows);
-        try validateMetadataSnapshotRows(alloc, group_id, rows);
+        try validateMetadataSnapshotRowsAt(alloc, group_id, rows, null, commit_index);
 
         var placement_buf: [256]u8 = undefined;
         const placement_key = try agentPlacementKey(&placement_buf, group_id);
@@ -49747,6 +50896,10 @@ pub const ApplyStore = struct {
         const prefix = try sql_views.recordPrefix(&buffer, group_id);
         if (std.mem.startsWith(u8, key, prefix)) return true;
         return std.mem.startsWith(u8, key, try managed_cohort.prefix(&buffer, group_id)) or
+            std.mem.startsWith(u8, key, try successor_archive.prefix(&buffer, group_id)) or
+            std.mem.startsWith(u8, key, try checkpoint_change.prefix(&buffer, group_id)) or
+            std.mem.startsWith(u8, key, try checkpoint_policy.keyPrefix(&buffer, group_id)) or
+            store_root_enrollment.recordParent(key) != null or
             std.mem.startsWith(u8, key, try managed_file.prefix(&buffer, group_id)) or
             try managed_birth.Publication.tableFromKey(key, group_id) != null or
             try reconciliationReplayBeforeKey(group_id, key) or try managed_birth.rangeFromKey(key, group_id) != null or try relationSourceKey(group_id, key);
@@ -50195,6 +51348,15 @@ pub const ApplyStore = struct {
             .seal_managed_table => |ready| self.sealManagedTableTxn(txn, group_id, ready, false) catch |err| switch (err) {
                 error.CatalogGenerationChanged, error.StoreRootEnrollmentChanged, error.TableTopologyProtocolUpgradeRequired => {},
                 else => return err,
+            },
+            .apply_managed_checkpoint_successor => |bytes| {
+                // Only a precondition failure established before the first
+                // write may become a stale committed no-op. Propagate all
+                // write errors to roll back the enclosing transaction.
+                _ = self.managedCheckpointChangeTxn(txn, group_id, bytes, .commit) catch |err| switch (err) {
+                    error.StaleManagedCheckpointChange => return,
+                    else => return err,
+                };
             },
             .apply_managed_checkpoint_policy => |bytes| {
                 if (bytes.len == 0 or bytes.len > checkpoint_rollout.max_command_bytes) return error.CatalogCommandTooLarge;
@@ -67443,6 +68605,7 @@ const TransitionTag = enum(u8) {
     reserve_managed_table = 128,
     apply_managed_replica_cohort = 129,
     apply_managed_checkpoint_policy = 133,
+    apply_managed_checkpoint_successor = 134,
     admit_native_primary = 116,
     reserve_native_primary_table = 117,
     confirm_native_primary_mount = 118,
@@ -67848,6 +69011,11 @@ pub fn encodeTransitionCommand(alloc: std.mem.Allocator, command: TransitionComm
         .apply_managed_checkpoint_policy => |bytes| {
             if (bytes.len == 0 or bytes.len > checkpoint_rollout.max_command_bytes) return error.CatalogCommandTooLarge;
             try out.append(alloc, @backingInt(TransitionTag.apply_managed_checkpoint_policy));
+            try appendRequiredString(alloc, &out, bytes);
+        },
+        .apply_managed_checkpoint_successor => |bytes| {
+            if (bytes.len == 0 or bytes.len > checkpoint_change.max_command_bytes) return error.CatalogCommandTooLarge;
+            try out.append(alloc, @backingInt(TransitionTag.apply_managed_checkpoint_successor));
             try appendRequiredString(alloc, &out, bytes);
         },
         .apply_managed_replica_cohort => |bytes| {
@@ -68621,6 +69789,11 @@ pub fn decodeTransitionCommand(alloc: std.mem.Allocator, encoded: []const u8) !?
             const bytes = try readRequiredString(alloc, encoded, &pos);
             defer alloc.free(bytes);
             break :blk .{ .seal_managed_table = try managed_birth.Ready.decode(alloc, bytes) };
+        },
+        .apply_managed_checkpoint_successor => blk: {
+            const raw = try borrowRequiredString(encoded, &pos);
+            if (raw.len == 0 or raw.len > checkpoint_change.max_command_bytes) return error.CatalogCommandTooLarge;
+            break :blk .{ .apply_managed_checkpoint_successor = try alloc.dupe(u8, raw) };
         },
         .apply_managed_checkpoint_policy => blk: {
             const raw = try borrowRequiredString(encoded, &pos);
@@ -73527,6 +74700,11 @@ fn checkSnapshotEnrollmentRows(alloc: std.mem.Allocator, group: u64, existing: [
     const file_prefix = try managed_file.prefix(&file_buf, group);
     var cohort_buf: [128]u8 = undefined;
     const cohort_prefix = try managed_cohort.prefix(&cohort_buf, group);
+    var retained = successor_admission.Retention.check(alloc, group, existing, incoming) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidMetadataSnapshot,
+    };
+    defer retained.deinit(alloc);
     var pins = std.StringHashMapUnmanaged([]const u8).empty;
     defer pins.deinit(alloc);
     var policy_key_buffers: [metadata_snapshot_group_policy_floors.len][96]u8 = undefined;
@@ -73556,6 +74734,9 @@ fn checkSnapshotEnrollmentRows(alloc: std.mem.Allocator, group: u64, existing: [
             before_activation = row.value;
             continue;
         }
+        // Only a previously authenticated incoming archive can account
+        // for a departed file address or a resealed existing slot.
+        if (retained.archived.contains(row.key)) continue;
         if (std.mem.startsWith(u8, row.key, cohort_prefix)) {
             try pins.put(alloc, row.key, row.value);
             continue;
@@ -73647,6 +74828,10 @@ fn validateMetadataSnapshotRows(
 }
 
 fn validateMetadataSnapshotRowsCancelable(alloc: std.mem.Allocator, group_id: u64, rows: anytype, cancelled: ?*const std.atomic.Value(bool)) !void {
+    return validateMetadataSnapshotRowsAt(alloc, group_id, rows, cancelled, std.math.maxInt(u64));
+}
+
+fn validateMetadataSnapshotRowsAt(alloc: std.mem.Allocator, group_id: u64, rows: anytype, cancelled: ?*const std.atomic.Value(bool), snapshot_index: u64) !void {
     if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
     var seen = std.StringHashMapUnmanaged([]const u8).empty;
     defer seen.deinit(alloc);
@@ -73690,10 +74875,20 @@ fn validateMetadataSnapshotRowsCancelable(alloc: std.mem.Allocator, group_id: u6
     var checkpoint_rollout_buf: [96]u8 = undefined;
     const floor_prefix = try checkpoint_policy.keyPrefix(&checkpoint_floor_buf, group_id);
     const rollout_prefix = try checkpoint_rollout.prefix(&checkpoint_rollout_buf, group_id);
-    const has_checkpoint_policy = for (rows) |row| {
+    var archive_buf: [successor_archive.max_key_bytes]u8 = undefined;
+    const archive_prefix = try successor_archive.prefix(&archive_buf, group_id);
+    var pending_buf: [checkpoint_change.max_key_bytes]u8 = undefined;
+    const pending_prefix = try checkpoint_change.prefix(&pending_buf, group_id);
+    var has_pending = false;
+    var has_checkpoint_policy = false;
+    var has_successors = false;
+    for (rows) |row| {
         if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
-        if (std.mem.startsWith(u8, row.key, floor_prefix) or std.mem.startsWith(u8, row.key, rollout_prefix)) break true;
-    } else false;
+        if (std.mem.startsWith(u8, row.key, archive_prefix)) has_successors = true;
+        if (std.mem.startsWith(u8, row.key, pending_prefix)) has_pending = true;
+        if (std.mem.startsWith(u8, row.key, floor_prefix) or std.mem.startsWith(u8, row.key, rollout_prefix)) has_checkpoint_policy = true;
+    }
+    if ((has_successors or has_pending) and !has_checkpoint_policy) return error.InvalidMetadataSnapshot;
     if (has_checkpoint_policy) {
         var activation_buf: [160]u8 = undefined;
         const bytes = seen.get(try ApplyStore.topologyActivationKeyForGroup(&activation_buf, group_id)) orelse return error.InvalidMetadataSnapshot;
@@ -73705,9 +74900,31 @@ fn validateMetadataSnapshotRowsCancelable(alloc: std.mem.Allocator, group_id: u6
             activation.value.version > topology_protocol.current_version or
             !std.meta.eql(activation.value.incarnation, cluster))
             return error.InvalidMetadataSnapshot;
+        if ((has_successors or has_pending) and activation.value.version < topology_protocol.managed_checkpoint_successor_version)
+            return error.InvalidMetadataSnapshot;
+        if (has_pending) {
+            const reader = successor_archive.indexed(&seen);
+            const bounds = ApplyStore.pendingCheckpointBounds(reader, group_id, cluster, snapshot_index) catch return error.InvalidMetadataSnapshot;
+            checkpoint_pending.validateSnapshot(alloc, reader, bounds, rows) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.InvalidMetadataSnapshot,
+            };
+        }
+        if (has_successors) {
+            successor_archive.validateSnapshotRows(alloc, &seen, group_id, cluster, snapshot_index, rows) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.InvalidMetadataSnapshot,
+            };
+        }
         for (rows) |row| {
             if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
-            if (std.mem.startsWith(u8, row.key, floor_prefix)) {
+            if (std.mem.startsWith(u8, row.key, archive_prefix)) {
+                const address = (try successor_archive.decodeKey(group_id, row.key)) orelse return error.InvalidMetadataSnapshot;
+                if (address.revision == 0) successor_admission.requireOwner(alloc, successor_archive.indexed(&seen), group_id, cluster, address.data) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return error.InvalidMetadataSnapshot,
+                };
+            } else if (std.mem.startsWith(u8, row.key, floor_prefix)) {
                 checkpoint_policy.validateSnapshotRow(group_id, floor_prefix, cluster, row.key, row.value, &seen) catch return error.InvalidMetadataSnapshot;
             } else if (std.mem.startsWith(u8, row.key, rollout_prefix)) {
                 checkpoint_rollout.validateSnapshotRow(alloc, group_id, cluster, row.key, row.value, &seen) catch |err| switch (err) {
@@ -83110,12 +84327,34 @@ test "managed table file journal fences metadata voters, encrypted placements, s
     successor.public_key = next_public;
     const next_root: StoreRootSigning.State = .{ .seed = next_seed, .root_incarnation = successor.root_incarnation, .public_key = next_public };
     const next_pq: StoreRootSigning.PqIdentity = .{ .seed = wrong_seed, .root_incarnation = successor.root_incarnation, .key_id = StoreRootSigning.pqKeyId(&wrong_public) };
-    try restored.applyStandaloneCommand(group, .{ .register_store = .{ .store_id = successor.store_id, .node_id = successor.node_id, .reporter_incarnation = 14, .replica_root_incarnation = successor.root_incarnation, .replica_root_public_key = next_public, .role = "data", .live = true, .schema_reader = .current } });
-    const next_enrollment = try store_root_enrollment.Request.sign(successor, next_seed);
-    try restored.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(scratch, next_enrollment, .{}) });
-    const next_wire = try enrollment_http.encodePqEnrollmentAlloc(scratch, successor, next_root, next_pq);
-    const next_request = try std.json.parseFromSliceLeaky(enrollment_http.Request, scratch, next_wire, .{});
-    try restored.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(scratch, try next_request.toDomain(), .{}) });
+    // Registration cannot replace an enrolled physical owner. Start with
+    // its observed boot, then release its Raft placement before admitting
+    // the new signed root and reporter.
+    const next_header: metadata.StoreRecord = .{ .store_id = successor.store_id, .node_id = successor.node_id, .reporter_incarnation = 14, .replica_root_incarnation = successor.root_incarnation, .replica_root_public_key = next_public, .role = "data", .live = true, .schema_reader = .current };
+    const next_proof = try scratch.create(store_root_enrollment.HybridProof);
+    const replacement = try next_proof.signWithReplacement(successor, next_root, &next_pq, identity.root_incarnation);
+    const replacement_bytes = try std.json.Stringify.valueAlloc(scratch, replacement, .{});
+    {
+        var txn = try restored.store.beginWriteTxn();
+        errdefer txn.abort();
+        const boot: sql_relation_boots.Record = .{ .node_id = identity.node_id, .identity = identity, .reporter_incarnation = 13, .generation = 1, .instance = @splat(8), .claim_digest = @splat(9), .unclean_restart = false, .phase = .ready };
+        var buf: [256]u8 = undefined;
+        try txn.put(try sql_relation_boots.key(&buf, group, identity.node_id), try std.json.Stringify.valueAlloc(scratch, boot, .{}));
+        try std.testing.expect(!try restored.storeRootUpdateAllowedTxn(&txn, group, next_header));
+        try std.testing.expectError(error.StoreRootHasRaftPlacements, restored.applyStoreRootEnrollmentTxn(&txn, group, replacement_bytes));
+        try txn.commit();
+    }
+    try restored.applyStandaloneCommand(group, .{ .remove_replica_intent = .{ .group_id = data, .local_node_id = identity.node_id, .expected_metadata_version = 1 } });
+    try restored.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = replacement_bytes });
+    try restored.applyStandaloneCommand(group, .{ .register_store = next_header });
+    {
+        var read_txn = try restored.store.beginReadTxn();
+        defer read_txn.abort();
+        try restored.requireStoreRootEnrollmentTxn(&read_txn, group, replacement.identity);
+        const observed = try restored.requireManagedFileStoreTxn(&read_txn, group, successor);
+        defer metadata_table_manager.freeStore(a, observed);
+        try std.testing.expectEqual(@as(u64, 14), observed.reporter_incarnation);
+    }
     try std.testing.expectError(error.StoreRootEnrollmentChanged, restored.managedTableFileControlJson(a, group, .{ .preflight = hybrid }));
 
     const retired_path = try std.fmt.allocPrint(scratch, "{s}-retired-checkpoint", .{path});
@@ -105403,6 +106642,13 @@ fn runManagedHiddenTableRecovery() !void {
         voters: [3]u64,
         ticket_reads: usize = 0,
         receipts: usize = 0,
+        replacing: bool = false,
+        fenced_file: ?[16]u8 = null,
+
+        fn fence(ptr: *anyopaque, plan: managed_file.Plan) void {
+            const fixture: *@This() = @ptrCast(@alignCast(ptr));
+            fixture.fenced_file = plan.expected.file_id;
+        }
 
         fn generation(ptr: *anyopaque, boot: managed_file.BootstrapTicket, request_: managed_file.TicketRequest, voters: []const u64, context: @import("antfly_local_sources").api_operation.RequestContext) anyerror!provisioner.ManagedFilePreparation {
             const fixture: *@This() = @ptrCast(@alignCast(ptr));
@@ -105424,10 +106670,25 @@ fn runManagedHiddenTableRecovery() !void {
                 else => {},
             }
             return switch (signed) {
-                .managed_file_work_page => |work| fixture.store.managedFileWorkPageJson(alloc, fixture.group, work),
+                .managed_file_work_page => |work| blk: {
+                    const raw = try fixture.store.managedFileWorkPageJson(alloc, fixture.group, work);
+                    if (!fixture.replacing) break :blk raw;
+                    defer alloc.free(raw);
+                    const parsed = try std.json.parseFromSlice(managed_file.WorkPage, alloc, raw, .{});
+                    defer parsed.deinit();
+                    var item = parsed.value.items[0];
+                    item.replacement_pending = true;
+                    break :blk try std.json.Stringify.valueAlloc(alloc, managed_file.WorkPage{ .items = &.{item}, .next_after = null }, .{});
+                },
                 .managed_raft_bootstrap_ticket => |work| blk: {
                     fixture.ticket_reads += 1;
-                    break :blk fixture.store.managedRaftBootstrapTicketJson(alloc, fixture.group, work);
+                    const raw = try fixture.store.managedRaftBootstrapTicketJson(alloc, fixture.group, work);
+                    if (!fixture.replacing) break :blk raw;
+                    defer alloc.free(raw);
+                    var parsed = try std.json.parseFromSlice(managed_file.BootstrapTicket, alloc, raw, .{});
+                    defer parsed.deinit();
+                    parsed.value.replacement_pending = true;
+                    break :blk try std.json.Stringify.valueAlloc(alloc, parsed.value, .{});
                 },
                 .managed_table_file => |mark_installed| blk: {
                     const checked = try fixture.store.managedTableFileControlJson(alloc, fixture.group, .{ .preflight = mark_installed });
@@ -105449,6 +106710,7 @@ fn runManagedHiddenTableRecovery() !void {
         .field_keyring_path = fields.path,
         .ptr = &worker_fixture,
         .generation_fn = WorkerFixture.generation,
+        .fence_replacement_fn = WorkerFixture.fence,
     };
     const catalog: provisioner.ManagedFileCatalog = .{ .ptr = &worker_fixture, .call = WorkerFixture.call };
     const file_authority: provisioner.Authority = .{ .metadata_group_id = group, .metadata_incarnation = cluster };
@@ -105493,6 +106755,14 @@ fn runManagedHiddenTableRecovery() !void {
     try sweep.run(a, io, node, file_authority, config.reporter, provisioning, catalog, .{});
     try std.testing.expectEqual(@as(usize, 3), worker_fixture.ticket_reads);
     try std.testing.expectEqual(@as(usize, 1), worker_fixture.receipts);
+    // Pending work reaches the installed owner even though the reporter
+    // is unchanged. It must not produce another installation receipt.
+    worker_fixture.replacing = true;
+    try sweep.run(a, io, node, file_authority, config.reporter, provisioning, catalog, .{});
+    try std.testing.expectEqual(file_plan.expected.file_id, worker_fixture.fenced_file.?);
+    try std.testing.expectEqual(@as(usize, 4), worker_fixture.ticket_reads);
+    try std.testing.expectEqual(@as(usize, 1), worker_fixture.receipts);
+    worker_fixture.replacing = false;
     const installed_bytes = try store.managedFileProvisionTicketJson(scratch, group, request_ticket);
     const installed = try std.json.parseFromSliceLeaky(managed_file.Ticket, scratch, installed_bytes, .{});
     try std.testing.expect(installed.entry.installed != null);
@@ -105900,6 +107170,7 @@ fn runManagedHiddenTableRecovery() !void {
         slow_started: std.atomic.Value(bool) = .init(false),
         pause_captured_follower: std.atomic.Value(bool) = .init(false),
         release_slow: std.Io.Event = .unset,
+        progress_rounds: u32 = 0,
         mutex: std.Io.Mutex = .init,
         batch: ?[]u8 = null,
 
@@ -105932,7 +107203,11 @@ fn runManagedHiddenTableRecovery() !void {
         }
 
         fn tick(tap: *@This(), ranges: *[3]DataRuntime.ManagedRaftRanges) !void {
-            for (ranges) |*owned| try owned.runRound(true);
+            // This fixture campaigns voter one explicitly. Allow it to
+            // retransmit while the other two drain the authenticated peer
+            // queue. Poll count on a slow worker is not an election clock.
+            tap.progress_rounds +%= 1;
+            for (ranges, 0..) |*owned, i| try owned.runRound(i == 0 and tap.progress_rounds % 10 == 0);
             try tap.io.sleep(.fromMilliseconds(2), .awake);
         }
 
@@ -106058,6 +107333,9 @@ fn runManagedHiddenTableRecovery() !void {
             try std.testing.expectError(error.MissingPeerEndpoint, DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &route_catalog, ranges, tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 }, null, null));
             route_stores[peer_index].raft_url = actual_address;
         }
+        var fenced_ticket = boot_ticket.*;
+        fenced_ticket.replacement_pending = true;
+        try std.testing.expectError(error.ReadUnavailable, ranges.ensureMounted(cfg.*, fenced_ticket, boot_request.*, &route_catalog, tap.executor(), 1024 * 1024, null));
         // A catalog view only lends its route addresses during startup.
         const original = route_stores[peer_index].raft_url;
         const temporary_uri = try a.dupe(u8, original);
@@ -106644,10 +107922,13 @@ fn runManagedHiddenTableRecovery() !void {
     defer tap.pause_captured_follower.store(false, .release);
     var checkpoint_marker: ?u64 = null;
     try first_host.raft.host.proposeWithReceipt(second_group, "put:checkpoint-fixture=transferred", &checkpoint_marker);
-    for (0..240) |_| {
+    // Deliver and authenticate the surviving pair's append and its reply
+    // between election ticks. Only these two nodes may advance the cut.
+    for (0..2400) |turn| {
         if (first_host.replica.wal.completedAppliedIndex() >= checkpoint_marker.?) break;
-        try mounted_ranges[0].runRound(true);
-        try mounted_ranges[1].runRound(true);
+        const tick = turn % 10 == 9;
+        try mounted_ranges[0].runRound(tick);
+        try mounted_ranges[1].runRound(tick);
         try io.sleep(.fromMilliseconds(2), .awake);
     } else return error.TestUnexpectedResult;
     try std.testing.expect(hosts[2].?.replica.wal.completedAppliedIndex() < checkpoint_marker.?);
@@ -107414,21 +108695,24 @@ fn runManagedHiddenTableRecovery() !void {
     const PointCatalog = struct {
         store: *ApplyStore,
         group_id: u64,
+        // Simulate a replacement starting between the two catalog reads.
+        fence_after: ?u8 = null,
         fn resolve(raw: *anyopaque, allocator: std.mem.Allocator, context: @import("antfly_local_sources").api_operation.RequestContext, call: @import("../../system_catalog/server_call.zig").Call) ![]u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));
             if (!context.setting_admin or call != .managed_table_point_route) return error.Forbidden;
+            if (self.fence_after) |*remaining| {
+                if (remaining.* == 0) {
+                    self.fence_after = null;
+                    return error.ReadUnavailable;
+                }
+                remaining.* -= 1;
+            }
             return (try self.store.managedTablePointRouteJson(allocator, self.group_id, call.managed_table_point_route)) orelse try allocator.dupe(u8, "null");
         }
     };
     const RaftProgress = struct {
         fn run(state: *Tap, ranges: *[3]DataRuntime.ManagedRaftRanges) void {
-            // Keep draining proposals until the caller cancels. Advancing
-            // election time on every poll can depose the elected leader
-            // while another thread verifies a checkpoint or a signed grant.
-            while (true) {
-                for (ranges) |*owned| owned.runRound(false) catch return;
-                state.io.sleep(.fromMilliseconds(2), .awake) catch return;
-            }
+            while (true) state.tick(ranges) catch return;
         }
     };
     var point_catalog: PointCatalog = .{ .store = &store, .group_id = group };
@@ -107444,6 +108728,9 @@ fn runManagedHiddenTableRecovery() !void {
         defer a.free(projection);
         try std.testing.expect((try point_ops.Row.decode(projection)).private_value == null);
         read_request.decrypt = true;
+        point_catalog.fence_after = 1;
+        try std.testing.expectError(error.ReadUnavailable, DataRuntime.DataServer.readManagedPoint(&mounted_ranges[0], source, a, read_request, .{}));
+        try std.testing.expect(point_catalog.fence_after == null);
         const decrypted = (try DataRuntime.DataServer.readManagedPoint(&mounted_ranges[0], source, a, read_request, .{})).?;
         defer {
             std.crypto.secureZero(u8, decrypted);
@@ -107474,6 +108761,9 @@ fn runManagedHiddenTableRecovery() !void {
         write_input.grant = grant;
         try std.testing.expectError(error.Forbidden, DataRuntime.DataServer.writeManagedPoint(&mounted_ranges[0], source, a, write_input, write_row, .{}));
         write_input.grant = author;
+        point_catalog.fence_after = 1;
+        try std.testing.expectError(error.ReadUnavailable, DataRuntime.DataServer.writeManagedPoint(&mounted_ranges[0], source, a, write_input, write_row, .{}));
+        try std.testing.expect(point_catalog.fence_after == null);
         const written = try DataRuntime.DataServer.writeManagedPoint(&mounted_ranges[0], source, a, write_input, write_row, .{});
         try std.testing.expect(written.term != 0 and written.index > routed_index.?);
         var verify_request: point_ops.Request = .{ .lookup = write_input.lookup, .expected = point_route.range, .grant = grant, .minimum_index = written.index, .decrypt = true };
@@ -108067,6 +109357,19 @@ fn runManagedHiddenTableRecovery() !void {
         .commit = &commit_cutover,
         .rotation_request = rotation_request,
     });
+
+    // An already mounted owner keeps its host for control and reporting.
+    // Neither an old ticket nor a previously issued grant can revive it.
+    var fenced = tickets[0];
+    fenced.replacement_pending = true;
+    try std.testing.expectError(error.ReadUnavailable, mounted_ranges[0].ensureMounted(cfgs[0], fenced, requests[0], &route_catalog, tap.executor(), 1024 * 1024, null));
+    try std.testing.expectError(error.ReadUnavailable, mounted_ranges[0].ensureMounted(cfgs[0], tickets[0], requests[0], &route_catalog, tap.executor(), 1024 * 1024, null));
+    try std.testing.expectError(error.ReadUnavailable, mounted_ranges[0].beginPointRead(point_route, 0, "replicated-row"));
+    try std.testing.expectError(error.ReadUnavailable, mounted_ranges[0].beginRead(second_group, 0, "replicated-row"));
+    try std.testing.expectError(error.ReadUnavailable, mounted_ranges[0].proposePointRows(point_route, author, routed_mutations, &rejected_index));
+    try std.testing.expectError(error.ReadUnavailable, mounted_ranges[0].proposeRows(second_group, author, routed_mutations, &rejected_index));
+    try std.testing.expect(rejected_index == null);
+    try std.testing.expect(first_host.raft.host.hasReplica(second_group));
 }
 
 fn testResumeManagedRotationFence(a: std.mem.Allocator, scratch: std.mem.Allocator, io: std.Io, fixture: struct {

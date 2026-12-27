@@ -1505,7 +1505,17 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     const dense = S.ownerField(self, "core").*.index_manager.denseIndex(identity.artifact_name);
                     const sparse = S.ownerField(self, "core").*.index_manager.sparseIndex(identity.artifact_name);
                     if (dense) |entry| {
-                        if (!entry.managed_direct_field) return error.InvalidMergePage;
+                        if (!entry.managed_direct_field) {
+                            if (opts.ordered_apply_receipt == null or req.artifact_catalog != null) return error.InvalidMergePage;
+                            try @import("guarded_vector_merge.zig").requireSnapshotOutput(
+                                S.ownerField(self, "alloc").*,
+                                &read,
+                                namespace,
+                                page,
+                                identity.artifact_name,
+                                effect.value,
+                            );
+                        }
                         if (effect.value) |value| {
                             const header = try enrichment_artifact_codec.decodeHeader(value);
                             if (header.kind != .dense_embedding or std.mem.readInt(u32, value[enrichment_artifact_codec.header_len..][0..4], .little) != entry.dims) return error.InvalidMergePage;
@@ -1520,6 +1530,23 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     // synthesize an index from an unknown artifact name.
                 };
             };
+
+            if (req.split_replication) |replication| {
+                if (replication.operation == .bootstrap_vectors) {
+                    if (opts.ordered_apply_receipt == null or req.deletes.len != 0 or req.transforms.len != 0 or
+                        req.split_checkpoint != null or req.relational_topology != null or req.transaction != null or
+                        req.merge_replication != null or req.merge_artifacts.len != 0 or replication.sequence != 0 or
+                        replication.previous_sequence != null or relationalColumns(self) != null)
+                        return error.InvalidBatchRequest;
+                    if (!replication.identity_namespace.eql(S.ownerField(self, "core").*.identity_namespace))
+                        return error.DocIdentityNamespaceMismatch;
+                    try types.SplitReplicationContext.embeddings.validate(preparation_alloc, effective_req.writes, replication.vectors);
+                    for (effective_req.writes) |write| {
+                        if (isMetadataKey(write.key) or !S.ownerField(self, "core").*.byteRange().contains(write.key))
+                            return error.KeyOutOfRange;
+                    }
+                }
+            }
 
             if (effective_req.merge_artifacts.len > 0 and !req.graph_endpoint_cleanup) {
                 if (!req.merge_replication.?.identity_namespace.eql(S.ownerField(self, "core").*.identity_namespace))
@@ -2171,6 +2198,15 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         try S.ownerField(self, "core").*.index_manager.appendIndexFieldEmbeddingsToExtractedWrite(S.ownerField(self, "alloc").*, write.key, write.value, &extracted[i]);
                 }
                 if (profile) |active_profile| recordProfileNs(profile, &active_profile.extract_index_field_embeddings_ns, index_field_embeddings_start_ns);
+                if (req.split_replication) |replication| {
+                    for (replication.vectors) |row| try types.SplitReplicationContext.embeddings.attachAuthored(
+                        S.ownerField(self, "alloc").*,
+                        S.ownerField(self, "core").*.index_manager,
+                        write.key,
+                        &extracted[i],
+                        row,
+                    );
+                }
                 const embedding_artifacts_start_ns = monotonicTimeNs();
                 if (use_preprepared_rows) {
                     const effects = &preparation.effects.?[i];
@@ -2728,6 +2764,32 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     defer S.ownerField(self, "alloc").*.free(artifact);
                     try appendUniqueOwnedKeyIndexed(S.ownerField(self, "alloc").*, &changed_graph_artifact_keys, &changed_graph_artifact_key_set, artifact);
                 } else try appendUniqueOwnedKeyIndexed(S.ownerField(self, "alloc").*, &changed_graph_artifact_keys, &changed_graph_artifact_key_set, row.key);
+            }
+            if (req.split_replication) |replication| {
+                if (replication.vectors.len != 0) {
+                    // store_writes borrows both slices through commit. Keep
+                    // them and the decoded stamp lookup in the same budgeted
+                    // arena, including on early exits and replay retries.
+                    const candidate_alloc = preparation.effects_arena.allocator();
+                    var namespace: [24]u8 = undefined;
+                    doc_identity.encodeNamespace(&namespace, replication.identity_namespace);
+                    for (replication.vectors) |row| {
+                        if ((try enrichment_artifact_codec.decodeHeader(row.value)).flags.authored) continue;
+                        // Inert until the new owner revalidates source and
+                        // model and accepts an ordered publication. No
+                        // projection, receipt, or coverage is credited here.
+                        const parsed = (try internal_keys.parseEmbeddingArtifactKeyAlloc(candidate_alloc, row.key)) orelse return error.InvalidBatchRequest;
+                        const stamp_key = try makeTimestampKey(candidate_alloc, parsed.doc_key);
+                        const version = for (write_buffers.timestamp_writes.items) |stamp| {
+                            if (std.mem.eql(u8, stamp.key, stamp_key)) break @import("../ttl.zig").writeVersion(stamp.value) orelse return error.InvalidBatchRequest;
+                        } else return error.InvalidBatchRequest;
+                        const key = types.SplitReplicationContext.embeddings.candidateKey(namespace, row.key);
+                        try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{
+                            .key = try candidate_alloc.dupe(u8, &key),
+                            .value = try types.SplitReplicationContext.embeddings.candidateValue(candidate_alloc, replication, row.source, version, row.value),
+                        });
+                    }
+                }
             }
             // Typed online artifact afterimages participate in the same primary,
             // derived replay and page-receipt transaction as ordinary artifacts.
@@ -6827,8 +6889,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     return error.InvalidBatchRequest;
                 }
                 const marker = try S.ownerField(self, "core").*.loadSplitBootstrapMarker(S.ownerField(self, "alloc").*);
+                if ((replication.operation == .bootstrap_vectors) != (replication.vectors.len != 0))
+                    return error.InvalidBatchRequest;
                 switch (replication.operation) {
-                    .bootstrap_chunk => {
+                    .bootstrap_chunk, .bootstrap_vectors => {
                         const bootstrap_sequence = replication.bootstrap_sequence orelse
                             return error.InvalidBatchRequest;
                         const existing = marker orelse return error.SplitBootstrapIncomplete;

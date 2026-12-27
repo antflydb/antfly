@@ -39,6 +39,19 @@ pub const Installation = struct {
     placement: files.Placement,
     offer: files.ReservationOffer,
     installed: files.Acknowledgment,
+    /// Resolved by the owner from the approved destination wrapping policy.
+    wrapping_sha256: [32]u8,
+
+    pub fn recipient(self: *const Installation) successor.Recipient {
+        return .{
+            .node = self.placement.identity.node_id,
+            .slot = self.placement.replica_id,
+            .root_generation = self.placement.root_generation,
+            .file_id = self.installed.file.file_id,
+            .installed_digest = self.installed.file.installedDigest(),
+            .wrapping_sha256 = self.wrapping_sha256,
+        };
+    }
 };
 
 pub const Row = struct {
@@ -46,6 +59,7 @@ pub const Row = struct {
     value: []const u8,
     file_id: [16]u8,
     installed_digest: [32]u8,
+    selected_wrapping: ?[32]u8 = null,
 
     fn deinit(self: Row, a: A) void {
         a.free(self.key);
@@ -67,10 +81,12 @@ pub const Plan = struct {
     /// One-based Raft replica ID of the departing and incoming roots.
     replacement_slot: u64,
     slots: []const Slot,
+    recipients: []const successor.Recipient,
 
     pub fn deinit(self: Plan, a: A) void {
         for (self.slots) |slot| slot.deinit(a);
         a.free(self.slots);
+        a.free(self.recipients);
     }
 };
 
@@ -131,6 +147,7 @@ fn previousRow(a: A, reader: anytype, current: successor.Current, index: usize) 
         .value = value,
         .file_id = ack.file.file_id,
         .installed_digest = ack.file.installedDigest(),
+        .selected_wrapping = if (entry.committedRotation()) |selected| selected.wrapping_sha256 else null,
     };
 }
 
@@ -174,11 +191,77 @@ fn nextRow(a: A, reader: anytype, current: successor.Current, digest: [32]u8, in
     };
 }
 
+/// Admit one candidate at a time without publishing anything to a live
+/// address. Callers separately check the current report and wrapping policy.
+/// The final pass checks uniqueness across the complete set of file IDs.
+pub fn requireCandidate(a: A, reader: anytype, current: successor.Current, installation: *const Installation) !void {
+    const prepared = try current.replacement().prepare(a);
+    const slot = installation.placement.replica_id;
+    if (slot == 0 or slot > prepared.count or std.mem.allEqual(u8, &installation.wrapping_sha256, 0))
+        return error.InvalidCheckpointActivation;
+    const index: usize = @intCast(slot - 1);
+    const previous = try previousRow(a, reader, current, index);
+    defer previous.deinit(a);
+    const next = try nextRow(a, reader, current, prepared.successor, index, installation);
+    defer next.deinit(a);
+    if (std.meta.eql(previous.file_id, next.file_id)) return error.CheckpointActivationChanged;
+}
+
+/// Authenticate an incomplete checkpoint while restoring metadata. A
+/// missing candidate is legal until voting, but every prior file is still
+/// selected by the serving roster. Prepare the cohort once per range.
+pub fn requirePending(a: A, reader: anytype, current: successor.Current, candidates: []const ?Installation) !void {
+    _ = try pendingOperation(a, reader, current, candidates, null);
+}
+
+pub fn pendingOperation(a: A, reader: anytype, current: successor.Current, candidates: []const ?Installation, initial_wrapping: ?[32]u8) ![32]u8 {
+    const prepared = try current.replacement().prepare(a);
+    if (candidates.len != 0 and candidates.len != prepared.count) return error.IncompleteCheckpointActivation;
+    var ids: std.AutoHashMapUnmanaged([16]u8, void) = .empty;
+    defer ids.deinit(a);
+    try ids.ensureTotalCapacity(a, @intCast(prepared.count * 2));
+    for (0..prepared.count) |i| {
+        const previous = try previousRow(a, reader, current, i);
+        defer previous.deinit(a);
+        if (ids.getOrPutAssumeCapacity(previous.file_id).found_existing) return error.StoreRootEnrollmentChanged;
+        if (candidates.len == 0) continue;
+        const candidate = if (candidates[i]) |*value| value else continue;
+        if (std.mem.allEqual(u8, &candidate.wrapping_sha256, 0)) return error.InvalidCheckpointActivation;
+        const pin = previous.selected_wrapping orelse initial_wrapping;
+        if (pin) |expected| if (!std.meta.eql(expected, candidate.wrapping_sha256))
+            return error.StoreRootEnrollmentChanged;
+        const next = try nextRow(a, reader, current, prepared.successor, i, candidate);
+        defer next.deinit(a);
+        if (ids.getOrPutAssumeCapacity(next.file_id).found_existing) return error.StoreRootEnrollmentChanged;
+    }
+    return prepared.operation;
+}
+
 /// Read every old slot in the transaction that will publish the successor.
 /// A caller must rerun this preflight if it releases that transaction.
 pub fn preflight(a: A, reader: anytype, decision: successor.Decision, current: successor.Current, installations: []const Installation) !Plan {
     if (installations.len != current.successor.replicas.len) return error.IncompleteCheckpointActivation;
     try decision.validate(a, current);
+    const plan = try collect(a, reader, current, installations, decision.cut.cohort);
+    errdefer plan.deinit(a);
+    const target = try successor.Target.init(decision.target.converted, current.voters, plan.recipients);
+    if (!std.meta.eql(target, decision.target)) return error.CheckpointActivationChanged;
+    return plan;
+}
+
+/// Derive the voting target from authenticated installations before soliciting
+/// final approvals. Publication must independently rerun preflight above.
+pub fn resolveTarget(a: A, reader: anytype, current: successor.Current, installations: []const Installation, converted: successor.Seal) !successor.Target {
+    const prepared = try current.replacement().prepare(a);
+    if (converted.cut.group != prepared.cut.group or !std.meta.eql(converted.cut.cohort, prepared.successor))
+        return error.CheckpointActivationChanged;
+    const plan = try collect(a, reader, current, installations, prepared.successor);
+    defer plan.deinit(a);
+    return successor.Target.init(converted, current.voters, plan.recipients);
+}
+
+fn collect(a: A, reader: anytype, current: successor.Current, installations: []const Installation, digest: [32]u8) !Plan {
+    if (installations.len != current.successor.replicas.len) return error.IncompleteCheckpointActivation;
     const range = current.previous.scope.range;
     const group = range.metadata_group_id;
     var buf: [192]u8 = undefined;
@@ -191,6 +274,8 @@ pub fn preflight(a: A, reader: anytype, decision: successor.Decision, current: s
     var ids: std.AutoHashMapUnmanaged([16]u8, void) = .empty;
     defer ids.deinit(a);
     try ids.ensureTotalCapacity(a, @intCast(installations.len * 2));
+    const recipients = try a.alloc(successor.Recipient, installations.len);
+    errdefer a.free(recipients);
     const slots = try a.alloc(Slot, installations.len);
     var filled: usize = 0;
     errdefer {
@@ -201,7 +286,7 @@ pub fn preflight(a: A, reader: anytype, decision: successor.Decision, current: s
     for (installations, slots, 0..) |*installation, *slot, i| {
         const previous = try previousRow(a, reader, current, i);
         errdefer previous.deinit(a);
-        const next = try nextRow(a, reader, current, decision.cut.cohort, i, installation);
+        const next = try nextRow(a, reader, current, digest, i, installation);
         errdefer next.deinit(a);
         if (ids.getOrPutAssumeCapacity(previous.file_id).found_existing or ids.getOrPutAssumeCapacity(next.file_id).found_existing)
             return error.StoreRootEnrollmentChanged;
@@ -209,10 +294,11 @@ pub fn preflight(a: A, reader: anytype, decision: successor.Decision, current: s
             if (replacement != null) return error.CheckpointActivationChanged;
             replacement = i + 1;
         }
+        recipients[i] = installation.recipient();
         slot.* = .{ .previous = previous, .next = next };
         filled += 1;
     }
-    return .{ .replacement_slot = replacement orelse return error.CheckpointActivationChanged, .slots = slots };
+    return .{ .replacement_slot = replacement orelse return error.CheckpointActivationChanged, .slots = slots, .recipients = recipients };
 }
 
 pub const testing = if (@import("builtin").is_test) struct {
@@ -244,7 +330,7 @@ pub const testing = if (@import("builtin").is_test) struct {
     };
 
     /// Construct signed enrollment evidence without claiming a live mount.
-    fn install(a: A, scope: cohort.Scope, digest: [32]u8, member: *const cohort.Replica, slot: u64, reporter: u64, root: signing.State, pq: *const signing.PqIdentity) !Installation {
+    pub fn install(a: A, scope: cohort.Scope, digest: [32]u8, member: *const cohort.Replica, slot: u64, reporter: u64, root: signing.State, pq: *const signing.PqIdentity) !Installation {
         const secret = "managed-successor-fixture-secret-01";
         const request: files.OfferRequest = .{
             .scope = scope,
@@ -279,10 +365,13 @@ pub const testing = if (@import("builtin").is_test) struct {
             .mldsa87 = undefined,
         };
         try ack.countersign(pq);
-        return .{ .placement = placement, .offer = offer, .installed = ack };
+        return .{ .placement = placement, .offer = offer, .installed = ack, .wrapping_sha256 = @splat(@intCast(slot)) };
     }
 
-    pub fn testFiles(a: A, decision: successor.Decision, current: successor.Current, roots: []const signing.State, pq: []const signing.PqIdentity) !void {
+    pub fn testFiles(a: A, commit: @import("managed_successor_archive.zig").Commit, authority: anytype, roots: []const signing.State, pq: []const signing.PqIdentity) !void {
+        const decision = commit.decision;
+        const current = commit.current;
+        const verified_files = commit.installations;
         const t = std.testing;
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
@@ -296,11 +385,10 @@ pub const testing = if (@import("builtin").is_test) struct {
         try reader.put(floor_key, &try current.predecessor.encode());
         try reader.put(try cohort.key(&buf, group, data), try std.json.Stringify.valueAlloc(scratch, current.previous, .{}));
 
-        const installations = try scratch.alloc(Installation, current.successor.replicas.len);
-        for (installations, current.successor.replicas, current.voters, 1..) |*destination, *member, voter, slot| {
+        const installations = try scratch.dupe(Installation, verified_files);
+        for (current.successor.replicas) |*member| {
             const owner: usize = @intCast(member.identity.node_id - 1);
             try reader.enroll(group, member, &pq[owner]);
-            destination.* = try install(a, scope, decision.cut.cohort, member, slot, voter.reporter, roots[owner], &pq[owner]);
         }
         for (current.previous.replicas, 1..) |*member, slot| {
             const owner: usize = @intCast(member.identity.node_id - 1);
@@ -317,7 +405,7 @@ pub const testing = if (@import("builtin").is_test) struct {
                         .cut_term = current.sealed.cut.term,
                         .cut_index = current.sealed.cut.index,
                         .manifest_sha256 = current.sealed.manifest_sha256,
-                        .wrapping_sha256 = @splat(19),
+                        .wrapping_sha256 = verified_files[slot - 1].wrapping_sha256,
                         .resume_cutover = true,
                         .confirm_selection = true,
                         .live = true,
@@ -334,6 +422,14 @@ pub const testing = if (@import("builtin").is_test) struct {
             try reader.put(try entry.plan.key(&buf), bytes);
         }
 
+        var preparing = current;
+        preparing.target = null;
+        const target_files = try resolveTarget(a, &reader, preparing, installations, decision.target.converted);
+        try t.expectEqual(decision.target, target_files);
+        const saved = installations[0].wrapping_sha256;
+        installations[0].wrapping_sha256[13] ^= 1;
+        try t.expectError(error.CheckpointActivationChanged, preflight(a, &reader, decision, current, installations));
+        installations[0].wrapping_sha256 = saved;
         const plan = try preflight(a, &reader, decision, current, installations);
         defer plan.deinit(a);
         try t.expectEqual(@as(u64, 3), plan.replacement_slot);
@@ -347,6 +443,10 @@ pub const testing = if (@import("builtin").is_test) struct {
             try t.expectEqual(decision.cut.cohort, target.plan.cohort_digest.?);
             try t.expectEqual(slot.next.installed_digest, target.installed.?.file.installedDigest());
         }
+        try @import("managed_checkpoint_change.zig").testing.exercise(a, &reader, commit, roots, pq);
+        try @import("managed_checkpoint_journal.zig").testing.exercise(a, &reader, commit, authority.provider);
+        try @import("../cmd/managed_checkpoint.zig").testing.exercise(a, &reader, commit);
+        try @import("managed_successor_archive.zig").testing.testArchive(a, &reader, commit, authority, roots, pq);
         const first = plan.slots[0].previous;
         var predecessor = try files.validateStored(a, group, first.key, first.value);
         try t.expect(predecessor.hasRotationSelection());

@@ -370,6 +370,9 @@ const SparseCompetitiveCutoff = struct {
 };
 
 pub const SearchConstraints = struct {
+    /// Physical posting keys owned by this read. Unlike a query predicate,
+    /// this fence still applies when a filter resolves to exact ordinals.
+    owned_keys: ?@import("../storage/byte_range.zig").ByteRange = null,
     score_spill: ?@import("../spill_sort.zig").Options = null,
     max_score_docs: usize = 65536,
     parallel_workspace_bytes: usize = 16 * 1024 * 1024,
@@ -5707,6 +5710,7 @@ pub const SparseIndex = struct {
             profile: ?*SearchProfile,
             source: ScoreSource,
             cancellation: ?CancellationToken,
+            owned_keys: @FieldType(SearchConstraints, "owned_keys"),
             key_predicate: ?KeyPredicate,
             ordinals: *AdaptiveOrdinalConstraints,
             index: *SparseIndex,
@@ -5765,7 +5769,8 @@ pub const SparseIndex = struct {
                 return true;
             }
             fn allowsKey(ctx: *@This(), doc_num: u32) !bool {
-                if (!ctx.ordinals.resolvedAt(doc_num)) if (ctx.key_predicate) |predicate| {
+                const residual = if (ctx.ordinals.resolvedAt(doc_num)) null else ctx.key_predicate;
+                if (ctx.owned_keys != null or residual != null) {
                     if (ctx.decisions.values.get(doc_num)) |allowed| return allowed;
                     if (ctx.index.docNumDeleted(ctx.visibility, doc_num)) return false;
                     var owned: ?[]u8 = null;
@@ -5787,10 +5792,13 @@ pub const SparseIndex = struct {
                         };
                         break :blk owned.?;
                     };
-                    const allowed = try predicate.allows(predicate.ptr, id);
+                    // Reuse the reverse lookup for both checks. Do not pass a
+                    // foreign source to the policy or the competitive scorer.
+                    const local = if (ctx.owned_keys) |bounds| bounds.contains(id) else true;
+                    const allowed = local and (if (residual) |predicate| try predicate.allows(predicate.ptr, id) else true);
                     ctx.decisions.values.put(doc_num, allowed);
                     return allowed;
-                };
+                }
                 return true;
             }
             pub fn allows(ctx: *@This(), stream: daat.Stream, doc_num: u32) !bool {
@@ -6031,6 +6039,7 @@ pub const SparseIndex = struct {
                     .profile = null,
                     .source = .segment,
                     .cancellation = constraints.cancellation,
+                    .owned_keys = constraints.owned_keys,
                     .key_predicate = if (!ordinal_state.resolved) constraints.key_predicate else null,
                     .ordinals = &ordinal_state,
                     .index = self,
@@ -6085,6 +6094,7 @@ pub const SparseIndex = struct {
                         .profile = if (profile_enabled) &profile else null,
                         .source = .segment,
                         .cancellation = constraints.cancellation,
+                        .owned_keys = constraints.owned_keys,
                         .key_predicate = if (!ordinal_state.resolved) constraints.key_predicate else null,
                         .ordinals = &ordinal_state,
                         .index = self,
@@ -6135,6 +6145,7 @@ pub const SparseIndex = struct {
                         .profile = if (profile_enabled) &profile else null,
                         .source = .delta,
                         .cancellation = constraints.cancellation,
+                        .owned_keys = constraints.owned_keys,
                         .key_predicate = if (!ordinal_state.resolved) constraints.key_predicate else null,
                         .ordinals = &ordinal_state,
                         .index = self,
@@ -10338,6 +10349,17 @@ test "sparse adaptive ordinal constraints seek on upfront and mid query completi
         try std.testing.expectEqualStrings("doc-9999", hits[0].doc_id);
         try std.testing.expectEqual(@as(usize, if (upfront) 0 else 3), predicate.calls);
         try std.testing.expectEqual(@as(usize, if (upfront) 1 else 2), predicate.selections);
+
+        // Neither an upfront mask nor an adaptive refresh proves ownership.
+        // The selected key is exactly the first key of the next shard.
+        var bounded: Predicate = .{ .complete = upfront };
+        const foreign = try idx.searchConstrained(a, &query, 1, .{
+            .owned_keys = .{ .start = "", .end = "doc-9999" },
+            .key_predicate = .{ .ptr = &bounded, .allows = Predicate.allows, .select_constraints = Predicate.select, .constraint_revision = Predicate.revision },
+        });
+        defer SparseIndex.freeResults(a, foreign);
+        try std.testing.expectEqual(@as(usize, 0), foreign.len);
+        try std.testing.expectEqual(@as(usize, if (upfront) 1 else 2), bounded.selections);
     }
 }
 

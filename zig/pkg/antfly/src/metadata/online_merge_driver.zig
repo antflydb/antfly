@@ -406,7 +406,13 @@ const Adapter = struct {
             initial.dag_enrollment = donor_enrollment;
             if (initial.movesDagAuthority() and context.authority != .quepaxa) return null;
         }
-        if (!donor.eligible or !receiver.eligible) return null;
+        if (donor.guarded_vectors or receiver.guarded_vectors) {
+            // Only QuePaxa has checked the explicit all-member capability.
+            // Raft retains its existing ordinary guarded driver.
+            if (context.authority != .quepaxa or !donor.guarded_vectors or !receiver.guarded_vectors) return null;
+            if (donor.eligible or receiver.eligible) return null;
+            initial.version = 2;
+        } else if (!donor.eligible or !receiver.eligible) return null;
         // Older owners can report row-derived eligibility but cannot
         // manufacture the ordered inventory proof added by protocol 13.
         if (!artifactCatalogsCompatible(donor.artifact_catalog, receiver.artifact_catalog)) return null;

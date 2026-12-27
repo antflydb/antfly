@@ -17442,7 +17442,8 @@ pub const ProvisionedTableWriteSource = struct {
 
         if (resident) |*cached| {
             defer cached.deinit(std.heap.page_allocator);
-            if (cached.db.pendingWorkStats().repair_metadata_rebuild_pending) return .pending;
+            const stats = cached.db.pendingWorkStats();
+            if (stats.repair_metadata_rebuild_pending or stats.generated_range_surplus_pending) return .pending;
             // A durable-state read failure needs an authoritative repair pass
             // so it can be reported and backoff normally. Treating it as cache
             // contention would retain the fallback cursor forever without
@@ -30271,7 +30272,8 @@ fn recordLocalIndexCreateRepairDebt(
     repair_group_ids: ?*std.ArrayListUnmanaged(u64),
 ) void {
     const pending = repair_group_ids orelse return;
-    if (!db.pendingWorkStats().repair_metadata_rebuild_pending) {
+    const stats = db.pendingWorkStats();
+    if (!stats.repair_metadata_rebuild_pending and !stats.generated_range_surplus_pending) {
         const has_intents = db.hasPendingIndexRepairIntents(alloc) catch true;
         if (!has_intents) return;
     }
@@ -33263,14 +33265,14 @@ fn catchUpManagedDb(
     // the scheduler retain this exact route and apply its normal error
     // backoff instead of publishing a false completion edge.
     const initial_index_repair_intents = try db.hasPendingIndexRepairIntents(alloc);
-    const initial_index_repair_debt = initial_index_load_failure or initial_index_repair_intents;
+    const replica_surplus = replica_local_only and !restore_repair_needed and pending_work_before.generated_range_surplus_pending;
+    const initial_index_repair_debt = initial_index_load_failure or initial_index_repair_intents or replica_surplus;
     const initial_repair_debt = had_debt or
         repair_metadata_rebuild_pending or
         restore_repair_needed or
         needs_native_vector_projection or
         needs_dense_artifact_maintenance or
-        initial_index_load_failure or
-        initial_index_repair_intents;
+        initial_index_repair_debt;
     if (initial_repair_debt) {
         std.log.info(
             "managed startup catch-up debt classified table={s} replay={} repair_metadata={} restore={} native_vector_projection={} dense_artifacts={} index_load_failure={} index_repair_intents={}",
@@ -33559,7 +33561,7 @@ fn catchUpManagedDb(
         automatic_discovery_pending = discovery.automaticDiscoveryPending();
     }
     var repair_summary = try db.indexRepairIntentSummary(alloc);
-    if (repair_summary.runnable != 0) {
+    if (repair_summary.runnable != 0 or replica_surplus) {
         progress_ctx.phase = .artifact_rebuild;
         try finishManagedMaintenanceStatusPublication(source, table_name, publishRuntimeStatusSnapshotWithStartupPhase(source, alloc, table_name, group_id, .artifact_rebuild, db));
         if (!advance_index_repairs) {

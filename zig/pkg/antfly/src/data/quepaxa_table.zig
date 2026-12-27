@@ -112,6 +112,9 @@ pub const protected_snapshot_decoder_version = protocol.quepaxa_portable_native_
 pub const consensus_proof_decoder_version = protocol.batch_protocol_version;
 pub const generation_successor_decoder_version: u16 = protocol.maximum_decodable_batch_protocol_version + 1;
 pub const context_capability: u64 = 1 << 8;
+/// Snapshot and generation decoder floors do not imply support for
+/// producer seals. Probe the authenticated capability on every member.
+pub const guarded_vector_capability: u64 = 1 << 9;
 const context_protocol = protocol.batch_context_inherited_rows_protocol_version;
 
 fn validActivatedWriteProtocol(version: u16) bool {
@@ -440,7 +443,7 @@ pub const TableHost = struct {
         schema_replica_id: *const fn (*anyopaque, []const u8, u64) anyerror!u64,
         schema_control: *const fn (*anyopaque, std.mem.Allocator, []const u8, u64, []const u8, WorkToken, operation.RequestContext) anyerror!void,
         observe_split: *const fn (*anyopaque, std.mem.Allocator) anyerror!projection_wire.SplitControlObservation,
-        observe_merge: *const fn (*anyopaque, std.mem.Allocator, []const u8, WorkToken, operation.RequestContext, bool, ?u16, OnlineReadAccess) anyerror!MergeReadCut,
+        observe_merge: *const fn (*anyopaque, std.mem.Allocator, []const u8, WorkToken, operation.RequestContext, bool, ?u16, bool, OnlineReadAccess) anyerror!MergeReadCut,
         release_merge: *const fn (*anyopaque, std.mem.Allocator, []const u8, types.BatchRequest, WorkToken, merge_write.Admission, operation.RequestContext) anyerror!void,
         split_page: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, transition_state.SplitTransitionRecord, ?SplitSourceCursor, usize, operation.RequestContext, WorkToken) anyerror!SplitSourcePage,
         split_deltas: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, transition_state.SplitTransitionRecord, ?u64, operation.RequestContext, WorkToken) anyerror!SplitDeltaPage,
@@ -709,10 +712,10 @@ pub const TableHost = struct {
         return entry.work.claim(entry.work.ptr, expected_generation, cancellation);
     }
 
-    pub fn observeOnlineMerge(self: *TableHost, a: std.mem.Allocator, table_name: []const u8, token: WorkToken, context: operation.RequestContext, inspect_transitions: bool, required_decoder: ?u16, access: OnlineReadAccess) !MergeReadCut {
+    pub fn observeOnlineMerge(self: *TableHost, a: std.mem.Allocator, table_name: []const u8, token: WorkToken, context: operation.RequestContext, inspect_transitions: bool, required_decoder: ?u16, guarded_vectors: bool, access: OnlineReadAccess) !MergeReadCut {
         const entry = (try self.acquire(token.group)) orelse return error.TableNotMounted;
         defer self.release(entry);
-        return entry.work.observe_merge(entry.work.ptr, a, table_name, token, context, inspect_transitions, required_decoder, access);
+        return entry.work.observe_merge(entry.work.ptr, a, table_name, token, context, inspect_transitions, required_decoder, guarded_vectors, access);
     }
 
     pub fn releaseOnlineMerge(self: *TableHost, a: std.mem.Allocator, table_name: []const u8, req: types.BatchRequest, token: WorkToken, merge: merge_write.Admission, context: operation.RequestContext) !void {
@@ -1412,7 +1415,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return .{ .cut = capture.cut, .receipt = try split_cutover.Receipt.sign(scope, request.role, capture.cut, member, root, pq) };
         }
 
-        fn observeMountedMerge(ptr: *anyopaque, a: std.mem.Allocator, table_name: []const u8, token: WorkToken, context: operation.RequestContext, inspect_transitions: bool, required_decoder: ?u16, access: OnlineReadAccess) !MergeReadCut {
+        fn observeMountedMerge(ptr: *anyopaque, a: std.mem.Allocator, table_name: []const u8, token: WorkToken, context: operation.RequestContext, inspect_transitions: bool, required_decoder: ?u16, guarded_vectors: bool, access: OnlineReadAccess) !MergeReadCut {
             const self: *Self = @ptrCast(@alignCast(ptr));
             try context.ensureActive();
             if ((access != .retained_merge and !self.publicServing()) or self.binding.native_first or
@@ -1422,6 +1425,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 .deadline_ns = context.deadline_ns,
                 .io = context.deadline_io,
             }) orelse quorum.clock.deadline_ns.?);
+            if (guarded_vectors) try quorum.run(.admission, Peer.requireAllCapabilities, .{ self.peer, guarded_vector_capability });
             if (required_decoder) |version| {
                 const minimum = if (self.peer.log.config.members.len == 5) @max(version, protocol.quepaxa_five_voter_merge_decoder_version) else version;
                 quorum.run(.admission, Peer.requireDecoderVersion, .{ self.peer, minimum }) catch |err| return switch (err) {
@@ -1899,6 +1903,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 .shard_id = contract.target_identity.shard_id,
                 .range_id = contract.target_identity.range_id,
             })) return error.IdentityNamespaceMismatch;
+            if (replication.operation == .bootstrap_vectors) try runtime.DataServer.requireSplitVectorReaders(snapshot, group);
             var ordered = batch;
             if (batch.relational_topology) |control| {
                 if (!coordinated) return error.TopologyChanged;
@@ -2009,8 +2014,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 if (!range.contains(row.key) or row.prepared_domain != null or row.json_null_fields.len != 0) return error.InvalidBatchRequest;
             }
             for (batch.deletes) |key| if (!range.contains(key)) return error.InvalidBatchRequest;
+            if ((replication.operation == .bootstrap_vectors) != (replication.vectors.len != 0))
+                return error.InvalidBatchRequest;
             switch (replication.operation) {
-                .bootstrap_chunk => {
+                .bootstrap_chunk, .bootstrap_vectors => {
                     if (phase != .bootstrap_peer or replication.bootstrap_sequence == null or replication.sequence != 0 or
                         replication.previous_sequence != null or batch.split_checkpoint != null or batch.writes.len == 0 or batch.deletes.len != 0)
                         return error.InvalidBatchRequest;
@@ -2733,6 +2740,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             clock.deadline_ns = clock.deadlineFrom(source.catalog.budget(deadline));
             clock.cancellation = fence.admission_cancellation;
             const quorum = ConsensusWait{ .io = self.peer.io, .clock = clock, .cancellation = cancellation };
+
+            if (req.online_source) |command| if (command == .admit and command.admit.guarded_vectors) {
+                try quorum.run(.admission, Peer.requireAllCapabilities, .{ self.peer, guarded_vector_capability });
+            };
 
             var prepared_json: ?[]u8 = null;
             defer if (prepared_json) |bytes| a.free(bytes);

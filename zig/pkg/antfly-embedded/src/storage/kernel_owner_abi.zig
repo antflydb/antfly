@@ -707,6 +707,16 @@ pub const ManagedFileStageCheckpointRequest = extern struct {
     receipt_proof: ManagedFileApplyResult = .{},
 };
 
+/// Internal to the controlled learner handoff. No mounted primary or
+/// caller-supplied file key material crosses this boundary.
+pub const ManagedFileIncomingRequest = extern struct {
+    authorization: BorrowedBytes,
+    snapshot_registry: BorrowedBytes,
+    root: BorrowedBytes,
+    sealed_manifest: BorrowedBytes,
+    primary_path: BorrowedBytes,
+};
+
 pub const ManagedFileStageRotationRequest = extern struct {
     checkpoint: ManagedFileCheckpointRequest,
     sequence: u64,
@@ -2906,6 +2916,11 @@ pub extern fn antfly_managed_file_stage_inherited_checkpoint(
     owner: ?*anyopaque,
     request: *const ManagedFileStageCheckpointRequest,
     wrapping_digest: *const [32]u8,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_import_learner(
+    request: *const ManagedFilePrepareRequest,
+    incoming: *const ManagedFileIncomingRequest,
 ) callconv(.c) Status;
 
 pub extern fn antfly_managed_file_stage_rotation(

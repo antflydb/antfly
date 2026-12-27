@@ -531,6 +531,7 @@ pub const VTable = struct {
     reprocessDocumentArtifactRange: *const fn (self: *DB, alloc: std.mem.Allocator, artifact_name: []const u8, req: types.DocumentArtifactTableReprocessRequest) Outcome(types.DocumentArtifactTableReprocessResult),
     updateRange: *const fn (self: *DB, byte_range: types.ByteRange) Outcome(void),
     setSplitDeltaFinalSeq: *const fn (self: *DB, seq: u64) Outcome(void),
+    splitEmbeddingPage: *const fn (self: *DB, alloc: std.mem.Allocator, request: types.SplitReplicationContext.embeddings.Capture) Outcome([]const types.SplitReplicationContext.embeddings.Row),
     mergeArtifactsPage: *const fn (self: *DB, alloc: std.mem.Allocator, byte_range: types.ByteRange, after_key: ?[]const u8) Outcome([]types.BatchWrite),
     importContextMergeState: *const fn (self: *DB, donor: *DB, byte_range: types.ByteRange) Outcome(void),
     alignOrderedArtifactCatalog: *const fn (self: *DB, command: @import("db/artifact_inventory.zig").Command, configs: []const types.IndexConfig, context: @import("db/artifact_reconcile_intent.zig").Context) Outcome(void),
@@ -704,7 +705,8 @@ pub fn fieldsFor(comptime T: type) []const FieldLayout {
 /// Version 97 carries placement and limits for private portable export scratch.
 /// Version 98 publishes a slice of enrichment definitions in one catalog operation.
 /// Version 99 passes the recipient LEANN mode to native snapshot repair.
-pub const descriptor_version: u32 = 99;
+/// Version 100 adds bounded split vector capture on the leased donor.
+pub const descriptor_version: u32 = 100;
 pub const Descriptor = extern struct {
     version: u32 = descriptor_version,
     table_layout: native.TypeContract,

@@ -22,6 +22,11 @@ const std = @import("std");
 const retained = @import("../retained_effects.zig");
 const topology = @import("relational/integrity/topology.zig");
 const contract = @import("online_source_contract.zig");
+
+test {
+    _ = @import("guarded_vector_merge.zig");
+}
+
 pub const Scope = contract.Scope;
 pub const Command = contract.Command;
 const prefix = "\x00\x00__metadata__:online_source:";
@@ -37,6 +42,7 @@ pub const Progress = struct {
     /// interpretation of the legacy progress record's fixed-size encoding.
     ttl_sources: bool = false,
     context_audiences: bool = false,
+    guarded_vectors: bool = false,
     namespace: [24]u8,
     consumer_epoch: u64,
     pin: [32]u8,
@@ -63,7 +69,9 @@ pub const Progress = struct {
         try stream.beginObject();
         inline for (@typeInfo(Progress).@"struct".field_names) |name| {
             const optional_proof = comptime std.mem.eql(u8, name, "dag_enrollment") or std.mem.eql(u8, name, "dag_handoff_seal");
-            if ((!optional_proof or @field(self, name) != null) and (!(comptime std.mem.eql(u8, name, "context_audiences")) or self.context_audiences)) {
+            if ((!(comptime std.mem.eql(u8, name, "guarded_vectors")) or self.guarded_vectors) and
+                (!optional_proof or @field(self, name) != null) and (!(comptime std.mem.eql(u8, name, "context_audiences")) or self.context_audiences))
+            {
                 try stream.objectField(name);
                 try stream.write(@field(self, name));
             }
@@ -100,7 +108,7 @@ fn encode(value: Progress) [encoded_size]u8 {
     bytes[173] = @backingInt(value.snapshot_phase);
     @memcpy(bytes[174..206], &value.local_seal_digest);
     bytes[206] = @as(u8, @intFromBool(value.local_cleanup_complete)) | (@as(u8, @intFromBool(value.dag_enrollment != null)) << 1) |
-        (@as(u8, @intFromBool(value.dag_handoff_seal != null)) << 2);
+        (@as(u8, @intFromBool(value.dag_handoff_seal != null)) << 2) | (@as(u8, @intFromBool(value.guarded_vectors)) << 3);
     @memset(bytes[certificate_offset..checksum_offset], 0);
     if (value.published_certificate) |certificate| {
         const encoded = certificate.encode() catch unreachable; // Validated before atomic publication.
@@ -126,7 +134,7 @@ fn decode(bytes: []const u8) !Progress {
         @memcpy(upgraded[checksum_offset..], &digest(upgraded[0..checksum_offset]));
         return decode(&upgraded);
     }
-    if (bytes.len != encoded_size or !std.mem.eql(u8, bytes[0..4], "AOS6") or bytes[206] > 7 or
+    if (bytes.len != encoded_size or !std.mem.eql(u8, bytes[0..4], "AOS6") or bytes[206] > 15 or
         !std.mem.eql(u8, bytes[checksum_offset..encoded_size], &digest(bytes[0..checksum_offset]))) return error.OnlineSourceCorrupt;
     const result: Progress = .{
         .namespace = bytes[4..28].*,
@@ -145,8 +153,11 @@ fn decode(bytes: []const u8) !Progress {
         .snapshot_phase = std.enums.fromInt(SnapshotPhase, bytes[173]) orelse return error.OnlineSourceCorrupt,
         .local_seal_digest = bytes[174..206].*,
         .local_cleanup_complete = (bytes[206] & 1) != 0,
+        .guarded_vectors = (bytes[206] & 8) != 0,
     };
     if (result.artifact_catalog) |binding| if (!binding.valid()) return error.OnlineSourceCorrupt;
+    if (result.guarded_vectors and (bytes[206] & 6 != 0 or result.artifact_catalog == null or result.artifact_catalog.?.effect_protocol < 17 or
+        (result.published_certificate != null and !result.published_certificate.?.provenance_required))) return error.OnlineSourceCorrupt;
     if (result.consumer_epoch == 0 or result.admitted_applied_index == 0 or result.start > result.acknowledged or (result.local_cleanup_complete and result.phase != .released) or
         (result.phase == .fenced and result.acknowledged > result.through_sequence) or
         ((result.snapshot_phase == .prepared) != std.mem.allEqual(u8, &result.local_seal_digest, 0)) or
@@ -256,6 +267,14 @@ test "relational index system source publication retains full certificate and re
     const recovered = try decode(&bytes);
     try std.testing.expect(certificate.eql(recovered.published_certificate.?));
     try std.testing.expectEqualDeep(progress.artifact_catalog, recovered.artifact_catalog);
+    var guarded = progress;
+    guarded.guarded_vectors = true;
+    guarded.artifact_catalog.?.effect_protocol = 17;
+    guarded.published_certificate.?.provenance_required = true;
+    guarded.snapshot_certificate = try guarded.published_certificate.?.digest();
+    try std.testing.expect((try decode(&encode(guarded))).guarded_vectors);
+    guarded.artifact_catalog.?.effect_protocol = 14;
+    try std.testing.expectError(error.OnlineSourceCorrupt, decode(&encode(guarded)));
     var old: [artifact_offset + 32]u8 = undefined;
     @memcpy(old[0..artifact_offset], bytes[0..artifact_offset]);
     @memcpy(old[0..4], "AOS4");
@@ -353,9 +372,17 @@ fn find(txn: anytype, scope: Scope) !?Located {
     };
     return null;
 }
+fn requireGuard(txn: anytype, progress: Progress) !void {
+    if (!progress.guarded_vectors or progress.phase == .released) return;
+    const guard = @import("guarded_vector_merge.zig");
+    const active = try guard.authority(txn, progress.namespace, progress.artifact_catalog orelse return error.OnlineSourceCorrupt);
+    try guard.requireCut(txn, active, progress.pin);
+}
+
 pub fn status(txn: anytype, scope: Scope) !Progress {
     var progress = (try find(txn, scope) orelse return error.OnlineSourceScopeChanged).progress;
     if (progress.phase == .released) return progress;
+    try requireGuard(txn, progress);
     const journal = try retained.load(txn) orelse return error.OnlineSourceCorrupt;
     if (!std.mem.eql(u8, &journal.namespace, &progress.namespace) or
         (progress.phase == .fenced and journal.latest != progress.through_sequence)) return error.OnlineSourceCorrupt;
@@ -402,6 +429,7 @@ pub fn stageCertificate(txn: anytype, scope: Scope, certificate: @import("../sou
     const found = try find(txn, scope) orelse return error.OnlineSourceScopeChanged;
     var progress = found.progress;
     if (progress.snapshot_phase == .prepared) return error.OnlineSourcePinPending;
+    try requireGuard(txn, progress);
     if (progress.phase == .released or !certificate.cut.namespace.eql(scope.fence.namespace) or
         certificate.cut.retained_start != progress.start or certificate.cut.applied_index != progress.admitted_applied_index)
         return error.SourceSnapshotCutMismatch;
@@ -437,12 +465,21 @@ pub fn stagePinned(txn: anytype, scope: Scope, seal_digest: [32]u8) !void {
 /// The caller owns the native apply fence and commits this with its Raft/standby
 /// marker and outbox. For final_fence it must additionally check transaction
 /// drainage under that same apply fence before calling stage.
-fn admitRetention(txn: anytype, admission: Command.Admission) !u64 {
+fn admitRetention(txn: anytype, admission: Command.Admission, retry: bool) !u64 {
     const scope = admission.scope;
     if (admission.artifact_catalog) |expected| if (expected.supportsProducerWitnesses()) {
         var ordered = (try @import("artifact_inventory.zig").load(std.heap.page_allocator, txn)) orelse return error.ArtifactCatalogDrift;
         defer ordered.deinit();
         if (!std.meta.eql(ordered.value.command.binding, expected)) return error.ArtifactCatalogDrift;
+        if (admission.guarded_vectors) {
+            if (!std.mem.eql(u8, &scope.namespace(), &ordered.value.command.namespace)) return error.OnlineSourceScopeChanged;
+            // A submitted write can precede the admission in the ordered
+            // log. Reject that attempt as a retryable fence conflict.
+            @import("guarded_vector_merge.zig").seal(std.heap.page_allocator, txn, ordered.value.command, scope.pin(), retry) catch |err| switch (err) {
+                error.ArtifactCatalogDrift => return error.RetainedEffectsFenceMismatch,
+                else => return err,
+            };
+        }
         if (expected.effect_protocol == 15 and !try ordered.value.command.catalogs.hasGraph()) return error.OnlineMergeArtifactTailsUnsupported;
         return retained.admitWithContextAudiences(txn, scope.namespace(), scope.consumer_epoch, scope.pin(), admission.limit, true, true, true, admission.ttl_sources, admission.context_audiences);
     };
@@ -675,7 +712,8 @@ pub fn stageWithCatalogCheck(txn: anytype, command: Command, applied_index: u64,
             if (found.progress.phase == .released) return error.OnlineSourceScopeChanged;
             if (!std.meta.eql(found.progress.artifact_catalog, command.admit.artifact_catalog)) return error.ArtifactCatalogDrift;
             if (!std.meta.eql(found.progress.dag_enrollment, command.admit.dag_enrollment)) return error.OnlineSourceScopeChanged;
-            _ = try admitRetention(txn, command.admit);
+            if (found.progress.guarded_vectors != command.admit.guarded_vectors) return error.OnlineSourceScopeChanged;
+            _ = try admitRetention(txn, command.admit, true);
             return;
         }
         try @import("../source_pin_state.zig").requireNoPrepared(txn, scope.namespace());
@@ -692,7 +730,7 @@ pub fn stageWithCatalogCheck(txn: anytype, command: Command, applied_index: u64,
                 cleanup_pending = cleanup_pending or old.phase == .released;
                 continue;
             };
-            const start = try admitRetention(txn, command.admit);
+            const start = try admitRetention(txn, command.admit, false);
             if (command.admit.dag_enrollment) |enrollment| {
                 try txn.put(&dagKey(slot), &encodeDagEnrollment(scope.pin(), enrollment));
             } else if (prior) |old| {
@@ -708,6 +746,7 @@ pub fn stageWithCatalogCheck(txn: anytype, command: Command, applied_index: u64,
                 .admitted_applied_index = applied_index,
                 .artifact_catalog = command.admit.artifact_catalog,
                 .dag_enrollment = command.admit.dag_enrollment,
+                .guarded_vectors = command.admit.guarded_vectors,
             }));
             try txn.put(@import("../source_pin_state.zig").key, &(@import("../source_pin_state.zig").Prepared{ .namespace = scope.namespace(), .pin = scope.pin(), .applied_index = applied_index, .retained_start = start, .scope_bytes = try scope.encode() }).encode());
             return;
@@ -740,11 +779,16 @@ pub fn stageWithCatalogCheck(txn: anytype, command: Command, applied_index: u64,
                     txn.delete(&dagScanKey(found.slot, ordinal)) catch |err| if (err != error.NotFound) return err;
                 }
             }
+            if (progress.guarded_vectors) {
+                const active = try @import("guarded_vector_merge.zig").authority(txn, progress.namespace, progress.artifact_catalog.?);
+                try @import("artifact_producer_obligations.zig").cancelSeal(std.heap.page_allocator, txn, active, progress.pin);
+            }
             try retained.release(txn, scope.namespace(), scope.consumer_epoch, scope.pin());
             progress.phase = .released;
             if (try @import("../source_pin_state.zig").load(txn)) |pending| if (std.mem.eql(u8, &pending.namespace, &progress.namespace) and std.mem.eql(u8, &pending.pin, &progress.pin)) try txn.delete(@import("../source_pin_state.zig").key);
         },
         .final_fence => |value| {
+            try requireGuard(txn, progress);
             if (progress.dag_enrollment) |enrollment| {
                 try requireDagEnrollment(std.heap.page_allocator, txn, scope, enrollment, .materialized);
                 if (try @import("../transactions.zig").TxnManager.hasRelationLifetimeDebtInView(std.heap.page_allocator, txn))

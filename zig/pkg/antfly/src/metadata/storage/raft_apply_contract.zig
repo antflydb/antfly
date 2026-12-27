@@ -414,6 +414,7 @@ pub fn transitionMutatesRelationSource(command: anytype) bool {
         .apply_fk_initial_create,
         .reserve_managed_table,
         .publish_managed_table,
+        .apply_managed_checkpoint_successor,
         .upsert_table,
         .compare_and_replace_table,
         .remove_table,

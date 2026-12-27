@@ -3783,6 +3783,10 @@ pub const ProvisionedKernelOwnerSource = struct {
             return self.lease.owner().splitHistoryPolicy();
         }
 
+        pub fn splitEmbeddingPage(self: *TransitionLease, alloc: std.mem.Allocator, request: db_types.SplitReplicationContext.embeddings.Capture) ![]const db_types.SplitReplicationContext.embeddings.Row {
+            return self.relationalRead([]const db_types.SplitReplicationContext.embeddings.Row, alloc, .{ .split_vectors = request });
+        }
+
         pub fn mergeArtifactsPage(self: *TransitionLease, alloc: std.mem.Allocator, range: db_types.ByteRange, after_key: ?[]const u8) ![]db_types.BatchWrite {
             var response: abi.OwnedBytes = .{};
             try @import("kernel_error_identity").statusToError(abi.antfly_storage_owner_merge_artifacts_page(self.lease.owner().handle, &.{

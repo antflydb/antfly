@@ -93,6 +93,7 @@ pub const Routes = struct {
     pub const raft_mutation_forwards_remaining_header = "X-Antfly-Raft-Mutation-Forwards-Remaining";
     pub const raft_mutation_campaign_allowed_header = "X-Antfly-Raft-Mutation-Campaign-Allowed";
     pub const raft_mutation_outcome_header = "X-Antfly-Raft-Mutation-Outcome";
+    pub const checkpoint_replacement = "/db/v1/raft/checkpoint-policy/replacement";
     pub const raft_mutation_outcome_not_proposed = "not-proposed-v1";
     pub const raft_mutation_outcome_not_applied = "not-applied-v1";
     pub const raft_mutation_outcome_unknown = "unknown-v1";

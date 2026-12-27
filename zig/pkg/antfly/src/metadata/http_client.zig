@@ -1987,13 +1987,15 @@ pub const MetadataHttpClient = struct {
                     return err;
             }
         }
-        if (input == .start_managed_checkpoint_policy and response.status == 503 and
+        if ((input == .start_managed_checkpoint_policy or input == .change_managed_checkpoint) and response.status == 503 and
             std.mem.eql(u8, response.body, "CheckpointLeaderUnavailable")) return error.CheckpointLeaderUnavailable;
-        if ((input == .start_managed_checkpoint_policy or input == .activate_managed_checkpoint_policy) and response.status == 400) {
+        if (input == .change_managed_checkpoint and response.status == 503 and
+            std.mem.eql(u8, response.body, "CatalogPublicationProofPending")) return error.CatalogPublicationProofPending;
+        if ((input == .start_managed_checkpoint_policy or input == .activate_managed_checkpoint_policy or input == .change_managed_checkpoint) and response.status == 400) {
             if (std.mem.eql(u8, response.body, "InvalidCheckpointVerifier")) return error.InvalidCheckpointVerifier;
             if (std.mem.eql(u8, response.body, "InvalidCheckpointActivation")) return error.InvalidCheckpointActivation;
         }
-        if ((input == .start_managed_checkpoint_policy or input == .activate_managed_checkpoint_policy) and response.status == 409) {
+        if ((input == .start_managed_checkpoint_policy or input == .activate_managed_checkpoint_policy or input == .change_managed_checkpoint) and response.status == 409) {
             if (std.mem.eql(u8, response.body, "CheckpointActivationChanged")) return error.CheckpointActivationChanged;
             if (std.mem.eql(u8, response.body, "CheckpointPolicyAlreadyActivated")) return error.CheckpointPolicyAlreadyActivated;
             if (std.mem.eql(u8, response.body, "IncompleteCheckpointActivation")) return error.IncompleteCheckpointActivation;
@@ -2035,7 +2037,7 @@ pub const MetadataHttpClient = struct {
                 error.ConstraintRetirementRequired
             else if (std.mem.eql(u8, response.body, "TableTransitionActive"))
                 error.TableTransitionActive
-            else if ((input == .store_root_enroll or input == .store_root_enrollment_status or input == .managed_table_file) and std.mem.eql(u8, response.body, "StoreRootEnrollmentChanged"))
+            else if ((input == .store_root_enroll or input == .store_root_enrollment_status or input == .managed_table_file or input == .change_managed_checkpoint) and std.mem.eql(u8, response.body, "StoreRootEnrollmentChanged"))
                 error.StoreRootEnrollmentChanged
             else if (input == .store_root_enroll and std.mem.eql(u8, response.body, "StoreRootHasRaftPlacements"))
                 error.StoreRootHasRaftPlacements
@@ -6306,6 +6308,7 @@ fn catalogResponseLimit(input: @import("../system_catalog/server_call.zig").Call
         .managed_file_offer_assignment => @import("managed_table_file.zig").max_offer_bytes,
         .advance_managed_table => @import("managed_table_birth.zig").EnrollmentStatus.max_encoded_bytes + 64,
         .reserve_managed_cohort_files => 256,
+        .change_managed_checkpoint => @import("managed_checkpoint_change.zig").Progress.max_wire_bytes,
         .assemble_managed_replica_cohort => @import("managed_replica_cohort.zig").max_bytes,
         .managed_cohort_attestation_scope => @import("managed_replica_cohort.zig").max_attestation_bytes,
         .native_primary_preparation_cut, .native_primary_writer_cut, .native_primary_writer_resume_cut, .native_primary_canceled_restore_mount => @import("native_primary_birth.zig").max_cut_bytes,
@@ -7244,6 +7247,49 @@ test "metadata changefeed state transport validates replies and never replays un
     executor.outcome = "";
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.accessChangefeedState("http://metadata.invalid", input, .{}));
     try std.testing.expectEqual(@as(usize, 6), executor.calls);
+}
+
+test "managed checkpoint activation change uses an admin grant and preserves proposal uncertainty" {
+    const t = std.testing;
+    const a = t.allocator;
+    const authority = @import("../system_catalog/setting_authority.zig");
+    const Executor = struct {
+        expected: []const u8,
+        calls: usize = 0,
+        outcome: []const u8 = routes.Routes.raft_mutation_outcome_not_proposed,
+        body: []const u8 = "CheckpointActivationChanged",
+
+        fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            try t.expectEqualStrings("http://owner/internal/v1/system-catalog", request.uri);
+            try t.expectEqual(@import("managed_checkpoint_change.zig").Progress.max_wire_bytes, request.responseLimit(1 << 20));
+            try t.expectEqualSlices(u8, self.expected, request.body);
+            const now = @divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s);
+            try authority.verify("checkpoint-secret", "checkpoint-issuer", .admin, request.body, @intCast(now), request.header(authority.header_name) orelse return error.TestUnexpectedResult);
+            const headers = try alloc.alloc(http_common.Header, 1);
+            headers[0] = .{ .name = try alloc.dupe(u8, routes.Routes.raft_mutation_outcome_header), .value = try alloc.dupe(u8, self.outcome) };
+            return .{ .status = 409, .headers = headers, .body = try alloc.dupe(u8, self.body) };
+        }
+    };
+    const input: @import("../system_catalog/server_call.zig").Call = .{ .change_managed_checkpoint = "{\"approve\":{}}" };
+    const expected = try std.json.Stringify.valueAlloc(a, input, .{});
+    defer a.free(expected);
+    var executor: Executor = .{ .expected = expected };
+    var client = MetadataHttpClient.init(a, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+    _ = client.withSettingAuthority("checkpoint-secret", "checkpoint-issuer");
+    const forwarding: raft_mutation_forwarding.Context = .{ .remaining_ms = 1000, .forwards_remaining = 0, .campaign_allowed = false };
+    var submitted = false;
+    try t.expectError(error.Forbidden, client.forwardSystemCatalogObserved("http://owner", input, forwarding, false, &submitted));
+    try t.expectEqual(0, executor.calls);
+    try t.expectError(error.CheckpointActivationChanged, client.forwardSystemCatalogObserved("http://owner", input, forwarding, true, &submitted));
+    executor.body = "StoreRootEnrollmentChanged";
+    try t.expectError(error.StoreRootEnrollmentChanged, client.forwardSystemCatalogObserved("http://owner", input, forwarding, true, &submitted));
+    try t.expect(!submitted);
+    executor.outcome = routes.Routes.raft_mutation_outcome_unknown;
+    try t.expectError(error.MetadataMutationOutcomeUnknown, client.forwardSystemCatalogObserved("http://owner", input, forwarding, true, &submitted));
+    try t.expect(submitted);
+    try t.expectEqual(3, executor.calls);
 }
 
 test "managed checkpoint authority retains the ordinary wire shape and rejects foreign metadata" {

@@ -2630,6 +2630,10 @@ pub const AuthenticatedIdentity = struct {
     }
 };
 
+test "managed checkpoint activation admin retries one identical command and requires an observed reply" {
+    try @import("../metadata/managed_checkpoint_client.zig").testing.checkControl(StatusSource);
+}
+
 pub const StatusSource = struct {
     ptr: *anyopaque,
     /// Optional operator observation. SQL admission always takes its own cut.
@@ -2782,6 +2786,14 @@ pub const StatusSource = struct {
         defer self.freeAdminSnapshot(&snapshot);
         const table = tables_api.findTableByName(&snapshot, name) orelse return null;
         return try metadata_table_manager.cloneTable(a, table.*);
+    }
+
+    const checkpoint_control = @import("../metadata/managed_checkpoint_client.zig");
+
+    /// Internal administrative mutation. Preserve the caller's credentials,
+    /// cancellation and deadline through the normal authenticated catalog.
+    pub fn changeManagedCheckpoint(self: StatusSource, alloc: std.mem.Allocator, context: api_operation.RequestContext, command: *const checkpoint_control.Command) !checkpoint_control.Progress {
+        return checkpoint_control.submit(self, alloc, context, command);
     }
 
     pub fn systemCatalog(self: StatusSource, alloc: std.mem.Allocator, context: api_operation.RequestContext, unbound: @import("../system_catalog/server_call.zig").Call) ![]u8 {

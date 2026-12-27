@@ -867,11 +867,33 @@ jobs:
         if: needs.changes.outputs.zig_tests == 'true'
         working-directory: zig
         run: >-
-          zig build antfly-sql-managed-relation-test antfly-managed-raft-proof-test
+          zig build antfly-sql-managed-relation-test
           antfly-storage-protection-test antfly-metadata-proof-policy-test
           antfly-index-proof-recovery-test
           antfly-resolver-adjudication-api-test
           antfly-storage-contract-bin -Doptimize=Debug -Dcpu=baseline -Dstrip=true -j1 --summary all
+
+      - name: Verify managed Raft proofs and terminal journal retirement
+        if: needs.changes.outputs.zig_tests == 'true'
+        working-directory: zig
+        env:
+          ANTFLY_STORAGE_CONTRACT_BIN: ${{ github.workspace }}/zig/zig-out/bin/antfly-storage-contract
+        run: |
+          test -x "$ANTFLY_STORAGE_CONTRACT_BIN"
+          python_bin="$(uv run --locked --project e2e/antfly python -c 'import sys; print(sys.executable)')"
+          ANTFLY_RETAINED_TEST_PYTHON="$python_bin" \
+            zig build antfly-managed-raft-proof-test -Doptimize=Debug -Dcpu=baseline -Dstrip=true -j1 --summary all
+
+      - name: Verify indexed replica ownership across split and merge
+        if: needs.changes.outputs.zig_tests == 'true'
+        working-directory: zig
+        run: |
+          zig build antfly-protected-backfill-test -Doptimize=Debug -Dcpu=baseline -Dstrip=true -j1 --summary all \
+            -Dtest-filter='db range cardinality' \
+            -Dtest-filter='online direct vector guarded merge' \
+            -Dtest-filter='sparse owner range' \
+            -Dtest-filter='sparse score search fetches offset' \
+            -Dtest-filter='db document _embeddings stale replay'
 
       - name: Verify agent revocation and protected QuePaxa staging
         if: needs.changes.outputs.zig_tests == 'true'

@@ -410,6 +410,14 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         pub fn projectedBatchLsmAdmissionBytes(req: types.BatchRequest) u64 {
             var payload_bytes: u64 = 0;
             var operations: u64 = 0;
+            if (req.split_replication) |replication| {
+                for (replication.vectors) |row| {
+                    payload_bytes +|= @intCast(row.key.len);
+                    payload_bytes +|= @intCast(row.value.len);
+                    payload_bytes +|= types.SplitReplicationContext.embeddings.candidate_overhead;
+                    operations +|= 1;
+                }
+            }
             for (req.merge_artifacts) |write| {
                 payload_bytes +|= @intCast(write.key.len);
                 payload_bytes +|= @intCast(write.value.len);

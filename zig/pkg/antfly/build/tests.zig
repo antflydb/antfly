@@ -934,6 +934,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "native primary readiness commits exact enrolled voters",
             "QuePaxa restore topology admits audience bindings",
             "QuePaxa proof decoder advertisement",
+            "QuePaxa split vector registration",
             "SELinux approvals and authority updates require the ML-DSA-87 decoder",
             "SELinux snapshot installation preserves the authority epoch after withdrawal",
         },
@@ -4303,6 +4304,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "SQL relation lifetime captured retirement delivery",
             "FK generation publication coordinator resumes",
             "store capabilities fit each released metadata decoder",
+            "split vector registration observes",
             "SQL native image attempts durably",
             "SQL native restore terminal delivery",
             "SQL native unpublished cancellation",
@@ -4361,6 +4363,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "managed checkpoint proof",
             "managed checkpoint route digest",
             "managed checkpoint activation",
+            "managed replacement control",
             "managed checkpoint snapshot retention",
             "managed checkpoint read capability",
             "managed checkpoint grant binds",
@@ -4403,10 +4406,25 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const managed_proof_tests = b.addTest(.{
         .root_module = managed_proof_mod,
         .filters = &.{
+            "split vector registration",
+            "metadata ordered artifact inventory guarded vector",
+            "store capabilities fit each released metadata decoder",
+            "store-root readiness",
+            "QuePaxa proof decoder advertisement",
+            "metadata raft apply store snapshot key registry covers every durable projection class",
+            "managed checkpoint snapshot retention",
+            "retained cohort snapshot authenticates",
+            "retained cohort selection binds",
+            "retained primary reports preserve",
+            "retained physical Raft generation",
+            "retained ordinary Raft state audits",
+            "wal replica state refuses a retained suffix",
+            "wal replica state resumes deferred reclamation",
             "managed replica WAL pairs",
             "managed replica WAL requires the committed change",
             "managed cohort checkpoint offers",
             "managed cohort peer envelopes",
+            "managed cohort membership barriers",
             "managed cohort activation requires",
             "managed rotation readiness requires",
             "managed checkpoint authority retains the ordinary wire shape",
@@ -9393,11 +9411,19 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         // These are physical DB regressions, not HTTP integration tests.
         // Reuse the focused storage root to avoid compiling unrelated API owners.
         .root_module = batch_contract_mod,
-        .filters = selectTestFilters(b, &.{"privacy protected model migration"}),
+        .filters = selectTestFilters(b, &.{
+            "privacy protected model migration",
+            "split bootstrap vectors",
+            "ordered artifact inventory split bootstrap",
+            "db range cardinality",
+            "sparse owner range",
+            "online direct vector guarded merge",
+            "derived coverage outcome transitions are exclusive and idempotent",
+        }),
         .max_rss = 12 * 1024 * 1024 * 1024,
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
-    b.step("antfly-protected-backfill-test", "Verify protected model migration batching without model inference")
+    b.step("antfly-protected-backfill-test", "Verify protected model migration and split recovery without model inference")
         .dependOn(&addFilteredTestRunArtifact(b, protected_backfill_tests).step);
     const db_test_step = b.step("antfly-storage-db-test", "Run storage/db owner tests using the shared unit artifacts");
     db_test_step.dependOn(&run_kernel_owner_abi_tests.step);

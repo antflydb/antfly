@@ -45,9 +45,13 @@ pub const Purpose = enum {
     cohort_batch,
     snapshot_publication,
     snapshot_upload,
+    membership_barrier_request,
+    membership_barrier_response,
 
     pub fn family(self: Purpose) Family {
         return switch (self) {
+            .membership_barrier_request => .raft_membership_barrier_request,
+            .membership_barrier_response => .raft_membership_barrier_response,
             .cohort_open => .raft_cohort_open,
             .cohort_accept => .raft_cohort_accept,
             .cohort_batch => .raft_cohort_batch,
@@ -215,6 +219,8 @@ test "managed checkpoint route digest preserves field boundaries" {
 }
 
 test "managed checkpoint proof registry preserves the deployed route and activation domains" {
+    try std.testing.expectEqualStrings("antfly/raft/membership-barrier-request/v1/ml-dsa-87", Purpose.membership_barrier_request.context());
+    try std.testing.expectEqualStrings("antfly/raft/membership-barrier-response/v1/ml-dsa-87", Purpose.membership_barrier_response.context());
     try std.testing.expectEqualStrings("antfly/raft/cohort/open/v2/ml-dsa-87", Purpose.cohort_open.context());
     try std.testing.expectEqualStrings("antfly/raft/cohort/accept/v2/ml-dsa-87", Purpose.cohort_accept.context());
     try std.testing.expectEqualStrings("antfly/raft/cohort/batch/v2/ml-dsa-87", Purpose.cohort_batch.context());

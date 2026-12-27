@@ -102,10 +102,14 @@ pub const SplitReplicationCheckpoint = struct {
 /// destination batch carries this context so all replicas create the physical
 /// DB with the same namespace before the destination range is catalog-visible.
 pub const SplitReplicationContext = struct {
+    pub const embeddings = @import("split_embeddings.zig");
     pub const Operation = enum {
         bootstrap_chunk,
         delta,
         checkpoint,
+        // A distinct tag makes old readers reject the batch rather than
+        // silently applying documents without their bound candidates.
+        bootstrap_vectors,
     };
 
     transition_id: u64,
@@ -117,6 +121,7 @@ pub const SplitReplicationContext = struct {
     /// null and are fenced by the completed destination marker.
     bootstrap_sequence: ?u64 = null,
     operation: Operation = .bootstrap_chunk,
+    vectors: []const embeddings.Row = &.{},
     /// Source split-delta sequence. Zero for bootstrap chunks.
     sequence: u64 = 0,
     /// Exact destination watermark that must precede this delta. Source
@@ -124,7 +129,68 @@ pub const SplitReplicationContext = struct {
     /// do not mutate the split range. Null preserves the legacy consecutive-
     /// sequence contract for already persisted requests.
     previous_sequence: ?u64 = null,
+
+    // Released QuePaxa split import decoders reject unknown JSON fields.
+    // Keep document-only operations byte-compatible during rolling upgrades.
+    pub fn nativeJsonSkipField(self: @This(), comptime name: []const u8) bool {
+        return std.mem.eql(u8, name, "vectors") and self.vectors.len == 0;
+    }
+
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(@This()).@"struct".field_names) |name| {
+            if (!self.nativeJsonSkipField(name)) {
+                try writer.objectField(name);
+                try writer.write(@field(self, name));
+            }
+        }
+        try writer.endObject();
+    }
 };
+
+test "split bootstrap vectors preserve released document-only import envelopes" {
+    const a = std.testing.allocator;
+    const Released = struct {
+        transition_id: u64,
+        attempt_epoch: u64,
+        source_group_id: u64,
+        destination_group_id: u64,
+        identity_namespace: doc_identity_mod.Namespace,
+        bootstrap_sequence: ?u64,
+        operation: enum { bootstrap_chunk, delta, checkpoint },
+        sequence: u64,
+        previous_sequence: ?u64,
+    };
+    var current: SplitReplicationContext = .{
+        .transition_id = 3,
+        .attempt_epoch = 2,
+        .source_group_id = 4,
+        .destination_group_id = 5,
+        .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
+        .bootstrap_sequence = 0,
+    };
+    for ([_]SplitReplicationContext.Operation{ .bootstrap_chunk, .delta, .checkpoint }) |operation| {
+        current.operation = operation;
+        const encoded = try std.json.Stringify.valueAlloc(a, current, .{});
+        defer a.free(encoded);
+        const legacy = try std.json.parseFromSlice(Released, a, encoded, .{});
+        defer legacy.deinit();
+        const old_bytes = try std.json.Stringify.valueAlloc(a, legacy.value, .{});
+        defer a.free(old_bytes);
+        try std.testing.expectEqualSlices(u8, encoded, old_bytes);
+        const reopened = try std.json.parseFromSlice(SplitReplicationContext, a, old_bytes, .{});
+        defer reopened.deinit();
+        try std.testing.expectEqual(operation, reopened.value.operation);
+        try std.testing.expectEqual(@as(usize, 0), reopened.value.vectors.len);
+    }
+    current.operation = .bootstrap_vectors;
+    current.vectors = &.{.{ .key = "key", .source = @splat(4), .value = &.{ 0, 128, 255 } }};
+    const encoded = try std.json.Stringify.valueAlloc(a, current, .{});
+    defer a.free(encoded);
+    const reopened = try std.json.parseFromSlice(SplitReplicationContext, a, encoded, .{});
+    defer reopened.deinit();
+    try std.testing.expectEqualSlices(u8, current.vectors[0].value, reopened.value.vectors[0].value);
+}
 
 pub const SplitTransitionMutation = struct {
     pub const Kind = enum {

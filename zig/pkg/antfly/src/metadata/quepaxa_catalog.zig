@@ -104,6 +104,7 @@ pub fn topologyActivationDecoder(version: u16) ?u16 {
     else if (version <= restore_topology_version)
         restore_activation_decoder_version
     else switch (version) {
+        topology_protocol.split_vector_bootstrap_version => version,
         topology_protocol.relational_retirement_retry_version => version,
         graph_topology_version => topology_protocol.quepaxa_graph_registry_version,
         graph_receipt_topology_version, topology_protocol.graph_unadmitted_abort_version, topology_protocol.fenced_initial_create_version, topology_protocol.quepaxa_schema_prefix_version, topology_protocol.quepaxa_schema_replay_version, topology_protocol.quepaxa_index_receipt_version, topology_protocol.quepaxa_index_delivery_version, topology_protocol.fenced_fk_generation_version, topology_protocol.native_schema_migration_version, topology_protocol.native_fk_loss_version, topology_protocol.native_initial_fk_receipt_version, topology_protocol.native_initial_fk_cancel_version, topology_protocol.native_initial_fk_adoption_version, topology_protocol.native_initial_fk_provision_recovery_version, topology_protocol.native_initial_fk_forward_recovery_version, topology_protocol.native_initial_fk_image_replacement_version, topology_protocol.store_root_replacement_version, topology_protocol.quepaxa_logical_publication_version, topology_protocol.replicated_subscription_version, topology_protocol.subscription_credential_issuer_version, topology_protocol.graph_history_completion_version => version,
@@ -148,6 +149,29 @@ pub fn isProofDecoder(version: u16) bool {
         => true,
         else => false,
     };
+}
+
+pub fn splitVectorRegistration(command: storage.TransitionCommand) bool {
+    return switch (command) {
+        .register_store, .upsert_store, .upsert_store_heartbeat => |record| record.artifact_sources_protocol_version == @import("table_manager.zig").split_vector_protocol_version,
+        else => false,
+    };
+}
+
+test "QuePaxa split vector registration has a dedicated catalog decoder" {
+    const version = topology_protocol.split_vector_bootstrap_version;
+    try std.testing.expectEqual(@as(?u16, version), catalogDecoderVersion(version));
+    try std.testing.expectEqual(@as(?u16, null), restoreTopologyDecoderVersion(version));
+    try std.testing.expect(!isProofDecoder(version));
+    try std.testing.expect(version > table_topology_version);
+    var record: @import("table_manager.zig").StoreRecord = .{ .node_id = 2, .store_id = 2, .reporter_incarnation = 1, .artifact_sources_protocol_version = 4 };
+    try std.testing.expect(!splitVectorRegistration(.{ .register_store = record }));
+    record.artifact_sources_protocol_version = @import("table_manager.zig").split_vector_protocol_version;
+    try std.testing.expect(splitVectorRegistration(.{ .register_store = record }));
+    try std.testing.expect(splitVectorRegistration(.{ .upsert_store = record }));
+    try std.testing.expect(splitVectorRegistration(.{ .upsert_store_heartbeat = record }));
+    record.artifact_sources_protocol_version += 1;
+    try std.testing.expect(!splitVectorRegistration(.{ .register_store = record }));
 }
 
 pub fn catalogDecoderVersion(version: u16) ?u16 {
@@ -1244,6 +1268,11 @@ pub fn Group(comptime Peer: type) type {
                     if (prefix == null or !std.meta.eql(activation, self.topologyActivation(activation.version))) return error.WrongCatalogCut;
                     try self.peer.requireDecoderVersion(decoder);
                 }
+            }
+            if (splitVectorRegistration(command)) {
+                if (prefix == null) return error.WrongCatalogCut;
+                const active = (try self.store.topologyActivation(cfg.group)) orelse return error.ApplicationDecoderUnavailable;
+                if (!active.satisfies(self.topologyActivation(topology_protocol.split_vector_bootstrap_version))) return error.ApplicationDecoderUnavailable;
             }
             if (preparedCatalogDecoder(command)) |decoder| {
                 if (prefix == null) return error.WrongCatalogCut;

@@ -568,6 +568,7 @@ fn AdapterFor(comptime Group: type) type {
                 // Graph and schema admission may activate their own decoder.
                 // The voter rechecks the live membership before publishing it.
                 if (!Catalog.isProofDecoder(required_version) and !source_payload and required_version != topology_protocol.graph_definition_version and
+                    required_version != topology_protocol.split_vector_bootstrap_version and
                     required_version != Catalog.graph_topology_version and required_version != Catalog.graph_receipt_topology_version and
                     required_version != topology_protocol.graph_unadmitted_abort_version and
                     required_version != topology_protocol.graph_history_completion_version and
@@ -665,7 +666,9 @@ fn AdapterFor(comptime Group: type) type {
                 };
                 // Retirement has a wire version below the first supported
                 // hybrid enrollment. Never activate that intermediate floor.
-                const supported = if (command == .ack_initial_fk_retirement and required == ProofPolicy.initial_fk_retirement.version())
+                const supported = if (Catalog.splitVectorRegistration(command) and required == topology_protocol.split_vector_bootstrap_version)
+                    activation != null and activation.?.satisfies(self.group.topologyActivation(required))
+                else if (command == .ack_initial_fk_retirement and required == ProofPolicy.initial_fk_retirement.version())
                     activation != null and activation.?.satisfies(self.group.topologyActivation(ProofPolicy.sql_binding.version()))
                 else if (proof_command)
                     activation != null and activation.?.satisfies(self.group.topologyActivation(required))
@@ -1807,6 +1810,7 @@ fn AdapterFor(comptime Group: type) type {
                 .managed_checkpoint_authority,
                 .start_managed_checkpoint_policy,
                 .activate_managed_checkpoint_policy,
+                .change_managed_checkpoint,
                 .managed_raft_bootstrap_ticket,
                 => return error.UnsupportedOperation,
                 .store_root_enrollment_status => |identity| return operations.storeRootEnrollmentStatus(&session, a, request, identity),
@@ -2176,6 +2180,14 @@ fn AdapterFor(comptime Group: type) type {
                     const self: *Group = @ptrCast(@alignCast(raw));
                     var session = CatalogMutation.init(self, request);
                     try session.ensureLinearizableReadWithContext(request);
+                    // Probe every protected voter on initial enrollment. A
+                    // released voter keeps its existing store floor. Only
+                    // a definite decoder refusal permits the lower probe.
+                    if (comptime required_version == topology_protocol.privacy_version) {
+                        if (session.ensureDecoderActivation(topology_protocol.split_vector_bootstrap_version)) |version| {
+                            return .{ .activated_version = version };
+                        } else |err| if (err != error.TableTopologyProtocolUpgradeRequired) return err;
+                    }
                     return .{ .activated_version = try session.ensureDecoderActivation(required_version) };
                 }
             }.call;
@@ -2242,7 +2254,11 @@ fn AdapterFor(comptime Group: type) type {
             try node_operations.preserveLifecycleAndDrainIntent(a, nodes, stores, registration);
             if (registration.store) |record| {
                 const command_version = try service.transitionRequiredCoordinatedDecoderVersion(a, .{ .register_store = record });
-                if (command_version > Catalog.table_topology_version) return error.TableTopologyProtocolUpgradeRequired;
+                if (command_version > Catalog.table_topology_version) {
+                    if (command_version != topology_protocol.split_vector_bootstrap_version or
+                        !Catalog.splitVectorRegistration(.{ .register_store = record })) return error.TableTopologyProtocolUpgradeRequired;
+                    try session.requirePopulationDecoder(request, command_version);
+                }
                 const version = try service.requiredStoreRegistrationDecoderVersion(&source, record);
                 try service.validateStoreRegistrationAdmission(&source, stores, record);
                 for (stores) |prior| {
@@ -2421,7 +2437,9 @@ fn AdapterFor(comptime Group: type) type {
             var source = snapshotSource(self, index);
             // Do not trigger repeated registration probes before enrollment.
             if (try self.store.topologyActivation(self.peer.log.config.group)) |active| {
-                const version = if (active.satisfies(self.topologyActivation(ProofPolicy.native_initial_child.version())))
+                const version = if (active.satisfies(self.topologyActivation(topology_protocol.split_vector_bootstrap_version)))
+                    topology_protocol.split_vector_bootstrap_version
+                else if (active.satisfies(self.topologyActivation(ProofPolicy.native_initial_child.version())))
                     ProofPolicy.native_initial_child.version()
                 else
                     ProofPolicy.sql_binding.version();

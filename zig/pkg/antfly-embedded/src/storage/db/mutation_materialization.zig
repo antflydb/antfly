@@ -9775,8 +9775,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             var seen: std.StringHashMapUnmanaged(void) = .empty;
             const readiness = @import("artifact_producer_readiness.zig");
             const source_specific = index_name.len != readiness.localScopeIndex(index_name).len;
+            const owned = try @import("range_state.zig").loadRangeTxn(scratch, &txn);
             var counts: ?readiness.OutcomeCounts = null;
             for (doc_keys) |doc_key| {
+                if (!owned.contains(doc_key)) continue;
                 const marker_key = try internal_keys.derivedCoverageOutcomeKeyAlloc(scratch, index_name, generation, doc_key);
                 if (seen.contains(marker_key)) continue;
                 try seen.put(scratch, marker_key, {});
@@ -14392,6 +14394,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         ) !void {
             if (outcomes.len == 0) return;
             if (try orderedCoverageActive(store)) return;
+            var guard = index_manager.lockLocalCoverage();
+            defer guard.release();
             const generation = index_manager.coverageGenerationForIndex(index_name) orelse return;
             const tags = std.meta.tags(DerivedCoverageOutcome);
 
@@ -14446,7 +14450,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             {
                 var marker_probe = try store.beginProbeTxnWithBlockCacheAdmission(.transient);
                 defer marker_probe.abort();
+                const ranges = @import("range_state.zig");
+                const owned = try ranges.loadRangeTxn(alloc, &marker_probe);
+                defer ranges.freeRange(alloc, owned);
                 for (outcomes) |transition| {
+                    if (!owned.contains(transition.doc_key)) continue;
                     if (seen.contains(transition.doc_key)) continue;
                     try seen.put(alloc, transition.doc_key, {});
                     const target_index = @backingInt(transition.outcome);

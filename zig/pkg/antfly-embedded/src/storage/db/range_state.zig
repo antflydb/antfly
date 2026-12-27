@@ -138,6 +138,17 @@ pub fn loadRangeAtKey(alloc: Allocator, store: anytype, key: []const u8) !docsto
     defer runtime.deinit();
     var txn = try runtime.store.beginProbe();
     defer txn.abort();
+    return loadRangeAtKeyTxn(alloc, &txn, key);
+}
+
+/// Coverage writers must use the range in their transaction. Split sources
+/// retain moved primary rows, so an input revision alone cannot prove ownership.
+/// Own both bounds since subsequent point reads can invalidate borrowed bytes.
+pub fn loadRangeTxn(alloc: Allocator, txn: anytype) !docstore_mod.ByteRange {
+    return loadRangeAtKeyTxn(alloc, txn, range_key);
+}
+
+fn loadRangeAtKeyTxn(alloc: Allocator, txn: anytype, key: []const u8) !docstore_mod.ByteRange {
     const borrowed = txn.get(key) catch |err| switch (err) {
         error.NotFound => return .{ .start = "", .end = "" },
         else => return err,
@@ -286,7 +297,7 @@ pub fn loadSplitImportProgress(alloc: Allocator, store: anytype, expected: docst
     return .{ .marker = marker, .sequence = sequence };
 }
 
-fn readSplitBootstrapMarker(txn: anytype) !?SplitBootstrapMarker {
+pub fn readSplitBootstrapMarker(txn: anytype) !?SplitBootstrapMarker {
     const borrowed = txn.get(split_bootstrap_marker_key) catch |err| switch (err) {
         error.NotFound => return null,
         else => return err,

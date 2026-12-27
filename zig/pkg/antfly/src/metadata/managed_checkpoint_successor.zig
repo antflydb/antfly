@@ -40,6 +40,114 @@ pub const Seal = struct {
     }
 };
 
+/// Derived from the enrolled file, its authenticated placement and the
+/// wrapping policy of the newly opened primary. Ordered by replica ID.
+pub const Recipient = struct {
+    slot: u64,
+    node: u64,
+    root_generation: u64,
+    file_id: [16]u8,
+    installed_digest: [32]u8,
+    wrapping_sha256: [32]u8,
+
+    fn commitment(voters: []const activation.Voter, recipients: []const Recipient) ![32]u8 {
+        if (recipients.len < 2 or recipients.len > cohort.max_replicas or recipients.len != voters.len)
+            return error.IncompleteCheckpointActivation;
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly/managed-checkpoint-recipients/v1");
+        var bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &bytes, recipients.len, .big);
+        hash.update(&bytes);
+        for (recipients, voters, 0..) |*recipient, *voter, i| {
+            if (recipient.slot != i + 1 or recipient.node == 0 or recipient.node != voter.node or
+                recipient.root_generation == 0 or std.mem.allEqual(u8, &recipient.file_id, 0) or
+                std.mem.allEqual(u8, &recipient.installed_digest, 0) or std.mem.allEqual(u8, &recipient.wrapping_sha256, 0))
+                return error.CheckpointActivationChanged;
+            for (recipients[0..i]) |*prior| {
+                if (std.meta.eql(prior.file_id, recipient.file_id) or std.meta.eql(prior.installed_digest, recipient.installed_digest))
+                    return error.CheckpointActivationChanged;
+            }
+            inline for (.{ recipient.slot, recipient.node, recipient.root_generation }) |value| {
+                std.mem.writeInt(u64, &bytes, value, .big);
+                hash.update(&bytes);
+            }
+            hash.update(&recipient.file_id);
+            hash.update(&recipient.installed_digest);
+            hash.update(&recipient.wrapping_sha256);
+        }
+        var out: [32]u8 = undefined;
+        hash.final(&out);
+        return out;
+    }
+};
+
+/// The converted checkpoint and every new file are fixed before requesting
+/// any final approval. Rotation receipts remain with their original files.
+pub const Target = struct {
+    converted: Seal,
+    recipients_sha256: [32]u8,
+
+    pub fn init(converted: Seal, voters: []const activation.Voter, recipients: []const Recipient) !Target {
+        return .{ .converted = converted, .recipients_sha256 = try Recipient.commitment(voters, recipients) };
+    }
+
+    fn validate(self: Target, membership: Membership, cut: activation.Cut) !void {
+        const checkpoint_cut = self.converted.cut;
+        try selection.validateSelection(cut.data_group, cut.cohort, .{
+            .cut = checkpoint_cut,
+            .manifest_sha256 = self.converted.manifest_sha256,
+        });
+        if (std.mem.allEqual(u8, &self.recipients_sha256, 0) or checkpoint_cut.term > cut.leader_term or
+            checkpoint_cut.index < membership.exit_index or checkpoint_cut.term < membership.exit_term or
+            (checkpoint_cut.index == membership.exit_index and checkpoint_cut.term != membership.exit_term))
+            return error.InvalidCheckpointActivation;
+    }
+
+    const encoded_size = 3 * @sizeOf(u64) + 2 * 32;
+
+    fn encode(self: Target) [encoded_size]u8 {
+        var bytes: [encoded_size]u8 = undefined;
+        std.mem.writeInt(u64, bytes[0..8], self.converted.cut.term, .big);
+        std.mem.writeInt(u64, bytes[8..16], self.converted.cut.index, .big);
+        std.mem.writeInt(u64, bytes[16..24], self.converted.cut.donor, .big);
+        bytes[24..56].* = self.converted.manifest_sha256;
+        bytes[56..88].* = self.recipients_sha256;
+        return bytes;
+    }
+
+    fn decode(bytes: *const [encoded_size]u8, cut: activation.Cut) Target {
+        return .{
+            .converted = .{
+                .cut = .{
+                    .group = cut.data_group,
+                    .cohort = cut.cohort,
+                    .term = std.mem.readInt(u64, bytes[0..8], .big),
+                    .index = std.mem.readInt(u64, bytes[8..16], .big),
+                    .donor = std.mem.readInt(u64, bytes[16..24], .big),
+                },
+                .manifest_sha256 = bytes[24..56].*,
+            },
+            .recipients_sha256 = bytes[56..88].*,
+        };
+    }
+};
+
+/// The local storage owner supplies this only after reopening the staged
+/// pair with the installed primary and checking historical decoder receipts.
+pub const ColdInstallation = struct {
+    selected: selection.CohortSelection,
+    recipient: Recipient,
+
+    fn require(self: ColdInstallation, target: Target, voters: []const activation.Voter, recipients: []const Recipient, owner: WalState.PlacementOwner) !void {
+        if (owner.replica == 0 or owner.replica > recipients.len or
+            self.selected.rotation != null or !std.meta.eql(self.selected.cut, target.converted.cut) or
+            !std.meta.eql(self.selected.manifest_sha256, target.converted.manifest_sha256) or
+            !std.meta.eql(self.recipient, recipients[@intCast(owner.replica - 1)]) or
+            !std.meta.eql(try Recipient.commitment(voters, recipients), target.recipients_sha256))
+            return error.CheckpointActivationChanged;
+    }
+};
+
 /// One committed joint configuration followed by an explicit stable exit.
 /// These indexes are in the data group's log. They cannot be compared to
 /// catalog revisions or inferred from an arbitrary application watermark.
@@ -82,8 +190,10 @@ pub const Membership = struct {
 /// keys and live reporter identities come from the enrollment transaction.
 pub const Current = struct {
     predecessor: policy.Activation,
+    authorized_revision: u64,
     sealed: Seal,
     membership: Membership,
+    target: ?Target = null,
     previous: cohort.Cohort,
     successor: cohort.Cohort,
     voters: []const activation.Voter,
@@ -93,6 +203,7 @@ pub const Current = struct {
     pub fn replacement(self: Current) Replacement {
         return .{
             .predecessor = self.predecessor,
+            .authorized_revision = self.authorized_revision,
             .sealed = self.sealed,
             .generation = self.membership.generation,
             .catalog_revision = self.catalog_revision,
@@ -108,6 +219,7 @@ pub const Current = struct {
 /// and the leader for the final approvals are known.
 pub const Replacement = struct {
     predecessor: policy.Activation,
+    authorized_revision: u64,
     sealed: Seal,
     generation: u64,
     catalog_revision: u64,
@@ -117,6 +229,7 @@ pub const Replacement = struct {
     keys: []const signing.PqPublicKey,
 
     pub fn prepare(self: Replacement, a: A) !Prepared {
+        if (self.authorized_revision == 0 or self.authorized_revision > self.catalog_revision) return error.InvalidCheckpointActivation;
         if (!std.meta.eql(try commitment(a, self.previous), self.predecessor.cohort))
             return error.CheckpointActivationChanged;
         const next = try commitment(a, self.successor);
@@ -128,27 +241,18 @@ pub const Replacement = struct {
 
         // Reporters may restart and are bound at final approval. Intent
         // binds group, generation and every slot to this operation.
-        var hash = std.crypto.hash.Blake3.init(.{});
-        hash.update("antfly/managed-checkpoint-membership/v1");
-        hash.update(&try self.predecessor.encode());
-        hash.update(&next);
-        hash.update(&self.sealed.manifest_sha256);
-        for ([_]u64{ self.sealed.cut.term, self.sealed.cut.index, self.sealed.cut.donor }) |value| {
-            var field: [8]u8 = undefined;
-            std.mem.writeInt(u64, &field, value, .big);
-            hash.update(&field);
-        }
         var result: Prepared = .{
             .cut = self.sealed.cut,
             .successor = next,
             .generation = self.generation,
             .count = self.previous.replicas.len,
             .cluster = self.predecessor.scope.metadata_incarnation,
+            .authorized_revision = self.authorized_revision,
             .catalog_revision = self.catalog_revision,
             .voters = self.voters,
             .keys = self.keys,
         };
-        hash.final(&result.operation);
+        result.operation = try operationFor(self.predecessor, self.authorized_revision, self.sealed, self.generation, next);
         for (self.previous.replicas, self.successor.replicas, 0..) |*old, *new, i| {
             result.before[i] = old.identity.node_id;
             result.after[i] = new.identity.node_id;
@@ -156,7 +260,64 @@ pub const Replacement = struct {
         try result.intent().validate();
         return result;
     }
+
+    /// Recover the exact configuration positions after an uncertain exit
+    /// or an election. The caller holds the local owner lock. In particular,
+    /// neither the last applied index nor a coordinator estimate identifies
+    /// the exit when the suffix contains election entries.
+    pub fn mounted(self: Replacement, a: A, wal: *WalState, status: Core.Status, owner: WalState.PlacementOwner) !Current {
+        const prepared = try self.prepare(a);
+        return self.fromPrepared(a, &prepared, wal, status, owner);
+    }
+
+    fn fromPrepared(self: Replacement, a: A, prepared: *const Prepared, wal: *WalState, status: Core.Status, owner: WalState.PlacementOwner) !Current {
+        var prefix = try prepared.readPrefix(a, wal, status, owner);
+        defer prefix.deinit();
+        if (try prefix.next(owner, status.conf_state) != null or wal.managed_joint == null)
+            return error.MembershipEntryUnavailable;
+        // A complete validated intent contains learner, joint, then exit.
+        const joint = prefix.positions[1];
+        const exit = prefix.positions[2];
+        const result: Current = .{
+            .predecessor = self.predecessor,
+            .authorized_revision = self.authorized_revision,
+            .sealed = self.sealed,
+            .membership = .{
+                .generation = self.generation,
+                .joint_term = joint.term,
+                .joint_index = joint.index,
+                .exit_term = exit.term,
+                .exit_index = exit.index,
+            },
+            .previous = self.previous,
+            .successor = self.successor,
+            .voters = self.voters,
+            .keys = self.keys,
+            .catalog_revision = self.catalog_revision,
+        };
+        try result.membership.validate(self.sealed.cut, status.hard.current_term);
+        try requirePair(result, owner.node, try wal.committedMembershipPair(status, owner, exit.index));
+        return result;
+    }
 };
+
+/// Recompute a retry identity after the previous live roster has moved
+/// to the signed archive. This digest alone cannot authorize a change.
+pub fn operationFor(predecessor: policy.Activation, authorized_revision: u64, sealed: Seal, generation: u64, next: [32]u8) ![32]u8 {
+    var hash = std.crypto.hash.Blake3.init(.{});
+    hash.update("antfly/managed-checkpoint-membership/v1");
+    hash.update(&try predecessor.encode());
+    hash.update(&next);
+    hash.update(&sealed.manifest_sha256);
+    for ([_]u64{ authorized_revision, generation, sealed.cut.term, sealed.cut.index, sealed.cut.donor }) |value| {
+        var field: [8]u8 = undefined;
+        std.mem.writeInt(u64, &field, value, .big);
+        hash.update(&field);
+    }
+    var operation: [32]u8 = undefined;
+    hash.final(&operation);
+    return operation;
+}
 
 const membership_prefix = @import("managed_membership_prefix.zig");
 const membership_intent = @import("managed_membership_intent.zig");
@@ -171,6 +332,7 @@ pub const Prepared = struct {
     generation: u64,
     count: usize,
     cluster: [32]u8,
+    authorized_revision: u64,
     catalog_revision: u64,
     voters: []const activation.Voter,
     keys: []const signing.PqPublicKey,
@@ -200,11 +362,15 @@ pub const Prepared = struct {
         }
     };
 
+    fn readPrefix(self: *const Prepared, a: A, wal: *WalState, status: Core.Status, owner: WalState.PlacementOwner) !membership_prefix.Prefix {
+        const entries = try wal.managedMembershipSuffix(status, owner, self.cut.index, self.cut.term);
+        return membership_prefix.validate(a, self.intent(), .{ .index = self.cut.index, .term = self.cut.term }, entries);
+    }
+
     /// The outgoing voter participates through the exit. Only successors
     /// may sign their own application and durable pin acknowledgments.
     fn observeCut(self: *const Prepared, a: A, wal: *WalState, status: Core.Status, owner: WalState.PlacementOwner) !?PhaseCut {
-        const entries = try wal.managedMembershipSuffix(status, owner, self.cut.index, self.cut.term);
-        var prefix = try membership_prefix.validate(a, self.intent(), .{ .index = self.cut.index, .term = self.cut.term }, entries);
+        var prefix = try self.readPrefix(a, wal, status, owner);
         defer prefix.deinit();
         const phase = try prefix.next(owner, status.conf_state) orelse {
             if (wal.managed_joint == null) return error.MembershipEntryUnavailable;
@@ -277,8 +443,9 @@ pub const Prepared = struct {
         return ready > voters.len / 2;
     }
 
-    fn caughtUp(status: Core.Status, peers: []const u64, progress: []const Core.types.Progress, node: u64) bool {
+    pub fn caughtUp(status: Core.Status, peers: []const u64, progress: []const Core.types.Progress, node: u64) bool {
         if (node == status.id) return true;
+        if (peers.len != progress.len) return false;
         const i = std.mem.indexOfScalar(u64, peers, node) orelse return false;
         const peer = progress[i];
         return peer.recent_active and peer.pending_snapshot_attempt == null and peer.match_index >= status.last_index;
@@ -366,10 +533,18 @@ pub fn plan(a: A, current: Current, leader: u64, leader_term: u64) !Decision {
 fn planPrepared(current: Current, prepared: *const Prepared, leader: u64, leader_term: u64) !Decision {
     const previous = current.predecessor;
     const next = prepared.successor;
+    const target = current.target orelse return error.IncompleteCheckpointActivation;
+    const donor = target.converted.cut.donor;
+    if (std.mem.indexOfScalar(u64, prepared.before[0..prepared.count], donor) == null or
+        std.mem.indexOfScalar(u64, prepared.after[0..prepared.count], donor) == null or
+        std.meta.eql(target.converted.manifest_sha256, current.sealed.manifest_sha256))
+        return error.CheckpointActivationChanged;
     var decision: Decision = .{
         .predecessor = previous,
+        .authorized_revision = current.authorized_revision,
         .sealed = current.sealed,
         .membership = current.membership,
+        .target = target,
         .cut = .{
             .metadata_incarnation = previous.scope.metadata_incarnation,
             .data_group = previous.scope.data_group,
@@ -395,24 +570,70 @@ fn planPrepared(current: Current, prepared: *const Prepared, leader: u64, leader
     return decision;
 }
 
+/// Capture the replayable membership evidence before converting the
+/// sealed files. No transfer or approval is authorized by this alone.
+pub fn requireMountedReplacement(a: A, current: Current, wal: *WalState, status: Core.Status, owner: WalState.PlacementOwner) !Prepared {
+    const prepared = try current.replacement().prepare(a);
+    const mounted = try requireMounted(a, current, &prepared, wal, status, owner);
+    if (!std.meta.eql(mounted, current.membership)) return error.CheckpointActivationChanged;
+    return prepared;
+}
+
+fn requireMounted(a: A, current: Current, prepared: *const Prepared, wal: *WalState, status: Core.Status, owner: WalState.PlacementOwner) !Membership {
+    try current.membership.validate(current.sealed.cut, status.hard.current_term);
+    if (owner.group_id != current.predecessor.scope.data_group or owner.generation != current.membership.generation or
+        owner.replica == 0 or owner.replica > current.voters.len or current.voters[@intCast(owner.replica - 1)].node != owner.node)
+        return error.CheckpointActivationChanged;
+    const observed = try current.replacement().fromPrepared(a, prepared, wal, status, owner);
+    if (observed.membership.exit_index != current.membership.exit_index) return error.MembershipEntryUnavailable;
+    return observed.membership;
+}
+
+/// The incoming voter and every survivor must have the same joint and
+/// exit records. The owner lock protects the borrowed WAL voter lists.
+fn requirePair(current: Current, node: u64, pair: WalState.MembershipPair) !void {
+    const joint = pair.joint;
+    const stable = pair.stable;
+    if (node == 0 or joint.node_id != node or stable.node_id != node or
+        joint.group_id != current.predecessor.scope.data_group or stable.group_id != current.predecessor.scope.data_group or
+        joint.relocation_generation != current.membership.generation or stable.relocation_generation != current.membership.generation or
+        pair.joint_term != current.membership.joint_term or pair.exit_term != current.membership.exit_term or
+        joint.membership_index != current.membership.joint_index or stable.membership_index != current.membership.exit_index or
+        joint.applied_index < joint.membership_index or joint.applied_index >= stable.membership_index or
+        stable.applied_index < stable.membership_index or stable.outgoing.len != 0 or
+        joint.outgoing.len != current.previous.replicas.len or joint.voters.len != current.successor.replicas.len or
+        !std.mem.eql(u64, joint.voters, stable.voters) or std.mem.indexOfScalar(u64, stable.voters, node) == null)
+        return error.CheckpointActivationChanged;
+    for (current.previous.replicas, joint.outgoing) |*member, voter| {
+        if (member.identity.node_id != voter) return error.CheckpointActivationChanged;
+    }
+    for (current.successor.replicas, joint.voters) |*member, voter| {
+        if (member.identity.node_id != voter) return error.CheckpointActivationChanged;
+    }
+}
+
 pub const Decision = struct {
     version: u8 = 1,
     predecessor: policy.Activation,
+    authorized_revision: u64,
     sealed: Seal,
     membership: Membership,
+    target: Target,
     cut: activation.Cut,
 
     const magic = "AFMCS";
     const floor_at = magic.len + 1;
     const seal_at = floor_at + policy.Activation.encoded_size;
-    const membership_at = seal_at + 3 * @sizeOf(u64) + 32;
-    const cut_at = membership_at + Membership.encoded_size;
+    const membership_at = seal_at + 4 * @sizeOf(u64) + 32;
+    const target_at = membership_at + Membership.encoded_size;
+    const cut_at = target_at + Target.encoded_size;
     pub const encoded_size = cut_at + activation.Cut.encoded_size;
 
     /// Structural decoding alone does not authorize installation.
     pub fn encode(self: Decision) ![encoded_size]u8 {
         const scope = self.predecessor.scope;
-        if (self.version != 1 or self.cut.data_group != scope.data_group or
+        if (self.version != 1 or self.authorized_revision == 0 or self.authorized_revision > self.cut.catalog_revision or
+            self.cut.data_group != scope.data_group or
             !std.meta.eql(self.cut.metadata_incarnation, scope.metadata_incarnation) or
             std.meta.eql(self.cut.cohort, self.predecessor.cohort) or self.cut.leader_term < self.sealed.cut.term)
             return error.InvalidCheckpointActivation;
@@ -421,6 +642,7 @@ pub const Decision = struct {
             .manifest_sha256 = self.sealed.manifest_sha256,
         });
         try self.membership.validate(self.sealed.cut, self.cut.leader_term);
+        try self.target.validate(self.membership, self.cut);
         var out: [encoded_size]u8 = undefined;
         out[0..magic.len].* = magic.*;
         out[magic.len] = self.version;
@@ -430,7 +652,9 @@ pub const Decision = struct {
         std.mem.writeInt(u64, fields[8..16], self.sealed.cut.index, .big);
         std.mem.writeInt(u64, fields[16..24], self.sealed.cut.donor, .big);
         fields[24..56].* = self.sealed.manifest_sha256;
-        out[membership_at..cut_at].* = self.membership.encode();
+        std.mem.writeInt(u64, fields[56..64], self.authorized_revision, .big);
+        out[membership_at..target_at].* = self.membership.encode();
+        out[target_at..cut_at].* = self.target.encode();
         out[cut_at..].* = try self.cut.encode();
         return out;
     }
@@ -440,8 +664,10 @@ pub const Decision = struct {
             return error.InvalidCheckpointActivation;
         const previous = try policy.Activation.decode(bytes[floor_at..seal_at]);
         const fields = bytes[seal_at..membership_at];
+        const cut = try activation.Cut.decode(bytes[cut_at..]);
         const result: Decision = .{
             .predecessor = previous,
+            .authorized_revision = std.mem.readInt(u64, fields[56..64], .big),
             .sealed = .{
                 .cut = .{
                     .group = previous.scope.data_group,
@@ -452,8 +678,9 @@ pub const Decision = struct {
                 },
                 .manifest_sha256 = fields[24..56].*,
             },
-            .membership = Membership.decode(bytes[membership_at..cut_at]),
-            .cut = try activation.Cut.decode(bytes[cut_at..]),
+            .membership = Membership.decode(bytes[membership_at..target_at]),
+            .target = Target.decode(bytes[target_at..cut_at], cut),
+            .cut = cut,
         };
         _ = try result.encode();
         return result;
@@ -467,46 +694,23 @@ pub const Decision = struct {
         try self.requireRetry(try plan(a, current, self.cut.leader, self.cut.leader_term));
     }
 
-    /// The incoming voter and every survivor must have the same joint and
-    /// exit records. The owner lock protects the borrowed WAL voter lists.
-    fn requirePair(self: Decision, current: Current, node: u64, pair: Wal.MembershipPair) !void {
-        const joint = pair.joint;
-        const stable = pair.stable;
-        if (node == 0 or joint.node_id != node or stable.node_id != node or
-            joint.group_id != self.cut.data_group or stable.group_id != self.cut.data_group or
-            joint.relocation_generation != self.membership.generation or stable.relocation_generation != self.membership.generation or
-            pair.joint_term != self.membership.joint_term or pair.exit_term != self.membership.exit_term or
-            joint.membership_index != self.membership.joint_index or stable.membership_index != self.membership.exit_index or
-            joint.applied_index < joint.membership_index or joint.applied_index >= stable.membership_index or
-            stable.applied_index < stable.membership_index or stable.outgoing.len != 0 or
-            joint.outgoing.len != current.previous.replicas.len or joint.voters.len != current.successor.replicas.len or
-            !std.mem.eql(u64, joint.voters, stable.voters) or std.mem.indexOfScalar(u64, stable.voters, node) == null)
-            return error.CheckpointActivationChanged;
-        for (current.previous.replicas, joint.outgoing) |*member, voter| {
-            if (member.identity.node_id != voter) return error.CheckpointActivationChanged;
-        }
-        for (current.successor.replicas, joint.voters) |*member, voter| {
-            if (member.identity.node_id != voter) return error.CheckpointActivationChanged;
-        }
-    }
-
     const Wal = @import("../raft/storage/wal_replica_state.zig").WalReplicaState;
 
     /// Check the local owner immediately before authorizing its vote. An
     /// ordinary activation or a checkpoint seeded with a new set cannot
     /// supply committedMembershipPair. Never accept a pair from the wire.
-    pub fn mountedMessage(self: Decision, a: A, current: Current, wal: *Wal, status: Core.Status, owner: Wal.PlacementOwner) !@import("../raft/transport/managed_checkpoint_proof.zig").RouteDigest {
+    pub fn mountedMessage(self: Decision, a: A, current: Current, wal: *Wal, status: Core.Status, owner: Wal.PlacementOwner, recipients: []const Recipient, cold: ColdInstallation) !@import("../raft/transport/managed_checkpoint_proof.zig").RouteDigest {
         const prepared = try current.replacement().prepare(a);
         try self.requireRetry(try planPrepared(current, &prepared, self.cut.leader, self.cut.leader_term));
         const expected_role: @TypeOf(status.soft.role) = if (status.id == self.cut.leader) .leader else .follower;
         if (status.hard.current_term != self.cut.leader_term or status.soft.leader_id != self.cut.leader or
-            status.soft.role != expected_role or
-            owner.group_id != self.cut.data_group or owner.generation != self.membership.generation or
-            owner.replica == 0 or owner.replica > current.voters.len or current.voters[@intCast(owner.replica - 1)].node != owner.node)
-            return error.CheckpointActivationChanged;
-        if (try prepared.observe(a, wal, status, owner) != null) return error.MembershipEntryUnavailable;
-        const pair = try wal.committedMembershipPair(status, owner, self.membership.exit_index);
-        try self.requirePair(current, owner.node, pair);
+            status.soft.role != expected_role) return error.CheckpointActivationChanged;
+        const mounted = try requireMounted(a, current, &prepared, wal, status, owner);
+        if (!std.meta.eql(mounted, self.membership)) return error.CheckpointActivationChanged;
+        const position = self.target.converted.cut;
+        if (position.index > status.applied_index or position.index > wal.durableCompletedAppliedIndex() or
+            !try wal.confirmsCommit(position.index, position.term)) return error.MembershipEntryUnavailable;
+        try cold.require(self.target, current.voters, recipients, owner);
         return current.voters[@intCast(owner.replica - 1)].message(self.cut);
     }
 
@@ -541,6 +745,7 @@ pub const Decision = struct {
 };
 
 test "managed checkpoint activation successor binds the previous floor, sealed cut and every new slot across cold decode" {
+    @setEvalBranchQuota(4000);
     const t = std.testing;
     const a = t.allocator;
     const io = t.io;
@@ -563,7 +768,7 @@ test "managed checkpoint activation successor binds the previous floor, sealed c
     const key_path = try tmp.dir.realPathFileAlloc(io, filename, a);
     defer a.free(key_path);
     var ring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = key_path };
-    const authority: checkpoint.Authority = .{ .scope = @splat(7), .provider = ring.provider() };
+    const authority: checkpoint.Authority = .{ .scope = try scope.range.scope(.{ .bytes = scope.primary_policy }), .provider = ring.provider() };
 
     const members = try a.alloc(cohort.Replica, 4);
     defer a.free(members);
@@ -623,8 +828,9 @@ test "managed checkpoint activation successor binds the previous floor, sealed c
         };
         key.* = try pq[i].verifier();
     }
-    const current: Current = .{
+    var current: Current = .{
         .predecessor = old,
+        .authorized_revision = 53,
         .sealed = sealed,
         .membership = .{ .generation = 9, .joint_term = 8, .joint_index = 3, .exit_term = 9, .exit_index = 5 },
         .previous = previous,
@@ -634,7 +840,38 @@ test "managed checkpoint activation successor binds the previous floor, sealed c
         .catalog_revision = 55,
     };
     const prepared = try current.replacement().prepare(a);
+    try t.expectError(error.IncompleteCheckpointActivation, plan(a, current, 2, 9));
+    const next_cut: checkpoint.CohortCut = .{ .group = cut.group, .index = 6, .term = 9, .donor = 2, .cohort = prepared.successor };
+    const next_encrypted = try authority.sealCohortManifest(a, io, .{
+        .cut = next_cut,
+        .primary_receipt = null,
+        .decoder = .{},
+        .projection = .{ .bytes = 120, .sha256 = @splat(8) },
+        .primary = .{ .bytes = 200, .sha256 = @splat(10) },
+    });
+    defer a.free(next_encrypted);
+    const converted = try Seal.open(a, authority, next_cut, next_encrypted);
+    const files = @import("managed_successor_files.zig");
+    const installations = try a.alloc(files.Installation, slots.len);
+    defer a.free(installations);
+    var recipients: [slots.len]Recipient = undefined;
+    for (installations, &recipients, next, voters, slots, 1..) |*destination, *recipient, *member, voter, i, slot| {
+        destination.* = try files.testing.install(a, scope, prepared.successor, member, slot, voter.reporter, roots[i], &pq[i]);
+        recipient.* = destination.recipient();
+    }
+    current.target = try Target.init(converted, &voters, &recipients);
     const decision = try plan(a, current, 2, 9);
+    var incomplete = current;
+    incomplete.target.?.converted.cut.index = 4;
+    try t.expectError(error.InvalidCheckpointActivation, plan(a, incomplete, 2, 9));
+    incomplete = current;
+    incomplete.target.?.converted.cut.donor = 4;
+    try t.expectError(error.CheckpointActivationChanged, plan(a, incomplete, 2, 9));
+    var duplicate = recipients;
+    duplicate[2].file_id = recipients[0].file_id;
+    try t.expectError(error.CheckpointActivationChanged, Target.init(converted, &voters, &duplicate));
+    try t.expectError(error.IncompleteCheckpointActivation, Target.init(converted, &voters, recipients[1..]));
+
     var receipts: [slots.len]activation.Verified = undefined;
     var approvals: [slots.len]activation.Approval = undefined;
     const Fixture = struct {
@@ -706,6 +943,10 @@ test "managed checkpoint activation successor binds the previous floor, sealed c
     }
     const leader = owners[1];
     var prior_votes: [slots.len]activation.Verified = undefined;
+    const rounds = @import("../data/managed_membership_round.zig");
+    var round: rounds.Round = .{};
+    var prior_request: ?rounds.Request = null;
+    var prior_proof: activation.Approval = undefined;
     for ([_]membership_intent.Phase{ .learner, .joint, .exit }, [_][]u8{ add, enter, exit }) |phase, expected| {
         var wal = try Fixture.open(a, directory, key_path, leader);
         defer wal.deinit();
@@ -733,13 +974,29 @@ test "managed checkpoint activation successor binds the previous floor, sealed c
                 var other_operation = prepared;
                 other_operation.operation[0] ^= 1;
                 try t.expectError(error.CheckpointActivationChanged, other_operation.observe(a, replica, status, owner));
-                const message = try prepared.acknowledgmentMessage(a, replica, status, owner, phase);
-                const proof: activation.Approval = .{
-                    .classical = try roots[i].sign(&message),
-                    .pq = try pq[i].sign(&message, activation.context),
+                const request = (try round.next(&prepared, phase, barrier)).?;
+                try t.expectEqual(owner.node, request.node);
+                try t.expectEqual(request, (try round.next(&prepared, phase, barrier)).?);
+                if (prior_request) |stale| if (stale.phase != request.phase) {
+                    try t.expectEqual(@as(usize, 0), round.verified().len);
+                    try t.expectError(error.CheckpointActivationChanged, round.accept(&prepared, stale, &prior_proof));
                 };
-                vote.* = try prepared.verifyAcknowledgment(barrier, owner.node, &proof);
+                const root = try tmp.dir.realPathFileAlloc(io, &.{'1' + @as(u8, @intCast(i))}, a);
+                defer a.free(root);
+                try t.expectError(error.CheckpointActivationChanged, request.acknowledge(a, io, root, 3, &prepared, replica, status, owner));
+                var changed = request;
+                changed.barrier.nonce[0] ^= 1;
+                try t.expectError(error.CheckpointActivationChanged, changed.acknowledge(a, io, root, leader.node, &prepared, replica, status, owner));
+                const proof = try request.acknowledge(a, io, root, leader.node, &prepared, replica, status, owner);
+                try round.accept(&prepared, request, &proof);
+                try round.accept(&prepared, request, &proof);
+                try t.expectEqual(owner.replica, round.verified().len);
+                vote.* = round.verified()[round.verified().len - 1];
+                prior_request = request;
+                prior_proof = proof;
             }
+            try t.expect((try round.next(&prepared, phase, barrier)) == null);
+            try activation.requireAll(barrier, &voters, round.verified());
             try t.expectError(error.IncompleteCheckpointActivation, prepared.nextChange(a, &wal, &engine, leader, votes[0..2]));
             if (phase == .exit) try t.expectError(error.InvalidCheckpointActivation, prepared.nextChange(a, &wal, &engine, leader, &prior_votes));
             prior_votes = votes;
@@ -774,14 +1031,34 @@ test "managed checkpoint activation successor binds the previous floor, sealed c
         defer wal.deinit();
         const status = Fixture.statusOf(&wal, owner);
         try t.expect(try prepared.observe(a, &wal, status, owner) == null);
-        const message = try decision.mountedMessage(a, current, &wal, status, owner);
+        const recovered = try current.replacement().mounted(a, &wal, status, owner);
+        try t.expectEqualDeep(current.membership, recovered.membership);
+        try t.expect(recovered.membership.exit_index < status.applied_index);
+        try t.expect(recovered.target == null);
+        var stale = status;
+        stale.applied_index -= 1;
+        try t.expectError(error.PlacementNotReady, current.replacement().mounted(a, &wal, stale, owner));
+        const cold: ColdInstallation = .{
+            .selected = .{ .cut = next_cut, .manifest_sha256 = converted.manifest_sha256 },
+            .recipient = recipients[slot - 1],
+        };
+        const message = try decision.mountedMessage(a, current, &wal, status, owner, &recipients, cold);
+        var swapped = cold;
+        swapped.recipient.wrapping_sha256[2] ^= 1;
+        try t.expectError(error.CheckpointActivationChanged, decision.mountedMessage(a, current, &wal, status, owner, &recipients, swapped));
+        swapped = cold;
+        swapped.selected.manifest_sha256[4] ^= 1;
+        try t.expectError(error.CheckpointActivationChanged, decision.mountedMessage(a, current, &wal, status, owner, &recipients, swapped));
+        var changed_files = recipients;
+        changed_files[slot % slots.len].root_generation += 1;
+        try t.expectError(error.CheckpointActivationChanged, decision.mountedMessage(a, current, &wal, status, owner, &changed_files, cold));
         var elected = status;
         elected.hard.current_term += 1;
-        try t.expectError(error.CheckpointActivationChanged, decision.mountedMessage(a, current, &wal, elected, owner));
+        try t.expectError(error.CheckpointActivationChanged, decision.mountedMessage(a, current, &wal, elected, owner, &recipients, cold));
         var changed = current;
         changed.membership.exit_index = status.applied_index;
         const another = try plan(a, changed, 2, 9);
-        try t.expectError(error.MembershipEntryUnavailable, another.mountedMessage(a, changed, &wal, status, owner));
+        try t.expectError(error.MembershipEntryUnavailable, another.mountedMessage(a, changed, &wal, status, owner, &recipients, cold));
         const approval: activation.Approval = .{
             .classical = try roots[i].sign(&message),
             .pq = try pq[i].sign(&message, activation.context),
@@ -794,7 +1071,16 @@ test "managed checkpoint activation successor binds the previous floor, sealed c
     try t.expectError(error.CheckpointProofDowngrade, decision.publish(a, current, &receipts, old.revision));
     const published = try decision.publish(a, current, &receipts, 56);
     try @import("managed_checkpoint_history.zig").testing.testRecord(a, decision, current, &.{ try pq[0].verifier(), try pq[1].verifier(), try pq[2].verifier() }, &approvals, published);
-    try @import("managed_successor_files.zig").testing.testFiles(a, decision, current, &roots, &pq);
+    try files.testing.testFiles(a, .{
+        .decision = decision,
+        .current = current,
+        .published = published,
+        .approvals = &approvals,
+        .installations = installations,
+        .source_manifest = encrypted,
+        .converted_manifest = next_encrypted,
+    }, authority, &roots, &pq);
+    try @import("../data/storage/managed_decoder_lineage.zig").testing.testLineage(a, directory, current, &roots, &pq);
     const encoded = try decision.encode();
     const restored = try Decision.decode(&encoded);
     try restored.requireRetry(decision);
@@ -806,6 +1092,26 @@ test "managed checkpoint activation successor binds the previous floor, sealed c
     try t.expectError(error.InvalidCheckpointActivation, Decision.decode(&unknown));
 
     var stale = current;
+    stale.target.?.converted.manifest_sha256[5] ^= 1;
+    const resealed = try plan(a, stale, 2, 9);
+    try t.expectError(error.InvalidCheckpointActivation, resealed.publish(a, stale, &receipts, 56));
+    stale = current;
+    stale.target.?.recipients_sha256[0] ^= 1;
+    const reinstalled = try plan(a, stale, 2, 9);
+    try t.expectError(error.InvalidCheckpointActivation, reinstalled.publish(a, stale, &receipts, 56));
+    stale = current;
+    stale.authorized_revision = 56;
+    try t.expectError(error.InvalidCheckpointActivation, stale.replacement().prepare(a));
+    stale.authorized_revision = 54;
+    const other_approval = try stale.replacement().prepare(a);
+    try t.expectError(error.CheckpointActivationChanged, other_approval.intent().verify(.learner, learner));
+    try t.expectError(error.CheckpointActivationChanged, restored.validate(a, stale));
+    stale = current;
+    stale.catalog_revision += 1;
+    const after_restart = try stale.replacement().prepare(a);
+    try after_restart.intent().verify(.joint, joint);
+    try t.expectError(error.CheckpointActivationChanged, restored.validate(a, stale));
+    stale = current;
     stale.membership.joint_index = cut.index;
     try t.expectError(error.InvalidCheckpointActivation, plan(a, stale, 2, 9));
     stale = current;

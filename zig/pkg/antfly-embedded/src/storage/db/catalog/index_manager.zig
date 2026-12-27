@@ -40380,6 +40380,49 @@ fn readStr(data: []const u8, pos: *usize) ![]const u8 {
     return value;
 }
 
+test "online direct vector retention rejects mixed LEANN catalogs in either order" {
+    const alloc = std.testing.allocator;
+    const reconcile = @import("../artifact_reconcile.zig");
+    const direct: types.IndexConfig = .{
+        .name = "dense",
+        .kind = .dense_vector,
+        .config_json =
+        \\{"field":"embedding","dims":4,"metric":"cosine"}
+        ,
+    };
+    const external: types.IndexConfig = .{
+        .name = "profiles",
+        .kind = .dense_vector,
+        .config_json =
+        \\{"field":"embedding","dims":4,"metric":"cosine","algorithm":"leann","external":true,"embedding_name":"profiles"}
+        ,
+    };
+    const generated: types.IndexConfig = .{
+        .name = "generated",
+        .kind = .dense_vector,
+        .config_json =
+        \\{"field":"embedding","dims":4,"metric":"cosine","algorithm":"leann","generator":{"kind":"dense_embedding","source_field":"body"}}
+        ,
+    };
+    var catalog = std.ArrayListUnmanaged(u8).empty;
+    defer catalog.deinit(alloc);
+    try catalog.appendSlice(alloc, "AIDX");
+    try appendU32(&catalog, alloc, 2);
+    try appendU32(&catalog, alloc, 2);
+    const header = catalog.items.len;
+    try appendCatalogConfig(&catalog, alloc, direct);
+    try appendCatalogConfig(&catalog, alloc, .{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    try std.testing.expect(try reconcile.hasDirectVectors(alloc, .{ .indexes = catalog.items }));
+    for ([_]types.IndexConfig{ external, generated }) |owned| {
+        for ([_]bool{ false, true }) |reverse| {
+            catalog.shrinkRetainingCapacity(header);
+            try appendCatalogConfig(&catalog, alloc, if (reverse) owned else direct);
+            try appendCatalogConfig(&catalog, alloc, if (reverse) direct else owned);
+            try std.testing.expectError(error.OnlineMergeArtifactTailsUnsupported, reconcile.hasDirectVectors(alloc, .{ .indexes = catalog.items }));
+        }
+    }
+}
+
 test "index catalog preserves coverage generation and migrates legacy generation" {
     const alloc = std.testing.allocator;
     const config_json = "{\"field\":\"embedding\",\"dims\":3,\"metric\":\"cosine\"}";

@@ -51,6 +51,7 @@ pub const Anchors = struct {
     next: cohort.Cohort,
     next_keys: []const signing.PqPublicKey,
     approved: activation.Cut,
+    target: successor.Target,
     published: policy.Activation,
     snapshot_index: u64,
 };
@@ -169,7 +170,8 @@ pub fn encode(a: A, decision: successor.Decision, commit: Commit, approvals: []c
 pub fn verify(a: A, bytes: []const u8, expected: Anchors) !void {
     const record = try decode(bytes);
     if (record.commit_index > expected.snapshot_index) return error.InvalidCheckpointProofPolicy;
-    if (!std.meta.eql(record.decision.cut, expected.approved) or expected.next.replicas.len != record.count())
+    if (!std.meta.eql(record.decision.cut, expected.approved) or !std.meta.eql(record.decision.target, expected.target) or
+        expected.next.replicas.len != record.count())
         return error.CheckpointActivationChanged;
     const voters = try a.alloc(activation.Voter, record.count());
     defer a.free(voters);
@@ -187,7 +189,9 @@ pub fn verify(a: A, bytes: []const u8, expected: Anchors) !void {
     try record.requireCommit(a, .{
         .current = .{
             .predecessor = expected.predecessor,
+            .authorized_revision = record.decision.authorized_revision,
             .sealed = record.decision.sealed,
+            .target = expected.target,
             .membership = record.decision.membership,
             .previous = expected.previous,
             .successor = expected.next,
@@ -225,11 +229,18 @@ pub const testing = if (@import("builtin").is_test) struct {
             .next = current.successor,
             .next_keys = current.keys,
             .approved = decision.cut,
+            .target = decision.target,
             .published = published,
             .snapshot_index = published.revision + 8,
         };
         try verify(a, bytes, expected);
         var stale = expected;
+        stale.target.converted.manifest_sha256[0] ^= 1;
+        try std.testing.expectError(error.CheckpointActivationChanged, verify(a, bytes, stale));
+        stale = expected;
+        stale.target.recipients_sha256[2] ^= 1;
+        try std.testing.expectError(error.CheckpointActivationChanged, verify(a, bytes, stale));
+        stale = expected;
         stale.snapshot_index = published.revision - 1;
         try t.expectError(error.InvalidCheckpointProofPolicy, verify(a, bytes, stale));
         stale = expected;

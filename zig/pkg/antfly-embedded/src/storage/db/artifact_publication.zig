@@ -2104,7 +2104,14 @@ pub fn stageCoverage(alloc: std.mem.Allocator, txn: anytype, command: Command, c
 pub fn stageCoverageForSources(alloc: std.mem.Allocator, txn: anytype, scope: Authority, sources: []const Source, mutations: []const Mutation, coverage: []const Coverage) !void {
     const epoch = @import("artifact_coverage_epoch.zig");
     const layout = @import("artifact_coverage_layout.zig").Layout;
+    if (coverage.len == 0) return;
+    const ranges = @import("range_state.zig");
+    const owned = try ranges.loadRangeTxn(alloc, txn);
+    defer ranges.freeRange(alloc, owned);
     for (coverage) |item| {
+        // A late publication or census can still have valid evidence for a
+        // retained row. Only the current owner can change its coverage.
+        if (!owned.contains(item.document_key)) continue;
         var produced = false;
         for (item.artifact_keys) |key| {
             const present = for (mutations) |effect| {

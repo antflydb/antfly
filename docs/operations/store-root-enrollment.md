@@ -63,6 +63,14 @@ Enroll each participating data store before using these workflows.
    conflicting identity or changed registration. Investigate the current
    registration before approving a replacement.
 
+## Replacing a checkpoint voter
+
+An enrolled store can prove its identity. A managed Raft checkpoint also
+requires a reservation, an installed successor on every voter and a
+verified publication. Follow the [checkpoint replacement procedure](managed-checkpoint-replacement.md)
+before retiring a member of a sealed cohort. Keep the predecessor's
+verifier and recovery keys until the retained inventory reconciles.
+
 ## Retirement and recovery
 
 Retirement is authorized by metadata work for an exact plan, replica and root

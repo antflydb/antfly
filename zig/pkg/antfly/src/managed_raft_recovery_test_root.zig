@@ -13,7 +13,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+test "managed replacement control entry points link with the full storage owner" {
+    const std = @import("std");
+    std.mem.doNotOptimizeAway(&@import("raft/host.zig").Host.proposeManagedMembership);
+    std.mem.doNotOptimizeAway(&@import("data/storage/managed_checkpoint_conversion.zig").capture);
+    std.mem.doNotOptimizeAway(&@import("data/runtime.zig").DataServer.beginManagedLearnerTransfer);
+}
+
 test {
+    _ = @import("cmd/managed_checkpoint.zig");
+    _ = @import("metadata/online_merge.zig");
     _ = @import("metadata/storage/apply_store.zig");
     _ = @import("system_catalog/prepared_transactions.zig");
     _ = @import("metadata/replication_initialization_attestation.zig");
@@ -47,8 +56,15 @@ test {
     _ = @import("storage/metadata_raft_apply_client.zig").consumer_tests;
     _ = @import("raft/host.zig");
     _ = @import("data/managed_replica.zig");
+    _ = @import("data/managed_learner.zig");
+    _ = @import("data/managed_learner_transfer.zig");
+    _ = @import("data/managed_membership_admission.zig");
+    _ = @import("data/storage/managed_checkpoint_conversion.zig");
     _ = @import("data/managed_row_log.zig");
     _ = @import("data/runtime.zig");
+    _ = @import("metadata/quepaxa_catalog.zig");
+    _ = @import("metadata/quepaxa_catalog_host.zig");
+    _ = @import("metadata/http_server.zig");
     _ = @import("raft/transport/managed_cohort.zig");
     _ = @import("raft/transport/managed_snapshot_peer.zig");
     _ = @import("raft/transport/managed_checkpoint_activation.zig");
@@ -59,6 +75,7 @@ test {
     _ = @import("metadata/managed_checkpoint_policy.zig");
     _ = @import("metadata/managed_checkpoint_rollout.zig");
     _ = @import("metadata/managed_checkpoint_successor.zig");
+    _ = @import("metadata/managed_checkpoint_change.zig");
     _ = @import("metadata/managed_membership_intent.zig");
     _ = @import("metadata/http_client.zig");
     _ = @import("raft/vopr_harness.zig");

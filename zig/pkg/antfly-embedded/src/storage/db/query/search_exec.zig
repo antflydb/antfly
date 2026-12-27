@@ -521,6 +521,7 @@ pub const ProfiledDenseSearchResult = struct {
 };
 
 pub const SparseSearchExecutor = struct {
+    owned_range: types.ByteRange = .{ .start = "", .end = "" },
     load_many_stored_values: @FieldType(StructuredFilterResolverExecutor, "load_many_stored_values") = null,
     score_spill: ?@import("../../../spill_sort.zig").Options = null,
     /// The provider maps public document IDs exactly into its native identity space.
@@ -22098,6 +22099,15 @@ fn sparseHitOrdinal(
     return try lookup(executor.ctx, alloc, hit_doc_id, generation);
 }
 
+// Member and multi-source posting identities sort by their encoded parent
+// document. Map the two bounds once, retaining all descendants at the lower
+// endpoint and none at the upper endpoint, including escaped component bytes.
+fn sparseMemberRange(alloc: Allocator, range: types.ByteRange) !types.ByteRange {
+    const lower = try internal_keys.documentRangeLowerAlloc(alloc, range.start);
+    errdefer alloc.free(lower);
+    return .{ .start = lower, .end = (try internal_keys.documentRangeEndAlloc(alloc, range.end)) orelse "" };
+}
+
 pub fn searchSparse(
     alloc: Allocator,
     req: types.SearchRequest,
@@ -22239,10 +22249,16 @@ pub fn searchSparse(
             .graph_results = &.{},
         };
     }
+    const bounds = executor.owned_range;
+    const bounded = bounds.start.len != 0 or bounds.end.len != 0;
+    const members = bounded and (chunk_backed or multi_source_members);
+    var owned_keys = if (members) try sparseMemberRange(alloc, bounds) else bounds;
+    defer if (members) owned_keys.deinit(alloc);
     while (true) {
         const effective_k = candidate_window;
         const index_search_start_ns = if (bench_query_profile) platform_time.monotonicNs() else 0;
         const raw_hits = try entry.index.searchConstrained(alloc, &query, effective_k, .{
+            .owned_keys = if (bounded) owned_keys else null,
             .score_spill = executor.score_spill,
             .filter_doc_ids = native_constraints.filter_doc_ids,
             .exclude_doc_ids = native_constraints.exclude_doc_ids,
@@ -29366,6 +29382,23 @@ test "dense projected source load rejects expired deadline before load" {
     try std.testing.expectEqual(@as(usize, 0), profile.batch_count);
 }
 
+test "sparse owner range includes member and embedding aliases only with their parent" {
+    const alloc = std.testing.allocator;
+    const range: types.ByteRange = .{ .start = "m\x00", .end = "m\x00z" };
+    var physical = try sparseMemberRange(alloc, range);
+    defer physical.deinit(alloc);
+    for ([_][]const u8{ "m", "m\x00", "m\x00a", "m\x00z", "n" }) |doc| {
+        const chunk = try internal_keys.chunkArtifactKeyAlloc(alloc, doc, "chunks", 7);
+        defer alloc.free(chunk);
+        const direct = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, doc, "external");
+        defer alloc.free(direct);
+        const derived = try internal_keys.derivedEmbeddingArtifactKeyAlloc(alloc, chunk, "generated");
+        defer alloc.free(derived);
+        for ([_][]const u8{ chunk, direct, derived }) |key|
+            try std.testing.expectEqual(range.contains(doc), physical.contains(key));
+    }
+}
+
 test "sparse score search fetches offset plus limit candidates" {
     const alloc = std.testing.allocator;
 
@@ -29410,6 +29443,11 @@ test "sparse score search fetches offset plus limit candidates" {
         fn postprocess(_: ?*anyopaque, _: Allocator, _: types.SearchRequest, raw: types.SearchResult, _: bool) anyerror!types.SearchResult {
             return raw;
         }
+
+        fn permit(_: *anyopaque, key: []const u8) !bool {
+            if (std.mem.eql(u8, key, "doc:a")) return error.ForeignSource;
+            return !std.mem.eql(u8, key, "doc:b");
+        }
     };
     var harness = Harness{ .entry = &entry };
     var result = try searchSparse(alloc, .{
@@ -29439,6 +29477,28 @@ test "sparse score search fetches offset plus limit candidates" {
     try std.testing.expectEqualStrings("score_top_k", profile.plan);
     try std.testing.expectEqualStrings("exact", profile.exactness);
     try std.testing.expectEqual(@as(u64, 1), profile.projected_source_load_count);
+
+    // The strongest posting remains physically present in the retained
+    // parent. Refresh ownership between calls on that same index. With k=1
+    // an after-the-fact filter would lose the weaker, authorized winner.
+    for ([_]bool{ false, true }) |restricted| {
+        var local = try searchSparse(alloc, .{
+            .index_name = "sp",
+            .limit = 1,
+            .include_stored = false,
+            .native_key_predicate = if (restricted) .{ .ptr = &harness, .allows = Harness.permit } else null,
+        }, .{ .indices = &.{1}, .values = &.{1.0}, .k = 1 }, .{
+            .owned_range = .{ .start = "doc:b", .end = "" },
+            .ctx = &harness,
+            .text_index_entry = Harness.textIndexEntry,
+            .sparse_index = Harness.sparseIndex,
+            .load_projected_document = Harness.loadProjectedDocument,
+            .postprocess = Harness.postprocess,
+        });
+        defer local.deinit();
+        try std.testing.expectEqual(@as(usize, 1), local.hits.len);
+        try std.testing.expectEqualStrings(if (restricted) "doc:c" else "doc:b", local.hits[0].id);
+    }
 }
 
 test "native dense constraints derive safe doc-id filter and exclusion ids" {
