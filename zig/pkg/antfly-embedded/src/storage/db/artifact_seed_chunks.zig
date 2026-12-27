@@ -498,7 +498,7 @@ pub fn stampRepairSequence(record: []u8, sequence: u64) !void {
 /// A pending review and a reprocess both target generation + 1. Let the
 /// accepted operation publish before another writer claims that generation.
 /// A reprocess may still retry its own failed work when there is no repair.
-pub fn checkPublicationSlot(a: Allocator, read: anytype, key: []const u8, name: []const u8, producer_json: []const u8, generation: u64, review_execution: ?[]const u8) !void {
+pub fn checkPublicationSlot(a: Allocator, read: anytype, key: []const u8, name: []const u8, producer_json: []const u8, generation: u64, review_execution: ?[]const u8, observed: u64) !void {
     const intents = @import("artifact_reprocess_intent.zig");
     const id = try intents.keyAlloc(a, key, name);
     defer a.free(id);
@@ -517,7 +517,7 @@ pub fn checkPublicationSlot(a: Allocator, read: anytype, key: []const u8, name: 
         // A superseded model job cannot publish. Do not let its abandoned
         // generation block the next correction. Missing evidence fails shut.
         if (!try intents.sourceSuperseded(a, read, key, receipt, sequence) and
-            try intents.stillApplies(a, receipt, producer_json, policy)) return error.VersionConflict;
+            try intents.stillApplies(a, receipt, producer_json, policy, observed)) return error.VersionConflict;
     } else if (try repairPending(record.?, generation, sequence)) return error.VersionConflict;
 }
 
@@ -552,12 +552,12 @@ test "content aware OCR model rotation releases only superseded slots to transcr
     var read = Reader{ .id = try intents.keyAlloc(a, "doc", "pdf"), .target = &target, .receipt = &receipt, .primary = primary };
     std.mem.writeInt(u64, &read.revision, 5, .little);
     defer a.free(read.id);
-    try std.testing.expectError(error.VersionConflict, checkPublicationSlot(a, &read, "doc", "pdf", "recipe", 3, active));
-    try checkPublicationSlot(a, &read, "doc", "pdf", "recipe", 3, other);
+    try std.testing.expectError(error.VersionConflict, checkPublicationSlot(a, &read, "doc", "pdf", "recipe", 3, active, 0));
+    try checkPublicationSlot(a, &read, "doc", "pdf", "recipe", 3, other, 0);
     std.mem.writeInt(u64, &read.revision, 6, .little);
-    try checkPublicationSlot(a, &read, "doc", "pdf", "recipe", 3, active);
+    try checkPublicationSlot(a, &read, "doc", "pdf", "recipe", 3, active, 0);
     read.receipt = null;
-    try std.testing.expectError(error.VersionConflict, checkPublicationSlot(a, &read, "doc", "pdf", "recipe", 3, other));
+    try std.testing.expectError(error.VersionConflict, checkPublicationSlot(a, &read, "doc", "pdf", "recipe", 3, other, 0));
 }
 
 pub fn repairPending(record: []const u8, generation: u64, receipt_sequence: u64) !bool {

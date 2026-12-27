@@ -28,23 +28,27 @@ const diagnostic_receipt_len = receipt_len + 1 + retry_code_capacity;
 
 const ordered_len = diagnostic_receipt_len + 32;
 
-// ARR3 is unchanged. Both forms of ARR5 end in the accepting authority
-// epoch and command digest. Retry expansion moves that suffix as a unit.
-const model_suffix_len = @sizeOf(u64) + 32;
-const ordered_model_len = diagnostic_receipt_len + model_suffix_len;
+// Ordered model receipts seal the accepting epoch, the catalog revision
+// (ARR6) and the command digest. Backoff moves this suffix as a unit.
+// Legacy commands must still materialize exactly the ARR5 bytes on replay.
+const legacy_suffix_len = @sizeOf(u64) + 32;
+const model_suffix_len = legacy_suffix_len + @sizeOf(u64);
+pub const OrderedModelBuffer = [diagnostic_receipt_len + model_suffix_len]u8;
 
-fn orderedModel(raw: []const u8) bool {
-    return (raw.len == ordered_model_len or raw.len == model_retry_len + model_suffix_len) and
-        std.mem.eql(u8, raw[0..4], "ARR5") and hasModel(raw);
+fn modelSuffix(raw: []const u8) ?[]const u8 {
+    if (!hasModel(raw)) return null;
+    const size: usize = if (std.mem.eql(u8, raw[0..4], "ARR6")) model_suffix_len else if (std.mem.eql(u8, raw[0..4], "ARR5")) legacy_suffix_len else return null;
+    if (raw.len != diagnostic_receipt_len + size and raw.len != model_retry_len + size) return null;
+    return raw[raw.len - size ..];
 }
 
 fn modelAuthority(raw: []const u8) ?u64 {
-    if (!orderedModel(raw)) return null;
-    return std.mem.readInt(u64, raw[raw.len - model_suffix_len ..][0..8], .little);
+    const suffix = modelSuffix(raw) orelse return null;
+    return std.mem.readInt(u64, suffix[0..8], .little);
 }
 
 pub fn orderedDigest(raw: []const u8) ?[32]u8 {
-    if (orderedModel(raw) or (raw.len == ordered_len and std.mem.eql(u8, raw[0..4], "ARR3") and !hasModel(raw)))
+    if (modelSuffix(raw) != null or (raw.len == ordered_len and std.mem.eql(u8, raw[0..4], "ARR3") and !hasModel(raw)))
         return raw[raw.len - 32 ..][0..32].*;
     return null;
 }
@@ -67,15 +71,19 @@ pub fn newOrderedReceipt(target: *const [encoded_len]u8, index: u64, digest: [32
     return result;
 }
 
-pub fn newOrderedModelReceipt(target: *const [encoded_len]u8, index: u64, digest: [32]u8, epoch: u64, binding: Binding) ![ordered_model_len]u8 {
+pub fn newOrderedModelReceipt(buffer: *OrderedModelBuffer, target: *const [encoded_len]u8, index: u64, digest: [32]u8, epoch: u64, revision: u64, binding: Binding) ![]const u8 {
     if (epoch == 0 or !requiresBinding(target)) return error.InvalidArtifactPayload;
-    var result: [ordered_model_len]u8 = @splat(0);
-    @memcpy(result[0..4], "ARR5");
+    const size: usize = if (revision == 0) legacy_suffix_len else model_suffix_len;
+    const result = buffer[0 .. diagnostic_receipt_len + size];
+    @memset(result, 0);
+    @memcpy(result[0..4], if (revision == 0) "ARR5" else "ARR6");
     @memcpy(result[4..36], target[44..76]);
-    std.mem.writeInt(u64, result[diagnostic_receipt_len..][0..8], epoch, .little);
-    @memcpy(result[ordered_model_len - 32 ..], &digest);
-    bindModel(&result, binding);
-    try stampReceipt(&result, index);
+    const suffix = result[diagnostic_receipt_len..];
+    std.mem.writeInt(u64, suffix[0..8], epoch, .little);
+    if (revision != 0) std.mem.writeInt(u64, suffix[8..16], revision, .little);
+    @memcpy(suffix[size - 32 ..], &digest);
+    bindModel(result, binding);
+    try stampReceipt(result, index);
     return result;
 }
 
@@ -125,7 +133,7 @@ const model_bit: u8 = 0x10;
 const selection_bits: u8 = incomplete_bit | quality_bit | digest_bit | model_bit;
 
 // ARM1 starts with a compact binding in the unused diagnostic space.
-// On backoff ARR4 (local) and ARR5 (ordered) move the same sealed binding
+// On backoff ARR4 (local) and ARR5/6 (ordered) move the same sealed binding
 // behind the full error code. Older compact receipts remain readable.
 const Binding = @import("types.zig").ModelRotation.Binding;
 
@@ -141,6 +149,7 @@ pub const ModelSelection = struct {
     kind: Kind,
     binding: Binding,
     authority_epoch: ?u64 = null,
+    catalog_revision: u64 = 0,
     review_mask: u8 = 0,
 
     pub fn init(binding: Binding, selection: Selection, mask: u8) !ModelSelection {
@@ -158,13 +167,13 @@ pub const ModelSelection = struct {
         };
     }
 
-    pub fn stillApplies(self: *const ModelSelection, alloc: std.mem.Allocator, producer: []const u8, execution: []const u8) !bool {
+    pub fn stillApplies(self: *const ModelSelection, alloc: std.mem.Allocator, producer: []const u8, execution: []const u8, observed: u64) !bool {
         const policy = try @import("enrichment/execution_policy.zig").parseExecutionPolicyJson(alloc, execution);
-        return self.deployment(producer, &policy) != .superseded;
+        return self.deployment(producer, &policy, observed) != .superseded;
     }
 
-    pub fn deployment(self: *const ModelSelection, producer: []const u8, policy: anytype) Rotation.Deployment {
-        const state = Rotation.deployment(&self.binding, producer, policy);
+    pub fn deployment(self: *const ModelSelection, producer: []const u8, policy: anytype, observed: u64) Rotation.Deployment {
+        const state = Rotation.deploymentAt(&self.binding, producer, policy, self.catalog_revision, observed);
         // A local request observed its policy at admission. An older
         // generation now means this producer was removed and recreated.
         // Only an ordered replica can be awaiting policy projection.
@@ -214,7 +223,7 @@ fn bindingChecksum(raw: []const u8) [16]u8 {
     var hash = std.crypto.hash.Blake3.init(.{});
     hash.update(raw[4..36]);
     hash.update(raw[bindingStart(raw)..][0..@sizeOf(Binding)]);
-    if (orderedModel(raw)) hash.update(raw[raw.len - model_suffix_len ..]);
+    if (modelSuffix(raw)) |suffix| hash.update(suffix);
     var digest: [32]u8 = undefined;
     hash.final(&digest);
     return digest[0..16].*;
@@ -243,13 +252,19 @@ pub fn modelSelection(raw: []const u8) ?ModelSelection {
     if (!std.mem.eql(u8, raw[start + @sizeOf(Binding) ..][0..16], &bindingChecksum(raw))) return null;
     var selected = ModelSelection.decode(raw[start..][0..@sizeOf(Binding)]) orelse return null;
     selected.authority_epoch = modelAuthority(raw);
+    if (modelSuffix(raw)) |suffix| {
+        if (suffix.len == model_suffix_len) {
+            selected.catalog_revision = std.mem.readInt(u64, suffix[8..16], .little);
+            if (selected.catalog_revision == 0) return null;
+        }
+    }
     if (selected.authority_epoch == 0) return null;
     return selected;
 }
 
-pub fn stillApplies(alloc: std.mem.Allocator, receipt: []const u8, producer: []const u8, execution: []const u8) !bool {
+pub fn stillApplies(alloc: std.mem.Allocator, receipt: []const u8, producer: []const u8, execution: []const u8, observed: u64) !bool {
     const selected = modelSelection(receipt) orelse return !hasModel(receipt);
-    return selected.stillApplies(alloc, producer, execution);
+    return selected.stillApplies(alloc, producer, execution, observed);
 }
 
 pub fn digestReceipt(intent: *const [encoded_len]u8) [diagnostic_receipt_len]u8 {
@@ -351,13 +366,13 @@ pub fn retryInto(buffer: *RetryBuffer, raw: []const u8, accepted_sequence: u64, 
     const model = hasModel(raw);
     if (model and modelSelection(raw) == null) return null;
     const end: usize = if (model) model_retry_len else diagnostic_receipt_len;
-    const suffix: usize = if (orderedModel(raw)) model_suffix_len else if (orderedDigest(raw) != null) 32 else 0;
+    const suffix: usize = if (modelSuffix(raw)) |saved| saved.len else if (orderedDigest(raw) != null) 32 else 0;
     const revised = buffer[0 .. end + suffix];
     @memset(revised, 0);
     @memcpy(revised[0..receipt_len], raw[0..receipt_len]);
     @memcpy(revised[0..4], if (model) "ARR4" else "ARR2");
     if (suffix != 0) {
-        @memcpy(revised[0..4], if (model) "ARR5" else "ARR3");
+        @memcpy(revised[0..4], raw[0..4]);
         @memcpy(revised[end..], raw[raw.len - suffix ..]);
     }
     std.mem.writeInt(u64, revised[44..52], retry.retry_at_ms, .little);
@@ -653,13 +668,24 @@ test "content aware OCR model rotation receipt rejects lost or stale selection o
     buf[bindingStart(again) + 1] ^= 1;
     try std.testing.expectError(error.InvalidArtifactPayload, extractionSequence(&target, again));
     const digest: [32]u8 = @splat(9);
-    const ordered = try newOrderedModelReceipt(&target, 123, digest, 13, binding);
-    const deferred = retryInto(&buf, &ordered, 123, retry).?;
+    var ordered_buffer: OrderedModelBuffer = undefined;
+    const legacy = try newOrderedModelReceipt(&ordered_buffer, &target, 123, digest, 13, 0, binding);
+    const legacy_retry = retryInto(&buf, legacy, 123, retry).?;
+    try std.testing.expectEqualStrings("ARR5", legacy_retry[0..4]);
+    try std.testing.expectEqual(0, modelSelection(legacy_retry).?.catalog_revision);
+    try std.testing.expectEqual(digest, orderedDigest(legacy_retry).?);
+    const ordered = try newOrderedModelReceipt(&ordered_buffer, &target, 123, digest, 13, 71, binding);
+    const deferred = retryInto(&buf, ordered, 123, retry).?;
+    try std.testing.expectEqualStrings("ARR6", deferred[0..4]);
+    try std.testing.expectEqual(71, modelSelection(deferred).?.catalog_revision);
     try std.testing.expectEqual(binding, modelSelection(deferred).?.binding);
     try std.testing.expectEqual(digest, orderedDigest(deferred).?);
     try std.testing.expectEqual(retry, observeRetry(deferred).?);
-    try std.testing.expectEqualSlices(u8, try receiptIdentity(&ordered), try receiptIdentity(deferred));
+    try std.testing.expectEqualSlices(u8, try receiptIdentity(ordered), try receiptIdentity(deferred));
     try std.testing.expectEqual(@as(u64, 13), modelSelection(deferred).?.authority_epoch.?);
+    buf[deferred.len - legacy_suffix_len] ^= 1;
+    try std.testing.expectError(error.InvalidArtifactPayload, extractionSequence(&target, deferred));
+    buf[deferred.len - legacy_suffix_len] ^= 1;
     buf[deferred.len - model_suffix_len] ^= 1;
     try std.testing.expectError(error.InvalidArtifactPayload, extractionSequence(&target, deferred));
     receipt[bindingStart(&receipt) + 1] ^= 1;

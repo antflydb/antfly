@@ -8685,7 +8685,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 // All transcript edits in this seed claim the same generation.
                 for (seed.units) |page| if (page.transcript != null) {
                     if (!seed.retained_replay or !config.content_aware or !config.pinned_ocr_reader or config.ocr_mode != .auto) return error.ArtifactSeedNotAccepted;
-                    try artifact_seed_chunks.checkPublicationSlot(alloc, &read, request.doc_key, artifact_name, request.producer_json, header.generation, request.execution_json);
+                    const revision = if (S.ownerField(db, "local_execution").*.artifact_publication_dispatcher) |port| port.catalogRevision() else 0;
+                    try artifact_seed_chunks.checkPublicationSlot(alloc, &read, request.doc_key, artifact_name, request.producer_json, header.generation, request.execution_json, revision);
                     break;
                 };
                 for (seed.units) |page| {

@@ -1514,6 +1514,9 @@ pub const ArtifactWorkHooks = extern struct {
 };
 
 pub const RuntimeHooksConfig = extern struct {
+    /// Borrowed until close joins the owner's workers. Only the registry
+    /// advances this word, and only for this exact installed descriptor.
+    artifact_catalog_revision: ?*const u64 = null,
     artifact_publication_ctx: ?*anyopaque = null,
     /// Zero means queue admission only. Native producers must observe their
     /// durable receipt before reporting output or coverage as complete.

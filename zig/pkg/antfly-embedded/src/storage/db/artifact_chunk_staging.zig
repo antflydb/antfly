@@ -901,23 +901,29 @@ test "ordered artifact inventory staged extraction binds page order, producer an
     const guarded = try requests.request(&token);
     const review = try requests.reviewRequest(&token, 0x81);
     const binding = @import("types.zig").ModelRotation.bind(false, "old", "recipe", "new", "");
-    const rotate = try requests.modelRequest(&token, binding);
+    const rotate = try requests.modelRequest(&token, binding, 0);
     for ([_]@import("types.zig").ArtifactReprocessSelection{ .all, .incomplete, .needs_review }) |model_selection| {
         const model_expected = try intent.ModelSelection.init(binding, model_selection, 0x81);
-        const model_selected = try requests.modelRequest(&token, model_expected.encode());
+        const model_selected = try requests.modelRequest(&token, model_expected.encode(), 71);
         const model_binary = try codec.encodeAlloc(a, model_selected);
         defer a.free(model_binary);
         var decoded_selection = try codec.decodeBorrowed(a, model_binary);
         defer decoded_selection.deinit();
         const model_restored = decoded_selection.command;
+        try std.testing.expectEqual(71, model_restored.extraction_model_revision);
+        var tampered = model_restored;
+        tampered.extraction_model_revision -= 1;
+        try std.testing.expectError(error.InvalidBatchRequest, tampered.validate(a));
         try std.testing.expectEqual(model_expected.encode(), model_restored.extraction_model_binding.?);
         try std.testing.expectEqual(2, model_restored.mutation_preconditions.len);
         try std.testing.expect(!std.meta.eql(guarded.publication_digest, model_restored.publication_digest));
         var model_accepted = try requests.Prepared.init(a, &txn, model_restored, catalogs);
         defer model_accepted.deinit();
-        const model_ordered = try intent.newOrderedModelReceipt(&model_accepted.target, 42, model_restored.publication_digest, authority.epoch, model_restored.extraction_model_binding.?);
+        var accepted_buffer: intent.OrderedModelBuffer = undefined;
+        const model_ordered = try intent.newOrderedModelReceipt(&accepted_buffer, &model_accepted.target, 42, model_restored.publication_digest, authority.epoch, model_restored.extraction_model_revision, model_restored.extraction_model_binding.?);
         var model_buffer: intent.RetryBuffer = undefined;
-        const retried_selection = intent.retryInto(&model_buffer, &model_ordered, 42, .{ .retry_at_ms = 99, .reason = .transient }).?;
+        const retried_selection = intent.retryInto(&model_buffer, model_ordered, 42, .{ .retry_at_ms = 99, .reason = .transient }).?;
+        try std.testing.expectEqual(71, intent.modelSelection(retried_selection).?.catalog_revision);
         try std.testing.expectEqual(model_expected.encode(), intent.modelSelection(retried_selection).?.encode());
         try std.testing.expectEqual(model_restored.publication_digest, intent.orderedDigest(retried_selection).?);
         // The ordered ticket and the primary must share a Raft clock.
@@ -926,8 +932,8 @@ test "ordered artifact inventory staged extraction binds page order, producer an
         const local = try (publication.Position{ .native = .{ .namespace = publication.namespaceFromBytes(authority.namespace), .sequence = 100 } }).encode();
         try txn.put(&source_key, &local);
         try std.testing.expect(!try intent.sourceSuperseded(a, &txn, "model-pub", retried_selection, 42));
-        const retired = try intent.newOrderedModelReceipt(&model_accepted.target, 42, model_restored.publication_digest, authority.epoch + 1, model_restored.extraction_model_binding.?);
-        try std.testing.expect(try intent.sourceSuperseded(a, &txn, "model-pub", &retired, 42));
+        const retired = try intent.newOrderedModelReceipt(&accepted_buffer, &model_accepted.target, 42, model_restored.publication_digest, authority.epoch + 1, 71, model_restored.extraction_model_binding.?);
+        try std.testing.expect(try intent.sourceSuperseded(a, &txn, "model-pub", retired, 42));
         const advanced = try (publication.Position{ .raft = .{ .term = 1, .index = 43 } }).encode();
         try txn.put(&source_key, &advanced);
         try std.testing.expect(try intent.sourceSuperseded(a, &txn, "model-pub", retried_selection, 42));

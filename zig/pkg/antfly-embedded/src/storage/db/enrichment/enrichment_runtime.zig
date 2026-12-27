@@ -7385,6 +7385,8 @@ const PlainDenseBatchItem = struct {
 };
 
 const AssetProducerBatchItem = struct {
+    // Materialized once when claiming the batch and reused on publication.
+    submission_key: ?[32]u8 = null,
     /// When the provider used additional definitions beyond its request,
     /// a replacement of the upstream catalog invalidates its output too.
     catalog_generation: ?u64 = null,
@@ -10313,10 +10315,6 @@ const PlatformEnrichmentRuntime = struct {
     scoped_retry_full: bool = false,
     scoped_retry_backlog: types.DocumentArtifactReprocessStatus.Backlog = .{},
     scoped_retry_maintenance: bool = false,
-    /// Produced outputs submitted for ordered publication and not yet seen
-    /// accepted, keyed by producer input and work token. A replay retry before
-    /// the owner applies the publication resubmits these bytes instead of
-    /// invoking the provider again.
     submitted_outputs: SubmittedOutputs = .{},
     /// Shared by the scanner and the dense execution lane.
     publication_flights: PublicationFlights = .{},
@@ -20502,9 +20500,14 @@ fn prepareLocalModelReplay(
     return null;
 }
 
-fn bindModelReplay(alloc: Allocator, token: *@import("../artifact_producer_context.zig").Token, request: enrichment_types.GeneratedEnrichmentRequest, target: *const types.ModelRotation.InvocationTarget) !bool {
-    const policy = try enrichment_types.parseExecutionPolicyJson(alloc, request.execution_json);
-    if (!try target.current(policy.model_generation orelse 0, token.epoch)) return false;
+fn replayCatalogRevision(runtime: *EnrichmentRuntime) u64 {
+    const dispatcher = runtime.artifact_publication_dispatcher orelse return 0;
+    return dispatcher.catalogRevision();
+}
+
+fn bindModelReplay(runtime: *EnrichmentRuntime, token: *@import("../artifact_producer_context.zig").Token, request: enrichment_types.GeneratedEnrichmentRequest, target: *const types.ModelRotation.InvocationTarget) !bool {
+    const policy = try enrichment_types.parseExecutionPolicyJson(runtime.alloc, request.execution_json);
+    if (!try target.current(policy.model_generation orelse 0, token.epoch, replayCatalogRevision(runtime))) return false;
     const model = policy.invocation_model orelse return false;
     const binding = types.ModelRotation.activeBinding(types.ModelRotation.invocation, request.producer_json, policy);
     if (!try @import("../model_replay_guard.zig").Guard.matchesInvocation(&target.digest, binding[33..65], token.source, token.preconditions.items)) return false;
@@ -20538,7 +20541,7 @@ fn processAsset(
     // Test the original precondition before resolving any provider inputs.
     var replay_completion: ?[32]u8 = null;
     const superseded = if (request.model_replay_target) |target| blk: {
-        if (context) |*token| break :blk !try bindModelReplay(runtime.alloc, token, request, target);
+        if (context) |*token| break :blk !try bindModelReplay(runtime, token, request, target);
         if (target.epoch != 0) return error.ArtifactPublicationPending;
         replay_completion = try prepareLocalModelReplay(runtime, request, observed orelse return, window, scope) orelse return;
         break :blk false;
@@ -21831,137 +21834,57 @@ fn recordAssetProducerFailure(runtime: *EnrichmentRuntime, window: *GeneratedRep
         return FailureScope.assetPublicationFailure(scope, save_err);
 }
 
-/// Publication progress never consumes the slot for a genuine provider retry.
-/// Capture that retry at the failing item, before later siblings change scope.
-/// Control/fatal failures remain immediate at each caller.
-/// Bounded map of submitted ordered outputs (see `submitted_outputs`).
-const SubmittedOutputs = struct {
-    const max_entries: usize = 256;
-    /// Resubmissions per output before the provider runs again, so an
-    /// output the owner keeps rejecting is regenerated rather than retried
-    /// forever.
-    const max_resubmits: u8 = 3;
-    const Entry = struct { output: []u8, resubmits: u8 = 0 };
-    mutex: std.atomic.Mutex = .unlocked,
-    entries: std.AutoHashMapUnmanaged([32]u8, Entry) = .empty,
-    /// Inputs currently being produced by some attempt.
-    in_flight: std.AutoHashMapUnmanaged([32]u8, void) = .empty,
-
-    const Acquired = union(enum) {
-        /// A recorded output to publish instead of producing.
-        output: []u8,
-        /// Another attempt is producing this input right now.
-        busy,
-        /// This attempt now owns producing the input; `release` it after.
-        claimed,
-        /// Neither recorded nor claimable (memory); produce unclaimed.
-        unclaimed,
-    };
-
-    fn acquire(self: *SubmittedOutputs, alloc: Allocator, key: [32]u8) !Acquired {
-        self.lock();
-        defer self.mutex.unlock();
-        if (self.entries.getPtr(key)) |entry| {
-            if (entry.resubmits < max_resubmits) {
-                entry.resubmits += 1;
-                return .{ .output = try alloc.dupe(u8, entry.output) };
-            }
-            alloc.free(entry.output);
-            _ = self.entries.remove(key);
-        }
-        if (self.in_flight.contains(key)) return .busy;
-        self.in_flight.put(alloc, key, {}) catch return .unclaimed;
-        return .claimed;
-    }
-
-    fn release(self: *SubmittedOutputs, key: [32]u8) void {
-        self.lock();
-        defer self.mutex.unlock();
-        _ = self.in_flight.remove(key);
-    }
-
-    fn lock(self: *SubmittedOutputs) void {
-        while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
-    }
-
-    fn clear(self: *SubmittedOutputs, alloc: Allocator) void {
-        var it = self.entries.valueIterator();
-        while (it.next()) |entry| alloc.free(entry.output);
-        self.entries.clearRetainingCapacity();
-    }
-
-    fn deinit(self: *SubmittedOutputs, alloc: Allocator) void {
-        self.clear(alloc);
-        self.entries.deinit(alloc);
-        self.in_flight.deinit(alloc);
-    }
-
-    /// A copy of the output submitted for `key` to resubmit, if any.
-    fn getAlloc(self: *SubmittedOutputs, alloc: Allocator, key: [32]u8) !?[]u8 {
-        self.lock();
-        defer self.mutex.unlock();
-        const entry = self.entries.getPtr(key) orelse return null;
-        if (entry.resubmits >= max_resubmits) {
-            alloc.free(entry.output);
-            _ = self.entries.remove(key);
-            return null;
-        }
-        entry.resubmits += 1;
-        return try alloc.dupe(u8, entry.output);
-    }
-
-    fn put(self: *SubmittedOutputs, alloc: Allocator, key: [32]u8, output: []const u8) !void {
-        self.lock();
-        defer self.mutex.unlock();
-        // A resubmission of the same bytes keeps its count.
-        if (self.entries.getPtr(key)) |entry| if (std.mem.eql(u8, entry.output, output)) return;
-        const owned = try alloc.dupe(u8, output);
-        errdefer alloc.free(owned);
-        if (self.entries.fetchRemove(key)) |old| alloc.free(old.value.output);
-        // Bound memory: a lost entry only costs one extra provider call.
-        if (self.entries.count() >= max_entries) self.clear(alloc);
-        try self.entries.put(alloc, key, .{ .output = owned });
-    }
-
-    fn remove(self: *SubmittedOutputs, alloc: Allocator, key: [32]u8) void {
-        self.lock();
-        defer self.mutex.unlock();
-        if (self.entries.fetchRemove(key)) |old| alloc.free(old.value.output);
-    }
-};
-
 /// Share retries of the same rendered input within one assignment. Catalog
 /// activation may change without invalidating that assignment. A worker that
 /// loses ownership and later regains it must not re-author its old output.
-fn submittedOutputKey(item: *AssetProducerBatchItem) !?[32]u8 {
+fn submittedOutputKey(item: *AssetProducerBatchItem) ?[32]u8 {
+    if (item.submission_key) |key| return key;
     const privacy = @import("../../../privacy/document.zig");
     const name = requestArtifactName(item.request);
     if (privacy.isArtifactName(name) or privacy.consumerPolicyVersion(name) != null) return null;
-    var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hash.update("antfly-submitted-output-v4\x00");
-    // A pending result belongs to this input and selected output cut.
-    // Identical configuration and source text alone cannot identify it.
-    if (item.producer_context) |*token| {
-        if (token.invocation_digest != null) hash.update(&token.inputCommand().inputDigest());
-    } else if (item.request.model_replay_target) |target| {
-        hash.update(&target.digest);
-    }
-    const work = if (item.producer_context) |context| context.work_token else null;
+    var hash = std.crypto.hash.Blake3.init(.{});
+    hash.update("antfly-submitted-output-v5\x00");
+    hash.update(&.{@intFromBool(item.request.model_replay_target != null)});
+    if (item.request.model_replay_target) |target| hash.update(&target.digest);
+    const work = if (item.producer_context) |*context| context.work_token else null;
     hash.update(&.{@intFromBool(work != null)});
     if (work) |token| hash.update(&token);
-    var tag: [8]u8 = undefined;
-    std.mem.writeInt(u64, &tag, @backingInt(item.producer_type), .little);
-    hash.update(&tag);
-    for ([_][]const u8{ item.config_json, item.artifact_key, item.source_text, if (item.source_parts_json) |parts| parts else "" }) |part| {
-        std.mem.writeInt(u64, &tag, part.len, .little);
-        hash.update(&tag);
+    // Ordered commands already bind the rendered input, model, source
+    // and output revisions. Avoid hashing large source parts a second time.
+    const bound = if (item.producer_context) |*token| blk: {
+        if (token.invocation_digest == null or token.invocation_input == null) break :blk false;
+        hash.update(&token.namespace);
+        hash.update(&token.inputCommand().inputDigest());
+        break :blk true;
+    } else false;
+    hash.update(&.{ @intFromBool(bound), @intCast(@backingInt(item.producer_type)) });
+    const parts = [_][]const u8{ item.config_json, item.artifact_key, item.source_text, item.source_parts_json orelse "" };
+    for (parts[0..if (bound) @as(usize, 2) else parts.len]) |part| {
+        var size: [8]u8 = undefined;
+        std.mem.writeInt(u64, &size, part.len, .little);
+        hash.update(&size);
         hash.update(part);
     }
     var key: [32]u8 = undefined;
     hash.final(&key);
+    item.submission_key = key;
     return key;
 }
 
+const SubmittedOutputs = @import("asset_submissions.zig").SubmittedOutputs;
+
+fn trackDirectSubmission(runtime: *EnrichmentRuntime, item: *const AssetProducerBatchItem) bool {
+    if (comptime builtin.os.tag == .freestanding) return false;
+    const dispatcher = runtime.artifact_publication_dispatcher orelse return false;
+    const token = if (item.producer_context) |*context| context else return false;
+    if (token.invocation_digest == null) return false;
+    if (token.work_token != null) return dispatcher.enqueue_owned_status != null;
+    return dispatcher.enqueue_tracked_status != null;
+}
+
+/// Publication progress never consumes the slot for a genuine provider retry.
+/// Capture that retry at the failing item, before later siblings change scope.
+/// Control/fatal failures remain immediate at each caller.
 const AssetBatchOutcome = struct {
     retry_error: ?anyerror = null,
     publication_pending: bool = false,
@@ -21996,13 +21919,19 @@ fn resubmitPendingAssetOutputs(
     if (comptime builtin.os.tag == .freestanding) return 0;
     var served: usize = 0;
     for (items, 0..) |*item, index| {
-        const key = (try submittedOutputKey(item)) orelse continue;
+        const key = submittedOutputKey(item) orelse continue;
         var acquired = try runtime.submitted_outputs.acquire(runtime.alloc, key);
-        if (acquired == .claimed) {
+        if (acquired == .claimed or acquired == .deferred) {
             claimed.append(runtime.alloc, key) catch |err| {
                 runtime.submitted_outputs.release(key);
+                if (acquired == .deferred) acquired.deferred.deinit(runtime.alloc);
                 return err;
             };
+        }
+        if (acquired == .claimed and trackDirectSubmission(runtime, item) and
+            try runtime.publication_flights.awaitingDirectReceipt(runtime, logicalRequestFingerprint(item.request)))
+            acquired = .busy;
+        if (acquired == .claimed) {
             if (item.retained_output == null) continue;
             // An earlier attempt left this exact output in the store.
             runtime.submitted_outputs.release(key);
@@ -22016,16 +21945,18 @@ fn resubmitPendingAssetOutputs(
         const current = &items[served];
         served += 1;
         scope.enterAsset(current);
+        const retry = if (acquired == .deferred) &acquired.deferred else null;
         const cached = switch (acquired) {
+            .deferred => |value| value.output,
             .output => |value| value,
             else => {
                 outcome.publication_pending = true;
                 continue;
             },
         };
-        defer runtime.alloc.free(cached);
+        defer if (retry) |entry| entry.deinit(runtime.alloc) else runtime.alloc.free(cached);
         try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, if (producer) |value| value.invocation_context else .{});
-        applyAssetProducerBatchOutput(runtime, current, cached, window, scope) catch |err| {
+        publishAssetProducerOutput(runtime, current, cached, window, scope, retry) catch |err| {
             if (scope.publication_failed) return err;
             if (err == error.ArtifactPublicationPending) {
                 outcome.publication_pending = true;
@@ -22062,8 +21993,8 @@ fn flushAssetProducerBatchItems(
     defer producer_lease_guard.stop();
 
     var outcome: AssetBatchOutcome = .{};
-    // Items whose output was already submitted for this exact input resubmit
-    // it; only the rest reach a provider.
+    // Retry deferred publications first. Only claimed inputs still
+    // missing a result need the provider.
     var claimed: std.ArrayListUnmanaged([32]u8) = .empty;
     defer {
         if (comptime builtin.os.tag != .freestanding) for (claimed.items) |key| runtime.submitted_outputs.release(key);
@@ -23353,6 +23284,17 @@ fn applyAssetProducerBatchOutput(
     window: *GeneratedReplayWindow,
     scope: ?*FailureScope,
 ) !void {
+    return publishAssetProducerOutput(runtime, item, produced, window, scope, null);
+}
+
+fn publishAssetProducerOutput(
+    runtime: *EnrichmentRuntime,
+    item: *AssetProducerBatchItem,
+    produced: []const u8,
+    window: *GeneratedReplayWindow,
+    scope: ?*FailureScope,
+    retry: ?*SubmittedOutputs.Entry,
+) !void {
     const privacy_output = try @import("../../../privacy/materialize.zig").output(runtime.alloc, item.source_text, item.request.producer_json, produced);
     defer if (privacy_output) |value| runtime.alloc.free(value);
     const validated = privacy_output orelse produced;
@@ -23360,14 +23302,35 @@ fn applyAssetProducerBatchOutput(
         // Record the dependency publication for exactly these bytes; every
         // replica promotes it when the ordered publication applies.
         if (item.context_publish) |publish| recordContextPublishIntent(runtime, item.request.doc_key, requestArtifactName(item.request), publish, validated) catch |err| return FailureScope.assetPublicationFailure(scope, err);
-        // Until the owner applies it, a replay retry resubmits these bytes
-        // rather than invoking the provider again for the same input.
-        const submitted = try submittedOutputKey(item);
-        if (comptime builtin.os.tag != .freestanding) if (submitted) |key| try runtime.submitted_outputs.put(runtime.alloc, key, produced);
-        // Keep the output across retries (pending, catalog activation drift,
-        // owner rejections) within this work assignment. A later assignment
-        // cannot reuse this entry even if it runs on the same node.
-        try enqueueAssetProducerOutput(runtime, item.request, value, item.artifact_key, validated, scope);
+        const submitted = submittedOutputKey(item);
+        if (comptime builtin.os.tag != .freestanding) if (submitted) |key| {
+            if (trackDirectSubmission(runtime, item)) {
+                var admitted = false;
+                enqueueAssetProducerOutputScoped(runtime, item.request, value, item.artifact_key, validated, scope, .{
+                    .flight_owner = logicalRequestFingerprint(item.request),
+                    .receipt_pending = &admitted,
+                }) catch |err| {
+                    // Reserve bytes only for results the queue did not take.
+                    // Admitted work has its own tracked acceptance witness.
+                    if (!admitted and err == error.ArtifactPublicationPending) {
+                        if (retry) |entry| {
+                            try runtime.submitted_outputs.requeue(runtime.alloc, key, entry);
+                        } else {
+                            try runtime.submitted_outputs.deferAdmission(runtime.alloc, key, produced, runtime.config.resource_manager orelse runtime.index_manager.resource_manager);
+                        }
+                    }
+                    return err;
+                };
+                return;
+            }
+        };
+        // Legacy dispatchers have no attempt receipt. Bound resubmissions
+        // of those results to the original input and work assignment.
+        enqueueAssetProducerOutput(runtime, item.request, value, item.artifact_key, validated, scope) catch |err| {
+            if (comptime builtin.os.tag != .freestanding) if (submitted) |key|
+                try runtime.submitted_outputs.put(runtime.alloc, key, produced, runtime.config.resource_manager orelse runtime.index_manager.resource_manager);
+            return err;
+        };
         if (comptime builtin.os.tag != .freestanding) if (submitted) |key| runtime.submitted_outputs.remove(runtime.alloc, key);
         return;
     }
@@ -23417,11 +23380,9 @@ fn applyAssetProducerBatchOutput(
     const receipt_parent = localPromptParent(base, item.context_publish, item.prior_receipt);
     const receipt = local.encode(producer_recipe, receipt_parent, validated);
     try writes.append(runtime.alloc, .{ .key = receipt_key, .value = &receipt });
-    // If this local write is refused (e.g. ordered authority arrived while
-    // the provider ran), the ordered retry publishes these bytes instead of
-    // producing them again.
-    const recorded = try submittedOutputKey(item);
-    if (comptime builtin.os.tag != .freestanding) if (recorded) |key| try runtime.submitted_outputs.put(runtime.alloc, key, produced);
+    // Keep a refused write for the same input. The common successful
+    // local path never allocates a second copy of the provider output.
+    const recorded = submittedOutputKey(item);
     const published = publishLocalAsset(runtime, writes.items, validated, publication.projection.text_indexes, .{
         .catalog_generation = publication.generation(),
         .doc_key = item.request.doc_key,
@@ -23443,7 +23404,11 @@ fn applyAssetProducerBatchOutput(
             .producer_recipe = producer_recipe,
             .output_digest = local.outputDigest(&receipt),
         } else null,
-    }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
+    }) catch |err| {
+        if (comptime builtin.os.tag != .freestanding) if (recorded) |key|
+            try runtime.submitted_outputs.put(runtime.alloc, key, produced, runtime.config.resource_manager orelse runtime.index_manager.resource_manager);
+        return FailureScope.assetPublicationFailure(scope, err);
+    };
     if (comptime builtin.os.tag != .freestanding) if (recorded) |key| runtime.submitted_outputs.remove(runtime.alloc, key);
 
     recordArtifactBytes(runtime, .asset, validated.len);
@@ -23580,11 +23545,11 @@ const ExtractionReprocess = struct {
     // Do not report a permanent provider failure for a superseded job.
     // A newer primary owns ordinary work under the current recipe. Keep
     // the sequence as a publication fence, without the old force or filter.
-    fn forPrimary(self: *const @This(), primary: ?u64, epoch: ?u64, producer: []const u8, policy: *const @import("execution_policy.zig").ExecutionPolicy) !?@This() {
+    fn forPrimary(self: *const @This(), primary: ?u64, epoch: ?u64, observed: u64, producer: []const u8, policy: *const @import("execution_policy.zig").ExecutionPolicy) !?@This() {
         const model = &(self.model orelse return self.*);
         if ((primary orelse 0) > self.sequence) return .{ .sequence = self.sequence };
         if (model.authority_epoch != epoch) return null;
-        return switch (model.deployment(producer, policy)) {
+        return switch (model.deployment(producer, policy, observed)) {
             .pending => error.ArtifactPublicationPending,
             .current => self.*,
             .superseded => null,
@@ -24295,7 +24260,7 @@ fn processDocumentExtractionAsset(
             const input_position = token.source.input_position orelse break :blk null;
             break :blk if (input_position == .raft) input_position.raft.index else null;
         } else reprocess.local_primary;
-        reprocess = (try reprocess.forPrimary(primary, if (ordered) |token| token.epoch else null, request.producer_json, &active_policy)) orelse return false;
+        reprocess = (try reprocess.forPrimary(primary, if (ordered) |token| token.epoch else null, if (reprocess.model != null) replayCatalogRevision(runtime) else 0, request.producer_json, &active_policy)) orelse return false;
     }
     const previous_binding = reprocess.previousBinding();
     // Ordered workers reach this path only after the accepted proof missed.
@@ -33853,20 +33818,25 @@ test "content aware OCR model rotation retains every deferred selection across r
         try intent.stampReceipt(&raw, 7);
         var buffer: intent.RetryBuffer = undefined;
         const retried = intent.retryInto(&buffer, &raw, 7, .{ .reason = .transient, .retry_at_ms = 100 }).?;
-        const replicated = try intent.newOrderedModelReceipt(&target, 7, @splat(6), 12, selected.encode());
-        const lagging = ExtractionReprocess.fromReceipt(&replicated, 7);
-        try std.testing.expectError(error.ArtifactPublicationPending, lagging.forPrimary(7, 12, "recipe", &.{}));
-        try std.testing.expect((try lagging.forPrimary(7, 12, "recipe", &policy)).?.pending);
-        try std.testing.expect((try lagging.forPrimary(7, 13, "recipe", &.{})) == null);
-        try std.testing.expect(try intent.stillApplies(std.testing.allocator, &replicated, "recipe", ""));
+        var accepted: intent.OrderedModelBuffer = undefined;
+        const replicated = try intent.newOrderedModelReceipt(&accepted, &target, 7, @splat(6), 12, 71, selected.encode());
+        const lagging = ExtractionReprocess.fromReceipt(replicated, 7);
+        try std.testing.expectError(error.ArtifactPublicationPending, lagging.forPrimary(7, 12, 70, "recipe", &.{}));
+        try std.testing.expectError(error.ArtifactPublicationPending, lagging.forPrimary(7, 12, 70, "recipe", &changed));
+        try std.testing.expect((try lagging.forPrimary(7, 12, 71, "recipe", &policy)).?.pending);
+        try std.testing.expect((try lagging.forPrimary(7, 12, 72, "recipe", &.{})) == null);
+        try std.testing.expect((try lagging.forPrimary(7, 12, 72, "recipe", &changed)) == null);
+        try std.testing.expect((try lagging.forPrimary(7, 13, 70, "recipe", &.{})) == null);
+        try std.testing.expect(try intent.stillApplies(std.testing.allocator, replicated, "recipe", "", 70));
+        try std.testing.expect(!try intent.stillApplies(std.testing.allocator, replicated, "recipe", "", 72));
         for ([_][]const u8{ &raw, retried }) |value| {
             const replay = ExtractionReprocess.fromReceipt(value, (try intent.extractionSequence(&target, value)).?);
-            try std.testing.expect((try replay.forPrimary(7, null, "recipe", &.{})) == null);
-            try std.testing.expect((try replay.forPrimary(null, null, "recipe", &changed)) == null);
-            try std.testing.expect((try replay.forPrimary(7, null, "recipe", &changed)) == null);
-            try std.testing.expect((try replay.forPrimary(7, null, "recipe", &policy)).?.pending);
+            try std.testing.expect((try replay.forPrimary(7, null, 0, "recipe", &.{})) == null);
+            try std.testing.expect((try replay.forPrimary(null, null, 0, "recipe", &changed)) == null);
+            try std.testing.expect((try replay.forPrimary(7, null, 0, "recipe", &changed)) == null);
+            try std.testing.expect((try replay.forPrimary(7, null, 0, "recipe", &policy)).?.pending);
             for ([_]*const Policy{ &policy, &changed }) |current| {
-                const ordinary = (try replay.forPrimary(8, null, "recipe", current)).?;
+                const ordinary = (try replay.forPrimary(8, null, 0, "recipe", current)).?;
                 try std.testing.expect(!ordinary.pending and !ordinary.review_only and !ordinary.only_incomplete and ordinary.model == null);
                 try std.testing.expectEqual(@as(u64, 7), ordinary.sequence);
                 const skipped = ordinary.publication(&.{});
@@ -33879,8 +33849,8 @@ test "content aware OCR model rotation retains every deferred selection across r
             try std.testing.expectEqual(selection == .incomplete or selection == .needs_review, replay.only_incomplete);
             try std.testing.expectEqual(selection == .needs_review, replay.review_only);
             try std.testing.expectEqual(@as(u8, if (selection == .needs_review) 0x81 else 0), replay.review_mask);
-            try std.testing.expect(!try intent.stillApplies(std.testing.allocator, value, "recipe", ""));
-            try std.testing.expect(!try intent.stillApplies(std.testing.allocator, value, "recipe", "{\"ocr_reader_model\":\"later\",\"model_generation\":3}"));
+            try std.testing.expect(!try intent.stillApplies(std.testing.allocator, value, "recipe", "", 0));
+            try std.testing.expect(!try intent.stillApplies(std.testing.allocator, value, "recipe", "{\"ocr_reader_model\":\"later\",\"model_generation\":3}", 0));
         }
     }
 }
@@ -39357,6 +39327,21 @@ const PublicationFlights = struct {
         return self.reconcileLocked(runtime, if (owner) |value| .{ .owner = value } else .all);
     }
 
+    /// Reconcile under the provider claim. If a prior attempt settled
+    /// during input preparation, revisit its durable proof on the next pass
+    /// before authorizing another invocation. Unrelated siblings can run.
+    fn awaitingDirectReceipt(self: *PublicationFlights, runtime: *EnrichmentRuntime, owner: u64) !bool {
+        const io = concurrencyIo(runtime);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        for (self.items.items) |flight| {
+            if (flight.owner != owner or (!flight.submitting and flight.dispatch.observe_fn == null)) continue;
+            _ = try self.reconcileLocked(runtime, .{ .owner = owner });
+            return true;
+        }
+        return false;
+    }
+
     /// How many more commands may be dispatched. Callers check before paying
     /// for provider output that could not be published this pass.
     fn available(self: *PublicationFlights, runtime: *EnrichmentRuntime) !usize {
@@ -41551,11 +41536,15 @@ fn finishAcceptedAssetGraph(runtime: *EnrichmentRuntime, request: enrichment_typ
 }
 
 fn enqueueAssetProducerOutput(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, token: *@import("../artifact_producer_context.zig").Token, key: []const u8, payload: ?[]const u8, failure_scope: ?*FailureScope) !void {
+    return enqueueAssetProducerOutputScoped(runtime, request, token, key, payload, failure_scope, .{});
+}
+
+fn enqueueAssetProducerOutputScoped(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, token: *@import("../artifact_producer_context.zig").Token, key: []const u8, payload: ?[]const u8, failure_scope: ?*FailureScope, options: ProducerPublicationOptions) !void {
     if (payload == null) {
         token.invocation_digest = null;
         token.invocation_input = null;
     }
-    try enqueueProducerEffects(runtime, token, &.{.{ .family = .document_artifact, .key = key, .value = payload, .source_index = 0 }}, failure_scope);
+    try enqueueProducerEffectsScoped(runtime, token, &.{.{ .family = .document_artifact, .key = key, .value = payload, .source_index = 0 }}, failure_scope, options);
     // Acceptance can race enqueue, including a deferred provider callback.
     // Consume the accepted bytes, never this callback's uncommitted response.
     try finishAcceptedAssetGraph(runtime, request, failure_scope);
@@ -58002,6 +57991,29 @@ fn testOrderedAssetLifecycle(generated: bool, graph: bool, scenario: enum { reti
         calls: usize = 0,
         provider_calls: usize = 0,
         refuse_next: bool = false,
+        pressure: bool = true,
+        accepted: bool = false,
+        released: usize = 0,
+
+        fn tracked(ptr: *anyopaque, namespace: *const ordered_publication.Namespace, bytes: [*]const u8, len: usize, receipt: *ordered_publication.DispatchReceipt) callconv(.c) @import("kernel_error_identity").Status {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.pressure) return @import("kernel_error_identity").statusFromError(error.ResourceLimitExceeded);
+            enqueue(ptr, namespace.*, bytes[0..len]) catch |err| return @import("kernel_error_identity").statusFromError(err);
+            receipt.* = .{ .ctx = self, .observe_fn = observe, .release_fn = release };
+            return .ok;
+        }
+        fn observe(ptr: ?*anyopaque, out: *ordered_publication.DispatchReceipt.Observation) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            out.* = if (self.accepted) .{ .state = .ordered, .index = 7, .term = 1 } else .{};
+        }
+        fn applied(ptr: *anyopaque, out: *ordered_publication.DispatchReceipt.Applied) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            out.* = if (self.accepted) .{ .index = 7, .term = 1 } else .{};
+        }
+        fn release(ptr: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            self.released += 1;
+        }
         fn produce(ptr: *anyopaque, a: Allocator, request: asset_producer_mod.Request) ![]u8 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.provider_calls += 1;
@@ -58022,6 +58034,7 @@ fn testOrderedAssetLifecycle(generated: bool, graph: bool, scenario: enum { reti
             self.calls += 1;
         }
     };
+    var catalog_revision: u64 = 71;
     var harness: Harness = .{};
     defer if (harness.encoded) |bytes| alloc.free(bytes);
     var tmp = std.testing.tmpDir(.{});
@@ -58034,7 +58047,7 @@ fn testOrderedAssetLifecycle(generated: bool, graph: bool, scenario: enum { reti
         .primary_backend = .{ .lsm = .{} },
         .start_index_workers = false,
         .start_optional_runtimes = false,
-        .artifact_publication_dispatcher = .{ .ptr = &harness, .enqueue = Harness.enqueue },
+        .artifact_publication_dispatcher = .{ .catalog_revision = &catalog_revision, .ptr = &harness, .enqueue = Harness.enqueue },
     });
     defer db.close();
     try db.setSchemaJson(alloc, "{}");
@@ -58127,6 +58140,9 @@ fn testOrderedAssetLifecycle(generated: bool, graph: bool, scenario: enum { reti
         var future = selection;
         future.model_binding = types.ModelRotation.withGeneration(binding, 2);
         try std.testing.expectError(error.ArtifactPublicationPending, db.reprocessArtifactPage(alloc, "copy", future, &posted));
+        var older = selection;
+        older.model_binding = types.ModelRotation.withGeneration(binding, 0);
+        try std.testing.expectError(error.ArtifactPublicationPending, db.reprocessArtifactPage(alloc, "copy", older, &posted));
         try std.testing.expect(posted.probe == null);
         var result = try db.reprocessArtifactPage(alloc, "copy", selection, &posted);
         defer result.deinit(alloc);
@@ -58139,6 +58155,7 @@ fn testOrderedAssetLifecycle(generated: bool, graph: bool, scenario: enum { reti
             defer page.deinit();
             try std.testing.expectEqual(.request_invocation, page.command.mode);
             try std.testing.expectEqualStrings("doc", page.command.invocation_replay.?.rows[0].document);
+            try std.testing.expectEqual(@as(u64, 71), page.command.invocation_replay.?.catalog_revision);
             try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = page.command }, .{ .term = 1, .index = 6 });
             try std.testing.expectEqual(@as(u64, 6), try db.observeModelReplay(probe));
             const admitted = try replay.latestMatchingSequence(alloc, 0, .enrichment);
@@ -58183,21 +58200,46 @@ fn testOrderedAssetLifecycle(generated: bool, graph: bool, scenario: enum { reti
         // An intervening change supersedes the job even after rollback.
         var newer = request;
         newer.execution_json = "{\"invocation_model\":\"replacement\",\"model_generation\":3}";
+        // A larger generation can belong to a retired recipe on a
+        // lagging voter. Only a newer projection resolves the mismatch.
+        @atomicStore(u64, &catalog_revision, 70, .release);
+        try std.testing.expectError(error.ArtifactPublicationPending, processAsset(runtime, newer, &batch, &prepared_sources, &window, &scope));
+        @atomicStore(u64, &catalog_revision, 72, .release);
+        // Recreating the identical recipe with no override resets to zero.
+        try processAsset(runtime, lagging, &batch, &prepared_sources, &window, &scope);
         try processAsset(runtime, newer, &batch, &prepared_sources, &window, &scope);
         try std.testing.expectEqual(@as(usize, 0), batch.items.items.len);
 
-        try processAsset(runtime, request, &batch, &prepared_sources, &window, &scope);
-        try std.testing.expectEqual(@as(usize, 1), batch.items.items.len);
-        try std.testing.expectError(error.ArtifactPublicationPending, batch.flush(runtime, &window, &scope));
+        // A full publication queue is independent of provider success.
+        // Keep one response through repeated refusals and then retain
+        // only a receipt while the accepted proposal waits for apply.
+        const retained_before = runtime.submitted_outputs.bytes;
+        const queued_before = harness.calls;
+        runtime.artifact_publication_dispatcher.?.enqueue_tracked_status = Harness.tracked;
+        runtime.artifact_publication_dispatcher.?.applied_fn = Harness.applied;
+        for (0..8) |i| {
+            harness.pressure = i < 5;
+            try processAsset(runtime, request, &batch, &prepared_sources, &window, &scope);
+            try std.testing.expectEqual(@as(usize, 1), batch.items.items.len);
+            try std.testing.expectError(error.ArtifactPublicationPending, batch.flush(runtime, &window, &scope));
+            try std.testing.expectEqual(2, harness.provider_calls);
+            try std.testing.expectEqual(queued_before + @as(usize, @intFromBool(!harness.pressure)), harness.calls);
+            try std.testing.expectEqual(retained_before + if (harness.pressure) asset_body.len else 0, runtime.submitted_outputs.bytes);
+            try std.testing.expectEqual(0, runtime.submitted_outputs.in_flight.count());
+        }
         var next = try codec.decodeBorrowed(alloc, harness.encoded.?);
         defer next.deinit();
         var expected: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash("replacement", &expected, .{});
         try std.testing.expectEqual(expected, next.command.invocation_digest.?);
         try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = next.command }, .{ .term = 1, .index = 7 });
+        harness.accepted = true;
         try processAsset(runtime, request, &batch, &prepared_sources, &window, &scope);
         try std.testing.expectEqual(@as(usize, 0), batch.items.items.len);
         try std.testing.expectEqual(@as(usize, 2), harness.provider_calls);
+        try std.testing.expectEqual(1, harness.released);
+        runtime.artifact_publication_dispatcher.?.enqueue_tracked_status = null;
+        runtime.artifact_publication_dispatcher.?.applied_fn = null;
         var again = try db.reprocessDocumentArtifactRange(alloc, "copy", selection);
         defer again.deinit(alloc);
         try std.testing.expectEqual(@as(usize, 1), again.skipped);
@@ -67623,45 +67665,6 @@ test "commit requirements revision binding rejection is permanent" {
         try std.testing.expect(!isRetryableEnrichmentError(err));
         try std.testing.expectEqual(EnrichmentErrorDisposition.terminal_request, enrichmentErrorDisposition(err));
     }
-}
-
-test "submitted ordered outputs are reused a bounded number of times until retired" {
-    const alloc = std.testing.allocator;
-    var outputs: SubmittedOutputs = .{};
-    defer outputs.deinit(alloc);
-    const key: [32]u8 = @splat(1);
-    try std.testing.expect((try outputs.getAlloc(alloc, key)) == null);
-    try outputs.put(alloc, key, "output");
-    for (0..SubmittedOutputs.max_resubmits) |_| {
-        const reused = (try outputs.getAlloc(alloc, key)).?;
-        defer alloc.free(reused);
-        try std.testing.expectEqualStrings("output", reused);
-        // Resubmitting the same bytes does not reset the count.
-        try outputs.put(alloc, key, reused);
-    }
-    // An output the owner kept rejecting is regenerated.
-    try std.testing.expect((try outputs.getAlloc(alloc, key)) == null);
-    try outputs.put(alloc, key, "fresh");
-    outputs.remove(alloc, key);
-    try std.testing.expect((try outputs.getAlloc(alloc, key)) == null);
-}
-
-test "concurrent attempts at one producer input wait for the claiming attempt's output" {
-    const alloc = std.testing.allocator;
-    var outputs: SubmittedOutputs = .{};
-    defer outputs.deinit(alloc);
-    const key: [32]u8 = @splat(2);
-    try std.testing.expect((try outputs.acquire(alloc, key)) == .claimed);
-    // A second attempt while the first is producing does not produce.
-    try std.testing.expect((try outputs.acquire(alloc, key)) == .busy);
-    try outputs.put(alloc, key, "made once");
-    outputs.release(key);
-    const reused = try outputs.acquire(alloc, key);
-    try std.testing.expectEqualStrings("made once", reused.output);
-    alloc.free(reused.output);
-    outputs.remove(alloc, key);
-    try std.testing.expect((try outputs.acquire(alloc, key)) == .claimed);
-    outputs.release(key);
 }
 
 test "PDF evidence preserves native stamps and separates generated prose" {

@@ -2288,6 +2288,17 @@ pub const ProvisionedKernelOwnerSource = struct {
     };
 
     const Entry = struct {
+        // A matching warm lease can prove a newer projection without a
+        // reopen, even if removal and recreation coalesced to identical
+        // descriptor bytes. Historical apply cannot advance this clock.
+        fn observeInstalledCatalog(self: *Entry, controls: ReadControls) void {
+            if (controls.historical_raft_apply or self.opened_for_historical_apply or self.catalog_deferred or controls.durable_catalog) return;
+            const observation = controls.catalog_observation orelse return;
+            if (observation.revision > @atomicLoad(u64, &self.artifact_catalog_revision, .monotonic))
+                @atomicStore(u64, &self.artifact_catalog_revision, observation.revision, .release);
+        }
+
+        artifact_catalog_revision: u64 = 0,
         context_callback: ContextCallback = .{ .source = undefined },
         group_id: u64,
         table_name: []u8,
@@ -12309,6 +12320,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                     std.debug.print("native shared lease blocked group={} users={} drain={} retired={} exclusive_pending={} exclusive_active={}\n", .{ group_id, entry.active_users, entry.catalog_drain_pending, entry.retired, entry.exclusive_pending, entry.exclusive_active });
                 return error.StorageKernelOwnerTransitionRequired;
             }
+            entry.observeInstalledCatalog(controls);
             if (residency == .resident) {
                 entry.resident = true;
                 entry.transient_retirement_pending = false;
@@ -12524,7 +12536,11 @@ pub const ProvisionedKernelOwnerSource = struct {
                 .status_changed = if (self.runtime_status_change_hook != null) statusChanged else null,
             },
             .transaction_recovery = self.transactionRecoveryConfig(controls),
-            .runtime_hooks = self.runtimeHooksConfig(&entry.context_callback),
+            .runtime_hooks = blk: {
+                var hooks = self.runtimeHooksConfig(&entry.context_callback);
+                hooks.artifact_catalog_revision = &entry.artifact_catalog_revision;
+                break :blk hooks;
+            },
             .has_initial_range = @intFromBool(controls.native_adoption == null and descriptor.initial_range != null),
             .initial_range_start = .fromSlice(if (controls.native_adoption != null) "" else if (descriptor.initial_range) |range| range.start else ""),
             .initial_range_end = .fromSlice(if (controls.native_adoption != null) "" else if (descriptor.initial_range) |range| range.end else ""),
@@ -12590,6 +12606,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         entry.graph_replay_indexes_prepared = controls.prepare_graph_indexes or (!controls.historical_raft_apply and missing_graph_index == 0);
         entry.catalog_deferred = catalog_deferred != 0;
         entry.resident = residency == .resident or foreground_handoff;
+        entry.observeInstalledCatalog(controls);
         self.entries.appendAssumeCapacity(entry);
         entry.context_callback.proposals_paused.store(false, .release);
         self.physical_catalogs.retainAdmitted(self.alloc, physical);
@@ -18327,6 +18344,41 @@ test "cold schema open waits outside admission and rechecks catalog after replay
     }, .exclusive_if_idle, .resident, .{ .catalog_observation = .{ .metadata_group_id = 11, .revision = 42 } }));
     try std.testing.expectEqual(@as(u64, 43), source.catalog_observations.get(1).?.revision);
     try std.testing.expectEqual(@as(usize, 0), source.entries.items.len);
+}
+
+test "owner descriptor catalog watermark advances model replay only for an installed projection" {
+    const Source = ProvisionedKernelOwnerSource;
+    var entry: Source.Entry = .{
+        .group_id = 2,
+        .table_name = @constCast("docs"),
+        .generation = 7,
+        .identity = .{ .table_id = 1, .shard_id = 2, .range_id = 2 },
+        .schema_json = @constCast("{}"),
+        .indexes_json = @constCast("{}"),
+        .restore_bootstrap_json = @constCast(""),
+        .initial_child_bootstrap_json = @constCast(""),
+        .owner = undefined,
+        .resident = true,
+    };
+    var controls: Source.ReadControls = .{ .catalog_observation = .{ .metadata_group_id = 11, .revision = 42 } };
+    entry.catalog_deferred = true;
+    entry.observeInstalledCatalog(controls);
+    try std.testing.expectEqual(0, entry.artifact_catalog_revision);
+    entry.catalog_deferred = false;
+    entry.observeInstalledCatalog(controls);
+    controls.catalog_observation.?.revision = 41;
+    entry.observeInstalledCatalog(controls);
+    try std.testing.expectEqual(42, entry.artifact_catalog_revision);
+    controls.catalog_observation.?.revision = 43;
+    controls.historical_raft_apply = true;
+    entry.observeInstalledCatalog(controls);
+    controls.historical_raft_apply = false;
+    entry.opened_for_historical_apply = true;
+    entry.observeInstalledCatalog(controls);
+    try std.testing.expectEqual(42, entry.artifact_catalog_revision);
+    entry.opened_for_historical_apply = false;
+    entry.observeInstalledCatalog(controls);
+    try std.testing.expectEqual(43, entry.artifact_catalog_revision);
 }
 
 test "owner descriptor catalog watermark fences delayed model replay opens without warming cold shards" {

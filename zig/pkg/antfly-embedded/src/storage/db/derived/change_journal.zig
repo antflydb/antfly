@@ -250,10 +250,11 @@ const selection_prefix = "\x00\x00__producer_replay_v2__:";
 // Only explicit direct replay may replace a current provider result.
 // Index/graph backfill shares the queue but never carries such authority.
 const model_prefix = "\x00\x00__model_replay_v1__:";
+const revisioned_model_prefix = "\x00\x00__model_replay_v2__:";
 pub const ModelTarget = @import("../types.zig").ModelRotation.InvocationTarget;
 
 fn isSelection(key: []const u8) bool {
-    return std.mem.startsWith(u8, key, selection_prefix) or std.mem.startsWith(u8, key, model_prefix);
+    return std.mem.startsWith(u8, key, selection_prefix) or std.mem.startsWith(u8, key, model_prefix) or std.mem.startsWith(u8, key, revisioned_model_prefix);
 }
 
 pub fn isEnrichmentReplayKey(key: []const u8) bool {
@@ -311,11 +312,14 @@ pub const ReplaySelections = struct {
         if (!present(record)) return null;
         if (record.changed_artifact_keys.len != 1 or record.changed_doc_keys.len == 0) return error.InvalidBinaryRecord;
         const key = record.changed_artifact_keys[0];
-        const direct = std.mem.startsWith(u8, key, model_prefix);
+        const revisioned = std.mem.startsWith(u8, key, revisioned_model_prefix);
+        const direct = revisioned or std.mem.startsWith(u8, key, model_prefix);
         var cursor = BinaryCursor{ .raw = key, .index = if (direct) model_prefix.len else selection_prefix.len };
         if (direct) {
             const generation = try cursor.readInt(u64);
             const epoch = try cursor.readInt(u64);
+            const revision = if (revisioned) try cursor.readInt(u64) else 0;
+            if (revisioned and (epoch == 0 or revision == 0)) return error.InvalidBinaryRecord;
             const start = cursor.index;
             const name = try cursor.readBytes(try cursor.readInt(u32));
             // Epoch zero identifies a local deployment. It is never a
@@ -323,7 +327,7 @@ pub const ReplaySelections = struct {
             if ((epoch == 0 and generation == 0) or generation > std.math.maxInt(i64) or name.len == 0 or cursor.remaining() != record.changed_doc_keys.len *| 32) return error.InvalidBinaryRecord;
             return .{ .cursor = cursor, .index = null, .model = .{
                 .name = key[start..cursor.index],
-                .target = .{ .generation = generation, .epoch = epoch, .digest = undefined },
+                .target = .{ .generation = generation, .epoch = epoch, .catalog_revision = revision, .digest = undefined },
             } };
         }
         const index = try cursor.readBytes(try cursor.readInt(u32));
@@ -388,7 +392,10 @@ pub const ReplaySelections = struct {
 /// Only the local replay sequence is assigned under the apply lock.
 pub fn prepareModelReplay(alloc: Allocator, name: []const u8, epoch: u64, page: @import("../artifact_publication.zig").InvocationPage) ![]u8 {
     const rows = page.rows;
-    const selection_size = model_prefix.len + 16 + 4 + name.len + rows.len * 32;
+    const revisioned = page.catalog_revision != 0;
+    if (revisioned and epoch == 0) return error.InvalidBatchRequest;
+    const header: usize = if (revisioned) 24 else 16;
+    const selection_size = model_prefix.len + header + 4 + name.len + rows.len * 32;
     var size = binary_header_size + 4 + 8 + selection_size;
     for (rows) |row| size += 4 + row.document.len;
     var payload = try std.ArrayList(u8).initCapacity(alloc, size);
@@ -401,9 +408,10 @@ pub fn prepareModelReplay(alloc: Allocator, name: []const u8, epoch: u64, page: 
     }
     try appendInt(&payload, alloc, u32, 1);
     try appendInt(&payload, alloc, u32, @intCast(selection_size));
-    try payload.appendSlice(alloc, model_prefix);
+    try payload.appendSlice(alloc, if (revisioned) revisioned_model_prefix else model_prefix);
     try appendInt(&payload, alloc, u64, page.generation);
     try appendInt(&payload, alloc, u64, epoch);
+    if (revisioned) try appendInt(&payload, alloc, u64, page.catalog_revision);
     try appendInt(&payload, alloc, u32, @intCast(name.len));
     try payload.appendSlice(alloc, name);
     for (rows) |*row| try payload.appendSlice(alloc, &row.target);
@@ -426,6 +434,7 @@ pub fn prepareProducerReplay(arena: *std.heap.ArenaAllocator, refs: []const @imp
             if (name.len == 0 or name.len > 1024 * 1024) return error.InvalidBatchRequest;
             return prepareModelReplay(alloc, name, target.epoch, .{
                 .generation = target.generation,
+                .catalog_revision = target.catalog_revision,
                 .rows = &.{.{ .document = refs[0].doc_key, .target = target.digest }},
             });
         },

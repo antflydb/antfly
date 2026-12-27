@@ -42,7 +42,7 @@ pub fn baselineAdmissionHint(bytes: []const u8) bool {
     return controlAdmissionHint(bytes) and bytes[4] == @backingInt(@as(@FieldType(publication.Command, "mode"), .baseline));
 }
 comptime {
-    if (@typeInfo(publication.Command).@"struct".field_names.len != 27 or
+    if (@typeInfo(publication.Command).@"struct".field_names.len != 28 or
         @typeInfo(publication.Source).@"struct".field_names.len != 5 or
         @typeInfo(publication.ArtifactSource).@"struct".field_names.len != 4 or
         @typeInfo(publication.Mutation).@"struct".field_names.len != 4 or
@@ -80,12 +80,14 @@ pub fn encodedLength(command: publication.Command) !usize {
     var size: usize = 4 + 1 + 1 + 24 + 8 + 32 + 8 + 32 + 4 * 4 + 32 + 4;
     if (command.extraction_review_mask != null) try add(&size, 2);
     if (command.extraction_model_binding) |binding| try add(&size, 1 + binding.len);
+    if (command.extraction_model_revision != 0) try add(&size, 8);
     if (command.extraction_guarded_all) try add(&size, 1);
     if (command.extraction_digest_only) try add(&size, 1);
     if (command.invocation_digest != null) try add(&size, 33);
     if (command.invocation_input != null) try add(&size, 32);
     if (command.invocation_replay) |page| {
         try add(&size, 8 + 4);
+        if (page.catalog_revision != 0) try add(&size, 8);
         for (page.rows) |row| {
             try blobSize(&size, row.document);
             try add(&size, row.target.len);
@@ -270,8 +272,9 @@ pub fn encodeAlloc(alloc: Allocator, command: publication.Command) ![]u8 {
         if (page.retired_through) |cursor| writer.writeU32(cursor);
     }
     if (command.extraction_model_binding) |binding| {
-        writer.byte(5);
+        writer.byte(if (command.extraction_model_revision == 0) 5 else 7);
         writer.write(&binding);
+        if (command.extraction_model_revision != 0) writer.writeU64(command.extraction_model_revision);
     }
     if (command.extraction_digest_only) writer.byte(4);
     if (command.extraction_guarded_all) writer.byte(6);
@@ -286,6 +289,7 @@ pub fn encodeAlloc(alloc: Allocator, command: publication.Command) ![]u8 {
             writer.blob(row.document);
             writer.write(&row.target);
         }
+        if (page.catalog_revision != 0) writer.writeU64(page.catalog_revision);
     }
     const checksum = digest(out[0..writer.pos]);
     writer.write(&checksum);
@@ -500,6 +504,7 @@ fn decode(alloc: Allocator, bytes: []const u8, owns_bytes: bool) !Decoded {
     var review_mask: ?u8 = null;
     const Binding = @import("types.zig").ModelRotation.Binding;
     var model_binding: ?Binding = null;
+    var model_revision: u64 = 0;
     var digest_only = false;
     var guarded_all = false;
     if (mode == .request_extraction and cursor.pos != cursor.bytes.len) {
@@ -507,7 +512,13 @@ fn decode(alloc: Allocator, bytes: []const u8, owns_bytes: bool) !Decoded {
             3 => review_mask = try cursor.byte(),
             4 => digest_only = true,
             6 => guarded_all = true,
-            5 => model_binding = (try cursor.take(@sizeOf(Binding)))[0..@sizeOf(Binding)].*,
+            5, 7 => |kind_tag| {
+                model_binding = (try cursor.take(@sizeOf(Binding)))[0..@sizeOf(Binding)].*;
+                if (kind_tag == 7) {
+                    model_revision = try cursor.readU64();
+                    if (model_revision == 0) return error.InvalidBatchRequest;
+                }
+            },
             else => return error.InvalidBatchRequest,
         }
     }
@@ -518,7 +529,8 @@ fn decode(alloc: Allocator, bytes: []const u8, owns_bytes: bool) !Decoded {
         const rows = try alloc.alloc(publication.InvocationPage.Row, count);
         errdefer alloc.free(rows);
         for (rows) |*row| row.* = .{ .document = try cursor.blob(), .target = (try cursor.take(32))[0..32].* };
-        break :blk .{ .generation = generation, .rows = rows };
+        const revision = if (cursor.pos == cursor.bytes.len) 0 else try cursor.readU64();
+        break :blk .{ .generation = generation, .catalog_revision = revision, .rows = rows };
     } else null;
     errdefer if (replay) |page| alloc.free(page.rows);
     const chunk_generation: ?publication.ChunkGeneration = if (cursor.pos != cursor.bytes.len) blk: {
@@ -541,6 +553,7 @@ fn decode(alloc: Allocator, bytes: []const u8, owns_bytes: bool) !Decoded {
         .mode = mode,
         .extraction_review_mask = review_mask,
         .extraction_model_binding = model_binding,
+        .extraction_model_revision = model_revision,
         .extraction_guarded_all = guarded_all,
         .extraction_digest_only = digest_only,
         .producer_kind = kind,

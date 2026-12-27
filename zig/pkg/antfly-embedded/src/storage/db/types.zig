@@ -2235,16 +2235,35 @@ pub const ModelRotation = struct {
         digest: [32]u8,
         generation: u64,
         epoch: u64,
+        catalog_revision: u64 = 0,
 
-        // A replica may apply a replay before its execution policy arrives.
-        // Only the matching deployment can run. An older policy must not
-        // consume a replay this replica may need on becoming the leader.
-        pub fn current(self: *const InvocationTarget, installed: u64, authority: u64) !bool {
+        pub fn current(self: *const InvocationTarget, installed: u64, authority: u64, observed: u64) !bool {
             if (self.epoch != authority) return false;
-            if (installed < self.generation) return error.ArtifactPublicationPending;
-            return installed == self.generation;
+            return switch (compareGeneration(self.generation, installed, self.catalog_revision, observed)) {
+                .pending => error.ArtifactPublicationPending,
+                .current => true,
+                .superseded => false,
+            };
         }
     };
+
+    // Execution generations identify a deployment, but only order edits
+    // within one recipe lifetime. Delete/recreate can reset the generation
+    // without changing the ordered recipe or even its authority epoch.
+    // A lagging replica must retain a replay it might need as leader.
+    pub fn compareGeneration(required: u64, installed: u64, selected: u64, observed: u64) Deployment {
+        if (required == installed) return .current;
+        if (selected != 0) return if (observed > selected) .superseded else .pending;
+        // Local selections and legacy journals lack a catalog revision.
+        return if (installed < required) .pending else .superseded;
+    }
+
+    // Before admission, let the coordinator check supersession against
+    // metadata on the next pass. The shard may still have an older recipe.
+    pub fn admission(binding: *const Binding, producer: []const u8, policy: anytype, ordered: bool) Deployment {
+        if (ordered and binding[0] <= invocation and generation(binding) != (policy.model_generation orelse 0)) return .pending;
+        return deployment(binding, producer, policy);
+    }
 
     pub fn withGeneration(binding: Binding, number: u64) Binding {
         var updated = binding;
@@ -2291,11 +2310,15 @@ pub const ModelRotation = struct {
     pub const Deployment = enum { pending, current, superseded };
 
     pub fn deployment(binding: *const Binding, producer: []const u8, policy: anytype) Deployment {
+        return deploymentAt(binding, producer, policy, 0, 0);
+    }
+
+    pub fn deploymentAt(binding: *const Binding, producer: []const u8, policy: anytype, selected: u64, observed: u64) Deployment {
         if (binding[0] > invocation) return .superseded;
         const installed = policy.model_generation orelse 0;
         const required = generation(binding);
-        if (installed < required) return .pending;
-        if (installed > required) return .superseded;
+        const state = compareGeneration(required, installed, selected, observed);
+        if (state != .current) return state;
         const active = activeBinding(binding[0], producer, policy);
         return if (std.mem.eql(u8, binding[33..65], active[33..65])) .current else .superseded;
     }

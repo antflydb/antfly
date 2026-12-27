@@ -16637,7 +16637,8 @@ pub const DB = struct {
             const cfg = self.core.index_manager.getEnrichment(.asset, artifact_name) orelse break :blk false;
             if (try intent.generationForConfig(&requested, cfg.producer_json) == 0) break :blk false;
             const model = selection orelse break :blk true;
-            break :blk try model.stillApplies(alloc, cfg.producer_json, cfg.execution_json);
+            const revision = if (self.local_execution.artifact_publication_dispatcher) |port| port.catalogRevision() else 0;
+            break :blk try model.stillApplies(alloc, cfg.producer_json, cfg.execution_json, revision);
         };
         if (!current) result.status = .superseded;
         return result;
@@ -16905,7 +16906,7 @@ pub const DB = struct {
                 const root = try internal_keys.artifactNamedPrefixAlloc(alloc, document, "asset", name);
                 defer alloc.free(root);
                 if (try @import("artifact_seed_chunks.zig").protectsExtraction(alloc, try ModelReplayGuard.optional(&read, root), try ModelReplayGuard.optional(&read, marker))) return error.ArtifactReplayAlreadyComplete;
-                switch (types.ModelRotation.deployment(&model.binding, cfg.producer_json, cfg.execution orelse types.EnrichmentExecutionConfig{})) {
+                switch (types.ModelRotation.admission(&model.binding, cfg.producer_json, cfg.execution orelse types.EnrichmentExecutionConfig{}, true)) {
                     .pending => return error.ArtifactReplayNotSubmitted,
                     .superseded => return error.InvalidArgument,
                     .current => {},
@@ -16956,7 +16957,7 @@ pub const DB = struct {
             if (!try ModelReplayGuard.matchesExtraction(&model.target, model.binding[33..65], token.source, token.preconditions.items))
                 return error.ArtifactReplayAlreadyComplete;
             const selected = try @import("artifact_reprocess_intent.zig").ModelSelection.init(model.binding, scope, replay.review_mask orelse 0);
-            break :blk try requests.modelRequest(&token, selected.encode());
+            break :blk try requests.modelRequest(&token, selected.encode(), port.catalogRevision());
         } else switch (scope) {
             .all => try requests.unconditionalRequest(&token),
             .incomplete => try requests.request(&token),
@@ -26895,7 +26896,7 @@ pub const DB = struct {
         }
         if (req.selection == .previous_model and model_binding == null) return error.InvalidArgument;
         if (model_binding) |binding| {
-            switch (types.ModelRotation.deployment(&binding, cfg.producer_json, cfg.execution orelse types.EnrichmentExecutionConfig{})) {
+            switch (types.ModelRotation.admission(&binding, cfg.producer_json, cfg.execution orelse types.EnrichmentExecutionConfig{}, self.local_execution.artifact_publication_dispatcher != null)) {
                 .pending => return error.ArtifactPublicationPending,
                 .superseded => return error.InvalidArgument,
                 .current => {},
@@ -27175,12 +27176,14 @@ pub const DB = struct {
     ) !@import("artifact_publication.zig").ReplayProbe {
         const publication = @import("artifact_publication.zig");
         if (self.enrichment_runtime == null or generation != self.core.index_manager.writePlanGeneration()) return error.ArtifactPublicationPending;
-        const command = publication.Command.requestInvocation(owner, name, page);
+        var dispatcher = self.local_execution.artifact_publication_dispatcher orelse return error.ArtifactPublicationPending;
+        var selected = page;
+        selected.catalog_revision = dispatcher.catalogRevision();
+        const command = publication.Command.requestInvocation(owner, name, selected);
         const encoded = try @import("artifact_publication_transport_codec.zig").encodeAlloc(alloc, command);
         defer alloc.free(encoded);
         var probe = publication.ReplayProbe.init(&command);
         probe.after = try self.observeModelReplay(probe);
-        var dispatcher = self.local_execution.artifact_publication_dispatcher orelse return error.ArtifactPublicationPending;
         dispatcher.work_token = try dispatcher.acquireWork();
         var ticket = try dispatcher.submitTracked(command.namespace, encoded);
         defer ticket.release();

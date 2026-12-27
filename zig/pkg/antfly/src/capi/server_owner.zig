@@ -705,6 +705,7 @@ pub const StorageOwnerRuntimeHooks = struct {
         if (self.config.artifact_publication_enqueue_fn == null) return null;
         return .{
             .ptr = self,
+            .catalog_revision = self.config.artifact_catalog_revision,
             .enqueue_status = enqueueArtifactPublicationStatus,
             .enqueue_tracked_status = if (self.config.artifact_publication_enqueue_tracked_fn != null) enqueueTrackedArtifactPublicationStatus else null,
             .applied_fn = if (self.config.artifact_publication_applied_fn != null) artifactPublicationApplied else null,

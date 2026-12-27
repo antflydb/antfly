@@ -1744,7 +1744,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                             defer read.abort();
                             const manifest = read.get(key) catch |err| if (err == error.NotFound) null else return err;
                             if (manifest) |raw| reprocess_snapshot = try @import("enrichment/document_extraction_completion.zig").snapshot(alloc, raw);
-                            if (retained) try @import("artifact_seed_chunks.zig").checkPublicationSlot(alloc, &read, request.doc_key, requestArtifactName(request), request.producer_json, reprocess_snapshot.generation, null);
+                            if (retained) try @import("artifact_seed_chunks.zig").checkPublicationSlot(alloc, &read, request.doc_key, requestArtifactName(request), request.producer_json, reprocess_snapshot.generation, null, 0);
                             if (selection == .previous_model) {
                                 if (manifest == null) continue;
                                 if (reprocess_snapshot.pdf_sha256 == null) return error.OcrResumeRequiresFullReprocess;

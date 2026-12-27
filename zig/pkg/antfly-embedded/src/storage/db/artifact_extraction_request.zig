@@ -71,9 +71,10 @@ pub fn guardedAllRequest(token: *Token) !publication.Command {
     return command;
 }
 
-pub fn modelRequest(token: *Token, binding: @import("types.zig").ModelRotation.Binding) !publication.Command {
+pub fn modelRequest(token: *Token, binding: @import("types.zig").ModelRotation.Binding, revision: u64) !publication.Command {
     var command = try request(token);
     command.extraction_model_binding = binding;
+    command.extraction_model_revision = revision;
     command.publication_digest = command.digest();
     return command;
 }
@@ -173,8 +174,9 @@ pub const Prepared = struct {
         if (!try @import("artifact_producer_obligations.zig").mark(a, txn, authority, source.document_key, source.input_position)) return error.ArtifactCatalogDrift;
         try txn.put(self.target_key, &self.target);
         if (c.extraction_model_binding) |binding| {
-            const receipt = try intent.newOrderedModelReceipt(&self.target, index, c.publication_digest, authority.epoch, binding);
-            try txn.put(receipt_key, &receipt);
+            var buffer: intent.OrderedModelBuffer = undefined;
+            const receipt = try intent.newOrderedModelReceipt(&buffer, &self.target, index, c.publication_digest, authority.epoch, c.extraction_model_revision, binding);
+            try txn.put(receipt_key, receipt);
         } else {
             const receipt = try intent.newOrderedReceipt(&self.target, index, c.publication_digest, c.mutation_preconditions.len != 0 and !c.extraction_guarded_all, c.extraction_review_mask);
             try txn.put(receipt_key, &receipt);
