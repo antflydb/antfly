@@ -578,8 +578,11 @@ merging, recovery or comparison with a frozen witness. Captions cannot
 support a literal match. Require complete, warning-free output from
 the pinned reader, acceptable text quality on both sides, and confidence
 of 0.70 through 1.00 for every reported score on the result, document
-or individual regions. Conflicting or composite attribution cannot
-corroborate the page. Plain lines must match in order, including digits,
+or individual regions. The response and page model names must agree with
+the request, including any reported revision. An older image response can
+omit status if its enclosing read completed. Nonempty findings, explicit
+origins other than transcription on the reading or its regions, and
+conflicting or composite attribution cannot corroborate the page. Plain lines must match in order, including digits,
 case and punctuation. Allow blank lines, outer spaces, CRLF and straight
 versus curly quotes. Require exact bytes for tabs, double spaces, pipes,
 backticks or angle-bracket markup. Frozen comparisons keep their own
