@@ -136,7 +136,7 @@ def main():
                 **json.loads(env),
             }
             arm = SWEEP.OursArm(g, a.work, a.ours, "ours", a.port)
-            arm.g = dict(g, ours_env=env)
+            arm.g = dict(g, ours_env=env, name=f"gliner25-{label}-{rnd}")
             os.environ.pop("SWEEP_OURS_ENV", None)
             arm.start()
             rows = {}

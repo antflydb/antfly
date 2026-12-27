@@ -4708,6 +4708,12 @@ pub const ComputeBackend = struct {
         boundaryPackedQkv: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.PackedQkvCall) anyerror!gliner_boundary_device.PackedQkvResult = null,
         boundaryFusedFfn: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.FusedFfnRequest) anyerror!CT = null,
         boundaryFusedFfnAvailable: ?*const fn (ctx: *anyopaque) bool = null,
+        /// A copy of `input` (F32) in host-visible storage, written by the
+        /// device in the segment that produced it: reading it back then needs
+        /// no command of its own, so several readbacks after one segment
+        /// share that segment's one wait. Backends whose readbacks cost no
+        /// command leave it null.
+        stageReadback: ?*const fn (ctx: *anyopaque, input: CT) anyerror!CT = null,
 
         /// Optional cooperative form. The control is borrowed synchronously;
         /// tiled native kernels check it between bounded GEMM calls. Backends
@@ -7030,6 +7036,11 @@ pub const ComputeBackend = struct {
     pub fn boundaryFusedFfn(self: *const ComputeBackend, call: *const gliner_boundary_device.FusedFfnRequest) !CT {
         const op = self.vtable.boundaryFusedFfn orelse return error.UnsupportedGlinerBoundaryFusedFfn;
         return op(self.ptr, call);
+    }
+
+    pub fn stageReadback(self: *const ComputeBackend, input: CT) !?CT {
+        const op = self.vtable.stageReadback orelse return null;
+        return try op(self.ptr, input);
     }
 
     pub fn boundaryFusedFfnAvailable(self: *const ComputeBackend) bool {

@@ -112,6 +112,9 @@ pub const Context = struct {
     /// is one `ComputeBackend` call, so the forward is recorded and run as a
     /// plan. Segments and frames are then the plan's, not a request scope.
     planned: bool = false,
+    /// Planned readbacks staged in the segment that produced them
+    /// (`ComputeBackend.stageReadback`), by source tensor.
+    staged: [4]?struct { source: CT, copy: CT } = @splat(null),
     scoped_commands: bool = false,
     packed_qkv_enabled: bool = false,
     fused_ffn_enabled: bool = false,
@@ -198,6 +201,7 @@ pub const Context = struct {
         if (self.scope_generation) |generation| {
             _ = self.cb.glinerBoundaryScope(&.{ .cancel = .{ .generation = generation } }) catch {};
         }
+        self.dropStaged();
         for (self.entries.items) |entry| self.cb.free(entry.tensor);
         self.entries.deinit(self.allocator);
         var it = self.weights.keyIterator();
@@ -251,7 +255,8 @@ pub const Context = struct {
                 !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_PACKED_QKV");
             self.fused_ffn_enabled = policy == .optimized_v2 and self.cb.kind() == .metal and self.cb.boundaryFusedFfnAvailable() and
                 !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_FUSED_FFN");
-            self.stage_downloads = false;
+            self.stage_downloads = self.cb.vtable.stageReadback != null and
+                !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_STAGED_DOWNLOADS");
             self.segment_dispatches = max_segment_dispatches;
             self.stream_period = 0;
             self.recycle_workspace_pending_bytes = 0;
@@ -501,7 +506,18 @@ pub const Context = struct {
         };
     }
 
+    /// `tensor` is this context's and holds `elements` F32 values.
+    pub fn expectOwned(self: *const Context, tensor: CT, elements: usize) !void {
+        const nbytes = try bytes(elements);
+        for (self.entries.items) |entry| if (entry.tensor == tensor) {
+            if (entry.bytes != nbytes) return error.InvalidInputShape;
+            return;
+        };
+        return error.InvalidInputShape;
+    }
+
     pub fn drop(self: *Context, tensor: CT) void {
+        if (self.takeStaged(tensor)) |copy| self.cb.free(copy);
         for (self.entries.items, 0..) |entry, i| if (entry.tensor == tensor) {
             self.current_bytes -= entry.bytes;
             _ = self.entries.swapRemove(i);
@@ -810,6 +826,7 @@ pub const Context = struct {
     /// `tensors` are downloaded next, in any order: copy them to mapped
     /// storage in the open segment so its one wait serves them all.
     pub fn stageDownloads(self: *Context, tensors: []const ?CT) void {
+        if (self.planned) return self.stagePlanned(tensors);
         if (!self.stage_downloads or self.scope_generation == null) return;
         var staged: [4]CT = undefined;
         var n: usize = 0;
@@ -821,13 +838,44 @@ pub const Context = struct {
         if (n != 0) self.cb.glinerBoundaryStageDownloads(staged[0..n]);
     }
 
+    /// Planned staging: each copy is one more node of the pending segment.
+    /// A copy that cannot be made leaves its tensor to an ordinary readback.
+    fn stagePlanned(self: *Context, tensors: []const ?CT) void {
+        if (!self.stage_downloads) return;
+        self.dropStaged();
+        var slot: usize = 0;
+        for (tensors) |maybe| if (maybe) |tensor| {
+            if (slot == self.staged.len) break;
+            const copy = (self.cb.stageReadback(tensor) catch null) orelse continue;
+            self.staged[slot] = .{ .source = tensor, .copy = copy };
+            slot += 1;
+        };
+    }
+
+    fn dropStaged(self: *Context) void {
+        for (&self.staged) |*entry| if (entry.*) |value| {
+            self.cb.free(value.copy);
+            entry.* = null;
+        };
+    }
+
+    fn takeStaged(self: *Context, tensor: CT) ?CT {
+        for (&self.staged) |*entry| if (entry.*) |value| if (value.source == tensor) {
+            entry.* = null;
+            return value.copy;
+        };
+        return null;
+    }
+
     pub fn downloadInto(self: *Context, tensor: CT, output: []f32, proposal: bool) !void {
         const download_started_ns = self.traceNow();
         try self.finishSegment();
         const nbytes = try self.validateDownload(tensor, output.len, proposal);
         const transfer_started_ns = self.traceNow();
         if (self.planned) {
-            const values = try self.cb.toFloat32(tensor, self.allocator);
+            const staged = self.takeStaged(tensor);
+            defer if (staged) |copy| self.cb.free(copy);
+            const values = try self.cb.toFloat32(staged orelse tensor, self.allocator);
             defer self.allocator.free(values);
             if (values.len != output.len) return error.InvalidBoundaryDeviceShape;
             @memcpy(output, values);

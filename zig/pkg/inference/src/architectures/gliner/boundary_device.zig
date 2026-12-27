@@ -293,8 +293,18 @@ pub fn prepare(cb: *const compute.ComputeBackend, allocator: std.mem.Allocator, 
     _ = try plan(config, input, limits);
     const text_count = try count(&.{ input.batch, input.text_length, config.encoder.hidden_size });
     const query_count = try count(&.{ input.batch, input.queries, config.encoder.hidden_size });
-    try validateInputTensor(cb, allocator, input.text_states, text_count);
-    try validateInputTensor(cb, allocator, input.query_states, query_count);
+    // A planned encoder's outputs are pending plan nodes: their recorded
+    // sizes answer this without ending the plan's segment for a shape query.
+    if (input.segment_donor) |donor| if (donor.planned) {
+        try donor.expectOwned(input.text_states, text_count);
+        try donor.expectOwned(input.query_states, query_count);
+    } else {
+        try validateInputTensor(cb, allocator, input.text_states, text_count);
+        try validateInputTensor(cb, allocator, input.query_states, query_count);
+    } else {
+        try validateInputTensor(cb, allocator, input.text_states, text_count);
+        try validateInputTensor(cb, allocator, input.query_states, query_count);
+    }
     const o = try createOwner(cb, allocator, config, input, limits);
     errdefer o.destroy();
     return prepareOwned(o, text_count, query_count);

@@ -11962,6 +11962,28 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return self.boundaryExecuteDeviceRequest(&request);
     }
 
+    /// `ComputeBackend.stageReadback`: a shared-storage copy, encoded into
+    /// the open frame. A tensor already in mapped storage is copied all the
+    /// same, so the result is always the caller's own.
+    fn stageReadbackOp(ctx: *anyopaque, input: CT) anyerror!CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const buf = toBuf(input);
+        const source = buf.metal_tensor orelse return error.UnsupportedTensorType;
+        if (!source.isDevice() or source.dtype != .f32 or buf.integer_storage or bufHasAnyQuantizedStorage(buf) or
+            buf.view_strides != null or buf.view_index_map != null or buf.lazy_multiply != null) return error.UnsupportedTensorType;
+        const handle = source.deviceHandle() orelse return error.UnsupportedTensorType;
+        const bytes = source.deviceByteLen();
+        const elements = std.math.cast(i32, bytes / @sizeOf(f32)) orelse return error.InvalidTensorShape;
+        if (bytes == 0 or bytes % @sizeOf(f32) != 0) return error.InvalidTensorShape;
+        const runtime = self.provider_impl.raw_decode_runtime orelse return error.RuntimeUnavailable;
+        var staged = try MetalTensor.deviceAllocateWithAllocator(self.allocator, runtime, bytes, .shared, &[_]i32{elements});
+        errdefer staged.deinit();
+        const target = staged.deviceHandle() orelse return error.UnsupportedTensorType;
+        if (metal_runtime.antfly_metal_buffer_copy(runtime, handle, source.deviceByteOffset(), target, staged.deviceByteOffset(), bytes) != 0)
+            return error.MetalBufferCopyFailed;
+        return self.ctFromOwnedMetalTensor(staged);
+    }
+
     fn boundaryUploadOp(ctx: *anyopaque, call: *const ops.gliner_boundary_device.UploadCall) anyerror!CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         if (call.float_values) |values| {
@@ -43232,6 +43254,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.boundaryPackedQkv = gliner_family.boundaryPackedQkvOp;
         vt.boundaryFusedFfn = gliner_family.boundaryFusedFfnOp;
         vt.boundaryFusedFfnAvailable = glinerBoundaryFusedFfnAvailableOp;
+        vt.stageReadback = stageReadbackOp;
         vt.regions.relative_boundary.device = glinerBoundaryDeviceOp;
         vt.regions.relative_boundary.packedQkv = glinerBoundaryPackedQkvOp;
         vt.regions.relative_boundary.fusedFfnAvailable = glinerBoundaryFusedFfnAvailableOp;

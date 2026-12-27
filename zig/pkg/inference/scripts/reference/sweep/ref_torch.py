@@ -42,6 +42,11 @@ import json, os, statistics, sys, time, wave
 import numpy as np
 import torch
 
+# torch 2.16 removed torch.jit.script, which older transformers' DeBERTa-v2
+# applies as a decorator; the eager function is the same arithmetic.
+if not hasattr(torch.jit, "script"):
+    torch.jit.script = lambda fn=None, *args, **kwargs: fn
+
 spec = json.load(open(sys.argv[1]))
 out_path = sys.argv[2]
 dev = torch.device(spec.get("device", "cuda"))

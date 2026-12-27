@@ -84,6 +84,7 @@ pub fn entry(comptime op: Op) Entry {
         .compactDebertaRelativeProjectionEnabled => .{ .behavior = .query },
         .boundaryUpload, .boundaryWeight, .boundaryLinear, .boundaryEmbedding, .boundaryKernel, .relativeBoundaryAttention, .boundaryFusedFfn => .{ .behavior = .pure },
         .boundaryFusedFfnAvailable => .{ .behavior = .query },
+        .stageReadback => .{ .behavior = .pure },
         .windowedSelfAttention => .{ .trace = "windowedSelfAttentionOp" },
         .channelSelfAttention => .{ .trace = "channelSelfAttentionOp" },
         .segmentAttention => .{ .behavior = .borrowed, .tensor = .fused_segment_attention, .trace = "segmentAttentionOp" },
